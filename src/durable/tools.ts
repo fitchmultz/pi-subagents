@@ -1,5 +1,5 @@
 import type { Static } from "@earendil-works/pi-schema";
-import type { SubagentsCompositionPlan } from "./peer-contract.ts";
+import { humanLabel, type SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   active,
   isLatest,
@@ -94,20 +94,77 @@ export function mainOnly(
     ...(options.mainOnlyTools ?? []),
   ]);
 }
-function reply(details: Json): ToolExecutionResult {
-  return { output: [{ type: "text", text: JSON.stringify(details) }], details };
+function reply(value: Json, details: Json): ToolExecutionResult {
+  return { output: [{ type: "text", text: JSON.stringify(value) }], details };
 }
-function snapshot(run: Run): Run {
+// Keep private presentation state out of the existing model-facing protocol.
+function snapshot({ label: _label, ...run }: Run): Run {
   return { ...run, ...(run.checkpoint === undefined ? {} : { checkpoint: { ...run.checkpoint } }) };
 }
-function remember(group: Group, taskId: number, value: Record<string, string | number | boolean>) {
-  group.receipts[taskId] = value;
-  return reply(value);
+function identity(run: Run) {
+  return {
+    conversation: String(run.conversationId),
+    ...(run.label === undefined ? {} : { label: run.label }),
+  };
 }
-function replay(group: Group, taskId: number) {
+type Receipt = Group["receipts"][string];
+type Operation = Control["action"] | Intercom["action"];
+function sent(group: Group, conversationId: number, status: string) {
+  const child = group.children[conversationId];
+  const targetLabel = child === undefined ? "main" : group.runs[child.latestRunId]?.label;
+  return { status, ...(targetLabel === undefined ? {} : { targetLabel }) };
+}
+function operation(group: Group, action: Operation, value: Receipt) {
+  if (action === "claim") {
+    return reply(value, { action, status: value.workingOn === "" ? "cleared" : "updated" });
+  }
+  if (action === "send") {
+    return reply(value, {
+      action,
+      ...sent(group, Number(value.conversationId), String(value.status)),
+    });
+  }
+  const run = requireRun(group, Number(value.runId));
+  const status = value.status ?? run.status;
+  return reply(value, {
+    action,
+    ...identity(run),
+    status,
+    ...(action === "continue" ? { decision: status === "pending" ? "continued" : status } : {}),
+  });
+}
+function remember(group: Group, taskId: number, action: Operation, value: Receipt) {
+  group.receipts[taskId] = value;
+  return operation(group, action, value);
+}
+function creation(group: Group, run: Run, args: Delegate | Control | Intercom, replayed = false) {
+  const { runId, conversationId, anchorId, reporterId, name, readOnly, predecessor } = run;
+  const value = {
+    runId,
+    conversationId,
+    anchorId,
+    reporterId,
+    name,
+    // Creation originally returned the run; replay reconstructed its receipt in this order.
+    ...(replayed ? { readOnly, status: "pending" } : { status: "pending", readOnly }),
+    handled: false,
+    ...(predecessor === undefined ? {} : { predecessor }),
+  };
+  if ("action" in args) {
+    return operation(group, args.action, value);
+  }
+  return reply(value, {
+    action: "delegate",
+    ...identity(run),
+    forked: args.context === "fork" || args.forkEntryId !== undefined,
+    readOnly,
+    ...(args.model === undefined ? {} : { model: args.model }),
+  });
+}
+function replay(group: Group, taskId: number, args: Delegate | Control | Intercom) {
   const receipt = group.receipts[taskId];
-  if (receipt !== undefined) {
-    return reply({ ...receipt });
+  if (receipt !== undefined && "action" in args) {
+    return operation(group, args.action, { ...receipt });
   }
   // A run stores its creation receipt already. Return the original fields even
   // when a later reporter or continuation has changed its mutable state.
@@ -115,18 +172,7 @@ function replay(group: Group, taskId: number) {
   if (run === undefined) {
     return;
   }
-  const { runId, conversationId, anchorId, reporterId, name, readOnly, predecessor } = run;
-  return reply({
-    runId,
-    conversationId,
-    anchorId,
-    reporterId,
-    name,
-    readOnly,
-    status: "pending",
-    handled: false,
-    ...(predecessor === undefined ? {} : { predecessor }),
-  });
+  return creation(group, run, args, true);
 }
 async function mainGroup(tx: Tx, docs: Documents, conversationId: number) {
   const conversation = await tx.conversation(conversationId);
@@ -222,7 +268,7 @@ async function delegate(
   const agent = await api.agent(context);
   return api.commit(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
-    const prior = replay(group, api.taskId);
+    const prior = replay(group, api.taskId, args);
     if (prior !== undefined) {
       return prior;
     }
@@ -233,23 +279,27 @@ async function delegate(
       at === undefined
         ? await tx.createConversation(options)
         : await tx.forkConversation(api.conversationId, at, options);
+    const label = humanLabel(args.name, args.task);
     const member: Member = {
       parentId: api.conversationId,
       latestRunId: api.taskId,
       name: args.name ?? `agent-${child.id}`,
+      ...(label === undefined ? {} : { label }),
       readOnly: args.readOnly ?? false,
       ...baseline(agent, engine),
     };
     await configure(engine, tx, child.id, member, args, agent);
     const doc = await tx.doc(engine.docs.member, child.id);
     doc.child = member;
-    return reply(
+    return creation(
+      group,
       await startRun(engine.tasks.reporter, tx, group, member, {
         conversationId: child.id,
         anchorId,
         prompt: args.task,
         message: false,
       }),
+      args,
     );
   }, context);
 }
@@ -273,7 +323,7 @@ async function stop(engine: Engine, tx: Tx, group: Group, run: Run, taskId: numb
   }
   delivered(await tx.signal(run.reporterId, engine.tasks.stop, "stop", { runId: run.runId }));
   run.status = "stopping";
-  return remember(group, taskId, { runId: run.runId, status: run.status });
+  return remember(group, taskId, "stop", { runId: run.runId, status: run.status });
 }
 async function decide(
   engine: Engine,
@@ -300,7 +350,7 @@ async function decide(
       ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
     }),
   );
-  return remember(group, taskId, {
+  return remember(group, taskId, "continue", {
     runId,
     checkpointId,
     status: args.prompt === undefined ? "approved" : "corrected",
@@ -342,7 +392,7 @@ async function routeChild(
     } else {
       queue.push(message);
     }
-    return remember(group, taskId, {
+    return remember(group, taskId, args === undefined ? "send" : "continue", {
       conversationId: run.conversationId,
       runId: run.runId,
       status: "queued",
@@ -393,7 +443,7 @@ async function resume(
     whenBusy: "steer",
     whenIdle: "reject",
   });
-  return remember(group, taskId, {
+  return remember(group, taskId, "continue", {
     runId: run.runId,
     submissionId,
     status: "steered",
@@ -418,7 +468,8 @@ async function restart(
     member.readOnly = args.readOnly ?? member.readOnly;
     await configure(engine, tx, conversationId, member, args);
   }
-  return reply(
+  return creation(
+    group,
     await startRun(
       engine.tasks.reporter,
       tx,
@@ -427,6 +478,7 @@ async function restart(
       { conversationId, anchorId, prompt, message: args === undefined },
       run,
     ),
+    args ?? { action: "send" },
   );
 }
 const DEFAULT_LIST_PAGE = 50;
@@ -444,7 +496,7 @@ async function controls(
   const child = prior === undefined ? undefined : await handle(api, prior.conversationId, context);
   return api.commit(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
-    const receipt = replay(group, api.taskId);
+    const receipt = replay(group, api.taskId, args);
     if (receipt !== undefined) {
       return receipt;
     }
@@ -456,12 +508,15 @@ async function controls(
       const length = Math.min(200, Math.max(1, args.length ?? DEFAULT_LIST_PAGE));
       const end = offset + length;
       const nextOffset = end < runs.length ? end : undefined;
-      return reply({
-        runs: runs.slice(offset, end).map(snapshot),
-        offset,
-        total: runs.length,
-        ...(nextOffset === undefined ? {} : { nextOffset }),
-      });
+      return reply(
+        {
+          runs: runs.slice(offset, end).map(snapshot),
+          offset,
+          total: runs.length,
+          ...(nextOffset === undefined ? {} : { nextOffset }),
+        },
+        { action: args.action, total: runs.length },
+      );
     }
     const run = requireRun(group, args.runId);
     switch (args.action) {
@@ -470,14 +525,24 @@ async function controls(
           run.answerEntryId === undefined
             ? ""
             : await answerText(engine.p, tx, run.conversationId, run.answerEntryId);
-        return reply({ ...snapshot(run), ...pageBytes(value, args) });
+        const page = pageBytes(value, args);
+        return reply(
+          { ...snapshot(run), ...page },
+          {
+            action: args.action,
+            ...identity(run),
+            status: run.status,
+            awaitingReview: run.checkpoint !== undefined,
+            ...(page.text === "" ? {} : { text: page.text }),
+          },
+        );
       }
       case "handled":
         if (active(run)) {
           throw new Error("Run has not settled");
         }
         run.handled = true;
-        return remember(group, api.taskId, { runId: run.runId, handled: true });
+        return remember(group, api.taskId, args.action, { runId: run.runId, handled: true });
       case "stop":
         return stop(engine, tx, group, run, api.taskId);
       case "continue":
@@ -520,7 +585,7 @@ function resolve(group: Group, parentId: number, to: Intercom["to"]) {
   }
   return target;
 }
-async function last(engine: Engine, tx: Tx, conversationId: number, args: Intercom) {
+async function last(engine: Engine, tx: Tx, group: Group, conversationId: number, args: Intercom) {
   let cursor: Cursor | undefined;
   do {
     const page = await tx.scanEntries({ conversationId }, 32, cursor);
@@ -535,14 +600,18 @@ async function last(engine: Engine, tx: Tx, conversationId: number, args: Interc
       if (start > value.length) {
         throw new Error("Offset exceeds the reply length");
       }
-      return reply({
-        conversationId,
-        entryId: entry.id,
-        text: value.slice(start, endOffset),
-        offset: start,
-        endOffset,
-        length: value.length,
-      });
+      const text = value.slice(start, endOffset);
+      return reply(
+        {
+          conversationId,
+          entryId: entry.id,
+          text,
+          offset: start,
+          endOffset,
+          length: value.length,
+        },
+        { action: "last", ...sent(group, conversationId, "read"), text },
+      );
     }
     cursor = page.next;
   } while (cursor !== undefined);
@@ -564,11 +633,18 @@ async function external(
     throw new Error("External send requires a transport, recipient, and message");
   }
   const receipt = await api.memo("external.receipt", context);
+  const details = { action: "send", status: "sent" };
   if (receipt !== undefined) {
-    return reply(receipt);
+    return reply(receipt, details);
   }
   if ((await api.memo("external.intent", context)) !== undefined) {
-    return { ...reply({ status: "uncertain", operationId: api.taskId }), isError: true };
+    return {
+      ...reply(
+        { status: "uncertain", operationId: api.taskId },
+        { action: "send", status: "uncertain" },
+      ),
+      isError: true,
+    };
   }
   const intent = {
     operationId: api.taskId,
@@ -578,7 +654,7 @@ async function external(
   };
   await api.memo("external.intent", intent, context);
   const result = await adapter.send(intent, context);
-  return reply(await api.memo("external.receipt", result, context));
+  return reply(await api.memo("external.receipt", result, context), details);
 }
 async function intercom(
   engine: Engine,
@@ -594,7 +670,7 @@ async function intercom(
   const view =
     (await api.snapshot(engine.docs.group, parentId, context)) ??
     engine.docs.group.definition.initial();
-  const saved = replay(view, api.taskId);
+  const saved = replay(view, api.taskId, args);
   if (saved !== undefined) {
     return saved;
   }
@@ -604,19 +680,27 @@ async function intercom(
       : undefined;
   return api.commit(async (tx) => {
     const group = await tx.doc(engine.docs.group, parentId);
-    const receipt = replay(group, api.taskId);
+    const receipt = replay(group, api.taskId, args);
     if (receipt !== undefined) {
       return receipt;
     }
     switch (args.action) {
-      case "list":
-        return reply({ peers: peers(group, parentId) });
+      case "list": {
+        const members = peers(group, parentId);
+        return reply(
+          { peers: members },
+          { action: args.action, count: members.length, status: "listed" },
+        );
+      }
       case "status":
-        return reply({
-          conversationId: api.conversationId,
-          parentId,
-          externalTransport: engine.plan.externalTransport,
-        });
+        return reply(
+          {
+            conversationId: api.conversationId,
+            parentId,
+            externalTransport: engine.plan.externalTransport,
+          },
+          { action: args.action, status: "connected" },
+        );
       case "claim": {
         const claim = args.workingOn ?? "";
         if (claim === "") {
@@ -624,10 +708,10 @@ async function intercom(
         } else {
           group.claims[api.conversationId] = claim;
         }
-        return remember(group, api.taskId, { workingOn: claim });
+        return remember(group, api.taskId, args.action, { workingOn: claim });
       }
       case "last":
-        return last(engine, tx, resolve(group, parentId, args.to).conversationId, args);
+        return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
       case "send": {
         const target = resolve(group, parentId, args.to);
         if (recipient?.id !== target.conversationId || args.message === undefined) {
@@ -649,7 +733,7 @@ async function intercom(
           requestId: `${NAME}:send:${api.taskId}`,
           ...(target.latestRunId === undefined ? {} : { whenIdle: "reject" }),
         });
-        return remember(group, api.taskId, {
+        return remember(group, api.taskId, args.action, {
           conversationId: target.conversationId,
           submissionId,
           status: "sent",
@@ -657,6 +741,40 @@ async function intercom(
       }
     }
   }, context);
+}
+// A settled script keeps only this subject. Copy scalars in priority order,
+// measuring escaped JSON, and omit optional fields rather than lose the subject.
+function subject(action: string, details: unknown) {
+  const result: Record<string, unknown> = { action };
+  if (typeof details !== "object" || details === null) {
+    return result;
+  }
+  for (const key of [
+    "conversation",
+    "label",
+    "targetLabel",
+    "status",
+    "decision",
+    "awaitingReview",
+    "forked",
+    "readOnly",
+    "total",
+    "count",
+    "model",
+  ]) {
+    const value: unknown = Reflect.get(details, key);
+    if (
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value)) ||
+      (typeof value === "string" && value.length <= 960 && value.isWellFormed())
+    ) {
+      result[key] = value;
+      if (JSON.stringify(result).length > 960) {
+        delete result[key];
+      }
+    }
+  }
+  return result;
 }
 export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<never>[] {
   const { p, plan } = engine;
@@ -673,6 +791,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       description:
         "Delegate a task to a background child. Fork before this run or start fresh. Returns a runId.",
       parameters: delegateSchema,
+      subject: (_args, outcome) => subject("delegate", outcome?.details),
       execute: (args, api, context) => delegate(engine, args, api, context),
     }),
     p.defineTool({
@@ -681,6 +800,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       description:
         "Page list/unhandled by rows with offset/length (default 50, max 200). Inspect by runId with UTF-8 byte offset/endOffset/length. Stop or continue by runId. Include checkpointId to approve a review, and prompt to correct it. Mark settled runs handled.",
       parameters: runsSchema,
+      subject: (args, outcome) => subject(args.action, outcome?.details),
       execute: (args, api, context) => controls(engine, args, api, context),
     }),
     p.defineTool({
@@ -689,6 +809,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       description:
         "List group peers. Send or read last by numeric conversation ID or unique name. Page last in UTF-16 units. Set or clear workingOn with claim.",
       parameters: intercomSchema,
+      subject: (args, outcome) => subject(args.action, outcome?.details),
       execute: (args, api, context) => intercom(engine, args, api, context),
     }),
   ];

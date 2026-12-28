@@ -17,6 +17,7 @@ import {
   type DynamicFn,
   importDynamicModule,
   pollUntil,
+  resolvePackageDir,
   resolveRoamPluginDir,
   runCheck,
   runCommandSync,
@@ -24,6 +25,7 @@ import {
   writeReportFile,
 } from "./common.ts";
 import { runRoamOverseerCheckpointRestartCheck } from "./roam-overseer-check.ts";
+import { allConversationEntries, findToolResults } from "./durable-helpers.ts";
 
 const TOOL_DELEGATE = "fitchmultz__subagents__tools__delegate";
 const TOOL_RUNS = "fitchmultz__subagents__tools__agent_runs";
@@ -178,6 +180,50 @@ async function loadRoamHost(
       fauxToolCall: assertFunction(worker.fauxToolCall, "worker.fauxToolCall"),
     },
   };
+}
+
+async function buildFacets(roamRoot: string, targetRoot: string, context: unknown) {
+  const modules = join(roamRoot, "dist/src");
+  const { KINDS } = await importDynamicModule(join(modules, "app.js"));
+  const { PLUGIN_API } = await importDynamicModule(join(modules, "install.js"));
+  const { HOST_EXPORTS } = await importDynamicModule(
+    join(modules, "api/v1/testing/host-exports.js"),
+  );
+  const discovery = await importDynamicModule(join(modules, "repository-discovery.js"));
+  const chordRoot = resolvePackageDir("@earendil-works/chord", join(roamRoot, "package.json"));
+  const chord = await importDynamicModule(join(chordRoot, "dist/node/plugins/index.js"));
+  const kinds = assertRecord(KINDS, "Roam facet kinds");
+  const found = assertRecord(
+    await callAsyncMethod(
+      discovery,
+      "discoverOneRepository",
+      targetRoot,
+      Object.keys(kinds),
+      context,
+    ),
+    "Chord discovery",
+  );
+  assert.deepEqual(found.problems, []);
+  const plugins = assertArray(found.plugins, "discovered plugins");
+  const plugin = plugins.find(
+    (item) => isRecord(item) && item.dir === resolveRoamPluginDir(targetRoot),
+  );
+  assert.ok(plugin !== undefined, "Chord must discover the packed roam plugin");
+  for (const kind of ["worker", "web"]) {
+    const options = {
+      ...assertRecord(kinds[kind], kind),
+      plugins,
+      api: PLUGIN_API,
+      hostExports: HOST_EXPORTS,
+    };
+    const built = assertRecord(
+      await callAsyncMethod(chord, "buildFacet", plugin, kind, options, context),
+      kind,
+    );
+    assert.equal(built.kind, "script", `${kind} facet: ${JSON.stringify(built.errors)}`);
+    assert.equal(built.facet, kind);
+  }
+  return "Chord built worker and web";
 }
 
 function makeCall(
@@ -404,7 +450,10 @@ function buildRoamResponder(
         host,
         "codemode",
         {
-          code: 'return { subagents: await api("pi__subagents__tools"), a2a: await api("pi__agent_to_agent__messages") };',
+          code: `await tools.${TOOL_RUNS}({action:"list"});
+            await tools.${TOOL_INTERCOM}({action:"list"});
+            await tools.${TOOL_DELEGATE}({task:"ROAM_NESTED_TASK", name:"Nested editor", readOnly:true});
+            return { subagents: await api("pi__subagents__tools"), a2a: await api("pi__agent_to_agent__messages") };`,
         },
         "roam-check-builtins",
       );
@@ -574,6 +623,28 @@ async function runRoamOrderScenario(options: {
             codemodeSection.includes("pi__agent_to_agent__messages"),
           `codemode section must list both built-in pi__subagents__tools and pi__agent_to_agent__messages alongside fitchmultz tools; got ${String(codemodeSection)}`,
         );
+        // A second delegation can land in the same model request as the first
+        // report. Let the responder observe this one before starting the script.
+        const openHarness1 = await callAsyncMethod(harness, "harness", host.backgroundContext);
+        const durable1 = assertRecord(openHarness1, "openHarness1").durable;
+        await waitForDurableQuiet(host, durable1, "roam initial child & report quiet");
+        const initialRoot = await callAsyncMethod(durable1, "root", host.backgroundContext);
+        const firstEntries = await allConversationEntries(host, initialRoot);
+        const report = firstEntries.find((entry) => entry.kind === "fitchmultz.subagents.report");
+        assert.ok(
+          report !== undefined,
+          `No child report: ${JSON.stringify(firstEntries.map((entry) => entry.kind))}`,
+        );
+        const reportData = assertRecord(report.data, "child report");
+        assert.deepEqual(reportData.drawn, {
+          body: `CHILD_SCOPE_AND_LOC_OK:${state.markerToken}`,
+          outcome: "answered",
+        });
+        assert.equal(
+          state.parentCompletionCount,
+          1,
+          "parent must receive exactly one completion report",
+        );
         const prevCoexistLen = assertArray(
           await callAsyncMethod(harness, "results"),
           "results before coexistence probe",
@@ -610,9 +681,7 @@ async function runRoamOrderScenario(options: {
           `built-in pi__agent_to_agent__messages__* tools missing in ${orderLabel}: ${coexistText}`,
         );
 
-        const openHarness1 = await callAsyncMethod(harness, "harness", host.backgroundContext);
-        const durable1 = assertRecord(openHarness1, "openHarness1").durable;
-        await waitForDurableQuiet(host, durable1, "roam initial child & report quiet");
+        await waitForDurableQuiet(host, durable1, "nested delegation and report");
 
         // Verify inherited Roam location: task-owned child inherits parent's live machine/folder
         // without creating a separate ConversationSettings row, AND proved real execution in rootLoc.folder
@@ -632,16 +701,6 @@ async function runRoamOrderScenario(options: {
           `child must read ${markerFilename} from inherited Roam folder ${rootLoc.folder}`,
         );
 
-        await pollUntil(
-          async () => state.parentCompletionCount >= 1,
-          "roam parent completion report",
-          15_000,
-        );
-        assert.equal(
-          state.parentCompletionCount,
-          1,
-          "parent must receive exactly one completion report",
-        );
         assert.equal(state.childTriedMainTool, true, "child scope probe must have run");
         assert.equal(
           state.childToolsObserved.includes(TOOL_DELEGATE),
@@ -813,6 +872,33 @@ async function runRoamOrderScenario(options: {
           `resumed in-flight run ${state.inFlightRunId} must settle as "answered", got ${String(persistedInFlight.status)}`,
         );
 
+        // Settled scripts keep no nested details. Read the persisted subjects after restart.
+        const root = await callAsyncMethod(durable2, "root", host.backgroundContext);
+        const entries = await allConversationEntries(host, root);
+        const script = assertRecord(findToolResults(entries, "codemode").at(-1), "saved script");
+        const calls = assertArray(
+          assertRecord(script.details, "script details").calls,
+          "script calls",
+        );
+        const subject = (name: string) =>
+          assertRecord(
+            calls.find((row) => isRecord(row) && row.name === name),
+            name,
+          ).subject;
+        const nested = assertRecord(
+          runs.find((row) => isRecord(row) && row.name === "Nested editor"),
+          "nested run",
+        );
+        assert.deepEqual(subject(TOOL_DELEGATE), {
+          action: "delegate",
+          label: "Nested editor",
+          conversation: String(nested.conversationId),
+          forked: false,
+          readOnly: true,
+        });
+        assert.deepEqual(subject(TOOL_RUNS), { action: "list", total: 1 });
+        assert.deepEqual(subject(TOOL_INTERCOM), { action: "list", count: 2, status: "listed" });
+
         // 4. Zero withheld-tool diagnostics, zero server/harness errors!
         const serverErrors = assertArray(assertRecord(server, "server").errors, "server.errors");
         const harnessErrors = assertArray(
@@ -830,7 +916,7 @@ async function runRoamOrderScenario(options: {
           `Roam worker harness reported errors/withheld diagnostics (${orderLabel}): ${JSON.stringify(harnessErrors)}`,
         );
 
-        return `${orderLabel}: 0 errors/withheld, scope enforced, cwd rejected, ${runs.length} run survived restart`;
+        return `${orderLabel}: 0 errors/withheld, scope enforced, cwd rejected, ${runs.length} runs and all three nested subjects survived restart`;
       } finally {
         try {
           if (harness !== undefined) {
@@ -883,8 +969,12 @@ async function main(): Promise<void> {
       return graph["@earendil-works/pi-roam"];
     });
     assert.ok(loaded !== undefined);
+    const { backgroundContext } = loaded.host;
 
     await checkPluginCli(checks, roamCli, targetRoot);
+    await runCheck(checks, "roam: Chord discovers and builds worker + web", () =>
+      buildFacets(roamRoot, targetRoot, backgroundContext),
+    );
     await runRoamOrderScenario({
       host: loaded.host,
       roamPluginDir: targetRoot,

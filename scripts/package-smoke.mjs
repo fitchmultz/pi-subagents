@@ -439,6 +439,12 @@ try {
     "dist/pi-intercom/harness/daemon.js",
     "src/index.ts",
     "src/agent/index.ts",
+    "roam/plugin.json",
+    "roam/plugin.ts",
+    "roam/worker.ts",
+    "roam/web.tsx",
+    "roam/subagents.module.css",
+    "roam/README.md",
     "docs/reference.md",
   ]) {
     assert.ok(paths.has(path), `npm pack is missing ${path}`);

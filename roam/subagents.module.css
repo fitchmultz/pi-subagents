@@ -1,0 +1,144 @@
+.column {
+  container-type: inline-size;
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.column .card {
+  max-inline-size: none;
+  grid-template-rows: minmax(var(--semantic-dimension-size-medium), auto);
+}
+
+.card .meta {
+  display: flex;
+  min-inline-size: min-content;
+  max-inline-size: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.meta .model {
+  min-inline-size: 0;
+  max-inline-size: 22cqi;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+@container (inline-size < 32rem) {
+  .column .card {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    padding-block: var(--semantic-dimension-space-padding-small);
+  }
+
+  .card .icon,
+  .card .actions {
+    grid-row: 1 / 3;
+  }
+
+  .card .actions {
+    grid-column: 3;
+  }
+
+  .card .title {
+    align-self: end;
+    margin-block-start: 0;
+  }
+
+  .card .meta {
+    grid-area: 2 / 2;
+    align-self: start;
+    min-inline-size: 0;
+    margin-inline-start: 0;
+    flex-wrap: wrap;
+  }
+
+  .meta .model {
+    max-inline-size: 100%;
+  }
+}
+
+@media (hover: hover) {
+  .card .open {
+    color: var(--semantic-color-icon-secondary);
+  }
+
+  .card:hover .open,
+  .card:focus-within .open {
+    color: var(--semantic-color-icon-primary);
+  }
+}
+
+.card button.title:focus-visible::before,
+.card .open:focus-visible {
+  outline: var(--semantic-dimension-border-width-focus-halo) solid var(--semantic-color-focus-halo);
+  outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-halo));
+}
+
+/* FileCard stretches the title's press target. Reserve the action's own end strip. */
+.card button.title::before,
+.card button.title::after {
+  block-size: 100%;
+  inset-inline-end: calc(
+    var(--semantic-dimension-size-medium) + var(--semantic-dimension-space-padding-x-large)
+  );
+}
+
+@media (pointer: coarse) {
+  .column .card,
+  .card .open {
+    min-block-size: var(--semantic-dimension-size-x-large);
+  }
+
+  .card .open {
+    min-inline-size: var(--semantic-dimension-size-x-large);
+  }
+
+  .card button.title::before,
+  .card button.title::after {
+    min-block-size: var(--semantic-dimension-size-x-large);
+    inset-inline-end: calc(
+      var(--semantic-dimension-size-x-large) + var(--semantic-dimension-space-padding-x-large)
+    );
+  }
+}
+
+.checkpoint {
+  display: grid;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.name {
+  color: var(--semantic-color-text-primary);
+  font: var(--semantic-typography-ui-label);
+}
+
+.pause {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+  margin-block-end: var(--semantic-dimension-space-gap-small);
+}
+
+.copy,
+.report {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+  font-variant-numeric: tabular-nums;
+}
+
+.copy {
+  white-space: pre-wrap;
+  font: var(--semantic-typography-ui-secondary);
+  color: var(--semantic-color-text-primary);
+}
+
+.report > span[aria-hidden]:first-child {
+  block-size: 4lh;
+}
+
+.report[data-truncated]:not([data-expanded]) {
+  max-block-size: 4lh;
+}

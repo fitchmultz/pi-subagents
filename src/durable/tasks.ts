@@ -22,6 +22,7 @@ import type {
   Next,
   Submission,
   SubmissionDraft,
+  SubagentsDurableOptions,
   SubagentsDurablePrimitives,
   TaskRuntime,
   TaskOptions,
@@ -98,6 +99,7 @@ export async function startRun(
     anchorId,
     reporterId,
     name: member.name,
+    ...(member.label === undefined ? {} : { label: member.label }),
     status: "pending",
     readOnly: member.readOnly,
     handled: false,
@@ -128,6 +130,7 @@ export function tasks(
   docs: Documents,
   { int, obj, opt, str }: SchemaPrimitives,
   agentRuns: string,
+  inputDraft: SubagentsDurableOptions["inputDraft"],
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -147,15 +150,30 @@ export function tasks(
 
   function notice(run: Run, status: Run["status"], text?: string): SubmissionDraft {
     let preview = text;
+    let body = "";
     if (status === "answered" && text !== undefined) {
       const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
+      body = page.text;
       if (page.endOffset < page.length) {
+        body += "…";
         preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
       }
     }
+    const unsuccessful = status === "aborted" ? "stopped" : "failed";
+    const outcome = status === "answered" ? "answered" : unsuccessful;
+    const input = inputDraft?.({
+      kind: "report",
+      conversation: String(run.conversationId),
+      label: run.label ?? "Subagent",
+      outcome,
+      text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+      body,
+    });
     return {
       type: "input",
-      content: `Subagent ${run.name} (run ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+      ...(input ?? {
+        content: `Subagent ${run.name} (run ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+      }),
       whenBusy: "followUp",
       onAbort: "keep",
       requestId: `${NAME}:report:${run.reporterId}`,
@@ -431,9 +449,15 @@ export function tasks(
           const checkpointId = runtime.taskId;
           const key = `review:${input.runId}:${checkpointId}`;
           const fence: Fence = { checkpointId, runId: input.runId, key };
+          const text = `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${input.prompt}`;
           await parent.admit(tx, {
             type: "input",
-            content: `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${input.prompt}`,
+            ...(inputDraft?.({
+              kind: "checkpoint",
+              label: run.label ?? "Subagent",
+              reason: input.prompt,
+              text,
+            }) ?? { content: text }),
             requestId: `${NAME}:review:${checkpointId}`,
             whenBusy: "followUp",
             onAbort: "keep",

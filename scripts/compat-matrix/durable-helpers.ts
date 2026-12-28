@@ -478,7 +478,7 @@ export async function submitAndWait(
 }
 
 export async function allConversationEntries(
-  host: DurableHost,
+  host: Pick<DurableHost, "backgroundContext">,
   conversation: unknown,
 ): Promise<readonly Record<string, unknown>[]> {
   const page = assertRecord(

@@ -1,0 +1,166 @@
+// Repository-only slices of Roam's browser host. Chord supplies the implementations.
+declare module "react" {
+  export type ReactElement = {
+    readonly type: unknown;
+    readonly props: unknown;
+    readonly key: string | null;
+  };
+  export type ReactNode = ReactElement | string | number | null | undefined | readonly ReactNode[];
+  export type ComponentType<P> = (props: P) => ReactElement | null;
+}
+
+declare module "react/jsx-runtime" {
+  import type { ReactElement, ReactNode } from "react";
+  export namespace JSX {
+    type Element = ReactElement;
+    type ElementChildrenAttribute = { children: ReactNode };
+    type TextProps = { className?: string | undefined; children?: ReactNode };
+    type IntrinsicElements = {
+      div: TextProps;
+      span: TextProps;
+      button: TextProps & { type: "button"; onClick: () => void };
+    };
+  }
+}
+
+declare module "*.module.css" {
+  const classes: Readonly<Record<string, string>>;
+  export default classes;
+}
+
+declare module "@earendil-works/elanor-react" {
+  import type { ComponentType, ReactElement, ReactNode } from "react";
+  type Part<P = object> = ComponentType<
+    P & { className?: string | undefined; children?: ReactNode }
+  >;
+  export const FileCard: {
+    Root: Part;
+    Icon: Part;
+    Title: Part<{ render?: ReactElement | undefined }>;
+    Description: Part;
+    Actions: Part;
+  };
+  export const IconButton: Part<{
+    "aria-label": string;
+    hierarchy: "tertiary";
+    onClick: () => void;
+  }>;
+  export const Tooltip: {
+    Root: Part;
+    Trigger: Part<{ render: ReactElement }>;
+    Portal: Part;
+    Positioner: Part;
+    Popup: Part;
+  };
+  export const Message: { Text: Part<{ showLessLabel: string; showMoreLabel: string }> };
+}
+
+declare module "@earendil-works/elanor-markdown/react" {
+  import type { ComponentType } from "react";
+  export const imageLinks: { readonly image: unknown; readonly images: unknown };
+  export const Markdown: ComponentType<{
+    text: string;
+    breaks?: boolean;
+    components?: typeof imageLinks;
+  }>;
+}
+
+declare module "@earendil-works/pi-roam/v1/web" {
+  import type { Messages, Translator } from "@earendil-works/pi-roam/v1";
+  import type { SessionParts } from "@earendil-works/pi-roam/v1/web/transcript";
+  import type { ReactElement } from "react";
+  export function SmartToyIcon(): ReactElement;
+  export function OpenInFullIcon(): ReactElement;
+  export function useMessages<M>(messages: Messages<M>): { t: Translator<M> };
+  export function useRegistry(
+    registry: typeof SessionParts,
+  ): readonly { slot: "side" | "header"; part: string }[] | undefined;
+}
+
+declare module "@earendil-works/pi-roam/v1/web/providers" {
+  import type { SessionId } from "@earendil-works/pi-roam/v1";
+  export function useSessionModels(
+    session: SessionId,
+    agents: "own",
+  ):
+    | { kind: "loading" | "unavailable" | "failed" }
+    | {
+        kind: "ready";
+        rows: readonly { provider: string; models: readonly { model: string; name: string }[] }[];
+      };
+}
+
+declare module "@earendil-works/pi-roam/v1/web/sessions" {
+  import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+  export type PaneConversation =
+    | { readonly kind: "main"; readonly conversation: ConversationKey }
+    | { readonly kind: "subagent"; readonly conversation: ConversationKey; readonly name: string };
+}
+
+declare module "@earendil-works/pi-roam/v1/web/subagents" {
+  export const SubagentPane: { readonly part: string };
+}
+
+declare module "@earendil-works/pi-roam/v1/web/transcript" {
+  import type { Entry, FacetSelf, MessageData, SessionId } from "@earendil-works/pi-roam/v1";
+  import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+  import type { Json } from "@fitchmultz/pi-subagents/durable";
+  import type { ComponentType } from "react";
+  export const SessionParts: { readonly name: "pi.transcript.session-parts" };
+  export function useOpenConversation(): ((conversation: ConversationKey) => void) | undefined;
+  export type CardArgs =
+    | { readonly kind: "object"; readonly value: Record<string, Json> }
+    | { readonly kind: "cut"; readonly text: string };
+  export type CardCall = {
+    readonly name: string;
+    readonly args: CardArgs;
+    readonly status:
+      | "pending"
+      | "running"
+      | "parked"
+      | "done"
+      | "error"
+      | "interrupted"
+      | "cancelled";
+    readonly session: SessionId;
+    readonly subject?: Record<string, Json> | null;
+  };
+  export type ItemCall = CardCall & {
+    readonly details?: Json;
+    readonly output?: string;
+    readonly error?: string;
+  };
+  export type ToolCall = CardCall & {
+    readonly details?: Json;
+    readonly output: string;
+    readonly toolCall: string;
+  };
+  export type NestedCall = ItemCall & { readonly toolCall: string; readonly depth: number };
+  export type Label = {
+    readonly kind: "agent";
+    readonly verb: MessageData;
+    readonly object?: string;
+  };
+  export type ToolCard = {
+    describe?: (call: CardCall) => Label;
+    running?: (call: CardCall) => Label;
+    description?: (call: ToolCall) => MessageData | string | undefined;
+    summary?: (count: number, place: "first" | "later") => { message: MessageData; count: number };
+    input?: (call: ToolCall) => { code: string } | null;
+    detail?: ComponentType<{ call: ToolCall }>;
+    callDetail?: ComponentType<{ call: NestedCall }>;
+    standalone?: true;
+    item?: ComponentType<{ call: ItemCall }>;
+  };
+  export type EntryRendererProps<D> = {
+    readonly entry: { readonly kind: string; readonly data: D };
+    readonly session: SessionId;
+    readonly conversation: ConversationKey;
+  };
+  export function entryRenderer<D>(
+    self: FacetSelf,
+    entry: Entry<D>,
+    render: ComponentType<EntryRendererProps<D>>,
+  ): void;
+  export function toolCard(self: FacetSelf, tool: string, card: ToolCard): void;
+}

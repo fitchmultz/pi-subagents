@@ -16,6 +16,7 @@ export type Run = {
   runId: number;
   conversationId: number;
   name: string;
+  label?: string;
   anchorId: number;
   reporterId: number;
   status: "pending" | "running" | "stopping" | "answered" | "unanswered" | "aborted" | "failed";
@@ -34,6 +35,7 @@ export type Member = {
   parentId: number;
   latestRunId: number;
   name: string;
+  label?: string;
   readOnly: boolean;
   tools: string[];
   modelTools: string[];

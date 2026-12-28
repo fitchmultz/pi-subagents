@@ -452,15 +452,21 @@ function memory(options: SubagentsDurableOptions = {}) {
     }
     return task.state;
   }
-  async function call(name: string, args: object, taskId = ++next, conversationId = 1) {
+  async function execution(name: string, args: object, taskId = ++next, conversationId = 1) {
     const tool = extension.tools.find((item) => item.name === name);
     assert.ok(tool);
     const schema: Schema = tool.parameters;
     assert.ok(compile(schema).check(args), `Invalid ${name} input`);
     const result = record(await invoke(tool.execute, args, api(taskId, conversationId), {}));
     const output = json(textAt(result.output));
-    assert.deepEqual(result.details, output);
-    return output;
+    return {
+      output,
+      details: record(result.details),
+      subject: () => record(invoke(tool.subject, args, result)),
+    };
+  }
+  async function call(name: string, args: object, taskId?: number, conversationId?: number) {
+    return (await execution(name, args, taskId, conversationId)).output;
   }
   const runs = (action: string, runId: number, params: object = {}, taskId?: number) =>
     call("agent_runs", { action, runId, ...params }, taskId);
@@ -489,6 +495,7 @@ function memory(options: SubagentsDurableOptions = {}) {
   }
   return {
     call,
+    execution,
     round,
     runs,
     step,
@@ -512,6 +519,145 @@ function memory(options: SubagentsDurableOptions = {}) {
     signals,
   };
 }
+
+nodeTest(
+  "presentation follows the original run through replay and continuation without changing JSON",
+  async () => {
+    const h = memory();
+    const args = { task: "\n  Review   docs \nprivate context", readOnly: true };
+    const first = await h.execution("delegate", args, 1);
+    const child = numberValue(first.output.conversationId);
+    const identity = { conversation: String(child), label: "Review docs" };
+    assert.equal(first.output.name, `agent-${child}`);
+    const ids = ["runId", "conversationId", "anchorId", "reporterId", "name"];
+    assert.deepEqual(Object.keys(first.output), [...ids, "status", "readOnly", "handled"]);
+    const replayed = await h.execution("delegate", args, 1);
+    assert.deepEqual(Object.keys(replayed.output), [...ids, "readOnly", "status", "handled"]);
+    assert.deepEqual(replayed.details, first.details);
+    assert.deepEqual(first.details, {
+      action: "delegate",
+      ...identity,
+      forked: false,
+      readOnly: true,
+    });
+    assert.deepEqual(first.subject(), first.details);
+    const manage = (action: string, taskId: number, extra: object = {}) =>
+      h.execution("agent_runs", { action, runId: 1, ...extra }, taskId);
+    const reporter = numberValue(first.output.reporterId);
+    await h.step(reporter);
+    const steer = await manage("continue", 2, { prompt: "private" });
+    const stop = await manage("stop", 3);
+    await h.step(reporter);
+    const handled = await manage("handled", 4);
+    const next = await manage("continue", 5, { prompt: "new task" });
+    assert.equal(next.details.decision, "continued");
+    assert.deepEqual((await h.execution("agent_runs", { action: "inspect", runId: 5 })).details, {
+      action: "inspect",
+      ...identity,
+      status: "pending",
+      awaitingReview: false,
+    });
+    for (const [action, id, original, params] of [
+      ["continue", 2, steer, { prompt: "private" }],
+      ["stop", 3, stop, {}],
+      ["handled", 4, handled, {}],
+    ] as const) {
+      const replay = await manage(action, id, params);
+      assert.deepEqual(replay.output, original.output);
+      assert.deepEqual(replay.subject(), original.details);
+      assert.equal(replay.details.label, identity.label);
+      assert.equal(replay.details.conversation, identity.conversation);
+    }
+    const blank = await h.execution("delegate", { task: " \n " });
+    assert.ok(!("label" in blank.details));
+  },
+);
+
+nodeTest(
+  "subjects keep identity within the escaped JSON budget and exclude private inputs and results",
+  async () => {
+    const h = memory();
+    const name = '🪴"\\\u0001'.repeat(800);
+    const first = await h.execution(
+      "delegate",
+      { task: "secret", name, model: `vendor/${name}` },
+      1,
+    );
+    const subject = first.subject();
+    assert.equal(subject.action, "delegate");
+    assert.equal(subject.conversation, String(first.output.conversationId));
+    assert.ok(text(subject.label).startsWith("🪴"));
+    assert.ok(text(subject.label).isWellFormed());
+    assert.ok(JSON.stringify(subject).length <= 1024);
+    assert.doesNotMatch(JSON.stringify(subject), /secret/);
+    const reporter = numberValue(first.output.reporterId);
+    await h.step(reporter);
+    h.settle(numberValue(h.admissions[0]?.id), "private answer");
+    await h.step(reporter);
+    const inspect = await h.execution("agent_runs", { action: "inspect", runId: 1 });
+    assert.equal(inspect.details.text, "private answer");
+    assert.doesNotMatch(JSON.stringify(inspect.subject()), /private answer/);
+    const peers = await h.execution("intercom", { action: "list" });
+    assert.deepEqual(peers.subject(), { action: "list", status: "listed", count: 2 });
+  },
+);
+
+nodeTest(
+  "input adapter separates drawn checkpoint data from protocol text and authors reports",
+  async () => {
+    const h = memory({
+      toolErrorStreak: 2,
+      inputDraft: ({ text: body, ...notice }) => ({
+        content: [{ type: "text", text: body }],
+        entry: { kind: notice.kind, data: notice },
+      }),
+    });
+    const first = await h.call("delegate", { task: "Review", name: "Editor" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter = numberValue(first.reporterId);
+    await h.step(reporter);
+    assert.equal(await h.round(child, true), undefined);
+    const request = checkpointRequest(await h.round(child, true));
+    const checkpointId = h.spawn(request.task, request.input, child);
+    await h.step(checkpointId);
+    const pause = h.admissions.at(-1)?.draft;
+    assert.ok(pause);
+    assert.equal(pause.onAbort, "keep");
+    assert.equal(pause.whenBusy, "followUp");
+    assert.match(textAt(pause.content), new RegExp(`runId 1, checkpointId ${checkpointId}`));
+    assert.deepEqual(pause.entry?.data, {
+      kind: "checkpoint",
+      label: "Editor",
+      reason: "2 consecutive turns reported tool errors.",
+    });
+    const approve = () =>
+      h.execution("agent_runs", { action: "continue", runId: 1, checkpointId }, 2);
+    const approval = await approve();
+    await h.step(checkpointId);
+    assert.deepEqual((await approve()).subject(), approval.details);
+    assert.equal(approval.details.label, "Editor");
+    assert.equal(approval.details.conversation, String(child));
+    h.settle(numberValue(h.admissions[0]?.id), "**Done**");
+    await h.step(reporter);
+    const report = h.admissions.at(-1)?.draft;
+    assert.deepEqual(report?.entry?.data, {
+      kind: "report",
+      label: "Editor",
+      conversation: String(child),
+      outcome: "answered",
+      body: "**Done**",
+    });
+    assert.equal(textAt(report.content), "Subagent Editor (runId 1) answered: **Done**");
+    const next = await h.runs("continue", 1, { prompt: "Review the rest" }, 3);
+    const secondReporter = numberValue(next.reporterId);
+    await h.step(secondReporter);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "x".repeat(32_769));
+    await h.step(secondReporter);
+    const truncated = h.admissions.at(-1)?.draft;
+    assert.match(textAt(truncated?.content), /agent_runs inspect runId=3 offset=32768/);
+    assert.equal(record(truncated?.entry?.data).body, `${"x".repeat(32_768)}…`);
+  },
+);
 
 nodeTest(
   "atomic fork and task identity, child authority, UTF-8 paging, and settled continuation",
@@ -1274,7 +1420,7 @@ nodeTest("stop before dispatch, live abort, and answer winning the race", async 
       const notice = h.admissions.at(0);
       assert.ok(notice);
       assert.equal(notice.conversationId, 1);
-      assert.match(notice.draft.content, /aborted/);
+      assert.match(text(notice.draft.content), /aborted/);
       assert.equal(notice.draft.requestId, `fitchmultz.subagents:report:${reporter}`);
       assert.equal(notice.draft.whenBusy, "followUp");
       assert.equal(notice.draft.onAbort, "keep");
