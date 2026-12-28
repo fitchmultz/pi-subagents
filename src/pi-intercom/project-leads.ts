@@ -322,20 +322,20 @@ export function registerProjectLeads(
     }
     await connection.syncGitContextIfCwdChanged(ctx);
     if (!live()) {
-      return null;
+      return;
     }
     const changed = currentProject() !== project;
     const refresh = start || changed;
     if (refresh) {
       await identify(lookup);
       if (!live()) {
-        return null;
+        return;
       }
       publish();
     }
     const rows = project === undefined ? [] : await roster(client, refreshDue() || refresh);
     if (rows === undefined || !live()) {
-      return null;
+      return;
     }
     return notice(rows);
   }
@@ -428,12 +428,6 @@ export function registerProjectLeads(
     running = true;
     try {
       const message = await snapshot(ctx, true, lookup);
-      if (message === null) {
-        request = undefined;
-        running = false;
-        publish();
-        return;
-      }
       armStartGuard(ctx, lifecycle.generation);
       return message ? { message } : undefined;
     } catch (error) {

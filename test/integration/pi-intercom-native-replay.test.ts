@@ -594,7 +594,10 @@ nodeTest(
     t.after(() => witness.disconnect());
     witness.updatePresence({ leadPaths: ["theirs.ts"] });
     await witness.projectLeads(true);
-    const first = await makeSession(t, "first-request-lead", { cwd });
+    const first = await makeSession(t, "first-request-lead", {
+      cwd,
+      config: { listTimeoutMs: 500 },
+    });
     let seen = "";
     let published = "";
     first.faux.setResponses([
@@ -609,6 +612,40 @@ nodeTest(
     assert.match(seen, /ready-peer/);
     assert.match(seen, /theirs\.ts/);
     assert.match(published, /mine\.ts/);
+    // A timed-out project list must retain the request for the live turn.
+    const reader = new IntercomClient();
+    await reader.connect({ name: "ready-peer-reader", cwd: root, model: "remote-cli" });
+    t.after(() => reader.disconnect());
+    const brokerPid = broker.pid;
+    assertDefined(brokerPid);
+    let retainedPaths: unknown;
+    let retainedRefs: unknown;
+    first.faux.setResponses([
+      async () => {
+        process.kill(brokerPid, "SIGCONT");
+        await executeIntercom(first, { action: "list" });
+        const rows = await witness.projectLeads(true);
+        retainedPaths = at(
+          rows?.find((row) => row.name === "first-request-lead"),
+          "leadPaths",
+        );
+        const exported = await reader.projectLeads(true);
+        retainedRefs = at(
+          exported?.find((row) => row.name === "first-request-lead"),
+          "leadSignals",
+          "refs",
+        );
+        return fauxAssistantMessage("Retained.");
+      },
+    ]);
+    process.kill(brokerPid, "SIGSTOP");
+    try {
+      await first.session.prompt("Fix MOB-421 in mine.ts.");
+    } finally {
+      process.kill(brokerPid, "SIGCONT");
+    }
+    assert.equal(retainedPaths, "pending");
+    assert.deepEqual(retainedRefs, [hash("sha256", "MOB-421", "hex")]);
   },
 );
 
