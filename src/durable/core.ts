@@ -63,12 +63,20 @@ export function createSubagentsDurableExtensionWithPrimitives(
   const {
     review: _review,
     reviewAfterTools: _after,
+    toolErrorStreak,
     mainOnlyTools: _main,
     moveLocation,
     externalTransport,
     host = "durable",
     ...peer
   } = options;
+  if (
+    toolErrorStreak !== undefined &&
+    toolErrorStreak !== false &&
+    (!Number.isInteger(toolErrorStreak) || toolErrorStreak < 1)
+  ) {
+    throw new TypeError("toolErrorStreak must be a positive integer or false");
+  }
   const plan = negotiateSubagentsComposition(
     {
       ...peer,

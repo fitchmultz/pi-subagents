@@ -39,6 +39,7 @@ type Checkpoint = {
   runId: number;
   prompt: string;
   stage: "yield" | "afterTools";
+  afterEntryId?: number;
 };
 type ReviewState = { phase: "pause" } | { phase: "decide"; key: string };
 const completed = (result: Json = null) =>
@@ -463,6 +464,12 @@ export function tasks(
               whenBusy: "steer",
               whenIdle: "reject",
             });
+          }
+          if (input.afterEntryId !== undefined) {
+            run.lastErrorCheckpointEntryId = Math.max(
+              run.lastErrorCheckpointEntryId ?? 0,
+              input.afterEntryId,
+            );
           }
           delete run.checkpoint;
           return completed(

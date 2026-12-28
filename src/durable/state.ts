@@ -28,6 +28,7 @@ export type Run = {
   successor?: number;
   drainingBefore?: true;
   checkpoint?: Fence;
+  lastErrorCheckpointEntryId?: number;
 };
 export type Member = {
   parentId: number;
