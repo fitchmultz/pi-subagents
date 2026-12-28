@@ -724,6 +724,44 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "a continuation racing settlement admits older kept messages first and newer messages last",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "first" }, 1);
+    const to = numberValue(run.conversationId);
+    const send = (message: string, id: number) =>
+      h.call("intercom", { action: "send", to, message }, id);
+    await send("before one", 2);
+    await send("before two", 3);
+    await h.step(numberValue(run.reporterId));
+    h.settle(numberValue(h.admissions.at(0)?.id), "finished");
+    const next = await h.runs("continue", 1, { prompt: "next" }, 4);
+    const reporter = numberValue(next.reporterId);
+    await send("after", 5);
+    for (const message of ["before one", "before two"]) {
+      await h.step(reporter);
+      const draft = h.admissions.at(-1)?.draft;
+      assert.ok(draft);
+      assert.equal(draft.content, `Intercom from 1: ${message}`);
+      assert.equal(draft.onAbort, "keep");
+      assert.equal(draft.whenBusy, "followUp");
+      assert.equal(draft.notify, undefined);
+    }
+    await h.step(reporter);
+    const prompt = h.admissions.at(-1)?.draft;
+    assert.ok(prompt);
+    assert.equal(prompt.content, "next");
+    assert.equal(prompt.onAbort, "withdraw");
+    assert.equal(prompt.whenBusy, "followUp");
+    assert.deepEqual(prompt.notify, { taskId: reporter, key: "settled" });
+    assert.equal((await h.step(reporter)).status, "sleeping");
+    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
+    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
+    assert.equal(h.admissions.length, 5);
+  },
+);
+
 nodeTest("Intercom arriving during a flush queues behind earlier sends", async () => {
   const h = memory();
   const run = await h.call("delegate", { task: "primary" }, 1);

@@ -108,6 +108,11 @@ export async function startRun(
     // A tool can see an idle child before its prior reporter has drained the queue.
     const remaining = pending(group, predecessor.runId);
     if (remaining.length > 0) {
+      for (const item of remaining) {
+        if (item.keep) {
+          item.beforePrimary = true;
+        }
+      }
       group.pendingMessages[runId] = remaining;
       delete group.pendingMessages[predecessor.runId];
     }
@@ -193,9 +198,9 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
         const parent = await handle(runtime, runtime.conversationId, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
-          const messages = pending(group, input.runId);
-          // Stop and dispatch serialize on the group document. No input exists to withdraw yet.
+          // Stop and dispatch serialize on the group document. The primary is not admitted yet.
           if (run.status === "stopping") {
+            const messages = pending(group, input.runId);
             await parent.admit(tx, notice(run, "aborted"));
             run.status = "aborted";
             if (input.message) {
@@ -209,6 +214,21 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             );
             return completed({ status: "aborted" });
           }
+          const queue = group.pendingMessages[input.runId];
+          const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
+          const earlier = queue?.[index];
+          if (queue !== undefined && earlier !== undefined) {
+            await child.admit(tx, {
+              type: "input",
+              content: earlier.content,
+              requestId: `${NAME}:send:${earlier.operationId}`,
+              whenBusy: "followUp",
+              onAbort: "keep",
+            });
+            queue.splice(index, 1);
+            return { status: "running", checkpoint: { phase: "dispatch" } };
+          }
+          const messages = pending(group, input.runId);
           const steers = input.message
             ? []
             : messages.filter((message) => !message.keep).map((message) => message.content);
@@ -218,7 +238,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             content: [input.prompt, ...steers].join("\n\n"),
             requestId: `${NAME}:input:${runtime.taskId}`,
             notify: { taskId: runtime.taskId, key: "settled" },
-            whenBusy: "steer",
+            whenBusy: run.predecessor !== undefined && !input.message ? "followUp" : "steer",
             onAbort: input.message ? "keep" : "withdraw",
           });
           delete group.pendingMessages[input.runId];
@@ -238,11 +258,12 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
           const { group, run } = await current(tx, runtime, input);
           const queue = group.pendingMessages[input.runId];
           const message = queue?.[0];
+          const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
           if (
             queue === undefined ||
             message === undefined ||
             run.status === "stopping" ||
-            (await tx.doc(p.LiveDoc, run.conversationId)).run === undefined
+            live === undefined
           ) {
             // A stop or a fast answer can win between commits. Settlement transfers
             // unsent work to a tracked successor rather than waking an idle child.
@@ -251,7 +272,8 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
           await child.admit(tx, {
             type: "input",
             content: message.content,
-            whenBusy: "steer",
+            // Do not steer an earlier backlog run ahead of the queued primary.
+            whenBusy: live.inputs.includes(submissionId) ? "steer" : "followUp",
             whenIdle: "reject",
             onAbort: message.keep ? "keep" : "withdraw",
             requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,

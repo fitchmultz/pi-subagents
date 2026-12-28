@@ -35,7 +35,12 @@ export type Member = {
   tools: string[];
   modelTools: string[];
 };
-export type PendingMessage = { operationId: number; content: string; keep: boolean };
+export type PendingMessage = {
+  operationId: number;
+  content: string;
+  keep: boolean;
+  beforePrimary?: true;
+};
 export type Group = {
   runs: Record<string, Run>;
   children: Record<string, { name: string; latestRunId: number }>;
