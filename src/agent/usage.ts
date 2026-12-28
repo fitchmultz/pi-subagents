@@ -117,7 +117,7 @@ function billing(entry: UnknownRecord): UnknownRecord | "missing" | undefined {
     return entry.type === "usage" || message.role === "assistant" ? "missing" : undefined;
   }
   const { role, provider, model, responseModel, usage } = message;
-  return { role, provider, model, responseModel, usage };
+  return { type: entry.type, role, provider, model, responseModel, usage };
 }
 function attribution(message: UnknownRecord, launch: Launch) {
   if (message.role === "toolResult") {
@@ -239,6 +239,28 @@ function reusable(cached: Prefix | undefined, stat: fs.BigIntStats): Prefix {
  */
 export class UsageIndex {
   private prefix?: Prefix | undefined;
+  prefixView():
+    | {
+        readonly stat: fs.BigIntStats;
+        readonly end: number;
+        readonly header: UnknownRecord;
+        readonly entries: readonly {
+          readonly id: string;
+          readonly billing: UnknownRecord | "missing" | undefined;
+        }[];
+      }
+    | undefined {
+    const prefix = this.prefix;
+    if (prefix?.header === undefined) {
+      return undefined;
+    }
+    return {
+      stat: prefix.stat,
+      end: prefix.end,
+      header: prefix.header,
+      entries: prefix.entries,
+    };
+  }
   read(
     launch: Launch,
     baseline: ReadonlySet<string>,

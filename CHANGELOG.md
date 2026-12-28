@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Report read-only physical subagent conversation spend via Fitch Pi's `session_usage` hook, show the same aggregate rollup in `/agents`, and include settled child spend in Durable completion notices when `UsageDoc` is available.
+
 ## 0.52.193 - 2026-12-27
 
 <!-- npm-release:unreleased:start -->

@@ -7,7 +7,9 @@ import {
   type Placement,
   type Run,
   type Secondary,
+  type UsageTotals,
 } from "./state.ts";
+import { formatUsageSummary, formatUsageTag } from "./usage.ts";
 import type {
   ConversationHandle,
   Doc,
@@ -46,19 +48,30 @@ export type WatchBaseline = {
   successor?: number;
   inbox?: number[];
 };
-export type ReporterCheckpoint = { submissionId: number; stopping?: true; abortedYield?: true };
+export type ReporterCheckpoint = {
+  submissionId: number;
+  stopping?: true;
+  abortedYield?: true;
+  usageStart?: UsageTotals | undefined;
+};
 export type SecondaryRecord = { entry: Secondary; record: Submission | undefined };
 export type ReporterState =
   | MoveCheckpoint
   | { phase: "dispatch"; before?: BeforeSubmission; abortBefore?: true }
   | { phase: "drainBefore"; abortedNotified: true; before?: BeforeSubmission }
-  | { phase: "flush"; submissionId: number; flushed?: number }
+  | {
+      phase: "flush";
+      submissionId: number;
+      flushed?: number;
+      usageStart?: UsageTotals | undefined;
+    }
   | {
       phase: "settled";
       submissionId: number;
       stopping?: true;
       abortedYield?: true;
       resumeCorrection?: number;
+      usageStart?: UsageTotals | undefined;
     }
   | {
       phase: "watch";
@@ -69,6 +82,7 @@ export type ReporterState =
       draining?: true;
       adopt?: true;
       baseline?: WatchBaseline;
+      usageStart?: UsageTotals | undefined;
     };
 
 const MAX_NOTICE_BYTES = 32_768;
@@ -113,9 +127,14 @@ export async function secondaryRecords(tx: Tx, run: Run): Promise<SecondaryRecor
 
 export function settledCheckpoint(
   submissionId: number,
-  options: { stopping?: boolean; abortedYield?: boolean; resumeCorrection?: number } = {},
+  options: {
+    stopping?: boolean;
+    abortedYield?: boolean;
+    resumeCorrection?: number;
+    usageStart?: UsageTotals | undefined;
+  } = {},
 ): ReporterCheckpoint & { phase: "settled"; resumeCorrection?: number } {
-  return {
+  const checkpoint: ReporterCheckpoint & { phase: "settled"; resumeCorrection?: number } = {
     phase: "settled",
     submissionId,
     ...(options.stopping === true ? { stopping: true } : {}),
@@ -124,16 +143,41 @@ export function settledCheckpoint(
       ? {}
       : { resumeCorrection: options.resumeCorrection }),
   };
+  if (options.usageStart !== undefined) {
+    checkpoint.usageStart = options.usageStart;
+  }
+  return checkpoint;
 }
 
 export function settledNext(
   submissionId: number,
-  options: { stopping?: boolean; abortedYield?: boolean; resumeCorrection?: number } = {},
+  options: {
+    stopping?: boolean;
+    abortedYield?: boolean;
+    resumeCorrection?: number;
+    usageStart?: UsageTotals | undefined;
+  } = {},
 ): Next<ReporterState> {
   return {
     status: "running",
     checkpoint: settledCheckpoint(submissionId, options),
   };
+}
+
+export function flushNext(
+  submissionId: number,
+  flushed: number | undefined,
+  usageStart?: UsageTotals,
+): Next<ReporterState> {
+  const checkpoint: Extract<ReporterState, { phase: "flush" }> = {
+    phase: "flush",
+    submissionId,
+    ...(flushed === undefined ? {} : { flushed }),
+  };
+  if (usageStart !== undefined) {
+    checkpoint.usageStart = usageStart;
+  }
+  return { status: "running", checkpoint };
 }
 
 export function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
@@ -179,6 +223,7 @@ export function noticeDraft(
   record: { reason: string; detail?: Json } | undefined,
   agentRuns: string,
   inputDraft: SubagentsDurableOptions["inputDraft"],
+  usage?: UsageTotals,
 ): SubmissionDraft {
   let preview = text;
   let body = "";
@@ -190,6 +235,8 @@ export function noticeDraft(
       preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
     }
   }
+  const usageSummary = formatUsageSummary(usage);
+  const usageTag = formatUsageTag(usageSummary);
   const unsuccessful = status === "aborted" ? "stopped" : "failed";
   const outcome = status === "answered" ? "answered" : unsuccessful;
   const input = inputDraft?.({
@@ -197,8 +244,9 @@ export function noticeDraft(
     conversation: String(run.conversationId),
     label: run.label ?? "Subagent",
     outcome,
-    text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+    text: `Subagent ${run.name} (runId ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
     body,
+    ...(usageSummary === undefined ? {} : { usage: usageSummary }),
     ...(outcome === "failed" && record !== undefined
       ? {
           failure: {
@@ -211,7 +259,7 @@ export function noticeDraft(
   return {
     type: "input",
     ...(input ?? {
-      content: `Subagent ${run.name} (run ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+      content: `Subagent ${run.name} (run ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
     }),
     whenBusy: "followUp",
     onAbort: "keep",
@@ -418,15 +466,17 @@ export function watchAdoptNext(
   run: Run,
   live: LiveRun,
   inbox: readonly number[],
+  usageStart?: UsageTotals,
 ): Next<ReporterState> {
-  return {
-    status: "running",
-    checkpoint: {
-      phase: "watch",
-      adopt: true,
-      baseline: reporterWatchBaseline(run, live, inbox),
-    },
+  const checkpoint: Extract<ReporterState, { phase: "watch" }> = {
+    phase: "watch",
+    adopt: true,
+    baseline: reporterWatchBaseline(run, live, inbox),
   };
+  if (usageStart !== undefined) {
+    checkpoint.usageStart = usageStart;
+  }
+  return { status: "running", checkpoint };
 }
 
 type NoticeDraft = (
@@ -443,8 +493,9 @@ async function settleAdoptWithoutWork(args: {
   parent: ConversationHandle;
   notice: NoticeDraft;
   finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
-  const { tx, group, run, parent, notice, finish } = args;
+  const { tx, group, run, parent, notice, finish, usageStart } = args;
   const settled = (await secondaryRecords(tx, run)).filter(({ record }) => {
     if (record === undefined || record.conversationId !== run.conversationId) {
       return false;
@@ -470,7 +521,7 @@ async function settleAdoptWithoutWork(args: {
   }
   chosen ??= settled.at(-1);
   if (chosen !== undefined) {
-    return settledNext(chosen.entry.submissionId);
+    return settledNext(chosen.entry.submissionId, { usageStart });
   }
   await parent.admit(tx, notice(run, "aborted"));
   run.status = "aborted";
@@ -487,8 +538,9 @@ export async function adoptDispatch(args: {
   parent: ConversationHandle;
   notice: NoticeDraft;
   finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState> | undefined> {
-  const { p, tx, group, run, adopt, parent, notice, finish } = args;
+  const { p, tx, group, run, adopt, parent, notice, finish, usageStart } = args;
   if (!adopt) {
     return undefined;
   }
@@ -499,6 +551,7 @@ export async function adoptDispatch(args: {
       run,
       live,
       inbox.map((item) => item.id),
+      usageStart,
     );
   }
   const queued = new Set(inbox.map((item) => item.id));
@@ -506,7 +559,15 @@ export async function adoptDispatch(args: {
   if (ownedQueued) {
     return undefined;
   }
-  return settleAdoptWithoutWork({ tx, group, run, parent, notice, finish });
+  return settleAdoptWithoutWork({
+    tx,
+    group,
+    run,
+    parent,
+    notice,
+    finish,
+    usageStart,
+  });
 }
 
 export async function handoff(

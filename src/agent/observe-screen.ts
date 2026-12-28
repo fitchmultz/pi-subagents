@@ -401,6 +401,7 @@ export class ObserverScreen extends layout.VStack {
     const watchedId = this.reading?.watch.launch.id ?? this.selected;
     return keymap.buildObservedSignature({
       statusText: this.options.data.status(),
+      usageSummary: this.options.data.usageSummary?.() ?? "",
       checking: this.options.data.checking(),
       storeError: this.options.data.error(),
       rows: this.sourceRows(),
@@ -776,6 +777,7 @@ export class ObserverScreen extends layout.VStack {
       paneFocus: this.paneFocus,
       filterTab: this.filterTab,
       drawerOpen: this.drawerOpen,
+      usageSummary: data.usageSummary?.() ?? "",
       checking: data.checking(),
       searchQuery: this.searchQuery,
       searchInput: this.searchInput,

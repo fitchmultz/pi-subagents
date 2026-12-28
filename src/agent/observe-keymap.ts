@@ -254,6 +254,7 @@ export function planAttentionJump(options: {
 
 export function buildObservedSignature(options: {
   readonly statusText: string;
+  readonly usageSummary?: string | undefined;
   readonly checking: boolean;
   readonly storeError: string;
   readonly rows: readonly ObserverRow[];
@@ -267,6 +268,7 @@ export function buildObservedSignature(options: {
   const { client } = options;
   return JSON.stringify([
     options.statusText,
+    options.usageSummary ?? "",
     options.checking,
     options.storeError,
     options.rows.map((row) => [

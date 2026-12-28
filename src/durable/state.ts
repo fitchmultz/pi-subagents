@@ -141,6 +141,7 @@ export function agentSettings(
     modelTools: modelTools.map((name) => ({ name })),
   };
 }
+export type UsageTotals = { readonly costUsd: number; readonly totalTokens: number };
 export type Fence = { checkpointId: number; runId: number; key: string };
 export type Run = {
   runId: number;
@@ -164,6 +165,8 @@ export type Run = {
   yieldAborted?: true;
   corrections?: number[];
   pendingCorrection?: PendingCorrection;
+  usageEnd?: UsageTotals;
+  usageOverlapped?: true;
 };
 export type PendingCorrection = {
   prompt: string;

@@ -8,6 +8,11 @@ import { errorText } from "./host.ts";
 import { deadlineExceeded } from "./persistent.ts";
 import { runOutcome } from "./run-state.ts";
 import { runDirectory, write } from "./storage.ts";
+import {
+  buildConversationUsageSnapshot,
+  writeConversationUsageSnapshot,
+  type ConversationUsageSnapshot,
+} from "./session-usage.ts";
 import { accountingFields, settledReply, type UsageIndex } from "./usage.ts";
 
 function output(message: AssistantMessage | undefined): string {
@@ -81,21 +86,33 @@ export function saveTerminalResult(
 export function captureResult(
   launch: Launch,
   run: EndedRun,
-): { result: Result; output: string; terminalFailure: boolean } {
+): {
+  result: Result;
+  output: string;
+  terminalFailure: boolean;
+  conversationUsage?: { readonly rootId: string; readonly snapshot: ConversationUsageSnapshot };
+} {
   const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
   const message = terminal?.message;
   const outcome = runOutcome(run.stopping, message, run.error, run.handled === true);
+  const accounting = usage(launch, run, terminal);
+  const conversationUsage = buildConversationUsageSnapshot(launch, run.accounting.prefixView());
   const result: Result = {
     id: launch.id,
     owner: launch.owner,
     ...outcome,
     endedAt: Date.now(),
-    ...accountingFields(usage(launch, run, terminal)),
+    ...accountingFields(accounting),
   };
   const terminalFailure =
     outcome.status === "failed" &&
     (run.error !== undefined || (message?.stopReason === "error" && !deadlineExceeded(message)));
-  return { result, output: output(message), terminalFailure };
+  return {
+    result,
+    output: output(message),
+    terminalFailure,
+    ...(conversationUsage === undefined ? {} : { conversationUsage }),
+  };
 }
 
 export function saveResult(
@@ -111,4 +128,11 @@ export function saveResult(
     ...settled.result,
     ...(changedFiles !== undefined ? { changedFiles } : {}),
   });
+  if (settled.conversationUsage !== undefined) {
+    writeConversationUsageSnapshot(
+      base,
+      settled.conversationUsage.rootId,
+      settled.conversationUsage.snapshot,
+    );
+  }
 }

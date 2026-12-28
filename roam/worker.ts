@@ -195,13 +195,16 @@ export default defineFacet((host) => {
             { kind: CheckpointEntry.kind, data: { label, reason: notice.reason } },
           );
         }
-        const { conversation, outcome, body, failure } = notice;
+        const { conversation, outcome, body, usage, failure } = notice;
         if (!isConversationKey(conversation)) {
           throw new Error("Invalid child conversation");
         }
         return inputDraft({ kind: "subagent", conversation, name: label, outcome }, text, [], {
           kind: ReportEntry.kind,
-          data: failure === undefined ? { body, outcome } : { body: "", outcome, failure },
+          data: {
+            ...(failure === undefined ? { body, outcome } : { body: "", outcome, failure }),
+            ...(usage === undefined ? {} : { usage }),
+          },
         });
       },
     });

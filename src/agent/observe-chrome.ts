@@ -56,6 +56,7 @@ export interface TopBarOptions {
   readonly theme: ObserverTheme;
   readonly tab: ObserverFilter;
   readonly counts: TabCounts;
+  readonly usageSummary?: string | undefined;
   readonly checking: boolean;
   readonly error: string;
   readonly searching: boolean;
@@ -324,22 +325,38 @@ function buildTabComponents(
   });
 }
 
+function usageCandidates(usageSummary: string | undefined): readonly string[] {
+  const trimmed = usageSummary?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return [];
+  }
+  const split = trimmed.indexOf(" · ");
+  return split > 0 ? [trimmed, trimmed.slice(0, split)] : [trimmed];
+}
+
 function buildTopBarSuffix(options: TopBarOptions, available: number): string {
   if (available <= 0) {
     return "";
   }
-  const parts: string[] = [];
+  const sep = options.theme.fg("dim", " · ");
+  const statusParts: string[] = [];
   if (options.checking) {
-    parts.push(options.theme.fg("dim", "checking…"));
+    statusParts.push(options.theme.fg("dim", "checking…"));
   }
   if (options.error.length > 0) {
-    parts.push(options.theme.fg("warning", "! error"));
+    statusParts.push(options.theme.fg("warning", "! error"));
   }
-  if (parts.length === 0) {
+  for (const usage of usageCandidates(options.usageSummary)) {
+    const joined = [options.theme.fg("muted", usage), ...statusParts].join(sep);
+    if (visibleWidth(joined) <= available) {
+      return joined;
+    }
+  }
+  if (statusParts.length === 0) {
     return "";
   }
-  const joined = parts.join(options.theme.fg("dim", " · "));
-  return visibleWidth(joined) <= available ? joined : "";
+  const statusOnly = statusParts.join(sep);
+  return visibleWidth(statusOnly) <= available ? statusOnly : "";
 }
 
 function buildSearchTrigger(options: TopBarOptions): {

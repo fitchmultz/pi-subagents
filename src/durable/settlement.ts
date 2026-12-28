@@ -12,6 +12,7 @@ import {
   type PendingCorrection,
   type Run,
   type Secondary,
+  type UsageTotals,
 } from "./state.ts";
 import {
   completed,
@@ -27,6 +28,7 @@ import {
   type BeforeSubmission,
   type ReporterState,
 } from "./reporter.ts";
+import { settledRunUsage } from "./usage.ts";
 import type {
   ConversationHandle,
   DurableContext,
@@ -213,14 +215,24 @@ export function waitForSettlement(
   p: Pick<SubagentsDurablePrimitives, "SubmissionSettled">,
   stop: SignalToken<{ runId: number }>,
   submissionId: number,
-  secondary: readonly Secondary[] = [],
-  primaryPending = true,
-  stopping = false,
-  abortedYield = false,
+  options: {
+    secondary?: readonly Secondary[] | undefined;
+    primaryPending?: boolean;
+    stopping?: boolean;
+    abortedYield?: boolean;
+    usageStart?: UsageTotals | undefined;
+  } = {},
 ): Next<ReporterState> {
+  const {
+    secondary = [],
+    primaryPending = true,
+    stopping = false,
+    abortedYield = false,
+    usageStart,
+  } = options;
   return {
     status: "sleeping",
-    checkpoint: settledCheckpoint(submissionId, { stopping, abortedYield }),
+    checkpoint: settledCheckpoint(submissionId, { stopping, abortedYield, usageStart }),
     signals: [
       ...(primaryPending ? [p.SubmissionSettled.key("settled")] : []),
       ...(stopping ? [] : [stop.key("stop")]),
@@ -280,6 +292,7 @@ export function watchNext(
     checkpoint: {
       phase: "watch",
       submissionId: checkpoint.submissionId,
+      ...(checkpoint.usageStart === undefined ? {} : { usageStart: checkpoint.usageStart }),
       ...(abortedYield ? { abortedYield: true } : {}),
       baseline: reporterWatchBaseline(run, live, inbox),
     },
@@ -320,15 +333,13 @@ export function waitOrWatch(args: {
   ) {
     return watchNext(checkpoint, run, live, inbox, abortedYield);
   }
-  return waitForSettlement(
-    p,
-    stop,
-    checkpoint.submissionId,
-    outstandingPairs.map(({ entry }) => entry),
+  return waitForSettlement(p, stop, checkpoint.submissionId, {
+    secondary: outstandingPairs.map(({ entry }) => entry),
     primaryPending,
     stopping,
     abortedYield,
-  );
+    usageStart: checkpoint.usageStart,
+  });
 }
 
 export function isAbortedYield(
@@ -750,6 +761,7 @@ export async function watchQueuedPrimary(
   run: Run,
   submissionId: number,
   latest: boolean,
+  usageStart?: UsageTotals,
 ): Promise<Next<ReporterState> | undefined> {
   if (run.status === "stopping") {
     return undefined;
@@ -760,7 +772,7 @@ export async function watchQueuedPrimary(
     return undefined;
   }
   if (live === undefined) {
-    return latest ? settledNext(submissionId) : undefined;
+    return latest ? settledNext(submissionId, { usageStart }) : undefined;
   }
   if (live.inputs.includes(submissionId)) {
     return undefined;
@@ -768,7 +780,7 @@ export async function watchQueuedPrimary(
   // The primary is queued behind a live host generation. Watch for that
   // generation ending so a kept queue can be resumed instead of sleeping.
   return watchNext(
-    { submissionId },
+    { submissionId, usageStart },
     run,
     live,
     inbox.map((item) => item.id),
@@ -800,6 +812,7 @@ export async function preemptSettledCorrection(args: {
   secondary: SecondaryRecord[];
   submissionId: number;
   abortedYield: boolean;
+  usageStart?: UsageTotals | undefined;
 }): Promise<{
   live: LiveRun | undefined;
   inboxIds: number[];
@@ -831,6 +844,7 @@ export async function preemptSettledCorrection(args: {
     next: settledNext(args.submissionId, {
       abortedYield: args.abortedYield,
       resumeCorrection: admitted.admitted,
+      usageStart: args.usageStart,
     }),
   };
 }
@@ -851,6 +865,7 @@ export async function resumeSettledOwned(args: {
   effectiveStopping: boolean;
   effectiveAbortedYield: boolean;
   submissionId: number;
+  usageStart?: UsageTotals | undefined;
 }): Promise<{
   live: LiveRun | undefined;
   inboxIds: number[];
@@ -915,36 +930,16 @@ export async function resumeSettledOwned(args: {
   }
   return {
     ...updated,
-    next: waitForUnsettledInbox(
-      args.p,
-      args.stop,
-      args.submissionId,
-      resumed.record,
-      args.secondary,
-      args.effectiveStopping,
-      args.effectiveAbortedYield,
-    ),
+    next: waitForSettlement(args.p, args.stop, args.submissionId, {
+      secondary: args.secondary
+        .filter(({ record: item }) => unsettledRecord(item))
+        .map(({ entry }) => entry),
+      primaryPending: unsettledRecord(resumed.record),
+      stopping: args.effectiveStopping,
+      abortedYield: args.effectiveAbortedYield,
+      usageStart: args.usageStart,
+    }),
   };
-}
-
-export function waitForUnsettledInbox(
-  p: Pick<SubagentsDurablePrimitives, "SubmissionSettled">,
-  stop: SignalToken<{ runId: number }>,
-  submissionId: number,
-  record: Submission,
-  secondary: readonly SecondaryRecord[],
-  stopping: boolean,
-  abortedYield: boolean,
-): Next<ReporterState> {
-  return waitForSettlement(
-    p,
-    stop,
-    submissionId,
-    secondary.filter(({ record: item }) => unsettledRecord(item)).map(({ entry }) => entry),
-    unsettledRecord(record),
-    stopping,
-    abortedYield,
-  );
 }
 
 type Notice = (
@@ -952,6 +947,7 @@ type Notice = (
   status: Run["status"],
   text?: string,
   record?: { reason: string; detail?: Json },
+  usage?: UsageTotals,
 ) => SubmissionDraft;
 
 export async function publishSettlement(args: {
@@ -968,6 +964,7 @@ export async function publishSettlement(args: {
   queuedIds: ReadonlySet<number>;
   notice: Notice;
   finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
   const outcome = effectiveOutcome(args.record, args.secondary, args.stopping);
   let outcomeRecord: Submission;
@@ -983,6 +980,7 @@ export async function publishSettlement(args: {
     result.answerEntryId !== undefined
       ? await answerText(args.p, args.tx, args.run.conversationId, result.answerEntryId)
       : result.reason;
+  const runUsage = await settledRunUsage(args.p, args.tx, args.run, args.usageStart);
   await args.parent.admit(
     args.tx,
     args.notice(
@@ -990,6 +988,7 @@ export async function publishSettlement(args: {
       result.status,
       text,
       outcomeRecord.status === "unanswered" ? outcomeRecord : undefined,
+      runUsage,
     ),
   );
   const adopt =

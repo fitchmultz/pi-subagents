@@ -15,7 +15,7 @@ import {
   type Group,
   type Run,
 } from "./state.ts";
-import { startRun } from "./tasks.ts";
+import { freezePredecessorUsage, startRun } from "./tasks.ts";
 import {
   mainGroup,
   preparePlacement,
@@ -358,6 +358,7 @@ async function restart(
     }
     throw new Error(`Stale child run ${run.runId}: no longer current`);
   }
+  await freezePredecessorUsage(engine.p, tx, run);
   member.latestRunId = taskId;
   if (args !== undefined && args.placement === undefined && changesSettings(args)) {
     await configure(engine, tx, conversationId, member, args);

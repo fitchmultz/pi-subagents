@@ -14,12 +14,14 @@ import {
   type PendingMessage,
   type Group,
   type Run,
+  type UsageTotals,
 } from "./state.ts";
 import {
   aborted,
   adoptDispatch,
   completed,
   adoptKept,
+  flushNext,
   interruptedPlacement,
   admitBeforeMessage,
   admitPrimary,
@@ -69,6 +71,7 @@ import {
   waitOrWatch,
   watchQueuedPrimary,
 } from "./settlement.ts";
+import { beginRunUsage, freezePredecessorUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
   Json,
@@ -86,6 +89,7 @@ import type {
 } from "./types.ts";
 
 export { background } from "./reporter.ts";
+export { freezePredecessorUsage } from "./usage.ts";
 export { startRun };
 
 export function tasks(
@@ -117,7 +121,8 @@ export function tasks(
     status: Run["status"],
     text?: string,
     record?: { reason: string; detail?: Json },
-  ): SubmissionDraft => noticeDraft(run, status, text, record, agentRuns, inputDraft);
+    usage?: UsageTotals,
+  ): SubmissionDraft => noticeDraft(run, status, text, record, agentRuns, inputDraft, usage);
   async function reporterRun(tx: Tx, runtime: TaskRuntime<ReporterState>, input: Report) {
     const group = await tx.doc(docs.group, runtime.conversationId);
     const run = requireRun(group, input.runId);
@@ -285,7 +290,12 @@ export function tasks(
     }
   }
   async function stopRace(
-    checkpoint: { submissionId: number; stopping?: true; abortedYield?: true },
+    checkpoint: {
+      submissionId: number;
+      stopping?: true;
+      abortedYield?: true;
+      usageStart?: UsageTotals | undefined;
+    },
     runtime: TaskRuntime<ReporterState>,
     input: Report,
     context: DurableContext,
@@ -315,7 +325,10 @@ export function tasks(
         if (run !== undefined) {
           await markParkedYield(tx, run);
         }
-        return settledNext(checkpoint.submissionId, { abortedYield: true });
+        return settledNext(checkpoint.submissionId, {
+          abortedYield: true,
+          usageStart: checkpoint.usageStart,
+        });
       }, context);
     }
     await abortOwnedChild(p, docs, runtime, input, context, true);
@@ -439,6 +452,8 @@ export function tasks(
           if (run.status === "stopping") {
             return stopBeforeDispatch(tx, group, run, input, parent, storedBefore);
           }
+          const usageNow = await readRunUsage(p, tx, run.conversationId);
+          const pred = group.runs[String(run.predecessor)];
           if (storedBefore !== undefined) {
             const waiting = await nextBeforeSubmission({
               p,
@@ -456,6 +471,7 @@ export function tasks(
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
+            await freezePredecessorUsage(p, tx, pred, { usageNow, markOverlapped: true });
             return admitBeforeMessage({
               p,
               stop,
@@ -470,6 +486,7 @@ export function tasks(
               taskId: runtime.taskId,
             });
           }
+          const usageStart = await beginRunUsage(p, tx, pred, usageNow);
           const adopt = await adoptDispatch({
             p,
             tx,
@@ -479,6 +496,7 @@ export function tasks(
             parent,
             notice,
             finish,
+            usageStart,
           });
           if (adopt !== undefined) {
             return adopt;
@@ -493,14 +511,17 @@ export function tasks(
           run.submissionId = submissionId;
           run.status = "running";
           if (queue !== undefined && queue.length > 0) {
-            return { status: "running", checkpoint: { phase: "flush", submissionId } };
+            return flushNext(submissionId, undefined, usageStart);
           }
           const latest = isLatest(group, run);
-          const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest);
+          const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest, usageStart);
           if (queued !== undefined) {
             return queued;
           }
-          return waitForSettlement(p, stop, submissionId, run.secondary);
+          return waitForSettlement(p, stop, submissionId, {
+            secondary: run.secondary,
+            usageStart,
+          });
         }, context);
       },
       drainBefore: async ({ input, state }, runtime, context) => {
@@ -535,7 +556,7 @@ export function tasks(
       },
       flush: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
-        const { submissionId, flushed = 0 } = state.checkpoint;
+        const { submissionId, flushed = 0, usageStart } = state.checkpoint;
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           const queue = group.pendingMessages[input.runId];
@@ -554,11 +575,14 @@ export function tasks(
             // Leave unsent work for a successor rather than steering an older
             // input or competing with a pending checkpoint correction.
             const latest = isLatest(group, run);
-            const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest);
+            const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest, usageStart);
             if (queued !== undefined) {
               return queued;
             }
-            return waitForSettlement(p, stop, submissionId, run.secondary);
+            return waitForSettlement(p, stop, submissionId, {
+              secondary: run.secondary,
+              usageStart,
+            });
           }
           const key = `secondary:${message.operationId}`;
           const admitted = await child.admit(tx, {
@@ -573,18 +597,18 @@ export function tasks(
           trackSecondary(run, { submissionId: admitted, key, keep: message.keep });
           queue.shift();
           if (queue.length > 0) {
-            return {
-              status: "running",
-              checkpoint: { phase: "flush", submissionId, flushed: flushed + 1 },
-            };
+            return flushNext(submissionId, flushed + 1, usageStart);
           }
           delete group.pendingMessages[input.runId];
           const latest = isLatest(group, run);
-          const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest);
+          const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest, usageStart);
           if (queued !== undefined) {
             return queued;
           }
-          return waitForSettlement(p, stop, submissionId, run.secondary);
+          return waitForSettlement(p, stop, submissionId, {
+            secondary: run.secondary,
+            usageStart,
+          });
         }, context);
       },
       settled: async ({ input, state }, runtime, context) => {
@@ -595,6 +619,7 @@ export function tasks(
         const parent = await handle(runtime, runtime.conversationId, context);
         const child = await handle(runtime, input.conversationId, context);
         const submissionId = state.checkpoint.submissionId;
+        const usageStart = state.checkpoint.usageStart;
         for (;;) {
           const progress = { stopDetected: false, rerun: false };
           await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
@@ -602,7 +627,7 @@ export function tasks(
             if (lateStop(stopping, run)) {
               await markParkedYield(tx, run);
               progress.stopDetected = true;
-              return settledNext(submissionId, { abortedYield });
+              return settledNext(submissionId, { abortedYield, usageStart });
             }
             let record = requireSettledRecord(await tx.submission(submissionId), run);
             const secondary = await secondaryRecords(tx, run);
@@ -631,6 +656,7 @@ export function tasks(
                 secondary,
                 submissionId,
                 abortedYield: effectiveAbortedYield,
+                usageStart,
               });
               live = preempted.live;
               inboxIds = preempted.inboxIds;
@@ -672,6 +698,7 @@ export function tasks(
               effectiveStopping,
               effectiveAbortedYield,
               submissionId,
+              usageStart,
             });
             live = resumed.live;
             inboxIds = resumed.inboxIds;
@@ -687,6 +714,7 @@ export function tasks(
                   checkpoint: settledCheckpoint(submissionId, {
                     stopping: effectiveStopping,
                     abortedYield: effectiveAbortedYield,
+                    usageStart,
                   }),
                   run,
                   record,
@@ -703,15 +731,12 @@ export function tasks(
               return completed({ status: "failed", reason: run.reason });
             }
             if (unsettledRecord(record)) {
-              return waitForSettlement(
-                p,
-                stop,
-                submissionId,
-                [],
-                true,
-                effectiveStopping,
-                effectiveAbortedYield,
-              );
+              return waitForSettlement(p, stop, submissionId, {
+                primaryPending: true,
+                stopping: effectiveStopping,
+                abortedYield: effectiveAbortedYield,
+                usageStart,
+              });
             }
             return publishSettlement({
               p,
@@ -727,6 +752,7 @@ export function tasks(
               queuedIds,
               notice,
               finish,
+              usageStart,
             });
           }, context);
           if (progress.rerun) {
@@ -761,6 +787,7 @@ export function tasks(
           return settledNext(checkpoint.submissionId, {
             stopping: checkpoint.stopping === true,
             abortedYield: checkpoint.abortedYield === true,
+            usageStart: checkpoint.usageStart,
           });
         };
         const baseline = checkpoint.baseline;

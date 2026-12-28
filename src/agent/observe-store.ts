@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   overseerNotesSchema,
   successorSchema,
@@ -33,7 +34,15 @@ import {
   runWaiting,
   type RunStatus,
 } from "./run-state.ts";
-import { conversation, launchAt, list, read, runDirectory, safeId } from "./storage.ts";
+import {
+  conversation,
+  launchAt,
+  list,
+  read,
+  runDirectory,
+  verifiedAdoptedJournal,
+} from "./storage.ts";
+import { collectSubagentSessionUsage, formatSessionUsageSummary } from "./session-usage.ts";
 import { readCanonicalResult, runTelemetry } from "./usage.ts";
 
 const DEFAULT_ACTIVITY_LIMIT = 4;
@@ -49,20 +58,11 @@ function stripPriority(row: ObserverRow): number {
 }
 
 function adoptedJournal(base: string, launch: Launch): boolean {
-  const root = launchAt(base, launch.rootId, launch.owner);
-  if (
-    root.id !== root.rootId ||
-    root.predecessor === undefined ||
-    !path.isAbsolute(root.sessionFile) ||
-    path.extname(root.sessionFile) !== ".jsonl" ||
-    root.sessionFile !== launch.sessionFile ||
-    root.sessionId !== launch.sessionId
-  ) {
-    return false;
-  }
+  const adopted = verifiedAdoptedJournal(base, launch.rootId, launch.owner);
   return (
-    read(path.join(base, `legacy-${safeId(root.predecessor)}.json`), successorSchema)?.id ===
-    root.id
+    adopted !== undefined &&
+    adopted.sessionFile === launch.sessionFile &&
+    adopted.sessionId === launch.sessionId
   );
 }
 
@@ -314,6 +314,7 @@ type ScanPhase =
 export interface ObserverStoreOptions {
   readonly owner: string;
   readonly base: string;
+  readonly sessionManager?: ExtensionContext["sessionManager"] | undefined;
   readonly onUpdate: () => void;
   readonly onError?: (() => void) | undefined;
   readonly onActivity?: (() => void) | undefined;
@@ -332,6 +333,12 @@ export class ObserverStore {
   private pending: string[] = [];
   private total = 0;
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
+  private trackUsage = false;
+  private usageText = "";
+  private usageGeneration = 0;
+  private usageInFlight = false;
+  private usageRescan = false;
+  private readonly sessionManager: ExtensionContext["sessionManager"] | undefined;
   private readonly onUpdate: () => void;
   private readonly onError: (() => void) | undefined;
   private readonly onActivity: (() => void) | undefined;
@@ -339,6 +346,7 @@ export class ObserverStore {
   constructor(options: ObserverStoreOptions) {
     this.owner = options.owner;
     this.base = options.base;
+    this.sessionManager = options.sessionManager;
     this.onUpdate = options.onUpdate;
     this.onError = options.onError;
     this.onActivity = options.onActivity;
@@ -353,7 +361,9 @@ export class ObserverStore {
   }
 
   get needsRefresh(): boolean {
-    return this.pending.length > 0 || [...this.rows.values()].some((row) => row.live);
+    return (
+      this.trackUsage || this.pending.length > 0 || [...this.rows.values()].some((row) => row.live)
+    );
   }
 
   get hasPendingBatch(): boolean {
@@ -363,6 +373,9 @@ export class ObserverStore {
   recoverActivity(): void {
     if (!this.disposed) {
       this.refreshActivity();
+      if (this.trackUsage) {
+        this.refreshUsage();
+      }
     }
   }
 
@@ -381,6 +394,11 @@ export class ObserverStore {
     this.finished.clear();
     this.pending = [];
     this.total = 0;
+    this.trackUsage = false;
+    this.usageText = "";
+    this.usageGeneration += 1;
+    this.usageInFlight = false;
+    this.usageRescan = false;
   }
 
   private launch(id: string): Launch {
@@ -491,6 +509,68 @@ export class ObserverStore {
     }
   }
 
+  setUsageTracking(enabled: boolean): void {
+    const changed = this.trackUsage !== enabled;
+    this.trackUsage = enabled;
+    if (!enabled) {
+      this.usageGeneration += 1;
+      this.usageRescan = false;
+      if (changed && !this.disposed) {
+        this.onUpdate();
+      }
+      return;
+    }
+    if (changed && !this.disposed) {
+      this.onUpdate();
+    }
+    this.refreshUsage();
+  }
+
+  usageSummary(): string {
+    return this.usageText;
+  }
+
+  private refreshUsage(): void {
+    if (!this.trackUsage || this.phase.kind === "disposed") {
+      return;
+    }
+    if (this.usageInFlight) {
+      this.usageRescan = true;
+      return;
+    }
+    const generation = ++this.usageGeneration;
+    this.usageInFlight = true;
+    void collectSubagentSessionUsage({
+      base: this.base,
+      owner: this.owner,
+      sessionManager: this.sessionManager,
+    })
+      .then((result) => {
+        if (
+          this.phase.kind === "disposed" ||
+          !this.trackUsage ||
+          generation !== this.usageGeneration
+        ) {
+          return;
+        }
+        const next = formatSessionUsageSummary(result.sources[0]);
+        if (next !== this.usageText) {
+          this.usageText = next;
+          this.onUpdate();
+        }
+      })
+      .catch(() => {
+        // Usage rollup is display-only and must never interrupt inventory updates.
+      })
+      .finally(() => {
+        this.usageInFlight = false;
+        if (this.usageRescan && this.trackUsage && this.phase.kind !== "disposed") {
+          this.usageRescan = false;
+          this.refreshUsage();
+        }
+      });
+  }
+
   setActivityLimit(limit: number): void {
     const normalized = Math.max(0, Math.floor(limit));
     if (this.activityLimit === normalized) {
@@ -570,6 +650,9 @@ export class ObserverStore {
     }
     this.refreshActivity();
     this.onUpdate();
+    if (this.trackUsage) {
+      this.refreshUsage();
+    }
   }
 
   private refreshActivity(): void {
@@ -621,6 +704,9 @@ export class ObserverStore {
             }
           }
           this.onActivity?.();
+          if (this.trackUsage) {
+            this.refreshUsage();
+          }
         },
       );
       this.peers.set(runId, { token: identity.token, client });
