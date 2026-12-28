@@ -5686,13 +5686,19 @@ nodeDescribe("Overseer worktree attribution", () => {
     },
   );
 
-  nodeIt(
-    "attributes a branch cut at the previous head before switching and cherry-picking",
-    async (t) => {
-      const { cwd, feature } = divergentSwitchFixture(t, "linked");
+  for (const [switches, branch] of [
+    ["git switch -c temp && git switch feature", "feature"],
+    ["git switch -c temp && git reset --hard HEAD && git switch feature", "feature"],
+    ["git switch --detach origin/feature && git switch -c fix", "fix"],
+    ["git switch --detach origin/temp && git switch feature", "feature"],
+  ] satisfies [string, string][]) {
+    nodeIt(`preserves a cherry-pick after ${switches}`, async (t) => {
+      const { cwd, git, feature } = divergentSwitchFixture(t, "linked");
+      git("update-ref", "refs/remotes/origin/feature", feature);
+      git("update-ref", "refs/remotes/origin/temp", "advance");
       const trees = new ReviewWorktrees([], new AbortController().signal);
       await trees.select(cwd);
-      const command = "git switch -c temp && git switch feature && git cherry-pick source";
+      const command = `${switches} && git cherry-pick source`;
       const input = { command };
       await trees.beginMutation(
         { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
@@ -5704,14 +5710,14 @@ nodeDescribe("Overseer worktree attribution", () => {
         toolCallId: "switch",
       });
       const review = await trees.reviewActive(cwd);
-      assert.equal(review.snapshot.branch, "feature");
+      assert.equal(review.snapshot.branch, branch);
       assert.equal(review.checkout.entry.head, feature);
       assert.deepEqual(review.focus.files, ["picked.ts"]);
       assert.deepEqual(await trees.changedFiles(cwd), ["picked.ts"]);
       assert.match(review.focus.diff, /\+picked/u);
       assert.doesNotMatch(review.focus.diff, /inherited/u);
-    },
-  );
+    });
+  }
 
   nodeIt(
     "attributes a switched branch when a detached checkout returns to the source branch",
@@ -6114,6 +6120,53 @@ nodeDescribe("Overseer worktree attribution", () => {
     },
   );
 
+  for (const receipt of ["status list", "journal result", "codemode entry", "codemode draft"]) {
+    nodeIt(`a ${receipt} closes departed jobs before unrelated writes`, async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { context, changedFiles, sessionManager } = fixture;
+      const ids = ["first", "second"];
+      for (const id of ids) {
+        await startJob(fixture, job, id, "true");
+      }
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      const settled = { ...context, cwd: destination };
+      const customType = "background-command-receipt";
+      if (receipt === "status list") {
+        await fixture.toolResult(
+          {
+            ...toolReceipt("background_command", { action: "status" }),
+            details: { jobs: ids.map((id) => ({ id, status: "succeeded" })) },
+          },
+          settled,
+        );
+      } else if (receipt === "journal result") {
+        for (const id of ids) {
+          sessionManager.appendMessage({
+            role: "toolResult",
+            toolName: "background_command",
+            toolCallId: `status-${id}`,
+            content: [],
+            isError: false,
+            details: { id, status: "succeeded" },
+            timestamp: Date.now(),
+          });
+        }
+      } else if (receipt === "codemode entry") {
+        sessionManager.appendCustomEntry(customType, ids);
+      } else {
+        await fixture.beforeSettle(
+          { ...settleEvent, entries: [{ type: "custom", customType, data: ids }] },
+          settled,
+        );
+      }
+      assert.equal(await changedFiles(destination), undefined);
+      fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+      assert.equal(await changedFiles(destination), undefined);
+    });
+  }
+
   nodeIt(
     "a stopped run clears a pending departed job with the terminal deadline signal",
     async (t) => {
@@ -6331,7 +6384,7 @@ nodeDescribe("Overseer worktree attribution", () => {
     },
   );
 
-  nodeIt("a failed completed-job capture keeps the parent edit pending for retry", async (t) => {
+  async function startParentJob(t: TestContext, status: "running" | "succeeded") {
     const repo = initGitRepo(t);
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-edits-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -6345,30 +6398,45 @@ nodeDescribe("Overseer worktree attribution", () => {
       toolCallId: "job-start",
       input: { action: "start", command: "printf 'late job output\\n' > generated.txt" },
     };
+    const generate = () => fs.writeFileSync(path.join(repo, "generated.txt"), "late job output\n");
+    t.mock.timers.enable({ apis: ["Date"], now: 1000 });
     await edits.begin({ type: "tool_call", ...call }, native.pi, native.context);
+    if (status === "succeeded") {
+      generate();
+    }
     await edits.result(
       {
-        type: "tool_result",
-        ...call,
-        content: [],
-        details: { id: "job", status: "succeeded" },
-        isError: false,
+        ...toolReceipt(call.toolName, call.input),
+        toolCallId: call.toolCallId,
+        details: { id: "job", status },
       },
       native.context,
     );
-    fs.writeFileSync(path.join(repo, "generated.txt"), "late job output\n");
-    const metadata = path.join(base, "review-edits.json");
-    const published = () => records(record(readJson(metadata)).edits);
-    assert.deepEqual(published(), []);
-    await assert.rejects(
-      edits.completed(["job"], { ...native.context, signal: AbortSignal.abort() }),
-    );
-    assert.deepEqual(published(), []);
-    await edits.completed(["job"], native.context);
+    const metadata = () => record(readJson(path.join(base, "review-edits.json")));
+    return { edits, context: native.context, generate, metadata };
+  }
+
+  nodeIt("a failed completed-job capture keeps the parent edit pending for retry", async (t) => {
+    const { edits, context, generate, metadata } = await startParentJob(t, "running");
+    generate();
+    // A running job announces sharing, not verified ownership of the redirect.
+    const observed = () => records(metadata().activity)[0]?.observed;
+    assert.equal(observed(), 1000);
+    t.mock.timers.tick(10);
+    await assert.rejects(edits.completed(["job"], { ...context, signal: AbortSignal.abort() }));
+    assert.equal(observed(), 1000);
+    await edits.completed(["job"], context);
+    assert.equal(observed(), 1010);
+    assert.deepEqual(metadata().edits, []);
+  });
+
+  nodeIt("a parent job that succeeds at start publishes once and closes", async (t) => {
+    const { edits, context, metadata } = await startParentJob(t, "succeeded");
     assert.deepEqual(
-      published().map((row) => row.file),
+      records(metadata().edits).map((row) => row.file),
       ["generated.txt"],
     );
+    await edits.completed(["job"], { ...context, signal: AbortSignal.abort() });
   });
 
   nodeIt(

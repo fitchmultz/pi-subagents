@@ -723,6 +723,7 @@ nodeIt(
     for (const [name, recorded, maxTokens] of [
       ["legacy", tape(item, "baseline", [ok]), 200000],
       ["current", tape(item, "baseline", [ok], 200000, 4096), 4096],
+      ["unknown", tape(item, "baseline", [ok], 200000, 0), 0],
     ] as const) {
       const file = join(base.path, name + ".json");
       fs.writeFileSync(file, JSON.stringify([recorded]));

@@ -31,7 +31,7 @@ const modelSchema = obj({
   provider: str(),
   api: str(),
   contextWindow: int({ minimum: 1 }),
-  maxTokens: opt(int({ minimum: 1 })),
+  maxTokens: opt(int({ minimum: 0 })),
   reasoning: bool(),
   explicitCache: opt(bool()),
   oauth: opt(bool()),

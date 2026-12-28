@@ -12,6 +12,7 @@ import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { launchSchema, type Launch } from "./contracts.ts";
 import { EDIT_TOOLS, submittedCommand } from "./mutation-input.ts";
 import { parseSimpleCommands } from "./overseer-bash-gate.ts";
+import { completedJobsFromDetails } from "./overseer-edit-hooks.ts";
 import {
   captureSnapshot,
   diffSnapshots,
@@ -156,14 +157,10 @@ export function mutationPaths(event: ToolResultEvent, start: MutationStart): str
     .filter((file) => file !== undefined);
 }
 
-export function completedJob(event: ToolResultEvent): string | undefined {
-  const details = event.details;
-  return event.toolName === "background_command" &&
-    isRecord(details) &&
-    typeof details.id === "string" &&
-    typeof details.finishedAt === "string"
-    ? details.id
-    : undefined;
+export function completedJobs(event: ToolResultEvent): string[] {
+  return event.toolName === "background_command" && !event.isError
+    ? completedJobsFromDetails(event.details)
+    : [];
 }
 
 export function startedJob(event: ToolResultEvent): string | undefined {
@@ -171,7 +168,7 @@ export function startedJob(event: ToolResultEvent): string | undefined {
     event.toolName !== "background_command" ||
     event.input.action !== "start" ||
     event.isError ||
-    completedJob(event) !== undefined
+    completedJobs(event).length > 0
   ) {
     return;
   }
@@ -847,9 +844,9 @@ export class ParentEdits {
   async result(event: ToolResultEvent, ctx: ExtensionContext): Promise<void> {
     const start = this.calls.get(event.toolCallId);
     this.calls.delete(event.toolCallId);
-    const completed = completedJob(event);
-    if (completed !== undefined) {
-      await this.completed([completed], ctx);
+    const completed = completedJobs(event);
+    if (completed.length > 0) {
+      await this.completed(completed, ctx);
     }
     if (start) {
       const id = startedJob(event);

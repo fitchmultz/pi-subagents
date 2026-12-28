@@ -207,9 +207,10 @@ function reflogAnchor(rows: readonly ReflogRow[], previous: SwitchState, next: S
   while (rows[oldIndex + 1]?.commit === previous.head) {
     const checkout = checkoutSubject(rows[oldIndex]?.subject ?? "");
     const advances =
-      previous.branch === undefined
+      noOpReset(rows, oldIndex) ||
+      (previous.branch === undefined
         ? checkout?.from === previous.head
-        : checkout !== undefined && checkout.to !== previous.branch;
+        : checkout !== undefined && checkout.to !== previous.branch);
     if (!advances) {
       break;
     }
@@ -234,7 +235,8 @@ function checkoutBoundary(
       return;
     }
     if (checkout.from !== checkout.to) {
-      if (expectedTo !== undefined && checkout.to !== expectedTo) {
+      // Leaving detached HEAD names the commit, even if arrival named a ref.
+      if (expectedTo !== undefined && checkout.to !== expectedTo && row.commit !== expectedTo) {
         return;
       }
       if (index + 1 >= oldIndex || row.commit !== rows[index + 1]?.commit) {
@@ -260,7 +262,7 @@ function matchesBoundary(
       continue;
     }
     const chained = checkoutSubject(row.subject);
-    if (chained === undefined || chained.to !== expected) {
+    if (chained === undefined || (chained.to !== expected && row.commit !== expected)) {
       return false;
     }
     expected = chained.from;

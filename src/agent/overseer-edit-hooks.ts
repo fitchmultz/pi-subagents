@@ -1,16 +1,62 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
+  MessageEndEvent,
   SessionBoundaryDraft,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { getDeferredEntry } from "../shared/session-entries.ts";
 import type { ParentEdits } from "./overseer-mutations.ts";
 
-function jobIdsFromDetails(details: unknown): string[] {
-  return isRecord(details) && isUnknownArray(details.jobIds)
-    ? details.jobIds.filter((id): id is string => typeof id === "string")
+function stringIds(data: unknown): string[] {
+  return isUnknownArray(data) ? data.filter((id) => typeof id === "string") : [];
+}
+
+function noticeIds({ customType, details }: { customType: string; details?: unknown }): string[] {
+  return customType === "background-command-complete" && isRecord(details)
+    ? stringIds(details.jobIds)
     : [];
+}
+
+const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
+
+export function completedJobsFromDetails(details: unknown): string[] {
+  if (!isRecord(details)) {
+    return [];
+  }
+  const jobs = isUnknownArray(details.jobs) ? details.jobs : [details];
+  return jobs.flatMap((job) =>
+    isRecord(job) &&
+    typeof job.id === "string" &&
+    (typeof job.finishedAt === "string" ||
+      (typeof job.status === "string" && TERMINAL_STATUSES.has(job.status)))
+      ? [job.id]
+      : [],
+  );
+}
+
+function receiptIds(entry: SessionBoundaryDraft | SessionEntry | MessageEndEvent): string[] {
+  if (entry.type === "custom" && entry.customType === "background-command-receipt") {
+    return stringIds(entry.data);
+  }
+  if (entry.type === "custom_message") {
+    return noticeIds(entry);
+  }
+  if (entry.type === "message" || entry.type === "message_end") {
+    const { message } = entry;
+    if (message.role === "custom") {
+      return noticeIds(message);
+    }
+    if (
+      message.role === "toolResult" &&
+      message.toolName === "background_command" &&
+      !message.isError
+    ) {
+      return completedJobsFromDetails(message.details);
+    }
+  }
+  return [];
 }
 
 // Do not load Git observation on the extension startup path or alter admission
@@ -82,17 +128,17 @@ export function onJobCompletion(
     seen = new Set();
     lastEntryId = null;
   });
-  pi.on("message_end", async ({ message }, ctx) => {
-    if (message.role === "custom" && message.customType === "background-command-complete") {
-      await dispatch(jobIdsFromDetails(message.details), ctx).catch(() => undefined);
+  pi.on("message_end", (event, ctx) => {
+    const ids = receiptIds(event);
+    if (ids.length > 0) {
+      return dispatch(ids, ctx).catch(() => undefined);
     }
+    return;
   });
   return async (ctx, entries = [], signal) => {
     const ids: string[] = [];
     for (const entry of entries) {
-      if (entry.type === "custom_message" && entry.customType === "background-command-complete") {
-        ids.push(...jobIdsFromDetails(entry.details));
-      }
+      ids.push(...receiptIds(entry));
     }
     const leafId = ctx.sessionManager.getLeafId();
     if (leafId !== lastEntryId) {
@@ -102,9 +148,7 @@ export function onJobCompletion(
         if (entry === undefined) {
           break;
         }
-        if (entry.type === "custom_message" && entry.customType === "background-command-complete") {
-          ids.push(...jobIdsFromDetails(entry.details));
-        }
+        ids.push(...receiptIds(entry));
         id = entry.parentId;
       }
     }

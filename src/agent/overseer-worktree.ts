@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import type { ToolCallEvent, ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import {
   CheckoutWrites,
-  completedJob,
+  completedJobs,
   EditPublisher,
   hasParentEdits,
   mutates,
@@ -711,11 +711,11 @@ export class ReviewWorktrees {
   }
 
   async markActiveTouched(event: ToolResultEvent): Promise<boolean> {
-    const completed = completedJob(event);
+    const completed = completedJobs(event);
     // A fast job can finish before its start receipt. Its initial window still
     // needs to be sampled even though there's no pending job to close.
-    if (completed !== undefined && event.input.action !== "start") {
-      await this.completed([completed]);
+    if (completed.length > 0 && event.input.action !== "start") {
+      await this.completed(completed);
       return false;
     }
     const active = this.active;
