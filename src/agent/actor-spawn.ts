@@ -199,7 +199,7 @@ export class RunnerStandby {
       const { promise, resolve } = Promise.withResolvers<undefined>();
       const onMessage = (message: unknown) => {
         if (slot.state !== "warming" || message !== "ready") {
-          this.failWarmup(slot);
+          this.expireSlot(slot);
           return;
         }
         slot.state = "ready";
@@ -208,16 +208,16 @@ export class RunnerStandby {
         recordPhase("ready", start);
         resolve(undefined);
       };
-      const failWarmup = () => this.failWarmup(slot);
+      const expireSlot = () => this.expireSlot(slot);
       const release = () => {
         if (this.slot === slot) {
           this.slot = undefined;
         }
         clearStandbyTimer(slot);
         abort?.[Symbol.dispose]();
-        child.off("error", failWarmup);
-        child.off("exit", failWarmup);
-        child.off("disconnect", failWarmup);
+        child.off("error", expireSlot);
+        child.off("exit", expireSlot);
+        child.off("disconnect", expireSlot);
         child.off("message", onMessage);
         resolve(undefined);
       };
@@ -245,11 +245,11 @@ export class RunnerStandby {
       };
       const abort = signal && addAbortListener(signal, discard);
       this.slot = slot;
-      child.once("error", failWarmup);
-      child.once("exit", failWarmup);
-      child.once("disconnect", failWarmup);
+      child.once("error", expireSlot);
+      child.once("exit", expireSlot);
+      child.once("disconnect", expireSlot);
       child.once("message", onMessage);
-      const readyTimer = setTimeout(failWarmup, STANDBY_READY_TIMEOUT_MS);
+      const readyTimer = setTimeout(expireSlot, STANDBY_READY_TIMEOUT_MS);
       readyTimer.unref();
       slot.timer = readyTimer;
       const control = child.stdio[3];
@@ -266,17 +266,13 @@ export class RunnerStandby {
 
   private armIdleTimeout(slot: Standby): void {
     clearStandbyTimer(slot);
-    const timer = setTimeout(() => {
-      if (slot.state === "ready") {
-        slot.discard();
-      }
-    }, STANDBY_IDLE_TIMEOUT_MS);
+    const timer = setTimeout(() => this.expireSlot(slot), STANDBY_IDLE_TIMEOUT_MS);
     timer.unref();
     slot.timer = timer;
   }
 
-  private failWarmup(slot: Standby): void {
-    if (slot.state === "warming") {
+  private expireSlot(slot: Standby): void {
+    if (slot.state === "warming" || slot.state === "ready") {
       this.expired.set(slot.index, slot.id);
     }
     slot.discard();

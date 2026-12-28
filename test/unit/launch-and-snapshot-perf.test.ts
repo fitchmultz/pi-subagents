@@ -622,10 +622,14 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
         return realFork(entry, args, options);
       }
       // Spawn a real detached child with IPC that never sends "ready".
-      const wedged = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
-      });
+      const wedged = childProcess.spawn(
+        process.execPath,
+        [
+          "-e",
+          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)',
+        ],
+        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+      );
       spawned.push(wedged);
       return wedged;
     },
@@ -715,6 +719,31 @@ nodeTest(
         });
       }
       assert.ok(dead(warm.pid));
+      const forked = spawned.length;
+      runners.update(0, "warm-call", undefined);
+      runners.update(0, "", undefined);
+      assert.equal(spawned.length, forked);
+      assert.equal(runners.active, false);
+
+      runners.update(1, "", undefined);
+      const unnamed = spawned[forked];
+      assert.ok(unnamed?.pid !== undefined);
+      await new Promise<void>((resolve) => {
+        unnamed.once("message", () => resolve());
+      });
+      t.mock.timers.tick(5 * 60_000);
+      assert.equal(runners.active, false);
+      if (unnamed.exitCode === null && unnamed.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          unnamed.once("exit", () => resolve());
+        });
+      }
+      assert.ok(dead(unnamed.pid));
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "", undefined);
+      assert.equal(spawned.length, forked + 1);
+      assert.equal(runners.active, false);
     } finally {
       t.mock.timers.reset();
       runners.close();
@@ -739,10 +768,14 @@ nodeTest("timed-out warming call ID does not fork again on late updates", async 
       if (!args.includes("--standby")) {
         return realFork(entry, args, options);
       }
-      const wedged = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
-      });
+      const wedged = childProcess.spawn(
+        process.execPath,
+        [
+          "-e",
+          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)',
+        ],
+        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+      );
       spawned.push(wedged);
       return wedged;
     },
@@ -797,10 +830,14 @@ nodeTest("timed-out warming calls remain suppressed per call index", async (t) =
       if (!args.includes("--standby")) {
         return realFork(entry, args, options);
       }
-      const standby = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
-      });
+      const standby = childProcess.spawn(
+        process.execPath,
+        [
+          "-e",
+          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)',
+        ],
+        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+      );
       spawned.push(standby);
       return standby;
     },
@@ -857,7 +894,7 @@ nodeTest("retain, close, abort, and claim deterministically retire a ready stand
         process.execPath,
         [
           "-e",
-          'process.once("disconnect", () => process.exit(0)); process.send?.("ready"); setInterval(() => {}, 1000)',
+          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)',
         ],
         { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
       );
@@ -939,6 +976,95 @@ nodeTest("retain, close, abort, and claim deterministically retire a ready stand
     syncBuiltinESMExports();
   }
 });
+
+nodeTest(
+  "post-ready standby exit or disconnect suppresses late updates for its call",
+  async (t) => {
+    const realFork = childProcess.fork;
+    const spawned: ChildProcess[] = [];
+    const readiness = new Map<ChildProcess, Promise<void>>();
+    const fork = t.mock.method(
+      childProcess,
+      "fork",
+      (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+        if (!args.includes("--standby")) {
+          return realFork(entry, args, options);
+        }
+        const standby = childProcess.spawn(
+          process.execPath,
+          [
+            "-e",
+            'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)',
+          ],
+          { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+        );
+        spawned.push(standby);
+        readiness.set(
+          standby,
+          new Promise<void>((resolve) => {
+            standby.once("message", (message: unknown) => {
+              if (message === "ready") {
+                resolve();
+              }
+            });
+          }),
+        );
+        return standby;
+      },
+    );
+    syncBuiltinESMExports();
+    const runners = new RunnerStandby();
+    const waitReady = async (standby: ChildProcess) => {
+      await readiness.get(standby);
+    };
+    const waitExited = async (standby: ChildProcess) => {
+      assert.ok(standby.pid !== undefined);
+      if (standby.exitCode === null && standby.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          standby.once("exit", () => resolve());
+        });
+      }
+      assert.ok(dead(standby.pid));
+    };
+    try {
+      runners.update(0, "warm-call", undefined);
+      const exited = spawned[0];
+      assert.ok(exited?.pid !== undefined);
+      await waitReady(exited);
+      exited.kill("SIGKILL");
+      await waitExited(exited);
+      assert.equal(runners.active, false);
+      const afterExit = spawned.length;
+      runners.update(0, "warm-call", undefined);
+      runners.update(0, "", undefined);
+      assert.equal(spawned.length, afterExit);
+      assert.equal(runners.active, false);
+
+      runners.update(1, "", undefined);
+      const disconnected = spawned[afterExit];
+      assert.ok(disconnected?.pid !== undefined);
+      await waitReady(disconnected);
+      disconnected.disconnect();
+      await waitExited(disconnected);
+      assert.equal(runners.active, false);
+      const afterDisconnect = spawned.length;
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "", undefined);
+      assert.equal(spawned.length, afterDisconnect);
+      assert.equal(runners.active, false);
+    } finally {
+      runners.close();
+      for (const child of spawned) {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+      fork.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
 nodeTest(
   "spawnActor surfaces foreground publication failure without killing the spawned runner",
