@@ -407,6 +407,9 @@ for (const cmd of [
   "git status && git diff --stat",
   "npm test",
   "NODE_ENV=test npm run lint 2>&1",
+  "pnpm --filter app test",
+  "yarn --cwd app run lint",
+  "bun run build",
 ]) {
   assert.equal(await gate.isHighImpactBash(cmd), false, "fast-path high-impact: " + cmd);
   assert.equal(await gate.hasProtectionBypassFlag(cmd), false, "fast-path bypass: " + cmd);

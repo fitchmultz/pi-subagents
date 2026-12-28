@@ -271,15 +271,9 @@ export class ObserverTranscript extends Container {
     }
     this.paused = false;
     const active = activeClient(client);
-    const previousRecords = this.syncedRecords;
-    const previousLive = this.syncedLive;
     this.revision = "";
-    this.syncedRecords = 0;
-    this.syncedLive = "";
     this.client = active;
     this.observe(active);
-    this.syncedRecords = previousRecords;
-    this.syncedLive = previousLive;
     // Match sync(): fill earlier history from the overlap back, without gaps.
     for (const card of this.mounted.toReversed()) {
       const entry = this.journal.native.byId.get(card.id);
@@ -584,7 +578,7 @@ export class ObserverTranscript extends Container {
     return (
       position && {
         id: position.id,
-        offset: Math.min(line - position.start, Math.max(0, position.end - position.start - 1)),
+        offset: line - position.start,
       }
     );
   }

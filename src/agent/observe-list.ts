@@ -792,6 +792,8 @@ export class RosterList extends ScrollView {
       this.pendingRevealId = undefined;
       this.applyReveal(id, viewportHeight);
     }
+    this.selectedWasVisible =
+      this.lastSelected !== undefined && this.isRangeVisible(this.rowRanges.get(this.lastSelected));
   }
 
   reveal(id: string): void {

@@ -329,6 +329,13 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
   });
 
   nodeIt("unwraps package runners and process trampolines for both gates", async () => {
+    for (const prefix of ["pnpm exec --shell-mode --filter app", "pnpm dlx -c --package foo"]) {
+      const publish = `${prefix} "npm publish"`;
+      assert.equal(await isHighImpactBash(publish), true, publish);
+      assert.equal(await hasProtectionBypassFlag(publish), false, publish);
+      const bypass = `${prefix} -C app -- "git push --no-verify"`;
+      assert.equal(await hasProtectionBypassFlag(bypass), true, bypass);
+    }
     for (const cmd of [
       "pnpm exec git push --no-verify",
       "pnpm exec -- git push origin main",

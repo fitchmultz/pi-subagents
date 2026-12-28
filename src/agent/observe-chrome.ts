@@ -266,21 +266,21 @@ class MetadataLine implements Component {
   }
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width));
+    const separatorWidth = visibleWidth(this.separator);
+    let remaining = safeWidth;
     let line = "";
-    for (let count = this.segments.length; count > 0; count -= 1) {
-      const candidate = this.segments.slice(0, count).map((segment) => segment.text);
-      const joined = candidate.join(this.separator);
-      if (visibleWidth(joined) <= safeWidth) {
-        line = joined;
+    for (const segment of this.segments) {
+      const required = segment.width + (line === "" ? 0 : separatorWidth);
+      if (required > remaining) {
+        if (line === "" && segment.truncatable) {
+          return [truncateToWidth(segment.text, safeWidth, "…", true)];
+        }
         break;
       }
-      const first = this.segments[0];
-      if (count === 1 && first?.truncatable === true) {
-        line = truncateToWidth(first.text, safeWidth, "…");
-        break;
-      }
+      line += (line === "" ? "" : this.separator) + segment.text;
+      remaining -= required;
     }
-    return [line + " ".repeat(Math.max(0, safeWidth - visibleWidth(line)))];
+    return [line + " ".repeat(remaining)];
   }
 }
 

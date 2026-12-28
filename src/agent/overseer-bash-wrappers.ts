@@ -22,7 +22,7 @@ type WrapperStep =
   | { readonly kind: "split_next" }
   | { readonly kind: "call_inline"; readonly payload: string }
   | { readonly kind: "call_next" }
-  | { readonly kind: "shell_tail" }
+  | { readonly kind: "shell_mode" }
   | { readonly kind: "advance"; readonly count: number }
   | { readonly kind: "stop" };
 
@@ -36,8 +36,8 @@ export type SplitEnvString = (raw: string) => Promise<readonly string[]>;
 export const SHELL_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 export const MAX_SHELL_NESTING = 3;
 
-export function isCommandWrapper(cmd: string): boolean {
-  return COMMAND_WRAPPERS.has(cmd) || PACKAGE_RUNNERS.has(cmd);
+export function isCommandWrapper(tokens: readonly string[]): boolean {
+  return wrapperInvocation(tokens) !== undefined;
 }
 
 const SHELL_LONG_VALUE_FLAGS = new Set(["--rcfile", "--init-file"]);
@@ -308,7 +308,7 @@ function classifyLongWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
     return { kind: "end_options" };
   }
   if (spec.shellLong !== undefined && arg === spec.shellLong) {
-    return { kind: "shell_tail" };
+    return { kind: "shell_mode" };
   }
   if (spec.callLongFlags !== undefined) {
     if (spec.callLongFlags.has(arg)) {
@@ -340,7 +340,7 @@ function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
       return { kind: "non_exec" };
     }
     if (spec.shellShort === ch) {
-      return { kind: "shell_tail" };
+      return { kind: "shell_mode" };
     }
     if (spec.callShort === ch) {
       return j < arg.length - 1
@@ -447,6 +447,7 @@ function positionalWrapperTokens(
 
 function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
   let index = 0;
+  let shellMode = false;
   while (index < args.length) {
     const step = classifyWrapperOption(args[index] ?? "", spec);
     if (step.kind === "stop") {
@@ -469,14 +470,17 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
     if (step.kind === "call_next") {
       return { tokens: shellRunnerTokens(args[index + 1]) };
     }
-    if (step.kind === "shell_tail") {
-      const rest = args.slice(index + 1);
-      const script = (rest[0] === "--" ? rest.slice(1) : rest).join(" ");
-      return { tokens: shellRunnerTokens(script) };
+    if (step.kind === "shell_mode") {
+      shellMode = true;
+      index += 1;
+      continue;
     }
     return { index, step };
   }
   const rest = args.slice(index + (spec.positionalBeforeCommand ?? 0));
+  if (shellMode) {
+    return { tokens: shellRunnerTokens(rest.join(" ")) };
+  }
   return { tokens: positionalWrapperTokens(spec, rest) ?? rest };
 }
 

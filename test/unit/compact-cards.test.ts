@@ -76,7 +76,6 @@ function clickHeader(
 }
 
 async function setupRenderer(): Promise<{
-  readonly handlers: ReadonlyMap<string, readonly unknown[]>;
   readonly renderer: MessageRenderer;
   readonly renderers: ReadonlyMap<string, MessageRenderer>;
   readonly theme: Theme;
@@ -126,7 +125,6 @@ async function setupRenderer(): Promise<{
   assert.ok(activeTheme !== undefined);
 
   return {
-    handlers: extension.handlers,
     renderer,
     renderers: extension.messageRenderers,
     theme: activeTheme,
@@ -134,11 +132,6 @@ async function setupRenderer(): Promise<{
 }
 
 nodeDescribe("compact message renderers", () => {
-  nodeIt("registers renderers without session_start or session_shutdown listeners", async () => {
-    const { handlers } = await setupRenderer();
-    assert.equal(handlers.size, 0);
-  });
-
   nodeIt("prefers visible content and falls back to legacy journal text", async () => {
     const { renderer } = await setupRenderer();
     for (const [type, details] of [

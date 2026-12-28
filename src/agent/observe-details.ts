@@ -138,16 +138,14 @@ class KeyValueLine {
   }
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width));
-    const label = truncateToWidth(this.label, Math.max(1, safeWidth - 1), "…");
-    const labelWidth = Math.min(visibleWidth(label), Math.max(0, safeWidth - 1));
-    const valueWidth = Math.max(1, safeWidth - labelWidth);
-    const wrapped = this.value.render(valueWidth).map((line) => line.replace(/ +$/u, ""));
+    const label = truncateToWidth(this.label, safeWidth - 1, "…");
+    const labelWidth = visibleWidth(label);
+    const wrapped = this.value.render(safeWidth - labelWidth);
     const lines = wrapped.length > 0 ? wrapped : [""];
     const prefix = " ".repeat(labelWidth);
-    return lines.map((line, index) => {
-      const rendered = index === 0 ? `${label}${line}` : `${prefix}${line}`;
-      return rendered + " ".repeat(Math.max(0, safeWidth - visibleWidth(rendered)));
-    });
+    return lines.map((line, index) =>
+      truncateToWidth((index === 0 ? label : prefix) + line, safeWidth, "…", true),
+    );
   }
 }
 

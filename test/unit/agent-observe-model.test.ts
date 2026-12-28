@@ -895,6 +895,41 @@ nodeTest("RosterList keeps the selected row revealed across 58 -> 94 -> 150 -> 5
   }
 });
 
+nodeTest("RosterList keeps newly revealed rows visible on viewport shrink", () => {
+  const rows = Array.from({ length: 20 }, (_, index) =>
+    row(`run-${index}`, "running", { name: `worker-${index}` }),
+  );
+  const { roster, baseState } = makeRoster(rows, "run-10");
+  for (const index of [10, 19]) {
+    roster.update({
+      ...baseState,
+      selected: `run-${index}`,
+      breakpoint: "narrow",
+      zoomed: false,
+      bodyHeight: 8,
+    });
+    const lines = roster.render(58);
+    for (const height of [8, 4]) {
+      roster.updateLayout(lines.length, height, () => undefined);
+      const visible = lines.slice(roster.scrollTop, roster.scrollTop + height);
+      assert.ok(visible.some((line) => line.includes("◉") && line.includes(`worker-${index}`)));
+    }
+  }
+});
+
+nodeTest("DetailsDrawer fits labels and wide values into one column", () => {
+  const drawer = new DetailsDrawer({ theme: plainTheme });
+  drawer.update(
+    { launch: { ...usageLaunch("/tmp/session.jsonl"), cwd: "/界" }, row: row("r1", "running") },
+    now,
+  );
+  const lines = drawer.render(1);
+  assert.ok(lines.some((line) => line === "/"));
+  for (const line of lines) {
+    assert.ok(tui.visibleWidth(line) <= 1, line);
+  }
+});
+
 nodeTest("DetailsDrawer uses singular and plural units for turns and compactions", () => {
   const drawer = new DetailsDrawer({ theme: plainTheme });
   const baseLaunch = usageLaunch("/tmp/session.jsonl");

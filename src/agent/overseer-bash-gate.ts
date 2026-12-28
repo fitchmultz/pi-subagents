@@ -676,7 +676,8 @@ function consumeSimpleOutputRedirect(source: string, start: number): number | un
   return readSimpleWord(source, i)?.next;
 }
 
-function isSafeCommandHead(rawCmd: string | undefined): rawCmd is string {
+function isSafeSimpleCommand(tokens: readonly string[]): boolean {
+  const rawCmd = tokens[0];
   if (
     rawCmd === undefined ||
     rawCmd === "" ||
@@ -686,7 +687,13 @@ function isSafeCommandHead(rawCmd: string | undefined): rawCmd is string {
     return false;
   }
   const cmd = path.posix.basename(rawCmd);
-  return !SHELL_COMMANDS.has(cmd) && cmd !== "eval" && !isCommandWrapper(cmd);
+  // Both gates parse wrappers and high-impact commands, including all protection overrides.
+  return (
+    !SHELL_COMMANDS.has(cmd) &&
+    cmd !== "eval" &&
+    !isCommandWrapper(tokens) &&
+    !matchHighImpactCommand(cmd, tokens)
+  );
 }
 
 function finalizeSimpleSegment(tokens: readonly SimpleToken[]): readonly string[] | undefined {
@@ -794,22 +801,13 @@ export function parseSimpleCommands(command: string): readonly (readonly string[
   return !expectNext && segments.length > 0 ? segments : undefined;
 }
 
-function canFastPathSafe(command: string, matcher: CommandMatcher): boolean {
+function canFastPathSafe(command: string): boolean {
   const commands = parseSimpleCommands(command);
-  if (commands === undefined) {
-    return false;
-  }
-  for (const cmdTokens of commands) {
-    const rawCmd = cmdTokens[0];
-    if (!isSafeCommandHead(rawCmd) || matcher(path.posix.basename(rawCmd), cmdTokens)) {
-      return false;
-    }
-  }
-  return true;
+  return commands !== undefined && commands.every(isSafeSimpleCommand);
 }
 
 export async function isHighImpactBash(command: string): Promise<boolean> {
-  if (command.trim() === "" || canFastPathSafe(command, matchHighImpactCommand)) {
+  if (command.trim() === "" || canFastPathSafe(command)) {
     return false;
   }
   return await scanBash(await loadShSyntax(), command, {
@@ -825,7 +823,7 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
  * cannot be parsed as Bash.
  */
 export async function hasProtectionBypassFlag(command: string): Promise<boolean> {
-  if (command.trim() === "" || canFastPathSafe(command, matchProtectionBypassCommand)) {
+  if (command.trim() === "" || canFastPathSafe(command)) {
     return false;
   }
   return await scanBash(await loadShSyntax(), command, {
