@@ -689,7 +689,7 @@ nodeTest("idle standby expires after the readiness budget without session events
   syncBuiltinESMExports();
   const runners = new RunnerStandby();
   try {
-    runners.update(0, "idle", undefined);
+    runners.update(0, "", undefined);
     const idle = spawned[0];
     assert.ok(idle?.pid !== undefined);
     await until(() => ready.has(idle), "idle standby ready");
@@ -699,6 +699,9 @@ nodeTest("idle standby expires after the readiness budget without session events
       "idle standby process expired",
     );
     assert.ok(dead(idle.pid));
+    assert.equal(runners.active, false);
+    runners.update(0, "final-id", undefined);
+    assert.equal(spawned.length, 1);
     assert.equal(runners.active, false);
   } finally {
     runners.close();
