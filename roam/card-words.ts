@@ -63,7 +63,6 @@ type Presentation = {
   forked: boolean;
   readOnly: boolean;
   model: string | undefined;
-  text: string | undefined;
   decision: string | undefined;
   checkpoint: boolean;
   prompt: boolean;
@@ -88,7 +87,7 @@ export function presentation(call: ItemCall): Presentation {
       ? "delegate"
       : (string(kept("action")) ?? string(args.action) ?? "");
   const label =
-    displayName(kept("label")) ?? displayName(kept("targetLabel")) ?? fallbackName(call.name, args);
+    string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, args);
   const conversation = kept("conversation");
   const status = kept("awaitingReview") === true ? "review" : string(kept("status"));
   const count = kept(intercom ? "count" : "total");
@@ -100,7 +99,6 @@ export function presentation(call: ItemCall): Presentation {
     conversation: isConversationKey(conversation) ? conversation : undefined,
     count: typeof count === "number" ? count : undefined,
     ...metadata(kept, args),
-    text: string(kept("text")),
     decision: string(kept("decision")) ?? status,
     checkpoint: args.checkpointId !== undefined,
     prompt: typeof args.prompt === "string",
@@ -135,7 +133,13 @@ export function words(call: ItemCall, running = false): Label {
         if (decision === "queued") {
           return messages.message("queue", name, live);
         }
-        if (decision === "approved" || (decision === undefined && checkpoint && !prompt)) {
+        // Direct labels get no details. With whole arguments, resume → decide
+        // rejects stale fences and undelivered signals, so done without a prompt
+        // proves approval. A cut argument preview might have lost the prompt.
+        if (
+          decision === "approved" ||
+          (decision === undefined && checkpoint && !prompt && call.args.kind === "object")
+        ) {
           return messages.message("approve", name, live);
         }
         if (decision === "steered" || decision === "corrected" || (checkpoint && prompt)) {

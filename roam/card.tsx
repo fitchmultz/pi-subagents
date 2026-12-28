@@ -101,11 +101,49 @@ function DelegationCard({ call }: { call: ItemCall }) {
   );
 }
 
+function answerText(value: unknown) {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "text" in value &&
+    typeof value.text === "string"
+  ) {
+    return value.text;
+  }
+  return;
+}
+
+function outputPreview(output: string): string | undefined {
+  let text = output.trim();
+  if (text.startsWith("{") || text.startsWith("[")) {
+    try {
+      text = answerText(JSON.parse(text))?.trim() ?? "";
+    } catch {
+      // A cut or still-streaming result is not a human answer.
+      return;
+    }
+  }
+  if (text === "") {
+    return;
+  }
+  const prefix = Array.from(text.slice(0, 1024)).slice(0, 512).join("").toWellFormed();
+  return prefix.length < text.length ? `${prefix}…` : prefix;
+}
+
+function answer(call: ItemCall) {
+  const { details, output } = call;
+  const text = answerText(details);
+  if (text !== undefined || output === undefined || call.status !== "done") {
+    return text;
+  }
+  const { action } = presentation(call);
+  return action === "inspect" || action === "last" ? outputPreview(output) : undefined;
+}
+
 function Detail({ call }: { call: ItemCall }) {
   const { t } = useMessages(messages);
-  const { text } = presentation(call);
   const result = description(call);
-  const body = text ?? (result === undefined ? undefined : t.render(result));
+  const body = answer(call) ?? (result === undefined ? undefined : t.render(result));
   return body === undefined || body === "" ? null : <div className={styles.copy}>{body}</div>;
 }
 
