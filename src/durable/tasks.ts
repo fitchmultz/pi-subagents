@@ -227,15 +227,21 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
+            const key = `before:${earlier.operationId}`;
             await child.admit(tx, {
               type: "input",
               content: earlier.content,
               requestId: `${NAME}:send:${earlier.operationId}`,
+              notify: { taskId: runtime.taskId, key },
               whenBusy: "followUp",
               onAbort: "keep",
             });
             queue.splice(index, 1);
-            return { status: "running", checkpoint: { phase: "dispatch" } };
+            return {
+              status: "sleeping",
+              checkpoint: { phase: "dispatch" },
+              signals: [p.SubmissionSettled.key(key), stop.key("stop")],
+            };
           }
           const messages = pending(group, input.runId);
           const steers = input.message

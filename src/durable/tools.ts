@@ -343,15 +343,16 @@ async function routeChild(
   args?: Control,
 ) {
   const queue = group.pendingMessages[run.runId];
-  const draining = args === undefined && (queue?.length ?? 0) > 0;
+  const draining = (queue?.length ?? 0) > 0;
+  const changes = args !== undefined && changesSettings(args);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  if (!active(run) || (run.status === "running" && !draining && live === undefined)) {
+  if (!active(run) || (run.status === "running" && (!draining || changes) && live === undefined)) {
     return restart(engine, tx, group, run, taskId, content, args);
   }
   if (run.status === "stopping") {
     throw new Error("Run is stopping");
   }
-  if (args !== undefined && changesSettings(args)) {
+  if (changes) {
     throw new Error("Only settled runs can change settings");
   }
   if (draining || !isPrimaryActive(live, run.submissionId)) {

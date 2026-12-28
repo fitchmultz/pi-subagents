@@ -6,6 +6,7 @@ import { test as nodeTest } from "node:test";
 import { compile, type Schema } from "@earendil-works/pi-schema";
 import {
   createSubagentsDurableExtension,
+  loadSubagentsDurableExtension,
   negotiateSubagentsComposition,
   SUBAGENTS_PEER_PROTOCOL,
   validateSubagentsPeerCapabilities,
@@ -26,6 +27,11 @@ import {
 import { array, json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
 
 const protocol = SUBAGENTS_PEER_PROTOCOL;
+nodeTest("Roam cannot load a standalone Durable instance", async () => {
+  await assert.rejects(async () => {
+    await invoke(loadSubagentsDurableExtension, { host: "roam" });
+  }, /inject.*worker/i);
+});
 nodeTest("Durable stays host-injected and separate from the Node Intercom client", () => {
   const dist = resolve(import.meta.dirname, "../../dist");
   const folder = resolve(dist, "durable");
@@ -741,17 +747,31 @@ nodeTest(
     await send("before two", 3);
     await h.step(numberValue(run.reporterId));
     h.settle(numberValue(h.admissions.at(0)?.id), "finished");
-    const next = await h.runs("continue", 1, { prompt: "next" }, 4);
+    const next = await h.runs("continue", 1, { prompt: "next", readOnly: true }, 4);
     const reporter = numberValue(next.reporterId);
     await send("after", 5);
-    for (const message of ["before one", "before two"]) {
-      await h.step(reporter);
-      const draft = h.admissions.at(-1)?.draft;
-      assert.ok(draft);
+    const hooks = h.hook("pi.generation");
+    const yieldReview = () => invoke(hooks?.onYield, { content: [] }, h.api(42, to), {});
+    const roundReview = () => invoke(hooks?.afterTools, 1, [], h.api(42, to), {});
+    for (const [index, message] of ["before one", "before two"].entries()) {
+      const waiting = await h.step(reporter);
+      const key = `before:${index + 2}`;
+      assert.equal(waiting.status, "sleeping");
+      assert.deepEqual(
+        records(waiting.signals).map((item) => item.key),
+        [key, "stop"],
+      );
+      assert.equal(h.admissions.length, index + 2);
+      const earlier = h.admissions.at(-1);
+      assert.ok(earlier);
+      const { draft } = earlier;
       assert.equal(draft.content, `Intercom from 1: ${message}`);
       assert.equal(draft.onAbort, "keep");
       assert.equal(draft.whenBusy, "followUp");
-      assert.equal(draft.notify, undefined);
+      assert.deepEqual(draft.notify, { taskId: reporter, key });
+      assert.equal(await yieldReview(), undefined);
+      assert.equal(await roundReview(), undefined);
+      h.settle(earlier.id, "earlier answer");
     }
     await h.step(reporter);
     const prompt = h.admissions.at(-1)?.draft;
@@ -760,39 +780,45 @@ nodeTest(
     assert.equal(prompt.onAbort, "withdraw");
     assert.equal(prompt.whenBusy, "followUp");
     assert.deepEqual(prompt.notify, { taskId: reporter, key: "settled" });
-    const hooks = h.hook("pi.generation");
-    const yieldReview = () => invoke(hooks?.onYield, { content: [] }, h.api(42, to), {});
-    const roundReview = () => invoke(hooks?.afterTools, 1, [], h.api(42, to), {});
-    assert.equal(await yieldReview(), undefined);
-    assert.equal(await roundReview(), undefined);
     assert.deepEqual(reviews, []);
-    assert.equal((await h.step(reporter)).status, "sleeping");
-    assert.equal((await send("after flush", 6)).status, "queued");
-    assert.equal((await h.runs("continue", 4, { prompt: "correction" }, 7)).status, "queued");
-    assert.equal(h.admissions.length, 4);
-    const primary = h.admissions.find((item) => item.draft.notify?.taskId === reporter);
-    assert.ok(primary);
-    h.doc(h.live, to).run = { inputs: [primary.id] };
     assert.notEqual(await yieldReview(), undefined);
     assert.notEqual(await roundReview(), undefined);
     assert.deepEqual(reviews, [4, 4]);
+    assert.equal((await h.step(reporter)).status, "sleeping");
+    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
     await h.runs("continue", 4, { prompt: "now active" }, 8);
     assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
-    h.settle(primary.id, "answered");
-    await h.step(reporter);
-    const settled = await h.runs("inspect", 4);
-    const successor = await h.runs("inspect", numberValue(settled.successor));
-    const followup = numberValue(successor.reporterId);
-    await h.step(followup);
-    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
-    assert.deepEqual(h.admissions.at(-1)?.draft.notify, { taskId: followup, key: "settled" });
-    await h.step(followup);
-    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after flush");
-    await h.step(followup);
-    assert.equal(h.admissions.at(-1)?.draft.content, "correction");
-    assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
   },
 );
+
+nodeTest("a queued correction cannot bypass messages while the reporter catches up", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "first" }, 4);
+  const send = (message: string, id: number) =>
+    h.call("intercom", { action: "send", to: run.conversationId, message }, id);
+  const reporter = numberValue(run.reporterId);
+  await send("after", 5);
+  await h.step(reporter);
+  const primary = h.admissions.at(0);
+  assert.ok(primary);
+  assert.equal((await send("after flush", 6)).status, "queued");
+  assert.equal((await h.runs("continue", 4, { prompt: "correction" }, 7)).status, "queued");
+  assert.equal(h.admissions.length, 1);
+  h.settle(primary.id, "answered");
+  assert.equal((await h.step(reporter)).status, "sleeping");
+  await h.step(reporter);
+  const settled = await h.runs("inspect", 4);
+  const successor = await h.runs("inspect", numberValue(settled.successor));
+  const followup = numberValue(successor.reporterId);
+  await h.step(followup);
+  assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
+  assert.deepEqual(h.admissions.at(-1)?.draft.notify, { taskId: followup, key: "settled" });
+  await h.step(followup);
+  assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after flush");
+  await h.step(followup);
+  assert.equal(h.admissions.at(-1)?.draft.content, "correction");
+  assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
+});
 
 nodeTest("Intercom arriving during a flush queues behind earlier sends", async () => {
   const h = memory();
