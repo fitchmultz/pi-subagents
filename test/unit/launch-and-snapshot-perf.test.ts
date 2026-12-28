@@ -241,7 +241,7 @@ export default function fixture(pi) {
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
     // Direct tool calls leave the owner idle. Record completions without starting
-    // a new assistant turn that would retire the other calls' standby workers.
+    // a new assistant turn that would retire any unclaimed standby worker.
     const sendMessage = native.pi.sendMessage.bind(native.pi);
     t.mock.method(
       native.pi,
@@ -753,6 +753,65 @@ nodeTest("expired standby call ID does not fork again on late updates", async (t
     assert.equal(spawned.length, 1);
     assert.equal(runners.active, false);
   } finally {
+    runners.close();
+    for (const child of spawned) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest("expired standby calls remain suppressed across later calls", async (t) => {
+  const realFork = childProcess.fork;
+  const spawned: ChildProcess[] = [];
+  const fork = t.mock.method(
+    childProcess,
+    "fork",
+    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+      if (!args.includes("--standby")) {
+        return realFork(entry, args, options);
+      }
+      const standby = childProcess.spawn(
+        process.execPath,
+        ["-e", 'process.send?.("ready"); setInterval(() => {}, 1000)'],
+        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+      );
+      spawned.push(standby);
+      return standby;
+    },
+  );
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runners = new RunnerStandby();
+  const expire = async (index: number, id: string) => {
+    const before = spawned.length;
+    runners.update(index, id, undefined);
+    const standby = spawned[before];
+    assert.ok(standby?.pid !== undefined);
+    await new Promise<void>((resolve) => {
+      standby.once("message", () => resolve());
+    });
+    t.mock.timers.tick(10_000);
+    if (standby.exitCode === null && standby.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        standby.once("exit", () => resolve());
+      });
+    }
+    assert.ok(dead(standby.pid));
+    assert.equal(runners.active, false);
+  };
+  try {
+    await expire(0, "call-a");
+    await expire(1, "call-b");
+    const forked = spawned.length;
+    runners.update(0, "call-a", undefined);
+    assert.equal(spawned.length, forked);
+    assert.equal(runners.active, false);
+  } finally {
+    t.mock.timers.reset();
     runners.close();
     for (const child of spawned) {
       if (child.exitCode === null && child.signalCode === null) {

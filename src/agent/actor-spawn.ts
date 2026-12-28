@@ -147,7 +147,7 @@ const STANDBY_MAX_UNCLAIMED_MS = 60_000;
 /** One unclaimed lookahead process per main; it serves at most one tool invocation. */
 export class RunnerStandby {
   private slot: Standby | undefined;
-  private expired: { index: number; id: string } | undefined;
+  private readonly expired = new Map<number, string>();
 
   get active(): boolean {
     return this.slot !== undefined;
@@ -174,16 +174,17 @@ export class RunnerStandby {
     if (id === undefined || signal?.aborted === true) {
       return;
     }
-    if (this.expired?.index === index) {
-      if (this.expired.id === "") {
-        this.expired.id = id;
+    const expiredId = this.expired.get(index);
+    if (expiredId !== undefined) {
+      if (expiredId === "") {
+        this.expired.set(index, id);
         return;
       }
-      if (this.expired.id === id) {
+      if (id === "" || expiredId === id) {
         return;
       }
+      this.expired.delete(index);
     }
-    this.expired = undefined;
     this.warm(index, id, signal);
   }
 
@@ -247,7 +248,7 @@ export class RunnerStandby {
       child.once("message", onMessage);
       const expire = () => {
         if (slot.state === "warming" || slot.state === "ready") {
-          this.expired = { index: slot.index, id: slot.id };
+          this.expired.set(slot.index, slot.id);
           discard();
         }
       };
@@ -370,7 +371,7 @@ export class RunnerStandby {
   }
 
   close(): void {
-    this.expired = undefined;
+    this.expired.clear();
     this.slot?.discard();
   }
 }
