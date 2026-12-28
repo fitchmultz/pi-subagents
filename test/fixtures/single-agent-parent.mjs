@@ -3107,6 +3107,127 @@ try {
         assert.equal(effects(), before, "native validation rejects retired input before effects");
       }
     }
+  } else if (phase === "park-idle-siblings") {
+    const model = "single-agent-fixture/literal-model";
+    const launch = async (/** @type {string} */ name) => {
+      const receipt = await call("delegate", { prompt: `HOLD:${name}`, model }, `park-${name}`);
+      assert.equal(receipt.isError, false, JSON.stringify(receipt));
+      const id = runDetails(receipt).id;
+      return { id, dir: runDir(id) };
+    };
+    const older = await launch("older");
+    const newer = await launch("newer");
+    const ownerBase = fs.realpathSync(path.dirname(older.dir));
+    const lastIdle = path.join(
+      agentDir,
+      "sessions",
+      ".agent-idle",
+      `${createHash("sha256").update(ownerBase).digest("hex").slice(0, 16)}.json`,
+    );
+    const lastIdleToken = () => {
+      try {
+        return readValidated(ReadySchema, lastIdle).token;
+      } catch {
+        return;
+      }
+    };
+    const alive = (/** @type {number} */ pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const complete = async (/** @type {string} */ name, /** @type {number} */ count) => {
+      faux.setResponses([fauxAssistantMessage("PARENT_LITERAL_FINISHED")]);
+      fs.writeFileSync(path.join(root, `release-${name}`), "release");
+      await until(() => notices().length === count, `${name} sibling completion publishes`);
+      await session.waitForIdle();
+    };
+    await until(
+      () =>
+        requests().some((request) => request.prompt === "HOLD:older") &&
+        requests().some((request) => request.prompt === "HOLD:newer"),
+      "both sibling providers start in separate actor processes",
+    );
+    const olderPid = requestFor("HOLD:older").pid;
+    const newerPid = requestFor("HOLD:newer").pid;
+    const olderToken = readActorIdentity(older.dir).token;
+    const newerToken = readActorIdentity(newer.dir).token;
+    assert.notEqual(olderPid, newerPid);
+    assert.equal(fs.existsSync(lastIdle), false, "active siblings write no last-idle marker");
+    await complete("older", 1);
+    if (typeof sdk.writeWorkingSession !== "function") {
+      await complete("newer", 2);
+      assert.equal(
+        alive(olderPid) && alive(newerPid),
+        true,
+        "official Pi keeps both siblings resident",
+      );
+      assert.equal(fs.existsSync(lastIdle), false);
+      assert.equal(
+        [older.dir, newer.dir].some((directory) =>
+          ["parked.json", "park-failed.json"].some((name) =>
+            fs.existsSync(path.join(directory, name)),
+          ),
+        ),
+        false,
+      );
+    } else {
+      await until(
+        () => lastIdleToken() === olderToken,
+        "older final-idle transition publishes the newest-idle hint",
+      );
+      assert.equal(alive(newerPid), true, "active sibling is neither parked nor displaced");
+      assert.equal(fs.existsSync(path.join(newer.dir, "result.json")), false);
+      await complete("newer", 2);
+      await until(
+        () => lastIdleToken() === newerToken,
+        "newer final-idle transition becomes the newest idle sibling",
+      );
+      const olderParked = path.join(older.dir, "parked.json");
+      await until(
+        () => fs.existsSync(olderParked) && !alive(olderPid),
+        "displaced older sibling parks and exits",
+      );
+      assert.equal(alive(newerPid), true, "newest sibling remains warm");
+      assert.equal(fs.existsSync(path.join(newer.dir, "parked.json")), false);
+      const resumed = await call(
+        "agent_runs",
+        { action: "continue", id: older.id, prompt: "PARK_OLDER_SECOND" },
+        "park-sibling-continue",
+      );
+      assert.equal(resumed.isError, false, JSON.stringify(resumed));
+      faux.setResponses([fauxAssistantMessage("PARENT_LITERAL_FINISHED")]);
+      const nextId = runDetails(resumed).id;
+      await until(() => {
+        try {
+          return (
+            readValidated(ResultSchema, path.join(runDir(nextId), "result.json")).status ===
+            "completed"
+          );
+        } catch {
+          return false;
+        }
+      }, "restored older sibling completes its continuation");
+      const second = requestFor("PARK_OLDER_SECOND");
+      assert.notEqual(second.pid, olderPid, "parked sibling restores a new process");
+      assert.match(JSON.stringify(second.context), /CHILD_LITERAL_RESULT:HOLD:older/);
+      assert.equal(fs.existsSync(olderParked), false, "restoration adopts its parked authority");
+      const resumedToken = readActorIdentity(older.dir).token;
+      await until(
+        () => lastIdleToken() === resumedToken,
+        "continued sibling becomes the newest idle child",
+      );
+      const newerParked = path.join(newer.dir, "parked.json");
+      await until(
+        () => fs.existsSync(newerParked) && !alive(newerPid),
+        "previous newest sibling parks when displaced",
+      );
+      assert.equal(alive(second.pid), true);
+      assert.equal(fs.existsSync(olderParked), false);
+    }
   } else if (phase.startsWith("park")) {
     const model = "single-agent-fixture/literal-model";
     const childCwd = path.join(root, "parked-child-worktree");

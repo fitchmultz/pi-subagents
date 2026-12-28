@@ -1,15 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import {
-  attachChildProcessLifecycle,
-  isChildTreeAlive,
-} from "../src/shared/post-exit-stdio-guard.ts";
 import { resolveFork, sanitizedEnv } from "./fork-host.mjs";
 
 const DEFAULT_TIMEOUT_MS = { unit: 300_000, integration: 1_200_000 };
@@ -148,48 +142,60 @@ async function runSuite(args, hostEnv, timeoutMs) {
   delete env.PI_CODING_AGENT_DIR;
   /** @type {NodeJS.Signals | undefined} */
   let interrupted;
-  /** @type {ReturnType<typeof attachChildProcessLifecycle>} */
-  let lifecycle;
+  let stopping = false;
+  let suiteExited = false;
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let supervisor;
+  const terminate = () => {
+    if (suiteExited) {
+      return;
+    }
+    stopping = true;
+    if (supervisor?.connected === true) {
+      supervisor.send({ action: "terminate" }, (error) => {
+        if (error !== null) {
+          return;
+        }
+      });
+    }
+  };
   const interrupt = (/** @type {NodeJS.Signals} */ signal) => {
     interrupted ??= signal;
-    lifecycle.terminate();
+    terminate();
   };
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
-  const tempRoot = mkdtempSync(
-    join(process.platform === "android" ? tmpdir() : "/tmp", "pi-subagents-"),
-  );
-  env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
-  env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
-  env.HOME = tempRoot;
+  /** @type {NodeJS.Timeout | undefined} */
   let timeout;
   try {
-    const child = spawn(process.execPath, args, {
-      stdio: "inherit",
+    const script = join(import.meta.dirname, "run-tests-supervisor.mjs");
+    supervisor = spawn(process.execPath, [script, ...args], {
+      stdio: ["inherit", "inherit", "inherit", "ipc"],
       env,
       detached: process.platform !== "win32",
     });
-    lifecycle = attachChildProcessLifecycle(child);
-    timeout = setTimeout(lifecycle.terminate, timeoutMs);
-    await once(child, "close");
-    if (lifecycle.stopping) {
-      // The exit handler already sent SIGKILL to the group. Give the OS one cleanup
-      // window to reap workers, but a zombie under a non-reaping PID 1 may persist.
-      const reaping = AbortSignal.timeout(3000);
-      while (!reaping.aborted && isChildTreeAlive(child)) {
-        await delay(50);
+    /** @param {unknown} message */
+    const receive = (message) => {
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        "action" in message &&
+        message.action === "exited"
+      ) {
+        suiteExited = true;
+        clearTimeout(timeout);
       }
-    }
-    return { status: child.exitCode, signal: child.signalCode, timedOut: lifecycle.stopping };
+    };
+    supervisor.on("message", receive);
+    timeout = setTimeout(terminate, timeoutMs);
+    await once(supervisor, "close");
+    return {
+      status: supervisor.exitCode,
+      signal: supervisor.signalCode,
+      timedOut: stopping,
+    };
   } finally {
     clearTimeout(timeout);
-    try {
-      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    } catch (error) {
-      console.error(
-        `Could not remove ${tempRoot}: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
-      );
-    }
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
     if (interrupted !== undefined) {
