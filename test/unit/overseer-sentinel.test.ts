@@ -74,6 +74,7 @@ import {
   writeLiveOverseerContext,
   readLiveOverseerContext,
 } from "../../src/agent/overseer.ts";
+import { watcherCommand, watcherVerdict } from "../../src/agent/overseer-watcher-evidence.ts";
 import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { json, readJson, record, records } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -116,6 +117,7 @@ nodeIt(
     assert.equal(delta.lineCount, 66_560);
     assert.match(delta.diff, /patch truncated.*64 MiB/);
     assert.match(delta.diffCommand ?? "", /diff --no-ext-diff/u);
+    assert.match(delta.diffCommand ?? "", /--no-textconv/u);
     assert.equal(delta.unreadable, true);
 
     const spawn = t.mock.method(childProcess, "spawn");
@@ -167,6 +169,27 @@ nodeIt(
     assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
   },
 );
+
+nodeIt("watcher evidence accepts absolute launch paths and unbound failure verdicts", () => {
+  assert.equal(watcherCommand("/usr/local/bin/watch-pr 7 --sha HEAD"), true);
+  assert.equal(watcherCommand("/opt/tools/watch-run https://github.com/a/b/actions/runs/1"), true);
+  assert.equal(watcherCommand("echo watch-pr 7"), false);
+  for (const status of ["BLOCKED", "UNKNOWN", "TIMEOUT", "FAILED", "CANCELLED"]) {
+    const verdict = `${status}: detail\nrun: https://github.com/a/b/actions/runs/1\nworkflow: CI (completed/failure)\n`;
+    assert.match(watcherVerdict(verdict) ?? "", new RegExp(`^${status}`, "u"), status);
+    assert.match(
+      watcherVerdict(`${verdict}checks on deadbeef: 0 passed, 1 failed\n`) ?? "",
+      /checks on deadbeef/u,
+      status,
+    );
+  }
+  assert.match(
+    watcherVerdict("BLOCKED: detail\npr: https://github.com/a/b/pull/7\n") ?? "",
+    /^BLOCKED/u,
+  );
+  assert.equal(watcherVerdict("READY\npr: https://github.com/a/b/pull/7\n"), undefined);
+  assert.equal(watcherVerdict("PASSED\nrun: https://github.com/a/b/actions/runs/1\n"), undefined);
+});
 
 function makeModel(provider: string, id: string, reasoning = true): Model<Api> {
   return {
@@ -1579,6 +1602,49 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     await check(next, "new run\n");
     assert.deepEqual(attempts.slice(4), [preferred.id]);
   });
+
+  nodeIt(
+    "keeps the reviewer failure reasons after every candidate is permanently unavailable",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const { base, launch, context, beforeSettle } = await startSentinel(t, repo);
+      const preferred = makeModel("anthropic", "claude-haiku-5-5");
+      const fallback = makeModel("openai", "gpt-6-luna");
+      const attempts: string[] = [];
+      Object.assign(
+        context.modelRegistry,
+        makeStreamRegistry([preferred, fallback], async (model) => {
+          attempts.push(model.id);
+          return model.id === preferred.id
+            ? {
+                ...fakeAssistant("", "error", "Request failed"),
+                diagnostics: [
+                  { type: "error", timestamp: 0, error: { message: "err", code: 401 } },
+                ],
+              }
+            : fakeAssistant("", "error", "invalid_grant: refresh token expired");
+        }),
+      );
+      const check = async (content: string) => {
+        fs.writeFileSync(path.join(repo, "edit.txt"), content);
+        await beforeSettle(settleEvent, context);
+      };
+      await check("first\n");
+      await check("second\n");
+      assert.deepEqual(attempts, [preferred.id, fallback.id]);
+      const checkpoints = readJudgeCheckpoints(base, launch.id);
+      assert.equal(checkpoints.length, 2);
+      for (const checkpoint of checkpoints) {
+        assert.equal(checkpoint.outcome, "unavailable");
+        assert.equal(checkpoint.failed?.length, 2);
+        assert.match(JSON.stringify(checkpoint.failed), /401|unauthorized|Request failed/iu);
+        assert.match(JSON.stringify(checkpoint.failed), /invalid_grant/u);
+      }
+      const unavailable = record(judgeUnavailable(base, launch.id));
+      assert.match(String(unavailable.summary), /invalid_grant/u);
+      assert.doesNotMatch(String(unavailable.summary), /No Overseer reviewer/u);
+    },
+  );
 
   nodeIt("snapshots only mutations in nested calls and background command starts", async (t) => {
     const repo = initGitRepo(t);
@@ -3342,6 +3408,124 @@ nodeIt("a later sibling's PR-base review excludes edits made before it launched"
   assert.doesNotMatch(evidence.diff, /first\.ts|first child's edit/u);
 });
 
+nodeIt("delete and move editor receipts record both verified paths", async (t) => {
+  const repo = initGitRepo(t);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  fs.writeFileSync(path.join(repo, "src", "move.ts"), "move content\n");
+  fs.writeFileSync(path.join(repo, "src", "image.bin"), Buffer.from([0, 255, 1, 2]));
+  git("add", ".");
+  git("commit", "-q", "-m", "fixtures");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-receipts-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const launch = makeLaunch(base, repo, { id: "receipts" });
+  write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+  const trees = new ReviewWorktrees([], new AbortController().signal, { base, launch });
+  await trees.select(repo);
+  fs.rmSync(path.join(repo, "src", "app.ts"));
+  fs.renameSync(path.join(repo, "src", "move.ts"), path.join(repo, "src", "moved.ts"));
+  fs.renameSync(path.join(repo, "src", "image.bin"), path.join(repo, "src", "moved.bin"));
+  await trees.markActiveTouched({
+    type: "tool_result",
+    toolName: "apply_patch",
+    toolCallId: "receipts-1",
+    input: {
+      input:
+        "*** Begin Patch\n*** Delete File: src/app.ts\n*** Update File: src/move.ts\n*** Move to: src/moved.ts\n*** Update File: src/image.bin\n*** Move to: src/moved.bin\n*** End Patch",
+    },
+    content: [],
+    details: {
+      files: [
+        {
+          path: "src/app.ts",
+          operation: "delete",
+          status: "applied",
+          diff: "",
+          diffTruncated: false,
+        },
+        {
+          path: "src/move.ts",
+          moveTo: "src/moved.ts",
+          operation: "move",
+          status: "applied",
+          diff: "",
+          diffTruncated: false,
+        },
+        {
+          path: "src/image.bin",
+          moveTo: "src/moved.bin",
+          operation: "move",
+          status: "applied",
+          diff: "",
+          diffTruncated: false,
+        },
+      ],
+    },
+    isError: false,
+  });
+  const review = await trees.reviewActive(repo);
+  const metadata = record(readJson(path.join(runDirectory(base, launch.id), "review-edits.json")));
+  const files = records(metadata.edits).map((row) => String(row.file));
+  assert.deepEqual(files.sort(), [
+    "src/app.ts",
+    "src/image.bin",
+    "src/move.ts",
+    "src/moved.bin",
+    "src/moved.ts",
+  ]);
+  assert.ok(records(metadata.edits).every((row) => row.tree === review.snapshot.tree));
+});
+
+nodeIt(
+  "background job completion verifies literal output against the launch command",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-bg-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const launch = makeLaunch(base, repo, { id: "background" });
+    write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+    const trees = new ReviewWorktrees([], new AbortController().signal, { base, launch });
+    await trees.select(repo);
+    await trees.beginMutation(
+      {
+        type: "tool_call",
+        toolCallId: "bg-1",
+        toolName: "background_command",
+        input: { action: "start", command: "printf 'literal job\\n' > generated.txt" },
+      },
+      repo,
+    );
+    await trees.markActiveTouched({
+      type: "tool_result",
+      toolName: "background_command",
+      toolCallId: "bg-1",
+      input: { action: "start", command: "printf 'literal job\\n' > generated.txt" },
+      content: [],
+      details: { id: "job-1", status: "running", outputTail: "" },
+      isError: false,
+    });
+    fs.writeFileSync(path.join(repo, "generated.txt"), "literal job\n");
+    await trees.markActiveTouched({
+      type: "tool_result",
+      toolName: "background_command",
+      toolCallId: "bg-status",
+      input: { action: "status", id: "job-1" },
+      content: [],
+      details: { id: "job-1", status: "succeeded", finishedAt: new Date().toISOString() },
+      isError: false,
+    });
+    const review = await trees.reviewActive(repo);
+    const metadata = record(
+      readJson(path.join(runDirectory(base, launch.id), "review-edits.json")),
+    );
+    const edits = records(metadata.edits);
+    assert.equal(edits.length, 1);
+    const [row] = edits;
+    assert.ok(row);
+    assert.equal(row.file, "generated.txt");
+    assert.equal(row.tree, review.snapshot.tree);
+  },
+);
+
 nodeIt(
   "rebuilds corrupt edit metadata and retries the original edit tree after an external rewrite",
   async (t) => {
@@ -5079,6 +5263,26 @@ nodeIt("only unrequested full local CI emits a single non-blocking tripwire note
   assert.deepEqual(await run(requested, "npm run ci"), []);
   const prohibited = await startSentinel(t, repo, { prompt: "Do not run npm run ci locally" });
   assert.equal((await run(prohibited, "npm run ci")).length, 1);
+  for (const prompt of [
+    "Skip npm run ci; use GitHub Actions",
+    "Avoid npm run ci",
+    "skip running full local CI",
+    "Please avoid running local CI",
+    "Merge without running npm run ci",
+    "Do not run npm run ci locally",
+  ]) {
+    const fixture = await startSentinel(t, repo, { prompt });
+    assert.equal((await run(fixture, "npm run ci")).length, 1, prompt);
+  }
+  for (const prompt of [
+    "Please don't forget to run npm run ci",
+    "Do not forget to run npm run ci",
+    "Never skip npm run ci before reporting",
+    "Don't skip full local CI",
+  ]) {
+    const fixture = await startSentinel(t, repo, { prompt });
+    assert.deepEqual(await run(fixture, "npm run ci"), [], prompt);
+  }
   const wrapped = await run(
     prohibited,
     "echo 'make ci' && sudo -u test env FOO=1 timeout 30 pnpm run ci",

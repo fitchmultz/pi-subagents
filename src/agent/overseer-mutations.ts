@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -22,7 +24,141 @@ import {
 import { editorOutputs, matchesOutput, type Output } from "./overseer-output.ts";
 import { list, read, runDirectory, write } from "./storage.ts";
 
-const READ_COMMANDS = new Set(["pwd", "cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep"]);
+const READ_COMMANDS = new Set([
+  "pwd",
+  "cat",
+  "ls",
+  "head",
+  "tail",
+  "wc",
+  "grep",
+  "egrep",
+  "fgrep",
+  "echo",
+  "printf",
+]);
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+]);
+const GIT_GLOBAL_FLAGS = new Set([
+  "-P",
+  "--no-pager",
+  "--paginate",
+  "--no-replace-objects",
+  "--literal-pathspecs",
+]);
+const RG_LONG_FLAGS =
+  /^(?:--files|--hidden|--line-number|--no-line-number|--glob(?:=.*)?|--iglob(?:=.*)?|--count|--count-matches|--type(?:=.*)?|--type-not(?:=.*)?|--type-add(?:=.*)?|--type-clear|--no-heading|--heading|--no-ignore|--ignore-case|--case-sensitive|--smart-case|--fixed-strings|--word-regexp|--invert-match|--with-filename|--no-filename|--color(?:=.*)?|--no-color|--column|--vimgrep|--json|--files-with-matches|--files-without-match|--only-matching|--quiet|--passthru|--text|--multiline|--multiline-dotall|--pcre2|--engine=.*|--max-count(?:=.*)?|--max-depth(?:=.*)?|--max-columns(?:=.*)?|--after-context(?:=.*)?|--before-context(?:=.*)?|--context(?:=.*)?|--threads(?:=.*)?|--sort(?:=.*)?|--sortr(?:=.*)?|--encoding(?:=.*)?|--replace(?:=.*)?|--ignore-file(?:=.*)?|--path-separator(?:=.*)?|--field-match-regexp(?:=.*)?)$/u;
+
+function gitInspection(args: readonly string[]): boolean {
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index] ?? "";
+    if (arg === "--version") {
+      return true;
+    }
+    if (GIT_GLOBAL_FLAGS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
+      index += 2;
+      continue;
+    }
+    if (/^--(?:git-dir|work-tree|namespace|config-env)=/u.test(arg)) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return false;
+    }
+    break;
+  }
+  const subcommand = args[index];
+  if (subcommand === "status") {
+    return true;
+  }
+  if (subcommand !== "diff") {
+    return false;
+  }
+  return !args
+    .slice(index + 1)
+    .some((arg) => arg === "--output" || arg.startsWith("--output=") || arg === "--ext-diff");
+}
+
+function rgInspection(args: readonly string[]): boolean {
+  let options = true;
+  for (const arg of args) {
+    if (options && arg === "--") {
+      options = false;
+      continue;
+    }
+    if (options && arg.startsWith("--") && !RG_LONG_FLAGS.test(arg)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function duplicateOutputTargetEnd(command: string, start: number): number | undefined {
+  let targetEnd = start;
+  while (/[0-9-]/u.test(command[targetEnd] ?? "")) {
+    targetEnd += 1;
+  }
+  const target = command.slice(start, targetEnd);
+  const after = command[targetEnd];
+  return target !== "" && (after === undefined || /[\s;&|<>()]/u.test(after))
+    ? targetEnd
+    : undefined;
+}
+
+function hasFileOutputRedirect(command: string): boolean {
+  let quote: "'" | '"' | undefined;
+  for (let index = 0; index < command.length; index += 1) {
+    const ch = command[index];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        index += 1;
+      } else if (ch === '"') {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      index += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch !== ">") {
+      continue;
+    }
+    const next = command[index + 1];
+    if (next !== "&") {
+      return true;
+    }
+    const targetEnd = duplicateOutputTargetEnd(command, index + 2);
+    if (targetEnd === undefined) {
+      return true;
+    }
+    index = targetEnd - 1;
+  }
+  return false;
+}
 
 function inspection([head = "", ...args]: readonly string[]): boolean {
   const name = head;
@@ -38,17 +174,15 @@ function inspection([head = "", ...args]: readonly string[]): boolean {
     );
   }
   if (name === "rg") {
-    return args.every(
-      (arg) =>
-        !arg.startsWith("--") ||
-        /^(?:--files|--hidden|--line-number|--glob|--count|--type|--no-heading|--no-ignore)$/u.test(
-          arg,
-        ),
-    );
+    return rgInspection(args);
   }
-  const command = [name, ...args].join(" ");
-  return /^(?:(?:node|git|npm|pnpm|yarn) --version|git status(?: (?:--short|-s|--branch|-b))*|git diff(?: (?:--stat|--cached|--check|--name-only))*)$/u.test(
-    command,
+  if (name === "git") {
+    return gitInspection(args);
+  }
+  return (
+    args.length === 1 &&
+    args[0] === "--version" &&
+    (name === "node" || name === "npm" || name === "pnpm" || name === "yarn")
   );
 }
 
@@ -66,7 +200,7 @@ export function mutates(name: string, input: Record<string, unknown> | undefined
   const command = input === undefined ? undefined : submittedCommand(input);
   return (
     typeof command !== "string" ||
-    command.includes(">") ||
+    hasFileOutputRedirect(command) ||
     parseSimpleCommands(command)?.every(inspection) !== true
   );
 }
@@ -142,8 +276,20 @@ export function observedMutation(start: MutationStart, event: ToolResultEvent): 
 }
 
 function editPath(start: MutationStart, file: string) {
-  const absolute = path.resolve(start.cwd, file);
-  const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
+  let requested: string;
+  if (file.startsWith("file://")) {
+    try {
+      requested = fileURLToPath(file);
+    } catch {
+      return;
+    }
+  } else if (file === "~" || file.startsWith("~/") || file.startsWith(`~${path.sep}`)) {
+    requested = path.join(os.homedir(), file.slice(2));
+  } else {
+    requested = path.resolve(start.cwd, file);
+  }
+  const absolute = path.isAbsolute(requested) ? requested : path.resolve(start.cwd, requested);
+  const target = safeRealpath(absolute);
   return relativeToTop(start.snapshot.topLevel ?? start.cwd, target);
 }
 
@@ -658,7 +804,7 @@ async function shellWrites(
 }
 
 function onlyLiteralOutputs(command?: string): boolean {
-  if (command === undefined || !command.includes(">") || /[*?]/u.test(command)) {
+  if (command === undefined || !hasFileOutputRedirect(command) || /[*?]/u.test(command)) {
     return false;
   }
   const commands = parseSimpleCommands(command);
@@ -783,10 +929,10 @@ export class ParentEdits {
     }
     if (start) {
       const id = startedJob(event);
-      const sample = observedMutation(start, event);
       if (id !== undefined) {
-        this.jobs.set(id, sample);
+        this.jobs.set(id, start);
       }
+      const sample = completedJob(event) === undefined ? observedMutation(start, event) : start;
       await this.finish(sample, ctx, mutationPaths(event, start));
     }
   }

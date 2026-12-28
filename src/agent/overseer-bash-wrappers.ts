@@ -8,6 +8,10 @@ interface WrapperSpec {
   readonly positionalBeforeCommand?: number;
   readonly splitStringShort?: string;
   readonly splitStringLong?: string;
+  readonly callShort?: string;
+  readonly callLongFlags?: ReadonlySet<string>;
+  readonly shellShort?: string;
+  readonly shellLong?: string;
   readonly nonExecShortFlags?: ReadonlySet<string>;
 }
 
@@ -16,6 +20,9 @@ type WrapperStep =
   | { readonly kind: "non_exec" }
   | { readonly kind: "split_inline"; readonly payload: string }
   | { readonly kind: "split_next" }
+  | { readonly kind: "call_inline"; readonly payload: string }
+  | { readonly kind: "call_next" }
+  | { readonly kind: "shell_tail" }
   | { readonly kind: "advance"; readonly count: number }
   | { readonly kind: "stop" };
 
@@ -30,28 +37,72 @@ export const SHELL_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 export const MAX_SHELL_NESTING = 3;
 
 export function isCommandWrapper(cmd: string): boolean {
-  return COMMAND_WRAPPERS.has(cmd);
+  return COMMAND_WRAPPERS.has(cmd) || PACKAGE_RUNNERS.has(cmd);
 }
 
 const SHELL_LONG_VALUE_FLAGS = new Set(["--rcfile", "--init-file"]);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 
-const NPX_VALUE_FLAGS = new Set([
-  "-p",
-  "-w",
+const NPM_RUNNER_VALUE_FLAGS = new Set([
   "--package",
   "--prefix",
   "--userconfig",
   "--cache",
   "--registry",
   "--workspace",
+  "--script-shell",
+  "--loglevel",
 ]);
+
+const PNPM_RUNNER_VALUE_FLAGS = new Set([
+  "--package",
+  "--dir",
+  "--env-file",
+  "--store-dir",
+  "--state-dir",
+  "--npmrc-auth-file",
+  "--userconfig",
+  "--registry",
+  "--workspace-packages",
+  "--reporter",
+  "--loglevel",
+  "--filter",
+]);
+
+const PNPM_DLX_WRAPPER: WrapperSpec = {
+  shortValueFlags: new Set(["C", "F", "p"]),
+  longValueFlags: new Set([
+    ...PNPM_RUNNER_VALUE_FLAGS,
+    "--package",
+    "--allow-build",
+    "--cpu",
+    "--os",
+    "--libc",
+  ]),
+  shellShort: "c",
+  shellLong: "--shell-mode",
+};
+
+const NPM_EXEC_WRAPPER: WrapperSpec = {
+  shortValueFlags: new Set(["p", "w"]),
+  longValueFlags: new Set([...NPM_RUNNER_VALUE_FLAGS, "--allow-scripts"]),
+  callShort: "c",
+  callLongFlags: new Set(["--call"]),
+};
+
+const TIMEOUT_WRAPPER: WrapperSpec = {
+  shortValueFlags: new Set(["k", "s"]),
+  longValueFlags: new Set(["--kill-after", "--signal"]),
+  positionalBeforeCommand: 1,
+};
 
 /**
  * Option-argument tables for command wrappers across BSD/macOS and GNU variants:
  * - `env(1)`: `-a`, `-C`, `-P`, `-S`, `-u`, `--argv0`, `--chdir`, `--split-string`, `--unset`, `NAME=VALUE`, `-`, `--`
  * - `sudo(8)`: `-C`, `-D`, `-R`, `-T`, `-U`, `-c`, `-g`, `-h`, `-p`, `-r`, `-t`, `-u`, `VAR=VALUE`, `--`
  * - `timeout(1)`: `-k`, `-s`, `--kill-after`, `--signal`, `--`, plus positional `DURATION`
+ * - `stdbuf(1)`: `-i`, `-o`, `-e`, `--input`, `--output`, `--error`
+ * - `flock(1)`: `-w`, `-E`, `--timeout`, `--conflict-exit-code`, `-c`/`--command`/`--call`, `--`, plus positional lock file
  */
 const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
   [
@@ -86,11 +137,22 @@ const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
       allowAssignments: true,
     },
   ],
+  ["timeout", TIMEOUT_WRAPPER],
+  ["gtimeout", TIMEOUT_WRAPPER],
   [
-    "timeout",
+    "stdbuf",
     {
-      shortValueFlags: new Set(["k", "s"]),
-      longValueFlags: new Set(["--kill-after", "--signal"]),
+      shortValueFlags: new Set(["i", "o", "e"]),
+      longValueFlags: new Set(["--input", "--output", "--error"]),
+    },
+  ],
+  [
+    "flock",
+    {
+      shortValueFlags: new Set(["w", "E"]),
+      longValueFlags: new Set(["--timeout", "--conflict-exit-code"]),
+      callShort: "c",
+      callLongFlags: new Set(["--call", "--command"]),
       positionalBeforeCommand: 1,
     },
   ],
@@ -131,21 +193,112 @@ const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
     "npx",
     {
       shortValueFlags: new Set(["p", "w"]),
-      longValueFlags: new Set([
-        "--package",
-        "--prefix",
-        "--userconfig",
-        "--cache",
-        "--registry",
-        "--workspace",
-      ]),
+      longValueFlags: NPM_RUNNER_VALUE_FLAGS,
+      callShort: "c",
+      callLongFlags: new Set(["--call"]),
     },
   ],
+  ["pnpx", PNPM_DLX_WRAPPER],
+  ["pnx", PNPM_DLX_WRAPPER],
+  ["corepack", {}],
   [
     "bunx",
     {
       shortValueFlags: new Set(["p"]),
-      longValueFlags: new Set(["--package"]),
+      longValueFlags: new Set([
+        "--package",
+        "--cwd",
+        "--env-file",
+        "--minimum-release-age",
+        "--registry",
+        "--ca",
+        "--cafile",
+      ]),
+    },
+  ],
+]);
+
+interface PackageRunner {
+  readonly options: WrapperSpec;
+  readonly subcommands: ReadonlyMap<string, WrapperSpec>;
+}
+
+const PACKAGE_RUNNERS = new Map<string, PackageRunner>([
+  [
+    "pnpm",
+    {
+      options: {
+        shortValueFlags: new Set(["C", "F"]),
+        longValueFlags: PNPM_RUNNER_VALUE_FLAGS,
+      },
+      subcommands: new Map([
+        [
+          "exec",
+          {
+            shortValueFlags: new Set(["C", "F"]),
+            longValueFlags: PNPM_RUNNER_VALUE_FLAGS,
+            shellShort: "c",
+            shellLong: "--shell-mode",
+          },
+        ],
+        ["dlx", PNPM_DLX_WRAPPER],
+      ]),
+    },
+  ],
+  [
+    "npm",
+    {
+      options: {
+        shortValueFlags: new Set(["w"]),
+        longValueFlags: NPM_RUNNER_VALUE_FLAGS,
+      },
+      subcommands: new Map([
+        ["exec", NPM_EXEC_WRAPPER],
+        ["x", NPM_EXEC_WRAPPER],
+      ]),
+    },
+  ],
+  [
+    "yarn",
+    {
+      options: {
+        longValueFlags: new Set(["--cwd", "--mode"]),
+      },
+      subcommands: new Map([
+        ["exec", { longValueFlags: new Set(["--cwd"]) }],
+        [
+          "dlx",
+          {
+            shortValueFlags: new Set(["p"]),
+            longValueFlags: new Set(["--package"]),
+          },
+        ],
+      ]),
+    },
+  ],
+  [
+    "bun",
+    {
+      options: {
+        longValueFlags: new Set(["--cwd", "--env-file", "--config"]),
+      },
+      subcommands: new Map([
+        [
+          "x",
+          {
+            shortValueFlags: new Set(["p"]),
+            longValueFlags: new Set([
+              "--package",
+              "--cwd",
+              "--env-file",
+              "--minimum-release-age",
+              "--registry",
+              "--ca",
+              "--cafile",
+            ]),
+          },
+        ],
+      ]),
     },
   ],
 ]);
@@ -153,6 +306,20 @@ const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
 function classifyLongWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
   if (arg === "--") {
     return { kind: "end_options" };
+  }
+  if (spec.shellLong !== undefined && arg === spec.shellLong) {
+    return { kind: "shell_tail" };
+  }
+  if (spec.callLongFlags !== undefined) {
+    if (spec.callLongFlags.has(arg)) {
+      return { kind: "call_next" };
+    }
+    for (const flag of spec.callLongFlags) {
+      const prefix = `${flag}=`;
+      if (arg.startsWith(prefix)) {
+        return { kind: "call_inline", payload: arg.slice(prefix.length) };
+      }
+    }
   }
   if (spec.splitStringLong !== undefined) {
     if (arg === spec.splitStringLong) {
@@ -171,6 +338,14 @@ function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
     const ch = arg[j] ?? "";
     if (spec.nonExecShortFlags?.has(ch) === true) {
       return { kind: "non_exec" };
+    }
+    if (spec.shellShort === ch) {
+      return { kind: "shell_tail" };
+    }
+    if (spec.callShort === ch) {
+      return j < arg.length - 1
+        ? { kind: "call_inline", payload: arg.slice(j + 1) }
+        : { kind: "call_next" };
     }
     if (spec.splitStringShort === ch) {
       return j < arg.length - 1
@@ -198,24 +373,6 @@ function classifyWrapperOption(arg: string, spec: WrapperSpec): WrapperStep {
     return { kind: "advance", count: 1 };
   }
   return { kind: "stop" };
-}
-
-function extractNpxCallScript(args: readonly string[]): string | undefined {
-  let i = 0;
-  while (i < args.length) {
-    const arg = args[i] ?? "";
-    if (arg === "--" || !arg.startsWith("-")) {
-      return undefined;
-    }
-    if (arg === "-c" || arg === "--call") {
-      return args[i + 1];
-    }
-    if (arg.startsWith("--call=")) {
-      return arg.slice("--call=".length);
-    }
-    i += NPX_VALUE_FLAGS.has(arg) ? 2 : 1;
-  }
-  return undefined;
 }
 
 function skipPostOptionAssignments(
@@ -247,6 +404,47 @@ async function spliceSplitString(
   return [...split, ...args.slice(tailIndex)];
 }
 
+function shellRunnerTokens(script: string | undefined): readonly string[] {
+  return script === undefined || script.trim() === "" ? [] : ["sh", "-c", script];
+}
+
+function positionalWrapperTokens(
+  spec: WrapperSpec,
+  rest: readonly string[],
+): readonly string[] | undefined {
+  if ((spec.positionalBeforeCommand ?? 0) === 0) {
+    return;
+  }
+  const [first, second] = rest;
+  if (first === undefined) {
+    return;
+  }
+  if (first === "--") {
+    return rest.slice(1);
+  }
+  if (spec.callShort !== undefined) {
+    const flag = `-${spec.callShort}`;
+    if (first === flag) {
+      return shellRunnerTokens(second);
+    }
+    if (first.startsWith(flag) && first.length > flag.length) {
+      return shellRunnerTokens(first.slice(flag.length));
+    }
+  }
+  if (spec.callLongFlags !== undefined) {
+    if (spec.callLongFlags.has(first)) {
+      return shellRunnerTokens(second);
+    }
+    for (const flag of spec.callLongFlags) {
+      const prefix = `${flag}=`;
+      if (first.startsWith(prefix)) {
+        return shellRunnerTokens(first.slice(prefix.length));
+      }
+    }
+  }
+  return;
+}
+
 function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
   let index = 0;
   while (index < args.length) {
@@ -265,20 +463,66 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
       index += step.count;
       continue;
     }
+    if (step.kind === "call_inline") {
+      return { tokens: shellRunnerTokens(step.payload) };
+    }
+    if (step.kind === "call_next") {
+      return { tokens: shellRunnerTokens(args[index + 1]) };
+    }
+    if (step.kind === "shell_tail") {
+      const rest = args.slice(index + 1);
+      const script = (rest[0] === "--" ? rest.slice(1) : rest).join(" ");
+      return { tokens: shellRunnerTokens(script) };
+    }
     return { index, step };
   }
-  return { tokens: args.slice(index + (spec.positionalBeforeCommand ?? 0)) };
+  const rest = args.slice(index + (spec.positionalBeforeCommand ?? 0));
+  return { tokens: positionalWrapperTokens(spec, rest) ?? rest };
+}
+
+function wrapperInvocation(
+  tokens: readonly string[],
+): { readonly spec: WrapperSpec; readonly consumed: number } | undefined {
+  const head = path.posix.basename(tokens[0] ?? "");
+  const single = COMMAND_WRAPPERS.get(head);
+  if (single !== undefined) {
+    return { spec: single, consumed: 1 };
+  }
+  const runner = PACKAGE_RUNNERS.get(head);
+  if (runner === undefined) {
+    return;
+  }
+  let index = 1;
+  while (index < tokens.length) {
+    const token = tokens[index] ?? "";
+    if (token === "--") {
+      index += 1;
+      break;
+    }
+    if (!token.startsWith("-")) {
+      break;
+    }
+    const step = classifyWrapperOption(token, runner.options);
+    if (step.kind === "advance") {
+      index += step.count;
+      continue;
+    }
+    break;
+  }
+  const subcommand = tokens[index];
+  const spec = subcommand === undefined ? undefined : runner.subcommands.get(subcommand);
+  return spec === undefined ? undefined : { spec, consumed: index + 1 };
 }
 
 /** Literal command arguments only. env -S needs a separate shell parse. */
 export function unwrapSimpleCommand(tokens: readonly string[]): readonly string[] {
   let current = tokens;
   while (current.length > 0) {
-    const spec = COMMAND_WRAPPERS.get(path.posix.basename(current[0] ?? ""));
-    if (spec === undefined) {
+    const invocation = wrapperInvocation(current);
+    if (invocation === undefined) {
       break;
     }
-    current = wrapperOperands(spec, current.slice(1)).tokens ?? [];
+    current = wrapperOperands(invocation.spec, current.slice(invocation.consumed)).tokens ?? [];
   }
   return current;
 }
@@ -291,25 +535,18 @@ export async function unwrapCommandTokens(
   let current = tokens;
   let currentDepth = depth;
   while (current.length > 0) {
-    const head = path.posix.basename(current[0] ?? "");
-    if (head === "npx") {
-      const script = extractNpxCallScript(current.slice(1));
-      if (script !== undefined) {
-        return ["sh", "-c", script];
-      }
-    }
-    const spec = COMMAND_WRAPPERS.get(head);
-    if (spec === undefined) {
+    const invocation = wrapperInvocation(current);
+    if (invocation === undefined) {
       return current;
     }
-    let args = current.slice(1);
-    let operands = wrapperOperands(spec, args);
+    let args = current.slice(invocation.consumed);
+    let operands = wrapperOperands(invocation.spec, args);
     while (operands.step !== undefined) {
       if (currentDepth >= MAX_SHELL_NESTING) {
         return [];
       }
       args = [...(await spliceSplitString(splitEnvString, args, operands.index, operands.step))];
-      operands = wrapperOperands(spec, args);
+      operands = wrapperOperands(invocation.spec, args);
       currentDepth++;
     }
     current = operands.tokens;

@@ -132,6 +132,7 @@ export class ChildReviews {
     return shadow.compare(
       review.final ? "child-final" : "child-mid",
       input.judgeSpec,
+      signal,
       (measurement) => evaluateLiveSkeptic(base, launch, { ...input, measurement }),
       (options) =>
         evaluateLiveSkeptic(
@@ -140,7 +141,7 @@ export class ChildReviews {
           {
             ...input,
             ...options,
-            signal: AbortSignal.any([signal, options.signal]),
+            failedReasons: undefined,
             review,
           },
           shadow,

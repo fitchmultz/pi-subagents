@@ -770,11 +770,6 @@ class EvidenceCollector {
   }
 }
 
-/** Evidence is scoped to Pi's active, compaction-aware branch; it never feeds owner grounding. */
-export function captureParentEvidence(session: ParentSession): ParentEvidence {
-  return prepareParentEvidence(session)();
-}
-
 // Keep watcher log reads live even when siblings share the same projection.
 export function prepareParentEvidence(
   session: ParentSession,

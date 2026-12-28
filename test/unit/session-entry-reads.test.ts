@@ -6,7 +6,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { OVERSEER_ENTRY_TYPE, OverseerController } from "../../src/agent/overseer.ts";
 import { checkpointGuidance } from "../../src/agent/overseer-guidance.ts";
 import { OVERSEER_CORRECTION } from "../../src/agent/overseer-pause.ts";
-import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
+import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
@@ -144,7 +144,7 @@ nodeTest("Intercom replays one durable body per checkpoint and visible message",
   }
   assert.ok(typeof visible.content === "string");
   assert.match(visible.content, /To publish a correlated reply, use publish_reply/);
-  assert.match(captureParentEvidence(sessionManager).peers[0] ?? "", /attached text/);
+  assert.match(prepareParentEvidence(sessionManager)().peers[0] ?? "", /attached text/);
   sessionManager.appendCustomMessageEntry("intercom_message", "old header\n\nold", true, {
     from,
     message: { id: "old", timestamp: 2, content: { text: "old" } },

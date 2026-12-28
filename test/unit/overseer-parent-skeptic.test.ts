@@ -22,10 +22,7 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
-import {
-  captureParentEvidence,
-  prepareParentEvidence,
-} from "../../src/agent/overseer-parent-evidence.ts";
+import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
@@ -682,7 +679,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         { jobIds: [id] },
       );
     }
-    const checks = captureParentEvidence(manager).checks.filter((check) => check.terminalWatcher);
+    const checks = prepareParentEvidence(manager)().checks.filter((check) => check.terminalWatcher);
     assert.equal(checks.length, 1);
     assert.match(text(checks[0]?.text), /\n  READY/u);
   });
@@ -729,7 +726,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
           path.join(dir, "job.json"),
           JSON.stringify({ job: { id, command, cwd, logFile } }),
         );
-        const checks = captureParentEvidence(manager).checks;
+        const checks = prepareParentEvidence(manager)().checks;
         assert.equal(checks.length, 1, command);
         assert.equal(checks[0]?.terminalWatcher, false);
         assert.doesNotMatch(checks[0].text, /watcher log last write/u);
@@ -752,7 +749,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         for (const direction of [1, -1]) {
           const written = new Date(Date.now() + direction * 60_000);
           fs.utimesSync(logFile, written, written);
-          const checks = captureParentEvidence(manager).checks;
+          const checks = prepareParentEvidence(manager)().checks;
           assert.equal(checks.length, 2, command);
           const ready = checks[direction === 1 ? 0 : 1];
           assert.equal(ready?.terminalWatcher, true, command);
@@ -837,7 +834,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       for (const name of names) {
         appendEvidenceTool(manager, name, { command: "gh pr view 7" }, `observed ${name}`);
       }
-      const evidence = captureParentEvidence(manager);
+      const evidence = prepareParentEvidence(manager)();
       for (const name of names) {
         assert.ok(evidence.otherVerification.some((row) => row.includes(`observed ${name}`)));
       }
@@ -1659,7 +1656,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         JSON.stringify(details),
         { details },
       );
-      const checks = captureParentEvidence(manager).checks.map((row) => row.text);
+      const checks = prepareParentEvidence(manager)().checks.map((row) => row.text);
       assert.match(checks[0] ?? "", /"conclusion":"FAILURE"/u);
       const ready = checks.filter((row) => row.includes("\n  READY"));
       assert.equal(ready.length, 1);
@@ -1733,6 +1730,47 @@ nodeDescribe("parent reviewer verification evidence", () => {
     assert.ok(prompt.includes(report));
   });
 
+  nodeIt(
+    "keeps a child report when a terminal watcher and large direct check coexist",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+      const root = manager.getSessionDir();
+      const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+      const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+      const logFile = path.join(
+        root,
+        "background-commands",
+        manager.getSessionId(),
+        id,
+        "output.log",
+      );
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, `${readyVerdict(url, head)}\n`);
+      appendWatcherNotice(manager, { url, head, jobId: id, logFile, cwd: root });
+      const detail = "direct check marker";
+      const report = "The packaging test failed after the checks completed.";
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr checks 112 -R fitchmultz/pi-oracle" },
+        `${"passed ".repeat(400)}${detail}${" job".repeat(4000)}`,
+      );
+      manager.appendCustomMessageEntry("agent-completion", report, true, {
+        id: "child-7",
+        result: { status: "failed", endedAt: 1796035200000 },
+      });
+      const prompt = await evidencePrompt(
+        t,
+        manager,
+        "gh-personal pr merge 112 --repo fitchmultz/pi-oracle",
+      );
+      assert.ok(prompt.includes(detail));
+      assert.ok(prompt.includes(report));
+    },
+  );
+
   nodeIt("does not shrink a complete direct check to expand unrelated output", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
@@ -1764,7 +1802,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.ok(id !== null);
       const checks = `${"passed ".repeat(250)}review pending${" passed".repeat(150)}`;
       manager.appendContextEdit(id, { content: [{ type: "text", text: checks }] });
-      const evidence = captureParentEvidence(manager);
+      const evidence = prepareParentEvidence(manager)();
       assert.equal(evidence.checks.length, 1);
       assert.equal(evidence.checks[0]?.terminalWatcher, false);
       const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
@@ -1799,7 +1837,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         },
       },
     );
-    const { checks } = captureParentEvidence(manager);
+    const { checks } = prepareParentEvidence(manager)();
     assert.equal(checks.length, 3);
     assert.match(text(checks[0]?.text), /Failed review/u);
     assert.match(text(checks[1]?.text), /Nested result/u);
@@ -1846,7 +1884,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         assert.ok(section.length <= 12_000);
         assert.ok(section.includes(result));
         assert.ok(section.indexOf(result) < section.indexOf(stale.replaceAll("\n", "\n  ")));
-        assert.ok(!captureParentEvidence(manager).checks.some((check) => check.terminalWatcher));
+        assert.ok(!prepareParentEvidence(manager)().checks.some((check) => check.terminalWatcher));
       }
     },
   );
@@ -2113,7 +2151,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.match(prompt, /gh pr view 11 --repo fitchmultz\/unrelated/u);
 
       appendEvidenceTool(manager, "read", { path: logFile }, fs.readFileSync(logFile, "utf8"));
-      const checks = captureParentEvidence(manager).checks.map((row) => row.text);
+      const checks = prepareParentEvidence(manager)().checks.map((row) => row.text);
       assert.ok(checks.some((row) => row.includes('"conclusion":"FAILURE"')));
       assert.equal(checks.filter((row) => row.includes("\n  READY")).length, 1);
       assert.ok(checks.at(-1)?.startsWith(`- ${loggedAt} `) === true);
@@ -2373,7 +2411,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         JSON.stringify(details),
         { details },
       );
-      const { checks } = captureParentEvidence(manager);
+      const { checks } = prepareParentEvidence(manager)();
       assert.equal(checks.length, 2);
       assert.equal(checks[0]?.terminalWatcher, false);
       assert.ok(checks[0].text.includes(fresh.replaceAll("\n", "\n  ")));
@@ -2435,7 +2473,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(logFile, readyVerdict("https://github.com/example/selected/pull/7", head));
     const verdicts = () =>
-      captureParentEvidence(manager).checks.filter((row) => row.terminalWatcher);
+      prepareParentEvidence(manager)().checks.filter((row) => row.terminalWatcher);
     const outside = path.join(manager.getSessionDir(), "other.json");
     fs.writeFileSync(outside, JSON.stringify({ job }));
     fs.symlinkSync(outside, jobFile);
@@ -3309,6 +3347,17 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       });
       assert.ok(verdict.kind === "verdict");
       assert.equal(verdict.verdict.droppedUngrounded, 1);
+      manager.appendMessage({
+        role: "user",
+        content: "stop\n\nplease continue after the release",
+        timestamp: 3,
+      });
+      const joined = captureOwnerBranchContext(manager)?.ownerTexts;
+      assert.ok(joined);
+      assert.ok(joined.some((owner) => owner.includes("please continue")));
+      assert.deepEqual(await groundedExcerpts(joined, "git push origin main", ["stop", "top"]), [
+        "stop",
+      ]);
     },
   );
 

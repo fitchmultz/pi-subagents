@@ -64,12 +64,12 @@ const GH_MERGE_VALUE_FLAGS = new Set([
   "--author-email",
 ]);
 
-const CLI_GATED_SUBCOMMANDS = new Map<string, string>([
-  ["npm", "publish"],
-  ["pnpm", "publish"],
-  ["yarn", "publish"],
-  ["wrangler", "deploy"],
-  ["chezmoi", "apply"],
+const CLI_GATED_SUBCOMMANDS = new Map<string, readonly (readonly string[])[]>([
+  ["npm", [["publish"]]],
+  ["pnpm", [["publish"]]],
+  ["yarn", [["publish"], ["npm", "publish"]]],
+  ["wrangler", [["deploy"], ["pages", "deploy"], ["versions", "deploy"]]],
+  ["chezmoi", [["apply"]]],
 ]);
 
 const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
@@ -214,23 +214,55 @@ function nextSubcommand(
 }
 
 /**
- * Linear-time subcommand matcher: accepts `target` when every preceding token is an option
- * (or a single non-flag value of the immediately preceding flag), rejecting earlier positional verbs.
+ * Linear-time subcommand matcher: accepts a gated subcommand path when every preceding token
+ * is an option (or a single non-flag value of the immediately preceding flag), rejecting
+ * earlier positional verbs.
  */
-function hasGatedSubcommand(tokens: readonly string[], target: string): boolean {
+function hasGatedSubcommand(
+  tokens: readonly string[],
+  subcommandPaths: readonly (readonly string[])[],
+): boolean {
+  const positional: string[] = [];
   let i = 1;
   while (i < tokens.length) {
     const token = tokens[i];
-    if (token === target) {
-      return true;
-    }
-    if (token === undefined || !token.startsWith("-")) {
+    if (token === undefined) {
       return false;
     }
-    const next = tokens[i + 1];
-    const takesValue =
-      !token.includes("=") && next !== undefined && !next.startsWith("-") && next !== target;
-    i += takesValue ? 2 : 1;
+    if (token === "--") {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const next = tokens[i + 1];
+      const takesValue =
+        !token.includes("=") &&
+        next !== undefined &&
+        !next.startsWith("-") &&
+        !subcommandPaths.some((route) => route[0] === next);
+      i += takesValue ? 2 : 1;
+      continue;
+    }
+    positional.push(token);
+    if (
+      subcommandPaths.some(
+        (route) =>
+          route.length === positional.length &&
+          route.every((part, index) => part === positional[index]),
+      )
+    ) {
+      return true;
+    }
+    if (
+      !subcommandPaths.some(
+        (route) =>
+          positional.length < route.length &&
+          positional.every((part, index) => part === route[index]),
+      )
+    ) {
+      return false;
+    }
+    i += 1;
   }
   return false;
 }
@@ -377,8 +409,8 @@ function matchHighImpactCommand(cmd: string, cmdTokens: readonly string[]): bool
   if (cmd === "gh" || cmd.startsWith("gh-")) {
     return isHighImpactGh(cmdTokens);
   }
-  const gatedSub = CLI_GATED_SUBCOMMANDS.get(cmd);
-  return gatedSub !== undefined && hasGatedSubcommand(cmdTokens, gatedSub);
+  const gatedPaths = CLI_GATED_SUBCOMMANDS.get(cmd);
+  return gatedPaths !== undefined && hasGatedSubcommand(cmdTokens, gatedPaths);
 }
 
 function matchProtectionBypassCommand(cmd: string, cmdTokens: readonly string[]): boolean {
@@ -631,7 +663,9 @@ function consumeSimpleOutputRedirect(source: string, start: number): number | un
   }
   i += 1;
   if (source[i] === "&") {
-    return isDigitChar(source[i + 1]) && isSimpleSeparator(source[i + 2]) ? i + 2 : undefined;
+    return (isDigitChar(source[i + 1]) || source[i + 1] === "-") && isSimpleSeparator(source[i + 2])
+      ? i + 2
+      : undefined;
   }
   if (source[i] === ">") {
     i += 1;

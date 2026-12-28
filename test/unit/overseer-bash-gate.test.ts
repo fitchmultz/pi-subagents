@@ -2,6 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
+import { mutates } from "../../src/agent/overseer-mutations.ts";
 
 nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () => {
   nodeIt("gates stack merges and distinguishes actual admin overrides from operands", async () => {
@@ -300,6 +301,116 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
         false,
         `expected non-bypass: ${nonBypass}`,
       );
+    }
+  });
+
+  nodeIt("gates multi-word publish and deploy subcommand paths", async () => {
+    for (const cmd of [
+      "wrangler deploy",
+      "wrangler pages deploy",
+      "wrangler pages --verbose deploy",
+      "wrangler versions deploy",
+      "yarn publish",
+      "yarn npm publish",
+      "yarn --cwd app npm publish",
+      "npm publish",
+      "npm -- publish",
+      "npm --loglevel silent publish",
+      "pnpm publish",
+      "corepack pnpm dlx wrangler deploy",
+      "pnx wrangler deploy",
+      "pnpm --package wrangler dlx wrangler deploy",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+    for (const cmd of ["wrangler pages dev", "yarn npm info", "yarn dlx wrangler dev"]) {
+      assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+    }
+  });
+
+  nodeIt("unwraps package runners and process trampolines for both gates", async () => {
+    for (const cmd of [
+      "pnpm exec git push --no-verify",
+      "pnpm exec -- git push origin main",
+      "pnpm --dir /tmp exec wrangler pages deploy",
+      "pnpm dlx wrangler deploy",
+      "pnpm dlx --package gh gh pr merge 42 --admin",
+      "npm exec --script-shell /bin/sh -- git push --no-verify",
+      "npm exec --call='gh pr merge 42 --admin'",
+      "npm x --package gh gh pr merge 42 --admin",
+      "npm --loglevel silent x wrangler pages deploy",
+      "yarn dlx -p wrangler wrangler versions deploy",
+      "yarn exec git push --no-verify",
+      "yarn exec -- git push --no-verify",
+      "bun x --cwd /tmp git push --no-verify",
+      "pnpx --package wrangler wrangler versions deploy",
+      "stdbuf -oL git push --no-verify",
+      "gtimeout -k 5 30 git reset --hard HEAD~1",
+      "flock -w 5 /tmp/lock git push origin main",
+      "flock /tmp/lock -c 'git push --no-verify'",
+      "flock --command 'gh pr merge 42 --admin' /tmp/lock",
+      "flock /tmp/lock git push origin main",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+    for (const cmd of [
+      "pnpm exec -c 'git push --no-verify'",
+      "pnpm exec --shell-mode 'git push --no-verify'",
+      "npm exec -c 'gh pr merge 42 --admin'",
+      "npm x -c 'git push --no-verify'",
+      "bun x git push --no-verify",
+      "pnpx -c 'gh pr merge 42 --admin'",
+      "stdbuf -oL git commit -m skip --no-verify",
+      "gtimeout 30 gh pr merge 42 --admin",
+      "flock /tmp/lock -c 'git push --no-verify'",
+      "flock --command='gh pr merge 42 --admin' /tmp/lock",
+    ]) {
+      assert.equal(await hasProtectionBypassFlag(cmd), true, `hasProtectionBypassFlag: ${cmd}`);
+    }
+    for (const cmd of [
+      "pnpm exec git status",
+      "pnpm dlx wrangler pages dev",
+      "npm exec -- node --version",
+      "npm x -- node --version",
+      "yarn dlx -p node node --version",
+      "yarn exec git status",
+      "bun x --cwd /tmp node --version",
+      "pnpx wrangler pages dev",
+      "stdbuf -oL git status",
+      "gtimeout 30 git diff HEAD",
+      "flock /tmp/lock -c 'git status'",
+      "flock /tmp/lock echo 'git push --no-verify'",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+      assert.equal(await hasProtectionBypassFlag(cmd), false, `expected no bypass: ${cmd}`);
+    }
+  });
+
+  nodeIt("distinguishes read-only bash output from parsed file redirects", () => {
+    for (const command of [
+      'rg "=>" src',
+      "git diff HEAD",
+      "git status --porcelain",
+      "git -C repo diff --stat HEAD",
+      "git diff HEAD 2>&1",
+      'echo ">"',
+      "printf 'a > b\\n'",
+      "cat file 2>&1",
+    ]) {
+      assert.equal(mutates("bash", { command }), false, `expected read-only: ${command}`);
+    }
+    for (const command of [
+      "git diff HEAD > /tmp/out",
+      "git diff HEAD 2> /tmp/out",
+      "git diff HEAD &> /tmp/out",
+      "git diff --output /tmp/out HEAD",
+      "git diff --output=/tmp/out HEAD",
+      "git diff --ext-diff HEAD",
+      "rg --pre cat pattern src",
+      "echo hi >| /tmp/out",
+      "echo hi > /dev/null",
+    ]) {
+      assert.equal(mutates("bash", { command }), true, `expected mutation: ${command}`);
     }
   });
 });

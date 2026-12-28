@@ -315,8 +315,8 @@ function fitVerificationChecks(
   // there's no watcher. Pool half of oversized rows' shares for fresh results.
   // When direct checks fit, expand only into space left after child reports and tool results.
   // If the checks alone overflow, those rows were already beyond the newest-first cutoff.
-  const preserveRows = watcher === undefined && used <= budget;
-  const reserved = preserveRows ? other.reduce((total, row) => total + row.length + 2, 0) : 0;
+  const checksFit = used <= budget;
+  const reserved = checksFit ? other.reduce((total, row) => total + row.length + 2, 0) : 0;
   const available = budget - checks.length * 2 - reserved;
   const share =
     checks.length === 1
@@ -326,6 +326,7 @@ function fitVerificationChecks(
     return full;
   }
   const floor = Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, Math.floor(share / 2));
+  const preserveRows = watcher === undefined && checksFit;
   const reserve = (check: VerificationCheck) => {
     const fits = watcher === undefined || used <= budget || check.text.length <= share;
     if (preserveRows || check === priority || (fits && check.expand === undefined)) {

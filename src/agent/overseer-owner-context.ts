@@ -19,24 +19,31 @@ export function writeLiveOverseerContext(
   {
     ownerContext,
     standingRules,
-  }: { ownerContext?: string | undefined; standingRules?: string | undefined },
+    preserveStandingRules = false,
+  }: {
+    ownerContext?: string | undefined;
+    standingRules?: string | undefined;
+    preserveStandingRules?: boolean | undefined;
+  },
 ): void {
   if (!fs.existsSync(base)) {
     return;
   }
   // Compare the shared publication itself, including after replacement by another owner.
+  let prior: OverseerLiveContext | undefined;
   try {
-    const prior = readLiveOverseerContext(base);
-    if (prior && prior.ownerContext === ownerContext && prior.standingRules === standingRules) {
-      return;
-    }
+    prior = readLiveOverseerContext(base);
   } catch {
     // Replace a corrupt snapshot.
+  }
+  const nextStandingRules = preserveStandingRules ? prior?.standingRules : standingRules;
+  if (prior && prior.ownerContext === ownerContext && prior.standingRules === nextStandingRules) {
+    return;
   }
   write(join(base, OVERSEER_CONTEXT_FILE), {
     version: 1,
     ownerContext,
-    standingRules,
+    standingRules: nextStandingRules,
     updatedAt: Date.now(),
   });
 }

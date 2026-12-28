@@ -84,6 +84,7 @@ export interface SkepticEvaluationInput {
     readonly final: boolean;
   };
   readonly failed: Set<string>;
+  readonly failedReasons?: Map<string, JudgeFailure> | undefined;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -282,53 +283,81 @@ function buildSkepticUserMessage(input: SkepticRequest): ReviewerPrompt {
   return { prefix, sharedPrefixLength: shared.length, tail: sections.join("\n\n") };
 }
 
-interface QuotedLine {
-  readonly sign: string | undefined;
-  readonly text: string;
-}
-
-function quotedLines(excerpt: string): QuotedLine[] {
-  const lines: QuotedLine[] = [];
-  for (const raw of excerpt.split("\n")) {
-    const line = raw.trim();
-    const sign = /^[+-]/u.exec(line)?.[0];
-    const text = sign === undefined ? line : line.slice(1).trim();
-    if (sign !== undefined || text !== "") {
-      lines.push({ sign, text });
-    }
+function quotedLines(excerpt: string): string[] {
+  const lines = excerpt.split("\n").map((raw) => raw.trim());
+  while (lines[0] === "") {
+    lines.shift();
+  }
+  while (lines.at(-1) === "") {
+    lines.pop();
   }
   return lines;
 }
 
+function matchQuotedLine(quote: string, marker: string, body: string): string | undefined {
+  if (quote === "") {
+    return body.trim() === "" ? "" : undefined;
+  }
+  if (quote.startsWith("+") || quote.startsWith("-")) {
+    // The leading sign may be literal changed text (for example an added
+    // markdown list item or `--flag`) rather than a diff marker.
+    if (body.includes(quote)) {
+      return quote;
+    }
+    if (marker === quote[0]) {
+      const stripped = quote.slice(1).trim();
+      if (stripped === "" ? body.trim() === "" : body.includes(stripped)) {
+        return stripped;
+      }
+    }
+    return undefined;
+  }
+  return body.includes(quote) ? quote : undefined;
+}
+
 /** Walk physical patch lines without allocating a line array for a large diff.
  * Context, hunk headers and end of file all interrupt the match. */
-function matchesAt(hunk: string, start: number, quote: readonly QuotedLine[]): boolean {
+function matchesAt(
+  hunk: string,
+  start: number,
+  quote: readonly string[],
+): readonly string[] | undefined {
   let offset = start;
-  for (const { sign, text } of quote) {
+  const matched: string[] = [];
+  for (const line of quote) {
     const marker = hunk[offset];
-    if ((marker !== "+" && marker !== "-") || (sign !== undefined && marker !== sign)) {
-      return false;
+    if (marker !== "+" && marker !== "-") {
+      return undefined;
     }
     const newline = hunk.indexOf("\n", offset);
     const end = newline === -1 ? hunk.length : newline;
     const body = hunk.slice(offset + 1, end);
-    if (text === "" ? body.trim() !== "" : !body.includes(text)) {
-      return false;
+    const text = matchQuotedLine(line, marker, body);
+    if (text === undefined) {
+      return undefined;
     }
+    matched.push(text);
     offset = end + 1;
   }
-  return true;
+  return matched;
 }
 
-function groundedExcerpt(hunks: readonly string[], quote: readonly QuotedLine[]): boolean {
+function groundedExcerpt(
+  hunks: readonly string[],
+  quote: readonly string[],
+): readonly string[] | undefined {
   for (const hunk of hunks) {
     for (const match of hunk.matchAll(/\n(?=[+-])/gu)) {
-      if (matchesAt(hunk, match.index + 1, quote)) {
-        return true;
+      const matched = matchesAt(hunk, match.index + 1, quote);
+      if (
+        matched !== undefined &&
+        matched.reduce((sum, line) => sum + line.length, 0) >= MIN_EXCERPT_CHARS
+      ) {
+        return matched;
       }
     }
   }
-  return false;
+  return undefined;
 }
 
 function groundFinding(
@@ -341,18 +370,14 @@ function groundFinding(
   const path = finding.file.replace(/^\.\/+/u, "");
   const file = changed.has(path) ? path : path.replace(/^[ab]\//u, "");
   const quote = quotedLines(finding.excerpt);
-  const length = quote.reduce((sum, line) => sum + line.text.length, 0);
-  if (
-    !changed.has(file) ||
-    length < MIN_EXCERPT_CHARS ||
-    !groundedExcerpt(sections.get(file) ?? [], quote)
-  ) {
+  const matched = groundedExcerpt(sections.get(file) ?? [], quote);
+  if (!changed.has(file) || matched === undefined) {
     return undefined;
   }
   return {
     ...finding,
     file,
-    excerpt: quote.map((line) => line.text).join("\n"),
+    excerpt: matched.join("\n"),
     why: finding.why.trim(),
     blocking: allowBlocking && finding.blocking,
   };
@@ -641,6 +666,44 @@ function budgetEvidence(input: SkepticEvaluationInput, contextWindow: number) {
   return (input.supplementalContext?.length ?? 0) + 2 > remaining ? primary : input;
 }
 
+async function retryAfterOutcome(
+  candidate: SkepticCandidate,
+  evidence: SkepticEvaluationInput,
+  input: SkepticEvaluationInput,
+  first: AskOutcome,
+  metrics: ReviewMetrics,
+  fullDiff: string,
+): Promise<AskOutcome> {
+  input.signal?.throwIfAborted();
+  if ("verdict" in first || first.kind === "permanent") {
+    return first;
+  }
+  if (first.kind === "oversized") {
+    if (evidence.supplementalContext !== undefined) {
+      return askWithRetry(candidate, { ...input, supplementalContext: undefined }, metrics);
+    }
+    const smaller = compactEvidence(input, Math.floor(evidenceSize(evidence).size / 2));
+    if (smaller === undefined) {
+      return first;
+    }
+    const retried = await askSkeptic(candidate, smaller, metrics, fullDiff);
+    if ("verdict" in retried || retried.kind === "permanent" || retried.kind === "oversized") {
+      return retried;
+    }
+    return retryAfterOutcome(candidate, smaller, input, retried, metrics, fullDiff);
+  }
+  if (first.kind === "transient") {
+    await waitForReviewerRetry(input.signal);
+  }
+  input.signal?.throwIfAborted();
+  return askSkeptic(
+    candidate,
+    { ...evidence, correctVerdict: first.kind === "validation" },
+    metrics,
+    fullDiff,
+  );
+}
+
 async function askWithRetry(
   candidate: SkepticCandidate,
   input: SkepticEvaluationInput,
@@ -658,27 +721,7 @@ async function askWithRetry(
     };
   }
   const first = await askSkeptic(candidate, evidence, metrics, input.diff);
-  input.signal?.throwIfAborted();
-  if ("verdict" in first || first.kind === "permanent") {
-    return first;
-  }
-  if (first.kind === "oversized") {
-    if (evidence.supplementalContext !== undefined) {
-      return askWithRetry(candidate, { ...input, supplementalContext: undefined }, metrics);
-    }
-    const smaller = compactEvidence(input, Math.floor(evidenceSize(evidence).size / 2));
-    return smaller === undefined ? first : askSkeptic(candidate, smaller, metrics, input.diff);
-  }
-  if (first.kind === "transient") {
-    await waitForReviewerRetry(input.signal);
-  }
-  input.signal?.throwIfAborted();
-  return askSkeptic(
-    candidate,
-    { ...evidence, correctVerdict: first.kind === "validation" },
-    metrics,
-    input.diff,
-  );
+  return retryAfterOutcome(candidate, evidence, input, first, metrics, input.diff);
 }
 
 function verdictOutcome(verdict: SkepticVerdict): "ok" | "flagged" | "notes" {
@@ -700,6 +743,14 @@ async function runSkepticCheckpoint(
     (candidate) => !input.failed.has(modelLabel(candidate)),
   );
   const failures: JudgeFailure[] = [];
+  if (candidates.length === 0 && input.failedReasons !== undefined) {
+    for (const candidate of resolveCandidates(input.modelRegistry, spec)) {
+      const reason = input.failedReasons.get(modelLabel(candidate));
+      if (reason !== undefined) {
+        failures.push(reason);
+      }
+    }
+  }
   for (const candidate of candidates) {
     input.signal?.throwIfAborted();
     const asked = await askWithRetry(candidate, input, metrics);
@@ -723,6 +774,7 @@ async function runSkepticCheckpoint(
     }
     if (asked.kind === "permanent") {
       input.failed.add(asked.failure.model);
+      input.failedReasons?.set(asked.failure.model, asked.failure);
     }
     failures.push(asked.failure);
   }

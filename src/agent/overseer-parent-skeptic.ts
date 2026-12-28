@@ -190,7 +190,10 @@ function matchesOwnerGroundable(
   const normalizedQuote = normalizeWhitespace(ownerQuote);
   const owners = typeof ownerGroundable === "string" ? [ownerGroundable] : ownerGroundable;
   if (normalizedQuote.length < MIN_EXCERPT_CHARS) {
-    return ownerQuote.length > 0 && owners.some((text) => text.trim() === ownerQuote);
+    const matchesParagraph = (text: string) =>
+      text.trim() === ownerQuote ||
+      text.split(/\n[ \t]*\n/u).some((paragraph) => paragraph.trim() === ownerQuote);
+    return ownerQuote.length > 0 && owners.some(matchesParagraph);
   }
   const matches = (text: string) => normalizeWhitespace(text).includes(normalizedQuote);
   return owners.some(matches) || standingRules.some(matches);
@@ -508,6 +511,7 @@ export async function evaluateParentAction(
       ? shadow.compare(
           input.action.kind === "bash" ? "parent-shell" : "parent-coordination",
           input.judgeSpec,
+          input.signal,
           review,
           (options) => evaluateParentAction({ ...input, ...options }),
         )

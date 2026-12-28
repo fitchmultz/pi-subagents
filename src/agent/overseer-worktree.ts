@@ -660,7 +660,7 @@ export class ReviewWorktrees {
       return false;
     }
     const start = call ?? { cwd: active.cwd, snapshot: checkout.snapshot, started: 0 };
-    return this.finishMutation({ event, checkout, start: observedMutation(start, event) });
+    return this.finishMutation({ event, checkout, start });
   }
 
   private async finishMutation({
@@ -685,9 +685,10 @@ export class ReviewWorktrees {
     );
     const id = startedJob(event);
     if (id !== undefined) {
-      checkout.addJob(id, { ...start, snapshot });
+      checkout.addJob(id, start);
     }
-    const changed = await this.attributeEdits(checkout, start, snapshot, {
+    const attribution = completedJob(event) === undefined ? observedMutation(start, event) : start;
+    const changed = await this.attributeEdits(checkout, attribution, snapshot, {
       observed,
       paths,
       signal: this.signal,
