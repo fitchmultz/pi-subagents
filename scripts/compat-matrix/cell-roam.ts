@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
 import {
   assertArray,
@@ -25,6 +23,7 @@ import {
   verifyPackageGraph,
   writeReportFile,
 } from "./common.ts";
+import { checkIntercomWords } from "./roam-card-checks.ts";
 import {
   type RoamOverseerHost,
   runRoamOverseerCheckpointRestartCheck,
@@ -170,48 +169,6 @@ async function loadRoamHost(
       fauxToolCall: assertFunction(worker.fauxToolCall, "worker.fauxToolCall"),
     },
   };
-}
-
-async function checkIntercomWords(roamRoot: string, plugin: string) {
-  // Like Chord, resolve the packed plugin's peer imports against this cell's host.
-  const parentURL = pathToFileURL(join(roamRoot, "package.json")).href;
-  const hooks = registerHooks({
-    resolve: (name, context, next) =>
-      next(name, name.startsWith("@earendil-works/pi-roam/") ? { ...context, parentURL } : context),
-  });
-  try {
-    const cards = await importDynamicModule(join(plugin, "card-words.ts"));
-    const { messages } = await importDynamicModule(join(plugin, "messages.ts"));
-    const render = (value: unknown) => callMethod(messages, "render", value);
-    const line = (action: string, result: object, external = false) => {
-      const value =
-        action === "send"
-          ? { action, to: "Editor", message: "Hi", external }
-          : { action, to: "Not a recipient" };
-      const call = {
-        name: TOOL_INTERCOM,
-        args: { kind: "object", value },
-        status: "done",
-        ...(external ? { details: { action, ...result } } : { subject: { action, ...result } }),
-      };
-      const label = assertRecord(callMethod(cards, "words", call), "Intercom label");
-      return [label.object, render(label.verb), render(callMethod(cards, "description", call))];
-    };
-    for (const [action, subject, verb, description] of [
-      ["list", { count: 2 }, "Listed peers", "2 peers"],
-      ["status", { status: "connected" }, "Checked connection", "Connected"],
-      ["claim", { status: "cleared" }, "Cleared activity", "Activity cleared"],
-    ] as const) {
-      assert.deepEqual(line(action, subject), [undefined, verb, description]);
-    }
-    const queued = line("send", { status: "queued", targetLabel: "Editor" });
-    assert.deepEqual(queued, ["Editor", "Queued message for Editor", "Editor · Message queued"]);
-    const uncertain = line("send", { status: "uncertain", targetLabel: "Editor" }, true);
-    assert.equal(uncertain[2], "Editor · Delivery uncertain");
-    return "list, status, claim, queued send, and uncertain delivery";
-  } finally {
-    hooks.deregister();
-  }
 }
 
 async function buildFacets(roamRoot: string, targetRoot: string, context: unknown) {

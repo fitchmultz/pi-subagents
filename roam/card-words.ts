@@ -104,7 +104,10 @@ export function presentation(call: ItemCall): Presentation {
     decision: string(kept("decision")) ?? status,
     checkpoint: args.checkpointId !== undefined,
     prompt: typeof args.prompt === "string",
-    clearing: status === "cleared" || (status === undefined && (args.workingOn ?? "") === ""),
+    clearing:
+      status === "cleared" ||
+      (status === undefined &&
+        (call.args.kind === "object" ? (args.workingOn ?? "") === "" : args.workingOn === "")),
   };
 }
 
