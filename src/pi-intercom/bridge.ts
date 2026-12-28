@@ -17,7 +17,7 @@ import { PersistentPresence } from "./bridge-presence.ts";
 import { WakeDeliveries } from "./bridge-wake.ts";
 import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
 import { loadConfig as loadIntercomConfig } from "./config.ts";
-import { errorMessage } from "../shared/unknown.ts";
+import { errorMessage } from "./validation.ts";
 
 const MAX_CONNECTIONS = 128;
 

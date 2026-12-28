@@ -1,6 +1,17 @@
-import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 
-export { errorMessage, isRecord, isUnknownArray };
+export { isRecord, isUnknownArray };
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    // Do not inspect arbitrary thrown objects: they can contain private state.
+    return Object.prototype.toString.call(error);
+  }
+  return String(error);
+}
 
 export function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
