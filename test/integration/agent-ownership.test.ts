@@ -29,6 +29,7 @@ class Main {
   readonly child: ChildProcess;
   readonly exited: Promise<unknown[]>;
   readonly actors = new Set<number>();
+  stderr = "";
   readonly endpoint: Promise<string>;
   readonly ready: Promise<UnknownRecord>;
   inspector: NativeDebugger | undefined;
@@ -56,11 +57,11 @@ class Main {
         }
       }
     });
+    this.stderr = "";
     this.endpoint = new Promise((resolve) => {
-      let stderr = "";
       this.child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString();
-        const endpoint = /ws:\/\/127\.0\.0\.1:\d+\/[^\s]+/.exec(stderr)?.[0];
+        this.stderr += chunk.toString();
+        const endpoint = /ws:\/\/127\.0\.0\.1:\d+\/[^\s]+/.exec(this.stderr)?.[0];
         if (endpoint !== undefined) {
           resolve(endpoint);
         }
@@ -69,15 +70,28 @@ class Main {
   }
 
   reply(action: string): Promise<UnknownRecord> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const receive = (message: unknown) => {
         assertRecord(message);
         if (action === "ready" ? message.ready === true : message.action === action) {
-          this.child.off("message", receive);
+          cleanup();
           resolve(message);
         }
       };
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        cleanup();
+        reject(
+          new Error(
+            `ownership fixture exited before ${action} (code=${String(code)}, signal=${String(signal)}): ${this.stderr.trim()}`,
+          ),
+        );
+      };
+      const cleanup = () => {
+        this.child.off("message", receive);
+        this.child.off("exit", onExit);
+      };
       this.child.on("message", receive);
+      this.child.once("exit", onExit);
     });
   }
 
@@ -101,10 +115,18 @@ class Main {
 
 async function setup(t: TestContext) {
   const suiteHome = process.env.PI_SUBAGENTS_TEST_SUITE_HOME;
+  const fallbackBase =
+    process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
+  const candidate =
+    suiteHome !== undefined && suiteHome !== "" ? path.join(suiteHome, "o") : undefined;
+  const candidateSocket =
+    candidate !== undefined ? path.join(candidate, "hold-9999999.sock") : undefined;
   const rootPath =
-    suiteHome !== undefined && suiteHome !== ""
-      ? path.join(suiteHome, "o")
-      : fs.mkdtempSync(path.join(tmpdir(), "pso-"));
+    candidate !== undefined &&
+    candidateSocket !== undefined &&
+    Buffer.byteLength(candidateSocket) < 104
+      ? candidate
+      : fs.mkdtempSync(path.join(fallbackBase, "pso-"));
   fs.mkdirSync(rootPath, { recursive: true });
   const root = fs.realpathSync(rootPath);
   const base = path.join(root, "owner");
