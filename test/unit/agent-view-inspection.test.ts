@@ -89,7 +89,7 @@ nodeTest(
       (_, index) => `':(top,literal)src/very/long/path/component-${index}/file-${index}.ts'`,
     ).join(" ")}`;
     assert.ok(command.length > 512);
-    write(path.join(dir, "escalation.json"), {
+    const checkpoint = {
       id: "esc-diff",
       runId: id,
       owner: "parent",
@@ -109,7 +109,8 @@ nodeTest(
       diffDigest: "digest",
       since: "launch",
       intendedDiffCommand: command,
-    });
+    };
+    write(path.join(dir, "escalation.json"), checkpoint);
     const reply = renderInspection(base, launch);
     const text = reply.content[0]?.text ?? "";
     assert.doesNotMatch(text, /more evidence lines|\(\+\d+ more\)/u);
@@ -127,5 +128,22 @@ nodeTest(
     for (const file of changedFiles) {
       assert.ok(text.includes(file), `changed file ${file} must stay verbatim`);
     }
+
+    write(path.join(dir, "escalation.json"), {
+      ...checkpoint,
+      changedFiles: Array.from(
+        { length: 360 },
+        (_, index) => `src/${"deep/".repeat(10)}${index}.ts`,
+      ),
+    });
+    const large = renderInspection(base, launch).content[0]?.text ?? "";
+    assert.match(large, /Metadata shortened/);
+    const header = Buffer.from(large)
+      .subarray(0, 16 * 1024)
+      .toString();
+    assert.ok(header.includes(`Cwd: ${base}`));
+    assert.ok(header.includes(`Native journal: ${launch.sessionFile}`));
+    assert.ok(header.includes(`Launch file: ${path.join(dir, "launch.json")}`));
+    assert.ok(header.includes(`Full intended change for these findings: ${command}`));
   },
 );

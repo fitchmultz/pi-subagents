@@ -285,7 +285,7 @@ nodeDescribe("lazy extension factory startup", () => {
       assert.ok(shutdownHandlers.length > 0);
       await Promise.all(
         shutdownHandlers.map((handler) =>
-          handler({ type: "session_shutdown", reason: "quit" }, { cwd }),
+          handler({ type: "session_shutdown", reason: "quit" }, { cwd, sessionManager }),
         ),
       );
     },

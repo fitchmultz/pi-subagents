@@ -146,8 +146,7 @@ export async function importDynamicModule(filePath: string): Promise<Record<stri
 }
 
 export function createShortTempDir(prefix: string): string {
-  const base = process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
-  return realpathSync(mkdtempSync(join(base, prefix)));
+  return mkdtempSync(join(tmpdir(), prefix));
 }
 
 export function removeTempDir(dir: string | undefined): void {

@@ -42,31 +42,9 @@ import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
-type PromptDispositionResult =
-  | { readonly kind: "started" | "handled" }
-  | { readonly kind: "rejected"; readonly fromHost?: boolean; readonly error?: unknown };
+type PromptDispositionResult = "started" | "handled" | "rejected";
 interface DeferredPromptOptions extends PromptOptions {
-  readonly preflightRejected?: (error?: unknown) => void;
-}
-
-function isAlreadyProcessing(failure: unknown): boolean {
-  return errorText(failure).startsWith("Agent is already processing.");
-}
-
-function assertRetryableRejection(
-  outcome: Extract<PromptDispositionResult, { readonly kind: "rejected" }>,
-  deferredRetryable: boolean,
-): "retry" {
-  if (outcome.error !== undefined) {
-    if (!isAlreadyProcessing(outcome.error)) {
-      throw outcome.error instanceof Error ? outcome.error : new Error(errorText(outcome.error));
-    }
-    return "retry";
-  }
-  if (outcome.fromHost === true || deferredRetryable) {
-    return "retry";
-  }
-  throw new Error("Pi did not report a prompt disposition.");
+  readonly preflightRejected?: () => void;
 }
 
 function isSettling(session: AgentSession): boolean {
@@ -361,8 +339,6 @@ class Actor {
       }
     };
     const isAborted = (): boolean => waitSignal.aborted;
-    const isIdleAndSettled = (): boolean =>
-      nativeTurn.waiting() === undefined && session.isIdle && !isSettling(session);
     const settleFallback = (async (): Promise<PromptDispositionResult> => {
       await sleep(0);
       while (!isAborted()) {
@@ -379,12 +355,9 @@ class Actor {
           await sleep(10);
           continue;
         }
-        await sleep(0);
-        if (!isAborted() && isIdleAndSettled()) {
-          return { kind: "rejected" };
-        }
+        break;
       }
-      return { kind: "rejected" };
+      return "rejected";
     })();
     try {
       return await Promise.race([admitted, settleFallback, aborted.promise]);
@@ -414,9 +387,8 @@ class Actor {
     session: AgentSession,
     launch: Launch,
     nativeTurn: ReturnType<typeof observeNativeTurn>,
-    settlements: number,
     onStarted: () => void,
-  ): Promise<"started" | "handled" | "retry"> {
+  ): Promise<PromptDispositionResult | "retry"> {
     let disposition: PromptDispositionResult | undefined;
     const admission = { started: false };
     const admitted = Promise.withResolvers<PromptDispositionResult>();
@@ -436,11 +408,9 @@ class Actor {
           admission.started = true;
           onStarted();
         }
-        resolveDisposition({ kind: result });
+        resolveDisposition(result);
       },
-      preflightRejected: (error) => {
-        resolveDisposition({ kind: "rejected", fromHost: true, error });
-      },
+      preflightRejected: () => resolveDisposition("rejected"),
     };
     try {
       assertLaunchModel(launch, session.model);
@@ -451,29 +421,20 @@ class Actor {
     } catch (failure) {
       // Pi can still lose the idle slot during async input/auth preflight. This refusal
       // is emitted before any delegated message is admitted.
-      if (admission.started || !isAlreadyProcessing(failure)) {
+      if (admission.started || !errorText(failure).startsWith("Agent is already processing.")) {
         throw failure;
       }
       return "retry";
     }
-    const deferred = disposition === undefined;
-    const settlingAtReturn = isSettling(session);
-    const outcome: PromptDispositionResult =
-      disposition === undefined
-        ? // Pi can defer a prompt while settlement hooks still run; keep tracking alive until
-          // the explicit disposition arrives, then join any turn it started.
-          await this.awaitDisposition(session, nativeTurn, admitted.promise)
-        : disposition;
-    if (outcome.kind === "rejected") {
-      return assertRetryableRejection(
-        outcome,
-        settlingAtReturn || settlements !== nativeTurn.settlements || !session.isIdle,
-      );
+    if (disposition !== undefined) {
+      return disposition;
     }
-    if (deferred && outcome.kind === "started") {
+    // Pi can defer a prompt while settlement hooks still run. Join any turn it starts.
+    const outcome = await this.awaitDisposition(session, nativeTurn, admitted.promise);
+    if (outcome === "started") {
       await this.awaitTurn(session, nativeTurn);
     }
-    return outcome.kind;
+    return outcome;
   }
   private async submitPrompt(
     { session, context }: LiveActor,
@@ -481,6 +442,7 @@ class Actor {
     nativeTurn: ReturnType<typeof observeNativeTurn>,
     onStarted: () => void,
   ): Promise<"started" | "handled"> {
+    let retriedRejection = false;
     for (;;) {
       await this.waitSettlement(session);
       // A busy preflight can return while the wake still owns its checkout.
@@ -504,8 +466,15 @@ class Actor {
       if (settlements !== nativeTurn.settlements) {
         continue;
       }
-      const outcome = await this.promptOnce(session, launch, nativeTurn, settlements, onStarted);
-      if (outcome !== "retry") {
+      const outcome = await this.promptOnce(session, launch, nativeTurn, onStarted);
+      if (outcome === "rejected") {
+        // Neither host supplies the deferred error. Retry once at idle to get it directly.
+        if (retriedRejection) {
+          throw new Error("Pi did not report a prompt disposition.");
+        }
+        retriedRejection = true;
+        await this.awaitTurn(session, nativeTurn);
+      } else if (outcome !== "retry") {
         return outcome;
       }
     }

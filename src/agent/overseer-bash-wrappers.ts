@@ -22,8 +22,7 @@ type WrapperStep =
   | { readonly kind: "split_next" }
   | { readonly kind: "call_inline"; readonly payload: string }
   | { readonly kind: "call_next" }
-  | { readonly kind: "shell_mode" }
-  | { readonly kind: "advance"; readonly count: number }
+  | { readonly kind: "advance"; readonly count: number; readonly shellMode?: boolean }
   | { readonly kind: "stop" };
 
 export interface ShellRunnerArgs {
@@ -307,8 +306,11 @@ function classifyLongWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
   if (arg === "--") {
     return { kind: "end_options" };
   }
-  if (spec.shellLong !== undefined && arg === spec.shellLong) {
-    return { kind: "shell_mode" };
+  if (
+    spec.shellLong !== undefined &&
+    (arg === spec.shellLong || arg === `${spec.shellLong}=true`)
+  ) {
+    return { kind: "advance", count: 1, shellMode: true };
   }
   if (spec.callLongFlags !== undefined) {
     if (spec.callLongFlags.has(arg)) {
@@ -334,13 +336,15 @@ function classifyLongWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
 }
 
 function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
+  let shellMode = false;
   for (let j = 1; j < arg.length; j += 1) {
     const ch = arg[j] ?? "";
     if (spec.nonExecShortFlags?.has(ch) === true) {
       return { kind: "non_exec" };
     }
     if (spec.shellShort === ch) {
-      return { kind: "shell_mode" };
+      shellMode = true;
+      continue;
     }
     if (spec.callShort === ch) {
       return j < arg.length - 1
@@ -353,10 +357,10 @@ function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
         : { kind: "split_next" };
     }
     if (spec.shortValueFlags?.has(ch) === true) {
-      return { kind: "advance", count: j === arg.length - 1 ? 2 : 1 };
+      return { kind: "advance", count: j === arg.length - 1 ? 2 : 1, shellMode };
     }
   }
-  return { kind: "advance", count: 1 };
+  return { kind: "advance", count: 1, shellMode };
 }
 
 function classifyWrapperOption(arg: string, spec: WrapperSpec): WrapperStep {
@@ -461,6 +465,7 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
       break;
     }
     if (step.kind === "advance") {
+      shellMode ||= step.shellMode === true;
       index += step.count;
       continue;
     }
@@ -469,11 +474,6 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
     }
     if (step.kind === "call_next") {
       return { tokens: shellRunnerTokens(args[index + 1]) };
-    }
-    if (step.kind === "shell_mode") {
-      shellMode = true;
-      index += 1;
-      continue;
     }
     return { index, step };
   }

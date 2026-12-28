@@ -847,12 +847,9 @@ export class OverseerController {
       return this.sync(ctx, event);
     });
     this.pi.on("session_tree", (_e, ctx) => this.sync(ctx, "tree"));
-    this.pi.on("session_shutdown", (event, ctx?: Partial<ExtensionContext>) => {
+    this.pi.on("session_shutdown", (event, ctx) => {
       if (event.reason !== "reload") {
-        const sessionId = ctx?.sessionManager?.getSessionId();
-        if (sessionId !== undefined) {
-          sessionBaselines.delete(sessionId);
-        }
+        sessionBaselines.delete(ctx.sessionManager.getSessionId());
       }
     });
     this.pi.on("before_agent_start", async ({ systemPromptOptions }, ctx: ReviewContext) => {

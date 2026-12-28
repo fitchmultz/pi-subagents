@@ -122,11 +122,7 @@ export function agentSettings(
     const legacy =
       member.readOnlyExcluded === undefined && member.readOnlyExcludedModelTools === undefined;
     const restore = (base: string[], currentList: string[], excluded?: string[]) =>
-      orderedRestore(
-        base,
-        currentList,
-        legacy ? base.filter((name) => mutatingTool(name)) : (excluded ?? []),
-      );
+      orderedRestore(base, currentList, legacy ? base.filter(mutatingName) : (excluded ?? []));
     tools = restore(member.tools, baseTools, member.readOnlyExcluded);
     modelTools = restore(member.modelTools, baseModelTools, member.readOnlyExcludedModelTools);
     delete member.readOnlyExcluded;

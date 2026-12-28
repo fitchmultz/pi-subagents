@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -321,7 +321,8 @@ async function main() {
   const signals = installSupervisorSignalHandlers();
 
   try {
-    reportsDir = createShortTempDir("ps-6cell-reports-");
+    // Cell fixtures and their Unix sockets must fit under the supervisor's cleanup root.
+    reportsDir = createShortTempDir("m");
     if (!jsonOutput) {
       console.log(
         `6-Cell Compatibility Matrix — target ${prepared.packageRoot} (v${prepared.version}, ${prepared.packed ? "packed" : "checkout"})`,
@@ -359,9 +360,11 @@ async function main() {
         }
         continue;
       }
+      const cellDir = join(reportsDir, String(cell));
+      mkdirSync(cellDir);
       const childRes = await runNodeChild(invocation.args, {
         cwd: REPO_ROOT,
-        env: invocation.env,
+        env: { ...invocation.env, TMPDIR: cellDir },
         timeoutMs: 240_000,
         inheritStderr: false,
       });

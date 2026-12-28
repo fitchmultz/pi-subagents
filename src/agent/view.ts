@@ -764,8 +764,12 @@ function inspectionHeader(
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummary[details.process.state]}.`,
     details.status === "interrupted" &&
       "Interrupted: the child exited before saving a result. Check actual work and the native journal before continuing; nothing is replayed automatically.",
-    ...escalationLines(details.escalation),
     identityText(details),
+    `Native journal: ${details.sessionFile}`,
+    (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
+    (details.admission !== "admitted" || details.result === undefined) &&
+      `Launch file: ${launchFile}`,
+    ...escalationLines(details.escalation),
     details.telemetry === undefined ? "" : `Usage: ${telemetryText(details.telemetry)}.`,
     activityText(details),
     ...lines,
@@ -779,10 +783,6 @@ function inspectionHeader(
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
     error !== undefined && error.length > 0 ? `Error: ${previewText(error, 2048) ?? ""}` : "",
-    `Native journal: ${details.sessionFile}`,
-    (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
-    (details.admission !== "admitted" || details.result === undefined) &&
-      `Launch file: ${launchFile}`,
   ]
     .filter(Boolean)
     .join("\n");

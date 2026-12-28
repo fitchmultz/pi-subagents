@@ -2267,7 +2267,7 @@ nodeTest("read-only settings exclude namespaced mutations and keep user-pruned t
   assert.equal(member.readOnlyExcluded, undefined);
 });
 
-nodeTest("pre-upgrade read-only children restore inherited editing and notes tools", () => {
+nodeTest("legacy read-only children restore editing tools but not pruned notes", () => {
   const change = agentSettings(
     {
       parentId: 1,
@@ -2282,11 +2282,11 @@ nodeTest("pre-upgrade read-only children restore inherited editing and notes too
   );
   assert.deepEqual(
     change.tools?.map((tool) => tool.name),
-    ["read", "write", "edit", "notes", "apply_patch"],
+    ["read", "write", "edit", "apply_patch"],
   );
   assert.deepEqual(
     change.modelTools?.map((tool) => tool.name),
-    ["read", "write", "notes"],
+    ["read", "write"],
   );
 });
 

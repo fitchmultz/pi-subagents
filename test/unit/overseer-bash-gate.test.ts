@@ -337,6 +337,8 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       assert.equal(await hasProtectionBypassFlag(bypass), true, bypass);
     }
     for (const cmd of [
+      'pnpm exec -cC /tmp "npm publish"',
+      'pnpm exec --shell-mode=true "npm publish"',
       "pnpm exec git push --no-verify",
       "pnpm exec -- git push origin main",
       "pnpm --dir /tmp exec wrangler pages deploy",
@@ -361,6 +363,7 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
     }
     for (const cmd of [
+      'pnpm exec -cC /tmp "git push --no-verify"',
       "pnpm exec -c 'git push --no-verify'",
       "pnpm exec --shell-mode 'git push --no-verify'",
       "npm exec -c 'gh pr merge 42 --admin'",

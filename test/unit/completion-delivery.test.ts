@@ -1133,11 +1133,7 @@ AgentSession.prototype.prompt = async function patchedPrompt(text, options) {
       this._isEmittingAgentSettled = true;
       setTimeout(() => {
         this._isEmittingAgentSettled = false;
-        const failure =
-          mode === "auth-error"
-            ? new Error("Simulated deferred auth failure")
-            : new Error("Agent is already processing. Specify streamingBehavior");
-        options?.preflightRejected?.(failure);
+        options?.preflightRejected?.();
       }, 20);
       return;
     }
@@ -1156,6 +1152,12 @@ AgentSession.prototype.prompt = async function patchedPrompt(text, options) {
         });
     }, 20);
     return deferredResult;
+  }
+  if (mode === "auth-error") {
+    if (!this.isIdle || this._isEmittingAgentSettled) {
+      throw new Error("Retried before idle");
+    }
+    throw new Error("Simulated persistent auth failure");
   }
   return originalPrompt.call(this, text, options);
 };
@@ -1203,6 +1205,7 @@ AgentSession.prototype.prompt = async function patchedPrompt(text, options) {
         }
         fs.rmSync(workDir, { recursive: true, force: true });
         fs.rmSync(runtimeDir, { recursive: true, force: true });
+        fs.rmSync(`${runtimeDir}-agents`, { recursive: true, force: true });
       });
       const resultFile = path.join(dir, "result.json");
       await t.waitFor(
@@ -1229,9 +1232,9 @@ AgentSession.prototype.prompt = async function patchedPrompt(text, options) {
 
     const auth = await runScenario("auth-error");
     assert.equal(auth.stats.sawPreflightRejected, true);
-    assert.equal(auth.stats.calls, 1, "non-busy preflightRejected error must not blindly retry");
+    assert.equal(auth.stats.calls, 2, "an idle retry surfaces the actual preflight error");
     assert.equal(auth.result.status, "failed");
-    assert.match(text(auth.result.error), /Simulated deferred auth failure/);
+    assert.match(text(auth.result.error), /Simulated persistent auth failure/);
 
     const busy = await runScenario("busy-retry");
     assert.equal(busy.stats.sawPreflightRejected, true);
