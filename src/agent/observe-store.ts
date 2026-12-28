@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   overseerNotesSchema,
   successorSchema,
@@ -34,6 +35,7 @@ import {
   type RunStatus,
 } from "./run-state.ts";
 import { conversation, launchAt, list, read, runDirectory, safeId } from "./storage.ts";
+import { collectSubagentSessionUsage, formatSessionUsageSummary } from "./session-usage.ts";
 import { readCanonicalResult, runTelemetry } from "./usage.ts";
 
 const DEFAULT_ACTIVITY_LIMIT = 4;
@@ -314,6 +316,7 @@ type ScanPhase =
 export interface ObserverStoreOptions {
   readonly owner: string;
   readonly base: string;
+  readonly sessionManager?: ExtensionContext["sessionManager"] | undefined;
   readonly onUpdate: () => void;
   readonly onError?: (() => void) | undefined;
   readonly onActivity?: (() => void) | undefined;
@@ -332,6 +335,9 @@ export class ObserverStore {
   private pending: string[] = [];
   private total = 0;
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
+  private trackUsage = false;
+  private usageText = "";
+  private readonly sessionManager: ExtensionContext["sessionManager"] | undefined;
   private readonly onUpdate: () => void;
   private readonly onError: (() => void) | undefined;
   private readonly onActivity: (() => void) | undefined;
@@ -339,6 +345,7 @@ export class ObserverStore {
   constructor(options: ObserverStoreOptions) {
     this.owner = options.owner;
     this.base = options.base;
+    this.sessionManager = options.sessionManager;
     this.onUpdate = options.onUpdate;
     this.onError = options.onError;
     this.onActivity = options.onActivity;
@@ -381,6 +388,8 @@ export class ObserverStore {
     this.finished.clear();
     this.pending = [];
     this.total = 0;
+    this.trackUsage = false;
+    this.usageText = "";
   }
 
   private launch(id: string): Launch {
@@ -491,6 +500,14 @@ export class ObserverStore {
     }
   }
 
+  setUsageTracking(enabled: boolean): void {
+    this.trackUsage = enabled;
+  }
+
+  usageSummary(): string {
+    return this.usageText;
+  }
+
   setActivityLimit(limit: number): void {
     const normalized = Math.max(0, Math.floor(limit));
     if (this.activityLimit === normalized) {
@@ -567,6 +584,21 @@ export class ObserverStore {
     }
     if (this.phase.kind !== "error") {
       this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
+    }
+    if (this.trackUsage) {
+      try {
+        const result = await collectSubagentSessionUsage({
+          base: this.base,
+          owner: this.owner,
+          sessionManager: this.sessionManager,
+        });
+        if (this.phase.kind === "disposed") {
+          return;
+        }
+        this.usageText = formatSessionUsageSummary(result.sources[0]);
+      } catch {
+        // Usage rollup is display-only and must never interrupt inventory updates.
+      }
     }
     this.refreshActivity();
     this.onUpdate();

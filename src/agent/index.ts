@@ -109,6 +109,7 @@ function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
 const agentModules = {
   backgroundWork: lazyModule(() => import("./background-work.ts")),
   parking: lazyModule(() => import("./parking.ts")),
+  sessionUsage: lazyModule(() => import("./session-usage.ts")),
   usage: lazyModule(() => import("./usage.ts")),
   completionCoordinator: lazyModule(() => import("./completion-coordinator.ts")),
   cwd: lazyModule(() => import("./cwd.ts")),
@@ -829,6 +830,38 @@ class AgentRuntime {
             stop: (launch) => input.stop(latestRun(input.base, launch)),
           }),
         };
+      },
+    ]);
+    const sessionUsageQuery = (ctx?: ExtensionContext) => {
+      if (this.child || this.toolHost || this.stopping) {
+        return;
+      }
+      if (this.attachment.kind !== "detached") {
+        const { base, owner, context } = this.attachment.binding;
+        return { base, owner, sessionManager: context.sessionManager };
+      }
+      if (ctx === undefined) {
+        return;
+      }
+      const owner = ctx.sessionManager.getSessionId();
+      if (owner === "") {
+        return;
+      }
+      return {
+        base: ownerDirectory(resolveAgentDir(ctx), owner),
+        owner,
+        sessionManager: ctx.sessionManager,
+      };
+    };
+    Reflect.apply(this.pi.on.bind(this.pi), undefined, [
+      "session_usage",
+      async (_event: unknown, ctx?: ExtensionContext) => {
+        const query = sessionUsageQuery(ctx);
+        if (query === undefined) {
+          return { sources: [] };
+        }
+        const { collectSubagentSessionUsage } = await agentModules.sessionUsage();
+        return collectSubagentSessionUsage(query);
       },
     ]);
     if (this.child) {

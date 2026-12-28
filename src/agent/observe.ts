@@ -44,6 +44,7 @@ export class Observer {
     this.store = new ObserverStore({
       owner: this.owner,
       base,
+      sessionManager: ctx.sessionManager,
       onUpdate: () => {
         this.widget();
         this.screen?.refresh();
@@ -174,6 +175,7 @@ export class Observer {
     }
     this.screen?.close();
     this.store.setActivityLimit(32);
+    this.store.setUsageTracking(true);
     this.scan();
     let ownedHandle: ScreenHandle | undefined;
     let disposeOwned: (() => void) | undefined;
@@ -185,6 +187,7 @@ export class Observer {
               inventory: () => this.store.inventory(),
               allRows: () => this.store.allRows(),
               totalCount: () => this.store.totalCount(),
+              usageSummary: () => this.store.usageSummary(),
               checking: () => this.store.checking(),
               row: (id) => this.store.row(id),
               status: () => this.store.status(),
@@ -219,6 +222,7 @@ export class Observer {
             if (this.screen === handle) {
               this.screen = undefined;
               this.store.setActivityLimit(4);
+              this.store.setUsageTracking(false);
             }
           };
           disposeOwned = cleanup;
@@ -237,6 +241,7 @@ export class Observer {
       }
       if (this.screen === undefined) {
         this.store.setActivityLimit(4);
+        this.store.setUsageTracking(false);
       }
     }
   }

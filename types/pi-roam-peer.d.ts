@@ -134,6 +134,7 @@ declare module "@earendil-works/pi-roam/v1/worker" {
   export const hook: Worker["hook"];
   export const hookTask: Worker["hookTask"];
   export const LiveDoc: Worker["LiveDoc"];
+  export const UsageDoc: Worker["UsageDoc"];
   export const AssistantEntry: Worker["AssistantEntry"];
   export const ToolResultEntry: Worker["ToolResultEntry"];
   export const ToolTask: Worker["ToolTask"];

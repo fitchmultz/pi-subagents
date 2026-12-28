@@ -194,7 +194,10 @@ type Stored = {
   conversationId: number;
   state: Record<string, unknown>;
 };
-function memory(options: SubagentsDurableOptions = {}) {
+function memory(
+  options: SubagentsDurableOptions = {},
+  { withUsageDoc = false }: { readonly withUsageDoc?: boolean } = {},
+) {
   let next = 100;
   let inside = false;
   let written = false;
@@ -212,8 +215,12 @@ function memory(options: SubagentsDurableOptions = {}) {
   const forks: number[] = [];
   const failures: { result?: SignalResult } = {};
   const live = { definition: { kind: "pi.live", initial: () => ({}) } };
+  const usageDoc = {
+    definition: { kind: "pi.usage", initial: () => ({ models: {}, tools: {} }) },
+  };
   const primitives = {
     LiveDoc: live,
+    ...(withUsageDoc ? { UsageDoc: usageDoc } : {}),
     ToolTask: { definition: { name: "pi.tool" } },
     GenerationTask: { definition: { name: "pi.generation" } },
     AssistantEntry: { kind: "pi.assistant" },
@@ -511,6 +518,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     api,
     doc,
     live,
+    usageDoc,
     tasks,
     admissions,
     submissions,
@@ -2157,3 +2165,85 @@ nodeTest("Roam scope, explicit location adapters, and swapped tool names", async
     undefined,
   );
 });
+
+nodeTest(
+  "Durable completion notices report per-run UsageDoc spend (models + tools) and omit usage for upgraded tasks without usageStart",
+  async () => {
+    const h = memory({}, { withUsageDoc: true });
+    const first = await h.call("delegate", { task: "analyze", name: "worker" }, 10);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const input1 = h.admissions.at(0);
+    assert.ok(input1 !== undefined);
+
+    // Record spend across BOTH models and tools buckets during run 1.
+    const usageState = h.doc(h.usageDoc, child);
+    usageState.models = {
+      "openai/gpt-6.3-astra": {
+        input: 800_000,
+        output: 200_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 1_000_000,
+        cost: { total: 0.35 },
+      },
+    };
+    usageState.tools = {
+      codemode: {
+        input: 150_000,
+        output: 50_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 200_000,
+        cost: { total: 0.1 },
+      },
+    };
+    h.settle(input1.id, "first answer");
+    await h.step(reporter1);
+    assert.equal(
+      h.admissions.at(-1)?.draft.content,
+      "Subagent worker (run 10) answered [$0.45, 1.2M tokens]: first answer",
+    );
+
+    // Continuation run 2 adds incremental spend; notice reports ONLY run 2's delta!
+    const second = await h.runs("continue", 10, { prompt: "follow up" }, 20);
+    const reporter2 = numberValue(second.reporterId);
+    await h.step(reporter2);
+    const input2 = h.admissions.at(-1);
+    assert.ok(input2 !== undefined);
+    usageState.models = {
+      "openai/gpt-6.3-astra": {
+        input: 850_000,
+        output: 200_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 1_050_000,
+        cost: { total: 0.4 },
+      },
+    };
+    h.settle(input2.id, "second answer");
+    await h.step(reporter2);
+    assert.equal(
+      h.admissions.at(-1)?.draft.content,
+      "Subagent worker (run 20) answered [$0.05, 50.0K tokens]: second answer",
+    );
+
+    // Upgraded in-flight task without usageStart omits usage instead of misreporting cumulative spend!
+    const third = await h.runs("continue", 20, { prompt: "upgraded" }, 30);
+    const reporter3 = numberValue(third.reporterId);
+    await h.step(reporter3);
+    const input3 = h.admissions.at(-1);
+    assert.ok(input3 !== undefined);
+    const storedTask = h.tasks.get(reporter3);
+    assert.ok(storedTask !== undefined);
+    const checkpoint = record(storedTask.state.checkpoint);
+    delete checkpoint.usageStart;
+    h.settle(input3.id, "third answer");
+    await h.step(reporter3);
+    assert.equal(
+      h.admissions.at(-1)?.draft.content,
+      "Subagent worker (run 30) answered: third answer",
+    );
+  },
+);
