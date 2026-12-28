@@ -80,6 +80,30 @@ function metadata(kept: ReturnType<typeof retained>, args: Readonly<Record<strin
   };
 }
 
+function parsedReceipt(raw: string | undefined): object | undefined {
+  if (raw?.trimStart().startsWith("{") !== true) {
+    return;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? parsed
+      : undefined;
+  } catch {
+    // A cut receipt isn't a complete status or message to show in the card.
+    return;
+  }
+}
+
+function receiptField(raw: string | undefined, key: "status" | "reason") {
+  const receipt = parsedReceipt(raw);
+  return receipt !== undefined && key in receipt ? string(Reflect.get(receipt, key)) : undefined;
+}
+
+function receiptStatus(call: ItemCall) {
+  return receiptField(call.output, "status") ?? receiptField(call.error, "status");
+}
+
 function callStatus(
   kept: ReturnType<typeof retained>,
   intercom: boolean,
@@ -90,10 +114,13 @@ function callStatus(
     return "review";
   }
   const status = string(kept("status"));
-  if (status === undefined && intercom && action === "send" && call.status === "error") {
-    return "failed";
+  if (status !== undefined) {
+    return status;
   }
-  return status;
+  if (intercom && action === "send" && call.status === "error") {
+    return receiptStatus(call) === "uncertain" ? "uncertain" : "failed";
+  }
+  return;
 }
 
 function sendState(status: string | undefined) {
@@ -207,18 +234,9 @@ export function refusalReason(call: ItemCall): string | undefined {
     }
     return;
   }
-  function receipt(output: string | undefined) {
-    if (output?.trimStart().startsWith("{") !== true) {
-      return;
-    }
-    try {
-      return reason(JSON.parse(output));
-    } catch {
-      // A cut receipt isn't a message to show in the card.
-      return;
-    }
-  }
-  return reason(call.details) ?? receipt(call.output) ?? receipt(call.error);
+  return (
+    reason(call.details) ?? reason(parsedReceipt(call.output)) ?? reason(parsedReceipt(call.error))
+  );
 }
 
 export function description(call: ItemCall): MessageData | "" | undefined {
