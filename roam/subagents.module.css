@@ -21,7 +21,7 @@
 
 @container (inline-size < 32rem) {
   .model {
-    display: none;
+    max-inline-size: 16cqi;
   }
 }
 

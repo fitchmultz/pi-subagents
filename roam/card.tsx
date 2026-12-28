@@ -33,7 +33,12 @@ function ModelName({ session, model }: { session: SessionId; model: string }) {
   const slash = model.indexOf("/");
   const provider = models.rows.find((row) => row.provider === model.slice(0, slash));
   const name = provider?.models.find((row) => row.model === model.slice(slash + 1))?.name;
-  return name === undefined || name === "" ? null : <span className={styles.model}> · {name}</span>;
+  return name === undefined || name === "" ? null : (
+    <span className={styles.model} title={name}>
+      {" "}
+      · {name}
+    </span>
+  );
 }
 
 function Delegated({ call }: { call: ItemCall }) {
