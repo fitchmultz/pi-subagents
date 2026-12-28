@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
   cpSync,
@@ -383,6 +383,50 @@ export function runCommandSync(
   };
 }
 
+const activeNodeChildren = new Map<ChildProcess, (force?: boolean) => void>();
+
+function terminateActiveNodeChildren(force = false): void {
+  for (const terminate of activeNodeChildren.values()) {
+    terminate(force);
+  }
+}
+
+export interface SupervisorSignalGuard {
+  readonly signal: () => NodeJS.Signals | undefined;
+  readonly dispose: () => void;
+  readonly exitIfSignaled: () => boolean;
+}
+
+export function installSupervisorSignalHandlers(): SupervisorSignalGuard {
+  let received: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    const force = received !== undefined;
+    received ??= signal;
+    terminateActiveNodeChildren(force);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  const dispose = (): void => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  };
+  return {
+    signal: () => received,
+    dispose,
+    exitIfSignaled: () => {
+      if (received === undefined) {
+        return false;
+      }
+      dispose();
+      if (process.platform === "win32") {
+        process.exit(received === "SIGINT" ? 130 : 143);
+      }
+      process.kill(process.pid, received);
+      return true;
+    },
+  };
+}
+
 export async function runNodeChild(
   args: readonly string[],
   options: {
@@ -419,30 +463,51 @@ export async function runNodeChild(
     });
   }
   const timeoutMs = options.timeoutMs ?? 180_000;
-  /** @type {{ timedOut: boolean }} */
-  const timeout = { timedOut: false };
-  /** @type {ReturnType<typeof setTimeout> | undefined} */
-  let killTimer;
-  const timer = setTimeout(() => {
-    timeout.timedOut = true;
+  const state = { timedOut: false, terminated: false };
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const terminate = (force = false): void => {
+    if (force) {
+      state.terminated = true;
+      clearTimeout(killTimer);
+      killTimer = undefined;
+      trySignalChildTree(child, "SIGKILL");
+      return;
+    }
+    if (state.terminated) {
+      return;
+    }
+    state.terminated = true;
     trySignalChildTree(child, "SIGTERM");
     killTimer = setTimeout(() => {
       trySignalChildTree(child, "SIGKILL");
     }, 3000);
+  };
+  const onExit = (): void => {
+    if (state.terminated) {
+      trySignalChildTree(child, "SIGKILL");
+    }
+  };
+  child.once("exit", onExit);
+  activeNodeChildren.set(child, terminate);
+  const timer = setTimeout(() => {
+    state.timedOut = true;
+    terminate();
   }, timeoutMs);
   try {
     await once(child, "close");
-    if (timeout.timedOut) {
+    if (state.timedOut || state.terminated) {
       trySignalChildTree(child, "SIGKILL");
     }
     return {
       status: child.exitCode,
       signal: child.signalCode,
-      timedOut: timeout.timedOut,
+      timedOut: state.timedOut,
       stdout,
       stderr,
     };
   } finally {
+    child.off("exit", onExit);
+    activeNodeChildren.delete(child);
     clearTimeout(timer);
     clearTimeout(killTimer);
   }

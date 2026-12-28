@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { PersistentPresence } from "../../src/pi-intercom/bridge-presence.ts";
@@ -17,7 +18,7 @@ function proofFile(stateDir: string, value: unknown): string {
 }
 
 nodeTest("presence restore applies current name and cwd from the proof fingerprint", async (t) => {
-  const stateDir = mkdtempSync("/tmp/pib-presence-");
+  const stateDir = mkdtempSync(join(tmpdir(), "pib-presence-"));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   proofFile(stateDir, {
     fingerprint: fingerprint256,
@@ -47,7 +48,7 @@ nodeTest("presence restore applies current name and cwd from the proof fingerpri
 });
 
 nodeTest("presence restore keeps a valid registration when apply-time storage fails", async (t) => {
-  const stateDir = mkdtempSync("/tmp/pib-presence-");
+  const stateDir = mkdtempSync(join(tmpdir(), "pib-presence-"));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   proofFile(stateDir, { fingerprint: fingerprint256, expires });
   const current: Identity = { fingerprint256, name: "bot", cwd: "/project" };
@@ -75,7 +76,7 @@ nodeTest("presence restore keeps a valid registration when apply-time storage fa
 });
 
 nodeTest("presence restore ignores missing or invalid proofs without calling apply", async (t) => {
-  const stateDir = mkdtempSync("/tmp/pib-presence-");
+  const stateDir = mkdtempSync(join(tmpdir(), "pib-presence-"));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   proofFile(stateDir, "not json");
   const current: Identity = { fingerprint256, name: "bot", cwd: "/project" };

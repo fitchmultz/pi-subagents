@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect as connectTls, type ConnectionOptions, type TLSSocket } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,7 +43,7 @@ nodeTest(
   "aborting a POST during body upload releases its slot without closing the session",
   { timeout: 20000 },
   async (t) => {
-    const root = mkdtempSync("/tmp/pib-request-scope-");
+    const root = mkdtempSync(join(tmpdir(), "pib-request-scope-"));
     const env = {
       ...process.env,
       HOME: root,

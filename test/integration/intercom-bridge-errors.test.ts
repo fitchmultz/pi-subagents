@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { exec, start, stop } from "../support/intercom-bridge.ts";
@@ -24,7 +25,7 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
 }
 
 nodeTest("bridge startup prints the underlying error reason", async (t) => {
-  const root = mkdtempSync("/tmp/pib-errors-");
+  const root = mkdtempSync(join(tmpdir(), "pib-errors-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const error = await exec(process.execPath, [entry, "--config", join(root, "missing.json")], {
     env: isolatedEnv(root),
@@ -38,7 +39,7 @@ nodeTest("bridge startup prints the underlying error reason", async (t) => {
 });
 
 nodeTest("reload and listener failures log their error reasons", async (t) => {
-  const root = mkdtempSync("/tmp/pib-errors-");
+  const root = mkdtempSync(join(tmpdir(), "pib-errors-"));
   const env = isolatedEnv(root);
   const keys = join(root, "keys");
   const children: ReturnType<typeof start>[] = [];

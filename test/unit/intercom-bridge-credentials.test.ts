@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { exec } from "../support/intercom-bridge.ts";
@@ -10,7 +11,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const tool = join(repo, "scripts/intercom-bridge-credentials.mjs");
 
 nodeTest("credential client names match and consolidate case-insensitively", async (t) => {
-  const root = mkdtempSync("/tmp/pib-credentials-");
+  const root = mkdtempSync(join(tmpdir(), "pib-credentials-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, "keys");
   const configPath = join(dir, "config.json");

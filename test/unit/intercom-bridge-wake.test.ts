@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { useFakeTimers } from "sinon";
@@ -28,7 +29,7 @@ class FlakyMailbox extends Mailbox {
 }
 
 nodeTest("mailbox-unavailable wake retries back off and ignore healthy commits", async (t) => {
-  const root = mkdtempSync("/tmp/pib-wake-backoff-");
+  const root = mkdtempSync(join(tmpdir(), "pib-wake-backoff-"));
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { mode: 0o700 });
   const clock = useFakeTimers({

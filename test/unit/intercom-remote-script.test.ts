@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { exec } from "../support/intercom-bridge.ts";
@@ -47,7 +48,7 @@ function run(args: readonly string[], env: Readonly<NodeJS.ProcessEnv>): Promise
 }
 
 nodeTest("local TLS validation failures are known-config errors", async (t) => {
-  const root = mkdtempSync("/tmp/pib-remote-");
+  const root = mkdtempSync(join(tmpdir(), "pib-remote-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const missing = await run(["list"], cleanEnv());
   assert.equal(missing.code, 1);
@@ -76,7 +77,7 @@ nodeTest("local TLS validation failures are known-config errors", async (t) => {
 });
 
 nodeTest("deliveryUnknown is true only for mutating requests after handoff", async (t) => {
-  const root = mkdtempSync("/tmp/pib-remote-");
+  const root = mkdtempSync(join(tmpdir(), "pib-remote-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const keys = join(root, "keys");
   await exec(

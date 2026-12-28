@@ -10,6 +10,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { CodexAppServerPool } from "../../src/pi-intercom/codex/app-server.ts";
@@ -31,7 +32,7 @@ nodeTest("Codex daemon absence is a local no-op", async (t) => {
 });
 
 nodeTest("Codex control WebSocket connects through paths with spaces and non-ASCII", async (t) => {
-  const home = mkdtempSync("/tmp/icx space 😀-");
+  const home = mkdtempSync(join(tmpdir(), " é"));
   deferCleanup(t, () => rmSync(home, { recursive: true, force: true }));
   const daemon = await startCodexDaemon(t, home, "active");
   const outcome = await trySteerCodexDaemon("thread", "hello", home);

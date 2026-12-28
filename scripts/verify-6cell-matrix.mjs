@@ -8,6 +8,7 @@ import {
   cleanHostEnv,
   createShortTempDir,
   DEFAULT_HOSTS_DIR,
+  installSupervisorSignalHandlers,
   parseCellsArg,
   prepareTarget,
   removeTempDir,
@@ -317,6 +318,7 @@ async function main() {
   };
   /** @type {Record<string, unknown>[]} */
   const results = [];
+  const signals = installSupervisorSignalHandlers();
 
   try {
     reportsDir = createShortTempDir("ps-6cell-reports-");
@@ -327,6 +329,9 @@ async function main() {
       console.log(`Selected cells: ${cells.join(", ")}`);
     }
     for (const cell of cells) {
+      if (signals.signal() !== undefined) {
+        break;
+      }
       const reportFile = join(reportsDir, `cell-${cell}.json`);
       const startedAt = Date.now();
       let invocation;
@@ -360,6 +365,9 @@ async function main() {
         timeoutMs: 240_000,
         inheritStderr: false,
       });
+      if (signals.signal() !== undefined) {
+        break;
+      }
       const { report, writtenByCell } = readCellReport(
         cell,
         invocation.label,
@@ -372,6 +380,9 @@ async function main() {
       if (!jsonOutput) {
         printHumanReport(report);
       }
+    }
+    if (signals.signal() !== undefined) {
+      return;
     }
 
     cleanupFixtures();
@@ -401,6 +412,8 @@ async function main() {
     }
   } finally {
     cleanupFixtures();
+    signals.dispose();
+    signals.exitIfSignaled();
   }
 }
 
