@@ -712,6 +712,55 @@ nodeTest("idle standby expires after the readiness budget without session events
   }
 });
 
+nodeTest("expired standby call ID does not fork again on late updates", async (t) => {
+  const realFork = childProcess.fork;
+  const spawned: ChildProcess[] = [];
+  const ready = new Set<ChildProcess>();
+  const fork = t.mock.method(
+    childProcess,
+    "fork",
+    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+      const child = realFork(entry, args, options);
+      if (args.includes("--standby")) {
+        spawned.push(child);
+        child.once("message", (message: unknown) => {
+          if (message === "ready") {
+            ready.add(child);
+          }
+        });
+      }
+      return child;
+    },
+  );
+  syncBuiltinESMExports();
+  const runners = new RunnerStandby();
+  try {
+    runners.update(0, "expired-call", undefined);
+    const standby = spawned[0];
+    assert.ok(standby?.pid !== undefined);
+    await until(() => ready.has(standby), "standby ready before expiry");
+    await until(
+      () => standby.exitCode !== null || standby.signalCode !== null,
+      "standby expired before late delta",
+    );
+    assert.ok(dead(standby.pid));
+    assert.equal(runners.active, false);
+    runners.update(0, "expired-call", undefined);
+    runners.update(0, "expired-call", undefined);
+    assert.equal(spawned.length, 1);
+    assert.equal(runners.active, false);
+  } finally {
+    runners.close();
+    for (const child of spawned) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 nodeTest(
   "spawnActor surfaces foreground publication failure without killing the spawned runner",
   async (t) => {

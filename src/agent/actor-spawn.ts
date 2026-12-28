@@ -120,6 +120,14 @@ interface Standby {
   readonly release: () => void;
   state: "warming" | "ready" | "assigning" | "assigned" | "discarded";
   timer: NodeJS.Timeout | undefined;
+  deadline: NodeJS.Timeout | undefined;
+}
+
+function stopStandbyTimers(slot: Standby): void {
+  clearTimeout(slot.timer);
+  slot.timer = undefined;
+  clearTimeout(slot.deadline);
+  slot.deadline = undefined;
 }
 
 // A CLI upgrade can replace Node or repoint an installed SDK while Pi stays open.
@@ -134,10 +142,12 @@ function runtimeIdentity(sdk: string): string {
 }
 
 const STANDBY_READY_TIMEOUT_MS = 10_000;
+const STANDBY_MAX_UNCLAIMED_MS = 60_000;
 
 /** One unclaimed lookahead process per main; it serves at most one tool invocation. */
 export class RunnerStandby {
   private slot: Standby | undefined;
+  private expiredId: string | undefined;
 
   get active(): boolean {
     return this.slot !== undefined;
@@ -150,11 +160,13 @@ export class RunnerStandby {
         return;
       }
       if (slot.id === id) {
+        slot.timer?.refresh();
         return;
       }
       // Some providers name the call before assigning its final ID.
       if (slot.id === "" && id !== undefined) {
         slot.id = id;
+        slot.timer?.refresh();
         return;
       }
       slot.discard();
@@ -162,6 +174,10 @@ export class RunnerStandby {
     if (id === undefined || signal?.aborted === true) {
       return;
     }
+    if (id === this.expiredId) {
+      return;
+    }
+    this.expiredId = undefined;
     this.warm(index, id, signal);
   }
 
@@ -186,8 +202,7 @@ export class RunnerStandby {
         if (this.slot === slot) {
           this.slot = undefined;
         }
-        clearTimeout(slot.timer);
-        slot.timer = undefined;
+        stopStandbyTimers(slot);
         abort?.[Symbol.dispose]();
         child.off("error", discard);
         child.off("exit", discard);
@@ -216,6 +231,7 @@ export class RunnerStandby {
         discard,
         release,
         timer: undefined,
+        deadline: undefined,
       };
       const abort = signal && addAbortListener(signal, discard);
       this.slot = slot;
@@ -223,13 +239,18 @@ export class RunnerStandby {
       child.once("exit", discard);
       child.once("disconnect", discard);
       child.once("message", onMessage);
-      const timer = setTimeout(() => {
+      const expire = () => {
         if (slot.state === "warming" || slot.state === "ready") {
+          this.expiredId = slot.id;
           discard();
         }
-      }, STANDBY_READY_TIMEOUT_MS);
+      };
+      const timer = setTimeout(expire, STANDBY_READY_TIMEOUT_MS);
       timer.unref();
       slot.timer = timer;
+      const deadline = setTimeout(expire, STANDBY_MAX_UNCLAIMED_MS);
+      deadline.unref();
+      slot.deadline = deadline;
       const control = child.stdio[3];
       if (control instanceof Socket) {
         control.unref();
@@ -270,8 +291,7 @@ export class RunnerStandby {
       recordPhase("runnerWait", start, false);
       return;
     }
-    clearTimeout(slot.timer);
-    slot.timer = undefined;
+    stopStandbyTimers(slot);
     // Once a real caller is waiting, readiness must keep a headless Node
     // host alive even if no other referenced handles remain.
     const { child } = slot;
@@ -344,6 +364,7 @@ export class RunnerStandby {
   }
 
   close(): void {
+    this.expiredId = undefined;
     this.slot?.discard();
   }
 }
