@@ -836,14 +836,25 @@ nodeTest(
       sessionId: "child-obs-1",
     });
 
+    let usageResolved: (() => void) | undefined;
+    const usageReady = new Promise<void>((resolve) => {
+      usageResolved = resolve;
+    });
     const store = new ObserverStore({
       owner,
       base,
-      onUpdate: () => undefined,
+      onUpdate: () => {
+        if (store.usageSummary().length > 0) {
+          usageResolved?.();
+        }
+      },
     });
     t.after(() => store.dispose());
     store.setUsageTracking(true);
     await store.scanNow("invalidate");
+    // Inventory rows are already visible without waiting on the background spend scan.
+    assert.equal(store.allRows().length, 1);
+    await usageReady;
     assert.equal(store.usageSummary(), "$5.00 · 2.0M tok");
 
     const theme: ObserverTheme = {
@@ -899,6 +910,15 @@ nodeTest(
       }),
       "~$47.09 · 222.4M tok",
     );
+    assert.equal(
+      formatSessionUsageSummary({
+        id: "subagents",
+        label: "Subagents",
+        rows: [],
+        partial: true,
+      }),
+      "usage partial",
+    );
   },
 );
 
@@ -941,5 +961,79 @@ nodeTest(
     assert.equal(anthropicRow.provider, "anthropic");
     assert.equal(anthropicRow.model, "claude-haiku");
     assert.ok(Math.abs(anthropicRow.usage.cost.total - 0.1) < 1e-9);
+  },
+);
+
+nodeTest(
+  "ignores checkpoint: true copies in parent receipt scan and rebuilds non-v3 journals via nativeAppend",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-checkpoint-v2-");
+    const owner = "owner-cp-v2";
+    const childDir = runDirectory(base, "run-cp");
+    const childJournal = path.join(childDir, "child.jsonl");
+    const u1 = makeUsage({ input: 100, output: 50, cost: { total: 0.4 } });
+    const u2 = makeUsage({ input: 200, output: 100, cost: { total: 0.6 } });
+
+    // Version 2 journal (not eligible for v3 append-only fast path).
+    writeJournal(childJournal, [
+      { type: "session", version: 2, id: "child-cp" },
+      assistantEntry("cp1", u1),
+    ]);
+
+    // Parent contains checkpoint: true copies of both a usage entry and a legacy toolResult.
+    const parentManager = SessionManager.inMemory();
+    const fakeParentEntries = [
+      {
+        type: "usage",
+        id: "p-usage-cp",
+        parentId: null,
+        timestamp: new Date().toISOString(),
+        checkpoint: true,
+        contributionId: "subagent:child-cp:cp1",
+        usage: u1,
+      },
+      {
+        type: "message",
+        id: "p-tool-cp",
+        parentId: "p-usage-cp",
+        timestamp: new Date().toISOString(),
+        checkpoint: true,
+        message: {
+          role: "toolResult",
+          toolCallId: "tc-cp",
+          toolName: "delegate",
+          content: [{ type: "text", text: "done" }],
+          details: { agentUsage: [{ id: "child-cp:cp1", usage: u1 }] },
+          isError: false,
+          timestamp: Date.now(),
+          usage: u1,
+        },
+      },
+    ];
+    Object.defineProperty(parentManager, "getEntries", {
+      value: () => fakeParentEntries,
+    });
+
+    const first = await collectSubagentSessionUsage({
+      base,
+      owner,
+      sessionManager: parentManager,
+    });
+    assert.ok(Math.abs((first.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 0.4) < 1e-9);
+
+    // Rewrite v2 journal with larger size and modified first entry: nativeAppend() returns false,
+    // forcing a full rebuild from offset 0 so the updated entry is reflected accurately.
+    writeJournal(childJournal, [
+      { type: "session", version: 2, id: "child-cp" },
+      assistantEntry("cp1", u2),
+      assistantEntry("cp2", u1),
+    ]);
+
+    const second = await collectSubagentSessionUsage({
+      base,
+      owner,
+      sessionManager: parentManager,
+    });
+    assert.ok(Math.abs((second.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 1.0) < 1e-9);
   },
 );

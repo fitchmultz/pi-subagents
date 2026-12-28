@@ -496,6 +496,9 @@ function observeLegacyParentEntry(cache: ParentScanCache, entry: SessionEntry): 
   if (entry.id.length > 0) {
     cache.parentEntryIds.add(entry.id);
   }
+  if (Reflect.get(entry, "checkpoint") === true) {
+    return;
+  }
   if (entry.type === "usage") {
     const contributionId: unknown = Reflect.get(entry, "contributionId");
     if (
@@ -575,8 +578,11 @@ function formatCompactUsd(costUsd: number): string {
 
 /** Compact one-line rollup for `/agents` chrome (for example `$47.09 · 222.4M tok`). */
 export function formatSessionUsageSummary(source: SessionUsageSource | undefined): string {
-  if (source === undefined || source.rows.length === 0) {
+  if (source === undefined) {
     return "";
+  }
+  if (source.rows.length === 0) {
+    return source.partial === true ? "usage partial" : "";
   }
   let totalCost = 0;
   let totalTokens = 0;
@@ -588,7 +594,7 @@ export function formatSessionUsageSummary(source: SessionUsageSource | undefined
     (part) => part.length > 0,
   );
   if (parts.length === 0) {
-    return "";
+    return source.partial === true ? "usage partial" : "";
   }
   const text = parts.join(" · ");
   return source.partial === true ? `~${text}` : text;

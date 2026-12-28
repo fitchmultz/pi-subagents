@@ -337,6 +337,9 @@ export class ObserverStore {
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
   private trackUsage = false;
   private usageText = "";
+  private usageGeneration = 0;
+  private usageInFlight = false;
+  private usageRescan = false;
   private readonly sessionManager: ExtensionContext["sessionManager"] | undefined;
   private readonly onUpdate: () => void;
   private readonly onError: (() => void) | undefined;
@@ -390,6 +393,9 @@ export class ObserverStore {
     this.total = 0;
     this.trackUsage = false;
     this.usageText = "";
+    this.usageGeneration += 1;
+    this.usageInFlight = false;
+    this.usageRescan = false;
   }
 
   private launch(id: string): Launch {
@@ -502,10 +508,57 @@ export class ObserverStore {
 
   setUsageTracking(enabled: boolean): void {
     this.trackUsage = enabled;
+    if (!enabled) {
+      this.usageGeneration += 1;
+      this.usageRescan = false;
+      return;
+    }
+    this.refreshUsage();
   }
 
   usageSummary(): string {
     return this.usageText;
+  }
+
+  private refreshUsage(): void {
+    if (!this.trackUsage || this.phase.kind === "disposed") {
+      return;
+    }
+    if (this.usageInFlight) {
+      this.usageRescan = true;
+      return;
+    }
+    const generation = ++this.usageGeneration;
+    this.usageInFlight = true;
+    void collectSubagentSessionUsage({
+      base: this.base,
+      owner: this.owner,
+      sessionManager: this.sessionManager,
+    })
+      .then((result) => {
+        if (
+          this.phase.kind === "disposed" ||
+          !this.trackUsage ||
+          generation !== this.usageGeneration
+        ) {
+          return;
+        }
+        const next = formatSessionUsageSummary(result.sources[0]);
+        if (next !== this.usageText) {
+          this.usageText = next;
+          this.onUpdate();
+        }
+      })
+      .catch(() => {
+        // Usage rollup is display-only and must never interrupt inventory updates.
+      })
+      .finally(() => {
+        this.usageInFlight = false;
+        if (this.usageRescan && this.trackUsage && this.phase.kind !== "disposed") {
+          this.usageRescan = false;
+          this.refreshUsage();
+        }
+      });
   }
 
   setActivityLimit(limit: number): void {
@@ -585,23 +638,11 @@ export class ObserverStore {
     if (this.phase.kind !== "error") {
       this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
     }
-    if (this.trackUsage) {
-      try {
-        const result = await collectSubagentSessionUsage({
-          base: this.base,
-          owner: this.owner,
-          sessionManager: this.sessionManager,
-        });
-        if (this.phase.kind === "disposed") {
-          return;
-        }
-        this.usageText = formatSessionUsageSummary(result.sources[0]);
-      } catch {
-        // Usage rollup is display-only and must never interrupt inventory updates.
-      }
-    }
     this.refreshActivity();
     this.onUpdate();
+    if (this.trackUsage) {
+      this.refreshUsage();
+    }
   }
 
   private refreshActivity(): void {

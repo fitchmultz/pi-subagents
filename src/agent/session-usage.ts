@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readJsonProjection, scanJournal } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
-import { journalStamp } from "../shared/native-journal.ts";
+import { journalStamp, nativeAppend, type JournalStat } from "../shared/native-journal.ts";
 import type { UnknownRecord } from "../shared/unknown.ts";
 import { processSchema } from "./contracts.ts";
 import { observeAlive, published, type ActorIdentity } from "./process.ts";
@@ -87,50 +87,23 @@ const forkLaunchProjection: Projection = (keys) =>
 const rootIdProjection: Projection = (keys) =>
   keys.length === 0 || (keys.length === 1 && keys[0] === "rootId");
 
-interface StatStamp {
-  readonly dev: bigint;
-  readonly ino: bigint;
-  readonly size: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
+function headerStub(version: number | undefined): UnknownRecord {
+  return version === undefined ? { type: "session" } : { type: "session", version };
 }
 
-function statKey(stat: StatStamp): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-}
-
-function isAppendAfter(
-  before: StatStamp,
-  after: StatStamp,
-  headerVersion: number | undefined,
+function isStableOrAppendedRead(
+  before: JournalStat,
+  after: JournalStat,
+  header: UnknownRecord,
 ): boolean {
-  return (
-    headerVersion === 3 &&
-    before.dev === after.dev &&
-    before.ino === after.ino &&
-    after.size > before.size
-  );
-}
-
-function isContinuousRead(
-  before: StatStamp,
-  after: StatStamp,
-  headerVersion: number | undefined,
-): boolean {
-  return (
-    statKey(before) === statKey(after) ||
-    (headerVersion === 3 &&
-      before.dev === after.dev &&
-      before.ino === after.ino &&
-      after.size >= before.size)
-  );
+  return journalStamp(before) === journalStamp(after) || nativeAppend(before, after, header);
 }
 
 interface CachedChildJournal {
-  stat: StatStamp;
+  stat: JournalStat;
   stamp: string;
   end: number;
-  headerVersion: number | undefined;
+  header: UnknownRecord;
   childSessionId: string;
   fork: boolean;
   forkParentEntryId: string | null | undefined;
@@ -197,7 +170,7 @@ function resolveCachedRootId(dir: string, ownerCache: OwnerCache): string | unde
   return undefined;
 }
 
-function parseSnapshotStat(snap: ConversationUsageSnapshot): StatStamp | undefined {
+function parseSnapshotStat(snap: ConversationUsageSnapshot): JournalStat | undefined {
   try {
     return {
       dev: BigInt(snap.dev),
@@ -214,7 +187,7 @@ function parseSnapshotStat(snap: ConversationUsageSnapshot): StatStamp | undefin
 function readConversationSnapshot(
   rootDir: string,
   journalFile: string,
-  stat: StatStamp,
+  stat: JournalStat,
   parent: ParentContext,
 ): CachedChildJournal | undefined {
   let raw: unknown;
@@ -239,7 +212,8 @@ function readConversationSnapshot(
   if (snapStat === undefined || BigInt(snap.end) > stat.size || snapStat.size > stat.size) {
     return undefined;
   }
-  if (statKey(snapStat) !== statKey(stat) && !isAppendAfter(snapStat, stat, snap.headerVersion)) {
+  const snapHeader = headerStub(snap.headerVersion);
+  if (journalStamp(snapStat) !== journalStamp(stat) && !nativeAppend(snapStat, stat, snapHeader)) {
     return undefined;
   }
   const byModel = new Map<string, SessionUsageRow>();
@@ -252,9 +226,9 @@ function readConversationSnapshot(
   }
   return {
     stat: snapStat,
-    stamp: statKey(snapStat),
+    stamp: journalStamp(snapStat),
     end: snap.end,
-    headerVersion: snap.headerVersion,
+    header: snapHeader,
     childSessionId: snap.sessionId,
     fork: snap.fork,
     forkParentEntryId: snap.forkParentEntryId,
@@ -309,7 +283,7 @@ function scanTailIntoCached(
     },
     { policy: "live", requireNewline: true, start: cached.end, end: Number(before.size) },
   );
-  if (!isContinuousRead(before, fs.fstatSync(fd, { bigint: true }), cached.headerVersion)) {
+  if (!isStableOrAppendedRead(before, fs.fstatSync(fd, { bigint: true }), cached.header)) {
     throw new Error("Child journal was replaced or truncated while reading.");
   }
   for (const record of newRecords) {
@@ -378,8 +352,8 @@ function scanJournalFromStart(
   if (header.type !== "session" || typeof header.id !== "string" || header.id.length === 0) {
     throw new Error("Child journal has invalid session header.");
   }
-  const headerVersion = validHeaderVersion(header.version);
-  if (!isContinuousRead(before, fs.fstatSync(fd, { bigint: true }), headerVersion)) {
+  const normalizedHeader = headerStub(validHeaderVersion(header.version));
+  if (!isStableOrAppendedRead(before, fs.fstatSync(fd, { bigint: true }), normalizedHeader)) {
     throw new Error("Child journal was replaced or truncated while reading.");
   }
   const childSessionId = header.id;
@@ -390,7 +364,7 @@ function scanJournalFromStart(
     stat: before,
     stamp: journalStamp(before),
     end: nextEnd,
-    headerVersion,
+    header: normalizedHeader,
     childSessionId,
     fork: isFork,
     forkParentEntryId: fork.resolvedCutoff,
@@ -432,7 +406,7 @@ function canReuseCached(
   if (cached.stamp === journalStamp(stat)) {
     return cached.end === Number(stat.size) ? "exact" : "append";
   }
-  return isAppendAfter(cached.stat, stat, cached.headerVersion) && Number(stat.size) >= cached.end
+  return nativeAppend(cached.stat, stat, cached.header) && Number(stat.size) >= cached.end
     ? "append"
     : "rebuild";
 }
