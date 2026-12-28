@@ -303,6 +303,26 @@ class AgentRuntime {
     this.unsubscribeDeferredInventory?.();
     this.unsubscribeDeferredInventory = undefined;
   }
+  private async detachForToolHost(): Promise<void> {
+    const previous = this.attachment;
+    this.attachment = { kind: "detached" };
+    if (!this.child && previous.kind !== "detached") {
+      await this.leaveAttachment(previous, { type: "session_shutdown", reason: "quit" });
+    }
+  }
+  private releaseForToolHost(): Promise<void> {
+    clearTimeout(this.warmup);
+    this.warmup = undefined;
+    this.completion?.close();
+    this.completion = undefined;
+    this.standby.close();
+    this.deferredAttachment = undefined;
+    const task = this.attachmentTail.then(() => this.detachForToolHost());
+    this.attachmentTail = task.catch(() => {
+      // Later lifecycle work joins settlement while callers receive the release error.
+    });
+    return task;
+  }
   private start(context: ExtensionContext, event: SessionStartEvent): Promise<void> | undefined {
     if (this.stopping) {
       return;
@@ -310,12 +330,7 @@ class AgentRuntime {
     this.clearDeferredInventory();
     this.toolHost = isToolHostEvent(event);
     if (this.toolHost) {
-      this.completion?.close();
-      this.completion = undefined;
-      this.standby.close();
-      this.attachment = { kind: "detached" };
-      this.deferredAttachment = undefined;
-      return undefined;
+      return this.releaseForToolHost();
     }
     this.reporter.start();
     const { mode } = context;
@@ -414,15 +429,16 @@ class AgentRuntime {
           this.attachment.kind === "attached" ? { base: this.base, owner: this.owner } : undefined,
         this.shutdown.signal,
       );
+      if (this.stopping || this.toolHost) {
+        this.attachment = { kind: "detached" };
+        return;
+      }
       publishAttachment(
         binding.base,
         ownIdentity(binding.host?.owner.pid),
         attaching.generation,
         binding.host !== undefined,
       );
-      if (this.stopping) {
-        return;
-      }
       this.settleRun = settle;
       this.completion = new CompletionCoordinator(this.pi, this.reporter, this.loadObserver);
       this.attachment = { ...attaching, kind: "attached" };

@@ -264,6 +264,36 @@ nodeTest(
 );
 
 nodeTest(
+  "dynamic session_start toolHost retires a previously attached owner attachment",
+  async (t) => {
+    const agentDir = getPiAgentDir();
+    const manager = SessionManager.inMemory(process.cwd());
+    const owner = manager.getSessionId();
+    const base = ownerDirectory(agentDir, owner);
+    fs.mkdirSync(base, { recursive: true });
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager: manager,
+      configure(pi) {
+        extension(pi);
+      },
+    });
+    t.after(() => native.dispose());
+    const attachmentFile = path.join(base, "attachment.json");
+    assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8"))).attached, true);
+
+    const toolHostStart: SessionStartEvent = Object.assign(
+      { type: "session_start" as const, reason: "new" as const },
+      { toolHost: true },
+    );
+    await native.session.extensionRunner.emit(toolHostStart);
+    assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8"))).attached, false);
+  },
+);
+
+nodeTest(
   "dynamic session_start toolHost disables Intercom broker enrollment, inbound delivery, and tool calls then resets",
   async (t) => {
     const runtimeDir = isolatedRuntimeDir(t, "pi-ic-toolhost-");
