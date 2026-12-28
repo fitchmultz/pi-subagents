@@ -295,4 +295,6 @@ export type SubagentsDurableOptions = Partial<
   externalTransport?: ExternalTransport;
   review?: Review;
   reviewAfterTools?: Review;
+  /** Pause after this many consecutive tool-error turns (default 3), or false to disable. */
+  toolErrorStreak?: number | false;
 };

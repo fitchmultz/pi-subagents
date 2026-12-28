@@ -267,6 +267,24 @@ function memory(options: SubagentsDurableOptions = {}) {
   function readable() {
     assert.equal(written, false, "ReadAfterWrite");
   }
+  function entry(token: { kind: string }, id: number) {
+    return entries.find((item) => item.id === id && item.kind === token.kind);
+  }
+  function scan(query: EntryQuery, limit: number, cursor = { offset: 0 }) {
+    const matches = entries
+      .filter(
+        (e) =>
+          e.conversationId === query.conversationId &&
+          e.id >= (query.minEntryId ?? 0) &&
+          e.id <= (query.maxEntryId ?? Infinity),
+      )
+      .reverse();
+    const end = cursor.offset + limit;
+    return {
+      items: matches.slice(cursor.offset, end),
+      ...(end < matches.length ? { next: { offset: end } } : {}),
+    };
+  }
   const tx = {
     doc,
     conversation: (id: number) => {
@@ -286,19 +304,11 @@ function memory(options: SubagentsDurableOptions = {}) {
     },
     entry: (token: { kind: string }, id: number) => {
       readable();
-      return entries.find((entry) => entry.id === id && entry.kind === token.kind);
+      return entry(token, id);
     },
-    scanEntries: (query: EntryQuery, limit: number) => {
+    scanEntries: (query: EntryQuery, limit: number, cursor?: { offset: number }) => {
       readable();
-      return {
-        items: entries
-          .filter(
-            (e) =>
-              e.conversationId === query.conversationId && e.id <= (query.maxEntryId ?? Infinity),
-          )
-          .reverse()
-          .slice(0, limit),
-      };
+      return scan(query, limit, cursor);
     },
     submission: (id: number) => {
       readable();
@@ -400,10 +410,12 @@ function memory(options: SubagentsDurableOptions = {}) {
       commit,
       agent: () => agent,
       snapshot: doc,
-      entry: tx.entry,
-      entries: () => ({
-        items: entries.filter((entry) => entry.conversationId === conversationId),
-      }),
+      entry,
+      entries: (
+        query: Omit<EntryQuery, "conversationId">,
+        limit: number,
+        cursor?: { offset: number },
+      ) => scan({ ...query, conversationId }, limit, cursor),
       memo: (name: string, ...args: unknown[]) => {
         const key = `${taskId}:${name}`;
         if (args.length === 2 && !memos.has(key)) {
@@ -453,8 +465,31 @@ function memory(options: SubagentsDurableOptions = {}) {
   const runs = (action: string, runId: number, params: object = {}, taskId?: number) =>
     call("agent_runs", { action, runId, ...params }, taskId);
   const hook = (name: string) => extension.hooks.find((item) => item.task === name)?.handlers;
+  function round(conversationId: number, ...errors: boolean[]) {
+    const assistant = ++next;
+    entries.push({ id: assistant, conversationId, kind: "pi.assistant" });
+    const results = errors.map((isError) => {
+      const id = ++next;
+      entries.push({
+        id,
+        conversationId,
+        kind: "pi.tool-result",
+        model: [{ role: "toolResult", content: "", isError }],
+      });
+      return id;
+    });
+    // Calls can finish out of order. The hook receives call order, not entry order.
+    return invoke(
+      hook("pi.generation")?.afterTools,
+      assistant,
+      results.reverse(),
+      api(42, conversationId),
+      {},
+    );
+  }
   return {
     call,
+    round,
     runs,
     step,
     api,
@@ -673,6 +708,103 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   const third = await park();
   await h.step(numberValue(third.checkpointId), true);
   assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
+});
+
+function checkpointRequest(result: unknown) {
+  const requests = records(record(result).tasks);
+  assert.equal(requests.length, 1);
+  const request = requests[0];
+  assert.ok(request);
+  return { task: request.task, input: record(request.input) };
+}
+
+nodeTest("Overseer resets on tool success, approval, or correction", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "retry" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  assert.equal(await h.round(child, true, true, true), undefined);
+  assert.equal(await h.round(child, true), undefined);
+  assert.equal(await h.round(child, false), undefined);
+  for (const decision of ["approved", "corrected", "aborted"]) {
+    assert.equal(await h.round(child, true), undefined);
+    assert.equal(await h.round(child, true, false), undefined);
+    const request = checkpointRequest(await h.round(child, true, false));
+    const afterEntryId = numberValue(h.entries.at(-1)?.id);
+    assert.deepEqual(request.input, {
+      stage: "afterTools",
+      parentId: 1,
+      runId: 1,
+      prompt: "3 consecutive turns reported tool errors.",
+      afterEntryId,
+    });
+    const checkpointId = h.spawn(request.task, request.input, child);
+    assert.equal((await h.step(checkpointId)).status, "sleeping");
+    const before = (await h.runs("inspect", 1)).lastErrorCheckpointEntryId;
+    if (decision === "aborted") {
+      await h.step(checkpointId, true);
+      assert.equal((await h.runs("inspect", 1)).lastErrorCheckpointEntryId, before);
+      break;
+    }
+    const correction = decision === "corrected" ? { prompt: "try again" } : {};
+    const receipt = await h.runs("continue", 1, { checkpointId, ...correction });
+    assert.equal(receipt.status, decision);
+    assert.equal((await h.runs("inspect", 1)).lastErrorCheckpointEntryId, before);
+    await h.step(checkpointId);
+    assert.equal((await h.runs("inspect", 1)).lastErrorCheckpointEntryId, afterEntryId);
+  }
+});
+
+nodeTest("a continuation counts only its own turns, even across transcript pages", async () => {
+  const h = memory({ toolErrorStreak: 2 });
+  const run = await h.call("delegate", { task: "start" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  assert.equal(await h.round(child, true), undefined);
+  h.settle(numberValue(h.admissions[0]?.id), "stopped");
+  await h.step(numberValue(run.reporterId));
+  const next = await h.runs("continue", 1, { prompt: "resume" });
+  await h.step(numberValue(next.reporterId));
+  assert.equal(await h.round(child, true, ...Array.from({ length: 70 }, () => false)), undefined);
+  assert.equal(checkpointRequest(await h.round(child, true)).input.runId, next.runId);
+});
+
+nodeTest("disabling the streak still lets an explicit tool reviewer pause", async () => {
+  assert.equal(memory({ toolErrorStreak: false }).hook("pi.generation")?.afterTools, undefined);
+  const h = memory({
+    toolErrorStreak: false,
+    reviewAfterTools: ({ toolErrors }) =>
+      toolErrors.length === 0 ? { prompt: "review" } : undefined,
+  });
+  const run = await h.call("delegate", { task: "retry" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  for (let turn = 0; turn < 3; turn++) {
+    assert.equal(await h.round(child, true), undefined);
+  }
+  assert.equal(checkpointRequest(await h.round(child, false)).input.prompt, "review");
+});
+
+nodeTest("an explicit review takes priority over the configured threshold", async () => {
+  const h = memory({
+    toolErrorStreak: 1,
+    reviewAfterTools: ({ toolErrors }) =>
+      toolErrors.length > 1 ? { prompt: "custom" } : undefined,
+  });
+  const run = await h.call("delegate", { task: "retry" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  assert.equal(
+    checkpointRequest(await h.round(child, true)).input.prompt,
+    "1 consecutive turns reported tool errors.",
+  );
+  assert.equal(checkpointRequest(await h.round(child, true, true)).input.prompt, "custom");
+});
+
+nodeTest("Durable rejects invalid tool error thresholds at setup", () => {
+  for (const toolErrorStreak of [0, -1, 1.5, NaN, Infinity, true, null, "3"]) {
+    assert.throws(() => invoke(memory, { toolErrorStreak }), /toolErrorStreak.*positive integer/);
+  }
 });
 
 nodeTest(

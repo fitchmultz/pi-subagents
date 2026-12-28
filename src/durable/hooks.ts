@@ -7,6 +7,7 @@ import type {
   DurableExtension,
   DurableContext,
   Entry,
+  EntryQuery,
   HookApi,
   HookHandlers,
   SubagentsDurableOptions,
@@ -21,6 +22,18 @@ function failed(entry: Entry) {
 }
 // Generation hooks have a read-only API. The transcript is already the durable error
 // ledger, including across tool rounds, generation task replacements, and crashes.
+async function* newestFirst(
+  api: HookApi,
+  context: DurableContext,
+  query: Omit<EntryQuery, "conversationId">,
+) {
+  let cursor: Cursor | undefined;
+  do {
+    const page = await api.entries(query, 64, cursor, context);
+    yield* page.items;
+    cursor = page.next;
+  } while (cursor !== undefined);
+}
 async function evidence(
   p: SubagentsDurablePrimitives,
   api: HookApi,
@@ -31,17 +44,46 @@ async function evidence(
   if (first === undefined) {
     return errors;
   }
-  let cursor: Cursor | undefined;
-  do {
-    const page = await api.entries({ minEntryId: first }, 64, cursor, context);
-    for (const entry of page.items) {
-      if (entry.kind === p.ToolResultEntry.kind && failed(entry)) {
-        errors.push(entry.id);
-      }
+  for await (const entry of newestFirst(api, context, { minEntryId: first })) {
+    if (entry.kind === p.ToolResultEntry.kind && failed(entry)) {
+      errors.push(entry.id);
     }
-    cursor = page.next;
-  } while (cursor !== undefined);
+  }
   return errors.reverse();
+}
+
+async function reachedStreak(
+  p: SubagentsDurablePrimitives,
+  api: HookApi,
+  context: DurableContext,
+  minEntryId: number,
+  assistant: number,
+  threshold: number,
+) {
+  // The current failing round is already committed. Count it once, then scan only older turns.
+  if (assistant < minEntryId) {
+    return false;
+  }
+  if (threshold === 1) {
+    return true;
+  }
+  let streak = 1;
+  let turnFailed: boolean | undefined;
+  for await (const entry of newestFirst(api, context, { minEntryId, maxEntryId: assistant - 1 })) {
+    if (entry.kind === p.ToolResultEntry.kind) {
+      turnFailed ||= failed(entry);
+    } else if (entry.kind === p.AssistantEntry.kind && turnFailed !== undefined) {
+      if (!turnFailed) {
+        return false;
+      }
+      streak += 1;
+      if (streak === threshold) {
+        return true;
+      }
+      turnFailed = undefined;
+    }
+  }
+  return false;
 }
 export function hooks(
   p: SubagentsDurablePrimitives,
@@ -80,9 +122,14 @@ export function hooks(
     if (run?.status !== "running" || !isPrimaryActive(live, run.submissionId)) {
       return;
     }
-    return { runId: run.runId, parentId: child.parentId, first: live?.first };
+    return {
+      runId: run.runId,
+      parentId: child.parentId,
+      first: live?.first,
+      lastErrorCheckpointEntryId: run.lastErrorCheckpointEntryId,
+    };
   }
-  const { review, reviewAfterTools } = options;
+  const { review, reviewAfterTools, toolErrorStreak = 3 } = options;
   if (review !== undefined) {
     handlers.onYield = async (answer, api, context) => {
       const child = await reviewTarget(api, context);
@@ -116,8 +163,8 @@ export function hooks(
       };
     };
   }
-  if (reviewAfterTools !== undefined) {
-    handlers.afterTools = async (_assistant, results, api, context) => {
+  if (reviewAfterTools !== undefined || toolErrorStreak !== false) {
+    handlers.afterTools = async (assistant, results, api, context) => {
       const child = await reviewTarget(api, context);
       if (child === undefined) {
         return;
@@ -128,22 +175,32 @@ export function hooks(
         const entry = await api.entry(p.ToolResultEntry, id, context);
         if (entry !== undefined && failed(entry)) {
           toolErrors.push(id);
+          if (reviewAfterTools === undefined) {
+            break;
+          }
         }
       }
-      const result = await reviewAfterTools(
+      const result = await reviewAfterTools?.(
         { stage: "afterTools", runId, conversationId: api.conversationId, answer: "", toolErrors },
         context,
       );
-      if (result === undefined) {
+      const target = { stage: "afterTools", parentId: child.parentId, runId } as const;
+      if (result !== undefined) {
+        return { tasks: [p.hookTask(tasks.checkpoint, { ...target, prompt: result.prompt })] };
+      }
+      if (toolErrorStreak === false || toolErrors.length === 0 || child.first === undefined) {
+        return;
+      }
+      const first = Math.max(child.first, (child.lastErrorCheckpointEntryId ?? 0) + 1);
+      if (!(await reachedStreak(p, api, context, first, assistant, toolErrorStreak))) {
         return;
       }
       return {
         tasks: [
           p.hookTask(tasks.checkpoint, {
-            stage: "afterTools",
-            parentId: child.parentId,
-            runId,
-            prompt: result.prompt,
+            ...target,
+            prompt: `${toolErrorStreak} consecutive turns reported tool errors.`,
+            afterEntryId: Math.max(...results),
           }),
         ],
       };
