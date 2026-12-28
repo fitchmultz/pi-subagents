@@ -537,27 +537,61 @@ function installPackedTarget(
       `npm install packed tarball failed:\n${installRes.stdout}\n${installRes.stderr}`,
     );
     const packageRoot = realpathSync(join(installDir, "node_modules/@fitchmultz/pi-subagents"));
-    assert.ok(
-      existsSync(join(packageRoot, "dist/index.js")),
-      `Installed packed tarball missing dist/index.js in ${packageRoot}`,
-    );
-    for (const forbidden of [
-      "@earendil-works/pi-coding-agent",
-      "@earendil-works/pi-durable",
-      "@earendil-works/pi-roam",
-      "@earendil-works/chord",
-      "typebox",
-    ]) {
-      assert.equal(
-        existsSync(join(installDir, "node_modules", forbidden)),
-        false,
-        `Runtime-only packed install must not shadow host dependency ${forbidden}`,
+    // Chord plugin bundling resolves runtime dependencies (such as @earendil-works/pi-schema)
+    // from node_modules inside the package folder rather than hoisted parent node_modules.
+    const standaloneRoot = join(stageDir, "standalone");
+    cpSync(packageRoot, standaloneRoot, { recursive: true });
+    const standaloneManifestPath = join(standaloneRoot, "package.json");
+    const rawStandaloneManifest = readFileSync(standaloneManifestPath, "utf8");
+    const parsedStandalone: unknown = JSON.parse(rawStandaloneManifest);
+    const standaloneManifest = assertRecord(parsedStandalone, standaloneManifestPath);
+    const { devDependencies: _devDeps, ...runtimeOnlyManifest } = standaloneManifest;
+    writeFileSync(standaloneManifestPath, `${JSON.stringify(runtimeOnlyManifest, null, 2)}\n`);
+    try {
+      const standaloneInstall = runCommandSync(
+        "npm",
+        [
+          "install",
+          "--ignore-scripts",
+          "--omit=dev",
+          "--legacy-peer-deps",
+          "--no-audit",
+          "--no-fund",
+        ],
+        { cwd: standaloneRoot, env: process.env },
       );
+      assert.equal(
+        standaloneInstall.status,
+        0,
+        `standalone runtime install failed:\n${standaloneInstall.stdout}\n${standaloneInstall.stderr}`,
+      );
+    } finally {
+      writeFileSync(standaloneManifestPath, rawStandaloneManifest);
+    }
+    const finalRoot = realpathSync(standaloneRoot);
+    assert.ok(
+      existsSync(join(finalRoot, "dist/index.js")),
+      `Installed packed tarball missing dist/index.js in ${finalRoot}`,
+    );
+    for (const dir of [join(installDir, "node_modules"), join(finalRoot, "node_modules")]) {
+      for (const forbidden of [
+        "@earendil-works/pi-coding-agent",
+        "@earendil-works/pi-durable",
+        "@earendil-works/pi-roam",
+        "@earendil-works/chord",
+        "typebox",
+      ]) {
+        assert.equal(
+          existsSync(join(dir, forbidden)),
+          false,
+          `Runtime-only packed install must not shadow host dependency ${forbidden}`,
+        );
+      }
     }
     return {
-      packageRoot,
+      packageRoot: finalRoot,
       packed: true,
-      version: readPackageVersion(packageRoot),
+      version: readPackageVersion(finalRoot),
       cleanupDir: stageDir,
     };
   } catch (error) {

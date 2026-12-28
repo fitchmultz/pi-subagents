@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
 import {
@@ -34,6 +34,7 @@ interface RoamHost {
   readonly worker: Record<string, unknown>;
   readonly testing: Record<string, unknown>;
   readonly backgroundContext: unknown;
+  readonly rootConversationKey: string;
   readonly testServer: DynamicFn;
   readonly testHarness: DynamicFn;
   readonly builtInPlugin: DynamicFn;
@@ -140,6 +141,7 @@ async function loadRoamHost(
       worker,
       testing,
       backgroundContext: v1.BACKGROUND_CONTEXT,
+      rootConversationKey: String(testing.ROOT_CONVERSATION),
       testServer: assertFunction(testing.testServer, "testing.testServer"),
       testHarness: assertFunction(testing.testHarness, "testing.testHarness"),
       builtInPlugin: assertFunction(testing.builtInPlugin, "testing.builtInPlugin"),
@@ -199,10 +201,14 @@ interface RoamScenarioState {
   mainToolsObserved: readonly string[];
   childToolsObserved: readonly string[];
   childTriedMainTool: boolean;
+  childReadInheritedMarker: boolean;
   parentCompletionCount: number;
-  pausedChildCompletionCount: number;
-  pausedChildStarted: boolean;
-  pausedStartedResolver: (() => void) | undefined;
+  inFlightCompletionCount: number;
+  inFlightChildStarted: boolean;
+  inFlightStartedResolver: (() => void) | undefined;
+  inFlightRunId: number;
+  readonly markerFilename: string;
+  readonly markerToken: string;
 }
 
 function routeRoamChildRequest(
@@ -216,12 +222,26 @@ function routeRoamChildRequest(
     readonly callOptions: unknown;
   },
 ): unknown {
-  if (info.userText === "ROAM_CHILD_SCOPE_PROBE") {
+  if (info.userText === "ROAM_CHILD_SCOPE_AND_LOC_PROBE") {
     if (info.last?.role === "toolResult") {
-      return makeText(
-        host,
-        info.last.isError === true ? "CHILD_SCOPE_VERIFIED_OK" : "CHILD_SCOPE_LEAKED_BAD",
-      );
+      if (info.last.toolName === TOOL_DELEGATE) {
+        const failedMainOnly = info.last.isError === true;
+        if (!failedMainOnly) {
+          return makeText(host, "CHILD_SCOPE_LEAKED_BAD");
+        }
+        return makeCall(host, "read", { path: state.markerFilename }, "child-read-inherited-loc");
+      }
+      if (info.last.toolName === "read") {
+        const sawMarker =
+          info.last.isError !== true && messageText(info.last).includes(state.markerToken);
+        state.childReadInheritedMarker = sawMarker;
+        return makeText(
+          host,
+          sawMarker
+            ? `CHILD_SCOPE_AND_LOC_OK:${state.markerToken}`
+            : `CHILD_READ_MARKER_FAILED:${messageText(info.last)}`,
+        );
+      }
     }
     state.childToolsObserved = info.tools;
     state.childTriedMainTool = true;
@@ -232,10 +252,10 @@ function routeRoamChildRequest(
       "child-illegal-delegate",
     );
   }
-  if (info.userText === "ROAM_PAUSED_ACROSS_RESTART") {
+  if (info.userText === "ROAM_INFLIGHT_ACROSS_RESTART") {
     if (!afterRestart) {
-      state.pausedChildStarted = true;
-      state.pausedStartedResolver?.();
+      state.inFlightChildStarted = true;
+      state.inFlightStartedResolver?.();
       const signal = isRecord(info.callOptions) ? info.callOptions.signal : undefined;
       return new Promise((_resolve, reject) => {
         if (signal instanceof AbortSignal) {
@@ -245,7 +265,7 @@ function routeRoamChildRequest(
         }
       });
     }
-    return makeText(host, "PAUSED_CHILD_RESUMED_AFTER_RESTART");
+    return makeText(host, "INFLIGHT_CHILD_RESUMED_AFTER_RESTART");
   }
   return undefined;
 }
@@ -273,29 +293,37 @@ function buildRoamResponder(
     if (last?.role === "toolResult") {
       return makeText(host, "MAIN_TOOL_ACK");
     }
-    if (userText.includes("CHILD_SCOPE_VERIFIED_OK")) {
+    if (userText.includes(`CHILD_SCOPE_AND_LOC_OK:${state.markerToken}`)) {
       state.parentCompletionCount += 1;
       return makeText(host, "MAIN_GOT_CHILD_REPORT");
     }
-    if (userText.includes("PAUSED_CHILD_RESUMED_AFTER_RESTART")) {
-      state.pausedChildCompletionCount += 1;
-      return makeText(host, "MAIN_GOT_PAUSED_REPORT");
+    if (userText.includes("INFLIGHT_CHILD_RESUMED_AFTER_RESTART")) {
+      state.inFlightCompletionCount += 1;
+      return makeText(host, "MAIN_GOT_INFLIGHT_REPORT");
     }
     if (userText === "ROAM_PROBE_MAIN_AND_DELEGATE") {
       state.mainToolsObserved = tools;
       return makeCall(
         host,
         TOOL_DELEGATE,
-        { task: "ROAM_CHILD_SCOPE_PROBE", name: "roam-child-1" },
+        { task: "ROAM_CHILD_SCOPE_AND_LOC_PROBE", name: "roam-child-1" },
         "roam-del-1",
       );
     }
-    if (userText === "ROAM_START_PAUSED_CHILD") {
+    if (userText === "ROAM_START_INFLIGHT_CHILD") {
       return makeCall(
         host,
         TOOL_DELEGATE,
-        { task: "ROAM_PAUSED_ACROSS_RESTART", name: "roam-paused-child" },
-        "roam-del-paused",
+        { task: "ROAM_INFLIGHT_ACROSS_RESTART", name: "roam-inflight-child" },
+        "roam-del-inflight",
+      );
+    }
+    if (userText === "ROAM_INSPECT_INFLIGHT_BEFORE_RESTART") {
+      return makeCall(
+        host,
+        TOOL_RUNS,
+        { action: "inspect", runId: state.inFlightRunId },
+        "roam-inspect-inflight",
       );
     }
     if (userText === "ROAM_REJECT_BAD_CWD") {
@@ -313,6 +341,22 @@ function buildRoamResponder(
   };
 }
 
+function readLocationEntry(
+  openHarness: unknown,
+  conversationKey: string,
+  label: string,
+): { readonly machine: string; readonly folder: string } {
+  const rec = assertRecord(openHarness, label);
+  const locations = assertRecord(rec.locations, `${label}.locations`);
+  const table = assertRecord(locations.value, `${label}.locations.value`);
+  const loc = assertRecord(table[conversationKey], `${label}.locations.value[${conversationKey}]`);
+  const machine = assertString(loc.machine, `${label} machine`);
+  const folder = assertString(loc.folder, `${label} folder`);
+  assert.ok(machine.trim().length > 0, `${label} machine must be non-empty`);
+  assert.ok(folder.trim().length > 0, `${label} folder must be non-empty`);
+  return { machine, folder };
+}
+
 async function runRoamOrderScenario(options: {
   readonly host: RoamHost;
   readonly roamPluginDir: string;
@@ -323,7 +367,7 @@ async function runRoamOrderScenario(options: {
   const { host, roamPluginDir, orderLabel, pluginFirst, checks } = options;
   await runCheck(
     checks,
-    `roam (${orderLabel}): coexistence, scoping, location, cwd reject & restart`,
+    `roam (${orderLabel}): coexistence, scoping, inherited location, cwd reject & restart`,
     async () => {
       const builtInSubagents = assertString(
         host.builtInPlugin("subagents"),
@@ -333,13 +377,14 @@ async function runRoamOrderScenario(options: {
         host.builtInPlugin("agent-to-agent"),
         "builtInPlugin(agent-to-agent)",
       );
+      const builtInFiles = assertString(host.builtInPlugin("files"), "builtInPlugin(files)");
 
       const serverPlugins = pluginFirst
         ? [roamPluginDir, host.testModelProvider]
         : [host.testModelProvider, roamPluginDir];
       const harnessPlugins = pluginFirst
-        ? [roamPluginDir, builtInSubagents, builtInA2a]
-        : [builtInSubagents, builtInA2a, roamPluginDir];
+        ? [roamPluginDir, builtInSubagents, builtInA2a, builtInFiles]
+        : [builtInSubagents, builtInA2a, builtInFiles, roamPluginDir];
 
       const server = await Promise.resolve(
         host.testServer({ plugins: serverPlugins }, host.backgroundContext),
@@ -354,17 +399,31 @@ async function runRoamOrderScenario(options: {
           ),
         );
 
+        const openHarnessInit = await callAsyncMethod(harness, "harness", host.backgroundContext);
+        const rootLoc = readLocationEntry(
+          openHarnessInit,
+          host.rootConversationKey,
+          "root harness",
+        );
+        const markerFilename = "roam-inherited-location-marker.txt";
+        const markerToken = `ROAM_LOC_MARKER_${Date.now()}`;
+        writeFileSync(join(rootLoc.folder, markerFilename), `${markerToken}\n`);
+
         const state: RoamScenarioState = {
           mainToolsObserved: [],
           childToolsObserved: [],
           childTriedMainTool: false,
+          childReadInheritedMarker: false,
           parentCompletionCount: 0,
-          pausedChildCompletionCount: 0,
-          pausedChildStarted: false,
-          pausedStartedResolver: undefined,
+          inFlightCompletionCount: 0,
+          inFlightChildStarted: false,
+          inFlightStartedResolver: undefined,
+          inFlightRunId: 0,
+          markerFilename,
+          markerToken,
         };
-        const pausedStartedSignal = new Promise<void>((resolve) => {
-          state.pausedStartedResolver = resolve;
+        const inFlightStartedSignal = new Promise<void>((resolve) => {
+          state.inFlightStartedResolver = resolve;
         });
 
         const installResponder = (afterRestart: boolean): void => {
@@ -413,27 +472,22 @@ async function runRoamOrderScenario(options: {
         const durable1 = assertRecord(openHarness1, "openHarness1").durable;
         await callAsyncMethod(durable1, "waitForIdle", host.backgroundContext);
 
-        // Verify inherited Roam location on child conversation AgentDoc matches root conversation.
-        const rootAgentDoc = await callAsyncMethod(
-          durable1,
-          "snapshot",
-          host.worker.AgentDoc,
-          host.worker.ROOT_CONVERSATION_ID,
-          host.backgroundContext,
-        );
-        const childAgentDoc = await callAsyncMethod(
-          durable1,
-          "snapshot",
-          host.worker.AgentDoc,
-          childConvId,
-          host.backgroundContext,
-        );
-        const rootCwd = isRecord(rootAgentDoc) ? rootAgentDoc.cwd : undefined;
-        const childCwd = isRecord(childAgentDoc) ? childAgentDoc.cwd : undefined;
+        // Verify inherited Roam location: non-empty machine/folder match AND child read marker via relative path!
+        const childLoc = readLocationEntry(openHarness1, String(childConvId), "child harness");
         assertSame(
-          childCwd,
-          rootCwd,
-          `child must inherit parent Roam location cwd=${String(rootCwd)}, got ${String(childCwd)}`,
+          childLoc.machine,
+          rootLoc.machine,
+          `child machine ${childLoc.machine} must match inherited root machine ${rootLoc.machine}`,
+        );
+        assertSame(
+          childLoc.folder,
+          rootLoc.folder,
+          `child folder ${childLoc.folder} must match inherited root folder ${rootLoc.folder}`,
+        );
+        assert.equal(
+          state.childReadInheritedMarker,
+          true,
+          `child must read ${markerFilename} from inherited Roam folder ${rootLoc.folder}`,
         );
 
         await pollUntil(
@@ -492,33 +546,68 @@ async function runRoamOrderScenario(options: {
           `unexpected cwd rejection message: ${String(badRec.text)}`,
         );
 
-        // Start a paused/in-flight child run before restart, then restart worker and verify both survive!
-        const prevPausedLen = assertArray(
+        // Start an in-flight running child, verify its status is "running" BEFORE restart, then restart worker!
+        const prevInFlightLen = assertArray(
           await callAsyncMethod(harness, "results"),
-          "results before paused child",
+          "results before in-flight child",
         ).length;
-        const askPaused = assertRecord(
-          await callAsyncMethod(harness, "ask", "ROAM_START_PAUSED_CHILD", host.backgroundContext),
-          "askPaused",
+        const askInFlight = assertRecord(
+          await callAsyncMethod(
+            harness,
+            "ask",
+            "ROAM_START_INFLIGHT_CHILD",
+            host.backgroundContext,
+          ),
+          "askInFlight",
         );
-        assert.equal(askPaused.status, "done");
-        const pausedResults = assertArray(
+        assert.equal(askInFlight.status, "done");
+        const inFlightResults = assertArray(
           await callAsyncMethod(harness, "results"),
-          "results after paused child",
-        ).slice(prevPausedLen);
-        const pausedDel = assertRecord(
-          pausedResults.findLast((entry) => isRecord(entry) && entry.tool === TOOL_DELEGATE),
-          "paused delegate tool result",
+          "results after in-flight child",
+        ).slice(prevInFlightLen);
+        const inFlightDel = assertRecord(
+          inFlightResults.findLast((entry) => isRecord(entry) && entry.tool === TOOL_DELEGATE),
+          "in-flight delegate tool result",
         );
-        const pausedParsed: unknown = JSON.parse(
-          assertString(pausedDel.text, "paused delegate text"),
+        const inFlightParsed: unknown = JSON.parse(
+          assertString(inFlightDel.text, "in-flight delegate text"),
         );
-        const pausedRunId = assertNumber(
-          assertRecord(pausedParsed, "paused delegate JSON").runId,
-          "pausedRunId",
+        state.inFlightRunId = assertNumber(
+          assertRecord(inFlightParsed, "in-flight delegate JSON").runId,
+          "inFlightRunId",
         );
-        await pausedStartedSignal;
-        assert.equal(state.pausedChildStarted, true, "paused child must be active before restart");
+        await inFlightStartedSignal;
+        assert.equal(
+          state.inFlightChildStarted,
+          true,
+          "in-flight child must be active before restart",
+        );
+
+        // Record exact pre-restart status of the in-flight run ("running").
+        const prevInspectLen = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "results before pre-restart inspect",
+        ).length;
+        await callAsyncMethod(
+          harness,
+          "ask",
+          "ROAM_INSPECT_INFLIGHT_BEFORE_RESTART",
+          host.backgroundContext,
+        );
+        const preRestartInspectResult = assertRecord(
+          assertArray(await callAsyncMethod(harness, "results"), "pre-restart inspect results")
+            .slice(prevInspectLen)
+            .findLast((entry) => isRecord(entry) && entry.tool === TOOL_RUNS),
+          "pre-restart inspect result",
+        );
+        const preRestartInspectJson: unknown = JSON.parse(
+          assertString(preRestartInspectResult.text, "pre-restart inspect text"),
+        );
+        assert.equal(
+          assertRecord(preRestartInspectJson, "pre-restart inspect JSON").status,
+          "running",
+          'in-flight run must report status "running" before harness.restart()',
+        );
 
         await callAsyncMethod(harness, "restart", host.backgroundContext);
         installResponder(true);
@@ -526,19 +615,19 @@ async function runRoamOrderScenario(options: {
         const durable2 = assertRecord(openHarness2, "openHarness2").durable;
         await callAsyncMethod(durable2, "waitForIdle", host.backgroundContext);
         await pollUntil(
-          async () => state.pausedChildCompletionCount >= 1,
-          "paused child completion after restart",
+          async () => state.inFlightCompletionCount >= 1,
+          "in-flight child completion after restart",
           15_000,
         );
         assert.equal(
           state.parentCompletionCount,
           1,
-          `harness.restart() must not emit duplicate parent reports; count=${state.parentCompletionCount}`,
+          `harness.restart() must not emit duplicate parent reports for completed run; count=${state.parentCompletionCount}`,
         );
         assert.equal(
-          state.pausedChildCompletionCount,
+          state.inFlightCompletionCount,
           1,
-          `paused child must complete once after restart; count=${state.pausedChildCompletionCount}`,
+          `in-flight child must settle once after restart; count=${state.inFlightCompletionCount}`,
         );
 
         const askAfterRestart = assertRecord(
@@ -572,14 +661,14 @@ async function runRoamOrderScenario(options: {
           "completed",
           `persisted run ${expectedRunId} must retain status "completed", got ${String(persistedCompleted.status)}`,
         );
-        const persistedPaused = assertRecord(
-          runs.find((entry) => isRecord(entry) && entry.runId === pausedRunId),
-          `expected paused runId=${pausedRunId} to survive harness.restart() and settle`,
+        const persistedInFlight = assertRecord(
+          runs.find((entry) => isRecord(entry) && entry.runId === state.inFlightRunId),
+          `expected in-flight runId=${state.inFlightRunId} to survive harness.restart() and settle`,
         );
         assert.equal(
-          persistedPaused.status,
+          persistedInFlight.status,
           "completed",
-          `resumed paused run ${pausedRunId} must settle as "completed", got ${String(persistedPaused.status)}`,
+          `resumed in-flight run ${state.inFlightRunId} must settle as "completed", got ${String(persistedInFlight.status)}`,
         );
 
         // 4. Zero withheld-tool diagnostics, zero server/harness errors!

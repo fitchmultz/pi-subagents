@@ -317,46 +317,50 @@ export async function checkStopNoResurrectionAndIntercomWake(
 ): Promise<void> {
   await runCheck(
     checks,
-    "durable: immediate stop (no resurrection on reopen) & intercom idle child wake",
+    "durable: stop before dispatch (0 child model calls, aborted across reopen) & intercom group list + idle wake",
     async () => {
       const helpers = getFauxHelpers(host);
       const tempDir = createShortTempDir("ps-6cell-dur-stop-");
       const dbPath = join(tempDir, "stop-ic.sqlite");
       let stopRunId = 0;
+      let stopChildModelCalls = 0;
+      let idleInitialRunId = 0;
       let idleChildConvId = 0;
-      let stoppedChildRanAfterReopen = false;
+      let wokenRunId = 0;
 
-      const makeResponses = (afterReopen: boolean): readonly unknown[] =>
-        createRoutedResponder((ctx, callOptions) => {
+      // Gate the child's first input submission commit so stop runs BEFORE child dispatch executes!
+      let allowChildDispatch = false;
+      let stopChildCreated = false;
+      let stopDispatchedResolver: (() => void) | undefined;
+      const stopChildReadyToAbort = new Promise<void>((resolve) => {
+        stopDispatchedResolver = resolve;
+      });
+
+      const makeResponses = (): readonly unknown[] =>
+        createRoutedResponder((ctx) => {
           const last = lastNonSystemMessage(ctx);
           const userText = latestUserText(ctx);
 
           if (last?.role === "toolResult") {
             return makeTextMessage(helpers, "PARENT_STOP_IC_TOOL_ACK");
           }
-          if (userText === "STOP_ME_IMMEDIATELY") {
-            if (afterReopen) {
-              stoppedChildRanAfterReopen = true;
-              return makeTextMessage(helpers, "RESURRECTED_BAD");
-            }
-            const signal = isRecord(callOptions) ? callOptions.signal : undefined;
-            return new Promise((_resolve, reject) => {
-              if (signal instanceof AbortSignal) {
-                signal.addEventListener("abort", () => reject(new Error("ABORTED_BY_STOP")), {
-                  once: true,
-                });
-              }
-            });
+          if (userText === "STOP_BEFORE_DISPATCH_TASK") {
+            stopChildModelCalls += 1;
+            return makeTextMessage(helpers, "SHOULD_NEVER_RUN");
           }
-          if (userText.includes("INTERCOM_WAKE_PING")) {
-            return makeTextMessage(helpers, "INTERCOM_WOKEN_REPLY");
+          if (userText.includes("INTERCOM_WAKE_PING_99")) {
+            return makeTextMessage(helpers, "INTERCOM_WOKEN_REPLY_99");
           }
           if (userText === "IDLE_CHILD_INIT") {
             return makeTextMessage(helpers, "IDLE_CHILD_READY");
           }
-          if (userText === "LAUNCH_AND_STOP") {
+          if (userText === "LAUNCH_STOP_CHILD") {
             return makeToolCallMessage(helpers, [
-              ["delegate", { task: "STOP_ME_IMMEDIATELY", name: "stop-child" }, "del-stop"],
+              [
+                "delegate",
+                { task: "STOP_BEFORE_DISPATCH_TASK", name: "stop-before-dispatch" },
+                "del-stop",
+              ],
             ]);
           }
           if (userText === "ISSUE_STOP") {
@@ -364,16 +368,24 @@ export async function checkStopNoResurrectionAndIntercomWake(
               ["agent_runs", { action: "stop", runId: stopRunId }, "act-stop"],
             ]);
           }
+          if (userText === "INSPECT_STOPPED_RUN") {
+            return makeToolCallMessage(helpers, [
+              ["agent_runs", { action: "inspect", runId: stopRunId }, "insp-stop"],
+            ]);
+          }
           if (userText === "LAUNCH_IDLE_CHILD") {
             return makeToolCallMessage(helpers, [
               ["delegate", { task: "IDLE_CHILD_INIT", name: "ic-child" }, "del-ic"],
             ]);
           }
+          if (userText === "INTERCOM_LIST_GROUP") {
+            return makeToolCallMessage(helpers, [["intercom", { action: "list" }, "ic-list"]]);
+          }
           if (userText === "SEND_INTERCOM_WAKE") {
             return makeToolCallMessage(helpers, [
               [
                 "intercom",
-                { action: "send", to: idleChildConvId, message: "INTERCOM_WAKE_PING" },
+                { action: "send", to: idleChildConvId, message: "INTERCOM_WAKE_PING_99" },
                 "ic-send",
               ],
             ]);
@@ -381,41 +393,108 @@ export async function checkStopNoResurrectionAndIntercomWake(
           if (userText === "LIST_AFTER_WAKE") {
             return makeToolCallMessage(helpers, [["agent_runs", { action: "list" }, "list-ic"]]);
           }
+          if (userText === "INSPECT_WOKEN_RUN") {
+            return makeToolCallMessage(helpers, [
+              ["agent_runs", { action: "inspect", runId: wokenRunId }, "insp-woken"],
+            ]);
+          }
           return makeTextMessage(helpers, "PARENT_STOP_IC_ACK");
         });
 
       try {
         const opened1 = await openDurableHarness(host, {
           sqliteFile: dbPath,
-          responses: makeResponses(false),
+          responses: makeResponses(),
+          beforeCommit: async (batches) => {
+            if (!allowChildDispatch && stopChildCreated) {
+              const serialized = JSON.stringify(batches);
+              if (serialized.includes("STOP_BEFORE_DISPATCH_TASK")) {
+                stopDispatchedResolver?.();
+                await new Promise((resolve) => {
+                  const poll = (): void => {
+                    if (allowChildDispatch) {
+                      resolve(undefined);
+                    } else {
+                      setTimeout(poll, 10);
+                    }
+                  };
+                  poll();
+                });
+              }
+            }
+          },
+          onCommit: (batches) => {
+            if (!stopChildCreated && Array.isArray(batches)) {
+              for (const batch of batches) {
+                if (
+                  Array.isArray(batch) &&
+                  batch.some(
+                    (w) =>
+                      isRecord(w) &&
+                      w.type === "conversation" &&
+                      isRecord(w.value) &&
+                      w.value.id !== 0,
+                  )
+                ) {
+                  stopChildCreated = true;
+                }
+              }
+            }
+          },
         });
         try {
-          await submitAndWait(host, opened1.root, "LAUNCH_AND_STOP");
+          await submitAndWait(host, opened1.root, "LAUNCH_STOP_CHILD");
           const entries = await allConversationEntries(host, opened1.root);
           const stopReceipt = parseToolResultMessageJson(
             findToolResults(entries, "delegate")[0] ?? {},
             "stop delegate",
           );
           stopRunId = assertNumber(stopReceipt.runId, "stopRunId");
+          await Promise.race([
+            stopChildReadyToAbort,
+            new Promise<void>((resolve) => {
+              setTimeout(resolve, 250);
+            }),
+          ]);
           await submitAndWait(host, opened1.root, "ISSUE_STOP");
+          allowChildDispatch = true;
           await callAsyncMethod(opened1.harness, "waitForIdle", host.backgroundContext);
+          assert.equal(
+            stopChildModelCalls,
+            0,
+            `stop-before-dispatch child must have 0 model invocations before close, got ${stopChildModelCalls}`,
+          );
         } finally {
+          allowChildDispatch = true;
           await opened1.close();
         }
 
         const opened2 = await openDurableHarness(host, {
           sqliteFile: dbPath,
-          responses: makeResponses(true),
+          responses: makeResponses(),
         });
         try {
           callMethod(opened2.harness, "resume");
           await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
           assert.equal(
-            stoppedChildRanAfterReopen,
-            false,
-            "stopped child must never resurrect after reopen",
+            stopChildModelCalls,
+            0,
+            `stopped child must stay at 0 model invocations after reopen, got ${stopChildModelCalls}`,
+          );
+          await submitAndWait(host, opened2.root, "INSPECT_STOPPED_RUN");
+          const stoppedInspect = parseToolResultMessageJson(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
+              -1,
+            ) ?? {},
+            "inspect stopped run after reopen",
+          );
+          assert.equal(
+            stoppedInspect.status,
+            "aborted",
+            `expected stopped run status "aborted" after reopen, got ${String(stoppedInspect.status)}`,
           );
 
+          // Intercom group membership + idle child wake creating a successor tracked run on the exact child conversation!
           await submitAndWait(host, opened2.root, "LAUNCH_IDLE_CHILD");
           await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
           const entriesAfterIdle = await allConversationEntries(host, opened2.root);
@@ -423,22 +502,61 @@ export async function checkStopNoResurrectionAndIntercomWake(
             findToolResults(entriesAfterIdle, "delegate").at(-1) ?? {},
             "idle child delegate",
           );
+          idleInitialRunId = assertNumber(icDelegate.runId, "idleInitialRunId");
           idleChildConvId = assertNumber(icDelegate.conversationId, "idleChildConvId");
+
+          await submitAndWait(host, opened2.root, "INTERCOM_LIST_GROUP");
+          const groupEntries = await allConversationEntries(host, opened2.root);
+          const groupListResult = findToolResults(groupEntries, "intercom").at(-1) ?? {};
+          const groupListText = JSON.stringify(groupListResult);
+          assert.ok(
+            groupListText.includes("ic-child") || groupListText.includes(String(idleChildConvId)),
+            `intercom list must include group member ic-child (${idleChildConvId}): ${groupListText}`,
+          );
 
           await submitAndWait(host, opened2.root, "SEND_INTERCOM_WAKE");
           await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
           await submitAndWait(host, opened2.root, "LIST_AFTER_WAKE");
-          const finalEntries = await allConversationEntries(host, opened2.root);
           const listJson = parseToolResultMessageJson(
-            findToolResults(finalEntries, "agent_runs").at(-1) ?? {},
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
+              -1,
+            ) ?? {},
             "list after wake",
           );
           const runs = assertArray(listJson.runs, "runs after wake");
-          assert.ok(
-            runs.length >= 3,
-            `expected intercom wake to create a tracked run; runs=${runs.length}`,
+          const wokenRun = runs.find(
+            (r) =>
+              isRecord(r) &&
+              r.conversationId === idleChildConvId &&
+              r.runId !== idleInitialRunId &&
+              (r.predecessor === idleInitialRunId || r.predecessor === undefined),
           );
-          return `stopped run ${stopRunId} did not resurrect; intercom wake created tracked run`;
+          const wokenRec = assertRecord(
+            wokenRun,
+            `expected new tracked run on child conversation ${idleChildConvId} after intercom wake`,
+          );
+          if (wokenRec.predecessor !== undefined) {
+            assert.equal(
+              wokenRec.predecessor,
+              idleInitialRunId,
+              `woken run predecessor must equal ${idleInitialRunId}`,
+            );
+          }
+          wokenRunId = assertNumber(wokenRec.runId, "wokenRunId");
+
+          await submitAndWait(host, opened2.root, "INSPECT_WOKEN_RUN");
+          const wokenInspect = parseToolResultMessageJson(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
+              -1,
+            ) ?? {},
+            "inspect woken run",
+          );
+          assert.equal(wokenInspect.status, "completed");
+          assert.ok(
+            assertString(wokenInspect.text, "woken run text").includes("INTERCOM_WOKEN_REPLY_99"),
+            `expected woken run answer to include INTERCOM_WOKEN_REPLY_99, got ${String(wokenInspect.text)}`,
+          );
+          return `stopped run ${stopRunId} stayed aborted with 0 calls; intercom woke conv ${idleChildConvId} -> run ${wokenRunId}`;
         } finally {
           await opened2.close();
         }

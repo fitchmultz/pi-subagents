@@ -68,11 +68,17 @@ async function runFileBackedLifecycle(
         () => {
           const entries = fixture.session.sessionManager.getEntries();
           return entries.some((entry) => {
-            const text = JSON.stringify(entry);
-            return text.includes("detached-probe") && text.includes("DETACHED_CHILD_OK");
+            if (entry.type !== "custom_message" || entry.customType !== "agent-completion") {
+              return false;
+            }
+            const serialized = JSON.stringify(entry);
+            return (
+              (serialized.includes(detachedId) || serialized.includes(detachedId.slice(0, 8))) &&
+              serialized.includes("DETACHED_CHILD_OK")
+            );
           });
         },
-        "parent session completion receipt entry for detached-probe",
+        `parent custom_message(agent-completion) receipt for ${detachedId}`,
         15_000,
       );
       await fixture.session.waitForIdle();

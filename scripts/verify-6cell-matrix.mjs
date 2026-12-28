@@ -311,7 +311,9 @@ async function main() {
 }
 
 main().catch((/** @type {unknown} */ error) => {
-  if (!process.argv.includes("--json")) {
+  if (process.argv.includes("--json")) {
+    console.log(JSON.stringify({ ok: false, error: errorMessage(error) }, null, 2));
+  } else {
     console.error(`[verify-6cell-matrix] ${errorMessage(error)}`);
   }
   process.exitCode = 1;

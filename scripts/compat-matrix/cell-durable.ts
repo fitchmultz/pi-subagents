@@ -269,6 +269,23 @@ async function checkCallIdCollisionAndNativeReplay(
 
           await submitAndWait(host, opened2.root, "LIST_RUNS_CHECK");
           const entries = await allConversationEntries(host, opened2.root);
+          const delegateResults = findToolResults(entries, "delegate");
+          assert.equal(
+            delegateResults.length,
+            2,
+            `expected parent conversation to contain 2 completed delegate ToolResultEntries (resumed A + B), got ${delegateResults.length}`,
+          );
+          const delegateA = delegateResults.find((msg) => {
+            if (msg.isError === true) {
+              return false;
+            }
+            const rec = parseToolResultMessageJson(msg, "resumed dup-a delegate ToolResult");
+            return rec.name === "dup-a";
+          });
+          assert.ok(
+            delegateA !== undefined,
+            "reopened parent conversation must contain the completed delegate ToolResultEntry for dup-a",
+          );
           const listResults = findToolResults(entries, "agent_runs");
           assert.ok(listResults.length >= 1, "expected agent_runs list result");
           const parsed = parseToolResultMessageJson(listResults.at(-1) ?? {}, "agent_runs list");

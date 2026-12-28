@@ -264,23 +264,6 @@ export async function openBaseSession(options: {
   const controlDir = join(root, "control");
   const agentDir = join(root, "agent");
   const icDir = join(root, "ic");
-  mkdirSync(workDir, { recursive: true });
-  mkdirSync(controlDir, { recursive: true });
-  mkdirSync(join(agentDir, "extensions"), { recursive: true });
-  mkdirSync(icDir, { recursive: true });
-
-  writeFileSync(
-    join(agentDir, "extensions", "provider.js"),
-    buildProviderExtensionSource(piAiUrl, typeboxUrl, controlDir),
-  );
-  writeFileSync(
-    join(agentDir, "settings.json"),
-    JSON.stringify({
-      packages: [options.packageRoot],
-      compaction: { enabled: false },
-      retry: { enabled: false },
-    }),
-  );
 
   const prevEnv = {
     HOME: process.env.HOME,
@@ -289,12 +272,6 @@ export async function openBaseSession(options: {
     PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
     PI_OFFLINE: process.env.PI_OFFLINE,
   };
-  process.env.HOME = root;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
-  process.env.PI_PACKAGE_DIR = options.hostRoot;
-  process.env.PI_OFFLINE = "1";
-
   const restoreEnv = (): void => {
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) {
@@ -305,24 +282,50 @@ export async function openBaseSession(options: {
     }
   };
 
-  const processes = new SmokeProcesses({
-    cwd: root,
-    env: process.env,
-    root,
-    timeoutMs: 90_000,
-    signal: new AbortController().signal,
-  });
-  let brokerErr: unknown;
-  const brokerRun = processes
-    .run("private-broker", process.execPath, [
-      join(options.packageRoot, "dist/pi-intercom/broker/broker.js"),
-    ])
-    .catch((err: unknown) => {
-      brokerErr = err;
-    });
-
+  let processes: SmokeProcesses | undefined;
+  let brokerRun: Promise<unknown> | undefined;
   let session: sdk.AgentSession | undefined;
   try {
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(controlDir, { recursive: true });
+    mkdirSync(join(agentDir, "extensions"), { recursive: true });
+    mkdirSync(icDir, { recursive: true });
+
+    writeFileSync(
+      join(agentDir, "extensions", "provider.js"),
+      buildProviderExtensionSource(piAiUrl, typeboxUrl, controlDir),
+    );
+    writeFileSync(
+      join(agentDir, "settings.json"),
+      JSON.stringify({
+        packages: [options.packageRoot],
+        compaction: { enabled: false },
+        retry: { enabled: false },
+      }),
+    );
+
+    process.env.HOME = root;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
+    process.env.PI_PACKAGE_DIR = options.hostRoot;
+    process.env.PI_OFFLINE = "1";
+
+    processes = new SmokeProcesses({
+      cwd: root,
+      env: process.env,
+      root,
+      timeoutMs: 90_000,
+      signal: new AbortController().signal,
+    });
+    let brokerErr: unknown;
+    brokerRun = processes
+      .run("private-broker", process.execPath, [
+        join(options.packageRoot, "dist/pi-intercom/broker/broker.js"),
+      ])
+      .catch((err: unknown) => {
+        brokerErr = err;
+      });
+
     await pollUntil(
       () => {
         if (brokerErr !== undefined) {
@@ -390,14 +393,16 @@ export async function openBaseSession(options: {
     });
 
     const boundSession = session;
+    const boundProcesses = processes;
+    const boundBrokerRun = brokerRun;
     const close = async (): Promise<void> => {
       try {
         await boundSession.abort();
         await boundSession.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
         await Promise.try(boundSession.dispose.bind(boundSession));
       } finally {
-        await processes.stop();
-        await brokerRun;
+        await boundProcesses.stop();
+        await boundBrokerRun;
         restoreEnv();
         if (!options.keepTemp) {
           removeTempDir(root);
@@ -411,7 +416,7 @@ export async function openBaseSession(options: {
       agentDir,
       icDir,
       session: boundSession,
-      processes,
+      processes: boundProcesses,
       errors,
       events,
       close,
@@ -424,8 +429,12 @@ export async function openBaseSession(options: {
         await Promise.try(session.dispose.bind(session));
       }
     } finally {
-      await processes.stop();
-      await brokerRun;
+      if (processes !== undefined) {
+        await processes.stop();
+      }
+      if (brokerRun !== undefined) {
+        await brokerRun;
+      }
       restoreEnv();
       if (!options.keepTemp) {
         removeTempDir(root);
