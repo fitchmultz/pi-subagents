@@ -20,13 +20,12 @@ import { loadConfig as loadIntercomConfig } from "./config.ts";
 import { errorMessage } from "../shared/unknown.ts";
 
 const MAX_CONNECTIONS = 128;
-const MAX_ERROR_DETAIL = 512;
 
 function errorDetail(error: unknown): string {
   const message = errorMessage(error)
     .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
     .trim();
-  return message === "" ? "Unknown failure" : message.slice(0, MAX_ERROR_DETAIL);
+  return message === "" ? "Unknown failure" : message;
 }
 
 interface Connection {

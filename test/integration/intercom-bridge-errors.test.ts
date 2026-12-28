@@ -27,7 +27,9 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
 nodeTest("bridge startup prints the underlying error reason", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pib-errors-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const error = await exec(process.execPath, [entry, "--config", join(root, "missing.json")], {
+  const missing = join(root, "a".repeat(190), "b".repeat(190), "c".repeat(190), "missing.json");
+  assert.ok(missing.length > 512, "the startup failure reason exceeds the former detail cap");
+  const error = await exec(process.execPath, [entry, "--config", missing], {
     env: isolatedEnv(root),
   }).then(
     () => undefined,
@@ -35,6 +37,10 @@ nodeTest("bridge startup prints the underlying error reason", async (t) => {
   );
   assert.ok(error instanceof Error);
   assert.match(error.message, /ENOENT/);
+  assert.ok(
+    error.message.includes(`open '${missing}'`),
+    "startup retains the complete error reason",
+  );
   assert.match(error.message, /Bridge startup failed/);
 });
 

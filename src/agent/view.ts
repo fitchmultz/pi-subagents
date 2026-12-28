@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { previewText } from "../pi-intercom/message-format.ts";
+import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { activitySummary, readRunActivity } from "./activity.ts";
 import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
@@ -777,12 +777,12 @@ function inspectionHeader(
     receiptText(details),
     exitText(details),
     details.lastWakeFailure
-      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${previewText(details.lastWakeFailure.reason, 1024) ?? ""} Retained intercom messages may still arrive after a later wake.`
+      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${normalizeLine(details.lastWakeFailure.reason) ?? ""} Retained intercom messages may still arrive after a later wake.`
       : "",
     guidance.length > 0 && `Guidance (latest 20):\n${guidance}`,
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
-    error !== undefined && error.length > 0 ? `Error: ${previewText(error, 2048) ?? ""}` : "",
+    error !== undefined && error.length > 0 ? `Error: ${normalizeLine(error) ?? ""}` : "",
   ]
     .filter(Boolean)
     .join("\n");
