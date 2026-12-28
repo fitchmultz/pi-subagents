@@ -26,6 +26,7 @@ export type Run = {
   reason?: string;
   predecessor?: number;
   successor?: number;
+  drainingBefore?: true;
   checkpoint?: Fence;
 };
 export type Member = {

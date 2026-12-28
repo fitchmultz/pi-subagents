@@ -838,15 +838,38 @@ nodeTest(
       );
     assert.equal(reports().length, 1);
     assert.match(text(reports().at(0)?.draft.content), /aborted/);
+    const taskCount = h.tasks.size;
+    await assert.rejects(
+      h.runs("continue", 4, { prompt: "unsafe", readOnly: false }, 6),
+      /settled/,
+    );
+    assert.equal(stopped.drainingBefore, true);
+    const queued = await h.call("intercom", { action: "send", to, message: "during drain" }, 7);
+    assert.equal(queued.status, "queued");
+    assert.equal((await h.runs("continue", 4, { prompt: "new prompt" }, 8)).status, "queued");
+    assert.equal(h.tasks.size, taskCount);
+    assert.equal((await h.runs("inspect", 4)).successor, undefined);
     h.settle(earlier.id, "delivered");
     const done = await h.step(reporter);
     assert.deepEqual(record(done.outcome).result, { status: "aborted" });
     assert.equal(reports().length, 1);
-    const successor = await h.runs("inspect", numberValue((await h.runs("inspect", 4)).successor));
+    const drained = await h.runs("inspect", 4);
+    assert.equal(drained.drainingBefore, undefined);
+    assert.equal(h.tasks.size, taskCount + 1);
+    const successor = await h.runs("inspect", numberValue(drained.successor));
+    assert.equal(successor.readOnly, true);
+    await h.step(numberValue(successor.reporterId));
+    await h.step(numberValue(successor.reporterId));
     await h.step(numberValue(successor.reporterId));
     assert.deepEqual(
       h.admissions.filter((item) => item.conversationId === to).map((item) => item.draft.content),
-      ["first", "Intercom from 1: in flight", "Intercom from 1: later"],
+      [
+        "first",
+        "Intercom from 1: in flight",
+        "Intercom from 1: later",
+        "Intercom from 1: during drain",
+        "new prompt",
+      ],
     );
   },
 );

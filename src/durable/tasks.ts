@@ -218,6 +218,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
     // The stop may race settlement. Only wait again if the submission
     // is still open: a settled key may have already woken dispatch.
     if (before !== undefined && (prior?.status === "queued" || prior?.status === "placed")) {
+      run.drainingBefore = true;
       group.pendingMessages[input.runId] = kept;
       return {
         status: "sleeping",
@@ -285,6 +286,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
         runtime.commit(async (tx) => {
           const { group, run } = await current(tx, runtime, input);
           await handoff(tx, group, run, pending(group, input.runId));
+          delete run.drainingBefore;
           return completed({ status: "aborted" });
         }, context),
       flush: async ({ input, state }, runtime, context) => {
@@ -375,10 +377,11 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
     },
     abort: ({ input, state }, runtime, context) =>
       runtime.commit(async (tx) => {
+        const { run } = await current(tx, runtime, input);
         if (state.checkpoint.phase === "drainBefore") {
+          delete run.drainingBefore;
           return aborted;
         }
-        const { run } = await current(tx, runtime, input);
         run.status = "failed";
         run.reason = "Reporter aborted";
         delete run.checkpoint;

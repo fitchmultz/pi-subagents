@@ -343,10 +343,13 @@ async function routeChild(
   args?: Control,
 ) {
   const queue = group.pendingMessages[run.runId];
-  const draining = (queue?.length ?? 0) > 0;
-  const changes = args !== undefined && changesSettings(args);
+  const draining = run.drainingBefore === true || (queue?.length ?? 0) > 0;
+  const changes = changesSettings(args);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  if (!active(run) || (run.status === "running" && (!draining || changes) && live === undefined)) {
+  if (
+    (!active(run) && run.drainingBefore !== true) ||
+    (run.status === "running" && (!draining || changes) && live === undefined)
+  ) {
     return restart(engine, tx, group, run, taskId, content, args);
   }
   if (run.status === "stopping") {
@@ -370,7 +373,10 @@ async function routeChild(
   }
   return;
 }
-function changesSettings(args: Control) {
+function changesSettings(args: Control | undefined) {
+  if (args === undefined) {
+    return false;
+  }
   return (
     args.readOnly !== undefined ||
     args.cwd !== undefined ||
