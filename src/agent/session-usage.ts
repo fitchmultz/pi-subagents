@@ -695,6 +695,7 @@ function pruneOwnerCache(ownerCache: OwnerCache, acc: ScanAccumulator): void {
 export async function collectSubagentSessionUsage(
   query: SessionUsageQuery,
 ): Promise<SessionUsageResult> {
+  await yieldToEventLoop();
   const { base, owner, sessionManager } = query;
   let dirs: string[];
   try {
