@@ -68,7 +68,7 @@ jobs:
           echo 'lanes=[{"os":"ubuntu-latest","host":"official"},{"os":"ubuntu-latest","host":"fork"},{"os":"macos-latest","host":"fork"}]' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=24.22.3 <25"
+          node-version: ">=26.13.1 <27"
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node .github/scripts/install-linux-linters.mjs
@@ -102,7 +102,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=24.22.3 <25"
+          node-version: ">=26.13.1 <27"
           package-manager-cache: false
       - working-directory: editor
         run: |
@@ -141,7 +141,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=24.22.3 <25"
+          node-version: ">=26.13.1 <27"
           package-manager-cache: false
       - name: Use the reviewed automation npm
         run: |
@@ -203,7 +203,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=24.22.3 <25"
+          node-version: ">=26.13.1 <27"
           check-latest: true
           package-manager-cache: false
       - name: Configure backup DNS resolvers
