@@ -1,6 +1,7 @@
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
+import { loadConfig } from "../config.ts";
 import {
   isDeliveryGuard,
   isPublicationReplyHint,
@@ -27,6 +28,7 @@ import { findSessions } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
 export type NativeReadResult = LastMessageResult | ReceiptResult;
+export const LAST_MESSAGE_TIMEOUT_ERROR = "Last-message read timed out";
 
 export function isNativeReadQuery(value: unknown): value is NativeReadQuery {
   return isReceiptQuery(value) || isLastMessageQuery(value);
@@ -178,16 +180,34 @@ function matchesPage(result: NativeReadResult, pending: PendingLast, fromId: str
   return matchesLastPage(result, pending.query, fromId);
 }
 
+function isSurrogatePairAt(text: string, index: number): boolean {
+  if (index < 0 || index + 1 >= text.length) {
+    return false;
+  }
+  const high = text.charCodeAt(index);
+  const low = text.charCodeAt(index + 1);
+  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
+}
+
 function matchesLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
   query: LastMessageQuery,
   fromId: string,
 ): boolean {
+  const expected = Math.min(query.offset ?? 0, result.totalLength);
+  const limit = query.limit ?? LAST_MESSAGE_PAGE_LIMIT;
+  const offsetMatches =
+    result.offset === expected ||
+    (expected > 0 &&
+      expected < result.totalLength &&
+      result.offset === expected - 1 &&
+      isSurrogatePairAt(result.text, 0));
+  const extended = limit === 1 && result.text.length === 2 && isSurrogatePairAt(result.text, 0);
   return (
     result.session.id === fromId &&
-    result.offset === Math.min(query.offset ?? 0, result.totalLength) &&
+    offsetMatches &&
     (query.entryId === undefined || result.entryId === query.entryId) &&
-    result.text.length <= (query.limit ?? LAST_MESSAGE_PAGE_LIMIT)
+    result.text.length <= limit + (extended ? 1 : 0)
   );
 }
 
@@ -274,8 +294,8 @@ export class LastMessageRelay {
     },
   ): void {
     const timer = setTimeout(
-      () => this.finish(wait.token, { error: "Last-message read timed out" }),
-      5000,
+      () => this.finish(wait.token, { error: LAST_MESSAGE_TIMEOUT_ERROR }),
+      loadConfig().listTimeoutMs,
     );
     timer.unref();
     this.pending.set(wait.token, {

@@ -1,6 +1,7 @@
 import net from "node:net";
 import { isRecord } from "../../shared/unknown.ts";
 import { normalizeMessage, normalizeSessionInfo } from "../types.ts";
+import { finiteNumber } from "../validation.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 import type { BrokerPublication, candidatePaths } from "./pid.ts";
 import type { ParkablePeer } from "./parked.ts";
@@ -15,7 +16,12 @@ export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): v
       continue;
     }
     const { parking, lastMessages, receiptReads, wakeResults, wakeNotices } = peer;
-    writeMessage(socket, { type: "upgrade_parked", info: peer.info });
+    const orphanedAt = parked.kind === "parked" ? parked.orphanedAt : undefined;
+    writeMessage(socket, {
+      type: "upgrade_parked",
+      info: peer.info,
+      ...(finiteNumber(orphanedAt) ? { orphanedAt } : {}),
+    });
     writeMessage(socket, {
       type: "features",
       parking,
@@ -60,7 +66,12 @@ function importer(peers: Map<string, ParkablePeer>) {
         parking: false,
         wakeNotices: false,
         wakeResults: false,
-        parked: { kind: "parked", retained: [], wake: { kind: "idle" } },
+        parked: {
+          kind: "parked",
+          retained: [],
+          wake: { kind: "idle" },
+          ...(finiteNumber(frame.orphanedAt) ? { orphanedAt: frame.orphanedAt } : {}),
+        },
       };
       peers.set(info.id, current);
       return;

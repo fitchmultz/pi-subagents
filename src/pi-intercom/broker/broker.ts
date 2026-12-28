@@ -223,6 +223,7 @@ class IntercomBroker {
         for (const peer of this.sessions.values()) {
           this.indexSession(peer);
         }
+        this.parking.backfillOrphans();
       } else {
         this.publication.publish();
       }
@@ -242,6 +243,7 @@ class IntercomBroker {
     process.on("SIGINT", () => this.shutdown());
     console.log(`Intercom broker started (pid: ${process.pid})`);
     this.scheduleShutdownCheck();
+    this.scheduleOrphanSweep();
   }
 
   private handleConnection(socket: net.Socket): void {
@@ -778,11 +780,7 @@ class IntercomBroker {
       if (!socket.writable || socket.writableEnded) {
         continue;
       }
-      if (!reconnect) {
-        socket.end();
-        continue;
-      }
-      if (socket !== this.control?.socket) {
+      if (reconnect && socket !== this.control?.socket) {
         writeMessage(socket, { type: "reconnect" });
       }
       socket.setTimeout(5000, () => socket.destroy());

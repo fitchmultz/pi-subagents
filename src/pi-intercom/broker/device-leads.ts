@@ -26,7 +26,6 @@ function lead(row: SessionInfo): RemoteLead[] {
 
 /** Shared across requesting mains. No polling or SSH on the session's prompt path. */
 export class DeviceLeads {
-  private readonly config = loadConfig();
   private readonly cache = new Map<string, Snapshot>();
   private readonly abort = new AbortController();
   private readonly peers: ReadonlyMap<string, ParkablePeer>;
@@ -40,7 +39,7 @@ export class DeviceLeads {
   }
 
   matches(local: LeadSignals, requested: readonly string[]): SessionInfo[] {
-    const { device: self, otherDevices } = this.config;
+    const { device: self, otherDevices } = loadConfig();
     const matches: SessionInfo[] = [];
     if (self === undefined) {
       return matches;
@@ -50,7 +49,7 @@ export class DeviceLeads {
       if (!requested.includes(device)) {
         continue;
       }
-      for (const row of this.snapshot(device, self)) {
+      for (const row of this.snapshot(device)) {
         const leadMatch = overlap(local, row.signals);
         if (leadMatch !== undefined) {
           const peer = {
@@ -68,21 +67,26 @@ export class DeviceLeads {
     return matches;
   }
 
-  private snapshot(device: string, self: string): readonly RemoteLead[] {
+  private snapshot(device: string): readonly RemoteLead[] {
     const snapshot = this.cache.get(device) ?? { rows: [], refreshed: 0, pending: false };
     const age = Date.now() - snapshot.refreshed;
     if (!snapshot.pending && age >= LEAD_REFRESH_MS) {
       this.cache.set(device, { ...snapshot, pending: true });
-      void this.refresh(device, self, snapshot).catch(() => {
+      void this.refresh(device, snapshot).catch(() => {
         this.cache.set(device, { rows: [], refreshed: Date.now(), pending: false });
       });
     }
     return age < 2 * LEAD_REFRESH_MS ? snapshot.rows : [];
   }
 
-  private async refresh(device: string, self: string, snapshot: Snapshot): Promise<void> {
+  private async refresh(device: string, snapshot: Snapshot): Promise<void> {
     // Flush local replies before starting even the SSH processes.
     await yieldToBroker(undefined, { signal: this.abort.signal });
+    const { device: self, otherDevices } = loadConfig();
+    if (self === undefined || !otherDevices.includes(device)) {
+      this.cache.set(device, { rows: [], refreshed: 0, pending: false });
+      return;
+    }
     const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(LEAD_REFRESH_MS)]);
     const rows = (await listDeviceLeads(device, self, signal)).flatMap(lead);
     this.cache.set(device, { rows, refreshed: Date.now(), pending: false });

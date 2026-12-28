@@ -14,6 +14,7 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { sessionListFrames, MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
@@ -376,6 +377,162 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       assert.equal(sessions.has("ttl-child-empty"), false);
       assert.equal(sessions.has("ttl-child-fenced"), false);
       assert.equal(sessions.has("ttl-child-mail"), true);
+    },
+  );
+
+  nodeIt("backfills orphan deadlines for imported parked children without a live main", (t) => {
+    const clock = 1_000_000;
+    t.mock.method(Date, "now", () => clock);
+    const sessions = new Map<string, ParkablePeer>();
+    const parking = new ParkedSessions(sessions, () => null);
+    const info = (id: string, parentSessionId?: string, root = "backfill-root"): SessionInfo => ({
+      id,
+      cwd: REPO_ROOT,
+      model: "fixture",
+      lastSeen: clock,
+      rootSessionId: root,
+      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    });
+    const makePeer = (
+      id: string,
+      parentSessionId?: string,
+      parked?: ParkablePeer["parked"],
+      root?: string,
+    ): ParkablePeer => ({
+      socket: undefined,
+      info: info(id, parentSessionId, root),
+      lastMessages: true,
+      receiptReads: true,
+      parking: true,
+      wakeResults: true,
+      wakeNotices: true,
+      ...(parked === undefined ? {} : { parked }),
+    });
+    const main = makePeer("backfill-main", undefined, undefined, "with-main-root");
+    const orphan = makePeer("backfill-orphan", "backfill-root", {
+      kind: "parked",
+      retained: [],
+      wake: { kind: "idle" },
+    });
+    const kept = makePeer("backfill-kept", "backfill-root", {
+      kind: "parked",
+      retained: [],
+      wake: { kind: "idle" },
+      orphanedAt: clock + 5_000,
+    });
+    const withMain = makePeer(
+      "backfill-with-main",
+      "with-main-root",
+      { kind: "parked", retained: [], wake: { kind: "idle" } },
+      "with-main-root",
+    );
+    const parkedMain = makePeer(
+      "backfill-parked-main",
+      undefined,
+      { kind: "parked", retained: [], wake: { kind: "idle" } },
+      "parked-main-root",
+    );
+    const mail = makePeer("backfill-mail", "backfill-root", {
+      kind: "parked",
+      retained: [
+        {
+          from: main.info,
+          sender: undefined,
+          message: { id: "mail-1", timestamp: clock, content: { text: "kept" } },
+        },
+      ],
+      wake: { kind: "idle" },
+    });
+    for (const peer of [main, orphan, kept, withMain, mail, parkedMain]) {
+      sessions.set(peer.info.id, peer);
+    }
+    parking.backfillOrphans(clock);
+    assert.equal(orphan.parked?.kind === "parked" ? orphan.parked.orphanedAt : undefined, clock);
+    assert.equal(
+      kept.parked?.kind === "parked" ? kept.parked.orphanedAt : undefined,
+      clock + 5_000,
+    );
+    assert.equal(
+      withMain.parked?.kind === "parked" ? withMain.parked.orphanedAt : undefined,
+      undefined,
+    );
+    assert.equal(mail.parked?.kind === "parked" ? mail.parked.orphanedAt : undefined, undefined);
+    assert.equal(
+      parkedMain.parked?.kind === "parked" ? parkedMain.parked.orphanedAt : undefined,
+      undefined,
+    );
+    assert.equal(parking.nextOrphanExpiryAt(), clock + 10 * 60_000);
+    assert.deepEqual(
+      parking
+        .evictExpiredOrphans(clock + 10 * 60_000)
+        .map((peer) => peer.info.id)
+        .sort(),
+      ["backfill-orphan"],
+    );
+    assert.deepEqual(
+      parking
+        .evictExpiredOrphans(clock + 10 * 60_000 + 5_000)
+        .map((peer) => peer.info.id)
+        .sort(),
+      ["backfill-kept", "backfill-orphan"],
+    );
+  });
+
+  nodeIt(
+    "broker device leads reload intercom config on demand",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "device-leads-");
+      const bin = path.join(root, "bin");
+      fs.mkdirSync(bin);
+      const ref = "a".repeat(64);
+      const response = JSON.stringify({
+        version: 1,
+        now: Date.now(),
+        sessions: [
+          {
+            id: "remote-peer",
+            name: "remote",
+            cwd: ".",
+            model: "pi",
+            leadSignals: { refs: [ref], dependencies: [] },
+          },
+        ],
+      });
+      fs.writeFileSync(
+        path.join(bin, "ssh"),
+        `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(`${response}\n`)});\n`,
+        { mode: 0o755 },
+      );
+      const previousPath = process.env.PATH;
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ""}`;
+      process.env.PI_CODING_AGENT_DIR = root;
+      t.after(() => {
+        if (previousPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = previousPath;
+        }
+        if (previousAgentDir === undefined) {
+          delete process.env.PI_CODING_AGENT_DIR;
+        } else {
+          process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        }
+      });
+      const configPath = path.join(root, "intercom", "config.json");
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: ["far"] }));
+      const deviceLeads = new DeviceLeads(new Map());
+      t.after(() => deviceLeads.stop());
+      const local = { refs: [ref], dependencies: [] };
+      await waitFor(
+        () => deviceLeads.matches(local, ["far"]).length > 0,
+        "remote device lead loaded",
+      );
+      assert.equal(deviceLeads.matches(local, ["far"])[0]?.id, "remote-peer@far");
+      fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: [] }));
+      assert.deepEqual(deviceLeads.matches(local, ["far"]), []);
     },
   );
 

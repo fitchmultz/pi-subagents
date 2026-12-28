@@ -2,6 +2,7 @@ import "../support/isolated-home.ts";
 import { test as nodeTest, mock } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
+import net from "node:net";
 import fs, {
   readFileSync,
   rmSync,
@@ -11,6 +12,7 @@ import fs, {
 } from "node:fs";
 import { once } from "node:events";
 import { fork, spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import {
@@ -23,12 +25,15 @@ import {
   compareVersions,
   isBrokerVersion,
 } from "../../src/pi-intercom/broker/version.ts";
+import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { acquireSpawnClaim } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { fileURLToPath } from "node:url";
 import { assertRecord } from "../support/assertions.ts";
 import {
   getBrokerLaunchSpec,
   getBrokerSpawnOptions,
+  readBrokerStatus,
   stopUnhealthyBrokerBeforeSpawn,
   upgradeRunningBroker,
 } from "../../src/pi-intercom/broker/spawn.ts";
@@ -422,6 +427,225 @@ nodeTest("upgrade requires a valid owner version matching the broker status", as
   } finally {
     child.kill("SIGTERM");
     await exited;
+  }
+});
+
+function writeBrokerStatus(socket: net.Socket): void {
+  writeMessage(socket, {
+    type: "broker_status",
+    pid: process.pid,
+    version: brokerPackageVersion(),
+  });
+}
+
+function brokerStatusFixture(claim = false) {
+  const runtimeDir = pidDir;
+  assert.ok(runtimeDir !== undefined && runtimeDir !== "");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const socketPath = getBrokerSocketPath();
+  const stalePath = `${socketPath}.stale`;
+  rmSync(socketPath, { force: true });
+  rmSync(stalePath, { force: true });
+  const sockets = new Set<net.Socket>();
+  const closers = new Map<net.Server, () => Promise<void>>();
+  const acquired = claim
+    ? acquireSpawnClaim(path.join(runtimeDir, "broker.spawn.lock"))
+    : undefined;
+  if (claim) {
+    assert.ok(acquired);
+  }
+  let released = false;
+  const releaseClaim = () => {
+    if (acquired !== undefined && !released) {
+      released = true;
+      acquired();
+    }
+  };
+  const listen = async (
+    onStatus: (socket: net.Socket, connection: number, close: () => Promise<void>) => void,
+  ) => {
+    let connections = 0;
+    const server = net.createServer();
+    let closing: Promise<void> | undefined;
+    const close = () => {
+      closing ??= new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      return closing;
+    };
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => undefined);
+      connections += 1;
+      const current = connections;
+      socket.on(
+        "data",
+        createMessageReader(
+          (value) => {
+            assertRecord(value);
+            if (value.type === "broker_status") {
+              onStatus(socket, current, close);
+            }
+          },
+          (error) => socket.destroy(error),
+        ),
+      );
+    });
+    closers.set(server, close);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+    return { close, connections: () => connections };
+  };
+  const close = async () => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    await Promise.all([...closers.values()].map((closeServer) => closeServer()));
+    closers.clear();
+    releaseClaim();
+    rmSync(socketPath, { force: true });
+    rmSync(stalePath, { force: true });
+  };
+  return { socketPath, stalePath, listen, releaseClaim, close };
+}
+
+nodeTest(
+  "broker status recovers across early close and claim release during listener replacement",
+  async () => {
+    const fixture = brokerStatusFixture(true);
+    const firstClosed = Promise.withResolvers<Promise<void>>();
+    try {
+      const first = await fixture.listen((socket, connection, close) => {
+        socket.destroy();
+        if (connection === 1) {
+          return;
+        }
+        fixture.releaseClaim();
+        firstClosed.resolve(close());
+      });
+      const pending = readBrokerStatus(1000);
+      await firstClosed.promise;
+      assert.equal(first.connections(), 2);
+      await delay(60);
+      await fixture.listen((socket) => writeBrokerStatus(socket));
+      const status = await pending;
+      assert.equal(status.pid, process.pid);
+      assert.equal(status.version, brokerPackageVersion());
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+nodeTest(
+  "broker status times out after an early close when replacement never arrives",
+  async () => {
+    const fixture = brokerStatusFixture(true);
+    const listenerClosed = Promise.withResolvers<Promise<void>>();
+    try {
+      const listener = await fixture.listen((socket, connection, close) => {
+        socket.destroy();
+        if (connection === 1) {
+          return;
+        }
+        fixture.releaseClaim();
+        listenerClosed.resolve(close());
+      });
+      await assert.rejects(readBrokerStatus(600), (error: Error) => {
+        assert.match(error.message, /broker status timed out/i);
+        assert.doesNotMatch(error.message, /Older brokers require/);
+        return true;
+      });
+      assert.equal(listener.connections(), 2);
+      await listenerClosed.promise;
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+nodeTest("broker status propagates transient socket errors without handoff evidence", async () => {
+  const fixture = brokerStatusFixture();
+  try {
+    const placeholder = await fixture.listen(() => undefined);
+    fs.renameSync(fixture.socketPath, fixture.stalePath);
+    await placeholder.close();
+    fs.renameSync(fixture.stalePath, fixture.socketPath);
+    await assert.rejects(readBrokerStatus(1000), (error: Error) => {
+      assert.equal((error as NodeJS.ErrnoException).code, "ECONNREFUSED");
+      return true;
+    });
+  } finally {
+    await fixture.close();
+  }
+});
+
+nodeTest("broker status waits for a missing socket during an upgrade claim", async () => {
+  const fixture = brokerStatusFixture(true);
+  try {
+    const pending = readBrokerStatus(1000);
+    await delay(40);
+    await fixture.listen((socket) => writeBrokerStatus(socket));
+    const status = await pending;
+    assert.equal(status.pid, process.pid);
+    assert.equal(status.version, brokerPackageVersion());
+  } finally {
+    await fixture.close();
+  }
+});
+
+nodeTest(
+  "broker status waits through real listener replacement after a reconnect frame",
+  async () => {
+    const fixture = brokerStatusFixture();
+    const firstClosed = Promise.withResolvers<Promise<void>>();
+    try {
+      await fixture.listen((socket, _connection, close) => {
+        writeMessage(socket, { type: "reconnect" });
+        firstClosed.resolve(close());
+      });
+      const pending = readBrokerStatus(1000);
+      await firstClosed.promise;
+      await delay(60);
+      await fixture.listen((socket) => writeBrokerStatus(socket));
+      const status = await pending;
+      assert.equal(status.pid, process.pid);
+      assert.equal(status.version, brokerPackageVersion());
+    } finally {
+      await fixture.close();
+    }
+  },
+);
+
+nodeTest("broker status retries transient socket errors after a reconnect frame", async () => {
+  const fixture = brokerStatusFixture();
+  const firstSeen = Promise.withResolvers<undefined>();
+  let firstClosing: Promise<void> | undefined;
+  try {
+    await fixture.listen((socket, _connection, close) => {
+      writeMessage(socket, { type: "reconnect" });
+      fs.renameSync(fixture.socketPath, fixture.stalePath);
+      firstClosing = close();
+      firstSeen.resolve(undefined);
+    });
+    const pending = readBrokerStatus(1000);
+    await firstSeen.promise;
+    const closing = firstClosing;
+    assert.ok(closing !== undefined);
+    await closing;
+    rmSync(fixture.socketPath, { force: true });
+    fs.renameSync(fixture.stalePath, fixture.socketPath);
+    await delay(60);
+    rmSync(fixture.socketPath, { force: true });
+    await fixture.listen((socket) => writeBrokerStatus(socket));
+    const status = await pending;
+    assert.equal(status.pid, process.pid);
+    assert.equal(status.version, brokerPackageVersion());
+  } finally {
+    await fixture.close();
   }
 });
 
