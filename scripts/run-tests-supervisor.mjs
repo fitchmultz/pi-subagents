@@ -125,7 +125,6 @@ await new Promise((resolve) => {
   setImmediate(resolve);
 });
 killStoppedTree();
-await settleStoppedGroup();
 if (closeError !== undefined) {
   console.error(closeError instanceof Error ? closeError.message : JSON.stringify(closeError));
   process.exit(1);
