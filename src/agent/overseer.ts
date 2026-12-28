@@ -418,6 +418,7 @@ interface ReviewContext extends ExtensionContext {
 }
 
 export interface ParentReviewSources {
+  readonly agentDir: (ctx: ExtensionContext) => string;
   readonly owner: BranchCache<OwnerBranchContext | undefined>;
   readonly snapshotRuns: (() => Promise<readonly ParentRun[]>) | undefined;
 }
@@ -499,7 +500,11 @@ export class OverseerController {
               ? startup
               : normalizeStandingRuleSections(readFiles(cwd));
         },
-        { owner: this.owner, snapshotRuns: this.snapshotRuns },
+        {
+          agentDir: (ctx) => this.agentDir(ctx),
+          owner: this.owner,
+          snapshotRuns: this.snapshotRuns,
+        },
       );
     })();
     return this.skepticPromise;

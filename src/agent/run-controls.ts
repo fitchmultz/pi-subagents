@@ -311,6 +311,9 @@ async function retryContinuation(
   }
   preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
+  if (launch.predecessor !== undefined) {
+    handlePredecessor(ownerCtx, launch.predecessor);
+  }
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
 
@@ -497,15 +500,15 @@ function persistentOverride(
     : undefined;
 }
 
-function handlePredecessor({ pi, ctx, report }: OwnerRunContext, launch: Launch): void {
-  if (!pi || !ctx || ctx.sessionManager.getSessionId() !== launch.owner) {
+function handlePredecessor({ pi, ctx, owner, report }: OwnerRunContext, id: string): void {
+  if (!pi || !ctx || ctx.sessionManager.getSessionId() !== owner) {
     return;
   }
   try {
-    markHandled(pi, launch.owner, branchReports(ctx.sessionManager), [launch.id]);
+    markHandled(pi, owner, branchReports(ctx.sessionManager), [id]);
   } catch (error) {
     // The successor already exists. A journal error must not invite a second continuation.
-    report(`Continued ${launch.id}, but could not mark its report handled: ${errorMessage(error)}`);
+    report(`Continued ${id}, but could not mark its report handled: ${errorMessage(error)}`);
   }
 }
 
@@ -552,16 +555,17 @@ async function continueSettled(
     readOnly: input.readOnly,
     thinking: resolved.thinking,
     persistent: persistentOverride(launch, input, resolved.persistent),
-    enqueue: true,
   });
   if (!next) {
     return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
+  // Only the published winner may become executable. A retry can repair a missing command.
+  enqueue(base, next, { action: "run" });
   preparation.bind(next);
   await ensureActor(base, next, shutdown, {
     replaceLiveActor: cwdChanged || resolved.modelChanged,
   });
-  handlePredecessor(ownerCtx, launch);
+  handlePredecessor(ownerCtx, launch.id);
   const diagnostics = continuationDiagnostics(launch, resolved, ctx);
   return renderReceipt(base, next, ctx, {
     receipt: "continuation",
@@ -647,11 +651,11 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   }
 }
 
-function reportAction({ pi, ctx, owner, base }: OwnerRunContext, input: RunsInput): ToolReply {
+function reportAction({ pi, ctx, owner }: OwnerRunContext, input: RunsInput): ToolReply {
   if (!pi || !ctx || ctx.sessionManager.getSessionId() !== owner) {
     throw new Error("Child report decisions require the owning Pi main.");
   }
-  const reports = branchReports(ctx.sessionManager, base);
+  const reports = branchReports(ctx.sessionManager);
   if (input.action === "unhandled") {
     return renderUnhandled(reports, input.offset ?? 0);
   }

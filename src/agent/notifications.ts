@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AttachmentState } from "./attachment.ts";
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
 import { interruption, notification, type Completion } from "./completion-notice.ts";
 import { allocateCompletionBudgets, type WaveBudget } from "./completion-budget.ts";
@@ -23,6 +24,7 @@ import {
   type Settled,
 } from "./notification-scan-cache.ts";
 import {
+  attachmentSchema,
   escalationResolutionSchema,
   type Escalation,
   type Launch,
@@ -121,7 +123,7 @@ export function completionDelivery(
   return deliveryDecision(receipt, admissions.has(`${owner}/${id}`));
 }
 
-export function settle(owner: string, pending: boolean): boolean {
+export function settle(owner: string, pending: boolean, state?: AttachmentState): boolean {
   if (pending) {
     return false;
   }
@@ -129,6 +131,16 @@ export function settle(owner: string, pending: boolean): boolean {
   const prefix = `${owner}/`;
   for (const key of admissions) {
     if (key.startsWith(prefix)) {
+      // A replacement SDK runtime can start before the old one finishes its turn or quits.
+      if (!released && state !== undefined) {
+        if (state.kind !== "attached") {
+          return false;
+        }
+        const current = read(path.join(state.binding.base, "attachment.json"), attachmentSchema);
+        if (current?.attached !== true || current.generation !== state.generation) {
+          return false;
+        }
+      }
       admissions.delete(key);
       released = true;
     }

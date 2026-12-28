@@ -244,8 +244,6 @@ export interface SuccessorOptions {
   /** Overrides inherited thinking level on the successor. */
   readonly thinking?: Launch["thinking"] | undefined;
   readonly persistent?: boolean | undefined;
-  /** Enqueue the successor's Run command before publishing `successor.json`. */
-  readonly enqueue?: boolean | undefined;
 }
 
 function resolveSuccessorReadOnly(
@@ -310,18 +308,10 @@ export function successor(
   const id = randomUUID();
   const next = buildSuccessorLaunch({ launch, id, prompt, options });
   fs.mkdirSync(runDirectory(base, id), { mode: 0o700 });
-  let enqueued = false;
   try {
     write(path.join(runDirectory(base, id), "launch.json"), next, true);
-    if (options?.enqueue === true) {
-      enqueue(base, next, { action: "run" });
-      enqueued = true;
-    }
     write(path.join(runDirectory(base, launch.id), "successor.json"), { id }, true);
   } catch (error) {
-    if (enqueued) {
-      fs.rmSync(path.join(conversation(base, next), "commands", `${id}.json`), { force: true });
-    }
     fs.rmSync(runDirectory(base, id), { recursive: true });
     if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) {
       throw error;

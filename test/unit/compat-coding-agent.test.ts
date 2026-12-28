@@ -8,7 +8,9 @@ import { syncBuiltinESMExports } from "node:module";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { PassThrough } from "node:stream";
 import { test as nodeTest, type TestContext } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   DefaultResourceLoader,
   SessionManager,
@@ -18,15 +20,20 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import * as tui from "@earendil-works/pi-tui";
 import extension from "../../src/index.ts";
+import agents from "../../src/agent/index.ts";
 import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import { packageRoot } from "../../src/agent/host.ts";
 import { ObservationChannel } from "../../src/agent/observe-client.ts";
 import { initTheme } from "../../src/agent/observe-layout.ts";
 import { Observer } from "../../src/agent/observe.ts";
 import { readJudgeCheckpoints, recordJudgeCheckpoint } from "../../src/agent/overseer-evidence.ts";
+import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { hasQueuedRun } from "../../src/agent/run-state.ts";
 import {
   conversation,
+  enqueue,
+  latest,
   ownerDirectory,
   runDirectory,
   successor,
@@ -244,17 +251,33 @@ nodeTest(
       cwd: process.cwd(),
       agentDir,
       sessionManager: manager,
-      configure(pi) {
-        extension(pi);
-      },
+      configure: agents,
     });
     t.after(() => native.dispose());
-    const { session } = native;
+    const { session, faux } = native;
+    const model = faux.getModel();
+    await session.prompt(`/overseer-judge ${model.provider}/${model.id}`);
+    manager.appendMessage({
+      role: "user",
+      content: "Wait for review before merging.",
+      timestamp: 1,
+    });
+    const review = () =>
+      session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: randomUUID(),
+        toolName: "bash",
+        input: { command: "gh pr merge 42" },
+      });
+    const ok = () => fauxAssistantMessage('{"action":"ok","findings":[]}');
+    faux.setResponses([ok, ok]);
+    const streamCalls = t.mock.method(native.context.modelRegistry, "streamSimple");
+    await review();
+    assert.equal(streamCalls.mock.callCount(), 1);
     const statusCalls: Array<[string, string | undefined]> = [];
     t.mock.method(native.context.ui, "setStatus", (key: string, text: string | undefined) => {
       statusCalls.push([key, text]);
     });
-    const streamCalls = t.mock.method(native.context.modelRegistry, "streamSimple");
     const startEvent: SessionStartEvent = Object.assign(
       { type: "session_start" as const, reason: "startup" as const },
       { toolHost: true, agentDir: eventAgentDir },
@@ -267,7 +290,10 @@ nodeTest(
       delegate.execute(randomUUID(), { prompt: "do not spawn" }),
       /tool-host mode/i,
     );
-    await session.prompt("/overseer on");
+    await review();
+    const notices = t.mock.method(native.context.ui, "notify");
+    await session.prompt("/overseer status");
+    assert.match(notices.mock.calls.at(-1)?.arguments[0] ?? "", /Overseer mode: on/);
     const latestOverseerEntry = manager
       .getBranch()
       .findLast((entry) => entry.type === "custom" && entry.customType === "subagents-overseer");
@@ -277,13 +303,31 @@ nodeTest(
       true,
       "toolHost must never persist enabled: false to branch entries",
     );
-    assert.equal(streamCalls.mock.callCount(), 0);
+    assert.equal(streamCalls.mock.callCount(), 1, "tool host must not run another review");
     assert.ok(statusCalls.every(([key, text]) => key !== "overseer" || text === undefined));
+
+    // Re-enable execution in a new profile without changing the branch's reviewer.
+    const settings = {
+      ...session.settingsManager.getSettings(),
+      subagents: { overseer: { shadowJudge: `${model.provider}/${model.id}` } },
+    };
+    session.settingsManager.applyOverrides(settings);
+    await session.extensionRunner.emit(Object.assign({}, startEvent, { toolHost: false }));
+    faux.setResponses([ok, ok]);
+    await review();
+    const profile: unknown = Reflect.get(native.context, "agentDir");
+    const shadow = path.join(
+      typeof profile === "string" ? profile : eventAgentDir,
+      "overseer-shadow",
+      "comparisons.jsonl",
+    );
+    await t.waitFor(() => assert.match(fs.readFileSync(shadow, "utf8"), /parent-shell/));
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   },
 );
 
 nodeTest(
-  "dynamic session_start toolHost retires a previously attached owner attachment",
+  "dynamic session_start toolHost cancels continuation preflight before retiring the owner",
   async (t) => {
     const agentDir = getPiAgentDir();
     const manager = SessionManager.inMemory(process.cwd());
@@ -295,20 +339,58 @@ nodeTest(
       cwd: process.cwd(),
       agentDir,
       sessionManager: manager,
-      configure(pi) {
-        extension(pi);
-      },
+      configure: agents,
     });
     t.after(() => native.dispose());
     const attachmentFile = path.join(base, "attachment.json");
     assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8"))).attached, true);
+    const launch = { ...usageLaunch(path.join(base, "child.jsonl")), owner };
+    fs.writeFileSync(launch.sessionFile, "");
+    write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+    enqueue(base, launch, { action: "run" });
+    const runs = native.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
+    assert.ok(runs);
+    const started = Promise.withResolvers<AbortSignal>();
+    const journal = new PassThrough();
+    const createReadStream = fs.createReadStream;
+    const preflight = t.mock.method(
+      fs,
+      "createReadStream",
+      (file: fs.PathLike, options: { signal: AbortSignal }) => {
+        if (file !== launch.sessionFile) {
+          return createReadStream(file, options);
+        }
+        started.resolve(options.signal);
+        return journal;
+      },
+    );
+    syncBuiltinESMExports();
+    const continuing = runs.execute(randomUUID(), {
+      action: "continue",
+      id: launch.id,
+      prompt: launch.prompt,
+    });
 
     const toolHostStart: SessionStartEvent = Object.assign(
       { type: "session_start" as const, reason: "new" as const },
       { toolHost: true },
     );
-    await native.session.extensionRunner.emit(toolHostStart);
+    try {
+      const signal = await started.promise;
+      await native.session.extensionRunner.emit(toolHostStart);
+      assert.equal(signal.aborted, true);
+      journal.end();
+      await assert.rejects(continuing, /abort/i);
+    } finally {
+      preflight.mock.restore();
+      syncBuiltinESMExports();
+      journal.destroy();
+    }
     assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8"))).attached, false);
+    assert.equal(fs.existsSync(path.join(conversation(base, launch), "actor.lock")), false);
+    await native.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    await runs.execute(randomUUID(), { action: "list" });
+    await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   },
 );
 
@@ -371,6 +453,9 @@ nodeTest(
     const blocked = await tool.execute(randomUUID(), { action: "list" });
     assert.equal(blocked.isError, true);
     assert.match(JSON.stringify(blocked.content), /tool-host mode/i);
+    const log = t.mock.method(console, "log");
+    await fixture.session.prompt("/peers");
+    assert.equal(log.mock.callCount(), 0);
     assert.equal(
       (await probe.listSessions()).some((row) => row.id === peerId),
       false,
@@ -481,13 +566,14 @@ nodeTest(
 );
 
 nodeTest(
-  "successor enqueue option writes command before successor.json, cleans up on EEXIST, and retryContinuation recovers missing command",
+  "continue publishes one successor before enqueue and recovers its command under ownership",
   async (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-succ-recover-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
     const sessionFile = path.join(base, "child.jsonl");
     fs.writeFileSync(sessionFile, "");
-    const launch = usageLaunch(sessionFile);
+    const launch = { ...usageLaunch(sessionFile), cwd: path.join(base, "worktree") };
+    fs.mkdirSync(launch.cwd);
     write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
     write(path.join(runDirectory(base, launch.id), "result.json"), {
       owner: launch.owner,
@@ -496,24 +582,6 @@ nodeTest(
       endedAt: Date.now(),
     });
 
-    const next = successor(base, launch, "follow up", { enqueue: true });
-    assert.ok(next !== undefined);
-    const commandPath = path.join(conversation(base, next), "commands", `${next.id}.json`);
-    assert.equal(fs.existsSync(commandPath), true);
-    assert.equal(fs.existsSync(path.join(runDirectory(base, launch.id), "successor.json")), true);
-
-    // A competing successor hits EEXIST and must leave neither its run dir nor its command behind.
-    const beforeDirs = fs.readdirSync(base).toSorted();
-    const beforeCmds = fs.readdirSync(path.join(conversation(base, next), "commands")).toSorted();
-    assert.equal(successor(base, launch, "loser", { enqueue: true }), undefined);
-    assert.deepEqual(fs.readdirSync(base).toSorted(), beforeDirs);
-    assert.deepEqual(
-      fs.readdirSync(path.join(conversation(base, next), "commands")).toSorted(),
-      beforeCmds,
-    );
-
-    // Remove the queued Run command and verify retryContinuation refuses wrong prompt then recovers on exact prompt.
-    fs.rmSync(commandPath);
     const ownerCtx = {
       base,
       owner: launch.owner,
@@ -522,30 +590,36 @@ nodeTest(
       scanCompletions: () => undefined,
       report: () => undefined,
     };
-    await assert.rejects(
-      executeOwnerRuns(ownerCtx, { action: "continue", id: next.id, prompt: "wrong prompt" }),
-      /no matching queued Run command/,
-    );
-    assert.equal(fs.existsSync(commandPath), false);
-
-    // Verify recovery reaches enqueue before spawn by blocking actor launch.
-    const lock = path.join(conversation(base, next), "actor.lock");
-    const spawnError = t.mock.method(fs, "mkdirSync", (target: fs.PathLike) => {
-      if (target === lock) {
-        throw Object.assign(new Error("stop after enqueue"), { code: "EACCES" });
-      }
-    });
-    syncBuiltinESMExports();
+    const resume = (prompt: string) =>
+      executeOwnerRuns(ownerCtx, { action: "continue", id: launch.id, prompt });
+    const dir = conversation(base, launch);
+    const commands = path.join(dir, "commands");
+    // Fail at command publication, leaving exactly the state a crash between writes would.
+    fs.writeFileSync(commands, "");
+    await assert.rejects(resume("follow up"), /EEXIST|ENOTDIR/);
+    fs.rmSync(commands);
+    const next = latest(base, launch);
+    assert.equal(next.predecessor, launch.id);
+    assert.equal(next.prompt, "follow up");
+    assert.equal(hasQueuedRun(base, next), false);
+    const beforeDirs = fs.readdirSync(base).toSorted();
+    assert.equal(successor(base, launch, "loser"), undefined);
+    assert.deepEqual(fs.readdirSync(base).toSorted(), beforeDirs);
+    await assert.rejects(resume("wrong prompt"), /no matching queued Run command/);
+    const lock = new OwnershipLock(dir);
     try {
-      await assert.rejects(
-        executeOwnerRuns(ownerCtx, { action: "continue", id: next.id, prompt: next.prompt }),
-        /stop after enqueue/,
-      );
+      await assert.rejects(resume(next.prompt), /ownership is changing/);
+      assert.equal(fs.existsSync(commands), false);
     } finally {
-      spawnError.mock.restore();
-      syncBuiltinESMExports();
+      lock.close();
     }
-    assert.equal(fs.existsSync(commandPath), true);
+    fs.rmdirSync(launch.cwd);
+    await assert.rejects(resume(next.prompt), /Child working directory does not exist/);
+    assert.equal(hasQueuedRun(base, next), true);
+    assert.deepEqual(
+      fs.readdirSync(commands).filter((name) => name.endsWith(".json")),
+      [`${next.id}.json`],
+    );
   },
 );
 

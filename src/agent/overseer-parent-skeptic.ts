@@ -724,7 +724,7 @@ export function attachParentSkeptic(
     }
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, reviews.signal]) : reviews.signal;
     if (shadow || state.shadowJudge !== undefined) {
-      shadow = ShadowJudge.select(shadow, state, resolveAgentDir(ctx));
+      shadow = ShadowJudge.select(shadow, state, sources?.agentDir(ctx) ?? resolveAgentDir(ctx));
     }
     const experiment = shadow;
     const getStandingRules = captureRules?.(ctx);
