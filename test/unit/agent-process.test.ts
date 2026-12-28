@@ -24,7 +24,7 @@ import { publishAttachment } from "../../src/agent/attachment.ts";
 import { stopChildren } from "../../src/agent/shutdown.ts";
 import { executeOwnerRuns, releaseOwnerAttachment } from "../../src/agent/run-controls.ts";
 import { commandSchema, type Attachment } from "../../src/agent/contracts.ts";
-import { read, write } from "../../src/agent/storage.ts";
+import { enqueue, read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
 import {
   isChildProcessReplaced,
@@ -616,54 +616,45 @@ nodeTest(
 );
 
 nodeTest(
-  "ensureActor reclaims an empty actor.lock and an exited launcher-only claim without live shells",
+  "exact-prompt retry reclaims only an empty actor.lock, never an exited launcher claim",
   async (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-actor-reclaim-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const launch = usageLaunch(path.join(base, "child.jsonl"));
+    const launch = {
+      ...usageLaunch(path.join(base, "child.jsonl")),
+      // Stop at the real spawn boundary, after the replacement has published its claim.
+      cwd: path.join(base, "deleted-worktree"),
+    };
+    fs.writeFileSync(launch.sessionFile, "");
+    write(path.join(base, launch.id, "launch.json"), launch);
+    enqueue(base, launch, { action: "run" });
+    const retry = () =>
+      executeOwnerRuns(
+        {
+          base,
+          owner: launch.owner,
+          shutdown: new AbortController().signal,
+          activeOverseer: () => null,
+          scanCompletions: () => undefined,
+          report: () => undefined,
+        },
+        { action: "continue", id: launch.id, prompt: launch.prompt },
+      );
     const lock = path.join(base, "run", "actor.lock");
     fs.mkdirSync(lock, { recursive: true });
-    assert.equal(inspectActorClaim(base, launch).kind, "uncertain");
-    t.mock.method(fs, "mkdirSync", (target: fs.PathLike) => {
-      if (target === lock) {
-        throw Object.assign(new Error("stop after reclaim"), { code: "EACCES" });
-      }
-    });
-    syncBuiltinESMExports();
-    try {
-      await assert.rejects(ensureActor(base, launch), /stop after reclaim/);
-      assert.equal(fs.existsSync(lock), false, "empty actor.lock must be reclaimed");
+    await assert.rejects(retry(), /Child working directory does not exist/);
+    assert.equal(fs.existsSync(lock), false);
 
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-      const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-      await once(exited, "exit");
-      assert.ok(exited.pid !== undefined);
-      const token = "exited-launcher-token";
-      write(path.join(lock, "claim.json"), {
-        pid: exited.pid,
-        identity: "dead-launcher-birth",
-        token,
-      });
-      assert.equal(inspectActorClaim(base, launch).kind, "launcher-only");
-      const liveShellFile = path.join(base, "run", "shells", token, "live.json");
-      write(liveShellFile, { ...ownIdentity(), token });
-      await assert.rejects(ensureActor(base, launch), /Owned native shell work remains live/);
-      assert.equal(fs.existsSync(lock), true, "live shell must block launcher-only reclaim");
-      fs.rmSync(liveShellFile, { force: true });
-
-      t.mock.method(fs, "mkdirSync", (target: fs.PathLike) => {
-        if (target === lock) {
-          throw Object.assign(new Error("stop after launcher reclaim"), { code: "EACCES" });
-        }
-      });
-      syncBuiltinESMExports();
-      await assert.rejects(ensureActor(base, launch), /stop after launcher reclaim/);
-      assert.equal(fs.existsSync(lock), false, "exited launcher-only claim must be reclaimed");
-    } finally {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    }
+    const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await once(exited, "exit");
+    assert.ok(exited.pid !== undefined);
+    const claim = { pid: exited.pid, identity: "dead-launcher-birth", token: "exited-launcher" };
+    const claimFile = path.join(lock, "claim.json");
+    write(claimFile, claim);
+    assert.equal(inspectActorClaim(base, launch).kind, "launcher-only");
+    await assert.rejects(retry(), /Actor launch is ambiguous/);
+    await assert.rejects(ensureActor(base, launch), /retained claim prevents duplicate launch/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(claimFile, "utf8")), claim);
   },
 );
 

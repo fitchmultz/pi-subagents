@@ -153,7 +153,7 @@ export function actor(base: string, launch: Launch): ActorIdentity | undefined {
   return identity && { ...identity, directory };
 }
 type ActorClaim =
-  | { readonly kind: "absent" | "launcher-only"; readonly process: undefined }
+  | { readonly kind: "absent" | "empty" | "launcher-only"; readonly process: undefined }
   | { readonly kind: "actor-live" | "actor-exited"; readonly process: OwnedProcess }
   | { readonly kind: "uncertain"; readonly process: OwnedProcess | undefined };
 
@@ -177,8 +177,12 @@ export function inspectActorClaim(base: string, launch: Launch): ActorClaim {
     }
   }
   const lock = path.join(conversation(base, launch), "actor.lock");
-  if (!fs.existsSync(lock)) {
+  const observed = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (!observed) {
     return { kind: "absent", process: undefined };
+  }
+  if (observed.isDirectory() && directoryEntries(lock).length === 0) {
+    return { kind: "empty", process: undefined };
   }
   return {
     kind:
@@ -332,41 +336,6 @@ async function startActor(
   });
   notifyInventory(base, launch.id);
 }
-function reclaimStaleLock(
-  base: string,
-  launch: Launch,
-  dir: string,
-  lock: string,
-  observed: fs.Stats | undefined,
-  claim: ActorClaim,
-): void {
-  if (
-    observed?.isDirectory() !== true ||
-    fs.lstatSync(path.join(lock, "process.json"), { throwIfNoEntry: false }) !== undefined
-  ) {
-    return;
-  }
-  if (claim.kind === "uncertain" && claim.process === undefined) {
-    if (fs.readdirSync(lock).length === 0) {
-      removeObservedLock(lock, observed);
-    }
-    return;
-  }
-  if (claim.kind !== "launcher-only") {
-    return;
-  }
-  const claimFile = path.join(lock, "claim.json");
-  const claimRecord = published(claimFile, read(claimFile, processSchema));
-  if (claimRecord === undefined || presence(claimRecord) !== "exited") {
-    return;
-  }
-  pruneAfterExit(dir, claimRecord.token);
-  if (shells(base, launch, claimRecord.token).some(alive)) {
-    throw new Error("Owned native shell work remains live; stop it before continuing.");
-  }
-  removeObservationEndpoint(claimRecord.token);
-  removeObservedLock(lock, observed);
-}
 
 async function ensureClaimedActor(
   base: string,
@@ -392,8 +361,9 @@ async function ensureClaimedActor(
     }
     removeObservationEndpoint(existing.token);
     removeObservedLock(lock, observed);
-  } else {
-    reclaimStaleLock(base, launch, dir, lock, observed, claim);
+  } else if (claim.kind === "empty") {
+    // A published launcher claim can outlive its launcher while a detached worker starts.
+    fs.rmdirSync(lock);
   }
   try {
     fs.mkdirSync(lock);
@@ -707,7 +677,7 @@ export function pruneClosedShells(base: string, launch: Launch, apply: boolean):
     return 0;
   }
   const claim = inspectActorClaim(base, launch);
-  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only" || claim.kind === "empty") {
     return 0;
   }
   let count = 0;
@@ -835,7 +805,7 @@ function pruneObservedParking(
 ): number {
   const dir = conversation(base, launch);
   const claim = inspectActorClaim(base, launch);
-  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only" || claim.kind === "empty") {
     return 0;
   }
   const parked = parkedAuthority(dir);

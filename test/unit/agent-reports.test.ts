@@ -10,6 +10,9 @@ import agents from "../../src/agent/index.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { branchReports } from "../../src/agent/reports.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
@@ -149,32 +152,55 @@ nodeTest(
 );
 
 nodeTest(
-  "branchReports treats a run with successor.json as handled even if agent-completion lands later",
-  (t) => {
+  "continuation handles a late predecessor report only on the continuing branch",
+  async (t) => {
     const agentDir = getPiAgentDir();
     const manager = SessionManager.inMemory(process.cwd());
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
-    const continuedId = randomUUID();
-    const openId = randomUUID();
-    const continuedDir = runDirectory(base, continuedId);
-    write(path.join(continuedDir, "successor.json"), { id: randomUUID() });
+    const launch = { ...usageLaunch(path.join(base, "child.jsonl")), owner };
+    const dir = runDirectory(base, launch.id);
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "result.json"), { owner, id: launch.id, status: "completed", endedAt: 2 });
+    write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: randomUUID() });
+    fs.writeFileSync(launch.sessionFile, "");
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-
-    // Continuation happened before the fire-and-forget completion notice landed.
-    for (const id of [continuedId, openId]) {
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager: manager,
+    });
+    t.after(() => native.dispose());
+    const before = manager.appendCustomEntry("before-continuation", {});
+    await executeOwnerRuns(
+      {
+        base,
+        owner,
+        pi: native.pi,
+        ctx: native.context,
+        shutdown: new AbortController().signal,
+        activeOverseer: () => null,
+        scanCompletions: () => undefined,
+        report: (message) => assert.fail(message),
+      },
+      { action: "continue", id: launch.id, prompt: "Follow up" },
+    );
+    assert.ok(fs.existsSync(path.join(dir, "successor.json")));
+    const report = (status: string) =>
       manager.appendCustomMessageEntry("agent-completion", "report body", true, {
         owner,
-        id,
-        name: "Worker",
+        id: launch.id,
         completed: true,
         reportVersion: 1,
-        result: { status: "completed" },
+        result: { status },
       });
-    }
-    const derived = branchReports(manager, base);
-    assert.equal(derived.has(continuedId), true);
-    assert.equal(derived.get(continuedId), undefined);
-    assert.equal(derived.get(openId)?.id, openId);
+    report("completed");
+    assert.equal(branchReports(manager).has(launch.id), true);
+    assert.equal(branchReports(manager).get(launch.id), undefined);
+    manager.branch(before);
+    report("completed");
+    assert.equal(branchReports(manager).get(launch.id)?.status, "completed");
+    report("failed");
+    assert.equal(branchReports(manager).get(launch.id)?.status, "failed");
   },
 );

@@ -208,8 +208,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     pi.registerCommand("peers", {
       description: "Show Intercom peers, work claims and device availability",
       handler: async (_args, ctx) => {
-        const { showPeers } = await loadPeers();
-        await showPeers(ctx, config, connection);
+        const peers = toolHost ? undefined : await loadPeers();
+        if (peers !== undefined && !toolHost) {
+          await peers.showPeers(ctx, config, connection);
+        }
       },
     });
   }

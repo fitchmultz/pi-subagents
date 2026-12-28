@@ -73,7 +73,7 @@ export async function subagentBackgroundWork(
   const receipts = completionReceipts(sessionManager, owner);
   const work: BackgroundWork[] = [];
   for (const id of ids) {
-    if (receipts.get(id) !== undefined) {
+    if (receipts.has(id)) {
       continue;
     }
     try {

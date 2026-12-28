@@ -1,11 +1,9 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt } from "../shared/unknown.ts";
 import { completionDisposition, type CompletionDisposition } from "./completion-disposition.ts";
 import { ownedCompletion } from "./receipts.ts";
-import { resolveRunPrefix, runDirectory } from "./storage.ts";
+import { resolveRunPrefix } from "./storage.ts";
 import type { RunsInput } from "./tool-schemas.ts";
 
 export const REPORT_VERSION = 1;
@@ -70,6 +68,10 @@ function readReport(details: unknown, owner: string): ChildReport | undefined {
   };
 }
 
+function handled(reports: BranchReports, id: string): boolean {
+  return reports.has(id) && reports.get(id) === undefined;
+}
+
 function applyDecision(
   reports: Map<string, ChildReport | undefined>,
   owner: string,
@@ -79,7 +81,7 @@ function applyDecision(
     return;
   }
   for (const id of data.ids) {
-    if (typeof id === "string" && reports.has(id)) {
+    if (typeof id === "string" && (reports.has(id) || data.continued === true)) {
       reports.set(id, undefined);
     }
   }
@@ -87,10 +89,7 @@ function applyDecision(
 
 // Keep handled keys for idempotent retries and prefix disambiguation. Direct and nested
 // calls append the same journal entry, so there's no need to interpret tool transcripts.
-export function branchReports(
-  manager: ExtensionContext["sessionManager"],
-  base?: string,
-): BranchReports {
+export function branchReports(manager: ExtensionContext["sessionManager"]): BranchReports {
   const owner = manager.getSessionId();
   const branch = getDeferredBranch(manager);
   const chain = branch.slice(branch.findLastIndex(resetsReports) + 1);
@@ -106,14 +105,8 @@ export function branchReports(
       !removed.has(entry.id)
     ) {
       const report = readReport(entry.details, owner);
-      if (report !== undefined) {
-        reports.set(
-          report.id,
-          base !== undefined &&
-            fs.existsSync(path.join(runDirectory(base, report.id), "successor.json"))
-            ? undefined
-            : report,
-        );
+      if (report !== undefined && !handled(reports, report.id)) {
+        reports.set(report.id, report);
       }
     }
   }
@@ -154,8 +147,10 @@ export function markHandled(
   reports: BranchReports,
   requested: readonly string[],
 ): void {
-  const ids = requested.filter((id) => reports.get(id) !== undefined);
+  // Manual decisions resolve existing reports. A continuation can precede its queued notice.
+  const ids = requested.filter((id) => !handled(reports, id));
   if (ids.length > 0) {
-    pi.appendEntry(HANDLED, { owner, ids });
+    const continued = ids.some((id) => !reports.has(id));
+    pi.appendEntry(HANDLED, { owner, ids, ...(continued ? { continued } : {}) });
   }
 }
