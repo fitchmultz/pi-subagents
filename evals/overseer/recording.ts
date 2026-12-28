@@ -31,6 +31,7 @@ const modelSchema = obj({
   provider: str(),
   api: str(),
   contextWindow: int({ minimum: 1 }),
+  maxTokens: opt(int({ minimum: 1 })),
   reasoning: bool(),
   explicitCache: opt(bool()),
   oauth: opt(bool()),
@@ -172,7 +173,7 @@ function recordedModel(snapshot: Snapshot): Model<Api> {
     name: id,
     baseUrl: "",
     input: ["text"],
-    maxTokens: 1,
+    maxTokens: snapshot.maxTokens ?? contextWindow,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(snapshot.explicitCache === true
       ? { compat: { supportsExplicitPromptCacheMode: true } }
@@ -192,6 +193,7 @@ function captureModel(model: Model<Api>, registry: SkepticModelRegistry): Snapsh
     provider,
     api,
     contextWindow,
+    maxTokens: model.maxTokens,
     reasoning,
     explicitCache,
     oauth: registry.isUsingOAuth?.(model) === true,
