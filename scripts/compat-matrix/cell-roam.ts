@@ -23,6 +23,7 @@ import {
   verifyPackageGraph,
   writeReportFile,
 } from "./common.ts";
+import { runRoamOverseerCheckpointRestartCheck } from "./roam-overseer-check.ts";
 
 const TOOL_DELEGATE = "fitchmultz__subagents__tools__delegate";
 const TOOL_RUNS = "fitchmultz__subagents__tools__agent_runs";
@@ -896,6 +897,11 @@ async function main(): Promise<void> {
       roamPluginDir: targetRoot,
       orderLabel: "fitchmultz.subagents first",
       pluginFirst: true,
+      checks,
+    });
+    await runRoamOverseerCheckpointRestartCheck({
+      host: loaded.host,
+      roamPluginDir: targetRoot,
       checks,
     });
 
