@@ -1285,6 +1285,27 @@ nodeTest(
     write(path.join(unverifiedDir, "successor.json"), { id: "run-unverified-next" });
     const adoptAfter = await collectSubagentSessionUsage({ base: adoptBase, owner: adoptOwner });
     assert.ok(Math.abs((adoptAfter.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 100.0) < 1e-9);
+
+    // Malformed adoption predecessor (e.g. "old.id") is isolated as partial/unreadable without
+    // aborting sibling runs' spend.
+    const badAdoptDir = runDirectory(adoptBase, "run-bad-predecessor");
+    write(path.join(badAdoptDir, "launch.json"), {
+      ...usageLaunch(unverifiedExternal),
+      id: "run-bad-predecessor",
+      rootId: "run-bad-predecessor",
+      owner: adoptOwner,
+      predecessor: "old.id",
+      sessionId: "bad-predecessor-sess",
+    });
+    const adoptWithMalformed = await collectSubagentSessionUsage({
+      base: adoptBase,
+      owner: adoptOwner,
+    });
+    const [badAdoptSource] = adoptWithMalformed.sources;
+    assert.ok(badAdoptSource !== undefined);
+    assert.equal(badAdoptSource.partial, true);
+    assert.match(badAdoptSource.note ?? "", /1 unreadable/);
+    assert.ok(Math.abs((badAdoptSource.rows[0]?.usage.cost.total ?? 0) - 100.0) < 1e-9);
   },
 );
 

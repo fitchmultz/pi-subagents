@@ -753,10 +753,14 @@ function collectRunJournals(
   if (!hasLaunch) {
     return;
   }
-  const adopted = resolveAdoptedJournal(base, id, dir, owner, hasSuccessor, ownerCache);
-  if (adopted !== undefined && !acc.seenJournals.has(adopted)) {
-    acc.seenJournals.add(adopted);
-    acc.discoveredJournals.push({ rootDir: dir, journalFile: adopted });
+  try {
+    const adopted = resolveAdoptedJournal(base, id, dir, owner, hasSuccessor, ownerCache);
+    if (adopted !== undefined && !acc.seenJournals.has(adopted)) {
+      acc.seenJournals.add(adopted);
+      acc.discoveredJournals.push({ rootDir: dir, journalFile: adopted });
+    }
+  } catch {
+    acc.unreadable += 1;
   }
 }
 

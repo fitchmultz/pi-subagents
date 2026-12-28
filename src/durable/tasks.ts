@@ -16,6 +16,7 @@ import {
   type Run,
   type UsageTotals,
 } from "./state.ts";
+import { formatCompactTokens, formatCompactUsd } from "./usage-format.ts";
 import type {
   Json,
   ConversationHandle,
@@ -95,37 +96,14 @@ function subtractUsageTotals(
   };
 }
 
-function formatCompactUsageTokens(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) {
-    return "";
-  }
-  if (tokens >= 1_000_000_000) {
-    return `${(tokens / 1_000_000_000).toFixed(1)}B tokens`;
-  }
-  if (tokens >= 1_000_000) {
-    return `${(tokens / 1_000_000).toFixed(1)}M tokens`;
-  }
-  if (tokens >= 1_000) {
-    return `${(tokens / 1_000).toFixed(1)}K tokens`;
-  }
-  const rounded = Math.round(tokens);
-  return `${rounded} ${rounded === 1 ? "token" : "tokens"}`;
-}
-
 function formatUsageSummary(usage: UsageTotals | undefined): string | undefined {
   if (usage === undefined || (usage.costUsd <= 0 && usage.totalTokens <= 0)) {
     return undefined;
   }
-  const parts: string[] = [];
-  if (Number.isFinite(usage.costUsd) && usage.costUsd > 0) {
-    parts.push(
-      usage.costUsd >= 0.01 ? `$${usage.costUsd.toFixed(2)}` : `$${usage.costUsd.toFixed(4)}`,
-    );
-  }
-  const tokens = formatCompactUsageTokens(usage.totalTokens);
-  if (tokens.length > 0) {
-    parts.push(tokens);
-  }
+  const parts = [
+    formatCompactUsd(usage.costUsd),
+    formatCompactTokens(usage.totalTokens, "token"),
+  ].filter((part) => part.length > 0);
   return parts.length > 0 ? parts.join(", ") : undefined;
 }
 

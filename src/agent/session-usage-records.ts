@@ -14,6 +14,7 @@ import {
   str,
   type Static,
 } from "@earendil-works/pi-schema";
+import { formatCompactTokens, formatCompactUsd } from "../durable/usage-format.ts";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
@@ -633,29 +634,6 @@ export function scanParentContext(
   return cache;
 }
 
-function formatCompactTokens(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) {
-    return "";
-  }
-  if (tokens >= 1_000_000_000) {
-    return `${(tokens / 1_000_000_000).toFixed(1)}B tok`;
-  }
-  if (tokens >= 1_000_000) {
-    return `${(tokens / 1_000_000).toFixed(1)}M tok`;
-  }
-  if (tokens >= 1_000) {
-    return `${(tokens / 1_000).toFixed(1)}K tok`;
-  }
-  return `${Math.round(tokens)} tok`;
-}
-
-function formatCompactUsd(costUsd: number): string {
-  if (!Number.isFinite(costUsd) || costUsd <= 0) {
-    return "";
-  }
-  return costUsd >= 0.01 ? `$${costUsd.toFixed(2)}` : `$${costUsd.toFixed(4)}`;
-}
-
 /** Compact one-line rollup for `/agents` chrome (for example `$47.09 · 222.4M tok`). */
 export function formatSessionUsageSummary(source: SessionUsageSource | undefined): string {
   if (source === undefined) {
@@ -670,7 +648,7 @@ export function formatSessionUsageSummary(source: SessionUsageSource | undefined
     totalCost += row.usage.cost.total;
     totalTokens += row.usage.totalTokens;
   }
-  const parts = [formatCompactUsd(totalCost), formatCompactTokens(totalTokens)].filter(
+  const parts = [formatCompactUsd(totalCost), formatCompactTokens(totalTokens, "tok")].filter(
     (part) => part.length > 0,
   );
   if (parts.length === 0) {
