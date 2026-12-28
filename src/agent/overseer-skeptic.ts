@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { AssistantMessage, ThinkingLevel, Tool } from "@earendil-works/pi-ai";
-import type { UsageRecord } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj } from "@earendil-works/pi-schema";
 import {
   ReviewMetrics,
@@ -22,7 +22,7 @@ import {
   type SkepticFinding,
 } from "./contracts.ts";
 import { diffByFile, compactDiff, distinctFocus, hunkDigest } from "./overseer-evidence.ts";
-import { errorText } from "./host.ts";
+import { errorText, hasStartupWait } from "./host.ts";
 import type { SharedScope, WorktreeReview } from "./overseer-worktree.ts";
 import { activeOverseer, OVERSEER_STATE_FILE, splitModelSpec } from "./overseer.ts";
 import { DirectoryWatch } from "./wake.ts";
@@ -65,6 +65,7 @@ export type { SkepticCandidate, SkepticModelRegistry };
 export interface SkepticEvaluationInput {
   readonly runId: string;
   readonly modelRegistry: SkepticModelRegistry;
+  readonly modelRuntime?: ModelRuntime | undefined;
   readonly recordUsage?: ((record: UsageRecord) => void) | undefined;
   readonly measurement?: ReviewMeasurement | undefined;
   readonly judgeSpec: string | undefined;
@@ -719,6 +720,19 @@ function verdictOutcome(verdict: SkepticVerdict): "ok" | "flagged" | "notes" {
   return verdict.notes.length > 0 ? "notes" : "ok";
 }
 
+function startupProvider(spec: string): string | undefined {
+  const providers = new Set<string>();
+  for (const entry of spec.split(",")) {
+    const token = entry.trim();
+    const slash = token.indexOf("/");
+    if (token === "auto" || slash <= 0) {
+      return undefined;
+    }
+    providers.add(token.slice(0, slash));
+  }
+  return providers.size === 1 ? [...providers][0] : undefined;
+}
+
 async function runSkepticCheckpoint(
   input: SkepticEvaluationInput,
   metrics: ReviewMetrics,
@@ -726,6 +740,10 @@ async function runSkepticCheckpoint(
   const spec = input.judgeSpec ?? "auto";
   if (spec === "off" || input.changedFiles.length === 0) {
     return { kind: "skipped" };
+  }
+  // Live and shadow reviews choose independently. Multi-provider and auto chains need all providers.
+  if (input.modelRuntime && hasStartupWait(input.modelRuntime)) {
+    await input.modelRuntime.waitForStartup(startupProvider(spec), input.signal);
   }
   const candidates = resolveCandidates(input.modelRegistry, spec).filter(
     (candidate) => !input.failed.has(modelLabel(candidate)),

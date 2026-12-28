@@ -6,7 +6,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
 import { compactDiff, distinctFocus } from "../../src/agent/overseer-evidence.ts";
 import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-request.ts";
@@ -748,3 +749,59 @@ nodeTest("thrown permanent provider errors blacklist immediately without retryin
   assert.equal(calls, 1);
   assert.deepEqual([...failed], [judge]);
 });
+
+nodeTest(
+  "startup wait stays provider-scoped only for single-provider reviewer specs",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-startup-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const model = native.faux.getModel();
+    const waited: (string | undefined)[] = [];
+    const runtime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    Object.assign(runtime, {
+      waitForStartup(provider?: string) {
+        waited.push(provider);
+        return Promise.resolve();
+      },
+    });
+    const ok = fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
+    const diff =
+      "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -0,0 +1 @@\n+export const x = 1;\n";
+    for (const judgeSpec of [
+      `${model.provider}/${model.id}`,
+      `${model.provider}/${model.id},${model.provider}/other`,
+      `${model.provider}/${model.id},auto`,
+      `auto,${model.provider}/${model.id}`,
+      `${model.provider}/${model.id},other-provider/model`,
+    ]) {
+      const outcome = await evaluateLiveSkeptic(
+        base,
+        { id: "child", overseer: { enabled: true, judge: judgeSpec } },
+        {
+          modelRegistry: {
+            getAvailable: () => [model],
+            find: () => model,
+            streamSimple: () => ({ result: () => Promise.resolve(ok) }),
+          },
+          modelRuntime: runtime,
+          judgeSpec,
+          ownerContext: undefined,
+          taskPrompt: "Check startup scoping",
+          guidance: [],
+          changedFiles: ["a.ts"],
+          diff,
+          failed: new Set<string>(),
+          signal: undefined,
+        },
+      );
+      assert.equal(outcome.kind, "verdict");
+    }
+    assert.deepEqual(waited, [model.provider, model.provider, undefined, undefined, undefined]);
+  },
+);
