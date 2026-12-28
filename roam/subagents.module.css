@@ -102,17 +102,6 @@
   );
 }
 
-.reportBody table {
-  max-inline-size: 100%;
-  overflow-x: auto;
-}
-
-.reportBody th,
-.reportBody td {
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
 .reportBody :not(pre) > code {
   font: var(--semantic-typography-code-primary);
   overflow-wrap: anywhere;
