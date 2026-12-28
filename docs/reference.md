@@ -804,7 +804,8 @@ default saved in `<agentDir>/subagents-overseer.json` (typically
 and falls back to `subagents.overseer.enabled` in Pi settings (default `false`).
 
 - `/overseer-judge` or `subagents.overseer.reviewer` selects the **Overseer reviewer**:
-  `auto` (default), `off`, or `provider/model[:thinking]`. Completions follow the session's
+  `auto` (default), `off`, or an ordered list of `provider/model[:thinking]` and `auto` entries.
+  Completions follow the session's
   enabled models. `/overseer-reviewer` and `subagents.overseer.judge` remain supported aliases.
   The footer shows only changes from the default enabled state or configured reviewer.
 - `/overseer-model` or `subagents.overseer.model` sets the default **child** model. `inherit`
@@ -868,10 +869,15 @@ differences in decisions, not which judge was right.
 4. `google/gemini-helium:medium` → `google/gemini-4-hydrogen:medium` → `google/gemini-3.8-flash:medium`
 5. `cloudflare-ai-gateway/gpt-6-luna:medium` → `openai/gpt-6-luna:medium`
 
-An explicit `provider/model[:thinking]` selection uses only that model and keeps its thinking level
+For example, `/overseer-judge openai-codex/gpt-6.2-sol:low,auto` tries Codex first, then the
+automatic choices above. Settings accept the same string or `["openai-codex/gpt-6.2-sol:low", "auto"]`.
+Overseer skips unavailable entries and repeated choices. Use `off` alone to disable reviews.
+
+A single `provider/model[:thinking]` selection uses only that model and keeps its thinking level
 literal (omitting `:thinking` sends no explicit reasoning override). After a transient
 failure (such as a dropped stream, invalid JSON, or a schema mismatch), Overseer retries
-the same model once. If that fails, `auto` falls back for that review only. Only permanent
+the same model once. If that fails, or the response is truncated, Overseer tries the next
+reviewer for that review only. Only permanent
 authentication, permission, or model errors demote a reviewer for the child run or parent session.
 
 Completed reviews count toward model usage in the requesting session. Overseer validates
@@ -986,10 +992,13 @@ checks the finished work against the full assignment, including unresolved findi
 Git patches use eight lines of context (`-U8`) for up to 500 changed lines and three (`-U3`)
 above that. Known generated files and assets, such as lockfiles, source maps, minified bundles,
 and 3D models, get a stat-only summary. Normal source patches aren't silently sliced.
-Only a provider size rejection or a rendered request exceeding four characters per context
-token triggers compaction. Overseer drops the incremental view first, then replaces whole
-file patches with explicit omission notices. If no whole patch with a changed hunk fits, `auto` tries
-the next reviewer; exhausting the candidates records `judge-unavailable.json`.
+Overseer sends identical file patches once, keeping distinct incremental changes such as reverts.
+It budgets the complete request at 3.5 characters per token. It reserves the model's output limit
+up to 32,768 tokens plus 4,096 tokens of safety, capped at a quarter of the window. On overflow
+or a provider size rejection it drops supplemental context, then incremental views of files
+already in the full diff, before replacing whole patches with explicit omission notices. If no
+whole patch with a changed hunk fits, Overseer tries the next reviewer. Exhausting the candidates
+records `judge-unavailable.json`.
 
 Each finding must name a changed file, explain the failure, and quote at least six characters
 verbatim from consecutive `+` or `-` lines in a visible hunk. Markers, surrounding whitespace,

@@ -7,19 +7,21 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import timers, { setImmediate as nextTurn } from "node:timers/promises";
 import {
   fauxAssistantMessage,
+  fauxToolCall,
   type Api,
   type AssistantMessage,
   type Model,
 } from "@earendil-works/pi-ai";
 import {
   createEditTool,
+  SessionManager as NativeSessionManager,
   type TurnEndEvent,
   type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
-import { BackgroundWait, reporting } from "../../src/agent/background-work.ts";
+import { BackgroundWait, backgroundCommands, reporting } from "../../src/agent/background-work.ts";
 import { prepareChildServices } from "../../src/agent/child-runtime.ts";
 import { hasStartupWait, loadSDK, packageRoot } from "../../src/agent/host.ts";
 import {
@@ -56,6 +58,8 @@ import {
   validateGroundedFindings,
   type SkepticModelRegistry,
 } from "../../src/agent/overseer-skeptic.ts";
+import { ParentEdits } from "../../src/agent/overseer-mutations.ts";
+import { onJobCompletion } from "../../src/agent/overseer-edit-hooks.ts";
 import {
   OverseerSentinel,
   readFinalNotes,
@@ -84,7 +88,7 @@ import { killIfPresent } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
 import { readChildProcessStatus } from "../../src/shared/post-exit-stdio-guard.ts";
-import { hasErrorCode } from "../../src/shared/unknown.ts";
+import { hasErrorCode, isRecord } from "../../src/shared/unknown.ts";
 
 function initGitRepo(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-v2-"));
@@ -250,8 +254,9 @@ function makeStreamRegistry(
     getAvailable: () => models,
     find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
     streamSimple: (model, context, options) => {
-      const user = context.messages[0];
-      const text = typeof user?.content === "string" ? user.content : "";
+      const text = context.messages
+        .map(({ content }) => (typeof content === "string" ? content : ""))
+        .join("\n\n");
       const promise = responder(model, text, options?.signal);
       return { result: () => promise };
     },
@@ -884,6 +889,45 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
   });
 
   nodeIt(
+    "expands ordered reviewer chains, skipping missing and duplicate routes before demotion",
+    () => {
+      const sol = makeModel("openai", "gpt-6.2-sol");
+      const gateway = makeModel("cloudflare-ai-gateway", sol.id);
+      const codex = makeModel("openai-codex", sol.id);
+      const registry = makeStreamRegistry([gateway, sol, codex], async () => fakeAssistant(""));
+      const spec = "missing/model,openai-codex/gpt-6.2-sol:low,openai/gpt-6.2-sol:low,auto,auto";
+      const first = { model: codex, thinking: "low" };
+      const second = { model: sol, thinking: "low" };
+      const third = { model: gateway, thinking: "low" };
+      assert.deepEqual(resolveCandidates(registry, spec), [first, second, third]);
+      const unauthenticated = { ...registry, getAvailable: () => [gateway] };
+      assert.deepEqual(resolveCandidates(unauthenticated, "openai-codex/gpt-6.2-sol:low,auto"), [
+        third,
+      ]);
+      assert.deepEqual(resolveCandidates(unauthenticated, "openai-codex/gpt-6.2-sol:low"), [first]);
+      assert.throws(
+        () => resolveCandidates(unauthenticated, "openai-codex/gpt-6.2-sol,openai/gpt-6.2-sol"),
+        /No Overseer reviewer/u,
+      );
+      assert.deepEqual(
+        resolveCandidates(registry, spec, new Set(["openai-codex/gpt-6.2-sol:low"])),
+        [second, third, first],
+      );
+      assert.throws(() => resolveCandidates(registry, "missing/model"), {
+        message: "Configured Overseer reviewer 'missing/model' is not an available model.",
+      });
+      assert.throws(
+        () => resolveCandidates(registry, "missing/model,absent/id"),
+        /No Overseer reviewer/u,
+      );
+      assert.throws(
+        () => resolveCandidates(registry, "typo,auto"),
+        /'typo' is not an available model/u,
+      );
+    },
+  );
+
+  nodeIt(
     "aborts an in-flight skeptic request when overseer judge is toggled off live",
     async (t) => {
       const repo = initGitRepo(t);
@@ -1212,10 +1256,12 @@ async function startSentinel(
     initiallyOff?: boolean;
     admitPending?: () => void;
     queueCorrections?: (commands: readonly SteerCommand[]) => void;
+    hasActiveBackgroundWork?: () => Promise<boolean>;
   } = {},
 ) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-"));
-  const { initiallyOff, admitPending, queueCorrections, ...overrides } = options;
+  const { initiallyOff, admitPending, queueCorrections, hasActiveBackgroundWork, ...overrides } =
+    options;
   const launch = makeLaunch(base, cwd, overrides);
   if (initiallyOff === true) {
     delete launch.overseer;
@@ -1226,6 +1272,7 @@ async function startSentinel(
     signal: stop.signal,
     activeLaunch: () => launch,
     activeRunBaseline: () => new Set<string>(),
+    ...(hasActiveBackgroundWork === undefined ? {} : { hasActiveBackgroundWork }),
     isStopping: () => stop.signal.aborted,
     ...(admitPending === undefined ? {} : { admitPending }),
     queueCorrections: queueCorrections ?? (() => assert.fail("unexpected correction")),
@@ -1249,6 +1296,9 @@ async function startSentinel(
     base,
     launch,
     context: native.context,
+    pi: native.pi,
+    stop,
+    sessionManager: native.session.sessionManager,
     sentinel,
     runner: native.session.extensionRunner,
     toolResult,
@@ -1257,6 +1307,57 @@ async function startSentinel(
     turnEnd,
     beforeSettle,
     escFile: path.join(runDirectory(base, launch.id), "escalation.json"),
+  };
+}
+
+type SentinelFixture = Awaited<ReturnType<typeof startSentinel>>;
+
+function sendTool(
+  fixture: Pick<SentinelFixture, "context" | "toolResult">,
+  cwd: string,
+  toolName: string,
+  input: Record<string, unknown>,
+) {
+  return fixture.toolResult(toolReceipt(toolName, input), { ...fixture.context, cwd });
+}
+
+function startJob(
+  fixture: Pick<SentinelFixture, "context" | "toolResult">,
+  cwd: string,
+  id: string,
+  command = "generate",
+) {
+  return fixture.toolResult(
+    {
+      ...toolReceipt("background_command", { action: "start", command }),
+      toolCallId: id,
+      details: { id },
+    },
+    { ...fixture.context, cwd },
+  );
+}
+
+function completeJobs(runner: SentinelFixture["runner"], ...jobIds: string[]) {
+  return runner.emitMessageEnd({
+    type: "message_end",
+    message: {
+      role: "custom",
+      customType: "background-command-complete",
+      details: { jobIds },
+      content: "",
+      display: false,
+      timestamp: Date.now(),
+    },
+  });
+}
+
+function boundaryCompletion(...jobIds: string[]) {
+  return {
+    type: "custom_message" as const,
+    customType: "background-command-complete",
+    content: "",
+    display: false,
+    details: { jobIds },
   };
 }
 
@@ -2051,7 +2152,8 @@ cat
       assert.ok(mid !== undefined);
       assert.match(mid, /Mid-run/u);
       assertScorecardContext(mid);
-      assert.match(mid, /## Incremental review focus[\s\S]*\+The app returns ten/u);
+      assert.equal(mid.match(/^\+The app returns ten\.$/gmu)?.length, 1);
+      assert.doesNotMatch(mid, /## Incremental review focus/u);
 
       // Save the note for completion while the final structural pause is still open.
       fs.writeFileSync(
@@ -2069,7 +2171,8 @@ cat
       assert.match(final, /At settlement/u);
       assertScorecardContext(final);
       assert.match(final, /#2 skeptic approved/u);
-      assert.match(final, /## Incremental review focus[\s\S]*\+export const extraTimeout/u);
+      assert.equal(final.match(/^\+export const extraTimeout/gmu)?.length, 1);
+      assert.doesNotMatch(final, /## Incremental review focus/u);
 
       assert.deepEqual(readOverseerNotes(base, launch.id), []);
       const notes = readFinalNotes(base, launch.id);
@@ -2714,6 +2817,30 @@ cat
         const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
         assert.ok(turnEnd !== undefined && beforeSettle !== undefined);
 
+        const runner = native.session.extensionRunner;
+        const input = { action: "start", command: "npm run check" };
+        await runner.emitToolCall({
+          type: "tool_call",
+          toolName: "background_command",
+          toolCallId: "t1",
+          input,
+        });
+        await runner.emitToolResult({
+          ...toolReceipt("background_command", input),
+          details: { id: "job" },
+        });
+        await runner.emitToolResult(toolReceipt("change_dir", { path: repo }));
+        await runner.emitMessageEnd({
+          type: "message_end",
+          message: {
+            role: "custom",
+            customType: "background-command-complete",
+            details: { jobIds: ["job"] },
+            content: "",
+            display: false,
+            timestamp: Date.now(),
+          },
+        });
         await turnEnd(makeErrorTurn(0), native.context);
         await turnEnd(makeErrorTurn(1), native.context);
         const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
@@ -3109,6 +3236,217 @@ nodeIt("shared checkout scopes a child during an opaque parent generator", async
 
 const opaqueWrite = `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'`;
 const opaqueRead = `node -e 'require("node:fs").readFileSync("src/app.ts")'`;
+
+nodeIt(
+  "an overlapping first edit cannot excuse a terminal edit after the shell finished",
+  async (t) => {
+    const { context, repo, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    const pending: (() => Promise<void>)[] = [];
+    await run({ command: opaqueRead }, async () => {
+      pending.push(await beginParent("printf 'parent first\\n' > src/app.ts"));
+    });
+    for (const finish of pending) {
+      await finish();
+    }
+    const append = await beginParent("printf 'parent second\\n' >> src/app.ts");
+    await append();
+    await settle();
+    assert.match(prompts[0] ?? "", /\+parent first/u);
+    assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
+  },
+);
+
+for (const interrupted of [false, true]) {
+  nodeIt(
+    `shared shell ${interrupted ? "retains interrupted" : "excludes uninterrupted"} sibling edit chains`,
+    async (t) => {
+      const { repo, base, context, run, settle, changedFiles } = await sharedCheckout(t);
+      const prompts = captureReviewPrompts(context);
+      const sibling = makeLaunch(base, repo, { id: "sibling" });
+      const peer = new ReviewWorktrees([], t.signal, { base, launch: sibling });
+      const file = "src/app.ts";
+      const edit = async (content: string) => {
+        const input = { path: file, content };
+        await peer.beginMutation(
+          { type: "tool_call", toolName: "write", toolCallId: "t1", input },
+          repo,
+        );
+        fs.writeFileSync(path.join(repo, file), content);
+        await peer.markActiveTouched(toolReceipt("write", input));
+      };
+      const spawn = t.mock.method(childProcess, "spawn");
+      syncBuiltinESMExports();
+      try {
+        await run({ command: opaqueRead }, async () => {
+          // Neither endpoint has the shell's exact tree ID, but the path still matches.
+          if (!interrupted) {
+            fs.writeFileSync(path.join(repo, "other.ts"), "unrelated\n");
+          }
+          await edit("sibling one\n");
+          fs.writeFileSync(path.join(repo, interrupted ? file : "other.ts"), "third writer\n");
+          await edit(interrupted ? "third writer\nsibling two\n" : "sibling two\n");
+          if (!interrupted) {
+            fs.unlinkSync(path.join(repo, "other.ts"));
+          }
+          spawn.mock.resetCalls();
+        });
+        if (!interrupted) {
+          const checks = spawn.mock.calls.filter(
+            ({ arguments: [, args] }) =>
+              args.includes("--name-only") && args.includes(`:(top,literal)${file}`),
+          );
+          assert.equal(checks.length, 2, "one final comparison and one matching oldest start");
+        }
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+      await settle();
+      assert.deepEqual(await changedFiles(repo), interrupted ? [file] : undefined);
+      assert.equal(prompts.length, interrupted ? 1 : 0);
+      if (interrupted) {
+        assert.match(prompts[0] ?? "", /\+third writer/u);
+      }
+    },
+  );
+}
+
+nodeIt("shared shell excludes a long uninterrupted sibling edit chain", async (t) => {
+  const { repo, base, context, run, settle, changedFiles } = await sharedCheckout(t);
+  const prompts = captureReviewPrompts(context);
+  const sibling = makeLaunch(base, repo, { id: "sibling" });
+  const peer = new ReviewWorktrees([], t.signal, { base, launch: sibling });
+  const file = "src/app.ts";
+  await run({ command: opaqueRead }, async () => {
+    for (let index = 1; index <= 34; index += 1) {
+      const input = { path: file, content: `sibling ${index}\n` };
+      await peer.beginMutation(
+        { type: "tool_call", toolName: "write", toolCallId: "t1", input },
+        repo,
+      );
+      fs.writeFileSync(path.join(repo, file), input.content);
+      await peer.markActiveTouched(toolReceipt("write", input));
+    }
+  });
+  await settle();
+  assert.equal(await changedFiles(repo), undefined);
+  assert.equal(prompts.length, 0);
+});
+
+function failFirstWriteTree(t: TestContext, onCapture: () => void) {
+  const { spawn } = childProcess;
+  let failed = false;
+  const mock = t.mock.method(
+    childProcess,
+    "spawn",
+    (command: string, args: readonly string[], options: childProcess.SpawnOptions) => {
+      if (command === "git" && args.includes("write-tree")) {
+        onCapture();
+        if (!failed) {
+          failed = true;
+          return spawn(command, ["--invalid-option"], options);
+        }
+      }
+      return spawn(command, args, options);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+nodeIt("records shell observation after the successful snapshot, including a retry", async (t) => {
+  const repo = initGitRepo(t);
+  const trees = new ReviewWorktrees([], t.signal);
+  const checkout = await trees.select(repo);
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  failFirstWriteTree(t, () => t.mock.timers.tick(10));
+  for (const [file, observed] of [
+    ["first.ts", 1020],
+    ["next.ts", 1030],
+  ] as const) {
+    fs.writeFileSync(path.join(repo, file), "generated\n");
+    await trees.markActiveTouched(toolReceipt("bash", { command: "npm run generate" }));
+    assert.equal(checkout.shellWindows.get(file)?.firstObserved, observed);
+    assert.equal(checkout.unattributed, false);
+  }
+});
+
+nodeIt(
+  "stopping during an unreadable snapshot retry propagates the exact stop reason",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const stop = new AbortController();
+    const trees = new ReviewWorktrees([], stop.signal);
+    await trees.select(repo);
+    fs.writeFileSync(path.join(repo, "dirty.ts"), "dirty\n");
+    failFirstWriteTree(t, () => undefined);
+    const { setTimeout } = timers;
+    const reason = new Error("stopping");
+    const timer = t.mock.method(timers, "setTimeout", (...args: Parameters<typeof setTimeout>) => {
+      const waiting = setTimeout(...args);
+      if (args[0] === 100) {
+        stop.abort(reason);
+      }
+      return waiting;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        trees.beginMutation(
+          {
+            type: "tool_call",
+            toolName: "bash",
+            toolCallId: "job",
+            input: { command: "npm run check" },
+          },
+          repo,
+        ),
+        (error) => error === reason,
+      );
+    } finally {
+      timer.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeIt(
+  "a single failed attribution diff retries without leaking later sibling edits",
+  async (t) => {
+    const { repo, run, context, settle, changedFiles } = await sharedCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    const { spawn } = childProcess;
+    let comparisons = 0;
+    const mock = t.mock.method(
+      childProcess,
+      "spawn",
+      (command: string, args: readonly string[], options: childProcess.SpawnOptions) => {
+        if (command === "git" && args.includes("--name-only") && ++comparisons === 1) {
+          // Another lane writes after the shell's snapshot, before its diff can be retried.
+          fs.writeFileSync(path.join(repo, "other.ts"), "sibling edit\n");
+          return spawn(command, ["--invalid-option"], options);
+        }
+        return spawn(command, args, options);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await run({ command: `node -e 'require("node:fs").writeFileSync("own.ts", "own edit\\n")'` });
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.ok(comparisons >= 2);
+    await settle();
+    assert.deepEqual(await changedFiles(repo), ["own.ts"]);
+    assert.match(prompts[0] ?? "", /Files observed changing during shell turns \(own\.ts\)/u);
+    assert.doesNotMatch(prompts[0] ?? "", /other\.ts|\+sibling edit/u);
+  },
+);
 
 nodeIt(
   "shared checkout compares each file's starting contents before excluding a parent append",
@@ -3700,6 +4038,97 @@ nodeIt(
   },
 );
 
+nodeIt("PR-base settlement skips inherited work for an isolated writer", async (t) => {
+  const repo = initGitRepo(t);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  git("branch", "stack-base");
+  git("switch", "-qc", "feature");
+  git("config", "branch.feature.gh-merge-base", "stack-base");
+  fs.writeFileSync(path.join(repo, "src/app.ts"), "pre-existing branch commit\n");
+  git("commit", "-qam", "Earlier commit");
+  fs.writeFileSync(path.join(repo, "dirty.ts"), "pre-existing dirty file\n");
+  const fixture = await startSentinel(t, repo);
+  const { context, beforeSettle, toolResult } = fixture;
+  const prompts = captureReviewPrompts(context);
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 0);
+  const trees = new ReviewWorktrees([], t.signal);
+  await trees.select(repo);
+  git("branch", "moved-base", "stack-base");
+  git("config", "branch.feature.gh-merge-base", "moved-base");
+  const inherited = await trees.reviewActive(repo);
+  assert.equal(shouldRunSkeptic(inherited, true), false);
+  assert.equal(shouldSkipFinalPause(inherited, false, true), true);
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 0, "resetting the base does not make inherited work a child edit");
+  const destination = initGitRepo(t);
+  await sendTool(fixture, destination, "change_dir", { path: destination });
+  await beforeSettle(settleEvent, { ...context, cwd: destination });
+  assert.equal(prompts.length, 0, "leaving a base-reset checkout does not review inherited work");
+  await sendTool(fixture, repo, "change_dir", { path: repo });
+  await toolResult(
+    toolReceipt("background_command", { action: "start", command: "npm run check" }),
+    context,
+  );
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 0);
+  fs.writeFileSync(path.join(repo, "own.ts"), "own edit\n");
+  await toolResult(toolReceipt("write", { path: "own.ts", content: "own edit\n" }), context);
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 1);
+  const prompt = prompts[0] ?? "";
+  assert.match(prompt, /\+pre-existing branch commit/u);
+  assert.match(prompt, /\+own edit/u);
+  assert.doesNotMatch(prompt, /Shared worktree/u);
+});
+
+nodeIt(
+  "a read-only sibling's shell output stays outside the writer's receipt and prompt",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const fixture = await startSentinel(t, repo);
+    const { base, context, beforeSettle, changedFiles } = fixture;
+    const prompts = captureReviewPrompts(context);
+    const observer = makeLaunch(base, repo, { id: "observer", readOnly: true });
+    write(path.join(runDirectory(base, observer.id), "launch.json"), observer);
+    fs.writeFileSync(path.join(repo, "sample.out"), "observer output\n");
+    fs.writeFileSync(path.join(repo, "own.ts"), "own edit\n");
+    await sendTool(fixture, repo, "write", { path: "own.ts", content: "own edit\n" });
+    assert.deepEqual(await changedFiles(repo), ["own.ts"]);
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0] ?? "", /Shared worktree: diff is scoped to the 1 file/u);
+    assert.match(prompts[0] ?? "", /\+own edit/u);
+    assert.doesNotMatch(prompts[0] ?? "", /sample\.out|observer output/u);
+  },
+);
+
+nodeIt(
+  "a multi-directory turn reviews the departed change without inherited PR-base work",
+  async (t) => {
+    const source = initGitRepo(t);
+    const target = initGitRepo(t);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: target });
+    git("branch", "stack-base");
+    git("switch", "-qc", "feature");
+    git("config", "branch.feature.gh-merge-base", "stack-base");
+    fs.writeFileSync(path.join(target, "inherited.ts"), "inherited work\n");
+    git("add", ".");
+    git("commit", "-qm", "Inherited commit");
+    const fixture = await startSentinel(t, source);
+    const { context, turnEnd, beforeSettle } = fixture;
+    const prompts = captureReviewPrompts(context);
+    fs.writeFileSync(path.join(source, "own.ts"), "child edit\n");
+    await sendTool(fixture, source, "write", { path: "own.ts", content: "child edit\n" });
+    await sendTool(fixture, target, "change_dir", { path: target });
+    await turnEnd(makeTurnEvent("write"), { ...context, cwd: target });
+    await beforeSettle(settleEvent, { ...context, cwd: target });
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0] ?? "", /\+child edit/u);
+    assert.doesNotMatch(prompts[0] ?? "", /inherited\.ts|inherited work/u);
+  },
+);
+
 nodeIt(
   "PR-base reviews exclude earlier sibling commits as well as sibling edits in incremental focus",
   async (t) => {
@@ -4172,6 +4601,70 @@ function linkedWorktree(t: TestContext, repo = initGitRepo(t)) {
   git("worktree", "add", "-qb", "topic", linked);
   t.after(() => fs.rmSync(linked, { recursive: true, force: true }));
   return { repo, linked, git };
+}
+
+function divergentSwitchFixture(t: TestContext, mode: "shared" | "linked") {
+  const repo = initGitRepo(t);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("branch", "stack-base");
+  git("switch", "-qc", "feature");
+  git("config", "branch.feature.gh-merge-base", "stack-base");
+  fs.writeFileSync(path.join(repo, "inherited.ts"), "inherited\n");
+  git("add", ".");
+  git("commit", "-qm", "Inherited");
+  const feature = git("rev-parse", "HEAD");
+  git("branch", "advance");
+  git("switch", "-q", "advance");
+  fs.writeFileSync(path.join(repo, "pulled.ts"), "pulled\n");
+  git("add", ".");
+  git("commit", "-qm", "Pulled");
+  git("switch", "-q", "stack-base");
+  git("switch", "-qc", "source");
+  fs.writeFileSync(path.join(repo, "picked.ts"), "picked\n");
+  git("add", ".");
+  git("commit", "-qm", "Source");
+  let cwd = repo;
+  let run: { base: string; launch: Launch } | undefined;
+  if (mode === "linked") {
+    git("switch", "-q", "stack-base");
+    cwd = `${repo}-child`;
+    git("worktree", "add", "-q", cwd, "source");
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  } else {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-switch-shared-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const launch = makeLaunch(base, cwd);
+    const sibling = makeLaunch(base, cwd, { id: "sibling" });
+    write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    run = { base, launch };
+  }
+  return { repo, cwd, git, feature, run };
+}
+
+function onReflogQuery(t: TestContext, action: () => void) {
+  const realSpawn = childProcess.spawn;
+  let ran = false;
+  const spawn = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof realSpawn>) => {
+    const [command, commandArgs] = args;
+    if (!ran && command === "git" && Array.isArray(commandArgs) && commandArgs.includes("reflog")) {
+      ran = true;
+      action();
+    }
+    const result: ReturnType<typeof realSpawn> = Reflect.apply(realSpawn, childProcess, args);
+    return result;
+  });
+  syncBuiltinESMExports();
+  return {
+    get ran() {
+      return ran;
+    },
+    restore() {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    },
+  };
 }
 
 function trackingWorktrees(t: TestContext, app?: string) {
@@ -5044,6 +5537,480 @@ nodeDescribe("Overseer worktree attribution", () => {
     },
   );
 
+  for (const mode of ["shared", "linked"] as const) {
+    for (const [scenario, command, expected, added] of [
+      ["a clean switch", "git switch feature", undefined, undefined],
+      [
+        "an uncommitted switch edit",
+        "git switch feature && printf 'dirty\\n' > new.ts",
+        "new.ts",
+        "dirty",
+      ],
+      [
+        "a committed switch edit",
+        "git switch feature && printf 'fixed\\n' > new.ts && git add new.ts && git commit -qm fixed",
+        "new.ts",
+        "fixed",
+      ],
+      [
+        "a cherry-picked switch edit",
+        "git switch feature && git cherry-pick source",
+        "picked.ts",
+        "picked",
+      ],
+      [
+        "a zero-commit reset and cherry-picked switch edit",
+        "git switch feature && git reset --hard HEAD && git cherry-pick source",
+        "picked.ts",
+        "picked",
+      ],
+      [
+        "a no-op self-checkout commit",
+        "git switch feature && printf 'fixed\\n' > new.ts && git add new.ts && git commit -qm fixed && git switch feature",
+        "new.ts",
+        "fixed",
+      ],
+      [
+        "a reset --hard switch",
+        "git switch feature && git reset --hard HEAD~1",
+        undefined,
+        undefined,
+      ],
+      [
+        "a fast-forward pull switch",
+        "git switch feature && git pull --ff-only . advance >/dev/null 2>&1",
+        undefined,
+        undefined,
+      ],
+    ] as const) {
+      nodeIt(
+        `divergent PR-branch switch in a ${mode} checkout preserves ${scenario} without inherited work`,
+        async (t) => {
+          const { cwd, feature, run } = divergentSwitchFixture(t, mode);
+          const trees = new ReviewWorktrees([], new AbortController().signal, run);
+          const initial = await trees.select(cwd);
+          if (mode === "linked") {
+            assert.notEqual(initial.snapshot.gitDir, initial.snapshot.commonGitDir);
+          }
+          const input = { command };
+          await trees.beginMutation(
+            { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+            cwd,
+          );
+          execFileSync("bash", ["-c", command], { cwd });
+          await trees.markActiveTouched({
+            ...toolReceipt("bash", input),
+            toolCallId: "switch",
+          });
+          const review = await trees.reviewActive(cwd);
+          assert.deepEqual(review.focus.files, expected === undefined ? [] : [expected]);
+          assert.deepEqual(
+            await trees.changedFiles(cwd),
+            expected === undefined ? undefined : [expected],
+          );
+          assert.equal(shouldRunSkeptic(review, true), expected !== undefined);
+          if (expected === undefined) {
+            assert.equal(shouldSkipFinalPause(review, false, true), true);
+          } else {
+            assert.equal(review.checkout.entry.head, feature);
+            assert.match(review.focus.diff, new RegExp(`\\+${added}`, "u"));
+            assert.doesNotMatch(review.focus.diff, /inherited\.ts|inherited/u);
+            if (scenario === "a cherry-picked switch edit") {
+              const at = (...args: string[]) =>
+                execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+              assert.equal(at("rev-parse", "source:picked.ts"), at("rev-parse", "HEAD:picked.ts"));
+              assert.equal(review.checkout.shellWindows.get("picked.ts")?.confirmed, true);
+            }
+          }
+        },
+      );
+    }
+  }
+
+  nodeIt(
+    "attributes a divergent switch and commit after a pre-observation source checkout",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+      git("branch", "feature");
+      fs.writeFileSync(path.join(repo, "main.txt"), "main\n");
+      git("add", ".");
+      git("commit", "-qm", "Main move");
+      git("switch", "-qc", "source");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(repo);
+      const command =
+        "git switch feature && printf 'new\\n' > new.ts && git add new.ts && git commit -qm fixed";
+      const input = { command };
+      await trees.beginMutation(
+        { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+        repo,
+      );
+      execFileSync("bash", ["-c", command], { cwd: repo });
+      await trees.markActiveTouched({
+        ...toolReceipt("bash", input),
+        toolCallId: "switch",
+      });
+      const review = await trees.reviewActive(repo);
+      assert.equal(review.snapshot.branch, "feature");
+      assert.deepEqual(review.focus.files, ["new.ts"]);
+      assert.doesNotMatch(review.focus.diff, /main\.txt/u);
+      assert.deepEqual(await trees.changedFiles(repo), ["new.ts"]);
+    },
+  );
+
+  nodeIt(
+    "does not attribute a historical commit when a shell resets back to a previous feature visit",
+    async (t) => {
+      const { cwd } = divergentSwitchFixture(t, "linked");
+      const git = (...args: string[]) =>
+        execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+      git("switch", "-q", "feature");
+      fs.writeFileSync(path.join(cwd, "c.txt"), "historical C\n");
+      git("add", ".");
+      git("commit", "-qm", "C");
+      fs.writeFileSync(path.join(cwd, "d.txt"), "historical D\n");
+      git("add", ".");
+      git("commit", "-qm", "D");
+      git("switch", "-q", "source");
+      git("config", "--unset", "branch.feature.gh-merge-base");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(cwd);
+      execFileSync("bash", ["-c", "git switch feature && git reset --hard HEAD~1"], { cwd });
+      const review = await trees.reviewActive(cwd);
+      assert.equal(review.checkout.entry.head, review.snapshot.head);
+      assert.deepEqual(review.focus.files, []);
+      assert.deepEqual(review.full.files, []);
+      assert.equal(shouldRunSkeptic(review, true), false);
+      assert.equal(await trees.changedFiles(cwd), undefined);
+    },
+  );
+
+  for (const [switches, branch] of [
+    ["git switch -c temp && git switch feature", "feature"],
+    ["git switch -c temp && git reset --hard HEAD && git switch feature", "feature"],
+    ["git switch --detach origin/feature && git switch -c fix", "fix"],
+    ["git switch --detach origin/temp && git switch feature", "feature"],
+    [
+      "git switch --detach origin/temp && printf 'stray\\n' > stray.ts && git add stray.ts && git commit -qm stray && git switch feature",
+      "feature",
+    ],
+  ] satisfies [string, string][]) {
+    nodeIt(`preserves a cherry-pick after ${switches}`, async (t) => {
+      const { cwd, git, feature } = divergentSwitchFixture(t, "linked");
+      git("update-ref", "refs/remotes/origin/feature", feature);
+      git("update-ref", "refs/remotes/origin/temp", "advance");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(cwd);
+      const command = `${switches} && git cherry-pick source`;
+      const input = { command };
+      await trees.beginMutation(
+        { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+        cwd,
+      );
+      execFileSync("bash", ["-c", command], { cwd });
+      await trees.markActiveTouched({
+        ...toolReceipt("bash", input),
+        toolCallId: "switch",
+      });
+      const review = await trees.reviewActive(cwd);
+      assert.equal(review.snapshot.branch, branch);
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["picked.ts"]);
+      assert.deepEqual(await trees.changedFiles(cwd), ["picked.ts"]);
+      assert.match(review.focus.diff, /\+picked/u);
+      assert.doesNotMatch(review.focus.diff, /inherited/u);
+    });
+  }
+
+  nodeIt(
+    "attributes a switched branch when a detached checkout returns to the source branch",
+    async (t) => {
+      const { repo, git, feature } = divergentSwitchFixture(t, "shared");
+      git("switch", "-q", "stack-base");
+      const cwd = `${repo}-detached`;
+      git("worktree", "add", "-q", "--detach", cwd, "source");
+      t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      const initial = await trees.select(cwd);
+      assert.equal(initial.snapshot.branch, undefined);
+      const command =
+        "git switch source && git switch feature && printf 'detached\\n' > detached.ts && git add detached.ts && git commit -qm detached";
+      const input = { command };
+      await trees.beginMutation(
+        { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+        cwd,
+      );
+      execFileSync("bash", ["-c", command], { cwd });
+      await trees.markActiveTouched({
+        ...toolReceipt("bash", input),
+        toolCallId: "switch",
+      });
+      const review = await trees.reviewActive(cwd);
+      assert.equal(review.snapshot.branch, "feature");
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["detached.ts"]);
+      assert.deepEqual(await trees.changedFiles(cwd), ["detached.ts"]);
+      assert.match(review.focus.diff, /\+detached/u);
+      assert.doesNotMatch(review.focus.diff, /inherited/u);
+    },
+  );
+
+  nodeIt(
+    "attributes a switch and commit followed by a zero-commit reset at the same head",
+    async (t) => {
+      const { cwd, feature } = divergentSwitchFixture(t, "linked");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(cwd);
+      const command =
+        "git switch feature && printf 'fixed\\n' > new.ts && git add new.ts && git commit -qm fixed && git reset --hard HEAD";
+      const input = { command };
+      await trees.beginMutation(
+        { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+        cwd,
+      );
+      execFileSync("bash", ["-c", command], { cwd });
+      await trees.markActiveTouched({
+        ...toolReceipt("bash", input),
+        toolCallId: "switch",
+      });
+      const review = await trees.reviewActive(cwd);
+      assert.equal(review.snapshot.branch, "feature");
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["new.ts"]);
+      assert.deepEqual(await trees.changedFiles(cwd), ["new.ts"]);
+      assert.match(review.focus.diff, /\+fixed/u);
+      assert.doesNotMatch(review.focus.diff, /inherited/u);
+    },
+  );
+
+  for (const command of [
+    "git switch feature && git switch -c fix && printf 'chained\\n' > new.ts && git add new.ts && git commit -qm chained",
+    "git switch feature && printf 'chained\\n' > new.ts && git add new.ts && git commit -qm chained && git switch -c fix",
+    "git switch --detach origin/feature && printf 'chained\\n' > new.ts && git add new.ts && git commit -qm chained && git switch -c fix",
+  ]) {
+    nodeIt(`attributes a chained branch switch with commit: ${command}`, async (t) => {
+      const { cwd, git, feature } = divergentSwitchFixture(t, "linked");
+      git("update-ref", "refs/remotes/origin/feature", feature);
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(cwd);
+      const input = { command };
+      await trees.beginMutation(
+        { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+        cwd,
+      );
+      execFileSync("bash", ["-c", command], { cwd });
+      await trees.markActiveTouched({
+        ...toolReceipt("bash", input),
+        toolCallId: "switch",
+      });
+      const review = await trees.reviewActive(cwd);
+      assert.equal(review.snapshot.branch, "fix");
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["new.ts"]);
+      assert.deepEqual(await trees.changedFiles(cwd), ["new.ts"]);
+      assert.match(review.focus.diff, /\+chained/u);
+      assert.doesNotMatch(review.focus.diff, /inherited/u);
+    });
+  }
+
+  nodeIt(
+    "attributes a conflict-resolved cherry-pick without inheriting feature commits",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const git = (...args: string[]) =>
+        execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+      git("switch", "-qc", "feature");
+      fs.writeFileSync(path.join(repo, "inherited.ts"), "inherited\n");
+      git("add", ".");
+      git("commit", "-qm", "Inherited");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 2;\n");
+      git("add", ".");
+      git("commit", "-qm", "Feature change");
+      const feature = git("rev-parse", "HEAD");
+      git("checkout", "-q", "-b", "source", "HEAD~2");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 3;\n");
+      git("add", ".");
+      git("commit", "-qm", "Source change");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(repo);
+      const conflict = childProcess.spawnSync(
+        "bash",
+        ["-c", "git switch feature && git cherry-pick source"],
+        { cwd: repo },
+      );
+      assert.notEqual(conflict.status, 0);
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 4;\n");
+      git("add", "src/app.ts");
+      execFileSync("git", ["-c", "core.editor=true", "cherry-pick", "--continue"], { cwd: repo });
+      assert.match(git("reflog", "-1", "--format=%gs"), /^commit \(cherry-pick\):/u);
+      const review = await trees.reviewActive(repo);
+      assert.equal(review.snapshot.branch, "feature");
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["src/app.ts"]);
+      assert.deepEqual(review.full.files, ["src/app.ts"]);
+      assert.deepEqual(await trees.changedFiles(repo), ["src/app.ts"]);
+      assert.match(review.focus.diff, /\+export const a = 4;/u);
+      assert.doesNotMatch(review.full.diff, /inherited/u);
+    },
+  );
+
+  nodeIt(
+    "anchors a switched branch at the sampled head after concurrent commits and a main-worktree move",
+    async (t) => {
+      const { repo, cwd, feature } = divergentSwitchFixture(t, "linked");
+      const at = (directory: string, ...args: string[]) =>
+        execFileSync("git", args, { cwd: directory, encoding: "utf8" }).trim();
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      const initial = await trees.select(cwd);
+      assert.notEqual(initial.snapshot.gitDir, initial.snapshot.commonGitDir);
+      const mainHead = at(repo, "rev-parse", "HEAD");
+      execFileSync("bash", ["-c", "git switch feature && git cherry-pick source"], { cwd });
+      const sampledHead = at(cwd, "rev-parse", "HEAD");
+      let postHead = "";
+      const race = onReflogQuery(t, () => {
+        fs.writeFileSync(path.join(cwd, "post.txt"), "post-sample\n");
+        execFileSync("git", ["add", "."], { cwd });
+        execFileSync("git", ["commit", "-qm", "Post-sample commit"], { cwd });
+        postHead = at(cwd, "rev-parse", "HEAD");
+        fs.writeFileSync(path.join(repo, "main.txt"), "main move\n");
+        execFileSync("git", ["add", "."], { cwd: repo });
+        execFileSync("git", ["commit", "-qm", "Main move"], { cwd: repo });
+      });
+      try {
+        const review = await trees.reviewActive(cwd);
+        assert.equal(race.ran, true);
+        assert.equal(review.snapshot.head, sampledHead);
+        assert.notEqual(postHead, sampledHead);
+        assert.notEqual(at(cwd, "rev-parse", "HEAD"), sampledHead);
+        assert.notEqual(at(repo, "rev-parse", "HEAD"), mainHead);
+        assert.equal(review.checkout.entry.head, feature);
+        assert.deepEqual(review.focus.files, ["picked.ts"]);
+      } finally {
+        race.restore();
+      }
+    },
+  );
+
+  nodeIt(
+    "reviews a cherry-pick when a sibling switches branches at the same commit after sampling",
+    async (t) => {
+      const { cwd, feature } = divergentSwitchFixture(t, "linked");
+      const at = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(cwd);
+      execFileSync("bash", ["-c", "git switch feature && git cherry-pick source"], { cwd });
+      const sampledHead = at("rev-parse", "HEAD");
+      let siblingHead = "";
+      const race = onReflogQuery(t, () => {
+        execFileSync("git", ["switch", "-qc", "sibling"], { cwd });
+        siblingHead = at("rev-parse", "HEAD");
+        assert.equal(at("branch", "--show-current"), "sibling");
+      });
+      try {
+        const review = await trees.reviewActive(cwd);
+        assert.equal(race.ran, true);
+        assert.equal(review.snapshot.head, sampledHead);
+        assert.equal(review.snapshot.branch, "feature");
+        assert.equal(siblingHead, sampledHead);
+        assert.equal(review.checkout.entry.head, feature);
+        assert.deepEqual(review.focus.files, ["picked.ts"]);
+        assert.match(review.focus.diff, /\+picked/u);
+      } finally {
+        race.restore();
+      }
+    },
+  );
+
+  nodeIt("reviews a cherry-pick after two post-sample same-commit branch switches", async (t) => {
+    const { cwd, feature } = divergentSwitchFixture(t, "linked");
+    const at = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(cwd);
+    execFileSync("bash", ["-c", "git switch feature && git cherry-pick source"], { cwd });
+    const sampledHead = at("rev-parse", "HEAD");
+    const race = onReflogQuery(t, () => {
+      execFileSync("git", ["switch", "-qc", "sibling"], { cwd });
+      execFileSync("git", ["switch", "-qc", "sibling2"], { cwd });
+      assert.equal(at("rev-parse", "HEAD"), sampledHead);
+      assert.equal(at("branch", "--show-current"), "sibling2");
+    });
+    try {
+      const review = await trees.reviewActive(cwd);
+      assert.equal(race.ran, true);
+      assert.equal(review.snapshot.head, sampledHead);
+      assert.equal(review.snapshot.branch, "feature");
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["picked.ts"]);
+      assert.match(review.focus.diff, /\+picked/u);
+    } finally {
+      race.restore();
+    }
+  });
+
+  nodeIt("reviews a cherry-pick when a sibling commits and returns after sampling", async (t) => {
+    const { cwd, feature } = divergentSwitchFixture(t, "linked");
+    const at = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(cwd);
+    execFileSync("bash", ["-c", "git switch feature && git cherry-pick source"], { cwd });
+    const sampledHead = at("rev-parse", "HEAD");
+    let siblingHead = "";
+    const race = onReflogQuery(t, () => {
+      execFileSync("git", ["switch", "-qc", "sibling"], { cwd });
+      fs.writeFileSync(path.join(cwd, "sibling.txt"), "sibling\n");
+      execFileSync("git", ["add", "."], { cwd });
+      execFileSync("git", ["commit", "-qm", "Sibling commit"], { cwd });
+      siblingHead = at("rev-parse", "HEAD");
+      execFileSync("git", ["switch", "-q", "feature"], { cwd });
+      assert.equal(at("rev-parse", "HEAD"), sampledHead);
+      assert.equal(at("branch", "--show-current"), "feature");
+    });
+    try {
+      const review = await trees.reviewActive(cwd);
+      assert.equal(race.ran, true);
+      assert.equal(review.snapshot.head, sampledHead);
+      assert.equal(review.snapshot.branch, "feature");
+      assert.notEqual(siblingHead, sampledHead);
+      assert.equal(review.checkout.entry.head, feature);
+      assert.deepEqual(review.focus.files, ["picked.ts"]);
+      assert.match(review.focus.diff, /\+picked/u);
+      assert.deepEqual(await trees.changedFiles(cwd), ["picked.ts"]);
+    } finally {
+      race.restore();
+    }
+  });
+
+  nodeIt("fails closed when a linked worktree has no HEAD reflog", async (t) => {
+    const { cwd } = divergentSwitchFixture(t, "linked");
+    execFileSync("git", ["config", "core.logAllRefUpdates", "false"], { cwd });
+    const log = execFileSync("git", ["rev-parse", "--git-path", "logs/HEAD"], {
+      cwd,
+      encoding: "utf8",
+    }).trim();
+    fs.rmSync(path.resolve(cwd, log), { force: true });
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    const initial = await trees.select(cwd);
+    assert.notEqual(initial.snapshot.gitDir, initial.snapshot.commonGitDir);
+    const command = "git switch feature && git cherry-pick source";
+    const input = { command };
+    await trees.beginMutation(
+      { type: "tool_call", toolName: "bash", toolCallId: "switch", input },
+      cwd,
+    );
+    execFileSync("bash", ["-c", command], { cwd });
+    await trees.markActiveTouched({
+      ...toolReceipt("bash", input),
+      toolCallId: "switch",
+    });
+    const review = await trees.reviewActive(cwd);
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
+    assert.equal(review.checkout.entry.head, head);
+    assert.deepEqual(review.focus.files, []);
+    assert.equal(shouldSkipFinalPause(review, false, true), true);
+    assert.deepEqual(await trees.changedFiles(cwd), undefined);
+  });
+
   nodeIt(
     "a branch cut at HEAD and an amend retain the approved focus and original entry",
     async (t) => {
@@ -5077,35 +6044,12 @@ nodeDescribe("Overseer worktree attribution", () => {
       const parent = initGitRepo(t);
       const job = initGitRepo(t);
       const destination = initGitRepo(t);
-      const { context, toolResult, beforeSettle, changedFiles } = await startSentinel(t, parent);
+      const fixture = await startSentinel(t, parent);
+      const { context, beforeSettle, changedFiles } = fixture;
       const prompts = captureReviewPrompts(context);
-      const move = (cwd: string) =>
-        toolResult(
-          {
-            type: "tool_result",
-            toolName: "change_dir",
-            toolCallId: cwd,
-            input: { path: cwd },
-            content: [],
-            details: undefined,
-            isError: false,
-          },
-          { ...context, cwd },
-        );
-      await move(job);
-      await toolResult(
-        {
-          type: "tool_result",
-          toolName: "background_command",
-          toolCallId: "job",
-          input: { action: "start", command: "generate" },
-          content: [],
-          details: undefined,
-          isError: false,
-        },
-        { ...context, cwd: job },
-      );
-      await move(destination);
+      await sendTool(fixture, job, "change_dir", { path: job });
+      await startJob(fixture, job, "job");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
       fs.writeFileSync(path.join(parent, "parent.txt"), "parent commit\n");
       execFileSync("git", ["add", "."], { cwd: parent });
       execFileSync("git", ["commit", "-qm", "Parent update"], { cwd: parent });
@@ -5115,6 +6059,425 @@ nodeDescribe("Overseer worktree attribution", () => {
       assert.match(prompts[0] ?? "", /\+late job output/u);
       fs.writeFileSync(path.join(job, "last.txt"), "after review\n");
       assert.deepEqual(await changedFiles(destination), ["generated.txt", "last.txt"]);
+    },
+  );
+
+  nodeIt(
+    "keeps a clean departed background-writer checkout refreshable after settlement",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { context, beforeSettle, changedFiles } = fixture;
+      const prompts = captureReviewPrompts(context);
+      await startJob(fixture, job, "job-late");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      // Settle while the departed checkout is still clean; the job stays pending.
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 0);
+      fs.writeFileSync(path.join(job, "after-settle.txt"), "late job write\n");
+      assert.deepEqual(await changedFiles(destination), ["after-settle.txt"]);
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /\+late job write/u);
+    },
+  );
+
+  nodeIt(
+    "attributes a shared job's late write when completion arrives after settlement",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { base, launch, context, runner, beforeSettle, changedFiles } = fixture;
+      const prompts = captureReviewPrompts(context);
+      write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+      const sibling = makeLaunch(base, job, { id: "sibling" });
+      write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+      await startJob(fixture, job, "job-late");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      // Settle while the shared checkout is still clean and the generator is running.
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 0);
+      fs.writeFileSync(path.join(job, "report.txt"), "generated report\n");
+      await completeJobs(runner, "job-late");
+      assert.deepEqual(await changedFiles(destination), ["report.txt"]);
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /\+generated report/u);
+    },
+  );
+
+  nodeIt(
+    "stops refreshing an isolated completed job's clean checkout after settlement",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { context, runner, beforeSettle, changedFiles } = fixture;
+      const prompts = captureReviewPrompts(context);
+      await startJob(fixture, job, "job-noop", "true");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      await completeJobs(runner, "job-noop");
+      fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+      assert.equal(await changedFiles(destination), undefined);
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 0);
+    },
+  );
+
+  for (const receipt of ["status list", "journal result", "codemode entry", "codemode draft"]) {
+    nodeIt(`a ${receipt} closes departed jobs before unrelated writes`, async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { context, changedFiles, sessionManager } = fixture;
+      const ids = ["first", "second"];
+      for (const id of ids) {
+        await startJob(fixture, job, id, "true");
+      }
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      const settled = { ...context, cwd: destination };
+      const customType = "background-command-receipt";
+      if (receipt === "status list") {
+        await fixture.toolResult(
+          {
+            ...toolReceipt("background_command", { action: "status" }),
+            details: { jobs: ids.map((id) => ({ id, status: "succeeded" })) },
+          },
+          settled,
+        );
+      } else if (receipt === "journal result") {
+        for (const id of ids) {
+          sessionManager.appendMessage({
+            role: "toolResult",
+            toolName: "background_command",
+            toolCallId: `status-${id}`,
+            content: [],
+            isError: false,
+            details: { id, status: "succeeded" },
+            timestamp: Date.now(),
+          });
+        }
+      } else if (receipt === "codemode entry") {
+        sessionManager.appendCustomEntry(customType, ids);
+      } else {
+        await fixture.beforeSettle(
+          { ...settleEvent, entries: [{ type: "custom", customType, data: ids }] },
+          settled,
+        );
+      }
+      assert.equal(await changedFiles(destination), undefined);
+      fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+      assert.equal(await changedFiles(destination), undefined);
+    });
+  }
+
+  nodeIt(
+    "a stopped run clears a pending departed job with the terminal deadline signal",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { changedFiles, sessionManager, stop } = fixture;
+      await startJob(fixture, job, "job-noop", "true");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      sessionManager.appendCustomMessageEntry("background-command-complete", "", false, {
+        jobIds: ["job-noop"],
+      });
+      stop.abort();
+      assert.equal(await changedFiles(destination), undefined);
+      fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+      assert.equal(await changedFiles(destination), undefined);
+    },
+  );
+
+  for (const event of ["turn_end", "agent_before_settle"] as const) {
+    for (const shared of [false, true]) {
+      nodeIt(
+        `a ${event} completion entry clears a ${shared ? "shared" : "departed"} job before later writes`,
+        async (t) => {
+          const job = initGitRepo(t);
+          const destination = initGitRepo(t);
+          const fixture = await startSentinel(t, job);
+          const { base, launch, context, beforeSettle, changedFiles } = fixture;
+          const prompts = captureReviewPrompts(context);
+          if (shared) {
+            write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+            const observer = makeLaunch(base, job, { id: "observer", readOnly: true });
+            write(path.join(runDirectory(base, observer.id), "launch.json"), observer);
+          }
+          await startJob(fixture, job, "job-boundary", "true");
+          await sendTool(fixture, destination, "change_dir", { path: destination });
+          const entries = [boundaryCompletion("job-boundary")];
+          const settled = { ...context, cwd: destination };
+          if (event === "turn_end") {
+            await fixture.turnEnd({ ...makeTurnEvent("background_command"), entries }, settled);
+          } else {
+            await beforeSettle({ ...settleEvent, entries }, settled);
+          }
+          fs.writeFileSync(
+            path.join(job, shared ? "sample.out" : "unrelated.txt"),
+            "other writer\n",
+          );
+          assert.equal(await changedFiles(destination), undefined);
+          assert.equal(prompts.length, 0);
+        },
+      );
+    }
+  }
+
+  nodeIt("a non-waking session completion clears a departed job before changedFiles", async (t) => {
+    const job = initGitRepo(t);
+    const destination = initGitRepo(t);
+    const fixture = await startSentinel(t, job);
+    const { changedFiles, sessionManager } = fixture;
+    await startJob(fixture, job, "job-branch", "true");
+    await sendTool(fixture, destination, "change_dir", { path: destination });
+    sessionManager.appendCustomMessageEntry("background-command-complete", "", false, {
+      jobIds: ["job-branch"],
+    });
+    assert.equal(await changedFiles(destination), undefined);
+    fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+    assert.equal(await changedFiles(destination), undefined);
+  });
+
+  nodeIt(
+    "a non-waking session completion clears a departed job before reviewDeferred",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job, {
+        hasActiveBackgroundWork: () => Promise.resolve(true),
+        overseer: { enabled: true, judge: "auto", structuralCheckpoints: false },
+      });
+      const { context, beforeSettle, sentinel, pi, sessionManager } = fixture;
+      const prompts = captureReviewPrompts(context);
+      await startJob(fixture, job, "job-deferred", "true");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      const settled = { ...context, cwd: destination };
+      await beforeSettle(settleEvent, settled);
+      assert.equal(prompts.length, 0);
+      sessionManager.appendCustomMessageEntry("background-command-complete", "", false, {
+        jobIds: ["job-deferred"],
+      });
+      assert.equal(await sentinel.reviewDeferred({ ctx: settled, pi }), undefined);
+      assert.equal(prompts.length, 0);
+      fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+      assert.equal(await fixture.changedFiles(destination), undefined);
+      assert.equal(prompts.length, 0);
+    },
+  );
+
+  nodeIt(
+    "native background_command boundary delivery clears the completed job before changedFiles",
+    async (t) => {
+      const sdk = await loadSDK(packageRoot());
+      const jobs = backgroundCommands(sdk);
+      if (jobs === undefined) {
+        t.skip("requires Fitch Pi background-command reporting");
+        return;
+      }
+      const repo = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-bg-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, {
+        id: "native-bg",
+        overseer: { enabled: true, judge: "off", structuralCheckpoints: false },
+      });
+      const release = path.join(base, "release-job");
+      const stop = new AbortController();
+      const sentinel = new OverseerSentinel({
+        base,
+        signal: stop.signal,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        hasActiveBackgroundWork: () => Promise.resolve(true),
+        isStopping: () => stop.signal.aborted,
+        queueCorrections: () => assert.fail("unexpected correction"),
+      });
+      const sessionManager = NativeSessionManager.create(repo, path.join(base, "sessions"));
+      let boundaryNotices = 0;
+      const hasBoundary = (event: {
+        readonly entries: readonly { readonly type: string; readonly customType?: string }[];
+      }): boolean =>
+        event.entries.some(
+          (entry) =>
+            entry.type === "custom_message" && entry.customType === "background-command-complete",
+        );
+      const countBoundary = (event: {
+        readonly entries: readonly { readonly type: string; readonly customType?: string }[];
+      }) => {
+        if (hasBoundary(event)) {
+          boundaryNotices += 1;
+        }
+      };
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        sessionManager,
+        configure: async (pi) => {
+          await jobs(pi);
+          sentinel.attach(pi);
+          pi.on("turn_end", (event) => {
+            countBoundary(event);
+            if (hasBoundary(event)) {
+              fs.writeFileSync(path.join(repo, "unrelated.txt"), "other writer\n");
+            }
+          });
+          pi.on("agent_before_settle", countBoundary);
+        },
+      });
+      t.after(async () => {
+        stop.abort();
+        await native.dispose();
+      });
+      await sentinel.enter(native.pi, native.context);
+      const settledContext = { ...native.context, cwd: destination };
+      const sessionFile = sessionManager.getSessionFile();
+      assert.ok(sessionFile !== undefined);
+      const jobRoot = path.resolve(
+        path.dirname(sessionFile),
+        "background-commands",
+        sessionManager.getSessionId(),
+      );
+      const jobFinished = () => {
+        if (!fs.existsSync(jobRoot)) {
+          return false;
+        }
+        return fs.readdirSync(jobRoot).some((id) => {
+          try {
+            const state: unknown = JSON.parse(
+              fs.readFileSync(path.join(jobRoot, id, "control", "state.json"), "utf8"),
+            );
+            return isRecord(state) && (state.status === "succeeded" || state.status === "failed");
+          } catch {
+            return false;
+          }
+        });
+      };
+      native.faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("background_command", {
+              action: "start",
+              command: `while [ ! -e ${JSON.stringify(release)} ]; do sleep 0.05; done`,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        async () => {
+          await sentinel.enter(native.pi, settledContext);
+          fs.writeFileSync(release, "");
+          await waitFor(jobFinished, "background command job to finish");
+          return fauxAssistantMessage("Done.");
+        },
+        fauxAssistantMessage("Noted."),
+      ]);
+      await native.session.prompt("Start the background job.");
+      assert.ok(boundaryNotices > 0, "expected native boundary completion notice");
+      const notices = sessionManager
+        .getBranch()
+        .filter(
+          (entry) =>
+            entry.type === "custom_message" && entry.customType === "background-command-complete",
+        );
+      assert.equal(notices.length, 1);
+      await sentinel.enter(native.pi, settledContext);
+      fs.writeFileSync(path.join(repo, "unrelated.txt"), "other writer\n");
+      assert.equal(await sentinel.changedFiles(native.pi, settledContext), undefined);
+    },
+  );
+
+  async function startParentJob(t: TestContext, status: "running" | "succeeded") {
+    const repo = initGitRepo(t);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-edits-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const launch = makeLaunch(base, repo, { id: "parent" });
+    write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+    const native = await createNativeSessionFixture({ cwd: repo, agentDir: base });
+    t.after(native.dispose);
+    const edits = new ParentEdits(base);
+    const call = {
+      toolName: "background_command",
+      toolCallId: "job-start",
+      input: { action: "start", command: "printf 'late job output\\n' > generated.txt" },
+    };
+    const generate = () => fs.writeFileSync(path.join(repo, "generated.txt"), "late job output\n");
+    t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+    await edits.begin({ type: "tool_call", ...call }, native.pi, native.context);
+    if (status === "succeeded") {
+      generate();
+    }
+    await edits.result(
+      {
+        ...toolReceipt(call.toolName, call.input),
+        toolCallId: call.toolCallId,
+        details: { id: "job", status },
+      },
+      native.context,
+    );
+    const metadata = () => record(readJson(path.join(base, "review-edits.json")));
+    return { edits, context: native.context, generate, metadata };
+  }
+
+  nodeIt("a failed completed-job capture keeps the parent edit pending for retry", async (t) => {
+    const { edits, context, generate, metadata } = await startParentJob(t, "running");
+    generate();
+    // A running job announces sharing, not verified ownership of the redirect.
+    const observed = () => records(metadata().activity)[0]?.observed;
+    assert.equal(observed(), 1000);
+    t.mock.timers.tick(10);
+    await assert.rejects(edits.completed(["job"], { ...context, signal: AbortSignal.abort() }));
+    assert.equal(observed(), 1000);
+    await edits.completed(["job"], context);
+    assert.equal(observed(), 1010);
+    assert.deepEqual(metadata().edits, []);
+  });
+
+  nodeIt("a parent job that succeeds at start publishes once and closes", async (t) => {
+    const { edits, context, metadata } = await startParentJob(t, "succeeded");
+    assert.deepEqual(
+      records(metadata().edits).map((row) => row.file),
+      ["generated.txt"],
+    );
+    await edits.completed(["job"], { ...context, signal: AbortSignal.abort() });
+  });
+
+  nodeIt(
+    "a job-completion sync skips unchanged leaves and walks deferred entries without reading the branch",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-job-completion-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const native = await createNativeSessionFixture({ cwd: repo, agentDir: base });
+      t.after(native.dispose);
+      const manager = native.session.sessionManager;
+      const received: string[] = [];
+      const sync = onJobCompletion(native.pi, async (ids) => {
+        received.push(...ids);
+      });
+      await sync(native.context);
+      const leafId = manager.getLeafId();
+      const getEntry = t.mock.method(manager, "getEntry");
+      const getBranch = t.mock.method(manager, "getBranch");
+      assert.equal(manager.getLeafId(), leafId);
+      await sync(native.context);
+      assert.equal(getEntry.mock.callCount(), 0);
+      assert.equal(getBranch.mock.callCount(), 0);
+      manager.appendCustomMessageEntry("background-command-complete", "", false, {
+        jobIds: ["completed-job"],
+      });
+      assert.notEqual(manager.getLeafId(), leafId);
+      await sync(native.context);
+      assert.deepEqual(received, ["completed-job"]);
+      assert.equal(getBranch.mock.callCount(), 0);
+      assert.equal(getEntry.mock.callCount(), 1);
+      assert.deepEqual(
+        getEntry.mock.calls.map(({ arguments: args }) => args),
+        [[manager.getLeafId(), { images: "defer" }]],
+      );
     },
   );
 });

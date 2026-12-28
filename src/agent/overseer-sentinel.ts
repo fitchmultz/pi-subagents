@@ -6,6 +6,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ModelRuntime,
+  SessionBoundaryDraft,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -199,6 +200,13 @@ export class OverseerSentinel {
   private pause: EscalationPause | undefined;
   private readonly reviews = new ChildReviews();
   private modelRuntime: ModelRuntime | undefined;
+  private syncCompletedJobs:
+    | ((
+        ctx: ExtensionContext,
+        entries?: readonly SessionBoundaryDraft[],
+        signal?: AbortSignal,
+      ) => Promise<void>)
+    | undefined;
   private readonly options: SentinelOptions;
 
   constructor(options: SentinelOptions) {
@@ -237,11 +245,14 @@ export class OverseerSentinel {
     }
   }
 
-  changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<string[] | undefined> {
+  async changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<string[] | undefined> {
     const launch = this.options.activeLaunch();
+    if (launch.readOnly === true) {
+      return;
+    }
     const state = this.state;
-    if (launch.readOnly === true || state?.runId !== launch.id) {
-      return Promise.resolve(undefined);
+    if (state?.runId !== launch.id) {
+      return;
     }
     // Best effort even on a normal exit, and always inside the stop escalation window.
     const deadline = AbortSignal.timeout(TERMINAL_GIT_TIMEOUT_MS);
@@ -249,7 +260,10 @@ export class OverseerSentinel {
       ? deadline
       : AbortSignal.any([this.options.signal, deadline]);
     const cwd = executionCwd(pi, ctx);
-    return this.runWithSignal(signal, () => state.worktrees.changedFiles(cwd, signal));
+    return this.runWithSignal(signal, async () => {
+      await this.syncCompletedJobs?.(ctx, undefined, signal);
+      return state.worktrees.changedFiles(cwd, signal);
+    });
   }
 
   private ensureState(launch: Launch): RunSentinelState {
@@ -569,17 +583,17 @@ export class OverseerSentinel {
       return;
     }
     const current = this.ensureState(launch);
-    // A new turn means settlement was interrupted, e.g. by queued steering.
-    current.worktrees.invalidateFinal();
-    if (current.finalNotes.size > 0) {
-      clearFinalNotes(this.options.base, current);
-    }
     const toolErrorTurns = current.toolErrors.record(event);
     if (launch.readOnly === true) {
       if (toolErrorTurns !== undefined) {
         await this.pauseOnToolErrors(launch, toolErrorTurns, undefined);
       }
       return;
+    }
+    // A new turn means settlement was interrupted, e.g. by queued steering.
+    current.worktrees.invalidateFinal();
+    if (current.finalNotes.size > 0) {
+      clearFinalNotes(this.options.base, current);
     }
     const mutated = current.turnMutated;
     current.turnMutated = false;
@@ -738,6 +752,10 @@ export class OverseerSentinel {
   }
 
   private async reviewFinal(launch: Launch, session: SkepticSession) {
+    if (launch.readOnly === true) {
+      return;
+    }
+    await this.syncCompletedJobs?.(session.ctx);
     const { worktrees } = this.ensureState(launch);
     for await (const review of worktrees.reviewAll(executionCwd(session.pi, session.ctx))) {
       if (!this.canReview(launch)) {
@@ -789,7 +807,11 @@ export class OverseerSentinel {
       flushNoteHints(this.options.base);
       this.reviews.cancel();
     });
-    onJobCompletion(pi, (ids) => this.state?.worktrees.completed(ids));
+    this.syncCompletedJobs = onJobCompletion(pi, (ids, _ctx, signal) =>
+      this.options.activeLaunch().readOnly === true
+        ? undefined
+        : this.state?.worktrees.completed(ids, signal),
+    );
     pi.on("tool_call", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
         return;
@@ -806,13 +828,13 @@ export class OverseerSentinel {
       }
     });
     pi.on("tool_result", async (event, ctx) => {
-      this.state?.worktrees.invalidateFinal(event);
       if (this.options.activeRunBaseline() === undefined) {
         return;
       }
       const launch = this.options.activeLaunch();
       if (launch.readOnly !== true) {
         const current = this.ensureState(launch);
+        current.worktrees.invalidateFinal(event);
         // Nested calls have their own IDs, even when the outer result truncates them.
         const changed = await this.untilStopped(() => current.worktrees.markActiveTouched(event));
         current.turnMutated ||= changed === true;
@@ -825,19 +847,27 @@ export class OverseerSentinel {
       }
       // Pi dispatches this hook for nested calls too, before the next script call.
       // Capture the destination before a same-script edit, not at turn_end.
-      if (event.toolName === "change_dir" && !event.isError) {
+      if (launch.readOnly !== true && event.toolName === "change_dir" && !event.isError) {
         await this.enter(pi, ctx);
       }
     });
-    pi.on("turn_end", (event, ctx) =>
-      this.options.activeRunBaseline() === undefined
-        ? undefined
-        : this.untilStopped(() => this.onTurnEnd(event, ctx, pi)),
-    );
-    pi.on("agent_before_settle", (event, ctx) =>
-      this.options.activeRunBaseline() === undefined
-        ? undefined
-        : this.untilStopped(() => this.onBeforeSettle(event.outcome === "completed", { ctx, pi })),
-    );
+    pi.on("turn_end", async (event, ctx) => {
+      if (this.options.activeRunBaseline() === undefined) {
+        return;
+      }
+      return this.untilStopped(async () => {
+        await this.syncCompletedJobs?.(ctx, event.entries);
+        return this.onTurnEnd(event, ctx, pi);
+      });
+    });
+    pi.on("agent_before_settle", async (event, ctx) => {
+      if (this.options.activeRunBaseline() === undefined) {
+        return;
+      }
+      return this.untilStopped(async () => {
+        await this.syncCompletedJobs?.(ctx, event.entries);
+        return this.onBeforeSettle(event.outcome === "completed", { ctx, pi });
+      });
+    });
   }
 }
