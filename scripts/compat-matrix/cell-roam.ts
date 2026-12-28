@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
 import {
   assertArray,
@@ -14,7 +16,6 @@ import {
   type CellCheckResult,
   type CellId,
   type CellReport,
-  type DynamicFn,
   importDynamicModule,
   pollUntil,
   resolvePackageDir,
@@ -24,26 +25,18 @@ import {
   verifyPackageGraph,
   writeReportFile,
 } from "./common.ts";
-import { runRoamOverseerCheckpointRestartCheck } from "./roam-overseer-check.ts";
+import {
+  type RoamOverseerHost,
+  runRoamOverseerCheckpointRestartCheck,
+} from "./roam-overseer-check.ts";
 import { allConversationEntries, findToolResults } from "./durable-helpers.ts";
 
 const TOOL_DELEGATE = "fitchmultz__subagents__tools__delegate";
 const TOOL_RUNS = "fitchmultz__subagents__tools__agent_runs";
 const TOOL_INTERCOM = "fitchmultz__subagents__tools__intercom";
 
-interface RoamHost {
-  readonly v1: Record<string, unknown>;
-  readonly worker: Record<string, unknown>;
-  readonly testing: Record<string, unknown>;
-  readonly backgroundContext: unknown;
+interface RoamHost extends RoamOverseerHost {
   readonly rootConversationKey: string;
-  readonly testServer: DynamicFn;
-  readonly testHarness: DynamicFn;
-  readonly builtInPlugin: DynamicFn;
-  readonly testModelProvider: string;
-  readonly fauxAssistantMessage: DynamicFn;
-  readonly fauxText: DynamicFn;
-  readonly fauxToolCall: DynamicFn;
 }
 
 function messageText(message: unknown): string {
@@ -163,9 +156,6 @@ async function loadRoamHost(
     roamPluginDir,
     graph,
     host: {
-      v1,
-      worker,
-      testing,
       backgroundContext: v1.BACKGROUND_CONTEXT,
       rootConversationKey: String(testing.ROOT_CONVERSATION),
       testServer: assertFunction(testing.testServer, "testing.testServer"),
@@ -180,6 +170,48 @@ async function loadRoamHost(
       fauxToolCall: assertFunction(worker.fauxToolCall, "worker.fauxToolCall"),
     },
   };
+}
+
+async function checkIntercomWords(roamRoot: string, plugin: string) {
+  // Like Chord, resolve the packed plugin's peer imports against this cell's host.
+  const parentURL = pathToFileURL(join(roamRoot, "package.json")).href;
+  const hooks = registerHooks({
+    resolve: (name, context, next) =>
+      next(name, name.startsWith("@earendil-works/pi-roam/") ? { ...context, parentURL } : context),
+  });
+  try {
+    const cards = await importDynamicModule(join(plugin, "card-words.ts"));
+    const { messages } = await importDynamicModule(join(plugin, "messages.ts"));
+    const render = (value: unknown) => callMethod(messages, "render", value);
+    const line = (action: string, result: object, external = false) => {
+      const value =
+        action === "send"
+          ? { action, to: "Editor", message: "Hi", external }
+          : { action, to: "Not a recipient" };
+      const call = {
+        name: TOOL_INTERCOM,
+        args: { kind: "object", value },
+        status: "done",
+        ...(external ? { details: { action, ...result } } : { subject: { action, ...result } }),
+      };
+      const label = assertRecord(callMethod(cards, "words", call), "Intercom label");
+      return [label.object, render(label.verb), render(callMethod(cards, "description", call))];
+    };
+    for (const [action, subject, verb, description] of [
+      ["list", { count: 2 }, "Listed peers", "2 peers"],
+      ["status", { status: "connected" }, "Checked connection", "Connected"],
+      ["claim", { status: "cleared" }, "Cleared activity", "Activity cleared"],
+    ] as const) {
+      assert.deepEqual(line(action, subject), [undefined, verb, description]);
+    }
+    const queued = line("send", { status: "queued", targetLabel: "Editor" });
+    assert.deepEqual(queued, ["Editor", "Queued message for Editor", "Editor · Message queued"]);
+    const uncertain = line("send", { status: "uncertain", targetLabel: "Editor" }, true);
+    assert.equal(uncertain[2], "Editor · Delivery uncertain");
+    return "list, status, claim, queued send, and uncertain delivery";
+  } finally {
+    hooks.deregister();
+  }
 }
 
 async function buildFacets(roamRoot: string, targetRoot: string, context: unknown) {
@@ -956,22 +988,22 @@ async function main(): Promise<void> {
   };
 
   try {
-    let loaded:
-      | {
-          readonly host: RoamHost;
-          readonly roamPluginDir: string;
-          readonly graph: Record<string, string>;
-        }
-      | undefined;
+    let loaded: Awaited<ReturnType<typeof loadRoamHost>> | undefined;
     await runCheck(checks, "graph: verify Roam, Chord, Durable, Env & target roam/", async () => {
       loaded = await loadRoamHost(cell, roamRoot, expectedAncestor, targetRoot);
       graph = loaded.graph;
       return graph["@earendil-works/pi-roam"];
     });
     assert.ok(loaded !== undefined);
-    const { backgroundContext } = loaded.host;
+    const {
+      host: { backgroundContext },
+      roamPluginDir,
+    } = loaded;
 
     await checkPluginCli(checks, roamCli, targetRoot);
+    await runCheck(checks, "roam: Intercom transcript wording", () =>
+      checkIntercomWords(roamRoot, roamPluginDir),
+    );
     await runCheck(checks, "roam: Chord discovers and builds worker + web", () =>
       buildFacets(roamRoot, targetRoot, backgroundContext),
     );
