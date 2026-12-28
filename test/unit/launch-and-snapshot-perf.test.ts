@@ -776,7 +776,10 @@ nodeTest("expired standby calls remain suppressed across later calls", async (t)
       }
       const standby = childProcess.spawn(
         process.execPath,
-        ["-e", 'process.send?.("ready"); setInterval(() => {}, 1000)'],
+        [
+          "-e",
+          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)',
+        ],
         { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
       );
       spawned.push(standby);
