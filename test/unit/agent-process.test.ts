@@ -616,13 +616,12 @@ nodeTest(
 );
 
 nodeTest(
-  "exact-prompt retry reclaims only an empty actor.lock, never an exited launcher claim",
+  "exact-prompt retry fails closed on both empty actor.lock and exited launcher claims",
   async (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-actor-reclaim-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
     const launch = {
       ...usageLaunch(path.join(base, "child.jsonl")),
-      // Stop at the real spawn boundary, after the replacement has published its claim.
       cwd: path.join(base, "deleted-worktree"),
     };
     fs.writeFileSync(launch.sessionFile, "");
@@ -642,8 +641,10 @@ nodeTest(
       );
     const lock = path.join(base, "run", "actor.lock");
     fs.mkdirSync(lock, { recursive: true });
-    await assert.rejects(retry(), /Child working directory does not exist/);
-    assert.equal(fs.existsSync(lock), false);
+    assert.equal(inspectActorClaim(base, launch).kind, "uncertain");
+    await assert.rejects(retry(), /Actor launch is ambiguous/);
+    await assert.rejects(ensureActor(base, launch), /ambiguous/);
+    assert.equal(fs.existsSync(lock), true);
 
     const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
     await once(exited, "exit");

@@ -153,7 +153,7 @@ export function actor(base: string, launch: Launch): ActorIdentity | undefined {
   return identity && { ...identity, directory };
 }
 type ActorClaim =
-  | { readonly kind: "absent" | "empty" | "launcher-only"; readonly process: undefined }
+  | { readonly kind: "absent" | "launcher-only"; readonly process: undefined }
   | { readonly kind: "actor-live" | "actor-exited"; readonly process: OwnedProcess }
   | { readonly kind: "uncertain"; readonly process: OwnedProcess | undefined };
 
@@ -177,12 +177,8 @@ export function inspectActorClaim(base: string, launch: Launch): ActorClaim {
     }
   }
   const lock = path.join(conversation(base, launch), "actor.lock");
-  const observed = fs.lstatSync(lock, { throwIfNoEntry: false });
-  if (!observed) {
+  if (!fs.existsSync(lock)) {
     return { kind: "absent", process: undefined };
-  }
-  if (observed.isDirectory() && directoryEntries(lock).length === 0) {
-    return { kind: "empty", process: undefined };
   }
   return {
     kind:
@@ -361,9 +357,6 @@ async function ensureClaimedActor(
     }
     removeObservationEndpoint(existing.token);
     removeObservedLock(lock, observed);
-  } else if (claim.kind === "empty") {
-    // A published launcher claim can outlive its launcher while a detached worker starts.
-    fs.rmdirSync(lock);
   }
   try {
     fs.mkdirSync(lock);
@@ -677,7 +670,7 @@ export function pruneClosedShells(base: string, launch: Launch, apply: boolean):
     return 0;
   }
   const claim = inspectActorClaim(base, launch);
-  if (claim.kind === "uncertain" || claim.kind === "launcher-only" || claim.kind === "empty") {
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
     return 0;
   }
   let count = 0;
@@ -805,7 +798,7 @@ function pruneObservedParking(
 ): number {
   const dir = conversation(base, launch);
   const claim = inspectActorClaim(base, launch);
-  if (claim.kind === "uncertain" || claim.kind === "launcher-only" || claim.kind === "empty") {
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
     return 0;
   }
   const parked = parkedAuthority(dir);

@@ -428,7 +428,7 @@ class AgentRuntime {
         agentModules.notifications(),
         agentModules.parking(),
       ]);
-      if (this.stopping || this.toolHost) {
+      if (this.toolHost) {
         this.attachment = { kind: "detached" };
         return;
       }
@@ -443,6 +443,9 @@ class AgentRuntime {
         attaching.generation,
         binding.host !== undefined,
       );
+      if (this.stopping) {
+        return;
+      }
       this.settleRun = settle;
       this.completion = new CompletionCoordinator(this.pi, this.reporter, this.loadObserver);
       this.attachment = { ...attaching, kind: "attached" };
