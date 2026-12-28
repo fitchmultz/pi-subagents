@@ -51,6 +51,8 @@ Exit codes:
   );
 }
 
+class CliError extends Error {}
+
 /** @param {string[]} argv */
 function parseCli(argv) {
   try {
@@ -69,8 +71,7 @@ function parseCli(argv) {
       },
     });
   } catch (error) {
-    console.error(errorMessage(error));
-    process.exit(2);
+    throw new CliError(errorMessage(error), { cause: error });
   }
 }
 
@@ -317,5 +318,5 @@ main().catch((/** @type {unknown} */ error) => {
   } else {
     console.error(`[verify-6cell-matrix] ${errorMessage(error)}`);
   }
-  process.exitCode = 1;
+  process.exitCode = error instanceof CliError ? 2 : 1;
 });

@@ -141,7 +141,7 @@ export function createRoutedResponder(
   return Array.from({ length: steps }, () => step);
 }
 
-function flattenStorageWrites(batches: unknown): readonly Record<string, unknown>[] {
+export function flattenStorageWrites(batches: unknown): readonly Record<string, unknown>[] {
   if (!Array.isArray(batches)) {
     return [];
   }
@@ -170,7 +170,7 @@ export function hasTerminalToolTaskWrite(batches: unknown): boolean {
     (write) =>
       write.type === "task" &&
       isRecord(write.value) &&
-      write.value.name === "pi.tool" &&
+      write.value.kind === "pi.tool" &&
       isRecord(write.value.state) &&
       write.value.state.status === "terminal",
   );

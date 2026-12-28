@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -195,21 +196,30 @@ export function readPackageVersion(packageDir: string): string {
   return assertString(manifest.version, `${packageDir}/package.json version`);
 }
 
-const FITCH_WORKSPACE_PATHS: Readonly<Record<string, string>> = {
-  "@earendil-works/chord": "packages/chord",
-  "@earendil-works/pi-agent-core": "packages/agent",
-  "@earendil-works/pi-ai": "packages/ai",
-  "@earendil-works/pi-codemode": "packages/codemode",
-  "@earendil-works/pi-coding-agent": "packages/coding-agent",
-  "@earendil-works/pi-durable": "packages/durable",
-  "@earendil-works/pi-env": "packages/env",
-  "@earendil-works/pi-evals": "packages/evals",
-  "@earendil-works/pi-mcp": "packages/mcp",
-  "@earendil-works/pi-roam": "apps/roam",
-  "@earendil-works/pi-schema": "packages/schema",
-  "@earendil-works/pi-telemetry": "packages/telemetry",
-  "@earendil-works/pi-tui": "packages/tui",
-};
+function discoverWorkspacePackages(rootDir: string): ReadonlyMap<string, string> {
+  const workspaces = new Map<string, string>();
+  for (const subdir of ["packages", "apps"]) {
+    const parent = join(rootDir, subdir);
+    if (!existsSync(parent)) {
+      continue;
+    }
+    for (const entry of readdirSync(parent, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const pkgDir = join(parent, entry.name);
+      const pkgJsonPath = join(pkgDir, "package.json");
+      if (!existsSync(pkgJsonPath)) {
+        continue;
+      }
+      const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+      if (isRecord(parsed) && typeof parsed.name === "string") {
+        workspaces.set(parsed.name, realpathSync(pkgDir));
+      }
+    }
+  }
+  return workspaces;
+}
 
 function readScopedDependencies(packageDir: string): ReadonlyMap<string, string> {
   const raw: unknown = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
@@ -250,6 +260,8 @@ export function verifyPackageGraph(
   expectedVersion = "1.12.0",
   fitchForkRoot?: string,
 ): Record<string, string> {
+  const fitchWorkspaces =
+    fitchForkRoot === undefined ? undefined : discoverWorkspacePackages(fitchForkRoot);
   const resolved: Record<string, string> = {};
   const queue: {
     readonly name: string;
@@ -267,11 +279,10 @@ export function verifyPackageGraph(
     if (next === undefined) {
       break;
     }
-    const dir = resolvePackageDir(next.name, next.fromAnchor);
+    const dir = realpathSync(resolvePackageDir(next.name, next.fromAnchor));
     assertPathUnder(dir, expectedAncestor, `${next.name} (from ${next.fromAnchor})`);
-    const workspaceRel = FITCH_WORKSPACE_PATHS[next.name];
-    if (fitchForkRoot !== undefined && workspaceRel !== undefined) {
-      const expectedWorkspaceDir = realpathSync(join(fitchForkRoot, workspaceRel));
+    const expectedWorkspaceDir = fitchWorkspaces?.get(next.name);
+    if (expectedWorkspaceDir !== undefined) {
       assertSame(
         dir,
         expectedWorkspaceDir,
@@ -279,7 +290,7 @@ export function verifyPackageGraph(
       );
     }
     const version = readPackageVersion(dir);
-    if (workspaceRel !== undefined) {
+    if (expectedWorkspaceDir !== undefined || next.expectedDepVersion === expectedVersion) {
       assertSame(
         version,
         expectedVersion,
