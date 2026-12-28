@@ -795,7 +795,7 @@ export class OverseerSentinel {
       flushNoteHints(this.options.base);
       this.reviews.cancel();
     });
-    onJobCompletion(pi, (ids) => this.state?.worktrees.completed(ids));
+    onJobCompletion(pi, (jobs) => this.state?.worktrees.completed(jobs));
     pi.on("tool_call", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
         return;

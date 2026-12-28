@@ -4,7 +4,8 @@ import { promisify } from "node:util";
 import type { ToolCallEvent, ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import {
   CheckoutWrites,
-  completedJob,
+  type CompletedJob,
+  completedJobs,
   EditPublisher,
   hasParentEdits,
   mutates,
@@ -14,6 +15,7 @@ import {
   sharesWorktree,
   siblingEdits,
   startedJob,
+  unverifiedMutation,
   type MutationStart,
 } from "./overseer-mutations.ts";
 import {
@@ -564,6 +566,7 @@ export class ReviewWorktrees {
     cwd: string,
     previousKey?: string,
     signal: AbortSignal = this.signal,
+    succeeded?: ReadonlySet<string>,
   ): Promise<{ key: string; checkout: Checkout }> {
     const known = previousKey === undefined ? undefined : this.checkouts.get(previousKey);
     const snapshot = await captureSnapshot(cwd, this.excludePaths, signal, known?.captureBaseline);
@@ -576,7 +579,7 @@ export class ReviewWorktrees {
     if (snapshot.tree !== undefined) {
       checkout.editPending = false;
     }
-    await this.refreshJobs(checkout, snapshot, signal);
+    await this.refreshJobs(checkout, snapshot, signal, succeeded);
     if (this.run) {
       if (previous === undefined) {
         this.publisher.entered(this.run.launch, checkout.top);
@@ -608,23 +611,48 @@ export class ReviewWorktrees {
     checkout: Checkout,
     snapshot: TreeSnapshot,
     signal: AbortSignal,
+    succeeded?: ReadonlySet<string>,
   ): Promise<void> {
-    for (const [id, start] of checkout.jobs) {
-      if (start.snapshot.tree !== snapshot.tree) {
-        await this.attributeEdits(checkout, start, snapshot, { signal, observed: Date.now() });
-        checkout.jobs.set(id, { ...start, snapshot });
+    for (const [id, job] of checkout.jobs) {
+      const verified = succeeded?.has(id) === true;
+      if (job.snapshot.tree === snapshot.tree) {
+        continue;
       }
+      const start = verified
+        ? { ...job.start, snapshot: job.snapshot }
+        : unverifiedMutation({ ...job.start, snapshot: job.snapshot });
+      await this.attributeEdits(checkout, start, snapshot, {
+        signal,
+        observed: Date.now(),
+      });
+      checkout.jobs.set(id, { start: job.start, snapshot });
     }
   }
 
-  async completed(ids: readonly string[]): Promise<void> {
+  async completed(jobs: readonly CompletedJob[]): Promise<void> {
+    const ids = jobs.map(({ id }) => id);
+    const succeeded = new Set(jobs.filter((job) => job.succeeded).map((job) => job.id));
     for (const [key, checkout] of this.checkouts) {
       if (ids.some((id) => checkout.jobs.has(id))) {
-        const current = await this.capture(checkout.top, key);
-        for (const id of ids) {
+        const current = await this.capture(checkout.top, key, this.signal, succeeded);
+        for (const { id, succeeded: didSucceed } of jobs) {
+          const job = current.checkout.jobs.get(id);
+          if (job === undefined) {
+            continue;
+          }
+          if (didSucceed) {
+            await current.checkout.confirmLiteralOutputs(job.start, current.checkout.snapshot, {
+              observed: Date.now(),
+              signal: this.signal,
+              publisher: this.publisher,
+            });
+          }
           current.checkout.jobs.delete(id);
         }
       }
+    }
+    if (this.run) {
+      this.publisher.publish(this.run.base, this.run.launch.id);
     }
   }
 
@@ -642,11 +670,11 @@ export class ReviewWorktrees {
   }
 
   async markActiveTouched(event: ToolResultEvent): Promise<boolean> {
-    const completed = completedJob(event);
+    const completed = completedJobs(event);
     // A fast job can finish before its start receipt. Its initial window still
     // needs to be sampled even though there's no pending job to close.
-    if (completed !== undefined && event.input.action !== "start") {
-      await this.completed([completed]);
+    if (completed.length > 0 && event.input.action !== "start") {
+      await this.completed(completed);
       return false;
     }
     const active = this.active;
@@ -685,9 +713,9 @@ export class ReviewWorktrees {
     );
     const id = startedJob(event);
     if (id !== undefined) {
-      checkout.addJob(id, start);
+      checkout.addJob(id, start, snapshot);
     }
-    const attribution = completedJob(event) === undefined ? observedMutation(start, event) : start;
+    const attribution = observedMutation(start, event);
     const changed = await this.attributeEdits(checkout, attribution, snapshot, {
       observed,
       paths,
@@ -703,7 +731,12 @@ export class ReviewWorktrees {
     checkout: Checkout,
     start: MutationStart,
     snapshot: TreeSnapshot,
-    options: { observed: number; paths?: readonly string[] | undefined; signal: AbortSignal },
+    options: {
+      observed: number;
+      paths?: readonly string[] | undefined;
+      signal: AbortSignal;
+      countWrite?: boolean;
+    },
   ): Promise<boolean> {
     const { paths, signal } = options;
     const { top } = checkout;
@@ -722,7 +755,7 @@ export class ReviewWorktrees {
       start,
       publisher: this.publisher,
     });
-    if (changed) {
+    if (changed && options.countWrite !== false) {
       checkout.recordWrite();
     }
     return changed;

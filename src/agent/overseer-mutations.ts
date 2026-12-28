@@ -9,7 +9,6 @@ import type {
   ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { arr, lit, num, obj, opt, str, type Static } from "@earendil-works/pi-schema";
-import type { CallExpr, Stmt } from "sh-syntax";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { launchSchema, type Launch } from "./contracts.ts";
 import { EDIT_TOOLS, submittedCommand } from "./mutation-input.ts";
@@ -22,6 +21,7 @@ import {
   type TreeSnapshot,
 } from "./overseer-diff.ts";
 import { editorOutputs, matchesOutput, type Output } from "./overseer-output.ts";
+import { outputTargets } from "./overseer-shell-outputs.ts";
 import { list, read, runDirectory, write } from "./storage.ts";
 
 const READ_COMMANDS = new Set([
@@ -258,6 +258,12 @@ export interface MutationStart {
   readonly started: number;
   readonly command?: string;
   readonly contents?: ReadonlyMap<string, Output>;
+  readonly unverified?: boolean;
+}
+
+export interface CompletedJob {
+  readonly id: string;
+  readonly succeeded: boolean;
 }
 
 export function mutationStart(
@@ -274,20 +280,20 @@ export function mutationStart(
   };
 }
 
+export function unverifiedMutation(start: MutationStart): MutationStart {
+  return { ...start, unverified: true };
+}
+
 /** A failed command may have written files. Keep its delta, but don't use
  * syntactic targets as proof against a peer. Job admission isn't completion. */
 export function observedMutation(start: MutationStart, event: ToolResultEvent): MutationStart {
   if (EDIT_TOOLS.has(event.toolName)) {
     return { ...start, contents: editorOutputs(event, (file) => editPath(start, file)) };
   }
-  if (
-    !event.isError &&
-    (event.toolName === "bash" || (isRecord(event.details) && event.details.status === "succeeded"))
-  ) {
+  if (event.toolName === "bash" ? !event.isError : jobSucceeded(event)) {
     return start;
   }
-  const { cwd, snapshot, started } = start;
-  return { cwd, snapshot, started };
+  return unverifiedMutation(start);
 }
 
 function editPath(start: MutationStart, file: string) {
@@ -317,14 +323,31 @@ export function mutationPaths(event: ToolResultEvent, start: MutationStart): str
     .filter((file) => file !== undefined);
 }
 
-export function completedJob(event: ToolResultEvent): string | undefined {
-  const details = event.details;
-  return event.toolName === "background_command" &&
-    isRecord(details) &&
-    typeof details.id === "string" &&
-    typeof details.finishedAt === "string"
-    ? details.id
-    : undefined;
+function terminalJobStatus(status: unknown): boolean {
+  return typeof status === "string" && status !== "starting" && status !== "running";
+}
+
+export function completedJobs(event: ToolResultEvent): CompletedJob[] {
+  if (event.toolName !== "background_command" || !isRecord(event.details)) {
+    return [];
+  }
+  const { details } = event;
+  const succeeded = (status: unknown) => !event.isError && status === "succeeded";
+  if (typeof details.id === "string" && terminalJobStatus(details.status)) {
+    return [{ id: details.id, succeeded: succeeded(details.status) }];
+  }
+  if (!isUnknownArray(details.jobs)) {
+    return [];
+  }
+  return details.jobs.flatMap((job) =>
+    isRecord(job) && typeof job.id === "string" && terminalJobStatus(job.status)
+      ? [{ id: job.id, succeeded: succeeded(job.status) }]
+      : [],
+  );
+}
+
+export function jobSucceeded(event: ToolResultEvent): boolean {
+  return !event.isError && isRecord(event.details) && event.details.status === "succeeded";
 }
 
 export function startedJob(event: ToolResultEvent): string | undefined {
@@ -332,7 +355,7 @@ export function startedJob(event: ToolResultEvent): string | undefined {
     event.toolName !== "background_command" ||
     event.input.action !== "start" ||
     event.isError ||
-    completedJob(event) !== undefined
+    completedJobs(event).length > 0
   ) {
     return;
   }
@@ -421,6 +444,9 @@ export class EditPublisher {
     files: readonly string[],
     { observed, start, signal }: Pick<Observation, "observed" | "start" | "signal">,
   ): Promise<void> {
+    if (start.unverified === true) {
+      return;
+    }
     const { tree, topLevel: top } = snapshot;
     const before = start.snapshot.tree;
     if (top === undefined || tree === undefined || before === undefined) {
@@ -556,14 +582,17 @@ export class CheckoutWrites {
   readonly ownFiles = new Set<string>();
   readonly shellFiles = new Set<string>();
   readonly shellWindows = new Map<string, ShellWindow>();
-  readonly jobs = new Map<string, MutationStart>();
+  readonly jobs = new Map<
+    string,
+    { readonly start: MutationStart; readonly snapshot: TreeSnapshot }
+  >();
   editPending = false;
   unattributed = false;
   touched = false;
 
-  addJob(id: string, start: MutationStart): void {
+  addJob(id: string, start: MutationStart, snapshot: TreeSnapshot = start.snapshot): void {
     this.touched = true;
-    this.jobs.set(id, start);
+    this.jobs.set(id, { start, snapshot });
   }
 
   inheritWrites(previous: CheckoutWrites): void {
@@ -608,6 +637,43 @@ export class CheckoutWrites {
     return true;
   }
 
+  /** Confirm pending unverified shell files from verified job output; redirect
+   * targets require exact content matches. */
+  async confirmLiteralOutputs(
+    start: MutationStart,
+    snapshot: TreeSnapshot,
+    { observed, signal, publisher }: Pick<Observation, "observed" | "signal" | "publisher">,
+  ): Promise<void> {
+    const top = snapshot.topLevel;
+    const outputs = await outputTargets(start.command, inspection);
+    if (top === undefined || outputs === undefined || outputs.wildcard) {
+      return;
+    }
+    const targets = new Map<string, Output>();
+    for (const redirect of outputs.redirects) {
+      const file = relativeToTop(top, safeRealpath(path.resolve(start.cwd, redirect.file)));
+      if (file !== undefined) {
+        targets.set(file, combineRedirectOutput(targets.get(file), { ...redirect, file }));
+      }
+    }
+    const confirmed = new Set<string>();
+    for (const [file, output] of targets) {
+      const window = this.shellWindows.get(file);
+      const tracked =
+        this.ownFiles.has(file) ||
+        (this.shellFiles.has(file) &&
+          (window?.confirmed === true || window?.lastStarted === start.started));
+      if (
+        output.text !== undefined &&
+        tracked &&
+        (await matchesOutput(output, start.snapshot, snapshot, signal))
+      ) {
+        confirmed.add(file);
+      }
+    }
+    await publisher.record(snapshot, [...confirmed], { observed, start, signal });
+  }
+
   private observeShell(file: string, start: MutationStart, observed: number, confirmed: boolean) {
     const previous = this.shellWindows.get(file);
     if (this.ownFiles.has(file) || previous?.confirmed === true) {
@@ -650,135 +716,21 @@ export class CheckoutWrites {
   }
 }
 
-type SimpleCall = { cmd: CallExpr; redirs: Stmt["redirs"] };
-
-function foreground(stmt: Stmt): boolean {
-  return !stmt.negated && !stmt.background && !stmt.coprocess && !stmt.disown;
-}
-
-// For one successful foreground AND-list, each side must have succeeded.
-// Do not walk nested substitutions, skipped OR branches or compound commands.
-function simpleCalls(statement: Stmt | null, and: number, calls: SimpleCall[]): boolean {
-  if (!statement?.cmd || !foreground(statement)) {
-    return false;
+function combineRedirectOutput(prev: Output | undefined, next: Output): Output {
+  if (prev === undefined || next.kind === "write") {
+    return { ...next };
   }
-  const { cmd } = statement;
-  if (cmd.type === "BinaryCmd" && cmd.op === and) {
-    return simpleCalls(cmd.x, and, calls) && simpleCalls(cmd.y, and, calls);
+  if (next.kind !== "append") {
+    return { ...next };
   }
-  if (cmd.type !== "CallExpr") {
-    return false;
+  if (prev.text !== undefined && next.text !== undefined) {
+    return { file: next.file, kind: prev.kind, text: prev.text + next.text };
   }
-  calls.push({ cmd, redirs: statement.redirs });
-  return true;
-}
-
-// These shell builtins can change the directory or end/replace the shell
-// before the end of an otherwise successful list.
-const SHELL_CONTROL = new Set([
-  "cd",
-  "pushd",
-  "popd",
-  "exit",
-  "exec",
-  "return",
-  ".",
-  "source",
-  "eval",
-  "builtin",
-  "command",
-]);
-
-// Only describe literal stdout. Never evaluate a shell command to predict it.
-function literalOutput([head, ...args]: (string | undefined)[]): string | undefined {
-  if (!args.every((arg) => arg !== undefined)) {
-    return;
-  }
-  if (head === "echo") {
-    return args[0]?.startsWith("-") === true || args.some((arg) => arg.includes("\\"))
-      ? undefined
-      : `${args.join(" ")}\n`;
-  }
-  return head === "printf" ? literalPrintf(args) : undefined;
-}
-
-function literalPrintf(args: string[]): string | undefined {
-  const [format = "", value] = args;
-  if (args.length === 1 && !/%|\\(?!n)/u.test(format)) {
-    return format.replaceAll("\\n", "\n");
-  }
-  if (args.length === 2 && value !== undefined && (format === "%s" || format === "%s\\n")) {
-    return format === "%s" ? value : `${value}\n`;
-  }
-  return;
-}
-
-async function simpleProgram(command: string | undefined) {
-  if (command === undefined) {
-    return;
-  }
-  const { parse, BinCmdOperator, createSourceIndex, RedirOperator } = await import("sh-syntax");
-  const ast = await parse(command).catch(() => undefined);
-  const calls: SimpleCall[] = [];
-  if (
-    ast?.stmts.length !== 1 ||
-    !simpleCalls(ast.stmts[0] ?? null, BinCmdOperator.AndStmt, calls)
-  ) {
-    return;
-  }
-  const index = createSourceIndex(command);
-  const operand = (word: { start: number; end: number }) =>
-    parseSimpleCommands(`arg ${command.slice(index(word.start), index(word.end))}`)
-      ?.commands[0]?.[1];
-  const output = new Set<number>([
-    RedirOperator.RdrOut,
-    RedirOperator.AppOut,
-    RedirOperator.ClbOut,
-    RedirOperator.RdrAll,
-    RedirOperator.AppAll,
-  ]);
-  return calls.map(({ cmd, redirs }) => {
-    const words = cmd.args.map(operand);
-    const outputs = redirs
-      .filter((r) => output.has(r.op))
-      .map(
-        (r) =>
-          ({
-            file: r.word && operand(r.word),
-            kind:
-              r.op === RedirOperator.AppOut || r.op === RedirOperator.AppAll ? "append" : "write",
-            text: redirs.length === 1 && r.n === null ? literalOutput(words) : undefined,
-          }) as const,
-      );
-    return { words, outputs };
-  });
-}
-
-async function outputTargets(command: string | undefined) {
-  const program = await simpleProgram(command);
-  if (program === undefined) {
-    return;
-  }
-  const redirects: Output[] = [];
-  let git = false;
-  for (const {
-    words: [head, subcommand],
-    outputs,
-  } of program) {
-    if (head === undefined || SHELL_CONTROL.has(head)) {
-      return;
-    }
-    for (const { file, ...output } of outputs) {
-      if (typeof file !== "string") {
-        return;
-      }
-      redirects.push({ file, ...output });
-    }
-    git ||=
-      head === "git" &&
-      /^(?:cherry-pick|merge|rebase|pull|reset|switch|checkout|revert|am)$/u.test(subcommand ?? "");
-  }
-  return { redirects, git };
+  return {
+    file: next.file,
+    kind: prev.kind === "write" ? "write" : "append",
+    text: undefined,
+  };
 }
 
 async function shellWrites(
@@ -788,9 +740,11 @@ async function shellWrites(
   signal: AbortSignal,
 ) {
   const top = after.topLevel;
-  const outputs = await outputTargets(start.command);
+  const outputs = await outputTargets(start.command, inspection);
+  const redirects = new Map<string, Output>();
   const targets = new Set<string>();
   const confirmed = new Set<string>();
+  const unverified = start.unverified === true;
   if (top === undefined || outputs === undefined) {
     return { writes: files, confirmed };
   }
@@ -800,36 +754,30 @@ async function shellWrites(
     if (file === undefined) {
       continue;
     }
-    if (targets.has(file)) {
-      confirmed.delete(file);
-      continue;
-    }
+    redirects.set(file, combineRedirectOutput(redirects.get(file), { ...redirect, file }));
     targets.add(file);
-    if (await matchesOutput({ ...redirect, file }, start.snapshot, after, signal)) {
-      confirmed.add(file);
+  }
+  if (!unverified) {
+    for (const [file, output] of redirects) {
+      if (await matchesOutput(output, start.snapshot, after, signal)) {
+        confirmed.add(file);
+      }
     }
   }
   if (outputs.git) {
     const committed = await committedTargets(start.snapshot, after, signal);
     for (const file of committed.filter((f) => files.includes(f))) {
       targets.add(file);
-      confirmed.add(file);
+      if (!unverified) {
+        confirmed.add(file);
+      }
     }
   }
-  return { writes: onlyLiteralOutputs(start.command) ? [...targets] : files, confirmed };
-}
-
-function onlyLiteralOutputs(command?: string): boolean {
-  if (command === undefined || /[*?]/u.test(command)) {
-    return false;
-  }
-  const parsed = parseSimpleCommands(command);
-  return (
-    parsed !== undefined &&
-    parsed.hasFileOutput &&
-    !parsed.hasEnvAssignment &&
-    parsed.commands.every(inspection)
-  );
+  return {
+    writes:
+      outputs.literal && !outputs.wildcard && outputs.redirects.length > 0 ? [...targets] : files,
+    confirmed,
+  };
 }
 
 async function committedTargets(before: TreeSnapshot, after: TreeSnapshot, signal: AbortSignal) {
@@ -941,26 +889,26 @@ export class ParentEdits {
   async result(event: ToolResultEvent, ctx: ExtensionContext): Promise<void> {
     const start = this.calls.get(event.toolCallId);
     this.calls.delete(event.toolCallId);
-    const completed = completedJob(event);
-    if (completed !== undefined) {
-      await this.completed([completed], ctx);
+    const completed = completedJobs(event);
+    if (completed.length > 0) {
+      await this.completed(completed, ctx);
     }
     if (start) {
       const id = startedJob(event);
       if (id !== undefined) {
         this.jobs.set(id, start);
       }
-      const sample = completedJob(event) === undefined ? observedMutation(start, event) : start;
+      const sample = observedMutation(start, event);
       await this.finish(sample, ctx, mutationPaths(event, start));
     }
   }
 
-  async completed(ids: readonly string[], ctx: ExtensionContext): Promise<void> {
-    for (const id of ids) {
+  async completed(jobs: readonly CompletedJob[], ctx: ExtensionContext): Promise<void> {
+    for (const { id, succeeded } of jobs) {
       const start = this.jobs.get(id);
       if (start !== undefined) {
         this.jobs.delete(id);
-        await this.finish(start, ctx);
+        await this.finish(succeeded ? start : unverifiedMutation(start), ctx);
       }
     }
   }

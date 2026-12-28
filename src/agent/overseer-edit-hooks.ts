@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isRecord, isUnknownArray } from "../shared/unknown.ts";
-import type { ParentEdits } from "./overseer-mutations.ts";
+import type { CompletedJob, ParentEdits } from "./overseer-mutations.ts";
+import { watcherCompletions } from "./overseer-watcher-evidence.ts";
 
 // Do not load Git observation on the extension startup path or alter admission
 // when a parent has no attached children or the checkout cannot be sampled.
@@ -29,19 +29,21 @@ export function registerParentEdits(pi: ExtensionAPI, attached: () => string | u
 
 export function onJobCompletion(
   pi: ExtensionAPI,
-  complete: (ids: readonly string[], ctx: ExtensionContext) => Promise<void> | undefined,
+  complete: (jobs: readonly CompletedJob[], ctx: ExtensionContext) => Promise<void> | undefined,
 ): void {
   pi.on("message_end", async ({ message }, ctx) => {
-    if (
-      message.role === "custom" &&
-      message.customType === "background-command-complete" &&
-      isRecord(message.details) &&
-      isUnknownArray(message.details.jobIds)
-    ) {
-      await complete(
-        message.details.jobIds.filter((id) => typeof id === "string"),
-        ctx,
-      );
+    if (message.role === "custom" && message.customType === "background-command-complete") {
+      const content =
+        typeof message.content === "string"
+          ? message.content
+          : message.content
+              .flatMap((block) => (block.type === "text" ? [block.text] : []))
+              .join("\n");
+      const jobs = watcherCompletions(message.details, content).map(({ id, status }) => ({
+        id,
+        succeeded: status === "succeeded",
+      }));
+      await complete(jobs, ctx);
     }
   });
 }
