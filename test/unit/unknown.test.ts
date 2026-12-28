@@ -10,4 +10,14 @@ nodeTest("startup failures retain exact text for non-Error throws", () => {
     errorMessage({ code: "ENOENT", path: "/tmp/config.json" }),
     '{"code":"ENOENT","path":"/tmp/config.json"}',
   );
+  assert.equal(
+    errorMessage({
+      code: "EACCES",
+      path: "/tmp/config.json",
+      token: "secret-token",
+      headers: { authorization: "Bearer secret" },
+    }),
+    '{"code":"EACCES","path":"/tmp/config.json"}',
+  );
+  assert.equal(errorMessage({ token: "secret-token" }), "Non-Error failure");
 });

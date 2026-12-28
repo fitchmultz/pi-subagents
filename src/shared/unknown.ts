@@ -19,6 +19,21 @@ export function recordAt(value: unknown, key: string | number): UnknownRecord | 
   return isRecord(child) ? child : undefined;
 }
 
+const DIAGNOSTIC_ERROR_KEYS = ["name", "message", "code", "errno", "syscall", "path"] as const;
+
+function diagnosticRecord(error: UnknownRecord): string | undefined {
+  const fields: Record<string, string | number | boolean> = {};
+  let count = 0;
+  for (const key of DIAGNOSTIC_ERROR_KEYS) {
+    const value = error[key];
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      fields[key] = value;
+      count += 1;
+    }
+  }
+  return count > 0 ? JSON.stringify(fields) : undefined;
+}
+
 export function errorMessage(error: unknown): string {
   try {
     if (error instanceof Error) {
@@ -30,6 +45,9 @@ export function errorMessage(error: unknown): string {
     if (error === undefined) {
       return "undefined";
     }
+    if (error === null) {
+      return "null";
+    }
     if (
       typeof error === "number" ||
       typeof error === "boolean" ||
@@ -38,8 +56,10 @@ export function errorMessage(error: unknown): string {
     ) {
       return String(error);
     }
-    const serialized: string | undefined = JSON.stringify(error);
-    return typeof serialized === "string" ? serialized : "Unserializable failure";
+    if (isRecord(error)) {
+      return diagnosticRecord(error) ?? "Non-Error failure";
+    }
+    return "Non-Error failure";
   } catch {
     return "Unserializable failure";
   }
