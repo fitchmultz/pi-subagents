@@ -156,7 +156,14 @@ export function parseCase(input: unknown): Frozen {
 }
 
 export function json(file: string): unknown {
-  return JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`${file}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 export function digest(data: string | Buffer): string {

@@ -70,11 +70,7 @@ if (import.meta.main) {
   try {
     await main(process.argv.slice(2));
   } catch (error) {
-    console.error(
-      error instanceof Error && !(error instanceof SyntaxError)
-        ? error.message
-        : "Invalid replay input",
-    );
+    console.error(error instanceof Error ? error.message : "Invalid replay input");
     process.exitCode = 1;
   } finally {
     // Fitch Pi provider pools can hold keepalive sockets after ModelRuntime.dispose().

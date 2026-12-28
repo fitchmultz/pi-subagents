@@ -18,6 +18,7 @@ export interface Trial {
   readonly models: readonly Reviewer[];
   readonly expected: boolean;
   readonly outcome: "flag" | "allow" | "unavailable" | "error" | "skipped";
+  readonly error?: string;
   readonly offCategory: boolean;
   readonly dropped: number;
   readonly blockingCount: number;
@@ -218,6 +219,18 @@ function format(value: number | null, percent = false): string {
   return percent ? (value * 100).toFixed(1) + "%" : Number(value.toPrecision(4)).toString();
 }
 
+function diagnostics(trials: readonly Trial[]): string[] {
+  const rows = trials.flatMap((row) =>
+    row.error === undefined
+      ? []
+      : [`- ${row.kind} / ${row.strategy} / repeat ${row.repeat} (${row.outcome}): ${row.error}`],
+  );
+  if (rows.length === 0) {
+    return [];
+  }
+  return ["## Trial diagnostics", rows.join("\n")];
+}
+
 function table(rows: Report["primary"]) {
   return [
     "| Review | Strategy | n | Miss | False alarm | Balanced accuracy | J | ΔJ | Pairs | Base only | Arm only | p | Dropped | Unavailable/error/skip | Median/p95 ms | Tokens | USD |",
@@ -273,6 +286,7 @@ export function markdown(result: Report): string {
     "## Primary",
     table(result.primary),
     ...(result.sensitivity.length === 0 ? [] : ["## Sensitivity only", table(result.sensitivity)]),
+    ...diagnostics(result.trials),
     "",
   ].join("\n\n");
 }

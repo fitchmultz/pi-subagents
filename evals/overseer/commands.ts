@@ -8,7 +8,7 @@ import { rememberSDK } from "../../src/agent/host.ts";
 import { home, json, loadCase, privateDir, save, saveCase } from "./cases.ts";
 import { prepare } from "./evidence.ts";
 import { extract } from "./extract.ts";
-import { readTapes } from "./recording.ts";
+import { readTapes, type Tape } from "./recording.ts";
 import { runCase } from "./replay.ts";
 import { report, markdown, type Host, type Trial } from "./score.ts";
 import { arm, loadCustom, type Arm, type Custom } from "./strategies.ts";
@@ -94,32 +94,31 @@ function casesIn(dir: string) {
 }
 
 interface Run {
-  flags: Flags;
   registry: sdk.ModelRegistry | undefined;
   custom: Custom | undefined;
   captures: string | undefined;
   repeats: number;
 }
 
-async function one(run: Run, item: ReturnType<typeof loadCase>, arms: Arm[], index: number) {
-  using tmp = scratch();
-  const prepared = await prepare(item, tmp.path);
-  const { flags, registry, custom, captures, repeats } = run;
-  if (captures !== undefined && fs.existsSync(path.join(captures, item.id + ".json"))) {
-    throw new Error("Recording already exists. Choose a fresh --captures directory.");
-  }
-  const recordings =
-    registry === undefined
-      ? readTapes(path.join(flags.recordings ?? path.join(home, "recordings"), item.id + ".json"))
-      : [];
+interface PreparedCase {
+  item: ReturnType<typeof loadCase>;
+  arms: Arm[];
+  index: number;
+  base: string;
+  prepared: Awaited<ReturnType<typeof prepare>>;
+  recordings: readonly Tape[];
+}
+
+async function one(run: Run, plan: PreparedCase) {
+  const { item, arms, index, base, prepared, recordings } = plan;
   const result = await runCase(
-    { item, base: tmp.path, prepared, registry, recordings, custom },
+    { item, base, prepared, registry: run.registry, recordings, custom: run.custom },
     arms,
     index,
-    repeats,
+    run.repeats,
   );
-  if (captures !== undefined) {
-    save(captures, item.id + ".json", JSON.stringify(result.tapes) + "\n");
+  if (run.captures !== undefined) {
+    save(run.captures, item.id + ".json", JSON.stringify(result.tapes) + "\n");
   }
   return result.trials;
 }
@@ -154,28 +153,79 @@ function planCases(dir: string, flags: Flags, compare: boolean) {
   return loaded;
 }
 
+function recordingsFor(
+  flags: Flags,
+  loaded: ReturnType<typeof planCases>,
+  live: boolean,
+  captures: string | undefined,
+) {
+  for (const { item } of loaded) {
+    if (captures !== undefined && fs.existsSync(path.join(captures, item.id + ".json"))) {
+      throw new Error("Recording already exists. Choose a fresh --captures directory.");
+    }
+  }
+  if (live) {
+    return;
+  }
+  const directory = flags.recordings ?? path.join(home, "recordings");
+  return loaded.map(({ item }) => readTapes(path.join(directory, item.id + ".json")));
+}
+
+async function runWorkers(
+  prepared: readonly PreparedCase[],
+  concurrency: number,
+  run: Run,
+  perCase: Trial[][],
+) {
+  let next = 0;
+  let failed = false;
+  let failure: Error | undefined;
+  const worker = async () => {
+    while (!failed && next < prepared.length) {
+      const index = next++;
+      const plan = prepared[index];
+      if (plan === undefined) {
+        continue;
+      }
+      try {
+        perCase[index] = await one(run, plan);
+      } catch (error) {
+        failed = true;
+        failure ??= error instanceof Error ? error : new Error(String(error));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  if (failure !== undefined) {
+    throw failure;
+  }
+}
+
 async function execute(dir: string, flags: Flags, compare: boolean, host: Host) {
   const loaded = planCases(dir, flags, compare);
   const repeats = positive(flags.repeats) ?? 1;
   const concurrency = Math.min(positive(flags.concurrency) ?? 1, loaded.length);
   const custom = flags.module === undefined ? undefined : await loadCustom(flags.module);
   const { out, live, captures } = destinations(flags);
+  const recordings = recordingsFor(flags, loaded, live, captures);
+  using stack = new DisposableStack();
+  const prepared: PreparedCase[] = [];
+  for (const [index, plan] of loaded.entries()) {
+    const tmp = scratch();
+    stack.use(tmp);
+    prepared.push({
+      ...plan,
+      index,
+      base: tmp.path,
+      prepared: await prepare(plan.item, tmp.path),
+      recordings: recordings?.[index] ?? [],
+    });
+  }
   const runtime = live ? await sdk.ModelRuntime.create() : undefined;
   const perCase: Trial[][] = loaded.map(() => []);
   try {
     const registry = runtime === undefined ? undefined : new sdk.ModelRegistry(runtime);
-    const run = { flags, registry, custom, captures, repeats };
-    let next = 0;
-    const worker = async () => {
-      while (next < loaded.length) {
-        const index = next++;
-        const plan = loaded[index];
-        if (plan !== undefined) {
-          perCase[index] = await one(run, plan.item, plan.arms, index);
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: concurrency }, worker));
+    await runWorkers(prepared, concurrency, { registry, custom, captures, repeats }, perCase);
   } finally {
     await runtime?.dispose();
   }

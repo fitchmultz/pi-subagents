@@ -104,11 +104,10 @@ async function gitEvidence(options: Extraction, child: Child): Promise<Child> {
 function escalationEvidence(child: Child, file: string): Child {
   const pause = json(file);
   assertValid(escalationSchema, pause);
-  if (
-    pause.diffCommand !== undefined ||
-    pause.intendedDiffCommand !== undefined ||
-    !pause.diffExcerpt.startsWith("diff --git ")
-  ) {
+  const completeDiff =
+    pause.diffExcerpt.startsWith("diff --git ") ||
+    pause.diffExcerpt.startsWith("## Summarized generated/asset files (stat only)");
+  if (pause.diffCommand !== undefined || pause.intendedDiffCommand !== undefined || !completeDiff) {
     throw new Error("Escalation is only an excerpt. Supply full tree IDs or a frozen diff.");
   }
   return {
