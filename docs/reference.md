@@ -278,7 +278,10 @@ answers `last` from the saved history, and
 without its main the read reports that history unavailable. Receipt reads also do
 not wake it and report `publication_unavailable`. A
 sent message or continuation restores the saved state into a new
-process, which then receives retained messages in order. If the final save
+process, which then receives retained messages in order. While siblings are
+idle under the same main, only the most recently settled one stays warm for
+that five-minute period; earlier idle siblings park promptly through the same
+path and restore on their next message or continuation. If the final save
 fails, the child records `park-failed.json` and nothing restarts implicitly;
 retained messages stay queued and continuing reports the failure. A failed wake
 is recorded as the run's `lastWakeFailure`: `agent_runs list` marks the run and

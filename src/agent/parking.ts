@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { obj, str } from "@earendil-works/pi-schema";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
@@ -13,9 +14,11 @@ import {
   launchAt,
   list,
   missing,
+  read,
   runDirectory,
   savedEntries,
   write,
+  writeLiveSnapshot,
 } from "./storage.ts";
 import {
   actor as claimedActor,
@@ -125,6 +128,18 @@ async function cut(
   return undefined;
 }
 const PARK_AFTER_MS = 5 * 60_000;
+/** Ephemeral owner hint outside the watched owner directory; absent hints use the timer. */
+const lastIdleSchema = obj({ token: str() }, { open: true });
+function lastIdleFile(agentDir: string, base: string): string {
+  let canonical = path.resolve(base);
+  try {
+    canonical = fs.realpathSync(base);
+  } catch {
+    // A not-yet-created base still names its own future marker location.
+  }
+  const key = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+  return path.join(agentDir, "sessions", ".agent-idle", `${key}.json`);
+}
 /** SHA-256 of every state byte through one reused chunk, like the native state reader. */
 function digest(file: string): string {
   const hash = createHash("sha256");
@@ -231,15 +246,20 @@ export class Parking {
   private since: number | undefined;
   private leaf?: string | null;
   private shell?: string | undefined;
+  private finalIdle = false;
+  private marked = false;
+  private yielded = false;
   private readonly base: string;
   private readonly launch: Launch;
   private readonly token: string;
   private readonly sdk: WorkerSDK;
+  private readonly lastIdle: string;
   constructor(base: string, launch: Launch, token: string, sdk: WorkerSDK) {
     this.base = base;
     this.launch = launch;
     this.token = token;
     this.sdk = sdk;
+    this.lastIdle = lastIdleFile(launch.agentDir, base);
   }
   private get dir(): string {
     return runDirectory(this.base, this.launch.rootId);
@@ -327,17 +347,64 @@ export class Parking {
     }
     if (busy || !session.isIdle) {
       this.since = undefined;
+      this.finalIdle = false;
+      this.marked = false;
+      this.yielded = false;
       return false;
     }
     const hadShell = this.shell !== undefined;
     if (this.since !== undefined && !hadShell && now - this.since < PARK_AFTER_MS) {
-      return false;
+      if (!this.displaced(session)) {
+        return false;
+      }
+      // A shell may have appeared after the initial shell-free idle check.
+      if (this.hasShell()) {
+        this.since = now;
+        this.finalIdle = false;
+        this.marked = false;
+        this.yielded = false;
+        return false;
+      }
+      return true;
     }
-    if (this.hasShell() || hadShell || this.since === undefined) {
+    const shellPresent = this.hasShell();
+    if (shellPresent || hadShell || this.since === undefined) {
       this.since = now;
+      if (shellPresent) {
+        this.finalIdle = false;
+        this.marked = false;
+        this.yielded = false;
+      } else if (!this.finalIdle) {
+        this.finalIdle = true;
+        this.yielded = false;
+        this.marked = this.publishLastIdle(session);
+      }
       return false;
     }
     return true;
+  }
+  /** A sibling finishing later becomes the one warm child; this idle actor parks normally. */
+  private displaced(session: AgentSession): boolean {
+    if (!this.marked || this.yielded || !this.sdk.writeWorkingSession || !parkable(session)) {
+      return false;
+    }
+    try {
+      const last = read(this.lastIdle, lastIdleSchema);
+      return last !== undefined && last.token !== this.token;
+    } catch {
+      return false;
+    }
+  }
+  private publishLastIdle(session: AgentSession): boolean {
+    if (!this.sdk.writeWorkingSession || !parkable(session)) {
+      return false;
+    }
+    try {
+      writeLiveSnapshot(this.lastIdle, { token: this.token });
+      return true;
+    } catch {
+      return false;
+    }
   }
   /**
    * Fence broker input, then hold a settled sleep-ready cut of the same quiet idle leaf. Any
@@ -351,6 +418,7 @@ export class Parking {
   ): Promise<WorkingHold | undefined> {
     const { session } = runtime;
     this.since = performance.now();
+    this.yielded = true;
     if (!parkable(session) || !this.sdk.writeWorkingSession || !finalizing(runtime)) {
       return undefined;
     }
@@ -375,6 +443,8 @@ export class Parking {
     } finally {
       if (outcome !== "committed") {
         await rollbackParking(outcome === "resident" ? marker : undefined, hold, pi, errors);
+        // Save participants may have appended entries; do not treat that as a new idle claim.
+        this.leaf = session.sessionManager.getLeafId();
       }
     }
   }
