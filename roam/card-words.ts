@@ -80,6 +80,32 @@ function metadata(kept: ReturnType<typeof retained>, args: Readonly<Record<strin
   };
 }
 
+function callStatus(
+  kept: ReturnType<typeof retained>,
+  intercom: boolean,
+  action: string,
+  call: ItemCall,
+) {
+  if (kept("awaitingReview") === true) {
+    return "review";
+  }
+  const status = string(kept("status"));
+  if (status === undefined && intercom && action === "send" && call.status === "error") {
+    return "failed";
+  }
+  return status;
+}
+
+function sendState(status: string | undefined) {
+  if (status === "queued") {
+    return "messageQueued";
+  }
+  if (status === "pending") {
+    return "sent";
+  }
+  return status;
+}
+
 export function presentation(call: ItemCall): Presentation {
   const args = argumentsOf(call.args);
   const kept = retained(call);
@@ -91,7 +117,7 @@ export function presentation(call: ItemCall): Presentation {
   const label =
     string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, action, args);
   const conversation = kept("conversation");
-  const status = kept("awaitingReview") === true ? "review" : string(kept("status"));
+  const status = callStatus(kept, intercom, action, call);
   const count = kept(intercom ? "count" : "total");
   return {
     action,
@@ -212,7 +238,7 @@ export function description(call: ItemCall): MessageData | "" | undefined {
     return messages.message("delegation", forked, readOnly, model ?? "");
   }
   if (status !== undefined || label !== undefined) {
-    const state = action === "send" && status === "queued" ? "messageQueued" : status;
+    const state = action === "send" ? sendState(status) : status;
     return messages.message("result", label ?? "", state ?? "");
   }
   return;

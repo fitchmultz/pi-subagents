@@ -45,6 +45,34 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       "Could not message Editor",
       "Editor · Failed",
     ]);
+    assert.deepEqual(line("send", { status: "pending", label: "Child" }), [
+      "Child",
+      "Messaged Child",
+      "Child · Message sent",
+    ]);
+    const nestedFailedSend = {
+      name: roamTools.intercom,
+      args: {
+        kind: "object",
+        value: { action: "send", to: "Editor", message: "Hi", external: true },
+      },
+      status: "error",
+      subject: { action: "send" },
+      error: '{"accepted":false,"delivered":false,"reason":"offline"}',
+    };
+    const nestedFailedLabel = assertRecord(
+      callMethod(cards, "words", nestedFailedSend),
+      "Nested failed send label",
+    );
+    assert.deepEqual(
+      [
+        nestedFailedLabel.object,
+        render(nestedFailedLabel.verb),
+        callMethod(cards, "description", nestedFailedSend),
+      ],
+      ["Editor", "Could not message Editor", ""],
+    );
+    assert.equal(callMethod(cards, "refusalReason", nestedFailedSend), "offline");
     const refusal = (output: string, reason?: string) =>
       callMethod(cards, "refusalReason", {
         output,
