@@ -339,13 +339,18 @@ function memory(options: SubagentsDurableOptions = {}) {
       inside = false;
     }
   }
-  function settle(id: number, answer?: string, reason = "aborted") {
+  function settle(id: number, answer?: string, reason = "aborted", detail?: string) {
     const submission = submissions.get(id);
     assert.ok(submission);
     const { conversationId } = submission;
     delete doc(live, conversationId).run;
     if (answer === undefined) {
-      submissions.set(id, { ...submission, status: "unanswered", reason });
+      submissions.set(id, {
+        ...submission,
+        status: "unanswered",
+        reason,
+        ...(detail === undefined ? {} : { detail }),
+      });
       return;
     }
     const entryId = ++next;
@@ -452,15 +457,21 @@ function memory(options: SubagentsDurableOptions = {}) {
     }
     return task.state;
   }
-  async function call(name: string, args: object, taskId = ++next, conversationId = 1) {
+  async function execution(name: string, args: object, taskId = ++next, conversationId = 1) {
     const tool = extension.tools.find((item) => item.name === name);
     assert.ok(tool);
     const schema: Schema = tool.parameters;
     assert.ok(compile(schema).check(args), `Invalid ${name} input`);
     const result = record(await invoke(tool.execute, args, api(taskId, conversationId), {}));
     const output = json(textAt(result.output));
-    assert.deepEqual(result.details, output);
-    return output;
+    return {
+      output,
+      details: record(result.details),
+      subject: () => record(invoke(tool.subject, args, result)),
+    };
+  }
+  async function call(name: string, args: object, taskId?: number, conversationId?: number) {
+    return (await execution(name, args, taskId, conversationId)).output;
   }
   const runs = (action: string, runId: number, params: object = {}, taskId?: number) =>
     call("agent_runs", { action, runId, ...params }, taskId);
@@ -489,6 +500,7 @@ function memory(options: SubagentsDurableOptions = {}) {
   }
   return {
     call,
+    execution,
     round,
     runs,
     step,
@@ -512,6 +524,190 @@ function memory(options: SubagentsDurableOptions = {}) {
     signals,
   };
 }
+
+nodeTest(
+  "presentation follows the original run through replay and continuation without changing JSON",
+  async () => {
+    const h = memory();
+    const args = { task: "\n  Review   docs \nprivate context", readOnly: true };
+    const first = await h.execution("delegate", args, 1);
+    const child = numberValue(first.output.conversationId);
+    const identity = { conversation: String(child), label: "Review docs" };
+    assert.equal(first.output.name, `agent-${child}`);
+    const ids = ["runId", "conversationId", "anchorId", "reporterId", "name"];
+    assert.deepEqual(Object.keys(first.output), [...ids, "status", "readOnly", "handled"]);
+    const replayed = await h.execution("delegate", args, 1);
+    assert.deepEqual(Object.keys(replayed.output), [...ids, "readOnly", "status", "handled"]);
+    assert.deepEqual(replayed.details, first.details);
+    assert.deepEqual(first.details, {
+      action: "delegate",
+      ...identity,
+      forked: false,
+      readOnly: true,
+    });
+    assert.deepEqual(first.subject(), first.details);
+    const manage = (action: string, taskId: number, extra: object = {}) =>
+      h.execution("agent_runs", { action, runId: 1, ...extra }, taskId);
+    const reporter = numberValue(first.output.reporterId);
+    await h.step(reporter);
+    const steer = await manage("continue", 2, { prompt: "private" });
+    assert.equal(steer.details.decision, "steered");
+    const stop = await manage("stop", 3);
+    await h.step(reporter);
+    const handled = await manage("handled", 4);
+    const next = await manage("continue", 5, { prompt: "new task" });
+    assert.equal(next.details.decision, "continued");
+    assert.deepEqual((await h.execution("agent_runs", { action: "inspect", runId: 5 })).details, {
+      action: "inspect",
+      ...identity,
+      status: "pending",
+      awaitingReview: false,
+    });
+    for (const [action, id, original, params] of [
+      ["continue", 2, steer, { prompt: "private" }],
+      ["stop", 3, stop, {}],
+      ["handled", 4, handled, {}],
+    ] as const) {
+      const replay = await manage(action, id, params);
+      assert.deepEqual(replay.output, original.output);
+      assert.deepEqual(replay.subject(), original.details);
+      assert.equal(replay.details.label, identity.label);
+      assert.equal(replay.details.conversation, identity.conversation);
+    }
+    const blank = await h.execution("delegate", { task: " \n " });
+    assert.ok(!("label" in blank.details));
+  },
+);
+
+nodeTest(
+  "subjects keep identity within the escaped JSON budget and exclude private inputs and results",
+  async () => {
+    const h = memory();
+    const name = '🪴"\\\u0001'.repeat(800);
+    const first = await h.execution(
+      "delegate",
+      { task: "secret", name, model: `vendor/${name}` },
+      1,
+    );
+    const subject = first.subject();
+    assert.equal(subject.action, "delegate");
+    assert.equal(subject.conversation, String(first.output.conversationId));
+    assert.equal(first.details.label, name);
+    assert.equal(subject.label, undefined);
+    assert.equal(subject.model, undefined);
+    assert.ok(JSON.stringify(subject).length <= 1024);
+    assert.doesNotMatch(JSON.stringify(subject), /secret/);
+    const reporter = numberValue(first.output.reporterId);
+    await h.step(reporter);
+    h.settle(numberValue(h.admissions[0]?.id), "private answer");
+    await h.step(reporter);
+    const inspect = await h.execution("agent_runs", { action: "inspect", runId: 1 });
+    assert.equal(inspect.details.text, "private answer");
+    assert.doesNotMatch(JSON.stringify(inspect.subject()), /private answer/);
+    const peers = await h.execution("intercom", { action: "list", to: "Not a recipient" });
+    assert.deepEqual(peers.details, { action: "list", status: "listed", count: 2 });
+    assert.deepEqual(peers.subject(), { action: "list", status: "listed", count: 2 });
+
+    const derived = await h.execution("delegate", { task: `\n  ${"🪴".repeat(2000)}\nsecret` });
+    assert.equal(derived.details.label, `${"🪴".repeat(95)}…`);
+    assert.equal(derived.subject().label, derived.details.label);
+    const tool = h.extension.tools.find(({ name: id }) => id === "delegate");
+    const identity = { action: "delegate", conversation: "17", label: '🪴"\\' };
+    const label = identity.label + "x".repeat(1024 - JSON.stringify(identity).length);
+    const project = (value: string) =>
+      record(
+        invoke(
+          tool?.subject,
+          { task: "secret" },
+          {
+            details: { ...identity, label: value, model: "vendor/model" },
+          },
+        ),
+      );
+    const exact = project(label);
+    assert.equal(JSON.stringify(exact).length, 1024);
+    assert.deepEqual(exact, { ...identity, label });
+    assert.equal(project(`${label}x`).label, undefined);
+  },
+);
+
+nodeTest(
+  "input adapter separates drawn checkpoint data from protocol text and authors reports",
+  async () => {
+    const h = memory({
+      toolErrorStreak: 2,
+      inputDraft: ({ text: body, ...notice }) => ({
+        content: [{ type: "text", text: body }],
+        entry: { kind: notice.kind, data: notice },
+      }),
+    });
+    const first = await h.call("delegate", { task: "Review", name: "Editor" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter = numberValue(first.reporterId);
+    await h.step(reporter);
+    assert.equal(await h.round(child, true), undefined);
+    const request = checkpointRequest(await h.round(child, true));
+    const checkpointId = h.spawn(request.task, request.input, child);
+    await h.step(checkpointId);
+    const pause = h.admissions.at(-1)?.draft;
+    assert.ok(pause);
+    assert.equal(pause.onAbort, "keep");
+    assert.equal(pause.whenBusy, "followUp");
+    assert.match(textAt(pause.content), new RegExp(`runId 1, checkpointId ${checkpointId}`));
+    assert.deepEqual(pause.entry?.data, {
+      kind: "checkpoint",
+      label: "Editor",
+      reason: "2 consecutive turns reported tool errors.",
+    });
+    const approve = () =>
+      h.execution("agent_runs", { action: "continue", runId: 1, checkpointId }, 2);
+    const approval = await approve();
+    assert.equal(approval.details.decision, "approved");
+    await h.step(checkpointId);
+    assert.deepEqual((await approve()).subject(), approval.details);
+    assert.equal(approval.details.label, "Editor");
+    assert.equal(approval.details.conversation, String(child));
+    h.settle(numberValue(h.admissions[0]?.id), "**Done**");
+    await h.step(reporter);
+    const report = h.admissions.at(-1)?.draft;
+    assert.deepEqual(report?.entry?.data, {
+      kind: "report",
+      label: "Editor",
+      conversation: String(child),
+      outcome: "answered",
+      body: "**Done**",
+    });
+    assert.equal(textAt(report.content), "Subagent Editor (runId 1) answered: **Done**");
+    const next = await h.runs("continue", 1, { prompt: "Review the rest" }, 3);
+    const secondReporter = numberValue(next.reporterId);
+    await h.step(secondReporter);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "x".repeat(32_769));
+    await h.step(secondReporter);
+    const truncated = h.admissions.at(-1)?.draft;
+    assert.match(textAt(truncated?.content), /agent_runs inspect runId=3 offset=32768/);
+    assert.equal(record(truncated?.entry?.data).body, `${"x".repeat(32_768)}…`);
+    let previous = numberValue(next.runId);
+    for (const [reason, detail] of [
+      ["model_error", "The provider stopped responding."],
+      ["turn_limit", undefined],
+    ] as const) {
+      const retry = await h.runs("continue", previous, { prompt: "Try again" });
+      const retryReporter = numberValue(retry.reporterId);
+      await h.step(retryReporter);
+      h.settle(numberValue(h.admissions.at(-1)?.id), undefined, reason, detail);
+      await h.step(retryReporter);
+      const failure = record(h.admissions.at(-1)?.draft.entry?.data);
+      assert.equal(failure.outcome, "failed");
+      assert.equal(failure.body, "");
+      assert.deepEqual(failure.failure, detail === undefined ? { reason } : { reason, detail });
+      previous = numberValue(retry.runId);
+      assert.equal(
+        (await h.runs("inspect", previous)).reason,
+        detail === undefined ? reason : `${reason}: ${detail}`,
+      );
+    }
+  },
+);
 
 nodeTest(
   "atomic fork and task identity, child authority, UTF-8 paging, and settled continuation",
@@ -692,9 +888,14 @@ nodeTest(
     const h = memory();
     const run = await h.call("delegate", { task: "first", readOnly: true }, 1);
     const reporter = numberValue(run.reporterId);
-    const pending = await h.runs("continue", 1, { prompt: "second" }, 2);
-    assert.equal(pending.status, "queued");
-    assert.deepEqual(await h.runs("continue", 1, { prompt: "second" }, 2), pending);
+    const pending = await h.execution(
+      "agent_runs",
+      { action: "continue", runId: 1, prompt: "second" },
+      2,
+    );
+    assert.equal(pending.details.decision, "queued");
+    assert.equal(pending.output.status, "queued");
+    assert.deepEqual(await h.runs("continue", 1, { prompt: "second" }, 2), pending.output);
     assert.equal(h.admissions.length, 0);
     await h.step(reporter);
     assert.equal(h.admissions[0]?.draft.content, "first");
@@ -757,9 +958,14 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   }
   delete h.failures.result;
   const correction = { checkpointId, prompt: "change" };
-  const receipt = await h.runs("continue", 1, correction, 30);
-  assert.equal(receipt.status, "corrected");
-  assert.deepEqual(await h.runs("continue", 1, correction, 30), receipt);
+  const receipt = await h.execution(
+    "agent_runs",
+    { action: "continue", runId: 1, ...correction },
+    30,
+  );
+  assert.equal(receipt.details.decision, "corrected");
+  assert.equal(receipt.output.status, "corrected");
+  assert.deepEqual(await h.runs("continue", 1, correction, 30), receipt.output);
   await assert.rejects(h.runs("continue", 1, correction), /duplicate/);
   assert.deepEqual(record((await h.step(checkpointId)).outcome).result, { continue: "change" });
   const second = await park();
@@ -1274,7 +1480,7 @@ nodeTest("stop before dispatch, live abort, and answer winning the race", async 
       const notice = h.admissions.at(0);
       assert.ok(notice);
       assert.equal(notice.conversationId, 1);
-      assert.match(notice.draft.content, /aborted/);
+      assert.match(text(notice.draft.content), /aborted/);
       assert.equal(notice.draft.requestId, `fitchmultz.subagents:report:${reporter}`);
       assert.equal(notice.draft.whenBusy, "followUp");
       assert.equal(notice.draft.onAbort, "keep");
@@ -1313,6 +1519,9 @@ nodeTest(
         (await h.call("intercom", { action: "last", to: "one", offset: 1, limit: 2 })).text,
         "🪴",
       );
+      const empty = await h.execution("intercom", { action: "last", to: child, offset: 4 });
+      assert.equal(empty.output.text, "");
+      assert.deepEqual(empty.details, { action: "last", targetLabel: "one", status: "read" });
       const args = { action: "send", to: "one", message: "again" };
       const wake = await h.call("intercom", args, 8);
       assert.equal(wake.conversationId, child);
@@ -1364,10 +1573,21 @@ nodeTest(
       },
     });
     const args = { action: "send", external: true, to: "away", message: "hi" };
-    assert.deepEqual(await h.call("intercom", args, 1), { receipt: "ok" });
-    assert.deepEqual(await h.call("intercom", args, 1), { receipt: "ok" });
+    for (const result of [
+      await h.execution("intercom", args, 1),
+      await h.execution("intercom", args, 1),
+    ]) {
+      assert.deepEqual(result.output, { receipt: "ok" });
+      assert.deepEqual(result.subject(), { action: "send", status: "sent", targetLabel: "away" });
+    }
     await assert.rejects(h.call("intercom", args, 2), /interrupted/);
-    assert.equal((await h.call("intercom", args, 2)).status, "uncertain");
+    const uncertain = await h.execution("intercom", args, 2);
+    assert.equal(uncertain.output.status, "uncertain");
+    assert.deepEqual(uncertain.details, {
+      action: "send",
+      status: "uncertain",
+      targetLabel: "away",
+    });
     assert.equal(sends, 2);
   },
 );

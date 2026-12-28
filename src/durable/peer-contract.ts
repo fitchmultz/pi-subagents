@@ -30,6 +30,30 @@ const roamNamespace = {
   name: "fitchmultz__subagents__tools",
   description: "Subagent coordination and messaging",
 };
+function defaultNames(namespace?: string) {
+  const prefix = namespace === undefined ? "" : `${namespace}__`;
+  return {
+    delegate: `${prefix}delegate`,
+    agentRuns: `${prefix}agent_runs`,
+    intercom: `${prefix}intercom`,
+  };
+}
+export const roamTools = defaultNames(roamNamespace.name);
+
+/** At most one line of the task, bounded by code points, not UTF-16 units. */
+export function humanLabel(name?: string, task?: string): string | undefined {
+  const explicit = name?.trim() ?? "";
+  if (explicit !== "") {
+    return explicit.replace(/\s+/gu, " ").toWellFormed();
+  }
+  const line = task?.trim().split(/[\r\n]/u, 1)[0];
+  if (line === undefined || line === "") {
+    return;
+  }
+  const words = line.replace(/\s+/gu, " ").trim().toWellFormed();
+  const prefix = Array.from(words.slice(0, 192)).slice(0, 95).join("");
+  return prefix.length === words.length ? words : `${prefix.trimEnd()}…`;
+}
 export type SubagentsPeerCapabilities = Static<ReturnType<typeof capabilities>>;
 export type SubagentsToolNames = Required<NonNullable<SubagentsPeerCapabilities["toolNames"]>>;
 export type SubagentsCompositionPlan = {
@@ -87,11 +111,8 @@ export function negotiateSubagentsComposition(
   const peer = validateSubagentsPeerCapabilities(input, schema);
   const roam = peer.host === "roam";
   const namespace = peer.namespace ?? (roam ? roamNamespace : undefined);
-  const prefix = roam ? `${(namespace ?? roamNamespace).name}__` : "";
   const toolNames = {
-    delegate: `${prefix}delegate`,
-    agentRuns: `${prefix}agent_runs`,
-    intercom: `${prefix}intercom`,
+    ...defaultNames(roam ? namespace?.name : undefined),
     ...peer.toolNames,
   };
   if (new Set(Object.values(toolNames)).size !== 3) {

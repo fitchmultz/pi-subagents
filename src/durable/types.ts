@@ -47,9 +47,27 @@ export type Submission = {
   | { status: "done"; answer?: number }
   | { status: "unanswered"; reason: string; detail?: Json }
 );
-export type SubmissionDraft = {
+type InputFields = {
+  content:
+    | string
+    | readonly (
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+      )[];
+  entry?: { kind: string; data?: Json };
+};
+export type InputNotice = { label: string; text: string } & (
+  | { kind: "checkpoint"; reason: string }
+  | {
+      kind: "report";
+      conversation: string;
+      outcome: "answered" | "failed" | "stopped";
+      body: string;
+      failure?: { readonly reason: string; readonly detail?: string };
+    }
+);
+export type SubmissionDraft = InputFields & {
   type: "input";
-  content: string;
   requestId: string;
   whenBusy: "steer" | "followUp";
   whenIdle?: "reject";
@@ -148,6 +166,10 @@ export type Tool<T = unknown, Api = ToolExecutionApi> = AgentTool & {
   replay: "safe";
   parameters: schema.Schema;
   direct?: true;
+  subject?: (
+    args: T,
+    outcome?: { readonly structuredOutput?: unknown; readonly details?: unknown },
+  ) => Record<string, unknown>;
   execute: (args: T, api: Api, context: DurableContext) => Promise<ToolExecutionResult>;
 };
 export type Phase = { phase: string };
@@ -290,6 +312,7 @@ export type SubagentsDurableOptions = Partial<
   >
 > & {
   host?: "durable" | "roam";
+  inputDraft?: (notice: InputNotice) => InputFields;
   mainOnlyTools?: readonly string[];
   moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
   externalTransport?: ExternalTransport;

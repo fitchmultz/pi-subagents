@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { isRecord } from "../../src/shared/unknown.ts";
+import { allConversationEntries } from "./durable-helpers.ts";
 import {
   assertArray,
   assertNumber,
@@ -489,6 +490,35 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           20_000,
         );
         await waitForDurableQuiet(host, durable2, "durable quiet after Overseer approval");
+        const root = await callAsyncMethod(durable2, "root", host.backgroundContext);
+        const entries = await allConversationEntries(host, root);
+        const drawn = (kind: string) =>
+          entries
+            .filter((entry) => entry.kind === `fitchmultz.subagents.${kind}`)
+            .map((entry) => entry.data);
+        assert.deepEqual(drawn("checkpoint"), [
+          {
+            harness: "drawn",
+            author: { kind: "plugin", plugin: "fitchmultz.subagents", name: "Overseer" },
+            drawn: { label: CHILD_NAME, reason: "3 consecutive turns reported tool errors." },
+          },
+        ]);
+        assert.deepEqual(drawn("report"), [
+          {
+            harness: "drawn",
+            author: {
+              kind: "subagent",
+              conversation: String(delJson.conversationId),
+              name: CHILD_NAME,
+              outcome: "answered",
+            },
+            drawn: { body: FINAL_ANSWER, outcome: "answered" },
+          },
+        ]);
+        assert.equal(
+          state.finalCompletionNotices[0]?.includes(`runId ${state.runId}) answered`),
+          true,
+        );
 
         const settledListJson = await askForToolJson(
           host,
