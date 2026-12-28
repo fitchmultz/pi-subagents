@@ -18,7 +18,7 @@ import type {
 export type Checkpoint = {
   parentId: number;
   runId: number;
-  prompt?: string;
+  prompt: string;
   stage: "yield" | "afterTools";
   afterEntryId?: number;
 };

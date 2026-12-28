@@ -34,10 +34,13 @@ export async function watchReporterChange(
     stop: () => Promise<unknown>;
     readonly closed: Promise<unknown>;
   }[] = [];
-  let stoppingWatches = false;
   let ended = false;
+  let ignoreClosed = false;
   const wake = Promise.withResolvers<undefined>();
-  const signalWake = () => wake.resolve(undefined);
+  const signalWake = () => {
+    ignoreClosed = true;
+    wake.resolve(undefined);
+  };
   const liveChanged = (value: Readonly<{ run?: LiveRun }>): boolean => {
     const run = value.run;
     if (run === undefined) {
@@ -71,26 +74,37 @@ export async function watchReporterChange(
     return value.items.some((item, index) => item.id !== expected[index]);
   };
   const stopWatches = async () => {
-    stoppingWatches = true;
+    ignoreClosed = true;
     await Promise.allSettled(watches.map((watch) => watch.stop()));
   };
-  const watchLive = await runtime.watchDoc(p.LiveDoc, liveConversationId, context);
-  if (watchLive === undefined) {
-    return true;
-  }
-  watches.push(watchLive);
-  const watchGroup = await runtime.watchDoc(groupDoc, groupConversationId, context);
-  if (watchGroup === undefined) {
+  let watchLive!: DocumentWatch<{ run?: LiveRun }>;
+  let watchGroup!: DocumentWatch<Group>;
+  let watchInbox!: DocumentWatch<{ items: readonly { readonly id: number }[] }>;
+  try {
+    const acquiredLive = await runtime.watchDoc(p.LiveDoc, liveConversationId, context);
+    if (acquiredLive === undefined) {
+      return true;
+    }
+    watchLive = acquiredLive;
+    watches.push(watchLive);
+    const acquiredGroup = await runtime.watchDoc(groupDoc, groupConversationId, context);
+    if (acquiredGroup === undefined) {
+      await stopWatches();
+      return true;
+    }
+    watchGroup = acquiredGroup;
+    watches.push(watchGroup);
+    const acquiredInbox = await runtime.watchDoc(p.InboxDoc, liveConversationId, context);
+    if (acquiredInbox === undefined) {
+      await stopWatches();
+      return true;
+    }
+    watchInbox = acquiredInbox;
+    watches.push(watchInbox);
+  } catch (error) {
     await stopWatches();
-    return true;
+    throw error;
   }
-  watches.push(watchGroup);
-  const watchInbox = await runtime.watchDoc(p.InboxDoc, liveConversationId, context);
-  if (watchInbox === undefined) {
-    await stopWatches();
-    return true;
-  }
-  watches.push(watchInbox);
   if (
     liveChanged(watchLive.value) ||
     groupChanged(watchGroup.value) ||
@@ -103,10 +117,11 @@ export async function watchReporterChange(
   const observeClosed = (watch: { readonly closed: Promise<unknown> }) => {
     closedWatchers.push(
       watch.closed.then(() => {
-        if (!stoppingWatches) {
-          ended = true;
-          signalWake();
+        if (ignoreClosed) {
+          return true;
         }
+        ended = true;
+        signalWake();
         return true;
       }),
     );
@@ -132,10 +147,9 @@ export async function watchReporterChange(
   const signal = runtime.signal;
   const phaseSignal = context.abortSignal;
   const detach: (() => void)[] = [];
-  for (const candidate of [signal, phaseSignal]) {
-    if (candidate === undefined) {
-      continue;
-    }
+  for (const candidate of [signal, phaseSignal].filter(
+    (value): value is AbortSignal => value !== undefined,
+  )) {
     if (candidate.aborted) {
       ended = true;
       signalWake();

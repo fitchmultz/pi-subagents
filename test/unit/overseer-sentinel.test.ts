@@ -36,6 +36,13 @@ import {
   UNREADABLE_DIFF_MARKER,
 } from "../../src/agent/overseer-diff.ts";
 import {
+  CheckoutWrites,
+  EditPublisher,
+  siblingEdits,
+  type MutationStart,
+  unverifiedMutation,
+} from "../../src/agent/overseer-mutations.ts";
+import {
   checkpointEvidenceLines,
   checkpointKindLabel,
   inspectJudgeCheckpoints,
@@ -3802,6 +3809,65 @@ nodeIt(
       early.checkout.writes,
       earlyWrites + 1,
       "output written before the start receipt must be counted only once",
+    );
+  },
+);
+
+nodeIt(
+  "confirming a background literal redirect prevents a sibling overlap from excluding it",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-confirm-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const signal = new AbortController().signal;
+    const before = await captureSnapshot(repo, [base], signal);
+    const start: MutationStart = {
+      cwd: repo,
+      snapshot: before,
+      started: 1_000,
+      command: "printf 'literal job\\n' > generated.txt",
+    };
+    fs.writeFileSync(path.join(repo, "generated.txt"), "literal job\n");
+    const after = await captureSnapshot(repo, [base], signal, before);
+    const delta = await diffSnapshots(repo, before, after, { excerptLimit: 0, signal });
+    assert.deepEqual(delta.files, ["generated.txt"]);
+    const writes = new CheckoutWrites();
+    const publisher = new EditPublisher();
+    await writes.attribute(delta, after, {
+      start: unverifiedMutation(start),
+      observed: 2_000,
+      signal,
+      publisher,
+      peers: undefined,
+    });
+    assert.equal(
+      writes.shellWindows.get("generated.txt")?.confirmed,
+      false,
+      "an intermediate unverified refresh starts with an unconfirmed shell window",
+    );
+    const peer = new EditPublisher();
+    await peer.record(after, ["generated.txt"], {
+      observed: 2_500,
+      start: { cwd: repo, snapshot: before, started: 1_500 },
+      signal,
+    });
+    peer.publish(base, sibling.id);
+    await writes.confirmLiteralOutputs(start, after, {
+      observed: 3_000,
+      signal,
+      publisher,
+    });
+    assert.equal(writes.shellWindows.get("generated.txt")?.confirmed, true);
+    assert.deepEqual(
+      await siblingEdits(
+        base,
+        [sibling.id],
+        { checkout: writes, snapshot: after, top: repo },
+        signal,
+      ),
+      new Set(),
     );
   },
 );

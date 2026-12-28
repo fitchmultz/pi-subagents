@@ -8,7 +8,11 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { SessionManager, type SessionCompactEvent } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  type SessionBeforeCompactEvent,
+  type SessionCompactEvent,
+} from "@earendil-works/pi-coding-agent";
 import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import {
   allocateCompletionBudgets,
@@ -423,6 +427,25 @@ function compactEvent(willRetry: boolean): SessionCompactEvent {
   };
 }
 
+function beforeCompactEvent(): SessionBeforeCompactEvent {
+  return {
+    type: "session_before_compact",
+    preparation: {
+      firstKeptEntryId: "first",
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      isSplitTurn: false,
+      tokensBefore: 95_000,
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+      settings: { enabled: true, reserveTokens: 64_000, keepRecentTokens: 20_000 },
+    },
+    branchEntries: [],
+    reason: "threshold",
+    willRetry: false,
+    signal: new AbortController().signal,
+  };
+}
+
 nodeTest(
   "a busy parent defers the second wave through agent_end and threshold compaction until settled",
   async (t) => {
@@ -457,6 +480,74 @@ nodeTest(
     await session.waitForIdle();
     assert.equal(sent.mock.callCount(), 2);
     assert.equal(record(sent.mock.calls.at(-1)?.arguments[0].details).id, id);
+  },
+);
+
+nodeTest(
+  "agent_start clears a completed compaction deferral so busy parents receive notices immediately",
+  async (t) => {
+    const reached = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const { session, pi, faux, sessionManager, finish, inspect } = await attached(t, () => {
+      reached.resolve(undefined);
+      return release.promise;
+    });
+    const sent = t.mock.method(pi, "sendMessage", (message: Completion["message"]) => {
+      sessionManager.appendCustomMessageEntry(
+        message.customType,
+        message.content,
+        true,
+        message.details,
+      );
+    });
+    faux.setResponses([fauxAssistantMessage("Busy reply.")]);
+    let busy: Promise<void> | undefined;
+    try {
+      busy = session.prompt("Start a busy turn.");
+      await reached.promise;
+      assert.equal(session.isIdle, false);
+      const first = finish("Completed first during compaction.").launch.id;
+      const second = finish("Completed second during compaction.").launch.id;
+      await session.extensionRunner.emit(beforeCompactEvent());
+      await inspect(first);
+      assert.equal(sent.mock.callCount(), 0);
+      await session.extensionRunner.emit({ type: "agent_start" });
+      await inspect(first);
+      assert.equal(
+        sent.mock.callCount(),
+        0,
+        "agent_start before session_compact must keep active compaction deferred",
+      );
+      await session.extensionRunner.emit(compactEvent(false));
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      await inspect(first);
+      assert.equal(sent.mock.callCount(), 0, "busy flushRecheck still defers delivery");
+      await session.extensionRunner.emit({ type: "agent_start" });
+      await inspect(first);
+      assert.equal(session.isIdle, false);
+      assert.equal(sent.mock.callCount(), 2);
+      const delivered = sent.mock.calls.map(({ arguments: [message] }) =>
+        String(record(message.details).id),
+      );
+      delivered.sort((left, right) => left.localeCompare(right));
+      const expected = [first, second].sort((left, right) => left.localeCompare(right));
+      assert.deepEqual(delivered, expected);
+      for (const call of sent.mock.calls) {
+        const options = call.arguments[1];
+        assert.ok(options);
+        assert.equal(options.triggerTurn, true, "busy delivery steers immediately");
+        assert.equal(options.deliverAs, "steer");
+      }
+    } finally {
+      release.resolve(undefined);
+      await busy;
+    }
+    await session.waitForIdle();
   },
 );
 

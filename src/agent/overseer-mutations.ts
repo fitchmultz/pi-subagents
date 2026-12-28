@@ -417,7 +417,7 @@ interface ShellWindow {
   readonly before: string | undefined;
   readonly lastStarted: number;
   readonly firstObserved: number;
-  readonly confirmed: boolean;
+  confirmed: boolean;
 }
 
 function updatedActivity(previous: ReturnType<typeof readEdits>, next?: Activity) {
@@ -645,8 +645,11 @@ export class CheckoutWrites {
     { observed, signal, publisher }: Pick<Observation, "observed" | "signal" | "publisher">,
   ): Promise<void> {
     const top = snapshot.topLevel;
+    if (top === undefined) {
+      return;
+    }
     const outputs = await outputTargets(start.command, inspection);
-    if (top === undefined || outputs === undefined || outputs.wildcard) {
+    if (outputs === undefined || outputs.wildcard) {
       return;
     }
     const targets = new Map<string, Output>();
@@ -659,19 +662,36 @@ export class CheckoutWrites {
     const confirmed = new Set<string>();
     for (const [file, output] of targets) {
       const window = this.shellWindows.get(file);
-      const tracked =
-        this.ownFiles.has(file) ||
-        (this.shellFiles.has(file) &&
-          (window?.confirmed === true || window?.lastStarted === start.started));
-      if (
-        output.text !== undefined &&
-        tracked &&
-        (await matchesOutput(output, start.snapshot, snapshot, signal))
-      ) {
+      if (await this.confirmLiteralOutput(file, output, window, start, snapshot, signal)) {
         confirmed.add(file);
       }
     }
     await publisher.record(snapshot, [...confirmed], { observed, start, signal });
+  }
+
+  private async confirmLiteralOutput(
+    file: string,
+    output: Output,
+    window: ShellWindow | undefined,
+    start: MutationStart,
+    snapshot: TreeSnapshot,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const tracked =
+      this.ownFiles.has(file) ||
+      (this.shellFiles.has(file) &&
+        (window?.confirmed === true || window?.lastStarted === start.started));
+    if (
+      output.text === undefined ||
+      !tracked ||
+      !(await matchesOutput(output, start.snapshot, snapshot, signal))
+    ) {
+      return false;
+    }
+    if (window !== undefined) {
+      window.confirmed = true;
+    }
+    return true;
   }
 
   private observeShell(file: string, start: MutationStart, observed: number, confirmed: boolean) {

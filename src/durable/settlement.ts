@@ -1,8 +1,13 @@
 import {
+  active,
   answerText,
+  handle,
+  isLatest,
   NAME,
+  requireRun,
   trackCorrection,
   trackSecondary,
+  type Documents,
   type Group,
   type PendingMessage,
   type PendingCorrection,
@@ -12,6 +17,7 @@ import {
 import {
   completed,
   reporterWatchBaseline,
+  type Report,
   secondaryRecords,
   settlement,
   settledCheckpoint,
@@ -24,6 +30,7 @@ import {
 } from "./reporter.ts";
 import type {
   ConversationHandle,
+  DurableContext,
   Json,
   LiveRun,
   Next,
@@ -31,6 +38,7 @@ import type {
   Submission,
   SubmissionDraft,
   SubagentsDurablePrimitives,
+  TaskRuntime,
   Tx,
 } from "./types.ts";
 
@@ -338,6 +346,76 @@ export function isAbortedYield(
 
 export function lateStop(stopping: boolean, run: Run): boolean {
   return !stopping && run.status === "stopping";
+}
+
+function withdrawalIds(run: Run, extraOwned: readonly number[]): Set<number> {
+  return new Set([
+    ...extraOwned,
+    ...(run.submissionId === undefined ? [] : [run.submissionId]),
+    ...(run.secondary ?? []).filter((entry) => !entry.keep).map((entry) => entry.submissionId),
+  ]);
+}
+
+async function withdrawOwnedSubmissions(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  runtime: TaskRuntime<ReporterState>,
+  conversationId: number,
+  ids: ReadonlySet<number>,
+  context: DurableContext,
+): Promise<void> {
+  if (ids.size === 0) {
+    return;
+  }
+  const inbox = await runtime.snapshot(p.InboxDoc, conversationId, context);
+  if (inbox === undefined || !inbox.items.some((item) => ids.has(item.id))) {
+    return;
+  }
+  await runtime.commit(async (tx): Promise<undefined> => {
+    const current = await tx.doc(p.InboxDoc, conversationId);
+    for (let index = current.items.length - 1; index >= 0; index--) {
+      const item = current.items[index];
+      if (item !== undefined && ids.has(item.id)) {
+        current.items.splice(index, 1);
+        tx.settleSubmission(item.id, { status: "unanswered", reason: "aborted" });
+      }
+    }
+    return;
+  }, context);
+}
+
+export async function abortOwnedChild(
+  p: Pick<SubagentsDurablePrimitives, "LiveDoc" | "InboxDoc">,
+  docs: Pick<Documents, "group" | "member">,
+  runtime: TaskRuntime<ReporterState>,
+  input: Pick<Report, "runId" | "conversationId">,
+  context: DurableContext,
+  stopping: boolean,
+  extraOwned: readonly number[] = [],
+): Promise<void> {
+  const child = await handle(runtime, input.conversationId, context);
+  const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+  if (group === undefined) {
+    return;
+  }
+  const run = requireRun(group, input.runId);
+  if (!(stopping ? run.status === "stopping" : active(run) || run.drainingBefore === true)) {
+    return;
+  }
+  if (
+    run.reporterId !== runtime.taskId ||
+    run.conversationId !== child.id ||
+    !isLatest(group, run) ||
+    (await runtime.snapshot(docs.member, child.id, context))?.child?.latestRunId !== run.runId
+  ) {
+    return;
+  }
+  const owned = withdrawalIds(run, extraOwned);
+  const live = (await runtime.snapshot(p.LiveDoc, child.id, context))?.run;
+  if (live !== undefined && [...owned].some((id) => live.inputs.includes(id))) {
+    await child.abort(context);
+    return;
+  }
+  await withdrawOwnedSubmissions(p, runtime, child.id, owned, context);
 }
 
 export type PendingResolution =

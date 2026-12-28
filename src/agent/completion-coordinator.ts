@@ -36,6 +36,7 @@ export class CompletionCoordinator {
   private unconsumedBytes = 0;
   private deferred = false;
   private deferredPhase?: "compaction" | "tree" | undefined;
+  private compactionCompleted = false;
   private flush?: NodeJS.Immediate | undefined;
   private flushRecheck?: NodeJS.Timeout | undefined;
   private treeAbort?: (() => void) | undefined;
@@ -249,6 +250,7 @@ export class CompletionCoordinator {
     this.cancelFlush();
     this.clearTreeWatch();
     this.deferredPhase = kind;
+    this.compactionCompleted = false;
     if (kind !== "tree") {
       return;
     }
@@ -271,11 +273,15 @@ export class CompletionCoordinator {
     if (!consume) {
       // Overflow retries stay deferred inside the same run until settlement or terminal failure.
       this.deferredPhase = "compaction";
+      this.compactionCompleted = false;
       return;
     }
     if (this.binding === undefined) {
       this.clearDeferredPhase();
       return;
+    }
+    if (this.deferredPhase === "compaction") {
+      this.compactionCompleted = true;
     }
     const binding = this.binding;
     // Pi clears compaction state only after all session_compact handlers resolve; keep rechecking
@@ -306,6 +312,14 @@ export class CompletionCoordinator {
     if (this.deferredPhase === "tree") {
       this.endTreeDeferredPhase();
     }
+  }
+  endCompactionIfComplete(): void {
+    if (this.deferredPhase !== "compaction" || !this.compactionCompleted) {
+      return;
+    }
+    this.clearDeferredPhase();
+    this.consumed();
+    this.wake();
   }
   private endTreeDeferredPhase(): void {
     this.clearDeferredPhase();
@@ -340,6 +354,7 @@ export class CompletionCoordinator {
     this.cancelFlush();
     this.clearTreeWatch();
     this.deferredPhase = undefined;
+    this.compactionCompleted = false;
   }
   private cancelFlush(): void {
     if (this.flush !== undefined) {

@@ -229,11 +229,15 @@ function memory(options: SubagentsDurableOptions = {}) {
     readonly valueHolder: { value: unknown };
     started: boolean;
     stopped: boolean;
-    listener?: (call: { kind: "value"; value: unknown }) => void;
+    listener?: (
+      call: { kind: "value"; value: unknown } | { kind: "failed"; error: unknown },
+    ) => Promise<void>;
     readonly closed: Promise<unknown>;
     resolveClosed: (value: unknown) => void;
   };
   const watches = new Map<string, Set<FakeWatch>>();
+  const createdWatches: FakeWatch[] = [];
+  let watchCalls = 0;
   const forks: number[] = [];
   const failures: {
     result?: SignalResult;
@@ -243,6 +247,8 @@ function memory(options: SubagentsDurableOptions = {}) {
     beforeCommit?: () => Promise<void>;
     queueWithoutRun?: boolean;
     continuePlacesInbox?: boolean;
+    watchDoc?: (call: number, kind: string) => void;
+    failWatchStart?: { readonly kind: string; readonly conversationId: number };
   } = {};
   type FakeInboxItem = { id: number; mode: string; onAbort?: string };
   type FakeInboxState = { items: FakeInboxItem[] };
@@ -444,8 +450,13 @@ function memory(options: SubagentsDurableOptions = {}) {
         const value = structuredClone(current);
         watch.valueHolder.value = structuredClone(value);
         queueMicrotask(() => {
-          if (!watch.stopped) {
-            watch.listener?.({ kind: "value", value });
+          const listener = watch.listener;
+          if (!watch.stopped && listener !== undefined) {
+            void listener({ kind: "value", value }).catch((error: unknown) => {
+              queueMicrotask(() => {
+                throw error;
+              });
+            });
           }
         });
       }
@@ -565,6 +576,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     notifyWatchers();
   }
   function watchDoc(token: Doc<object>, id: number) {
+    failures.watchDoc?.(++watchCalls, token.definition.kind);
     const key = `${token.definition.kind}:${id}`;
     const value = structuredClone(docs.get(key) ?? record(token.definition.initial()));
     const valueHolder = { value };
@@ -581,11 +593,16 @@ function memory(options: SubagentsDurableOptions = {}) {
       closed,
       resolveClosed,
     };
+    createdWatches.push(watch);
     const handle = {
       get value() {
         return valueHolder.value;
       },
-      start(listener: (call: { kind: "value"; value: unknown }) => void) {
+      start(
+        listener: (
+          call: { kind: "value"; value: unknown } | { kind: "failed"; error: unknown },
+        ) => Promise<void>,
+      ) {
         watch.started = true;
         watch.listener = listener;
         let set = watches.get(key);
@@ -594,6 +611,23 @@ function memory(options: SubagentsDurableOptions = {}) {
           watches.set(key, set);
         }
         set.add(watch);
+        if (
+          failures.failWatchStart?.kind === token.definition.kind &&
+          failures.failWatchStart.conversationId === id
+        ) {
+          delete failures.failWatchStart;
+          watch.stopped = true;
+          set.delete(watch);
+          void listener({ kind: "failed", error: new Error("watch failed") }).catch(
+            (error: unknown) => {
+              queueMicrotask(() => {
+                throw error;
+              });
+            },
+          );
+          resolveClosed({ kind: "failed" });
+          return;
+        }
         const latest = docs.get(key);
         if (latest !== undefined && JSON.stringify(latest) !== JSON.stringify(valueHolder.value)) {
           notifyWatchers();
@@ -795,7 +829,10 @@ function memory(options: SubagentsDurableOptions = {}) {
           delete failures.beforeCommit;
           await before();
         }
-        task.state = record(await commit(change));
+        const committed = await commit(change);
+        if (committed !== undefined) {
+          task.state = record(committed);
+        }
       },
     };
     await invoke(handler, task, runtime, context);
@@ -891,6 +928,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     live,
     inbox: inboxState,
     tasks,
+    createdWatches,
     admissions,
     submissions,
     settle,
@@ -2430,6 +2468,138 @@ nodeTest("stopping a tracked Intercom follow-up withdraws its queued primary", a
   assert.match(text(h.admissions.at(-1)?.draft.content), /aborted/);
 });
 
+nodeTest(
+  "stopping a run queued behind an unrelated host generation withdraws only its own submissions",
+  async () => {
+    for (const lateStop of [false, true]) {
+      const h = memory();
+      const run = await h.call("delegate", { task: "tracked" }, 1);
+      const child = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      const hostLive = await h.hostAdmit(child, "host live");
+      const hostFollowup = await h.hostAdmit(child, "host follow up");
+      assert.equal(h.submissions.get(hostLive)?.status, "placed");
+      assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
+      assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+      const primary = h.admissions.find(
+        (item) => item.conversationId === child && item.draft.content === "tracked",
+      );
+      assert.ok(primary);
+      assert.equal(h.submissions.get(primary.id)?.status, "queued");
+      assert.equal((await h.runs("stop", numberValue(run.runId), {}, 2)).status, "stopping");
+      if (lateStop) {
+        h.signals.delete(`${reporter}:stop`);
+      }
+      assert.equal(
+        record((await h.step(reporter)).checkpoint).phase,
+        "settled",
+        "watch commits the stopping change before settlement",
+      );
+      const stopped = await h.step(reporter);
+      assert.equal(stopped.status, "terminal");
+      assert.deepEqual(h.aborted, []);
+      assert.equal((await h.runs("inspect", numberValue(run.runId))).status, "aborted");
+      assert.equal(h.submissions.get(primary.id)?.status, "unanswered");
+      assert.equal(record(h.submissions.get(primary.id)).reason, "aborted");
+      assert.equal(
+        h.inbox(child).items.some((item) => item.id === primary.id),
+        false,
+      );
+      assert.equal(h.submissions.get(hostLive)?.status, "placed");
+      assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
+      assert.equal(
+        h.inbox(child).items.some((item) => item.id === hostFollowup),
+        true,
+      );
+      assert.deepEqual(h.doc(h.live, child).run?.inputs, [hostLive]);
+    }
+  },
+);
+
+nodeTest("stopping an answered run leaves a live host follow-up generation untouched", async () => {
+  for (const lateStop of [false, true]) {
+    const h = memory();
+    const run = await h.call("delegate", { task: "tracked" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "tracked",
+    );
+    assert.ok(primary);
+    h.settle(primary.id, "finished");
+    const hostLive = await h.hostAdmit(child, "host follow up");
+    assert.equal(h.submissions.get(hostLive)?.status, "placed");
+    assert.equal((await h.runs("stop", numberValue(run.runId), {}, 2)).status, "stopping");
+    if (lateStop) {
+      h.signals.delete(`${reporter}:stop`);
+    }
+    const stopped = await h.step(reporter);
+    assert.equal(stopped.status, "terminal");
+    const inspected = await h.runs("inspect", numberValue(run.runId));
+    assert.equal(inspected.status, "answered");
+    assert.equal(inspected.text, "finished");
+    assert.deepEqual(h.aborted, []);
+    assert.deepEqual(h.doc(h.live, child).run?.inputs, [hostLive]);
+    assert.equal(h.submissions.get(hostLive)?.status, "placed");
+  }
+});
+
+nodeTest("stopping a run preserves its live kept Intercom generation", async () => {
+  const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+  const abortedBefore = [...h.aborted];
+  const before = await h.runs("inspect", retainedId);
+  assert.ok(
+    records(before.secondary).some(
+      (entry) => entry.keep === true && numberValue(entry.submissionId) === keepTwo.id,
+    ),
+  );
+  assert.equal((await h.runs("stop", retainedId, {}, 60)).status, "stopping");
+  let state = await h.step(retainedReporter);
+  for (let step = 0; state.status !== "terminal" && step < 4; step++) {
+    state = await h.step(retainedReporter);
+  }
+  assert.equal(state.status, "terminal");
+  const result = await h.runs("inspect", retainedId);
+  assert.equal(result.status, "answered");
+  assert.equal(result.text, "first adopted answer");
+  assert.deepEqual(h.aborted, abortedBefore);
+  assert.deepEqual(h.doc(h.live, child).run?.inputs, [keepTwo.id]);
+  assert.equal(h.submissions.get(keepTwo.id)?.status, "placed");
+});
+
+nodeTest("a failed watch setup stops earlier document watches", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.hostAdmit(child, "host live");
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+  h.failures.watchDoc = (call) => {
+    if (call === 2) {
+      throw new Error("watch setup failed");
+    }
+  };
+  await assert.rejects(async () => h.step(reporter), /watch setup failed/);
+  assert.equal(h.createdWatches.length, 1);
+  assert.ok(h.createdWatches.every((watch) => watch.stopped));
+});
+
+nodeTest("a watch that fails and closes still commits the reporter watch change", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.hostAdmit(child, "host live");
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+  h.failures.failWatchStart = { kind: "pi.live", conversationId: child };
+  const state = await h.step(reporter);
+  assert.equal(state.status, "running");
+  assert.equal(record(state.checkpoint).phase, "settled");
+  assert.ok(h.createdWatches.length >= 3);
+  assert.ok(h.createdWatches.every((watch) => watch.stopped));
+});
+
 nodeTest("stop before dispatch, live abort, and answer winning the race", async () => {
   for (const stage of ["pending", "running", "answered"]) {
     const h = memory();
@@ -2456,8 +2626,10 @@ nodeTest("stop before dispatch, live abort, and answer winning the race", async 
       assert.equal(notice.draft.requestId, `fitchmultz.subagents:report:${reporter}`);
       assert.equal(notice.draft.whenBusy, "followUp");
       assert.equal(notice.draft.onAbort, "keep");
-    } else {
+    } else if (stage === "running") {
       assert.deepEqual(h.aborted, [run.conversationId]);
+    } else {
+      assert.deepEqual(h.aborted, []);
     }
     if (stage === "answered") {
       assert.equal(result.text, "finished");
@@ -2812,15 +2984,18 @@ nodeTest(
 nodeTest(
   "a stop accepted between readSignal and settlement never enters a stopping watch baseline",
   async () => {
-    const { h, retainedId, retainedReporter } = await adoptedKeepsAwaitingSecond();
+    const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+    const abortedBefore = [...h.aborted];
     h.failures.beforeCommit = async () => {
       assert.equal((await h.runs("stop", retainedId, {}, 60)).status, "stopping");
     };
     const state = await h.step(retainedReporter);
     assert.equal(state.status, "terminal");
     const result = await h.runs("inspect", retainedId);
-    assert.equal(result.status, "aborted");
-    assert.equal(result.text, "");
+    assert.equal(result.status, "answered");
+    assert.equal(result.text, "first adopted answer");
+    assert.deepEqual(h.aborted, abortedBefore);
+    assert.deepEqual(h.doc(h.live, child).run?.inputs, [keepTwo.id]);
   },
 );
 

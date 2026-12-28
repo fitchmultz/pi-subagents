@@ -229,7 +229,7 @@ export type Next<S> =
 export interface TaskRuntime<S> extends Invocation {
   readonly signal?: AbortSignal;
   commit: (
-    change: (tx: Tx) => Next<S> | Promise<Next<S>>,
+    change: (tx: Tx) => Next<S> | undefined | Promise<Next<S> | undefined>,
     context: DurableContext,
   ) => Promise<void>;
   watchDoc: <T extends object>(

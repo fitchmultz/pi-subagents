@@ -694,6 +694,7 @@ class AgentRuntime {
         this.completion?.beginDeferredPhase("tree", event.signal);
       });
       this.pi.on("agent_start", () => {
+        this.completion?.endCompactionIfComplete();
         this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());

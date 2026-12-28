@@ -45,6 +45,7 @@ import {
 } from "./checkpoint.ts";
 import {
   abandonUnkeptEntries,
+  abortOwnedChild,
   abortedBeforeStop,
   prepareAbandonUnkept,
   settleAbandoned,
@@ -68,7 +69,6 @@ import {
   waitOrWatch,
   watchQueuedPrimary,
 } from "./settlement.ts";
-import { reviewYield } from "./review.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
   Json,
@@ -81,7 +81,6 @@ import type {
   SubmissionDraft,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
-  Review,
   TaskRuntime,
   Tx,
 } from "./types.ts";
@@ -96,7 +95,6 @@ export function tasks(
   agentRuns: string,
   inputDraft: SubagentsDurableOptions["inputDraft"],
   hostLocation: SubagentsDurableOptions["hostLocation"],
-  resolveReview: () => Review | undefined,
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -280,28 +278,6 @@ export function tasks(
     await p.configure(tx, conversationId, change);
     run.readOnly = member.readOnly;
   }
-  async function abortOwnedChild(
-    runtime: TaskRuntime<ReporterState>,
-    input: Report,
-    context: DurableContext,
-    stopping: boolean,
-  ) {
-    const child = await handle(runtime, input.conversationId, context);
-    const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
-    if (group === undefined) {
-      return;
-    }
-    const run = requireRun(group, input.runId);
-    if (
-      (stopping ? run.status === "stopping" : active(run) || run.drainingBefore === true) &&
-      run.reporterId === runtime.taskId &&
-      run.conversationId === child.id &&
-      isLatest(group, run) &&
-      (await runtime.snapshot(docs.member, child.id, context))?.child?.latestRunId === run.runId
-    ) {
-      await child.abort(context);
-    }
-  }
   async function markParkedYield(tx: Tx, run: Run) {
     const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
     if (live?.yield !== undefined) {
@@ -342,7 +318,7 @@ export function tasks(
         return settledNext(checkpoint.submissionId, { abortedYield: true });
       }, context);
     }
-    await abortOwnedChild(runtime, input, context, true);
+    await abortOwnedChild(p, docs, runtime, input, context, true);
     return { stopping, abortedYield };
   }
   async function finish(tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) {
@@ -452,7 +428,9 @@ export function tasks(
             (live?.run?.inputs.includes(storedBefore.submissionId) === true &&
               group?.runs[input.runId]?.status === "stopping")
           ) {
-            await abortOwnedChild(runtime, input, context, true);
+            await abortOwnedChild(p, docs, runtime, input, context, true, [
+              storedBefore.submissionId,
+            ]);
           }
         }
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
@@ -757,7 +735,7 @@ export function tasks(
           if (!progress.stopDetected) {
             return;
           }
-          await abortOwnedChild(runtime, input, context, true);
+          await abortOwnedChild(p, docs, runtime, input, context, true);
           stopping = true;
         }
       },
@@ -808,7 +786,7 @@ export function tasks(
     abort: async ({ input, state }, runtime, context) => {
       const moving = state.checkpoint.phase === "move" && input.placement !== undefined;
       if (!moving) {
-        await abortOwnedChild(runtime, input, context, false);
+        await abortOwnedChild(p, docs, runtime, input, context, false);
       }
       const parent = await handle(runtime, runtime.conversationId, context);
       let deferredCheckpoint: Fence | undefined;
@@ -880,12 +858,7 @@ export function tasks(
     initial: () => ({ phase: "pause" }),
     phases: {
       pause: async ({ input }, runtime, context) => {
-        const prompt =
-          input.prompt ??
-          (await reviewYield(p, docs, runtime, input, resolveReview, context))?.prompt;
-        if (prompt === undefined) {
-          return runtime.commit(() => completed({}), context);
-        }
+        const { prompt } = input;
         const parent = await handle(runtime, input.parentId, context);
         return runtime.commit(async (tx): Promise<Next<ReviewState>> => {
           const run = requireRun(await tx.doc(docs.group, input.parentId), input.runId);

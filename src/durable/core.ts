@@ -98,15 +98,7 @@ export function createSubagentsDurableExtensionWithPrimitives(
     throw new TypeError("host-adapter requires moveLocation or hostLocation");
   }
   const docs = documents(p);
-  const definitions = tasks(
-    p,
-    docs,
-    schema,
-    plan.toolNames.agentRuns,
-    inputDraft,
-    hostLocation,
-    () => options.hostAdapters?.()?.review ?? options.review,
-  );
+  const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, inputDraft, hostLocation);
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),
