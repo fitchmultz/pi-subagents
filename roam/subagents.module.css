@@ -26,11 +26,6 @@
 }
 
 @media (pointer: coarse) {
-  /* Let the touch target extend past the clipped card without changing row height. */
-  .column .card {
-    overflow-clip-margin: var(--semantic-dimension-space-gap-small);
-  }
-
   .open::after {
     content: "";
     position: absolute;
