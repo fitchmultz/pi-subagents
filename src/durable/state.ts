@@ -35,11 +35,12 @@ export type Member = {
   tools: string[];
   modelTools: string[];
 };
+export type PendingMessage = { operationId: number; content: string; keep: boolean };
 export type Group = {
   runs: Record<string, Run>;
   children: Record<string, { name: string; latestRunId: number }>;
   claims: Record<string, string>;
-  pendingMessages: Record<string, { content: string; keep: boolean }[]>;
+  pendingMessages: Record<string, PendingMessage[]>;
   receipts: Record<string, Record<string, string | number | boolean>>;
 };
 export function documents(p: SubagentsDurablePrimitives): Documents {

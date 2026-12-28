@@ -8,6 +8,7 @@ import {
   type Documents,
   type Fence,
   type Member,
+  type PendingMessage,
   type Group,
   type Run,
 } from "./state.ts";
@@ -24,7 +25,10 @@ import type {
 } from "./types.ts";
 
 type Report = { runId: number; conversationId: number; prompt: string; message: boolean };
-type ReporterState = { phase: "dispatch" } | { phase: "settled"; submissionId: number };
+type ReporterState =
+  | { phase: "dispatch" }
+  | { phase: "flush"; submissionId: number }
+  | { phase: "settled"; submissionId: number };
 type Checkpoint = {
   parentId: number;
   runId: number;
@@ -57,6 +61,13 @@ function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | 
 export function background(conversationId: number): TaskOptions {
   return { conversationId, ownership: { kind: "conversation" }, background: true } as const;
 }
+function pending(group: Group, runId: number): PendingMessage[] {
+  return (group.pendingMessages[runId] ?? []).map(({ operationId, content, keep }) => ({
+    operationId,
+    content,
+    keep,
+  }));
+}
 export async function startRun(
   reporter: Tasks["reporter"],
   tx: Tx,
@@ -83,6 +94,12 @@ export async function startRun(
     handled: false,
   };
   if (predecessor !== undefined) {
+    // A tool can see an idle child before its prior reporter has drained the queue.
+    const remaining = pending(group, predecessor.runId);
+    if (remaining.length > 0) {
+      group.pendingMessages[runId] = remaining;
+      delete group.pendingMessages[predecessor.runId];
+    }
     run.predecessor = predecessor.runId;
     predecessor.successor = runId;
     if (!message) {
@@ -119,6 +136,42 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
     }
     return { group, run };
   }
+  function waitForSettlement(submissionId: number): Next<ReporterState> {
+    return {
+      status: "sleeping",
+      checkpoint: { phase: "settled", submissionId },
+      signals: [p.SubmissionSettled.key("settled"), stop.key("stop")],
+    };
+  }
+  async function handoff(tx: Tx, group: Group, run: Run, remaining: PendingMessage[]) {
+    const [first, ...rest] = remaining;
+    delete group.pendingMessages[run.runId];
+    if (first === undefined) {
+      return;
+    }
+    const member = (await tx.doc(docs.member, run.conversationId)).child;
+    if (member?.latestRunId !== run.runId) {
+      throw new Error("Stale child run");
+    }
+    // The previous reporter's ID uniquely identifies a wake without a new tool call.
+    member.latestRunId = run.reporterId;
+    await startRun(
+      reporter,
+      tx,
+      group,
+      member,
+      {
+        conversationId: run.conversationId,
+        anchorId: run.anchorId,
+        prompt: first.content,
+        message: first.keep,
+      },
+      run,
+    );
+    if (rest.length > 0) {
+      group.pendingMessages[member.latestRunId] = rest;
+    }
+  }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
@@ -128,55 +181,74 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
         const child = await handle(runtime, input.conversationId, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
-          const messages = [
-            { content: input.prompt, keep: input.message },
-            ...(group.pendingMessages[input.runId] ?? []),
-          ];
-          const kept = messages.filter((message) => message.keep).map((message) => message.content);
+          const messages = pending(group, input.runId);
           // Stop and dispatch serialize on the group document. No input exists to withdraw yet.
           if (run.status === "stopping") {
-            delete group.pendingMessages[input.runId];
             run.status = "aborted";
-            if (kept.length > 0) {
-              const member = (await tx.doc(docs.member, run.conversationId)).child;
-              if (member?.latestRunId !== run.runId) {
-                throw new Error("Stale child run");
-              }
-              // No tool call starts this wake. The interrupted reporter's own
-              // durable task ID is unique and stable across dispatch replays.
-              member.latestRunId = runtime.taskId;
-              await startRun(
-                reporter,
-                tx,
-                group,
-                member,
-                {
-                  conversationId: run.conversationId,
-                  anchorId: run.anchorId,
-                  prompt: kept.join("\n\n"),
-                  message: true,
-                },
-                run,
-              );
+            if (input.message) {
+              messages.unshift({ operationId: input.runId, content: input.prompt, keep: true });
             }
+            await handoff(
+              tx,
+              group,
+              run,
+              messages.filter((message) => message.keep),
+            );
             return completed({ status: "aborted" });
           }
+          const steers = input.message
+            ? []
+            : messages.filter((message) => !message.keep).map((message) => message.content);
+          const remaining = input.message ? messages : messages.filter((message) => message.keep);
           const submissionId = await child.admit(tx, {
             type: "input",
-            content: messages.map((message) => message.content).join("\n\n"),
+            content: [input.prompt, ...steers].join("\n\n"),
             requestId: `${NAME}:input:${runtime.taskId}`,
             notify: { taskId: runtime.taskId, key: "settled" },
             whenBusy: "steer",
-            onAbort: kept.length > 0 ? "keep" : "withdraw",
+            onAbort: input.message ? "keep" : "withdraw",
           });
           delete group.pendingMessages[input.runId];
           run.submissionId = submissionId;
           run.status = "running";
-          return {
-            status: "sleeping",
-            checkpoint: { phase: "settled", submissionId },
-            signals: [p.SubmissionSettled.key("settled"), stop.key("stop")],
-          };
+          if (remaining.length === 0) {
+            return waitForSettlement(submissionId);
+          }
+          group.pendingMessages[input.runId] = remaining;
+          return { status: "running", checkpoint: { phase: "flush", submissionId } };
+        }, context);
+      },
+      flush: async ({ input, state }, runtime, context) => {
+        const child = await handle(runtime, input.conversationId, context);
+        const { submissionId } = state.checkpoint;
+        return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+          const { group, run } = await current(tx, runtime, input);
+          const queue = group.pendingMessages[input.runId];
+          const message = queue?.[0];
+          if (
+            queue === undefined ||
+            message === undefined ||
+            run.status === "stopping" ||
+            (await tx.doc(p.LiveDoc, run.conversationId)).run === undefined
+          ) {
+            // A stop or a fast answer can win between commits. Settlement transfers
+            // unsent work to a tracked successor rather than waking an idle child.
+            return waitForSettlement(submissionId);
+          }
+          await child.admit(tx, {
+            type: "input",
+            content: message.content,
+            whenBusy: "steer",
+            whenIdle: "reject",
+            onAbort: message.keep ? "keep" : "withdraw",
+            requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,
+          });
+          queue.shift();
+          if (queue.length > 0) {
+            return { status: "running", checkpoint: { phase: "flush", submissionId } };
+          }
+          delete group.pendingMessages[input.runId];
+          return waitForSettlement(submissionId);
         }, context);
       },
       settled: async ({ input, state }, runtime, context) => {
@@ -205,7 +277,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
         }
         const parent = await handle(runtime, runtime.conversationId, context);
         return runtime.commit(async (tx) => {
-          const { run } = await current(tx, runtime, input);
+          const { group, run } = await current(tx, runtime, input);
           const record = await tx.submission(state.checkpoint.submissionId);
           if (record?.type !== "input" || record.conversationId !== run.conversationId) {
             throw new Error("Missing child submission");
@@ -222,6 +294,15 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             onAbort: "keep",
             requestId: `${NAME}:report:${runtime.taskId}`,
           });
+          const remaining = pending(group, input.runId);
+          if (remaining.length > 0) {
+            await handoff(
+              tx,
+              group,
+              run,
+              run.status === "stopping" ? remaining.filter((message) => message.keep) : remaining,
+            );
+          }
           Object.assign(run, result);
           delete run.checkpoint;
           return completed(result);

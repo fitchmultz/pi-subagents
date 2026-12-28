@@ -625,12 +625,66 @@ nodeTest(
     const sent = h.admissions.at(0);
     assert.ok(sent);
     assert.equal(sent.conversationId, child);
-    assert.equal(sent.draft.content, "Intercom from 1: keep one\n\nIntercom from 1: keep two");
+    assert.equal(sent.draft.content, "Intercom from 1: keep one");
     assert.equal(sent.draft.onAbort, "keep");
     assert.equal(sent.draft.notify?.taskId, final.reporterId);
+    await h.step(numberValue(final.reporterId));
+    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep two");
     h.settle(sent.id, "received");
     await h.step(numberValue(final.reporterId));
     assert.equal((await h.runs("inspect", numberValue(final.runId))).text, "received");
+  },
+);
+
+nodeTest(
+  "dispatch and flush use separate transactions and retain only unsent Intercom messages across stop",
+  async () => {
+    for (const stopped of [false, true]) {
+      const h = memory();
+      const first = await h.call("delegate", { task: "primary" }, 1);
+      const reporter = numberValue(first.reporterId);
+      const to = numberValue(first.conversationId);
+      await h.call("intercom", { action: "send", to, message: "first" }, 2);
+      await h.runs("continue", 1, { prompt: "steer" }, 3);
+      await h.call("intercom", { action: "send", to, message: "second" }, 4);
+      const dispatch = await h.step(reporter);
+      assert.equal(record(dispatch.checkpoint).phase, "flush");
+      assert.equal(h.admissions.length, 1);
+      const primary = h.admissions.at(0);
+      assert.ok(primary);
+      assert.equal(primary.draft.content, "primary\n\nsteer");
+      assert.equal(primary.draft.onAbort, "withdraw");
+      const next = await h.step(reporter);
+      assert.equal(record(next.checkpoint).phase, "flush");
+      assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: first");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:send:2");
+      if (stopped) {
+        await h.runs("stop", 1, {}, 5);
+        await h.step(reporter);
+        assert.equal(h.admissions.length, 2);
+        await h.step(reporter);
+        assert.deepEqual(h.aborted, [to]);
+        const old = await h.runs("inspect", 1);
+        assert.equal(old.status, "aborted");
+        const followup = await h.runs("inspect", numberValue(old.successor));
+        await h.step(numberValue(followup.reporterId));
+      } else {
+        const waiting = await h.step(reporter);
+        assert.equal(waiting.status, "sleeping");
+        assert.deepEqual(
+          records(waiting.signals).map((item) => item.key),
+          ["settled", "stop"],
+        );
+        assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:send:4");
+      }
+      assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: second");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      assert.equal(
+        h.admissions.filter((item) => item.draft.content === "Intercom from 1: first").length,
+        1,
+      );
+    }
   },
 );
 
@@ -702,10 +756,10 @@ nodeTest(
       assert.deepEqual(queued, { conversationId: child, runId: 8, status: "queued" });
       assert.deepEqual(await h.call("intercom", pending, 12), queued);
       await h.step(numberValue(wake.reporterId));
-      assert.equal(
-        h.admissions.at(-1)?.draft.content,
-        "Intercom from 1: again\n\nIntercom from 1: queued before dispatch",
-      );
+      assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: again");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      await h.step(numberValue(wake.reporterId));
+      assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: queued before dispatch");
       assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
       const steer = await h.call("intercom", args, 9);
       assert.equal(steer.status, "sent");

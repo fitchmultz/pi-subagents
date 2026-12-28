@@ -353,7 +353,7 @@ async function routeChild(
   }
   if (run.status === "pending") {
     const queue = group.pendingMessages[run.runId];
-    const message = { content, keep: args === undefined };
+    const message = { operationId: taskId, content, keep: args === undefined };
     if (queue === undefined) {
       group.pendingMessages[run.runId] = [message];
     } else {

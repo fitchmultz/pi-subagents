@@ -147,6 +147,7 @@ export type Tool<T = unknown> = AgentTool & {
 };
 export type Phase = { phase: string };
 export type Next<S> =
+  | { status: "running"; checkpoint: S }
   | { status: "terminal"; outcome: { status: "completed"; result: Json } | { status: "aborted" } }
   | { status: "sleeping"; checkpoint: S; signals: SignalKey<unknown>[] };
 export interface TaskRuntime<S> extends Invocation {
