@@ -294,7 +294,7 @@ export const LAST_MESSAGE_PAGE_LIMIT = 16384;
 function optionalEntryId(value: unknown): boolean {
   return value === undefined || (typeof value === "string" && value.length > 0);
 }
-export function isLastMessageQuery(value: unknown): boolean {
+export function isLastMessageQuery(value: unknown): value is LastMessageQuery {
   return (
     isRecord(value) &&
     value.messageId === undefined &&

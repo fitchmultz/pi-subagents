@@ -6,7 +6,14 @@ import { resolveConnectedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
-import { isMessage, type SendOptions, type SendResult, type SessionInfo } from "./types.ts";
+import {
+  isLastMessageQuery,
+  isMessage,
+  type LastMessageResult,
+  type SendOptions,
+  type SendResult,
+  type SessionInfo,
+} from "./types.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, hasErrorCode, isRecord } from "../shared/unknown.ts";
 
@@ -39,6 +46,8 @@ export type RemoteSession = Pick<
   | "lastSeen"
   | "lastIntercomActivity"
   | "lastTurnError"
+  | "parentSessionId"
+  | "lastReader"
 >;
 export type RemoteReply =
   | {
@@ -47,6 +56,7 @@ export type RemoteReply =
       readonly sessions: readonly RemoteSession[];
     }
   | { readonly version: 1; readonly receipt: SendResult }
+  | { readonly version: 1; readonly result: LastMessageResult }
   | {
       readonly version: 1;
       readonly error: string;
@@ -95,6 +105,8 @@ function listed(session: SessionInfo): RemoteSession {
     lastSeen: session.lastSeen,
     lastIntercomActivity: session.lastIntercomActivity,
     lastTurnError: session.lastTurnError,
+    parentSessionId: session.parentSessionId,
+    lastReader: session.lastReader,
   };
 }
 
@@ -104,15 +116,24 @@ function print(reply: RemoteReply): void {
   process.stdout.write(`${JSON.stringify(reply)}\n`);
 }
 
-async function list(request: RemoteRequest): Promise<RemoteReply> {
+async function read(request: RemoteRequest, input: Input): Promise<RemoteReply> {
   const client = await joinBroker({
-    name: `intercom-list@${request.origin}`,
+    name: `intercom-${request.command}@${request.origin}`,
     cwd: process.cwd(),
   });
   if (client === undefined) {
+    if (request.command === "last") {
+      return { version: 1, error: "No Pi session is connected there" };
+    }
     return { version: 1, now: Date.now(), sessions: [] };
   }
   try {
+    if (request.command === "last") {
+      if (!safeLabel(input.to) || !isLastMessageQuery(input.query)) {
+        throw new Error("Expected a target and a last-message query.");
+      }
+      return { version: 1, result: await client.last(input.to, input.query) };
+    }
     if (request.command === "leads") {
       return { version: 1, now: Date.now(), sessions: (await client.projectLeads(true)) ?? [] };
     }
@@ -258,8 +279,9 @@ const commands: ReadonlyMap<
   string,
   (request: RemoteRequest, input: Input) => Promise<RemoteReply>
 > = new Map([
-  ["list", list],
-  ["leads", list],
+  ["list", read],
+  ["leads", read],
+  ["last", read],
   ["send", deliver],
   ["send-exact", deliver],
 ]);

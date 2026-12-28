@@ -1,4 +1,5 @@
 import {
+  arr,
   bool,
   checkValue,
   contribute,
@@ -45,6 +46,7 @@ import { subagentsPlugin } from "./plugin.ts";
 // Roam's Chord builders take short bounds and variadic literals. Its `compile`
 // compiles store expressions; `checkValue` is the schema validator.
 const schema: SchemaPrimitives = {
+  arr,
   bool,
   checkValue,
   lit,

@@ -36,7 +36,7 @@ import type {
   Tx,
 } from "./types.ts";
 
-function toolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
+function toolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
   const text = str({ minLength: 1 });
   const id = int({ minimum: 1 });
   const offset = opt(int({ minimum: 0 }));
@@ -65,6 +65,21 @@ function toolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrimitive
   });
   const intercomSchema = obj({
     action: oneOf(["list", "send", "last", "claim", "status"]),
+    scope: opt(oneOf(["project", "all"])),
+    children: opt(bool()),
+    device: opt(text),
+    exact: opt(bool()),
+    entryId: opt(text),
+    attachments: opt(
+      arr(
+        obj({
+          type: oneOf(["file", "snippet", "context"]),
+          name: text,
+          content: str(),
+          language: opt(text),
+        }),
+      ),
+    ),
     to: opt(union([id, text])),
     message: opt(text),
     workingOn: opt(str()),
@@ -668,13 +683,82 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
 function transport({ hostAdapters, externalTransport }: SubagentsDurableOptions) {
   return hostAdapters?.()?.externalTransport ?? externalTransport;
 }
+function listInput({ device, to, scope, children }: Intercom) {
+  return {
+    ...(device === undefined ? {} : { device }),
+    ...(to === undefined ? {} : { resolveTarget: String(to) }),
+    ...(scope === undefined ? {} : { scope }),
+    ...(children === undefined ? {} : { children }),
+  };
+}
+function lastInput({ device, to, entryId, offset, limit }: Intercom) {
+  if (typeof to !== "string") {
+    throw new Error("External last requires a recipient");
+  }
+  return {
+    to,
+    ...(device === undefined ? {} : { device }),
+    ...(entryId === undefined ? {} : { entryId }),
+    ...(offset === undefined ? {} : { offset }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
 async function external(
   engine: Engine,
   args: Intercom,
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
-  if (args.action !== "send" || typeof args.to !== "string" || args.message === undefined) {
+  const { action } = args;
+  if (action === "send") {
+    return externalSend(engine, args, api, context);
+  }
+  const adapter = transport(engine.options);
+  let result: Json | undefined;
+  switch (action) {
+    case "list":
+      result = await adapter?.list?.(listInput(args), context);
+      break;
+    case "last":
+      result = await adapter?.last?.(lastInput(args), context);
+      break;
+    case "status":
+      result = await adapter?.status?.(context);
+      break;
+    case "claim":
+      result = await adapter?.claim?.({ workingOn: args.workingOn ?? args.message ?? "" }, context);
+      break;
+  }
+  if (result === undefined) {
+    throw new Error(`External ${action} requires a transport supporting ${action}`);
+  }
+  return externalReply(action, result);
+}
+function externalReply(action: string, result: Json) {
+  if (
+    typeof result === "object" &&
+    result !== null &&
+    !Array.isArray(result) &&
+    result.ok === false
+  ) {
+    return { ...reply(result, { action, status: "failed" }), isError: true };
+  }
+  return reply(result, { action });
+}
+function sendOptions({ device, exact, attachments }: Intercom) {
+  return {
+    ...(device === undefined ? {} : { device }),
+    ...(exact === undefined ? {} : { exact }),
+    ...(attachments === undefined ? {} : { attachments }),
+  };
+}
+async function externalSend(
+  engine: Engine,
+  args: Intercom,
+  api: ToolExecutionApi,
+  context: DurableContext,
+) {
+  if (typeof args.to !== "string" || args.message === undefined) {
     throw new Error("External send requires a transport, recipient, and message");
   }
   const receipt = await api.memo("external.receipt", context);
@@ -710,14 +794,24 @@ async function external(
   if (adapter === undefined) {
     throw new Error("External send requires a transport, recipient, and message");
   }
+  if (
+    adapter.sendMessage === undefined &&
+    (args.device !== undefined || args.exact === true || args.attachments !== undefined)
+  ) {
+    throw new Error("External device, exact, and attachment sends require sendMessage support");
+  }
   const intent = {
     operationId: api.taskId,
     conversationId: api.conversationId,
     to: args.to,
     message: args.message,
+    ...sendOptions(args),
   };
   await api.memo("external.intent", intent, context);
-  const result = await adapter.send(intent, context);
+  const result =
+    adapter.sendMessage === undefined
+      ? await adapter.send(intent, context)
+      : await adapter.sendMessage(intent, context);
   return received(await api.memo("external.receipt", result, context));
 }
 async function intercom(
@@ -871,7 +965,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       ...common,
       name: plan.toolNames.intercom,
       description:
-        "List group peers. Send or read last by numeric conversation ID or unique name. Page last in UTF-16 units. Set or clear workingOn with claim.",
+        "List group peers. Send or read last by numeric conversation ID or unique name. Page last in UTF-16 units. Set or clear workingOn with claim. Use external:true for bridge peers, device (alias or all for list), scope, children, exact sends, attachments, and last by entryId.",
       parameters: intercomSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details),
       execute: (args, api, context) => intercom(engine, args, api, context),
