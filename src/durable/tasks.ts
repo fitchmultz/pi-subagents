@@ -560,16 +560,12 @@ export function tasks(
             return stopBeforeDispatch(tx, group, run, input, parent, state.checkpoint.before);
           }
           const usageNow = await readUsage(tx, run.conversationId);
-          const overlapped = await freezePredecessorUsage(
-            p,
-            tx,
-            group.runs[String(run.predecessor)],
-            { usageNow, markOverlapped: true },
-          );
+          const pred = group.runs[String(run.predecessor)];
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
+            await freezePredecessorUsage(p, tx, pred, { usageNow });
             const key = `before:${earlier.operationId}`;
             const submissionId = await child.admit(tx, {
               type: "input",
@@ -589,6 +585,10 @@ export function tasks(
               signals: [p.SubmissionSettled.key(key), stop.key("stop")],
             };
           }
+          const overlapped = await freezePredecessorUsage(p, tx, pred, {
+            usageNow,
+            markOverlapped: true,
+          });
           const usageStart = overlapped ? undefined : usageNow;
           const submissionId = await child.admit(tx, {
             type: "input",

@@ -115,10 +115,15 @@ interface CachedChildJournal {
   entries?: Map<string, SessionUsageRow> | undefined;
 }
 
+interface CachedAdoption {
+  readonly settled: boolean;
+  readonly resolved: string | null;
+}
+
 interface OwnerCache {
   readonly journals: Map<string, CachedChildJournal>;
   readonly rootIds: Map<string, string>;
-  readonly adoptedJournals: Map<string, string | null>;
+  readonly adoptedJournals: Map<string, CachedAdoption>;
 }
 
 const ownerCaches = new Map<string, OwnerCache>();
@@ -181,14 +186,17 @@ function resolveAdoptedJournal(
   id: string,
   dir: string,
   owner: string,
+  settled: boolean,
   ownerCache: OwnerCache,
 ): string | undefined {
   const cached = ownerCache.adoptedJournals.get(dir);
-  if (cached !== undefined) {
-    return cached ?? undefined;
+  if (cached !== undefined && (cached.resolved !== null || cached.settled)) {
+    return cached.resolved ?? undefined;
   }
   const resolved = verifiedAdoptedJournal(base, id, owner)?.sessionFile ?? null;
-  ownerCache.adoptedJournals.set(dir, resolved);
+  if (resolved !== null || settled) {
+    ownerCache.adoptedJournals.set(dir, { settled: settled || resolved !== null, resolved });
+  }
   return resolved ?? undefined;
 }
 
@@ -729,12 +737,13 @@ function collectRunJournals(
     readonly dir: string;
     readonly owner: string;
     readonly hasLaunch: boolean;
+    readonly settled: boolean;
     readonly journalNames: readonly string[];
   },
   ownerCache: OwnerCache,
   acc: ScanAccumulator,
 ): void {
-  const { base, id, dir, owner, hasLaunch, journalNames } = options;
+  const { base, id, dir, owner, hasLaunch, settled, journalNames } = options;
   if (journalNames.length > 0) {
     for (const journalName of journalNames) {
       const journalFile = path.join(dir, journalName);
@@ -746,7 +755,7 @@ function collectRunJournals(
   if (!hasLaunch) {
     return;
   }
-  const adopted = resolveAdoptedJournal(base, id, dir, owner, ownerCache);
+  const adopted = resolveAdoptedJournal(base, id, dir, owner, settled, ownerCache);
   if (adopted !== undefined && !acc.seenJournals.has(adopted)) {
     acc.seenJournals.add(adopted);
     acc.discoveredJournals.push({ rootDir: dir, journalFile: adopted });
@@ -773,6 +782,7 @@ function discoverRunDirectory(
   }
   const hasLaunch = entries.includes("launch.json");
   const hasResult = entries.includes("result.json");
+  const hasSuccessor = entries.includes("successor.json");
   const hasActorLock = entries.includes("actor.lock");
   const journalNames = entries.filter((name) => name.endsWith(".jsonl"));
   if (!hasLaunch && !hasResult && journalNames.length === 0) {
@@ -782,7 +792,7 @@ function discoverRunDirectory(
   if (hasActorLock && !acc.pendingActiveRoots.has(dir)) {
     acc.pendingActiveRoots.set(dir, readActorIdentityAtRoot(dir));
   }
-  if (!hasResult && !entries.includes("successor.json")) {
+  if (!hasResult && !hasSuccessor) {
     const rootDir = resolveUnfinishedRootDir(
       base,
       dir,
@@ -796,7 +806,11 @@ function discoverRunDirectory(
       acc.pendingActiveRoots.set(rootDir, readActorIdentityAtRoot(rootDir));
     }
   }
-  collectRunJournals({ base, id, dir, owner, hasLaunch, journalNames }, ownerCache, acc);
+  collectRunJournals(
+    { base, id, dir, owner, hasLaunch, settled: hasResult || hasSuccessor, journalNames },
+    ownerCache,
+    acc,
+  );
 }
 
 function pruneOwnerCache(ownerCache: OwnerCache, acc: ScanAccumulator): void {
