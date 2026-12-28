@@ -15,6 +15,7 @@ import {
   dead,
   cleanup,
 } from "../support/single-agent-runtime.ts";
+import { killActorLeavingNativeShell } from "../support/actor-death.ts";
 
 const shellFamilyValidator = compile(obj({ pid: int(), descendant: int() }, { open: true }));
 for (const [phase, diagnostics] of [
@@ -53,7 +54,7 @@ nodeTest(
     try {
       run(root, "bash-seed-paused", true);
       const saved = seed(root);
-      process.kill(saved.childPid, "SIGKILL");
+      await killActorLeavingNativeShell(saved.childPid);
       await until(() => dead(saved.childPid), "actual actor SIGKILL completes");
       for (const line of run(root, "cold-actor-stop").split("\n")) {
         if (line.startsWith("Skipped permission-denied")) {

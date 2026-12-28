@@ -10,6 +10,7 @@ import { mock } from "node:test";
 import writeFileAtomic from "write-file-atomic";
 import { registeredSession } from "../support/native-readiness.ts";
 import { killIfPresent } from "../support/cleanup.ts";
+import { killActorLeavingNativeShell } from "../support/actor-death.ts";
 import { loadNativeAI } from "../support/native-host.ts";
 import { loadSDK, runtimeEntry } from "../../src/agent/host.ts";
 import {
@@ -3783,7 +3784,7 @@ try {
       };
       const stopWithStaleClaims = async () => {
         if (phase === "bash-shutdown-stale-exited") {
-          process.kill(actor.pid, "SIGKILL");
+          await killActorLeavingNativeShell(actor.pid);
           await until(
             () =>
               fs.existsSync(path.join(runDir(currentRunId()), `exit-${actor.token}.json`)) &&
