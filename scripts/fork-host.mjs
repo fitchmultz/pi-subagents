@@ -42,6 +42,8 @@ function probeBuildInfo(
   try {
     const result = spawnSync(command, args, {
       encoding: "utf8",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
       env: {
         ...baseEnv,
         PI_CODING_AGENT_DIR: join(probeRoot, "agent"),
@@ -62,15 +64,18 @@ function installedFork() {
   const path = process.env.PATH?.split(delimiter)
     .filter((directory) => resolve(directory) !== localBin)
     .join(delimiter);
-  const parsed = probeBuildInfo("pi", ["--build-info"], { ...process.env, PATH: path });
-  return parsed !== null && parsed.commit !== null ? parsed : null;
+  return probeBuildInfo("pi", ["--build-info"], { ...sanitizedEnv(), PATH: path });
 }
 
 function builtFork(/** @type {string} */ dir) {
   const workspacePackage = join(dir, "packages/coding-agent");
-  const root = realpathSync(
-    existsSync(join(workspacePackage, "package.json")) ? workspacePackage : dir,
-  );
+  const packageDir = existsSync(join(workspacePackage, "package.json")) ? workspacePackage : dir;
+  if (!existsSync(join(packageDir, "package.json"))) {
+    throw new Error(
+      `Not a built pi-coding-agent package: ${dir}. Provide a built Fitch Pi checkout or package directory with --fork-dir or PI_FORK_DIR.`,
+    );
+  }
+  const root = realpathSync(packageDir);
   const index = join(root, "dist/index.js");
   /** @type {unknown} */
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -84,7 +89,13 @@ function builtFork(/** @type {string} */ dir) {
   ) {
     throw new Error(`Not a built pi-coding-agent package: ${root}`);
   }
-  const cli = realpathSync(join(root, manifest.bin.pi));
+  const cliPath = join(root, manifest.bin.pi);
+  if (!existsSync(cliPath)) {
+    throw new Error(
+      `Selected Fitch Pi package is missing its CLI at ${cliPath}. Build the package before selecting it.`,
+    );
+  }
+  const cli = realpathSync(cliPath);
   // Official Pi rejects --build-info; Fitch Pi releases and built checkouts emit JSON build info.
   const buildInfo = probeBuildInfo(process.execPath, [cli, "--build-info"], sanitizedEnv());
   if (buildInfo === null) {
@@ -138,6 +149,7 @@ export function sanitizedEnv() {
     if (
       key.startsWith("PI_SUBAGENT_") ||
       key.startsWith("PI_INTERCOM_") ||
+      key.startsWith("PI_ROAM_") ||
       key.endsWith("_API_KEY") ||
       key === "ANTHROPIC_AUTH_TOKEN" ||
       key === "HF_TOKEN" ||

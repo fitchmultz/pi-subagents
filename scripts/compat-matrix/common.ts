@@ -19,6 +19,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { trySignalChildTree } from "../../src/shared/post-exit-stdio-guard.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 import { resolveFork, sanitizedEnv } from "../fork-host.mjs";
 
@@ -27,16 +28,6 @@ export type CellId = 1 | 2 | 3 | 4 | 5 | 6;
 export const ALL_CELLS: readonly CellId[] = [1, 2, 3, 4, 5, 6];
 
 export const DEFAULT_HOSTS_DIR = "/Volumes/Scratch/pi-subagents-6cell-hosts";
-
-export interface MatrixOptions {
-  readonly cells: readonly CellId[];
-  readonly target: string;
-  readonly pack: boolean;
-  readonly hostsDir: string;
-  readonly forkDir: string | undefined;
-  readonly json: boolean;
-  readonly keepTemp: boolean;
-}
 
 export interface PreparedTarget {
   readonly packageRoot: string;
@@ -400,11 +391,18 @@ export async function runNodeChild(
     readonly timeoutMs?: number | undefined;
     readonly inheritStderr?: boolean | undefined;
   },
-): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> {
+): Promise<{
+  readonly status: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
   const child = spawn(process.execPath, args, {
     cwd: options.cwd,
     env: options.env,
     stdio: ["ignore", "pipe", options.inheritStderr === true ? "inherit" : "pipe"],
+    detached: process.platform !== "win32",
   });
   let stdout = "";
   let stderr = "";
@@ -421,19 +419,40 @@ export async function runNodeChild(
     });
   }
   const timeoutMs = options.timeoutMs ?? 180_000;
+  /** @type {{ timedOut: boolean }} */
+  const timeout = { timedOut: false };
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let killTimer;
   const timer = setTimeout(() => {
-    child.kill("SIGKILL");
+    timeout.timedOut = true;
+    trySignalChildTree(child, "SIGTERM");
+    killTimer = setTimeout(() => {
+      trySignalChildTree(child, "SIGKILL");
+    }, 3000);
   }, timeoutMs);
   try {
     await once(child, "close");
-    return { status: child.exitCode, stdout, stderr };
+    if (timeout.timedOut) {
+      trySignalChildTree(child, "SIGKILL");
+    }
+    return {
+      status: child.exitCode,
+      signal: child.signalCode,
+      timedOut: timeout.timedOut,
+      stdout,
+      stderr,
+    };
   } finally {
     clearTimeout(timer);
+    clearTimeout(killTimer);
   }
 }
 
 export function cleanHostEnv(): NodeJS.ProcessEnv {
   const env = sanitizedEnv();
+  if (process.env.PI_ROAM_FITCH_BRIDGE_DIR !== undefined) {
+    env.PI_ROAM_FITCH_BRIDGE_DIR = process.env.PI_ROAM_FITCH_BRIDGE_DIR;
+  }
   delete env.PI_PACKAGE_DIR;
   delete env.PI_FORK_DIR;
   delete env.PI_CODING_AGENT_DIR;
@@ -717,8 +736,13 @@ export function resolveOfficialDurableHost(hostsDir: string): DurableHostPaths {
     `Official companion host directory not found at ${hostDir}. Provision @earendil-works/pi-durable@1.12.0 there.`,
   );
   const realHostDir = realpathSync(hostDir);
+  const durableRoot = join(realHostDir, "node_modules/@earendil-works/pi-durable");
+  assert.ok(
+    existsSync(durableRoot),
+    `Official Durable package not found at ${durableRoot}. Provision @earendil-works/pi-durable@1.12.0 there.`,
+  );
   return {
-    durableRoot: realpathSync(join(realHostDir, "node_modules/@earendil-works/pi-durable")),
+    durableRoot: realpathSync(durableRoot),
     expectedAncestor: realpathSync(join(realHostDir, "node_modules/@earendil-works")),
   };
 }
@@ -730,9 +754,19 @@ export function resolveOfficialRoamHost(hostsDir: string): RoamHostPaths {
     `Official companion host directory not found at ${hostDir}. Provision @earendil-works/pi-roam@1.12.0 there.`,
   );
   const realHostDir = realpathSync(hostDir);
+  const roamRootPath = join(realHostDir, "node_modules/@earendil-works/pi-roam");
+  assert.ok(
+    existsSync(roamRootPath),
+    `Official Roam package not found at ${roamRootPath}. Provision @earendil-works/pi-roam@1.12.0 there.`,
+  );
+  const roamCli = join(realHostDir, "node_modules/.bin/pi-roam");
+  assert.ok(
+    existsSync(roamCli),
+    `Official Roam CLI not found at ${roamCli}. Provision @earendil-works/pi-roam@1.12.0 there.`,
+  );
   return {
-    roamRoot: realpathSync(join(realHostDir, "node_modules/@earendil-works/pi-roam")),
-    roamCli: join(realHostDir, "node_modules/.bin/pi-roam"),
+    roamRoot: realpathSync(roamRootPath),
+    roamCli,
     expectedAncestor: realpathSync(join(realHostDir, "node_modules/@earendil-works")),
   };
 }
@@ -744,8 +778,13 @@ export function resolveFitchDurableHost(hostsDir: string): DurableHostPaths {
     `Fitch fork companion host directory not found at ${forkDir}. Provision a fresh built pi-fork copy there.`,
   );
   const realForkDir = realpathSync(forkDir);
+  const durableRoot = join(realForkDir, "packages/durable");
+  assert.ok(
+    existsSync(durableRoot),
+    `Fitch Durable package not found at ${durableRoot}. Provision a fresh built pi-fork copy at ${forkDir}.`,
+  );
   return {
-    durableRoot: realpathSync(join(realForkDir, "packages/durable")),
+    durableRoot: realpathSync(durableRoot),
     expectedAncestor: realForkDir,
   };
 }
@@ -757,9 +796,17 @@ export function resolveFitchRoamHost(hostsDir: string): RoamHostPaths {
     `Fitch fork companion host directory not found at ${forkDir}. Provision a fresh built pi-fork copy there.`,
   );
   const realForkDir = realpathSync(forkDir);
-  const roamRoot = realpathSync(join(realForkDir, "apps/roam"));
+  const roamRootPath = join(realForkDir, "apps/roam");
+  assert.ok(
+    existsSync(roamRootPath),
+    `Fitch Roam package not found at ${roamRootPath}. Provision a fresh built pi-fork copy at ${forkDir}.`,
+  );
+  const roamRoot = realpathSync(roamRootPath);
   const roamCli = join(roamRoot, "dist/pi-roam.js");
-  assert.ok(existsSync(roamCli), `Fitch Roam CLI not built at ${roamCli}`);
+  assert.ok(
+    existsSync(roamCli),
+    `Fitch Roam CLI not built at ${roamCli}. Build the pi-fork Roam app.`,
+  );
   return {
     roamRoot,
     roamCli: realpathSync(roamCli),
@@ -791,20 +838,6 @@ export async function runCheck(
     });
     throw error;
   }
-}
-
-export function parseToolOutputJson(result: unknown, label: string): Record<string, unknown> {
-  const record = assertRecord(result, label);
-  const details = record.details;
-  if (isRecord(details)) {
-    return details;
-  }
-  const output = record.output ?? record.content;
-  const blocks = assertArray(output, `${label}.output`);
-  const first = assertRecord(blocks[0], `${label}.output[0]`);
-  const text = assertString(first.text, `${label}.output[0].text`);
-  const parsed: unknown = JSON.parse(text);
-  return assertRecord(parsed, `${label} parsed JSON`);
 }
 
 export function writeReportFile(filePath: string | undefined, report: CellReport): void {

@@ -106,7 +106,7 @@ function buildCellInvocation(cell, cfg) {
     const forkHook = pathToFileURL(join(REPO_ROOT, "scripts/fork-host-hook.mjs")).href;
     return {
       label: "Fitch Pi 1.12.0 (base)",
-      args: [`--import=${forkHook}`, join(REPO_ROOT, "scripts/compat-matrix/cell-coding-agent.ts")],
+      args: [join(REPO_ROOT, "scripts/compat-matrix/cell-coding-agent.ts")],
       env: {
         ...baseEnv,
         COMPAT_HOST_ROOT: fitch.baseRoot,
@@ -158,29 +158,46 @@ function buildCellInvocation(cell, cfg) {
 }
 
 /**
+ * @param {{ status: number | null, signal: NodeJS.Signals | null, timedOut: boolean, stdout: string, stderr: string }} childResult
+ */
+function describeChildResult(childResult) {
+  if (childResult.timedOut) {
+    return `timed out (signal ${String(childResult.signal)})`;
+  }
+  if (childResult.signal !== null) {
+    return `was terminated by signal ${childResult.signal}`;
+  }
+  return `exited with status ${String(childResult.status)}`;
+}
+
+/**
  * @param {import("./compat-matrix/common.ts").CellId} cell
  * @param {string} label
  * @param {string} reportFile
  * @param {number} durationMs
- * @param {{ status: number | null, stdout: string, stderr: string }} childResult
+ * @param {{ status: number | null, signal: NodeJS.Signals | null, timedOut: boolean, stdout: string, stderr: string }} childResult
+ * @returns {{ report: Record<string, unknown>, writtenByCell: boolean }}
  */
 function readCellReport(cell, label, reportFile, durationMs, childResult) {
   if (existsSync(reportFile)) {
     /** @type {unknown} */
     const parsed = JSON.parse(readFileSync(reportFile, "utf8"));
     if (isRecord(parsed) && typeof parsed.passed === "boolean") {
-      return parsed;
+      return { report: parsed, writtenByCell: true };
     }
   }
   return {
-    cell,
-    label,
-    passed: false,
-    durationMs,
-    graph: {},
-    checks: [],
-    error:
-      `Cell ${cell} exited with status ${String(childResult.status)}\n${childResult.stdout}\n${childResult.stderr}`.trim(),
+    report: {
+      cell,
+      label,
+      passed: false,
+      durationMs,
+      graph: {},
+      checks: [],
+      error:
+        `Cell ${cell} ${describeChildResult(childResult)}\n${childResult.stdout}\n${childResult.stderr}`.trim(),
+    },
+    writtenByCell: false,
   };
 }
 
@@ -209,13 +226,79 @@ function printHumanReport(report) {
 
 let emittedJson = false;
 
+/** @param {{ cells?: string | undefined }} values */
+function selectCells(values) {
+  try {
+    return parseCellsArg(values.cells);
+  } catch (error) {
+    throw new CliError(errorMessage(error), { cause: error });
+  }
+}
+
+/**
+ * @param {import("./compat-matrix/common.ts").CellId} cell
+ * @param {Record<string, unknown>} report
+ * @param {{ status: number | null, signal: NodeJS.Signals | null, timedOut: boolean, stdout: string, stderr: string }} childRes
+ * @param {boolean} writtenByCell
+ */
+function applyChildOutcome(cell, report, childRes, writtenByCell) {
+  if (writtenByCell && (childRes.timedOut || childRes.signal !== null)) {
+    const diagnostic = `Cell ${cell} ${describeChildResult(childRes)}`;
+    if (report.passed === true) {
+      report.passed = false;
+      report.error = `${diagnostic} despite passed report`;
+    } else if (typeof report.error === "string" && report.error !== "") {
+      report.error = `${report.error}\n${diagnostic}`;
+    } else {
+      report.error = diagnostic;
+    }
+  } else if (childRes.status !== 0 && report.passed === true) {
+    report.passed = false;
+    report.error = `Cell ${cell} exited with status ${String(childRes.status)} despite passed report`;
+  }
+}
+
+/**
+ * @param {string | undefined} reportsDir
+ * @param {string | undefined} cleanupDir
+ * @param {boolean | undefined} keepTemp
+ * @param {boolean | undefined} jsonOutput
+ */
+function cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput) {
+  if (keepTemp === true) {
+    const kept = [
+      ...(reportsDir === undefined
+        ? []
+        : [`[verify-6cell-matrix] kept reports directory ${reportsDir}`]),
+      ...(cleanupDir === undefined
+        ? []
+        : [`[verify-6cell-matrix] kept target directory ${cleanupDir}`]),
+    ];
+    for (const line of kept) {
+      if (jsonOutput === true) {
+        console.error(line);
+      } else {
+        console.log(line);
+      }
+    }
+    return;
+  }
+  try {
+    if (reportsDir !== undefined) {
+      removeTempDir(reportsDir);
+    }
+  } finally {
+    removeTempDir(cleanupDir);
+  }
+}
+
 async function main() {
   const { values } = parseCli(process.argv.slice(2));
   if (values.help) {
     usage();
     process.exit(0);
   }
-  const cells = parseCellsArg(values.cells);
+  const cells = selectCells(values);
   const targetInput = values.target ?? REPO_ROOT;
   const hostsDir = resolve(values["hosts-dir"] ?? DEFAULT_HOSTS_DIR);
   const keepTemp = values["keep-temp"];
@@ -226,17 +309,11 @@ async function main() {
   let reportsDir;
   let cleanedUp = false;
   const cleanupFixtures = () => {
-    if (cleanedUp || keepTemp) {
+    if (cleanedUp) {
       return;
     }
     cleanedUp = true;
-    try {
-      if (reportsDir !== undefined) {
-        removeTempDir(reportsDir);
-      }
-    } finally {
-      removeTempDir(prepared.cleanupDir);
-    }
+    cleanupMatrixFixtures(reportsDir, prepared.cleanupDir, keepTemp, jsonOutput);
   };
   /** @type {Record<string, unknown>[]} */
   const results = [];
@@ -283,17 +360,14 @@ async function main() {
         timeoutMs: 240_000,
         inheritStderr: false,
       });
-      const report = readCellReport(
+      const { report, writtenByCell } = readCellReport(
         cell,
         invocation.label,
         reportFile,
         Date.now() - startedAt,
         childRes,
       );
-      if (childRes.status !== 0 && report.passed === true) {
-        report.passed = false;
-        report.error = `Non-zero exit ${String(childRes.status)} despite passed report`;
-      }
+      applyChildOutcome(cell, report, childRes, writtenByCell);
       results.push(report);
       if (!jsonOutput) {
         printHumanReport(report);
@@ -333,7 +407,7 @@ async function main() {
 main().catch((/** @type {unknown} */ error) => {
   if (process.argv.includes("--json") && !emittedJson) {
     emittedJson = true;
-    console.log(JSON.stringify({ ok: false, error: errorMessage(error) }, null, 2));
+    console.log(JSON.stringify({ passed: false, cells: [], error: errorMessage(error) }, null, 2));
   } else {
     console.error(`[verify-6cell-matrix] ${errorMessage(error)}`);
   }

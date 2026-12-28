@@ -32,7 +32,7 @@ Use these checks together to cover the matrix:
 - `npm run test:unit`: runs the unit suite against the lockfile's official Pi packages, including coding-agent compatibility and Durable/Roam engine contract tests.
 - `npm run test:fork`: runs the unit suite against the installed Fitch Pi build (`pi --build-info`, or `--fork-dir <path>` / `PI_FORK_DIR`) without mutating `node_modules`.
 - `npm run smoke:package`: packs and installs the package without development dependencies, verifies the manifest and `./intercom-client` declarations, checks host SDK identity, and executes a native child session with an isolated broker.
-- `node scripts/verify-6cell-matrix.mjs` (once merged from the 6-cell harness): runs end-to-end verification across all six real host and companion cells against a checkout or packed tarball (`--cells 1,2,3,4,5,6`, `--target <path>`, `--pack`, `--hosts-dir <path>`, `--fork-dir <path>`, `--json`, and `--keep-temp`).
+- `node scripts/verify-6cell-matrix.mjs`: runs end-to-end verification across all six real host and companion cells against a checkout or packed tarball (`--cells 1,2,3,4,5,6`, `--target <path>`, `--pack`, `--hosts-dir <path>`, `--fork-dir <path>`, `--json`, and `--keep-temp`).
 
 ## Replay Overseer reviews
 

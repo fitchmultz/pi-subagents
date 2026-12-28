@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -12,7 +12,34 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.exit(0);
 }
 const phaseArgs = process.argv.slice(2);
-assert.ok(phaseArgs.length === 0 || phaseArgs[0] === "--phase", "Expected --phase; use --help");
+if (phaseArgs.length > 0) {
+  assert.equal(phaseArgs[0], "--phase", "Expected --phase base|integration; use --help");
+  const phase = phaseArgs[1];
+  assert.ok(
+    phase === "base" || phase === "integration",
+    `Invalid --phase "${phase ?? ""}"; expected base or integration`,
+  );
+  if (phaseArgs.length > 2) {
+    assert.equal(
+      phaseArgs[2],
+      "--shard",
+      "Expected --phase base|integration [--shard i/N]; use --help",
+    );
+    assert.equal(phaseArgs.length, 4, "Unexpected arguments; use --help");
+    assert.equal(phase, "integration", "--shard requires --phase integration");
+    const shard = phaseArgs[3] ?? "";
+    assert.match(shard, /^[1-9]\d*\/[1-9]\d*$/, "Expected --shard i/N with positive integers");
+    const [index, total] = shard.split("/").map(Number);
+    assert.ok(
+      index !== undefined && total !== undefined && index <= total,
+      "Expected --shard i/N with 1 <= i <= N",
+    );
+    const count = readdirSync(new URL("../test/integration/", import.meta.url)).filter((name) =>
+      name.endsWith(".test.ts"),
+    ).length;
+    assert.ok(total <= count, `Expected --shard i/n with n <= ${count} integration test files`);
+  }
+}
 await import("./compat-host.mjs");
 const run = (
   /** @type {string} */ command,

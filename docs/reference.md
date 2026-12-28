@@ -525,9 +525,11 @@ can still reopen the native journal; journals and image blobs are untouched.
 
 Use `list`, `claim`, `send`, `last`, and `status` for normal coordination and
 diagnosis. `list` rows
-include Git repo/branch context when in a repository, optional `working_on`
-claims (set or cleared via `claim` without waking peers), and `worker_started` /
-`last_turn_error` health tags locally and across devices. Unpinned `last` reads
+include name, target, cwd, model and status, Git repo/branch context when in a
+repository, optional `working_on` claims with claim age (set or cleared via
+`claim` without waking peers), duplicate-name `target:<target>` tags,
+`last_intercom_activity` and `last_seen` health ages, and `last_turn_error`
+when the latest assistant turn failed, locally and across devices. Unpinned `last` reads
 warn when a newer assistant turn failed after or
 without a completed response. See [local messaging](intercom.md)
 for topology, target resolution, native replay, and delivery distinctions.

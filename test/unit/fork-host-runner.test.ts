@@ -188,6 +188,8 @@ for (const key of [
   "PI_MANAGED_PROTOCOL",
   "PI_MANAGED_INVOCATION",
   "PI_MANAGED_WORKER",
+  "PI_ROAM_TOKEN",
+  "PI_ROAM_HOST",
 ]) {
   assert.equal(process.env[key], undefined, key + " must be stripped");
 }
@@ -210,8 +212,27 @@ assert.equal(process.env.PI_MANAGED_INSTALL_ROOT, "/opt/fitch-pi");
       PI_MANAGED_PROTOCOL: "1",
       PI_MANAGED_INVOCATION: "inv-1",
       PI_MANAGED_WORKER: "w-1",
+      PI_ROAM_TOKEN: "secret",
+      PI_ROAM_HOST: "roam.local",
       PI_MANAGED_INSTALL_ROOT: "/opt/fitch-pi",
     },
   });
   assert.equal(officialClean.status, 0, officialClean.stdout + officialClean.stderr);
+});
+
+nodeIt("rejects explicit unit globs that match no files", () => {
+  const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
+  const pattern = "test/unit/does-not-exist-*.test.ts";
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, [runner, "unit", pattern], {
+    cwd: fileURLToPath(new URL("../../", import.meta.url)),
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /No unit test files matched: test\/unit\/does-not-exist-\*\.test\.ts/,
+  );
 });

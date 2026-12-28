@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import process from "node:process";
 import { runLiveSmoke } from "./real-pi-live.mjs";
 import { SmokeProcesses } from "./real-pi-processes.mjs";
 import assert from "node:assert/strict";
 import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
+import { isolatedSmokeEnv } from "./smoke-env.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-const TEMP_PARENT = process.env.PI_REAL_SMOKE_TEST_ROOT ?? "/tmp";
+const TEMP_PARENT =
+  process.env.PI_REAL_SMOKE_TEST_ROOT ??
+  (process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp");
 
 function usage() {
   console.log(
@@ -73,27 +77,6 @@ function parseArgs(/** @type {string[]} */ argv) {
     throw new Error(`Unknown option: ${arg}`);
   }
   return options;
-}
-
-function isolatedEnv(/** @type {string} */ root, /** @type {string} */ agentDir) {
-  const home = join(root, "home");
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_INTERCOM_")) {
-      delete env[key];
-    }
-  }
-  return {
-    ...env,
-    HOME: home,
-    USERPROFILE: home,
-    XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_CACHE_HOME: join(home, ".cache"),
-    PI_CODING_AGENT_DIR: agentDir,
-    PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
-    PI_OFFLINE: "1",
-    PATH: process.env.PATH ?? "",
-  };
 }
 
 /**
@@ -202,7 +185,12 @@ async function main() {
   const root = mkdtempSync(join(TEMP_PARENT, "pi-subagents-real-pi-smoke-"));
   const agentDir = join(root, "pi-agent");
   const projectRoot = createProject(root);
-  const env = isolatedEnv(root, agentDir);
+  const env = isolatedSmokeEnv({
+    home: join(root, "home"),
+    agentDir,
+    runtimeDir: join(root, "ic"),
+    path: process.env.PATH ?? "",
+  });
   const cancellation = new AbortController();
   const cancel = (/** @type {NodeJS.Signals} */ signal) =>
     cancellation.abort(new Error(`Cancelled by ${signal}`));

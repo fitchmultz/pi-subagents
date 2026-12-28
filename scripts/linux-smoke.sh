@@ -85,9 +85,32 @@ uname -sm
 git init --quiet
 npm ci
 node .github/scripts/install-linux-linters.mjs
-export PI_PACKAGE_DIR="$PWD/../native-pi/packages/coding-agent"
-ln -sf "$PI_PACKAGE_DIR/dist/bundle/cli.js" node_modules/.bin/pi
+archive="$PWD/../native-pi"
+agent_root="$archive/packages/coding-agent"
+test -f "$agent_root/package.json"
+test -f "$agent_root/dist/index.js"
+for package_dir in "$archive"/packages/*; do
+  test -f "$package_dir/package.json" || continue
+  package_name=$(node -p "JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")).name" "$package_dir/package.json")
+  case "$package_name" in
+    @earendil-works/pi-*)
+      rm -rf "node_modules/$package_name"
+      mkdir -p "node_modules/$(dirname "$package_name")"
+      ln -s "$(realpath "$package_dir")" "node_modules/$package_name"
+      ;;
+  esac
+done
+agent_root=$(realpath "$agent_root")
+host_cli="$agent_root/$(node -p "JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")).bin.pi" "$agent_root/package.json")"
+unset PI_PACKAGE_DIR
+export PI_COMPAT_HOST=fork
+export PI_COMPAT_EXPECTED_PACKAGE_DIR="$agent_root"
+export PI_COMPAT_EXPECTED_VERSION="$(node -p "JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")).version" "$agent_root/package.json")"
+export PI_HOST_INDEX="$agent_root/dist/index.js"
+export PI_HOST_CLI="$host_cli"
+ln -sf "$host_cli" node_modules/.bin/pi
 export PATH="$PWD/node_modules/.bin:$PATH"
+node scripts/compat-host.mjs
 pi --version
 exec npm run ci
 '\''

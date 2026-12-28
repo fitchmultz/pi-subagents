@@ -28,7 +28,14 @@ import {
   type RoamOverseerHost,
   runRoamOverseerCheckpointRestartCheck,
 } from "./roam-overseer-check.ts";
-import { allConversationEntries, findToolResults } from "./durable-helpers.ts";
+import {
+  allConversationEntries,
+  findToolResults,
+  lastNonSystemMessage,
+  latestUserText,
+  messageText,
+  waitForHarnessQuiet,
+} from "./durable-helpers.ts";
 
 const TOOL_DELEGATE = "fitchmultz__subagents__tools__delegate";
 const TOOL_RUNS = "fitchmultz__subagents__tools__agent_runs";
@@ -36,46 +43,6 @@ const TOOL_INTERCOM = "fitchmultz__subagents__tools__intercom";
 
 interface RoamHost extends RoamOverseerHost {
   readonly rootConversationKey: string;
-}
-
-function messageText(message: unknown): string {
-  if (!isRecord(message)) {
-    return "";
-  }
-  const content = message.content;
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return "";
-  }
-  return content
-    .map((part) => (isRecord(part) && typeof part.text === "string" ? part.text : ""))
-    .join("\n");
-}
-
-function latestUserText(requestContext: Record<string, unknown>): string {
-  const msgs = assertArray(requestContext.messages, "requestContext.messages");
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (isRecord(msg) && msg.role === "user") {
-      return messageText(msg);
-    }
-  }
-  return "";
-}
-
-function lastNonSystemMessage(
-  requestContext: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const msgs = assertArray(requestContext.messages, "requestContext.messages");
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (isRecord(msg) && msg.role !== "system") {
-      return msg;
-    }
-  }
-  return undefined;
 }
 
 function requestToolNames(requestContext: Record<string, unknown>): readonly string[] {
@@ -457,23 +424,6 @@ function buildRoamResponder(
   };
 }
 
-async function waitForDurableQuiet(
-  host: RoamHost,
-  durable: unknown,
-  description: string,
-): Promise<void> {
-  await callAsyncMethod(durable, "waitForIdle", host.backgroundContext);
-  await pollUntil(
-    () => {
-      const wake = assertRecord(callMethod(durable, "wake"), "durable.wake()");
-      return wake.active === false;
-    },
-    description,
-    20_000,
-  );
-  await callAsyncMethod(durable, "waitForIdle", host.backgroundContext);
-}
-
 function readLocationEntry(
   openHarness: unknown,
   conversationKey: string,
@@ -619,7 +569,7 @@ async function runRoamOrderScenario(options: {
         // report. Let the responder observe this one before starting the script.
         const openHarness1 = await callAsyncMethod(harness, "harness", host.backgroundContext);
         const durable1 = assertRecord(openHarness1, "openHarness1").durable;
-        await waitForDurableQuiet(host, durable1, "roam initial child & report quiet");
+        await waitForHarnessQuiet(host, durable1, "roam initial child & report quiet");
         const initialRoot = await callAsyncMethod(durable1, "root", host.backgroundContext);
         const firstEntries = await allConversationEntries(host, initialRoot);
         const report = firstEntries.find((entry) => entry.kind === "fitchmultz.subagents.report");
@@ -673,7 +623,7 @@ async function runRoamOrderScenario(options: {
           `built-in pi__agent_to_agent__messages__* tools missing in ${orderLabel}: ${coexistText}`,
         );
 
-        await waitForDurableQuiet(host, durable1, "nested delegation and report");
+        await waitForHarnessQuiet(host, durable1, "nested delegation and report");
 
         // Verify inherited Roam location: task-owned child inherits parent's live machine/folder
         // without creating a separate ConversationSettings row, AND proved real execution in rootLoc.folder
@@ -798,7 +748,7 @@ async function runRoamOrderScenario(options: {
         installResponder(true);
         const openHarness2 = await callAsyncMethod(harness, "harness", host.backgroundContext);
         const durable2 = assertRecord(openHarness2, "openHarness2").durable;
-        await waitForDurableQuiet(host, durable2, "roam post-restart in-flight child quiet");
+        await waitForHarnessQuiet(host, durable2, "roam post-restart in-flight child quiet");
         await pollUntil(
           async () => state.inFlightCompletionCount >= 1,
           "in-flight child completion after restart",

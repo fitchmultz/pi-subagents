@@ -81,6 +81,7 @@ jobs:
           name: static-candidate
           path: ${{ runner.temp }}/*.tgz
           if-no-files-found: error
+          overwrite: true
 
   resolve:
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
@@ -116,6 +117,7 @@ jobs:
           name: prepared-editor
           path: ${{ runner.temp }}/editor.tgz
           if-no-files-found: error
+          overwrite: true
 
   fork:
     if: inputs.fork-artifact == ''
@@ -168,6 +170,7 @@ jobs:
           name: fork-${{ matrix.os }}
           path: ${{ runner.temp }}/fork-package
           if-no-files-found: error
+          overwrite: true
 
   qualification:
     needs: [static, resolve, editor, fork]

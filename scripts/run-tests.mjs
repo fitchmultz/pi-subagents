@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { globSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -96,6 +96,34 @@ function testFiles(/** @type {string} */ dir, /** @type {string[]} */ files) {
     .map((name) => join(dir, name));
 }
 
+function expandUnitFiles(/** @type {string[]} */ patterns) {
+  /** @type {string[]} */
+  const files = [];
+  const seen = new Set();
+  for (const pattern of patterns) {
+    const matches = globSync(resolve(pattern))
+      .filter((file) => {
+        try {
+          return statSync(file).isFile();
+        } catch {
+          return false;
+        }
+      })
+      .sort();
+    if (matches.length === 0) {
+      console.error(`No unit test files matched: ${pattern}`);
+      process.exit(1);
+    }
+    for (const file of matches) {
+      if (!seen.has(file)) {
+        seen.add(file);
+        files.push(file);
+      }
+    }
+  }
+  return files;
+}
+
 // Approximate relative costs. Discovery, not this list, determines suite membership.
 const priorities = new Map([
   ["overseer-sentinel", 190],
@@ -157,7 +185,10 @@ async function runSuite(args, hostEnv, timeoutMs) {
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
   const tempRoot = mkdtempSync(
-    join(process.platform === "android" ? tmpdir() : "/tmp", "pi-subagents-"),
+    join(
+      process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp",
+      "pi-subagents-",
+    ),
   );
   env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
   env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
@@ -259,15 +290,20 @@ if (useFork && mode !== "unit") {
 const timeout = values["timeout-ms"];
 const timeoutMs =
   timeout === undefined ? initialTimeout() : parsePositiveInteger(timeout, "--timeout-ms");
+const explicitUnitFiles = mode === "unit" && files.length > 0 ? expandUnitFiles(files) : undefined;
 const hostEnv = useFork ? forkTestEnv(values["fork-dir"]) : {};
 const runner = join(import.meta.dirname, "run-suite.mjs");
-// Explicit unit selections keep Node's CLI glob expansion and missing-file diagnostics.
-const unitRunner = files.length > 0 ? ["--test"] : [runner, "unit"];
 const unit = () =>
-  runNodeTest("unit tests", [...unitRunner, ...testFiles("test/unit", files).sort(longestFirst)], {
-    timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.unit,
-    hostEnv,
-  });
+  runNodeTest(
+    "unit tests",
+    explicitUnitFiles === undefined
+      ? [runner, "unit", ...testFiles("test/unit", []).sort(longestFirst)]
+      : ["--test", ...explicitUnitFiles.sort(longestFirst)],
+    {
+      timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.unit,
+      hostEnv,
+    },
+  );
 const integration = () =>
   runNodeTest(
     "integration tests",
