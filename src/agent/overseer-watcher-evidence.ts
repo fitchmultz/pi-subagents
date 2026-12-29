@@ -25,39 +25,51 @@ type WatcherSession = Pick<
   Partial<Pick<ExtensionContext["sessionManager"], "getHeader">>;
 
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
-const PARENT_SESSION_ID = /_([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl$/iu;
+const PARENT_SESSION_ID = /_([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl$/u;
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
-// Allow leading env assignments with simple variable expansion (e.g. GH_CONFIG_DIR="$HOME/..."),
-// rejecting command substitutions because `(` and backticks are excluded.
-const SAFE_ENV_PREFIX =
-  /(^|&&|;)([ \t]*)(?:[A-Za-z_][A-Za-z0-9_]*\+?=(?:"[A-Za-z0-9_./:@%+=,*?${}-]*"|'[^'\n\r\0]*'|[A-Za-z0-9_./:@%+=,*?${}-]+)[ \t]+)+/gu;
+// Allow leading env assignments only for safe read-only config vars with plain chars or
+// simple `$VAR` / `${VAR}` reads (no `+=`, `:=`, command substitution, or arbitrary vars).
+const SAFE_WATCHER_ENV_NAME =
+  "(?:GH_CONFIG_DIR|GH_HOST|WATCH_PR_CONFIG|NO_COLOR|CI|TZ|LC_ALL|LANG)";
+const SAFE_WATCHER_ENV_VALUE =
+  "(?:\"(?:[A-Za-z0-9_./:@%+=,*?-]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})*\"|'[^'\\n\\r\\0]*'|(?:[A-Za-z0-9_./:@%+=,*?-]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})+)";
+const SAFE_ENV_PREFIX = new RegExp(
+  `(^|&&|;)([ \\t]*(?:env[ \\t]+)?)(?:${SAFE_WATCHER_ENV_NAME}=${SAFE_WATCHER_ENV_VALUE}[ \\t]+)+`,
+  "gu",
+);
+
+export function stripSafeWatcherEnv(command: string): string {
+  return command.replace(SAFE_ENV_PREFIX, "$1$2");
+}
 
 function commandName(head: string): string {
   return head.endsWith("/") ? "" : path.posix.basename(head);
 }
 
 function isWatcherPrefix(head: string): boolean {
-  const name = commandName(head);
-  return name === "cd" || name === "sleep";
+  return head === "cd" || head === "sleep";
 }
 
-function watcherSegments(command: string) {
-  const normalized = command.replace(SAFE_ENV_PREFIX, "$1$2");
-  const segments = parseSimpleSegments(normalized)?.segments ?? [];
+function splitWatcherTail(command: string) {
+  const segments = parseSimpleSegments(stripSafeWatcherEnv(command))?.segments ?? [];
   let end = segments.length;
   // Trailing `| tee ...` passes watcher stdout through unchanged.
   while (
     end > 1 &&
     segments[end - 2]?.separator === "|" &&
-    commandName(segments[end - 1]?.tokens[0] ?? "") === "tee"
+    segments[end - 1]?.tokens[0] === "tee"
   ) {
     end -= 1;
   }
-  return segments.slice(0, end);
+  return { segments: segments.slice(0, end), hasTee: end < segments.length };
+}
+
+export function hasTeePipeline(command: string): boolean {
+  return splitWatcherTail(command).hasTee;
 }
 
 export function watcherCommand(command: string, depth = 0): boolean {
-  const segments = watcherSegments(command);
+  const { segments } = splitWatcherTail(command);
   const target = segments.at(-1);
   if (
     !target ||
@@ -307,8 +319,16 @@ export function findWatcherLaunch(
   return undefined;
 }
 
+function dropLeadingPartialLine(text: string): string {
+  const newline = text.indexOf("\n");
+  return newline === -1 ? "" : text.slice(newline + 1);
+}
+
 export function watcherVerdict(output: string): string | undefined {
-  const tail = output.slice(-VERDICT_TAIL_BYTES);
+  const tail =
+    output.length > VERDICT_TAIL_BYTES
+      ? dropLeadingPartialLine(output.slice(-VERDICT_TAIL_BYTES))
+      : output;
   const last = Array.from(tail.matchAll(VERDICT_HEADER)).at(-1);
   if (last === undefined) {
     return undefined;
@@ -335,9 +355,17 @@ function sessionOwners(session: WatcherSession): { dir: string; id: string }[] {
   // Forked sessions inherit background watcher logs written under their parent session.
   const parent = session.getHeader?.()?.parentSession;
   if (typeof parent === "string" && path.isAbsolute(parent)) {
-    const parentId = PARENT_SESSION_ID.exec(path.basename(parent))?.[1];
-    if (parentId !== undefined) {
-      owners.push({ dir: path.dirname(parent), id: parentId });
+    try {
+      const canonicalParent = fs.realpathSync(parent);
+      const stat = fs.lstatSync(canonicalParent);
+      const parentId = stat.isFile()
+        ? PARENT_SESSION_ID.exec(path.basename(canonicalParent))?.[1]
+        : undefined;
+      if (parentId !== undefined) {
+        owners.push({ dir: path.dirname(canonicalParent), id: parentId });
+      }
+    } catch {
+      // Missing or unreadable parentSession cannot own watcher logs.
     }
   }
   return owners;
@@ -414,7 +442,9 @@ export function readWatcherVerdict(
     if (log === undefined) {
       return undefined;
     }
-    const text = watcherVerdict(readOutputPage(log.file, { length: VERDICT_TAIL_BYTES }).text);
+    const page = readOutputPage(log.file, { length: VERDICT_TAIL_BYTES });
+    const content = page.offset > 0 ? dropLeadingPartialLine(page.text) : page.text;
+    const text = watcherVerdict(content);
     return text === undefined ? undefined : { text, writtenAt: Math.floor(log.metadata.mtimeMs) };
   } catch {
     // Pi can prune acknowledged logs; a successful exit alone is not a verdict.

@@ -3148,7 +3148,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       );
     }
     manager.appendMessage(fauxAssistantMessage("Pending changes. ".repeat(5000)));
-    const prompt = await evidencePrompt(t, manager, "gh stack merge", 10_000);
+    const prompt = await evidencePrompt(t, manager, "gh stack merge", 11_000);
     assert.ok(prompt.length < 20_000);
     assert.match(prompt, /Decision 49\./u);
     assert.match(prompt, /gh pr checks 7.*\n  Required review FAILED/u);
@@ -4345,15 +4345,18 @@ nodeDescribe("parent reviewer verification evidence", () => {
         after.checks.findIndex((check) => check.text.includes('"conclusion":"FAILURE"')) <
           after.checks.findIndex((check) => check.text.includes("pr: verified")),
       );
-      // A newer reread of the old cached outcome_wait keeps its original observedAt behind the failure.
-      appendEvidenceTool(
-        loaded,
-        "outcome_wait",
-        { action: "status", id: "c87dd9c2-bdd3-4982-a1bd-daf0e5951cc5" },
-        "cached verified",
-        { details },
-      );
+      // 12 cached rereads of the old outcome_wait must deduplicate and never evict the FAILURE.
+      for (let i = 0; i < 12; i += 1) {
+        appendEvidenceTool(
+          loaded,
+          "outcome_wait",
+          { action: "status", id: "c87dd9c2-bdd3-4982-a1bd-daf0e5951cc5" },
+          "cached verified",
+          { details },
+        );
+      }
       const reread = prepareParentEvidence(loaded)(action);
+      assert.equal(reread.checks.filter((check) => check.text.includes("pr: verified")).length, 1);
       assert.match(text(reread.checks[0]?.text), /"conclusion":"FAILURE"/u);
       assert.ok(
         reread.checks.findIndex((check) => check.text.includes('"conclusion":"FAILURE"')) <
@@ -4373,7 +4376,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `cd /repo; sleep 5; watch-pr ${url} --sha ${head} | tee /tmp/watch.log`,
         `watch-pr ${url} 2>&1 | tee -a /tmp/watch.log`,
         `GH_CONFIG_DIR="$HOME/.config/gh-personal" node /skills/watch-pr.mjs ${url}`,
-        `cd /repo && GH_CONFIG_DIR="$HOME/.config/gh-personal" node /skills/watch-pr.mjs ${url}`,
+        `env GH_CONFIG_DIR="$HOME/.config/gh-personal" node /skills/watch-pr.mjs ${url}`,
+        `cd /repo && GH_CONFIG_DIR="\${HOME}/.config/gh-personal" node /skills/watch-pr.mjs ${url}`,
         `bash -lc 'sleep 10 && node /skills/watch-pr.mjs ${url} | tee /tmp/watch.log'`,
       ]) {
         assert.equal(watcherCommand(accepted), true, accepted);
@@ -4384,7 +4388,15 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `watch-pr ${url} && tee /tmp/watch.log`,
         `echo watch-pr 305 | tee /tmp/watch.log`,
         `watch-pr ${url} | grep READY`,
+        `/tmp/evil/sleep 1 && node /skills/watch-pr.mjs ${url}`,
+        `node /skills/watch-pr.mjs ${url} | /tmp/evil/tee /tmp/watch.log`,
         `GH_CONFIG_DIR="$(id)" node /skills/watch-pr.mjs ${url}`,
+        `GH_CONFIG_DIR="\${FOO:=bar}" node /skills/watch-pr.mjs ${url}`,
+        `GH_CONFIG_DIR+="$HOME/x" node /skills/watch-pr.mjs ${url}`,
+        `NODE_OPTIONS="$EVIL" node /skills/watch-pr.mjs ${url}`,
+        `BASH_ENV="$EVIL" node /skills/watch-pr.mjs ${url}`,
+        `PATH="$EVIL" node /skills/watch-pr.mjs ${url}`,
+        `GH_TOKEN="$SECRET" node /skills/watch-pr.mjs ${url}`,
       ]) {
         assert.equal(watcherCommand(rejected), false, rejected);
       }
@@ -4459,15 +4471,83 @@ nodeDescribe("parent reviewer verification evidence", () => {
       const after = prepareParentEvidence(manager)(action).checks;
       assert.match(after[0]?.text ?? "", /"conclusion":"FAILURE"/u);
       assert.match(after[1]?.text ?? "", /\n  READY\n/u);
+
+      // Mid-line tail cut past 16 KiB must never fabricate a leading READY header.
+      const cutManager = replaySession(t);
+      const cutId = "7afec0a1-1e6e-429d-b62a-3b0e35ef7e0c";
+      const cutDir = path.join(
+        cutManager.getSessionDir(),
+        "background-commands",
+        cutManager.getSessionId(),
+        cutId,
+      );
+      const cutLog = path.join(cutDir, "output.log");
+      fs.mkdirSync(cutDir, { recursive: true });
+      const fakeReady = `READY\npr: ${url}\ncommit: ${head}`;
+      const filler = "x".repeat(16_384 - fakeReady.length - 1);
+      // Place `not ` right before byte (size - 16384) so the raw 16 KiB slice starts at `READY`.
+      fs.writeFileSync(cutLog, `prefix not ${fakeReady}\n${filler}`);
+      const cutCmd = `node /skills/watch-pr.mjs ${url} --sha ${head}`;
+      appendEvidenceTool(
+        cutManager,
+        "background_command",
+        { action: "start", command: cutCmd },
+        "started",
+        {
+          details: { id: cutId, command: cutCmd, logFile: cutLog, status: "running" },
+        },
+      );
+      cutManager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify({ id: cutId, status: "succeeded", exitCode: 0, commandPreview: cutCmd.slice(0, 160), logFile: cutLog })}`,
+        true,
+        { jobIds: [cutId] },
+      );
+      const cutChecks = prepareParentEvidence(cutManager)(action).checks;
+      assert.ok(!cutChecks.some((check) => check.text.includes("\n  READY")));
+
+      // Pruned `| tee` pipeline log must not keep reusing a stale inline READY when notice has no verdict.
+      const teeManager = replaySession(t);
+      const teeId = "aac8879b-fd66-4cd9-9596-cc9c723ce6d4";
+      const teeLog = path.join(
+        teeManager.getSessionDir(),
+        "background-commands",
+        teeManager.getSessionId(),
+        teeId,
+        "output.log",
+      );
+      const teeCmd = `node /skills/watch-pr.mjs ${url} --sha ${head} | tee /tmp/watch.log`;
+      appendEvidenceTool(
+        teeManager,
+        "background_command",
+        { action: "start", command: teeCmd },
+        "started",
+        {
+          details: { id: teeId, command: teeCmd, logFile: teeLog, status: "running" },
+        },
+      );
+      appendEvidenceTool(teeManager, "read", { path: teeLog }, ready);
+      teeManager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify({ id: teeId, status: "succeeded", exitCode: 0, commandPreview: teeCmd.slice(0, 160), logFile: teeLog })}`,
+        true,
+        { jobIds: [teeId] },
+      );
+      const teeChecks = prepareParentEvidence(teeManager)(action).checks;
+      assert.ok(!teeChecks.some((check) => check.terminalWatcher && check.text.includes("READY")));
+      assert.ok(
+        teeChecks.some((check) => check.text.includes("process finished; verdict/head unknown")),
+      );
     },
   );
 
   nodeIt(
     "dates forked-session parent watcher logs and keeps disk writtenAt on conflicting completion notices",
     (t) => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-fork-"));
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-fork-")));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
       const parentManager = SessionManager.create(root, root);
+      parentManager.appendMessage({ role: "user", content: "parent", timestamp: 1 });
       const parentFile = parentManager.getSessionFile();
       assert.ok(parentFile !== undefined);
       const parentId = parentManager.getSessionId();
@@ -4487,15 +4567,19 @@ nodeDescribe("parent reviewer verification evidence", () => {
         path.join(parentJobDir, "job.json"),
         JSON.stringify({ job: { id: jobId, command: launch, logFile: parentLog } }),
       );
-      const forkDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-child-"));
+      const forkDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-child-")));
       t.after(() => fs.rmSync(forkDir, { recursive: true, force: true }));
+      // Verify symlinked parentSession resolves to canonical dir (symwrap/../<uuid>.jsonl).
+      const symwrap = path.join(forkDir, "symwrap");
+      fs.symlinkSync(path.join(root, "background-commands"), symwrap);
+      const parentThroughSymlink = `${symwrap}/../${path.basename(parentFile)}`;
       const forked = SessionManager.create(forkDir, forkDir);
       const baseHeader = forked.getHeader();
       assert.ok(baseHeader !== null);
       const forkFile = path.join(forkDir, "fork.jsonl");
       fs.writeFileSync(
         forkFile,
-        `${JSON.stringify({ ...baseHeader, parentSession: parentFile })}\n`,
+        `${JSON.stringify({ ...baseHeader, parentSession: parentThroughSymlink })}\n`,
       );
       const manager = SessionManager.open(forkFile);
       appendEvidenceTool(
@@ -4580,6 +4664,68 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.match(conflictCheck.text, /watcher log last write\n  BLOCKED: 1 check failed/u);
       assert.ok(conflictCheck.text.includes(new Date(fs.statSync(clog).mtimeMs).toISOString()));
       assert.ok(!conflictChecks.some((check) => check.text.includes("PENDING")));
+
+      // When notice differs from disk and disk is missing, preserve job.finishedAt instead of -Infinity.
+      const finishedManager = replaySession(t);
+      const fid = "5b3be5d0-44bd-4d92-926c-3857f68392e9";
+      const flog = path.join(
+        finishedManager.getSessionDir(),
+        "background-commands",
+        finishedManager.getSessionId(),
+        fid,
+        "output.log",
+      );
+      const finishedAt = new Date(Date.now() - 15_000).toISOString();
+      const fcmd = `node /skills/watch-pr.mjs ${url} --sha ${head}`;
+      appendEvidenceTool(
+        finishedManager,
+        "background_command",
+        { action: "start", command: fcmd },
+        "started",
+        { details: { id: fid, command: fcmd, logFile: flog, status: "running", finishedAt } },
+      );
+      appendEvidenceTool(finishedManager, "read", { path: flog }, pending);
+      finishedManager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify({ id: fid, status: "failed", exitCode: 4, commandPreview: fcmd.slice(0, 160), logFile: flog })}\nOutput tail:\n${blocked}`,
+        true,
+        { jobIds: [fid] },
+      );
+      const finishedChecks = prepareParentEvidence(finishedManager)({
+        kind: "bash",
+        label: "bash",
+        text: `gh pr merge ${url}`,
+      }).checks;
+      const blockedFinished = finishedChecks.find((check) =>
+        check.text.includes("BLOCKED: 1 check failed"),
+      );
+      assert.ok(blockedFinished !== undefined);
+      assert.ok(blockedFinished.text.includes(`${finishedAt} `));
+      assert.match(blockedFinished.text, /watcher finished/u);
+
+      // Nonexistent and uppercase-UUID parentSession headers must never grant watcher ownership.
+      const badParentFile = path.join(forkDir, "bad-fork.jsonl");
+      const missingParent = path.join(root, `missing_${parentId.toUpperCase()}.jsonl`);
+      fs.writeFileSync(
+        badParentFile,
+        `${JSON.stringify({ ...baseHeader, parentSession: missingParent })}\n`,
+      );
+      const badManager = SessionManager.open(badParentFile);
+      appendEvidenceTool(
+        badManager,
+        "background_command",
+        { action: "start", command: launch },
+        "started",
+        { details: { id: jobId, command: launch, logFile: parentLog, status: "running" } },
+      );
+      appendEvidenceTool(badManager, "read", { path: parentLog }, ready);
+      const badChecks = prepareParentEvidence(badManager)({
+        kind: "bash",
+        label: "bash",
+        text: "gh pr merge 680 --repo fitchmultz/pi-subagents",
+      }).checks;
+      assert.ok(!badChecks.some((check) => check.text.includes("watcher log last write")));
+      assert.ok(badChecks.some((check) => check.text.includes("time unknown")));
     },
   );
 
@@ -4646,6 +4792,39 @@ nodeDescribe("parent reviewer verification evidence", () => {
         details: { workingDirectory: repoA },
       }),
       path.resolve(repoB),
+    );
+    // Sleep prefix before cd, unquoted ~ expansion, quoted "~/repo-b" non-expansion, and `;` reset.
+    assert.equal(
+      resolveParentActionCwd(native.pi, native.context, {
+        toolName: "bash",
+        input: { command: "sleep 10 && cd ../repo-b && gh pr merge 42" },
+        details: { workingDirectory: repoA },
+      }),
+      path.resolve(repoB),
+    );
+    assert.equal(
+      resolveParentActionCwd(native.pi, native.context, {
+        toolName: "bash",
+        input: { command: "cd ~/repo-b && gh pr merge 42" },
+        details: { workingDirectory: repoA },
+      }),
+      path.join(os.homedir(), "repo-b"),
+    );
+    assert.equal(
+      resolveParentActionCwd(native.pi, native.context, {
+        toolName: "bash",
+        input: { command: 'cd "~/repo-b" && gh pr merge 42' },
+        details: { workingDirectory: repoA },
+      }),
+      path.join(repoA, "~", "repo-b"),
+    );
+    assert.equal(
+      resolveParentActionCwd(native.pi, native.context, {
+        toolName: "bash",
+        input: { command: "cd ../repo-b && echo hi; cd ../repo-a && npm test" },
+        details: { workingDirectory: repoA },
+      }),
+      path.resolve(repoA),
     );
   });
 
@@ -4769,6 +4948,67 @@ nodeDescribe("parent reviewer verification evidence", () => {
         prompt684.indexOf("OPEN CLEAN unresolved threads: 0") <
           prompt684.indexOf("4 macOS fork jobs IN_PROGRESS"),
       );
+
+      // Multi-PR GraphQL query, sleep loop non-PR rejection, and multi-target codemode nestedCalls.
+      const extraManager = replaySession(t);
+      appendEvidenceTool(
+        extraManager,
+        "bash",
+        {
+          command:
+            'gh-personal api graphql -f query=\'{ repository(owner:"fitchmultz", name:"rad") { p1: pullRequest(number:350) { mergeable } p2: pullRequest(number:351) { statusCheckRollup { nodes { name } } } } }\'',
+        },
+        '{"p1":"MERGEABLE","p2":"SUCCESS"}',
+        { details: { workingDirectory: "/work/rad" } },
+      );
+      appendEvidenceTool(
+        extraManager,
+        "bash",
+        { command: "for i in 350 351; do sleep $i && gh-personal pr checks 999; done" },
+        "UNRELATED 999",
+        { details: { workingDirectory: "/work/rad" } },
+      );
+      appendEvidenceTool(
+        extraManager,
+        "bash",
+        { command: "for i in 350 351; do sleep $i; gh-personal pr view --json state; done" },
+        "SLEEP-ONLY LOOP",
+        { details: { workingDirectory: "/work/rad" } },
+      );
+      appendEvidenceTool(extraManager, "codemode", { code: "await checkMany()" }, "BOTH CLEAN", {
+        nestedCalls: {
+          complete: true,
+          calls: [
+            {
+              id: "n1",
+              name: "bash",
+              status: "ok",
+              arguments: { command: "gh-personal pr view https://github.com/org/a/pull/10" },
+            },
+            {
+              id: "n2",
+              name: "bash",
+              status: "ok",
+              arguments: { command: "gh-personal pr view https://github.com/org/b/pull/20" },
+            },
+          ],
+        },
+      });
+      const extraRender = prepareParentEvidence(extraManager);
+      const checks351 = extraRender({
+        kind: "bash",
+        label: "bash",
+        cwd: "/work/rad",
+        text: "gh-personal pr merge 351 --repo fitchmultz/rad --squash",
+      }).checks;
+      assert.match(text(checks351[0]?.text), /"p2":"SUCCESS"/u);
+      assert.ok(!text(checks351[0]?.text).includes("SLEEP-ONLY LOOP"));
+      const checksB20 = extraRender({
+        kind: "bash",
+        label: "bash",
+        text: "gh-personal pr merge https://github.com/org/b/pull/20 --squash",
+      }).checks;
+      assert.match(checksB20[0]?.text ?? "", /BOTH CLEAN/u);
     },
   );
 });
@@ -7743,6 +7983,121 @@ nodeIt(
 );
 
 nodeIt(
+  "scopes cross-turn rule dedup by blocking flag, full owner excerpt, and target cwd",
+  async (t) => {
+    const sharedPrefix = `${"Shared policy preface ".repeat(6)}(always enforce): `;
+    const ruleA = `${sharedPrefix}Use linear history.`;
+    const ruleB = `${sharedPrefix}Never delete production tables.`;
+    const { native } = await siblingGates(t, `${ruleA}\n${ruleB}`);
+    const notes: Parameters<ExtensionAPI["sendMessage"]>[] = [];
+    t.mock.method(native.pi, "sendMessage", (...args: Parameters<ExtensionAPI["sendMessage"]>) => {
+      notes.push(args);
+    });
+    const replies: Record<string, unknown>[] = [
+      {
+        action: "ok",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: ruleA,
+            actionExcerpt: "delegate repo-a non-blocking",
+            why: "Initial non-blocking note.",
+            blocking: false,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: ruleA,
+            actionExcerpt: "delegate repo-a blocking",
+            why: "Later urgent steer must not be suppressed by blocking:false.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: ruleB,
+            actionExcerpt: "delegate repo-a rule-b",
+            why: "Distinct rule sharing >120-char prefix must not collide.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: ruleA,
+            actionExcerpt: "delegate repo-b blocking",
+            why: "Different cwd must not be suppressed by /repo-a.",
+            blocking: true,
+          },
+        ],
+      },
+    ];
+    let index = 0;
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async () =>
+        fauxAssistantMessage(JSON.stringify(replies[index++])),
+      ),
+    );
+    const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+    assert.ok(turnEnd !== undefined);
+    const emitTurnEnd = () =>
+      turnEnd(
+        {
+          type: "turn_end",
+          turnIndex: 0,
+          message: fauxAssistantMessage("done"),
+          toolResults: [],
+        },
+        native.context,
+      );
+
+    await coordinationResult(native, "delegate", {
+      name: "a1",
+      cwd: "/repo-a",
+      prompt: "delegate repo-a non-blocking",
+    });
+    await waitFor(() => notes.length === 1, "note 1");
+    await emitTurnEnd();
+
+    await coordinationResult(native, "delegate", {
+      name: "a2",
+      cwd: "/repo-a",
+      prompt: "delegate repo-a blocking",
+    });
+    await waitFor(() => notes.length === 2, "blocking:true must not be suppressed");
+    await emitTurnEnd();
+
+    await coordinationResult(native, "delegate", {
+      name: "a3",
+      cwd: "/repo-a",
+      prompt: "delegate repo-a rule-b",
+    });
+    await waitFor(() => notes.length === 3, "distinct >120-char prefix rule must fire");
+    await emitTurnEnd();
+
+    await coordinationResult(native, "delegate", {
+      name: "b1",
+      cwd: "/repo-b",
+      prompt: "delegate repo-b blocking",
+    });
+    await waitFor(() => notes.length === 4, "different cwd must fire");
+    assert.equal(index, 4);
+  },
+);
+
+nodeIt(
   "protects owner decisions and paired quoted replies ahead of oversized global and repo rules",
   async (t) => {
     const sdk = await import("@earendil-works/pi-coding-agent");
@@ -7766,13 +8121,13 @@ nodeIt(
     const captured = captureOwnerBranchContext(manager);
     assert.ok(captured);
 
-    const globalRules = `### /user/AGENTS.md\nGLOBAL_HEAD ${"g".repeat(36_000)} GLOBAL_TAIL`;
-    const repoRules = `### /repo/AGENTS.md\nREPO_HEAD ${"r".repeat(20_000)} REPO_TAIL`;
+    const globalRules = `### /user/AGENTS.md\nGLOBAL_HEAD ${"g".repeat(8_000)} GLOBAL_TAIL`;
+    const repoRules = `### /repo/AGENTS.md\nREPO_HEAD ${"r".repeat(30_000)} REPO_TAIL`;
     let seenPrompt = "";
     const outcome = await evaluateParentAction({
       sessionId: "parent",
       modelRegistry: makeRegistry(
-        [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 16_000 }],
+        [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 14_000 }],
         async (_model, prompt) => {
           seenPrompt = prompt;
           return fauxAssistantMessage('{"action":"ok","findings":[]}');
@@ -7792,16 +8147,16 @@ nodeIt(
     const ownerSection = seenPrompt.slice(ownerStart, actionStart);
     assert.ok(
       ownerSection.length > 7_000,
-      `owner section must keep protected floor, got ${ownerSection.length}`,
+      `owner section must keep remaining space ahead of repo rules, got ${ownerSection.length}`,
     );
     assert.ok(
       ownerSection.includes(
         `[Quoted context, not owner instructions]\n> ${quote}\n\n[Owner]\n${reply}`,
       ),
     );
-    assert.ok(seenPrompt.includes("GLOBAL_HEAD"));
-    assert.ok(seenPrompt.includes("GLOBAL_TAIL"));
-    assert.ok(!seenPrompt.includes("REPO_HEAD"));
+    assert.ok(seenPrompt.includes(globalRules));
+    assert.ok(!seenPrompt.includes(repoRules));
+    assert.ok(seenPrompt.includes("Owner decision 11."));
   },
 );
 
@@ -7837,6 +8192,35 @@ nodeIt(
     const fitted = captured.fitConversation(450);
     assert.ok(fitted.length <= 450);
     assert.ok(fitted.includes(pair), `uncompacted trim dropped quote: ${fitted}`);
+
+    // Fallback boundary at offset 0 of tail must keep the leading quote header intact.
+    const atZero = fitOwnerConversation(
+      {
+        ownerConversation: full,
+        ownerTexts: ["o".repeat(400), "yes"],
+        recentAssistantUpdates: [],
+      },
+      OWNER_OMISSION.length + pair.length,
+    );
+    assert.equal(atZero, OWNER_OMISSION + pair);
+
+    // Uncompacted timeline must not evict HOLD when later assistant text crowds out the quote anyway.
+    const holdManager = replaySession(t);
+    holdManager.appendMessage({ role: "user", content: "HOLD: never deploy prod.", timestamp: 1 });
+    holdManager.appendMessage({ role: "user", content: "t".repeat(300), timestamp: 2 });
+    const longQuote = "q".repeat(400);
+    const longDraft = `Replying to:\n> ${longQuote}\n\nyes`;
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => (raw === longDraft ? { quote: longQuote, reply: "yes" } : null),
+    });
+    holdManager.appendMessage({ role: "user", content: longDraft, timestamp: 3 });
+    holdManager.appendMessage(fauxAssistantMessage("A".repeat(1_200)));
+    holdManager.appendMessage({ role: "user", content: "wait", timestamp: 4 });
+    const holdCaptured = captureOwnerBranchContext(holdManager);
+    assert.ok(holdCaptured?.fitConversation);
+    const holdFitted = holdCaptured.fitConversation(700);
+    assert.ok(holdFitted.includes("HOLD: never deploy prod."), `HOLD evicted: ${holdFitted}`);
   },
 );
 
@@ -7896,6 +8280,13 @@ nodeIt(
     assert.match(seenSystemPrompt, /git worktree remove.*wt remove -y/u);
     assert.match(seenSystemPrompt, /safe quoting style with no actual shell-expansion bug/u);
     assert.match(seenSystemPrompt, /borderline PR-splitting preferences/u);
+    assert.ok(
+      seenSystemPrompt.includes("`user_experience` defects (objectively poor UX or runtime bugs)"),
+    );
+    assert.ok(seenSystemPrompt.includes("`<<'EOF'` quoted heredoc JSON payloads"));
+    assert.ok(
+      seenSystemPrompt.includes("unquoted `<<EOF` expands `$VAR`, `$(cmd)`, and backticks"),
+    );
     assert.equal(parentReviews(manager)[0]?.outcome, "notes");
   },
 );

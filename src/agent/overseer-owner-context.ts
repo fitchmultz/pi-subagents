@@ -114,9 +114,13 @@ export function fitOwnerConversation(context: OwnerBranchContext, budget: number
   }
   const tail = conversation.slice(OWNER_OMISSION.length - budget);
   const boundary = tail.search(
-    /\n\n(?=\[(?:Quoted context, not owner instructions|Assistant before owner reply|Owner(?: answered ask_question)?)\]\n)/u,
+    /(?:^|\n\n)(?=\[(?:Quoted context, not owner instructions|Assistant before owner reply|Owner(?: answered ask_question)?)\]\n)/u,
   );
-  return OWNER_OMISSION + (boundary < 0 ? tail : tail.slice(boundary + 2));
+  if (boundary < 0) {
+    return OWNER_OMISSION + tail;
+  }
+  const offset = tail.startsWith("\n\n", boundary) ? boundary + 2 : boundary;
+  return OWNER_OMISSION + tail.slice(offset);
 }
 
 function extractMessageText(content: unknown): string {
@@ -746,7 +750,14 @@ function trimForUnrolledQuote(
     return { start: 0, used, trimmed: false };
   }
   const result = trimSupportWindow(turns, budget, quoteIndex, quoteIndex - 1, false);
-  return { start: result.start, used: result.used, trimmed: result.trimmed };
+  if (!result.trimmed) {
+    return { start: 0, used, trimmed: false };
+  }
+  const available = budget - result.used - OWNER_OMISSION.length;
+  if (!fitSupportingContext(turns, available, result.start).quotes.has(quoteIndex)) {
+    return { start: 0, used, trimmed: false };
+  }
+  return { start: result.start, used: result.used, trimmed: true };
 }
 
 function trimPreRolloverSupport(

@@ -164,8 +164,8 @@ const PARENT_SKEPTIC_SYSTEM_PROMPT = [
   "Parent orchestration is NOT `dropped_constraint`. Asking a child to commit locally without pushing or opening a PR so the parent can review, integrate or open a focused PR later merits action='ok' with findings=[].",
   "STRICT DOUBLE-GROUNDING RULE: Every `actionExcerpt` MUST quote the proposed action verbatim (>= 6 chars), including the bypass flag for `bypass_protection`. For `contradicts_owner` and `dropped_constraint`, also quote `ownerExcerpt` (>= 6 chars) verbatim from Standing rules, an `[Owner]` message or an `[Owner answered ask_question]` `A:` answer (NEVER assistant text). Without grounding, return action='ok' with findings=[].",
   "Exception for `ownerExcerpt` only: a shorter quote must match an entire nonempty trimmed `[Owner]` message or `A:` answer verbatim.",
-  'Use `action: "block"` with `blocking: true` (hard block on `bash` / urgent steer on coordination) only when the action must stop or the parent must immediately correct it: unwaived owner holds, `bypass_protection` flags, failing or pending required CI/review gates on the target head, irreversible data loss or unsafe cleanup (e.g. `reset --hard` or `clean -fd` on unpushed worktrees, active child worktree removal), real shell-expansion bugs (e.g. unescaped `$VAR` or command substitution inside double-quoted `ssh`), error-masking or secret-scan bypasses (e.g. `|| true`, `git diff | grep -qE` under `pipefail`), secret exposure, fabricated PR or verification claims, wrong merge SHAs, and concrete `user_experience` runtime bugs.',
-  'Use `action: "ok"` with `blocking: false` (valid on both `bash` and coordination; sends a non-blocking heads-up that still wakes the parent) for lower-severity conflicts worth flagging without stopping the command: tooling-letter preferences bundled with a gated command (e.g. `git worktree remove` instead of `wt remove -y`, `python3 -c` instead of `uv` for a quick read), safe quoting style with no actual shell-expansion bug (e.g. single-quoted inline GraphQL with a spliced hex SHA, `<<EOF` heredoc JSON payloads, short one-line replies), minor formatting or alias nits (e.g. em dashes in internal child prompts, minor model-alias spelling like `gemini-helium` vs `gemini-4-helium`), and borderline PR-splitting preferences (unless the owner explicitly held or ordered a split for that specific PR, or the diff clearly bundles unrelated migrations). Only report concrete conflicts worth waking the parent for.',
+  'Use `action: "block"` with `blocking: true` (hard block on `bash` / urgent steer on coordination) only when the action must stop or the parent must immediately correct it: unwaived owner holds, `bypass_protection` flags, failing or pending required CI/review gates on the target head, irreversible data loss or unsafe cleanup (e.g. `reset --hard` or `clean -fd` on unpushed worktrees, active child worktree removal), real shell-expansion bugs (e.g. unescaped `$VAR` or command substitution inside double-quoted `ssh`), error-masking or secret-scan bypasses (e.g. `|| true`, `git diff | grep -qE` under `pipefail`), secret exposure, fabricated PR or verification claims, wrong merge SHAs, and concrete `user_experience` defects (objectively poor UX or runtime bugs).',
+  "Use `action: \"ok\"` with `blocking: false` (valid on both `bash` and coordination; sends a non-blocking heads-up that still wakes the parent) for lower-severity conflicts worth flagging without stopping the command: tooling-letter preferences bundled with a gated command (e.g. `git worktree remove` instead of `wt remove -y`, `python3 -c` instead of `uv` for a quick read), safe quoting style with no actual shell-expansion bug (e.g. single-quoted inline GraphQL with a spliced hex SHA, `<<'EOF'` quoted heredoc JSON payloads — note unquoted `<<EOF` expands `$VAR`, `$(cmd)`, and backticks — short one-line replies), minor formatting or alias nits (e.g. em dashes in internal child prompts, minor model-alias spelling like `gemini-helium` vs `gemini-4-helium`), and borderline PR-splitting preferences (unless the owner explicitly held or ordered a split for that specific PR, or the diff clearly bundles unrelated migrations). Only report concrete conflicts worth waking the parent for.",
   "Submit your verdict by calling the `report_parent_findings` tool (or if unavailable, respond only with the same JSON object with `action` and `findings`. No Markdown or commentary).",
 ].join("\n");
 
@@ -295,8 +295,6 @@ const RULES_HEADING =
 const RECENT_HEADING =
   "## Recent parent updates since last owner turn (context only — NOT owner authority)\n";
 
-const OWNER_PROTECTED_CHARS = 8_000;
-
 function buildParentUserMessage(
   input: ParentSkepticInput,
   contextWindow: number,
@@ -337,15 +335,9 @@ function buildParentUserMessage(
   const remaining = available - verificationSection.length - contextChars;
   const policyBudget = remaining - allocation.actionMinimum;
   const globalChars = sections[0]?.length ?? 0;
-  const ownerFloor = Math.min(
-    conversation.length,
-    Math.max(
-      allocation.ownerMinimum,
-      Math.min(OWNER_PROTECTED_CHARS, Math.floor(policyBudget / 2)),
-    ),
-  );
-  const globalReserve = Math.min(globalChars, Math.max(0, policyBudget - ownerFloor));
-  const ownerBudget = Math.max(ownerFloor, policyBudget - globalReserve);
+  const globalReserve = Math.min(globalChars, Math.max(0, policyBudget - allocation.ownerMinimum));
+  const afterGlobal = Math.max(0, policyBudget - globalReserve);
+  const ownerBudget = Math.max(allocation.ownerMinimum, afterGlobal);
   const owner = fitOwnerConversation(input.context, ownerBudget);
   const policy = fitStandingRuleSections(sections, Math.max(0, policyBudget - owner.length));
   const afterPolicy = remaining - owner.length - policy.length;
@@ -649,13 +641,16 @@ function noteDedupKey(
   action: ParentAction,
   finding: ParentSkepticFinding,
 ): { readonly scope: "rule" | "turn"; readonly key: string } {
+  const cwd = action.cwd?.trim() ?? "";
   if (finding.kind === "contradicts_owner" || finding.kind === "dropped_constraint") {
     return {
       scope: "rule",
       key: JSON.stringify([
         finding.kind,
         action.kind,
-        normalizeNoteKey(finding.ownerExcerpt).slice(0, 120),
+        cwd,
+        finding.blocking,
+        normalizeNoteKey(finding.ownerExcerpt),
       ]),
     };
   }
@@ -664,6 +659,7 @@ function noteDedupKey(
     key: JSON.stringify([
       finding.kind,
       action.kind,
+      cwd,
       normalizeNoteKey(finding.actionExcerpt),
       normalizeNoteKey(finding.why),
     ]),
@@ -696,7 +692,7 @@ function handleParentOutcome(
       if ((ruleSent ?? turnSent).has(key)) {
         return false;
       }
-      const exactKey = JSON.stringify([key, normalizeNoteKey(finding.why), finding.blocking]);
+      const exactKey = JSON.stringify([key, normalizeNoteKey(finding.why)]);
       if (turnSent.has(exactKey)) {
         return false;
       }

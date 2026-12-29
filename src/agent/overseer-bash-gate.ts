@@ -586,6 +586,7 @@ const UNSAFE_SINGLE_QUOTE_CHARS = /[\n\r\0]/u;
 interface SimpleToken {
   readonly value: string;
   readonly envAssignment: boolean;
+  readonly quoted: boolean;
 }
 
 interface SimpleParseState {
@@ -597,6 +598,7 @@ export type SimpleSeparator = ";" | "&&" | "||" | "|";
 
 export interface SimpleSegment {
   readonly tokens: readonly string[];
+  readonly tokenQuoted?: readonly boolean[];
   readonly separator: SimpleSeparator | undefined;
 }
 
@@ -657,7 +659,15 @@ function readSimpleWord(
       i = chunk.next;
       continue;
     }
-    if (!PLAIN_SAFE_WORD_CHAR.test(ch)) {
+    if (
+      !PLAIN_SAFE_WORD_CHAR.test(ch) &&
+      !(
+        ch === "~" &&
+        i === start &&
+        !seenQuote &&
+        (source[i + 1] === "/" || isSimpleSeparator(source[i + 1]))
+      )
+    ) {
       return undefined;
     }
     if (!seenQuote) {
@@ -670,7 +680,11 @@ function readSimpleWord(
     return undefined;
   }
   return {
-    token: { value, envAssignment: SIMPLE_ENV_ASSIGNMENT.test(unquotedPrefix) },
+    token: {
+      value,
+      envAssignment: SIMPLE_ENV_ASSIGNMENT.test(unquotedPrefix),
+      quoted: seenQuote,
+    },
     next: i,
   };
 }
@@ -735,7 +749,7 @@ function isSafeSimpleCommand(tokens: readonly string[]): boolean {
 function finalizeSimpleSegment(
   tokens: readonly SimpleToken[],
   state: SimpleParseState,
-): readonly string[] | undefined {
+): { readonly tokens: readonly string[]; readonly tokenQuoted: readonly boolean[] } | undefined {
   let start = 0;
   while (start < tokens.length && tokens[start]?.envAssignment === true) {
     start += 1;
@@ -743,8 +757,13 @@ function finalizeSimpleSegment(
   if (start > 0) {
     state.hasEnvAssignment = true;
   }
-  const cmdTokens = tokens.slice(start).map((token) => token.value);
-  return cmdTokens.length > 0 ? cmdTokens : undefined;
+  const rest = tokens.slice(start);
+  return rest.length > 0
+    ? {
+        tokens: rest.map((token) => token.value),
+        tokenQuoted: rest.map((token) => token.quoted),
+      }
+    : undefined;
 }
 
 function consumeSimpleSeparator(
@@ -803,6 +822,7 @@ function readSimpleSegment(
 ):
   | {
       readonly tokens: readonly string[];
+      readonly tokenQuoted: readonly boolean[];
       readonly separator: SimpleSeparator | undefined;
       readonly next: number;
       readonly expectNext: boolean;
@@ -813,10 +833,10 @@ function readSimpleSegment(
   while (i < command.length) {
     const sep = consumeSimpleSeparator(command, i);
     if (sep !== undefined) {
-      const tokens = finalizeSimpleSegment(current, state);
-      return tokens === undefined
+      const finalized = finalizeSimpleSegment(current, state);
+      return finalized === undefined
         ? undefined
-        : { tokens, separator: sep.separator, next: sep.next, expectNext: sep.expectNext };
+        : { ...finalized, separator: sep.separator, next: sep.next, expectNext: sep.expectNext };
     }
     const next = consumeSimpleSegmentItem(command, i, current, state);
     if (next === undefined) {
@@ -824,10 +844,10 @@ function readSimpleSegment(
     }
     i = skipHorizontalSpace(command, next);
   }
-  const tokens = finalizeSimpleSegment(current, state);
-  return tokens === undefined
+  const finalized = finalizeSimpleSegment(current, state);
+  return finalized === undefined
     ? undefined
-    : { tokens, separator: undefined, next: i, expectNext: false };
+    : { ...finalized, separator: undefined, next: i, expectNext: false };
 }
 
 /**
@@ -844,7 +864,11 @@ export function parseSimpleSegments(command: string): SimpleSegmentsParse | unde
     if (segment === undefined) {
       return undefined;
     }
-    segments.push({ tokens: segment.tokens, separator: segment.separator });
+    segments.push({
+      tokens: segment.tokens,
+      tokenQuoted: segment.tokenQuoted,
+      separator: segment.separator,
+    });
     expectNext = segment.expectNext;
     i = skipHorizontalSpace(command, segment.next);
   }
