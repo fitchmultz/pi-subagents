@@ -53,7 +53,9 @@ Browser-origin/fetch-metadata requests are denied.
 
 ## Configuration
 
-Use the packaged `dist/pi-intercom/bridge.js` with Node 26.13.1 and newer.
+Use the packaged `dist/pi-intercom/bridge.js` with Node 26.13.1+, which is
+tested and supported. Node 24 installs are not blocked, but Node 24 has no
+support guarantee and zero Node 24 CI testing.
 Provision an
 immutable reviewed release, keep the prior compiled release for rollback and
 point a separately supervised service at it. Installation/restart is an explicit
