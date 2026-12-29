@@ -599,6 +599,7 @@ export type SimpleSeparator = ";" | "&&" | "||" | "|";
 export interface SimpleSegment {
   readonly tokens: readonly string[];
   readonly tokenQuoted?: readonly boolean[];
+  readonly hasEnvAssignment?: boolean;
   readonly separator: SimpleSeparator | undefined;
 }
 
@@ -749,7 +750,13 @@ function isSafeSimpleCommand(tokens: readonly string[]): boolean {
 function finalizeSimpleSegment(
   tokens: readonly SimpleToken[],
   state: SimpleParseState,
-): { readonly tokens: readonly string[]; readonly tokenQuoted: readonly boolean[] } | undefined {
+):
+  | {
+      readonly tokens: readonly string[];
+      readonly tokenQuoted: readonly boolean[];
+      readonly hasEnvAssignment: boolean;
+    }
+  | undefined {
   let start = 0;
   while (start < tokens.length && tokens[start]?.envAssignment === true) {
     start += 1;
@@ -762,6 +769,7 @@ function finalizeSimpleSegment(
     ? {
         tokens: rest.map((token) => token.value),
         tokenQuoted: rest.map((token) => token.quoted),
+        hasEnvAssignment: start > 0,
       }
     : undefined;
 }
@@ -823,6 +831,7 @@ function readSimpleSegment(
   | {
       readonly tokens: readonly string[];
       readonly tokenQuoted: readonly boolean[];
+      readonly hasEnvAssignment: boolean;
       readonly separator: SimpleSeparator | undefined;
       readonly next: number;
       readonly expectNext: boolean;
@@ -867,6 +876,7 @@ export function parseSimpleSegments(command: string): SimpleSegmentsParse | unde
     segments.push({
       tokens: segment.tokens,
       tokenQuoted: segment.tokenQuoted,
+      hasEnvAssignment: segment.hasEnvAssignment,
       separator: segment.separator,
     });
     expectNext = segment.expectNext;

@@ -4390,6 +4390,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `watch-pr ${url} | grep READY`,
         `/tmp/evil/sleep 1 && node /skills/watch-pr.mjs ${url}`,
         `node /skills/watch-pr.mjs ${url} | /tmp/evil/tee /tmp/watch.log`,
+        `PATH=/tmp/evil sleep 1 && node /skills/watch-pr.mjs ${url}`,
+        `node /skills/watch-pr.mjs ${url} | PATH=/tmp/evil tee /tmp/watch.log`,
         `GH_CONFIG_DIR="$(id)" node /skills/watch-pr.mjs ${url}`,
         `GH_CONFIG_DIR="\${FOO:=bar}" node /skills/watch-pr.mjs ${url}`,
         `GH_CONFIG_DIR+="$HOME/x" node /skills/watch-pr.mjs ${url}`,
@@ -4516,7 +4518,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         teeId,
         "output.log",
       );
-      const teeCmd = `node /skills/watch-pr.mjs ${url} --sha ${head} | tee /tmp/watch.log`;
+      const teeCmd = `bash -lc 'sleep 10 && node /skills/watch-pr.mjs ${url} --sha ${head} | tee /tmp/watch.log'`;
       appendEvidenceTool(
         teeManager,
         "background_command",

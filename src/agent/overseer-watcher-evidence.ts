@@ -57,41 +57,54 @@ function splitWatcherTail(command: string) {
   while (
     end > 1 &&
     segments[end - 2]?.separator === "|" &&
-    segments[end - 1]?.tokens[0] === "tee"
+    segments[end - 1]?.tokens[0] === "tee" &&
+    segments[end - 1]?.hasEnvAssignment !== true
   ) {
     end -= 1;
   }
   return { segments: segments.slice(0, end), hasTee: end < segments.length };
 }
 
-export function hasTeePipeline(command: string): boolean {
-  return splitWatcherTail(command).hasTee;
-}
-
-export function watcherCommand(command: string, depth = 0): boolean {
-  const { segments } = splitWatcherTail(command);
+function parseWatcherCommand(command: string, depth = 0): { matched: boolean; hasTee: boolean } {
+  const { segments, hasTee } = splitWatcherTail(command);
   const target = segments.at(-1);
   if (
     !target ||
     segments
       .slice(0, -1)
       .some(
-        ({ tokens, separator }) =>
-          !isWatcherPrefix(tokens[0] ?? "") || (separator !== "&&" && separator !== ";"),
+        ({ tokens, separator, hasEnvAssignment }) =>
+          !isWatcherPrefix(tokens[0] ?? "") ||
+          hasEnvAssignment === true ||
+          (separator !== "&&" && separator !== ";"),
       )
   ) {
-    return false;
+    return { matched: false, hasTee: false };
   }
   const [head = "", ...args] = unwrapSimpleCommand(target.tokens);
   const cmd = commandName(head);
   const script = extractInlineScript(cmd, args);
   if (script !== undefined) {
-    return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
+    if (depth >= MAX_SHELL_NESTING) {
+      return { matched: false, hasTee: false };
+    }
+    const inner = parseWatcherCommand(script, depth + 1);
+    return { matched: inner.matched, hasTee: inner.matched && (hasTee || inner.hasTee) };
   }
   // Only the PATH launchers omit .mjs. Node still needs the script filename.
-  return cmd === "node"
-    ? nodeWatcher(args)
-    : /^watch-(?:pr|run)$/u.test(cmd) || WATCHER_SCRIPT.test(cmd);
+  const matched =
+    cmd === "node"
+      ? nodeWatcher(args)
+      : /^watch-(?:pr|run)$/u.test(cmd) || WATCHER_SCRIPT.test(cmd);
+  return { matched, hasTee: matched && hasTee };
+}
+
+export function hasTeePipeline(command: string): boolean {
+  return parseWatcherCommand(command).hasTee;
+}
+
+export function watcherCommand(command: string, depth = 0): boolean {
+  return parseWatcherCommand(command, depth).matched;
 }
 
 function nodeWatcher(args: readonly string[]): boolean {
