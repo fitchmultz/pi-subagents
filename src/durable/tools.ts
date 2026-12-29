@@ -9,7 +9,6 @@ import {
   normalizeLine,
   pageText,
   requireRun,
-  runClock,
   yieldReviewing,
   type Group,
   type Run,
@@ -178,6 +177,7 @@ function requirePlacement(
 type Resume = Control & { settings: Settings };
 type RouteRequest = {
   readonly taskId: number;
+  readonly at: number;
   readonly content: string;
   readonly args?: Resume;
   readonly fromChild?: boolean;
@@ -230,7 +230,7 @@ async function routeChild(engine: Engine, tx: Tx, group: Group, run: Run, reques
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
   const disposition = routeDisposition(run, queue, changes, live, await yieldReviewing(tx, live));
   if (disposition === "restart") {
-    return restart(engine, tx, group, run, taskId, content, args);
+    return restart(engine, tx, group, run, request);
   }
   if (disposition === "stopping") {
     throw new Error("Run is stopping");
@@ -270,10 +270,11 @@ async function resume(
   tx: Tx,
   group: Group,
   run: Run,
-  taskId: number,
+  api: ToolExecutionApi,
   args: Resume,
   child: ConversationHandle,
 ): Promise<ToolOutcome> {
+  const { taskId } = api;
   if (run.successor !== undefined) {
     throw new Error(`Stale child run ${run.runId}: superseded by run ${run.successor}`);
   }
@@ -293,6 +294,7 @@ async function resume(
     const checkpointId = run.checkpoint.checkpointId;
     const routed = await routeChild(engine, tx, group, run, {
       taskId,
+      at: api.now(),
       content: args.prompt,
       args,
       extra: {
@@ -311,6 +313,7 @@ async function resume(
   }
   const routed = await routeChild(engine, tx, group, run, {
     taskId,
+    at: api.now(),
     content: args.prompt,
     args,
   });
@@ -340,9 +343,7 @@ async function restart(
   tx: Tx,
   group: Group,
   run: Run,
-  taskId: number,
-  prompt: string,
-  args?: Resume,
+  { taskId, at, content: prompt, args }: RouteRequest,
 ) {
   const { conversationId, anchorId } = run;
   const member = (await tx.doc(engine.docs.member, conversationId)).child;
@@ -376,6 +377,7 @@ async function restart(
       {
         conversationId,
         anchorId,
+        startedAt: at,
         prompt,
         message: args === undefined,
         ...(args?.placement === undefined ? {} : { placement: args.placement }),
@@ -410,8 +412,7 @@ async function reconcileClosed(
     if (run?.status !== "stopping" || childMember?.latestRunId !== run.runId) {
       return false;
     }
-    run.endedAt ??= runClock(tx);
-    await engine.tasks.failClosed(tx, group, run, parent, closed.reason);
+    await engine.tasks.failClosed(tx, group, run, parent, closed.reason, api.now());
     return true;
   }, context);
   if (!reconciled) {
@@ -480,7 +481,7 @@ async function controls(
       return receipt;
     }
     if (args.action === "list" || args.action === "unhandled") {
-      return listRuns(group, args.action, args, runClock(tx));
+      return listRuns(group, args.action, args, api.now());
     }
     if (args.action === "handled") {
       return markHandled(group, args, runId, api.taskId);
@@ -488,7 +489,7 @@ async function controls(
     const run = requireRun(group, runId);
     switch (args.action) {
       case "inspect":
-        return inspectRun(engine, tx, run, args);
+        return inspectRun(engine, tx, run, args, api.now());
       case "stop":
         return stop(engine, tx, group, run, api.taskId);
       case "continue":
@@ -500,7 +501,7 @@ async function controls(
           tx,
           group,
           run,
-          api.taskId,
+          api,
           {
             ...args,
             ...prepared,
@@ -887,6 +888,7 @@ async function intercom(
           const run = requireRun(group, target.latestRunId);
           const routed = await routeChild(engine, tx, group, run, {
             taskId: api.taskId,
+            at: api.now(),
             content,
             fromChild: member !== undefined,
           });

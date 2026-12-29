@@ -521,8 +521,8 @@ export default function fixture(pi) {
     const ctx = ownerCtx(base, owner, root);
     const request = { action: "continue", id: next.id } as const;
     await assert.rejects(
-      executeOwnerRuns(ctx, { ...request, checkpointId: "closed" }),
-      /Omit checkpointId to retry native admission with the saved prompt/u,
+      executeOwnerRuns(ctx, { ...request, checkpointId: "closed", prompt: "An unrelated prompt." }),
+      /Omit checkpointId and prompt to retry native admission with the saved prompt/u,
     );
     const receipt = await executeOwnerRuns(ctx, request);
     assert.equal(record(receipt.details).receipt, "continuation");

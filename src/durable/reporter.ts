@@ -2,8 +2,8 @@ import {
   agentLineage,
   NAME,
   pageBytes,
-  runClock,
   runLineage,
+  utf8,
   type Group,
   type Member,
   type PendingMessage,
@@ -231,7 +231,7 @@ export function noticeDraft(
   let preview = text;
   let body = "";
   if (status === "answered" && text !== undefined) {
-    const page = pageBytes(new TextEncoder().encode(text), { length: MAX_NOTICE_BYTES });
+    const page = pageBytes(utf8.encode(text), { length: MAX_NOTICE_BYTES });
     body = page.text;
     if (page.endOffset < page.length) {
       body += "…";
@@ -364,6 +364,7 @@ export async function startRun(
   member: Member,
   input: Omit<Report, "runId"> & {
     anchorId: number;
+    startedAt: number;
     context?: Run["context"];
     inheritedCwd?: string | undefined;
   },
@@ -372,6 +373,7 @@ export async function startRun(
   const runId = member.latestRunId;
   const {
     anchorId,
+    startedAt,
     context = predecessor?.context,
     inheritedCwd = predecessor?.cwd,
     ...report
@@ -405,7 +407,7 @@ export async function startRun(
     status: "pending",
     readOnly: member.readOnly,
     handled: false,
-    startedAt: runClock(tx),
+    startedAt,
     rootId: rootRunId(group, runId, predecessor),
     ...(context === undefined ? {} : { context }),
     ...(inheritedCwd === undefined ? {} : { cwd: inheritedCwd }),
@@ -514,24 +516,33 @@ export function watchAdoptNext(
 }
 
 export type NoticeDraft = (
-  tx: Tx,
+  endedAt: number,
   run: Run,
   status: Run["status"],
   text?: string,
   record?: { reason: string; detail?: Json },
   usage?: UsageTotals,
 ) => SubmissionDraft;
+export type FinishRun = (
+  tx: Tx,
+  group: Group,
+  run: Run,
+  adopt: boolean,
+  stopping: boolean,
+  at: number,
+) => Promise<void>;
 
 async function settleAdoptWithoutWork(args: {
   tx: Tx;
   group: Group;
   run: Run;
   parent: ConversationHandle;
+  at: number;
   notice: NoticeDraft;
-  finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  finish: FinishRun;
   usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
-  const { tx, group, run, parent, notice, finish, usageStart } = args;
+  const { tx, group, run, parent, at, notice, finish, usageStart } = args;
   const settled = (await secondaryRecords(tx, run)).filter(({ record }) => {
     if (record === undefined || record.conversationId !== run.conversationId) {
       return false;
@@ -559,9 +570,9 @@ async function settleAdoptWithoutWork(args: {
   if (chosen !== undefined) {
     return settledNext(chosen.entry.submissionId, { usageStart });
   }
-  await parent.admit(tx, notice(tx, run, "aborted"));
+  await parent.admit(tx, notice(at, run, "aborted"));
   run.status = "aborted";
-  await finish(tx, group, run, false, false);
+  await finish(tx, group, run, false, false, at);
   return completed({ status: "aborted" });
 }
 
@@ -572,11 +583,12 @@ export async function adoptDispatch(args: {
   run: Run;
   adopt: boolean;
   parent: ConversationHandle;
+  at: number;
   notice: NoticeDraft;
-  finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  finish: FinishRun;
   usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState> | undefined> {
-  const { p, tx, group, run, adopt, parent, notice, finish, usageStart } = args;
+  const { p, tx, group, run, adopt, parent, at, notice, finish, usageStart } = args;
   if (!adopt) {
     return undefined;
   }
@@ -600,11 +612,14 @@ export async function adoptDispatch(args: {
     group,
     run,
     parent,
+    at,
     notice,
     finish,
     usageStart,
   });
 }
+
+type HandoffSource = { run: Run; startedAt: number };
 
 export async function handoff(
   p: Pick<SubagentsDurablePrimitives, "AgentDoc" | "InboxDoc">,
@@ -612,7 +627,7 @@ export async function handoff(
   memberDoc: Doc<{ child?: Member }>,
   tx: Tx,
   group: Group,
-  run: Run,
+  { run, startedAt }: HandoffSource,
   remaining: PendingMessage[],
 ): Promise<void> {
   const [first, ...rest] = remaining;
@@ -635,6 +650,7 @@ export async function handoff(
     {
       conversationId: run.conversationId,
       anchorId: run.anchorId,
+      startedAt,
       prompt: first.content,
       message: first.keep,
     },
@@ -651,7 +667,7 @@ export async function adoptKept(
   memberDoc: Doc<{ child?: Member }>,
   tx: Tx,
   group: Group,
-  run: Run,
+  { run, startedAt }: HandoffSource,
   messages: PendingMessage[],
 ): Promise<void> {
   const member = (await tx.doc(memberDoc, run.conversationId)).child;
@@ -673,6 +689,7 @@ export async function adoptKept(
     {
       conversationId: run.conversationId,
       anchorId: run.anchorId,
+      startedAt,
       prompt: "",
       message: true,
       adopt: true,

@@ -107,7 +107,8 @@ async function expandHomePath(
   const env = await open.env(parent, context);
   const home = await env?.absolutePath("~", context);
   const homeFolder = home?.ok === true ? resolvedPath(home.value, ".") : undefined;
-  const expanded = cwd === "~" ? home : await env?.absolutePath(cwd, context);
+  const homePath = cwd.startsWith("~\\") ? `~/${cwd.slice(2)}` : cwd;
+  const expanded = cwd === "~" ? home : await env?.absolutePath(homePath, context);
   // A suffix with ".." can make expanded and literal paths agree. Check the bare "~".
   if (
     homeFolder === undefined ||
@@ -273,10 +274,6 @@ export default defineFacet((host) => {
       // Optional registries must not park our contribution when the bridge is absent.
       hostAdapters: adapters,
       modelThinkingLevel(provider, modelId) {
-        const configured = adapters()?.modelThinkingLevel?.(provider, modelId);
-        if (configured !== undefined) {
-          return configured;
-        }
         // The worker can read its shared session defaults, not a person's private picker preferences.
         const settings = runtime.value.host.usableRegistry(SessionSettings)?.value;
         const choice = settings?.known === true ? settings.model : undefined;

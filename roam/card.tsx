@@ -344,8 +344,8 @@ function Findings({ label, findings }: { label: string; findings: Checkpoint["fi
     <div>
       <div className={styles.evidenceLabel}>{label}</div>
       <ul className={styles.evidenceList}>
-        {findings.map(({ file, kind, why, excerpt }) => (
-          <li key={`${file}:${kind}:${excerpt}`}>
+        {findings.map(({ file, kind, why, excerpt }, index) => (
+          <li key={`${index}:${file}:${kind}`}>
             <code>{file}</code>
             <div>{why}</div>
             {excerpt === "" ? null : <pre className={styles.evidenceCode}>{excerpt}</pre>}

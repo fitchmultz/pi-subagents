@@ -9,8 +9,8 @@ import {
   pageBytes,
   requireRun,
   runActivity,
-  runClock,
   THINKING_LEVELS,
+  utf8,
   type Documents,
   type Group,
   type Member,
@@ -261,19 +261,51 @@ export function listRuns(
     { action, total: runs.length },
   );
 }
+
+function fitsInspect(result: ToolExecutionResult): boolean {
+  return utf8.encode(result.output[0]?.text ?? "").length <= INSPECT_MAX_BYTES;
+}
+
+function shortenInspectHeader(
+  metadata: Record<string, Json>,
+  fits: (header: Record<string, Json>) => boolean,
+): Record<string, Json> {
+  const header: Record<string, Json> = { ...metadata, metadataTruncated: true };
+  // Drop the largest review evidence first. Only consider unbounded identity strings last.
+  const groups = [
+    ["overseerNotes", "changedFiles", "judgeCheckpoints", "judgeUnavailable", "reason"],
+    ["pendingCorrection", "secondary", "corrections"],
+    ["name", "cwd", "model"],
+  ];
+  for (const group of groups) {
+    const fields = group.flatMap((key) => {
+      const value = header[key];
+      return value === undefined ? [] : [{ key, bytes: utf8.encode(JSON.stringify(value)).length }];
+    });
+    for (const { key } of fields.sort((a, b) => b.bytes - a.bytes)) {
+      delete header[key];
+      if (fits(header)) {
+        return header;
+      }
+    }
+  }
+  return header;
+}
+
 export async function inspectRun(
   engine: Engine,
   tx: Tx,
   run: Run,
   args: Control,
+  now: number,
 ): Promise<ToolExecutionResult> {
   const value =
     run.answerEntryId === undefined
       ? ""
       : await answerText(engine.p, tx, run.conversationId, run.answerEntryId);
-  const bytes = new TextEncoder().encode(value);
+  const bytes = utf8.encode(value);
   const activity = active(run) ? await runActivity(engine.p, tx, run) : {};
-  const metadata = { ...snapshot(run, runClock(tx)), ...activity };
+  const metadata = { ...snapshot(run, now), ...activity };
   const renderPage = (page: ReturnType<typeof pageBytes>, header: Record<string, Json>) => {
     const truncated = page.endOffset < page.length;
     const range = {
@@ -302,11 +334,9 @@ export async function inspectRun(
   };
   const render = (length: number, details: Record<string, Json>) =>
     renderPage(pageBytes(bytes, { ...args, length }), details);
-  const fits = (result: ToolExecutionResult) =>
-    Buffer.byteLength(result.output[0]?.text ?? "") <= INSPECT_MAX_BYTES;
   const length = Math.min(args.length ?? 32_768, INSPECT_MAX_BYTES);
   let result = render(length, metadata);
-  if (fits(result)) {
+  if (fitsInspect(result)) {
     return result;
   }
   // JSON escaping can make a UTF-8 page larger than its raw byte range.
@@ -314,19 +344,14 @@ export async function inspectRun(
   let high = length - 1;
   let header: Record<string, Json> = metadata;
   result = render(low, header);
-  if (!fits(result)) {
-    header = {
-      runId: run.runId,
-      conversationId: run.conversationId,
-      status: run.status,
-      metadataTruncated: true,
-    };
+  if (!fitsInspect(result)) {
+    header = shortenInspectHeader(metadata, (candidate) => fitsInspect(render(low, candidate)));
     result = render(low, header);
   }
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
     const candidate = render(middle, header);
-    if (fits(candidate)) {
+    if (fitsInspect(candidate)) {
       result = candidate;
       low = middle + 1;
     } else {
@@ -458,6 +483,15 @@ function baseline(agent: Agent, engine: Engine) {
     modelTools: agent.tools.map((tool) => tool.name).filter((name) => tools.has(name)),
   };
 }
+function configuredThinking(
+  options: SubagentsDurableOptions,
+  { provider, modelId }: NonNullable<Settings["model"]>,
+) {
+  return (
+    options.hostAdapters?.()?.modelThinkingLevel?.(provider, modelId) ??
+    options.modelThinkingLevel?.(provider, modelId)
+  );
+}
 export function modelSettings(
   { model, readOnly, thinking }: Delegate | Control,
   { models }: ToolExecutionApi,
@@ -475,8 +509,7 @@ export function modelSettings(
   if (selected !== undefined) {
     return { ...settings, model: ref, thinking: selected };
   }
-  const defaultThinking =
-    target?.reasoning === false ? "off" : options.modelThinkingLevel?.(ref.provider, ref.modelId);
+  const defaultThinking = target?.reasoning === false ? "off" : configuredThinking(options, ref);
   return {
     ...settings,
     model: ref,
@@ -605,6 +638,7 @@ export async function delegate(
       await startRun(engine.p, engine.tasks.reporter, tx, group, member, {
         conversationId: child.id,
         anchorId,
+        startedAt: api.now(),
         prompt: args.task,
         message: false,
         context: at === undefined ? "fresh" : "fork",

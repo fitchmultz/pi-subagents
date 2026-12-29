@@ -14,6 +14,7 @@ import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 interface ElementNode {
   readonly type: unknown;
   readonly props: Record<string, unknown>;
+  readonly key: unknown;
 }
 
 function collectElements(node: unknown, out: ElementNode[] = []): ElementNode[] {
@@ -24,7 +25,7 @@ function collectElements(node: unknown, out: ElementNode[] = []): ElementNode[] 
     return out;
   }
   if (isRecord(node) && "type" in node && isRecord(node.props)) {
-    out.push({ type: node.type, props: node.props });
+    out.push({ type: node.type, props: node.props, key: node.key });
     const children: unknown =
       typeof node.type === "function"
         ? Reflect.apply(node.type, undefined, [node.props])
@@ -205,8 +206,8 @@ const stubModules: Record<string, string> = {
     export const useCallback = (fn) => fn;
   `,
   "react/jsx-runtime": `
-    export function jsx(type, props) {
-      return { type, props };
+    export function jsx(type, props, key) {
+      return { type, props, key };
     }
     export const jsxs = jsx;
     export const Fragment = "Fragment";
@@ -383,9 +384,6 @@ nodeTest(
     };
     assert.equal(modelThinkingLevel("vendor", "target"), "low");
     assert.equal(modelThinkingLevel("vendor", "other"), undefined);
-    workerState.adapters = { modelThinkingLevel: () => "high" };
-    assert.equal(modelThinkingLevel("vendor", "target"), "high");
-    workerState.adapters = undefined;
 
     const placement = capturedOptions.hostLocation;
     assert.ok(placement);
@@ -399,12 +397,18 @@ nodeTest(
       location: () => parent,
       env: () => ({
         absolutePath: (path: string) => {
-          assert.ok(path === "~" || path.startsWith("~/"));
-          return { ok: true, value: path === "~" ? home : posix.resolve(home, path.slice(2)) };
+          if (path === "~") {
+            return { ok: true, value: home };
+          }
+          const value = path.startsWith("~/")
+            ? posix.resolve(home, path.slice(2))
+            : posix.resolve(parent.folder, path);
+          return { ok: true, value };
         },
       }),
     };
     assert.deepEqual(await prepare("~/work"), { machine: "remote", folder: "/remote/home/work" });
+    assert.deepEqual(await prepare("~\\work"), { machine: "remote", folder: "/remote/home/work" });
     assert.deepEqual(await prepare("~"), { machine: "remote", folder: "/remote/home" });
     assert.deepEqual(await prepare("../work"), { machine: "remote", folder: "/projects/work" });
     home = "/projects/parent/~";
@@ -662,6 +666,34 @@ nodeTest(
     assert.equal(usageDivWithout, undefined);
     assert.ok(!collectElements(renderedWithout).some((el) => el.type === "details"));
 
+    const runsCard = cardMod.runsCard;
+    assert.ok(
+      isRecord(runsCard) &&
+        typeof runsCard.describe === "function" &&
+        typeof runsCard.description === "function",
+    );
+    const directBatch = {
+      name: "fitchmultz__subagents__tools__agent_runs",
+      status: "done",
+      args: { kind: "object", value: { action: "handled", ids: ["2", "1", "2"] } },
+    };
+    const retainedBatch = {
+      ...directBatch,
+      args: { kind: "cut", text: '{"action":"handled","ids":[' },
+      subject: { action: "handled", status: "handled", count: 2 },
+    };
+    for (const call of [directBatch, retainedBatch]) {
+      assert.deepEqual(Reflect.apply(runsCard.describe, undefined, [call]), {
+        kind: "agent",
+        verb: { namespace: "fitchmultz.subagents", key: "handledRuns", params: [2, false] },
+      });
+      assert.deepEqual(Reflect.apply(runsCard.description, undefined, [call]), {
+        namespace: "fitchmultz.subagents",
+        key: "runs",
+        params: [2],
+      });
+    }
+
     const CheckpointEntryView = cardMod.CheckpointEntryView;
     assert.equal(typeof CheckpointEntryView, "function");
     assert.ok(typeof CheckpointEntryView === "function");
@@ -682,7 +714,10 @@ nodeTest(
       runId: 17,
       checkpointId: 42,
       changedFiles: ["parser.ts"],
-      findings: [{ kind: "bug", file: "parser.ts", why: "Drops empty input", excerpt: "+return;" }],
+      findings: [
+        { kind: "bug", file: "parser.ts", why: "Drops empty input", excerpt: "+return;" },
+        { kind: "bug", file: "parser.ts", why: "Skips fallback validation", excerpt: "+return;" },
+      ],
       diffCommand: "git diff",
       diffExcerpt: "+return;",
       toolErrorTurns: 3,
@@ -706,6 +741,13 @@ nodeTest(
       card.find((el) => el.props.className === "pause")?.props.children;
     assert.equal(heading(checkpoint), "paused · vendor/reviewer");
     assert.ok(checkpoint.some((el) => el.props.children === "Drops empty input"));
+    assert.ok(checkpoint.some((el) => el.props.children === "Skips fallback validation"));
+    const findingKeys = checkpoint
+      .filter(
+        (el) => el.type === "li" && typeof el.key === "string" && el.key.includes(":parser.ts:bug"),
+      )
+      .map((el) => el.key);
+    assert.equal(new Set(findingKeys).size, 2);
     assert.ok(checkpoint.some((el) => el.props.children === "Check blank lines"));
     assert.ok(checkpoint.some((el) => el.type === "code" && el.props.children === "git diff"));
     assert.ok(checkpoint.some((el) => el.type === "pre" && el.props.children === "+return;"));

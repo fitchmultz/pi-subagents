@@ -27,6 +27,7 @@ import {
   type ReporterCheckpoint,
   type SecondaryRecord,
   type BeforeSubmission,
+  type FinishRun,
   type NoticeDraft,
   type ReporterState,
 } from "./reporter.ts";
@@ -954,8 +955,9 @@ export async function publishSettlement(args: {
   stopping: boolean;
   abortedYield: boolean;
   queuedIds: ReadonlySet<number>;
+  at: number;
   notice: NoticeDraft;
-  finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  finish: FinishRun;
   usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
   const outcome = effectiveOutcome(args.record, args.secondary, args.stopping);
@@ -977,7 +979,7 @@ export async function publishSettlement(args: {
   await args.parent.admit(
     args.tx,
     args.notice(
-      args.tx,
+      args.at,
       args.run,
       result.status,
       text,
@@ -989,7 +991,7 @@ export async function publishSettlement(args: {
     args.latest &&
     (hasUnsettledKept(args.secondary) ||
       (!args.stopping && hasQueuedSecondary(args.secondary, args.queuedIds)));
-  await args.finish(args.tx, args.group, args.run, adopt, args.stopping);
+  await args.finish(args.tx, args.group, args.run, adopt, args.stopping, args.at);
   Object.assign(args.run, result);
   return completed(result);
 }
@@ -999,15 +1001,16 @@ export async function notifyAbortedRun(
   run: Run,
   parent: ConversationHandle,
   notice: NoticeDraft,
+  at: number,
 ): Promise<void> {
   if (run.status === "stopping") {
     run.status = "aborted";
-    await parent.admit(tx, notice(tx, run, run.status));
+    await parent.admit(tx, notice(at, run, run.status));
     return;
   }
   run.status = "failed";
   run.reason = "Reporter aborted";
-  await parent.admit(tx, notice(tx, run, run.status, run.reason, { reason: run.reason }));
+  await parent.admit(tx, notice(at, run, run.status, run.reason, { reason: run.reason }));
 }
 
 export function shouldAdoptAborted(

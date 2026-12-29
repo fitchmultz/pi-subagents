@@ -358,7 +358,7 @@ function rejectClosedCheckpoint(
       throw new Error(`${problem} Omit checkpointId and pass a new continuation prompt.`);
     case "pending":
       throw new Error(
-        `${problem} Omit checkpointId to retry native admission with the saved prompt.`,
+        `${problem} Omit checkpointId and prompt to retry native admission with the saved prompt.`,
       );
   }
 }

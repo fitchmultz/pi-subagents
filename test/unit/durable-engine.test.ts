@@ -370,7 +370,6 @@ function memory(
     };
   }
   const tx = {
-    now: () => now,
     doc,
     conversation: (id: number) => {
       readable();
@@ -812,6 +811,7 @@ function memory(
     return {
       taskId,
       conversationId,
+      now: () => now,
       callId: "same-provider-id",
       models,
       conversation,
@@ -1404,13 +1404,23 @@ nodeTest("completion previews stop at a UTF-8 boundary and inspect reads the res
 });
 
 nodeTest("delegation and continuation select effort for the actual target model", async () => {
+  let adapterPresent = true;
   const h = memory(
-    { modelThinkingLevel: (_provider, model) => (model === "target" ? "low" : undefined) },
+    {
+      modelThinkingLevel: (_provider, model) =>
+        model === "target" || model === "shared-default" ? "high" : undefined,
+      hostAdapters: () =>
+        adapterPresent
+          ? {
+              modelThinkingLevel: (_provider, model) => (model === "target" ? "low" : undefined),
+            }
+          : undefined,
+    },
     {
       parent: { model: { provider: "vendor", modelId: "parent" }, thinkingLevel: "xhigh" },
       models: {
         getModel: (_provider, model) =>
-          ["parent", "target", "chat", "other", "literal:high"].includes(model)
+          ["parent", "target", "chat", "other", "shared-default", "literal:high"].includes(model)
             ? { reasoning: model !== "chat" }
             : undefined,
       },
@@ -1425,6 +1435,7 @@ nodeTest("delegation and continuation select effort for the actual target model"
     ["vendor/parent:off", undefined, "parent", "off"],
     ["vendor/target", "high", "target", "high"],
     ["vendor/other", undefined, "other", "medium"],
+    ["vendor/shared-default", undefined, "shared-default", "high"],
     ["vendor/chat", undefined, "chat", "off"],
     ["vendor/literal:high", undefined, "literal:high", "medium"],
   ] as const) {
@@ -1455,6 +1466,9 @@ nodeTest("delegation and continuation select effort for the actual target model"
   assert.deepEqual(h.config.get(child)?.model, { provider: "vendor", modelId: "target" });
   assert.equal(h.config.get(child)?.thinkingLevel, "low");
   assert.equal((await h.runs("inspect", numberValue(next.runId))).rootId, first.runId);
+  adapterPresent = false;
+  const fallback = await h.call("delegate", { task: "Review", model: "vendor/target" });
+  assert.equal(h.config.get(numberValue(fallback.conversationId))?.thinkingLevel, "high");
 });
 
 nodeTest("active and settled run snapshots use the harness clock and owned entries", async () => {
@@ -1525,6 +1539,86 @@ nodeTest("inspect caps the model reply at 50 KiB and resumes at a UTF-8 boundary
     offset = end;
   }
   assert.equal(reconstructed, answer);
+});
+
+nodeTest("inspect drops bulky review evidence before the run and checkpoint facts", async () => {
+  const h = memory({
+    reviewAfterTools: () => ({
+      prompt: "Review the cross-project change.",
+      evidence: {
+        changedFiles: Array.from(
+          { length: 900 },
+          (_, index) =>
+            `packages/agent-runtime/src/features/generated-configuration/schema-variants/model-${index}.ts`,
+        ),
+        overseerNotes: ["Check compatibility with the old schema."],
+      },
+    }),
+  });
+  const run = await h.call(
+    "delegate",
+    {
+      task: "Review",
+      name: "Editor",
+      model: "vendor/editor:low",
+      cwd: "/work",
+      readOnly: true,
+    },
+    1,
+  );
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const request = checkpointRequest(await h.round(child, false));
+  const checkpointId = h.spawn(request.task, request.input, child);
+  await h.step(checkpointId);
+  h.advanceClock(75);
+  const { output, rawOutput } = await h.execution("agent_runs", { action: "inspect", runId: 1 });
+  assert.ok(Buffer.byteLength(rawOutput) <= 50 * 1024);
+  assert.equal(output.metadataTruncated, true);
+  assert.equal(output.changedFiles, undefined);
+  assert.deepEqual(output.overseerNotes, ["Check compatibility with the old schema."]);
+  assert.equal(record(output.checkpoint).checkpointId, checkpointId);
+  assert.deepEqual(
+    [
+      output.name,
+      output.model,
+      output.cwd,
+      output.thinking,
+      output.elapsedMs,
+      output.readOnly,
+      output.handled,
+      output.rootId,
+      output.context,
+      output.anchorId,
+      output.reporterId,
+    ],
+    [
+      "Editor",
+      "vendor/editor",
+      "/work",
+      "low",
+      75,
+      true,
+      false,
+      1,
+      "fresh",
+      run.anchorId,
+      run.reporterId,
+    ],
+  );
+});
+
+nodeTest("inspect works in a Durable host without Node's Buffer global", async () => {
+  const h = memory();
+  await h.call("delegate", { task: "Review" }, 1);
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "Buffer");
+  assert.ok(descriptor);
+  assert.equal(Reflect.deleteProperty(globalThis, "Buffer"), true);
+  try {
+    assert.equal((await h.runs("inspect", 1)).runId, 1);
+  } finally {
+    Object.defineProperty(globalThis, "Buffer", descriptor);
+  }
 });
 
 nodeTest(

@@ -22,6 +22,7 @@ const states = new Map([
   ["connected", { en: "Connected", de: "Verbunden" }],
   ["local", { en: "Local", de: "Lokal" }],
   ["continued", { en: "Continued", de: "Fortgesetzt" }],
+  ["handled", { en: "Handled", de: "Abgehakt" }],
   ["updated", { en: "Activity updated", de: "Aktivität aktualisiert" }],
   ["cleared", { en: "Activity cleared", de: "Aktivität gelöscht" }],
 ]);
@@ -118,6 +119,8 @@ export const messages = subagentsPlugin.messages({
       `${live ? "Continuing" : "Continued"} ${name !== "" ? name : "a subagent"}`,
     handled: (name: string, live: boolean) =>
       `${live ? "Marking" : "Marked"} ${name !== "" ? `${name}’s run` : "a run"} as handled`,
+    handledRuns: (n: number, live: boolean) =>
+      `${live ? "Marking" : "Marked"} ${count(n, "run")} as handled`,
     listPeers: (live: boolean): string => (live ? "Listing peers" : "Listed peers"),
     queuedMessage: (name: string) => `Queued message for ${name !== "" ? name : "a peer"}`,
     failedMessage: (name: string) => `Could not message ${name !== "" ? name : "a peer"}`,
@@ -209,6 +212,10 @@ export const messages = subagentsPlugin.messages({
       `Auftrag von ${name === "" ? "einem Subagenten" : name} ${live ? "wird fortgesetzt" : "fortgesetzt"}`,
     handled: (name, live) =>
       `${name === "" ? "Auftrag" : `Auftrag von ${name}`} ${live ? "wird abgehakt" : "abgehakt"}`,
+    handledRuns: (n, live) => {
+      const runs = germanCount(n, "Auftrag", "Aufträge");
+      return live ? `${runs} ${n === 1 ? "wird" : "werden"} abgehakt` : `${runs} abgehakt`;
+    },
     listPeers: (live) => (live ? "Agenten werden aufgelistet" : "Agenten aufgelistet"),
     queuedMessage: (name) =>
       `Nachricht an ${name === "" ? "einen anderen Agenten" : name} eingereiht`,

@@ -24,6 +24,7 @@ import type {
 export const NAME = "fitchmultz.subagents";
 export const YIELD_REVIEW_MEMO = `${NAME}.yieldReview`;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const utf8 = new TextEncoder();
 const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 function baseName(name: string): string {
   const split = name.lastIndexOf("__");
@@ -243,10 +244,6 @@ export function agentLineage({
     ...(thinkingLevel === undefined ? {} : { thinking: thinkingLevel }),
     ...(cwd === undefined ? {} : { cwd }),
   };
-}
-
-export function runClock(tx: Tx): number {
-  return tx.now?.() ?? Date.now();
 }
 
 function successfulTurn(entry: Entry): boolean {

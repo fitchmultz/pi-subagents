@@ -168,7 +168,6 @@ export type DocumentWatch<T> = {
   readonly closed: Promise<unknown>;
 };
 export interface Tx {
-  now?: () => number;
   doc: <T extends object>(token: Doc<T>, id: number) => Promise<T>;
   conversation: (id: number) => Promise<Conversation | undefined>;
   createConversation: (options: ConversationOptions) => Promise<Conversation>;
@@ -221,6 +220,7 @@ export interface HookApi extends EntryReader {
 export interface Invocation extends EntryReader {
   readonly conversationId: number;
   readonly taskId: number;
+  now: () => number;
   conversation: (id: number, context: DurableContext) => Promise<ConversationHandle | undefined>;
 }
 export interface ToolExecutionApi extends Invocation {
