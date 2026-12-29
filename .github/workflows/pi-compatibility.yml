@@ -120,10 +120,8 @@ jobs:
   fork:
     if: inputs.fork-artifact == ''
     needs: resolve
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Pi ships the Darwin and Linux prebuilds together. Each lane installs its own optional dependencies.
+    runs-on: ubuntu-latest
     env:
       PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
     steps:
@@ -143,17 +141,18 @@ jobs:
         with:
           node-version: ">=26.13.1 <27"
           package-manager-cache: false
-      - name: Use the reviewed automation npm
-        run: |
-          set -euo pipefail
-          PM="$(node -p 'require("./automation/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: fork-package-cache
         with:
           path: ${{ runner.temp }}/fork-package
           key: pi-fork-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.fork-ref }}-${{ needs.resolve.outputs.automation-ref }}-${{ hashFiles('fork/package-lock.json') }}
-      - name: Build the resolved fork on this platform
+      - name: Use the reviewed automation npm
+        if: steps.fork-package-cache.outputs.cache-hit != 'true'
+        run: &reviewed-npm |
+          set -euo pipefail
+          PM="$(node -p 'require("./automation/package.json").packageManager')"
+          [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global "$PM"
+      - name: Build the resolved fork once for all lanes
         if: steps.fork-package-cache.outputs.cache-hit != 'true'
         working-directory: fork
         run: |
@@ -165,7 +164,7 @@ jobs:
           git diff --exit-code
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fork-${{ matrix.os }}
+          name: fork-host-${{ needs.resolve.outputs.fork-ref }}
           path: ${{ runner.temp }}/fork-package
           if-no-files-found: error
 
@@ -185,6 +184,8 @@ jobs:
     env:
       PI_FORK_REF: ${{ needs.resolve.outputs.fork-ref }}
       PI_EDITOR_RECEIPT_TEST_ROOT: ${{ github.workspace }}/editor
+      FD_VERSION: "10.5.2"
+      RG_VERSION: "16.0.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,30 +203,62 @@ jobs:
           path: automation
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: node
         with:
           node-version: ">=26.13.1 <27"
           check-latest: true
           package-manager-cache: false
+          cache: ${{ runner.os == 'macOS' && 'npm' || '' }}
+          cache-dependency-path: |
+            extension/package-lock.json
+            automation/package.json
       - name: Configure backup DNS resolvers
         if: runner.os == 'Linux'
         shell: bash
         run: bash automation/scripts/setup-linux-dns.sh
-      - name: Install native test prerequisites
+      - name: Install native test prerequisites (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::Retries=3 install -y fd-find ripgrep libcap2-bin lsof
-            sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
-          else
-            brew install fd ripgrep
-          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y fd-find ripgrep libcap2-bin lsof
+          sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
       - name: Use the reviewed automation npm
+        if: runner.os == 'Linux'
+        run: *reviewed-npm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        id: mac-tools
+        with:
+          path: ${{ runner.temp }}/mac-tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.node.outputs.node-version }}-fd-${{ env.FD_VERSION }}-rg-${{ env.RG_VERSION }}-${{ hashFiles('automation/package.json') }}
+      - name: Install pinned macOS test tools
+        if: runner.os == 'macOS' && steps.mac-tools.outputs.cache-hit != 'true'
+        shell: bash
         run: |
           set -euo pipefail
+          prefix="$RUNNER_TEMP/mac-tools"
           PM="$(node -p 'require("./automation/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          npm install --global --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$PM"
+          install_tool() {
+            local url=$1 digest=$2 binary=$3 archive="$RUNNER_TEMP/$3.tar.gz"
+            curl -fsSL --retry 3 "$url.tar.gz" -o "$archive"
+            printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c -
+            tar -xzf "$archive" -C "$prefix/bin" --strip-components=1 "${url##*/}/$binary"
+          }
+          install_tool "https://github.com/sharkdp/fd/releases/download/v$FD_VERSION/fd-v$FD_VERSION-aarch64-apple-darwin" \
+            81bf98a16d3d7230e4a9123fcede243d71ea31a577113476ed43f1cdf4773162 fd
+          install_tool "https://github.com/BurntSushi/ripgrep/releases/download/$RG_VERSION/ripgrep-$RG_VERSION-aarch64-apple-darwin" \
+            5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1 rg
+      - name: Activate cached macOS tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The isolated host prepends Node's bin directory to PATH.
+          ln -sf "$RUNNER_TEMP/mac-tools/bin/"{npm,npx} "$(dirname "$(command -v node)")/"
+          echo "$RUNNER_TEMP/mac-tools/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: prepared-editor
@@ -245,7 +278,7 @@ jobs:
       - if: matrix.lane.host == 'fork'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.fork-artifact || format('fork-{0}', matrix.lane.os) }}
+          name: ${{ inputs.fork-artifact || format('fork-host-{0}', needs.resolve.outputs.fork-ref) }}
           path: ${{ runner.temp }}/fork-package
       - name: Select the static tarball
         if: inputs.candidate-artifact == ''
