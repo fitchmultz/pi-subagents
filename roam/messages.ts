@@ -43,9 +43,9 @@ export const messages = subagentsPlugin.messages({
   en: {
     settingsTitle: "Pi Subagents",
     settingsNote:
-      "These switches control Fitch Pi Subagents tools. Keep Roam’s built-in Subagents plugin on for the side pane and Open buttons. Turn off its “Start and message subagents” switch to use only Fitch Pi’s tools.",
+      "Keep Roam’s built-in Subagents plugin on for the side pane and Open buttons. Turn off its “Start and message subagents” switch to use only Pi Subagents tools.",
     settingsHidden:
-      "Agents here and below do not get Fitch Pi Subagents tools. Runs already started still finish and report back.",
+      "Agents here and below do not get Pi Subagents tools. Runs already in progress still finish and report back.",
     switchDelegate: "Delegate work",
     switchDelegateLine: "Start background subagents from the main conversation.",
     switchRuns: "Manage runs",
@@ -59,7 +59,7 @@ export const messages = subagentsPlugin.messages({
     paused: "Paused for review",
     reviewDetails: "Review details",
     reviewer: "Reviewer",
-    childModel: "Child model",
+    childModel: "Subagent model",
     runDetails: "Run details",
     runId: "Run ID",
     checkpointId: "Checkpoint ID",
@@ -68,7 +68,7 @@ export const messages = subagentsPlugin.messages({
     changedFiles: "Changed files",
     findings: "Findings",
     diff: "Diff",
-    overseerNotes: "Overseer notes",
+    overseerNotes: "Review notes",
     model: "Model",
     cwd: "Working folder",
     running: "Running…",
@@ -97,9 +97,9 @@ export const messages = subagentsPlugin.messages({
     unhandled: (n: number) => count(n, "unhandled run"),
     peers: (n: number) => count(n, "peer"),
     managed: (n: number, place: "first" | "later") =>
-      `${place === "first" ? "Used" : "used"} subagent tools ${n === 1 ? "once" : `${formatNumber(n)} times`}`,
+      `${place === "first" ? "Used" : "used"} subagent controls${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
     communicated: (n: number, place: "first" | "later") =>
-      `${place === "first" ? "Used" : "used"} Intercom ${formatNumber(n)} ${n === 1 ? "time" : "times"}`,
+      `${place === "first" ? "Used" : "used"} Intercom${n === 1 ? "" : ` ${formatNumber(n)} times`}`,
     delegate: (name: string, live: boolean) =>
       `${live ? "Delegating" : "Delegated"} to ${name !== "" ? name : "a subagent"}`,
     list: (live: boolean): string => (live ? "Listing runs" : "Listed runs"),
@@ -139,9 +139,9 @@ export const messages = subagentsPlugin.messages({
   de: {
     settingsTitle: "Pi Subagents",
     settingsNote:
-      "Diese Schalter steuern die Werkzeuge von Fitch Pi Subagents. Lass das integrierte Roam-Plugin „Subagenten“ für den seitlichen Bereich und die Schaltflächen „Öffnen“ aktiv. Schalte dort „Subagenten starten und ihnen schreiben“ aus, wenn du nur die Werkzeuge von Fitch Pi nutzen möchtest.",
+      "Lass das integrierte Plugin „Subagenten“ für den seitlichen Bereich und die Schaltflächen „Öffnen“ aktiv. Schalte dort „Subagenten starten und ihnen schreiben“ aus, um nur die Werkzeuge von Pi Subagents zu nutzen.",
     settingsHidden:
-      "Agenten hier und in untergeordneten Bereichen erhalten keine Werkzeuge von Fitch Pi Subagents. Laufende Aufträge werden abgeschlossen und melden ihre Ergebnisse zurück.",
+      "Agenten hier und in untergeordneten Bereichen erhalten keine Werkzeuge von Pi Subagents. Bereits laufende Aufträge werden abgeschlossen und melden ihre Ergebnisse zurück.",
     switchDelegate: "Aufgaben delegieren",
     switchDelegateLine: "Subagenten aus der Hauptunterhaltung im Hintergrund starten.",
     switchRuns: "Aufträge verwalten",
@@ -156,15 +156,15 @@ export const messages = subagentsPlugin.messages({
     reviewDetails: "Prüfdetails",
     reviewer: "Prüfer",
     childModel: "Modell des Subagenten",
-    runDetails: "Laufdetails",
-    runId: "Lauf-ID",
+    runDetails: "Auftragsdetails",
+    runId: "Auftrags-ID",
     checkpointId: "Prüfpunkt-ID",
     toolErrorTurns: "Runden mit Werkzeugfehlern",
     judgeUnavailable: "Prüfer nicht verfügbar",
     changedFiles: "Geänderte Dateien",
     findings: "Feststellungen",
     diff: "Änderungen",
-    overseerNotes: "Overseer-Notizen",
+    overseerNotes: "Prüfnotizen",
     model: "Modell",
     cwd: "Arbeitsordner",
     running: "Läuft …",
@@ -192,10 +192,13 @@ export const messages = subagentsPlugin.messages({
     runs: (n) => germanCount(n, "Auftrag", "Aufträge"),
     unhandled: (n) => germanCount(n, "offener Auftrag", "offene Aufträge"),
     peers: (n) => germanCount(n, "anderer Agent", "andere Agenten"),
-    managed: (n) => `Subagenten-Werkzeuge ${formatNumber(n)}-mal verwendet`,
-    communicated: (n) => `Intercom ${formatNumber(n)}-mal verwendet`,
+    managed: (n) =>
+      n === 1
+        ? "Subagenten-Steuerung genutzt"
+        : `Subagenten-Steuerung ${formatNumber(n)}-mal genutzt`,
+    communicated: (n) => (n === 1 ? "Intercom genutzt" : `Intercom ${formatNumber(n)}-mal genutzt`),
     delegate: (name, live) =>
-      `Auftrag an ${name === "" ? "einen Subagenten" : name} ${live ? "delegieren" : "delegiert"}`,
+      `Auftrag an ${name === "" ? "einen Subagenten" : name} ${live ? "wird delegiert" : "delegiert"}`,
     list: (live) => (live ? "Aufträge werden aufgelistet" : "Aufträge aufgelistet"),
     listUnhandled: (live) => (live ? "Offene Aufträge werden geprüft" : "Offene Aufträge geprüft"),
     inspect: (name, live) =>
@@ -231,6 +234,6 @@ export const messages = subagentsPlugin.messages({
     clear: (live) => (live ? "Aktivität wird gelöscht" : "Aktivität gelöscht"),
     status: (live) => (live ? "Verbindung wird geprüft" : "Verbindung geprüft"),
     manage: (live) => (live ? "Subagenten werden verwaltet" : "Subagenten verwaltet"),
-    communicate: (live) => (live ? "Intercom wird verwendet" : "Intercom verwendet"),
+    communicate: (live) => (live ? "Intercom wird genutzt" : "Intercom genutzt"),
   },
 });
