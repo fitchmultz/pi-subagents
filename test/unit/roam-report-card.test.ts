@@ -35,7 +35,9 @@ const VIRTUAL_PREFIX = "roam-test-stub:";
 const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1": `
     import * as schema from "@earendil-works/pi-schema";
-    export const { arr, bool, int, lit, obj, opt, str, union } = schema;
+    export const { arr, bool, int, lit, nul, obj, opt, str, union } = schema;
+    export const keyed = (shape) => shape;
+    export const method = (_input, output) => output;
     export const oneOf = (...values) => schema.oneOf(values);
     export function checkValue(shape, value) {
       const result = schema.compile(shape).validate(value);
@@ -62,6 +64,12 @@ const stubModules: Record<string, string> = {
         },
         thing(kind, options) {
           return { name: name + "." + kind, ...options };
+        },
+        document(_name, options) {
+          return options;
+        },
+        local(_name, options) {
+          return options;
         },
         messages(catalogs) {
           return {
@@ -90,6 +98,11 @@ const stubModules: Record<string, string> = {
     import * as schema from "@earendil-works/pi-schema";
     export const ConversationKey = schema.str({ minLength: 1 });
     export const LocationInput = schema.obj({});
+    export const MANAGE = "manage";
+    export function switchSchemas(verbs) {
+      const Tool = schema.oneOf([...verbs, MANAGE]);
+      return { Tool, Disabled: schema.arr(Tool) };
+    }
     export const switchOf = (tool) => tool.slice(tool.lastIndexOf("__") + 2);
     export const toolSwitches = (...args) => {
       globalThis.__roamTestCapture?.toolSwitches(...args);
@@ -101,6 +114,11 @@ const stubModules: Record<string, string> = {
     export function inputDraft(sender, content, attachments, entry) {
       return { sender, content, attachments, entry };
     }
+  `,
+  "@earendil-works/pi-roam/v1/server": `
+    export const checkLocks = () => undefined;
+    export const policySnapshot = () => undefined;
+    export const thingServer = (host, kind, options) => host.captureServer(kind, options);
   `,
   "@earendil-works/pi-roam/v1/worker": `
     export const WorkerRuntime = { name: "worker-runtime" };
@@ -341,10 +359,10 @@ nodeTest(
           return installed;
         };
         const lifecycle = extension();
-        assert.ok(isRecord(management) && isRecord(lifecycle.namespace));
+        assert.ok(isRecord(management));
         assert.equal(management.scope, "main");
-        assert.equal(management.description, lifecycle.namespace.description);
         assert.deepEqual(lifecycle.tools, []);
+        assert.equal(Object.hasOwn(lifecycle, "namespace"), false);
         assert.ok(isUnknownArray(lifecycle.hooks) && lifecycle.hooks.length > 0);
         const tasks: unknown = lifecycle.tasks;
         assert.ok(isUnknownArray(tasks));
@@ -395,6 +413,9 @@ nodeTest(
           selected(global).tools.map((tool) => tool.name),
           names,
         );
+        const namespace = extension().namespace;
+        assert.ok(isRecord(namespace));
+        assert.equal(management.description, namespace.description);
         for (const [index, key] of ["delegate", "agent_runs", "intercom"].entries()) {
           project.ref.disabled.value = [key];
           assert.deepEqual(
@@ -416,6 +437,9 @@ nodeTest(
           Promise.resolve(Reflect.apply(intercom.execute, undefined, [{}, {}, {}])),
           /intercom is switched off here/,
         );
+        project.ref.disabled.value = ["delegate", "agent_runs", "intercom", "manage"];
+        assert.deepEqual(selected(global, project), { tools: [], kindTools: "withheld" });
+        assert.equal(Object.hasOwn(extension(), "namespace"), false);
         assert.deepEqual(selected(global, hold("ungranted", [], false)).tools, []);
         assert.deepEqual(selected().tools, []);
       },
@@ -462,7 +486,48 @@ nodeTest(
       );
       assert.match(
         String(texts[1]?.[1]),
-        /integriertes Plugin „Subagents“.*„Subagenten starten und ihnen schreiben“ aus/u,
+        /Lass .*„Subagenten“ für den seitlichen Bereich.*„Subagenten starten und ihnen schreiben“ aus, wenn du/u,
+      );
+    });
+
+    await t.test("both settings reads normalize switches from an older document", async () => {
+      const server: unknown = await import("../../roam/server.ts");
+      assert.ok(isRecord(server) && typeof server.default === "function");
+      let definitions: unknown;
+      Reflect.apply(server.default, undefined, [
+        {
+          serve() {},
+          captureServer(_kind: unknown, options: unknown) {
+            definitions = options;
+          },
+        },
+      ]);
+      assert.ok(isRecord(definitions) && typeof definitions.implement === "function");
+      const policy = definitions.policy;
+      assert.ok(
+        isRecord(policy) && isRecord(policy.value) && typeof policy.value.read === "function",
+      );
+      const thing = "legacy-switches";
+      const doc = { disabled: ["manage", "intercom", "delegate", "intercom"] };
+      const store = { switches: { at: () => ({ value: doc }), get: async () => doc } };
+      const members: unknown = Reflect.apply(definitions.implement, undefined, [
+        {
+          thing,
+          self: {
+            get: () => store,
+            derive: (
+              sources: readonly { readonly value: unknown }[],
+              map: (values: unknown[]) => unknown,
+            ) => ({ value: map(sources.map(({ value }) => value)) }),
+          },
+        },
+      ]);
+      assert.ok(isRecord(members) && typeof members.disabled === "function");
+      const disabled = ["delegate", "intercom", "manage"];
+      assert.deepEqual(Reflect.apply(members.disabled, undefined, []), { value: disabled });
+      assert.deepEqual(
+        await Reflect.apply(policy.value.read, undefined, [thing, { get: async () => store }]),
+        { disabled },
       );
     });
 

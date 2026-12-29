@@ -85,7 +85,7 @@ export default defineFacet((host) => {
       const store = self.get(SwitchesStore, {});
       const value = store.switches.at(thing);
       return {
-        disabled: () => self.derive([value], ([{ disabled }]) => disabled),
+        disabled: () => self.derive([value], ([{ disabled }]) => inKindOrder(disabled)),
         switchTool: ({ tool, on }, ctx) => store.toggle({ thing, tool, on }, ctx),
       };
     },
@@ -112,8 +112,9 @@ export default defineFacet((host) => {
           return { disabled: { kind: "converted", value: inKindOrder(off) } };
         },
         read: async (thing, ctx) => ({
-          disabled:
+          disabled: inKindOrder(
             (await (await ctx.get(SwitchesStore, {})).switches.get(thing, ctx))?.disabled ?? [],
+          ),
         }),
         apply: async (thing, { disabled }, ctx) => {
           if (disabled === undefined) {

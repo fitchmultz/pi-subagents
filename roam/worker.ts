@@ -141,8 +141,16 @@ function offerTools(
   extension: DurableExtension,
   harness: NativeWatchable<OpenHarness | undefined>,
 ) {
+  const { namespace, sections, ...lifecycle } = extension;
+  const contribution = (tools: DurableExtension["tools"]): DurableExtension => ({
+    ...lifecycle,
+    tools,
+    ...(tools.length > 0 && namespace !== undefined ? { namespace } : {}),
+    // Give each revision a list Roam retains even when it withholds a colliding tool.
+    sections: [...sections],
+  });
   // Saved children select this extension by name. Keep its tasks, hooks, and sections installed even without tools.
-  const installed = self.writable<readonly [DurableExtension]>([{ ...extension, tools: [] }]);
+  const installed = self.writable<readonly [DurableExtension]>([contribution([])]);
   self.contribute(HarnessPlugins, installed);
   let active: { readonly ref: SwitchesRef } | undefined;
   const tools = extension.tools.map((tool) => {
@@ -171,7 +179,7 @@ function offerTools(
   const publish = (next: DurableExtension["tools"]) => {
     const before = installed.value[0].tools;
     if (before.length !== next.length || before.some((tool, index) => tool !== next[index])) {
-      installed.set([{ ...extension, tools: next }]);
+      installed.set([contribution(next)]);
     }
   };
   const ready = async (context: Context) => {
@@ -185,12 +193,9 @@ function offerTools(
     while (current()) {
       const { extensions } = await root.agent(context);
       const given = extensions.find(({ name }) => name === extension.name);
-      const expected = installed.value[0].tools;
-      const actual = given?.tools ?? [];
       if (
         given === undefined ||
-        (actual.length === expected.length &&
-          actual.every((tool, i) => tool.name === expected[i]?.name))
+        ("sections" in given && given.sections === installed.value[0].sections)
       ) {
         return;
       }

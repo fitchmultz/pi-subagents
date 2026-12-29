@@ -122,7 +122,7 @@ export const messages = subagentsPlugin.messages({
   de: {
     settingsTitle: "Pi Subagents",
     settingsNote:
-      "Diese Schalter steuern die Werkzeuge von Fitch Pi Subagents. Lassen Sie Roams integriertes Plugin „Subagents“ für die Seitenleiste und die Schaltflächen „Öffnen“ aktiviert. Schalten Sie dort „Subagenten starten und ihnen schreiben“ aus, um nur die Werkzeuge von Fitch Pi zu verwenden.",
+      "Diese Schalter steuern die Werkzeuge von Fitch Pi Subagents. Lass das integrierte Roam-Plugin „Subagenten“ für den seitlichen Bereich und die Schaltflächen „Öffnen“ aktiv. Schalte dort „Subagenten starten und ihnen schreiben“ aus, wenn du nur die Werkzeuge von Fitch Pi nutzen möchtest.",
     settingsHidden:
       "Agenten hier und in untergeordneten Bereichen erhalten keine Werkzeuge von Fitch Pi Subagents. Laufende Aufträge werden abgeschlossen und melden ihre Ergebnisse zurück.",
     switchDelegate: "Aufgaben delegieren",
