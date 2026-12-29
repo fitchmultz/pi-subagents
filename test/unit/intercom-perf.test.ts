@@ -857,6 +857,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       applicationGuard: null,
     });
     assert.deepEqual(toolDelta, { status: "tool:read" }, "tool boundary emits status-only delta");
+    assert.equal(deduper.delta({ status: "tool:read" }), null, "sent delta is remembered");
 
     deduper.reset();
     const afterReset = deduper.delta({ name: "worker", status: "idle" });

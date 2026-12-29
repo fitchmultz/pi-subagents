@@ -36,7 +36,6 @@ import { MailboxPool } from "../../src/pi-intercom/bridge-mailbox.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import { resolveSessionGitContext } from "../../src/pi-intercom/session-targets.ts";
-import { PresenceDeduper } from "../../src/pi-intercom/transport.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -1002,28 +1001,4 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       );
     },
   );
-
-  nodeIt("PresenceDeduper skips unchanged patches and re-arms on reset", () => {
-    const deduper = new PresenceDeduper();
-    deduper.seed({
-      name: "alpha",
-      cwd: "/tmp/repo",
-      model: "gpt",
-      status: "idle",
-      startedAt: 100,
-    });
-    assert.equal(
-      deduper.recordIfChanged({
-        name: "alpha",
-        status: "idle",
-        workingOn: null,
-        gitRepo: null,
-      }),
-      false,
-    );
-    assert.equal(deduper.recordIfChanged({ status: "working" }), true);
-    assert.equal(deduper.recordIfChanged({ status: "working" }), false);
-    deduper.reset();
-    assert.equal(deduper.recordIfChanged({ status: "working" }), true);
-  });
 });

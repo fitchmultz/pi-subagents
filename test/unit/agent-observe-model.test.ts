@@ -86,16 +86,7 @@ function groups(
 }
 
 nodeTest("the roster changes layout at 72 and 120 columns", () => {
-  assert.deepEqual([46, 58, 71, 72, 94, 119, 120, 150].map(breakpointOf), [
-    "narrow",
-    "narrow",
-    "narrow",
-    "medium",
-    "medium",
-    "medium",
-    "wide",
-    "wide",
-  ]);
+  assert.deepEqual([71, 72, 119, 120].map(breakpointOf), ["narrow", "medium", "medium", "wide"]);
 });
 
 nodeTest("Active puts unavailable runs first and keeps in-view settlements", () => {
@@ -173,62 +164,25 @@ nodeTest(
         model: "Sonnet",
         thinking: "xhigh",
         cwd: "/projects/ledger",
+        mode: "persistent · 2m elapsed",
       }),
       row("broken", "failed", { name: "Builder", error: "Compiler timed out" }),
       row("unrelated"),
     ];
-    for (const query of ["view", "91b", "THROP", "onne", "xhi", "edger", "  SONNET   reviewer  "]) {
+    for (const query of [
+      "view",
+      "91b",
+      "THROP",
+      "onne",
+      "xhi",
+      "edger",
+      "  SONNET   reviewer  ",
+      "anthropic/sonnet persistent",
+    ]) {
       assert.deepEqual(groups(rows, "all", { query }), [["Active", "a91bc"]], query);
     }
     assert.deepEqual(groups(rows, "all", { query: "compiler" }), [["Today", "broken"]]);
     assert.deepEqual(groups(rows, "all", { query: "compiler ledger" }), []);
-  },
-);
-
-nodeTest(
-  "default multi-token substring search rejects scattered UUID matches and xhigh vs high false positives",
-  () => {
-    const rows = [
-      row("0e1a2b3c-4d5e-6f70-8901-abcdef123456", "running", {
-        name: "node-engine-one",
-        provider: "google",
-        model: "gemini-4-neon",
-        thinking: "xhigh",
-        mode: "persistent · 2m elapsed",
-      }),
-      row("1a2b3c4d-5e6f-7081-92a3-bcdef0123456", "running", {
-        name: "network-export-owner-note",
-        provider: "chatgpt-rotate",
-        model: "gpt-6.3-astra",
-        thinking: "high",
-      }),
-      row("2b3c4d5e-6f70-8192-a3b4-cdef01234567", "running", {
-        name: "other",
-        provider: "google",
-        model: "gemini-4-neon",
-        thinking: "high",
-      }),
-      row("error-new", "failed", { error: "Build flagged", createdAt: 20 }),
-      row("error-old", "failed", { error: "Build flagged", createdAt: 10 }),
-    ];
-    assert.deepEqual(groups(rows, "active", { query: "neon" }), [
-      ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456", "2b3c4d5e-6f70-8192-a3b4-cdef01234567"],
-    ]);
-    assert.deepEqual(groups(rows, "active", { query: "xhigh" }), [
-      ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456"],
-    ]);
-    assert.deepEqual(groups(rows, "active", { query: "neon xhigh" }), [
-      ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456"],
-    ]);
-    assert.deepEqual(groups(rows, "active", { query: "persistent" }), [
-      ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456"],
-    ]);
-    assert.deepEqual(groups(rows, "active", { query: "google/gemini-4-neon" }), [
-      ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456", "2b3c4d5e-6f70-8192-a3b4-cdef01234567"],
-    ]);
-    assert.deepEqual(groups(rows, "attention", { query: "flag" }), [
-      ["Failed", "error-new", "error-old"],
-    ]);
   },
 );
 
@@ -331,7 +285,12 @@ nodeTest("each live model field supersedes only its own launch value, including 
     ["hosted", "beta", "xhigh"],
   );
   assert.deepEqual(formatThinkingBadge(live), { text: "xhigh", color: "thinkingXhigh" });
-  assert.deepEqual(groups([live], "active", { query: "hosted beta xhigh" }), [
+  const lowerEffort = row("other", "running", {
+    provider: "hosted",
+    model: "beta",
+    thinking: "high",
+  });
+  assert.deepEqual(groups([live, lowerEffort], "active", { query: "hosted beta xhigh" }), [
     ["Running", "review"],
   ]);
   assert.deepEqual(groups([live], "active", { query: "alpha" }), []);
@@ -1043,7 +1002,7 @@ nodeTest("RosterList truncation preserves ANSI foreground colors and pads select
   });
   const rows = [
     row("sel", "running", { name: "very-long-selected-worker-name" }),
-    row("unsel", "running", { name: "very-long-unselected-worker-name" }),
+    row("unsel", "running", { name: "very-long-unselected-worker-name", waitingCount: 2 }),
   ];
   roster.update({
     groups: [{ key: "running", label: "Running", rows }],
@@ -1072,8 +1031,8 @@ nodeTest("RosterList truncation preserves ANSI foreground colors and pads select
   assert.ok(selectedLine.includes("\x1b[33m"), "selected truncated row keeps status ANSI color");
   assert.ok(selectedLine.includes("\x1b[1m"), "selected truncated row keeps bold ANSI style");
   assert.ok(
-    unselectedLine.includes("\x1b[33m"),
-    "unselected truncated row keeps status ANSI color",
+    unselectedLine.includes("\x1b[90m…"),
+    "unselected truncated waiting row keeps its muted status glyph",
   );
   assert.ok(unselectedLine.includes("\x1b[1m"), "unselected truncated row keeps bold ANSI style");
 });
@@ -1206,53 +1165,45 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "Card places the selected tool glyph after leading background SGR codes and omits the bounded-preview footer",
-  () => {
-    initTheme("dark", false);
-    const terminal = new VirtualTerminal(80, 24);
-    const hostTui = new tui.TuiAltScreen(terminal, false);
-    hostTui.requestRender = () => undefined;
-    const card = new Card("tool-card-1");
-    card.selected = true;
-    card.publish(
-      {
-        page: 0,
-        pages: 1,
-        message: {
-          role: "toolResult",
-          toolName: "read",
-          toolCallId: "call-1",
-          content: [{ type: "text", text: "line one\nline two" }],
-          isError: false,
-        },
+nodeTest("Card places the selected tool glyph after leading background SGR codes", () => {
+  initTheme("dark", false);
+  const terminal = new VirtualTerminal(80, 24);
+  const hostTui = new tui.TuiAltScreen(terminal, false);
+  hostTui.requestRender = () => undefined;
+  const card = new Card("tool-card-1");
+  card.selected = true;
+  card.publish(
+    {
+      page: 0,
+      pages: 1,
+      message: {
+        role: "toolResult",
+        toolName: "read",
+        toolCallId: "call-1",
+        content: [{ type: "text", text: "line one\nline two" }],
+        isError: false,
       },
-      { path: "src/agent/observe-card.ts" },
-      { tui: hostTui, cwd: process.cwd(), hideThinking: false },
-    );
-    const width = 44;
-    const lines = card.render(width);
-    const plainLines = lines.map(tui.stripTerminalSequences);
-    assert.equal(
-      plainLines.some((line) => line.includes("Arguments are a bounded preview")),
-      false,
-      "tool card omits repeated bounded-preview footer",
-    );
-    const headerIndex = plainLines.findIndex((line) => line.includes("◉ "));
-    assert.ok(headerIndex >= 0, "selected tool card renders ◉ header prefix");
-    const headerLine = lines[headerIndex] ?? "";
-    assert.ok(
-      tui.visibleWidth(headerLine) <= width,
-      `header visibleWidth (${tui.visibleWidth(headerLine)}) must not exceed ${width}`,
-    );
-    const bgMatch = /^\u001b\[48;[0-9;]+m/u.exec(headerLine);
-    assert.ok(bgMatch !== null, `expected leading background SGR in ${JSON.stringify(headerLine)}`);
-    assert.ok(
-      headerLine.indexOf("◉ ") >= bgMatch[0].length,
-      `◉ must appear after leading background SGR: ${JSON.stringify(headerLine)}`,
-    );
-  },
-);
+    },
+    { path: "src/agent/observe-card.ts" },
+    { tui: hostTui, cwd: process.cwd(), hideThinking: false },
+  );
+  const width = 44;
+  const lines = card.render(width);
+  const plainLines = lines.map(tui.stripTerminalSequences);
+  const headerIndex = plainLines.findIndex((line) => line.includes("◉ "));
+  assert.ok(headerIndex >= 0, "selected tool card renders ◉ header prefix");
+  const headerLine = lines[headerIndex] ?? "";
+  assert.ok(
+    tui.visibleWidth(headerLine) <= width,
+    `header visibleWidth (${tui.visibleWidth(headerLine)}) must not exceed ${width}`,
+  );
+  const bgMatch = /^\u001b\[48;[0-9;]+m/u.exec(headerLine);
+  assert.ok(bgMatch !== null, `expected leading background SGR in ${JSON.stringify(headerLine)}`);
+  assert.ok(
+    headerLine.indexOf("◉ ") >= bgMatch[0].length,
+    `◉ must appear after leading background SGR: ${JSON.stringify(headerLine)}`,
+  );
+});
 
 class VirtualTerminal extends tui.ProcessTerminal {
   width: number;

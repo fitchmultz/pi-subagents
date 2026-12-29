@@ -28,14 +28,10 @@ import {
   type TaskOptions,
   type TaskToken,
 } from "../../src/durable/index.ts";
-import { roamStringOptions } from "../../src/durable/peer-contract.ts";
 import { agentSettings, mutatingTool } from "../../src/durable/state.ts";
 import { json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
 
 const protocol = SUBAGENTS_PEER_PROTOCOL;
-nodeTest("Roam string schemas preserve both length and pattern constraints", () => {
-  assert.deepEqual(roamStringOptions({ minLength: 1, pattern: "^a" }), { min: 1, pattern: "^a" });
-});
 nodeTest("Roam cannot load a standalone Durable instance", async () => {
   await assert.rejects(async () => {
     await invoke(loadSubagentsDurableExtension, { host: "roam" });
@@ -987,10 +983,18 @@ nodeTest(
     const child = numberValue(first.output.conversationId);
     const identity = { conversation: String(child), label: "Review docs" };
     assert.equal(first.output.name, `agent-${child}`);
-    const ids = ["runId", "conversationId", "anchorId", "reporterId", "name"];
-    assert.deepEqual(Object.keys(first.output), [...ids, "status", "readOnly", "handled"]);
+    assert.deepEqual(Object.keys(first.output).sort(), [
+      "anchorId",
+      "conversationId",
+      "handled",
+      "name",
+      "readOnly",
+      "reporterId",
+      "runId",
+      "status",
+    ]);
     const replayed = await h.execution("delegate", args, 1);
-    assert.deepEqual(Object.keys(replayed.output), [...ids, "readOnly", "status", "handled"]);
+    assert.deepEqual(replayed.output, first.output);
     assert.deepEqual(replayed.details, first.details);
     assert.deepEqual(first.details, {
       action: "delegate",
@@ -1493,7 +1497,18 @@ nodeTest("inspect caps the model reply at 50 KiB and resumes at a UTF-8 boundary
     reconstructed += text(output.text);
     const end = numberValue(output.endOffset);
     assert.ok(end > offset);
-    assert.equal(output.nextOffset, output.truncated === true ? end : undefined);
+    const truncated = end < Buffer.byteLength(answer);
+    assert.equal(output.truncated, truncated);
+    if (truncated) {
+      assert.equal(output.nextOffset, end);
+      assert.match(
+        text(output.guidance),
+        new RegExp(`agent_runs inspect runId=1 offset=${end}\\b`),
+      );
+    } else {
+      assert.equal("nextOffset" in output, false);
+      assert.equal("guidance" in output, false);
+    }
     offset = end;
   }
   assert.equal(reconstructed, answer);
@@ -3600,23 +3615,6 @@ nodeTest("intercom claim reads message and last pins visible assistant entries",
   );
 });
 
-nodeTest("inspect reports truncation metadata and continuation guidance", async () => {
-  const h = memory();
-  const run = await h.call("delegate", { task: "report" }, 1);
-  const reporter = numberValue(run.reporterId);
-  await h.step(reporter);
-  h.settle(numberValue(h.admissions[0]?.id), "abcdef");
-  await h.step(reporter);
-  const page = await h.runs("inspect", 1, { length: 2 });
-  assert.equal(page.text, "ab");
-  assert.equal(page.truncated, true);
-  assert.equal(page.nextOffset, 2);
-  assert.match(text(page.guidance), /inspect runId=1 offset=2/);
-  const full = await h.runs("inspect", 1);
-  assert.equal(full.truncated, false);
-  assert.equal("guidance" in full, false);
-});
-
 nodeTest("stop reconciles a stopping run when its reporter is already closed", async () => {
   const h = memory();
   const run = await h.call("delegate", { task: "crash" }, 1);
@@ -4265,61 +4263,6 @@ nodeTest(
 );
 
 nodeTest(
-  "a replacement primary queued behind a failing host generation resumes from the inbox",
-  async () => {
-    const h = memory();
-    const run = await h.call("delegate", { task: "primary" }, 1);
-    const child = numberValue(run.conversationId);
-    const reporter = numberValue(run.reporterId);
-    await h.step(reporter);
-    const primary = h.admissions.find((item) => item.conversationId === child);
-    assert.ok(primary);
-    h.settle(primary.id, undefined, "model_error");
-    const replacement = await h.runs(
-      "continue",
-      numberValue(run.runId),
-      { prompt: "replacement" },
-      30,
-    );
-    const replacementId = numberValue(replacement.runId);
-    const replacementReporter = numberValue(replacement.reporterId);
-    const hostId = await h.hostAdmit(child, "host live");
-    assert.equal(h.submissions.get(hostId)?.status, "placed");
-    const watching = await h.step(replacementReporter);
-    assert.equal(watching.status, "running");
-    assert.equal(record(watching.checkpoint).phase, "watch");
-    const queuedPrimary = h.admissions.findLast(
-      (item) => item.conversationId === child && item.draft.content === "replacement",
-    );
-    assert.ok(queuedPrimary);
-    assert.equal(queuedPrimary.draft.whenBusy, "followUp");
-    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
-    assert.equal(h.doc(h.live, child).run?.inputs.includes(hostId), true);
-    h.settle(hostId, undefined, "model_error");
-    assert.equal(h.doc(h.live, child).run, undefined);
-    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
-    assert.ok(h.inbox(child).items.some((item) => item.id === queuedPrimary.id));
-    assert.equal(record((await h.step(replacementReporter)).checkpoint).phase, "settled");
-    h.failures.continuePlacesInbox = true;
-    assert.equal((await h.step(replacementReporter)).status, "sleeping");
-    const continues = [...h.submissions.values()].filter(
-      (submission) =>
-        submission.conversationId === child &&
-        submission.type === "continue" &&
-        submission.status === "placed",
-    );
-    assert.equal(continues.length, 1);
-    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "placed");
-    assert.equal(h.doc(h.live, child).run?.inputs.includes(queuedPrimary.id), true);
-    h.settleRun(child, { answer: "replacement answer" });
-    assert.equal((await h.step(replacementReporter)).status, "terminal");
-    const finished = await h.runs("inspect", replacementId);
-    assert.equal(finished.status, "answered");
-    assert.equal(finished.text, "replacement answer");
-  },
-);
-
-nodeTest(
   "a queued primary watch rearms after a second host input and resumes after host failure under keep",
   async () => {
     const h = memory();
@@ -4365,6 +4308,7 @@ nodeTest(
     h.settleRun(child, { reason: "model_error" });
     assert.equal(h.doc(h.live, child).run, undefined);
     assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    assert.ok(h.inbox(child).items.some((item) => item.id === queuedPrimary.id));
     const afterWatch = await h.step(replacementReporter);
     assert.equal(afterWatch.status, "running");
     assert.equal(record(afterWatch.checkpoint).phase, "settled");

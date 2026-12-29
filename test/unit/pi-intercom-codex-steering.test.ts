@@ -384,19 +384,22 @@ nodeTest("Trusted steering requires enabled user command hooks at all three boun
     trustStatus: "trusted",
   }));
   assert.equal(hasTrustedSteeringHooks({ data: [{ hooks }] }), true);
-  for (const invalid of [
-    { enabled: false },
-    { source: "plugin" },
-    { handlerType: "prompt" },
-    { trustStatus: "untrusted" },
-    { command: "other" },
-  ]) {
-    assert.equal(
-      hasTrustedSteeringHooks({
-        data: [{ hooks: [...hooks.slice(0, 2), { ...hooks[2], ...invalid }] }],
-      }),
-      false,
-    );
+  for (const [index, hook] of hooks.entries()) {
+    for (const invalid of [
+      { enabled: false },
+      { source: "plugin" },
+      { handlerType: "prompt" },
+      { trustStatus: "untrusted" },
+      { command: "other" },
+    ]) {
+      assert.equal(
+        hasTrustedSteeringHooks({
+          data: [{ hooks: hooks.with(index, { ...hook, ...invalid }) }],
+        }),
+        false,
+        `${hook.eventName}: ${JSON.stringify(invalid)}`,
+      );
+    }
   }
 });
 

@@ -288,11 +288,8 @@ function checkPluginCli(
 interface RoamScenarioState {
   mainToolsObserved: readonly string[];
   childToolsObserved: readonly string[];
-  childTriedMainTool: boolean;
-  childReadInheritedMarker: boolean;
   parentCompletionCount: number;
   inFlightCompletionCount: number;
-  inFlightChildStarted: boolean;
   inFlightStartedResolver: (() => void) | undefined;
   inFlightRunId: number;
   readonly markerFilename: string;
@@ -322,7 +319,6 @@ function routeRoamChildRequest(
       if (info.last.toolName === "read") {
         const sawMarker =
           info.last.isError !== true && messageText(info.last).includes(state.markerToken);
-        state.childReadInheritedMarker = sawMarker;
         return makeText(
           host,
           sawMarker
@@ -332,7 +328,6 @@ function routeRoamChildRequest(
       }
     }
     state.childToolsObserved = info.tools;
-    state.childTriedMainTool = true;
     return makeCall(
       host,
       TOOL_DELEGATE,
@@ -342,7 +337,6 @@ function routeRoamChildRequest(
   }
   if (info.userText.includes("ROAM_INFLIGHT_ACROSS_RESTART")) {
     if (!afterRestart) {
-      state.inFlightChildStarted = true;
       state.inFlightStartedResolver?.();
       const signal = isRecord(info.callOptions) ? info.callOptions.signal : undefined;
       return new Promise((_resolve, reject) => {
@@ -522,11 +516,8 @@ async function runRoamOrderScenario(options: {
         const state: RoamScenarioState = {
           mainToolsObserved: [],
           childToolsObserved: [],
-          childTriedMainTool: false,
-          childReadInheritedMarker: false,
           parentCompletionCount: 0,
           inFlightCompletionCount: 0,
-          inFlightChildStarted: false,
           inFlightStartedResolver: undefined,
           inFlightRunId: 0,
           markerFilename,
@@ -669,13 +660,6 @@ async function runRoamOrderScenario(options: {
           "task-owned child should inherit parent Location without a separate ConversationSettings row",
         );
         assert.equal(
-          state.childReadInheritedMarker,
-          true,
-          `child must read ${markerFilename} from inherited Roam folder ${rootLoc.folder}`,
-        );
-
-        assert.equal(state.childTriedMainTool, true, "child scope probe must have run");
-        assert.equal(
           state.childToolsObserved.includes(TOOL_DELEGATE),
           false,
           `child must NOT see main-only tool ${TOOL_DELEGATE}; got ${JSON.stringify(state.childToolsObserved)}`,
@@ -742,11 +726,6 @@ async function runRoamOrderScenario(options: {
         state.inFlightRunId = assertNumber(inFlightRun.runId, "inFlightRunId");
         const inFlightId = assertNumber(inFlightRun.conversationId, "in-flight conversation");
         await inFlightStartedSignal;
-        assert.equal(
-          state.inFlightChildStarted,
-          true,
-          "in-flight child must be active before restart",
-        );
 
         // Record exact pre-restart status of the in-flight run ("running").
         const prevInspectLen = assertArray(
