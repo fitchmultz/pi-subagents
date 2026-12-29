@@ -98,11 +98,6 @@ export function assertNumber(value: unknown, label: string): number {
   return value;
 }
 
-export function assertBoolean(value: unknown, label: string): boolean {
-  assert.ok(typeof value === "boolean", `${label}: expected boolean, got ${typeof value}`);
-  return value;
-}
-
 export function assertArray(value: unknown, label: string): readonly unknown[] {
   assert.ok(isUnknownArray(value), `${label}: expected array`);
   return value;

@@ -261,16 +261,6 @@ export interface SuccessorOptions {
   readonly persistent?: boolean | undefined;
 }
 
-function resolveSuccessorReadOnly(
-  inherited: boolean | undefined,
-  override: boolean | undefined,
-): true | undefined {
-  if (override === undefined) {
-    return inherited === true ? true : undefined;
-  }
-  return override ? true : undefined;
-}
-
 function buildSuccessorLaunch(input: {
   readonly launch: Launch;
   readonly id: string;
@@ -279,28 +269,35 @@ function buildSuccessorLaunch(input: {
 }): Launch {
   const { launch, id, prompt } = input;
   const opts = input.options ?? {};
-  const { readOnly: inheritedReadOnly, ...rest } = launch;
-  const readOnly = resolveSuccessorReadOnly(inheritedReadOnly, opts.readOnly);
-  const next: Launch = {
-    ...rest,
+  const persistent = opts.persistent ?? launch.persistent;
+  // Historical launches are open for reading, but new ones only carry known fields.
+  return {
+    version: launch.version,
     id,
-    entry: runtimeEntry(),
-    sdk: availableSDKRoot(launch.sdk),
+    rootId: launch.rootId,
     predecessor: launch.id,
-    prompt,
+    owner: launch.owner,
     cwd: opts.cwd ?? launch.cwd,
     explicitCwd: opts.cwd !== undefined,
-    trusted: opts.trusted ?? launch.trusted,
+    agentDir: launch.agentDir,
+    sdk: availableSDKRoot(launch.sdk),
+    entry: runtimeEntry(),
+    sessionFile: launch.sessionFile,
+    sessionId: launch.sessionId,
+    prompt,
+    context: launch.context,
+    ...(launch.forkParentEntryId === undefined
+      ? {}
+      : { forkParentEntryId: launch.forkParentEntryId }),
     provider: opts.provider ?? launch.provider,
     model: opts.model ?? launch.model,
     thinking: opts.thinking ?? launch.thinking,
-    ...(opts.persistent !== undefined ? { persistent: opts.persistent } : {}),
+    ...(persistent === undefined ? {} : { persistent }),
+    trusted: opts.trusted ?? launch.trusted,
+    ...(launch.name === undefined ? {} : { name: launch.name }),
+    ...((opts.readOnly ?? launch.readOnly) === true ? { readOnly: true } : {}),
     createdAt: Date.now(),
   };
-  if (readOnly === true) {
-    next.readOnly = true;
-  }
-  return next;
 }
 
 export function successor(

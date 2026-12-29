@@ -287,7 +287,7 @@ async function missingModels(
       }
       for (const [key, { latestRunId }] of Object.entries(saved.children)) {
         const run = saved.runs[latestRunId];
-        // A committed decision or a kept message can resume work after restart.
+        // Active children may resume saved work after restart.
         if (!isConversationKey(key) || run === undefined || !active(run)) {
           continue;
         }

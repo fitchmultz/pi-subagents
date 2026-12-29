@@ -572,7 +572,7 @@ in US dollars. The totals include compactions on the settled branch after the
 final reply and exclude inherited or predecessor work. While a
 child runs, the tools show the latest snapshot from its published journal
 entries. Runs without recorded telemetry omit these fields. Telemetry does not
-change how a child runs or when it pauses.
+affect child execution.
 
 JSON receipt text (including `stop`) selects execution and accounting-status
 metadata; it does not automatically serialize per-entry contributions or
@@ -661,15 +661,15 @@ model settings, or the active conversation.
 
 Interactive main sessions expose an above-editor widget and `/agents`, a read-only
 **Live Split Workbench**. These views and `agent_runs` list/inspect show `persistent`
-and the elapsed wall time since the current run launched, including pauses and
-managed restarts. After settlement, the duration stays fixed at the run's end time.
+and the elapsed wall time since the current run launched, including managed restarts.
+After settlement, the duration stays fixed at the run's end time.
 
-The above-editor widget shows up to four active runs with circle indicators, status
-and name. Paused, unreadable and waiting runs come before ordinary activity. The widget header total
-counts all saved runs; the widget rows and overflow count include only active work
-and unreadable runs. The widget clears once a complete error-free scan finds no
-active or unreadable runs, or when the native parent is replaced; it stays while
-saved runs are still being checked. It is not a footer-only count.
+The above-editor widget shows up to four rows with circle indicators, status, and
+name. Unavailable runs appear first, followed by waiting runs, then other active
+runs. The header counts all saved runs; rows and the overflow count include only
+active and unavailable runs. The widget clears after a complete, error-free scan
+finds neither, or when the native parent is replaced. It stays visible while saved
+runs are still being checked. It is not a footer-only count.
 
 `/agents` keeps the roster and live transcript inspector mounted simultaneously
 across responsive breakpoints: wide (`>= 120` columns, side-by-side split with
