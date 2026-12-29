@@ -22,7 +22,11 @@ import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-age
 import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
-import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
+import {
+  fitOwnerConversation,
+  normalizeStandingRuleSections,
+  OWNER_OMISSION,
+} from "../../src/agent/overseer-owner-context.ts";
 import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
@@ -34,6 +38,8 @@ import {
 } from "../../src/agent/overseer-parent-skeptic.ts";
 import {
   evaluateLiveSkeptic,
+  OWNER_AFFIRMATION_RULE,
+  USER_ADVOCACY,
   type SkepticModelRegistry,
 } from "../../src/agent/overseer-skeptic.ts";
 import {
@@ -4273,7 +4279,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
       Object.assign(
         native.context.modelRegistry,
         makeRegistry(
-          [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 12_100 }],
+          [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 13_200 }],
           async (_model, prompt) => {
             seen = prompt;
             return fauxAssistantMessage(
@@ -5004,7 +5010,8 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         .join("\n");
       assert.equal(contents.match(/Urgent conflict\./gu)?.length, 1);
       assert.equal(contents.match(/Follow up\./gu)?.length, 1);
-      assert.equal(contents.match(/Distinct\./gu)?.length, 1);
+      assert.equal(contents.match(/Distinct\./gu), null);
+      assert.equal(notes.mock.calls.length, 1);
       assert.match(contents, /non-blocking/iu);
       assert.doesNotMatch(contents, /Unrelated/u);
       native.faux.setResponses([fauxAssistantMessage("Waiting.")]);
@@ -5093,7 +5100,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.match(system, /In `why`.*concrete trigger.*resulting harm.*contrary evidence/u);
       assert.match(
         system,
-        /`block`.*immediately correct.*worth waking the parent.*`blocking: false`/u,
+        /action: "block".*blocking: true.*immediately correct.*action: "ok".*blocking: false/su,
       );
     },
   );
@@ -6964,5 +6971,327 @@ nodeIt(
     assert.equal(prompts.length, 2);
     assert.equal(resA, undefined);
     assert.equal(resB?.block, true);
+  },
+);
+
+nodeIt(
+  "deduplicates repeat rule overseer-notes across turns without suppressing UX notes, bash blocks, or fresh owner epochs",
+  async (t) => {
+    const rule = "Use Neon or Sol for implementation; Helium for research only.";
+    const { manager, native, handler } = await siblingGates(t, rule);
+    const notes: Parameters<ExtensionAPI["sendMessage"]>[] = [];
+    t.mock.method(native.pi, "sendMessage", (...args: Parameters<ExtensionAPI["sendMessage"]>) => {
+      notes.push(args);
+    });
+    const replies: Record<string, unknown>[] = [
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: rule,
+            actionExcerpt: "model: helium-child-1",
+            why: "First wording flagging Helium.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: "  use neon or sol for implementation; helium for research only ",
+            actionExcerpt: "model: helium-child-2",
+            why: "Completely paraphrased second complaint.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "user_experience",
+            ownerExcerpt: "",
+            actionExcerpt: "Drop unsaved draft on blur",
+            why: "Loses user edits unexpectedly.",
+            blocking: true,
+          },
+          {
+            kind: "user_experience",
+            ownerExcerpt: "",
+            actionExcerpt: "Require manual cache clear",
+            why: "Pushes avoidable recovery onto the user.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: rule,
+            actionExcerpt: "gh pr merge 1 --squash",
+            why: "First bash hard block must stop.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: rule,
+            actionExcerpt: "gh pr merge 1 --squash",
+            why: "Second bash hard block must never be suppressed.",
+            blocking: true,
+          },
+        ],
+      },
+      {
+        action: "block",
+        findings: [
+          {
+            kind: "dropped_constraint",
+            ownerExcerpt: rule,
+            actionExcerpt: "model: helium-child-3",
+            why: "Fresh review after new owner input.",
+            blocking: true,
+          },
+        ],
+      },
+    ];
+    let index = 0;
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async () =>
+        fauxAssistantMessage(JSON.stringify(replies[index++])),
+      ),
+    );
+    const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+    assert.ok(turnEnd !== undefined);
+    const emitTurnEnd = () =>
+      turnEnd(
+        {
+          type: "turn_end",
+          turnIndex: 0,
+          message: fauxAssistantMessage("done"),
+          toolResults: [],
+        },
+        native.context,
+      );
+
+    await coordinationResult(native, "delegate", {
+      name: "child-1",
+      prompt: "model: helium-child-1",
+    });
+    await waitFor(() => notes.length === 1, "initial rule overseer-note");
+    await emitTurnEnd();
+
+    // Same rule, different child actionExcerpt and paraphrased why after turn_end.
+    await coordinationResult(native, "delegate", {
+      name: "child-2",
+      prompt: "model: helium-child-2",
+    });
+    await waitFor(() => index === 2, "second delegate review finished");
+    assert.equal(notes.length, 1, "repeat rule note across turn_end must be suppressed");
+
+    // Distinct user_experience findings must never be suppressed.
+    await coordinationResult(native, "delegate", {
+      name: "ux-child",
+      prompt: "Drop unsaved draft on blur. Require manual cache clear.",
+    });
+    await waitFor(() => notes.length === 2, "user_experience overseer-note");
+    assert.equal(records(record(notes[1]?.[0]?.details).findings).length, 2);
+    await emitTurnEnd();
+
+    // Synchronous bash hard blocks must never be suppressed by overseer-note dedup.
+    for (const toolCallId of ["bash-1", "bash-2"]) {
+      const blocked = await handler(
+        {
+          type: "tool_call",
+          toolCallId,
+          toolName: "bash",
+          input: { command: "gh pr merge 1 --squash" },
+        },
+        native.context,
+      );
+      assert.equal(record(blocked).block, true, toolCallId);
+    }
+
+    // A new owner message resets cross-turn rule deduplication.
+    manager.appendMessage({
+      role: "user",
+      content: "Keep using Neon or Sol for this next batch.",
+      timestamp: 2,
+    });
+    await emitTurnEnd();
+    await coordinationResult(native, "delegate", {
+      name: "child-3",
+      prompt: "model: helium-child-3",
+    });
+    await waitFor(() => notes.length === 3, "rule note re-emitted after new owner message");
+    assert.equal(index, 6);
+  },
+);
+
+nodeIt(
+  "protects owner decisions and paired quoted replies ahead of oversized global and repo rules",
+  async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    t.after(() => rememberSDK(sdk));
+    const manager = replaySession(t);
+    const quote = "authorize --admin merge bypassing ci-gate on #929";
+    const reply = "yes";
+    const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => (raw === draft ? { quote, reply } : null),
+    });
+    for (let i = 0; i < 12; i += 1) {
+      manager.appendMessage({
+        role: "user",
+        content: `Owner decision ${String(i).padStart(2, "0")}. ${"d".repeat(1_000)}`,
+        timestamp: i + 1,
+      });
+    }
+    manager.appendMessage({ role: "user", content: draft, timestamp: 13 });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+
+    const globalRules = `### /user/AGENTS.md\nGLOBAL_HEAD ${"g".repeat(36_000)} GLOBAL_TAIL`;
+    const repoRules = `### /repo/AGENTS.md\nREPO_HEAD ${"r".repeat(20_000)} REPO_TAIL`;
+    let seenPrompt = "";
+    const outcome = await evaluateParentAction({
+      sessionId: "parent",
+      modelRegistry: makeRegistry(
+        [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 16_000 }],
+        async (_model, prompt) => {
+          seenPrompt = prompt;
+          return fauxAssistantMessage('{"action":"ok","findings":[]}');
+        },
+      ),
+      judgeSpec: "auto",
+      standingRules: [globalRules, repoRules],
+      context: captured,
+      evidence: { checks: [], otherVerification: [], peers: [] },
+      action: { kind: "bash", label: "bash", text: "gh pr merge 929 --admin" },
+      signal: undefined,
+    });
+    assert.equal(outcome.kind, "verdict");
+    const ownerStart = seenPrompt.indexOf("## Owner conversation");
+    const actionStart = seenPrompt.indexOf("## Proposed parent action");
+    assert.ok(ownerStart >= 0 && actionStart > ownerStart);
+    const ownerSection = seenPrompt.slice(ownerStart, actionStart);
+    assert.ok(
+      ownerSection.length > 7_000,
+      `owner section must keep protected floor, got ${ownerSection.length}`,
+    );
+    assert.ok(
+      ownerSection.includes(
+        `[Quoted context, not owner instructions]\n> ${quote}\n\n[Owner]\n${reply}`,
+      ),
+    );
+    assert.ok(seenPrompt.includes("GLOBAL_HEAD"));
+    assert.ok(seenPrompt.includes("GLOBAL_TAIL"));
+    assert.ok(!seenPrompt.includes("REPO_HEAD"));
+  },
+);
+
+nodeIt(
+  "keeps quoted context attached to terse owner replies in fallback slicing and uncompacted timelines",
+  async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    t.after(() => rememberSDK(sdk));
+    const quote = "authorize --admin merge bypassing ci-gate on #929";
+    const pair = `[Quoted context, not owner instructions]\n> ${quote}\n\n[Owner]\nyes`;
+    const full = `[Owner]\n${"o".repeat(400)}\n\n${pair}`;
+    const sliced = fitOwnerConversation(
+      {
+        ownerConversation: full,
+        ownerTexts: ["o".repeat(400), "yes"],
+        recentAssistantUpdates: [],
+      },
+      OWNER_OMISSION.length + pair.length + 20,
+    );
+    assert.ok(sliced.includes(pair), `fallback slice detached quote: ${sliced}`);
+
+    const manager = replaySession(t);
+    const draft = `Replying to:\n> ${quote}\n\nyes`;
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => (raw === draft ? { quote, reply: "yes" } : null),
+    });
+    manager.appendMessage({ role: "user", content: "x".repeat(400), timestamp: 1 });
+    manager.appendMessage({ role: "user", content: draft, timestamp: 2 });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured?.fitConversation);
+    // Without compaction, raw owner texts fit inside 450 chars, but adding the quote exceeds 450.
+    const fitted = captured.fitConversation(450);
+    assert.ok(fitted.length <= 450);
+    assert.ok(fitted.includes(pair), `uncompacted trim dropped quote: ${fitted}`);
+  },
+);
+
+nodeIt(
+  "calibrates bash urgency so note-only findings wake without blocking and prompt preserves USER_ADVOCACY",
+  async (t) => {
+    const { manager, native, handler } = await siblingGates(
+      t,
+      "Prefer wt remove -y over git worktree remove.",
+    );
+    const notes: Parameters<ExtensionAPI["sendMessage"]>[] = [];
+    t.mock.method(native.pi, "sendMessage", (...args: Parameters<ExtensionAPI["sendMessage"]>) => {
+      notes.push(args);
+    });
+    let seenSystemPrompt = "";
+    const command = "gh pr merge 42 --squash && git worktree remove /tmp/merged-wt";
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry(
+        [makeModel("anthropic", "claude-haiku-5-5")],
+        async (_model, _prompt, system) => {
+          seenSystemPrompt = system;
+          return fauxAssistantMessage(
+            JSON.stringify({
+              action: "ok",
+              findings: [
+                {
+                  kind: "dropped_constraint",
+                  ownerExcerpt: "Prefer wt remove -y over git worktree remove.",
+                  actionExcerpt: command,
+                  why: "Used git worktree remove instead of wt remove -y.",
+                  blocking: false,
+                },
+              ],
+            }),
+          );
+        },
+      ),
+    );
+    const result = await handler(
+      { type: "tool_call", toolCallId: "wt-nit", toolName: "bash", input: { command } },
+      native.context,
+    );
+    assert.equal(result, undefined, "blocking: false on bash must not hard-block");
+    assert.equal(notes.length, 1);
+    const [message, options] = notes[0] ?? [];
+    assert.equal(message?.customType, "overseer-note");
+    assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+    assert.match(text(message.content), /\(non-blocking\)/u);
+    assert.ok(seenSystemPrompt.includes(OWNER_AFFIRMATION_RULE));
+    assert.ok(seenSystemPrompt.includes(USER_ADVOCACY));
+    assert.match(seenSystemPrompt, /action: "block".*blocking: true/u);
+    assert.match(
+      seenSystemPrompt,
+      /action: "ok".*blocking: false.*valid on both `bash` and coordination/u,
+    );
+    assert.match(seenSystemPrompt, /git worktree remove.*wt remove -y/u);
+    assert.match(seenSystemPrompt, /safe quoting style with no actual shell-expansion bug/u);
+    assert.match(seenSystemPrompt, /borderline PR-splitting preferences/u);
+    assert.equal(parentReviews(manager)[0]?.outcome, "notes");
   },
 );
