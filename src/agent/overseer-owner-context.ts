@@ -253,7 +253,9 @@ function quotesPendingAsk(quote: string, ask: string): boolean {
   if (normQuote === normalizeWs(ask)) {
     return true;
   }
-  const questionParagraph = ask.split(/\n[ \t]*\n/u).findLast((paragraph) => asksOwner(paragraph));
+  const questionParagraph = ask
+    .split(/\n[ \t]*\n|\n(?=[ \t]*\[\[Needs you\]\](?:\s|$))/iu)
+    .findLast((paragraph) => asksOwner(paragraph));
   if (questionParagraph === undefined) {
     return false;
   }

@@ -8602,6 +8602,25 @@ nodeIt(
     const afterQNo = qQuoted.ownerConversation.split("[Owner]\nNo")[1] ?? "";
     assert.ok(!afterQNo.includes("Merge #901 now?"), afterQNo);
 
+    // Single-newline line-leading [[Needs you]] matches the same boundary used to capture it.
+    const singleNlAsk = "Checks passed.\n[[Needs you]] Merge #901 with --admin?";
+    const singleNlLine = "[[Needs you]] Merge #901 with --admin?";
+    const singleNlDraft = `Replying to:\n> ${singleNlLine}\n\nNo`;
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) =>
+        raw === singleNlDraft ? { quote: singleNlLine, reply: "No" } : null,
+    });
+    const singleNlManager = replaySession(t);
+    singleNlManager.appendMessage({ role: "user", content: "Ship the batch.", timestamp: 1 });
+    singleNlManager.appendMessage(fauxAssistantMessage(singleNlAsk));
+    singleNlManager.appendMessage({ role: "user", content: singleNlDraft, timestamp: 2 });
+    singleNlManager.appendMessage({ role: "user", content: "go ahead", timestamp: 3 });
+    const singleNl = captureOwnerBranchContext(singleNlManager);
+    assert.ok(singleNl !== undefined);
+    const afterSingleNlNo = singleNl.ownerConversation.split("[Owner]\nNo")[1] ?? "";
+    assert.ok(!afterSingleNlNo.includes("--admin?"), afterSingleNlNo);
+
     // Standalone earlierAssistant after an intervening answer stays surplus-only in tight 40k budgets.
     const surplusManager = replaySession(t);
     surplusManager.appendMessage({
