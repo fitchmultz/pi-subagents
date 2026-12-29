@@ -13,7 +13,7 @@ import type { RemoteDevices } from "./devices.ts";
 import { toolError, toolText } from "./tool-arguments.ts";
 import { errorMessage } from "./validation.ts";
 import { formatMessageBody } from "./message-format.ts";
-type Journal = Readonly<Pick<InboundJournal, "entries" | "reconcileConsumed">>;
+type Journal = Readonly<Pick<InboundJournal, "entries" | "pendingKind" | "reconcileConsumed">>;
 type Devices = Readonly<Pick<RemoteDevices, "list">>;
 
 export class IntercomInspection {
@@ -67,10 +67,17 @@ export class IntercomInspection {
       const all = await active.listSessions();
       this.journal.reconcileConsumed(ctx);
       const pending = this.journal.entries();
-      const lines = pending.map(
-        (entry) =>
-          `- ${entry.from.name === undefined || entry.from.name === "" ? entry.from.id : entry.from.name} [${entry.message.id}] (${entry.stage === "queued" ? "queued; not yet delivered to model" : "delivered to model queue; not yet consumed"})\n${formatMessageBody(entry.message)}`,
-      );
+      const lines = pending.map((entry) => {
+        let stage: string;
+        if (this.journal.pendingKind(entry.message.id) === "handoff") {
+          stage = "handoff unconfirmed; not yet accepted by the model";
+        } else if (entry.stage === "queued") {
+          stage = "queued; not yet delivered to model";
+        } else {
+          stage = "delivered to model queue; not yet consumed";
+        }
+        return `- ${entry.from.name === undefined || entry.from.name === "" ? entry.from.id : entry.from.name} [${entry.message.id}] (${stage})\n${formatMessageBody(entry.message)}`;
+      });
       const text =
         pending.length > 0
           ? `\n\nPending inbound messages: ${pending.length}\n${lines.join("\n\n")}`

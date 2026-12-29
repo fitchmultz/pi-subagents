@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -16,7 +16,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { hostRoot } from "./compat-host.mjs";
+import { sanitizedEnv } from "./fork-host.mjs";
 import { compilerInvocation } from "./typescript.mjs";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../src/shared/schema.ts";
@@ -44,25 +46,111 @@ const root = mkdtempSync(join(tmpdir(), "ps-package-"));
 const packDir = join(root, "pack");
 mkdirSync(packDir);
 
-function run(
-  /** @type {string} */ command,
-  /** @type {string[]} */ args,
-  /** @type {string} */ cwd = process.cwd(),
-  /** @type {NodeJS.ProcessEnv} */ env = process.env,
-) {
-  const result = spawnSync(command, args, {
+const cancellation = new AbortController();
+/** @type {Set<import("node:child_process").ChildProcess>} */
+const activeChildren = new Set();
+const cancel = (/** @type {NodeJS.Signals} */ signal) => {
+  cancellation.abort(new Error(`Cancelled by ${signal}`));
+  process.exitCode = 1;
+  for (const child of activeChildren) {
+    child.kill(signal);
+  }
+};
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, cancel);
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {unknown} error
+ * @param {boolean} timedOut
+ * @returns {Error}
+ */
+function formatExecFailure(command, args, error, timedOut) {
+  const record = isRecord(error) ? error : {};
+  const stdout = typeof record.stdout === "string" ? record.stdout : "";
+  const stderr = typeof record.stderr === "string" ? record.stderr : "";
+  const code =
+    typeof record.code === "string" || typeof record.code === "number"
+      ? String(record.code)
+      : "none";
+  const signal = typeof record.signal === "string" ? record.signal : "none";
+  const killed = record.killed === true ? "true" : "false";
+  const reason = error instanceof Error && error.message !== "" ? `\n${error.message}` : "";
+  return new Error(
+    `${command} ${args.join(" ")}${timedOut ? " timed out" : " failed"} (code=${code}, signal=${signal}, killed=${killed}${timedOut ? ", timedOut=true" : ""})${reason}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+    error instanceof Error ? { cause: error } : undefined,
+  );
+}
+
+/**
+ * @param {string} command
+ * @param {string[]} args
+ * @param {string} [cwd]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ input?: string | undefined }} [options]
+ * @returns {Promise<string>}
+ */
+async function run(command, args, cwd = process.cwd(), env = process.env, options = {}) {
+  cancellation.signal.throwIfAborted();
+  // execFile abort rejects before the child closes, so forward the signal and await close.
+  const pending = execFileAsync(command, args, {
     cwd,
     env,
     encoding: "utf8",
-    timeout: 120_000,
     maxBuffer: 16 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
   });
-  assert.equal(
-    result.status,
-    0,
-    `${command} ${args.join(" ")}\n${result.error ?? ""}\n${result.stdout}\n${result.stderr}`,
-  );
+  const child = pending.child;
+  activeChildren.add(child);
+  /** @type {{ timedOut: boolean }} */
+  const timeout = { timedOut: false };
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let killTimer;
+  const timer = setTimeout(() => {
+    timeout.timedOut = true;
+    child.kill("SIGTERM");
+    killTimer = setTimeout(() => {
+      child.kill("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, 5_000);
+    killTimer.unref();
+  }, 120_000);
+  if (options.input !== undefined) {
+    child.stdin?.on("error", () => {
+      // A command may exit before reading RPC input; execFile reports its exit status.
+    });
+    child.stdin?.end(options.input);
+  }
+  let result;
+  try {
+    result = await pending;
+  } catch (error) {
+    cancellation.signal.throwIfAborted();
+    throw formatExecFailure(command, args, error, timeout.timedOut);
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(killTimer);
+    activeChildren.delete(child);
+  }
+  cancellation.signal.throwIfAborted();
+  if (timeout.timedOut) {
+    throw formatExecFailure(
+      command,
+      args,
+      {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        code: child.exitCode,
+        signal: child.signalCode,
+        killed: child.killed,
+      },
+      true,
+    );
+  }
   return result.stdout;
 }
 
@@ -78,7 +166,9 @@ function verifyManifest(/** @type {unknown} */ manifest) {
   assert.equal(manifest.pi.prompts, undefined);
 }
 
-function installProduction(/** @type {{ filename?: string, files?: { path: string }[] }} */ pack) {
+async function installProduction(
+  /** @type {{ filename?: string, files?: { path: string }[] }} */ pack,
+) {
   assert.ok(pack.filename !== undefined, "npm pack must report a filename");
   const installDir = join(root, "npm");
   mkdirSync(installDir);
@@ -86,7 +176,7 @@ function installProduction(/** @type {{ filename?: string, files?: { path: strin
     join(installDir, "package.json"),
     JSON.stringify({ private: true, type: "module" }),
   );
-  run(
+  await run(
     "npm",
     [
       "install",
@@ -108,7 +198,11 @@ function installProduction(/** @type {{ filename?: string, files?: { path: strin
   const { devDependencies: _devDeps, ...runtimeStandaloneManifest } = parsedStandaloneManifest;
   writeFileSync(standaloneManifestPath, `${JSON.stringify(runtimeStandaloneManifest, null, 2)}\n`);
   try {
-    run("npm", ["install", "--ignore-scripts", "--omit=dev", "--legacy-peer-deps"], standalone);
+    await run(
+      "npm",
+      ["install", "--ignore-scripts", "--omit=dev", "--legacy-peer-deps"],
+      standalone,
+    );
   } finally {
     writeFileSync(standaloneManifestPath, rawStandaloneManifest);
   }
@@ -135,26 +229,24 @@ function installProduction(/** @type {{ filename?: string, files?: { path: strin
 }
 
 /** The command other devices run over SSH answers from a runtime-only install without a broker. */
-function verifyRemoteCommand(/** @type {string} */ packageRoot) {
-  const result = spawnSync(
+async function verifyRemoteCommand(/** @type {string} */ packageRoot) {
+  const stdout = await run(
     process.execPath,
     [join(packageRoot, "dist/pi-intercom/remote-cli.js")],
+    root,
     {
-      cwd: root,
-      env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: join(root, "ic") },
-      encoding: "utf8",
-      input: JSON.stringify({ version: 1, command: "list", origin: "package-smoke" }),
-      timeout: 120_000,
+      ...process.env,
+      PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
     },
+    { input: JSON.stringify({ version: 1, command: "list", origin: "package-smoke" }) },
   );
-  assert.equal(result.status, 0, `remote-cli.js\n${result.error ?? ""}\n${result.stderr}`);
   /** @type {unknown} */
-  const reply = JSON.parse(result.stdout);
-  assert.ok(isRecord(reply) && typeof reply.now === "number", result.stdout);
+  const reply = JSON.parse(stdout);
+  assert.ok(isRecord(reply) && typeof reply.now === "number", stdout);
   assert.deepEqual({ ...reply, now: 0 }, { version: 1, now: 0, sessions: [] });
 }
 
-function verifyDeclarations(/** @type {string} */ consumerDir) {
+async function verifyDeclarations(/** @type {string} */ consumerDir) {
   const contract = join(consumerDir, "public-client.test-d.ts");
   const consumer = join(consumerDir, "intercom-client-consumer.test-d.mts");
   cpSync(new URL("../test/fixtures/intercom-client-contract.test-d.ts", import.meta.url), contract);
@@ -163,7 +255,7 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
     consumer,
   );
   const compiler = compilerInvocation();
-  run(
+  await run(
     compiler.command,
     [
       ...compiler.args,
@@ -224,8 +316,8 @@ async function verifyRuntime(
   /** @type {unknown} */
   const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
   verifyManifest(manifest);
-  const consumer = verifyDeclarations(consumerDir);
-  verifyRemoteCommand(packageRoot);
+  const consumer = await verifyDeclarations(consumerDir);
+  await verifyRemoteCommand(packageRoot);
   // compat-host verifies this specifier resolves to the selected native graph.
   const sdk = await import("@earendil-works/pi-coding-agent");
   /** @type {typeof import("../src/agent/host.ts")} */
@@ -237,22 +329,22 @@ async function verifyRuntime(
     false,
     "retired TypeBox adapter must not ship",
   );
-  verifyDetachedValidation(packageRoot);
+  await verifyDetachedValidation(packageRoot);
   /** @type {typeof import("../src/pi-intercom/broker/spawn.ts")} */
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
   const broker = await import(
     pathToFileURL(join(packageRoot, "dist/pi-intercom/broker/spawn.js")).href
   );
   assert.equal(realpathSync(broker.getBrokerSpawnOptions().cwd), realpathSync(packageRoot));
-  const help = run(
+  const help = await run(
     process.execPath,
     [join(packageRoot, "scripts/intercom-bridge-credentials.mjs"), "--help"],
     root,
   );
   assert.match(help, /Usage: node scripts\/intercom-bridge-credentials.mjs/);
-  verifyAgyObserverRuntime(packageRoot);
+  await verifyAgyObserverRuntime(packageRoot);
   process.stdout.write(
-    run(
+    await run(
       process.execPath,
       [
         fileURLToPath(new URL("./native-package-smoke.mjs", import.meta.url)),
@@ -272,18 +364,18 @@ async function verifyRuntime(
   );
 }
 
-function verifyAgyObserverRuntime(/** @type {string} */ packageRoot) {
+async function verifyAgyObserverRuntime(/** @type {string} */ packageRoot) {
   const observeCli = join(packageRoot, "dist/pi-intercom/agy/observe-cli.js");
   const linkDir = mkdtempSync(join(root, "observe-link-"));
   const observeLink = join(linkDir, "observe-cli.js");
   symlinkSync(observeCli, observeLink);
-  const directHelp = run(process.execPath, [observeCli, "--help"], root);
+  const directHelp = await run(process.execPath, [observeCli, "--help"], root);
   assert.match(directHelp, /Usage: observe-cli/);
-  const linkedHelp = run(process.execPath, [observeLink, "--help"], root);
+  const linkedHelp = await run(process.execPath, [observeLink, "--help"], root);
   assert.match(linkedHelp, /Usage: observe-cli/);
   // Load the standalone viewer modules against only the runtime-only production install
   // plus the selected host Pi SDK so bare dev-only @earendil-works/pi-tui imports fail fast.
-  run(
+  await run(
     process.execPath,
     [
       "--input-type=module",
@@ -308,7 +400,7 @@ assert.equal(typeof screen.ObserverScreen, "function");`,
   );
 }
 
-function verifyDetachedValidation(/** @type {string} */ packageRoot) {
+async function verifyDetachedValidation(/** @type {string} */ packageRoot) {
   const probeRoot = mkdtempSync(join(root, "detached-"));
   const fakeBin = join(probeRoot, "fake-bin");
   const fakeSdk = join(probeRoot, "fake-pi-sdk");
@@ -326,10 +418,9 @@ function verifyDetachedValidation(/** @type {string} */ packageRoot) {
   chmodSync(fakeCli, 0o755);
   symlinkSync(fakeCli, join(fakeBin, "pi"));
   const expectedSdk = realpathSync(fakeSdk);
-  const smokeEnv = { ...process.env };
-  delete smokeEnv.PI_PACKAGE_DIR;
+  const smokeEnv = sanitizedEnv();
   delete smokeEnv.PREFIX;
-  run(
+  await run(
     process.execPath,
     [
       "--input-type=module",
@@ -395,7 +486,7 @@ try {
   );
   /** @type {unknown} */
   const report = JSON.parse(
-    run("npm", [
+    await run("npm", [
       "pack",
       "--json",
       "--pack-destination",
@@ -469,7 +560,7 @@ try {
     assert.notEqual(path, "dist/extension/index.js", "retired orchestration entry must not ship");
     assert.notEqual(path, "install.mjs", "no legacy installer");
   }
-  for (const packageRoot of installProduction(pack)) {
+  for (const packageRoot of await installProduction(pack)) {
     // Qualify both the npm node_modules location and standalone git-style production graph.
     await verifyRuntime(packageRoot);
   }
@@ -482,5 +573,8 @@ try {
   );
   process.exitCode = 1;
 } finally {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.off(signal, cancel);
+  }
   rmSync(root, { recursive: true, force: true });
 }

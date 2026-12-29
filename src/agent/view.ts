@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { previewText } from "../pi-intercom/message-format.ts";
+import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { activitySummary, readRunActivity } from "./activity.ts";
 import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
@@ -654,11 +654,16 @@ export function renderUnhandled(reports: BranchReports, offset: number): ToolRep
   const nextOffset = offset + runs.length < total ? offset + runs.length : undefined;
   const details = { runs, offset, nextOffset, total };
   const lines = [`Unhandled child reports: ${total}`];
-  for (const { id, name, status } of runs) {
-    lines.push(`${id} ${status}${name === undefined ? "" : ` ${JSON.stringify(name)}`}`);
-  }
-  if (nextOffset !== undefined) {
-    lines.push(`Next: agent_runs unhandled offset=${nextOffset}`);
+  if (runs.length === 0 && total > 0) {
+    lines.push(`No unhandled child reports at offset ${offset}; ${total} outstanding.`);
+    lines.push("Next: agent_runs unhandled offset=0");
+  } else {
+    for (const { id, name, status } of runs) {
+      lines.push(`${id} ${status}${name === undefined ? "" : ` ${JSON.stringify(name)}`}`);
+    }
+    if (nextOffset !== undefined) {
+      lines.push(`Next: agent_runs unhandled offset=${nextOffset}`);
+    }
   }
   return { ...toolResult(details, lines.join("\n")), structuredContent: JSON.stringify(details) };
 }
@@ -728,45 +733,56 @@ function waitingLines(waiting: Waiting | undefined): string[] {
 }
 
 function escalationLines(escalation: Escalation | undefined): string[] {
-  return escalation === undefined
-    ? []
-    : [
-        `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
-        `checkpointId: ${escalation.id}`,
-        ...checkpointEvidenceLines(escalation),
-        `Changed files: ${escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)"}`,
-      ];
+  if (escalation === undefined) {
+    return [];
+  }
+  const changedFilesText =
+    escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)";
+  return [
+    `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
+    `checkpointId: ${escalation.id}`,
+    ...checkpointEvidenceLines(escalation).filter((line) => line.length > 0),
+    `Changed files: ${changedFilesText}`,
+  ];
 }
 
 function activityText({ activity, waiting, escalation }: RunView): string {
   return activity && !waiting && !escalation ? `Activity: ${activitySummary(activity)}.` : "";
 }
 
-function inspectionHeader(details: RunView, lines: readonly string[], hasOutput: boolean): string {
+function inspectionHeader(
+  details: RunView,
+  lines: readonly string[],
+  hasOutput: boolean,
+  launchFile: string,
+): string {
   const guidance = details.guidance
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
+  const error = details.result?.error;
   return [
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummary[details.process.state]}.`,
     details.status === "interrupted" &&
       "Interrupted: the child exited before saving a result. Check actual work and the native journal before continuing; nothing is replayed automatically.",
-    ...escalationLines(details.escalation),
     identityText(details),
+    `Native journal: ${details.sessionFile}`,
+    (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
+    (details.admission !== "admitted" || details.result === undefined) &&
+      `Launch file: ${launchFile}`,
+    ...escalationLines(details.escalation),
     details.telemetry === undefined ? "" : `Usage: ${telemetryText(details.telemetry)}.`,
     activityText(details),
     ...lines,
     ...waitingLines(details.waiting),
     receiptText(details),
     exitText(details),
-    details.lastWakeFailure
-      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${details.lastWakeFailure.reason} Retained intercom messages may still arrive after a later wake.`
-      : "",
     guidance.length > 0 && `Guidance (latest 20):\n${guidance}`,
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
-    details.result?.error ?? "",
-    `Native journal: ${details.sessionFile}`,
-    (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
+    error !== undefined && error.length > 0 ? `Error: ${normalizeLine(error) ?? ""}` : "",
+    details.lastWakeFailure
+      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${normalizeLine(details.lastWakeFailure.reason) ?? ""} Retained intercom messages may still arrive after a later wake.`
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -834,9 +850,12 @@ export function renderInspection(
     ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
   const hasOutput = fs.existsSync(details.outputFile);
+  const launchFile = path.join(runDirectory(base, details.id), "launch.json");
   const continuation = hasOutput && (input.offset ?? 0) > 0;
   const header = boundedHeader(
-    continuation ? continuationHeader(details) : inspectionHeader(details, judge.lines, hasOutput),
+    continuation
+      ? continuationHeader(details)
+      : inspectionHeader(details, judge.lines, hasOutput, launchFile),
   );
   details.output = hasOutput ? outputView(details.outputFile, input, header) : undefined;
   const text =

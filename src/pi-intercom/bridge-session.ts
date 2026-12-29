@@ -210,6 +210,9 @@ export class Session {
   get needsConnection(): boolean {
     return this.phase.kind === "new";
   }
+  get closing(): boolean {
+    return this.closeReason !== undefined;
+  }
   async connect(signal?: AbortSignal, handoff = false): Promise<void> {
     this.guard(signal);
     if (this.phase.kind === "new") {

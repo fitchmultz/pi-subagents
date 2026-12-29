@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
+import { sliceUtf16Page } from "../shared/utf16-page.ts";
 import { hasVisibleText } from "./harness/delivery.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
 import {
@@ -87,15 +88,14 @@ export function readLastMessage(
       ? { error: "Requested completed assistant response is not on the active session branch." }
       : { session, entryId: null, text: "", offset: 0, totalLength: 0, ...errorMeta };
   }
-  const offset = Math.min(requested, response.text.length);
-  const end = Math.min(response.text.length, offset + limit);
+  const page = sliceUtf16Page(response.text, requested, limit);
   return {
     session,
     entryId: response.id,
-    text: response.text.slice(offset, end),
-    offset,
+    text: page.text,
+    offset: page.offset,
     totalLength: response.text.length,
-    ...(end < response.text.length ? { nextOffset: end } : {}),
+    ...(page.endOffset < response.text.length ? { nextOffset: page.endOffset } : {}),
     ...errorMeta,
   };
 }

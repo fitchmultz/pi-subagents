@@ -2,14 +2,25 @@ import type * as schema from "@earendil-works/pi-schema";
 import type { Attachment } from "../pi-intercom/types.ts";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
+type Described = { readonly description?: string };
 export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
   arr: <T>(item: schema.Schema<T>) => schema.Schema<T[]>;
-  bool: () => schema.Schema<boolean>;
-  int: (bounds?: { minimum: number }) => schema.Schema<number>;
-  str: (options?: { minLength?: number; pattern?: string }) => schema.Schema<string>;
-  lit: <const V extends string>(value: V) => schema.Schema<V>;
-  oneOf: <const V extends readonly string[]>(values: V) => schema.Schema<V[number]>;
+  bool: (options?: Described) => schema.Schema<boolean>;
+  int: (bounds?: { minimum?: number } & Described) => schema.Schema<number>;
+  str: (options?: { minLength?: number; pattern?: string } & Described) => schema.Schema<string>;
+  lit: <const V extends string>(value: V, options?: Described) => schema.Schema<V>;
+  oneOf: <const V extends readonly string[]>(
+    values: V,
+    options?: Described,
+  ) => schema.Schema<V[number]>;
   checkValue: (shape: schema.Schema, value: unknown) => string | undefined;
+};
+export type AgentToolFilter =
+  | readonly string[]
+  | { readonly remove?: readonly string[]; readonly add?: readonly string[] };
+export type AgentDocState = {
+  tools?: AgentToolFilter;
+  modelTools?: AgentToolFilter;
 };
 
 // Only the common 1.12 surface used by the engine. The host owns the opaque context,
@@ -44,11 +55,15 @@ export type Submission = {
   id: number;
   conversationId: number;
   type: "input" | "write" | "continue";
+  entry?: number;
 } & (
   | { status: "queued" | "placed" }
   | { status: "done"; answer?: number }
   | { status: "unanswered"; reason: string; detail?: Json }
 );
+export type SubmissionSettlement =
+  | { readonly status: "done"; readonly answer: number }
+  | { readonly status: "unanswered"; readonly reason: string; readonly detail?: Json };
 type InputFields = {
   content:
     | string
@@ -73,14 +88,20 @@ export type InputNotice = { label: string; text: string } & (
       failure?: { readonly reason: string; readonly detail?: string };
     }
 );
-export type SubmissionDraft = InputFields & {
-  type: "input";
-  requestId: string;
-  whenBusy: "steer" | "followUp";
-  whenIdle?: "reject";
-  onAbort?: "keep" | "withdraw";
-  notify?: { taskId: number; key: string };
-};
+export type SubmissionDraft =
+  | (InputFields & {
+      type: "input";
+      requestId: string;
+      whenBusy: "steer" | "followUp";
+      whenIdle?: "reject";
+      onAbort?: "keep" | "withdraw";
+      notify?: { taskId: number; key: string };
+    })
+  | {
+      type: "continue";
+      requestId?: string;
+      notify?: { taskId: number; key: string };
+    };
 export interface ConversationHandle {
   readonly id: number;
   admit: (tx: Tx, input: SubmissionDraft) => Promise<number>;
@@ -95,6 +116,7 @@ export type Entry = {
     role: string;
     content: string | readonly { type: string; text?: string }[];
     isError?: boolean;
+    stopReason?: string;
   }[];
 };
 export type EntryToken = { readonly kind: string };
@@ -107,6 +129,19 @@ export type TaskOptions = {
   background: true;
 };
 export type ConversationOptions = { ownership: { kind: "task"; taskId: number } };
+export type TaskMemories = { readonly memos?: Readonly<Record<string, Json>> };
+export type DocumentWatch<T> = {
+  readonly value: Readonly<T>;
+  start: (
+    listener: (
+      call:
+        | { readonly kind: "value"; readonly value: Readonly<T> }
+        | { readonly kind: "failed"; readonly error: unknown },
+    ) => Promise<void>,
+  ) => void;
+  stop: () => Promise<unknown>;
+  readonly closed: Promise<unknown>;
+};
 export interface Tx {
   doc: <T extends object>(token: Doc<T>, id: number) => Promise<T>;
   conversation: (id: number) => Promise<Conversation | undefined>;
@@ -121,7 +156,9 @@ export interface Tx {
     input: NoInfer<I>,
     options: TaskOptions,
   ) => Promise<number>;
+  task: (id: number) => Promise<TaskMemories | undefined>;
   submission: (id: number) => Promise<Submission | undefined>;
+  settleSubmission: (id: number, settlement: SubmissionSettlement) => void;
   signal: <T>(
     taskId: number,
     token: SignalToken<T>,
@@ -138,9 +175,7 @@ export interface Reader {
     context: DurableContext,
   ) => Promise<Readonly<T> | undefined>;
 }
-export interface HookApi extends Reader {
-  readonly conversationId: number;
-  readonly taskId: number;
+export interface EntryReader extends Reader {
   entry: (token: EntryToken, id: number, context: DurableContext) => Promise<Entry | undefined>;
   entries: (
     query: Omit<EntryQuery, "conversationId">,
@@ -149,7 +184,15 @@ export interface HookApi extends Reader {
     context: DurableContext,
   ) => Promise<Page>;
 }
-export interface Invocation extends Reader {
+export interface HookApi extends EntryReader {
+  readonly conversationId: number;
+  readonly taskId: number;
+  memo: {
+    <T extends Json>(key: string, context: DurableContext): Promise<T | undefined>;
+    <T extends Json>(key: string, value: T, context: DurableContext): Promise<T>;
+  };
+}
+export interface Invocation extends EntryReader {
   readonly conversationId: number;
   readonly taskId: number;
   conversation: (id: number, context: DurableContext) => Promise<ConversationHandle | undefined>;
@@ -185,10 +228,16 @@ export type Next<S> =
   | { status: "terminal"; outcome: { status: "completed"; result: Json } | { status: "aborted" } }
   | { status: "sleeping"; checkpoint: S; signals: SignalKey<unknown>[] };
 export interface TaskRuntime<S> extends Invocation {
+  readonly signal?: AbortSignal;
   commit: (
-    change: (tx: Tx) => Next<S> | Promise<Next<S>>,
+    change: (tx: Tx) => Next<S> | undefined | Promise<Next<S> | undefined>,
     context: DurableContext,
   ) => Promise<void>;
+  watchDoc: <T extends object>(
+    token: Doc<T>,
+    conversationId: number,
+    context: DurableContext,
+  ) => Promise<DocumentWatch<T> | undefined>;
   readSignal: <T>(
     token: SignalToken<T>,
     key: string,
@@ -235,7 +284,13 @@ export type HookHandlers = {
   ) => Promise<{ kind: "tasks"; tasks: HookTask[] } | undefined>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
-export type PromptSection<Input = { conversationId: number; read: Reader }> = {
+export type PromptSection<
+  Input = {
+    conversationId: number;
+    read: Reader;
+    agent?: { readonly tools: readonly { readonly name: string }[] };
+  },
+> = {
   key: string;
   tag?: boolean;
   render: (input: Input, context: DurableContext) => Promise<string | undefined>;
@@ -272,7 +327,12 @@ export type DocDefinition<T> = {
     info: { deltasSinceBase: number },
   ) => boolean;
 };
-export type LiveRun = { first?: number; inputs: number[] };
+export type LiveRun = {
+  first?: number;
+  inputs: number[];
+  taskId?: number;
+  yield?: { readonly answer: number; readonly tasks: readonly number[] };
+};
 export type DurableUsageBucket = {
   readonly input: number;
   readonly output: number;
@@ -301,6 +361,14 @@ export interface SubagentsDurablePrimitives {
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
   readonly UsageDoc?: Doc<DurableUsageState> | undefined;
+  readonly InboxDoc: Doc<{
+    items: {
+      readonly id: number;
+      readonly mode: string;
+      readonly entry?: { readonly head?: unknown };
+    }[];
+  }>;
+  readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
   readonly ToolResultEntry: EntryToken;
   readonly GenerationTask: TaskToken;

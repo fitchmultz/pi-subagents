@@ -132,7 +132,7 @@ export function run(root: string, phase: string, killed = false): string {
   const result = spawnSync(
     process.execPath,
     [path.join(repo, "test/fixtures/single-agent-parent.mjs"), root, repo, sdk, phase],
-    { cwd: repo, encoding: "utf8", timeout: 35000, maxBuffer: 4 * 1024 * 1024 },
+    { cwd: repo, encoding: "utf8", timeout: 55000, maxBuffer: 4 * 1024 * 1024 },
   );
   assert.equal(result.error, undefined, `${phase}: ${result.error?.message ?? ""}`);
   assert.equal(

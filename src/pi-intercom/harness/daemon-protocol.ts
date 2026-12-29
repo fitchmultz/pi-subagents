@@ -71,7 +71,6 @@ export type HubRequest =
   | {
       readonly type: "mcp_detach";
       readonly harness: DaemonHarness;
-      readonly sessionId?: string | undefined;
       readonly ownerPid?: number | undefined;
     };
 
@@ -253,6 +252,7 @@ export type HookDispatchOutcome =
             readonly injectSteps: readonly {
               readonly systemMessage: { readonly systemMessage: string };
             }[];
+            readonly terminationBehavior?: "force_continue" | undefined;
           }
         | { readonly wake: true; readonly text: string };
       readonly batch: PendingInboundBatch;

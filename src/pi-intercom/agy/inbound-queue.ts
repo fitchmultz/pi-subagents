@@ -7,6 +7,7 @@ export { InboundQueue as AgyInboundQueue, type InboundQueueCallbacks };
 export interface AgyHookInput {
   readonly hookEventName?: string | undefined;
   readonly conversationId?: string | undefined;
+  readonly rootConversationId?: string | undefined;
   readonly cwd?: string | undefined;
   readonly workspacePaths?: readonly string[] | undefined;
   readonly transcriptPath?: string | undefined;
@@ -24,8 +25,7 @@ export function applyHookTransition(
   switch (event) {
     case "SessionStart":
       return { status: "working", response: {} };
-    case "PreInvocation":
-    case "PostInvocation": {
+    case "PreInvocation": {
       const batch = queue.take();
       if (!batch) {
         return { status: "working", response: {} };
@@ -34,6 +34,20 @@ export function applyHookTransition(
         status: "working",
         batch,
         response: { injectSteps: [{ systemMessage: { systemMessage: batch.text } }] },
+      };
+    }
+    case "PostInvocation": {
+      const batch = queue.take();
+      if (!batch) {
+        return { status: "working", response: {} };
+      }
+      return {
+        status: "working",
+        batch,
+        response: {
+          injectSteps: [{ systemMessage: { systemMessage: batch.text } }],
+          terminationBehavior: "force_continue",
+        },
       };
     }
     case "PreToolUse": {
@@ -49,6 +63,9 @@ export function applyHookTransition(
       const batch = input.terminationReason === "USER_CANCELED" ? undefined : queue.take();
       if (batch !== undefined) {
         return { status: "working", batch, response: { decision: "continue", reason: batch.text } };
+      }
+      if (input.fullyIdle === false) {
+        return { status: "working", response: {} };
       }
       return { status: "idle", response: {} };
     }

@@ -5,6 +5,19 @@ import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isRecord } from "../src/shared/unknown.ts";
 
+/** Known short temp parent, or the supervisor-owned cell temp root inherited by matrix cells. */
+export function tempRootParent() {
+  if (
+    process.env.COMPAT_REPORT_FILE !== undefined &&
+    process.env.COMPAT_REPORT_FILE !== "" &&
+    process.env.TMPDIR !== undefined &&
+    process.env.TMPDIR !== ""
+  ) {
+    return process.env.TMPDIR;
+  }
+  return process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
+}
+
 function parseBuildInfo(/** @type {string} */ stdout) {
   try {
     /** @type {unknown} */
@@ -33,15 +46,12 @@ function probeBuildInfo(
   /** @type {string[]} */ args,
   /** @type {NodeJS.ProcessEnv} */ baseEnv,
 ) {
-  const probeRoot = mkdtempSync(
-    join(
-      process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp",
-      "pi-fork-probe-",
-    ),
-  );
+  const probeRoot = mkdtempSync(join(tempRootParent(), "pi-fork-probe-"));
   try {
     const result = spawnSync(command, args, {
       encoding: "utf8",
+      timeout: 30_000,
+      killSignal: "SIGKILL",
       env: {
         ...baseEnv,
         PI_CODING_AGENT_DIR: join(probeRoot, "agent"),
@@ -62,15 +72,18 @@ function installedFork() {
   const path = process.env.PATH?.split(delimiter)
     .filter((directory) => resolve(directory) !== localBin)
     .join(delimiter);
-  const parsed = probeBuildInfo("pi", ["--build-info"], { ...process.env, PATH: path });
-  return parsed !== null && parsed.commit !== null ? parsed : null;
+  return probeBuildInfo("pi", ["--build-info"], { ...sanitizedEnv(), PATH: path });
 }
 
 function builtFork(/** @type {string} */ dir) {
   const workspacePackage = join(dir, "packages/coding-agent");
-  const root = realpathSync(
-    existsSync(join(workspacePackage, "package.json")) ? workspacePackage : dir,
-  );
+  const packageDir = existsSync(join(workspacePackage, "package.json")) ? workspacePackage : dir;
+  if (!existsSync(join(packageDir, "package.json"))) {
+    throw new Error(
+      `Not a built pi-coding-agent package: ${dir}. Provide a built Fitch Pi checkout or package directory with --fork-dir or PI_FORK_DIR.`,
+    );
+  }
+  const root = realpathSync(packageDir);
   const index = join(root, "dist/index.js");
   /** @type {unknown} */
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -84,7 +97,13 @@ function builtFork(/** @type {string} */ dir) {
   ) {
     throw new Error(`Not a built pi-coding-agent package: ${root}`);
   }
-  const cli = realpathSync(join(root, manifest.bin.pi));
+  const cliPath = join(root, manifest.bin.pi);
+  if (!existsSync(cliPath)) {
+    throw new Error(
+      `Selected Fitch Pi package is missing its CLI at ${cliPath}. Build the package before selecting it.`,
+    );
+  }
+  const cli = realpathSync(cliPath);
   // Official Pi rejects --build-info; Fitch Pi releases and built checkouts emit JSON build info.
   const buildInfo = probeBuildInfo(process.execPath, [cli, "--build-info"], sanitizedEnv());
   if (buildInfo === null) {
@@ -132,18 +151,35 @@ const STRIPPED_ENV_KEYS = new Set([
   "PI_MANAGED_WORKER",
 ]);
 
+function isProviderAuthKey(/** @type {string} */ key) {
+  return key.endsWith("_API_KEY") || key === "ANTHROPIC_AUTH_TOKEN" || key === "HF_TOKEN";
+}
+
+function isScopedPiEnvKey(/** @type {string} */ key) {
+  return (
+    key.startsWith("PI_SUBAGENT_") ||
+    key.startsWith("PI_INTERCOM_") ||
+    key.startsWith("PI_ROAM_") ||
+    STRIPPED_ENV_KEYS.has(key)
+  );
+}
+
 export function sanitizedEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (
-      key.startsWith("PI_SUBAGENT_") ||
-      key.startsWith("PI_INTERCOM_") ||
-      key.endsWith("_API_KEY") ||
-      key === "ANTHROPIC_AUTH_TOKEN" ||
-      key === "HF_TOKEN" ||
-      STRIPPED_ENV_KEYS.has(key)
-    ) {
+    if (isScopedPiEnvKey(key) || isProviderAuthKey(key)) {
       delete env[key];
+    }
+  }
+  return env;
+}
+
+export function providerAuthEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && isProviderAuthKey(key) && !isScopedPiEnvKey(key)) {
+      env[key] = value;
     }
   }
   return env;

@@ -1,6 +1,5 @@
 import net from "node:net";
 import { join } from "node:path";
-import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import {
   getHarnessRuntimeDir,
@@ -9,7 +8,7 @@ import {
 } from "../broker/paths.ts";
 import { acquireSpawnClaim } from "../broker/spawn-claim.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
-import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
+import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import {
@@ -90,14 +89,6 @@ export class ExternalHarnessHub {
         // Silence config warnings in detached daemon mode.
       });
     this.autoShutdownOnIdle = options.autoShutdownOnIdle ?? false;
-  }
-
-  get controlSocketPath(): string | null {
-    return this.socketPath;
-  }
-
-  get peerCount(): number {
-    return this.peers.size;
   }
 
   start(): Promise<string | null> {
@@ -396,11 +387,9 @@ export class ExternalHarnessHub {
     if (ownerPid !== undefined) {
       entry.ownerPid = ownerPid;
     }
-    if (entry.suppressWaitUntil !== undefined && Date.now() < entry.suppressWaitUntil) {
-      writeJsonLineAndEnd(socket, { wake: false });
-      return;
-    }
-    if (entry.peer.isIdle) {
+    const suppressed =
+      entry.suppressWaitUntil !== undefined && Date.now() < entry.suppressWaitUntil;
+    if (!suppressed && entry.peer.isIdle) {
       const batch = entry.peer.queue.take();
       if (batch !== undefined) {
         if (
@@ -504,7 +493,13 @@ export class ExternalHarnessHub {
   ): Promise<HookDispatchOutcome> {
     const input = parseCodexHookInput(rawPayload);
     const sessionId = input.threadId ?? input.sessionId;
-    if (!isValidExternalSessionId(sessionId) || input.agentId !== undefined) {
+    if (
+      !isValidExternalSessionId(sessionId) ||
+      input.agentId !== undefined ||
+      (input.threadId !== undefined &&
+        input.sessionId !== undefined &&
+        input.threadId !== input.sessionId)
+    ) {
       return { response: {} };
     }
     const resolvedHome =
@@ -731,25 +726,6 @@ export class ExternalHarnessHub {
         : resolved;
     }
     return toolError(`Unsupported harness: ${String(request.harness)}`);
-  }
-
-  async executeToolDirect(options: {
-    readonly harness: DaemonHarness;
-    readonly tool: "intercom" | "delegate" | "agent_runs";
-    readonly args: IntercomToolParams | DelegateInput | RunsInput;
-    readonly context: ClaudeToolContext | CodexToolContext;
-    readonly signal?: AbortSignal | undefined;
-  }): Promise<ToolResultLike> {
-    return await this.handleToolRequest(
-      {
-        type: "tool",
-        harness: options.harness,
-        tool: options.tool,
-        args: options.args,
-        context: options.context,
-      },
-      options.signal,
-    );
   }
 
   close(): Promise<void> {

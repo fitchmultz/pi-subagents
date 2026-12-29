@@ -9,7 +9,7 @@ import { getBrokerSocketPath } from "./broker/paths.ts";
 import { Handshakes, verdict } from "./bridge-admission.ts";
 import { loadConfig, sameListener, type Config, type Identity } from "./bridge-config.ts";
 import { MailboxPool } from "./bridge-mailbox.ts";
-import { Fault, auditTo, log } from "./bridge-protocol.ts";
+import { Fault, auditTo, log, wait } from "./bridge-protocol.ts";
 import { Session } from "./bridge-session.ts";
 import { cancellationScopeFor, operationFor, routeFor } from "./bridge-routes.ts";
 import { reply, replyFault } from "./bridge-http.ts";
@@ -17,8 +17,16 @@ import { PersistentPresence } from "./bridge-presence.ts";
 import { WakeDeliveries } from "./bridge-wake.ts";
 import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
 import { loadConfig as loadIntercomConfig } from "./config.ts";
+import { errorMessage } from "./validation.ts";
 
 const MAX_CONNECTIONS = 128;
+
+function errorDetail(error: unknown): string {
+  const message = errorMessage(error)
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .trim();
+  return message === "" ? "Unknown failure" : message;
+}
 
 interface Connection {
   readonly fingerprint: string;
@@ -29,19 +37,31 @@ interface Connection {
 /** One HTTP request's progress: the admitted session, its deadline, peer and cancellation scope. */
 class RequestProgress {
   private readonly started = Date.now();
+  private readonly cancellation = new AbortController();
   session?: Session | undefined;
   controller?: AbortController | undefined;
   peer?: string | undefined;
   emptyInboxTimeout = false;
   private deadline?: NodeJS.Timeout | undefined;
-  private scope: ReturnType<typeof cancellationScopeFor> = "session";
+  private scope: ReturnType<typeof cancellationScopeFor> = "request";
+  private target: ReturnType<typeof cancellationScopeFor> = "request";
+  get signal(): AbortSignal {
+    return this.cancellation.signal;
+  }
   admit(session: Session, scope: ReturnType<typeof cancellationScopeFor>): AbortController {
-    this.scope = scope;
+    this.signal.throwIfAborted();
+    this.target = scope;
     this.session = session;
     this.controller = session.begin();
     return this.controller;
   }
+  promote(): void {
+    this.scope = this.target;
+  }
   cancel(fault: Readonly<Fault>): void {
+    if (!this.cancellation.signal.aborted) {
+      this.cancellation.abort(fault);
+    }
     if (this.scope === "request") {
       this.controller?.abort(fault);
     } else {
@@ -103,14 +123,18 @@ class Bridge {
           if (!this.allowed(identity) || expires <= Date.now()) {
             return;
           }
-          if (this.sessions.get(identity.fingerprint256)?.needsConnection !== false) {
+          const session = await this.session(identity, expires);
+          if (!this.allowed(identity) || expires <= Date.now()) {
+            return;
+          }
+          if (session.needsConnection) {
             const intercom = loadIntercomConfig();
             await spawnBrokerIfNeeded(intercom.brokerCommand, intercom.brokerArgs);
             if (!this.allowed(identity) || expires <= Date.now()) {
               return;
             }
           }
-          await this.session(identity, expires).connect();
+          await session.connect();
         },
       });
     }
@@ -165,8 +189,8 @@ class Bridge {
     this.server.on("clientError", (_error, socket) => {
       socket.destroy();
     });
-    this.server.on("error", () => {
-      log("server_error", { result: "listener_failed" });
+    this.server.on("error", (error: Error) => {
+      log("server_error", { result: "listener_failed", reason: errorDetail(error) });
       process.exitCode = 1;
       this.stop();
     });
@@ -185,32 +209,56 @@ class Bridge {
       this.losses.set(fp, Math.min(Number.MAX_SAFE_INTEGER, (this.losses.get(fp) ?? 0) + count));
     }
   }
-  private session(identity: Identity, expires: number): Session {
-    this.deliveries.session(identity, expires);
-    let session = this.sessions.get(identity.fingerprint256);
-    if (!session) {
-      session = new Session(
+  private async session(
+    identity: Identity,
+    expires: number,
+    signal?: AbortSignal,
+  ): Promise<Session> {
+    const fp = identity.fingerprint256;
+    for (;;) {
+      const existing = this.sessions.get(fp);
+      if (existing !== undefined && !existing.closing) {
+        this.deliveries.session(identity, expires);
+        return existing;
+      }
+      if (existing !== undefined) {
+        const retirement = existing.settled();
+        const outcome = await (signal === undefined ? retirement : wait(retirement, signal));
+        if (outcome.kind !== "retired") {
+          throw new Fault(503, "session_cleanup_failed", "Previous session cleanup failed.");
+        }
+        if (this.sessions.get(fp) === existing) {
+          this.sessions.delete(fp);
+        }
+        continue;
+      }
+      if (!this.allowed(identity)) {
+        throw new Fault(403, "revoked", "Identity is no longer authorized.");
+      }
+      this.deliveries.session(identity, expires);
+      const session = new Session(
         {
           stateDir: this.config.stateDir,
           notifications: identity.wake !== undefined,
-          acquireMailbox: (fp, notifications) => this.mailboxes.acquire(fp, notifications),
+          acquireMailbox: (mailboxFp, notifications) =>
+            this.mailboxes.acquire(mailboxFp, notifications),
           mailboxChanged: () => this.deliveries.changed("mailbox-commit"),
           allowed: (candidate) => this.allowed(candidate),
-          lost: (fp, count) => this.lost(fp, count),
-          losses: (fp) => this.losses.get(fp) ?? 0,
-          retired: (fp, generation) => {
-            if (this.sessions.get(fp)?.generation === generation) {
-              this.sessions.delete(fp);
-              this.presence?.retired(fp);
+          lost: (lostFp, count) => this.lost(lostFp, count),
+          losses: (lostFp) => this.losses.get(lostFp) ?? 0,
+          retired: (retiredFp, generation) => {
+            if (this.sessions.get(retiredFp)?.generation === generation) {
+              this.sessions.delete(retiredFp);
+              this.presence?.retired(retiredFp);
             }
           },
         },
         identity,
         expires,
       );
-      this.sessions.set(identity.fingerprint256, session);
+      this.sessions.set(fp, session);
+      return session;
     }
-    return session;
   }
   private authenticate(socket: TLSSocket): void {
     const remote = this.handshakes.decided(socket);
@@ -298,7 +346,7 @@ class Bridge {
       this.revokeRemoved();
       this.deliveries.rearm();
       log("allowlist_reloaded", { result: "accepted", clients: next.clients.size });
-    } catch {
+    } catch (error) {
       this.config = { ...this.config, clients: new Map() };
       this.presence?.restoreAll();
       this.deliveries.reload();
@@ -316,7 +364,7 @@ class Bridge {
         socket.destroy();
       }
       this.losses.clear();
-      log("allowlist_reloaded", { result: "failed_closed" });
+      log("allowlist_reloaded", { result: "failed_closed", reason: errorDetail(error) });
     }
   }
   private revokeRemoved(): void {
@@ -414,13 +462,14 @@ class Bridge {
     try {
       const { identity, expires } = this.admission(req);
       const route = routeFor(req);
-      const session = this.session(identity, expires);
-      const controller = progress.admit(session, cancellationScopeFor(route));
-      const signal = controller.signal;
       req.once("aborted", abort);
       res.once("close", onClose);
       progress.deadlineIn(15000);
+      const session = await this.session(identity, expires, progress.signal);
+      const controller = progress.admit(session, cancellationScopeFor(route));
+      const signal = controller.signal;
       const operation = await operationFor(req, route, signal);
+      progress.promote();
       const data = await session.execute(operation, {
         signal,
         requestId,
@@ -504,9 +553,7 @@ function main(): void {
     const path = resolve(args.config);
     new Bridge(loadConfig(path), path).start();
   } catch (error) {
-    if (error instanceof Fault) {
-      process.stderr.write(`${error.message}\n`);
-    }
+    process.stderr.write(`${errorDetail(error)}\n`);
     process.stderr.write(
       "Bridge startup failed: check config schema, file ownership/mode 0600 (config, TLS key, audit file), absolute TLS/cwd paths, TLS credentials, and stateDir (owned 0700 directory).\n",
     );

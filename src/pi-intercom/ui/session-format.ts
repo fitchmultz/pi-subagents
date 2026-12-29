@@ -9,6 +9,7 @@ import { normalizeLine } from "../message-format.ts";
 import { filterProjectSessions, sessionTargetFormatter } from "../session-targets.ts";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+const SOURCE_CHECKOUT = import.meta.url.endsWith(".ts");
 const STALE_IDLE_MS = 10 * 60_000;
 
 export function formatBrokerStatus(active: IntercomTransport): string {
@@ -249,7 +250,10 @@ function noPeers(hidden: number): string {
   if (hidden > 0) {
     return "No other sessions connected in this project.";
   }
-  return `No other sessions connected. Start another intercom-enabled session with \`pi --name worker\`, then run \`intercom({ action: "list" })\` again. If you are dogfooding this local fork without installing it, start the peer with \`${localForkStartCommand()}\`.`;
+  const start = `No other sessions connected. Start another intercom-enabled session with \`pi --name worker\`, then run \`intercom({ action: "list" })\` again.`;
+  return SOURCE_CHECKOUT
+    ? `${start} If you are dogfooding this local fork without installing it, start the peer with \`${localForkStartCommand()}\`.`
+    : start;
 }
 
 type PeerState = ReturnType<typeof sessionBusyState>;

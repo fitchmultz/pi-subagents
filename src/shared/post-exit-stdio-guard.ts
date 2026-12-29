@@ -87,10 +87,14 @@ interface ProcessStatus {
   readonly identity?: string | undefined;
 }
 
+function isZombieState(state: string | undefined): boolean {
+  return state?.startsWith("Z") === true;
+}
+
 function psStatus(pid: number, output: string | undefined): ProcessStatus {
   const separator = output?.indexOf(" ") ?? -1;
   return {
-    zombie: output?.startsWith("Z") === true,
+    zombie: isZombieState(output),
     identity: separator < 0 ? undefined : groupLeader(pid, output?.slice(separator + 1)),
   };
 }
@@ -118,7 +122,7 @@ export function isChildProcessZombie(pid: number): boolean {
   if (process.platform === "linux") {
     return readLinuxProcess(pid)?.zombie === true;
   }
-  return readPsFields(pid, ["state="])?.startsWith("Z") === true;
+  return isZombieState(readPsFields(pid, ["state="]));
 }
 
 function groupLeader(pid: number, birth: string | undefined): string | undefined {
@@ -282,8 +286,8 @@ export function isChildProcessReplaced(
   return darwinBirthAtPublication(pid, published) === "after";
 }
 
-/** One process-table snapshot for a roster. Missing rows never prove replacement. */
-export async function observeProcessReplacements(
+/** One process-table snapshot for a roster. Missing rows never prove an exit. */
+export async function observeProcessExits(
   claims: readonly {
     readonly pid: number;
     readonly identity: string;
@@ -292,40 +296,47 @@ export async function observeProcessReplacements(
   }[],
 ): Promise<boolean[]> {
   if (process.platform === "linux") {
-    return claims.map(({ pid, identity }) => isLinuxProcessReplaced(pid, identity));
+    return claims.map(({ pid, identity }) => {
+      const current = readLinuxProcess(pid);
+      return (
+        current?.zombie === true ||
+        (identity !== "unverified" &&
+          current !== undefined &&
+          isLinuxProcessReplaced(pid, identity, current))
+      );
+    });
   }
   const android = process.platform === "android";
   const bounds = claims.map(({ clock }) => (android ? clockBound(clock) : undefined));
-  const pids = new Set(
-    claims.flatMap(({ pid, identity, published }, index) =>
-      PS_IDENTITY.test(identity) &&
-      (android ? bounds[index] !== undefined : published !== undefined)
-        ? [pid]
-        : [],
-    ),
-  );
-  const rows = new Map<number, string>();
-  if (pids.size > 0) {
+  const pids = [...new Set(claims.map(({ pid }) => pid))];
+  const rows = new Map<number, { readonly zombie: boolean; readonly fields: string }>();
+  if (pids.length > 0) {
     const output = await observePsRows(
-      [...pids].join(","),
-      ["pid=", ...(android ? ["etimes="] : BIRTH_FIELDS)],
+      pids.join(","),
+      ["pid=", "state=", ...(android ? ["etimes="] : BIRTH_FIELDS)],
       undefined,
       "UTC0",
     );
     for (const line of output?.split("\n") ?? []) {
-      const [pid, ...fields] = line.trim().split(/\s+/u);
-      rows.set(Number(pid), fields.join(" "));
+      const [pid, state = "", ...fields] = line.trim().split(/\s+/u);
+      rows.set(Number(pid), { zombie: isZombieState(state), fields: fields.join(" ") });
     }
   }
   return claims.map(({ pid, identity, published }, index) => {
     const row = rows.get(pid);
-    if (row === undefined || !PS_IDENTITY.test(identity)) {
+    if (row === undefined) {
+      return false;
+    }
+    if (row.zombie) {
+      return true;
+    }
+    if (!PS_IDENTITY.test(identity)) {
       return false;
     }
     const bound = bounds[index];
     return android
-      ? bound !== undefined && bornAfter(bound, row)
-      : published !== undefined && utcBirth(row) > published;
+      ? bound !== undefined && bornAfter(bound, row.fields)
+      : published !== undefined && utcBirth(row.fields) > published;
   });
 }
 

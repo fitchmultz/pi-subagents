@@ -1,5 +1,6 @@
 import { on, once } from "node:events";
 import { existsSync } from "node:fs";
+import net from "node:net";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import type { WakeDeliveryResult } from "../harness/types.ts";
@@ -82,7 +83,9 @@ export async function trySteerCodexDaemon(
   let socket: WebSocket | undefined;
   const terminate = () => socket?.terminate();
   try {
-    socket = new WebSocket(`ws+unix:${socketPath}:/`);
+    socket = new WebSocket("ws://localhost/", {
+      createConnection: () => net.connect({ path: socketPath }),
+    });
     socket.on("error", () => undefined);
     signal.addEventListener("abort", terminate, { once: true });
     await once(socket, "open", { signal });

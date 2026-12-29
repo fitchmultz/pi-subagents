@@ -281,7 +281,10 @@ export class IntercomClient extends EventEmitter {
         },
         deadline - Date.now(),
       );
-      if (result === "reconnect") {
+      if (this.registrationSettled(result, connection)) {
+        return;
+      }
+      if (result === "reconnect" || this.reconnectRequested) {
         await connection.disconnect();
         if (
           remainingRedirects === 0 ||
@@ -290,12 +293,31 @@ export class IntercomClient extends EventEmitter {
         ) {
           throw new Error("Broker registration interrupted during upgrade");
         }
+        this.reconnectRequested = false;
         await this.establish(session, requestedId, remainingRedirects - 1, deadline);
+        return;
       }
+      await connection.disconnect();
+      throw new Error("Connection closed before registration");
     } catch (error) {
       await connection.disconnect();
       throw error;
     }
+  }
+
+  private registrationSettled(
+    result: "registered" | "reconnect",
+    connection: BrokerConnection,
+  ): boolean {
+    if (result !== "registered") {
+      return false;
+    }
+    if (this.reconnectRequested) {
+      return this.phase.kind !== "connecting";
+    }
+    return (
+      this.connection === connection && this.registration !== undefined && connection.isActive()
+    );
   }
 
   private handleBrokerMessage(msg: unknown): void {

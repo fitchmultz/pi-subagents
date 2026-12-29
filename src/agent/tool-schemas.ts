@@ -13,23 +13,23 @@ export const delegateSchema = Type.Object(
       description: childToolHelp.assignment,
     }),
     name: Type.Optional(Type.String({ minLength: 1, description: childToolHelp.name })),
-    cwd: Type.Optional(Type.String({ minLength: 1 })),
+    cwd: Type.Optional(Type.String({ minLength: 1, description: childToolHelp.delegateCwd })),
     model: Type.Optional(
       Type.String({
         minLength: 1,
-        description: "Exact provider/model (default: Overseer model or parent).",
+        description: childToolHelp.delegateModel,
       }),
     ),
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
         description:
-          "Without suffix or Overseer default: parent effort; different models use modelThinkingLevels first.",
+          "Without suffix or Overseer default: inherit parent effort, or target model's configured level when switching models.",
       }),
     ),
     persistent: Type.Optional(Type.Boolean({ description: childToolHelp.persistent })),
     context: Type.Optional(
       StringEnum(["fresh", "fork"] as const, {
-        description: "Default fresh. Fork only for same-model work needing parent history.",
+        description: childToolHelp.delegateContext,
       }),
     ),
     forkEntryId: Type.Optional(

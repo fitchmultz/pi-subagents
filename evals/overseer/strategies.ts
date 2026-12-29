@@ -49,7 +49,16 @@ function armWithJudge(name: string, strategy: string, judge: string) {
 }
 
 export async function loadCustom(file: string): Promise<Custom> {
-  const module: unknown = await import(pathToFileURL(resolve(file)).href);
+  const resolved = resolve(file);
+  let module: unknown;
+  try {
+    module = await import(pathToFileURL(resolved).href);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new SyntaxError(`${resolved}: ${error.message}`, { cause: error });
+    }
+    throw error;
+  }
   if (
     typeof module !== "object" ||
     module === null ||

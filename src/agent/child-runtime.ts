@@ -277,6 +277,7 @@ interface GuardOptions {
   readonly directory: string;
   readonly token: string;
   readonly reconcileTools: (ctx: ExtensionContext) => Promise<void>;
+  readonly stopping?: (() => boolean) | undefined;
 }
 
 const CHILD_ROLE_SECTION = [
@@ -312,9 +313,10 @@ function blockedChildToolReason(
 }
 
 function guard(pi: ExtensionAPI, options: GuardOptions): void {
-  const { activeLaunch, directory, token, reconcileTools } = options;
+  const { activeLaunch, directory, token, reconcileTools, stopping } = options;
   let reconciledInput = false;
   pi.on("session_start", (_event, ctx) => reconcileTools(ctx));
+  pi.on("session_before_compact", () => (stopping?.() === true ? { cancel: true } : undefined));
   pi.on("input", async (_event, ctx) => {
     if (!ctx.isIdle()) {
       return;
@@ -406,6 +408,7 @@ interface ChildHooks {
   readonly beforeUserStart?: (pi: ExtensionAPI, ctx: ExtensionContext) => Promise<void>;
   readonly tool: (event: ToolEvent) => void;
   readonly sentinel?: OverseerSentinel | undefined;
+  readonly stopping?: (() => boolean) | undefined;
 }
 
 /** Pi restores both the individual layers and the effective settings from the in-memory copy. */
@@ -572,6 +575,7 @@ export async function prepareChildServices(
           activeLaunch: hooks.activeLaunch ?? (() => launch),
           directory: hooks.directory,
           token: hooks.token,
+          stopping: hooks.stopping,
           reconcileTools: async (ctx) => {
             await guardedTools.reconcile?.(ctx);
           },

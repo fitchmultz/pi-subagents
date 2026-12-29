@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
   cpSync,
@@ -14,29 +14,19 @@ import {
   writeFileSync,
 } from "node:fs";
 import { findPackageJSON } from "node:module";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { trySignalChildTree } from "../../src/shared/post-exit-stdio-guard.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
-import { resolveFork, sanitizedEnv } from "../fork-host.mjs";
+import { resolveFork, sanitizedEnv, tempRootParent } from "../fork-host.mjs";
 
 export type CellId = 1 | 2 | 3 | 4 | 5 | 6;
 
 export const ALL_CELLS: readonly CellId[] = [1, 2, 3, 4, 5, 6];
 
 export const DEFAULT_HOSTS_DIR = "/Volumes/Scratch/pi-subagents-6cell-hosts";
-
-export interface MatrixOptions {
-  readonly cells: readonly CellId[];
-  readonly target: string;
-  readonly pack: boolean;
-  readonly hostsDir: string;
-  readonly forkDir: string | undefined;
-  readonly json: boolean;
-  readonly keepTemp: boolean;
-}
 
 export interface PreparedTarget {
   readonly packageRoot: string;
@@ -155,8 +145,7 @@ export async function importDynamicModule(filePath: string): Promise<Record<stri
 }
 
 export function createShortTempDir(prefix: string): string {
-  const base = process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
-  return realpathSync(mkdtempSync(join(base, prefix)));
+  return mkdtempSync(join(tempRootParent(), prefix));
 }
 
 export function removeTempDir(dir: string | undefined): void {
@@ -164,6 +153,13 @@ export function removeTempDir(dir: string | undefined): void {
     return;
   }
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+}
+
+export function removeRuntimeTempDir(dir: string | undefined): void {
+  removeTempDir(dir);
+  if (dir !== undefined) {
+    removeTempDir(`${dir}-agents`);
+  }
 }
 
 export function isPathUnder(candidate: string, ancestor: string): boolean {
@@ -392,19 +388,75 @@ export function runCommandSync(
   };
 }
 
+const activeNodeChildren = new Map<ChildProcess, (force?: boolean) => void>();
+
+function terminateActiveNodeChildren(force = false): void {
+  for (const terminate of activeNodeChildren.values()) {
+    terminate(force);
+  }
+}
+
+export interface SupervisorSignalGuard {
+  readonly signal: () => NodeJS.Signals | undefined;
+  readonly dispose: () => void;
+  readonly exitIfSignaled: () => boolean;
+}
+
+export function installSupervisorSignalHandlers(): SupervisorSignalGuard {
+  let received: NodeJS.Signals | undefined;
+  const onSignal = (signal: NodeJS.Signals): void => {
+    const force = received !== undefined;
+    received ??= signal;
+    terminateActiveNodeChildren(force);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
+  const dispose = (): void => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    process.off("SIGHUP", onSignal);
+  };
+  return {
+    signal: () => received,
+    dispose,
+    exitIfSignaled: () => {
+      if (received === undefined) {
+        return false;
+      }
+      dispose();
+      if (process.platform === "win32") {
+        process.exit(received === "SIGINT" ? 130 : 143);
+      }
+      process.kill(process.pid, received);
+      return true;
+    },
+  };
+}
+
 export async function runNodeChild(
   args: readonly string[],
   options: {
+    readonly command?: string | undefined;
+    readonly shell?: boolean | undefined;
     readonly cwd: string;
     readonly env: NodeJS.ProcessEnv;
     readonly timeoutMs?: number | undefined;
     readonly inheritStderr?: boolean | undefined;
   },
-): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> {
-  const child = spawn(process.execPath, args, {
+): Promise<{
+  readonly status: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  const child = spawn(options.command ?? process.execPath, args, {
     cwd: options.cwd,
     env: options.env,
     stdio: ["ignore", "pipe", options.inheritStderr === true ? "inherit" : "pipe"],
+    shell: options.shell ?? false,
+    detached: process.platform !== "win32",
   });
   let stdout = "";
   let stderr = "";
@@ -420,20 +472,78 @@ export async function runNodeChild(
       stderr += chunk;
     });
   }
+  const signalChildTree = (signal: NodeJS.Signals): void => {
+    if (process.platform === "win32" && child.pid !== undefined && child.pid !== 0) {
+      try {
+        const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        if (result.error === undefined && result.status === 0) {
+          return;
+        }
+      } catch {
+        // Fall through to child.kill when taskkill cannot run.
+      }
+    }
+    trySignalChildTree(child, signal);
+  };
   const timeoutMs = options.timeoutMs ?? 180_000;
+  const state = { timedOut: false, terminated: false };
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const terminate = (force = false): void => {
+    if (force) {
+      state.terminated = true;
+      clearTimeout(killTimer);
+      killTimer = undefined;
+      signalChildTree("SIGKILL");
+      return;
+    }
+    if (state.terminated) {
+      return;
+    }
+    state.terminated = true;
+    signalChildTree("SIGTERM");
+    killTimer = setTimeout(() => {
+      signalChildTree("SIGKILL");
+    }, 3000);
+  };
+  const onExit = (): void => {
+    if (state.terminated) {
+      signalChildTree("SIGKILL");
+    }
+  };
+  child.once("exit", onExit);
+  activeNodeChildren.set(child, terminate);
   const timer = setTimeout(() => {
-    child.kill("SIGKILL");
+    state.timedOut = true;
+    terminate();
   }, timeoutMs);
   try {
     await once(child, "close");
-    return { status: child.exitCode, stdout, stderr };
+    if (state.timedOut || state.terminated) {
+      signalChildTree("SIGKILL");
+    }
+    return {
+      status: child.exitCode,
+      signal: child.signalCode,
+      timedOut: state.timedOut,
+      stdout,
+      stderr,
+    };
   } finally {
+    child.off("exit", onExit);
+    activeNodeChildren.delete(child);
     clearTimeout(timer);
+    clearTimeout(killTimer);
   }
 }
 
 export function cleanHostEnv(): NodeJS.ProcessEnv {
   const env = sanitizedEnv();
+  if (process.env.PI_ROAM_FITCH_BRIDGE_DIR !== undefined) {
+    env.PI_ROAM_FITCH_BRIDGE_DIR = process.env.PI_ROAM_FITCH_BRIDGE_DIR;
+  }
   delete env.PI_PACKAGE_DIR;
   delete env.PI_FORK_DIR;
   delete env.PI_CODING_AGENT_DIR;
@@ -544,11 +654,13 @@ export function parseCellsArg(raw: string | undefined): readonly CellId[] {
   return [...seen].sort((a, b) => a - b);
 }
 
-export function prepareTarget(
+export async function prepareTarget(
   targetInput: string,
   packRequested: boolean,
   repoRoot: string,
-): PreparedTarget {
+  onCleanupDir?: (dir: string) => void,
+  signal?: () => NodeJS.Signals | undefined,
+): Promise<PreparedTarget> {
   const resolved = resolve(targetInput);
   assert.ok(existsSync(resolved), `Target path does not exist: ${resolved}`);
   const stats = statSync(resolved);
@@ -568,28 +680,81 @@ export function prepareTarget(
       cleanupDir: undefined,
     };
   }
-  return installPackedTarget(resolved, isTarballFile, repoRoot);
+  return await installPackedTarget(resolved, isTarballFile, repoRoot, onCleanupDir, signal);
 }
 
-function installPackedTarget(
+function npmSpawnSpec(args: readonly string[]): {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly shell: boolean;
+} {
+  if (process.platform !== "win32") {
+    return { command: "npm", args, shell: false };
+  }
+  const configured = process.env.npm_execpath;
+  if (configured !== undefined) {
+    const npmCli = resolve(configured);
+    if (basename(npmCli).toLowerCase() === "npm-cli.js" && existsSync(npmCli)) {
+      return { command: process.execPath, args: [npmCli, ...args], shell: false };
+    }
+  }
+  const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (existsSync(npmCli)) {
+    return { command: process.execPath, args: [npmCli, ...args], shell: false };
+  }
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    if (directory === "") {
+      continue;
+    }
+    const candidate = resolve(directory, "node_modules", "npm", "bin", "npm-cli.js");
+    if (existsSync(candidate)) {
+      return { command: process.execPath, args: [candidate, ...args], shell: false };
+    }
+  }
+  return {
+    command: "npm.cmd",
+    args: args.map((arg) => (/[\s"&|<>^()]/.test(arg) ? `"${arg.replaceAll('"', '""')}"` : arg)),
+    shell: true,
+  };
+}
+
+function throwIfSignaled(signal: (() => NodeJS.Signals | undefined) | undefined): void {
+  const received = signal?.();
+  if (received !== undefined) {
+    throw new Error(`Cancelled by ${received}`);
+  }
+}
+
+async function installPackedTarget(
   resolved: string,
   isTarballFile: boolean,
   repoRoot: string,
-): PreparedTarget {
+  onCleanupDir: ((dir: string) => void) | undefined,
+  signal: (() => NodeJS.Signals | undefined) | undefined,
+): Promise<PreparedTarget> {
   const stageDir = createShortTempDir("ps-6cell-pack-");
+  onCleanupDir?.(stageDir);
   try {
     const packDir = join(stageDir, "pack");
     const installDir = join(stageDir, "install");
+    const npmTmpDir = join(stageDir, "tmp");
     mkdirSync(packDir, { recursive: true });
     mkdirSync(installDir, { recursive: true });
+    mkdirSync(npmTmpDir, { recursive: true });
+    const npmEnv = { ...process.env, TMPDIR: npmTmpDir, TEMP: npmTmpDir, TMP: npmTmpDir };
     let tarballPath: string;
     if (isTarballFile) {
       tarballPath = join(packDir, "candidate.tgz");
       cpSync(resolved, tarballPath);
     } else {
-      const packRes = runCommandSync("npm", ["pack", "--json", "--pack-destination", packDir], {
+      throwIfSignaled(signal);
+      const packSpec = npmSpawnSpec(["pack", "--json", "--pack-destination", packDir]);
+      const packRes = await runNodeChild(packSpec.args, {
+        command: packSpec.command,
+        shell: packSpec.shell,
         cwd: resolved,
-        env: process.env,
+        env: npmEnv,
+        timeoutMs: 120_000,
       });
       assert.equal(packRes.status, 0, `npm pack failed:\n${packRes.stdout}\n${packRes.stderr}`);
       const parsed: unknown = JSON.parse(packRes.stdout);
@@ -604,19 +769,23 @@ function installPackedTarget(
       join(installDir, "package.json"),
       JSON.stringify({ name: "ps-6cell-packed-consumer", private: true, type: "module" }),
     );
-    const installRes = runCommandSync(
-      "npm",
-      [
-        "install",
-        "--ignore-scripts",
-        "--omit=dev",
-        "--legacy-peer-deps",
-        "--no-audit",
-        "--no-fund",
-        tarballPath,
-      ],
-      { cwd: installDir, env: process.env },
-    );
+    throwIfSignaled(signal);
+    const installSpec = npmSpawnSpec([
+      "install",
+      "--ignore-scripts",
+      "--omit=dev",
+      "--legacy-peer-deps",
+      "--no-audit",
+      "--no-fund",
+      tarballPath,
+    ]);
+    const installRes = await runNodeChild(installSpec.args, {
+      command: installSpec.command,
+      shell: installSpec.shell,
+      cwd: installDir,
+      env: npmEnv,
+      timeoutMs: 120_000,
+    });
     assert.equal(
       installRes.status,
       0,
@@ -634,18 +803,22 @@ function installPackedTarget(
     const { devDependencies: _devDeps, ...runtimeOnlyManifest } = standaloneManifest;
     writeFileSync(standaloneManifestPath, `${JSON.stringify(runtimeOnlyManifest, null, 2)}\n`);
     try {
-      const standaloneInstall = runCommandSync(
-        "npm",
-        [
-          "install",
-          "--ignore-scripts",
-          "--omit=dev",
-          "--legacy-peer-deps",
-          "--no-audit",
-          "--no-fund",
-        ],
-        { cwd: standaloneRoot, env: process.env },
-      );
+      throwIfSignaled(signal);
+      const standaloneSpec = npmSpawnSpec([
+        "install",
+        "--ignore-scripts",
+        "--omit=dev",
+        "--legacy-peer-deps",
+        "--no-audit",
+        "--no-fund",
+      ]);
+      const standaloneInstall = await runNodeChild(standaloneSpec.args, {
+        command: standaloneSpec.command,
+        shell: standaloneSpec.shell,
+        cwd: standaloneRoot,
+        env: npmEnv,
+        timeoutMs: 120_000,
+      });
       assert.equal(
         standaloneInstall.status,
         0,
@@ -681,7 +854,9 @@ function installPackedTarget(
       cleanupDir: stageDir,
     };
   } catch (error) {
-    removeTempDir(stageDir);
+    if (onCleanupDir === undefined) {
+      removeTempDir(stageDir);
+    }
     throw new Error(
       `Failed preparing packed target from ${resolved} (repo ${repoRoot}): ${errorMessage(error)}`,
       { cause: error },
@@ -717,8 +892,13 @@ export function resolveOfficialDurableHost(hostsDir: string): DurableHostPaths {
     `Official companion host directory not found at ${hostDir}. Provision @earendil-works/pi-durable@1.12.0 there.`,
   );
   const realHostDir = realpathSync(hostDir);
+  const durableRoot = join(realHostDir, "node_modules/@earendil-works/pi-durable");
+  assert.ok(
+    existsSync(durableRoot),
+    `Official Durable package not found at ${durableRoot}. Provision @earendil-works/pi-durable@1.12.0 there.`,
+  );
   return {
-    durableRoot: realpathSync(join(realHostDir, "node_modules/@earendil-works/pi-durable")),
+    durableRoot: realpathSync(durableRoot),
     expectedAncestor: realpathSync(join(realHostDir, "node_modules/@earendil-works")),
   };
 }
@@ -730,9 +910,19 @@ export function resolveOfficialRoamHost(hostsDir: string): RoamHostPaths {
     `Official companion host directory not found at ${hostDir}. Provision @earendil-works/pi-roam@1.12.0 there.`,
   );
   const realHostDir = realpathSync(hostDir);
+  const roamRootPath = join(realHostDir, "node_modules/@earendil-works/pi-roam");
+  assert.ok(
+    existsSync(roamRootPath),
+    `Official Roam package not found at ${roamRootPath}. Provision @earendil-works/pi-roam@1.12.0 there.`,
+  );
+  const roamCli = join(realHostDir, "node_modules/.bin/pi-roam");
+  assert.ok(
+    existsSync(roamCli),
+    `Official Roam CLI not found at ${roamCli}. Provision @earendil-works/pi-roam@1.12.0 there.`,
+  );
   return {
-    roamRoot: realpathSync(join(realHostDir, "node_modules/@earendil-works/pi-roam")),
-    roamCli: join(realHostDir, "node_modules/.bin/pi-roam"),
+    roamRoot: realpathSync(roamRootPath),
+    roamCli,
     expectedAncestor: realpathSync(join(realHostDir, "node_modules/@earendil-works")),
   };
 }
@@ -744,8 +934,13 @@ export function resolveFitchDurableHost(hostsDir: string): DurableHostPaths {
     `Fitch fork companion host directory not found at ${forkDir}. Provision a fresh built pi-fork copy there.`,
   );
   const realForkDir = realpathSync(forkDir);
+  const durableRoot = join(realForkDir, "packages/durable");
+  assert.ok(
+    existsSync(durableRoot),
+    `Fitch Durable package not found at ${durableRoot}. Provision a fresh built pi-fork copy at ${forkDir}.`,
+  );
   return {
-    durableRoot: realpathSync(join(realForkDir, "packages/durable")),
+    durableRoot: realpathSync(durableRoot),
     expectedAncestor: realForkDir,
   };
 }
@@ -757,9 +952,17 @@ export function resolveFitchRoamHost(hostsDir: string): RoamHostPaths {
     `Fitch fork companion host directory not found at ${forkDir}. Provision a fresh built pi-fork copy there.`,
   );
   const realForkDir = realpathSync(forkDir);
-  const roamRoot = realpathSync(join(realForkDir, "apps/roam"));
+  const roamRootPath = join(realForkDir, "apps/roam");
+  assert.ok(
+    existsSync(roamRootPath),
+    `Fitch Roam package not found at ${roamRootPath}. Provision a fresh built pi-fork copy at ${forkDir}.`,
+  );
+  const roamRoot = realpathSync(roamRootPath);
   const roamCli = join(roamRoot, "dist/pi-roam.js");
-  assert.ok(existsSync(roamCli), `Fitch Roam CLI not built at ${roamCli}`);
+  assert.ok(
+    existsSync(roamCli),
+    `Fitch Roam CLI not built at ${roamCli}. Build the pi-fork Roam app.`,
+  );
   return {
     roamRoot,
     roamCli: realpathSync(roamCli),
@@ -791,20 +994,6 @@ export async function runCheck(
     });
     throw error;
   }
-}
-
-export function parseToolOutputJson(result: unknown, label: string): Record<string, unknown> {
-  const record = assertRecord(result, label);
-  const details = record.details;
-  if (isRecord(details)) {
-    return details;
-  }
-  const output = record.output ?? record.content;
-  const blocks = assertArray(output, `${label}.output`);
-  const first = assertRecord(blocks[0], `${label}.output[0]`);
-  const text = assertString(first.text, `${label}.output[0].text`);
-  const parsed: unknown = JSON.parse(text);
-  return assertRecord(parsed, `${label} parsed JSON`);
 }
 
 export function writeReportFile(filePath: string | undefined, report: CellReport): void {

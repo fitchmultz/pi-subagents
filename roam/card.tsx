@@ -1,9 +1,11 @@
+import { githubTags } from "@earendil-works/elanor-markdown/core";
 import { imageLinks, Markdown } from "@earendil-works/elanor-markdown/react";
-import { FileCard, IconButton, Message, Tooltip } from "@earendil-works/elanor-react";
-import { checkValue, type SessionId } from "@earendil-works/pi-roam/v1";
+import { FileCard, Heading, IconButton, Message, Tooltip } from "@earendil-works/elanor-react";
+import { checkValue, type SessionId, type Translator } from "@earendil-works/pi-roam/v1";
 import {
   OpenInFullIcon,
   SmartToyIcon,
+  useLinkHref,
   useMessages,
   useRegistry,
 } from "@earendil-works/pi-roam/v1/web";
@@ -19,8 +21,8 @@ import {
   type ToolCall,
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import type { ReactElement } from "react";
-import { description, failed, presentation, refusalReason, words } from "./card-words.ts";
+import { useCallback, type ReactElement, type ReactNode } from "react";
+import { description, failed, failure, presentation, refusalReason, words } from "./card-words.ts";
 import { Checkpoint, Report } from "./checkpoint-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
@@ -68,13 +70,19 @@ function DelegationCard({ call }: { call: ItemCall }) {
           <SmartToyIcon />
         </FileCard.Icon>
         <FileCard.Title
+          className={styles.title}
           render={press === undefined ? undefined : <button onClick={press} type="button" />}
         >
           {name}
         </FileCard.Title>
-        <FileCard.Description>
-          {t(forked ? "forked" : "delegated")}
-          {readOnly ? ` · ${t("readOnly")}` : ""}
+        <FileCard.Description className={styles.description}>
+          <span className={styles.status}>{t(forked ? "forked" : "delegated")}</span>
+          {readOnly ? (
+            <span className={styles.flag}>
+              {" · "}
+              {t("readOnly")}
+            </span>
+          ) : null}
           {model === undefined ? null : <ModelName model={model} session={call.session} />}
         </FileCard.Description>
         {press === undefined ? null : (
@@ -153,33 +161,90 @@ function failureText(call: ToolCall | NestedCall, intercom: boolean) {
   );
 }
 
-function Detail({ call }: { call: ToolCall | NestedCall }) {
-  const { t } = useMessages(messages);
-  const data = presentation(call);
-  if (data.action === "send" && data.status === "failed") {
-    const reason = failureText(call, data.intercom) ?? t("failedMessage", data.label ?? "");
-    return <div className={styles.error}>{reason}</div>;
+function diagnosticLine(call: ToolCall | NestedCall): string | undefined {
+  if (!("diagnostics" in call)) {
+    return;
   }
-  if (failed(call)) {
-    const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
-    const error =
-      data.status === "uncertain"
-        ? t("uncertain")
-        : (failureText(call, data.intercom) ?? t(fallback));
-    return <div className={styles.error}>{error}</div>;
-  }
-  if (call.status === "running" || call.status === "pending") {
-    return <div className={styles.running}>{t("running")}</div>;
-  }
-  const body = call.status === "done" ? answer(call) : undefined;
-  return body === undefined || body === "" ? null : <div className={styles.copy}>{body}</div>;
+  const diagnostic =
+    call.diagnostics.find((item) => item.severity === "error") ?? call.diagnostics.at(-1);
+  return outputPreview(diagnostic?.message ?? "");
 }
 
+type Copy = Translator<{
+  stopped: string;
+  failedMessage: (name: string) => string;
+  uncertain: string;
+  callFailed: string;
+  interrupted: string;
+  running: string;
+  truncation: (offset: number, total: number) => string;
+}>;
+function statusMessage(
+  call: ToolCall | NestedCall,
+  data: ReturnType<typeof presentation>,
+  t: Copy,
+): { className: string | undefined; text: string } | undefined {
+  if (call.status === "cancelled") {
+    return { className: styles.error, text: diagnosticLine(call) ?? t("stopped") };
+  }
+  if (data.action === "send" && data.status === "failed") {
+    return {
+      className: styles.error,
+      text: failureText(call, data.intercom) ?? t("failedMessage", data.label ?? ""),
+    };
+  }
+  if (failed(call)) {
+    if (data.status === "uncertain") {
+      return { className: styles.error, text: t("uncertain") };
+    }
+    const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
+    return {
+      className: styles.error,
+      text: failureText(call, data.intercom) ?? t(fallback),
+    };
+  }
+  if (call.status === "running" || call.status === "pending") {
+    return { className: styles.running, text: t("running") };
+  }
+  return;
+}
+function truncationCue(details: unknown, t: Copy): string | undefined {
+  if (typeof details !== "object" || details === null || Array.isArray(details)) {
+    return;
+  }
+  if (!("truncated" in details) || details.truncated !== true) {
+    return;
+  }
+  if (!("nextOffset" in details) || typeof details.nextOffset !== "number") {
+    return;
+  }
+  const length = "length" in details && typeof details.length === "number" ? details.length : 0;
+  return t("truncation", details.nextOffset, length);
+}
+function Detail({ call }: { call: ToolCall | NestedCall }) {
+  const { t } = useMessages(messages);
+  const status = statusMessage(call, presentation(call), t);
+  if (status !== undefined) {
+    return <div className={status.className}>{status.text}</div>;
+  }
+  const body = call.status === "done" ? answer(call) : undefined;
+  const cue = call.status === "done" ? truncationCue(call.details, t) : undefined;
+  if ((body === undefined || body === "") && cue === undefined) {
+    return null;
+  }
+  return (
+    <div className={styles.copy}>
+      {body}
+      {cue === undefined ? null : <div className={styles.truncation}>{cue}</div>}
+    </div>
+  );
+}
 export const runsCard: ToolCard = {
   describe: (call) => words(call),
   running: (call) => words(call, true),
   summary: (count, place) => ({ message: messages.message("managed", count, place), count }),
   description,
+  failure,
   input: ({ args }) => {
     if (args.kind !== "object") {
       return null;
@@ -191,10 +256,32 @@ export const runsCard: ToolCard = {
   callDetail: Detail,
 };
 
+function claimText(value: Record<string, unknown>): string {
+  if (typeof value.workingOn === "string") {
+    return value.workingOn;
+  }
+  if (typeof value.message === "string") {
+    return value.message;
+  }
+  return "";
+}
+
 export const intercomCard: ToolCard = {
   ...runsCard,
   summary: (count, place) => ({ message: messages.message("communicated", count, place), count }),
-  input: () => null,
+  input: ({ args }) => {
+    if (args.kind !== "object") {
+      return null;
+    }
+    if (args.value.action === "send") {
+      return typeof args.value.message === "string" ? { code: args.value.message } : null;
+    }
+    if (args.value.action === "claim") {
+      const effective = claimText(args.value);
+      return effective.trim().length > 0 ? { code: effective } : null;
+    }
+    return null;
+  },
 };
 
 export const delegateCard: ToolCard = { ...runsCard, standalone: true, item: Delegated };
@@ -215,8 +302,55 @@ export function CheckpointEntryView({
   );
 }
 
+const HEADING_LEVEL = { 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 6 } as const;
+const HEADING_SIZE = { 1: 4, 2: 5, 3: 6, 4: 6, 5: 6, 6: 6 } as const;
+function ReportHeading({
+  depth,
+  children,
+}: {
+  readonly depth: 1 | 2 | 3 | 4 | 5 | 6;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <Heading level={HEADING_LEVEL[depth]} size={HEADING_SIZE[depth]} dir="auto">
+      {children}
+    </Heading>
+  );
+}
+const REPORT_COMPONENTS = { ...imageLinks, heading: ReportHeading };
+function currentOrigin(): string | undefined {
+  const location: unknown = Reflect.get(globalThis, "location");
+  if (typeof location !== "object" || location === null) {
+    return;
+  }
+  const origin: unknown = Reflect.get(location, "origin");
+  return typeof origin === "string" ? origin : undefined;
+}
+function routedAddress(address: string, href: (path: string) => string): string {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return address;
+  }
+  const origin = currentOrigin();
+  if (origin === undefined || url.origin !== origin) {
+    return address;
+  }
+  const path = url.pathname + url.search;
+  const under = href(path);
+  const linked = `${under}${url.hash}`;
+  return linked === `${path}${url.hash}` ? address : linked;
+}
+
 export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactElement | null {
   const { t } = useMessages(messages);
+  const href = useLinkHref();
+  const urlTransform = useCallback(
+    (_url: string, _kind: "link" | "image", address: string | null) =>
+      address === null ? null : routedAddress(address, href),
+    [href],
+  );
   const report = checkValue(Report, entry.data) === undefined ? entry.data : undefined;
   const failureWords = useFailureWords(report?.outcome === "failed" ? report.failure : undefined);
   if (report === undefined) {
@@ -230,16 +364,28 @@ export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactEle
     if (body === "") {
       return t(outcome);
     }
-    return <Markdown breaks components={imageLinks} text={body} />;
+    return (
+      <div className={styles.reportBody}>
+        <Markdown
+          allowedTags={githubTags}
+          breaks
+          components={REPORT_COMPONENTS}
+          text={body}
+          urlTransform={urlTransform}
+        />
+      </div>
+    );
   };
   return (
-    <Message.Text
-      className={styles.report}
-      showLessLabel={t("showLess")}
-      showMoreLabel={t("showMore")}
-    >
-      {usage !== undefined && usage !== "" ? <div className={styles.usage}>{usage}</div> : null}
-      <div className={styles.reportBody}>{content()}</div>
-    </Message.Text>
+    <div className={styles.reportEntry}>
+      <Message.Text
+        className={styles.report}
+        showLessLabel={t("showLess")}
+        showMoreLabel={t("showMore")}
+      >
+        {usage !== undefined && usage !== "" ? <div className={styles.usage}>{usage}</div> : null}
+        {content()}
+      </Message.Text>
+    </div>
   );
 }

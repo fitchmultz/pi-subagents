@@ -7,20 +7,14 @@ import { optionalPositivePid, parseJsonRecord } from "../harness/daemon-protocol
 import {
   captureEndpointIdentity,
   harnessStateDir,
-  harnessSubagentsStatusPath,
   isOwnedRegularFile,
   isPidDead,
-  listHarnessSubagentsStatuses,
   preparePrivateDir,
-  readHarnessSubagentsStatus,
   removeOwnedEndpoint,
-  writeHarnessSubagentsStatus,
 } from "../harness/paths.ts";
-import type { ExternalSubagentsStatus, OwnedEndpoint } from "../harness/types.ts";
+import type { OwnedEndpoint } from "../harness/types.ts";
 
 export { captureEndpointIdentity, preparePrivateDir, removeOwnedEndpoint, type OwnedEndpoint };
-
-export type AgySubagentsStatus = ExternalSubagentsStatus;
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 const LOOPBACK_LS_ADDRESS_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/;
@@ -56,14 +50,6 @@ export function agyPeerId(conversationId: string): string {
   return `agy-${conversationId}`;
 }
 
-export function conversationIdFromAgyPeerId(owner: string): string | undefined {
-  if (!owner.startsWith("agy-")) {
-    return;
-  }
-  const conversationId = owner.slice("agy-".length);
-  return isValidConversationId(conversationId) ? conversationId : undefined;
-}
-
 export function agyStateDir(): string {
   return harnessStateDir("agy");
 }
@@ -84,13 +70,6 @@ export function agyConversationIndexPath(conversationId: string): string {
     throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
   }
   return join(agyStateDir(), `conv-${conversationId}.json`);
-}
-
-export function agySubagentsStatusPath(conversationId: string): string {
-  if (!CONVERSATION_ID_RE.test(conversationId)) {
-    throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
-  }
-  return harnessSubagentsStatusPath("agy", conversationId);
 }
 
 export function prepareAgyControlSocketPath(lsPid: number): string {
@@ -195,27 +174,6 @@ export function readConversationIndex(conversationId: string): AgyConversationIn
   } catch {
     return;
   }
-}
-
-export function writeAgySubagentsStatus(
-  conversationId: string,
-  entry: AgySubagentsStatus,
-): OwnedEndpoint | undefined {
-  if (!CONVERSATION_ID_RE.test(conversationId)) {
-    throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
-  }
-  return writeHarnessSubagentsStatus("agy", conversationId, entry);
-}
-
-export function readAgySubagentsStatus(conversationId: string): AgySubagentsStatus | undefined {
-  if (!isValidConversationId(conversationId)) {
-    return;
-  }
-  return readHarnessSubagentsStatus("agy", conversationId);
-}
-
-export function listAgySubagentsStatuses(): AgySubagentsStatus[] {
-  return listHarnessSubagentsStatuses("agy");
 }
 
 export function resolveAgentApiCommand(agentApiExe?: string): AgentApiInvocation {

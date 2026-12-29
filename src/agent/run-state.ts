@@ -64,12 +64,16 @@ export function persistentLabel(elapsed?: string): string {
   return elapsed === undefined ? "persistent" : `persistent · ${elapsed} elapsed`;
 }
 
+const HANDLED_PROMPT_MESSAGE =
+  "The delegated prompt was handled by an extension input hook before any model run started.";
+
 export function runOutcome(
   stopping: boolean,
   message: AssistantMessage | undefined,
   error: string | undefined,
+  handled = false,
 ): Pick<Result, "status" | "error"> {
-  const failure = error ?? terminalError(message);
+  const failure = error ?? (handled ? HANDLED_PROMPT_MESSAGE : terminalError(message));
   // A checkout refusal aborts Pi before the request, but is still a failure.
   const stopped = stopping || (error === undefined && message?.stopReason === "aborted");
   const outcome = failure !== undefined || message?.stopReason === "error" ? "failed" : "completed";
@@ -134,13 +138,6 @@ function parkedModelChanged(
     previous !== undefined &&
     (previous.provider !== launch.provider || previous.model !== launch.model)
   );
-}
-
-/** A failed startup can settle without ever adopting the new project. */
-export function pendingCwdMove(base: string, launch: Launch): boolean {
-  predecessorLaunch(base, launch);
-  const parked = parkedAuthority(conversation(base, launch));
-  return parked !== undefined && !sameDirectory(parked.cwd, launch.cwd);
 }
 
 /** True when a queued continuation matches the resident actor's cwd and model snapshot. */

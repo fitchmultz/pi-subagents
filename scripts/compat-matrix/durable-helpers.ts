@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../../src/shared/unknown.ts";
 import {
   assertArray,
@@ -13,7 +14,6 @@ import {
   getProp,
   importDynamicModule,
   isCallable,
-  pollUntil,
   resolveDurableEntryFromTarget,
   resolvePackageDir,
   verifyPackageGraph,
@@ -190,10 +190,6 @@ export function findTerminalToolTaskId(batches: unknown): number | undefined {
   return undefined;
 }
 
-export function hasTerminalToolTaskWrite(batches: unknown): boolean {
-  return findTerminalToolTaskId(batches) !== undefined;
-}
-
 export function hasChildAssistantAnswerWrite(
   batches: unknown,
   needle: string,
@@ -305,7 +301,6 @@ export async function openDurableHarness(
   options: {
     readonly sqliteFile?: string | undefined;
     readonly extensionOptions?: Record<string, unknown> | undefined;
-    readonly extraExtensions?: readonly unknown[] | undefined;
     readonly beforeReporterPhase?:
       | ((task: Record<string, unknown>, runtime: Record<string, unknown>) => Promise<void>)
       | undefined;
@@ -357,11 +352,6 @@ export async function openDurableHarness(
           options.beforeReporterPhase,
         );
   callMethod(registry, "install", subagentsExt);
-  if (options.extraExtensions !== undefined) {
-    for (const ext of options.extraExtensions) {
-      callMethod(registry, "install", ext);
-    }
-  }
 
   let rawStorage: unknown;
   if (options.sqliteFile !== undefined) {
@@ -450,16 +440,37 @@ export async function waitForHarnessQuiet(
   description = "harness background & foreground tasks quiet",
   timeoutMs = 20_000,
 ): Promise<void> {
-  await callAsyncMethod(harness, "waitForIdle", host.backgroundContext);
-  await pollUntil(
-    () => {
-      const wake = assertRecord(callMethod(harness, "wake"), "harness.wake()");
-      return wake.active === false;
-    },
-    description,
-    timeoutMs,
-  );
-  await callAsyncMethod(harness, "waitForIdle", host.backgroundContext);
+  const deadline = Date.now() + timeoutMs;
+  const timeoutMessage = `Timed out after ${timeoutMs}ms waiting for: ${description}`;
+  const remaining = () => {
+    const left = deadline - Date.now();
+    assert.ok(left > 0, timeoutMessage);
+    return left;
+  };
+  const waitForIdle = async (): Promise<void> => {
+    const left = remaining();
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    try {
+      await Promise.race([
+        callAsyncMethod(harness, "waitForIdle", host.backgroundContext),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(timeoutMessage)), left);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  await waitForIdle();
+  while (true) {
+    const wake = assertRecord(callMethod(harness, "wake"), "harness.wake()");
+    if (wake.active === false) {
+      break;
+    }
+    await delay(Math.min(25, remaining()));
+  }
+  await waitForIdle();
 }
 
 export async function submitAndWait(

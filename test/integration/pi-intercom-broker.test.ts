@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
 import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
@@ -113,6 +114,18 @@ async function parkedPair(t: TestContext) {
 
 function preloadFlags(script: string): string[] {
   return ["--import", `data:text/javascript,${encodeURIComponent(script)}`];
+}
+
+function encodedFrame(...messages: readonly unknown[]): Buffer {
+  return Buffer.concat(
+    messages.map((message) => {
+      const payload = Buffer.from(JSON.stringify(message), "utf8");
+      const frame = Buffer.allocUnsafe(4 + payload.length);
+      frame.writeUInt32BE(payload.length, 0);
+      payload.copy(frame, 4);
+      return frame;
+    }),
+  );
 }
 
 function observeContendedClaim(marker: string): string {
@@ -565,15 +578,23 @@ for (const failure of [
     assert.equal(Number.parseInt(readFileSync(marker, "utf8"), 10), old.pid);
     if (failure.startsWith("incumbent death")) {
       const contended = `${marker}.contended`;
+      const statusObserved = `import fs from 'node:fs'; import {Socket} from 'node:net';
+        const write = Socket.prototype.write;
+        Socket.prototype.write = function(frame, ...args) {
+          if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"broker_status"}') {
+            fs.writeFileSync(${JSON.stringify(contended)}, '');
+          }
+          return write.call(this, frame, ...args);
+        };`;
       const cli = runNode(process.execPath, [entry, "--upgrade"], {
         env: {
           ...process.env,
-          NODE_OPTIONS: preloadFlags(observeContendedClaim(contended)).join("="),
+          NODE_OPTIONS: preloadFlags(statusObserved).join("="),
         },
       });
       await waitFor(
         () => existsSync(contended),
-        "concurrent --upgrade saw an uncommitted listener and waited",
+        "concurrent --upgrade observed the uncommitted listener before waiting",
       );
       const exited = once(old, "exit");
       old.kill("SIGKILL");
@@ -716,6 +737,53 @@ for (const previous of ["a".repeat(40), undefined]) {
   );
 }
 
+nodeTest(
+  "in-place upgrade preserves orphaned parked-child TTL and schedules its sweep",
+  async (t) => {
+    isolatedAgent(t);
+    const skew = 11 * 60_000;
+    await startBroker(
+      t,
+      release(t, "0.52.80"),
+      preloadFlags(`const realNow = Date.now; Date.now = () => realNow() - ${skew};`),
+    );
+    const main = new IntercomClient();
+    const child = new IntercomClient();
+    const observer = new IntercomClient();
+    deferCleanup(t, async () => {
+      await Promise.all([main.disconnect(), child.disconnect(), observer.disconnect()]);
+    });
+    for (const client of [main, child, observer]) {
+      client.on("error", () => undefined);
+    }
+    const root = "orphan-upgrade-root";
+    const base = { cwd: process.cwd(), model: "fixture", rootSessionId: root };
+    await main.connect({ ...base, name: "orphan-main" }, root);
+    await observer.connect(
+      { ...base, name: "observer-child", parentSessionId: root },
+      "observer-child",
+    );
+    await child.connect({ ...base, name: "orphan-child", parentSessionId: root }, "orphan-child");
+    assert.equal(await child.park(), true);
+    await child.disconnect();
+    const mainLeft = once(observer, "session_left");
+    await main.disconnect();
+    assert.deepEqual(await mainLeft, [root]);
+    assert.equal(await ensureBrokerReady(process.execPath, []), true);
+    const replacementPid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
+    stopReplacement(t, replacementPid);
+    const returned = new IntercomClient();
+    deferCleanup(t, () => returned.disconnect());
+    returned.on("error", () => undefined);
+    await returned.connect(
+      { ...base, name: "returned-child", parentSessionId: root },
+      "returned-child",
+    );
+    const ids = (await returned.listSessions()).map((session) => session.id);
+    assert.equal(ids.includes("orphan-child"), false);
+  },
+);
+
 nodeTest("a socket registering on the frozen listener is redirected at commit", async (t) => {
   isolatedAgent(t);
   const old = await startBroker(t, release(t, "0.52.80"));
@@ -753,18 +821,37 @@ nodeTest(
     const preload = `import {writeFileSync} from "node:fs";
     writeFileSync(${JSON.stringify(path.join(dir, "candidate-"))} + process.pid, JSON.stringify(process.execArgv));
     process.on("exit", code => { if (code !== 0) writeFileSync(${JSON.stringify(path.join(dir, "lost-claim"))}, ""); });`;
-    const upgrading = spawnBrokerIfNeeded(process.execPath, [
-      flag,
-      "--import",
-      `data:text/javascript,${encodeURIComponent(preload)}`,
-    ]);
-    await waitFor(
-      () => existsSync(path.join(dir, "lost-claim")),
-      "newest candidate lost the intermediate owner's spawn claim",
+    const observed = path.join(dir, "newest-observed-claim");
+    const claimObserved = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const open = fs.openSync; fs.openSync = (...args) => {
+        if (String(args[0]).endsWith('/broker.spawn.lock')) fs.writeFileSync(${JSON.stringify(observed)}, '');
+        return open(...args);
+      }; syncBuiltinESMExports();`;
+    const upgrading = runNode(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { spawnBrokerIfNeeded } from ${JSON.stringify(pathToFileURL(path.resolve("src/pi-intercom/broker/spawn.ts")).href)};
+        await spawnBrokerIfNeeded(process.execPath, ${JSON.stringify([flag, ...preloadFlags(preload)])});`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: preloadFlags(claimObserved).join("="),
+        },
+        timeout: 12_000,
+      },
     );
+    await waitFor(
+      () => existsSync(observed),
+      "newest upgrade observed the intermediate owner's spawn claim",
+    );
+    assert.equal(existsSync(path.join(dir, "lost-claim")), false);
     intermediate.resume();
     await upgrading;
     assert.deepEqual(await intermediate.exited, [0, null]);
+    assert.equal(existsSync(path.join(dir, "lost-claim")), false);
     const pid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
     stopReplacement(t, pid);
     assert.ok(
@@ -817,6 +904,38 @@ nodeTest(
     assert.deepEqual(cleared, [undefined]);
   },
 );
+
+for (const uncertainty of ["version", "identity"] as const) {
+  nodeTest(
+    `automatic upgrade keeps the running broker when ${uncertainty} is uncertain`,
+    async (t) => {
+      isolatedAgent(t);
+      const old = await startBroker(t, release(t, "0.52.80"));
+      writeFileSync(
+        pidPath(),
+        uncertainty === "version"
+          ? `${String(old.pid)}\nversion invalid\n`
+          : `${String(old.pid)}\nversion 0.52.80\n`,
+      );
+      const warnings: Array<string | undefined> = [];
+      assert.equal(
+        await ensureBrokerReady(process.execPath, [], (message) => warnings.push(message)),
+        false,
+      );
+      assert.equal(warnings.length, 1);
+      assert.doesNotMatch(warnings[0] ?? "", /--upgrade/);
+      assert.match(warnings[0] ?? "", /The current broker keeps running/);
+      assert.match(warnings[0] ?? "", /the new version can start once the current broker exits/);
+      assert.match(
+        warnings[0] ?? "",
+        uncertainty === "version"
+          ? /Invalid broker version record/
+          : /has no verified native identity/,
+      );
+      assert.equal(old.exitCode, null);
+    },
+  );
+}
 
 nodeTest("a newer cold starter waits for PID publication and upgrades the winner", async (t) => {
   isolatedAgent(t);
@@ -1276,6 +1395,200 @@ nodeTest(
     );
     assert.equal(client.sessionId, null);
     await client.disconnect();
+  },
+);
+
+nodeTest(
+  "client connect retries a coalesced registered and reconnect registration",
+  { timeout: 15000 },
+  async (t) => {
+    isolatedAgent(t);
+    const sockets = new Set<net.Socket>();
+    let connections = 0;
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => undefined);
+      connections += 1;
+      const current = connections;
+      socket.on(
+        "data",
+        createMessageReader(
+          (value) => {
+            const message = record(value);
+            if (message.type === "register") {
+              if (current === 1) {
+                socket.write(
+                  encodedFrame(
+                    { type: "registered", sessionId: "first-session" },
+                    { type: "reconnect" },
+                  ),
+                );
+              } else {
+                writeMessage(socket, { type: "registered", sessionId: "second-session" });
+              }
+            } else if (message.type === "unregister") {
+              socket.end();
+            }
+          },
+          (error) => socket.destroy(error),
+        ),
+      );
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(prepareBrokerSocketPath(), resolve);
+    });
+    const client = new IntercomClient();
+    client.on("error", () => undefined);
+    deferCleanup(t, async () => {
+      await client.disconnect();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    });
+    await client.connect({ cwd: "/coalesced", model: "fixture" });
+    assert.equal(connections, 2);
+    assert.equal(client.sessionId, "second-session");
+    assert.equal(client.isConnected(), true);
+  },
+);
+
+nodeTest(
+  "non-reconnect shutdown flushes queued socket writes before exiting",
+  { timeout: 30000 },
+  async (t) => {
+    isolatedAgent(t);
+    const broker = await startBroker(t);
+    const sender = new IntercomClient({ sendTimeoutMs: 12000 });
+    sender.on("error", () => undefined);
+    deferCleanup(t, () => sender.disconnect());
+    await sender.connect({ name: "flush-sender", cwd: "/send", model: "fixture" });
+    const frames: Array<Record<string, unknown>> = [];
+    const raw = net.connect(prepareBrokerSocketPath());
+    raw.on("error", () => undefined);
+    deferCleanup(t, () => {
+      raw.destroy();
+    });
+    raw.on(
+      "data",
+      createMessageReader(
+        (msg) => frames.push(record(msg)),
+        () => undefined,
+      ),
+    );
+    await once(raw, "connect");
+    writeMessage(raw, {
+      type: "register",
+      requestedId: "flush-receiver",
+      session: { name: "flush-receiver", cwd: "/recv", model: "fixture" },
+    });
+    await waitFor(
+      () => frames.some((frame) => frame.type === "registered"),
+      "receiver registration",
+    );
+    raw.pause();
+    const size = MAX_FRAME_SIZE_BYTES - 8192;
+    const texts = Array.from({ length: 3 }, (_, index) => String(index).repeat(size));
+    for (const body of texts) {
+      const receipt = await sender.send("flush-receiver", { text: body });
+      assert.equal(receipt.delivered, true);
+    }
+    const exited = once(broker, "exit");
+    broker.kill("SIGTERM");
+    const settled = await Promise.race([
+      exited.then(() => "exited"),
+      delay(150).then(() => "waiting"),
+    ]);
+    assert.equal(settled, "waiting", "queued socket writes keep shutdown alive");
+    raw.resume();
+    await waitFor(
+      () => frames.filter((frame) => frame.type === "message").length === texts.length,
+      "queued message delivery",
+    );
+    assert.deepEqual(
+      frames
+        .filter((frame) => frame.type === "message")
+        .map((frame) => record(record(frame.message).content).text),
+      texts,
+    );
+    assert.deepEqual(await exited, [0, null]);
+  },
+);
+
+nodeTest(
+  "last-message relay uses live listTimeoutMs and shared timeout wording",
+  { timeout: 15000 },
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const requester = new IntercomClient();
+    const owner = new IntercomClient();
+    deferCleanup(t, async () => {
+      await Promise.all([requester.disconnect(), owner.disconnect()]);
+    });
+    requester.on("error", () => undefined);
+    owner.on("error", () => undefined);
+    await requester.connect({ name: "timeout-reader", cwd: "/reader", model: "fixture" });
+    await owner.connect({ name: "timeout-owner", cwd: "/owner", model: "fixture" });
+    assertDefined(owner.sessionId);
+    owner.on("last_request", () => undefined);
+    const configDir = path.join(text(process.env.PI_CODING_AGENT_DIR), "intercom");
+    mkdirSync(configDir, { recursive: true });
+    const configPath = path.join(configDir, "config.json");
+    writeFileSync(configPath, JSON.stringify({ listTimeoutMs: 500 }));
+    const started = Date.now();
+    assert.deepEqual(await requester.last(owner.sessionId), {
+      error: "Last-message read timed out",
+    });
+    assert.ok(Date.now() - started < 3000, "broker relay honored the live list timeout");
+    writeFileSync(configPath, JSON.stringify({ listTimeoutMs: 5000 }));
+    const brief = new IntercomClient({ listTimeoutMs: 100 });
+    brief.on("error", () => undefined);
+    deferCleanup(t, () => brief.disconnect());
+    await brief.connect({ name: "brief-reader", cwd: "/brief", model: "fixture" });
+    await assert.rejects(brief.last(owner.sessionId), {
+      message: "Last-message read timed out",
+    });
+  },
+);
+
+nodeTest(
+  "last-message relay accepts UTF-16 surrogate-snapped page offsets",
+  { timeout: 15000 },
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const requester = new IntercomClient();
+    const owner = new IntercomClient();
+    deferCleanup(t, async () => {
+      await Promise.all([requester.disconnect(), owner.disconnect()]);
+    });
+    requester.on("error", () => undefined);
+    owner.on("error", () => undefined);
+    await requester.connect({ name: "snap-reader", cwd: "/reader", model: "fixture" });
+    const identity = { name: "snap-owner", cwd: "/owner", model: "fixture" };
+    await owner.connect(identity);
+    assertDefined(owner.sessionId);
+    const session = { ...identity, id: owner.sessionId };
+    const responses = new Map<string, unknown>([
+      ["0:2", { session, entryId: "emoji", offset: 0, text: "A", totalLength: 4, nextOffset: 1 }],
+      ["1:1", { session, entryId: "emoji", offset: 1, text: "😀", totalLength: 4, nextOffset: 3 }],
+      ["2:2", { session, entryId: "emoji", offset: 1, text: "😀", totalLength: 4, nextOffset: 3 }],
+    ]);
+    owner.on("last_request", (request: { requestId: string; query: LastMessageQuery }) => {
+      const key = `${String(request.query.offset ?? 0)}:${String(request.query.limit ?? 16384)}`;
+      owner.respondLast(request.requestId, responses.get(key) ?? { error: "unexpected query" });
+    });
+    for (const [offset, limit, expected] of [
+      [0, 2, responses.get("0:2")],
+      [1, 1, responses.get("1:1")],
+      [2, 2, responses.get("2:2")],
+    ] as const) {
+      assert.deepEqual(await requester.last(owner.sessionId, { offset, limit }), expected);
+    }
   },
 );
 

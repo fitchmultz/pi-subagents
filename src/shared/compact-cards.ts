@@ -14,6 +14,7 @@ import {
   Text,
   TruncatedText,
   truncateToWidth,
+  visibleWidth,
   type Component,
 } from "@earendil-works/pi-tui";
 import {
@@ -128,7 +129,7 @@ function shortRunId(value: unknown): string | undefined {
 }
 
 interface CompactCardSummary {
-  readonly title: string;
+  readonly title: string | Component;
   readonly body?: string | undefined;
 }
 
@@ -172,9 +173,9 @@ function completionBody(
   if (error !== undefined) {
     return theme.fg(status === "failed" ? "error" : "warning", error);
   }
-  const output = normalizeLine(
-    previewPrefix(readMessageText(message.content, recordAt(message.details, "page")) ?? ""),
-  );
+  const text =
+    readMessageText(message.content, recordAt(message.details, "page")) ?? messageText(message);
+  const output = normalizeLine(previewPrefix(text));
   return output === undefined ? undefined : theme.fg("customMessageText", output);
 }
 
@@ -186,6 +187,37 @@ function truncatedCue(details: unknown, theme: Theme): string {
       typeof page.size === "number" &&
       page.nextOffset < page.size);
   return truncated ? theme.fg("dim", " · truncated") : "";
+}
+
+class CompletionSummaryTitle implements Component {
+  private readonly actor: string;
+  private readonly status: CompletionDisposition;
+  private readonly cue: string;
+  private readonly theme: Theme;
+  constructor(theme: Theme, actor: string, status: CompletionDisposition, cue: string) {
+    this.theme = theme;
+    this.actor = actor;
+    this.status = status;
+    this.cue = cue;
+  }
+  invalidate(): void {
+    // Derived from immutable completion props.
+  }
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width));
+    const status = this.theme.fg(completionStatusColor(this.status), this.status);
+    const tail = `${this.theme.fg("dim", " · ")}${status}${this.cue}`;
+    const tailWidth = visibleWidth(tail);
+    const actorWidth = safeWidth - tailWidth;
+    let line: string;
+    if (actorWidth < 4) {
+      line = truncateToWidth(`${status}${this.cue}`, safeWidth);
+    } else {
+      const actor = truncateToWidth(`Agent ${this.actor}`, actorWidth, "…");
+      line = `${this.theme.fg("customMessageLabel", this.theme.bold(actor))}${tail}`;
+    }
+    return [line + " ".repeat(Math.max(0, safeWidth - visibleWidth(line)))];
+  }
 }
 
 function completionCompactSummary(
@@ -202,7 +234,7 @@ function completionCompactSummary(
   if (status === undefined || actor === undefined) {
     return undefined;
   }
-  const title = `${theme.fg("customMessageLabel", theme.bold(`Agent ${actor}`))} ${theme.fg("dim", "·")} ${theme.fg(completionStatusColor(status), status)}${truncatedCue(details, theme)}`;
+  const title = new CompletionSummaryTitle(theme, actor, status, truncatedCue(details, theme));
   const body = completionBody(message, status, normalizeLine(result?.error), theme);
   return { title, ...(body === undefined ? {} : { body }) };
 }
@@ -287,7 +319,9 @@ function renderCompactSummaryCard(
   theme: Theme,
 ): Component {
   const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
-  box.addChild(new TruncatedText(summary.title, 0, 0));
+  box.addChild(
+    typeof summary.title === "string" ? new TruncatedText(summary.title, 0, 0) : summary.title,
+  );
   if (summary.body !== undefined) {
     box.addChild(new TruncatedText(summary.body, 0, 0));
   }
@@ -436,13 +470,7 @@ export function createCompactMessageRenderers(
   return renderers;
 }
 
-export function registerCompactMessages(pi: ExtensionAPI, types: readonly string[]): void {
-  for (const [type, renderer] of createCompactMessageRenderers(types)) {
-    pi.registerMessageRenderer(type, renderer);
-  }
-}
-
 export interface CompactCards {
-  readonly registerCompactMessages: typeof registerCompactMessages;
+  readonly registerCompactMessages: (pi: ExtensionAPI, types: readonly string[]) => void;
   readonly renderCompactResult: typeof renderCompactResult;
 }

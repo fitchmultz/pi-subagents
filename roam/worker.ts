@@ -5,6 +5,7 @@ import {
   contribute,
   type Context,
   defineFacet,
+  described,
   int,
   lit,
   obj,
@@ -45,17 +46,29 @@ import { subagentsPlugin } from "./plugin.ts";
 
 // Roam's Chord builders take short bounds and variadic literals. Its `compile`
 // compiles store expressions; `checkValue` is the schema validator.
+function annotated<S>(value: S, description: string | undefined): S {
+  return description === undefined ? value : described(value, description);
+}
 const schema: SchemaPrimitives = {
   arr,
-  bool,
+  bool: (options) => annotated(bool(), options?.description),
   checkValue,
-  lit,
+  lit: (value, options) => annotated(lit(value), options?.description),
   obj,
   opt,
   union,
-  int: (bounds) => int(bounds && { min: bounds.minimum }),
-  str: (options) => str(roamStringOptions(options)),
-  oneOf: (values) => oneOf(...values),
+  int: (bounds) => {
+    const { description, ...rest } = bounds ?? {};
+    return annotated(
+      int(rest.minimum === undefined ? undefined : { min: rest.minimum }),
+      description,
+    );
+  },
+  str: (options) => {
+    const { description, ...rest } = options ?? {};
+    return annotated(str(roamStringOptions(rest)), description);
+  },
+  oneOf: (values, options) => annotated(oneOf(...values), options?.description),
 };
 
 const SubagentsHostAdapters = plugin("fitchmultz.subagents.bridge").registry<

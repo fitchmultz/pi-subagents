@@ -38,13 +38,16 @@ With `device`, `list` prints the main sessions of the owner's
 
 `list` and `status` print the current session and then two blocks:
 
-1. **Main sessions.** One line per main with its name, target, cwd, model and
-   state, including `git: <repo> (<branch>)` when the peer is in a Git repository
-   (branch name or detached short SHA; omitted outside Git repos),
-   `working_on:<note>` when the peer advertised a claim, `worker_started:<age>`
-   for its current worker process, and `last_turn_error:<error>` when its latest
-   assistant turn on the active branch failed. Sessions of one repository and its
-   worktrees sit together: the block is sorted by project, then by name.
+1. **Main sessions.** Rows show each main's name, target, cwd, model and status.
+   `git: <repo> (<branch>)` appears when the peer is in a Git repository (branch
+   name or detached short SHA; omitted outside Git repos). Sessions with the same
+   cwd, repository, and branch share a group header; rows are sorted by project,
+   then cwd, repository, branch, then name. Bracketed tags include `self` or
+   `same cwd`, duplicate-name
+   `target:<target>` disambiguation, `working_on:<note>` with claim age,
+   `last_intercom_activity:<age>` when recorded, `last_seen:<age>` after 10
+   minutes or when parked, and `last_turn_error:<error>` when the latest
+   assistant turn on the active branch failed.
 2. **Child sessions of the caller's group.** A count by state. Children also
    see rows for their active siblings. Use `list` with `children: true` to
    include idle children, or `to` to find a particular peer.
@@ -67,8 +70,7 @@ the claim fails and the previous note stays in place.
 Every child is a valid target by name or ID whether or not its row is printed.
 With `to`, `list` keeps the sessions whose name or ID contains that text, ignoring
 case. It filters both blocks, says how many sessions each block holds in total,
-and prints every matching child row. The delivery guidance is printed once after
-the blocks.
+and prints every matching child row.
 
 | Caller                | First block      | Second block                  |
 | --------------------- | ---------------- | ----------------------------- |
@@ -232,8 +234,8 @@ one block per device and no session of this device:
 
 ```text
 **Main sessions on laptop (2):**
-• api-fix@laptop (pi-7e8f9@laptop) — Native session cwd: /work/api (model-b) [idle, state:idle, last_intercom_activity:none, last_seen:2h ago, worker_started:2h ago]
-• web-build@laptop (pi-0a1b2@laptop) — Native session cwd: /work/web (model-a) [tool:bash, state:busy, last_intercom_activity:none, last_seen:5s ago, worker_started:20m ago]
+• api-fix@laptop (pi-7e8f9@laptop) — /work/api (model-b) [idle, last_seen:2h ago]
+• web-build@laptop (pi-0a1b2@laptop) — /work/web (model-a) [tool:bash, working_on:refresh token rotation (20m), last_intercom_activity:5s ago]
 
 **Main sessions on desk (0):** no Pi session is connected there.
 
@@ -380,6 +382,8 @@ the last line on stdout. The replies are wrapped here for reading:
       "name": "api-fix",
       "cwd": "/work/api",
       "model": "model-b",
+      "workingOn": "refresh token rotation",
+      "workingOnUpdatedAt": 1794350600543,
       "status": "idle",
       "startedAt": 1794343410000,
       "lastSeen": 1794343410543
@@ -418,8 +422,7 @@ target without its `@device` ending, and the message:
   "from": { "id": "pi-…", "name": "web-build", "cwd": "/work/web" },
   "nativeSender": true,
   "to": "api-fix",
-  "message": { "text": "The schema change is merged.", "messageId": "…" },
-  "timeoutMs": 8000
+  "message": { "text": "The schema change is merged.", "messageId": "…" }
 }
 ```
 
@@ -696,7 +699,7 @@ do not establish no effects. `last` is separately non-waking and pinned by entry
 ID; it is not a correlated command reply. Ordinary local Intercom name resolution
 and topology are unchanged.
 
-Only `./intercom-client` and `./package.json` are public package subpaths.
+Only `./durable`, `./intercom-client`, and `./package.json` are public package subpaths.
 Private transport, broker, extension and parser paths are not supported imports.
 The Pi resource manifest still loads its compiled extension independently.
 
@@ -804,13 +807,14 @@ broker rejects the exact-ID format, upgrade it before sending again.
 All starters
 (Pi sessions, `agy` peers, durable bridge presence, and `--upgrade`) read
 `brokerCommand` and `brokerArgs` from `<PI_CODING_AGENT_DIR>/intercom/config.json`.
-When the configured `brokerCommand` resolves to the running Node binary
-(`process.execPath`), session startup and durable presence automatically upgrade
-an older broker in place, preserving `brokerArgs`. When a custom
-`brokerCommand` is configured, automatic startup attaches to the existing broker
-and emits a one-time warning instead of overriding the configured launcher;
-run `node dist/pi-intercom/broker/broker.js --upgrade` to upgrade explicitly
-under the configured `brokerCommand` and `brokerArgs`.
+When the configured `brokerCommand` equals the running Node binary string
+(`process.execPath`) exactly, automatic startup (session startup, `agy` peers,
+and durable bridge presence) upgrades an older broker in place, preserving
+`brokerArgs`. Any other `brokerCommand` (including another path or symlink to
+the same Node binary) attaches to the existing broker and emits a one-time
+warning instead of overriding the configured launcher; run
+`node dist/pi-intercom/broker/broker.js --upgrade` to upgrade explicitly under
+the configured `brokerCommand` and `brokerArgs`.
 Only explicit `--upgrade` can also replace a same-version broker when the
 candidate has a known commit and the incumbent reports a different or unknown
 commit. Automatic startup compares versions only, so older sessions cannot undo
@@ -883,7 +887,7 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
   `node dist/pi-intercom/agy/hook-cli.js title` updates the peer's Intercom
   display name when Antigravity generates a title or the user runs `/rename`.
 - **Active subagent status & read-only live viewer**: While an Antigravity
-  session has active native Pi child runs, `AgyAgentOwner` atomically writes
+  session has active native Pi child runs, `ExternalAgentOwner` atomically writes
   `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy/subagents-<conversationId>.json`
   (`0600`) with `activeCount` and each active run's `id`, `name`, `provider`,
   `model`, `thinking`, `pid`, and optional `paused` / `waiting` labels, removing

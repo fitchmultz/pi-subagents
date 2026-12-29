@@ -1,7 +1,12 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { describe as nodeDescribe, it as nodeIt } from "node:test";
-import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
+import {
+  hasProtectionBypassFlag,
+  isHighImpactBash,
+  parseSimpleCommands,
+} from "../../src/agent/overseer-bash-gate.ts";
+import { mutates } from "../../src/agent/overseer-mutations.ts";
 
 nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () => {
   nodeIt("gates stack merges and distinguishes actual admin overrides from operands", async () => {
@@ -82,6 +87,52 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
     }
   });
 
+  nodeIt(
+    "consumes leading fd redirects before command heads and keeps attached heads",
+    async () => {
+      for (const command of [
+        "2>/dev/null git push --no-verify",
+        "2>&1 gh pr merge 42 --admin",
+        "10>/dev/null git push --no-verify",
+        "echo ok && 2>/dev/null git push --no-verify",
+        "echo ok; 10>/dev/null gh pr merge 42 --admin",
+      ]) {
+        assert.equal(await isHighImpactBash(command), true, `isHighImpactBash: ${command}`);
+        assert.equal(
+          await hasProtectionBypassFlag(command),
+          true,
+          `hasProtectionBypassFlag: ${command}`,
+        );
+      }
+      assert.equal(parseSimpleCommands("2>/dev/null"), undefined);
+      assert.deepEqual(parseSimpleCommands("foo>/dev/null"), {
+        commands: [["foo"]],
+        hasFileOutput: true,
+        hasEnvAssignment: false,
+      });
+      assert.deepEqual(parseSimpleCommands("echo ok && GIT_EXTERNAL_DIFF=/tmp/diff.sh git diff"), {
+        commands: [
+          ["echo", "ok"],
+          ["git", "diff"],
+        ],
+        hasFileOutput: false,
+        hasEnvAssignment: true,
+      });
+    },
+  );
+
+  nodeIt("treats NAME+=VALUE prefixes as env assignments", async () => {
+    const push = "PATH+=/opt/bin git push --no-verify";
+    assert.equal(await isHighImpactBash(push), true);
+    assert.equal(await hasProtectionBypassFlag(push), true);
+    const envPush = "env PATH+=:/opt/bin git push --no-verify";
+    assert.equal(await isHighImpactBash(envPush), true);
+    assert.equal(await hasProtectionBypassFlag(envPush), true);
+    const diff = "GIT_CONFIG_PARAMETERS+=core.fsmonitor=sh git diff";
+    assert.equal(mutates("bash", { command: diff }), true);
+    assert.equal(parseSimpleCommands(diff)?.hasEnvAssignment, true);
+  });
+
   nodeIt("unwraps sudo, timeout, and other command wrappers with option arguments", async () => {
     for (const cmd of [
       "sudo -u root git reset --hard HEAD~1",
@@ -105,6 +156,9 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "xargs -n 1 -P 4 git push",
       "npx -p wrangler wrangler deploy",
       "npx -y -c 'cd app && wrangler deploy'",
+      "npx --shell /bin/bash -p wrangler -c 'wrangler deploy'",
+      "npx --yes pnpm -r publish",
+      "npx --yes wrangler -c wrangler.toml deploy",
       "bunx --bun wrangler deploy",
     ]) {
       assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
@@ -300,6 +354,207 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
         false,
         `expected non-bypass: ${nonBypass}`,
       );
+    }
+  });
+
+  nodeIt("gates multi-word publish and deploy subcommand paths", async () => {
+    for (const cmd of [
+      "wrangler deploy",
+      "wrangler pages deploy",
+      "wrangler pages --verbose deploy",
+      "wrangler versions deploy",
+      "yarn publish",
+      "yarn npm publish",
+      "yarn --cwd app npm publish",
+      "npm publish",
+      "npm -- publish",
+      "npm --loglevel silent publish",
+      "pnpm publish",
+      "corepack pnpm dlx wrangler deploy",
+      "pnx wrangler deploy",
+      "pnpm --package wrangler dlx wrangler deploy",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+    for (const cmd of ["wrangler pages dev", "yarn npm info", "yarn dlx wrangler dev"]) {
+      assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+    }
+  });
+
+  nodeIt("unwraps package runners and process trampolines for both gates", async () => {
+    for (const prefix of ["pnpm exec --shell-mode --filter app", "pnpm dlx -c --package foo"]) {
+      const publish = `${prefix} "npm publish"`;
+      assert.equal(await isHighImpactBash(publish), true, publish);
+      assert.equal(await hasProtectionBypassFlag(publish), false, publish);
+      const bypass = `${prefix} -C app -- "git push --no-verify"`;
+      assert.equal(await hasProtectionBypassFlag(bypass), true, bypass);
+    }
+    for (const cmd of [
+      'pnpm exec -cC /tmp "npm publish"',
+      'pnpm exec --shell-mode=true "npm publish"',
+      "pnpm exec git push --no-verify",
+      "pnpm exec -- git push origin main",
+      "pnpm --dir /tmp exec wrangler pages deploy",
+      "pnpm dlx wrangler deploy",
+      "pnpm dlx --package gh gh pr merge 42 --admin",
+      "npm exec --script-shell /bin/sh -- git push --no-verify",
+      "npm exec --call='gh pr merge 42 --admin'",
+      "npm --omit dev exec --call='git push'",
+      "npm x --package gh gh pr merge 42 --admin",
+      "npm --loglevel silent x wrangler pages deploy",
+      "yarn dlx -p wrangler wrangler versions deploy",
+      "yarn exec git push --no-verify",
+      "yarn exec -- git push --no-verify",
+      "bun x --cwd /tmp git push --no-verify",
+      "pnpx --package wrangler wrangler versions deploy",
+      "stdbuf -oL git push --no-verify",
+      "gtimeout -k 5 30 git reset --hard HEAD~1",
+      "flock -w 5 /tmp/lock git push origin main",
+      "flock /tmp/lock -c 'git push --no-verify'",
+      "flock --command 'gh pr merge 42 --admin' /tmp/lock",
+      "flock /tmp/lock git push origin main",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+    for (const cmd of [
+      'pnpm exec -cC /tmp "git push --no-verify"',
+      "pnpm exec -c 'git push --no-verify'",
+      "pnpm exec --shell-mode 'git push --no-verify'",
+      "npm exec -c 'gh pr merge 42 --admin'",
+      "npm --omit dev exec -c 'gh pr merge 42 --admin'",
+      "npm x -c 'git push --no-verify'",
+      "bun x git push --no-verify",
+      "pnpx -c 'gh pr merge 42 --admin'",
+      "stdbuf -oL git commit -m skip --no-verify",
+      "gtimeout 30 gh pr merge 42 --admin",
+      "flock /tmp/lock -c 'git push --no-verify'",
+      "flock --command='gh pr merge 42 --admin' /tmp/lock",
+    ]) {
+      assert.equal(await hasProtectionBypassFlag(cmd), true, `hasProtectionBypassFlag: ${cmd}`);
+    }
+    for (const cmd of [
+      "pnpm exec git status",
+      "pnpm dlx wrangler pages dev",
+      "npm exec -- node --version",
+      "npm --omit dev exec -- node --version",
+      "npm x -- node --version",
+      "yarn dlx -p node node --version",
+      "yarn exec git status",
+      "bun x --cwd /tmp node --version",
+      "pnpx wrangler pages dev",
+      "stdbuf -oL git status",
+      "gtimeout 30 git diff HEAD",
+      "flock /tmp/lock -c 'git status'",
+      "flock /tmp/lock echo 'git push --no-verify'",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+      assert.equal(await hasProtectionBypassFlag(cmd), false, `expected no bypass: ${cmd}`);
+    }
+  });
+
+  nodeIt("unwraps npm wrapper flags and pre-subcommand call options", async () => {
+    for (const command of [
+      "npm --call='git push --no-verify' exec",
+      "npm -c 'gh pr merge 42 --admin' exec",
+      "npm --omit dev --call='git push --no-verify' exec",
+      "npm -C . exec -- git push --no-verify",
+      "npm exec -C . -- gh pr merge 42 --admin",
+      "npx -C . -- git push --no-verify",
+      "npm --allow-scripts foo exec -- gh pr merge 42 --admin",
+      "npx --allow-scripts foo -- git push --no-verify",
+      "npm -c 'git status' -c 'git push --no-verify' exec",
+      "npm -c 'git status' exec -c 'git push --no-verify'",
+      "npx -c 'git status' -c 'git push --no-verify'",
+      "npm -c='git push --no-verify' exec",
+      "npx -c='git push --no-verify'",
+      "npx -c --call='git push --no-verify'",
+      "npm exec -c -c 'gh pr merge 42 --admin'",
+      "npm --call -c 'git push --no-verify' exec",
+      "npm -c 'git status' exec -p -c 'git push --no-verify'",
+      "npm --call='' exec --package=oxfmt -- git push --no-verify",
+      "npm --shell -c 'git push --no-verify' exec",
+      "npm --shell - -c 'git push --no-verify' exec",
+      "npm --loglevel -c exec --package=gh -- gh pr merge 42 --admin",
+      "npx --fetch-retries 0 -c 'git push --no-verify'",
+      "npm --call='git status' exec --fetch-retries 0 -c 'git push --no-verify'",
+      "npm exec --shell --call='git push --no-verify'",
+      "npx --fetch-retries=0 git push --no-verify -- --force",
+      "npx --offline git push --no-verify -- --force",
+    ]) {
+      assert.equal(await isHighImpactBash(command), true, `isHighImpactBash: ${command}`);
+      assert.equal(
+        await hasProtectionBypassFlag(command),
+        true,
+        `hasProtectionBypassFlag: ${command}`,
+      );
+    }
+    assert.equal(
+      await isHighImpactBash("npm --call=' ' exec --package=wrangler -- wrangler deploy"),
+      true,
+    );
+    for (const command of [
+      "npm --call='git status' exec",
+      "npx -C . -- node --version",
+      "npx --allow-scripts foo -- node --version",
+      "npm -c 'git push --no-verify' -c 'git status' exec",
+      "npm -c 'git push --no-verify' exec -c 'git status'",
+      "npx -c 'git push --no-verify' -c 'git status'",
+      "npm -c='git status' exec",
+      "npm -c 'git push --no-verify' exec --call='' -- git status",
+      "npx --fetch-retries=0 git status -- --short",
+      "npx --offline git status -- --short",
+      "npm exec --loglevel -- -c 'git push --no-verify'",
+      "flock /tmp/lock grep -c 'git push --no-verify' README.md",
+    ]) {
+      assert.equal(await isHighImpactBash(command), false, `expected safe: ${command}`);
+      assert.equal(await hasProtectionBypassFlag(command), false, `expected no bypass: ${command}`);
+    }
+  });
+
+  nodeIt("distinguishes read-only bash output from parsed file redirects", () => {
+    for (const command of [
+      'rg "=>" src',
+      "git diff HEAD",
+      "git status --porcelain",
+      "git -C repo diff --stat HEAD",
+      "git diff HEAD 2>&1",
+      'echo ">"',
+      "echo hi >&2",
+      "printf 'a > b\\n'",
+      "cat file 2>&1",
+      "rg --type=ts pattern src",
+      "rg pattern -- --pre",
+      "rg -n -- --pre README.md",
+      "rg --hidden -- --pre src",
+      "rg -e '-t' -- --pre",
+    ]) {
+      assert.equal(mutates("bash", { command }), false, `expected read-only: ${command}`);
+    }
+    for (const command of [
+      "git diff HEAD > /tmp/out",
+      "git diff HEAD 2> /tmp/out",
+      "git diff HEAD &> /tmp/out",
+      "git diff --output /tmp/out HEAD",
+      "git diff --output=/tmp/out HEAD",
+      "git diff --ext-diff HEAD",
+      "git -c core.fsmonitor=sh status",
+      "git --config-env=core.fsmonitor=CMD status",
+      "GIT_EXTERNAL_DIFF=/tmp/diff.sh git diff",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=/tmp/fsmonitor.sh git status",
+      "RIPGREP_CONFIG_PATH=/tmp/rg.conf rg pattern src",
+      "rg --pre cat pattern src",
+      "rg --pre=cat pattern src",
+      "rg -e -- --pre",
+      "rg -ne -- --pre",
+      "rg -e -- -e ORIGINAL --pre ./pre.sh file.txt",
+      "rg --hostname-bin /bin/sh pattern src",
+      "rg --hostname-bin=/bin/sh pattern src",
+      "echo hi >| /tmp/out",
+      "echo hi >& /tmp/out",
+      "echo hi > $out",
+      "echo hi > /dev/null",
+    ]) {
+      assert.equal(mutates("bash", { command }), true, `expected mutation: ${command}`);
     }
   });
 });

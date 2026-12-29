@@ -1,6 +1,8 @@
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
+import { isSurrogatePairAt } from "../../shared/utf16-page.ts";
+import { loadConfig } from "../config.ts";
 import {
   isDeliveryGuard,
   isPublicationReplyHint,
@@ -27,6 +29,7 @@ import { findSessions } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
 export type NativeReadResult = LastMessageResult | ReceiptResult;
+export const LAST_MESSAGE_TIMEOUT_ERROR = "Last-message read timed out";
 
 export function isNativeReadQuery(value: unknown): value is NativeReadQuery {
   return isReceiptQuery(value) || isLastMessageQuery(value);
@@ -183,11 +186,20 @@ function matchesLastPage(
   query: LastMessageQuery,
   fromId: string,
 ): boolean {
+  const expected = Math.min(query.offset ?? 0, result.totalLength);
+  const limit = query.limit ?? LAST_MESSAGE_PAGE_LIMIT;
+  const offsetMatches =
+    result.offset === expected ||
+    (expected > 0 &&
+      expected < result.totalLength &&
+      result.offset === expected - 1 &&
+      isSurrogatePairAt(result.text, 0));
+  const extended = limit === 1 && result.text.length === 2 && isSurrogatePairAt(result.text, 0);
   return (
     result.session.id === fromId &&
-    result.offset === Math.min(query.offset ?? 0, result.totalLength) &&
+    offsetMatches &&
     (query.entryId === undefined || result.entryId === query.entryId) &&
-    result.text.length <= (query.limit ?? LAST_MESSAGE_PAGE_LIMIT)
+    result.text.length <= limit + (extended ? 1 : 0)
   );
 }
 
@@ -274,8 +286,8 @@ export class LastMessageRelay {
     },
   ): void {
     const timer = setTimeout(
-      () => this.finish(wait.token, { error: "Last-message read timed out" }),
-      5000,
+      () => this.finish(wait.token, { error: LAST_MESSAGE_TIMEOUT_ERROR }),
+      loadConfig().listTimeoutMs,
     );
     timer.unref();
     this.pending.set(wait.token, {

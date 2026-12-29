@@ -29,6 +29,7 @@ import { deliver, notifications, settle } from "../../src/agent/notifications.ts
 import {
   captureOwnerBranchContext,
   captureOwnerContext,
+  OVERSEER_ENTRY_TYPE,
   OVERSEER_GLOBAL_STATE_FILE,
   OverseerController,
   overseerFromSettings,
@@ -155,6 +156,23 @@ nodeTest("reset appends to full global history without evicting earlier toggles"
   assert.equal(readGlobalOverseerEnabledAt(agentDir, 66), undefined);
 });
 
+nodeTest("session shutdown releases cached baselines except on reload", async (t) => {
+  const baselines = (
+    globalThis as typeof globalThis & {
+      [key: symbol]: Map<string, boolean | undefined> | undefined;
+    }
+  )[Symbol.for("pi-subagents.overseer-session-baseline")];
+  assert.ok(baselines);
+  const { session, manager } = await startController(t, true);
+  const sessionId = manager.getSessionId();
+  await session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+  assert.equal(baselines.has(sessionId), true);
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+  assert.equal(baselines.has(sessionId), true);
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.equal(baselines.has(sessionId), false);
+});
+
 async function startController(
   t: TestContext,
   enabled = true,
@@ -163,6 +181,7 @@ async function startController(
     base: string;
     manager: SessionManager;
     event?: SessionStartEvent & { restoredFromWorkingSession?: true };
+    model?: string;
     reviewer?: string | undefined;
     shadowJudge?: string;
   },
@@ -182,6 +201,7 @@ async function startController(
         overseer: {
           enabled,
           shadowJudge: fixture?.shadowJudge,
+          ...(fixture?.model === undefined ? {} : { model: fixture.model }),
           ...(configuredReviewer === undefined ? {} : { reviewer: configuredReviewer }),
         },
       },
@@ -614,6 +634,20 @@ nodeTest(
         ],
       );
     }
+    const suggestModel =
+      session.extensionRunner.getCommand("overseer-model")?.getArgumentCompletions;
+    assert.deepEqual(
+      (await suggestModel?.(""))?.map(({ value }) => value),
+      [
+        "inherit",
+        "status",
+        "reset",
+        ...session.extensionRunner
+          .createContext()
+          .modelRegistry.getAvailable()
+          .map(({ provider, id }) => `${provider}/${id}`),
+      ],
+    );
     assert.ok(complete);
     const globalValues = ["global", "global on", "global off", "global status", "global reset"];
     assert.deepEqual(
@@ -788,12 +822,23 @@ nodeTest(
           status,
         });
       }
-      faux.setResponses([
-        ({ messages }) => {
-          prompts.push(text(messages.at(-1)?.content));
-          return fauxAssistantMessage('{"action":"ok","findings":[]}');
-        },
-      ]);
+      const reply = ({
+        messages,
+      }: {
+        readonly messages: readonly { content?: unknown; role?: string }[];
+      }) => {
+        const review = messages.some(
+          (message) =>
+            message.role === "system" &&
+            text(message.content).includes("You are the Overseer reviewer."),
+        );
+        if (!review) {
+          return fauxAssistantMessage("Completion noted.");
+        }
+        prompts.push(text(messages.at(-1)?.content));
+        return fauxAssistantMessage('{"action":"ok","findings":[]}');
+      };
+      faux.setResponses([reply, reply]);
       await session.extensionRunner.emitToolCall({
         type: "tool_call",
         toolName: "background_command",
@@ -1376,6 +1421,106 @@ nodeTest("standing rules publish after journal admission and reset on a new sess
   assert.equal(refreshed.standingRules, undefined);
   assert.equal(refreshed.ownerContext, undefined);
 });
+
+nodeTest("reload and resume preserve published standing rules until observed", async (t) => {
+  const { base, manager, session, controller, faux } = await startController(t, true);
+  const file = path.join(base, "overseer-context.json");
+  write(file, {
+    version: 1,
+    ownerContext: "Earlier owner context.",
+    standingRules: "### /repo/AGENTS.md\nKeep the release rule.",
+    updatedAt: 1,
+  });
+  for (const reason of ["reload", "resume"] as const) {
+    await session.extensionRunner.emit({ type: "session_start", reason });
+    const live = read(file, overseerLiveContextSchema);
+    assert.equal(live?.standingRules, "### /repo/AGENTS.md\nKeep the release rule.", reason);
+  }
+  faux.setResponses([() => fauxAssistantMessage("Done.")]);
+  await session.prompt("Continue.");
+  assert.equal(controller.currentStandingRules, undefined);
+  assert.equal(read(file, overseerLiveContextSchema)?.standingRules, undefined);
+  manager.newSession();
+  await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+  assert.equal(read(file, overseerLiveContextSchema)?.standingRules, undefined);
+});
+
+nodeTest(
+  "branch commands persist sparse deltas and reset follows new-session defaults",
+  async (t) => {
+    const { base, manager } = ownerSession();
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const lastData = () => {
+      const entry = manager
+        .getEntries()
+        .findLast((row) => row.type === "custom" && row.customType === OVERSEER_ENTRY_TYPE);
+      assert.ok(entry && entry.type === "custom");
+      return record(entry.data);
+    };
+    const first = await startController(t, true, undefined, {
+      base,
+      manager,
+      model: "openai/gpt-6-luna:high",
+      reviewer: "openai/gpt-6-luna",
+    });
+    await first.session.prompt("/overseer off");
+    assert.deepEqual(lastData(), { version: 1, enabled: false });
+    await first.session.prompt("/overseer on");
+    assert.deepEqual(lastData(), { version: 1, enabled: true });
+    await first.session.prompt("/overseer-reviewer google/gemini-4-hydrogen:high");
+    assert.deepEqual(lastData(), {
+      version: 1,
+      enabled: true,
+      judge: "google/gemini-4-hydrogen:high",
+      reviewer: "google/gemini-4-hydrogen:high",
+    });
+
+    const second = await startController(t, true, undefined, {
+      base,
+      manager,
+      model: "anthropic/claude-haiku-5-5:medium",
+      reviewer: "anthropic/claude-haiku-5-5",
+    });
+    assert.equal(second.controller.current.enabled, true);
+    assert.equal(second.controller.current.model, "anthropic/claude-haiku-5-5:medium");
+    assert.equal(second.controller.current.judge, "google/gemini-4-hydrogen:high");
+    await second.session.prompt("/overseer-reviewer reset");
+    assert.deepEqual(lastData(), {
+      version: 1,
+      enabled: true,
+      judge: null,
+      reviewer: null,
+    });
+    assert.equal(second.controller.current.judge, "anthropic/claude-haiku-5-5");
+    await second.session.prompt("/overseer-model openai/gpt-6-luna:high");
+    assert.deepEqual(lastData(), {
+      version: 1,
+      enabled: true,
+      model: "openai/gpt-6-luna:high",
+    });
+
+    const third = await startController(t, true, undefined, {
+      base,
+      manager,
+      model: "google/gemini-4-hydrogen:low",
+      reviewer: "google/gemini-4-hydrogen",
+    });
+    assert.equal(third.controller.current.model, "openai/gpt-6-luna:high");
+    assert.equal(third.controller.current.judge, "google/gemini-4-hydrogen");
+    await third.session.prompt("/overseer-model reset");
+    assert.deepEqual(lastData(), { version: 1, enabled: true, model: null });
+    assert.equal(third.controller.current.model, "google/gemini-4-hydrogen:low");
+
+    const fourth = await startController(t, true, undefined, {
+      base,
+      manager,
+      model: "openai/gpt-6-luna:high",
+      reviewer: "openai/gpt-6-luna",
+    });
+    assert.equal(fourth.controller.current.model, "openai/gpt-6-luna:high");
+    assert.equal(fourth.controller.current.judge, "openai/gpt-6-luna");
+  },
+);
 
 nodeTest(
   "parent reviews show and ground only the host rules for each action directory",

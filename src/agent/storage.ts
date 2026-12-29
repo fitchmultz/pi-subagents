@@ -211,12 +211,12 @@ export function resolveRunId(base: string, id: string): string {
   } catch {
     throw new Error(`Invalid run ID. ${RUN_ID_HELP}`);
   }
-  if (hasSavedLaunch(base, id)) {
-    return id;
-  }
   const match = resolveRunPrefix(id, () => list(base));
   if (match !== undefined) {
     return match;
+  }
+  if (hasSavedLaunch(base, id)) {
+    return id;
   }
   throw new Error(`Missing saved launch for ${JSON.stringify(id)}. ${RUN_ID_HELP}`);
 }
@@ -419,7 +419,8 @@ export function readCommandMetadata(
   );
 }
 
-export function commandIdentity(file: string): string | undefined {
+/** Identity and change stamp of a path; undefined when absent. */
+export function fileStamp(file: string): string | undefined {
   const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
   return stat && journalStamp(stat);
 }
@@ -451,7 +452,7 @@ function fact<T>(
   file: string,
   load: () => T | undefined,
 ): T | undefined {
-  const stamp = commandIdentity(file);
+  const stamp = fileStamp(file);
   if (stamp === undefined) {
     return;
   }
@@ -461,7 +462,7 @@ function fact<T>(
     return cached.value;
   }
   const value = load();
-  if (value !== undefined && commandIdentity(file) === stamp) {
+  if (value !== undefined && fileStamp(file) === stamp) {
     // Projected strings may be slices of a large JSON chunk containing prompts or billing data.
     next.set(file, { stamp, value: structuredClone(value) });
   }
@@ -491,6 +492,9 @@ function inventoryLaunch(launch: Launch): Launch {
     prompt: "",
     ...(launch.name === undefined ? {} : { name: launch.name.slice(0, 256) }),
     ...(launch.predecessor === undefined ? {} : { predecessor: launch.predecessor }),
+    ...(launch.forkParentEntryId === undefined
+      ? {}
+      : { forkParentEntryId: launch.forkParentEntryId }),
     ...(launch.readOnly === true ? { readOnly: true } : {}),
     ...(launch.persistent === true ? { persistent: true } : {}),
   };

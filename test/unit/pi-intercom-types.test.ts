@@ -385,4 +385,57 @@ nodeDescribe("intercomSchema strict property validation", () => {
       });
     });
   });
+
+  nodeIt("send failures tailor recovery actions and guidance by cause", () => {
+    const failed = (
+      error: string,
+      progress: Parameters<typeof sendFailure>[1] = { kind: "not-sent" },
+    ) => sendFailure(new Error(error), progress).details?.nextActions;
+
+    assert.deepEqual(failed("Only a main session reaches other devices. Ask your main to do it."), [
+      { action: "send", guidance: "Ask your main to send to the other device." },
+    ]);
+    assert.deepEqual(failed('No devices are configured. Set "device" in /tmp/config.json.'), [
+      { action: "send", guidance: "Update the Intercom device configuration and retry." },
+    ]);
+    assert.deepEqual(failed('No devices are configured. Set "otherDevices" in /tmp/config.json.'), [
+      { action: "send", guidance: "Update the Intercom device configuration and retry." },
+    ]);
+    assert.deepEqual(failed("No devices are configured."), [
+      { action: "send", guidance: "Configure the device alias and other devices, then retry." },
+    ]);
+    assert.deepEqual(failed("message too large"), [
+      { action: "send", guidance: "Correct the message content or size, then send again." },
+    ]);
+    assert.deepEqual(
+      failed(
+        "Not sent to far: its pi-subagents has no cross-device command; update pi-subagents there",
+      ),
+      [{ action: "send", guidance: "Update pi-subagents on that device before retrying." }],
+    );
+    assert.deepEqual(failed("This broker does not support guarded delivery; no message sent."), [
+      { action: "send", guidance: "Upgrade the local Intercom broker before retrying." },
+    ]);
+    assert.deepEqual(failed("Connection closed"), [
+      { action: "send", guidance: "Check the connection or device availability, then retry." },
+    ]);
+    assert.deepEqual(failed('Multiple sessions named "worker" match this target'), [
+      { action: "list" },
+      { action: "send", guidance: "Retry with an exact active recipient target." },
+    ]);
+    assert.deepEqual(
+      failed("lost acknowledgement", {
+        kind: "acknowledged",
+        result: { id: "m1", accepted: true, delivered: false },
+      }),
+      [
+        { action: "list" },
+        {
+          action: "send",
+          guidance:
+            "The original message was accepted. Check the recipient before sending it again.",
+        },
+      ],
+    );
+  });
 });

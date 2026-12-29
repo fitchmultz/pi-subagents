@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { isRecord } from "../../src/shared/unknown.ts";
-import { allConversationEntries } from "./durable-helpers.ts";
+import {
+  allConversationEntries,
+  lastNonSystemMessage,
+  latestUserText,
+  waitForHarnessQuiet,
+} from "./durable-helpers.ts";
 import {
   assertArray,
   assertNumber,
@@ -48,46 +53,6 @@ interface OverseerScenarioState {
   readonly finalCompletionNotices: string[];
 }
 
-function messageText(message: unknown): string {
-  if (!isRecord(message)) {
-    return "";
-  }
-  const content = message.content;
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return "";
-  }
-  return content
-    .map((part) => (isRecord(part) && typeof part.text === "string" ? part.text : ""))
-    .join("\n");
-}
-
-function latestUserText(requestContext: Record<string, unknown>): string {
-  const msgs = assertArray(requestContext.messages, "requestContext.messages");
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (isRecord(msg) && msg.role === "user") {
-      return messageText(msg);
-    }
-  }
-  return "";
-}
-
-function lastNonSystemMessage(
-  requestContext: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const msgs = assertArray(requestContext.messages, "requestContext.messages");
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    const msg = msgs[i];
-    if (isRecord(msg) && msg.role !== "system") {
-      return msg;
-    }
-  }
-  return undefined;
-}
-
 function readToolResults(
   requestContext: Record<string, unknown>,
 ): readonly Record<string, unknown>[] {
@@ -113,23 +78,6 @@ function makeCall(
 
 function makeText(host: RoamOverseerHost, text: string): unknown {
   return host.fauxAssistantMessage([host.fauxText(text)]);
-}
-
-async function waitForDurableQuiet(
-  host: RoamOverseerHost,
-  durable: unknown,
-  description: string,
-): Promise<void> {
-  await callAsyncMethod(durable, "waitForIdle", host.backgroundContext);
-  await pollUntil(
-    () => {
-      const wake = assertRecord(callMethod(durable, "wake"), "durable.wake()");
-      return wake.active === false;
-    },
-    description,
-    20_000,
-  );
-  await callAsyncMethod(durable, "waitForIdle", host.backgroundContext);
 }
 
 async function askForToolJson(
@@ -385,7 +333,7 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           "parent Overseer checkpoint escalation notice",
           20_000,
         );
-        await waitForDurableQuiet(host, durable1, "Overseer checkpoint signal-only sleep");
+        await waitForHarnessQuiet(host, durable1, "Overseer checkpoint signal-only sleep");
 
         const wakeBeforeRestart = assertRecord(
           callMethod(durable1, "wake"),
@@ -427,12 +375,12 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           "child must pause at Overseer checkpoint before turn 4",
         );
 
-        await waitForDurableQuiet(host, durable1, "quiet before harness.restart()");
+        await waitForHarnessQuiet(host, durable1, "quiet before harness.restart()");
         await callAsyncMethod(harness, "restart", host.backgroundContext);
         installResponder(true);
 
         const durable2 = await openDurableFromHarness(host, harness, "openHarness2");
-        await waitForDurableQuiet(host, durable2, "post-restart sleeping checkpoint quiet");
+        await waitForHarnessQuiet(host, durable2, "post-restart sleeping checkpoint quiet");
 
         const wakeAfterRestart = assertRecord(
           callMethod(durable2, "wake"),
@@ -489,7 +437,7 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           "parent final completion notice after Overseer approval",
           20_000,
         );
-        await waitForDurableQuiet(host, durable2, "durable quiet after Overseer approval");
+        await waitForHarnessQuiet(host, durable2, "durable quiet after Overseer approval");
         const root = await callAsyncMethod(durable2, "root", host.backgroundContext);
         const entries = await allConversationEntries(host, root);
         const drawn = (kind: string) =>
@@ -503,18 +451,20 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
             drawn: { label: CHILD_NAME, reason: "3 consecutive turns reported tool errors." },
           },
         ]);
-        assert.deepEqual(drawn("report"), [
-          {
-            harness: "drawn",
-            author: {
-              kind: "subagent",
-              conversation: String(delJson.conversationId),
-              name: CHILD_NAME,
-              outcome: "answered",
-            },
-            drawn: { body: FINAL_ANSWER, outcome: "answered" },
-          },
-        ]);
+        const reportEntries = drawn("report");
+        assert.equal(reportEntries.length, 1);
+        const reportEntry = assertRecord(reportEntries[0], "drawn report entry");
+        assert.equal(reportEntry.harness, "drawn");
+        assert.deepEqual(reportEntry.author, {
+          kind: "subagent",
+          conversation: String(delJson.conversationId),
+          name: CHILD_NAME,
+          outcome: "answered",
+        });
+        const reportDrawn = assertRecord(reportEntry.drawn, "drawn report body");
+        assert.equal(reportDrawn.body, FINAL_ANSWER);
+        assert.equal(reportDrawn.outcome, "answered");
+        assert.ok(typeof reportDrawn.usage === "string" && /tokens/u.test(reportDrawn.usage));
         assert.equal(
           state.finalCompletionNotices[0]?.includes(`runId ${state.runId}) answered`),
           true,

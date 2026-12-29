@@ -2,6 +2,7 @@ import net from "node:net";
 import { chmodSync, rmSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { once } from "node:events";
+import { getPiAgentDir } from "../agent-dir.ts";
 import { brokerPackageBuild, parseBrokerBuild, shouldUpgrade } from "./version.ts";
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "node:path";
@@ -223,6 +224,7 @@ class IntercomBroker {
         for (const peer of this.sessions.values()) {
           this.indexSession(peer);
         }
+        this.parking.backfillOrphans();
       } else {
         this.publication.publish();
       }
@@ -242,6 +244,7 @@ class IntercomBroker {
     process.on("SIGINT", () => this.shutdown());
     console.log(`Intercom broker started (pid: ${process.pid})`);
     this.scheduleShutdownCheck();
+    this.scheduleOrphanSweep();
   }
 
   private handleConnection(socket: net.Socket): void {
@@ -368,7 +371,12 @@ class IntercomBroker {
       return;
     }
     if (msg.type === "broker_status") {
-      writeMessage(socket, { type: "broker_status", pid: process.pid, ...this.build });
+      writeMessage(socket, {
+        type: "broker_status",
+        pid: process.pid,
+        ...this.build,
+        agentDir: getPiAgentDir(),
+      });
       socket.end();
       return;
     }
@@ -778,11 +786,7 @@ class IntercomBroker {
       if (!socket.writable || socket.writableEnded) {
         continue;
       }
-      if (!reconnect) {
-        socket.end();
-        continue;
-      }
-      if (socket !== this.control?.socket) {
+      if (reconnect && socket !== this.control?.socket) {
         writeMessage(socket, { type: "reconnect" });
       }
       socket.setTimeout(5000, () => socket.destroy());

@@ -53,16 +53,80 @@ export type Prepared =
       >;
     };
 
-function siblingCalls(branch: SessionEntry[], id: string) {
-  for (const entry of branch.toReversed()) {
-    if (entry.type !== "message") {
+function responseCalls(branch: SessionEntry[], start: number): Call[] {
+  const entry = branch[start];
+  if (entry?.type !== "message" || entry.message.role !== "assistant") {
+    return [];
+  }
+  const direct = entry.message.content
+    .filter((block) => block.type === "toolCall")
+    .map((block) => ({ id: block.id, name: block.name, input: block.arguments }));
+  const ids = new Set(direct.map((call) => call.id));
+  const calls = [...direct];
+  for (let index = start + 1; index < branch.length; index++) {
+    const next = branch[index];
+    if (next?.type !== "message") {
+      continue;
+    }
+    const message = next.message;
+    if (message.role === "assistant" || message.role === "user") {
+      break;
+    }
+    if (message.role !== "toolResult" || !ids.has(message.toolCallId)) {
+      continue;
+    }
+    for (const nested of message.nestedCalls?.calls ?? []) {
+      if (nested.arguments) {
+        calls.push({ id: nested.id, name: nested.name, input: nested.arguments });
+      }
+    }
+  }
+  return calls;
+}
+
+function owningResponse(
+  branch: SessionEntry[],
+  start: number,
+  toolCallId: string,
+): Call[] | undefined {
+  for (let index = start - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry?.type !== "message") {
+      continue;
+    }
+    const message = entry.message;
+    if (message.role === "user") {
+      return;
+    }
+    if (message.role !== "assistant") {
+      continue;
+    }
+    const owns = message.content.some(
+      (block) => block.type === "toolCall" && block.id === toolCallId,
+    );
+    if (!owns) {
+      return;
+    }
+    return responseCalls(branch, index);
+  }
+  return;
+}
+
+function siblingCalls(branch: SessionEntry[], id: string): Call[] {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry?.type !== "message") {
       continue;
     }
     const message = entry.message;
     if (message.role === "toolResult") {
       const nested = message.nestedCalls?.calls.find((call) => call.id === id);
       if (nested?.arguments) {
-        return [{ id, name: nested.name, input: nested.arguments }];
+        const target = { id, name: nested.name, input: nested.arguments };
+        const response = owningResponse(branch, index, message.toolCallId);
+        return response === undefined
+          ? [target]
+          : [...response.filter((call) => call.id !== id), target];
       }
     }
     if (message.role !== "assistant") {
@@ -70,7 +134,7 @@ function siblingCalls(branch: SessionEntry[], id: string) {
     }
     const calls = message.content.filter((block) => block.type === "toolCall");
     if (calls.some((call) => call.id === id)) {
-      return calls.map((call) => ({ id: call.id, name: call.name, input: call.arguments }));
+      return responseCalls(branch, index);
     }
   }
   throw new Error("Submitted action not found on cutoff branch");
@@ -157,13 +221,31 @@ async function parentReview(item: Frozen, parent: Parent, base: string): Promise
 function childGuidance(item: Frozen, child: Child, base: string) {
   const session = journal(item.source, base);
   const entries = session.getBranch();
-  const index = entries.findIndex((entry) => entry.id === child.baselineLeaf);
+  const launch = launchFor(item.source, child, base);
+  const index =
+    child.baselineLeaf === undefined
+      ? entries.findIndex((entry) => {
+          if (entry.type !== "message" || entry.message.role !== "user") {
+            return false;
+          }
+          const { content } = entry.message;
+          const text =
+            typeof content === "string"
+              ? content
+              : content
+                  .filter((block) => block.type === "text")
+                  .map((block) => block.text)
+                  .join("\n");
+          return text === launch.prompt;
+        })
+      : entries.findIndex((entry) => entry.id === child.baselineLeaf);
   if (child.baselineLeaf !== undefined && index < 0) {
     throw new Error("Child baseline is not an ancestor");
   }
-  const baseline = new Set(entries.slice(0, index + 1).map((entry) => entry.id));
+  const baseline =
+    index < 0 ? undefined : new Set(entries.slice(0, index + 1).map((entry) => entry.id));
   const admittedCorrections = new Map(child.corrections?.map((row) => [row.id, row]));
-  return checkpointGuidance(session, launchFor(item.source, child, base), {
+  return checkpointGuidance(session, launch, {
     baseline,
     admittedCorrections,
   });

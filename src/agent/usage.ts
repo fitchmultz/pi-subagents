@@ -477,15 +477,6 @@ export function telemetryText(telemetry: RunTelemetry): string {
   const { turns, compactions, costUsd } = telemetry;
   return `${turns} ${turns === 1 ? "turn" : "turns"}, ${compactions} ${compactions === 1 ? "compaction" : "compactions"}, $${costUsd.toFixed(2)}`;
 }
-/** A fresh read for callers without an owner lifetime. */
-export function childUsage(
-  launch: Launch,
-  baseline: ReadonlySet<string>,
-  terminal?: string,
-  trailingUsage?: readonly string[],
-): Contribution[] {
-  return new UsageIndex().read(launch, baseline, terminal, trailingUsage).contributions;
-}
 export function readCanonicalResult(base: string, launch: Launch): Result | undefined {
   const file = path.join(runDirectory(base, launch.id), "result.json");
   const result = read(file, resultSchema);

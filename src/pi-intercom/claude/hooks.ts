@@ -19,7 +19,6 @@ export interface ClaudeHookInput {
   readonly toolUseId?: string | undefined;
   readonly lastAssistantMessage?: string | undefined;
   readonly error?: string | undefined;
-  readonly errorDetails?: string | undefined;
   readonly source?: string | undefined;
   readonly reason?: string | undefined;
 }
@@ -42,10 +41,6 @@ function optionalString(
 }
 
 function errorDetailText(record: Readonly<Record<string, unknown>>): string | undefined {
-  const direct = optionalString(record, "error");
-  if (direct !== undefined) {
-    return direct;
-  }
   const details = record.error_details;
   if (typeof details === "string" && details !== "") {
     return details;
@@ -53,7 +48,7 @@ function errorDetailText(record: Readonly<Record<string, unknown>>): string | un
   if (isRecord(details) && typeof details.message === "string" && details.message !== "") {
     return details.message;
   }
-  return undefined;
+  return optionalString(record, "error");
 }
 
 export function parseClaudeHookInput(raw: unknown): ClaudeHookInput {
@@ -74,7 +69,6 @@ export function parseClaudeHookInput(raw: unknown): ClaudeHookInput {
     toolUseId: optionalString(raw, "tool_use_id"),
     lastAssistantMessage: optionalString(raw, "last_assistant_message"),
     error: errorDetailText(raw),
-    errorDetails: optionalString(raw, "error_details"),
     source: optionalString(raw, "source"),
     reason: optionalString(raw, "reason"),
   };
@@ -145,7 +139,7 @@ export function applyClaudeHookEvent(
     case "Stop":
       return handleStopEvent(peer, input, callbacks);
     case "StopFailure":
-      peer.recordTurnError(input.error ?? input.errorDetails);
+      peer.recordTurnError(input.lastAssistantMessage ?? input.error);
       peer.setStatus("idle");
       return { response: {} };
     case "Interrupt":

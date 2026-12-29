@@ -110,10 +110,19 @@ function callStatus(
   action: string,
   call: ItemCall,
 ) {
+  const status = string(kept("status"));
+  if (
+    status === "stopping" ||
+    status === "aborted" ||
+    status === "failed" ||
+    status === "answered" ||
+    status === "unanswered"
+  ) {
+    return status;
+  }
   if (kept("awaitingReview") === true) {
     return "review";
   }
-  const status = string(kept("status"));
   if (status !== undefined) {
     return status;
   }
@@ -185,12 +194,27 @@ function continuation({ decision, checkpoint, prompt }: Presentation, args: Card
 
 export function words(call: ItemCall, running = false): Label {
   // Roam calls describe even on failed, interrupted, and parked steps. Its own
-  // status marker says how the attempt ended; only a done call claims success.
-  const live = running || call.status !== "done" || call.error !== undefined;
+  // status marker says how the attempt ended; only a done or cancelled call is terminal.
+  const live =
+    running ||
+    (call.status !== "done" && call.status !== "cancelled") ||
+    (call.status !== "cancelled" && call.error !== undefined);
   const data = presentation(call);
   const { action, label, status, intercom, clearing } = data;
   const name = label ?? "";
   const verb = () => {
+    if (call.status === "cancelled") {
+      if (action === "send") {
+        return messages.message("cancelledMessage", name);
+      }
+      if (action === "delegate") {
+        return messages.message("cancelledDelegation", name);
+      }
+      return messages.message("cancelled");
+    }
+    if (action === "send" && status === "uncertain") {
+      return messages.message("uncertainMessage", name);
+    }
     if (action === "send" && status === "failed") {
       return messages.message("failedMessage", name);
     }
@@ -199,10 +223,7 @@ export function words(call: ItemCall, running = false): Label {
     }
     switch (action) {
       case "delegate":
-        // Standalone rows get no failure badge for a cancellation.
-        return call.status === "cancelled"
-          ? messages.message("cancelledDelegation", name)
-          : messages.message("delegate", name, live);
+        return messages.message("delegate", name, live);
       case "inspect":
       case "stop":
       case "handled":
@@ -223,11 +244,21 @@ export function words(call: ItemCall, running = false): Label {
         return messages.message(intercom ? "communicate" : "manage", live);
     }
   };
-  return { kind: "agent", verb: verb(), ...(label === undefined ? {} : { object: label }) };
+  const message = verb();
+  return {
+    kind: "agent",
+    verb: message,
+    ...(label === undefined || !message.params.includes(label) ? {} : { object: label }),
+  };
 }
 
 export function failed(call: ItemCall): boolean {
   return call.status === "error" || call.status === "interrupted" || call.error !== undefined;
+}
+
+export function failure(call: ItemCall): MessageData | undefined {
+  const { action, status } = presentation(call);
+  return action === "send" && status === "uncertain" ? messages.message("uncertain") : undefined;
 }
 
 export function refusalReason(call: ItemCall): string | undefined {
@@ -248,10 +279,14 @@ export function description(call: ItemCall): MessageData | "" | undefined {
     // The panel owns the error. Suppress the steps view's raw first-line fallback.
     return "";
   }
+  if (call.status === "cancelled") {
+    return messages.message("stopped");
+  }
   if (call.status !== "done") {
     return;
   }
-  const { action, label, count, status, intercom, forked, readOnly, model } = presentation(call);
+  const { action, label, count, status, decision, intercom, forked, readOnly, model } =
+    presentation(call);
   if (count !== undefined) {
     const runs = action === "unhandled" ? "unhandled" : "runs";
     return messages.message(intercom ? "peers" : runs, count);
@@ -260,8 +295,13 @@ export function description(call: ItemCall): MessageData | "" | undefined {
     return messages.message("delegation", forked, readOnly, model ?? "");
   }
   if (status !== undefined || label !== undefined) {
-    const state = action === "send" ? sendState(status) : status;
-    return messages.message("result", label ?? "", state ?? "");
+    let result = status;
+    if (action === "send") {
+      result = sendState(status);
+    } else if (action === "continue") {
+      result = decision;
+    }
+    return messages.message("result", label ?? "", result ?? "");
   }
   return;
 }

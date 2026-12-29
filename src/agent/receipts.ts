@@ -87,7 +87,7 @@ function index(file: string, observed: fs.BigIntStats): ReceiptIndex {
         appended.push(value);
       },
       {
-        policy: "live",
+        policy: "inspect",
         requireNewline: true,
         start: retained.end,
       },

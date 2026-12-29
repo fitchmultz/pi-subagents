@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ValidatedTarget } from "./preflight.ts";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
@@ -10,7 +12,7 @@ import {
   type Command,
   type Launch,
 } from "./contracts.ts";
-import { commandIdentity, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
+import { fileStamp, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
@@ -36,36 +38,148 @@ import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
-function observeNativeTurn(session: AgentSession, onSettled: () => void, refreshUsage: () => void) {
+type PromptDisposition = "started" | "handled";
+interface NativeTurnHandlers {
+  readonly onSettled: () => void;
+  readonly refreshUsage: () => void;
+}
+
+function observeNativeTurn(session: AgentSession, wake: () => void, stopping: () => boolean) {
   let settled: PromiseWithResolvers<undefined> | undefined;
+  let turnWait: PromiseWithResolvers<undefined> | undefined;
+  let activeTurns = 0;
   let settlements = 0;
-  const close = session.subscribe((event) => {
+  let handlers: NativeTurnHandlers | undefined;
+  const agent = session.agent;
+  const agentPrompt = agent.prompt.bind(agent);
+  const guardedAgentPrompt: typeof agent.prompt = async (
+    input: string | AgentMessage | AgentMessage[],
+    images?: ImageContent[],
+  ) => {
+    if (stopping()) {
+      throw new DOMException(
+        "Delegated prompt stopped before the native run started.",
+        "AbortError",
+      );
+    }
+    if (typeof input === "string") {
+      return agentPrompt(input, images);
+    }
+    return agentPrompt(input);
+  };
+  agent.prompt = guardedAgentPrompt;
+  const beginTurn = (): void => {
+    activeTurns++;
+  };
+  const endTurn = (): void => {
+    activeTurns--;
+    if (activeTurns === 0) {
+      turnWait?.resolve(undefined);
+      turnWait = undefined;
+    }
+    wake();
+  };
+  // Both hosts await every deferred settlement action inside the outer run's
+  // finally block, so tracking all three public turn entry points holds
+  // admission through preflight, runs, settlement, and deferred actions.
+  const prompt = session.prompt.bind(session);
+  const observedPrompt: typeof session.prompt = async (...args) => {
+    beginTurn();
+    try {
+      await prompt(...args);
+    } finally {
+      endTurn();
+    }
+  };
+  session.prompt = observedPrompt;
+  const sendCustomMessage = session.sendCustomMessage.bind(session);
+  const observedSendCustomMessage: typeof session.sendCustomMessage = async (message, options) => {
+    beginTurn();
+    try {
+      await sendCustomMessage(message, options);
+    } finally {
+      endTurn();
+    }
+  };
+  session.sendCustomMessage = observedSendCustomMessage;
+  const sendUserMessage = session.sendUserMessage.bind(session);
+  const observedSendUserMessage: typeof session.sendUserMessage = async (content, options) => {
+    beginTurn();
+    try {
+      await sendUserMessage(content, options);
+    } finally {
+      endTurn();
+    }
+  };
+  session.sendUserMessage = observedSendUserMessage;
+  const unsubscribe = session.subscribe((event) => {
     if (event.type === "agent_start") {
       settled ??= Promise.withResolvers<undefined>();
     } else if (event.type === "tool_execution_start" || event.type === "turn_end") {
       // Both hosts persist after message_end. Refresh before a long tool or a background wait.
-      refreshUsage();
+      handlers?.refreshUsage();
     } else if (event.type === "agent_settled") {
-      onSettled();
+      handlers?.onSettled();
       settlements++;
       settled?.resolve(undefined);
       settled = undefined;
+      wake();
     }
   });
   return {
-    close,
+    close() {
+      unsubscribe();
+      if (agent.prompt === guardedAgentPrompt) {
+        Reflect.deleteProperty(agent, "prompt");
+      }
+      if (session.prompt === observedPrompt) {
+        Reflect.deleteProperty(session, "prompt");
+      }
+      if (session.sendCustomMessage === observedSendCustomMessage) {
+        Reflect.deleteProperty(session, "sendCustomMessage");
+      }
+      if (session.sendUserMessage === observedSendUserMessage) {
+        Reflect.deleteProperty(session, "sendUserMessage");
+      }
+    },
     get settlements() {
       return settlements;
     },
-    // Pi reports idle during agent_settled hooks, before it can dispatch a new prompt.
-    waiting: () => (session.isIdle ? settled?.promise : session.waitForIdle()),
+    get busy(): boolean {
+      return !session.isIdle || settled !== undefined || activeTurns > 0;
+    },
+    watch(next: NativeTurnHandlers): () => void {
+      handlers = next;
+      return () => {
+        if (handlers === next) {
+          handlers = undefined;
+        }
+      };
+    },
+    // Join an active native turn via session.waitForIdle() first, then hold
+    // through agent_settled and any deferred turn preflight/settlement work.
+    waiting: (): Promise<void> | undefined => {
+      if (!session.isIdle) {
+        return session.waitForIdle();
+      }
+      if (settled !== undefined) {
+        return settled.promise;
+      }
+      if (activeTurns > 0) {
+        turnWait ??= Promise.withResolvers<undefined>();
+        return turnWait.promise;
+      }
+      return;
+    },
   };
 }
+type NativeTurnObserver = ReturnType<typeof observeNativeTurn>;
 
 interface LiveActor {
   readonly session: AgentSession;
   readonly context: { readonly pi: ExtensionAPI; readonly ctx: ExtensionContext };
   readonly observation: ActorObservation;
+  readonly turns: NativeTurnObserver;
 }
 type ActorPhase =
   | { readonly kind: "unopened" }
@@ -279,56 +393,120 @@ class Actor {
     }
   }
   private async submitPrompt(
-    { session, context }: LiveActor,
+    { session, context, turns }: LiveActor,
     launch: Launch,
-    nativeTurn: ReturnType<typeof observeNativeTurn>,
     onStarted: () => void,
-  ): Promise<void> {
+  ): Promise<PromptDisposition> {
     for (;;) {
-      // A busy preflight can return while the wake still owns its checkout.
-      const wake = nativeTurn.waiting();
+      // Pi reports idle during agent_settled hooks; join any native turn or settlement first.
+      const wake = turns.waiting();
       if (wake !== undefined) {
-        await wake;
+        await this.waitUnlessStopped(wake);
         continue;
       }
       this.stoppingController.signal.throwIfAborted();
-      const settlements = nativeTurn.settlements;
+      const settlements = turns.settlements;
       if (launch.explicitCwd !== true) {
         await this.sentinel.enter(context.pi, context.ctx);
       }
       // Native wake turns can start during the entry snapshot. Join them before submitting.
-      for (let idle = nativeTurn.waiting(); idle !== undefined; idle = nativeTurn.waiting()) {
-        await idle;
+      for (let idle = turns.waiting(); idle !== undefined; idle = turns.waiting()) {
+        await this.waitUnlessStopped(idle);
       }
       this.stoppingController.signal.throwIfAborted();
       // A wake may have switched checkouts, even if it settled before we checked for it.
-      if (settlements !== nativeTurn.settlements) {
+      if (settlements !== turns.settlements) {
         continue;
       }
+      let disposition: PromptDisposition | undefined;
       const admission = { started: false };
       try {
         assertLaunchModel(launch, session.model);
         if (launch.persistent === true) {
           assertDeadlineRenewable(session);
         }
-        await session.prompt(launch.prompt, {
+        const prompt = session.prompt(launch.prompt, {
           expandPromptTemplates: false,
-          preflightResult: (disposition) => {
-            if (disposition === "started") {
-              admission.started = true;
-              onStarted();
+          preflightResult: (result) => {
+            if (this.stopping) {
+              context.ctx.abort();
+              return;
+            }
+            if (result === "started") {
+              if (!admission.started) {
+                admission.started = true;
+                onStarted();
+              }
+              disposition = "started";
+            } else if (result === "handled") {
+              disposition = "handled";
             }
           },
         });
-        return;
+        void prompt.catch(() => {
+          // Stop abandons the unresolved prompt; its later failure stays observed here.
+        });
+        await this.waitForPromptUnlessStopped(prompt, admission);
       } catch (failure) {
         // Pi can still lose the idle slot during async input/auth preflight. This refusal
         // is emitted before any delegated message is admitted.
         if (admission.started || !errorText(failure).startsWith("Agent is already processing.")) {
           throw failure;
         }
+        continue;
+      }
+      if (disposition === undefined) {
+        throw new Error("Pi did not report a prompt disposition.");
+      }
+      return disposition;
+    }
+  }
+  /** Stop abandons only an unresolved preflight; a started turn awaits full settlement. */
+  private async waitForPromptUnlessStopped(
+    prompt: Promise<void>,
+    admission: { readonly started: boolean },
+  ): Promise<void> {
+    const signal = this.stoppingController.signal;
+    signal.throwIfAborted();
+    let abort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        prompt,
+        new Promise<void>((resolve) => {
+          abort = () => {
+            if (!admission.started) {
+              resolve();
+            }
+          };
+          signal.addEventListener("abort", abort);
+        }),
+      ]);
+    } finally {
+      if (abort) {
+        signal.removeEventListener("abort", abort);
       }
     }
+    if (!admission.started) {
+      signal.throwIfAborted();
+    }
+  }
+  private async waitUnlessStopped(wait: Promise<void>): Promise<void> {
+    const signal = this.stoppingController.signal;
+    signal.throwIfAborted();
+    let cleanup: (() => void) | undefined;
+    try {
+      await Promise.race([
+        wait,
+        new Promise<void>((resolve) => {
+          const abort = (): void => resolve();
+          signal.addEventListener("abort", abort, { once: true });
+          cleanup = () => signal.removeEventListener("abort", abort);
+        }),
+      ]);
+    } finally {
+      cleanup?.();
+    }
+    signal.throwIfAborted();
   }
   private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {
     const { session, context } = actor;
@@ -348,11 +526,15 @@ class Actor {
         boundary = journalBoundary();
       }
     };
-    const nativeTurn = observeNativeTurn(session, onSettled, () => telemetry?.refresh());
+    const stopWatching = actor.turns.watch({
+      onSettled,
+      refreshUsage: () => telemetry?.refresh(),
+    });
+    let handled = false;
     try {
       try {
         this.preparePrompt(session, launch);
-        await this.submitPrompt(actor, launch, nativeTurn, () => {
+        const disposition = await this.submitPrompt(actor, launch, () => {
           work.baseline = boundary;
           try {
             this.stoppingController.signal.throwIfAborted();
@@ -374,7 +556,8 @@ class Actor {
             context.ctx.abort();
           }
         });
-        if (!this.stopping && reporting(session)) {
+        handled = disposition === "handled";
+        if (disposition === "started" && !this.stopping && reporting(session)) {
           // No await since the prompt: guidance for the now idle session always finds the wait.
           const file = path.join(runDirectory(this.base, launch.id), "waiting.json");
           work.wait = new BackgroundWait(session, file);
@@ -392,13 +575,14 @@ class Actor {
         accounting: this.accounting,
         stopping: this.stopping,
         error: work.error,
+        handled,
       });
       tracking.dispose();
       telemetry = undefined;
       const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
       this.publishRunResult(settled, changedFiles);
     } finally {
-      nativeTurn.close();
+      stopWatching();
       tracking.dispose();
       this.work = { kind: "idle" };
       actor.observation.working(false);
@@ -431,7 +615,7 @@ class Actor {
     }
   }
   private accept(command: Command, beforeCorrection?: number): void {
-    const { session } = this.requireActor();
+    const { session, turns } = this.requireActor();
     const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
     const launch = this.commandLaunch(command);
     if (!launch) {
@@ -441,10 +625,7 @@ class Actor {
       this.stop();
       return;
     }
-    if (
-      command.action === "run" &&
-      (this.exiting || this.work.kind === "running" || !session.isIdle)
-    ) {
+    if (command.action === "run" && (this.exiting || this.work.kind === "running" || turns.busy)) {
       this.deferredRun = true;
       return;
     }
@@ -528,7 +709,7 @@ class Actor {
     }
   }
   private pendingCommand(file: string): Command | undefined {
-    const identity = commandIdentity(file);
+    const identity = fileStamp(file);
     const cached = this.validated.get(file);
     if (
       identity !== undefined &&
@@ -540,7 +721,7 @@ class Actor {
     this.validated.delete(file);
     const command = read(file, commandSchema);
     // A replacement during validation must not inherit the old body's validated identity.
-    if (command && identity !== undefined && commandIdentity(file) === identity) {
+    if (command && identity !== undefined && fileStamp(file) === identity) {
       this.validated.set(file, { identity, id: command.id });
     }
     return command;
@@ -643,18 +824,26 @@ class Actor {
           },
           tool: (event) => this.actor?.observation.tool(event),
           sentinel: this.sentinel,
+          stopping: () => this.stopping,
         },
         preparedFor(this.initial, this.dir, parked, validated),
       ),
       { cwd: this.initial.cwd, agentDir: this.initial.agentDir, sessionManager },
     );
+    const turns = observeNativeTurn(runtime.session, this.wake.raise, () => this.stopping);
     try {
       // `session_start` fires during bindExtensions, after this call starts.
-      await this.ready(runtime, parked, () => started);
+      await this.ready(runtime, parked, turns, () => started);
     } catch (error) {
       // A runtime that never became ready is still disposed, so the failed actor exits.
       // A rejecting disposal is recorded; it must not mask the original readiness failure.
-      await runtime.dispose().catch((dispose: unknown) => this.errors.push(errorText(dispose)));
+      try {
+        await runtime.dispose().catch((dispose: unknown) => this.errors.push(errorText(dispose)));
+      } finally {
+        if (this.phase.kind !== "live") {
+          turns.close();
+        }
+      }
       throw error;
     }
     return runtime;
@@ -699,6 +888,7 @@ class Actor {
   private async ready(
     runtime: Runtime,
     parked: Parking,
+    turns: NativeTurnObserver,
     started: () => LiveActor["context"] | undefined,
   ): Promise<void> {
     const { session } = runtime;
@@ -724,7 +914,7 @@ class Actor {
     const sessionId = session.sessionManager.getSessionId();
     const { token } = this;
     const observation = await ActorObservation.open(session, { token, rootId, sessionId });
-    this.phase = { kind: "live", actor: { session, context, observation } };
+    this.phase = { kind: "live", actor: { session, context, observation, turns } };
     await this.publishIdentity(session, context.pi);
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,
@@ -790,10 +980,15 @@ class Actor {
     await (this.stopPhase.kind === "stopping" ? this.stopPhase.ended : undefined);
     this.disposing = true;
     const observation: ObservationStats | undefined = actor?.observation.close();
-    if (this.parkOutcome === "resident") {
-      // A rejecting disposal is recorded and the actor-owned remainder still runs:
-      // shell escalation, the deadline clear and the shutdown record follow it.
-      await runtime?.dispose().catch((error: unknown) => this.errors.push(errorText(error)));
+    try {
+      if (this.parkOutcome === "resident") {
+        // A rejecting disposal is recorded and the actor-owned remainder still runs:
+        // shell escalation, the deadline clear and the shutdown record follow it.
+        await runtime?.dispose().catch((error: unknown) => this.errors.push(errorText(error)));
+      }
+    } finally {
+      // Keep the stop guard through session_shutdown so a resumed wake cannot start a request.
+      actor?.turns.close();
     }
     if (this.stopping) {
       this.stopShells("SIGKILL");

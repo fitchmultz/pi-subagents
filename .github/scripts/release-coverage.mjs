@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, matchesGlob, normalize } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isRecord, isUnknownArray, recordAt } from "../../src/shared/unknown.ts";
 
@@ -64,13 +64,16 @@ function verifyBumpMetadata(bump, sourceRef, releaseSource) {
   return parent;
 }
 
-/** @param {unknown} file */
-function isBumpFile(file) {
+/** @param {unknown} file @param {readonly string[]} patterns */
+function isBumpFile(file, patterns) {
   if (!isRecord(file) || typeof file.filename !== "string") {
     return false;
   }
   if (file.status === "modified") {
-    return ["package.json", "package-lock.json", "CHANGELOG.md"].includes(file.filename);
+    return (
+      ["package.json", "package-lock.json", "CHANGELOG.md"].includes(file.filename) ||
+      isDeclaredPluginFile(file.filename, patterns)
+    );
   }
   return (
     file.status === "removed" &&
@@ -79,18 +82,52 @@ function isBumpFile(file) {
   );
 }
 
-/** @param {Lookup} api @param {string} sourceRef @param {unknown} firstPage */
-function verifyAllBumpFiles(api, sourceRef, firstPage) {
+/** @param {unknown} manifest @returns {string[]} */
+function pluginPatterns(manifest) {
+  const plugins = recordAt(manifest, "chord")?.plugins;
+  if (!isUnknownArray(plugins)) {
+    return [];
+  }
+  return plugins.flatMap((entry) =>
+    typeof entry === "string" &&
+    entry !== "" &&
+    !isAbsolute(entry) &&
+    !entry.split("/").includes("..")
+      ? [normalize(entry).replace(/\/$/, "")]
+      : [],
+  );
+}
+
+/** @param {string} filename @param {readonly string[]} patterns */
+function isDeclaredPluginFile(filename, patterns) {
+  if (basename(filename) !== "plugin.json") {
+    return false;
+  }
+  const directory = dirname(filename);
+  return patterns.some((pattern) =>
+    /[*?]/.test(pattern) ? matchesGlob(directory, pattern) : directory === pattern,
+  );
+}
+
+/** @param {Lookup} api @param {string} sourceRef @param {unknown} firstPage @param {readonly string[]} patterns */
+function verifyAllBumpFiles(api, sourceRef, firstPage, patterns) {
   let current = firstPage;
   let page = 1;
   let totalFiles = 0;
+  /** @type {string[]} */
+  const changed = [];
   for (;;) {
     assert.ok(isRecord(current) && current.sha === sourceRef, "Unexpected bump commit SHA");
     assert.ok(
-      isUnknownArray(current.files) && current.files.every(isBumpFile),
+      isUnknownArray(current.files) && current.files.every((file) => isBumpFile(file, patterns)),
       "Release changed files outside the version bump",
     );
     totalFiles += current.files.length;
+    for (const file of current.files) {
+      if (isRecord(file) && typeof file.filename === "string") {
+        changed.push(file.filename);
+      }
+    }
     // GitHub's REST commit API silently truncates files[] at 3,000 entries, so reaching 3,000
     // cannot distinguish a complete listing from a truncated commit with uninspected edits.
     assert.ok(
@@ -104,6 +141,25 @@ function verifyAllBumpFiles(api, sourceRef, firstPage) {
     current = api(`commits/${sourceRef}?per_page=${COMMIT_FILES_PER_PAGE}&page=${page}`);
   }
   assert.ok(totalFiles > 0, "Release changed files outside the version bump");
+  return changed;
+}
+
+/** @param {Lookup} api @param {string} parent @param {string} sourceRef @param {string} version @param {readonly string[]} patterns @param {readonly string[]} changed */
+function verifyPlugins(api, parent, sourceRef, version, patterns, changed) {
+  const files = [...new Set(changed.filter((file) => isDeclaredPluginFile(file, patterns)))].sort();
+  for (const file of files) {
+    const before = parsePlugin(api(`contents/${file}?ref=${parent}`), `${file} at ${parent}`);
+    const after = parsePlugin(api(`contents/${file}?ref=${sourceRef}`), `${file} at ${sourceRef}`);
+    assert.ok(after.version === version, `${file} version must match the package bump`);
+    assert.ok(isDeepStrictEqual(before.rest, after.rest), `${file} changed beyond its version`);
+  }
+}
+
+/** @param {unknown} raw @param {string} label */
+function parsePlugin(raw, label) {
+  assert.ok(isRecord(raw) && typeof raw.version === "string", `Invalid ${label}`);
+  const { version, ...rest } = raw;
+  return { version, rest };
 }
 
 // A batch of merged PRs can point pi-npm-source at the first change. The tree
@@ -112,7 +168,6 @@ function verifyAllBumpFiles(api, sourceRef, firstPage) {
 function verifyBump(api, { sourceRef, releaseSource }) {
   const bump = api(`commits/${sourceRef}?per_page=${COMMIT_FILES_PER_PAGE}&page=1`);
   const parent = verifyBumpMetadata(bump, sourceRef, releaseSource);
-  verifyAllBumpFiles(api, sourceRef, bump);
   const before = manifests(api, parent);
   const after = manifests(api, sourceRef);
   assert.notEqual(before.version, after.version, "No version bump");
@@ -121,6 +176,9 @@ function verifyBump(api, { sourceRef, releaseSource }) {
     "Package changed beyond its version",
   );
   assert.ok(isDeepStrictEqual(before.lock, after.lock), "Lockfile changed beyond its version");
+  const patterns = pluginPatterns(after.manifest);
+  const changed = verifyAllBumpFiles(api, sourceRef, bump, patterns);
+  verifyPlugins(api, parent, sourceRef, after.version, patterns, changed);
   return parent;
 }
 

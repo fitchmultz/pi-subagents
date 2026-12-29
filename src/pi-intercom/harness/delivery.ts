@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { basename } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
+import { sliceUtf16Page } from "../../shared/utf16-page.ts";
 import { formatInboundHeader, formatMessageBody, normalizeLine } from "../message-format.ts";
 import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
 import { isRecord } from "../validation.ts";
@@ -72,6 +73,9 @@ function completionRunId(notice: Completion): string {
 
 function completionStatusLabel(notice: Completion): string {
   const details = notice.message.details;
+  if (isRecord(details) && typeof details.status === "string") {
+    return details.status;
+  }
   const result = isRecord(details) && isRecord(details.result) ? details.result : undefined;
   return typeof result?.status === "string" ? result.status : "settled";
 }
@@ -235,15 +239,14 @@ export function sliceLastPage(options: {
   readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
 }): LastMessageResult {
   const { session, entryId, fullText, limit, latestTurnError } = options;
-  const offset = Math.min(options.offset, fullText.length);
-  const end = Math.min(fullText.length, offset + limit);
+  const { text, offset, endOffset } = sliceUtf16Page(fullText, options.offset, limit);
   return {
     session,
     entryId,
-    text: fullText.slice(offset, end),
+    text,
     offset,
     totalLength: fullText.length,
-    ...(end < fullText.length ? { nextOffset: end } : {}),
+    ...(endOffset < fullText.length ? { nextOffset: endOffset } : {}),
     ...(latestTurnError ? { latestTurnError } : {}),
   };
 }

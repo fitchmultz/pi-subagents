@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if ! command -v shellcheck >/dev/null 2>&1; then
+  printf '%s\n' 'check-shell requires shellcheck on PATH (on macOS: brew install shellcheck).' >&2
+  exit 1
+fi
+if ! command -v actionlint >/dev/null 2>&1; then
+  printf '%s\n' 'check-shell requires actionlint on PATH (on macOS: brew install actionlint).' >&2
+  exit 1
+fi
 shellcheck_bin="$(command -v shellcheck)"
+actionlint_bin="$(command -v actionlint)"
 "$shellcheck_bin" --version >/dev/null
 "$shellcheck_bin" scripts/*.sh
 
@@ -16,10 +25,10 @@ if ! awk '
   printf '%s\n' "$version must retain concurrency.queue: max" >&2
   exit 1
 fi
-actionlint -shellcheck "$shellcheck_bin" \
+"$actionlint_bin" -shellcheck "$shellcheck_bin" \
   -ignore 'unexpected key "queue" for "concurrency" section' "$version"
 for workflow in .github/workflows/*.yml; do
   if [[ $workflow != "$version" ]]; then
-    actionlint -shellcheck "$shellcheck_bin" "$workflow"
+    "$actionlint_bin" -shellcheck "$shellcheck_bin" "$workflow"
   fi
 done

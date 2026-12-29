@@ -1,18 +1,23 @@
 #!/usr/bin/env node
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import process from "node:process";
 import { runLiveSmoke } from "./real-pi-live.mjs";
 import { SmokeProcesses } from "./real-pi-processes.mjs";
 import assert from "node:assert/strict";
 import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
+import { providerAuthEnv } from "./fork-host.mjs";
+import { isolatedSmokeEnv } from "./smoke-env.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-const TEMP_PARENT = process.env.PI_REAL_SMOKE_TEST_ROOT ?? "/tmp";
+const TEMP_PARENT =
+  process.env.PI_REAL_SMOKE_TEST_ROOT ??
+  (process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp");
 
 function usage() {
   console.log(
-    `Usage: node scripts/real-pi-smoke.mjs [--llm] [--llm-full] [--keep-temp] [--timeout-ms <ms>]\n\nRuns an opt-in real Pi package smoke for this checkout. It uses an isolated\ntemporary Pi home, installs the single pi-subagents package with bundled intercom, verifies pi list,\nand loads the single compiled entry. It does not install pi-fitch-kit, publish anything,\nor create GitHub Actions.\n\nOptions:\n  --llm             Also run live model-backed intercom, list, and delegate prompts in a persistent RPC main\n                    that stays open until each launch receipt's completion notification resumes it\n  --llm-full        Also verify forked completion context and saved-conversation continuation\n  --keep-temp       Keep the isolated temporary home for debugging\n  --timeout-ms <ms> Per-command timeout in milliseconds (default: ${DEFAULT_TIMEOUT_MS})\n  -h, --help        Show this help\n\nEnvironment:\n  PI_REAL_SMOKE_AUTH_AGENT_DIR     Source Pi agent dir for auth.json/models.json during --llm (default: ~/.pi/agent)\n  PI_REAL_SMOKE_MODEL              Model passed to live --llm smoke prompts, e.g. openai/gpt-6.3-astra\n  PI_REAL_SMOKE_PROVIDER           Provider passed to live --llm smoke prompts\n\nExit codes:\n  0  real Pi smoke passed\n  1  install/list/live smoke failed\n  2  invalid arguments`,
+    `Usage: node scripts/real-pi-smoke.mjs [--llm] [--llm-full] [--keep-temp] [--timeout-ms <ms>]\n\nRuns an opt-in real Pi package smoke for this checkout. It uses an isolated\ntemporary Pi home, installs the single pi-subagents package with bundled intercom, verifies pi list,\nand loads the single compiled entry. It does not install pi-fitch-kit, publish anything,\nor create GitHub Actions.\n\nOptions:\n  --llm             Also run live model-backed intercom, list, and delegate prompts in a persistent RPC main\n                    that stays open until each launch receipt's completion notification resumes it\n  --llm-full        Also verify forked completion context and saved-conversation continuation\n  --keep-temp       Keep the isolated temporary home for debugging\n  --timeout-ms <ms> Per-command timeout in milliseconds (default: ${DEFAULT_TIMEOUT_MS})\n  -h, --help        Show this help\n\nEnvironment:\n  PI_REAL_SMOKE_AUTH_AGENT_DIR     Source Pi agent dir for auth.json/models.json during --llm (default: ~/.pi/agent)\n  PI_REAL_SMOKE_MODEL              Model passed to live --llm smoke prompts, e.g. openai/gpt-6.3-astra\n  PI_REAL_SMOKE_PROVIDER           Provider passed to live --llm smoke prompts\n  --llm restores *_API_KEY, ANTHROPIC_AUTH_TOKEN, and HF_TOKEN from the parent environment for live smoke prompts.\n\nExit codes:\n  0  real Pi smoke passed\n  1  install/list/live smoke failed\n  2  invalid arguments`,
   );
 }
 
@@ -73,27 +78,6 @@ function parseArgs(/** @type {string[]} */ argv) {
     throw new Error(`Unknown option: ${arg}`);
   }
   return options;
-}
-
-function isolatedEnv(/** @type {string} */ root, /** @type {string} */ agentDir) {
-  const home = join(root, "home");
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_INTERCOM_")) {
-      delete env[key];
-    }
-  }
-  return {
-    ...env,
-    HOME: home,
-    USERPROFILE: home,
-    XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_CACHE_HOME: join(home, ".cache"),
-    PI_CODING_AGENT_DIR: agentDir,
-    PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
-    PI_OFFLINE: "1",
-    PATH: process.env.PATH ?? "",
-  };
 }
 
 /**
@@ -199,10 +183,15 @@ async function main() {
   }
 
   const repoRoot = resolve(process.cwd());
-  const root = mkdtempSync(join(TEMP_PARENT, "pi-subagents-real-pi-smoke-"));
+  const root = mkdtempSync(join(TEMP_PARENT, "ps-smoke-"));
   const agentDir = join(root, "pi-agent");
   const projectRoot = createProject(root);
-  const env = isolatedEnv(root, agentDir);
+  const env = isolatedSmokeEnv({
+    home: join(root, "home"),
+    agentDir,
+    runtimeDir: join(root, "ic"),
+    path: process.env.PATH ?? "",
+  });
   const cancellation = new AbortController();
   const cancel = (/** @type {NodeJS.Signals} */ signal) =>
     cancellation.abort(new Error(`Cancelled by ${signal}`));
@@ -230,6 +219,8 @@ async function main() {
     );
 
     if (options.llm) {
+      // SmokeProcesses retains this env object, so live prompts inherit provider auth in place.
+      Object.assign(env, providerAuthEnv());
       await runLiveSmoke(options, runOptions, agentDir);
     }
 

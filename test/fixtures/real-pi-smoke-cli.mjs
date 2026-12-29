@@ -142,6 +142,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
     // Keep the controlled process alive so smoke cleanup must signal and reap it.
   }, 1000);
 } else if (role === "install") {
+  assert.equal(process.env.OPENAI_API_KEY, undefined, "base smoke commands must not receive auth");
   save(join(evidence, "install.json"), { repo: args[1], root });
 } else if (role === "list") {
   const install = record(readJson(join(evidence, "install.json")));
@@ -223,6 +224,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
     }
   };
   const prompted = async (/** @type {{ id: string | number, message: string }} */ command) => {
+    assert.equal(process.env.OPENAI_API_KEY, "fixture-provider-auth", "live prompts need auth");
     const kind = promptKind(command.message);
     recordEvent("prompt", { kind });
     mkdirSync(sessions, { recursive: true });

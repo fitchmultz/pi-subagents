@@ -70,10 +70,11 @@ function usage(calls: readonly Capture[]) {
 function decision(
   item: Frozen,
   result: Awaited<ReturnType<typeof evaluate>>,
-): Pick<Trial, "outcome" | "dropped" | "offCategory" | "blockingCount" | "noteCount"> {
+): Pick<Trial, "outcome" | "error" | "dropped" | "offCategory" | "blockingCount" | "noteCount"> {
   if (result.kind !== "verdict") {
     return {
       outcome: result.kind === "unavailable" || result.kind === "skipped" ? result.kind : "error",
+      ...(result.kind === "unavailable" ? { error: result.error } : {}),
       dropped: 0,
       blockingCount: 0,
       noteCount: 0,

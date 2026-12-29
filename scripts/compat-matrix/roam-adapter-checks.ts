@@ -105,13 +105,9 @@ async function bridgeConfig(
         intercom: { enabled: true, socketPath, deviceName: "test" },
         overseer: {
           enabled: true,
-          mode: "pause",
           model: "auto",
           toolErrorStreak,
           reviewDiffs: true,
-          reviewShell: true,
-          reviewDelegation: true,
-          reviewIntercom: true,
         },
       }),
     );
@@ -155,7 +151,7 @@ function probes(
             return text(
               JSON.stringify({
                 action: "flag",
-                findings: [{ kind: "bug", file: diffFile, excerpt, blocking: true, why: finding }],
+                findings: [{ kind: "bug", file: diffFile, excerpt, why: finding }],
               }),
             );
           }

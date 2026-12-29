@@ -20,7 +20,7 @@ import {
   type ProcessIdentity,
 } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
-import { commandIdentity, conversation, read, write, writeActorRecord } from "./storage.ts";
+import { fileStamp, conversation, read, write, writeActorRecord } from "./storage.ts";
 import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
 import { recordPhase } from "./timing.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -72,6 +72,9 @@ const STRIPPED_RUNTIME_ENV_KEYS = new Set([
   "PI_MANAGED_PROTOCOL",
   "PI_MANAGED_INVOCATION",
   "PI_MANAGED_WORKER",
+  "PI_PROVIDER",
+  "PI_MODEL",
+  "PI_REASONING_LEVEL",
 ]);
 
 function runtimeEnvironment(sdk: string): NodeJS.ProcessEnv {
@@ -137,10 +140,10 @@ function clearStandbyTimer(slot: Standby): void {
 function runtimeIdentity(sdk: string): string {
   return JSON.stringify([
     process.execPath,
-    commandIdentity(process.execPath),
+    fileStamp(process.execPath),
     sdk,
-    commandIdentity(path.join(sdk, "package.json")),
-    commandIdentity(resolveRuntimeModulePath(import.meta.url, "./runner")),
+    fileStamp(path.join(sdk, "package.json")),
+    fileStamp(resolveRuntimeModulePath(import.meta.url, "./runner")),
   ]);
 }
 

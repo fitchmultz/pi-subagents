@@ -261,6 +261,22 @@ export class ParkedSessions<T extends ParkablePeer> {
       }
     }
   }
+  /** Backfill missing orphan deadlines when taking over from an older incumbent. */
+  backfillOrphans(now = Date.now()): void {
+    const liveMains = this.liveMainIndex();
+    for (const entry of this.sessions.values()) {
+      const parked = entry.parked;
+      if (
+        parked?.kind === "parked" &&
+        entry.info.parentSessionId !== undefined &&
+        parked.retained.length === 0 &&
+        parked.orphanedAt === undefined &&
+        !this.hasLiveMainInIndex(entry, liveMains)
+      ) {
+        parked.orphanedAt = now;
+      }
+    }
+  }
   /** Earliest orphan expiry timestamp (ms), or undefined when no empty parked child is orphaned. */
   nextOrphanExpiryAt(): number | undefined {
     const liveMains = this.liveMainIndex();

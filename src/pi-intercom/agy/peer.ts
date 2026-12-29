@@ -75,8 +75,13 @@ export class AgyPeer {
     return this.peer.ensureConnected();
   }
 
-  updateTitle(title: string | undefined, cwd?: string): void {
-    this.peer.updateTitle(title, cwd);
+  updateMetadata(update: {
+    readonly cwd?: string | undefined;
+    readonly transcriptPath?: string | undefined;
+    readonly modelName?: string | undefined;
+    readonly title?: string | undefined;
+  }): void {
+    this.peer.updateMetadata(update);
   }
 
   onHookEvent(input: AgyHookInput): HookDispatchOutcome {

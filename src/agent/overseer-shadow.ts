@@ -185,6 +185,7 @@ export class ShadowJudge {
   compare<T extends ReviewOutcome>(
     kind: Kind,
     judgeSpec: string,
+    productionSignal: AbortSignal | undefined,
     production: (measurement: ReviewMeasurement) => Promise<T>,
     shadow: (input: ShadowInput) => Promise<ReviewOutcome>,
   ): Promise<T> {
@@ -194,7 +195,7 @@ export class ShadowJudge {
       (outcome) => metrics.result(judgeSpec, outcome),
       () => metrics.result(judgeSpec, { kind: "unavailable" }),
     );
-    this.record(kind, measured, shadow).catch(() => {
+    this.record(kind, measured, shadow, productionSignal).catch(() => {
       // A failed experiment or unavailable receipt destination must not affect the session.
     });
     return result;
@@ -204,11 +205,15 @@ export class ShadowJudge {
     kind: Kind,
     measured: Promise<Verdict>,
     evaluate: (input: ShadowInput) => Promise<ReviewOutcome>,
+    productionSignal: AbortSignal | undefined,
   ) {
     const timestamp = Date.now();
     await setImmediate();
     const metrics = new ReviewMeasurement(true);
-    const { signal } = this.controller;
+    const signal =
+      productionSignal === undefined
+        ? this.controller.signal
+        : AbortSignal.any([productionSignal, this.controller.signal]);
     const cancelled = Promise.withResolvers<ReviewOutcome>();
     using _abort = addAbortListener(signal, () => cancelled.resolve({ kind: "aborted" }));
     let outcome: ReviewOutcome;

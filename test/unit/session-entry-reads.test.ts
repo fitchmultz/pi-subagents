@@ -6,8 +6,9 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { OVERSEER_ENTRY_TYPE, OverseerController } from "../../src/agent/overseer.ts";
 import { checkpointGuidance } from "../../src/agent/overseer-guidance.ts";
 import { OVERSEER_CORRECTION } from "../../src/agent/overseer-pause.ts";
-import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
+import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import intercom from "../../src/pi-intercom/index.ts";
+import { isInboundCheckpoint } from "../../src/pi-intercom/inbound-record.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomInbound } from "../../src/pi-intercom/inbound.ts";
@@ -16,6 +17,7 @@ import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import { readLastMessage } from "../../src/pi-intercom/last-message.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { sliceUtf16Page } from "../../src/shared/utf16-page.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
@@ -42,6 +44,156 @@ nodeTest("checkpoint guidance matches admitted IDs and exact new or legacy text 
     }),
     [labeled, `Checkpoint #2 correction: ${prompt}`, `Checkpoint #3 correction: ${prompt}`],
   );
+});
+
+nodeTest("UTF-16 pages never split surrogate pairs and report returned offsets", () => {
+  const text = "a😀b";
+  assert.deepEqual(sliceUtf16Page(text, 1, 1), { text: "😀", offset: 1, endOffset: 3 });
+  assert.deepEqual(sliceUtf16Page(text, 2, 1), { text: "😀", offset: 1, endOffset: 3 });
+  assert.deepEqual(sliceUtf16Page(text, 0, 2), { text: "a", offset: 0, endOffset: 1 });
+  assert.deepEqual(sliceUtf16Page(text, 3, 5), { text: "b", offset: 3, endOffset: 4 });
+});
+
+nodeTest("inbound checkpoints accept explicit queue ownership only for native stage", () => {
+  const checkpoint = (stage: string, queueOwned?: unknown) => ({
+    sessionId: "session",
+    messageId: "message",
+    stage,
+    queueOwned,
+  });
+  assert.equal(isInboundCheckpoint(checkpoint("native", true)), true);
+  assert.equal(isInboundCheckpoint(checkpoint("native", false)), true);
+  assert.equal(isInboundCheckpoint(checkpoint("native")), true);
+  assert.equal(isInboundCheckpoint(checkpoint("native", "true")), false);
+  assert.equal(isInboundCheckpoint(checkpoint("queued", false)), false);
+  assert.equal(isInboundCheckpoint(checkpoint("discarded", false)), false);
+});
+
+nodeTest(
+  "InboundJournal tracks live native ownership and explicit queue-ownership across reload",
+  async (t) => {
+    const sessionManager = SessionManager.inMemory();
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir: getPiAgentDir(),
+      sessionManager,
+    });
+    t.after(native.dispose);
+    const sessionId = sessionManager.getSessionId();
+    const lifecycle = { generation: 1, currentSessionId: sessionId, live: () => native.context };
+    const journal = new InboundJournal(native.pi, lifecycle);
+    const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
+    const entry = (id: string) => ({
+      from,
+      message: { id, timestamp: 1, content: { text: id } },
+      bodyText: id,
+      stage: "native" as const,
+      receivedAt: 1,
+    });
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      entry: entry("trigger"),
+    });
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      entry: entry("steer"),
+    });
+    Array.from(journal.restore(native.context, 1));
+    assert.equal(journal.pendingKind("trigger"), "handoff");
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    journal.markNative("steer");
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.prepareReload(native.context);
+    assert.equal(journal.pendingKind("trigger"), "queued");
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.reset();
+    Array.from(journal.restore(native.context, 1));
+    assert.equal(journal.pendingKind("trigger"), "queued");
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("trigger"), "queued");
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.clearNative();
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "queued",
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "queued");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "native",
+      queueOwned: true,
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "native",
+      queueOwned: false,
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "native",
+      queueOwned: true,
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.clearNative();
+    journal.prepareReload({ isIdle: () => false });
+    t.mock.method(native.context, "hasPendingMessages", () => true);
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "handoff");
+  },
+);
+
+nodeTest("InboundJournal promotes legacy native records on reload", async (t) => {
+  const sessionManager = SessionManager.inMemory();
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    sessionManager,
+  });
+  t.after(native.dispose);
+  const sessionId = sessionManager.getSessionId();
+  const lifecycle = { generation: 1, currentSessionId: sessionId, live: () => native.context };
+  const journal = new InboundJournal(native.pi, lifecycle);
+  const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
+  const entry = (id: string) => ({
+    from,
+    message: { id, timestamp: 1, content: { text: id } },
+    bodyText: id,
+    stage: "native" as const,
+    receivedAt: 1,
+  });
+  const seed = (id: string) => {
+    sessionManager.appendCustomEntry("intercom_delivery", { sessionId, entry: entry(id) });
+  };
+  seed("legacy-entry");
+  seed("legacy-checkpoint");
+  sessionManager.appendCustomEntry("intercom_delivery", {
+    sessionId,
+    messageId: "legacy-checkpoint",
+    stage: "native",
+  });
+  for (const id of ["legacy-entry", "legacy-checkpoint"]) {
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind(id), "queue-owned");
+  }
 });
 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
@@ -87,7 +239,7 @@ nodeTest("Intercom replays one durable body per checkpoint and visible message",
   }
   assert.ok(typeof visible.content === "string");
   assert.match(visible.content, /To publish a correlated reply, use publish_reply/);
-  assert.match(captureParentEvidence(sessionManager).peers[0] ?? "", /attached text/);
+  assert.match(prepareParentEvidence(sessionManager)().peers[0] ?? "", /attached text/);
   sessionManager.appendCustomMessageEntry("intercom_message", "old header\n\nold", true, {
     from,
     message: { id: "old", timestamp: 2, content: { text: "old" } },

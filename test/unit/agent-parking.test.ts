@@ -15,7 +15,7 @@ import { generation, handoffToken, recordWakeFailure } from "../../src/agent/gen
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { awaitParkRestore, Parking } from "../../src/agent/parking.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { pendingCwdMove, readRunState } from "../../src/agent/run-state.ts";
+import { pendingActorReset, readRunState } from "../../src/agent/run-state.ts";
 import {
   actor,
   ensureActor,
@@ -98,6 +98,26 @@ function parkedFixture(
   }
   return { authority, state, token };
 }
+
+nodeTest("pruning retires a stale parking marker with no working files", (t) => {
+  const { base, launch, runDir } = fixture(t);
+  const token = "stale-marker";
+  write(path.join(runDir, "actor.lock", "process.json"), {
+    pid: 1234,
+    token,
+    identity: "unverified",
+  });
+  write(path.join(runDir, `exit-${token}.json`), {
+    pid: 1234,
+    code: 0,
+    signal: null,
+    at: Date.now(),
+  });
+  const marker = path.join(runDir, "actor.lock", "parking.json");
+  write(marker, {});
+  assert.equal(pruneParkingSnapshots(base, launch, { apply: true }), 0);
+  assert.equal(fs.existsSync(marker), false);
+});
 
 nodeTest(
   "pruning withdraws parked authority first and reopens the unchanged native journal",
@@ -631,8 +651,8 @@ nodeTest(
         cwd: launch.cwd,
       }) + "\n",
     );
-    assert.equal(pendingCwdMove(base, move), true);
-    assert.equal(pendingCwdMove(base, retry), true);
+    assert.equal(pendingActorReset(base, move), true);
+    assert.equal(pendingActorReset(base, retry), true);
     await assert.rejects(wakeActor(base, retry), /No parked working state/);
     const parking = new Parking(base, retry, "retry", sdk);
     assert.equal(parking.open().getCwd(), agentDir);

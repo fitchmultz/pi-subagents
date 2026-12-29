@@ -57,6 +57,7 @@ declare module "@earendil-works/pi-roam/v1" {
   export function str(options?: { min?: number; pattern?: string }): Schema<string>;
   export function oneOf<const V extends string[]>(...values: V): Schema<V[number]>;
   export function checkValue(shape: Schema, value: unknown): string | undefined;
+  export function described<S>(schema: S, text: string): S;
   export function plugin<const P extends string>(
     name: P,
   ): {
@@ -106,7 +107,7 @@ declare module "@earendil-works/pi-roam/v1/harness" {
     drawn: { kind: string; data: Json },
   ): {
     readonly type: "input";
-    readonly content: Exclude<SubmissionDraft["content"], string>;
+    readonly content: Exclude<Extract<SubmissionDraft, { type: "input" }>["content"], string>;
     readonly entry: { readonly kind: string; readonly data?: Json };
     readonly onAbort?: "keep";
   };
@@ -134,6 +135,8 @@ declare module "@earendil-works/pi-roam/v1/worker" {
   export const hook: Worker["hook"];
   export const hookTask: Worker["hookTask"];
   export const LiveDoc: Worker["LiveDoc"];
+  export const InboxDoc: Worker["InboxDoc"];
+  export const AgentDoc: Worker["AgentDoc"];
   export const UsageDoc: Worker["UsageDoc"];
   export const AssistantEntry: Worker["AssistantEntry"];
   export const ToolResultEntry: Worker["ToolResultEntry"];

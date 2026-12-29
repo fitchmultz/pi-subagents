@@ -2,6 +2,7 @@ import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { errorMessage, type UnknownRecord } from "../../shared/unknown.ts";
 import {
+  LAST_MESSAGE_TIMEOUT_ERROR,
   isNativeReadQuery,
   isNativeReadResult,
   isLastMessageResult,
@@ -105,7 +106,7 @@ export class LastMessageRequests {
         requestId,
         { resolve, reject },
         this.timeoutMs,
-        () => new Error("Last-message read timeout"),
+        () => new Error(LAST_MESSAGE_TIMEOUT_ERROR),
       );
       try {
         writeMessage(socket, { type: "last_request", requestId, to, query });

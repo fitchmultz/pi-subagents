@@ -14,6 +14,7 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { sessionListFrames, MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
@@ -21,6 +22,7 @@ import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomConnection } from "../../src/pi-intercom/connection.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
+import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import intercom from "../../src/pi-intercom/index.ts";
@@ -375,6 +377,162 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       assert.equal(sessions.has("ttl-child-empty"), false);
       assert.equal(sessions.has("ttl-child-fenced"), false);
       assert.equal(sessions.has("ttl-child-mail"), true);
+    },
+  );
+
+  nodeIt("backfills orphan deadlines for imported parked children without a live main", (t) => {
+    const clock = 1_000_000;
+    t.mock.method(Date, "now", () => clock);
+    const sessions = new Map<string, ParkablePeer>();
+    const parking = new ParkedSessions(sessions, () => null);
+    const info = (id: string, parentSessionId?: string, root = "backfill-root"): SessionInfo => ({
+      id,
+      cwd: REPO_ROOT,
+      model: "fixture",
+      lastSeen: clock,
+      rootSessionId: root,
+      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    });
+    const makePeer = (
+      id: string,
+      parentSessionId?: string,
+      parked?: ParkablePeer["parked"],
+      root?: string,
+    ): ParkablePeer => ({
+      socket: undefined,
+      info: info(id, parentSessionId, root),
+      lastMessages: true,
+      receiptReads: true,
+      parking: true,
+      wakeResults: true,
+      wakeNotices: true,
+      ...(parked === undefined ? {} : { parked }),
+    });
+    const main = makePeer("backfill-main", undefined, undefined, "with-main-root");
+    const orphan = makePeer("backfill-orphan", "backfill-root", {
+      kind: "parked",
+      retained: [],
+      wake: { kind: "idle" },
+    });
+    const kept = makePeer("backfill-kept", "backfill-root", {
+      kind: "parked",
+      retained: [],
+      wake: { kind: "idle" },
+      orphanedAt: clock + 5_000,
+    });
+    const withMain = makePeer(
+      "backfill-with-main",
+      "with-main-root",
+      { kind: "parked", retained: [], wake: { kind: "idle" } },
+      "with-main-root",
+    );
+    const parkedMain = makePeer(
+      "backfill-parked-main",
+      undefined,
+      { kind: "parked", retained: [], wake: { kind: "idle" } },
+      "parked-main-root",
+    );
+    const mail = makePeer("backfill-mail", "backfill-root", {
+      kind: "parked",
+      retained: [
+        {
+          from: main.info,
+          sender: undefined,
+          message: { id: "mail-1", timestamp: clock, content: { text: "kept" } },
+        },
+      ],
+      wake: { kind: "idle" },
+    });
+    for (const peer of [main, orphan, kept, withMain, mail, parkedMain]) {
+      sessions.set(peer.info.id, peer);
+    }
+    parking.backfillOrphans(clock);
+    assert.equal(orphan.parked?.kind === "parked" ? orphan.parked.orphanedAt : undefined, clock);
+    assert.equal(
+      kept.parked?.kind === "parked" ? kept.parked.orphanedAt : undefined,
+      clock + 5_000,
+    );
+    assert.equal(
+      withMain.parked?.kind === "parked" ? withMain.parked.orphanedAt : undefined,
+      undefined,
+    );
+    assert.equal(mail.parked?.kind === "parked" ? mail.parked.orphanedAt : undefined, undefined);
+    assert.equal(
+      parkedMain.parked?.kind === "parked" ? parkedMain.parked.orphanedAt : undefined,
+      undefined,
+    );
+    assert.equal(parking.nextOrphanExpiryAt(), clock + 10 * 60_000);
+    assert.deepEqual(
+      parking
+        .evictExpiredOrphans(clock + 10 * 60_000)
+        .map((peer) => peer.info.id)
+        .sort(),
+      ["backfill-orphan"],
+    );
+    assert.deepEqual(
+      parking
+        .evictExpiredOrphans(clock + 10 * 60_000 + 5_000)
+        .map((peer) => peer.info.id)
+        .sort(),
+      ["backfill-kept", "backfill-orphan"],
+    );
+  });
+
+  nodeIt(
+    "broker device leads reload intercom config on demand",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "device-leads-");
+      const bin = path.join(root, "bin");
+      fs.mkdirSync(bin);
+      const ref = "a".repeat(64);
+      const response = JSON.stringify({
+        version: 1,
+        now: Date.now(),
+        sessions: [
+          {
+            id: "remote-peer",
+            name: "remote",
+            cwd: ".",
+            model: "pi",
+            leadSignals: { refs: [ref], dependencies: [] },
+          },
+        ],
+      });
+      fs.writeFileSync(
+        path.join(bin, "ssh"),
+        `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(`${response}\n`)});\n`,
+        { mode: 0o755 },
+      );
+      const previousPath = process.env.PATH;
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ""}`;
+      process.env.PI_CODING_AGENT_DIR = root;
+      t.after(() => {
+        if (previousPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = previousPath;
+        }
+        if (previousAgentDir === undefined) {
+          delete process.env.PI_CODING_AGENT_DIR;
+        } else {
+          process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        }
+      });
+      const configPath = path.join(root, "intercom", "config.json");
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: ["far"] }));
+      const deviceLeads = new DeviceLeads(new Map());
+      t.after(() => deviceLeads.stop());
+      const local = { refs: [ref], dependencies: [] };
+      await waitFor(
+        () => deviceLeads.matches(local, ["far"]).length > 0,
+        "remote device lead loaded",
+      );
+      assert.equal(deviceLeads.matches(local, ["far"])[0]?.id, "remote-peer@far");
+      fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: [] }));
+      assert.deepEqual(deviceLeads.matches(local, ["far"]), []);
     },
   );
 
@@ -842,7 +1000,6 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
             return [];
           },
           reconcileConsumed: () => undefined,
-          reload: () => undefined,
           remember: () => undefined,
           reset: () => undefined,
           restore: function* () {
@@ -859,6 +1016,76 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       assert.equal(delivery.flush(), undefined);
       assert.equal(queuedCalls, 0, "empty journal must not allocate/scan queued()");
       assert.equal(liveCalls, 0, "empty journal must not inspect lifecycle.live()");
+    },
+  );
+
+  nodeIt(
+    "InboundDeliveryOwner.sendSteers stops before touching later entries when delivery mode changes",
+    async (t) => {
+      const cwd = makeTempDir(t, "steer-mode-");
+      let piRef: ExtensionAPI | undefined;
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          piRef = pi;
+        },
+      });
+      t.after(() => native.dispose());
+      assert.ok(piRef);
+      const from = {
+        id: "peer",
+        name: "peer",
+        cwd: "/repo",
+        model: "fixture",
+        startedAt: 1,
+        lastSeen: 1,
+        lastIntercomActivity: 1,
+      };
+      const entries = ["first", "second"].map((id, index) => ({
+        from,
+        message: { id, timestamp: index + 1, content: { text: id } },
+        stage: "queued" as const,
+        receivedAt: index + 1,
+      }));
+      let mode: "steer" | "queue" = "steer";
+      const remembered: string[] = [];
+      const delivery = new InboundDeliveryOwner(
+        piRef,
+        {
+          generation: 1,
+          deliveryMode: () => mode,
+          live: () => native.context,
+        },
+        {
+          size: entries.length,
+          freshRuntime: () => undefined,
+          hasQueued: true,
+          markNative: () => undefined,
+          owns: () => true,
+          queued: () => entries,
+          reconcileConsumed: () => undefined,
+          remember: (entry) => {
+            remembered.push(entry.message.id);
+          },
+          reset: () => undefined,
+          restore: function* () {
+            // Empty generator.
+          },
+          unconsumed: () => [],
+        },
+        {
+          syncStatus: () => undefined,
+          reporter: new BackgroundReporter(() => null),
+        },
+      );
+      const send = t.mock.method(piRef, "sendMessage", () => {
+        mode = "queue";
+      });
+      await delivery.flush(1);
+      delivery.reset();
+      assert.equal(send.mock.callCount(), 1);
+      assert.deepEqual(remembered, ["first"]);
     },
   );
 
@@ -896,6 +1123,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
           },
           connection: {
             active: null,
+            cancelWakes: () => undefined,
             clearTimers: () => undefined,
             refreshGitContext: () => undefined,
             setWorkingOn: () => undefined,
@@ -916,6 +1144,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
           },
           journal: {
             size: 0,
+            prepareReload: () => undefined,
             clearNative: () => {
               clearNativeCalls += 1;
             },
@@ -1294,12 +1523,18 @@ rl.on("line", (line) => {
 
       // Read-only MCP tool call must skip extra thread/read once a title is already known.
       const readsBeforeTool = readCount();
-      await hub.executeToolDirect({
-        harness: "codex",
-        tool: "intercom",
-        args: { action: "status" },
-        context: { threadId, cwd: REPO_ROOT, codexHome },
-      });
+      const toolReply = await readLineFromSocket(
+        controlSocket,
+        JSON.stringify({
+          type: "tool",
+          harness: "codex",
+          tool: "intercom",
+          args: { action: "status" },
+          context: { threadId, cwd: REPO_ROOT, codexHome },
+        }),
+        5000,
+      );
+      assert.match(toolReply.line ?? "", /Intercom Status/);
       await delay(50);
       assert.equal(
         readCount(),

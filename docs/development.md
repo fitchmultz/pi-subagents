@@ -1,6 +1,6 @@
 # Development
 
-Node.js requirements and scripts live in `package.json`. `npm run check:quality` verifies compiler options, source coverage, formatter ownership, test isolation and directive authorization. See the [adoption evidence and quality exceptions](https://github.com/fitchmultz/pi-subagents/blob/main/docs/quality-exceptions.md).
+Node.js 26.13.1+ is the supported runtime; Node.js 24 is unguaranteed and best-effort only. Node.js requirements and scripts live in `package.json`. `npm run check:quality` verifies compiler options, source coverage, formatter ownership, test isolation and directive authorization. See the [adoption evidence and quality exceptions](https://github.com/fitchmultz/pi-subagents/blob/main/docs/quality-exceptions.md).
 
 The supported `./intercom-client` and `./durable` exports expose `development` types conditions pointing at `./src/intercom-client.ts` and `./src/durable/index.ts` so cold lint and typechecks run without a prior build. `npm run smoke:package` checks both `./intercom-client` consumer fixtures against the emitted default `.d.ts` export with library checking enabled, then runs the external client against an isolated broker.
 
@@ -32,7 +32,7 @@ Use these checks together to cover the matrix:
 - `npm run test:unit`: runs the unit suite against the lockfile's official Pi packages, including coding-agent compatibility and Durable/Roam engine contract tests.
 - `npm run test:fork`: runs the unit suite against the installed Fitch Pi build (`pi --build-info`, or `--fork-dir <path>` / `PI_FORK_DIR`) without mutating `node_modules`.
 - `npm run smoke:package`: packs and installs the package without development dependencies, verifies the manifest and `./intercom-client` declarations, checks host SDK identity, and executes a native child session with an isolated broker.
-- `node scripts/verify-6cell-matrix.mjs` (once merged from the 6-cell harness): runs end-to-end verification across all six real host and companion cells against a checkout or packed tarball (`--cells 1,2,3,4,5,6`, `--target <path>`, `--pack`, `--hosts-dir <path>`, `--fork-dir <path>`, `--json`, and `--keep-temp`).
+- `node scripts/verify-6cell-matrix.mjs`: runs end-to-end verification across all six real host and companion cells against a checkout or packed tarball (`--cells 1,2,3,4,5,6`, `--target <path>`, `--pack`, `--hosts-dir <path>`, `--fork-dir <path>`, `--json`, and `--keep-temp`).
 
 ## Replay Overseer reviews
 

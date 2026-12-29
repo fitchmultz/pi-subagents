@@ -206,6 +206,48 @@ nodeTest(
   },
 );
 
+nodeTest("a declared chord plugin manifest may bump only its top-level version", () => {
+  const { bump, routes, check } = evidence();
+  const packageAt = (version: string) => ({ version, chord: { plugins: ["roam"] } });
+  routes[`contents/package.json?ref=${plan.releaseSource}`] = packageAt("1.0.0");
+  routes[`contents/package.json?ref=${plan.sourceRef}`] = packageAt("1.0.1");
+  const plugin = (version: string, extra: Record<string, unknown> = {}) => ({
+    name: "fitchmultz.subagents",
+    version,
+    title: "Pi Subagents",
+    ...extra,
+  });
+  const setPlugin = (before: unknown, after: unknown) => {
+    routes[`contents/roam/plugin.json?ref=${plan.releaseSource}`] = before;
+    routes[`contents/roam/plugin.json?ref=${plan.sourceRef}`] = after;
+  };
+  const untouched = evidence();
+  untouched.routes[`contents/package.json?ref=${plan.releaseSource}`] = packageAt("1.0.0");
+  untouched.routes[`contents/package.json?ref=${plan.sourceRef}`] = packageAt("1.0.1");
+  assert.equal(
+    untouched.check().covered,
+    true,
+    "an unmodified declared plugin manifest is not validated",
+  );
+
+  bump.files.push({ filename: "roam/plugin.json", status: "modified" });
+  setPlugin(plugin("1.0.0"), plugin("1.0.1"));
+  const declared = check();
+  assert.equal(declared.covered, true, declared.reason);
+
+  setPlugin(plugin("1.0.0"), plugin("1.0.1", { icon: "smart_toy" }));
+  assert.equal(check().covered, false, "plugin fields beyond version must fail");
+  setPlugin(plugin("1.0.0"), plugin("9.9.9"));
+  assert.equal(check().covered, false, "plugin version must match the package bump");
+  setPlugin(plugin("1.0.0"), plugin("1.0.1", { nested: { version: "1.0.0" } }));
+  routes[`contents/roam/plugin.json?ref=${plan.releaseSource}`] = plugin("1.0.0");
+  assert.equal(check().covered, false, "nested plugin fields must fail");
+  setPlugin(plugin("1.0.0"), plugin("1.0.1"));
+  routes[`contents/package.json?ref=${plan.releaseSource}`] = { version: "1.0.0" };
+  routes[`contents/package.json?ref=${plan.sourceRef}`] = { version: "1.0.1" };
+  assert.equal(check().covered, false, "undeclared plugin.json must fail");
+});
+
 nodeTest("only the merged PR and its successful compatibility run count", () => {
   const pr = evidence();
   pr.pull.merge_commit_sha = plan.forkRef;

@@ -22,7 +22,7 @@ const {
 });
 if (help === true) {
   console.log(
-    "Usage: node .github/scripts/ci-host.mjs official|fork VERSION|FORK_PACKAGE AUTOMATION SOURCE --phase base|integration|sanity [--shard i/N]\nSet PI_COMPAT_TARBALL or PI_RELEASE_CANDIDATE; base and integration require a prepared PI_EDITOR_RECEIPT_TEST_ROOT.",
+    "Usage: node .github/scripts/ci-host.mjs official|fork VERSION|FORK_PACKAGE AUTOMATION SOURCE --phase base|integration|sanity [--shard i/N]\nSet PI_COMPAT_TARBALL or PI_RELEASE_CANDIDATE; base and integration require a prepared PI_EDITOR_RECEIPT_TEST_ROOT.\nFork runs expect PI_FORK_REF to match the fork artifact receipt ref when set; when unset the expected ref comes from receipt.json.",
   );
   process.exit(0);
 }
@@ -67,14 +67,17 @@ try {
   const development = join(root, "development");
   stageSource(resolve(sourceArg), development);
   run("npm", ["ci", "--ignore-scripts"], { cwd: development, env });
-  const host = await prepareHost(
-    join(root, "host"),
-    flavor,
-    flavor === "fork" ? resolve(target) : target,
-    env,
-  );
+  const forkTarget = flavor === "fork" ? resolve(target) : target;
+  const host = await prepareHost(join(root, "host"), flavor, forkTarget, env);
   if (flavor === "fork") {
-    assert.equal(host.provenance.ref, process.env.PI_FORK_REF);
+    /** @type {unknown} */
+    const receipt = JSON.parse(readFileSync(join(forkTarget, "receipt.json"), "utf8"));
+    assert.ok(isRecord(receipt) && typeof receipt.ref === "string");
+    const expectedRef =
+      process.env.PI_FORK_REF === undefined || process.env.PI_FORK_REF === ""
+        ? receipt.ref
+        : process.env.PI_FORK_REF;
+    assert.equal(host.provenance.ref, expectedRef);
   }
   let tarball = process.env.PI_COMPAT_TARBALL;
   if (process.env.PI_RELEASE_CANDIDATE !== undefined) {

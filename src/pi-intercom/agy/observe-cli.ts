@@ -181,6 +181,15 @@ function resolveFlagConversation(conversationId: string): ResolvedObserverTarget
   if (!isValidConversationId(conversationId)) {
     throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
   }
+  for (const status of listAllHarnessSubagentsStatuses()) {
+    if (status.conversationId !== conversationId) {
+      continue;
+    }
+    const owner = expectedOwnerForStatus(status);
+    if (owner !== undefined) {
+      return { owner, conversationId, source: "flag" };
+    }
+  }
   return { conversationId, source: "flag" };
 }
 
@@ -208,10 +217,17 @@ export function resolveAgyObserverTarget(
   if (args.conversationId !== undefined) {
     return resolveFlagConversation(args.conversationId);
   }
-  const fromPane = resolvePaneTarget(
-    args.paneId ?? (options.env ?? process.env).TMUX_PANE,
-    options.home ?? homedir(),
-  );
+  const home = options.home ?? homedir();
+  if (args.paneId !== undefined) {
+    const fromPane = resolvePaneTarget(args.paneId, home);
+    if (fromPane === undefined) {
+      throw new Error(
+        `Could not resolve a conversation for pane ${args.paneId}. Check the PocketMux pane mapping or pass --owner/--conversation.`,
+      );
+    }
+    return fromPane;
+  }
+  const fromPane = resolvePaneTarget((options.env ?? process.env).TMUX_PANE, home);
   if (fromPane !== undefined) {
     return fromPane;
   }
@@ -430,6 +446,9 @@ function usageText(): string {
     "Usage: observe-cli [--owner <peer-id> | --conversation <id> | --pane <%id>] [--wait-on-empty] [run-id]",
     "",
     "Read-only live split workbench for Pi subagents dispatched by Antigravity (agy), Claude Code, or Codex sessions.",
+    "--owner <peer-id> selects an external owner directly (agy-<conversation>, claude-<session>, or codex-<thread>).",
+    "--conversation <id> without --owner resolves active harness status files first, then falls back to agy.",
+    "--pane <%id> (or implicit TMUX_PANE) resolves an agy pane from PocketMux; explicit panes must resolve.",
     "Keys: ↑↓/jk select or scroll, ←→ or [] switch agent, Tab switch pane, Shift+Tab/1-3 filter, / or Ctrl+F search,",
     "      i/Ctrl+P details, z zoom/split, a next attention, Ctrl+T thinking, Enter/Ctrl+O expand, End live, Esc back/close, q/Ctrl+C quit.",
   ].join("\n");

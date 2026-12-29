@@ -64,12 +64,12 @@ const GH_MERGE_VALUE_FLAGS = new Set([
   "--author-email",
 ]);
 
-const CLI_GATED_SUBCOMMANDS = new Map<string, string>([
-  ["npm", "publish"],
-  ["pnpm", "publish"],
-  ["yarn", "publish"],
-  ["wrangler", "deploy"],
-  ["chezmoi", "apply"],
+const CLI_GATED_SUBCOMMANDS = new Map<string, readonly (readonly string[])[]>([
+  ["npm", [["publish"]]],
+  ["pnpm", [["publish"]]],
+  ["yarn", [["publish"], ["npm", "publish"]]],
+  ["wrangler", [["deploy"], ["pages", "deploy"], ["versions", "deploy"]]],
+  ["chezmoi", [["apply"]]],
 ]);
 
 const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
@@ -214,23 +214,55 @@ function nextSubcommand(
 }
 
 /**
- * Linear-time subcommand matcher: accepts `target` when every preceding token is an option
- * (or a single non-flag value of the immediately preceding flag), rejecting earlier positional verbs.
+ * Linear-time subcommand matcher: accepts a gated subcommand path when every preceding token
+ * is an option (or a single non-flag value of the immediately preceding flag), rejecting
+ * earlier positional verbs.
  */
-function hasGatedSubcommand(tokens: readonly string[], target: string): boolean {
+function hasGatedSubcommand(
+  tokens: readonly string[],
+  subcommandPaths: readonly (readonly string[])[],
+): boolean {
+  const positional: string[] = [];
   let i = 1;
   while (i < tokens.length) {
     const token = tokens[i];
-    if (token === target) {
-      return true;
-    }
-    if (token === undefined || !token.startsWith("-")) {
+    if (token === undefined) {
       return false;
     }
-    const next = tokens[i + 1];
-    const takesValue =
-      !token.includes("=") && next !== undefined && !next.startsWith("-") && next !== target;
-    i += takesValue ? 2 : 1;
+    if (token === "--") {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      const next = tokens[i + 1];
+      const takesValue =
+        !token.includes("=") &&
+        next !== undefined &&
+        !next.startsWith("-") &&
+        !subcommandPaths.some((route) => route[0] === next);
+      i += takesValue ? 2 : 1;
+      continue;
+    }
+    positional.push(token);
+    if (
+      subcommandPaths.some(
+        (route) =>
+          route.length === positional.length &&
+          route.every((part, index) => part === positional[index]),
+      )
+    ) {
+      return true;
+    }
+    if (
+      !subcommandPaths.some(
+        (route) =>
+          positional.length < route.length &&
+          positional.every((part, index) => part === route[index]),
+      )
+    ) {
+      return false;
+    }
+    i += 1;
   }
   return false;
 }
@@ -377,8 +409,8 @@ function matchHighImpactCommand(cmd: string, cmdTokens: readonly string[]): bool
   if (cmd === "gh" || cmd.startsWith("gh-")) {
     return isHighImpactGh(cmdTokens);
   }
-  const gatedSub = CLI_GATED_SUBCOMMANDS.get(cmd);
-  return gatedSub !== undefined && hasGatedSubcommand(cmdTokens, gatedSub);
+  const gatedPaths = CLI_GATED_SUBCOMMANDS.get(cmd);
+  return gatedPaths !== undefined && hasGatedSubcommand(cmdTokens, gatedPaths);
 }
 
 function matchProtectionBypassCommand(cmd: string, cmdTokens: readonly string[]): boolean {
@@ -545,7 +577,7 @@ const SHELL_RESERVED_WORDS = new Set([
   "]]",
 ]);
 
-const SIMPLE_ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+const SIMPLE_ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
 const PLAIN_SAFE_WORD_CHAR = /^[A-Za-z0-9_./:@%+=,*?-]$/u;
 const SIMPLE_SEPARATORS = new Set([" ", "\t", ";", "&", "|", ">"]);
 const UNSAFE_DOUBLE_QUOTE_CHARS = /[$`\\\n\r\0]/u;
@@ -554,6 +586,17 @@ const UNSAFE_SINGLE_QUOTE_CHARS = /[\n\r\0]/u;
 interface SimpleToken {
   readonly value: string;
   readonly envAssignment: boolean;
+}
+
+interface SimpleParseState {
+  hasFileOutput: boolean;
+  hasEnvAssignment: boolean;
+}
+
+interface SimpleParse {
+  readonly commands: readonly (readonly string[])[];
+  readonly hasFileOutput: boolean;
+  readonly hasEnvAssignment: boolean;
 }
 
 function isDigitChar(ch: string | undefined): boolean {
@@ -620,29 +663,44 @@ function readSimpleWord(
 }
 
 function isSimpleOutputRedirectStart(source: string, index: number): boolean {
-  const ch = source[index];
-  return ch === ">" || (isDigitChar(ch) && source[index + 1] === ">");
+  let i = index;
+  while (isDigitChar(source[i])) {
+    i += 1;
+  }
+  return source[i] === ">";
 }
 
-function consumeSimpleOutputRedirect(source: string, start: number): number | undefined {
-  let i = isDigitChar(source[start]) ? start + 1 : start;
+function consumeSimpleOutputRedirect(
+  source: string,
+  start: number,
+  state: SimpleParseState,
+): number | undefined {
+  let i = start;
+  while (isDigitChar(source[i])) {
+    i += 1;
+  }
   if (source[i] !== ">") {
     return undefined;
   }
   i += 1;
   if (source[i] === "&") {
-    return isDigitChar(source[i + 1]) && isSimpleSeparator(source[i + 2]) ? i + 2 : undefined;
+    return (isDigitChar(source[i + 1]) || source[i + 1] === "-") && isSimpleSeparator(source[i + 2])
+      ? i + 2
+      : undefined;
   }
   if (source[i] === ">") {
     i += 1;
   }
-  while (source[i] === " " || source[i] === "\t") {
-    i += 1;
+  const target = readSimpleWord(source, skipHorizontalSpace(source, i));
+  if (target === undefined) {
+    return undefined;
   }
-  return readSimpleWord(source, i)?.next;
+  state.hasFileOutput = true;
+  return target.next;
 }
 
-function isSafeCommandHead(rawCmd: string | undefined): rawCmd is string {
+function isSafeSimpleCommand(tokens: readonly string[]): boolean {
+  const rawCmd = tokens[0];
   if (
     rawCmd === undefined ||
     rawCmd === "" ||
@@ -652,13 +710,25 @@ function isSafeCommandHead(rawCmd: string | undefined): rawCmd is string {
     return false;
   }
   const cmd = path.posix.basename(rawCmd);
-  return !SHELL_COMMANDS.has(cmd) && cmd !== "eval" && !isCommandWrapper(cmd);
+  // Both gates parse wrappers and high-impact commands, including all protection overrides.
+  return (
+    !SHELL_COMMANDS.has(cmd) &&
+    cmd !== "eval" &&
+    !isCommandWrapper(tokens) &&
+    !matchHighImpactCommand(cmd, tokens)
+  );
 }
 
-function finalizeSimpleSegment(tokens: readonly SimpleToken[]): readonly string[] | undefined {
+function finalizeSimpleSegment(
+  tokens: readonly SimpleToken[],
+  state: SimpleParseState,
+): readonly string[] | undefined {
   let start = 0;
   while (start < tokens.length && tokens[start]?.envAssignment === true) {
     start += 1;
+  }
+  if (start > 0) {
+    state.hasEnvAssignment = true;
   }
   const cmdTokens = tokens.slice(start).map((token) => token.value);
   return cmdTokens.length > 0 ? cmdTokens : undefined;
@@ -698,9 +768,10 @@ function consumeSimpleSegmentItem(
   command: string,
   index: number,
   current: SimpleToken[],
+  state: SimpleParseState,
 ): number | undefined {
-  if (current.length > 0 && isSimpleOutputRedirectStart(command, index)) {
-    return consumeSimpleOutputRedirect(command, index);
+  if (isSimpleOutputRedirectStart(command, index)) {
+    return consumeSimpleOutputRedirect(command, index, state);
   }
   const parsed = readSimpleWord(command, index);
   if (parsed === undefined) {
@@ -713,6 +784,7 @@ function consumeSimpleSegmentItem(
 function readSimpleSegment(
   command: string,
   start: number,
+  state: SimpleParseState,
 ):
   | {
       readonly tokens: readonly string[];
@@ -725,31 +797,34 @@ function readSimpleSegment(
   while (i < command.length) {
     const sep = consumeSimpleSeparator(command, i);
     if (sep !== undefined) {
-      const tokens = finalizeSimpleSegment(current);
+      const tokens = finalizeSimpleSegment(current, state);
       return tokens === undefined
         ? undefined
         : { tokens, next: sep.next, expectNext: sep.expectNext };
     }
-    const next = consumeSimpleSegmentItem(command, i, current);
+    const next = consumeSimpleSegmentItem(command, i, current, state);
     if (next === undefined) {
       return undefined;
     }
     i = skipHorizontalSpace(command, next);
   }
-  const tokens = finalizeSimpleSegment(current);
+  const tokens = finalizeSimpleSegment(current, state);
   return tokens === undefined ? undefined : { tokens, next: i, expectNext: false };
 }
 
 /**
  * Literal single-line commands and pipelines (`&&`, `||`, `|`, `;`) without
- * expansions, subshells, escapes or heredocs. Callers must check command heads.
+ * expansions, subshells, escapes or heredocs. Reports file-output redirects
+ * and leading env assignments separately from fd duplications. Callers must
+ * check command heads.
  */
-export function parseSimpleCommands(command: string): readonly (readonly string[])[] | undefined {
+export function parseSimpleCommands(command: string): SimpleParse | undefined {
   const segments: (readonly string[])[] = [];
+  const state: SimpleParseState = { hasFileOutput: false, hasEnvAssignment: false };
   let i = skipHorizontalSpace(command, 0);
   let expectNext = false;
   while (i < command.length) {
-    const segment = readSimpleSegment(command, i);
+    const segment = readSimpleSegment(command, i, state);
     if (segment === undefined) {
       return undefined;
     }
@@ -757,25 +832,21 @@ export function parseSimpleCommands(command: string): readonly (readonly string[
     expectNext = segment.expectNext;
     i = skipHorizontalSpace(command, segment.next);
   }
-  return !expectNext && segments.length > 0 ? segments : undefined;
+  return !expectNext && segments.length > 0
+    ? {
+        commands: segments,
+        hasFileOutput: state.hasFileOutput,
+        hasEnvAssignment: state.hasEnvAssignment,
+      }
+    : undefined;
 }
 
-function canFastPathSafe(command: string, matcher: CommandMatcher): boolean {
-  const commands = parseSimpleCommands(command);
-  if (commands === undefined) {
-    return false;
-  }
-  for (const cmdTokens of commands) {
-    const rawCmd = cmdTokens[0];
-    if (!isSafeCommandHead(rawCmd) || matcher(path.posix.basename(rawCmd), cmdTokens)) {
-      return false;
-    }
-  }
-  return true;
+function canFastPathSafe(command: string): boolean {
+  return parseSimpleCommands(command)?.commands.every(isSafeSimpleCommand) === true;
 }
 
 export async function isHighImpactBash(command: string): Promise<boolean> {
-  if (command.trim() === "" || canFastPathSafe(command, matchHighImpactCommand)) {
+  if (command.trim() === "" || canFastPathSafe(command)) {
     return false;
   }
   return await scanBash(await loadShSyntax(), command, {
@@ -791,7 +862,7 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
  * cannot be parsed as Bash.
  */
 export async function hasProtectionBypassFlag(command: string): Promise<boolean> {
-  if (command.trim() === "" || canFastPathSafe(command, matchProtectionBypassCommand)) {
+  if (command.trim() === "" || canFastPathSafe(command)) {
     return false;
   }
   return await scanBash(await loadShSyntax(), command, {

@@ -753,6 +753,10 @@ nodeTest(
       "NOTE: " + "x".repeat(100000),
       "RECEIPT",
       "NOWAKE: later",
+      "FYI: see https://example.com/status?view=1",
+      "NOTE: optional foo?.bar",
+      "**FYI:** bold decorated",
+      "- **NOTE:** list decorated",
     ];
     const ids = [];
     for (const message of messages) {
@@ -778,7 +782,7 @@ nodeTest(
     assert.equal(f.requests.length, 0);
     assert.equal(
       records((await f.api(0).api("inbox")).body.messages).length,
-      7,
+      11,
       "suppression preserves every unacknowledged payload",
     );
     const explicit = await f.peer.send(f.remoteId(0), {

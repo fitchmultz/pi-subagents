@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
+import { resolveIntercomPresenceName } from "../../src/pi-intercom/identity.ts";
 
 function configFile(t: TestContext, content: Readonly<Record<string, unknown>>): string {
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -71,4 +73,88 @@ nodeTest("device aliases load, and a name that ssh would read as an option is re
     assert.equal(config.device, undefined);
     assert.deepEqual(config.otherDevices, []);
   }
+});
+
+nodeTest("config status and presence labels sanitize protocol controls", (t) => {
+  const file = configFile(t, {
+    status: "\u0007thinking\twith\ncontrols\u009c",
+  });
+  assert.equal(loadConfig().status, "thinking with controls");
+  writeFileSync(file, JSON.stringify({ status: "\u0000\u001b\u009c" }));
+  assert.equal(loadConfig().status, undefined);
+
+  const resolve = (sessionName: string | undefined, sessionId = "session-1234567890abcdef") =>
+    resolveIntercomPresenceName(sessionName, sessionId);
+  assert.equal(resolve("bad\nname\u0007"), "bad name");
+  assert.equal(resolve("\u0007"), "subagent-chat-12345678");
+});
+
+nodeTest("loadConfig reads the explicitly bound profile instead of ambient env", (t) => {
+  configFile(t, { status: "ambient" });
+  const profile = mkdtempSync(path.join(tmpdir(), "pi-intercom-profile-"));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  mkdirSync(path.join(profile, "intercom"), { recursive: true });
+  writeFileSync(path.join(profile, "intercom", "config.json"), JSON.stringify({ status: "bound" }));
+  assert.equal(loadConfig(() => undefined, profile).status, "bound");
+  assert.equal(loadConfig().status, "ambient");
+});
+
+nodeTest("remote devices guard local selectors and name missing config keys", async () => {
+  const valid = new RemoteDevices(
+    { device: "desk", otherDevices: ["laptop"] },
+    false,
+    () => "/profile/intercom/config.json",
+  );
+  assert.deepEqual(await valid.list("desk"), {
+    refusal: "\"desk\" is this device. Omit 'device' to list its sessions.",
+  });
+  assert.deepEqual(valid.destination("worker@desk"), {
+    kind: "local",
+    name: "worker",
+    suffix: "@desk",
+  });
+  assert.deepEqual(valid.destination("worker@laptop"), {
+    kind: "remote",
+    device: "laptop",
+    name: "worker",
+  });
+  assert.equal(valid.destination("worker@unknown"), undefined);
+
+  const missing = new RemoteDevices(
+    { device: undefined, otherDevices: ["laptop"] },
+    false,
+    () => "/profile/intercom/config.json",
+  );
+  assert.throws(
+    () => missing.address("worker@laptop"),
+    /Set "device" \(this device's SSH alias\) in \/profile\/intercom\/config\.json\./u,
+  );
+  const noPeers = new RemoteDevices(
+    { device: "desk", otherDevices: [] },
+    false,
+    () => "/profile/intercom/config.json",
+  );
+  assert.deepEqual(await noPeers.list("desk"), {
+    refusal: "\"desk\" is this device. Omit 'device' to list its sessions.",
+  });
+  assert.deepEqual(await noPeers.list("all"), {
+    refusal:
+      'No devices are configured. Set "otherDevices" (the SSH aliases of your other devices) in /profile/intercom/config.json.',
+  });
+  const child = new RemoteDevices(
+    { device: "desk", otherDevices: ["laptop"] },
+    true,
+    () => "/profile/intercom/config.json",
+  );
+  assert.deepEqual(await child.list("laptop"), {
+    refusal: "Only a main session reaches other devices. Ask your main to do it.",
+  });
+  const unconfiguredChild = new RemoteDevices(
+    { device: undefined, otherDevices: [] },
+    true,
+    () => "/profile/intercom/config.json",
+  );
+  assert.deepEqual(await unconfiguredChild.list("laptop"), {
+    refusal: "Only a main session reaches other devices. Ask your main to do it.",
+  });
 });

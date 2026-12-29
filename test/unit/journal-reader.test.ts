@@ -12,7 +12,7 @@ import { JournalFrames, readJsonProjection, scanJournal } from "../../src/shared
 import { JsonProjection } from "../../src/shared/json-projection.ts";
 import { NativeJournal } from "../../src/shared/native-journal.ts";
 import { readOutputPage } from "../../src/shared/output-page.ts";
-import { childUsage } from "../../src/agent/usage.ts";
+import { UsageIndex } from "../../src/agent/usage.ts";
 import { usageLaunch as launch } from "../support/agent-launch.ts";
 
 function baseline(file: string): Set<string> {
@@ -219,9 +219,18 @@ nodeTest(
     assert.equal(fs.readFileSync(file, "utf8"), original);
     assert.equal(new NativeJournal(file, "live").records.length, 1);
     fs.appendFileSync(file, '\n{"type":"custom","id":"broken","data":[1,]}\n');
-    assert.throws(() => childUsage(launch(file), new Set()), SyntaxError);
+    assert.throws(() => new UsageIndex().read(launch(file), new Set()), SyntaxError);
   },
 );
+
+function rawBody(
+  file: string,
+  entry: { readonly start: number; readonly end: number },
+): ReturnType<typeof record> {
+  return record(
+    JSON.parse(fs.readFileSync(file).subarray(entry.start, entry.end).toString("utf8")),
+  );
+}
 
 nodeTest(
   "sealed inspection and LF-published native bodies never weaken strict accounting or inherited baselines",
@@ -249,7 +258,7 @@ nodeTest(
       unpublished = new NativeJournal(file, "inspect", true);
     const sealedTerminal = sealed.byId.get("terminal");
     assert.ok(sealedTerminal);
-    assert.equal(firstText(record(sealed.body(sealedTerminal).message).content), text);
+    assert.equal(firstText(record(rawBody(file, sealedTerminal).message).content), text);
     assert.equal(unpublished.byId.has("terminal"), false);
     assert.equal(fs.readFileSync(file, "utf8"), original);
     fs.appendFileSync(file, "\n");
@@ -258,9 +267,9 @@ nodeTest(
     assert.ok(publishedTerminal);
     const message = record(publishedTerminal.value.message);
     assert.deepEqual([message.provider, message.model], ["fixture", "faux"]);
-    assert.equal(firstText(record(published.body(publishedTerminal).message).content), text);
+    assert.equal(firstText(record(rawBody(file, publishedTerminal).message).content), text);
     assert.throws(
-      () => childUsage(launch(file), new Set()),
+      () => new UsageIndex().read(launch(file), new Set()),
       SyntaxError,
       "inspection tolerance cannot weaken required accounting",
     );
@@ -270,10 +279,13 @@ nodeTest(
       SyntaxError,
       "an unpublished entry cannot become an inherited attempt baseline",
     );
-    assert.throws(() => childUsage(launch(file), new Set(), "terminal"), /not LF-published/);
+    assert.throws(
+      () => new UsageIndex().read(launch(file), new Set(), "terminal"),
+      /not LF-published/,
+    );
     fs.appendFileSync(file, "\n");
     assert.deepEqual([...baseline(file)], ["child", "terminal"]);
-    const terminalUsage = childUsage(launch(file), new Set(), "terminal");
+    const terminalUsage = new UsageIndex().read(launch(file), new Set(), "terminal").contributions;
     assert.deepEqual(
       terminalUsage.map((part) => part.usage.input),
       [3],
@@ -421,7 +433,7 @@ nodeTest(
         "-e",
         `
 		import assert from 'node:assert/strict'; import {createHash} from 'node:crypto'; import {createReadStream} from 'node:fs';
-		import {childUsage} from ${JSON.stringify(nativeModule)};
+		import {UsageIndex} from ${JSON.stringify(nativeModule)};
 		import {completionReceipts} from ${JSON.stringify(receiptModule)};
 		import {NativeJournal} from ${JSON.stringify(journalModule)};
 		import {scanJournal} from ${JSON.stringify(framesModule)};
@@ -429,7 +441,7 @@ nodeTest(
 		const ids=[];
 		scanJournal(file, keys=>keys.length===0||keys[0]==='id', ({value})=>ids.push(value.id), {policy:'strict',requireNewline:true});
 		assert.deepEqual(ids,['child','inherited','noise','paid','abandoned','terminal','completion']);
-		const contributions=childUsage(launch,new Set(['child','inherited']),'terminal');
+		const contributions=new UsageIndex().read(launch,new Set(['child','inherited']),'terminal').contributions;
 		const sum=key=>contributions.reduce((total,c)=>total+key(c.usage),0);
 		assert.deepEqual([sum(u=>u.input),sum(u=>u.output),sum(u=>u.cost.total)],[9,15,39]);
 		assert.deepEqual(contributions.map(c=>c.id),['child:paid','child:abandoned','child:terminal']);
@@ -437,7 +449,8 @@ nodeTest(
 		const journal=new NativeJournal(file);
 		const message=journal.byId.get('terminal').value.message;
 		assert.deepEqual([message.provider,message.model],['p','selected']);
-		assert.equal(journal.body(journal.byId.get('terminal')).message.content[0].text,'Final 🦄 answer');
+		const body=await journal.project(journal.byId.get('terminal'),()=>true);
+		assert.equal(body.message.content[0].text,'Final 🦄 answer');
 		assert.equal(completionReceipts({getSessionFile:()=>file,getHeader:()=>undefined,getEntries:()=>[]},'child').get('run'),'completion');
 		const hash=createHash('sha256'); for await(const bytes of createReadStream(file)) hash.update(bytes);
 		assert.equal(hash.digest('hex'),process.argv[2]); console.log('bounded native storage: exact counters/IDs/configuration/body, source unchanged, heap limit 96 MiB');
@@ -468,11 +481,15 @@ nodeTest(
         model: "later",
       }) + "\nnot JSON\n",
     );
-    const predecessor = childUsage(launch(file), new Set(["child", "inherited"]), "terminal");
+    const predecessor = new UsageIndex().read(
+      launch(file),
+      new Set(["child", "inherited"]),
+      "terminal",
+    ).contributions;
     assert.equal(
       predecessor.reduce((total, part) => total + part.usage.input, 0),
       9,
     );
-    assert.throws(() => childUsage(launch(file), new Set()), SyntaxError);
+    assert.throws(() => new UsageIndex().read(launch(file), new Set()), SyntaxError);
   },
 );

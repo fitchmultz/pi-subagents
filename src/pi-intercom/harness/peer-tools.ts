@@ -17,8 +17,9 @@ import {
   validateIntercomArguments,
 } from "../tool-arguments.ts";
 import { failureDetails, type SendProgress } from "../tool-results.ts";
+import { formatLastPage, withReaderStatus } from "../tools.ts";
 import type { IntercomTransport } from "../transport.ts";
-import type { LastMessageResult, SendResult, SessionInfo } from "../types.ts";
+import type { SendResult, SessionInfo } from "../types.ts";
 import {
   formatBrokerStatus,
   formatDeviceListings,
@@ -36,39 +37,6 @@ export interface ExternalToolPeer {
   readonly markActivity: () => void;
   readonly syncPresence: () => void;
   readonly senderInfo?: () => Pick<SessionInfo, "id" | "name" | "cwd">;
-}
-
-function formatLastPage(
-  result: Exclude<LastMessageResult, { readonly error: string }>,
-  requested = 0,
-): ToolResultLike {
-  const identity = `${result.session.name ?? result.session.id} (${result.session.id})`;
-  const page =
-    result.entryId === null
-      ? "No completed assistant response."
-      : `Entry: ${result.entryId}\nCharacters (UTF-16): ${result.offset}–${result.offset + result.text.length} of ${result.totalLength}`;
-  const end =
-    requested > result.totalLength
-      ? `\nOffset ${requested} is past the end; valid offsets: 0–${result.totalLength} (UTF-16 code units).`
-      : "";
-  const failure =
-    result.latestTurnError === undefined
-      ? ""
-      : `\nLatest turn failed (${result.latestTurnError.entryId}): ${result.latestTurnError.error}`;
-  const next =
-    result.nextOffset === undefined
-      ? ""
-      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: result.session.id, entryId: result.entryId, offset: result.nextOffset })})`;
-  return {
-    content: [
-      { type: "text", text: result.text },
-      {
-        type: "text",
-        text: `Session: ${identity}\nStatus: ${result.session.status ?? "unknown"}${failure}\n${page}${end}${next}`,
-      },
-    ],
-    details: { ...result },
-  };
 }
 
 async function executeList(
@@ -94,7 +62,7 @@ async function executeList(
     if (id === null || id === "") {
       throw new Error("Current intercom session id is unavailable.");
     }
-    const all = await active.listSessions();
+    const all = (await active.listSessions()).map(withReaderStatus);
     const view = { scope: params.scope, query: params.to, children: params.children };
     return toolText(formatSessionListSections(all, id, view), {
       sessionCount: sessionsForScope(all, id, params.scope ?? "all").length,
@@ -115,7 +83,7 @@ async function executeStatus(
       throw new Error("Current intercom session id is unavailable.");
     }
     const scope = params.scope ?? "all";
-    const all = await active.listSessions();
+    const all = (await active.listSessions()).map(withReaderStatus);
     return toolText(
       [
         "**Intercom Status:**",
@@ -156,7 +124,9 @@ async function executeLast(
       offset: params.offset,
       limit: params.limit,
     });
-    return "error" in result ? toolError(result.error) : formatLastPage(result, params.offset);
+    return "error" in result
+      ? toolError(result.error)
+      : formatLastPage(result, params.offset, params.limit);
   } catch (error) {
     return toolError(`Failed to read last response: ${errorMessage(error)}`);
   }
@@ -238,9 +208,6 @@ async function executeSend(
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
   const to = params.to ?? "";
-  if (to === "" || (params.message ?? "") === "") {
-    return toolError("Missing 'to' or 'message' parameter");
-  }
   let progress: SendProgress = { kind: "not-sent" };
   try {
     const target = await resolveSendTarget(active, peer.devices, to, () => params.exact === true);

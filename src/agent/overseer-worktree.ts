@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import type { ToolCallEvent, ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import {
   CheckoutWrites,
+  type CompletedJob,
   completedJobs,
   EditPublisher,
   hasParentEdits,
@@ -15,6 +16,7 @@ import {
   sharesWorktree,
   siblingEdits,
   startedJob,
+  unverifiedMutation,
   type MutationStart,
 } from "./overseer-mutations.ts";
 import {
@@ -624,6 +626,7 @@ export class ReviewWorktrees {
     cwd: string,
     previousKey?: string,
     signal: AbortSignal = this.signal,
+    succeeded?: ReadonlySet<string>,
   ): Promise<{ key: string; checkout: Checkout }> {
     const known = previousKey === undefined ? undefined : this.checkouts.get(previousKey);
     const snapshot = await captureSnapshot(cwd, this.excludePaths, signal, known?.captureBaseline);
@@ -636,7 +639,7 @@ export class ReviewWorktrees {
     if (snapshot.tree !== undefined) {
       checkout.editPending = false;
     }
-    const latest = await this.refreshJobs(checkout, snapshot, signal);
+    const latest = await this.refreshJobs(checkout, snapshot, signal, succeeded);
     if (latest !== snapshot) {
       checkout = await checkout.update(cwd, latest, signal);
     }
@@ -670,26 +673,48 @@ export class ReviewWorktrees {
     checkout: Checkout,
     snapshot: TreeSnapshot,
     signal: AbortSignal,
+    succeeded?: ReadonlySet<string>,
   ): Promise<TreeSnapshot> {
     let latest = snapshot;
-    for (const [id, start] of checkout.jobs) {
-      if (start.snapshot.tree !== latest.tree) {
-        const result = await this.attributeEdits(checkout, start, latest, { signal });
-        latest = result.snapshot;
-        checkout.jobs.set(id, { ...start, snapshot: latest });
+    for (const [id, job] of checkout.jobs) {
+      if (job.snapshot.tree === latest.tree) {
+        continue;
       }
+      const verified = succeeded?.has(id) === true;
+      const start = verified
+        ? { ...job.start, snapshot: job.snapshot }
+        : unverifiedMutation({ ...job.start, snapshot: job.snapshot });
+      const result = await this.attributeEdits(checkout, start, latest, { signal });
+      latest = result.snapshot;
+      checkout.jobs.set(id, { start: job.start, snapshot: latest });
     }
     return latest;
   }
 
-  async completed(ids: readonly string[], signal = this.signal): Promise<void> {
+  async completed(jobs: readonly CompletedJob[], signal: AbortSignal = this.signal): Promise<void> {
+    const ids = jobs.map(({ id }) => id);
+    const succeeded = new Set(jobs.filter((job) => job.succeeded).map((job) => job.id));
     for (const [key, checkout] of this.checkouts) {
       if (ids.some((id) => checkout.jobs.has(id))) {
-        const current = await this.capture(checkout.top, key, signal);
-        for (const id of ids) {
+        const current = await this.capture(checkout.top, key, signal, succeeded);
+        for (const { id, succeeded: didSucceed } of jobs) {
+          const job = current.checkout.jobs.get(id);
+          if (job === undefined) {
+            continue;
+          }
+          if (didSucceed) {
+            await current.checkout.confirmLiteralOutputs(job.start, current.checkout.snapshot, {
+              observed: Date.now(),
+              signal,
+              publisher: this.publisher,
+            });
+          }
           current.checkout.jobs.delete(id);
         }
       }
+    }
+    if (this.run) {
+      this.publisher.publish(this.run.base, this.run.launch.id);
     }
   }
 
@@ -729,7 +754,7 @@ export class ReviewWorktrees {
       return false;
     }
     const start = call ?? { cwd: active.cwd, snapshot: checkout.snapshot, started: 0 };
-    return this.finishMutation({ event, checkout, start: observedMutation(start, event) });
+    return this.finishMutation({ event, checkout, start });
   }
 
   private async finishMutation({
@@ -751,13 +776,17 @@ export class ReviewWorktrees {
       this.signal,
       paths === undefined ? start.snapshot : undefined,
     );
-    const result = await this.attributeEdits(checkout, start, snapshot, {
+    const id = startedJob(event);
+    if (id !== undefined) {
+      checkout.addJob(id, start, snapshot);
+    }
+    const attribution = observedMutation(start, event);
+    const result = await this.attributeEdits(checkout, attribution, snapshot, {
       paths,
       signal: this.signal,
     });
-    const id = startedJob(event);
     if (id !== undefined) {
-      checkout.jobs.set(id, { ...start, snapshot: result.snapshot });
+      checkout.jobs.set(id, { start, snapshot: result.snapshot });
     }
     if (this.run) {
       this.publisher.publish(this.run.base, this.run.launch.id);
@@ -769,8 +798,12 @@ export class ReviewWorktrees {
     checkout: Checkout,
     start: MutationStart,
     captured: TreeSnapshot,
-    options: { paths?: readonly string[] | undefined; signal: AbortSignal },
-  ) {
+    options: {
+      paths?: readonly string[] | undefined;
+      signal: AbortSignal;
+      countWrite?: boolean;
+    },
+  ): Promise<{ changed: boolean; snapshot: TreeSnapshot }> {
     const { paths, signal } = options;
     let observed = Date.now();
     const { top } = checkout;
@@ -813,7 +846,7 @@ export class ReviewWorktrees {
       start: before === start.snapshot ? start : { ...start, snapshot: before },
       publisher: this.publisher,
     });
-    if (changed) {
+    if (changed && options.countWrite !== false) {
       checkout.recordWrite();
     }
     return { changed, snapshot };

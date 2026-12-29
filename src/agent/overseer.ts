@@ -54,12 +54,7 @@ import type { DelegateInput } from "./tool-schemas.ts";
 export const OVERSEER_ENTRY_TYPE = "subagents-overseer";
 export const OVERSEER_GLOBAL_STATE_FILE = "subagents-overseer.json";
 export const OVERSEER_STATE_FILE = "overseer.json";
-export {
-  clearLiveOverseerContext,
-  writeLiveOverseerContext,
-  readLiveOverseerContext,
-  OVERSEER_CONTEXT_FILE,
-} from "./overseer-owner-context.ts";
+export { writeLiveOverseerContext, readLiveOverseerContext } from "./overseer-owner-context.ts";
 export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
 
@@ -371,10 +366,24 @@ function branchState(
     if (isRecord(e) && e.type === "custom" && e.customType === OVERSEER_ENTRY_TYPE) {
       const d = e.data;
       if (isRecord(d) && typeof d.enabled === "boolean") {
+        const rawModel = d.model !== undefined ? d.model : d.worker;
+        let model = cur.model;
+        if (rawModel === null) {
+          model = baseline.model;
+        } else if (rawModel !== undefined) {
+          model = normModel(rawModel, cur.model);
+        }
+        const rawJudge = d.reviewer !== undefined ? d.reviewer : d.judge;
+        let judge = cur.judge;
+        if (rawJudge === null) {
+          judge = baseline.judge;
+        } else if (rawJudge !== undefined) {
+          judge = strOr(rawJudge, cur.judge);
+        }
         cur = {
           enabled: d.enabled,
-          model: normModel(d.model ?? d.worker, cur.model),
-          judge: strOr(d.reviewer ?? d.judge, cur.judge),
+          model,
+          judge,
           ...shadowSettings(baseline),
           structuralCheckpoints: cur.structuralCheckpoints,
         };
@@ -472,6 +481,7 @@ export class OverseerController {
   private promptRules: () => readonly string[] = () => [];
   private promptFilesForDirectory: ReviewContext["getContextFilesForDirectory"];
   private contextPending = false;
+  private rulesObserved = false;
   private shadowPublishDirty = false;
   private cancelParentReviews: ReturnType<ParentSkepticModule["attachParentSkeptic"]> | undefined;
   private skepticPromise: Promise<void> | undefined;
@@ -585,7 +595,11 @@ export class OverseerController {
       captureOwnerBranchContext,
     )?.ownerConversation;
     if (base !== undefined) {
-      writeLiveOverseerContext(base, { ownerContext, standingRules: this.currentStandingRules });
+      writeLiveOverseerContext(base, {
+        ownerContext,
+        standingRules: this.currentStandingRules,
+        preserveStandingRules: !this.rulesObserved,
+      });
     }
     return ownerContext;
   }
@@ -658,6 +672,7 @@ export class OverseerController {
     if (event !== "tree") {
       this.toolHost = isToolHostEvent(event);
       this.eventDir = eventAgentDir(event);
+      this.rulesObserved = event.reason === "new" || event.reason === "fork";
     }
     const defaults = sessionDefaults(this.pi, ctx, event);
     this.reviewerModels = () =>
@@ -683,7 +698,11 @@ export class OverseerController {
     return undefined;
   }
 
-  private async save(next: OverseerState, ctx: ExtensionContext): Promise<void> {
+  private async save(
+    next: OverseerState,
+    ctx: ExtensionContext,
+    change: { readonly model?: string | null; readonly judge?: string | null } = {},
+  ): Promise<void> {
     if (!next.enabled || next.judge !== this.state.judge || this.toolHost) {
       this.cancelParentReviews?.();
     }
@@ -691,9 +710,8 @@ export class OverseerController {
     this.pi.appendEntry(OVERSEER_ENTRY_TYPE, {
       version: 1 as const,
       enabled: next.enabled,
-      model: next.model,
-      judge: next.judge,
-      reviewer: next.judge,
+      ...(change.model === undefined ? {} : { model: change.model }),
+      ...(change.judge === undefined ? {} : { judge: change.judge, reviewer: change.judge }),
     });
     this.render(ctx);
     if (this.toolHost) {
@@ -712,7 +730,7 @@ export class OverseerController {
       this.pi.getFlag("overseer") === true && !newSessions
         ? "global: off, --overseer flag active"
         : `new sessions: ${newSessions ? "on" : "off"}`;
-    return `Overseer mode: ${enabled ? "on" : "off"} (${scope}; model: ${model}, reviewer: ${judge})`;
+    return `Overseer mode: ${enabled ? "on" : "off"} (${scope}; this branch model: ${model}; this branch reviewer: ${judge})`;
   }
 
   private setGlobal(
@@ -768,19 +786,26 @@ export class OverseerController {
   private onModel(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const s = args.trim();
     const low = s.toLowerCase();
+    const defaults = overseerFromSettings(hostSettings(this.pi));
     if (s === "" || low === "status") {
-      ctx.ui.notify(`Overseer model: ${this.state.model}`, "info");
+      ctx.ui.notify(
+        `Overseer model for this branch: ${this.state.model} (new-session default: ${defaults.model})`,
+        "info",
+      );
       return Promise.resolve();
     }
     if (low === "reset") {
-      const model = overseerFromSettings(hostSettings(this.pi)).model;
-      const saved = this.save({ ...this.state, model }, ctx);
-      ctx.ui.notify(`Overseer model reset to ${model}`, "info");
+      const model = defaults.model;
+      const saved = this.save({ ...this.state, model }, ctx, { model: null });
+      ctx.ui.notify(
+        `Overseer model for this branch reset to new-session default: ${model}`,
+        "info",
+      );
       return saved;
     }
     if (low === "inherit") {
-      const saved = this.save({ ...this.state, model: "inherit" }, ctx);
-      ctx.ui.notify("Overseer model set to inherit", "info");
+      const saved = this.save({ ...this.state, model: "inherit" }, ctx, { model: "inherit" });
+      ctx.ui.notify("Overseer model for this branch set to inherit", "info");
       return saved;
     }
     if (!validSpec(s)) {
@@ -790,22 +815,29 @@ export class OverseerController {
       );
       return Promise.resolve();
     }
-    const saved = this.save({ ...this.state, model: s }, ctx);
-    ctx.ui.notify(`Overseer model set to ${s}`, "info");
+    const saved = this.save({ ...this.state, model: s }, ctx, { model: s });
+    ctx.ui.notify(`Overseer model for this branch set to ${s}`, "info");
     return saved;
   }
 
   private async onReviewer(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const s = args.trim();
     const low = s.toLowerCase();
+    const defaults = overseerFromSettings(hostSettings(this.pi));
     if (s === "" || low === "status") {
-      ctx.ui.notify(`Overseer reviewer: ${this.state.judge}`, "info");
+      ctx.ui.notify(
+        `Overseer reviewer for this branch: ${this.state.judge} (new-session default: ${defaults.judge})`,
+        "info",
+      );
       return;
     }
     if (low === "reset") {
-      const judge = overseerFromSettings(hostSettings(this.pi)).judge;
-      const saved = this.save({ ...this.state, judge }, ctx);
-      ctx.ui.notify(`Overseer reviewer reset to ${judge}`, "info");
+      const judge = defaults.judge;
+      const saved = this.save({ ...this.state, judge }, ctx, { judge: null });
+      ctx.ui.notify(
+        `Overseer reviewer for this branch reset to new-session default: ${judge}`,
+        "info",
+      );
       await Promise.all([saved, this.ensureParentSkeptic()]);
       return;
     }
@@ -817,8 +849,8 @@ export class OverseerController {
       );
       return;
     }
-    const saved = this.save({ ...this.state, judge }, ctx);
-    ctx.ui.notify(`Overseer reviewer set to ${judge}`, "info");
+    const saved = this.save({ ...this.state, judge }, ctx, { judge });
+    ctx.ui.notify(`Overseer reviewer for this branch set to ${judge}`, "info");
     await Promise.all([saved, this.ensureParentSkeptic()]);
   }
 
@@ -841,6 +873,11 @@ export class OverseerController {
       return this.sync(ctx, event);
     });
     this.pi.on("session_tree", (_e, ctx) => this.sync(ctx, "tree"));
+    this.pi.on("session_shutdown", (event, ctx) => {
+      if (event.reason !== "reload") {
+        sessionBaselines.delete(ctx.sessionManager.getSessionId());
+      }
+    });
     this.pi.on("before_agent_start", async ({ systemPromptOptions }, ctx: ReviewContext) => {
       const { sections } = systemPromptOptions;
       // This reader retains the run's prompt after settlement and still projects the live branch.
@@ -864,6 +901,7 @@ export class OverseerController {
         }
         return rules;
       };
+      this.rulesObserved = true;
       this.contextPending = true;
       if (this.state.enabled && !this.toolHost) {
         sections.overseer = PROMPT_SECTION;
@@ -899,16 +937,17 @@ export class OverseerController {
     });
     this.pi.registerCommand("overseer-model", {
       description:
-        "Set or inspect the default overseer child model (/overseer-model <inherit|provider/model[:thinking]|reset|status>)",
-      getArgumentCompletions: (p) => completions(p, ["inherit", "status", "reset"]),
+        "Set or inspect this branch's Overseer child model (/overseer-model <inherit|provider/model[:thinking]|reset|status>); reset follows the new-session default",
+      getArgumentCompletions: (p) =>
+        completions(p, ["inherit", "status", "reset", ...this.reviewerModels()]),
       handler: (args, ctx) => this.onModel(args, ctx),
     });
     for (const name of ["overseer-judge", "overseer-reviewer"]) {
       this.pi.registerCommand(name, {
         description:
           name === "overseer-judge"
-            ? "Set ordered reviewers (provider/model[:thinking],auto), off, reset, or status"
-            : "Alias for /overseer-judge",
+            ? "Set or inspect this branch's ordered Overseer reviewers (provider/model[:thinking],auto), off, reset, or status"
+            : "Alias for /overseer-judge (this branch)",
         getArgumentCompletions: (p) =>
           completions(p, ["auto", "off", "status", "reset", ...this.reviewerModels()]),
         handler: (args, ctx) => this.onReviewer(args, ctx),

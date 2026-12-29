@@ -48,7 +48,6 @@ async function dispatchClaudeTool(
 
 export async function runClaudeMcpServer(): Promise<void> {
   const ownerPid = resolveHarnessOwnerPid("claude");
-  const spawnSessionId = optionalString(process.env.CLAUDE_CODE_SESSION_ID);
   await runExternalStdioMcpServer<ClaudeToolContext>({
     dispatcher: {
       extractContext: (params) => extractClaudeToolContext(params, process.env, ownerPid),
@@ -59,7 +58,6 @@ export async function runClaudeMcpServer(): Promise<void> {
         {
           type: "mcp_detach",
           harness: "claude",
-          ...(spawnSessionId !== undefined ? { sessionId: spawnSessionId } : {}),
           ...(ownerPid !== undefined ? { ownerPid } : {}),
         },
         { spawn: false, timeoutMs: 500 },

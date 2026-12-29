@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -16,11 +17,12 @@ import {
   noteEventsBaseline,
   OVERSEER_NOTE_EVENTS,
   queueNoteHint,
+  settledRuns,
   shouldCheckLateNotes,
   stamp as fileStamp,
 } from "../../src/agent/notification-scan-cache.ts";
 import { notifications } from "../../src/agent/notifications.ts";
-import { enqueue, write } from "../../src/agent/storage.ts";
+import { enqueue, notificationLaunch, write } from "../../src/agent/storage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { renderInspection, renderReceipt } from "../../src/agent/view.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
@@ -301,6 +303,24 @@ nodeTest("compact receipts and follow-up inspection pages preserve structured ev
   enqueue(base, launch, { action: "steer", prompt: "private" });
   assert.match(textAt(renderInspection(base, launch).content), /Guidance states: pending/);
 });
+
+nodeTest(
+  "notification launch slices keep fork parent entry id while dropping owner context",
+  () => {
+    const launch = {
+      ...usageLaunch("/tmp/fork-child.jsonl"),
+      context: "fork" as const,
+      forkParentEntryId: "entry-fork",
+      prompt: "x".repeat(100_000),
+      ownerContext: "owner transcript",
+    };
+    const compact = notificationLaunch(launch);
+    assert.equal(compact.forkParentEntryId, "entry-fork");
+    assert.equal(compact.context, "fork");
+    assert.equal(compact.prompt, "");
+    assert.equal(compact.ownerContext, undefined);
+  },
+);
 
 nodeTest(
   "inspect and stop explain how to recover missing IDs without accepting display names",
@@ -673,10 +693,7 @@ nodeTest(
       escalations: () => new Set<string>(),
       notes: () => new Set<string>(),
     };
-    let woken: (() => void) | undefined;
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
-      woken?.();
-    });
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
     t.after(() => watches.close());
 
     // Pre-create the event log so appending a late note ID does not change base's directory mtime.
@@ -687,22 +704,11 @@ nodeTest(
     assert.equal(initial.watchPaths.has(path.join(recentDir, "overseer-notes.json")), true);
     assert.equal(initial.watchPaths.has(path.join(oldDir, "overseer-notes.json")), false);
     assert.equal(watches.lateNoteExpiry, now + LATE_OVERSEER_NOTE_WINDOW_MS);
-    watches.update(base, initial.watchPaths);
+    assert.equal(watches.update(base, initial.watchPaths), "rescan");
     const baseMtimeBefore = fs.statSync(base).mtimeMs;
 
-    // A cross-process note written for a long-settled run triggers the base event log hint.
-    const wakePromise = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        woken = undefined;
-        reject(new Error("timed out waiting for note event watcher wake"));
-      }, 2000);
-      timer.unref();
-      woken = () => {
-        clearTimeout(timer);
-        woken = undefined;
-        resolve();
-      };
-    });
+    // A cross-process note for a long-settled run leaves base's directory mtime unchanged;
+    // the owner rescan required after arming surfaces it through the event log hint.
     write(path.join(oldDir, "overseer-notes.json"), {
       version: 1,
       notes: [
@@ -725,7 +731,6 @@ nodeTest(
       ],
     });
     fs.appendFileSync(eventsPath, `${JSON.stringify(oldId)}\n`);
-    await wakePromise;
     assert.equal(fs.statSync(base).mtimeMs, baseMtimeBefore);
     const afterHint = watches.scan(receipts, base, owner);
     assert.ok(
@@ -1290,6 +1295,76 @@ nodeTest("late-note observation follows endedAt alone and covers interrupted run
 });
 
 nodeTest(
+  "an interrupted local death stabilizes its timestamp and retires its late-note probe",
+  (t) => {
+    const owner = "owner-interrupted-cache";
+    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-interrupted-cache-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const exited = spawnSync(process.execPath, ["-e", ""]);
+    assert.ok(exited.pid > 0);
+    let now = 1_000_000;
+    t.mock.method(Date, "now", () => now);
+    const id = "interrupted-dead";
+    const dir = path.join(base, id);
+    write(path.join(dir, "launch.json"), {
+      ...usageLaunch(path.join(dir, "child.jsonl")),
+      id,
+      rootId: id,
+      owner,
+      prompt: "interrupted",
+    });
+    write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: now });
+    write(path.join(dir, "actor.lock", "process.json"), {
+      pid: exited.pid,
+      token: "dead",
+      identity: "unverified",
+    });
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map([[id, "receipt-interrupted"]]),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    const first = watches.scan(receipts, base, owner);
+    assert.equal(first.outcome.kind, "complete");
+    assert.equal(first.lateNoteExpiry, now + LATE_OVERSEER_NOTE_WINDOW_MS);
+    assert.equal(first.retainedActors.size, 1, "the local death is retained for the first scan");
+    const cacheKey = JSON.stringify([base, owner]);
+    assert.equal(settledRuns.get(cacheKey)?.get(id)?.endedAt, now);
+
+    now += 60_000;
+    const second = watches.scan(receipts, base, owner);
+    assert.equal(second.outcome.kind, "complete");
+    assert.equal(second.lateNoteExpiry, 1_000_000 + LATE_OVERSEER_NOTE_WINDOW_MS);
+    assert.equal(second.retainedActors.size, 0, "the cached interruption retires the death probe");
+
+    now = 1_000_000 + LATE_OVERSEER_NOTE_WINDOW_MS + 1;
+    const expired = watches.scan(receipts, base, owner);
+    assert.equal(expired.outcome.kind, "complete");
+    assert.equal(expired.lateNoteExpiry, undefined);
+    assert.equal(expired.watchPaths.has(path.join(dir, "overseer-notes.json")), false);
+    const stats = t.mock.method(fs, "statSync");
+    syncBuiltinESMExports();
+    try {
+      const later = watches.scan(receipts, base, owner);
+      assert.equal(later.outcome.kind, "complete");
+      assert.equal(
+        stats.mock.calls.filter(
+          (call) => call.arguments[0] === path.join(dir, "overseer-notes.json"),
+        ).length,
+        0,
+        "the retired expiration watch is not rechecked",
+      );
+    } finally {
+      stats.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest(
   "note-event hint reads are bounded and oversized input falls back to full reconciliation",
   (t) => {
     const owner = "owner-bounded-note-hints";
@@ -1713,24 +1788,173 @@ nodeTest("expiry scan rechecks a missed late-note file once before retiring its 
   // The recovery probe wakes after expiry and triggers the expiry scan.
   t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
   const stats = t.mock.method(fs, "statSync");
+  const opens = t.mock.method(fs, "openSync");
   syncBuiltinESMExports();
   try {
     const statsNotes = () =>
       stats.mock.calls.filter((call) => String(call.arguments[0]) === notesPath).length;
+    const opensNotes = () =>
+      opens.mock.calls.filter((call) => String(call.arguments[0]) === notesPath).length;
     const expiry = watches.scan(receipts, base, owner);
     assert.ok(expiry.notices.some((notice) => notice.id === "note:note-just-before-expiry"));
     assert.equal(expiry.watchPaths.has(notesPath), false);
     assert.equal(watches.lateNoteExpiry, undefined);
-    assert.equal(statsNotes(), 1, "the expiring notes file is rechecked once");
+    assert.equal(
+      statsNotes(),
+      2,
+      "the expiry watcher recheck and the race-safe read guard each check the file once",
+    );
+    assert.equal(opensNotes(), 1);
     seenNotes.add("note-just-before-expiry");
     stats.mock.resetCalls();
+    opens.mock.resetCalls();
     const later = watches.scan(receipts, base, owner);
     assert.equal(later.notices.length, 0);
-    assert.equal(statsNotes(), 0, "the retired watch is not rechecked on later scans");
+    assert.equal(opensNotes(), 1, "the pending confirmation reads the notes file once");
+    stats.mock.resetCalls();
+    opens.mock.resetCalls();
+    const stable = watches.scan(receipts, base, owner);
+    assert.equal(stable.notices.length, 0);
+    assert.equal(opensNotes(), 0, "confirmed aged notes are not re-read on subsequent scans");
+    assert.equal(statsNotes(), 1, "an existing aged notes file only checks presence");
+    fs.rmSync(notesPath);
+    stats.mock.resetCalls();
+    opens.mock.resetCalls();
+    const removed = watches.scan(receipts, base, owner);
+    assert.equal(removed.outcome.kind, "complete");
+    assert.equal(removed.outcome.liveNotes.has("note-just-before-expiry"), false);
+    assert.equal(opensNotes(), 0);
+    stats.mock.resetCalls();
+    const afterRemoval = watches.scan(receipts, base, owner);
+    assert.equal(afterRemoval.notices.length, 0);
+    assert.equal(statsNotes(), 0, "after notes are removed the aged run needs no stats");
   } finally {
     stats.mock.restore();
+    opens.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+nodeTest("expiry scan delivers a note appended after an earlier note was seen", (t) => {
+  const owner = "owner-expiry-append";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-expiry-append-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date"] });
+  t.after(() => t.mock.timers.reset());
+  const startNow = Date.now();
+  t.mock.timers.setTime(startNow);
+  const runId = "settled-expiry-append";
+  const runDir = path.join(base, runId);
+  write(path.join(runDir, "launch.json"), {
+    ...usageLaunch(path.join(runDir, "child.jsonl")),
+    id: runId,
+    rootId: runId,
+    owner,
+    prompt: "recent",
+  });
+  write(path.join(runDir, "result.json"), {
+    id: runId,
+    owner,
+    status: "completed",
+    endedAt: startNow,
+  });
+  const note = (id: string, at: number) => ({
+    id,
+    runId,
+    owner,
+    at,
+    model: "test/model",
+    findings: [
+      {
+        kind: "bug",
+        file: "src/cutoff.ts",
+        excerpt: "const cutoff = 1;",
+        why: "Written near the late-note cutoff.",
+        blocking: false,
+      },
+    ],
+  });
+  const notesPath = path.join(runDir, "overseer-notes.json");
+  write(notesPath, { version: 1, notes: [note("note-seen-first", startNow)] });
+  const seenNotes = new Set<string>();
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([[runId, `receipt-${runId}`]]),
+    escalations: () => new Set<string>(),
+    notes: () => seenNotes,
+  };
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+  t.after(() => watches.close());
+  const initial = watches.scan(receipts, base, owner);
+  assert.ok(initial.notices.some((notice) => notice.id === "note:note-seen-first"));
+  seenNotes.add("note-seen-first");
+
+  t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS - 1);
+  write(notesPath, {
+    version: 1,
+    notes: [note("note-seen-first", startNow), note("note-appended-late", startNow + 1)],
+  });
+  t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
+  const expiry = watches.scan(receipts, base, owner);
+  assert.ok(expiry.notices.some((notice) => notice.id === "note:note-appended-late"));
+  assert.equal(expiry.watchPaths.has(notesPath), false);
+  assert.equal(watches.lateNoteExpiry, undefined);
+});
+
+nodeTest("aged completed note ids stay live for external receipt pruning", (t) => {
+  const owner = "owner-aged-notes-live";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-aged-notes-live-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const now = Date.now();
+  const id = "aged-notes";
+  const dir = path.join(base, id);
+  write(path.join(dir, "launch.json"), {
+    ...usageLaunch(path.join(dir, "child.jsonl")),
+    id,
+    rootId: id,
+    owner,
+    prompt: "historical",
+  });
+  write(path.join(dir, "result.json"), {
+    id,
+    owner,
+    status: "completed",
+    endedAt: now - LATE_OVERSEER_NOTE_WINDOW_MS - 1_000,
+  });
+  write(path.join(dir, "overseer-notes.json"), {
+    version: 1,
+    notes: [
+      {
+        id: "note-aged",
+        runId: id,
+        owner,
+        at: now - LATE_OVERSEER_NOTE_WINDOW_MS - 1_000,
+        model: "test/model",
+        findings: [
+          {
+            kind: "bug",
+            file: "src/aged.ts",
+            excerpt: "const aged = 1;",
+            why: "Historical note must keep its receipt alive.",
+            blocking: false,
+          },
+        ],
+      },
+    ],
+  });
+  const seenNotes = new Set(["note-aged"]);
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([[id, "receipt-aged"]]),
+    escalations: () => new Set<string>(),
+    notes: () => seenNotes,
+  };
+  const first = notifications(receipts, base, owner);
+  assert.equal(first.outcome.kind, "complete");
+  assert.equal(first.outcome.liveNotes.has("note-aged"), true);
+  const second = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
+  assert.equal(second.outcome.kind, "complete");
+  assert.equal(second.outcome.liveNotes.has("note-aged"), true);
 });
 
 nodeTest("note-event log compaction bounds growth and preserves cross-process hints", (t) => {

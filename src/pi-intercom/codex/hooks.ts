@@ -16,12 +16,12 @@ export interface CodexHookInput {
   readonly agentId?: string | undefined;
   readonly toolName?: string | undefined;
   readonly reviewOnly?: boolean | undefined;
-  readonly toolUseId?: string | undefined;
   readonly lastAssistantMessage?: string | undefined;
   readonly status?: string | undefined;
   readonly error?: string | undefined;
+  readonly kind?: string | undefined;
+  readonly attemptNumber?: number | undefined;
   readonly source?: string | undefined;
-  readonly reason?: string | undefined;
 }
 
 function optionalString(
@@ -48,39 +48,38 @@ export function parseCodexHookInput(raw: unknown): CodexHookInput {
     agentId: optionalString(raw, "agent_id"),
     toolName: optionalString(raw, "tool_name"),
     reviewOnly: raw.review_only === true,
-    toolUseId: optionalString(raw, "tool_use_id"),
     lastAssistantMessage: optionalString(raw, "last_assistant_message"),
     status: optionalString(raw, "status"),
     error: optionalString(raw, "error"),
+    kind: optionalString(raw, "kind"),
+    attemptNumber:
+      typeof raw.attempt_number === "number" &&
+      Number.isSafeInteger(raw.attempt_number) &&
+      raw.attempt_number > 0
+        ? raw.attempt_number
+        : undefined,
     source: optionalString(raw, "source"),
-    reason: optionalString(raw, "reason"),
   };
 }
 
 export interface CodexHookCallbacks {
   readonly closePeer: () => void;
-  readonly resolveTitle?: (() => string | undefined) | undefined;
 }
 
-function syncMetadata(peer: ExternalPeer, input: CodexHookInput, title: string | undefined): void {
+function syncMetadata(peer: ExternalPeer, input: CodexHookInput, updateCwd = true): void {
   peer.updateMetadata({
-    cwd: input.workspaceCwd ?? input.cwd,
+    cwd: updateCwd ? (input.workspaceCwd ?? input.cwd) : undefined,
     transcriptPath: input.transcriptPath,
     modelName: input.modelName,
-    title,
   });
 }
 
-function handleStopEvent(
-  peer: ExternalPeer,
-  input: CodexHookInput,
-  callbacks: CodexHookCallbacks,
-): HookDispatchOutcome {
+function isCompactionRequest(input: CodexHookInput): boolean {
+  return input.kind === "foreground_compaction" || input.kind === "background_compaction";
+}
+
+function handleStopEvent(peer: ExternalPeer, input: CodexHookInput): HookDispatchOutcome {
   peer.recordCompletedReply(input.lastAssistantMessage, input.turnId);
-  const title = callbacks.resolveTitle?.();
-  if (title !== undefined) {
-    peer.updateTitle(title);
-  }
   return stopResponse(peer, () => peer.deliverQueuedWake());
 }
 
@@ -110,37 +109,46 @@ export function applyCodexHookEvent(
       if (input.source === "clear") {
         peer.clearWorkingOn();
       }
-      syncMetadata(peer, input, callbacks.resolveTitle?.());
+      syncMetadata(peer, input);
       peer.setStatus("idle");
       return additionalContextResponse(peer, event);
     case "UserPromptSubmit":
-      syncMetadata(peer, input, callbacks.resolveTitle?.());
+      syncMetadata(peer, input);
       peer.setStatus("working");
       return additionalContextResponse(peer, "UserPromptSubmit");
     case "PreToolUse": {
       if (input.reviewOnly === true) {
         return { response: {} };
       }
-      syncMetadata(peer, input, undefined);
+      syncMetadata(peer, input, false);
       const toolName = normalizeLine(input.toolName);
       peer.setStatus(toolName === undefined ? "working" : `tool: ${toolName}`);
       return additionalContextResponse(peer, event);
     }
     case "PostToolUse":
-      syncMetadata(peer, input, undefined);
+      syncMetadata(peer, input, false);
       peer.setStatus("working");
       return additionalContextResponse(peer, "PostToolUse");
     case "PreModelRequest":
-      syncMetadata(peer, input, undefined);
+      if (isCompactionRequest(input)) {
+        return { response: {} };
+      }
+      syncMetadata(peer, input);
+      if (input.attemptNumber !== undefined && input.attemptNumber > 1) {
+        peer.clearTurnError();
+      }
       peer.setStatus("thinking");
       return { response: {} };
     case "PostModelRequest":
-      syncMetadata(peer, input, undefined);
+      if (isCompactionRequest(input)) {
+        return { response: {} };
+      }
+      syncMetadata(peer, input);
       finishModelRequest(peer, input);
       return { response: {} };
     case "Stop":
-      syncMetadata(peer, input, undefined);
-      return handleStopEvent(peer, input, callbacks);
+      syncMetadata(peer, input);
+      return handleStopEvent(peer, input);
     case "Interrupt":
       peer.setStatus("idle");
       return { response: {} };

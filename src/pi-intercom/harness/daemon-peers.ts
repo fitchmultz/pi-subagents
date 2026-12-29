@@ -57,15 +57,23 @@ export function createManagedClaudePeer(
           entry.waiter !== undefined && !entry.waiter.destroyed
             ? "Idle wake: Ready (asyncRewake hook)"
             : "Idle wake: Active-turn hook delivery active (arm Stop asyncRewake hook for instant idle wake)",
-        deliverWake: async (_id, _title, text) => {
+        deliverWake: async (_id, _title, text, context) => {
+          if (
+            !context.isIdle ||
+            (entry.suppressWaitUntil !== undefined && Date.now() < entry.suppressWaitUntil)
+          ) {
+            return { ok: false, reason: "session_busy" };
+          }
           const waiter = entry.waiter;
           if (!waiter || waiter.destroyed || !waiter.writable) {
             return { ok: false, reason: "no_active_waiter" };
           }
           entry.waiter = undefined;
-          return (await writeJsonLineAndEndAsync(waiter, { wake: true, text }))
-            ? { ok: true }
-            : { ok: false, reason: "waiter_write_failed" };
+          if (!(await writeJsonLineAndEndAsync(waiter, { wake: true, text }))) {
+            return { ok: false, reason: "waiter_write_failed" };
+          }
+          entry.peer.setStatus("working");
+          return { ok: true };
         },
         readLastMessage: (_id, _transcriptPath, session, query) =>
           emptyExternalLastResult({

@@ -353,9 +353,6 @@ async function makeSession(
   } finally {
     delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
     delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
-    if (options.config) {
-      rmSync(configPath);
-    }
   }
   assert.deepEqual(loader.getExtensions().errors, []);
   const { session } = await createAgentSession({
@@ -446,20 +443,26 @@ async function makeSession(
     }
   });
   await sender.connect({ name: `sender-${name}`, cwd, model: "fixture", ...options.lineage });
-  await session.bindExtensions({
-    mode: options.hasUI === true ? "rpc" : "print",
-    ...(options.hasUI === true
-      ? {
-          uiContext: {
-            ...session.extensionRunner.getUIContext(),
-            ...(options.confirm ? { confirm: options.confirm } : {}),
-          },
-        }
-      : {}),
-    onError: (error) => {
-      errors.push(error);
-    },
-  });
+  try {
+    await session.bindExtensions({
+      mode: options.hasUI === true ? "rpc" : "print",
+      ...(options.hasUI === true
+        ? {
+            uiContext: {
+              ...session.extensionRunner.getUIContext(),
+              ...(options.confirm ? { confirm: options.confirm } : {}),
+            },
+          }
+        : {}),
+      onError: (error) => {
+        errors.push(error);
+      },
+    });
+  } finally {
+    if (options.config) {
+      rmSync(configPath);
+    }
+  }
   if (options.waitForRegistration !== false) {
     await registeredSession(sender, session.sessionManager.getSessionId());
   }
@@ -2062,6 +2065,627 @@ nodeTest("native abort retaining custom queues does not enqueue a second copy", 
     "retained native queues survive reload; next prompt delivers both once, without a recovery-only turn.",
   );
 });
+
+nodeTest(
+  "native consecutive reloads deliver a retained steer and fresh mail exactly once",
+  async (t) => {
+    const responseGate = gate(t);
+    const receiver = await makeSession(t, "reload-retained-fresh");
+    receiver.faux.setResponses([
+      async () => {
+        await responseGate.promise;
+        return fauxAssistantMessage("Cancelled response");
+      },
+      fauxAssistantMessage("Handled retained steer"),
+      fauxAssistantMessage("Handled fresh message"),
+    ]);
+    const running = receiver.session.prompt("Start abortable work");
+    await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
+    await receiver.send("retained-reload");
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 1"),
+      "native retained steer",
+    );
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    const aborting = receiver.session.abort();
+    responseGate.resolve();
+    await running;
+    await aborting;
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.session.reload();
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.session.reload();
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.send("fresh-after-reload");
+    await waitFor(
+      () =>
+        receiver.visible("retained-reload").length === 1 &&
+        receiver.visible("fresh-after-reload").length === 1 &&
+        receiver.session.isIdle,
+      "retained and fresh messages delivered",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible("retained-reload").length, 1);
+    assert.equal(receiver.visible("fresh-after-reload").length, 1);
+    assert.deepEqual(receiver.errors, []);
+  },
+);
+
+nodeTest(
+  "native reload upgrades a legacy retained native steer without duplicate placement",
+  async (t) => {
+    const responseGate = gate(t);
+    const receiver = await makeSession(t, "legacy-reload-steer");
+    receiver.faux.setResponses([
+      async () => {
+        await responseGate.promise;
+        return fauxAssistantMessage("Cancelled response");
+      },
+      fauxAssistantMessage("Handled legacy steer"),
+      fauxAssistantMessage("Handled fresh message"),
+    ]);
+    const running = receiver.session.prompt("Start abortable work");
+    await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
+    const from = observedSession(
+      await receiver.sender.listSessions(),
+      (peer) => peer.name === "sender-legacy-reload-steer",
+    );
+    const id = "legacy-retained-steer";
+    const manager = receiver.session.sessionManager;
+    const sessionId = manager.getSessionId();
+    const legacyEntry = {
+      from,
+      message: { id, timestamp: Date.now(), content: { text: id } },
+      bodyText: id,
+      stage: "native",
+      receivedAt: Date.now(),
+    };
+    // A previous release persisted the native entry and checkpoint without queueOwned.
+    manager.appendCustomEntry("intercom_delivery", { sessionId, entry: legacyEntry });
+    manager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: id,
+      stage: "native",
+    });
+    receiver.sends.push(id);
+    await receiver.session.sendCustomMessage(
+      {
+        customType: "intercom_message",
+        content: `message:${id}`,
+        display: true,
+        details: legacyEntry,
+      },
+      { deliverAs: "steer" },
+    );
+    await waitFor(() => receiver.session.agent.hasQueuedMessages(), "native retained steer");
+    const aborting = receiver.session.abort();
+    responseGate.resolve();
+    await running;
+    await aborting;
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.session.reload();
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    assert.match(
+      await receiver.status(),
+      /delivered to model queue; not yet consumed/,
+      "legacy retained steer is queue-owned after the upgrade reload",
+    );
+    await receiver.session.reload();
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    assert.match(
+      await receiver.status(),
+      /delivered to model queue; not yet consumed/,
+      "legacy retained steer stays queue-owned across the second idle reload",
+    );
+    await receiver.send("fresh-after-legacy-upgrade");
+    await waitFor(
+      () =>
+        receiver.visible(id).length === 1 &&
+        receiver.visible("fresh-after-legacy-upgrade").length === 1 &&
+        receiver.session.isIdle,
+      "legacy and fresh messages delivered",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible(id).length, 1);
+    assert.equal(receiver.visible("fresh-after-legacy-upgrade").length, 1);
+    assert.deepEqual(receiver.errors, []);
+  },
+);
+
+nodeTest("native reload retries an idle trigger whose preparation failed", async (t) => {
+  let failPreparation = true;
+  const receiver = await makeSession(t, "failed-trigger-reload", {
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", (event) => {
+        if ("messageType" in event && event.messageType === "custom" && failPreparation) {
+          return {
+            message: {
+              customType: "broken-preparation",
+              display: false,
+              get content(): string {
+                throw new Error("Failed to prepare draft");
+              },
+            },
+          };
+        }
+        return;
+      });
+    },
+  });
+  receiver.faux.setResponses([fauxAssistantMessage("Handled retried trigger")]);
+  await receiver.send("failed-idle-trigger");
+  await waitFor(
+    () => receiver.errors.length > 0 && receiver.session.isIdle,
+    "failed idle trigger preparation",
+  );
+  const failures = receiver.errors.length;
+  await sleep(500);
+  assert.equal(
+    receiver.errors.length,
+    failures,
+    "a persistently failing idle trigger must not loop on timer retries",
+  );
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 1"),
+    "retryable trigger handoff",
+  );
+  assert.equal(receiver.faux.state.callCount, 0);
+  await receiver.session.reload();
+  failPreparation = false;
+  await waitFor(
+    () =>
+      receiver.faux.state.callCount === 1 && receiver.visible("failed-idle-trigger").length === 1,
+    "trigger retried after reload",
+  );
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+    "delivered trigger journal",
+  );
+  assert.equal(receiver.visible("failed-idle-trigger").length, 1);
+});
+
+nodeTest("native persistently failed idle trigger recovers on the next prompt", async (t) => {
+  let failPreparation = true;
+  const receiver = await makeSession(t, "failed-trigger-prompt", {
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", (event) => {
+        if ("messageType" in event && event.messageType === "custom" && failPreparation) {
+          return {
+            message: {
+              customType: "broken-preparation",
+              display: false,
+              get content(): string {
+                throw new Error("Failed to prepare draft");
+              },
+            },
+          };
+        }
+        return;
+      });
+    },
+  });
+  receiver.faux.setResponses([
+    fauxAssistantMessage("Prompt handled"),
+    fauxAssistantMessage("Recovered trigger handled"),
+  ]);
+  await receiver.send("prompt-recovered-trigger");
+  await waitFor(
+    () => receiver.errors.length > 0 && receiver.session.isIdle,
+    "failed idle trigger preparation",
+  );
+  failPreparation = false;
+  await receiver.session.prompt("Continue");
+  await waitFor(
+    () =>
+      receiver.faux.state.callCount === 2 &&
+      receiver.visible("prompt-recovered-trigger").length === 1 &&
+      receiver.session.isIdle,
+    "trigger recovered after the next prompt",
+  );
+  assert.equal(receiver.visible("prompt-recovered-trigger").length, 1);
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+    "delivered trigger journal",
+  );
+});
+
+function assertNoUnexpectedReloadTriggerErrors(
+  receiver: Pick<Awaited<ReturnType<typeof makeSession>>, "context" | "errors">,
+): void {
+  const unexpectedErrors = receiver.errors.filter(
+    (error) =>
+      property(error, "event") !== "send_message" ||
+      property(error, "error") !==
+        "Session is changing; new turns and compaction are not admitted" ||
+      property(error, "extensionPath") !== "<runtime>",
+  );
+  assert.deepEqual(unexpectedErrors, []);
+  if (!("tryShutdownIfIdle" in receiver.context())) {
+    assert.deepEqual(receiver.errors, []);
+  } else {
+    assert.ok(receiver.errors.length <= 1);
+  }
+}
+
+nodeTest(
+  "native reload during a yielded trigger batch keeps the trigger deliverable",
+  async (t) => {
+    const receiver = await makeSession(t, "reload-trigger-yield");
+    receiver.faux.setResponses([
+      fauxAssistantMessage("Handled recovered followers"),
+      fauxAssistantMessage("Handled reloaded trigger"),
+    ]);
+    const manager = receiver.session.sessionManager;
+    const from = observedSession(
+      await receiver.sender.listSessions(),
+      (peer) => peer.name === "sender-reload-trigger-yield",
+    );
+    const seed = (id: string) => {
+      receiver.sends.push(id);
+      manager.appendCustomEntry("intercom_delivery", {
+        sessionId: manager.getSessionId(),
+        entry: {
+          from,
+          message: { id, timestamp: Date.now(), content: { text: id } },
+          bodyText: id,
+          stage: "queued",
+          receivedAt: Date.now(),
+        },
+      });
+    };
+    for (let index = 0; index < 101; index++) {
+      seed(`yield-follower-${index}`);
+    }
+    seed("yield-trigger");
+    let reloading: Promise<void> | undefined;
+    let hooked = false;
+    t.after(
+      receiver.session.subscribe((event) => {
+        if (
+          hooked ||
+          event.type !== "message_end" ||
+          inboundId(event.message) !== "yield-follower-0"
+        ) {
+          return;
+        }
+        hooked = true;
+        reloading = receiver.session.reload();
+      }),
+    );
+    await receiver.session.reload();
+    await waitFor(() => Boolean(reloading), "reload during the yielded trigger batch");
+    await reloading;
+    await waitFor(
+      () =>
+        receiver.visible("yield-trigger").length === 1 &&
+        receiver.session.isIdle &&
+        receiver.faux.state.callCount === 1,
+      "deliverable trigger after reload",
+    );
+    for (const id of receiver.sends) {
+      assert.equal(receiver.visible(id).length, 1, id);
+    }
+    assert.match(await receiver.status(), /Pending inbound messages: 0/);
+    assertNoUnexpectedReloadTriggerErrors(receiver);
+  },
+);
+
+nodeTest(
+  "native reload on follower 96 keeps the trigger queued and delivers it once",
+  async (t) => {
+    const preparation = gate(t);
+    let preparations = 0;
+    const receiver = await makeSession(t, "reload-trigger-follower-96", {
+      configure(pi) {
+        pi.on("before_agent_start", async (event) => {
+          if ("messageType" in event && event.messageType === "custom") {
+            preparations++;
+            await preparation.promise;
+          }
+        });
+      },
+    });
+    receiver.faux.setResponses([fauxAssistantMessage("Handled reloaded trigger")]);
+    const manager = receiver.session.sessionManager;
+    const from = observedSession(
+      await receiver.sender.listSessions(),
+      (peer) => peer.name === "sender-reload-trigger-follower-96",
+    );
+    const seed = (id: string) => {
+      receiver.sends.push(id);
+      manager.appendCustomEntry("intercom_delivery", {
+        sessionId: manager.getSessionId(),
+        entry: {
+          from,
+          message: { id, timestamp: Date.now(), content: { text: id } },
+          bodyText: id,
+          stage: "queued",
+          receivedAt: Date.now(),
+        },
+      });
+    };
+    for (let index = 0; index < 101; index++) {
+      seed(`late-follower-${index}`);
+    }
+    seed("late-trigger");
+    let reloading: Promise<void> | undefined;
+    let hooked = false;
+    t.after(
+      receiver.session.subscribe((event) => {
+        if (
+          hooked ||
+          event.type !== "message_end" ||
+          inboundId(event.message) !== "late-follower-96"
+        ) {
+          return;
+        }
+        hooked = true;
+        reloading = receiver.session.reload();
+      }),
+    );
+    await receiver.session.reload();
+    await waitFor(() => Boolean(reloading), "reload on follower 96");
+    await reloading;
+    await waitFor(() => preparations > 0, "gated trigger preparation");
+    preparation.resolve();
+    await waitFor(
+      () =>
+        receiver.visible("late-trigger").length >= 1 &&
+        receiver.session.isIdle &&
+        receiver.faux.state.callCount === 1,
+      "late trigger after reload",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible("late-trigger").length, 1);
+    for (const id of receiver.sends) {
+      assert.equal(receiver.visible(id).length, 1, id);
+    }
+    assert.equal(receiver.faux.state.callCount, 1);
+    assert.equal(preparations, 1);
+    assertNoUnexpectedReloadTriggerErrors(receiver);
+  },
+);
+
+nodeTest(
+  "native follower-96 reload overlapping a failed before_agent_start retries after idle reload",
+  async (t) => {
+    const preparation = gate(t);
+    const failure = gate(t);
+    let failPreparation = true;
+    let preparations = 0;
+    const receiver = await makeSession(t, "reload-trigger-follower-96-failure", {
+      fixtureFirst: true,
+      configure(pi) {
+        // An earlier async extension shutdown lets the outgoing batch hand off the trigger first.
+        pi.on("session_shutdown", async (event) => {
+          if (event.reason === "reload") {
+            await Promise.resolve();
+          }
+        });
+        pi.on("before_agent_start", async (event) => {
+          if ("messageType" in event && event.messageType === "custom") {
+            preparations++;
+            await preparation.promise;
+            if (failPreparation) {
+              return {
+                message: {
+                  customType: "broken-preparation",
+                  display: false,
+                  get content(): string {
+                    failure.resolve();
+                    throw new Error("Failed to prepare draft");
+                  },
+                },
+              };
+            }
+          }
+          return;
+        });
+      },
+    });
+    receiver.faux.setResponses([fauxAssistantMessage("Handled retried trigger")]);
+    const manager = receiver.session.sessionManager;
+    const from = observedSession(
+      await receiver.sender.listSessions(),
+      (peer) => peer.name === "sender-reload-trigger-follower-96-failure",
+    );
+    const seed = (id: string) => {
+      receiver.sends.push(id);
+      manager.appendCustomEntry("intercom_delivery", {
+        sessionId: manager.getSessionId(),
+        entry: {
+          from,
+          message: { id, timestamp: Date.now(), content: { text: id } },
+          bodyText: id,
+          stage: "queued",
+          receivedAt: Date.now(),
+        },
+      });
+    };
+    for (let index = 0; index < 101; index++) {
+      seed(`late-follower-${index}`);
+    }
+    seed("late-trigger");
+    // Unrelated pending mail makes ctx.hasPendingMessages() true during reload; the explicit
+    // queueOwned:false busy checkpoint must still keep the failed trigger retryable.
+    await receiver.session.steer("Unrelated pending mail stays queued during the reload");
+    assert.equal(receiver.context().hasPendingMessages(), true);
+    let reloading: Promise<void> | undefined;
+    let hooked = false;
+    t.after(
+      receiver.session.subscribe((event) => {
+        if (
+          hooked ||
+          event.type !== "message_end" ||
+          inboundId(event.message) !== "late-follower-96"
+        ) {
+          return;
+        }
+        hooked = true;
+        reloading = receiver.session.reload();
+      }),
+    );
+    await receiver.session.reload();
+    await waitFor(() => Boolean(reloading), "reload on follower 96");
+    await reloading;
+    assert.equal(receiver.context().hasPendingMessages(), true);
+    await waitFor(() => preparations > 0, "gated trigger preparation");
+    preparation.resolve();
+    await failure.promise;
+    await waitFor(() => receiver.session.isIdle, "failed trigger preparation after reload");
+    assert.equal(receiver.faux.state.callCount, 0);
+    failPreparation = false;
+    await receiver.session.reload();
+    await waitFor(
+      () =>
+        receiver.faux.state.callCount === 1 &&
+        receiver.visible("late-trigger").length === 1 &&
+        receiver.session.isIdle,
+      "trigger retried after idle reload",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible("late-trigger").length, 1);
+    for (const id of receiver.sends) {
+      assert.equal(receiver.visible(id).length, 1, id);
+    }
+    assert.equal(receiver.faux.state.callCount, 1);
+    assert.equal(preparations, 2);
+  },
+);
+
+nodeTest(
+  "native gated async before_agent_start rejects reload and delivers the idle trigger once",
+  async (t) => {
+    const preparation = gate(t);
+    let preparations = 0;
+    const receiver = await makeSession(t, "reload-trigger-async-start", {
+      configure(pi) {
+        pi.on("before_agent_start", async (event) => {
+          if ("messageType" in event && event.messageType === "custom") {
+            preparations++;
+            await preparation.promise;
+          }
+        });
+      },
+    });
+    receiver.faux.setResponses([fauxAssistantMessage("Handled reloaded trigger")]);
+    await receiver.send("async-trigger");
+    await waitFor(() => preparations > 0, "gated trigger preparation");
+    assert.equal(receiver.session.isStreaming, true);
+    assert.equal(preparations, 1);
+    const reloading = receiver.session.reload();
+    await assert.rejects(reloading, /Wait for the current response to finish before reloading/);
+    preparation.resolve();
+    await waitFor(
+      () =>
+        receiver.session.isIdle &&
+        receiver.faux.state.callCount === 1 &&
+        receiver.visible("async-trigger").length === 1,
+      "idle trigger settlement after blocked preparation",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible("async-trigger").length, 1);
+    assert.equal(receiver.faux.state.callCount, 1);
+    assert.equal(preparations, 1);
+    assert.deepEqual(receiver.errors, []);
+  },
+);
+
+nodeTest(
+  "native async before_agent_start spanning an in-flight reload places the trigger once",
+  async (t) => {
+    const preparation = gate(t);
+    let preparations = 0;
+    const receiver = await makeSession(t, "reload-trigger-async-in-flight", {
+      configure(pi) {
+        pi.on("before_agent_start", async (event) => {
+          if ("messageType" in event && event.messageType === "custom") {
+            preparations++;
+            await preparation.promise;
+          }
+        });
+      },
+    });
+    receiver.faux.setResponses([fauxAssistantMessage("Handled reloaded trigger")]);
+    const manager = receiver.session.sessionManager;
+    const from = observedSession(
+      await receiver.sender.listSessions(),
+      (peer) => peer.name === "sender-reload-trigger-async-in-flight",
+    );
+    const seed = (id: string) => {
+      receiver.sends.push(id);
+      manager.appendCustomEntry("intercom_delivery", {
+        sessionId: manager.getSessionId(),
+        entry: {
+          from,
+          message: { id, timestamp: Date.now(), content: { text: id } },
+          bodyText: id,
+          stage: "queued",
+          receivedAt: Date.now(),
+        },
+      });
+    };
+    for (let index = 0; index < 101; index++) {
+      seed(`async-follower-${index}`);
+    }
+    seed("async-trigger");
+    let reloading: Promise<void> | undefined;
+    let hooked = false;
+    t.after(
+      receiver.session.subscribe((event) => {
+        if (
+          hooked ||
+          event.type !== "message_end" ||
+          inboundId(event.message) !== "async-follower-0"
+        ) {
+          return;
+        }
+        hooked = true;
+        reloading = receiver.session.reload();
+      }),
+    );
+    await receiver.session.reload();
+    await waitFor(() => Boolean(reloading), "reload during the yielded trigger batch");
+    await reloading;
+    await waitFor(() => preparations > 0, "gated trigger preparation");
+    preparation.resolve();
+    await waitFor(
+      () =>
+        receiver.session.isIdle &&
+        receiver.faux.state.callCount === 1 &&
+        receiver.visible("async-trigger").length === 1,
+      "trigger settlement after reload",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible("async-trigger").length, 1);
+    for (const id of receiver.sends) {
+      assert.equal(receiver.visible(id).length, 1, id);
+    }
+    assert.equal(receiver.faux.state.callCount, 1);
+    assert.equal(preparations, 1);
+    assertNoUnexpectedReloadTriggerErrors(receiver);
+  },
+);
 
 nodeTest("native resume keeps new mail behind recovered steers", async (t) => {
   const receiver = await makeSession(t, "resume-order");
@@ -4224,18 +4848,22 @@ nodeTest(
     });
     const shutdown = async () => {
       process.env.PI_INTERCOM_RUNTIME_DIR = original;
-      if (home.exitCode === null) {
-        const exited = once(home, "exit");
-        home.kill("SIGTERM");
-        await exited;
+      try {
+        if (home.exitCode === null) {
+          const exited = once(home, "exit");
+          home.kill("SIGTERM");
+          await exited;
+        }
+      } finally {
+        rmSync(configPath, { force: true });
       }
     };
     const sessions = async () => {
       try {
         await waitFor(() => log.includes("Intercom broker started"), "configured local broker");
         process.env.PI_INTERCOM_RUNTIME_DIR = local;
-        const here = await makeSession(t, "device-lead", { config });
-        const other = await makeSession(t, "different-device-lead", { config });
+        const here = await makeSession(t, "device-lead");
+        const other = await makeSession(t, "different-device-lead");
         return { here, other };
       } finally {
         t.after(shutdown);

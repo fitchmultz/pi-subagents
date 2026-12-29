@@ -535,9 +535,11 @@ can still reopen the native journal; journals and image blobs are untouched.
 
 Use `list`, `claim`, `send`, `last`, and `status` for normal coordination and
 diagnosis. `list` rows
-include Git repo/branch context when in a repository, optional `working_on`
-claims (set or cleared via `claim` without waking peers), and `worker_started` /
-`last_turn_error` health tags locally and across devices. Unpinned `last` reads
+include name, target, cwd, model and status, Git repo/branch context when in a
+repository, optional `working_on` claims with claim age (set or cleared via
+`claim` without waking peers), duplicate-name `target:<target>` tags,
+`last_intercom_activity` and `last_seen` health ages, and `last_turn_error`
+when the latest assistant turn failed, locally and across devices. Unpinned `last` reads
 warn when a newer assistant turn failed after or
 without a completed response. See [local messaging](intercom.md)
 for topology, target resolution, native replay, and delivery distinctions.
@@ -769,7 +771,8 @@ saved and model-visible content is unchanged.
 
 ## Installation and upgrade
 
-Requires Pi 1.9.0 or later (official Pi or Fitch Pi).
+Requires Pi 1.9.0 or later (official Pi or Fitch Pi) and Node.js 26.13.1+.
+Node.js 24 is unguaranteed and best-effort only.
 
 Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort, without Windows CI or VM testing. Keep Pi's data directory under a private Windows profile so NTFS permissions protect run files. Intercom and live observation require Unix user IDs and Unix domain sockets. On Windows, Pi runs the native shell tool without POSIX process-group tracking. The extension checks whether saved actor PIDs still exist, but does not signal them without proof of their identity. If you encounter a Windows issue, please file an issue or open a PR.
 

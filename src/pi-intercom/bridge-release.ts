@@ -273,8 +273,13 @@ export function pruneBridgeReleases(active: string): number {
   const directories = fs
     .readdirSync(releases, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && join(releases, entry.name) !== active);
+  const damaged = directories
+    .filter((entry) => entry.name.includes(".damaged-"))
+    .map((entry) => join(releases, entry.name));
   const old = directories
-    .filter((entry) => /^(git|published|npm)-/.test(entry.name))
+    .filter(
+      (entry) => !entry.name.includes(".damaged-") && /^(git|published|npm)-/.test(entry.name),
+    )
     .map((entry) => join(releases, entry.name))
     .map((path) => ({ path, time: fs.statSync(path).mtimeMs }))
     .sort((a, b) => b.time - a.time)
@@ -293,10 +298,14 @@ export function pruneBridgeReleases(active: string): number {
     const stat = fs.lstatSync(path, { throwIfNoEntry: false });
     return stat && Date.now() - stat.mtimeMs > 86_400_000 ? [{ path }] : [];
   });
-  const references = old.length === 0 && stages.length === 0 ? undefined : processReferences();
+  const references =
+    old.length === 0 && damaged.length === 0 && stages.length === 0
+      ? undefined
+      : processReferences();
   if (references === undefined) {
     return 0;
   }
+  old.push(...damaged);
   for (const { path, pid } of stages) {
     if (pid === undefined || !references.pids.has(pid)) {
       old.push(path);

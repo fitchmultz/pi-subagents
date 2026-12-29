@@ -9,6 +9,7 @@ interface Delivery {
   readonly identity: Identity;
   lease: MailboxLease;
   rearmPending: boolean;
+  retryAt?: number | undefined;
   readonly expires: number;
   readonly bucket: string;
   readonly credential: string;
@@ -25,8 +26,9 @@ type DeliveryPhase =
   | { readonly kind: "running" | "running-dirty"; readonly task: Promise<void> }
   | { readonly kind: "stopped"; readonly task: Promise<void> };
 
-const NO_WAKE_PREFIX = /^\s*\[?(?:ACK|DUP-ACK|FYI|NOTE|RECEIPT|NOWAKE)(?:\]|:|\s|$)/i;
-const ACTIONABLE_REQUEST = /\?|\bplease\b|\bcan you\b/i;
+const NO_WAKE_PREFIX =
+  /^\s*(?:(?:[-*+]|\d+[.)]|>)\s+)?[*_~]*\[?(?:ACK|DUP-ACK|FYI|NOTE|RECEIPT|NOWAKE)[*_~]*(?:\]|:|\s|$)/i;
+const ACTIONABLE_REQUEST = /\?(?=\s|$)|\bplease\b|\bcan you\b/i;
 
 function actionable(entry: PendingNotification): boolean {
   if (entry.acknowledged) {
@@ -46,6 +48,7 @@ export class WakeDeliveries {
   private readonly controller = new AbortController();
   private phase: DeliveryPhase = { kind: "idle" };
   private storageBackoff = 15000;
+  private storageDeadline = 0;
   private generation = 0;
 
   constructor(
@@ -72,10 +75,11 @@ export class WakeDeliveries {
     const current = this.deliveries.get(identity.fingerprint256);
     if (current) {
       if (!current.lease.mailbox.isReusable) {
-        // Replace only storage. In-flight posts, reservations and retry deadlines still belong to this delivery.
+        // Replace only storage. In-flight posts and reservations still belong to this delivery.
         const previous = current.lease;
         current.lease = this.acquireMailbox(identity.fingerprint256, true);
         previous.release();
+        current.retryAt = undefined;
         this.changed("membership-change");
       }
       return;
@@ -104,7 +108,7 @@ export class WakeDeliveries {
     try {
       // ACK may be followed by fresh mail before the event timer runs. Clear completed batches now
       // so a new obligation does not inherit a completed batch's uncertainty/backoff.
-      if (event === "mailbox-commit") {
+      if (event === "mailbox-commit" && this.storageDeadline <= Date.now()) {
         this.reconcile();
       }
     } catch {
@@ -120,7 +124,7 @@ export class WakeDeliveries {
         return;
       case "idle":
       case "scheduled":
-        this.schedule(Date.now());
+        this.schedule(Math.max(Date.now(), this.storageDeadline));
     }
   }
 
@@ -148,14 +152,18 @@ export class WakeDeliveries {
   private startDelivery(): void {
     let next = Infinity;
     const task = this.deliver()
-      .then((due) => {
+      .then(({ next: due, retry, retryAt }) => {
         next = due;
-        this.storageBackoff = 15000;
+        if (!retry && retryAt === 0) {
+          this.storageBackoff = 15000;
+        }
+        this.storageDeadline = 0;
         return;
       })
       .catch(() => {
         log("wake_delivery", { result: "storage_unavailable" });
         next = Date.now() + this.storageBackoff;
+        this.storageDeadline = next;
         this.storageBackoff = Math.min(this.storageBackoff * 2, 300000);
       })
       .finally(() => {
@@ -165,7 +173,7 @@ export class WakeDeliveries {
         const dirty = this.phase.kind === "running-dirty";
         this.phase = { kind: "idle" };
         if (dirty || Number.isFinite(next)) {
-          this.schedule(dirty ? Date.now() : next);
+          this.schedule(dirty ? Math.max(Date.now(), this.storageDeadline) : next);
         }
       });
     this.phase = { kind: "running", task };
@@ -197,6 +205,8 @@ export class WakeDeliveries {
   private groups() {
     const buckets = new Map<string, Candidate | undefined>();
     const unreadable = new Set<string>();
+    let retryAt = Infinity;
+    let failed = false;
     for (const delivery of this.deliveries.values()) {
       if (!this.authorized(delivery)) {
         continue;
@@ -205,14 +215,24 @@ export class WakeDeliveries {
       if (this.state?.held(key, delivery.credential) === true) {
         continue;
       }
+      if (delivery.retryAt !== undefined && delivery.retryAt > Date.now()) {
+        retryAt = Math.min(retryAt, delivery.retryAt);
+        unreadable.add(key);
+        continue;
+      }
       try {
         if (delivery.rearmPending) {
           delivery.lease.mailbox.rearmNotifications();
           delivery.rearmPending = false;
         }
-        this.select(buckets, delivery, delivery.lease.mailbox.nextNotification(actionable));
+        const entry = delivery.lease.mailbox.nextNotification(actionable);
+        delivery.retryAt = undefined;
+        this.select(buckets, delivery, entry);
       } catch {
         // A missing read isn't proof that this endpoint's whole batch was acknowledged.
+        failed = true;
+        delivery.retryAt = Date.now() + this.storageBackoff;
+        retryAt = Math.min(retryAt, delivery.retryAt);
         unreadable.add(key);
         log("wake_delivery", { name: delivery.identity.name, result: "mailbox_unavailable" });
       }
@@ -222,20 +242,31 @@ export class WakeDeliveries {
         buckets.delete(key);
       }
     }
-    return { buckets, retry: unreadable.size > 0 };
+    if (failed) {
+      this.storageBackoff = Math.min(this.storageBackoff * 2, 300000);
+    }
+    return {
+      buckets,
+      retry: failed,
+      retryAt: Number.isFinite(retryAt) ? retryAt : 0,
+    };
   }
 
-  private async deliver(): Promise<number> {
+  private async deliver(): Promise<{
+    readonly next: number;
+    readonly retry: boolean;
+    readonly retryAt: number;
+  }> {
     const state = this.state;
     let next = Infinity;
     if (!state) {
-      return next;
+      return { next, retry: false, retryAt: 0 };
     }
     // ACK can remove the final candidate while its failed completion write still needs recovery.
     state.retrySettlement();
-    const { buckets, retry } = this.groups();
-    if (retry) {
-      next = Date.now() + this.storageBackoff;
+    const { buckets, retry, retryAt } = this.groups();
+    if (retryAt > 0) {
+      next = retryAt;
     }
     for (const [key, candidate] of buckets) {
       if (!candidate) {
@@ -256,9 +287,9 @@ export class WakeDeliveries {
       // requires a neutral quota authority governing every writer, not a URL hash or HTTP 2xx.
       await reservation.post(() => this.post(candidate, state));
       // Re-read ACKs and all groups after transport I/O; a snapshot must not wake already consumed mail.
-      return Date.now();
+      return { next: Date.now(), retry, retryAt };
     }
-    return next;
+    return { next, retry, retryAt };
   }
 
   private apply(

@@ -79,6 +79,7 @@ function startSmoke(
         PI_REAL_SMOKE_AUTH_AGENT_DIR: auth,
         PI_REAL_SMOKE_MODEL: "fixture/smoke",
         PI_OFFLINE: "1",
+        OPENAI_API_KEY: "fixture-provider-auth",
         SMOKE_CLEANUP_EVIDENCE: root,
         SMOKE_CLEANUP_SCENARIO: scenario,
       },

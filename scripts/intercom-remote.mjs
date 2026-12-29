@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import https from "node:https";
 import { lstatSync, readFileSync } from "node:fs";
+import { createSecureContext } from "node:tls";
 import { parseArgs } from "node:util";
 
 function help() {
@@ -75,19 +76,20 @@ function requestBody(
   return {};
 }
 
-function tlsFiles() {
-  /** @type {Record<string, Buffer>} */ const files = {};
-  for (const field of ["CA", "CERT", "KEY"]) {
-    const path = process.env[`INTERCOM_BRIDGE_${field}`];
-    if (path === undefined || path === "") {
-      throw new Error(`INTERCOM_BRIDGE_${field} is required.`);
-    }
-    if (field === "KEY") {
-      privateKey(path);
-    }
-    files[field] = readFileSync(path);
+function tlsPath(/** @type {string} */ field) {
+  const path = process.env[`INTERCOM_BRIDGE_${field}`];
+  if (path === undefined || path === "") {
+    throw new Error(`INTERCOM_BRIDGE_${field} is required.`);
   }
-  return files;
+  return path;
+}
+
+function tlsFiles() {
+  const ca = readFileSync(tlsPath("CA"));
+  const cert = readFileSync(tlsPath("CERT"));
+  const keyPath = tlsPath("KEY");
+  privateKey(keyPath);
+  return { CA: ca, CERT: cert, KEY: readFileSync(keyPath) };
 }
 
 function privateKey(/** @type {string} */ path) {
@@ -194,8 +196,34 @@ try {
   process.exit(2);
 }
 
+/** @type {ReturnType<typeof createSecureContext>} */
+let secureContext;
 try {
   const files = tlsFiles();
+  secureContext = createSecureContext({
+    key: files.KEY,
+    cert: files.CERT,
+    ca: files.CA,
+    minVersion: "TLSv1.2",
+  });
+} catch (error) {
+  console.error(
+    JSON.stringify({
+      ok: false,
+      error: {
+        code: "local_error",
+        message: error instanceof Error ? error.message : "Unexpected failure.",
+        deliveryUnknown: false,
+      },
+    }),
+  );
+  process.exit(1);
+}
+
+const mutating = action === "send" || action === "ack";
+/** @type {import("node:http").ClientRequest | undefined} */
+let request;
+try {
   origin.pathname = `/v1/${action}`;
   origin.search = query;
   const payload = JSON.stringify(body);
@@ -208,18 +236,15 @@ try {
   {
     const req = https.request(
       origin,
-      {
+      /** @type {import("node:https").RequestOptions & { secureContext: ReturnType<typeof createSecureContext> }} */ ({
         method: get ? "GET" : "POST",
-        ca: files.CA,
-        cert: files.CERT,
-        key: files.KEY,
+        secureContext,
         rejectUnauthorized: true,
-        minVersion: "TLSv1.2",
         agent: false,
         headers: get
           ? {}
           : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
-      },
+      }),
       (res) => {
         /** @type {Buffer[]} */ const chunks = [];
         let bytes = 0;
@@ -244,8 +269,15 @@ try {
         });
       },
     );
+    request = req;
     const timer = setTimeout(() => {
-      req.destroy(new Error("Bridge request deadline exceeded; delivery may be unknown."));
+      req.destroy(
+        new Error(
+          mutating && req.writableFinished
+            ? "Bridge request deadline exceeded; delivery may be unknown."
+            : "Bridge request deadline exceeded.",
+        ),
+      );
     }, 15000);
     req.once("close", () => clearTimeout(timer));
     req.once("error", reject);
@@ -262,14 +294,15 @@ try {
     process.exitCode = 1;
   }
 } catch (error) {
+  const deliveryUnknown = mutating && request?.writableFinished === true;
   console.error(
     JSON.stringify({
       ok: false,
       error: {
         code: "transport_error",
         message: error instanceof Error ? error.message : "Unexpected failure.",
-        deliveryUnknown: true,
-        delivery: "unknown; do not blindly retry mutations",
+        deliveryUnknown,
+        ...(deliveryUnknown ? { delivery: "unknown; do not blindly retry mutations" } : {}),
       },
     }),
   );

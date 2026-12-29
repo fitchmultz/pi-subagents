@@ -39,6 +39,14 @@ function firstValue(values) {
   return;
 }
 
+/**
+ * @param {{ name: string }} client
+ * @param {string} name
+ */
+function sameName(client, name) {
+  return client.name.toLowerCase() === name.toLowerCase();
+}
+
 function errorMessage(/** @type {unknown} */ error) {
   return error instanceof Error ? error.message : JSON.stringify(error);
 }
@@ -166,7 +174,9 @@ function readConfig(/** @type {string} */ path) {
   if (!isRecord(config) || !Array.isArray(config.clients) || typeof config.ca !== "string") {
     throw new Error("Invalid clients allowlist.");
   }
-  const clients = config.clients.map((client) => {
+  /** @type {(Record<string, unknown> & { name: string, cwd: string, fingerprint256: string })[]} */
+  const clients = [];
+  for (const client of config.clients) {
     if (
       !isRecord(client) ||
       typeof client.name !== "string" ||
@@ -175,8 +185,19 @@ function readConfig(/** @type {string} */ path) {
     ) {
       throw new Error("Invalid client identity.");
     }
-    return { ...client, name: client.name, cwd: client.cwd, fingerprint256: client.fingerprint256 };
-  });
+    const entry = {
+      ...client,
+      name: client.name,
+      cwd: client.cwd,
+      fingerprint256: client.fingerprint256,
+    };
+    const existing = clients.findIndex((candidate) => sameName(candidate, entry.name));
+    if (existing === -1) {
+      clients.push(entry);
+    } else {
+      clients[existing] = entry;
+    }
+  }
   /** @type {Record<string, unknown> & { ca: string, clients: typeof clients }} */
   const validated = { ...config, ca: config.ca, clients };
   return validated;
@@ -292,12 +313,10 @@ try {
     config = readConfig(configPath);
   }
   if (action === "revoke") {
-    if (!config.clients.some((/** @type {{ name: string }} */ client) => client.name === name)) {
+    if (!config.clients.some((client) => sameName(client, name))) {
       throw new Error(`No authorized client named ${name}.`);
     }
-    config.clients = config.clients.filter(
-      (/** @type {{ name: string }} */ client) => client.name !== name,
-    );
+    config.clients = config.clients.filter((client) => !sameName(client, name));
     atomicConfig(configPath, config);
     console.log(
       JSON.stringify({ revoked: name, config: configPath, next: "Send SIGHUP to the helper PID." }),
@@ -325,12 +344,8 @@ try {
     const credential = issueCertificate(dir, `${name}-${randomBytes(8).toString("hex")}`, name, {
       days: certificateDays,
     });
-    const previous = config.clients.find(
-      (/** @type {{ name: string }} */ client) => client.name === name,
-    );
-    config.clients = config.clients.filter(
-      (/** @type {{ name: string }} */ client) => client.name !== name,
-    );
+    const previous = config.clients.find((client) => sameName(client, name));
+    config.clients = config.clients.filter((client) => !sameName(client, name));
     config.clients.push({
       ...previous,
       fingerprint256: credential.fingerprint256,

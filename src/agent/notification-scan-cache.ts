@@ -2,8 +2,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { journalStamp } from "../shared/native-journal.ts";
+import { errorMessage, isRecord } from "../shared/unknown.ts";
 import type { Launch, Result } from "./contracts.ts";
-import { launchAt, missing, notificationLaunch, runDirectory } from "./storage.ts";
+import { fileStamp, launchAt, missing, notificationLaunch, runDirectory } from "./storage.ts";
+export { fileStamp as stamp } from "./storage.ts";
 
 export interface PendingJournal {
   readonly file: string;
@@ -16,11 +18,16 @@ export interface Loaded {
 }
 export interface Settled {
   readonly launch: string;
-  readonly result: string;
+  readonly result: string | undefined;
   readonly pending?: Loaded | undefined;
+  readonly interrupted?: Launch | undefined;
   readonly hasNotes: boolean;
   /** Notes were watched in-window, so the expiry scan still owes one final stat. */
   readonly lateWatched: boolean;
+  /** An expired run still has undelivered notes to collect after deferral lifts. */
+  readonly notesPending?: boolean | undefined;
+  /** Note IDs already observed for this run, retained while aged runs skip collection. */
+  readonly noteIds?: readonly string[] | undefined;
   readonly endedAt: number;
   readonly createdAt: number;
 }
@@ -33,6 +40,7 @@ export type Completed = {
   readonly endedAt: number;
   readonly createdAt: number;
   readonly hasNotes: boolean;
+  readonly finalNotesCheck?: boolean;
 } & (
   | { readonly loaded: Loaded | undefined }
   | { readonly interrupted: Launch; readonly loaded?: never }
@@ -220,12 +228,12 @@ export function drainNoteEvents(
     const stat = fs.fstatSync(fd, { bigint: true });
     const size = Number(stat.size);
     const identity = `${stat.dev}:${stat.ino}`;
-    const fileStamp = journalStamp(stat);
+    const journalIdentity = journalStamp(stat);
     if (size < offset) {
       return undefined;
     }
     if (size === offset) {
-      return { offset, size, identity, stamp: fileStamp, runIds: [] };
+      return { offset, size, identity, stamp: journalIdentity, runIds: [] };
     }
     const length = size - offset;
     if (length > NOTE_EVENTS_MAX_BYTES) {
@@ -236,7 +244,7 @@ export function drainNoteEvents(
     const chunk = buffer.subarray(0, bytesRead);
     const lastNewline = chunk.lastIndexOf(0x0a);
     if (lastNewline < 0) {
-      return { offset, size, identity, stamp: fileStamp, runIds: [] };
+      return { offset, size, identity, stamp: journalIdentity, runIds: [] };
     }
     const runIds: string[] = [];
     for (const line of chunk.subarray(0, lastNewline).toString("utf8").split("\n")) {
@@ -249,7 +257,7 @@ export function drainNoteEvents(
       }
       runIds.push(parsed);
     }
-    return { offset: offset + lastNewline + 1, size, identity, stamp: fileStamp, runIds };
+    return { offset: offset + lastNewline + 1, size, identity, stamp: journalIdentity, runIds };
   } catch {
     return undefined;
   } finally {
@@ -267,14 +275,9 @@ export function rememberOwner<T>(cache: Map<string, T>, key: string, value: T): 
   }
 }
 
-export function stamp(file: string): string | undefined {
-  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  return stat === undefined ? undefined : journalStamp(stat);
-}
-
 export function pendingJournal(file: string): PendingJournal | undefined {
   try {
-    return { file, stamp: stamp(file) };
+    return { file, stamp: fileStamp(file) };
   } catch {
     return undefined;
   }
@@ -292,6 +295,25 @@ export function unchangedPending(pending: Loaded | undefined): boolean {
   return current !== undefined && current.stamp === journal.stamp;
 }
 
+function completedFrom(
+  id: string,
+  settled: Settled,
+  loaded: Loaded | undefined,
+  finalNotesCheck = false,
+): Completed {
+  const checkNotes = finalNotesCheck || settled.notesPending === true;
+  const common = {
+    id,
+    endedAt: settled.endedAt,
+    createdAt: settled.createdAt,
+    hasNotes: settled.hasNotes,
+    ...(checkNotes ? { finalNotesCheck: true } : {}),
+  };
+  return settled.interrupted === undefined
+    ? { ...common, loaded }
+    : { ...common, interrupted: settled.interrupted };
+}
+
 export function cachedResult(
   scan: CacheState,
   id: string,
@@ -305,15 +327,23 @@ export function cachedResult(
     prior.result === result &&
     unchangedPending(prior.pending)
   ) {
+    const watching = shouldCheckLateNotes(prior, scan.now);
+    const dirty = scan.dirtyRunIds === undefined || scan.dirtyRunIds.has(id);
     const hasNotes =
-      stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-    const lateWatched = shouldCheckLateNotes(prior, scan.now);
+      watching || prior.lateWatched || prior.hasNotes || dirty
+        ? fileStamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined
+        : prior.hasNotes;
     const updated =
-      hasNotes === prior.hasNotes && lateWatched === prior.lateWatched
+      hasNotes === prior.hasNotes && watching === prior.lateWatched
         ? prior
-        : { ...prior, hasNotes, lateWatched };
+        : {
+            ...prior,
+            hasNotes,
+            lateWatched: watching,
+            ...(hasNotes ? {} : { noteIds: undefined, notesPending: undefined }),
+          };
     scan.settled.set(id, updated);
-    return { id, ...updated, loaded: updated.pending };
+    return completedFrom(id, updated, updated.pending, prior.lateWatched && !watching);
   }
   return;
 }
@@ -329,7 +359,7 @@ export function readCachedLaunch(
     return { launch: cached.launch, cacheable: true };
   }
   const launch = notificationLaunch(launchAt(scan.base, id, scan.owner));
-  return { launch, cacheable: stamp(launchFile) === launchStamp };
+  return { launch, cacheable: fileStamp(launchFile) === launchStamp };
 }
 
 export function unchangedSettled(scan: CacheState, id: string): Completed | undefined {
@@ -343,13 +373,102 @@ export function unchangedSettled(scan: CacheState, id: string): Completed | unde
     return;
   }
   const watching = shouldCheckLateNotes(prior, scan.now);
-  if (watching || prior.lateWatched) {
+  if (watching || prior.lateWatched || prior.hasNotes) {
     const hasNotes =
-      stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-    const updated = { ...prior, hasNotes, lateWatched: watching };
+      fileStamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
+    const updated =
+      hasNotes === prior.hasNotes && watching === prior.lateWatched
+        ? prior
+        : {
+            ...prior,
+            hasNotes,
+            lateWatched: watching,
+            ...(hasNotes ? {} : { noteIds: undefined, notesPending: undefined }),
+          };
     scan.settled.set(id, updated);
-    return { id, ...updated, loaded: undefined };
+    return completedFrom(id, updated, undefined, prior.lateWatched && !watching);
   }
   scan.settled.set(id, prior);
-  return { id, ...prior, loaded: undefined };
+  return completedFrom(id, prior, undefined);
+}
+
+// Resource pressure and interrupted I/O can clear without changing any watched path.
+const transientIO = new Set([
+  "EAGAIN",
+  "EBUSY",
+  "EDQUOT",
+  "EINTR",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "ENOMEM",
+  "ENOSPC",
+  "ESTALE",
+  "ETIMEDOUT",
+]);
+
+export function retryableIO(error: unknown): boolean {
+  // JSON projection wraps read errors in a SyntaxError with the original cause.
+  const failure = error instanceof SyntaxError ? error.cause : error;
+  return isRecord(failure) && typeof failure.code === "string" && transientIO.has(failure.code);
+}
+
+export function readOptionalFile<T>(
+  damagedOptionalFiles: Map<string, string> | undefined,
+  file: string,
+  label: string,
+  watchPaths: Set<string>,
+  diagnostics: string[],
+  readValue: () => T,
+): { readonly value: T } | undefined {
+  let before: string | undefined;
+  try {
+    before = fileStamp(file);
+  } catch {
+    before = undefined;
+  }
+  if (before !== undefined && damagedOptionalFiles?.get(file) === before) {
+    watchPaths.add(file);
+    return undefined;
+  }
+  damagedOptionalFiles?.delete(file);
+  try {
+    const value = readValue();
+    return { value };
+  } catch (error) {
+    let after: string | undefined;
+    try {
+      after = fileStamp(file);
+    } catch {
+      after = undefined;
+    }
+    if (
+      damagedOptionalFiles !== undefined &&
+      before !== undefined &&
+      after === before &&
+      !retryableIO(error)
+    ) {
+      damagedOptionalFiles.set(file, before);
+    }
+    watchPaths.add(file);
+    diagnostics.push(`${label}: ${errorMessage(error)}`);
+    return undefined;
+  }
+}
+
+export function pruneDamagedOptionalFiles(
+  damagedOptionalFiles: Map<string, string> | undefined,
+  base: string,
+  liveRunIds: readonly string[],
+): void {
+  if (damagedOptionalFiles === undefined || damagedOptionalFiles.size === 0) {
+    return;
+  }
+  const basePrefix = `${base}${path.sep}`;
+  const liveDirs = new Set(liveRunIds.map((id) => runDirectory(base, id)));
+  for (const file of damagedOptionalFiles.keys()) {
+    if (file.startsWith(basePrefix) && !liveDirs.has(path.dirname(file))) {
+      damagedOptionalFiles.delete(file);
+    }
+  }
 }

@@ -102,6 +102,21 @@ export class Reading {
     }
     return false;
   }
+  resume(client?: ObservationClient): boolean {
+    if (!this.transcript.resume(client)) {
+      return false;
+    }
+    if (this.following) {
+      this.transcript.sync(client);
+      this.scroll.scrollToEnd();
+      return true;
+    }
+    this.transcript.observe(client);
+    if (this.transcript.hasNewerActivity(client)) {
+      this.markPending();
+    }
+    return true;
+  }
   syncClient(client: ObservationClient | undefined): boolean {
     this.observeScroll();
     if (!this.following) {

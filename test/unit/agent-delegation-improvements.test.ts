@@ -397,6 +397,7 @@ nodeTest(
         lifecycle = lc;
         const connection = {
           active: null,
+          cancelWakes: () => undefined,
           clearTimers: () => undefined,
           refreshGitContext: () => undefined,
           setWorkingOn: (value: string | undefined) => {
@@ -413,6 +414,7 @@ nodeTest(
           clearNative: () => undefined,
           consume: () => undefined,
           hasQueued: false,
+          prepareReload: () => undefined,
           reconcileConsumed: () => undefined,
           reset: () => undefined,
         };
@@ -545,6 +547,7 @@ nodeTest(
     // Unique 8-char and uppercase/hyphenated prefixes resolve cleanly.
     assert.equal(resolveRunId(base, "deadbeef"), idC);
     assert.equal(resolveRunId(base, "DEADBEEF"), idC);
+    assert.equal(resolveRunId(base, idC.toUpperCase()), idC);
     assert.equal(resolveRunId(base, "a1b2c3d4-1111"), idA);
 
     // Ambiguous 8-char prefix fails fast listing both full IDs.

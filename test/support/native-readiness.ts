@@ -19,6 +19,24 @@ export async function waitFor(
   }
 }
 
+export async function waitForValue<T>(
+  predicate: () => Promise<T | undefined> | T | undefined,
+  timeoutMs = 5_000,
+  pollMs = 50,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await predicate();
+    if (value !== undefined) {
+      return value;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Condition not met within ${timeoutMs}ms`);
+    }
+    await sleep(pollMs);
+  }
+}
+
 /** Observe this native session's registration without driving its connection startup. */
 export async function registeredSession(
   client: IntercomClient,

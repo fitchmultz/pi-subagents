@@ -75,12 +75,23 @@ nodeTest(
       shells(base, launch, token).map(({ pid }) => pid),
       [shell.pid],
     );
-    const ps = (pid: number | undefined) => ["-p", String(pid), "-o", "lstart=", "-o", "pgid="];
+    const ps = (pid: number | undefined, fields: readonly string[]) => [
+      "-p",
+      String(pid),
+      ...fields.flatMap((field) => ["-o", field]),
+    ];
     let expectedObservations: { ps: string[][]; statReads: number };
     if (process.platform === "linux") {
       expectedObservations = { ps: [], statReads: 3 };
     } else {
-      expectedObservations = { ps: [ps(shell.pid), ps(birth.pid), ps(birth.pid)], statReads: 0 };
+      expectedObservations = {
+        ps: [
+          ps(shell.pid, ["lstart=", "pgid="]),
+          ps(birth.pid, ["state=", "lstart=", "pgid="]),
+          ps(birth.pid, ["state=", "lstart=", "pgid="]),
+        ],
+        statReads: 0,
+      };
     }
     assert.deepEqual(
       JSON.parse(fs.readFileSync(path.join(dir, "observations.json"), "utf8")),

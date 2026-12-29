@@ -292,6 +292,7 @@ export async function checkCheckpointsReopenAndSleepWake(
           responses: makeResponses(),
         });
         try {
+          callMethod(opened3.harness, "resume");
           await waitForHarnessQuiet(host, opened3.harness, "post-settlement reopen quiet");
           assert.equal(
             correctedReportCount,

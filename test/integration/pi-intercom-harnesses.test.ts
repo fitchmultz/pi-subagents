@@ -16,7 +16,6 @@ import {
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { test as nodeTest, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as sdk from "@earendil-works/pi-coding-agent";
@@ -33,7 +32,11 @@ import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
 import { createManagedClaudePeer } from "../../src/pi-intercom/harness/daemon-peers.ts";
-import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
+import {
+  parseHubToolResult,
+  parseJsonRecord,
+  readLineFromSocket,
+} from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 import { harnessSubagentsStatusPath } from "../../src/pi-intercom/harness/paths.ts";
@@ -43,6 +46,7 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import { json, readJson, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { shortCodexHome, startCodexDaemon } from "../support/codex-daemon.ts";
+import { waitForValue } from "../support/native-readiness.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -64,22 +68,10 @@ function isolatedAgent(t: TestContext): string {
   return directory;
 }
 
-async function waitFor<T>(
+const waitFor = <T>(
   predicate: () => Promise<T | undefined> | T | undefined,
   timeoutMs = 10_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const value = await predicate();
-    if (value !== undefined) {
-      return value;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`Condition not met within ${timeoutMs}ms`);
-    }
-    await delay(50);
-  }
-}
+): Promise<T> => waitForValue(predicate, timeoutMs);
 
 interface McpClient {
   readonly proc: ChildProcess;
@@ -1123,12 +1115,20 @@ nodeTest(
     assert.equal(record(identitylessCodex.result).isError, true);
     assert.match(mcpText(identitylessCodex), /Could not determine Codex thread ID/);
 
-    const identitylessClaude = await hub.executeToolDirect({
-      harness: "claude",
-      tool: "intercom",
-      args: { action: "status" },
-      context: {},
-    });
+    const identitylessClaudeReply = await readLineFromSocket(
+      hubSocket,
+      JSON.stringify({
+        type: "tool",
+        harness: "claude",
+        tool: "intercom",
+        args: { action: "status" },
+        context: {},
+      }),
+      5000,
+    );
+    const identitylessClaude = parseHubToolResult(
+      parseJsonRecord(identitylessClaudeReply.line ?? ""),
+    );
     assert.equal(identitylessClaude.isError, true);
     assert.match(
       identitylessClaude.content[0]?.text ?? "",

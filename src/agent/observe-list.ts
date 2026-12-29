@@ -112,6 +112,7 @@ function collectPeerProviders(rows: readonly ObserverRow[]): ReadonlySet<string>
 }
 
 const BG_RESET_SPLIT_RE = /(\u001b\[(?:0|49)?m)/u;
+const URGENT_MIN_WIDTH = 12;
 
 function styleSelectedLine(
   theme: ObserverTheme,
@@ -268,20 +269,25 @@ class SegmentPacker {
   pushTruncated(
     text: string,
     style: (value: string) => string,
-    options?: { readonly cap?: number | undefined; readonly reserveAfter?: number | undefined },
-  ): void {
+    options?: {
+      readonly cap?: number | undefined;
+      readonly reserveAfter?: number | undefined;
+      readonly minWidth?: number | undefined;
+    },
+  ): boolean {
     if (text.length === 0) {
-      return;
+      return false;
     }
-    const minRoom = this.parts.length === 0 ? 1 : 6;
+    const minRoom = options?.minWidth ?? (this.parts.length === 0 ? 4 : 6);
     const rawRoom = this.remaining(options?.reserveAfter ?? 0);
     const available = options?.cap !== undefined ? Math.min(options.cap, rawRoom) : rawRoom;
-    if (available < minRoom) {
-      return;
+    if (available <= 0 || (visibleWidth(text) > available && available < minRoom)) {
+      return false;
     }
     const seg = makeSegment(style(truncateToWidth(text, available, "…")));
     this.parts.push(seg.text);
     this.used += this.parts.length === 1 ? seg.width : this.sepWidth + seg.width;
+    return true;
   }
 
   join(separator: string): string {
@@ -331,15 +337,14 @@ function pushUrgentStatus(
   if (urgent === undefined) {
     return false;
   }
-  packer.pushTruncated(
+  return packer.pushTruncated(
     urgent.text,
     (value) =>
       urgent.bold
         ? ctx.theme.bold(ctx.theme.fg(urgent.color, value))
         : ctx.theme.fg(urgent.color, value),
-    { reserveAfter },
+    { reserveAfter, minWidth: URGENT_MIN_WIDTH },
   );
-  return true;
 }
 
 function renderTwoLine(ctx: RowRenderContext): readonly string[] {
@@ -359,7 +364,11 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
   const badgeReserve = badge !== undefined ? sepWidth + badge.width : 0;
   const modelReserve = modelReserveWidth(row, sepWidth);
 
-  pushUrgentStatus(packer, ctx, modelReserve + badgeReserve);
+  const urgentReserve = Math.min(
+    modelReserve + badgeReserve,
+    Math.max(0, packer.remaining() - URGENT_MIN_WIDTH),
+  );
+  pushUrgentStatus(packer, ctx, urgentReserve);
   pushModelForBudget(packer, ctx, {
     compact: false,
     forceProvider: ctx.conflictModel,
@@ -404,7 +413,9 @@ function tabularMetaSegments(ctx: RowRenderContext, budget: number, sepWidth: nu
 function tabularReserve(meta: TabularMeta, hasUrgent: boolean, sepWidth: number): number {
   const badgeWidth = meta.badge !== undefined ? sepWidth + meta.badge.width : 0;
   const flagsWidth = meta.flags.width > 0 ? sepWidth + meta.flags.width : 0;
-  return (hasUrgent ? sepWidth + 14 : 0) + meta.modelReserve + badgeWidth + flagsWidth;
+  return (
+    (hasUrgent ? sepWidth + URGENT_MIN_WIDTH : 0) + meta.modelReserve + badgeWidth + flagsWidth
+  );
 }
 
 function pushTabularStatus(
@@ -415,14 +426,16 @@ function pushTabularStatus(
 ): void {
   const badgeReserve = meta.badge !== undefined ? sepWidth + meta.badge.width : 0;
   const fullReserve = meta.modelReserve + badgeReserve;
-  const reserveAfter = packer.remaining(fullReserve) >= 10 ? fullReserve : badgeReserve;
-  if (pushUrgentStatus(packer, ctx, reserveAfter)) {
+  const room = packer.remaining();
+  const urgentReserve = Math.min(fullReserve, Math.max(0, room - URGENT_MIN_WIDTH));
+  if (pushUrgentStatus(packer, ctx, urgentReserve)) {
     return;
   }
   const fallback = secondaryStatusText(ctx.row, true);
   if (fallback === undefined) {
     return;
   }
+  const reserveAfter = packer.remaining(fullReserve) >= 10 ? fullReserve : badgeReserve;
   packer.pushTruncated(fallback, (value) => ctx.theme.fg("dim", value), { reserveAfter });
 }
 
@@ -461,8 +474,22 @@ function renderTabular(ctx: RowRenderContext): readonly string[] {
 
 function pushPeekStatus(packer: SegmentPacker, ctx: RowRenderContext, reserveAfter: number): void {
   const { theme, row, width } = ctx;
-  if (pushUrgentStatus(packer, ctx, reserveAfter)) {
-    return;
+  if (urgentStatusText(row) !== undefined) {
+    const urgentReserve = Math.min(
+      reserveAfter,
+      Math.max(0, packer.remaining() - URGENT_MIN_WIDTH),
+    );
+    if (pushUrgentStatus(packer, ctx, urgentReserve)) {
+      return;
+    }
+    const fallback = secondaryStatusText(row, true);
+    if (fallback !== undefined) {
+      packer.pushTruncated(fallback, (value) => theme.fg("dim", value), {
+        reserveAfter,
+        minWidth: 4,
+      });
+      return;
+    }
   }
   const waitingCount = row.waitingCount ?? 0;
   if (waitingCount > 0 && width >= 50) {
@@ -558,6 +585,8 @@ export class RosterList extends ScrollView {
   private lastViewportHeight = 0;
   private layoutStale = true;
   private pendingRevealId: string | undefined;
+  private renderedContentHeight = 0;
+  private selectedWasVisible = false;
 
   constructor(options: RosterListOptions) {
     const body = new Container();
@@ -633,12 +662,16 @@ export class RosterList extends ScrollView {
     if (
       this.lastWidth !== undefined &&
       this.lastWidth !== width &&
-      this.lastSelected !== undefined
+      this.lastSelected !== undefined &&
+      this.selectedWasVisible
     ) {
       this.pendingRevealId = this.lastSelected;
     }
     this.lastWidth = width;
-    return super.getContentWidth(width);
+    const contentWidth = super.getContentWidth(width);
+    return this.viewportHeight > 0 && this.renderedContentHeight > this.viewportHeight
+      ? Math.max(1, contentWidth - 1)
+      : contentWidth;
   }
 
   private syncLayoutState(state: RosterUpdate): {
@@ -657,7 +690,11 @@ export class RosterList extends ScrollView {
     this.lastBreakpoint = state.breakpoint;
     this.lastSelected = nextSelected;
     this.layoutStale = true;
-    return { mode, shouldReveal: layoutChanged || selectionChanged, nextSelected };
+    return {
+      mode,
+      shouldReveal: selectionChanged || (layoutChanged && this.selectedWasVisible),
+      nextSelected,
+    };
   }
 
   private queuePostUpdateReveal(shouldReveal: boolean, nextSelected: string | undefined): void {
@@ -666,13 +703,33 @@ export class RosterList extends ScrollView {
     }
   }
 
+  private isRangeVisible(range: LineRange | undefined): boolean {
+    if (range === undefined || this.viewportHeight <= 0) {
+      return false;
+    }
+    return range.start < this.scrollTop + this.viewportHeight && range.end > this.scrollTop;
+  }
+
+  private queuePreservedSelectionReveal(id: string | undefined, previousVisible: boolean): void {
+    if (!previousVisible || id === undefined) {
+      return;
+    }
+    const range = this.rowRanges.get(id);
+    if (range !== undefined && !this.isRangeVisible(range)) {
+      this.pendingRevealId = id;
+    }
+  }
+
   update(state: RosterUpdate): void {
+    const previousVisible = this.isRangeVisible(this.rowRanges.get(state.selected));
     this.body.clear();
     this.rowRanges.clear();
     const { mode, shouldReveal, nextSelected } = this.syncLayoutState(state);
 
     if (state.groups.length === 0) {
       this.pendingRevealId = undefined;
+      this.renderedContentHeight = 0;
+      this.selectedWasVisible = false;
       const message = state.checking ? "Checking saved child runs…" : state.emptyMessage;
       this.body.addChild(new Text(this.options.theme.fg("muted", message), 0, 0));
       return;
@@ -691,7 +748,11 @@ export class RosterList extends ScrollView {
     for (const group of state.groups) {
       lineCursor = this.appendGroup(group, state, meta, lineCursor);
     }
+    this.renderedContentHeight =
+      lineCursor + (state.checking && state.totalCount > state.loadedCount ? 1 : 0);
     this.queuePostUpdateReveal(shouldReveal, nextSelected);
+    this.queuePreservedSelectionReveal(nextSelected, previousVisible);
+    this.selectedWasVisible = previousVisible;
 
     if (state.checking && state.totalCount > state.loadedCount) {
       this.body.addChild(
@@ -714,10 +775,16 @@ export class RosterList extends ScrollView {
   ): void {
     super.updateLayout(contentHeight, viewportHeight, requestRender);
     this.layoutStale = false;
+    this.renderedContentHeight = contentHeight;
     const viewportChanged =
       this.lastViewportHeight > 0 && viewportHeight !== this.lastViewportHeight;
     this.lastViewportHeight = viewportHeight;
-    if (viewportChanged && this.pendingRevealId === undefined && this.lastSelected !== undefined) {
+    if (
+      viewportChanged &&
+      this.pendingRevealId === undefined &&
+      this.lastSelected !== undefined &&
+      this.selectedWasVisible
+    ) {
       this.pendingRevealId = this.lastSelected;
     }
     if (this.pendingRevealId !== undefined && viewportHeight > 0) {
@@ -725,6 +792,8 @@ export class RosterList extends ScrollView {
       this.pendingRevealId = undefined;
       this.applyReveal(id, viewportHeight);
     }
+    this.selectedWasVisible =
+      this.lastSelected !== undefined && this.isRangeVisible(this.rowRanges.get(this.lastSelected));
   }
 
   reveal(id: string): void {

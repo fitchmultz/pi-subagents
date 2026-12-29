@@ -7,49 +7,86 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { getDeferredEntry } from "../shared/session-entries.ts";
-import type { ParentEdits } from "./overseer-mutations.ts";
+import type { CompletedJob, ParentEdits } from "./overseer-mutations.ts";
+import { isTerminalJobStatus, watcherCompletions } from "./overseer-watcher-evidence.ts";
 
 function stringIds(data: unknown): string[] {
   return isUnknownArray(data) ? data.filter((id) => typeof id === "string") : [];
 }
 
-function noticeIds({ customType, details }: { customType: string; details?: unknown }): string[] {
-  return customType === "background-command-complete" && isRecord(details)
-    ? stringIds(details.jobIds)
-    : [];
+function messageContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  return isUnknownArray(content)
+    ? content
+        .flatMap((block) =>
+          isRecord(block) && block.type === "text" && typeof block.text === "string"
+            ? [block.text]
+            : [],
+        )
+        .join("\n")
+    : "";
 }
 
-const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
-
-export function isTerminalJobStatus(value: unknown): value is string {
-  return typeof value === "string" && TERMINAL_STATUSES.has(value);
-}
-
-export function completedJobsFromDetails(details: unknown): string[] {
+export function completedJobsFromDetails(details: unknown): CompletedJob[] {
   if (!isRecord(details)) {
     return [];
   }
   const jobs = isUnknownArray(details.jobs) ? details.jobs : [details];
-  return jobs.flatMap((job) =>
-    isRecord(job) &&
-    typeof job.id === "string" &&
-    (typeof job.finishedAt === "string" || isTerminalJobStatus(job.status))
-      ? [job.id]
-      : [],
-  );
+  return jobs.flatMap((job) => {
+    if (
+      !isRecord(job) ||
+      typeof job.id !== "string" ||
+      (typeof job.finishedAt !== "string" && !isTerminalJobStatus(job.status))
+    ) {
+      return [];
+    }
+    return [{ id: job.id, succeeded: job.status === "succeeded" }];
+  });
 }
 
-function receiptIds(entry: SessionBoundaryDraft | SessionEntry | MessageEndEvent): string[] {
+function noticeJobs({
+  customType,
+  details,
+  content,
+}: {
+  readonly customType?: string | undefined;
+  readonly details?: unknown;
+  readonly content?: unknown;
+}): CompletedJob[] {
+  if (customType !== "background-command-complete" || !isRecord(details)) {
+    return [];
+  }
+  const jobs = watcherCompletions(details, messageContent(content)).map(({ id, status }) => ({
+    id,
+    succeeded: status === "succeeded",
+  }));
+  const seen = new Set(jobs.map(({ id }) => id));
+  const fallback = [
+    ...completedJobsFromDetails(details),
+    ...stringIds(details.jobIds).map((id) => ({ id, succeeded: false })),
+  ];
+  for (const job of fallback) {
+    if (!seen.has(job.id)) {
+      seen.add(job.id);
+      jobs.push(job);
+    }
+  }
+  return jobs;
+}
+
+function receiptJobs(entry: SessionBoundaryDraft | SessionEntry | MessageEndEvent): CompletedJob[] {
   if (entry.type === "custom" && entry.customType === "background-command-receipt") {
-    return stringIds(entry.data);
+    return stringIds(entry.data).map((id) => ({ id, succeeded: false }));
   }
   if (entry.type === "custom_message") {
-    return noticeIds(entry);
+    return noticeJobs(entry);
   }
   if (entry.type === "message" || entry.type === "message_end") {
     const { message } = entry;
     if (message.role === "custom") {
-      return noticeIds(message);
+      return noticeJobs(message);
     }
     if (
       message.role === "toolResult" &&
@@ -66,7 +103,7 @@ function receiptIds(entry: SessionBoundaryDraft | SessionEntry | MessageEndEvent
 // when a parent has no attached children or the checkout cannot be sampled.
 export function registerParentEdits(pi: ExtensionAPI, attached: () => string | undefined): void {
   let edits: ParentEdits | undefined;
-  const sync = onJobCompletion(pi, (ids, ctx) => edits?.completed(ids, ctx));
+  const sync = onJobCompletion(pi, (jobs, ctx) => edits?.completed(jobs, ctx));
   pi.on("session_start", () => {
     edits = undefined;
   });
@@ -102,7 +139,7 @@ export function registerParentEdits(pi: ExtensionAPI, attached: () => string | u
 export function onJobCompletion(
   pi: ExtensionAPI,
   complete: (
-    ids: readonly string[],
+    jobs: readonly CompletedJob[],
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ) => Promise<void> | undefined,
@@ -114,16 +151,24 @@ export function onJobCompletion(
   let seen = new Set<string>();
   let lastEntryId: string | null = null;
   const dispatch = async (
-    ids: readonly string[],
+    jobs: readonly CompletedJob[],
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<void> => {
-    const unseen = [...new Set(ids)].filter((id) => !seen.has(id));
+    const unseen: CompletedJob[] = [];
+    const batch = new Set<string>();
+    for (const job of jobs) {
+      if (seen.has(job.id) || batch.has(job.id)) {
+        continue;
+      }
+      batch.add(job.id);
+      unseen.push(job);
+    }
     if (unseen.length === 0) {
       return;
     }
     await complete(unseen, ctx, signal);
-    for (const id of unseen) {
+    for (const { id } of unseen) {
       seen.add(id);
     }
   };
@@ -132,16 +177,16 @@ export function onJobCompletion(
     lastEntryId = null;
   });
   pi.on("message_end", (event, ctx) => {
-    const ids = receiptIds(event);
-    if (ids.length > 0) {
-      return dispatch(ids, ctx).catch(() => undefined);
+    const jobs = receiptJobs(event);
+    if (jobs.length > 0) {
+      return dispatch(jobs, ctx).catch(() => undefined);
     }
     return;
   });
   return async (ctx, entries = [], signal) => {
-    const ids: string[] = [];
+    const jobs: CompletedJob[] = [];
     for (const entry of entries) {
-      ids.push(...receiptIds(entry));
+      jobs.push(...receiptJobs(entry));
     }
     const leafId = ctx.sessionManager.getLeafId();
     if (leafId !== lastEntryId) {
@@ -151,11 +196,11 @@ export function onJobCompletion(
         if (entry === undefined) {
           break;
         }
-        ids.push(...receiptIds(entry));
+        jobs.push(...receiptJobs(entry));
         id = entry.parentId;
       }
     }
-    await dispatch(ids, ctx, signal);
+    await dispatch(jobs, ctx, signal);
     lastEntryId = leafId;
   };
 }

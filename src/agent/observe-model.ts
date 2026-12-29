@@ -137,7 +137,7 @@ export function isActiveRow(row: ObserverRow): boolean {
   return row.live || row.status === "unavailable";
 }
 
-function nonEmpty(value: string | undefined): string | undefined {
+export function nonEmpty(value: string | undefined): string | undefined {
   return value !== undefined && value.length > 0 ? value : undefined;
 }
 
@@ -158,6 +158,8 @@ export function rowSearchText(row: ObserverRow): string {
     row.name,
     row.id,
     row.status,
+    statusGlyph(row).label,
+    (row.waitingCount ?? 0) > 0 ? "waiting" : undefined,
     row.mode,
     nonEmpty(formatModelLabel(row, { compact: false, forceProvider: true })),
     effectiveThinking(row),
@@ -344,15 +346,8 @@ function yesterdayDateKey(now: number): string {
   return localDateKey(date.getTime());
 }
 
-function allTabActivePriority(row: ObserverRow): number {
-  if (row.paused !== undefined) {
-    return 0;
-  }
-  return row.status === "unavailable" ? 1 : 2;
-}
-
 function compareAllActive(a: ObserverRow, b: ObserverRow): number {
-  const diff = allTabActivePriority(a) - allTabActivePriority(b);
+  const diff = activeAttentionTier(a) - activeAttentionTier(b);
   return diff !== 0 ? diff : compareNewest(a, b);
 }
 
@@ -462,12 +457,11 @@ export function tabCounts(
   rows: readonly ObserverRow[],
   totalRuns: number,
   pinnedSettledIds: ReadonlySet<string>,
-  activeTabSelected = true,
 ): TabCounts {
   let active = 0;
   let attention = 0;
   for (const row of rows) {
-    if (isActiveRow(row) || (activeTabSelected && pinnedSettledIds.has(row.id))) {
+    if (isActiveRow(row) || pinnedSettledIds.has(row.id)) {
       active += 1;
     }
     if (isAttentionRow(row)) {
@@ -708,6 +702,23 @@ export function formatCost(costUsd: number | undefined): string {
     return "";
   }
   return `$${costUsd.toFixed(2)}`;
+}
+
+export function displayStatusLabel(status: ObserverRow["status"]): string {
+  switch (status) {
+    case "running":
+      return "Running";
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "stopped":
+      return "Cancelled";
+    case "interrupted":
+      return "Interrupted";
+    case "unavailable":
+      return "Unavailable";
+  }
 }
 
 export function statusGlyph(row: ObserverRow): StatusGlyph {

@@ -19,7 +19,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { registerCompactMessages } from "../../src/shared/compact-cards.ts";
+import { createCompactMessageRenderers } from "../../src/shared/compact-cards.ts";
 import { textSpan } from "../../src/shared/message-text.ts";
 import { REMOTE_CLI_MODEL } from "../../src/pi-intercom/remote-metadata.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -76,12 +76,18 @@ function clickHeader(
 }
 
 async function setupRenderer(): Promise<{
-  readonly handlers: ReadonlyMap<string, readonly unknown[]>;
   readonly renderer: MessageRenderer;
   readonly renderers: ReadonlyMap<string, MessageRenderer>;
   readonly theme: Theme;
 }> {
   initTheme("dark");
+  const renderers = createCompactMessageRenderers([
+    "intercom_message",
+    "agent-completion",
+    "agent-escalation",
+    "agent-watchdog",
+    "overseer-note",
+  ]);
   const loader = new DefaultResourceLoader({
     cwd: process.cwd(),
     agentDir: getPiAgentDir(),
@@ -93,13 +99,9 @@ async function setupRenderer(): Promise<{
     noContextFiles: true,
     extensionFactories: [
       (pi) => {
-        registerCompactMessages(pi, [
-          "intercom_message",
-          "agent-completion",
-          "agent-escalation",
-          "agent-watchdog",
-          "overseer-note",
-        ]);
+        for (const [type, renderer] of renderers) {
+          pi.registerMessageRenderer(type, renderer);
+        }
       },
     ],
   });
@@ -123,19 +125,13 @@ async function setupRenderer(): Promise<{
   assert.ok(activeTheme !== undefined);
 
   return {
-    handlers: extension.handlers,
     renderer,
     renderers: extension.messageRenderers,
     theme: activeTheme,
   };
 }
 
-nodeDescribe("registerCompactMessages", () => {
-  nodeIt("registers renderers without session_start or session_shutdown listeners", async () => {
-    const { handlers } = await setupRenderer();
-    assert.equal(handlers.size, 0);
-  });
-
+nodeDescribe("compact message renderers", () => {
   nodeIt("prefers visible content and falls back to legacy journal text", async () => {
     const { renderer } = await setupRenderer();
     for (const [type, details] of [
@@ -569,6 +565,42 @@ nodeDescribe("registerCompactMessages", () => {
       "src/worker.ts: Removed retry backoff",
     ]);
   });
+
+  nodeIt(
+    "falls back to message text without a page and keeps status visible for long actors",
+    async () => {
+      const { renderers, theme } = await setupRenderer();
+      const completionRenderer = renderers.get("agent-completion");
+      assert.ok(completionRenderer !== undefined);
+      const fallback = completionRenderer(
+        {
+          ...makeMessage("Fallback summary.", "agent-completion"),
+          details: { id: "abc", status: "completed" },
+        },
+        compactOptions,
+        theme,
+      );
+      assert.ok(fallback !== undefined);
+      assert.deepEqual(nonBlank(fallback, 80), ["Agent abc · completed", "Fallback summary."]);
+      const longActor = completionRenderer(
+        {
+          ...makeMessage("Agent run abc: failed.", "agent-completion"),
+          details: {
+            id: "abcdef1234567890",
+            name: "worker-with-an-extremely-long-name-that-does-not-fit",
+            status: "failed",
+            page: { truncated: true },
+            result: { status: "failed", error: "boom" },
+          },
+        },
+        compactOptions,
+        theme,
+      );
+      assert.ok(longActor !== undefined);
+      const heading = nonBlank(longActor, 30)[0] ?? "";
+      assert.match(heading, /failed · truncated/u);
+    },
+  );
 
   nodeIt(
     "preserves expanded details, official/legacy fallbacks, and click toggle on fork hosts",

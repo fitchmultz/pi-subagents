@@ -13,6 +13,7 @@ export type InboundCheckpoint =
   | {
       readonly messageId: string;
       readonly stage: PendingInboundMessage["stage"] | "discarded";
+      readonly queueOwned?: boolean;
     };
 export type InboundDelivery = "trigger" | "steer";
 export type IntercomSessionScope = "project" | "all";

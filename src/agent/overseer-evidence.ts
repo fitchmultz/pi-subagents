@@ -23,6 +23,7 @@ export const TREE_DIFF = [
   "core.quotePath=false",
   "diff",
   "--no-ext-diff",
+  "--no-textconv",
   "--no-color",
   "--src-prefix=a/",
   "--dst-prefix=b/",
@@ -434,13 +435,14 @@ export function formatFindingsLines(findings: readonly SkepticFinding[]): string
 }
 
 export function checkpointEvidenceLines(escalation: Escalation): string[] {
-  const lines = [`Reason: ${escalation.summary}`];
+  const lines: string[] = [];
+  if (escalation.intendedDiffCommand !== undefined) {
+    lines.push(`Full intended change for these findings: ${escalation.intendedDiffCommand}`);
+  }
+  lines.push(`Reason: ${escalation.summary}`);
   if (escalation.findings !== undefined && escalation.findings.length > 0) {
     lines.push("Grounded findings:");
     lines.push(...formatFindingsLines(escalation.findings));
-  }
-  if (escalation.intendedDiffCommand !== undefined) {
-    lines.push(`Full intended change for these findings: ${escalation.intendedDiffCommand}`);
   }
   if (escalation.toolErrorTurns !== undefined) {
     lines.push("Tool outcomes reported by Pi (turn entry and call IDs):");

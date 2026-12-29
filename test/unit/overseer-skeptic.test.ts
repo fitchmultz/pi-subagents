@@ -140,6 +140,26 @@ nodeTest(
   },
 );
 
+nodeTest("grounding preserves leading diff characters and blank changed lines", () => {
+  const diff =
+    "diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +1,4 @@\n+- item\n+--item\n+\n+tail\n";
+  const verdict = (excerpt: string) =>
+    JSON.stringify({
+      action: "flag",
+      findings: [{ file: "a.md", kind: "bug", why: "Broken list", blocking: true, excerpt }],
+    });
+  for (const excerpt of ["- item\n--item\n\ntail", "+- item\n+--item\n+\n+tail"]) {
+    const result = validateGroundedFindings(verdict(excerpt), ["a.md"], diff);
+    assert.equal(result.ok, true, excerpt);
+    assert.equal(result.blocking[0]?.excerpt, "- item\n--item\n\ntail");
+  }
+  const removed =
+    "diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1,2 +1,2 @@\n--item\n+--item\n";
+  const result = validateGroundedFindings(verdict("--item"), ["a.md"], removed);
+  assert.equal(result.ok, true);
+  assert.equal(result.blocking[0]?.excerpt, "--item");
+});
+
 nodeTest("reviewer caches the prefix with or without trailing effort messages", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));

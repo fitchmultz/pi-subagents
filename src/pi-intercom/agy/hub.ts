@@ -53,7 +53,6 @@ interface ControlTitleRequest {
   readonly conversationId: string;
   readonly title?: string | undefined;
   readonly cwd?: string | undefined;
-  readonly transcriptPath?: string | undefined;
   readonly modelName?: string | undefined;
 }
 
@@ -78,6 +77,7 @@ function parseHookInput(raw: unknown): AgyHookInput {
   return {
     hookEventName: optionalString(raw, "hookEventName"),
     conversationId: optionalString(raw, "conversationId"),
+    rootConversationId: optionalString(raw, "rootConversationId"),
     cwd: optionalString(raw, "cwd"),
     workspacePaths,
     transcriptPath: optionalString(raw, "transcriptPath"),
@@ -101,7 +101,6 @@ function parseControlRequest(raw: unknown): ControlRequest | undefined {
       conversationId: raw.conversationId,
       title: typeof raw.title === "string" ? raw.title : undefined,
       cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
-      transcriptPath: typeof raw.transcriptPath === "string" ? raw.transcriptPath : undefined,
       modelName: typeof raw.modelName === "string" ? raw.modelName : undefined,
     };
   }
@@ -447,6 +446,9 @@ export class AgyBridgeHub {
   }
 
   private settleHookRetirements(convId: string, peer: AgyPeer, payload: AgyHookInput): void {
+    if (payload.hookEventName === "Stop" && payload.fullyIdle === false) {
+      return;
+    }
     if (payload.hookEventName === "Stop" || payload.fullyIdle === true) {
       this.retireIdlePeers(this.activeMainId);
     } else if (convId !== this.activeMainId && peer.canRetireWhenIdle) {
@@ -454,14 +456,30 @@ export class AgyBridgeHub {
     }
   }
 
+  private isClosed(): boolean {
+    return this.closed;
+  }
+
   private async handleHookRequest(socket: net.Socket, payload: AgyHookInput): Promise<void> {
     const convId = payload.conversationId;
     const isPreTool = payload.hookEventName === "PreToolUse";
-    if (
-      !isValidConversationId(convId) ||
-      (await this.isSubagentConversation(convId)) ||
-      this.closed
-    ) {
+    if (!isValidConversationId(convId) || this.closed) {
+      writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
+      return;
+    }
+    const rootId = payload.rootConversationId;
+    if (isValidConversationId(rootId)) {
+      if (rootId !== convId) {
+        this.rememberSubagent(convId);
+        writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
+        return;
+      }
+      this.subagentIds.delete(convId);
+    } else if (await this.isSubagentConversation(convId)) {
+      writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
+      return;
+    }
+    if (this.isClosed()) {
       writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
       return;
     }
@@ -488,11 +506,14 @@ export class AgyBridgeHub {
     }
     const peer = this.ensureMainPeer(request.conversationId, {
       cwd: request.cwd,
-      transcriptPath: request.transcriptPath,
       modelName: request.modelName,
       title: request.title,
     });
-    peer.updateTitle(request.title, request.cwd);
+    peer.updateMetadata({
+      cwd: request.cwd,
+      modelName: request.modelName,
+      title: request.title,
+    });
   }
 
   private resolveToolConversation(context: AgyToolCallContext): string | undefined {

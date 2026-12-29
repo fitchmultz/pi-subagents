@@ -19,6 +19,11 @@ export interface BrokerBuild {
   readonly root?: string | undefined;
 }
 
+export interface BrokerStatus extends BrokerBuild {
+  readonly pid: number;
+  readonly agentDir?: string | undefined;
+}
+
 export function shouldUpgrade(
   live: BrokerBuild,
   candidate: BrokerBuild,
@@ -52,12 +57,20 @@ export function parseBrokerBuild(metadata: unknown): BrokerBuild | undefined {
   return { version, commit, root };
 }
 
-export function parseBrokerStatus(metadata: unknown): (BrokerBuild & { pid: number }) | undefined {
+export function parseBrokerStatus(metadata: unknown): BrokerStatus | undefined {
   const build = parseBrokerBuild(metadata);
   const pid = isRecord(metadata) ? metadata.pid : undefined;
-  return build && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0
-    ? { ...build, pid }
-    : undefined;
+  const agentDir = isRecord(metadata) ? metadata.agentDir : undefined;
+  if (
+    !build ||
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    (agentDir !== undefined && (typeof agentDir !== "string" || agentDir.trim() === ""))
+  ) {
+    return undefined;
+  }
+  return { ...build, pid, ...(agentDir === undefined ? {} : { agentDir }) };
 }
 
 export function readCommitMarker(root: string): string | undefined {

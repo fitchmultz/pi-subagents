@@ -139,6 +139,9 @@ nodeTest(
       PI_MANAGED_INSTALL_ROOT: "/opt/fitch-pi",
       PI_ROAM_TOKEN: "secret",
       PI_ROAM_HOST: "roam.local",
+      PI_PROVIDER: "parent-provider",
+      PI_MODEL: "parent-model",
+      PI_REASONING_LEVEL: "high",
     });
     const env = childEnvironment({ sdk, agentDir, owner: "owner-123" });
     for (const key of [
@@ -154,6 +157,9 @@ nodeTest(
       "PI_MANAGED_WORKER",
       "PI_ROAM_TOKEN",
       "PI_ROAM_HOST",
+      "PI_PROVIDER",
+      "PI_MODEL",
+      "PI_REASONING_LEVEL",
     ]) {
       assert.equal(env[key], undefined, `${key} must be stripped from child env`);
     }
@@ -566,7 +572,7 @@ nodeTest(
 );
 
 nodeTest(
-  "continue publishes one successor before enqueue and recovers its command under ownership",
+  "continue publishes one successor before enqueue and refuses recovery into a missing cwd",
   async (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-succ-recover-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -614,12 +620,28 @@ nodeTest(
       lock.close();
     }
     fs.rmdirSync(launch.cwd);
-    await assert.rejects(resume(next.prompt), /Child working directory does not exist/);
-    assert.equal(hasQueuedRun(base, next), true);
-    assert.deepEqual(
-      fs.readdirSync(commands).filter((name) => name.endsWith(".json")),
-      [`${next.id}.json`],
+    await assert.rejects(
+      resume(next.prompt),
+      /Saved child working directory does not exist:.*cannot switch cwd; delegate fresh work/,
     );
+    assert.equal(hasQueuedRun(base, next), false);
+    assert.equal(fs.existsSync(commands), false);
+    fs.mkdirSync(launch.cwd);
+    const nextDir = conversation(base, next);
+    // Fail before spawn after command publication so the test proves recovery without a runner.
+    const runnerLog = path.join(nextDir, "runner.log");
+    fs.mkdirSync(runnerLog);
+    try {
+      await assert.rejects(resume(next.prompt), /EISDIR|directory/u);
+      assert.equal(hasQueuedRun(base, next), true);
+      assert.deepEqual(
+        fs.readdirSync(commands).filter((name) => name.endsWith(".json")),
+        [`${next.id}.json`],
+      );
+      assert.equal(fs.existsSync(path.join(nextDir, "actor.lock", "process.json")), false);
+    } finally {
+      fs.rmdirSync(runnerLog);
+    }
   },
 );
 

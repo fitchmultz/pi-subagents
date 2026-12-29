@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { hostCli, hostIndex, hostRoot } from "./compat-host.mjs";
 import { SmokeProcesses } from "./real-pi-processes.mjs";
+import { isolatedSmokeEnv } from "./smoke-env.mjs";
 import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 import { isContextTarget } from "../src/pi-intercom/types.ts";
 
@@ -120,24 +121,41 @@ const consumerScript = process.argv[4];
 const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "ps-native-"));
 const agentDir = join(root, "agent");
 mkdirSync(join(agentDir, "extensions"), { recursive: true });
+const smokeEnv = isolatedSmokeEnv({
+  home: root,
+  agentDir,
+  runtimeDir: join(root, "ic"),
+  path: process.env.PATH ?? "",
+  extra: {
+    PI_PACKAGE_DIR: hostRoot,
+    ...(consumerScript !== undefined ? { PI_SMOKE_EXPECT_STEER: "1" } : {}),
+  },
+});
+for (const key of Object.keys(smokeEnv)) {
+  if (/(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|API_KEY)/.test(key)) {
+    delete smokeEnv[key];
+  }
+}
 for (const key of Object.keys(process.env)) {
-  if (
-    key.startsWith("PI_SUBAGENT_") ||
-    key.startsWith("PI_INTERCOM_") ||
-    /(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|API_KEY)/.test(key)
-  ) {
+  if (!Object.hasOwn(smokeEnv, key)) {
     delete process.env[key];
   }
 }
-Object.assign(process.env, {
-  HOME: root,
-  USERPROFILE: root,
-  PI_CODING_AGENT_DIR: agentDir,
-  PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
-  PI_OFFLINE: "1",
-  PI_PACKAGE_DIR: hostRoot,
-  ...(consumerScript !== undefined ? { PI_SMOKE_EXPECT_STEER: "1" } : {}),
-});
+Object.assign(process.env, smokeEnv);
+/** @type {import("@earendil-works/pi-coding-agent").AgentSession | undefined} */ let session;
+const cancellation = new AbortController();
+const cancel = (/** @type {NodeJS.Signals} */ signal) => {
+  cancellation.abort(new Error(`Cancelled by ${signal}`));
+  process.exitCode = 1;
+  session?.abort().catch((/** @type {unknown} */ error) => {
+    console.error(
+      `[native-package-smoke] session abort failed: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
+    );
+  });
+};
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, cancel);
+}
 let networkAttempts = 0;
 globalThis.fetch = async () => {
   networkAttempts++;
@@ -243,9 +261,8 @@ const processes = new SmokeProcesses({
   env: process.env,
   root,
   timeoutMs: 60_000,
-  signal: new AbortController().signal,
+  signal: cancellation.signal,
 });
-/** @type {import("@earendil-works/pi-coding-agent").AgentSession | undefined} */ let session;
 let watchdog;
 /** @type {unknown} */ let brokerError;
 /** @type {import("@earendil-works/pi-coding-agent").EventBus | undefined} */ let intercomEvents;
@@ -294,6 +311,7 @@ function assertRun(run) {
 
 /** @param {string} runtime */
 async function verifyActor(runtime) {
+  cancellation.signal.throwIfAborted();
   const settingsManager = sdk.SettingsManager.create(root, agentDir, { projectTrusted: true });
   const loader = new sdk.DefaultResourceLoader({
     cwd: root,
@@ -393,6 +411,7 @@ async function verifyActor(runtime) {
   );
   const completionDeadline = Date.now() + 30_000;
   while (session.getLastAssistantText() !== "PACKED_PARENT_COMPLETE") {
+    cancellation.signal.throwIfAborted();
     // Observe the native completion notification turn, not a fixed delay.
     assert.ok(
       Date.now() < completionDeadline,
@@ -489,6 +508,7 @@ async function verifyActor(runtime) {
 try {
   const deadline = Date.now() + 10_000;
   while (!existsSync(join(runtimeDir, "broker.pid"))) {
+    cancellation.signal.throwIfAborted();
     assert.ok(brokerError === undefined && Date.now() < deadline, brokerReadinessMessage());
     // Observe the broker's publication, not a sleep-based startup assumption.
     await delay(25);
@@ -533,7 +553,7 @@ export default function(pi) {
     env: cliEnv,
     root,
     timeoutMs: 30_000,
-    signal: new AbortController().signal,
+    signal: cancellation.signal,
   });
   try {
     const output = await cliProcesses.run(
@@ -588,5 +608,8 @@ export default function(pi) {
     await processes.stop();
     await brokerRun;
     rmSync(root, { recursive: true, force: true });
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      process.off(signal, cancel);
+    }
   }
 }

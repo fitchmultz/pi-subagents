@@ -7,12 +7,14 @@ import {
   parseBrokerStatus,
   shouldUpgrade,
   type BrokerBuild,
+  type BrokerStatus,
 } from "./version.ts";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { getPiAgentDir } from "../agent-dir.ts";
 import { loadConfig } from "../config.ts";
 import {
   getBrokerRuntimeDir,
@@ -28,6 +30,14 @@ import { errorMessage, hasErrorCode, isRecord } from "../../shared/unknown.ts";
 
 function brokerRuntimePath(): string {
   return resolveRuntimeModulePath(import.meta.url, "./broker");
+}
+
+function explicitUpgradeCommand(): string {
+  const path = brokerRuntimePath();
+  const quoted = /^[A-Za-z0-9_./:@%+=,-]+$/.test(path)
+    ? path
+    : `'${path.replaceAll("'", "'\\''")}'`;
+  return `node ${quoted} --upgrade`;
 }
 
 function brokerPidPath(): string {
@@ -48,41 +58,118 @@ function brokerNeedsUpgrade(live: BrokerBuild, explicit = false): boolean {
   return shouldUpgrade(live, candidate, explicit);
 }
 
-/** Query the live socket without creating a runtime directory or acquiring a spawn claim. */
-export async function readBrokerStatus(timeout = 1000): Promise<BrokerBuild & { pid: number }> {
-  const path = getBrokerSocketPath();
-  if (!isOwnedBrokerSocket(path)) {
-    throw new Error("Broker socket changed before the status check.");
+type BrokerStatusAttempt =
+  | { readonly kind: "status"; readonly build: BrokerStatus }
+  | { readonly kind: "reconnect" }
+  | { readonly kind: "transient"; readonly error: Error }
+  | { readonly kind: "closed" }
+  | { readonly kind: "failed"; readonly error: Error };
+
+class LegacyBrokerStatusError extends Error {
+  constructor() {
+    super(
+      "Broker closed before reporting its build. Older brokers require a newer package version for the first in-place upgrade.",
+    );
+    this.name = "LegacyBrokerStatusError";
   }
+}
+
+function isTransientListenerError(error: Error, connected: boolean): boolean {
+  return (
+    hasErrorCode(error, "ENOENT") ||
+    hasErrorCode(error, "ECONNREFUSED") ||
+    (connected && (hasErrorCode(error, "ECONNRESET") || hasErrorCode(error, "EPIPE")))
+  );
+}
+
+function readBrokerStatusOnce(path: string, timeout: number): Promise<BrokerStatusAttempt> {
   const socket = net.connect(path);
-  try {
-    return await new Promise<BrokerBuild & { pid: number }>((resolve, reject) => {
-      socket.setTimeout(timeout, () => reject(new Error("Broker status timed out.")));
-      socket.once("connect", () => writeMessage(socket, { type: "broker_status" }));
-      socket.once("error", reject);
-      // Legacy brokers log the unknown request locally and close without a reply.
-      socket.once("close", () =>
-        reject(
-          new Error(
-            "Broker closed before reporting its build. Older brokers require a newer package version for the first in-place upgrade.",
-          ),
-        ),
-      );
-      socket.on(
-        "data",
-        createMessageReader((msg) => {
+  let connected = false;
+  return new Promise<BrokerStatusAttempt>((resolve) => {
+    socket.setTimeout(timeout, () =>
+      resolve({ kind: "failed", error: new Error("Broker status timed out.") }),
+    );
+    socket.once("connect", () => {
+      connected = true;
+      writeMessage(socket, { type: "broker_status" });
+    });
+    socket.once("error", (error) =>
+      resolve(
+        isTransientListenerError(error, connected)
+          ? { kind: "transient", error }
+          : { kind: "failed", error },
+      ),
+    );
+    socket.once("close", () => resolve({ kind: "closed" }));
+    socket.on(
+      "data",
+      createMessageReader(
+        (msg) => {
+          if (isRecord(msg) && msg.type === "reconnect") {
+            resolve({ kind: "reconnect" });
+            return;
+          }
           const build =
             isRecord(msg) && msg.type === "broker_status" ? parseBrokerStatus(msg) : undefined;
           if (!build) {
-            reject(new Error("Invalid Intercom broker status."));
+            resolve({ kind: "failed", error: new Error("Invalid Intercom broker status.") });
             return;
           }
-          resolve(build);
-        }, reject),
-      );
-    });
-  } finally {
-    socket.destroy();
+          resolve({ kind: "status", build });
+        },
+        (error) => resolve({ kind: "failed", error }),
+      ),
+    );
+  }).finally(() => socket.destroy());
+}
+
+async function waitForStatusRetry(deadline: number): Promise<void> {
+  if (Date.now() >= deadline) {
+    throw new Error("Broker status timed out.");
+  }
+  await sleep(25);
+}
+
+/** Query the live socket without creating a runtime directory or acquiring a spawn claim. */
+export async function readBrokerStatus(timeout = 1000): Promise<BrokerStatus> {
+  const deadline = Date.now() + timeout;
+  let handoff = false;
+  for (;;) {
+    const path = getBrokerSocketPath();
+    if (!isOwnedBrokerSocket(path)) {
+      if (!handoff && !isSpawnClaimActive(brokerSpawnLockPath())) {
+        throw new Error("Broker socket changed before the status check.");
+      }
+      handoff = true;
+    } else {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("Broker status timed out.");
+      }
+      const attempt = await readBrokerStatusOnce(path, remaining);
+      switch (attempt.kind) {
+        case "status":
+          return attempt.build;
+        case "failed":
+          throw attempt.error;
+        case "reconnect":
+          handoff = true;
+          break;
+        case "transient":
+          if (!handoff && !isSpawnClaimActive(brokerSpawnLockPath())) {
+            throw attempt.error;
+          }
+          handoff = true;
+          break;
+        case "closed":
+          if (!handoff && !isSpawnClaimActive(brokerSpawnLockPath())) {
+            throw new LegacyBrokerStatusError();
+          }
+          handoff = true;
+          break;
+      }
+    }
+    await waitForStatusRetry(deadline);
   }
 }
 
@@ -120,6 +207,8 @@ type UpgradeReceipt =
       previousVersion: string;
       pid: number;
     });
+type UpgradeBlocked = { readonly status: "blocked"; readonly reason: string };
+type UpgradeOutcome = UpgradeReceipt | UpgradeBlocked;
 
 async function hasExited(owner: LiveOwner): Promise<boolean> {
   try {
@@ -148,9 +237,15 @@ export async function waitForOwnerExit(owner: LiveOwner, timeoutMs: number): Pro
   return true;
 }
 
-type Launch = ReturnType<typeof getBrokerLaunchSpec> & { readonly upgrade?: boolean };
+type Launch = ReturnType<typeof getBrokerLaunchSpec> & {
+  readonly upgrade?: boolean;
+  readonly agentDir?: string;
+};
 
-type ReplaceOutcome = "progressed" | { readonly failed: string };
+type ReplaceProgress =
+  | "progressed"
+  | { readonly failed: string; readonly phase: "status" | "launcher" };
+type ReplaceOutcome = ReplaceProgress | UpgradeBlocked;
 
 interface ClaimOrderedOwner {
   readonly claiming: boolean;
@@ -188,7 +283,60 @@ async function replacementExitOutcome(
     replacement.signalCode === null
       ? `code ${replacement.exitCode ?? "unknown"}`
       : `signal ${replacement.signalCode}`;
-  return { failed: exit };
+  return { failed: exit, phase: "launcher" };
+}
+
+async function readMatchingStatus(owner: LiveOwner): Promise<BrokerStatus> {
+  const status = await readBrokerStatus();
+  if (status.pid !== owner.pid) {
+    throw new Error("Broker status does not match the observed owner.");
+  }
+  return status;
+}
+
+type UpgradeLaunchSpec = {
+  readonly agentDir: string | undefined;
+  readonly command: string;
+  readonly args: string[];
+};
+type UpgradeLaunch = ({ readonly status: "launch" } & UpgradeLaunchSpec) | UpgradeBlocked;
+
+function resolveUpgradeLaunch(launch: Launch, statusAgentDir: string | undefined): UpgradeLaunch {
+  const { agentDir, command, args } = launch;
+  const effectiveAgentDir = statusAgentDir ?? agentDir;
+  if (effectiveAgentDir === undefined) {
+    return { status: "launch", agentDir, command, args };
+  }
+  const config = loadConfig(undefined, effectiveAgentDir);
+  if (launch.upgrade !== true && config.brokerCommand !== process.execPath) {
+    return {
+      status: "blocked",
+      reason: `the incumbent profile configures custom brokerCommand "${config.brokerCommand}". Run "${explicitUpgradeCommand()}" to upgrade it in place`,
+    };
+  }
+  const configuredLauncher =
+    config.brokerCommand !== process.execPath || config.brokerArgs.length > 0;
+  if (effectiveAgentDir !== (agentDir ?? getPiAgentDir()) || configuredLauncher) {
+    return {
+      status: "launch",
+      agentDir: effectiveAgentDir,
+      ...getBrokerLaunchSpec(brokerRuntimePath(), config.brokerCommand, config.brokerArgs),
+    };
+  }
+  return { status: "launch", agentDir: effectiveAgentDir, command, args };
+}
+
+function allowsLegacyStatusFallback(launch: Launch, error: unknown): boolean {
+  return (
+    error instanceof LegacyBrokerStatusError &&
+    (launch.agentDir !== undefined || launch.upgrade === true)
+  );
+}
+
+function statusFailureMessage(error: unknown): string {
+  return error instanceof LegacyBrokerStatusError
+    ? `Running broker closed before reporting its profile; run an explicit broker upgrade ("${explicitUpgradeCommand()}") to replace it.`
+    : toError(error).message;
 }
 
 async function replaceOwner(
@@ -196,15 +344,43 @@ async function replaceOwner(
   launch: Launch,
   deadline: number,
 ): Promise<ReplaceOutcome> {
+  let status: BrokerStatus | undefined;
+  try {
+    status = await readMatchingStatus(owner);
+  } catch (error) {
+    if (!allowsLegacyStatusFallback(launch, error)) {
+      const current = await runningOwner();
+      if (current.kind !== "live" || current.pid !== owner.pid) {
+        return "progressed";
+      }
+      return { failed: statusFailureMessage(error), phase: "status" };
+    }
+  }
+  let resolved: UpgradeLaunchSpec = {
+    agentDir: launch.agentDir,
+    command: launch.command,
+    args: launch.args,
+  };
+  if (status !== undefined) {
+    const next = resolveUpgradeLaunch(launch, status.agentDir);
+    if (next.status === "blocked") {
+      return next;
+    }
+    resolved = next;
+  }
+  // Let the caller observe the expired deadline instead of spawning a late replacement.
+  if (Date.now() >= deadline) {
+    return "progressed";
+  }
   const replacement = spawn(
-    launch.command,
+    resolved.command,
     [
-      ...launch.args,
+      ...resolved.args,
       ...(launch.upgrade === true ? ["--upgrade"] : []),
       "--replace-pid",
       String(owner.pid),
     ],
-    getBrokerSpawnOptions(),
+    getBrokerSpawnOptions(resolved.agentDir),
   );
   replacement.unref();
   let failed: Error | undefined;
@@ -267,7 +443,7 @@ async function waitForSettledOwner(deadline: number, initial: ClaimOrderedOwner)
 async function upgradeHealthyBroker(
   launch: Launch,
   firstRead?: ClaimOrderedOwner,
-): Promise<UpgradeReceipt | undefined> {
+): Promise<UpgradeOutcome> {
   const deadline = Date.now() + 8000;
   const read = firstRead ?? (await readClaimOrderedOwner());
   // An older incumbent can still be upgraded while another launcher contends for its claim.
@@ -276,7 +452,10 @@ async function upgradeHealthyBroker(
       ? read.owner
       : await waitForSettledOwner(deadline, read);
   if (initial.kind !== "live") {
-    return;
+    return {
+      status: "blocked",
+      reason: initial.kind === "uncertain" ? initial.reason : "Broker PID record is absent",
+    };
   }
   const target = await upgradeTarget(initial, launch.upgrade);
   if (!brokerNeedsUpgrade(target, launch.upgrade)) {
@@ -314,16 +493,24 @@ async function nextUpgradeOwner(
   throw new Error(`Broker upgrade did not complete for PID ${initialPid} within timeout.`);
 }
 
-async function recordFailure(outcome: ReplaceOutcome, failures: number): Promise<number> {
+async function recordFailure(outcome: ReplaceProgress, failures: number): Promise<number> {
   if (outcome === "progressed") {
     await sleep(25);
     return 0;
   }
   if (failures + 1 >= 2) {
-    throw new Error(`Intercom broker upgrade launcher exited before takeover (${outcome.failed}).`);
+    throw new Error(
+      outcome.phase === "status"
+        ? outcome.failed
+        : `Intercom broker upgrade launcher exited before takeover (${outcome.failed}).`,
+    );
   }
   await sleep(100);
   return failures + 1;
+}
+
+function isBlockedUpgrade(outcome: ReplaceOutcome): outcome is UpgradeBlocked {
+  return typeof outcome === "object" && "status" in outcome;
 }
 
 async function isUpgradeComplete(initial: LiveOwner, owner: LiveOwner): Promise<boolean> {
@@ -341,7 +528,7 @@ async function upgradeFrom(
   initial: LiveOwner,
   launch: Launch,
   deadline: number,
-): Promise<UpgradeReceipt | undefined> {
+): Promise<UpgradeOutcome> {
   let owner = initial;
   let failures = 0;
   for (;;) {
@@ -351,9 +538,16 @@ async function upgradeFrom(
       }
       await sleep(25);
     } else if (!owner.hasNativeIdentity) {
-      return;
+      return {
+        status: "blocked",
+        reason: `Broker PID ${owner.pid} has no verified native identity`,
+      };
     } else {
-      failures = await recordFailure(await replaceOwner(owner, launch, deadline), failures);
+      const outcome = await replaceOwner(owner, launch, deadline);
+      if (isBlockedUpgrade(outcome)) {
+        return outcome;
+      }
+      failures = await recordFailure(outcome, failures);
     }
     const next = await nextUpgradeOwner(deadline, initial.pid);
     if (next === "not-running") {
@@ -363,18 +557,19 @@ async function upgradeFrom(
   }
 }
 
-export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
+export async function upgradeRunningBroker(agentDir?: string): Promise<UpgradeReceipt> {
   if (!(await isBrokerRunning())) {
     await stopUnhealthyBrokerBeforeSpawn();
     return notRunningReceipt();
   }
-  const config = loadConfig();
+  const config = loadConfig(undefined, agentDir);
   const result = await upgradeHealthyBroker({
     ...getBrokerLaunchSpec(brokerRuntimePath(), config.brokerCommand, config.brokerArgs),
     upgrade: true,
+    ...(agentDir === undefined ? {} : { agentDir }),
   });
-  if (result === undefined) {
-    throw new Error("Live broker ownership is uncertain; refusing takeover.");
+  if (result.status === "blocked") {
+    throw new Error(`Live broker ownership is uncertain; refusing takeover. ${result.reason}.`);
   }
   return result;
 }
@@ -390,7 +585,7 @@ export function getBrokerLaunchSpec(
   };
 }
 
-export function getBrokerSpawnOptions(): {
+export function getBrokerSpawnOptions(agentDir?: string): {
   detached: true;
   stdio: "ignore";
   cwd: string;
@@ -401,7 +596,11 @@ export function getBrokerSpawnOptions(): {
     detached: true,
     stdio: "ignore",
     cwd: existsSync(root) ? root : homedir(),
-    env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    env: {
+      ...process.env,
+      NODE_NO_WARNINGS: "1",
+      ...(agentDir === undefined ? {} : { PI_CODING_AGENT_DIR: agentDir }),
+    },
   };
 }
 
@@ -413,7 +612,11 @@ function skippedUpgradeWarning(launch: Launch, owner: Owner): string | undefined
   if (owner.kind !== "live" || !brokerNeedsUpgrade(owner)) {
     return undefined;
   }
-  return `Intercom broker PID ${owner.pid} is running v${owner.version} (installed v${brokerPackageVersion()}), and automatic in-place upgrade is disabled for custom brokerCommand "${launch.command}". Run "node dist/pi-intercom/broker/broker.js --upgrade" to upgrade it in place.`;
+  return `Intercom broker PID ${owner.pid} is running v${owner.version} (installed v${brokerPackageVersion()}), and automatic in-place upgrade is disabled for custom brokerCommand "${launch.command}". Run "${explicitUpgradeCommand()}" to upgrade it in place.`;
+}
+
+function blockedUpgradeWarning(reason: string): string {
+  return `Intercom broker automatic in-place upgrade was skipped: ${reason}. The current broker keeps running; the new version can start once the current broker exits.`;
 }
 
 async function prepareRunningBroker(
@@ -433,11 +636,15 @@ async function prepareRunningBroker(
     return "unchanged";
   }
   const upgrade = await upgradeHealthyBroker(launch, firstRead);
-  if (upgrade?.status === "not-running") {
+  if (upgrade.status === "not-running") {
     return "not-running";
   }
+  if (upgrade.status === "blocked") {
+    warning(blockedUpgradeWarning(upgrade.reason));
+    return "unchanged";
+  }
   warning();
-  return upgrade?.status === "upgraded" ? "replaced" : "unchanged";
+  return upgrade.status === "upgraded" ? "replaced" : "unchanged";
 }
 
 /**
@@ -452,9 +659,13 @@ export async function ensureBrokerReady(
       console.warn(message);
     }
   },
+  agentDir?: string,
 ): Promise<boolean> {
   prepareBrokerSocketPath();
-  const launch = getBrokerLaunchSpec(brokerRuntimePath(), brokerCommand, brokerArgs);
+  const launch: Launch = {
+    ...getBrokerLaunchSpec(brokerRuntimePath(), brokerCommand, brokerArgs),
+    ...(agentDir === undefined ? {} : { agentDir }),
+  };
   const running = await prepareRunningBroker(launch, warning);
   if (running !== "not-running") {
     return running === "replaced";
@@ -463,7 +674,7 @@ export async function ensureBrokerReady(
   warning();
   await stopUnhealthyBrokerBeforeSpawn();
 
-  const child = spawn(launch.command, launch.args, getBrokerSpawnOptions());
+  const child = spawn(launch.command, launch.args, getBrokerSpawnOptions(launch.agentDir));
   child.unref();
 
   await new Promise<void>((resolve, reject) => {
@@ -508,7 +719,10 @@ export async function ensureBrokerReady(
       });
   });
   if (launch.command === process.execPath) {
-    await upgradeHealthyBroker(launch);
+    const upgrade = await upgradeHealthyBroker(launch);
+    if (upgrade.status === "blocked") {
+      warning(blockedUpgradeWarning(upgrade.reason));
+    }
   } else {
     const deferredWarning = skippedUpgradeWarning(launch, await runningOwner());
     if (deferredWarning !== undefined) {
@@ -522,8 +736,9 @@ export async function spawnBrokerIfNeeded(
   brokerCommand: string,
   brokerArgs: readonly string[],
   warning?: (message?: string) => void,
+  agentDir?: string,
 ): Promise<void> {
-  await ensureBrokerReady(brokerCommand, brokerArgs, warning);
+  await ensureBrokerReady(brokerCommand, brokerArgs, warning, agentDir);
 }
 interface ConnectableBrokerClient {
   readonly brokerVersion: string | null;
@@ -543,6 +758,7 @@ async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
   brokerCommand: string,
   brokerArgs: readonly string[],
   handlers: ConnectFirstHandlers<T>,
+  agentDir?: string,
 ): Promise<T | undefined> {
   if (
     !isBrokerVersion(client.brokerVersion) ||
@@ -553,7 +769,7 @@ async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
   }
   let replaced: boolean;
   try {
-    replaced = await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning);
+    replaced = await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning, agentDir);
   } catch (error) {
     await handlers.discard(client);
     throw toError(error);
@@ -570,6 +786,7 @@ export async function connectOrSpawnBroker<T extends ConnectableBrokerClient>(
   brokerCommand: string,
   brokerArgs: readonly string[],
   handlers: ConnectFirstHandlers<T>,
+  agentDir?: string,
 ): Promise<T> {
   prepareBrokerSocketPath();
   const first = handlers.create();
@@ -581,12 +798,12 @@ export async function connectOrSpawnBroker<T extends ConnectableBrokerClient>(
     await handlers.discard(first);
   }
   if (connected) {
-    const kept = await tryUpgradeAfterConnect(first, brokerCommand, brokerArgs, handlers);
+    const kept = await tryUpgradeAfterConnect(first, brokerCommand, brokerArgs, handlers, agentDir);
     if (kept !== undefined) {
       return kept;
     }
   } else {
-    await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning);
+    await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning, agentDir);
   }
   const second = handlers.create();
   try {

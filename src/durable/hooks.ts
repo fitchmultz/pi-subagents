@@ -1,57 +1,44 @@
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
-import { assistantText, edits, isPrimaryActive, type Documents } from "./state.ts";
+import {
+  assistantText,
+  failed,
+  isRunActive,
+  mutatingTool,
+  newestFirst,
+  toolErrorEvidence,
+  YIELD_REVIEW_MEMO,
+  type Documents,
+} from "./state.ts";
 import type { Tasks } from "./tasks.ts";
-import { mainOnly } from "./tools.ts";
+import { mainOnly } from "./tool-core.ts";
 import type {
-  Cursor,
   DurableExtension,
   DurableContext,
   Entry,
-  EntryQuery,
   HookApi,
   HookHandlers,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
 } from "./types.ts";
 
-function failed(entry: Entry) {
+function assistantMessage(entry: Entry) {
+  return entry.model?.find((message) => message.role === "assistant");
+}
+function retryNoise(entry: Entry): boolean {
+  const message = assistantMessage(entry);
   return (
-    entry.model?.some((message) => message.role === "toolResult" && message.isError === true) ===
-    true
+    message?.isError === true ||
+    message?.stopReason === "error" ||
+    message?.stopReason === "aborted"
   );
 }
-// Generation hooks have a read-only API. The transcript is already the durable error
-// ledger, including across tool rounds, generation task replacements, and crashes.
-async function* newestFirst(
-  api: HookApi,
-  context: DurableContext,
-  query: Omit<EntryQuery, "conversationId">,
-) {
-  let cursor: Cursor | undefined;
-  do {
-    const page = await api.entries(query, 64, cursor, context);
-    yield* page.items;
-    cursor = page.next;
-  } while (cursor !== undefined);
-}
-async function evidence(
-  p: SubagentsDurablePrimitives,
-  api: HookApi,
-  context: DurableContext,
-  first: number | undefined,
-) {
-  const errors: number[] = [];
-  if (first === undefined) {
-    return errors;
+function toolTurn(entry: Entry): boolean {
+  const message = assistantMessage(entry);
+  if (message === undefined || typeof message.content === "string") {
+    return false;
   }
-  for await (const entry of newestFirst(api, context, { minEntryId: first })) {
-    if (entry.kind === p.ToolResultEntry.kind && failed(entry)) {
-      errors.push(entry.id);
-    }
-  }
-  return errors.reverse();
+  return message.content.some((block) => block.type === "toolCall");
 }
-
 async function reachedStreak(
   p: SubagentsDurablePrimitives,
   api: HookApi,
@@ -72,15 +59,24 @@ async function reachedStreak(
   for await (const entry of newestFirst(api, context, { minEntryId, maxEntryId: assistant - 1 })) {
     if (entry.kind === p.ToolResultEntry.kind) {
       turnFailed ||= failed(entry);
-    } else if (entry.kind === p.AssistantEntry.kind && turnFailed !== undefined) {
-      if (!turnFailed) {
+    } else if (entry.kind === p.AssistantEntry.kind) {
+      if (retryNoise(entry)) {
+        continue;
+      }
+      if (assistantMessage(entry) !== undefined && !toolTurn(entry)) {
+        // A completed answer ends the streak, even if an earlier failed turn predates it.
         return false;
       }
-      streak += 1;
-      if (streak === threshold) {
-        return true;
+      if (turnFailed !== undefined) {
+        if (!turnFailed) {
+          return false;
+        }
+        streak += 1;
+        if (streak === threshold) {
+          return true;
+        }
+        turnFailed = undefined;
       }
-      turnFailed = undefined;
     }
   }
   return false;
@@ -102,9 +98,7 @@ export function hooks(
       if (blocked.has(call.name)) {
         return { block: `${call.name} is for main conversations only` };
       }
-      const notes =
-        call.name === "notes" && (call.arguments.op === "write" || call.arguments.op === "append");
-      if (child.readOnly && (edits.has(call.name) || notes)) {
+      if (child.readOnly && mutatingTool(call.name, call.arguments.op)) {
         return { block: `${call.name} cannot edit in a read-only child` };
       }
       return;
@@ -119,7 +113,7 @@ export function hooks(
     const group = await api.snapshot(docs.group, child.parentId, context);
     const run = group?.runs[child.latestRunId];
     const live = (await api.snapshot(p.LiveDoc, api.conversationId, context))?.run;
-    if (run?.status !== "running" || !isPrimaryActive(live, run.submissionId)) {
+    if (run?.status !== "running" || !isRunActive(live, run)) {
       return;
     }
     return {
@@ -154,17 +148,18 @@ export function hooks(
         return;
       }
       const { runId } = child;
-      const result = await review(
+      await api.memo(YIELD_REVIEW_MEMO, true, context);
+      const decision = await review(
         {
           stage: "yield",
           runId,
           conversationId: api.conversationId,
           answer: assistantText(answer),
-          toolErrors: await evidence(p, api, context, child.first),
+          toolErrors: await toolErrorEvidence(p, api, context, child.first),
         },
         context,
       );
-      if (result === undefined) {
+      if (decision?.prompt === undefined) {
         return;
       }
       return {
@@ -174,7 +169,7 @@ export function hooks(
             stage: "yield",
             parentId: child.parentId,
             runId,
-            prompt: result.prompt,
+            prompt: decision.prompt,
           }),
         ],
       };
@@ -230,10 +225,29 @@ export function hooks(
   }
   const section = p.section(
     "fitchmultz_subagents",
-    async ({ conversationId, read }, context) => {
+    async ({ conversationId, read, agent }, context) => {
+      const offered = new Set(agent?.tools.map((tool) => tool.name) ?? []);
       const child = (await read.snapshot(docs.member, conversationId, context))?.child;
       if (child === undefined) {
-        return `Delegate with ${plan.toolNames.delegate}. Results arrive automatically. Use ${plan.toolNames.agentRuns} for follow-up and ${plan.toolNames.intercom} for peer messages.`;
+        const parts: string[] = [];
+        if (offered.has(plan.toolNames.delegate)) {
+          parts.push(`Delegate with ${plan.toolNames.delegate}. Results arrive automatically.`);
+        }
+        const hasRuns = offered.has(plan.toolNames.agentRuns);
+        const hasIntercom = offered.has(plan.toolNames.intercom);
+        if (hasRuns && hasIntercom) {
+          parts.push(
+            `Use ${plan.toolNames.agentRuns} for follow-up and ${plan.toolNames.intercom} for peer messages.`,
+          );
+        } else if (hasRuns) {
+          parts.push(`Use ${plan.toolNames.agentRuns} for follow-up.`);
+        } else if (hasIntercom) {
+          parts.push(`Use ${plan.toolNames.intercom} for peer messages.`);
+        }
+        return parts.length === 0 ? undefined : parts.join(" ");
+      }
+      if (!offered.has(plan.toolNames.intercom)) {
+        return;
       }
       return `You are ${child.name}, a ${child.readOnly ? "read-only " : ""}child. Report your result in your answer. Use ${plan.toolNames.intercom} for peer messages.`;
     },

@@ -11,7 +11,12 @@ import {
   MAX_SHELL_NESTING,
   unwrapSimpleCommand,
 } from "./overseer-bash-wrappers.ts";
-import { isTerminalJobStatus } from "./overseer-edit-hooks.ts";
+
+const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
+
+export function isTerminalJobStatus(value: unknown): value is string {
+  return typeof value === "string" && TERMINAL_STATUSES.has(value);
+}
 
 type WatcherSession = Pick<
   ExtensionContext["sessionManager"],
@@ -22,13 +27,13 @@ const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
 
 export function watcherCommand(command: string, depth = 0): boolean {
-  const commands = parseSimpleCommands(command) ?? [];
+  const commands = parseSimpleCommands(command)?.commands ?? [];
   const last = commands.at(-1);
   if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
     return false;
   }
   const [head = "", ...args] = unwrapSimpleCommand(last);
-  const cmd = path.posix.basename(head);
+  const cmd = head.endsWith("/") ? "" : path.posix.basename(head);
   const script = extractInlineScript(cmd, args);
   if (script !== undefined) {
     return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
@@ -36,7 +41,7 @@ export function watcherCommand(command: string, depth = 0): boolean {
   // Only the PATH launchers omit .mjs. Node still needs the script filename.
   return cmd === "node"
     ? nodeWatcher(args)
-    : /^watch-(?:pr|run)$/u.test(head) || WATCHER_SCRIPT.test(cmd);
+    : /^watch-(?:pr|run)$/u.test(cmd) || WATCHER_SCRIPT.test(cmd);
 }
 
 function nodeWatcher(args: readonly string[]): boolean {
@@ -52,7 +57,7 @@ function nodeWatcher(args: readonly string[]): boolean {
 }
 
 const VERDICT_HEADER =
-  /^(?:READY|MERGED|BLOCKED|PASSED|FAILED|SETTLED|CANCELLED|UNKNOWN|TIMEOUT|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)/gmu;
+  /^(?:(?:READY|MERGED|PASSED)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)|(?:BLOCKED|UNKNOWN|TIMEOUT|FAILED|CANCELLED|SETTLED|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+(?:\r?\n(?:workflow: [^\r\n]*)?(?:\r?\n)?)?(?:commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$))?)/gmu;
 const VERDICT_SUMMARY =
   /^(?: {2}\S|(?:checks on [\da-f]+|expected checks|reviewers|unresolved review threads|unaddressed PR comments|merge|jobs):)/u;
 // watch-pr and watch-run bound the terminal block to 2048 bytes. Keep an extra

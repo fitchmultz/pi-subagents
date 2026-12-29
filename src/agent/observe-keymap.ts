@@ -194,8 +194,10 @@ export function nextMovedId(
     return undefined;
   }
   const current = orderedIds.indexOf(selected);
-  const start = current >= 0 ? current : 0;
-  return orderedIds[Math.max(0, Math.min(orderedIds.length - 1, start + delta))];
+  if (current < 0) {
+    return orderedIds[delta > 0 ? 0 : orderedIds.length - 1];
+  }
+  return orderedIds[Math.max(0, Math.min(orderedIds.length - 1, current + delta))];
 }
 
 export function nextCycleId(options: {
@@ -354,23 +356,64 @@ function resolveGlobalKey(
     : undefined;
 }
 
+type VerticalScroll =
+  | { readonly kind: "line"; readonly direction: -1 | 1 }
+  | {
+      readonly kind: "page";
+      readonly direction: -1 | 1;
+    };
+
+function resolveVerticalScroll(
+  data: string,
+  key: string | undefined,
+  keys: KeybindingsManager,
+): VerticalScroll | undefined {
+  if (keys.matches(data, "tui.select.up") || key === "k") {
+    return { kind: "line", direction: -1 };
+  }
+  if (keys.matches(data, "tui.select.down") || key === "j") {
+    return { kind: "line", direction: 1 };
+  }
+  if (keys.matches(data, "tui.select.pageUp")) {
+    return { kind: "page", direction: -1 };
+  }
+  return keys.matches(data, "tui.select.pageDown") ? { kind: "page", direction: 1 } : undefined;
+}
+
+function resolveVerticalEdge(
+  data: string,
+  key: string | undefined,
+  keys: KeybindingsManager,
+): "top" | "bottom" | undefined {
+  if (
+    keys.matches(data, "tui.editor.cursorLineStart") ||
+    keys.matches(data, "tui.altScreen.top") ||
+    key === "g"
+  ) {
+    return "top";
+  }
+  if (
+    keys.matches(data, "tui.editor.cursorLineEnd") ||
+    keys.matches(data, "tui.altScreen.bottom") ||
+    key === "G"
+  ) {
+    return "bottom";
+  }
+  return undefined;
+}
+
 function resolveRosterNav(
   data: string,
   key: string | undefined,
   keys: KeybindingsManager,
 ): ScreenIntent | undefined {
-  if (keys.matches(data, "tui.select.up") || key === "k") {
-    return { scope: "roster", kind: "move-roster", delta: -1 };
+  const scroll = resolveVerticalScroll(data, key, keys);
+  if (scroll === undefined) {
+    return undefined;
   }
-  if (keys.matches(data, "tui.select.down") || key === "j") {
-    return { scope: "roster", kind: "move-roster", delta: 1 };
-  }
-  if (keys.matches(data, "tui.select.pageUp")) {
-    return { scope: "roster", kind: "page-roster", direction: -1 };
-  }
-  return keys.matches(data, "tui.select.pageDown")
-    ? { scope: "roster", kind: "page-roster", direction: 1 }
-    : undefined;
+  return scroll.kind === "line"
+    ? { scope: "roster", kind: "move-roster", delta: scroll.direction }
+    : { scope: "roster", kind: "page-roster", direction: scroll.direction };
 }
 
 function resolveRosterKey(
@@ -401,18 +444,13 @@ function resolveInspectorScroll(
   key: string | undefined,
   keys: KeybindingsManager,
 ): ScreenIntent | undefined {
-  if (keys.matches(data, "tui.select.up") || key === "k") {
-    return { scope: "inspector", kind: "scroll-lines", lines: -1 };
+  const scroll = resolveVerticalScroll(data, key, keys);
+  if (scroll === undefined) {
+    return undefined;
   }
-  if (keys.matches(data, "tui.select.down") || key === "j") {
-    return { scope: "inspector", kind: "scroll-lines", lines: 1 };
-  }
-  if (keys.matches(data, "tui.select.pageUp")) {
-    return { scope: "inspector", kind: "page-inspector", direction: -1 };
-  }
-  return keys.matches(data, "tui.select.pageDown")
-    ? { scope: "inspector", kind: "page-inspector", direction: 1 }
-    : undefined;
+  return scroll.kind === "line"
+    ? { scope: "inspector", kind: "scroll-lines", lines: scroll.direction }
+    : { scope: "inspector", kind: "page-inspector", direction: scroll.direction };
 }
 
 function resolveInspectorEdges(
@@ -420,21 +458,13 @@ function resolveInspectorEdges(
   key: string | undefined,
   keys: KeybindingsManager,
 ): ScreenIntent | undefined {
-  if (
-    keys.matches(data, "tui.editor.cursorLineStart") ||
-    keys.matches(data, "tui.altScreen.top") ||
-    key === "g"
-  ) {
-    return { scope: "inspector", kind: "scroll-top" };
+  const edge = resolveVerticalEdge(data, key, keys);
+  if (edge === undefined) {
+    return undefined;
   }
-  if (
-    keys.matches(data, "tui.editor.cursorLineEnd") ||
-    keys.matches(data, "tui.altScreen.bottom") ||
-    key === "G"
-  ) {
-    return { scope: "inspector", kind: "follow-live" };
-  }
-  return undefined;
+  return edge === "top"
+    ? { scope: "inspector", kind: "scroll-top" }
+    : { scope: "inspector", kind: "follow-live" };
 }
 
 function resolveInspectorKey(
@@ -462,18 +492,13 @@ function resolveDetailsScroll(
   key: string | undefined,
   keys: KeybindingsManager,
 ): ScreenIntent | undefined {
-  if (keys.matches(data, "tui.select.up") || key === "k") {
-    return { scope: "details", kind: "scroll-lines", lines: -1 };
+  const scroll = resolveVerticalScroll(data, key, keys);
+  if (scroll === undefined) {
+    return undefined;
   }
-  if (keys.matches(data, "tui.select.down") || key === "j") {
-    return { scope: "details", kind: "scroll-lines", lines: 1 };
-  }
-  if (keys.matches(data, "tui.select.pageUp")) {
-    return { scope: "details", kind: "page-details", direction: -1 };
-  }
-  return keys.matches(data, "tui.select.pageDown")
-    ? { scope: "details", kind: "page-details", direction: 1 }
-    : undefined;
+  return scroll.kind === "line"
+    ? { scope: "details", kind: "scroll-lines", lines: scroll.direction }
+    : { scope: "details", kind: "page-details", direction: scroll.direction };
 }
 
 function resolveDetailsKey(
@@ -491,21 +516,13 @@ function resolveDetailsKey(
   if (scroll !== undefined) {
     return scroll;
   }
-  if (
-    keys.matches(data, "tui.editor.cursorLineStart") ||
-    keys.matches(data, "tui.altScreen.top") ||
-    key === "g"
-  ) {
-    return { scope: "details", kind: "scroll-top" };
+  const edge = resolveVerticalEdge(data, key, keys);
+  if (edge === undefined) {
+    return undefined;
   }
-  if (
-    keys.matches(data, "tui.editor.cursorLineEnd") ||
-    keys.matches(data, "tui.altScreen.bottom") ||
-    key === "G"
-  ) {
-    return { scope: "inspector", kind: "follow-live" };
-  }
-  return undefined;
+  return edge === "top"
+    ? { scope: "details", kind: "scroll-top" }
+    : { scope: "inspector", kind: "follow-live" };
 }
 
 export function nextFilterTab(current: ObserverFilter): ObserverFilter {
@@ -542,12 +559,18 @@ export function selectTabTarget(
   orderedIds: readonly string[],
   watchedId: string | undefined,
   selected: string,
+  candidateIds: readonly string[] = orderedIds,
 ): string | undefined {
-  if (watchedId !== undefined && orderedIds.includes(watchedId)) {
+  if (
+    watchedId !== undefined &&
+    (orderedIds.includes(watchedId) || candidateIds.includes(watchedId))
+  ) {
     return watchedId;
   }
   const first = orderedIds[0];
-  return first !== undefined && !orderedIds.includes(selected) ? first : undefined;
+  return first !== undefined && !orderedIds.includes(selected) && !candidateIds.includes(selected)
+    ? first
+    : undefined;
 }
 
 export function resolveAttentionCursor(options: {
@@ -770,17 +793,9 @@ export function resolveScreenInput(
   data: string,
   paneFocus: PaneFocus,
   keys: KeybindingsManager,
-  followFromRoster = false,
 ): ScreenIntent | undefined {
   if (paneFocus === "search") {
     return resolveSearchKey(data, keys);
-  }
-  if (
-    followFromRoster &&
-    paneFocus === "roster" &&
-    keys.matches(data, "tui.editor.cursorLineEnd")
-  ) {
-    return { scope: "inspector", kind: "follow-live" };
   }
   const key = printableKey(data);
   const globalIntent = resolveGlobalKey(data, key, keys);

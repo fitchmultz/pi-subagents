@@ -17,6 +17,7 @@ import {
   type Entry,
   type EntryQuery,
   type Json,
+  type LiveRun,
   type SignalResult,
   type Submission,
   type SubmissionDraft,
@@ -26,7 +27,8 @@ import {
   type TaskToken,
 } from "../../src/durable/index.ts";
 import { roamStringOptions } from "../../src/durable/peer-contract.ts";
-import { array, json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
+import { agentSettings, mutatingTool } from "../../src/durable/state.ts";
+import { json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
 
 const protocol = SUBAGENTS_PEER_PROTOCOL;
 nodeTest("Roam string schemas preserve both length and pattern constraints", () => {
@@ -42,14 +44,19 @@ nodeTest("Durable stays host-injected and separate from the Node Intercom client
   const folder = resolve(dist, "durable");
   const files = readdirSync(folder).filter((name) => name.endsWith(".js"));
   assert.ok(files.includes("index.js"));
-  for (const file of files) {
+  for (const file of [...files, "../shared/utf16-page.js"]) {
     const source = readFileSync(resolve(folder, file), "utf8");
     assert.doesNotMatch(
       source,
       /node:|@earendil-works\/(?:pi-coding-agent|pi-roam|chord)|(?:from|import)\s*[("'\s]+@earendil-works\/pi-durable/,
     );
     for (const [, specifier] of source.matchAll(/(?:from|import)\s*["']([^"']+)["']/g)) {
-      assert.match(text(specifier), /^(?:\.\/[^/]+\.js|@earendil-works\/pi-schema)$/);
+      assert.notEqual(file, "../shared/utf16-page.js", "shared paging must stay dependency-free");
+      if (specifier === "../shared/utf16-page.js") {
+        assert.equal(file, "state.js");
+      } else {
+        assert.match(text(specifier), /^(?:\.\/[^/]+\.js|@earendil-works\/pi-schema)$/);
+      }
     }
   }
   const queue = [resolve(dist, "intercom-client.js")];
@@ -205,22 +212,62 @@ function memory(
   const tasks = new Map<number, Stored>();
   const owners = new Map<number, ConversationOptions["ownership"]>();
   const entries: Entry[] = [];
+  function addEntry(value: Omit<Entry, "id">): number {
+    const id = ++next;
+    entries.push({ ...value, id });
+    return id;
+  }
   const config = new Map<number, AgentChange>();
-  const admissions: { conversationId: number; draft: SubmissionDraft; id: number }[] = [];
+  type InputDraft = Extract<SubmissionDraft, { readonly type: "input" }>;
+  const admissions: { conversationId: number; draft: InputDraft; id: number }[] = [];
   const submissions = new Map<number, Submission>();
+  const requestIds = new Map<string, number>();
   const aborted: number[] = [];
   const tokens = new Set<object>();
   const signals = new Map<string, unknown>();
-  const memos = new Map<string, unknown>();
+  const memos = new Map<string, Json>();
+  type FakeWatch = {
+    readonly id: number;
+    readonly key: string;
+    readonly valueHolder: { value: unknown };
+    started: boolean;
+    stopped: boolean;
+    listener?: (
+      call: { kind: "value"; value: unknown } | { kind: "failed"; error: unknown },
+    ) => Promise<void>;
+    readonly closed: Promise<unknown>;
+    resolveClosed: (value: unknown) => void;
+  };
+  const watches = new Map<string, Set<FakeWatch>>();
+  const createdWatches: FakeWatch[] = [];
+  let watchCalls = 0;
   const forks: number[] = [];
-  const failures: { result?: SignalResult } = {};
-  const live = { definition: { kind: "pi.live", initial: () => ({}) } };
+  const failures: {
+    result?: SignalResult;
+    taskId?: number;
+    deferAbort?: boolean;
+    entries?: () => never;
+    beforeCommit?: () => Promise<void>;
+    queueWithoutRun?: boolean;
+    continuePlacesInbox?: boolean;
+    watchDoc?: (call: number, kind: string) => void;
+    failWatchStart?: { readonly kind: string; readonly conversationId: number };
+  } = {};
+  type FakeInboxItem = { id: number; mode: string; onAbort?: string };
+  type FakeInboxState = { items: FakeInboxItem[] };
+  type FakeLiveState = { run?: LiveRun };
+  const live = { definition: { kind: "pi.live", initial: (): FakeLiveState => ({}) } };
   const usageDoc = {
     definition: { kind: "pi.usage", initial: () => ({ models: {}, tools: {} }) },
+  };
+  const inboxToken = {
+    definition: { kind: "pi.inbox", initial: (): FakeInboxState => ({ items: [] }) },
   };
   const primitives = {
     LiveDoc: live,
     ...(withUsageDoc ? { UsageDoc: usageDoc } : {}),
+    InboxDoc: inboxToken,
+    AgentDoc: { definition: { kind: "pi.agent", initial: () => ({}) } },
     ToolTask: { definition: { name: "pi.tool" } },
     GenerationTask: { definition: { name: "pi.generation" } },
     AssistantEntry: { kind: "pi.assistant" },
@@ -249,12 +296,21 @@ function memory(
     hookTask: (task: TaskToken, input: Json) => ({ task, input }),
   };
   const extension = createSubagentsDurableExtension(primitives, options);
-  function doc(token: Doc<object>, id: number) {
+  function doc(token: typeof live, id: number): FakeLiveState;
+  function doc(token: typeof inboxToken, id: number): FakeInboxState;
+  function doc(token: Doc<Record<string, unknown>>, id: number): Record<string, unknown>;
+  function doc(token: Doc<Record<string, unknown>>, id: number): Record<string, unknown> {
     const key = `${token.definition.kind}:${id}`;
-    const value = docs.get(key) ?? record(token.definition.initial());
+    const existing = docs.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const value = token.definition.initial();
     docs.set(key, value);
     return value;
   }
+  const liveState = (conversationId: number) => doc(live, conversationId);
+  const inboxState = (conversationId: number) => doc(inboxToken, conversationId);
   function createConversation({ ownership }: ConversationOptions) {
     written = true;
     const id = ++next;
@@ -310,6 +366,19 @@ function memory(
       written = true;
       return spawn(task, input, opts.conversationId);
     },
+    task: (id: number) => {
+      readable();
+      const found: Record<string, Json> = {};
+      let present = false;
+      const prefix = `${id}:`;
+      for (const [key, value] of memos) {
+        if (key.startsWith(prefix)) {
+          found[key.slice(prefix.length)] = value;
+          present = true;
+        }
+      }
+      return present ? { memos: found } : undefined;
+    },
     entry: (token: { kind: string }, id: number) => {
       readable();
       return entry(token, id);
@@ -322,19 +391,37 @@ function memory(
       readable();
       return submissions.get(id);
     },
+    settleSubmission: (
+      id: number,
+      value:
+        | { readonly status: "done"; readonly answer: number }
+        | { readonly status: "unanswered"; readonly reason: string; readonly detail?: Json },
+    ) => {
+      const existing = submissions.get(id);
+      if (
+        existing === undefined ||
+        (existing.status !== "queued" && existing.status !== "placed")
+      ) {
+        return;
+      }
+      written = true;
+      submissions.set(id, { ...existing, ...value });
+    },
     signal: (taskId: number, token: object, key: string, value: unknown) => {
       readable();
       assert.ok(tokens.has(token));
-      written = true;
-      if (failures.result !== undefined) {
-        return failures.result;
-      }
-      const address = `${taskId}:${key}`;
-      if (signals.has(address)) {
-        return "duplicate";
-      }
-      signals.set(address, value);
-      return "delivered";
+      return Promise.resolve().then((): SignalResult => {
+        if (failures.result !== undefined && (failures.taskId ?? taskId) === taskId) {
+          return failures.result;
+        }
+        const address = `${taskId}:${key}`;
+        if (signals.has(address)) {
+          return "duplicate";
+        }
+        written = true;
+        signals.set(address, value);
+        return "delivered";
+      });
     },
   };
   async function commit(change: unknown) {
@@ -342,16 +429,72 @@ function memory(
     inside = true;
     written = false;
     try {
-      return await invoke(change, tx);
+      const result = await invoke(change, tx);
+      notifyWatchers();
+      return result;
     } finally {
       inside = false;
+    }
+  }
+  function clearMemos(taskId: number) {
+    const prefix = `${taskId}:`;
+    for (const key of memos.keys()) {
+      if (key.startsWith(prefix)) {
+        memos.delete(key);
+      }
+    }
+  }
+  function notifyWatchers() {
+    for (const [key, set] of watches) {
+      const current = docs.get(key);
+      if (current === undefined) {
+        continue;
+      }
+      for (const watch of set) {
+        if (!watch.started || watch.stopped) {
+          continue;
+        }
+        const value = structuredClone(current);
+        watch.valueHolder.value = structuredClone(value);
+        queueMicrotask(() => {
+          const listener = watch.listener;
+          if (!watch.stopped && listener !== undefined) {
+            void listener({ kind: "value", value }).catch((error: unknown) => {
+              queueMicrotask(() => {
+                throw error;
+              });
+            });
+          }
+        });
+      }
     }
   }
   function settle(id: number, answer?: string, reason = "aborted", detail?: string) {
     const submission = submissions.get(id);
     assert.ok(submission);
     const { conversationId } = submission;
-    delete doc(live, conversationId).run;
+    const placed = submission.status === "placed";
+    const state = liveState(conversationId);
+    if (state.run?.taskId !== undefined) {
+      clearMemos(numberValue(state.run.taskId));
+    }
+    delete state.run;
+    const inbox = inboxState(conversationId);
+    const index = inbox.items.findIndex((item) => item.id === id);
+    if (index >= 0) {
+      inbox.items.splice(index, 1);
+    }
+    if (answer !== undefined && placed) {
+      const nextIndex = inbox.items.findIndex(
+        (item) => item.mode === "steer" || item.mode === "followUp",
+      );
+      const nextItem = nextIndex >= 0 ? inbox.items.splice(nextIndex, 1)[0] : undefined;
+      const nextSubmission = nextItem === undefined ? undefined : submissions.get(nextItem.id);
+      if (nextItem !== undefined && nextSubmission?.status === "queued") {
+        submissions.set(nextItem.id, { ...nextSubmission, status: "placed" });
+        state.run = { first: nextItem.id, inputs: [nextItem.id], taskId: 42 };
+      }
+    }
     if (answer === undefined) {
       submissions.set(id, {
         ...submission,
@@ -359,6 +502,7 @@ function memory(
         reason,
         ...(detail === undefined ? {} : { detail }),
       });
+      notifyWatchers();
       return;
     }
     const entryId = ++next;
@@ -369,38 +513,266 @@ function memory(
       model: [{ role: "assistant", content: [{ type: "text", text: answer }] }],
     });
     submissions.set(id, { ...submission, status: "done", answer: entryId });
+    notifyWatchers();
+  }
+  function settleRun(
+    conversationId: number,
+    outcome: { answer: string } | { reason?: string; detail?: string },
+  ) {
+    const state = liveState(conversationId);
+    const run = state.run;
+    assert.ok(run, "Missing live run");
+    const ids = [...run.inputs];
+    if (run.taskId !== undefined) {
+      clearMemos(numberValue(run.taskId));
+    }
+    delete state.run;
+    const inbox = inboxState(conversationId);
+    inbox.items = inbox.items.filter((item) => !ids.includes(item.id));
+    if ("answer" in outcome) {
+      const entryId = ++next;
+      entries.push({
+        id: entryId,
+        conversationId,
+        kind: "pi.assistant",
+        model: [{ role: "assistant", content: [{ type: "text", text: outcome.answer }] }],
+      });
+      for (const id of ids) {
+        const submission = submissions.get(id);
+        assert.ok(submission);
+        submissions.set(id, { ...submission, status: "done", answer: entryId });
+      }
+      const modes = new Set<string>();
+      const selected: FakeInboxItem[] = [];
+      for (const item of inbox.items) {
+        if (item.mode === "write" || modes.has(item.mode)) {
+          continue;
+        }
+        modes.add(item.mode);
+        selected.push(item);
+      }
+      if (selected.length > 0) {
+        inbox.items = inbox.items.filter((item) => !selected.includes(item));
+        for (const item of selected) {
+          const queued = submissions.get(item.id);
+          if (queued?.status === "queued") {
+            submissions.set(item.id, { ...queued, status: "placed" });
+          }
+        }
+        const first = selected[0];
+        assert.ok(first);
+        state.run = {
+          first: first.id,
+          inputs: selected.map((item) => item.id),
+          taskId: 42,
+        };
+      }
+    } else {
+      const reason = outcome.reason ?? "aborted";
+      for (const id of ids) {
+        const submission = submissions.get(id);
+        assert.ok(submission);
+        submissions.set(id, {
+          ...submission,
+          status: "unanswered",
+          reason,
+          ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
+        });
+      }
+    }
+    notifyWatchers();
+  }
+  function watchDoc(token: Doc<object>, id: number) {
+    failures.watchDoc?.(++watchCalls, token.definition.kind);
+    const key = `${token.definition.kind}:${id}`;
+    const value = structuredClone(docs.get(key) ?? record(token.definition.initial()));
+    const valueHolder = { value };
+    let resolveClosed: (value: unknown) => void = () => {};
+    const closed = new Promise<unknown>((done) => {
+      resolveClosed = done;
+    });
+    const watch: FakeWatch = {
+      id,
+      key,
+      valueHolder,
+      started: false,
+      stopped: false,
+      closed,
+      resolveClosed,
+    };
+    createdWatches.push(watch);
+    const handle = {
+      get value() {
+        return valueHolder.value;
+      },
+      start(
+        listener: (
+          call: { kind: "value"; value: unknown } | { kind: "failed"; error: unknown },
+        ) => Promise<void>,
+      ) {
+        watch.started = true;
+        watch.listener = listener;
+        let set = watches.get(key);
+        if (set === undefined) {
+          set = new Set();
+          watches.set(key, set);
+        }
+        set.add(watch);
+        if (
+          failures.failWatchStart?.kind === token.definition.kind &&
+          failures.failWatchStart.conversationId === id
+        ) {
+          delete failures.failWatchStart;
+          watch.stopped = true;
+          set.delete(watch);
+          void listener({ kind: "failed", error: new Error("watch failed") }).catch(
+            (error: unknown) => {
+              queueMicrotask(() => {
+                throw error;
+              });
+            },
+          );
+          resolveClosed({ kind: "failed" });
+          return;
+        }
+        const latest = docs.get(key);
+        if (latest !== undefined && JSON.stringify(latest) !== JSON.stringify(valueHolder.value)) {
+          notifyWatchers();
+        }
+      },
+      stop() {
+        if (!watch.stopped) {
+          watch.stopped = true;
+          watches.get(key)?.delete(watch);
+          resolveClosed({ kind: "stopped" });
+        }
+        return closed;
+      },
+      closed,
+    };
+    return handle;
   }
   function conversation(conversationId: number) {
     assert.equal(inside, false, "handle acquired in commit");
+    function dedupedSubmissionId(draft: SubmissionDraft): number | undefined {
+      const { requestId } = draft;
+      if (requestId === undefined) {
+        return undefined;
+      }
+      const existingId = requestIds.get(`${conversationId}:${requestId}`);
+      if (existingId === undefined) {
+        return undefined;
+      }
+      const existing = submissions.get(existingId);
+      assert.ok(existing);
+      if (existing.type !== draft.type) {
+        throw new Error(
+          `Request ${requestId} already identifies a submission of type ${existing.type}`,
+        );
+      }
+      return existingId;
+    }
+    function rememberRequestId(draft: SubmissionDraft, id: number) {
+      if (draft.requestId !== undefined) {
+        requestIds.set(`${conversationId}:${draft.requestId}`, id);
+      }
+    }
+    function placeContinueInbox(): number[] {
+      const inbox = inboxState(conversationId);
+      const writes = inbox.items.filter((item) => item.mode === "write");
+      const modes = new Set<string>();
+      const selected: FakeInboxItem[] = [];
+      for (const item of inbox.items) {
+        if (item.mode === "write" || modes.has(item.mode)) {
+          continue;
+        }
+        modes.add(item.mode);
+        selected.push(item);
+      }
+      const removed = new Set([...writes, ...selected]);
+      inbox.items = inbox.items.filter((item) => !removed.has(item));
+      const placed: number[] = [];
+      for (const item of selected) {
+        const queued = submissions.get(item.id);
+        if (queued !== undefined && queued.status === "queued") {
+          submissions.set(item.id, { ...queued, status: "placed" });
+        }
+        placed.push(item.id);
+      }
+      return placed;
+    }
     return {
       id: conversationId,
       admit: (_tx: object, draft: SubmissionDraft) => {
         assert.ok(inside);
         readable();
+        const existingId = dedupedSubmissionId(draft);
+        if (existingId !== undefined) {
+          return existingId;
+        }
         written = true;
-        const state = doc(live, conversationId);
-        if (draft.whenIdle === "reject") {
+        const state = liveState(conversationId);
+        if (draft.type === "input" && draft.whenIdle === "reject") {
           assert.notEqual(state.run, undefined, "conversation idle");
         }
+        if (draft.type === "continue") {
+          assert.equal(state.run, undefined, "conversation busy");
+          const id = ++next;
+          const placed = failures.continuePlacesInbox === true ? placeContinueInbox() : [];
+          state.run = { first: placed[0] ?? id, inputs: [...placed, id], taskId: 42 };
+          submissions.set(id, { conversationId, id, type: "continue", status: "placed" });
+          rememberRequestId(draft, id);
+          return id;
+        }
         const id = ++next;
-        const status = state.run === undefined ? "placed" : "queued";
-        state.run ??= { first: id, inputs: [id] };
+        const inbox = inboxState(conversationId);
+        const status = state.run === undefined && inbox.items.length === 0 ? "placed" : "queued";
+        if (status === "queued") {
+          inbox.items.push({
+            id,
+            mode: draft.whenBusy === "steer" ? "steer" : "followUp",
+            ...(draft.onAbort === "keep" ? { onAbort: "keep" } : {}),
+          });
+        }
+        if (failures.queueWithoutRun !== true || status === "placed") {
+          state.run ??= { first: id, inputs: [id], taskId: 42 };
+        }
         admissions.push({ conversationId, draft, id });
-        submissions.set(id, { conversationId, id, type: "input", status });
+        submissions.set(id, { conversationId, id, type: draft.type, status });
+        rememberRequestId(draft, id);
         return id;
       },
       abort: () => {
         assert.equal(inside, false);
         aborted.push(conversationId);
-        for (const item of admissions) {
-          if (item.conversationId !== conversationId) {
+        if (failures.deferAbort === true) {
+          return;
+        }
+        const state = liveState(conversationId);
+        const inbox = inboxState(conversationId);
+        for (const submission of submissions.values()) {
+          if (submission.conversationId !== conversationId) {
             continue;
           }
-          const status = submissions.get(item.id)?.status;
-          if (status === "placed" || (status === "queued" && item.draft.onAbort !== "keep")) {
-            settle(item.id);
+          const status = submission.status;
+          if (status !== "placed" && status !== "queued") {
+            continue;
           }
+          const queuedIndex = inbox.items.findIndex((item) => item.id === submission.id);
+          const kept = queuedIndex >= 0 && inbox.items[queuedIndex]?.onAbort === "keep";
+          if (status === "queued" && kept) {
+            continue;
+          }
+          if (queuedIndex >= 0) {
+            inbox.items.splice(queuedIndex, 1);
+          }
+          if (state.run?.taskId !== undefined) {
+            clearMemos(numberValue(state.run.taskId));
+          }
+          settle(submission.id);
         }
+        delete state.run;
+        notifyWatchers();
       },
     };
   }
@@ -428,14 +800,21 @@ function memory(
         query: Omit<EntryQuery, "conversationId">,
         limit: number,
         cursor?: { offset: number },
-      ) => scan({ ...query, conversationId }, limit, cursor),
-      memo: (name: string, ...args: unknown[]) => {
+      ) => {
+        if (failures.entries !== undefined) {
+          failures.entries();
+        }
+        return scan({ ...query, conversationId }, limit, cursor);
+      },
+      memo: (name: string, ...args: [Json, object] | [object]) => {
         const key = `${taskId}:${name}`;
         if (args.length === 2 && !memos.has(key)) {
-          memos.set(key, args[0]);
+          const [value] = args;
+          memos.set(key, structuredClone(value));
         }
         return memos.get(key);
       },
+      watchDoc,
       readSignal: (_token: object, key: string) => {
         const value = signals.get(`${taskId}:${key}`);
         return value === undefined ? undefined : { kind: "value", value };
@@ -452,7 +831,15 @@ function memory(
     const runtime = {
       ...api(taskId, conversationId),
       commit: async (change: unknown) => {
-        task.state = record(await commit(change));
+        const before = failures.beforeCommit;
+        if (before !== undefined) {
+          delete failures.beforeCommit;
+          await before();
+        }
+        const committed = await commit(change);
+        if (committed !== undefined) {
+          task.state = record(committed);
+        }
       },
     };
     await invoke(handler, task, runtime, context);
@@ -464,6 +851,17 @@ function memory(
       );
     }
     return task.state;
+  }
+  async function wake(taskId: number) {
+    const task = tasks.get(taskId);
+    assert.ok(task);
+    assert.equal(task.state.status, "sleeping", `Task ${taskId} is not sleeping`);
+    const keys = records(task.state.signals).map((item) => item.key);
+    assert.ok(
+      keys.some((key) => typeof key === "string" && signals.has(`${taskId}:${key}`)),
+      `Task ${taskId} has no delivered wake signal`,
+    );
+    return step(taskId);
   }
   async function execution(name: string, args: object, taskId = ++next, conversationId = 1) {
     const tool = extension.tools.find((item) => item.name === name);
@@ -485,6 +883,22 @@ function memory(
   const runs = (action: string, runId: number, params: object = {}, taskId?: number) =>
     call("agent_runs", { action, runId, ...params }, taskId);
   const hook = (name: string) => extension.hooks.find((item) => item.task === name)?.handlers;
+  function hostAdmit(
+    conversationId: number,
+    content: string,
+    onAbort: "keep" | "withdraw" = "withdraw",
+  ) {
+    const handle = conversation(conversationId);
+    return commit(async (txObj: object) =>
+      handle.admit(txObj, {
+        type: "input",
+        content,
+        whenBusy: "steer",
+        onAbort,
+        requestId: `host:${content}`,
+      }),
+    ).then((id) => numberValue(id));
+  }
   function round(conversationId: number, ...errors: boolean[]) {
     const assistant = ++next;
     entries.push({ id: assistant, conversationId, kind: "pi.assistant" });
@@ -515,26 +929,73 @@ function memory(
     round,
     runs,
     step,
+    wake,
     api,
     doc,
     live,
     usageDoc,
+    inbox: inboxState,
     tasks,
+    createdWatches,
     admissions,
     submissions,
     settle,
+    settleRun,
     aborted,
     entries,
+    addEntry,
     owners,
     forks,
     config,
     extension,
     hook,
     spawn,
+    hostAdmit,
     failures,
     memos,
     signals,
   };
+}
+
+function spawnYieldResult(
+  h: ReturnType<typeof memory>,
+  child: number,
+  answer: string,
+  result: unknown,
+) {
+  if (result === undefined) {
+    return;
+  }
+  const entryId = h.addEntry({
+    conversationId: child,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "text", text: answer }] }],
+  });
+  record(h.doc(h.live, child).run).yield = { answer: entryId, tasks: [] };
+  const request = checkpointRequest(result);
+  return { request, id: h.spawn(request.task, request.input, child) };
+}
+async function resolvesWithin<T>(promise: Promise<T>, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), 1_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function invokeYieldTask(h: ReturnType<typeof memory>, child: number, answer: string) {
+  const result = await invoke(
+    h.hook("pi.generation")?.onYield,
+    { content: [{ type: "text", text: answer }] },
+    h.api(42, child),
+    {},
+  );
+  return spawnYieldResult(h, child, answer, result);
 }
 
 nodeTest(
@@ -574,6 +1035,10 @@ nodeTest(
       ...identity,
       status: "pending",
       awaitingReview: false,
+      offset: 0,
+      endOffset: 0,
+      length: 0,
+      truncated: false,
     });
     for (const [action, id, original, params] of [
       ["continue", 2, steer, { prompt: "private" }],
@@ -867,7 +1332,8 @@ nodeTest("list and unhandled page matching runs without gaps or duplicates", asy
   }
   await h.runs("handled", 1);
   for (const action of ["list", "unhandled"]) {
-    const expected = action === "list" ? ids : ids.slice(2);
+    const expected =
+      action === "list" ? [2, ...ids.filter((id) => id !== 2).reverse()] : ids.slice(2).reverse();
     const first = await h.call("agent_runs", { action });
     assert.equal(first.offset, 0);
     assert.equal(first.total, expected.length);
@@ -918,7 +1384,11 @@ nodeTest(
     assert.equal(steer.status, "steered");
     assert.equal(h.admissions.at(-1)?.draft.whenIdle, "reject");
     await assert.rejects(h.runs("continue", 1, { prompt: "next", readOnly: false }), /settled/);
-    h.settle(h.admissions[0].id, "answer");
+    for (const item of h.admissions) {
+      if (item.conversationId === run.conversationId) {
+        h.settle(item.id, "answer");
+      }
+    }
     const next = await h.runs("continue", 1, { prompt: "next", readOnly: false }, 4);
     assert.equal(next.status, "pending");
     assert.equal(next.conversationId, run.conversationId);
@@ -937,34 +1407,105 @@ nodeTest(
     assert.equal(prior.successor, 4);
   },
 );
+nodeTest("aborting a superseded reporter leaves the successor's input running", async () => {
+  const h = memory();
+  const first = await h.call("delegate", { task: "first" }, 1);
+  const reporter = numberValue(first.reporterId);
+  await h.step(reporter);
+  h.settle(numberValue(h.admissions[0]?.id), "done");
+  const next = await h.runs("continue", 1, { prompt: "second" }, 2);
+  await h.step(numberValue(next.reporterId));
+  const input = numberValue(h.admissions.at(-1)?.id);
+  await h.step(reporter, true);
+  assert.deepEqual(h.aborted, []);
+  assert.equal(h.submissions.get(input)?.status, "placed");
+  h.settle(input, "still running");
+  await h.step(numberValue(next.reporterId));
+  assert.equal((await h.runs("inspect", 2)).text, "still running");
+});
+
+nodeTest("yield reviewer failures leave settlement and later guidance usable", async () => {
+  for (const stage of ["evidence", "review"]) {
+    const fail = () => {
+      throw new Error(stage);
+    };
+    const h = memory({ review: stage === "review" ? fail : () => undefined });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    if (stage === "evidence") {
+      h.failures.entries = fail;
+    }
+    await assert.rejects(
+      async () =>
+        invoke(
+          h.hook("pi.generation")?.onYield,
+          { content: [{ type: "text", text: "answer" }] },
+          h.api(42, child),
+          {},
+        ),
+      new RegExp(stage),
+    );
+    delete h.failures.entries;
+    // The host reports hook failures and still commits the answer. The failed
+    // review must not leave guidance stuck behind a fence.
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    h.settle(primary.id, "answer");
+    await h.step(reporter);
+    const settled = await h.runs("inspect", 1);
+    assert.equal(settled.status, "answered");
+    assert.equal(settled.text, "answer");
+    const next = await h.runs("continue", 1, { prompt: `after ${stage}` }, 20);
+    assert.equal(next.status, "pending");
+    const nextReporter = numberValue(next.reporterId);
+    await h.step(nextReporter);
+    const nextInput = h.admissions.at(-1);
+    assert.ok(nextInput);
+    assert.equal(nextInput.conversationId, child);
+    assert.equal(nextInput.draft.content, `after ${stage}`);
+    h.settle(nextInput.id, "recovered");
+    await h.step(nextReporter);
+    const recovered = await h.runs("inspect", numberValue(next.runId));
+    assert.equal(recovered.status, "answered");
+    assert.equal(recovered.text, "recovered");
+  }
+});
+
 nodeTest("review parks only when requested and decisions are fenced across retries", async () => {
+  let reviews = 0;
   const h = memory({
-    review: ({ answer }) => (answer === "pause" ? { prompt: "check" } : undefined),
+    review: ({ answer }) => {
+      reviews += 1;
+      return answer === "pause" ? { prompt: "check" } : undefined;
+    },
   });
   const run = await h.call("delegate", { task: "review" }, 1);
   const child = numberValue(run.conversationId);
   await h.step(numberValue(run.reporterId));
-  const review = h.hook("pi.generation")?.onYield;
-  assert.ok(review);
-  const ask = (value: string) =>
-    invoke(review, { content: [{ type: "text", text: value }] }, h.api(42, child), {});
-  assert.equal(await ask("okay"), undefined);
+  const okay = await invokeYieldTask(h, child, "okay");
+  assert.equal(okay, undefined);
+  assert.equal(reviews, 1);
+  assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
   async function park() {
-    const request = records(record(await ask("pause")).tasks)[0];
-    assert.ok(request);
-    const id = h.spawn(request.task, request.input, child);
-    const parked = await h.step(id);
+    const task = await invokeYieldTask(h, child, "pause");
+    assert.ok(task);
+    const parked = await h.step(task.id);
     assert.equal(parked.status, "sleeping");
     assert.ok(!("until" in parked));
-    assert.equal(array(parked.signals).length, 1);
+    assert.deepEqual(
+      records(parked.signals).map((item) => item.key),
+      [`review:1:${task.id}`, "stop"],
+    );
     const fence = record((await h.runs("inspect", 1)).checkpoint);
-    assert.equal(fence.checkpointId, id);
+    assert.equal(fence.checkpointId, task.id);
     assert.equal(fence.runId, 1);
     return fence;
   }
   const first = await park();
   const checkpointId = numberValue(first.checkpointId);
-  for (const result of ["invalid", "closed", "not_found", "duplicate"] as const) {
+  for (const result of ["invalid", "not_found", "duplicate"] as const) {
     h.failures.result = result;
     await assert.rejects(h.runs("continue", 1, { checkpointId }), new RegExp(result));
   }
@@ -988,6 +1529,54 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   const third = await park();
   await h.step(numberValue(third.checkpointId), true);
   assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
+});
+
+nodeTest("pending guidance queues while yield review is in progress", async () => {
+  const entered = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<{ prompt: string }>();
+  let reviews = 0;
+  const h = memory({
+    review: async () => {
+      reviews += 1;
+      entered.resolve(undefined);
+      return release.promise;
+    },
+  });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const reviewing = invoke(
+    h.hook("pi.generation")?.onYield,
+    { content: [{ type: "text", text: "draft" }] },
+    h.api(42, child),
+    {},
+  );
+  await entered.promise;
+  assert.equal(
+    (await h.call("intercom", { action: "send", to: child, message: "late" })).status,
+    "queued",
+  );
+  assert.equal((await h.runs("continue", 1, { prompt: "guide" })).status, "queued");
+  const childInputs = () =>
+    h.admissions.filter((item) => item.conversationId === child).map((item) => item.draft.content);
+  assert.deepEqual(childInputs(), ["review"]);
+  release.resolve({ prompt: "check" });
+  const task = spawnYieldResult(h, child, "draft", await reviewing);
+  assert.ok(task);
+  assert.equal((await h.step(task.id)).status, "sleeping");
+  assert.equal(reviews, 1);
+  await h.runs("continue", 1, { checkpointId: task.id, prompt: "change" });
+  assert.deepEqual(record((await h.step(task.id)).outcome).result, { continue: "change" });
+  assert.deepEqual(childInputs(), ["review"]);
+  h.settle(numberValue(h.admissions[0]?.id), "revised");
+  await h.step(reporter);
+  const prior = await h.runs("inspect", 1);
+  const successor = await h.runs("inspect", numberValue(prior.successor));
+  const followup = numberValue(successor.reporterId);
+  await h.step(followup);
+  await h.step(followup);
+  assert.deepEqual(childInputs(), ["review", "Intercom from 1: late", "guide"]);
 });
 
 function checkpointRequest(result: unknown) {
@@ -1104,13 +1693,17 @@ nodeTest(
       await h.step(reporter);
       const hooks = h.hook("pi.generation");
       const api = h.api(42, to);
-      const result =
-        stage === "yield"
-          ? await invoke(hooks?.onYield, { content: [] }, api, {})
-          : await invoke(hooks?.afterTools, 1, [], api, {});
-      const request = records(record(result).tasks)[0];
-      assert.ok(request);
-      const checkpointId = h.spawn(request.task, request.input, to);
+      let checkpointId: number;
+      if (stage === "yield") {
+        const task = await invokeYieldTask(h, to, "");
+        assert.ok(task);
+        checkpointId = task.id;
+      } else {
+        const result = await invoke(hooks?.afterTools, 1, [], api, {});
+        const request = records(record(result).tasks)[0];
+        assert.ok(request);
+        checkpointId = h.spawn(request.task, request.input, to);
+      }
       assert.equal((await h.step(checkpointId)).status, "sleeping");
       assert.equal((await send("during")).status, "queued");
       if (stage === "afterTools") {
@@ -1125,6 +1718,9 @@ nodeTest(
       const corrected = stage === "yield" ? ["review"] : ["review", "change"];
       assert.deepEqual(inputs(), corrected);
       h.settle(numberValue(h.admissions[0]?.id), "revised");
+      if (stage === "afterTools") {
+        h.settle(numberValue(h.admissions.at(-1)?.id), "change");
+      }
       await h.step(reporter);
       const prior = await h.runs("inspect", 1);
       const successor = await h.runs("inspect", numberValue(prior.successor));
@@ -1138,6 +1734,67 @@ nodeTest(
     }
   },
 );
+
+nodeTest("yield corrections are admitted behind earlier queued steer", async () => {
+  const h = memory({
+    review: ({ answer }) => (answer === "pause" ? { prompt: "check" } : undefined),
+  });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  const earlier = await h.runs("continue", 1, { prompt: "earlier" }, 20);
+  assert.equal(earlier.status, "steered");
+  const earlierInput = h.admissions.at(-1);
+  assert.ok(earlierInput);
+  assert.equal(earlierInput.draft.content, "earlier");
+  const task = await invokeYieldTask(h, child, "pause");
+  assert.ok(task);
+  assert.equal((await h.step(task.id)).status, "sleeping");
+  assert.equal(record((await h.runs("inspect", 1)).checkpoint).checkpointId, task.id);
+  const corrected = await h.runs(
+    "continue",
+    1,
+    { checkpointId: task.id, prompt: "correction" },
+    21,
+  );
+  assert.equal(corrected.status, "corrected");
+  assert.deepEqual(record((await h.step(task.id)).outcome).result, {});
+  const correction = h.admissions.at(-1);
+  assert.ok(correction);
+  assert.equal(correction.conversationId, child);
+  assert.equal(correction.draft.content, "correction");
+  assert.equal(correction.draft.whenBusy, "steer");
+  assert.equal(correction.draft.whenIdle, "reject");
+  assert.deepEqual(correction.draft.notify, {
+    taskId: reporter,
+    key: `correction:${task.id}`,
+  });
+  // The host's final boundary places the earlier steer first, then the correction.
+  h.settle(primary.id, "draft answer");
+  const watching = await h.step(reporter);
+  assert.equal(watching.status, "running");
+  assert.equal(record(watching.checkpoint).phase, "watch");
+  h.settle(earlierInput.id, "earlier answer");
+  const settling = await h.step(reporter);
+  assert.equal(settling.status, "running");
+  assert.equal(record(settling.checkpoint).phase, "settled");
+  h.settle(correction.id, "corrected answer");
+  await h.step(reporter);
+  const settled = await h.runs("inspect", 1);
+  assert.equal(settled.status, "answered");
+  assert.equal(settled.text, "corrected answer");
+  const report = h.admissions.at(-1);
+  assert.ok(report);
+  assert.equal(report.conversationId, 1);
+  assert.match(text(report.draft.content), /corrected answer/);
+  assert.deepEqual(
+    h.admissions.filter((item) => item.conversationId === child).map((item) => item.draft.content),
+    ["review", "earlier", "correction"],
+  );
+});
 
 nodeTest(
   "stop before dispatch hands kept messages to one tracked successor without the abandoned task or steers",
@@ -1179,10 +1836,237 @@ nodeTest(
     await h.step(numberValue(final.reporterId));
     assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep two");
     h.settle(sent.id, "received");
+    h.settle(numberValue(h.admissions.at(-1)?.id), "received");
     await h.step(numberValue(final.reporterId));
     assert.equal((await h.runs("inspect", numberValue(final.runId))).text, "received");
   },
 );
+
+nodeTest(
+  "stopping an adopted continuation again before dispatch preserves adoption without a blank input",
+  async () => {
+    for (const pendingFollowup of [false, true]) {
+      const h = memory();
+      const first = await h.call("delegate", { task: "keep-wake" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      await h.step(reporter);
+      const wake = await h.call("intercom", { action: "send", to: child, message: "keep wake" }, 2);
+      assert.equal(wake.status, "sent");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      const stop = await h.runs("stop", 1, {}, 3);
+      assert.equal(stop.status, "stopping");
+      await h.step(reporter);
+      const prior = await h.runs("inspect", 1);
+      assert.equal(prior.status, "aborted");
+      const adopted = await h.runs("inspect", numberValue(prior.successor));
+      assert.equal(adopted.predecessor, 1);
+      assert.equal(adopted.status, "pending");
+      assert.equal(adopted.conversationId, child);
+      if (pendingFollowup) {
+        const queued = await h.call(
+          "intercom",
+          { action: "send", to: child, message: "keep follow" },
+          4,
+        );
+        assert.equal(queued.status, "queued");
+      }
+      assert.equal((await h.runs("stop", numberValue(adopted.runId), {}, 5)).status, "stopping");
+      await h.step(numberValue(adopted.reporterId));
+      const again = await h.runs("inspect", numberValue(adopted.runId));
+      assert.equal(again.status, "aborted");
+      const retained = await h.runs("inspect", numberValue(again.successor));
+      assert.equal(retained.predecessor, adopted.runId);
+      assert.equal(retained.status, "pending");
+      const childDrafts = () =>
+        h.admissions.filter((item) => item.conversationId === child).map((item) => item.draft);
+      assert.deepEqual(
+        childDrafts().map((draft) => draft.content),
+        ["keep-wake", "Intercom from 1: keep wake"],
+      );
+      await h.step(numberValue(retained.reporterId));
+      const continues = [...h.submissions.values()].filter(
+        (submission) => submission.conversationId === child && submission.type === "continue",
+      );
+      assert.equal(continues.length, 1);
+      assert.equal(continues[0]?.status, "placed");
+      assert.deepEqual(
+        childDrafts().map((draft) => draft.content),
+        ["keep-wake", "Intercom from 1: keep wake"],
+      );
+      if (pendingFollowup) {
+        await h.step(numberValue(retained.reporterId));
+        const followup = childDrafts().at(-1);
+        assert.ok(followup);
+        assert.equal(followup.content, "Intercom from 1: keep follow");
+        assert.equal(followup.onAbort, "keep");
+      }
+    }
+  },
+);
+
+async function adoptedKeepsAwaitingSecond(options: SubagentsDurableOptions = {}) {
+  const h = memory(options);
+  const first = await h.call("delegate", { task: "keep" }, 1);
+  const child = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  await h.step(reporter);
+  const send = (message: string, id: number) =>
+    h.call("intercom", { action: "send", to: child, message }, id);
+  assert.equal((await send("keep one", 2)).status, "sent");
+  assert.equal((await send("keep two", 3)).status, "sent");
+  const keepOne = h.admissions.find(
+    (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep one",
+  );
+  const keepTwo = h.admissions.find(
+    (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep two",
+  );
+  assert.ok(keepOne);
+  assert.ok(keepTwo);
+  assert.equal(h.submissions.get(keepOne.id)?.status, "queued");
+  assert.equal(h.submissions.get(keepTwo.id)?.status, "queued");
+  await h.runs("stop", 1, {}, 4);
+  await h.step(reporter);
+  const prior = await h.runs("inspect", 1);
+  assert.equal(prior.status, "aborted");
+  const adopted = await h.runs("inspect", numberValue(prior.successor));
+  const adoptedId = numberValue(adopted.runId);
+  const adoptedReporter = numberValue(adopted.reporterId);
+  assert.equal((await h.step(adoptedReporter)).status, "sleeping");
+  assert.equal((await h.runs("inspect", adoptedId)).status, "running");
+  await h.runs("stop", adoptedId, {}, 5);
+  await h.step(adoptedReporter);
+  const again = await h.runs("inspect", adoptedId);
+  assert.equal(again.status, "aborted");
+  const retained = await h.runs("inspect", numberValue(again.successor));
+  const retainedId = numberValue(retained.runId);
+  const retainedReporter = numberValue(retained.reporterId);
+  assert.equal(retained.predecessor, adoptedId);
+  assert.equal(retained.status, "pending");
+  assert.equal((await h.step(retainedReporter)).status, "sleeping");
+  const primary = [...h.submissions.values()].find(
+    (submission) =>
+      submission.conversationId === child &&
+      submission.type === "continue" &&
+      submission.status === "placed",
+  );
+  assert.ok(primary);
+  const firstAnswer = h.addEntry({
+    conversationId: child,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "text", text: "first adopted answer" }] }],
+  });
+  const keepOneRecord = h.submissions.get(keepOne.id);
+  assert.ok(keepOneRecord);
+  h.submissions.set(keepOne.id, { ...keepOneRecord, status: "done", answer: firstAnswer });
+  h.submissions.set(primary.id, { ...primary, status: "done", answer: firstAnswer });
+  const keepTwoRecord = h.submissions.get(keepTwo.id);
+  assert.ok(keepTwoRecord);
+  h.submissions.set(keepTwo.id, { ...keepTwoRecord, status: "placed" });
+  h.inbox(child).items = [];
+  h.doc(h.live, child).run = { first: keepTwo.id, inputs: [keepTwo.id], taskId: 42 };
+  return { h, child, retainedId, retainedReporter, keepTwo };
+}
+
+nodeTest(
+  "adoption preserves queued keep tracking and wakes when a later keep settles",
+  async () => {
+    const { h, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+    const watchState = await h.step(retainedReporter);
+    assert.equal(watchState.status, "running");
+    assert.equal(record(watchState.checkpoint).phase, "watch");
+    const watching = h.step(retainedReporter);
+    await new Promise((done) => {
+      setImmediate(done);
+    });
+    h.settle(keepTwo.id, "second adopted answer");
+    const afterWatch = await watching;
+    assert.equal(afterWatch.status, "running");
+    assert.equal(record(afterWatch.checkpoint).phase, "settled");
+    await h.step(retainedReporter);
+    const final = await h.runs("inspect", retainedId);
+    assert.equal(final.status, "answered");
+    assert.equal(final.text, "second adopted answer");
+    const report = h.admissions.at(-1);
+    assert.ok(report);
+    assert.equal(report.conversationId, 1);
+    assert.match(text(report.draft.content), /second adopted answer/);
+    for (const message of ["Intercom from 1: keep one", "Intercom from 1: keep two"]) {
+      assert.equal(
+        h.admissions.filter((item) => item.draft.content === message).length,
+        1,
+        `${message} must stay once-only`,
+      );
+    }
+  },
+);
+
+nodeTest(
+  "adoption watch catches an inherited settlement that precedes its phase baseline",
+  async () => {
+    const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+    const watchState = await h.step(retainedReporter);
+    assert.equal(watchState.status, "running");
+    assert.equal(record(watchState.checkpoint).phase, "watch");
+    // The inherited keep settles and Durable starts the next generation before the watch phase runs.
+    h.settle(keepTwo.id, "raced adopted answer");
+    h.doc(h.live, child).run = { first: keepTwo.id, inputs: [keepTwo.id], taskId: 43 };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const afterWatch = await Promise.race([
+      h.step(retainedReporter),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("watch missed between-phase settlement")), 500);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    assert.equal(afterWatch.status, "running");
+    assert.equal(record(afterWatch.checkpoint).phase, "settled");
+    await h.step(retainedReporter);
+    const final = await h.runs("inspect", retainedId);
+    assert.equal(final.status, "answered");
+    assert.equal(final.text, "raced adopted answer");
+    const report = h.admissions.at(-1);
+    assert.ok(report);
+    assert.equal(report.conversationId, 1);
+    assert.match(text(report.draft.content), /raced adopted answer/);
+    for (const message of ["Intercom from 1: keep one", "Intercom from 1: keep two"]) {
+      assert.equal(
+        h.admissions.filter((item) => item.draft.content === message).length,
+        1,
+        `${message} must stay once-only`,
+      );
+    }
+  },
+);
+
+nodeTest("saved watch checkpoints without a baseline recheck settlement", async () => {
+  const { h, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+  const stored = h.tasks.get(retainedReporter);
+  assert.ok(stored);
+  const settled = record(record(stored.state).checkpoint);
+  const submissionId = numberValue(settled.submissionId);
+  stored.state = {
+    status: "running",
+    checkpoint: { phase: "watch", submissionId, stopping: true, abortedYield: true },
+  };
+  const legacy = await h.step(retainedReporter);
+  assert.deepEqual(record(legacy.checkpoint), {
+    phase: "settled",
+    submissionId,
+    stopping: true,
+    abortedYield: true,
+  });
+  stored.state = { status: "running", checkpoint: { phase: "watch", submissionId } };
+  const rechecked = await h.step(retainedReporter);
+  assert.deepEqual(record(rechecked.checkpoint), { phase: "settled", submissionId });
+  const watching = await h.step(retainedReporter);
+  const watchCheckpoint = record(watching.checkpoint);
+  assert.equal(watchCheckpoint.phase, "watch");
+  assert.deepEqual(watchCheckpoint.baseline, {
+    live: { inputs: [keepTwo.id], taskId: 42, yieldTaskCount: 0 },
+    status: "running",
+    inbox: [],
+  });
+});
 
 nodeTest(
   "dispatch and flush use separate transactions and retain only unsent Intercom messages across stop",
@@ -1221,6 +2105,15 @@ nodeTest(
           h.admissions.some((item) => item.draft.content === "steer"),
           false,
         );
+        assert.ok(
+          [...h.submissions.values()].some(
+            (submission) =>
+              submission.conversationId === to &&
+              submission.type === "continue" &&
+              submission.status === "placed",
+          ),
+        );
+        await h.step(numberValue(followup.reporterId));
       } else {
         const steering = await h.step(reporter);
         assert.equal(record(steering.checkpoint).phase, "flush");
@@ -1231,12 +2124,12 @@ nodeTest(
         assert.equal(waiting.status, "sleeping");
         assert.deepEqual(
           records(waiting.signals).map((item) => item.key),
-          ["settled", "stop"],
+          ["settled", "stop", "secondary:2", "secondary:3", "secondary:4"],
         );
         assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:send:4");
       }
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: second");
-      assert.equal(h.admissions.at(-1)?.draft.onAbort, stopped ? "withdraw" : "keep");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
       assert.equal(
         h.admissions.filter((item) => item.draft.content === "Intercom from 1: first").length,
         1,
@@ -1267,7 +2160,7 @@ nodeTest(
     const reporter = numberValue(next.reporterId);
     await send("after", 5);
     const hooks = h.hook("pi.generation");
-    const yieldReview = () => invoke(hooks?.onYield, { content: [] }, h.api(42, to), {});
+    const yieldReview = () => invokeYieldTask(h, to, "");
     const roundReview = () => invoke(hooks?.afterTools, 1, [], h.api(42, to), {});
     const expected = [
       { id: 2, content: "Intercom from 1: before one", onAbort: "keep", kind: "send" },
@@ -1303,12 +2196,41 @@ nodeTest(
     assert.equal(prompt.whenBusy, "followUp");
     assert.deepEqual(prompt.notify, { taskId: reporter, key: "settled" });
     assert.deepEqual(reviews, []);
-    assert.notEqual(await yieldReview(), undefined);
+    const yieldTask = await yieldReview();
+    assert.notEqual(yieldTask, undefined);
+    assert.ok(yieldTask);
+    assert.deepEqual(reviews, [4]);
     assert.notEqual(await roundReview(), undefined);
     assert.deepEqual(reviews, [4, 4]);
+    const checkpoint = yieldTask.id;
+    await h.step(checkpoint);
+    assert.deepEqual(reviews, [4, 4]);
     assert.equal((await h.step(reporter)).status, "sleeping");
-    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
-    await h.runs("continue", 4, { prompt: "now active" }, 8);
+    const childInput = () =>
+      h.admissions.findLast((item) => item.conversationId === to)?.draft.content;
+    assert.equal(childInput(), "next");
+    await h.step(checkpoint, true);
+    assert.equal((await h.step(reporter)).status, "sleeping");
+    assert.equal(childInput(), "next");
+    const queued = await h.runs("continue", 4, { prompt: "now active" }, 8);
+    assert.equal(queued.status, "queued");
+    assert.equal(
+      h.admissions.some((item) => item.draft.content === "Intercom from 1: after"),
+      false,
+    );
+    const nextInput = h.admissions
+      .filter((item) => item.conversationId === to)
+      .findLast((item) => item.draft.content === "next");
+    assert.ok(nextInput);
+    h.settle(nextInput.id, "next answer");
+    await h.step(reporter);
+    const finished = await h.runs("inspect", 4);
+    const successor = await h.runs("inspect", numberValue(finished.successor));
+    const followup = numberValue(successor.reporterId);
+    await h.step(followup);
+    assert.equal(childInput(), "Intercom from 1: after");
+    await h.step(followup);
+    assert.equal(childInput(), "now active");
     assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
   },
 );
@@ -1441,8 +2363,91 @@ nodeTest(
         "Intercom from 1: fourth",
       ],
     );
-    h.settle(numberValue(h.admissions[0]?.id), "done");
+    for (const item of h.admissions) {
+      h.settle(item.id, "done");
+    }
     assert.equal((await h.step(reporter)).status, "terminal");
+  },
+);
+
+nodeTest("reporters wait only for outstanding submission and stop signals", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "first" }, 1);
+  const reporter = numberValue(run.reporterId);
+  await h.runs("continue", 1, { prompt: "second" }, 2);
+  await h.runs("continue", 1, { prompt: "third" }, 3);
+  await h.step(reporter);
+  await h.step(reporter);
+  await h.step(reporter);
+  async function settle(index: number) {
+    const item = h.admissions[index];
+    assert.ok(item?.draft.notify);
+    h.settle(item.id, "done");
+    h.signals.set(`${reporter}:${item.draft.notify.key}`, h.submissions.get(item.id));
+    return h.wake(reporter);
+  }
+  const keys = (state: Record<string, unknown>) => records(state.signals).map((item) => item.key);
+  assert.deepEqual(keys(await settle(1)), ["settled", "stop", "secondary:3"]);
+  assert.deepEqual(keys(await settle(0)), ["stop", "secondary:3"]);
+  h.failures.deferAbort = true;
+  await h.runs("stop", 1);
+  assert.deepEqual(keys(await h.wake(reporter)), ["secondary:3"]);
+  assert.equal((await settle(2)).status, "terminal");
+  assert.deepEqual(h.aborted, [run.conversationId]);
+});
+
+nodeTest(
+  "afterFailedRun keep reports failure and hands off remaining queued secondary",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.call("intercom", { action: "send", to: child, message: "first keep" }, 2);
+    await h.call("intercom", { action: "send", to: child, message: "second keep" }, 3);
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+    assert.equal((await h.step(reporter)).status, "sleeping");
+    const primary = h.admissions[0];
+    const firstKeep = h.admissions[1];
+    const secondKeep = h.admissions[2];
+    assert.ok(primary);
+    assert.ok(firstKeep);
+    assert.ok(secondKeep);
+    assert.equal(firstKeep.draft.content, "Intercom from 1: first keep");
+    assert.equal(secondKeep.draft.content, "Intercom from 1: second keep");
+    assert.equal(h.submissions.get(firstKeep.id)?.status, "queued");
+    assert.equal(h.submissions.get(secondKeep.id)?.status, "queued");
+    h.settle(primary.id, "primary answer");
+    assert.equal(h.submissions.get(firstKeep.id)?.status, "placed");
+    const beforeFailure = await h.step(reporter);
+    assert.equal(beforeFailure.status, "sleeping");
+    assert.equal(record(beforeFailure.checkpoint).phase, "settled");
+    h.settle(firstKeep.id, undefined, "model_error", "boom");
+    const afterFailure = await h.step(reporter);
+    assert.notEqual(afterFailure.status, "sleeping");
+    const failed = await h.runs("inspect", 1);
+    assert.equal(failed.status, "failed");
+    assert.match(text(failed.reason), /model_error/);
+    const report = h.admissions.at(-1);
+    assert.ok(report);
+    assert.equal(report.conversationId, 1);
+    assert.match(text(report.draft.content), /failed/);
+    assert.match(text(report.draft.content), /model_error/);
+    const successor = await h.runs("inspect", numberValue(failed.successor));
+    assert.equal(successor.status, "pending");
+    assert.equal(successor.predecessor, 1);
+    const successorReporter = numberValue(successor.reporterId);
+    await h.step(successorReporter);
+    assert.equal(
+      h.admissions.filter((item) => item.draft.content === "Intercom from 1: second keep").length,
+      1,
+    );
+    const continues = [...h.submissions.values()].filter(
+      (submission) => submission.conversationId === child && submission.type === "continue",
+    );
+    assert.equal(continues.length, 1);
+    assert.equal(continues[0]?.status, "placed");
   },
 );
 
@@ -1464,10 +2469,143 @@ nodeTest("stopping a tracked Intercom follow-up withdraws its queued primary", a
   assert.equal(input.draft.whenBusy, "followUp");
   assert.equal(h.submissions.get(input.id)?.status, "queued");
   await h.runs("stop", 2);
+  assert.equal(record((await h.step(followup)).checkpoint).phase, "settled");
   assert.equal((await h.step(followup)).status, "terminal");
   assert.equal((await h.runs("inspect", 2)).status, "aborted");
   assert.equal(h.submissions.get(input.id)?.status, "unanswered");
   assert.match(text(h.admissions.at(-1)?.draft.content), /aborted/);
+});
+
+nodeTest(
+  "stopping a run queued behind an unrelated host generation withdraws only its own submissions",
+  async () => {
+    for (const lateStop of [false, true]) {
+      const h = memory();
+      const run = await h.call("delegate", { task: "tracked" }, 1);
+      const child = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      const hostLive = await h.hostAdmit(child, "host live");
+      const hostFollowup = await h.hostAdmit(child, "host follow up");
+      assert.equal(h.submissions.get(hostLive)?.status, "placed");
+      assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
+      assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+      const primary = h.admissions.find(
+        (item) => item.conversationId === child && item.draft.content === "tracked",
+      );
+      assert.ok(primary);
+      assert.equal(h.submissions.get(primary.id)?.status, "queued");
+      assert.equal((await h.runs("stop", numberValue(run.runId), {}, 2)).status, "stopping");
+      if (lateStop) {
+        h.signals.delete(`${reporter}:stop`);
+      }
+      assert.equal(
+        record((await h.step(reporter)).checkpoint).phase,
+        "settled",
+        "watch commits the stopping change before settlement",
+      );
+      const stopped = await h.step(reporter);
+      assert.equal(stopped.status, "terminal");
+      assert.deepEqual(h.aborted, []);
+      assert.equal((await h.runs("inspect", numberValue(run.runId))).status, "aborted");
+      assert.equal(h.submissions.get(primary.id)?.status, "unanswered");
+      assert.equal(record(h.submissions.get(primary.id)).reason, "aborted");
+      assert.equal(
+        h.inbox(child).items.some((item) => item.id === primary.id),
+        false,
+      );
+      assert.equal(h.submissions.get(hostLive)?.status, "placed");
+      assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
+      assert.equal(
+        h.inbox(child).items.some((item) => item.id === hostFollowup),
+        true,
+      );
+      assert.deepEqual(h.doc(h.live, child).run?.inputs, [hostLive]);
+    }
+  },
+);
+
+nodeTest("stopping an answered run leaves a live host follow-up generation untouched", async () => {
+  for (const lateStop of [false, true]) {
+    const h = memory();
+    const run = await h.call("delegate", { task: "tracked" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "tracked",
+    );
+    assert.ok(primary);
+    h.settle(primary.id, "finished");
+    const hostLive = await h.hostAdmit(child, "host follow up");
+    assert.equal(h.submissions.get(hostLive)?.status, "placed");
+    assert.equal((await h.runs("stop", numberValue(run.runId), {}, 2)).status, "stopping");
+    if (lateStop) {
+      h.signals.delete(`${reporter}:stop`);
+    }
+    const stopped = await h.step(reporter);
+    assert.equal(stopped.status, "terminal");
+    const inspected = await h.runs("inspect", numberValue(run.runId));
+    assert.equal(inspected.status, "answered");
+    assert.equal(inspected.text, "finished");
+    assert.deepEqual(h.aborted, []);
+    assert.deepEqual(h.doc(h.live, child).run?.inputs, [hostLive]);
+    assert.equal(h.submissions.get(hostLive)?.status, "placed");
+  }
+});
+
+nodeTest("stopping a run preserves its live kept Intercom generation", async () => {
+  const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+  const abortedBefore = [...h.aborted];
+  const before = await h.runs("inspect", retainedId);
+  assert.ok(
+    records(before.secondary).some(
+      (entry) => entry.keep === true && numberValue(entry.submissionId) === keepTwo.id,
+    ),
+  );
+  assert.equal((await h.runs("stop", retainedId, {}, 60)).status, "stopping");
+  let state = await h.step(retainedReporter);
+  for (let step = 0; state.status !== "terminal" && step < 4; step++) {
+    state = await h.step(retainedReporter);
+  }
+  assert.equal(state.status, "terminal");
+  const result = await h.runs("inspect", retainedId);
+  assert.equal(result.status, "answered");
+  assert.equal(result.text, "first adopted answer");
+  assert.deepEqual(h.aborted, abortedBefore);
+  assert.deepEqual(h.doc(h.live, child).run?.inputs, [keepTwo.id]);
+  assert.equal(h.submissions.get(keepTwo.id)?.status, "placed");
+});
+
+nodeTest("a failed watch setup stops earlier document watches", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.hostAdmit(child, "host live");
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+  h.failures.watchDoc = (call) => {
+    if (call === 2) {
+      throw new Error("watch setup failed");
+    }
+  };
+  await assert.rejects(async () => h.step(reporter), /watch setup failed/);
+  assert.equal(h.createdWatches.length, 1);
+  assert.ok(h.createdWatches.every((watch) => watch.stopped));
+});
+
+nodeTest("a watch that fails and closes still commits the reporter watch change", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.hostAdmit(child, "host live");
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+  h.failures.failWatchStart = { kind: "pi.live", conversationId: child };
+  const state = await h.step(reporter);
+  assert.equal(state.status, "running");
+  assert.equal(record(state.checkpoint).phase, "settled");
+  assert.ok(h.createdWatches.length >= 3);
+  assert.ok(h.createdWatches.every((watch) => watch.stopped));
 });
 
 nodeTest("stop before dispatch, live abort, and answer winning the race", async () => {
@@ -1496,13 +2634,71 @@ nodeTest("stop before dispatch, live abort, and answer winning the race", async 
       assert.equal(notice.draft.requestId, `fitchmultz.subagents:report:${reporter}`);
       assert.equal(notice.draft.whenBusy, "followUp");
       assert.equal(notice.draft.onAbort, "keep");
-    } else {
+    } else if (stage === "running") {
       assert.deepEqual(h.aborted, [run.conversationId]);
+    } else {
+      assert.deepEqual(h.aborted, []);
     }
     if (stage === "answered") {
       assert.equal(result.text, "finished");
     }
   }
+});
+
+nodeTest("stopping a parked yield checkpoint never reports the draft as answered", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const task = await invokeYieldTask(h, child, "unapproved draft");
+  assert.ok(task);
+  await h.step(task.id);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  assert.equal((await h.runs("stop", 1, {}, 7)).status, "stopping");
+  h.failures.deferAbort = true;
+  const waiting = await h.step(reporter);
+  assert.equal(waiting.status, "sleeping");
+  assert.equal(record(waiting.checkpoint).phase, "settled");
+  assert.equal(record(waiting.checkpoint).stopping, true);
+  assert.equal(record(waiting.checkpoint).abortedYield, true);
+  h.settle(primary.id, "unapproved draft");
+  await h.step(reporter);
+  const result = await h.runs("inspect", 1);
+  assert.equal(result.status, "aborted");
+  assert.equal(result.text, "");
+  const notice = h.admissions.at(-1);
+  assert.ok(notice);
+  assert.match(text(notice.draft.content), /aborted/);
+  assert.doesNotMatch(text(notice.draft.content), /unapproved draft/);
+});
+
+nodeTest("a completed non-parked answer wins a stop race", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "race" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  assert.equal((await h.runs("stop", 1, {}, 2)).status, "stopping");
+  h.failures.deferAbort = true;
+  const waiting = await h.step(reporter);
+  assert.equal(waiting.status, "sleeping");
+  assert.equal(record(waiting.checkpoint).phase, "settled");
+  assert.equal(record(waiting.checkpoint).stopping, true);
+  assert.equal(record(waiting.checkpoint).abortedYield, undefined);
+  // The generation finished before the deferred abort took effect.
+  h.settle(primary.id, "completed before abort");
+  await h.step(reporter);
+  const result = await h.runs("inspect", 1);
+  const notice = h.admissions.at(-1);
+  assert.ok(notice);
+  assert.equal(result.status, "answered");
+  assert.equal(result.text, "completed before abort");
+  assert.match(text(notice.draft.content), /answered/);
+  assert.match(text(notice.draft.content), /completed before abort/);
 });
 
 nodeTest(
@@ -1533,7 +2729,15 @@ nodeTest(
       );
       const empty = await h.execution("intercom", { action: "last", to: child, offset: 4 });
       assert.equal(empty.output.text, "");
-      assert.deepEqual(empty.details, { action: "last", targetLabel: "one", status: "read" });
+      assert.deepEqual(empty.details, {
+        action: "last",
+        targetLabel: "one",
+        status: "read",
+        offset: 4,
+        endOffset: 4,
+        length: 4,
+        truncated: false,
+      });
       const args = { action: "send", to: "one", message: "again" };
       const wake = await h.call("intercom", args, 8);
       assert.equal(wake.conversationId, child);
@@ -1697,14 +2901,13 @@ nodeTest(
       assert.deepEqual(result.output, { receipt: "ok" });
       assert.deepEqual(result.subject(), { action: "send", status: "sent", targetLabel: "away" });
     }
-    await assert.rejects(h.call("intercom", args, 2), /interrupted/);
     const uncertain = await h.execution("intercom", args, 2);
+    assert.equal(uncertain.isError, true);
     assert.equal(uncertain.output.status, "uncertain");
-    assert.deepEqual(uncertain.details, {
-      action: "send",
-      status: "uncertain",
-      targetLabel: "away",
-    });
+    assert.match(text(uncertain.output.guidance), /Do not retry automatically/);
+    assert.equal(uncertain.details.status, "uncertain");
+    assert.equal(uncertain.details.targetLabel, "away");
+    assert.match(text(uncertain.details.guidance), /Do not retry automatically/);
     assert.equal(sends, 2);
   },
 );
@@ -1736,21 +2939,682 @@ nodeTest(
       const failed = await send(1);
       assert.equal(failed.isError, true);
       assert.equal(failed.output.reason, "offline");
-      assert.deepEqual(failed.details, { action: "send", targetLabel: "Editor", status: "failed" });
+      assert.equal(failed.details.status, "failed");
+      assert.match(text(failed.details.guidance), /Check the refusal reason/);
       const queued = await send(2);
       assert.equal(queued.isError, undefined);
       assert.deepEqual(queued.details, { action: "send", targetLabel: "Editor", status: "queued" });
     };
     await checkReceipts();
-    await assert.rejects(send(3), /interrupted/);
+    assert.equal((await send(3)).details.status, "uncertain");
     live = undefined;
     assert.equal(await status(), false);
     await checkReceipts();
     const uncertain = await send(3);
     assert.equal(uncertain.isError, true);
     assert.equal(uncertain.details.status, "uncertain");
-    await assert.rejects(send(4), /requires a transport/);
+    await assert.rejects(send(4), /transport is not available/);
     assert.deepEqual(sends, [1, 2, 3]);
+  },
+);
+
+nodeTest(
+  "a stopped parked yield stays aborted when the checkpoint finishes before the reporter snapshots live state",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const task = await invokeYieldTask(h, child, "unapproved draft");
+    assert.ok(task);
+    await h.step(task.id);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal((await h.runs("stop", 1, {}, 7)).status, "stopping");
+    h.failures.deferAbort = true;
+    assert.deepEqual(record((await h.wake(task.id)).outcome), { status: "aborted" });
+    assert.equal((await h.runs("inspect", 1)).yieldAborted, true);
+    // The parked draft's live generation ends before the reporter reads LiveDoc.
+    delete h.doc(h.live, child).run;
+    h.settle(primary.id, "unapproved draft");
+    await h.step(reporter);
+    const result = await h.runs("inspect", 1);
+    assert.equal(result.status, "aborted");
+    assert.equal(result.text, "");
+    const notice = h.admissions.at(-1);
+    assert.ok(notice);
+    assert.match(text(notice.draft.content), /aborted/);
+    assert.doesNotMatch(text(notice.draft.content), /unapproved draft/);
+  },
+);
+
+nodeTest(
+  "a stop accepted between readSignal and settlement never enters a stopping watch baseline",
+  async () => {
+    const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
+    const abortedBefore = [...h.aborted];
+    h.failures.beforeCommit = async () => {
+      assert.equal((await h.runs("stop", retainedId, {}, 60)).status, "stopping");
+    };
+    const state = await h.step(retainedReporter);
+    assert.equal(state.status, "terminal");
+    const result = await h.runs("inspect", retainedId);
+    assert.equal(result.status, "answered");
+    assert.equal(result.text, "first adopted answer");
+    assert.deepEqual(h.aborted, abortedBefore);
+    assert.deepEqual(h.doc(h.live, child).run?.inputs, [keepTwo.id]);
+  },
+);
+
+nodeTest("a superseded reporter settles cleanly without adopting a queued keep input", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "first" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  const send = await h.call("intercom", { action: "send", to: child, message: "queued keep" }, 2);
+  assert.equal(send.status, "sent");
+  const keep = h.admissions.find(
+    (item) =>
+      item.conversationId === child && item.draft.content === "Intercom from 1: queued keep",
+  );
+  assert.ok(keep);
+  assert.equal(h.submissions.get(keep.id)?.status, "queued");
+  h.settle(primary.id, undefined, "model_error");
+  const next = await h.runs("continue", 1, { prompt: "replacement" }, 3);
+  assert.equal(next.status, "pending");
+  const settled = await h.step(reporter);
+  assert.equal(settled.status, "terminal");
+  const failed = await h.runs("inspect", 1);
+  assert.equal(failed.status, "failed");
+  assert.match(text(failed.reason), /model_error/);
+  assert.equal(failed.successor, next.runId);
+  assert.equal(h.member(child).latestRunId, numberValue(next.runId));
+  const report = h.admissions.at(-1);
+  assert.ok(report);
+  assert.equal(report.conversationId, 1);
+  assert.match(text(report.draft.content), /failed/);
+  assert.ok(h.inbox(child).items.some((item) => item.id === keep.id));
+});
+
+nodeTest(
+  "aborting an adopted continuation with a dispatched primary adopts queued child keeps",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "keep-wake" }, 1);
+    const child = numberValue(first.conversationId);
+    const firstReporter = numberValue(first.reporterId);
+    await h.step(firstReporter);
+    const send = await h.call("intercom", { action: "send", to: child, message: "keep me" }, 2);
+    assert.equal(send.status, "sent");
+    const keep = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep me",
+    );
+    assert.ok(keep);
+    assert.equal(h.submissions.get(keep.id)?.status, "queued");
+    await h.runs("stop", 1, {}, 3);
+    await h.step(firstReporter);
+    const prior = await h.runs("inspect", 1);
+    assert.equal(prior.status, "aborted");
+    const adopted = await h.runs("inspect", numberValue(prior.successor));
+    const adoptedId = numberValue(adopted.runId);
+    const adoptedReporter = numberValue(adopted.reporterId);
+    assert.equal(adopted.status, "pending");
+    const dispatched = await h.step(adoptedReporter);
+    assert.equal(dispatched.status, "sleeping");
+    const running = await h.runs("inspect", adoptedId);
+    assert.equal(running.status, "running");
+    assert.ok(typeof running.submissionId === "number");
+    assert.ok(h.inbox(child).items.some((item) => item.id === keep.id));
+    const aborted = await h.step(adoptedReporter, true);
+    assert.equal(aborted.status, "terminal");
+    const failed = await h.runs("inspect", adoptedId);
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.reason, "Reporter aborted");
+    const successor = await h.runs("inspect", numberValue(failed.successor));
+    assert.equal(successor.predecessor, adoptedId);
+    assert.equal(successor.status, "pending");
+    assert.equal(h.member(child).latestRunId, numberValue(successor.runId));
+    assert.ok(h.inbox(child).items.some((item) => item.id === keep.id));
+    await h.step(numberValue(successor.reporterId));
+    assert.equal((await h.runs("inspect", numberValue(successor.runId))).status, "running");
+  },
+);
+
+nodeTest(
+  "reporter watch wakes for inbox changes and handles a queued correction behind a failed host steer under afterFailedRun keep",
+  async () => {
+    const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond({
+      review: () => ({ prompt: "review" }),
+    });
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    assert.equal((await h.step(yieldTask.id)).status, "sleeping");
+    const watchState = await h.step(retainedReporter);
+    assert.equal(record(watchState.checkpoint).phase, "watch");
+    const watching = h.step(retainedReporter);
+    const hostId = await h.hostAdmit(child, "host steer");
+    const woke = await resolvesWithin(watching, "reporter watch missed inbox change");
+    assert.equal(record(woke.checkpoint).phase, "settled");
+    const rewatching = await h.step(retainedReporter);
+    assert.equal(record(rewatching.checkpoint).phase, "watch");
+    const watchingCorrection = h.step(retainedReporter);
+    const correctionDecision = await h.runs(
+      "continue",
+      retainedId,
+      { checkpointId: yieldTask.id, prompt: "correction" },
+      50,
+    );
+    assert.equal(correctionDecision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {});
+    const correction = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "correction",
+    );
+    assert.ok(correction);
+    assert.equal(h.submissions.get(correction.id)?.status, "queued");
+    assert.deepEqual(
+      h.inbox(child).items.map((item) => item.id),
+      [hostId, correction.id],
+    );
+    const wokeCorrection = await resolvesWithin(
+      watchingCorrection,
+      "reporter watch missed correction queue change",
+    );
+    assert.equal(record(wokeCorrection.checkpoint).phase, "settled");
+    // An independent host steer is placed into the live run and fails under afterFailedRun: "keep".
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== hostId);
+    const hostRecord = h.submissions.get(hostId);
+    assert.ok(hostRecord);
+    h.submissions.set(hostId, { ...hostRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keepTwo.id, inputs: [keepTwo.id, hostId], taskId: 43 };
+    const rewatchHost = await h.step(retainedReporter);
+    assert.equal(record(rewatchHost.checkpoint).phase, "watch");
+    const watchingHost = h.step(retainedReporter);
+    h.settle(hostId, undefined, "model_error");
+    h.settle(keepTwo.id, undefined, "model_error");
+    const hostWatched = await resolvesWithin(
+      watchingHost,
+      "reporter watch missed failed host steer",
+    );
+    assert.equal(record(hostWatched.checkpoint).phase, "settled");
+    h.failures.continuePlacesInbox = true;
+    const settled = await h.step(retainedReporter);
+    assert.equal(settled.status, "sleeping");
+    const running = await h.runs("inspect", retainedId);
+    assert.equal(running.status, "running");
+    assert.equal(running.successor, undefined);
+    assert.equal(h.submissions.get(correction.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(correction.id), true);
+    h.settle(correction.id, "corrected answer");
+    const finalState = await h.step(retainedReporter);
+    assert.equal(finalState.status, "terminal");
+    const finished = await h.runs("inspect", retainedId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "corrected answer");
+  },
+);
+
+nodeTest("an accepted correction starts its own yield and tool-error reviews", async () => {
+  let reviews = 0;
+  const h = memory({
+    review: () => {
+      reviews += 1;
+      return { prompt: `review ${reviews}` };
+    },
+    toolErrorStreak: 1,
+  });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  const earlier = await h.runs("continue", 1, { prompt: "earlier" }, 20);
+  assert.equal(earlier.status, "steered");
+  const earlierInput = h.admissions.at(-1);
+  assert.ok(earlierInput);
+  assert.equal(earlierInput.draft.content, "earlier");
+  const first = await invokeYieldTask(h, child, "draft");
+  assert.ok(first);
+  await h.step(first.id);
+  const decision = await h.runs("continue", 1, { checkpointId: first.id, prompt: "fix" }, 21);
+  assert.equal(decision.status, "corrected");
+  assert.deepEqual(record((await h.step(first.id)).outcome).result, {});
+  const correction = h.admissions.findLast(
+    (item) => item.conversationId === child && item.draft.content === "fix",
+  );
+  assert.ok(correction);
+  assert.equal(h.submissions.get(correction.id)?.status, "queued");
+  h.settle(primary.id, "draft");
+  h.settle(earlierInput.id, "earlier answer");
+  assert.deepEqual(h.doc(h.live, child).run?.inputs, [correction.id]);
+  const second = await invokeYieldTask(h, child, "corrected draft");
+  assert.ok(second);
+  assert.equal(reviews, 2);
+  assert.equal(numberValue(record(second.request.input).runId), 1);
+  const round = await h.round(child, true);
+  const request = checkpointRequest(round);
+  assert.equal(request.input.stage, "afterTools");
+  assert.equal(request.input.runId, 1);
+});
+
+nodeTest("a concurrent host input cannot discard an accepted yield correction", async () => {
+  let reviews = 0;
+  const h = memory({
+    review: () => {
+      reviews += 1;
+      return { prompt: "check" };
+    },
+  });
+  const run = await h.call("delegate", { task: "race" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  const yieldTask = await invokeYieldTask(h, child, "draft");
+  assert.ok(yieldTask);
+  assert.equal(reviews, 1);
+  await h.step(yieldTask.id);
+  const correction = await h.runs(
+    "continue",
+    1,
+    { checkpointId: yieldTask.id, prompt: "change" },
+    30,
+  );
+  assert.equal(correction.status, "corrected");
+  assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+    continue: "change",
+  });
+  const hostId = await h.hostAdmit(child, "host steer");
+  assert.equal(h.submissions.get(hostId)?.status, "queued");
+  const live = record(h.doc(h.live, child).run);
+  const draftAnswer = numberValue(record(live.yield).answer);
+  const primaryRecord = h.submissions.get(primary.id);
+  assert.ok(primaryRecord);
+  h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+  h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== hostId);
+  const hostRecord = h.submissions.get(hostId);
+  assert.ok(hostRecord);
+  h.submissions.set(hostId, { ...hostRecord, status: "placed" });
+  h.doc(h.live, child).run = { first: hostId, inputs: [hostId], taskId: 43 };
+  const delivered = await h.step(reporter);
+  assert.equal(delivered.status, "running");
+  assert.equal(record(delivered.checkpoint).phase, "watch");
+  const admitted = h.admissions.findLast(
+    (item) => item.conversationId === child && item.draft.content === "change",
+  );
+  assert.ok(admitted);
+  assert.equal(admitted.draft.onAbort, "withdraw");
+  assert.deepEqual(admitted.draft.notify, {
+    taskId: reporter,
+    key: `correction:${yieldTask.id}`,
+  });
+  assert.equal(h.submissions.get(admitted.id)?.status, "queued");
+  h.settle(hostId, "host answer");
+  const afterHost = await h.step(reporter);
+  assert.equal(record(afterHost.checkpoint).phase, "settled");
+  const waiting = await h.step(reporter);
+  assert.equal(waiting.status, "sleeping");
+  h.settle(admitted.id, "corrected answer");
+  await h.step(reporter);
+  const final = await h.runs("inspect", 1);
+  assert.equal(final.status, "answered");
+  assert.equal(final.text, "corrected answer");
+  assert.match(text(h.admissions.at(-1)?.draft.content), /corrected answer/);
+});
+
+nodeTest(
+  "a correction queued behind a failed host steer resumes and reports only the corrected answer",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "race" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    await h.step(yieldTask.id);
+    const decision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: yieldTask.id, prompt: "change" },
+      30,
+    );
+    assert.equal(decision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+      continue: "change",
+    });
+    const hostId = await h.hostAdmit(child, "host steer");
+    const live = record(h.doc(h.live, child).run);
+    const draftAnswer = numberValue(record(live.yield).answer);
+    const primaryRecord = h.submissions.get(primary.id);
+    assert.ok(primaryRecord);
+    h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== hostId);
+    const hostRecord = h.submissions.get(hostId);
+    assert.ok(hostRecord);
+    h.submissions.set(hostId, { ...hostRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: hostId, inputs: [hostId], taskId: 43 };
+    const delivered = await h.step(reporter);
+    assert.equal(record(delivered.checkpoint).phase, "watch");
+    const admitted = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "change",
+    );
+    assert.ok(admitted);
+    assert.equal(h.submissions.get(admitted.id)?.status, "queued");
+    // The host steer fails under afterFailedRun: "keep", pausing the correction in the inbox.
+    h.settle(hostId, undefined, "model_error");
+    h.failures.continuePlacesInbox = true;
+    const woke = await h.step(reporter);
+    assert.equal(record(woke.checkpoint).phase, "settled");
+    const resumed = await h.step(reporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "settled");
+    assert.deepEqual(
+      records(resumed.signals).map((item) => item.key),
+      ["stop", `correction:${yieldTask.id}`],
+    );
+    const reports = () =>
+      h.admissions.filter(
+        (item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`,
+      );
+    assert.equal(reports().length, 0);
+    assert.equal(h.submissions.get(admitted.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(admitted.id), true);
+    const continues = [...h.submissions.values()].filter(
+      (submission) =>
+        submission.conversationId === child &&
+        submission.type === "continue" &&
+        submission.status === "placed",
+    );
+    assert.equal(continues.length, 1);
+    h.settle(admitted.id, "corrected answer");
+    const settled = await h.step(reporter);
+    assert.equal(settled.status, "terminal");
+    const finished = await h.runs("inspect", 1);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "corrected answer");
+    assert.equal(reports().length, 1);
+    const reportText = text(reports()[0]?.draft.content);
+    assert.match(reportText, /corrected answer/);
+    assert.doesNotMatch(reportText, /draft/);
+  },
+);
+
+nodeTest(
+  "a preempted correction without a live generation resumes and reports only the corrected answer",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "race" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    await h.step(yieldTask.id);
+    const decision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: yieldTask.id, prompt: "change" },
+      30,
+    );
+    assert.equal(decision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+      continue: "change",
+    });
+    const live = record(h.doc(h.live, child).run);
+    const draftAnswer = numberValue(record(live.yield).answer);
+    const primaryRecord = h.submissions.get(primary.id);
+    assert.ok(primaryRecord);
+    h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+    // The preempting host input already failed under keep: no live generation remains.
+    delete h.doc(h.live, child).run;
+    h.inbox(child).items.push({ id: 999_999, mode: "write" });
+    h.failures.queueWithoutRun = true;
+    h.failures.continuePlacesInbox = true;
+    const active = await h.step(reporter);
+    assert.equal(active.status, "sleeping");
+    assert.equal(record(active.checkpoint).phase, "settled");
+    assert.deepEqual(
+      records(active.signals).map((item) => item.key),
+      ["stop", `correction:${yieldTask.id}`],
+    );
+    const running = await h.runs("inspect", 1);
+    assert.equal(running.status, "running");
+    const reports = () =>
+      h.admissions.filter(
+        (item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`,
+      );
+    assert.equal(reports().length, 0);
+    const admitted = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "change",
+    );
+    assert.ok(admitted);
+    assert.equal(h.submissions.get(admitted.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(admitted.id), true);
+    const trigger = [...h.submissions.values()].find(
+      (submission) =>
+        submission.conversationId === child &&
+        submission.type === "continue" &&
+        submission.status === "placed",
+    );
+    assert.ok(trigger);
+    h.settle(admitted.id, "corrected answer");
+    const settled = await h.step(reporter);
+    assert.equal(settled.status, "terminal");
+    const finished = await h.runs("inspect", 1);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "corrected answer");
+    assert.equal(finished.successor, undefined);
+    assert.equal(reports().length, 1);
+    const reportText = text(reports()[0]?.draft.content);
+    assert.match(reportText, /corrected answer/);
+    assert.doesNotMatch(reportText, /draft/);
+  },
+);
+
+nodeTest(
+  "a stop before a preempted correction is admitted suppresses the rejected draft",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "race" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    await h.step(yieldTask.id);
+    const decision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: yieldTask.id, prompt: "change" },
+      30,
+    );
+    assert.equal(decision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+      continue: "change",
+    });
+    const live = record(h.doc(h.live, child).run);
+    const draftAnswer = numberValue(record(live.yield).answer);
+    const primaryRecord = h.submissions.get(primary.id);
+    assert.ok(primaryRecord);
+    h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+    delete h.doc(h.live, child).run;
+    assert.equal((await h.runs("stop", 1, {}, 31)).status, "stopping");
+    const state = await h.step(reporter);
+    assert.equal(state.status, "terminal");
+    const finished = await h.runs("inspect", 1);
+    assert.equal(finished.status, "aborted");
+    assert.equal(finished.yieldAborted, true);
+    assert.equal(finished.text, "");
+    assert.equal(
+      h.admissions.some((item) => item.conversationId === child && item.draft.content === "change"),
+      false,
+    );
+    const notice = h.admissions.at(-1);
+    assert.ok(notice);
+    assert.match(text(notice.draft.content), /aborted/);
+    assert.doesNotMatch(text(notice.draft.content), /draft/);
+  },
+);
+
+nodeTest(
+  "a stop accepted after fallback correction admission never resumes or reports the draft",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "race" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    await h.step(yieldTask.id);
+    const decision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: yieldTask.id, prompt: "change" },
+      30,
+    );
+    assert.equal(decision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+      continue: "change",
+    });
+    const live = record(h.doc(h.live, child).run);
+    const draftAnswer = numberValue(record(live.yield).answer);
+    const primaryRecord = h.submissions.get(primary.id);
+    assert.ok(primaryRecord);
+    h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+    delete h.doc(h.live, child).run;
+    h.inbox(child).items.push({ id: 999_999, mode: "write" });
+    h.failures.queueWithoutRun = true;
+    h.failures.continuePlacesInbox = true;
+    let commits = 0;
+    h.failures.beforeCommit = async () => {
+      commits += 1;
+      if (commits === 1) {
+        h.failures.beforeCommit = async () => {
+          await h.runs("stop", 1, {}, 31);
+        };
+      }
+    };
+    const state = await h.step(reporter);
+    assert.equal(state.status, "terminal");
+    const finished = await h.runs("inspect", 1);
+    assert.equal(finished.status, "aborted");
+    assert.equal(finished.successor, undefined);
+    const continues = [...h.submissions.values()].filter(
+      (submission) =>
+        submission.conversationId === child &&
+        submission.type === "continue" &&
+        submission.status === "placed",
+    );
+    assert.equal(continues.length, 0);
+    const reports = h.admissions.filter(
+      (item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`,
+    );
+    assert.equal(reports.length, 1);
+    const reportText = text(reports[0]?.draft.content);
+    assert.match(reportText, /aborted/);
+    assert.doesNotMatch(reportText, /draft/);
+  },
+);
+
+nodeTest(
+  "a preempted correction continuation compares the corrected turn's own submission",
+  async () => {
+    let reviews = 0;
+    const h = memory({
+      review: () => {
+        reviews += 1;
+        return { prompt: `review ${reviews}` };
+      },
+    });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const earlier = await h.runs("continue", 1, { prompt: "earlier" }, 20);
+    assert.equal(earlier.status, "steered");
+    const earlierInput = h.admissions.at(-1);
+    assert.ok(earlierInput);
+    const firstYield = await invokeYieldTask(h, child, "draft one");
+    assert.ok(firstYield);
+    await h.step(firstYield.id);
+    const firstDecision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: firstYield.id, prompt: "fix one" },
+      21,
+    );
+    assert.equal(firstDecision.status, "corrected");
+    assert.deepEqual(record((await h.step(firstYield.id)).outcome).result, {});
+    const firstCorrection = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "fix one",
+    );
+    assert.ok(firstCorrection);
+    h.settle(primary.id, "draft one");
+    h.settle(earlierInput.id, "earlier answer");
+    assert.deepEqual(h.doc(h.live, child).run?.inputs, [firstCorrection.id]);
+    const secondYield = await invokeYieldTask(h, child, "draft two");
+    assert.ok(secondYield);
+    await h.step(secondYield.id);
+    const secondDecision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: secondYield.id, prompt: "fix two" },
+      22,
+    );
+    assert.equal(secondDecision.status, "corrected");
+    assert.deepEqual(record((await h.step(secondYield.id)).outcome).result, {
+      continue: "fix two",
+    });
+    const draftTwo = numberValue(record(record(h.doc(h.live, child).run).yield).answer);
+    const hostId = await h.hostAdmit(child, "host steal");
+    const correctionRecord = h.submissions.get(firstCorrection.id);
+    assert.ok(correctionRecord);
+    h.submissions.set(firstCorrection.id, {
+      ...correctionRecord,
+      status: "done",
+      answer: draftTwo,
+    });
+    const hostRecord = h.submissions.get(hostId);
+    assert.ok(hostRecord);
+    h.submissions.set(hostId, { ...hostRecord, status: "placed" });
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== hostId);
+    h.doc(h.live, child).run = { first: hostId, inputs: [hostId], taskId: 44 };
+    const delivered = await h.step(reporter);
+    assert.equal(delivered.status, "running");
+    const admitted = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "fix two",
+    );
+    assert.ok(admitted);
+    assert.deepEqual(admitted.draft.notify, {
+      taskId: reporter,
+      key: `correction:${secondYield.id}`,
+    });
+    h.settle(hostId, "host answer");
+    await h.step(reporter);
+    const waiting = await h.step(reporter);
+    assert.equal(waiting.status, "sleeping");
+    h.settle(admitted.id, "fixed twice");
+    await h.step(reporter);
+    const final = await h.runs("inspect", 1);
+    assert.equal(final.status, "answered");
+    assert.equal(final.text, "fixed twice");
   },
 );
 
@@ -1777,11 +3641,16 @@ nodeTest("Overseer picks up live reviewers and streak changes between tool turns
   );
   live = { toolErrorStreak: false };
   assert.equal(await fail(), undefined);
-  const yieldReview = () =>
-    invoke(h.hook("pi.generation")?.onYield, { content: [] }, h.api(42, child), {});
+  const yieldReview = () => invokeYieldTask(h, child, "");
   assert.equal(await yieldReview(), undefined);
   live = { review: () => ({ prompt: "yield" }), reviewAfterTools: () => ({ prompt: "after" }) };
-  assert.equal(checkpointRequest(await yieldReview()).input.prompt, "yield");
+  const yieldTask = await yieldReview();
+  assert.ok(yieldTask);
+  assert.equal((await h.step(yieldTask.id)).status, "sleeping");
+  const notice = h.admissions.find(
+    (item) => item.draft.requestId === `fitchmultz.subagents:review:${yieldTask.id}`,
+  );
+  assert.match(text(notice?.draft.content), /yield/);
   assert.equal(checkpointRequest(await fail()).input.prompt, "after");
   live = undefined;
   assert.equal(await yieldReview(), undefined);
@@ -1978,13 +3847,27 @@ for (const action of ["stop", "abort"]) {
       placed.resolve(undefined);
       await h.step(reporterId, action === "abort");
       assert.deepEqual(moves, []);
-      const wake = await h.call("intercom", { action: "send", to, message: "hello" });
-      const reporter = numberValue(wake.reporterId);
-      await h.step(reporter);
-      assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
-      h.settle(numberValue(childInputs()[0]?.id), "done");
-      await h.step(reporter);
-      assert.equal(childInputs()[1]?.draft.content, "Intercom from 1: hello");
+      if (action === "stop") {
+        const aborted = await h.runs("inspect", 2);
+        assert.equal(aborted.status, "aborted");
+        const successorId = numberValue(aborted.successor);
+        const successor = await h.runs("inspect", successorId);
+        assert.equal(successor.status, "pending");
+        const successorReporter = numberValue(successor.reporterId);
+        assert.equal((await h.step(successorReporter)).status, "sleeping");
+        assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
+        const wake = await h.call("intercom", { action: "send", to, message: "hello" });
+        assert.equal(wake.status, "sent");
+        assert.equal(childInputs()[1]?.draft.content, "Intercom from 1: hello");
+      } else {
+        const wake = await h.call("intercom", { action: "send", to, message: "hello" });
+        const reporter = numberValue(wake.reporterId);
+        await h.step(reporter);
+        assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
+        h.settle(numberValue(childInputs()[0]?.id), "done");
+        await h.step(reporter);
+        assert.equal(childInputs()[1]?.draft.content, "Intercom from 1: hello");
+      }
       assert.equal(h.member(to).readOnly, false);
     },
   );
@@ -2163,6 +4046,2242 @@ nodeTest("Roam scope, explicit location adapters, and swapped tool names", async
   assert.notEqual(
     await invoke(before, { name: "launch", arguments: {} }, h.api(3, child), {}),
     undefined,
+  );
+});
+
+nodeTest("read-only settings exclude namespaced mutations and keep user-pruned tools", () => {
+  assert.equal(mutatingTool("edit"), true);
+  assert.equal(mutatingTool("tools__write_files"), true);
+  assert.equal(mutatingTool("other__notes", "append"), true);
+  assert.equal(mutatingTool("other__notes", "delete"), true);
+  assert.equal(mutatingTool("other__notes", "list"), false);
+  assert.equal(mutatingTool("other__notes", "read"), false);
+  assert.equal(mutatingTool("other__notes", "search"), false);
+  assert.equal(mutatingTool("other__read", "write"), false);
+  const member: Parameters<typeof agentSettings>[0] = {
+    parentId: 1,
+    latestRunId: 1,
+    name: "child",
+    readOnly: false,
+    tools: ["read", "write", "other__edit", "notes", "deferred"],
+    modelTools: ["read", "other__edit", "deferred"],
+  };
+  const on = agentSettings(
+    member,
+    { readOnly: true },
+    {
+      tools: ["read", "write", "deferred", "runtime__edit"],
+      modelTools: { remove: ["other__edit"] },
+    },
+  );
+  assert.deepEqual(
+    on.tools?.map((tool) => tool.name),
+    ["read", "deferred"],
+  );
+  assert.deepEqual(
+    on.modelTools?.map((tool) => tool.name),
+    ["read", "deferred"],
+  );
+  assert.deepEqual(member.readOnlyExcluded, ["write", "runtime__edit"]);
+  assert.deepEqual(member.readOnlyExcludedModelTools, []);
+  const off = agentSettings(
+    member,
+    { readOnly: false },
+    { tools: ["read", "deferred"], modelTools: { remove: ["other__edit"] } },
+  );
+  assert.deepEqual(
+    off.tools?.map((tool) => tool.name),
+    ["read", "write", "deferred", "runtime__edit"],
+  );
+  assert.deepEqual(
+    off.modelTools?.map((tool) => tool.name),
+    ["read", "deferred"],
+  );
+  assert.equal(member.readOnlyExcluded, undefined);
+});
+
+nodeTest("legacy read-only children restore editing tools but not pruned notes", () => {
+  const change = agentSettings(
+    {
+      parentId: 1,
+      latestRunId: 1,
+      name: "legacy",
+      readOnly: true,
+      tools: ["read", "write", "edit", "notes", "apply_patch", "pruned"],
+      modelTools: ["read", "write", "notes"],
+    },
+    { readOnly: false },
+    { tools: ["read"], modelTools: ["read"] },
+  );
+  assert.deepEqual(
+    change.tools?.map((tool) => tool.name),
+    ["read", "write", "edit", "apply_patch"],
+  );
+  assert.deepEqual(
+    change.modelTools?.map((tool) => tool.name),
+    ["read", "write"],
+  );
+});
+
+nodeTest("explicit undefined tool names are treated as absent", () => {
+  const peer = validateSubagentsPeerCapabilities({
+    protocol,
+    host: "durable",
+    toolNames: { delegate: undefined, intercom: "message" },
+  });
+  assert.deepEqual(peer.toolNames, { intercom: "message" });
+  assert.deepEqual(negotiateSubagentsComposition(peer).toolNames, {
+    delegate: "delegate",
+    agentRuns: "agent_runs",
+    intercom: "message",
+  });
+});
+
+nodeTest("intercom claim reads message and last pins visible assistant entries", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "hi", name: "one" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  assert.deepEqual(
+    await h.call("intercom", { action: "claim", message: "  reviewing  docs " }, undefined, child),
+    { workingOn: "reviewing docs" },
+  );
+  assert.equal(
+    records((await h.call("intercom", { action: "list" })).peers).at(-1)?.workingOn,
+    "reviewing docs",
+  );
+  assert.deepEqual(
+    await h.call(
+      "intercom",
+      { action: "claim", workingOn: "", message: "ignored" },
+      undefined,
+      child,
+    ),
+    { workingOn: "" },
+  );
+  const clearedPeer = records((await h.call("intercom", { action: "list" })).peers).at(-1);
+  assert.ok(clearedPeer);
+  assert.equal("workingOn" in clearedPeer, false);
+  await h.step(reporter);
+  h.settle(numberValue(h.admissions[0]?.id), "x🪴y");
+  await h.step(reporter);
+  const answerId = numberValue(
+    h.entries.find((entry) => entry.kind === "pi.assistant" && entry.conversationId === child)?.id,
+  );
+  const toolOnlyId = Math.max(...h.entries.map((entry) => entry.id)) + 1;
+  h.entries.push({
+    id: toolOnlyId,
+    conversationId: child,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "toolCall" }] }],
+  });
+  assert.equal((await h.call("intercom", { action: "last", to: "one" })).text, "x🪴y");
+  const pinned = await h.execution("intercom", {
+    action: "last",
+    to: child,
+    entryId: answerId,
+    limit: 1,
+  });
+  assert.equal(pinned.output.text, "x");
+  assert.equal(pinned.details.truncated, true);
+  assert.equal(pinned.details.nextOffset, 1);
+  assert.match(
+    text(pinned.details.guidance),
+    new RegExp(`last to=${child} entryId=${answerId} offset=1`),
+  );
+  const otherId = Math.max(...h.entries.map((entry) => entry.id)) + 1;
+  h.entries.push({
+    id: otherId,
+    conversationId: 1,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "text", text: "elsewhere" }] }],
+  });
+  await assert.rejects(
+    h.execution("intercom", { action: "last", to: "one", entryId: otherId }),
+    /not found/,
+  );
+});
+
+nodeTest("inspect reports truncation metadata and continuation guidance", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "report" }, 1);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  h.settle(numberValue(h.admissions[0]?.id), "abcdef");
+  await h.step(reporter);
+  const page = await h.runs("inspect", 1, { length: 2 });
+  assert.equal(page.text, "ab");
+  assert.equal(page.truncated, true);
+  assert.equal(page.nextOffset, 2);
+  assert.match(text(page.guidance), /inspect runId=1 offset=2/);
+  const full = await h.runs("inspect", 1);
+  assert.equal(full.truncated, false);
+  assert.equal("guidance" in full, false);
+});
+
+nodeTest("continue without checkpointId queues guidance behind review", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const task = await invokeYieldTask(h, child, "");
+  assert.ok(task);
+  const checkpointId = task.id;
+  await h.step(checkpointId);
+  const guide = await h.execution("agent_runs", {
+    action: "continue",
+    runId: 1,
+    prompt: "more",
+  });
+  assert.equal(guide.output.status, "queued");
+  assert.equal(guide.details.awaitingReview, true);
+  assert.equal(guide.details.checkpointId, checkpointId);
+  assert.match(text(guide.output.guidance), new RegExp(`checkpointId ${checkpointId}`));
+  const approval = await h.execution("agent_runs", {
+    action: "continue",
+    runId: 1,
+    checkpointId,
+  });
+  assert.equal(approval.details.decision, "approved");
+  await h.step(checkpointId);
+  assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
+});
+
+nodeTest("stop clears an active checkpoint and stops its parked task", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const task = await invokeYieldTask(h, child, "");
+  assert.ok(task);
+  const checkpointId = task.id;
+  await h.step(checkpointId);
+  const stopped = await h.runs("stop", 1, {}, 7);
+  assert.equal(stopped.status, "stopping");
+  const inspected = await h.execution("agent_runs", { action: "inspect", runId: 1 });
+  assert.equal(inspected.details.awaitingReview, false);
+  assert.equal(record(inspected.output).checkpoint, undefined);
+  assert.deepEqual(h.signals.get(`${checkpointId}:stop`), { runId: 1 });
+  assert.deepEqual(record((await h.wake(checkpointId)).outcome), { status: "aborted" });
+});
+
+nodeTest("closed checkpoint leaves abort and failure reporting to its live reporter", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const task = await invokeYieldTask(h, child, "");
+  assert.ok(task);
+  const checkpointId = task.id;
+  await h.step(checkpointId);
+  h.failures.taskId = checkpointId;
+  h.failures.result = "closed";
+  await assert.rejects(h.runs("continue", 1, { checkpointId }), /closed/);
+  assert.deepEqual(h.signals.get(`${reporter}:stop`), { runId: 1 });
+  assert.deepEqual(h.aborted, []);
+  assert.equal((await h.runs("stop", 1)).status, "stopping");
+  // An older worker could have committed the fence without signaling the reporter.
+  h.signals.delete(`${reporter}:stop`);
+  assert.equal((await h.runs("stop", 1)).status, "stopping");
+  await h.wake(reporter);
+  assert.deepEqual(h.aborted, [child]);
+  assert.equal((await h.runs("inspect", 1)).status, "failed");
+  const reports = h.admissions.filter((item) =>
+    item.draft.requestId.endsWith(`:report:${reporter}`),
+  );
+  assert.equal(reports.length, 1);
+  assert.match(text(reports[0]?.draft.content), /Checkpoint task closed/);
+});
+
+nodeTest("stop reconciles a stopping run when its reporter is already closed", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "crash" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const stopping = await h.runs("stop", 1);
+  assert.equal(stopping.status, "stopping");
+  h.failures.result = "closed";
+  await assert.rejects(h.runs("stop", 1), /closed/);
+  delete h.failures.result;
+  const inspected = await h.runs("inspect", 1);
+  assert.equal(inspected.status, "failed");
+  assert.match(text(inspected.reason), /closed/);
+  assert.deepEqual(h.aborted, [child]);
+  assert.match(text(h.admissions.at(-1)?.draft.content), /failed/);
+  await h.step(numberValue(run.reporterId), true);
+  assert.deepEqual(await h.runs("inspect", 1), inspected);
+  assert.deepEqual(h.aborted, [child]);
+});
+
+nodeTest("stop reconciles a closed reporter and active checkpoint", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const task = await invokeYieldTask(h, child, "");
+  assert.ok(task);
+  const checkpointId = task.id;
+  await h.step(checkpointId);
+  await h.call("intercom", { action: "send", to: child, message: "keep" });
+  await h.runs("continue", 1, { prompt: "withdraw" });
+  h.failures.taskId = numberValue(run.reporterId);
+  h.failures.result = "closed";
+  const api = h.api(7, 1);
+  const control = h.extension.tools.find((tool) => tool.name === "agent_runs");
+  assert.ok(control);
+  // Observe each commit as a restart would. A failure must never be visible on its own.
+  const commit = async (change: unknown) => {
+    const committed = await api.commit(change);
+    const current = await h.runs("inspect", 1);
+    if (current.status === "failed") {
+      assert.equal(h.member(child).latestRunId, current.successor);
+      assert.match(text(h.admissions.at(-1)?.draft.content), /failed/);
+    }
+    return committed;
+  };
+  await assert.rejects(
+    async () => invoke(control.execute, { action: "stop", runId: 1 }, { ...api, commit }, {}),
+    /closed/,
+  );
+  delete h.failures.result;
+  const inspected = await h.runs("inspect", 1);
+  assert.equal(inspected.status, "failed");
+  assert.match(text(inspected.reason), /closed/);
+  assert.equal(inspected.checkpoint, undefined);
+  assert.deepEqual(h.aborted, [child]);
+  assert.match(text(h.admissions.at(-1)?.draft.content), /failed/);
+  assert.deepEqual(h.signals.get(`${checkpointId}:stop`), { runId: 1 });
+  const successor = await h.runs("inspect", numberValue(inspected.successor));
+  const dispatch = await h.step(numberValue(successor.reporterId));
+  assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep");
+  assert.equal(dispatch.status, "sleeping", "the withdrawn prompt was not handed off");
+});
+
+nodeTest(
+  "reporter abort notifies, aborts child, stops checkpoint, and hands off kept messages",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const task = await invokeYieldTask(h, child, "");
+    assert.ok(task);
+    const checkpointId = task.id;
+    await h.step(checkpointId);
+    const send = await h.call("intercom", { action: "send", to: child, message: "keep" });
+    assert.equal(send.status, "queued");
+    const aborted = await h.step(reporter, true);
+    assert.equal(aborted.status, "terminal");
+    assert.deepEqual(record(aborted.outcome), { status: "aborted" });
+    assert.deepEqual(h.aborted, [child]);
+    const inspected = await h.runs("inspect", 1);
+    assert.equal(inspected.status, "failed");
+    assert.equal(inspected.reason, "Reporter aborted");
+    assert.equal(inspected.checkpoint, undefined);
+    assert.match(text(h.admissions.at(-1)?.draft.content), /failed: Reporter aborted/);
+    assert.notEqual(inspected.successor, undefined);
+    assert.deepEqual(h.signals.get(`${checkpointId}:stop`), { runId: 1 });
+    assert.deepEqual(record((await h.wake(checkpointId)).outcome), { status: "aborted" });
+  },
+);
+
+nodeTest("a completed answer ends a tool-error streak while retries stay in it", async () => {
+  const h = memory({ toolErrorStreak: 2 });
+  const run = await h.call("delegate", { task: "retry" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  assert.equal(await h.round(child, true), undefined);
+  h.addEntry({
+    conversationId: child,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "text", text: "answer" }] }],
+  });
+  assert.equal(await h.round(child, true), undefined);
+  h.addEntry({
+    conversationId: child,
+    kind: "pi.assistant",
+    model: [
+      {
+        role: "assistant",
+        isError: true,
+        stopReason: "error",
+        content: [{ type: "toolCall" }],
+      },
+    ],
+  });
+  const request = checkpointRequest(await h.round(child, true));
+  assert.equal(request.input.prompt, "2 consecutive turns reported tool errors.");
+});
+
+nodeTest(
+  "aborting a parked yield before its checkpoint fence suppresses the unapproved draft",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const task = await invokeYieldTask(h, child, "UNAPPROVED-DRAFT");
+    assert.ok(task);
+    assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
+    // Native Durable aborts the checkpoint task before its fence, then ends the parked
+    // generation with its draft answer.
+    await h.step(task.id, true);
+    h.settle(primary.id, "UNAPPROVED-DRAFT");
+    await h.step(reporter);
+    const finished = await h.runs("inspect", 1);
+    assert.equal(finished.status, "aborted");
+    assert.equal(finished.yieldAborted, true);
+    assert.equal(finished.text, "");
+    const notice = h.admissions.at(-1);
+    assert.ok(notice);
+    assert.match(text(notice.draft.content), /aborted/);
+    assert.doesNotMatch(text(notice.draft.content), /UNAPPROVED-DRAFT/);
+  },
+);
+
+nodeTest(
+  "a checkpoint pause marks a yield aborted when its run stopped before the fence installed",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const task = await invokeYieldTask(h, child, "unapproved draft");
+    assert.ok(task);
+    assert.equal((await h.runs("stop", 1, {}, 7)).status, "stopping");
+    h.failures.deferAbort = true;
+    await h.step(reporter, true);
+    assert.equal((await h.runs("inspect", 1)).status, "aborted");
+    await h.step(task.id);
+    assert.equal((await h.runs("inspect", 1)).yieldAborted, true);
+  },
+);
+
+nodeTest(
+  "a queued correction starts a fresh generation after each failed preempting steer",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "race" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    await h.step(yieldTask.id);
+    const decision = await h.runs(
+      "continue",
+      1,
+      { checkpointId: yieldTask.id, prompt: "change" },
+      30,
+    );
+    assert.equal(decision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+      continue: "change",
+    });
+    const hostOne = await h.hostAdmit(child, "host steer one");
+    const hostTwo = await h.hostAdmit(child, "host steer two");
+    const draftAnswer = numberValue(record(record(h.doc(h.live, child).run).yield).answer);
+    const primaryRecord = h.submissions.get(primary.id);
+    assert.ok(primaryRecord);
+    h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== hostOne);
+    const hostOneRecord = h.submissions.get(hostOne);
+    assert.ok(hostOneRecord);
+    h.submissions.set(hostOne, { ...hostOneRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: hostOne, inputs: [hostOne], taskId: 43 };
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "watch");
+    const correction = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "change",
+    );
+    assert.ok(correction);
+    assert.equal(h.submissions.get(correction.id)?.status, "queued");
+    assert.deepEqual(
+      h.inbox(child).items.map((item) => item.id),
+      [hostTwo, correction.id],
+    );
+    h.failures.continuePlacesInbox = true;
+    h.settleRun(child, { reason: "model_error" });
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "settled");
+    const firstResume = await h.step(reporter);
+    assert.equal(record(firstResume.checkpoint).phase, "watch");
+    assert.equal(h.submissions.get(hostTwo)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(hostTwo), true);
+    h.settleRun(child, { reason: "model_error" });
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "settled");
+    const secondResume = await h.step(reporter);
+    assert.equal(record(secondResume.checkpoint).phase, "settled");
+    assert.equal(secondResume.status, "sleeping");
+    assert.equal(h.submissions.get(correction.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(correction.id), true);
+    const continues = [...h.submissions.values()].filter(
+      (submission) => submission.conversationId === child && submission.type === "continue",
+    );
+    assert.equal(continues.length, 2);
+    h.settle(correction.id, "corrected answer");
+    assert.equal((await h.step(reporter)).status, "terminal");
+    const finished = await h.runs("inspect", 1);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "corrected answer");
+    const reportText = text(h.admissions.at(-1)?.draft.content);
+    assert.match(reportText, /corrected answer/);
+    assert.doesNotMatch(reportText, /draft/);
+  },
+);
+
+nodeTest(
+  "superseding a failed run transfers queued inbox submissions to its successor",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const send = (message: string, id: number) =>
+      h.call("intercom", { action: "send", to: child, message }, id);
+    assert.equal((await send("keep one", 2)).status, "sent");
+    assert.equal((await send("keep two", 3)).status, "sent");
+    const keeps = h.admissions.filter(
+      (item) =>
+        item.conversationId === child &&
+        (item.draft.content === "Intercom from 1: keep one" ||
+          item.draft.content === "Intercom from 1: keep two"),
+    );
+    assert.equal(keeps.length, 2);
+    assert.ok(keeps.every((item) => h.submissions.get(item.id)?.status === "queued"));
+    h.settle(primary.id, undefined, "model_error");
+    const next = await h.runs("continue", 1, { prompt: "replacement" }, 4);
+    assert.equal(next.status, "pending");
+    assert.equal((await h.runs("inspect", 1)).secondary, undefined);
+    const successor = await h.runs("inspect", numberValue(next.runId));
+    const secondary = records(successor.secondary);
+    assert.deepEqual(
+      secondary.map((entry) => numberValue(entry.submissionId)),
+      keeps.map((item) => item.id),
+    );
+    assert.ok(secondary.every((entry) => entry.inherited === true && entry.keep === true));
+    assert.equal((await h.step(reporter)).status, "terminal");
+    const superseded = await h.runs("inspect", 1);
+    assert.equal(superseded.status, "failed");
+    assert.equal(superseded.successor, next.runId);
+    const supersededReport = h.admissions.find(
+      (item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`,
+    );
+    assert.ok(supersededReport);
+    assert.match(text(supersededReport.draft.content), /failed/);
+    const successorReporter = numberValue(successor.reporterId);
+    h.failures.continuePlacesInbox = true;
+    assert.equal((await h.step(successorReporter)).status, "sleeping");
+    h.settleRun(child, { answer: "replacement answer" });
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "watch");
+    h.settleRun(child, { answer: "first keep answer" });
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "settled");
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "watch");
+    h.settleRun(child, { answer: "second keep answer" });
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "settled");
+    assert.equal((await h.step(successorReporter)).status, "terminal");
+    const finished = await h.runs("inspect", numberValue(next.runId));
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "second keep answer");
+    const successorReport = h.admissions.find(
+      (item) => item.draft.requestId === `fitchmultz.subagents:report:${successorReporter}`,
+    );
+    assert.ok(successorReport);
+    assert.match(text(successorReport.draft.content), /second keep answer/);
+    for (const message of ["Intercom from 1: keep one", "Intercom from 1: keep two"]) {
+      assert.equal(
+        h.admissions.filter((item) => item.draft.content === message).length,
+        1,
+        `${message} must stay once-only`,
+      );
+    }
+  },
+);
+
+nodeTest("failure recovery adopts ordinary steers retained by afterFailedRun keep", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  assert.equal((await h.runs("continue", 1, { prompt: "steer one" }, 2)).status, "steered");
+  assert.equal((await h.runs("continue", 1, { prompt: "steer two" }, 3)).status, "steered");
+  const steers = h.admissions.filter(
+    (item) =>
+      item.conversationId === child &&
+      (item.draft.content === "steer one" || item.draft.content === "steer two"),
+  );
+  assert.equal(steers.length, 2);
+  assert.ok(steers.every((item) => h.submissions.get(item.id)?.status === "queued"));
+  h.settle(primary.id, undefined, "model_error");
+  assert.equal((await h.step(reporter)).status, "terminal");
+  const failed = await h.runs("inspect", 1);
+  assert.equal(failed.status, "failed");
+  const successor = await h.runs("inspect", numberValue(failed.successor));
+  const secondary = records(successor.secondary);
+  assert.deepEqual(
+    secondary.map((entry) => numberValue(entry.submissionId)),
+    steers.map((item) => item.id),
+  );
+  assert.ok(secondary.every((entry) => entry.inherited === true && entry.keep === false));
+  const successorReporter = numberValue(successor.reporterId);
+  h.failures.continuePlacesInbox = true;
+  assert.equal((await h.step(successorReporter)).status, "sleeping");
+  h.settleRun(child, { answer: "first steer answer" });
+  assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "watch");
+  h.settleRun(child, { answer: "second steer answer" });
+  assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "settled");
+  assert.equal((await h.step(successorReporter)).status, "terminal");
+  const finished = await h.runs("inspect", numberValue(failed.successor));
+  assert.equal(finished.status, "answered");
+  assert.equal(finished.text, "second steer answer");
+  const report = h.admissions.find(
+    (item) => item.draft.requestId === `fitchmultz.subagents:report:${successorReporter}`,
+  );
+  assert.ok(report);
+  assert.match(text(report.draft.content), /second steer answer/);
+});
+
+nodeTest("aborting a run still drops queued ordinary steers instead of adopting them", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  assert.equal((await h.runs("continue", 1, { prompt: "drop me" }, 2)).status, "steered");
+  const steer = h.admissions.find(
+    (item) => item.conversationId === child && item.draft.content === "drop me",
+  );
+  assert.ok(steer);
+  assert.equal(h.submissions.get(steer.id)?.status, "queued");
+  await h.runs("stop", 1, {}, 3);
+  assert.equal((await h.step(reporter)).status, "terminal");
+  const finished = await h.runs("inspect", 1);
+  assert.equal(finished.status, "aborted");
+  assert.equal(finished.successor, undefined);
+  assert.equal(h.submissions.get(steer.id)?.status, "unanswered");
+  assert.equal(record(h.submissions.get(steer.id)).reason, "aborted");
+});
+
+nodeTest(
+  "superseding a failed host steer with a queued correction never publishes the rejected draft",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "race" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    const yieldTask = await invokeYieldTask(h, child, "UNAPPROVED-DRAFT");
+    assert.ok(yieldTask);
+    await h.step(yieldTask.id);
+    const hostId = await h.hostAdmit(child, "host steer");
+    assert.equal(h.submissions.get(hostId)?.status, "queued");
+    const decision = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { checkpointId: yieldTask.id, prompt: "change" },
+      30,
+    );
+    assert.equal(decision.status, "corrected");
+    assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {});
+    const correction = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "change",
+    );
+    assert.ok(correction);
+    assert.equal(h.submissions.get(correction.id)?.status, "queued");
+    const draftAnswer = numberValue(record(record(h.doc(h.live, child).run).yield).answer);
+    const primaryRecord = h.submissions.get(primary.id);
+    assert.ok(primaryRecord);
+    h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== hostId);
+    const hostRecord = h.submissions.get(hostId);
+    assert.ok(hostRecord);
+    h.submissions.set(hostId, { ...hostRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: hostId, inputs: [hostId], taskId: 43 };
+    h.settle(hostId, undefined, "model_error");
+    assert.equal(h.doc(h.live, child).run, undefined);
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      31,
+    );
+    assert.equal(replacement.status, "pending");
+    const successor = await h.runs("inspect", numberValue(replacement.runId));
+    const moved = records(successor.secondary);
+    assert.deepEqual(
+      moved.map((entry) => numberValue(entry.submissionId)),
+      [correction.id],
+    );
+    assert.ok(moved.every((entry) => entry.inherited === true && entry.keep === false));
+    assert.equal((await h.step(reporter)).status, "terminal");
+    const finished = await h.runs("inspect", numberValue(run.runId));
+    assert.equal(finished.status, "aborted");
+    assert.equal(finished.text, "");
+    assert.equal(finished.yieldAborted, true);
+    const reports = h.admissions.filter(
+      (item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`,
+    );
+    assert.equal(reports.length, 1);
+    const reportText = text(reports[0]?.draft.content);
+    assert.match(reportText, /aborted/);
+    assert.doesNotMatch(reportText, /UNAPPROVED-DRAFT/);
+    assert.ok(h.inbox(child).items.some((item) => item.id === correction.id));
+  },
+);
+
+nodeTest("superseding a pending yield correction suppresses the rejected draft", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "race" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = h.admissions.find((item) => item.conversationId === child);
+  assert.ok(primary);
+  const yieldTask = await invokeYieldTask(h, child, "UNAPPROVED-DRAFT");
+  assert.ok(yieldTask);
+  await h.step(yieldTask.id);
+  const decision = await h.runs(
+    "continue",
+    numberValue(run.runId),
+    { checkpointId: yieldTask.id, prompt: "change" },
+    30,
+  );
+  assert.equal(decision.status, "corrected");
+  assert.deepEqual(record((await h.step(yieldTask.id)).outcome).result, {
+    continue: "change",
+  });
+  const draftAnswer = numberValue(record(record(h.doc(h.live, child).run).yield).answer);
+  const primaryRecord = h.submissions.get(primary.id);
+  assert.ok(primaryRecord);
+  h.submissions.set(primary.id, { ...primaryRecord, status: "done", answer: draftAnswer });
+  delete h.doc(h.live, child).run;
+  const replacement = await h.runs(
+    "continue",
+    numberValue(run.runId),
+    { prompt: "replacement" },
+    31,
+  );
+  assert.equal(replacement.status, "pending");
+  await h.step(reporter);
+  const finished = await h.runs("inspect", numberValue(run.runId));
+  assert.equal(finished.status, "aborted");
+  assert.equal(finished.text, "");
+  assert.equal(finished.yieldAborted, true);
+  assert.equal(
+    h.admissions.some((item) => item.conversationId === child && item.draft.content === "change"),
+    false,
+  );
+  const reportText = text(
+    h.admissions.find((item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`)
+      ?.draft.content,
+  );
+  assert.match(reportText, /aborted/);
+  assert.doesNotMatch(reportText, /UNAPPROVED-DRAFT/);
+});
+
+nodeTest(
+  "stopping an adopted continuation before dispatch withdraws retained ordinary steers",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.runs("continue", numberValue(run.runId), { prompt: "steer one" }, 2)).status,
+      "steered",
+    );
+    assert.equal(
+      (await h.runs("continue", numberValue(run.runId), { prompt: "steer two" }, 3)).status,
+      "steered",
+    );
+    const steers = h.admissions.filter(
+      (item) =>
+        item.conversationId === child &&
+        (item.draft.content === "steer one" || item.draft.content === "steer two"),
+    );
+    assert.equal(steers.length, 2);
+    h.settle(primary.id, undefined, "model_error");
+    assert.equal((await h.step(reporter)).status, "terminal");
+    const failed = await h.runs("inspect", numberValue(run.runId));
+    assert.equal(failed.status, "failed");
+    const adopted = await h.runs("inspect", numberValue(failed.successor));
+    assert.equal(adopted.status, "pending");
+    assert.equal(records(adopted.secondary).length, 2);
+    assert.equal((await h.runs("stop", numberValue(adopted.runId), {}, 10)).status, "stopping");
+    assert.equal((await h.step(numberValue(adopted.reporterId))).status, "terminal");
+    const aborted = await h.runs("inspect", numberValue(adopted.runId));
+    assert.equal(aborted.status, "aborted");
+    assert.equal(aborted.successor, undefined);
+    assert.equal(aborted.secondary, undefined);
+    for (const steer of steers) {
+      assert.equal(h.submissions.get(steer.id)?.status, "unanswered");
+      assert.equal(record(h.submissions.get(steer.id)).reason, "aborted");
+      assert.equal(
+        h.inbox(child).items.some((item) => item.id === steer.id),
+        false,
+      );
+    }
+    assert.equal(
+      h.admissions.filter(
+        (item) => item.draft.content === "steer one" || item.draft.content === "steer two",
+      ).length,
+      2,
+    );
+  },
+);
+
+nodeTest(
+  "stopping an explicit replacement before dispatch adopts inherited Intercom keeps",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep one" }, 2)).status,
+      "sent",
+    );
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep two" }, 3)).status,
+      "sent",
+    );
+    const keeps = h.admissions.filter(
+      (item) =>
+        item.conversationId === child &&
+        (item.draft.content === "Intercom from 1: keep one" ||
+          item.draft.content === "Intercom from 1: keep two"),
+    );
+    assert.equal(keeps.length, 2);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const moved = records((await h.runs("inspect", replacementId)).secondary);
+    assert.deepEqual(
+      moved.map((entry) => numberValue(entry.submissionId)),
+      keeps.map((item) => item.id),
+    );
+    assert.ok(moved.every((entry) => entry.keep === true && entry.inherited === true));
+    assert.equal((await h.runs("stop", replacementId, {}, 31)).status, "stopping");
+    assert.equal((await h.step(numberValue(replacement.reporterId))).status, "terminal");
+    const aborted = await h.runs("inspect", replacementId);
+    assert.equal(aborted.status, "aborted");
+    const successor = await h.runs("inspect", numberValue(aborted.successor));
+    assert.equal(successor.status, "pending");
+    const inherited = records(successor.secondary);
+    assert.deepEqual(
+      inherited.map((entry) => numberValue(entry.submissionId)),
+      keeps.map((item) => item.id),
+    );
+    assert.ok(inherited.every((entry) => entry.keep === true && entry.inherited === true));
+    assert.ok(keeps.every((keep) => h.inbox(child).items.some((item) => item.id === keep.id)));
+    h.failures.continuePlacesInbox = true;
+    assert.equal((await h.step(numberValue(successor.reporterId))).status, "sleeping");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(numberValue(keeps[0]?.id)), true);
+  },
+);
+
+nodeTest(
+  "stopping a continuation before or after its move withdraws inherited steers and preserves keeps",
+  async () => {
+    for (const afterMove of [false, true]) {
+      const { h, started, placed } = placementFixture();
+      const first = await h.call("delegate", { task: "primary" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      await h.step(reporter);
+      const primary = h.admissions.find((item) => item.conversationId === child);
+      assert.ok(primary);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "keep" }, 2)).status,
+        "sent",
+      );
+      const keep = h.admissions.find(
+        (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep",
+      );
+      assert.ok(keep);
+      assert.equal(
+        (await h.runs("continue", numberValue(first.runId), { prompt: "steer one" }, 3)).status,
+        "steered",
+      );
+      assert.equal(
+        (await h.runs("continue", numberValue(first.runId), { prompt: "steer two" }, 4)).status,
+        "steered",
+      );
+      const steers = h.admissions.filter(
+        (item) =>
+          item.conversationId === child &&
+          (item.draft.content === "steer one" || item.draft.content === "steer two"),
+      );
+      assert.equal(steers.length, 2);
+      h.settle(primary.id, undefined, "model_error");
+      const replacement = await h.runs(
+        "continue",
+        numberValue(first.runId),
+        { prompt: "replacement", cwd: "/next" },
+        30,
+      );
+      const replacementId = numberValue(replacement.runId);
+      if (afterMove) {
+        const moving = h.step(numberValue(replacement.reporterId));
+        await started.promise;
+        assert.equal((await h.runs("stop", replacementId, {}, 31)).status, "stopping");
+        placed.resolve(undefined);
+        assert.equal((await moving).status, "terminal");
+      } else {
+        assert.equal((await h.runs("stop", replacementId, {}, 31)).status, "stopping");
+        assert.equal((await h.step(numberValue(replacement.reporterId))).status, "terminal");
+      }
+      const aborted = await h.runs("inspect", replacementId);
+      assert.equal(aborted.status, "aborted");
+      for (const steer of steers) {
+        assert.equal(h.submissions.get(steer.id)?.status, "unanswered");
+        assert.equal(record(h.submissions.get(steer.id)).reason, "aborted");
+        assert.equal(
+          h.inbox(child).items.some((item) => item.id === steer.id),
+          false,
+        );
+      }
+      assert.ok(h.inbox(child).items.some((item) => item.id === keep.id));
+      if (afterMove) {
+        // After a move attempt, the placement fence blocks implicit wakes until re-placement.
+        assert.equal(aborted.successor, undefined);
+        const retry = await h.runs(
+          "continue",
+          replacementId,
+          { prompt: "retry", cwd: "/next" },
+          32,
+        );
+        const inherited = records((await h.runs("inspect", numberValue(retry.runId))).secondary);
+        assert.deepEqual(
+          inherited.map((entry) => numberValue(entry.submissionId)),
+          [keep.id],
+        );
+      } else {
+        const successor = await h.runs("inspect", numberValue(aborted.successor));
+        assert.equal(successor.status, "pending");
+        const inherited = records(successor.secondary);
+        assert.deepEqual(
+          inherited.map((entry) => numberValue(entry.submissionId)),
+          [keep.id],
+        );
+        assert.ok(inherited.every((entry) => entry.keep === true && entry.inherited === true));
+        h.failures.continuePlacesInbox = true;
+        assert.equal((await h.step(numberValue(successor.reporterId))).status, "sleeping");
+        assert.equal(h.submissions.get(keep.id)?.status, "placed");
+        assert.equal(h.doc(h.live, child).run?.inputs.includes(keep.id), true);
+      }
+    }
+  },
+);
+
+nodeTest(
+  "older inherited keeps drained before replacement dispatch never override the replacement answer",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep one" }, 2)).status,
+      "sent",
+    );
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep two" }, 3)).status,
+      "sent",
+    );
+    const keeps = h.admissions.filter(
+      (item) =>
+        item.conversationId === child &&
+        (item.draft.content === "Intercom from 1: keep one" ||
+          item.draft.content === "Intercom from 1: keep two"),
+    );
+    assert.equal(keeps.length, 2);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    assert.equal(records((await h.runs("inspect", replacementId)).secondary).length, 2);
+    // An independent host input drains the inherited keeps before the replacement dispatches.
+    h.inbox(child).items = [];
+    for (const [index, keep] of keeps.entries()) {
+      const keepRecord = h.submissions.get(keep.id);
+      assert.ok(keepRecord);
+      const answer = h.addEntry({
+        conversationId: child,
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: `${index === 0 ? "first" : "second"} keep answer` }],
+          },
+        ],
+      });
+      h.submissions.set(keep.id, { ...keepRecord, status: "done", answer });
+    }
+    assert.equal((await h.step(replacementReporter)).status, "sleeping");
+    const primaryInput = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(primaryInput);
+    assert.equal(h.submissions.get(primaryInput.id)?.status, "placed");
+    h.settle(primaryInput.id, "replacement answer");
+    await h.step(replacementReporter);
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "replacement answer");
+    const reportText = text(
+      h.admissions.find(
+        (item) => item.draft.requestId === `fitchmultz.subagents:report:${replacementReporter}`,
+      )?.draft.content,
+    );
+    assert.match(reportText, /replacement answer/);
+    assert.doesNotMatch(reportText, /second keep answer/);
+  },
+);
+
+nodeTest(
+  "older inherited keeps drained before replacement dispatch never override a failed replacement",
+  async () => {
+    for (const reason of ["model_error", "aborted"] as const) {
+      const h = memory();
+      const run = await h.call("delegate", { task: "primary" }, 1);
+      const child = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      await h.step(reporter);
+      const primary = h.admissions.find((item) => item.conversationId === child);
+      assert.ok(primary);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "keep" }, 2)).status,
+        "sent",
+      );
+      const keep = h.admissions.find(
+        (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep",
+      );
+      assert.ok(keep);
+      h.settle(primary.id, undefined, "model_error");
+      const replacement = await h.runs(
+        "continue",
+        numberValue(run.runId),
+        { prompt: "replacement" },
+        30,
+      );
+      const replacementId = numberValue(replacement.runId);
+      const replacementReporter = numberValue(replacement.reporterId);
+      h.inbox(child).items = [];
+      const keepRecord = h.submissions.get(keep.id);
+      assert.ok(keepRecord);
+      const keepAnswer = h.addEntry({
+        conversationId: child,
+        kind: "pi.assistant",
+        model: [{ role: "assistant", content: [{ type: "text", text: "older keep answer" }] }],
+      });
+      h.submissions.set(keep.id, { ...keepRecord, status: "done", answer: keepAnswer, entry: 1 });
+      assert.equal((await h.step(replacementReporter)).status, "sleeping");
+      const primaryInput = h.admissions.findLast(
+        (item) => item.conversationId === child && item.draft.content === "replacement",
+      );
+      assert.ok(primaryInput);
+      const primaryRecord = h.submissions.get(primaryInput.id);
+      assert.ok(primaryRecord);
+      h.submissions.set(primaryInput.id, { ...primaryRecord, entry: 2 });
+      h.settle(primaryInput.id, undefined, reason);
+      await h.step(replacementReporter);
+      const finished = await h.runs("inspect", replacementId);
+      assert.equal(finished.status, reason === "aborted" ? "aborted" : "failed");
+      assert.notEqual(finished.text, "older keep answer");
+      const reportText = text(
+        h.admissions.find(
+          (item) => item.draft.requestId === `fitchmultz.subagents:report:${replacementReporter}`,
+        )?.draft.content,
+      );
+      assert.doesNotMatch(reportText, /older keep answer/);
+    }
+  },
+);
+
+nodeTest(
+  "beforePrimary keep answers and transferred steers settling early never override the successor primary",
+  async () => {
+    const h = memory({ review: () => ({ prompt: "check" }) });
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.runs("continue", numberValue(run.runId), { prompt: "steer one" }, 2)).status,
+      "steered",
+    );
+    const steer = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "steer one",
+    );
+    assert.ok(steer);
+    const yieldTask = await invokeYieldTask(h, child, "draft");
+    assert.ok(yieldTask);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 3)).status,
+      "queued",
+    );
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement", readOnly: true },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const inherited = records((await h.runs("inspect", replacementId)).secondary);
+    assert.deepEqual(
+      inherited.map((entry) => numberValue(entry.submissionId)),
+      [steer.id],
+    );
+    assert.ok(inherited.every((entry) => entry.inherited === true && entry.keep === false));
+    // The transferred steer settled before the successor primary.
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== steer.id);
+    const steerRecord = h.submissions.get(steer.id);
+    assert.ok(steerRecord);
+    const steerAnswer = h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [{ role: "assistant", content: [{ type: "text", text: "older steer answer" }] }],
+    });
+    h.submissions.set(steer.id, { ...steerRecord, status: "done", answer: steerAnswer });
+    assert.equal((await h.step(replacementReporter)).status, "sleeping");
+    const before = h.admissions.findLast(
+      (item) =>
+        item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
+    );
+    assert.ok(before);
+    h.settle(before.id, "before keep answer");
+    await h.step(replacementReporter);
+    const primaryInput = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(primaryInput);
+    assert.equal(h.submissions.get(primaryInput.id)?.status, "placed");
+    h.settle(primaryInput.id, "replacement answer");
+    await h.step(replacementReporter);
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "replacement answer");
+    const reportText = text(
+      h.admissions.find(
+        (item) => item.draft.requestId === `fitchmultz.subagents:report:${replacementReporter}`,
+      )?.draft.content,
+    );
+    assert.match(reportText, /replacement answer/);
+    assert.doesNotMatch(reportText, /older steer answer/);
+  },
+);
+
+nodeTest(
+  "a replacement primary queued behind a failing host generation resumes from the inbox",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const hostId = await h.hostAdmit(child, "host live");
+    assert.equal(h.submissions.get(hostId)?.status, "placed");
+    const watching = await h.step(replacementReporter);
+    assert.equal(watching.status, "running");
+    assert.equal(record(watching.checkpoint).phase, "watch");
+    const queuedPrimary = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(queuedPrimary);
+    assert.equal(queuedPrimary.draft.whenBusy, "followUp");
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(hostId), true);
+    h.settle(hostId, undefined, "model_error");
+    assert.equal(h.doc(h.live, child).run, undefined);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    assert.ok(h.inbox(child).items.some((item) => item.id === queuedPrimary.id));
+    assert.equal(record((await h.step(replacementReporter)).checkpoint).phase, "settled");
+    h.failures.continuePlacesInbox = true;
+    assert.equal((await h.step(replacementReporter)).status, "sleeping");
+    const continues = [...h.submissions.values()].filter(
+      (submission) =>
+        submission.conversationId === child &&
+        submission.type === "continue" &&
+        submission.status === "placed",
+    );
+    assert.equal(continues.length, 1);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(queuedPrimary.id), true);
+    h.settleRun(child, { answer: "replacement answer" });
+    assert.equal((await h.step(replacementReporter)).status, "terminal");
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "replacement answer");
+  },
+);
+
+nodeTest(
+  "a queued primary watch rearms after a second host input and resumes after host failure under keep",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const hostId = await h.hostAdmit(child, "host live");
+    assert.equal(h.submissions.get(hostId)?.status, "placed");
+    const watching = await h.step(replacementReporter);
+    assert.equal(watching.status, "running");
+    assert.equal(record(watching.checkpoint).phase, "watch");
+    const queuedPrimary = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(queuedPrimary);
+    assert.equal(queuedPrimary.draft.whenBusy, "followUp");
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    const pendingWatch = h.step(replacementReporter);
+    const secondHost = await h.hostAdmit(child, "host second");
+    assert.equal(h.submissions.get(secondHost)?.status, "queued");
+    const woke = await resolvesWithin(
+      pendingWatch,
+      "queued primary watch missed second host input",
+    );
+    assert.equal(woke.status, "running");
+    assert.equal(record(woke.checkpoint).phase, "settled");
+    const rearmed = await h.step(replacementReporter);
+    assert.equal(rearmed.status, "running");
+    assert.equal(record(rearmed.checkpoint).phase, "watch");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(hostId), true);
+    h.settleRun(child, { reason: "model_error" });
+    assert.equal(h.doc(h.live, child).run, undefined);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    const afterWatch = await h.step(replacementReporter);
+    assert.equal(afterWatch.status, "running");
+    assert.equal(record(afterWatch.checkpoint).phase, "settled");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(replacementReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "settled");
+    const continues = [...h.submissions.values()].filter(
+      (submission) =>
+        submission.conversationId === child &&
+        submission.type === "continue" &&
+        submission.status === "placed",
+    );
+    assert.equal(continues.length, 1);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(queuedPrimary.id), true);
+    h.settleRun(child, { answer: "replacement answer" });
+    assert.equal((await h.step(replacementReporter)).status, "terminal");
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "replacement answer");
+  },
+);
+
+nodeTest(
+  "a queued primary keeps watching a live inherited keep generation until failure releases it",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep one" }, 2)).status,
+      "sent",
+    );
+    const keep = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep one",
+    );
+    assert.ok(keep);
+    assert.equal(h.submissions.get(keep.id)?.status, "queued");
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    assert.deepEqual(
+      records((await h.runs("inspect", replacementId)).secondary).map((entry) =>
+        numberValue(entry.submissionId),
+      ),
+      [keep.id],
+    );
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keep.id);
+    const keepRecord = h.submissions.get(keep.id);
+    assert.ok(keepRecord);
+    h.submissions.set(keep.id, { ...keepRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keep.id, inputs: [keep.id], taskId: 43 };
+    assert.equal(record((await h.step(replacementReporter)).checkpoint).phase, "watch");
+    const queuedPrimary = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(queuedPrimary);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    const pendingWatch = h.step(replacementReporter);
+    await h.hostAdmit(child, "host second");
+    const woke = await resolvesWithin(pendingWatch, "queued primary watch missed host input");
+    assert.equal(record(woke.checkpoint).phase, "settled");
+    const settled = await h.step(replacementReporter);
+    assert.equal(settled.status, "running");
+    assert.equal(record(settled.checkpoint).phase, "watch");
+    h.settle(keep.id, undefined, "model_error");
+    assert.equal(h.doc(h.live, child).run, undefined);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    assert.equal(record((await h.step(replacementReporter)).checkpoint).phase, "settled");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(replacementReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "settled");
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(queuedPrimary.id), true);
+    h.settleRun(child, { answer: "replacement answer" });
+    assert.equal((await h.step(replacementReporter)).status, "terminal");
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "replacement answer");
+  },
+);
+
+nodeTest(
+  "flush resumes a queued replacement primary after the host generation fails before flush",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const hostId = await h.hostAdmit(child, "host live");
+    assert.equal(h.submissions.get(hostId)?.status, "placed");
+    assert.equal(
+      (
+        await h.call(
+          "intercom",
+          { action: "send", to: child, message: "queued before dispatch" },
+          2,
+        )
+      ).status,
+      "queued",
+    );
+    const dispatch = await h.step(replacementReporter);
+    assert.equal(dispatch.status, "running");
+    assert.equal(record(dispatch.checkpoint).phase, "flush");
+    const replacementInput = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(replacementInput);
+    assert.equal(h.submissions.get(replacementInput.id)?.status, "queued");
+    h.settleRun(child, { reason: "model_error" });
+    assert.equal(h.doc(h.live, child).run, undefined);
+    assert.ok(h.inbox(child).items.some((item) => item.id === replacementInput.id));
+    const flush = await h.step(replacementReporter);
+    assert.equal(flush.status, "running");
+    assert.equal(record(flush.checkpoint).phase, "settled");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(replacementReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "settled");
+    assert.equal(h.submissions.get(replacementInput.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(replacementInput.id), true);
+    h.settleRun(child, { answer: "replacement answer" });
+    assert.equal((await h.step(replacementReporter)).status, "terminal");
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "replacement answer");
+    const successor = await h.runs("inspect", numberValue(finished.successor));
+    await h.step(numberValue(successor.reporterId));
+    const message = h.admissions.findLast(
+      (item) =>
+        item.conversationId === child &&
+        item.draft.content === "Intercom from 1: queued before dispatch",
+    );
+    assert.ok(message);
+    assert.equal(h.submissions.get(message.id)?.status, "placed");
+  },
+);
+
+nodeTest(
+  "superseding a queued replacement primary settles it as aborted without stalling its successor",
+  async () => {
+    for (const stopNewer of [false, true]) {
+      const h = memory();
+      const run = await h.call("delegate", { task: "primary" }, 1);
+      const child = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      await h.step(reporter);
+      const primary = h.admissions.find((item) => item.conversationId === child);
+      assert.ok(primary);
+      h.settle(primary.id, undefined, "model_error");
+      const replacement = await h.runs(
+        "continue",
+        numberValue(run.runId),
+        { prompt: "replacement" },
+        30,
+      );
+      const replacementId = numberValue(replacement.runId);
+      const replacementReporter = numberValue(replacement.reporterId);
+      await h.hostAdmit(child, "host live");
+      const watching = await h.step(replacementReporter);
+      assert.equal(record(watching.checkpoint).phase, "watch");
+      const queuedPrimary = h.admissions.findLast(
+        (item) => item.conversationId === child && item.draft.content === "replacement",
+      );
+      assert.ok(queuedPrimary);
+      assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+      h.settleRun(child, { reason: "model_error" });
+      const newer = await h.runs(
+        "continue",
+        replacementId,
+        { prompt: "newer", readOnly: true },
+        31,
+      );
+      const newerId = numberValue(newer.runId);
+      const newerReporter = numberValue(newer.reporterId);
+      assert.equal(newer.status, "pending");
+      assert.equal(h.submissions.get(queuedPrimary.id)?.status, "unanswered");
+      assert.equal(record(h.submissions.get(queuedPrimary.id)).reason, "aborted");
+      assert.equal(
+        h.inbox(child).items.some((item) => item.id === queuedPrimary.id),
+        false,
+      );
+      if (stopNewer) {
+        assert.equal((await h.runs("stop", newerId, {}, 32)).status, "stopping");
+        assert.equal((await h.step(newerReporter)).status, "terminal");
+        const stopped = await h.runs("inspect", newerId);
+        assert.equal(stopped.status, "aborted");
+        assert.equal(stopped.successor, undefined);
+      }
+      const woke = await h.step(replacementReporter);
+      assert.equal(record(woke.checkpoint).phase, "settled");
+      const done = await h.step(replacementReporter);
+      assert.equal(done.status, "terminal");
+      const superseded = await h.runs("inspect", replacementId);
+      assert.equal(superseded.status, "aborted");
+      const report = h.admissions.find(
+        (item) => item.draft.requestId === `fitchmultz.subagents:report:${replacementReporter}`,
+      );
+      assert.ok(report);
+      assert.match(text(report.draft.content), /aborted/);
+      if (!stopNewer) {
+        assert.equal((await h.step(newerReporter)).status, "sleeping");
+        const replacementAdmissions = h.admissions.filter(
+          (item) => item.conversationId === child && item.draft.content === "replacement",
+        );
+        assert.equal(replacementAdmissions.length, 1);
+        assert.equal(h.submissions.get(replacementAdmissions[0]?.id ?? -1)?.status, "unanswered");
+        const newerAdmission = h.admissions.findLast(
+          (item) => item.conversationId === child && item.draft.content === "newer",
+        );
+        assert.ok(newerAdmission);
+        assert.equal(h.submissions.get(newerAdmission.id)?.status, "placed");
+      }
+    }
+  },
+);
+
+nodeTest(
+  "an adopted successor waits for a placed inherited keep generation before admitting continue",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(first.conversationId);
+    const firstReporter = numberValue(first.reporterId);
+    await h.step(firstReporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep one" }, 2)).status,
+      "sent",
+    );
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep two" }, 3)).status,
+      "sent",
+    );
+    const keeps = h.admissions.filter(
+      (item) =>
+        item.conversationId === child &&
+        (item.draft.content === "Intercom from 1: keep one" ||
+          item.draft.content === "Intercom from 1: keep two"),
+    );
+    assert.equal(keeps.length, 2);
+    const keepOne = keeps[0];
+    const keepTwo = keeps[1];
+    assert.ok(keepOne);
+    assert.ok(keepTwo);
+    await h.runs("stop", numberValue(first.runId), {}, 4);
+    await h.step(firstReporter);
+    const prior = await h.runs("inspect", numberValue(first.runId));
+    const adopted = await h.runs("inspect", numberValue(prior.successor));
+    const adoptedId = numberValue(adopted.runId);
+    const adoptedReporter = numberValue(adopted.reporterId);
+    assert.deepEqual(
+      records(adopted.secondary).map((entry) => numberValue(entry.submissionId)),
+      [keepOne.id, keepTwo.id],
+    );
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keepOne.id);
+    const keepOneRecord = h.submissions.get(keepOne.id);
+    assert.ok(keepOneRecord);
+    h.submissions.set(keepOne.id, { ...keepOneRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keepOne.id, inputs: [keepOne.id], taskId: 43 };
+    assert.equal((await h.runs("stop", adoptedId, {}, 5)).status, "stopping");
+    assert.equal((await h.step(adoptedReporter)).status, "terminal");
+    const aborted = await h.runs("inspect", adoptedId);
+    const successor = await h.runs("inspect", numberValue(aborted.successor));
+    const successorId = numberValue(successor.runId);
+    const successorReporter = numberValue(successor.reporterId);
+    assert.deepEqual(
+      records(successor.secondary).map((entry) => numberValue(entry.submissionId)),
+      [keepTwo.id],
+    );
+    assert.equal(h.submissions.get(keepTwo.id)?.status, "queued");
+    const dispatch = await h.step(successorReporter);
+    assert.equal(dispatch.status, "running");
+    assert.equal(record(dispatch.checkpoint).phase, "watch");
+    assert.equal(record(dispatch.checkpoint).adopt, true);
+    h.settleRun(child, { answer: "keep one answer" });
+    assert.equal(h.submissions.get(keepTwo.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(keepTwo.id), true);
+    const rewatched = await h.step(successorReporter);
+    assert.equal(record(rewatched.checkpoint).phase, "dispatch");
+    const watchingAgain = await h.step(successorReporter);
+    assert.equal(watchingAgain.status, "running");
+    assert.equal(record(watchingAgain.checkpoint).phase, "watch");
+    h.settleRun(child, { answer: "keep two answer" });
+    assert.equal(h.doc(h.live, child).run, undefined);
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "dispatch");
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "settled");
+    assert.equal((await h.step(successorReporter)).status, "terminal");
+    const finished = await h.runs("inspect", successorId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "keep two answer");
+    assert.equal(
+      [...h.submissions.values()].filter(
+        (submission) => submission.conversationId === child && submission.type === "continue",
+      ).length,
+      0,
+    );
+  },
+);
+
+nodeTest(
+  "an adopted successor watches a placed inherited keep then resumes the remaining queued keep",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(first.conversationId);
+    const firstReporter = numberValue(first.reporterId);
+    await h.step(firstReporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep one" }, 2)).status,
+      "sent",
+    );
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep two" }, 3)).status,
+      "sent",
+    );
+    const keeps = h.admissions.filter(
+      (item) =>
+        item.conversationId === child &&
+        (item.draft.content === "Intercom from 1: keep one" ||
+          item.draft.content === "Intercom from 1: keep two"),
+    );
+    assert.equal(keeps.length, 2);
+    const keepOne = keeps[0];
+    const keepTwo = keeps[1];
+    assert.ok(keepOne);
+    assert.ok(keepTwo);
+    await h.runs("stop", numberValue(first.runId), {}, 4);
+    await h.step(firstReporter);
+    const prior = await h.runs("inspect", numberValue(first.runId));
+    const adopted = await h.runs("inspect", numberValue(prior.successor));
+    const adoptedId = numberValue(adopted.runId);
+    const adoptedReporter = numberValue(adopted.reporterId);
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keepOne.id);
+    const keepOneRecord = h.submissions.get(keepOne.id);
+    assert.ok(keepOneRecord);
+    h.submissions.set(keepOne.id, { ...keepOneRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keepOne.id, inputs: [keepOne.id], taskId: 43 };
+    assert.equal((await h.runs("stop", adoptedId, {}, 5)).status, "stopping");
+    assert.equal((await h.step(adoptedReporter)).status, "terminal");
+    const aborted = await h.runs("inspect", adoptedId);
+    const successor = await h.runs("inspect", numberValue(aborted.successor));
+    const successorId = numberValue(successor.runId);
+    const successorReporter = numberValue(successor.reporterId);
+    const dispatch = await h.step(successorReporter);
+    assert.equal(dispatch.status, "running");
+    assert.equal(record(dispatch.checkpoint).phase, "watch");
+    h.settle(keepOne.id, undefined, "model_error");
+    assert.equal(h.doc(h.live, child).run, undefined);
+    assert.equal(h.submissions.get(keepTwo.id)?.status, "queued");
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "dispatch");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(successorReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "settled");
+    assert.equal(h.submissions.get(keepTwo.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(keepTwo.id), true);
+    h.settleRun(child, { answer: "keep two answer" });
+    assert.equal((await h.step(successorReporter)).status, "terminal");
+    const finished = await h.runs("inspect", successorId);
+    assert.equal(finished.status, "answered");
+    assert.equal(finished.text, "keep two answer");
+    assert.equal(
+      h.admissions.filter((item) => item.draft.content === "Intercom from 1: keep two").length,
+      1,
+    );
+  },
+);
+
+nodeTest(
+  "flush watches a queued replacement primary and delivers the queued message after host failure",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const hostId = await h.hostAdmit(child, "host live");
+    assert.equal(h.submissions.get(hostId)?.status, "placed");
+    const queued = await h.call(
+      "intercom",
+      { action: "send", to: child, message: "queued before dispatch" },
+      2,
+    );
+    assert.equal(queued.status, "queued");
+    const dispatch = await h.step(replacementReporter);
+    assert.equal(dispatch.status, "running");
+    assert.equal(record(dispatch.checkpoint).phase, "flush");
+    const replacementInput = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(replacementInput);
+    assert.equal(h.submissions.get(replacementInput.id)?.status, "queued");
+    const flush = await h.step(replacementReporter);
+    assert.equal(flush.status, "running");
+    assert.equal(record(flush.checkpoint).phase, "watch");
+    h.settleRun(child, { reason: "model_error" });
+    assert.equal(h.submissions.get(replacementInput.id)?.status, "queued");
+    const afterWatch = await h.step(replacementReporter);
+    assert.equal(record(afterWatch.checkpoint).phase, "settled");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(replacementReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "settled");
+    assert.equal(h.submissions.get(replacementInput.id)?.status, "placed");
+    h.settleRun(child, { answer: "replacement answer" });
+    assert.equal((await h.step(replacementReporter)).status, "terminal");
+    const finished = await h.runs("inspect", replacementId);
+    assert.equal(finished.status, "answered");
+    const successor = await h.runs("inspect", numberValue(finished.successor));
+    await h.step(numberValue(successor.reporterId));
+    const message = h.admissions.findLast(
+      (item) =>
+        item.conversationId === child &&
+        item.draft.content === "Intercom from 1: queued before dispatch",
+    );
+    assert.ok(message);
+    assert.equal(h.submissions.get(message.id)?.status, "placed");
+  },
+);
+
+nodeTest(
+  "an adopted successor with a queued Intercom message publishes its drained inherited keep instead of admitting an empty continue",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep one" }, 2)).status,
+      "sent",
+    );
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "keep two" }, 3)).status,
+      "sent",
+    );
+    const keepOne = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep one",
+    );
+    const keepTwo = h.admissions.find(
+      (item) => item.conversationId === child && item.draft.content === "Intercom from 1: keep two",
+    );
+    assert.ok(keepOne && keepTwo);
+    h.settle(primary.id, undefined, "model_error");
+    assert.equal((await h.step(reporter)).status, "terminal");
+    const adoptedId = numberValue((await h.runs("inspect", numberValue(run.runId))).successor);
+    const adoptedReporter = numberValue((await h.runs("inspect", adoptedId)).reporterId);
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keepOne.id);
+    const keepOneRecord = h.submissions.get(keepOne.id);
+    assert.ok(keepOneRecord);
+    h.submissions.set(keepOne.id, { ...keepOneRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keepOne.id, inputs: [keepOne.id], taskId: 50 };
+    assert.equal((await h.runs("stop", adoptedId, {}, 4)).status, "stopping");
+    assert.equal((await h.step(adoptedReporter)).status, "terminal");
+    const successorId = numberValue((await h.runs("inspect", adoptedId)).successor);
+    const successorReporter = numberValue((await h.runs("inspect", successorId)).reporterId);
+    assert.equal(record((await h.step(successorReporter)).checkpoint).phase, "watch");
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "queued follow-up" }, 5))
+        .status,
+      "queued",
+    );
+    h.settleRun(child, { answer: "keep one answer" });
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keepTwo.id);
+    h.settle(keepTwo.id, "keep two answer");
+    const woke = await h.step(successorReporter);
+    assert.equal(record(woke.checkpoint).phase, "dispatch");
+    const settled = await h.step(successorReporter);
+    assert.equal(record(settled.checkpoint).phase, "settled");
+    const finished = await h.step(successorReporter);
+    assert.equal(finished.status, "terminal");
+    const successorState = await h.runs("inspect", successorId);
+    assert.equal(successorState.status, "answered");
+    const report = h.admissions.find(
+      (item) => item.draft.requestId === `fitchmultz.subagents:report:${successorReporter}`,
+    );
+    assert.ok(report);
+    assert.match(text(report.draft.content), /keep two answer/);
+    assert.doesNotMatch(text(report.draft.content), /nothing_to_answer/);
+    const followupId = numberValue(successorState.successor);
+    const followupReporter = numberValue((await h.runs("inspect", followupId)).reporterId);
+    await h.step(followupReporter);
+    const followupInput = h.admissions.findLast(
+      (item) =>
+        item.conversationId === child && item.draft.content === "Intercom from 1: queued follow-up",
+    );
+    assert.ok(followupInput);
+    h.settle(followupInput.id, "follow-up answer");
+    assert.equal((await h.step(followupReporter)).status, "terminal");
+    const followupReport = h.admissions.find(
+      (item) => item.draft.requestId === `fitchmultz.subagents:report:${followupReporter}`,
+    );
+    assert.ok(followupReport);
+    assert.match(text(followupReport.draft.content), /follow-up answer/);
+  },
+);
+
+nodeTest(
+  "a queued beforePrimary keep watch resumes the inbox after host failure under keep",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "original" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter = numberValue(first.reporterId);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 2)).status,
+      "queued",
+    );
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+    const primary = h.admissions[0];
+    assert.ok(primary);
+    h.settle(primary.id, "finished");
+    const next = await h.runs(
+      "continue",
+      numberValue(first.runId),
+      { prompt: "next", readOnly: true },
+      3,
+    );
+    const nextReporter = numberValue(next.reporterId);
+    const hostId = await h.hostAdmit(child, "host live");
+    assert.equal(h.submissions.get(hostId)?.status, "placed");
+    const watching = await h.step(nextReporter);
+    assert.equal(watching.status, "running");
+    assert.equal(record(watching.checkpoint).phase, "watch");
+    const before = h.admissions.findLast(
+      (item) =>
+        item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
+    );
+    assert.ok(before);
+    assert.equal(h.submissions.get(before.id)?.status, "queued");
+    assert.ok(h.inbox(child).items.some((item) => item.id === before.id));
+    h.settleRun(child, { reason: "model_error" });
+    const woke = await h.step(nextReporter);
+    assert.equal(woke.status, "running");
+    assert.equal(record(woke.checkpoint).phase, "dispatch");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(nextReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "dispatch");
+    assert.deepEqual(
+      records(resumed.signals).map((item) => item.key),
+      ["before:2", "stop"],
+    );
+    assert.equal(h.submissions.get(before.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(before.id), true);
+    h.settleRun(child, { answer: "before answer" });
+    const admitted = await h.step(nextReporter);
+    assert.equal(admitted.status, "sleeping");
+    assert.equal(record(admitted.checkpoint).phase, "settled");
+    const nextPrimary = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "next",
+    );
+    assert.ok(nextPrimary);
+    assert.equal(h.submissions.get(nextPrimary.id)?.status, "placed");
+  },
+);
+
+nodeTest(
+  "drainBefore watches a queued kept before and resumes it after host failure under keep",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "original" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter = numberValue(first.reporterId);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 2)).status,
+      "queued",
+    );
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+    const primary = h.admissions[0];
+    assert.ok(primary);
+    h.settle(primary.id, "finished");
+    const next = await h.runs(
+      "continue",
+      numberValue(first.runId),
+      { prompt: "next", readOnly: true },
+      3,
+    );
+    const nextId = numberValue(next.runId);
+    const nextReporter = numberValue(next.reporterId);
+    const hostId = await h.hostAdmit(child, "host live");
+    assert.equal(h.submissions.get(hostId)?.status, "placed");
+    assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+    const before = h.admissions.findLast(
+      (item) =>
+        item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
+    );
+    assert.ok(before);
+    assert.equal(h.submissions.get(before.id)?.status, "queued");
+    assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+    const stoppedDispatch = await h.step(nextReporter);
+    assert.equal(stoppedDispatch.status, "running");
+    assert.equal(record(stoppedDispatch.checkpoint).phase, "dispatch");
+    const draining = await h.step(nextReporter);
+    assert.equal(draining.status, "running");
+    assert.equal(record(draining.checkpoint).phase, "watch");
+    assert.equal(record(draining.checkpoint).draining, true);
+    h.settleRun(child, { reason: "model_error" });
+    const woke = await h.step(nextReporter);
+    assert.equal(woke.status, "running");
+    assert.equal(record(woke.checkpoint).phase, "drainBefore");
+    h.failures.continuePlacesInbox = true;
+    const resumed = await h.step(nextReporter);
+    assert.equal(resumed.status, "sleeping");
+    assert.equal(record(resumed.checkpoint).phase, "drainBefore");
+    assert.equal(h.submissions.get(before.id)?.status, "placed");
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(before.id), true);
+    h.settleRun(child, { answer: "delivered" });
+    const done = await h.step(nextReporter);
+    assert.equal(done.status, "terminal");
+    const finished = await h.runs("inspect", nextId);
+    assert.equal(finished.status, "aborted");
+  },
+);
+
+nodeTest("legacy before checkpoints without keep default to kept through drainBefore", async () => {
+  const h = memory();
+  const first = await h.call("delegate", { task: "original" }, 1);
+  const child = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  assert.equal(
+    (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 2)).status,
+    "queued",
+  );
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+  const primary = h.admissions[0];
+  assert.ok(primary);
+  h.settle(primary.id, "finished");
+  const next = await h.runs(
+    "continue",
+    numberValue(first.runId),
+    { prompt: "next", readOnly: true },
+    3,
+  );
+  const nextReporter = numberValue(next.reporterId);
+  const hostId = await h.hostAdmit(child, "host live");
+  assert.equal(h.submissions.get(hostId)?.status, "placed");
+  assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+  const before = h.admissions.findLast(
+    (item) =>
+      item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
+  );
+  assert.ok(before);
+  const stored = h.tasks.get(nextReporter);
+  assert.ok(stored);
+  const legacyBefore = record(record(record(stored.state).checkpoint).before);
+  delete legacyBefore.keep;
+  assert.equal(legacyBefore.keep, undefined);
+  assert.equal(h.submissions.get(before.id)?.status, "queued");
+  assert.equal((await h.runs("stop", numberValue(next.runId), {}, 4)).status, "stopping");
+  assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "dispatch");
+  const draining = await h.step(nextReporter);
+  assert.equal(draining.status, "running");
+  assert.equal(record(draining.checkpoint).phase, "watch");
+  assert.equal(record(draining.checkpoint).draining, true);
+  assert.equal(h.submissions.get(before.id)?.status, "queued");
+  assert.ok(h.inbox(child).items.some((item) => item.id === before.id));
+  h.settleRun(child, { reason: "model_error" });
+  assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "drainBefore");
+  h.failures.continuePlacesInbox = true;
+  assert.equal((await h.step(nextReporter)).status, "sleeping");
+  assert.equal(h.submissions.get(before.id)?.status, "placed");
+  h.settleRun(child, { answer: "delivered" });
+  assert.equal((await h.step(nextReporter)).status, "terminal");
+});
+
+nodeTest("stopBeforeDispatch withdraws a queued unkept beforePrimary submission", async () => {
+  const h = memory();
+  const first = await h.call("delegate", { task: "original" }, 1);
+  const child = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  assert.equal(
+    (await h.runs("continue", numberValue(first.runId), { prompt: "before steer" }, 2)).status,
+    "queued",
+  );
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+  const primary = h.admissions[0];
+  assert.ok(primary);
+  h.settle(primary.id, "finished");
+  const next = await h.runs(
+    "continue",
+    numberValue(first.runId),
+    { prompt: "next", readOnly: true },
+    3,
+  );
+  const nextId = numberValue(next.runId);
+  const nextReporter = numberValue(next.reporterId);
+  await h.hostAdmit(child, "host live");
+  const watching = await h.step(nextReporter);
+  assert.equal(record(watching.checkpoint).phase, "watch");
+  const before = h.admissions.findLast(
+    (item) => item.conversationId === child && item.draft.content === "before steer",
+  );
+  assert.ok(before);
+  assert.equal(h.submissions.get(before.id)?.status, "queued");
+  assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+  assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "dispatch");
+  const stopped = await h.step(nextReporter);
+  assert.equal(stopped.status, "terminal");
+  assert.equal(h.submissions.get(before.id)?.status, "unanswered");
+  assert.equal(record(h.submissions.get(before.id)).reason, "aborted");
+  assert.equal(
+    h.inbox(child).items.some((item) => item.id === before.id),
+    false,
+  );
+  const aborted = await h.runs("inspect", nextId);
+  assert.equal(aborted.status, "aborted");
+  assert.equal(aborted.successor, undefined);
+  assert.equal(aborted.drainingBefore, undefined);
+});
+
+nodeTest("stopBeforeDispatch aborts a placed unkept beforePrimary submission", async () => {
+  const h = memory();
+  const first = await h.call("delegate", { task: "original" }, 1);
+  const child = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  assert.equal(
+    (await h.runs("continue", numberValue(first.runId), { prompt: "before steer" }, 2)).status,
+    "queued",
+  );
+  assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+  const primary = h.admissions[0];
+  assert.ok(primary);
+  h.settle(primary.id, "finished");
+  const next = await h.runs(
+    "continue",
+    numberValue(first.runId),
+    { prompt: "next", readOnly: true },
+    3,
+  );
+  const nextId = numberValue(next.runId);
+  const nextReporter = numberValue(next.reporterId);
+  const waiting = await h.step(nextReporter);
+  assert.equal(waiting.status, "sleeping");
+  assert.equal(record(waiting.checkpoint).phase, "dispatch");
+  const before = h.admissions.findLast(
+    (item) => item.conversationId === child && item.draft.content === "before steer",
+  );
+  assert.ok(before);
+  assert.equal(h.submissions.get(before.id)?.status, "placed");
+  assert.equal(h.doc(h.live, child).run?.inputs.includes(before.id), true);
+  assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+  const stopped = await h.step(nextReporter);
+  assert.equal(stopped.status, "terminal");
+  assert.equal(h.aborted.includes(child), true);
+  assert.equal(h.submissions.get(before.id)?.status, "unanswered");
+  assert.equal(record(h.submissions.get(before.id)).reason, "aborted");
+  assert.equal(h.doc(h.live, child).run, undefined);
+  const aborted = await h.runs("inspect", nextId);
+  assert.equal(aborted.status, "aborted");
+  assert.equal(aborted.successor, undefined);
+  assert.equal(aborted.drainingBefore, undefined);
+});
+
+nodeTest(
+  "stopBeforeDispatch aborts an unkept beforePrimary that becomes placed before its stop commits",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "original" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter = numberValue(first.reporterId);
+    assert.equal(
+      (await h.runs("continue", numberValue(first.runId), { prompt: "before steer" }, 2)).status,
+      "queued",
+    );
+    assert.equal(record((await h.step(reporter)).checkpoint).phase, "flush");
+    const primary = h.admissions[0];
+    assert.ok(primary);
+    h.settle(primary.id, "finished");
+    const next = await h.runs(
+      "continue",
+      numberValue(first.runId),
+      { prompt: "next", readOnly: true },
+      3,
+    );
+    const nextId = numberValue(next.runId);
+    const nextReporter = numberValue(next.reporterId);
+    await h.hostAdmit(child, "host live");
+    assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+    const before = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "before steer",
+    );
+    assert.ok(before);
+    assert.equal(h.submissions.get(before.id)?.status, "queued");
+    assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+    assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "dispatch");
+    h.failures.beforeCommit = async () => {
+      h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== before.id);
+      const beforeRecord = h.submissions.get(before.id);
+      assert.ok(beforeRecord);
+      h.submissions.set(before.id, { ...beforeRecord, status: "placed" });
+      h.doc(h.live, child).run = { first: before.id, inputs: [before.id], taskId: 44 };
+    };
+    const raced = await h.step(nextReporter);
+    assert.equal(raced.status, "running");
+    assert.equal(record(raced.checkpoint).phase, "dispatch");
+    assert.equal(record(raced.checkpoint).abortBefore, true);
+    const stopped = await h.step(nextReporter);
+    assert.equal(stopped.status, "terminal");
+    assert.equal(h.aborted.includes(child), true);
+    assert.equal(h.submissions.get(before.id)?.status, "unanswered");
+    assert.equal(record(h.submissions.get(before.id)).reason, "aborted");
+    assert.equal(h.doc(h.live, child).run, undefined);
+    const aborted = await h.runs("inspect", nextId);
+    assert.equal(aborted.status, "aborted");
+    assert.equal(aborted.successor, undefined);
+    assert.equal(aborted.drainingBefore, undefined);
+  },
+);
+
+nodeTest(
+  "stopping a replacement before dispatch does not adopt an already-placed inherited keep",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "placed keep" }, 2)).status,
+      "sent",
+    );
+    const keep = h.admissions.find(
+      (item) =>
+        item.conversationId === child && item.draft.content === "Intercom from 1: placed keep",
+    );
+    assert.ok(keep);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const inherited = records((await h.runs("inspect", replacementId)).secondary);
+    assert.deepEqual(
+      inherited.map((entry) => numberValue(entry.submissionId)),
+      [keep.id],
+    );
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keep.id);
+    const keepRecord = h.submissions.get(keep.id);
+    assert.ok(keepRecord);
+    h.submissions.set(keep.id, { ...keepRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keep.id, inputs: [keep.id], taskId: 43 };
+    assert.equal((await h.runs("stop", replacementId, {}, 31)).status, "stopping");
+    const stopped = await h.step(replacementReporter);
+    assert.equal(stopped.status, "terminal");
+    const aborted = await h.runs("inspect", replacementId);
+    assert.equal(aborted.status, "aborted");
+    assert.equal(aborted.successor, undefined);
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(keep.id), true);
+  },
+);
+
+nodeTest(
+  "stopping a replacement during its move does not adopt an already-placed inherited keep",
+  async () => {
+    const fixture = placementFixture();
+    const { h } = fixture;
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const primary = h.admissions.find((item) => item.conversationId === child);
+    assert.ok(primary);
+    assert.equal(
+      (await h.call("intercom", { action: "send", to: child, message: "placed keep" }, 2)).status,
+      "sent",
+    );
+    const keep = h.admissions.find(
+      (item) =>
+        item.conversationId === child && item.draft.content === "Intercom from 1: placed keep",
+    );
+    assert.ok(keep);
+    h.settle(primary.id, undefined, "model_error");
+    const replacement = await h.runs(
+      "continue",
+      numberValue(run.runId),
+      { prompt: "replacement", cwd: "/next" },
+      30,
+    );
+    const replacementId = numberValue(replacement.runId);
+    const replacementReporter = numberValue(replacement.reporterId);
+    const inherited = records((await h.runs("inspect", replacementId)).secondary);
+    assert.deepEqual(
+      inherited.map((entry) => numberValue(entry.submissionId)),
+      [keep.id],
+    );
+    h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== keep.id);
+    const keepRecord = h.submissions.get(keep.id);
+    assert.ok(keepRecord);
+    h.submissions.set(keep.id, { ...keepRecord, status: "placed" });
+    h.doc(h.live, child).run = { first: keep.id, inputs: [keep.id], taskId: 43 };
+    const moving = h.step(replacementReporter);
+    await fixture.started.promise;
+    assert.equal((await h.runs("stop", replacementId, {}, 31)).status, "stopping");
+    fixture.placed.resolve(undefined);
+    assert.equal((await moving).status, "terminal");
+    const aborted = await h.runs("inspect", replacementId);
+    assert.equal(aborted.status, "aborted");
+    assert.equal(aborted.successor, undefined);
+    assert.equal(h.doc(h.live, child).run?.inputs.includes(keep.id), true);
+  },
+);
+
+nodeTest("subjects derive labels from validated arguments when details are absent", () => {
+  const h = memory();
+  const delegateTool = h.extension.tools.find((tool) => tool.name === "delegate");
+  assert.ok(delegateTool);
+  assert.deepEqual(
+    record(invoke(delegateTool.subject, { task: "secret\nmore", readOnly: true, model: "v/m" })),
+    {
+      action: "delegate",
+      label: "secret",
+      forked: false,
+      readOnly: true,
+      model: "v/m",
+    },
+  );
+  const intercomTool = h.extension.tools.find((tool) => tool.name === "intercom");
+  assert.ok(intercomTool);
+  assert.deepEqual(
+    record(invoke(intercomTool.subject, { action: "send", to: "Editor", message: "private" })),
+    {
+      action: "send",
+      targetLabel: "Editor",
+    },
   );
 });
 

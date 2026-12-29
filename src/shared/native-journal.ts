@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { JournalFrames, type JournalPolicy, type JournalRecord } from "./journal-frames.ts";
 import type { Projection, StringChunk } from "./json-projection.ts";
 import { nativeProjection } from "./journal-projections.ts";
-import { isRecord, type UnknownRecord } from "./unknown.ts";
+import type { UnknownRecord } from "./unknown.ts";
 
 /** A selected journal entry is not a complete SDK SessionEntry or Message. */
 export interface NativePreview extends UnknownRecord {
@@ -214,31 +214,6 @@ export class NativeJournal {
       current = typeof parentId === "string" ? this.byId.get(parentId) : undefined;
     }
     return path.reverse();
-  }
-  body(record: NativeRecord): UnknownRecord {
-    const fd = fs.openSync(this.file, "r");
-    try {
-      if (journalStamp(fs.fstatSync(fd, { bigint: true })) !== this.stamp) {
-        throw new Error("Journal changed; refresh before reading history.");
-      }
-      // ponytail: requested individual bodies must fit the consumer's heap;
-      // metadata and previews remain bounded. Use pages for large output.
-      const bytes = Buffer.alloc(record.end - record.start);
-      if (fs.readSync(fd, bytes, 0, bytes.length, record.start) !== bytes.length) {
-        throw new Error("Journal truncated");
-      }
-      const body: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
-      if (!isRecord(body)) {
-        throw new SyntaxError("Native journal body must be an object");
-      }
-      if (body.type !== "session") {
-        body.id ??= record.value.id;
-        body.parentId ??= record.value.parentId;
-      }
-      return body;
-    } finally {
-      fs.closeSync(fd);
-    }
   }
 }
 export type JournalStat = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;

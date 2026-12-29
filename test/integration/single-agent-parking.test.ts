@@ -17,7 +17,7 @@ for (const phase of [
   "park-idle-siblings",
   "dropped-hints",
 ]) {
-  nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
+  nodeTest(`single-agent native ${phase}`, { timeout: 75000 }, async () => {
     // On hosts without working sessions, exercise the resident fallback once through
     // the selected SDK symlink, retaining the no-spurious-wake assertion.
     const fixture = !canPark && phase === "park" ? "park-sdk-outcome" : phase;

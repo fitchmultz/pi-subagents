@@ -5,7 +5,11 @@ import type { Projection } from "../shared/json-projection.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 
 export function plainText(value: string, length = 512): string {
-  return Array.from(value.slice(0, length))
+  const points = Array.from(value.slice(0, Math.max(0, length) * 2));
+  if (points.length > length) {
+    points.length = length;
+  }
+  return points
     .map((char) => {
       const code = char.codePointAt(0) ?? 0;
       return code < 32 || (code >= 127 && code <= 159) ? " " : char;
@@ -153,6 +157,9 @@ export class ConversationJournal {
     const value = await this.native.project(
       entry,
       (keys, root) => {
+        if (keys[0] === "message" && keys[1] === "errorMessage") {
+          return true;
+        }
         if (contentIndex(keys) !== undefined && keys.length > 2) {
           return 0;
         }

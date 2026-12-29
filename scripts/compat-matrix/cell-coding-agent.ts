@@ -29,6 +29,7 @@ import {
   isCallable,
   pollUntil,
   removeTempDir,
+  removeRuntimeTempDir,
   runCheck,
   runCommandSync,
   writeReportFile,
@@ -461,12 +462,11 @@ async function runFitchSpecificChecks(
     const profileDir = join(root, "profile-agent-dir");
     const controlDir = join(root, "control");
     const workDir = join(root, "work");
-    const icDir = join(root, "ic");
+    const icDir = createShortTempDir("i");
     mkdirSync(trapEnvDir, { recursive: true });
     mkdirSync(join(profileDir, "extensions"), { recursive: true });
     mkdirSync(controlDir, { recursive: true });
     mkdirSync(workDir, { recursive: true });
-    mkdirSync(icDir, { recursive: true });
 
     const hostIndex = join(hostRoot, "dist/index.js");
     const hostRequire = createRequire(hostIndex);
@@ -629,6 +629,7 @@ async function runFitchSpecificChecks(
         }
         if (!keepTemp) {
           removeTempDir(root);
+          removeRuntimeTempDir(icDir);
         }
       }
     }

@@ -8,21 +8,43 @@
   flex: 1 1 auto;
   min-inline-size: 0;
   max-inline-size: none;
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr) auto;
 }
 
-.model {
-  display: inline-block;
-  max-inline-size: 22cqi;
+.title {
+  max-inline-size: 55cqi;
+}
+
+.description {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-self: stretch;
+  margin-inline-start: var(--semantic-dimension-space-gap-small);
+  min-inline-size: 0;
+  max-block-size: 1lh;
+  overflow: hidden;
+}
+
+.status {
+  flex: 0 1 auto;
+  min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+.flag {
+  flex: 0 0 auto;
   white-space: pre;
 }
 
-@container (inline-size < 32rem) {
-  .model {
-    max-inline-size: 16cqi;
-  }
+.model {
+  flex: 1 1 7ch;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
 }
 
 @media (pointer: coarse) {
@@ -30,6 +52,11 @@
     content: "";
     position: absolute;
     inset: calc((var(--semantic-dimension-size-x-large) - 100%) / -2);
+  }
+
+  .reportEntry button {
+    min-block-size: 24px;
+    min-inline-size: 24px;
   }
 }
 
@@ -77,7 +104,18 @@
   font: var(--semantic-typography-ui-secondary);
 }
 
+.truncation {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+  margin-block-start: var(--semantic-dimension-space-gap-small);
+}
+
+.reportEntry {
+  min-inline-size: 0;
+}
+
 .reportBody {
+  tab-size: 2;
   --semantic-typography-code-primary: var(--semantic-typography-code-secondary);
   --semantic-typography-prose-primary-font-family: var(
     --semantic-typography-ui-primary-font-family

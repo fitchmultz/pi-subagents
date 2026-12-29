@@ -34,6 +34,12 @@ function readPlist(path: string) {
   return data;
 }
 
+function programArguments(path: string): readonly unknown[] {
+  const args = readPlist(path).ProgramArguments;
+  assert.ok(Array.isArray(args));
+  return args;
+}
+
 function fixture(t: TestContext) {
   const home = fs.mkdtempSync("/tmp/ic-activate-");
   t.after(() => {
@@ -79,14 +85,17 @@ function fixture(t: TestContext) {
       { mode: 0o700 },
     );
   }
-  function agent(options = ["--config", join(home, "config & keys.json")]) {
+  function agent(
+    options = ["--config", join(home, "config & keys.json")],
+    node = process.execPath,
+  ) {
     fs.symlinkSync("/usr/bin/plutil", join(bin, "plutil"));
     fs.mkdirSync(dirname(plist), { recursive: true });
     fs.mkdirSync(dirname(join(oldPackage, bridge)), { recursive: true });
     fs.writeFileSync(join(oldPackage, "package.json"), manifest);
     fs.writeFileSync(join(oldPackage, bridge), "");
     fs.writeFileSync(join(old, ".git-commit"), previous);
-    const args = [process.execPath, join(oldPackage, bridge), ...options];
+    const args = [node, join(oldPackage, bridge), ...options];
     const data = {
       Label: "com.fitchmultz.pi-intercom-bridge",
       ProgramArguments: args,
@@ -532,6 +541,44 @@ nodeTest("staging rejects external symlinks before publication or chmod", mac, a
   assert.equal(f.calls(), "");
 });
 
+nodeTest(
+  "activation repairs a stale non-bare Node path and preserves valid bare commands",
+  mac,
+  async (t) => {
+    const stale = "/nonexistent/node-for-bridge";
+    const f = fixture(t);
+    f.agent([], stale);
+    const { bridge: initial } = await f.run(0, "--json");
+    assert.equal(initial.status, "updated");
+    assert.equal(programArguments(f.plist)[0], process.execPath);
+    assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
+
+    const updated = {
+      ...readPlist(f.plist),
+      ProgramArguments: [stale, ...programArguments(f.plist).slice(1)],
+    };
+    fs.writeFileSync(
+      f.plist,
+      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
+        input: JSON.stringify(updated),
+      }),
+    );
+    const drift = await f.run(1, "--check", "--json");
+    assert.equal(drift.bridge.status, "failed");
+    assert.match(String(drift.bridge.detail), /Node executable/);
+    const repaired = await f.run(0, "--json");
+    assert.equal(repaired.bridge.status, "updated");
+    assert.equal(programArguments(f.plist)[0], process.execPath);
+
+    const bare = fixture(t);
+    bare.agent([], "node");
+    const { bridge: barePin } = await bare.run(0, "--json");
+    assert.equal(barePin.status, "updated");
+    assert.equal(programArguments(bare.plist)[0], "node");
+    assert.equal((await bare.run(0, "--check", "--json")).bridge.status, "ok");
+  },
+);
+
 nodeTest("pruning removes abandoned stages without touching active publishers", mac, async (t) => {
   const f = fixture(t);
   f.agent();
@@ -591,5 +638,37 @@ nodeTest(
       ["git-old", "git-retain1", "git-retain2", "npm-open", "published-argv"],
     );
     assert.match(f.calls(), /ps -Aww .*\nlsof -nP /);
+  },
+);
+
+nodeTest(
+  "pruning excludes damaged copies from retention and removes unreferenced ones",
+  mac,
+  async (t) => {
+    const f = fixture(t);
+    f.agent();
+    const damagedReferenced = "git-old.damaged-reference";
+    const damagedUnused = "git-keep.damaged-orphan";
+    for (const [name, time] of [
+      ["git-discard", 10],
+      ["git-keep1", 20],
+      ["git-keep2", 30],
+      [damagedReferenced, 100],
+      [damagedUnused, 200],
+    ] as const) {
+      const dir = join(f.releases, name);
+      fs.mkdirSync(dir, { mode: 0o500 });
+      fs.utimesSync(dir, time, time);
+    }
+    fs.utimesSync(f.old, 40, 40);
+    f.env.ARGV_REF = "";
+    f.env.OPEN_REF = join(f.releases, damagedReferenced, "package.json");
+    const { bridge: pin } = await f.run(0, "--json");
+    assert.equal(pin.pruned, 2);
+    assert.equal(fs.existsSync(join(f.releases, "git-discard")), false);
+    assert.equal(fs.existsSync(join(f.releases, damagedUnused)), false);
+    for (const kept of ["git-old", "git-keep1", "git-keep2", damagedReferenced]) {
+      assert.equal(fs.existsSync(join(f.releases, kept)), true, kept);
+    }
   },
 );

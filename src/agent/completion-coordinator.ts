@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
@@ -35,6 +35,12 @@ export class CompletionCoordinator {
   private childrenActive = false;
   private unconsumedBytes = 0;
   private deferred = false;
+  private deferredPhase?: "compaction" | "tree" | undefined;
+  private compactionCompleted = false;
+  private flush?: NodeJS.Immediate | undefined;
+  private flushRecheck?: NodeJS.Timeout | undefined;
+  private treeAbort?: (() => void) | undefined;
+  private treeRecheck?: NodeJS.Timeout | undefined;
   private readonly pi: ExtensionAPI;
   private readonly compactionSettings: ReturnType<typeof createCompactionBudgetReader>;
   private readonly reporter: BackgroundReporter;
@@ -135,6 +141,7 @@ export class CompletionCoordinator {
     let reconciled = true;
     let showInventory = true;
     let failure: string | undefined;
+    let warnings: readonly string[] = [];
     try {
       const { compactionSettings, unconsumedBytes } = this;
       const result = this.watches.scan(context, base, owner, {
@@ -149,7 +156,8 @@ export class CompletionCoordinator {
         },
       });
       this.deferred = result.deferredCount > 0;
-      const { watchPaths, outcome, active } = result;
+      const { watchPaths, outcome, active, warnings: scanWarnings } = result;
+      warnings = scanWarnings;
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = active.length > 0;
@@ -157,12 +165,12 @@ export class CompletionCoordinator {
           this.childrenActive = showInventory;
           this.pi.events.emit("pi-subagents:children-active", this.childrenActive);
         }
-        if (interactive && showInventory) {
-          this.inputs = new Set([...watchPaths, ...observerInputs(base, active)]);
-        }
       } else {
         reconciled = outcome.retryRunIds.size === 0;
         failure = errorText(outcome.error);
+      }
+      if (interactive && active.length > 0) {
+        this.inputs = new Set([...watchPaths, ...observerInputs(base, active)]);
       }
       this.deliverNotices(binding, result, check);
     } catch (error) {
@@ -174,6 +182,15 @@ export class CompletionCoordinator {
     } else {
       this.reporter.report("completion-scan", `Agent completion reconciliation: ${failure}`);
     }
+    if (warnings.length === 0) {
+      this.reporter.recover("completion-optional");
+    } else {
+      this.reporter.report(
+        "completion-optional",
+        `Agent completion reconciliation: ${warnings.join("\n")}`,
+        "warning",
+      );
+    }
     if (this.observerLoading === undefined && interactive && showInventory) {
       // Idle sessions don't need a widget; /agents can still open saved history.
       void this.getObserver().catch((error: unknown) => {
@@ -181,6 +198,17 @@ export class CompletionCoordinator {
       });
     }
     return reconciled;
+  }
+  private deliveryDeferred(context: ExtensionContext): boolean {
+    if (this.deferredPhase === undefined) {
+      return false;
+    }
+    // A cancelled tree navigation emits no completion event; the next idle reconcile clears it.
+    if (this.deferredPhase === "tree" && context.isIdle()) {
+      this.clearDeferredPhase();
+      return false;
+    }
+    return true;
   }
   private deliverNotices(
     binding: AttachmentBinding,
@@ -190,6 +218,13 @@ export class CompletionCoordinator {
     const { base, context } = binding;
     const now = Date.now();
     this.watchdog.sync(active, now, outcome.kind === "partial");
+    if (this.deliveryDeferred(context)) {
+      if (notices.length > 0 || this.watchdog.pending) {
+        this.deferred = true;
+      }
+      this.scheduleTreeRecheck();
+      return;
+    }
     deliver(this.pi, context, notices, (bytes) => {
       this.unconsumedBytes += bytes;
     });
@@ -211,6 +246,129 @@ export class CompletionCoordinator {
       this.scan("boundary");
     }
   }
+  beginDeferredPhase(kind: "compaction" | "tree" = "compaction", signal?: AbortSignal): void {
+    this.cancelFlush();
+    this.clearTreeWatch();
+    this.deferredPhase = kind;
+    this.compactionCompleted = false;
+    if (kind !== "tree") {
+      return;
+    }
+    if (signal !== undefined) {
+      const onAbort = () => {
+        if (this.deferredPhase === "tree") {
+          this.endTreeDeferredPhase();
+        }
+      };
+      if (signal.aborted) {
+        queueMicrotask(onAbort);
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.treeAbort = () => signal.removeEventListener("abort", onAbort);
+      }
+    }
+    this.scheduleTreeRecheck();
+  }
+  endDeferredPhase(consume: boolean, context: ExtensionContext): void {
+    if (!consume) {
+      // Overflow retries stay deferred inside the same run until settlement or terminal failure.
+      this.deferredPhase = "compaction";
+      this.compactionCompleted = false;
+      return;
+    }
+    if (this.binding === undefined) {
+      this.clearDeferredPhase();
+      return;
+    }
+    if (this.deferredPhase === "compaction") {
+      this.compactionCompleted = true;
+    }
+    const binding = this.binding;
+    // Pi clears compaction state only after all session_compact handlers resolve; keep rechecking
+    // while another handler awaits async work so deferred notices are not stranded.
+    this.cancelFlush();
+    const finish = () => {
+      if (this.binding !== binding) {
+        return;
+      }
+      if (!context.isIdle()) {
+        this.flushRecheck = setTimeout(() => {
+          this.flushRecheck = undefined;
+          finish();
+        }, 50);
+        this.flushRecheck.unref();
+        return;
+      }
+      this.clearDeferredPhase();
+      this.consumed();
+      this.wake();
+    };
+    this.flush = setImmediate(() => {
+      this.flush = undefined;
+      finish();
+    });
+  }
+  endTreeIfPending(): void {
+    if (this.deferredPhase === "tree") {
+      this.endTreeDeferredPhase();
+    }
+  }
+  endCompactionIfComplete(): void {
+    if (this.deferredPhase !== "compaction" || !this.compactionCompleted) {
+      return;
+    }
+    this.clearDeferredPhase();
+    this.consumed();
+    this.wake();
+  }
+  private endTreeDeferredPhase(): void {
+    this.clearDeferredPhase();
+    this.wake();
+  }
+  private scheduleTreeRecheck(): void {
+    if (this.treeRecheck !== undefined || this.deferredPhase !== "tree" || !this.deferred) {
+      return;
+    }
+    this.treeRecheck = setTimeout(() => {
+      this.treeRecheck = undefined;
+      if (this.deferredPhase !== "tree" || !this.deferred || this.binding === undefined) {
+        return;
+      }
+      if (!this.binding.context.isIdle()) {
+        this.scheduleTreeRecheck();
+        return;
+      }
+      this.endTreeDeferredPhase();
+    }, 100);
+    this.treeRecheck.unref();
+  }
+  private clearTreeWatch(): void {
+    this.treeAbort?.();
+    this.treeAbort = undefined;
+    if (this.treeRecheck !== undefined) {
+      clearTimeout(this.treeRecheck);
+      this.treeRecheck = undefined;
+    }
+  }
+  clearDeferredPhase(): void {
+    this.cancelFlush();
+    this.clearTreeWatch();
+    this.deferredPhase = undefined;
+    this.compactionCompleted = false;
+  }
+  private cancelFlush(): void {
+    if (this.flush !== undefined) {
+      clearImmediate(this.flush);
+      this.flush = undefined;
+    }
+    if (this.flushRecheck !== undefined) {
+      clearTimeout(this.flushRecheck);
+      this.flushRecheck = undefined;
+    }
+  }
+  branchChanged(): void {
+    this.watches.invalidate();
+  }
   consumed(): void {
     this.unconsumedBytes = 0;
     if (this.deferred) {
@@ -219,6 +377,7 @@ export class CompletionCoordinator {
   }
   readonly settled = (): void => {
     this.unconsumedBytes = 0;
+    this.clearDeferredPhase();
     if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
       return;
     }
@@ -228,6 +387,7 @@ export class CompletionCoordinator {
     this.binding = undefined;
     this.unconsumedBytes = 0;
     this.deferred = false;
+    this.clearDeferredPhase();
     this.watchdog.close();
     this.schedule.cancel();
     this.observed.clear();

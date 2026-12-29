@@ -1,0 +1,676 @@
+import {
+  NAME,
+  pageBytes,
+  type Group,
+  type Member,
+  type PendingMessage,
+  type Placement,
+  type Run,
+  type Secondary,
+  type UsageTotals,
+} from "./state.ts";
+import { formatUsageSummary, formatUsageTag } from "./usage.ts";
+import type {
+  ConversationHandle,
+  Doc,
+  Json,
+  LiveRun,
+  Next,
+  SignalToken,
+  Submission,
+  SubmissionDraft,
+  SubagentsDurableOptions,
+  SubagentsDurablePrimitives,
+  Task,
+  TaskOptions,
+  Tx,
+} from "./types.ts";
+
+export type Report = {
+  runId: number;
+  conversationId: number;
+  prompt: string;
+  message: boolean;
+  placement?: Placement;
+  adopt?: true;
+};
+export type BeforeSubmission = { submissionId: number; key: string; keep?: boolean };
+export type MoveCheckpoint = { phase: "move"; attempted?: true };
+export type LiveBaseline = {
+  taskId?: number;
+  inputs: number[];
+  yieldAnswer?: number;
+  yieldTaskCount: number;
+};
+export type WatchBaseline = {
+  live: LiveBaseline;
+  status: Run["status"];
+  successor?: number;
+  inbox?: number[];
+};
+export type ReporterCheckpoint = {
+  submissionId: number;
+  stopping?: true;
+  abortedYield?: true;
+  usageStart?: UsageTotals | undefined;
+};
+export type SecondaryRecord = { entry: Secondary; record: Submission | undefined };
+export type ReporterState =
+  | MoveCheckpoint
+  | { phase: "dispatch"; before?: BeforeSubmission; abortBefore?: true }
+  | { phase: "drainBefore"; abortedNotified: true; before?: BeforeSubmission }
+  | {
+      phase: "flush";
+      submissionId: number;
+      flushed?: number;
+      usageStart?: UsageTotals | undefined;
+    }
+  | {
+      phase: "settled";
+      submissionId: number;
+      stopping?: true;
+      abortedYield?: true;
+      resumeCorrection?: number;
+      usageStart?: UsageTotals | undefined;
+    }
+  | {
+      phase: "watch";
+      submissionId?: number;
+      stopping?: true;
+      abortedYield?: true;
+      before?: BeforeSubmission;
+      draining?: true;
+      adopt?: true;
+      baseline?: WatchBaseline;
+      usageStart?: UsageTotals | undefined;
+    };
+
+const MAX_NOTICE_BYTES = 32_768;
+
+export function liveBaseline(run: {
+  taskId?: number;
+  inputs: readonly number[];
+  yield?: { readonly answer: number; readonly tasks: readonly number[] };
+}): LiveBaseline {
+  return {
+    inputs: [...run.inputs],
+    yieldTaskCount: run.yield?.tasks.length ?? 0,
+    ...(run.taskId === undefined ? {} : { taskId: run.taskId }),
+    ...(run.yield === undefined ? {} : { yieldAnswer: run.yield.answer }),
+  };
+}
+
+export function reporterWatchBaseline(
+  run: Run,
+  live: LiveRun,
+  inbox: readonly number[],
+): WatchBaseline {
+  return {
+    live: liveBaseline(live),
+    status: run.status,
+    ...(run.successor === undefined ? {} : { successor: run.successor }),
+    inbox: [...inbox],
+  };
+}
+
+export const completed = (result: Json = null) =>
+  ({ status: "terminal", outcome: { status: "completed", result } }) as const;
+export const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
+
+export async function secondaryRecords(tx: Tx, run: Run): Promise<SecondaryRecord[]> {
+  const records: SecondaryRecord[] = [];
+  for (const entry of run.secondary ?? []) {
+    records.push({ entry, record: await tx.submission(entry.submissionId) });
+  }
+  return records;
+}
+
+export function settledCheckpoint(
+  submissionId: number,
+  options: {
+    stopping?: boolean;
+    abortedYield?: boolean;
+    resumeCorrection?: number;
+    usageStart?: UsageTotals | undefined;
+  } = {},
+): ReporterCheckpoint & { phase: "settled"; resumeCorrection?: number } {
+  const checkpoint: ReporterCheckpoint & { phase: "settled"; resumeCorrection?: number } = {
+    phase: "settled",
+    submissionId,
+    ...(options.stopping === true ? { stopping: true } : {}),
+    ...(options.abortedYield === true ? { abortedYield: true } : {}),
+    ...(options.resumeCorrection === undefined
+      ? {}
+      : { resumeCorrection: options.resumeCorrection }),
+  };
+  if (options.usageStart !== undefined) {
+    checkpoint.usageStart = options.usageStart;
+  }
+  return checkpoint;
+}
+
+export function settledNext(
+  submissionId: number,
+  options: {
+    stopping?: boolean;
+    abortedYield?: boolean;
+    resumeCorrection?: number;
+    usageStart?: UsageTotals | undefined;
+  } = {},
+): Next<ReporterState> {
+  return {
+    status: "running",
+    checkpoint: settledCheckpoint(submissionId, options),
+  };
+}
+
+export function flushNext(
+  submissionId: number,
+  flushed: number | undefined,
+  usageStart?: UsageTotals,
+): Next<ReporterState> {
+  const checkpoint: Extract<ReporterState, { phase: "flush" }> = {
+    phase: "flush",
+    submissionId,
+    ...(flushed === undefined ? {} : { flushed }),
+  };
+  if (usageStart !== undefined) {
+    checkpoint.usageStart = usageStart;
+  }
+  return { status: "running", checkpoint };
+}
+
+export function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
+  if (record.status === "done" && record.answer !== undefined) {
+    return { status: "answered", answerEntryId: record.answer };
+  }
+  if (record.status !== "unanswered") {
+    throw new Error("Input has not settled");
+  }
+  const { reason } = record;
+  if (reason === "aborted") {
+    const detail =
+      typeof record.detail === "string" &&
+      record.detail.trim() !== "" &&
+      record.detail !== "aborted"
+        ? record.detail
+        : undefined;
+    return { status: "aborted", ...(detail === undefined ? {} : { reason: detail }) };
+  }
+  const unanswered = ["nothing_to_answer", "reset", "turn_limit"].includes(reason);
+  return {
+    status: unanswered ? "unanswered" : "failed",
+    reason: typeof record.detail === "string" ? `${reason}: ${record.detail}` : reason,
+  };
+}
+
+export function background(conversationId: number): TaskOptions {
+  return { conversationId, ownership: { kind: "conversation" }, background: true } as const;
+}
+
+export function pending(group: Group, runId: number): PendingMessage[] {
+  return (group.pendingMessages[runId] ?? []).map(({ operationId, content, keep }) => ({
+    operationId,
+    content,
+    keep,
+  }));
+}
+
+export function noticeDraft(
+  run: Run,
+  status: Run["status"],
+  text: string | undefined,
+  record: { reason: string; detail?: Json } | undefined,
+  agentRuns: string,
+  inputDraft: SubagentsDurableOptions["inputDraft"],
+  usage?: UsageTotals,
+): SubmissionDraft {
+  let preview = text;
+  let body = "";
+  if (status === "answered" && text !== undefined) {
+    const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
+    body = page.text;
+    if (page.endOffset < page.length) {
+      body += "…";
+      preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
+    }
+  }
+  const usageSummary = formatUsageSummary(usage);
+  const usageTag = formatUsageTag(usageSummary);
+  const unsuccessful = status === "aborted" ? "stopped" : "failed";
+  const outcome = status === "answered" ? "answered" : unsuccessful;
+  const input = inputDraft?.({
+    kind: "report",
+    conversation: String(run.conversationId),
+    label: run.label ?? "Subagent",
+    outcome,
+    text: `Subagent ${run.name} (runId ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
+    body,
+    ...(usageSummary === undefined ? {} : { usage: usageSummary }),
+    ...(outcome === "failed" && record !== undefined
+      ? {
+          failure: {
+            reason: record.reason,
+            ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
+          },
+        }
+      : {}),
+  });
+  return {
+    type: "input",
+    ...(input ?? {
+      content: `Subagent ${run.name} (run ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
+    }),
+    whenBusy: "followUp",
+    onAbort: "keep",
+    requestId: `${NAME}:report:${run.reporterId}`,
+  };
+}
+
+async function inheritedSecondary(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  tx: Tx,
+  predecessor: Run,
+  conversationId: number,
+): Promise<Secondary[] | undefined> {
+  const queued = new Set((await tx.doc(p.InboxDoc, conversationId)).items.map((item) => item.id));
+  const secondary: Secondary[] = [];
+  const remaining: Secondary[] = [];
+  let movedCorrection = false;
+  for (const entry of predecessor.secondary ?? []) {
+    if (queued.has(entry.submissionId)) {
+      secondary.push({ ...entry, inherited: true });
+      if (predecessor.corrections?.includes(entry.submissionId) === true) {
+        movedCorrection = true;
+      }
+    } else {
+      remaining.push(entry);
+    }
+  }
+  if (remaining.length > 0) {
+    predecessor.secondary = remaining;
+  } else {
+    delete predecessor.secondary;
+  }
+  if (movedCorrection || predecessor.pendingCorrection !== undefined) {
+    // The rejected draft's correction no longer belongs to this reporter. Never
+    // publish the draft itself as the superseded run's settled answer.
+    predecessor.yieldAborted = true;
+  }
+  return secondary.length === 0 ? undefined : secondary;
+}
+
+function transferPending(group: Group, predecessor: Run, runId: number, message: boolean): void {
+  // A tool can see an idle child before its prior reporter has drained the queue.
+  const remaining = pending(group, predecessor.runId);
+  if (remaining.length > 0) {
+    for (const item of remaining) {
+      item.beforePrimary = true;
+    }
+    group.pendingMessages[runId] = remaining;
+    delete group.pendingMessages[predecessor.runId];
+  }
+  if (!message) {
+    predecessor.handled = true;
+  }
+}
+
+export function interruptedPlacement(
+  group: Group,
+  run: Run,
+  placement: Placement,
+  status: "placed" | "failed" | "skipped" | "unknown",
+): void {
+  const entry = group.children[run.conversationId];
+  if (entry?.latestRunId !== run.runId) {
+    return;
+  }
+  if (placement.fresh) {
+    // An unplaced new child must never wake at the inherited location.
+    if (status !== "placed") {
+      delete group.children[run.conversationId];
+      delete group.pendingMessages[run.runId];
+    }
+  } else if (status === "placed" || status === "unknown") {
+    // The host may have moved the child without the new permissions taking effect.
+    entry.placementIncomplete = true;
+  }
+}
+
+export async function startRun(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  reporter: Task<Report, ReporterState>,
+  tx: Tx,
+  group: Group,
+  member: Member,
+  input: Omit<Report, "runId"> & { anchorId: number },
+  predecessor?: Run,
+): Promise<Run> {
+  const runId = member.latestRunId;
+  const { anchorId, ...report } = input;
+  const { conversationId, message } = report;
+  const secondary =
+    predecessor === undefined
+      ? undefined
+      : await inheritedSecondary(p, tx, predecessor, conversationId);
+  if (predecessor?.submissionId !== undefined) {
+    const inbox = await tx.doc(p.InboxDoc, conversationId);
+    const index = inbox.items.findIndex((item) => item.id === predecessor.submissionId);
+    if (index >= 0) {
+      inbox.items.splice(index, 1);
+      tx.settleSubmission(predecessor.submissionId, { status: "unanswered", reason: "aborted" });
+    }
+  }
+  const reporterId = await tx.createTask(
+    reporter,
+    { runId, ...report },
+    background(member.parentId),
+  );
+  const run: Run = {
+    runId,
+    conversationId,
+    anchorId,
+    reporterId,
+    name: member.name,
+    ...(member.label === undefined ? {} : { label: member.label }),
+    status: "pending",
+    readOnly: member.readOnly,
+    handled: false,
+    ...(secondary === undefined ? {} : { secondary }),
+  };
+  if (predecessor !== undefined) {
+    transferPending(group, predecessor, runId, message);
+    run.predecessor = predecessor.runId;
+    predecessor.successor = runId;
+  }
+  group.runs[runId] = run;
+  // Starting a retry must not lift a placement fence before its move commits.
+  group.children[conversationId] = {
+    ...group.children[conversationId],
+    latestRunId: runId,
+    name: member.name,
+  };
+  return run;
+}
+
+export async function admitBeforeMessage(args: {
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc" | "LiveDoc" | "SubmissionSettled">;
+  stop: SignalToken<{ runId: number }>;
+  tx: Tx;
+  child: ConversationHandle;
+  group: Group;
+  input: Report;
+  queue: NonNullable<Group["pendingMessages"][string]>;
+  index: number;
+  earlier: PendingMessage;
+  run: Run;
+  taskId: number;
+}): Promise<Next<ReporterState>> {
+  const { p, stop, tx, child, group, input, queue, index, earlier, run, taskId } = args;
+  const key = `before:${earlier.operationId}`;
+  const submissionId = await child.admit(tx, {
+    type: "input",
+    content: earlier.content,
+    requestId: `${NAME}:${earlier.keep ? "send" : "steer"}:${earlier.operationId}`,
+    notify: { taskId, key },
+    whenBusy: "followUp",
+    onAbort: earlier.keep ? "keep" : "withdraw",
+  });
+  queue.splice(index, 1);
+  if (queue.length === 0) {
+    delete group.pendingMessages[input.runId];
+  }
+  const before: BeforeSubmission = { submissionId, key, keep: earlier.keep };
+  const live = (await tx.doc(p.LiveDoc, input.conversationId)).run;
+  const inbox = (await tx.doc(p.InboxDoc, input.conversationId)).items;
+  if (
+    inbox.some((item) => item.id === submissionId) &&
+    live?.inputs.includes(submissionId) !== true
+  ) {
+    if (live !== undefined) {
+      return watchBeforeNext(
+        before,
+        run,
+        live,
+        inbox.map((item) => item.id),
+      );
+    }
+    return { status: "running", checkpoint: { phase: "dispatch", before } };
+  }
+  return {
+    status: "sleeping",
+    checkpoint: { phase: "dispatch", before },
+    signals: [p.SubmissionSettled.key(key), stop.key("stop")],
+  };
+}
+
+export function watchBeforeNext(
+  before: BeforeSubmission,
+  run: Run,
+  live: LiveRun,
+  inbox: readonly number[],
+  draining = false,
+): Next<ReporterState> {
+  return {
+    status: "running",
+    checkpoint: {
+      phase: "watch",
+      before,
+      ...(draining ? { draining: true } : {}),
+      baseline: reporterWatchBaseline(run, live, inbox),
+    },
+  };
+}
+
+export function watchAdoptNext(
+  run: Run,
+  live: LiveRun,
+  inbox: readonly number[],
+  usageStart?: UsageTotals,
+): Next<ReporterState> {
+  const checkpoint: Extract<ReporterState, { phase: "watch" }> = {
+    phase: "watch",
+    adopt: true,
+    baseline: reporterWatchBaseline(run, live, inbox),
+  };
+  if (usageStart !== undefined) {
+    checkpoint.usageStart = usageStart;
+  }
+  return { status: "running", checkpoint };
+}
+
+type NoticeDraft = (
+  run: Run,
+  status: Run["status"],
+  text?: string,
+  record?: { reason: string; detail?: Json },
+) => SubmissionDraft;
+
+async function settleAdoptWithoutWork(args: {
+  tx: Tx;
+  group: Group;
+  run: Run;
+  parent: ConversationHandle;
+  notice: NoticeDraft;
+  finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  usageStart?: UsageTotals | undefined;
+}): Promise<Next<ReporterState>> {
+  const { tx, group, run, parent, notice, finish, usageStart } = args;
+  const settled = (await secondaryRecords(tx, run)).filter(({ record }) => {
+    if (record === undefined || record.conversationId !== run.conversationId) {
+      return false;
+    }
+    if (record.type !== "input" && record.type !== "continue") {
+      return false;
+    }
+    return (
+      record.status === "unanswered" || (record.status === "done" && record.answer !== undefined)
+    );
+  });
+  let chosen: SecondaryRecord | undefined;
+  for (const item of settled) {
+    const record = item.record;
+    if (record?.status !== "done" || record.answer === undefined) {
+      continue;
+    }
+    const best = chosen?.record;
+    if (best?.status === "done" && best.answer !== undefined && best.answer >= record.answer) {
+      continue;
+    }
+    chosen = item;
+  }
+  chosen ??= settled.at(-1);
+  if (chosen !== undefined) {
+    return settledNext(chosen.entry.submissionId, { usageStart });
+  }
+  await parent.admit(tx, notice(run, "aborted"));
+  run.status = "aborted";
+  await finish(tx, group, run, false, false);
+  return completed({ status: "aborted" });
+}
+
+export async function adoptDispatch(args: {
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc" | "LiveDoc">;
+  tx: Tx;
+  group: Group;
+  run: Run;
+  adopt: boolean;
+  parent: ConversationHandle;
+  notice: NoticeDraft;
+  finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  usageStart?: UsageTotals | undefined;
+}): Promise<Next<ReporterState> | undefined> {
+  const { p, tx, group, run, adopt, parent, notice, finish, usageStart } = args;
+  if (!adopt) {
+    return undefined;
+  }
+  const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
+  const inbox = (await tx.doc(p.InboxDoc, run.conversationId)).items;
+  if (live !== undefined) {
+    return watchAdoptNext(
+      run,
+      live,
+      inbox.map((item) => item.id),
+      usageStart,
+    );
+  }
+  const queued = new Set(inbox.map((item) => item.id));
+  const ownedQueued = (run.secondary ?? []).some((entry) => queued.has(entry.submissionId));
+  if (ownedQueued) {
+    return undefined;
+  }
+  return settleAdoptWithoutWork({
+    tx,
+    group,
+    run,
+    parent,
+    notice,
+    finish,
+    usageStart,
+  });
+}
+
+export async function handoff(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  reporter: Task<Report, ReporterState>,
+  memberDoc: Doc<{ child?: Member }>,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  remaining: PendingMessage[],
+): Promise<void> {
+  const [first, ...rest] = remaining;
+  delete group.pendingMessages[run.runId];
+  if (first === undefined) {
+    return;
+  }
+  const member = (await tx.doc(memberDoc, run.conversationId)).child;
+  if (member?.latestRunId !== run.runId) {
+    throw new Error("Stale child run");
+  }
+  // The previous reporter's ID uniquely identifies a wake without a new tool call.
+  member.latestRunId = run.reporterId;
+  await startRun(
+    p,
+    reporter,
+    tx,
+    group,
+    member,
+    {
+      conversationId: run.conversationId,
+      anchorId: run.anchorId,
+      prompt: first.content,
+      message: first.keep,
+    },
+    run,
+  );
+  if (rest.length > 0) {
+    group.pendingMessages[member.latestRunId] = rest;
+  }
+}
+
+export async function adoptKept(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  reporter: Task<Report, ReporterState>,
+  memberDoc: Doc<{ child?: Member }>,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  messages: PendingMessage[],
+): Promise<void> {
+  const member = (await tx.doc(memberDoc, run.conversationId)).child;
+  if (member?.latestRunId !== run.runId) {
+    throw new Error("Stale child run");
+  }
+  member.latestRunId = run.reporterId;
+  if (messages.length > 0) {
+    group.pendingMessages[run.runId] = messages;
+  } else {
+    delete group.pendingMessages[run.runId];
+  }
+  const next = await startRun(
+    p,
+    reporter,
+    tx,
+    group,
+    member,
+    {
+      conversationId: run.conversationId,
+      anchorId: run.anchorId,
+      prompt: "",
+      message: true,
+      adopt: true,
+    },
+    run,
+  );
+  // Queued messages follow the adopted continue rather than running ahead of it.
+  for (const item of group.pendingMessages[next.runId] ?? []) {
+    delete item.beforePrimary;
+  }
+}
+
+export async function admitPrimary(args: {
+  tx: Tx;
+  child: ConversationHandle;
+  input: Report;
+  run: Run;
+  taskId: number;
+}): Promise<number> {
+  const { tx, child, input, run, taskId } = args;
+  if (input.adopt === true) {
+    return child.admit(tx, {
+      type: "continue",
+      requestId: `${NAME}:adopt:${taskId}`,
+      notify: { taskId, key: "settled" },
+    });
+  }
+  return child.admit(tx, {
+    type: "input",
+    content: input.prompt,
+    requestId: `${NAME}:input:${taskId}`,
+    notify: { taskId, key: "settled" },
+    whenBusy: run.predecessor !== undefined ? "followUp" : "steer",
+    // Once admitted, this is the tracked run's own input, even for an Intercom wake.
+    onAbort: "withdraw",
+  });
+}

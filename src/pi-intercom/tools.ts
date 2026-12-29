@@ -16,7 +16,7 @@ import { normalizeLine } from "./message-format.ts";
 import { errorMessage, MAX_WORKING_ON_LENGTH } from "./validation.ts";
 import type { LastMessageResult, SessionInfo } from "./types.ts";
 
-function withReaderStatus(peer: SessionInfo): SessionInfo {
+export function withReaderStatus(peer: SessionInfo): SessionInfo {
   return peer.lastReader === false
     ? { ...peer, status: [peer.status, "no last reader"].filter(Boolean).join(", ") }
     : peer;
@@ -39,9 +39,10 @@ function listingView(active: IntercomTransport): IntercomTransport {
   };
 }
 
-function lastPage(
+export function formatLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
   requested = 0,
+  limit?: number,
 ): ToolResultLike {
   const identity = `${result.session.name ?? result.session.id} (${result.session.id})`;
   const page =
@@ -59,7 +60,7 @@ function lastPage(
   const next =
     result.nextOffset === undefined
       ? ""
-      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: result.session.id, entryId: result.entryId, offset: result.nextOffset })})`;
+      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: result.session.id, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
   return {
     content: [
       { type: "text", text: result.text },
@@ -138,7 +139,7 @@ export class IntercomTools {
       if ("error" in result) {
         return toolError(result.error);
       }
-      return lastPage(result, params.offset);
+      return formatLastPage(result, params.offset, params.limit);
     } catch (error) {
       return toolError(`Failed to read last response: ${errorMessage(error)}`);
     }

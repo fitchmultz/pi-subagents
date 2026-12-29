@@ -354,7 +354,7 @@ export class ExternalAgentOwner {
 
   private reconcile(): boolean {
     try {
-      const { notices, awaitedRunIds, watchPaths, outcome } = this.watches.scan(
+      const { notices, awaitedRunIds, watchPaths, outcome, warnings } = this.watches.scan(
         this.receipts,
         this.base,
         this.owner,
@@ -370,6 +370,15 @@ export class ExternalAgentOwner {
       }
       for (const notice of notices) {
         this.dispatchNotice(notice);
+      }
+      if (warnings.length === 0) {
+        this.reporter.recover(`${this.harness}-completion-optional`);
+      } else {
+        this.reporter.report(
+          `${this.harness}-completion-optional`,
+          `${this.label} completion reconciliation: ${warnings.join("\n")}`,
+          "warning",
+        );
       }
       if (outcome.kind === "partial") {
         this.reportScanError(outcome.error);

@@ -16,6 +16,7 @@ import {
   pollUntil,
   readPackageVersion,
   removeTempDir,
+  removeRuntimeTempDir,
   runCommandSync,
 } from "./common.ts";
 
@@ -263,7 +264,15 @@ export async function openBaseSession(options: {
   const workDir = join(root, "work");
   const controlDir = join(root, "control");
   const agentDir = join(root, "agent");
-  const icDir = join(root, "ic");
+  // Keep observation socket paths short even under macOS's per-user TMPDIR.
+  const icDir = createShortTempDir("i");
+  const cleanupTempDirs = (): void => {
+    if (options.keepTemp) {
+      return;
+    }
+    removeTempDir(root);
+    removeRuntimeTempDir(icDir);
+  };
 
   const prevEnv = {
     HOME: process.env.HOME,
@@ -289,7 +298,6 @@ export async function openBaseSession(options: {
     mkdirSync(workDir, { recursive: true });
     mkdirSync(controlDir, { recursive: true });
     mkdirSync(join(agentDir, "extensions"), { recursive: true });
-    mkdirSync(icDir, { recursive: true });
 
     writeFileSync(
       join(agentDir, "extensions", "provider.js"),
@@ -404,9 +412,7 @@ export async function openBaseSession(options: {
         await boundProcesses.stop();
         await boundBrokerRun;
         restoreEnv();
-        if (!options.keepTemp) {
-          removeTempDir(root);
-        }
+        cleanupTempDirs();
       }
     };
 
@@ -436,9 +442,7 @@ export async function openBaseSession(options: {
         await brokerRun;
       }
       restoreEnv();
-      if (!options.keepTemp) {
-        removeTempDir(root);
-      }
+      cleanupTempDirs();
     }
     throw error;
   }

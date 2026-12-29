@@ -14,12 +14,14 @@ import {
   overseerNotesSchema,
   type Escalation,
   type FinalNotes,
+  type JudgeFailure,
   type Launch,
   type OverseerNote,
   type OverseerNotes,
   type SkepticFinding,
 } from "./contracts.ts";
 import { executionCwd } from "./cwd.ts";
+import { submittedCommand } from "./mutation-input.ts";
 import { onJobCompletion } from "./overseer-edit-hooks.ts";
 import {
   ReviewWorktrees,
@@ -58,9 +60,10 @@ import { clearNoteHints, flushNoteHints, queueNoteHint } from "./notification-sc
 import { read, runDirectory, write } from "./storage.ts";
 
 const LOCAL_CI = /\b(?:npm|pnpm|yarn|make)\b[\s\S]*\bci\b/u;
-const REQUESTED_CI = /\b(?:npm\s+run|(?:pnpm|yarn)(?:\s+run)?|make|full)\s+ci\b(?![:-])/iu;
+const REQUESTED_CI =
+  /\b(?:npm\s+run|(?:pnpm|yarn)(?:\s+run)?|make|full)\s+(?:local\s+)?ci\b(?![:-])/iu;
 const PROHIBITED_CI = new RegExp(
-  String.raw`\b(?:don't|do not|never|avoid|skip|without|not)\b[^.\n]{0,40}${REQUESTED_CI.source}`,
+  String.raw`\b(?:(?:do\s+not|don['’]t)(?!\s+(?:forget|skip)\b)|never(?!\s+(?:skip|forget)\b)|avoid|without|(?<!\b(?:do\s+not|don['’]t|never|not)\s+)skip|not(?!\s+(?:forget|skip)\b))\b[^.\n]{0,40}${REQUESTED_CI.source}`,
   "iu",
 );
 const TERMINAL_GIT_TIMEOUT_MS = 2_000;
@@ -88,6 +91,7 @@ interface RunSentinelState {
   readonly toolErrors: ToolErrorWindow;
   readonly admittedCorrections: Map<string, CheckpointCorrection>;
   readonly failedJudges: Set<string>;
+  readonly failedJudgeReasons: Map<string, JudgeFailure>;
   readonly reportedLocalCi: Set<string>;
   pauses: number;
   steers: number;
@@ -287,6 +291,7 @@ export class OverseerSentinel {
       toolErrors: new ToolErrorWindow(),
       admittedCorrections: new Map(),
       failedJudges: new Set(),
+      failedJudgeReasons: new Map(),
       reportedLocalCi: new Set(),
       pauses: 0,
       steers: 0,
@@ -454,6 +459,7 @@ export class OverseerSentinel {
         focus,
       },
       failed: current.failedJudges,
+      failedReasons: current.failedJudgeReasons,
       signal: ctx.signal,
     });
     this.recordSkepticOutcome(current, review, outcome, final);
@@ -807,10 +813,10 @@ export class OverseerSentinel {
       flushNoteHints(this.options.base);
       this.reviews.cancel();
     });
-    this.syncCompletedJobs = onJobCompletion(pi, (ids, _ctx, signal) =>
+    this.syncCompletedJobs = onJobCompletion(pi, (jobs, _ctx, signal) =>
       this.options.activeLaunch().readOnly === true
         ? undefined
-        : this.state?.worktrees.completed(ids, signal),
+        : this.state?.worktrees.completed(jobs, signal),
     );
     pi.on("tool_call", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
@@ -843,7 +849,7 @@ export class OverseerSentinel {
         event.toolName === "bash" ||
         (event.toolName === "background_command" && event.input.action === "start")
       ) {
-        await this.reportLocalCi(event.input.command);
+        await this.reportLocalCi(submittedCommand(event.input));
       }
       // Pi dispatches this hook for nested calls too, before the next script call.
       // Capture the destination before a same-script edit, not at turn_end.

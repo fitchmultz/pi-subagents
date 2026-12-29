@@ -41,6 +41,9 @@ const stubModules: Record<string, string> = {
       const result = schema.compile(shape).validate(value);
       return result.ok ? undefined : (result.errors[0]?.message ?? "invalid");
     }
+    export function described(value, _description) {
+      return value;
+    }
     export function plugin(name) {
       return {
         name,
@@ -107,6 +110,9 @@ const stubModules: Record<string, string> = {
     export const HarnessPlugins = { name: "harness-plugins" };
     export const SessionHarness = { name: "session-harness" };
   `,
+  "@earendil-works/elanor-markdown/core": `
+    export const githubTags = [];
+  `,
   "@earendil-works/elanor-markdown/react": `
     export const imageLinks = {};
     export function Markdown(props) {
@@ -115,6 +121,7 @@ const stubModules: Record<string, string> = {
   `,
   "@earendil-works/elanor-react": `
     export const FileCard = () => null;
+    export const Heading = () => null;
     export const IconButton = () => null;
     export const Tooltip = () => null;
     export const Message = {
@@ -126,6 +133,7 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/web": `
     export const OpenInFullIcon = () => null;
     export const SmartToyIcon = () => null;
+    export const useLinkHref = () => (path) => path;
     export const useMessages = () => ({ t: (key) => key });
     export const useRegistry = () => ({});
   `,
@@ -141,6 +149,9 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/web/transcript": `
     export const SessionParts = { name: "session-parts" };
     export const useOpenConversation = () => () => undefined;
+  `,
+  react: `
+    export const useCallback = (fn) => fn;
   `,
   "react/jsx-runtime": `
     export function jsx(type, props) {

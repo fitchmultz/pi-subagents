@@ -19,7 +19,7 @@ function validatorFor(schema: object): Validator {
 }
 
 /** Formats pi-schema validation errors with JSON Pointer paths. */
-export function formatValidationErrors(errors: readonly ValidationError[]): string {
+function formatValidationErrors(errors: readonly ValidationError[]): string {
   return errors
     .map((error) => `${error.path === "" ? "/" : error.path}: ${error.message}`)
     .join("; ");

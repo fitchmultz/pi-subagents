@@ -195,9 +195,11 @@ function resolveContinuationCwd(
 }
 
 function overrideConflicts(launch: Launch, input: RunsInput, cwd: boolean): string[] {
+  const savedModel = `${launch.provider}/${launch.model}`;
+  const acceptedModels = new Set([savedModel, `${savedModel}:${launch.thinking}`]);
   const checks: readonly [string, boolean][] = [
     ["cwd", cwd],
-    ["model", input.model !== undefined && input.model !== `${launch.provider}/${launch.model}`],
+    ["model", input.model !== undefined && !acceptedModels.has(input.model)],
     ["readOnly", input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)],
     [
       "thinking",
@@ -275,6 +277,14 @@ async function retryContinuation(
   signal: AbortSignal,
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
+  try {
+    assertSpawnCwd(launch.cwd, "Saved child", { continueHint: false });
+  } catch (error) {
+    throw new Error(
+      `${errorMessage(error)} Retrying unadmitted run ${launch.id} cannot switch cwd; delegate fresh work in an existing directory or restore that path.`,
+      { cause: error },
+    );
+  }
   assertRetryOverridesUnchanged(ownerCtx, launch, input);
   const queued = hasQueuedRun(base, launch);
   const claim = inspectActorClaim(base, launch);
@@ -300,7 +310,7 @@ async function retryContinuation(
   }
   if (input.prompt !== launch.prompt) {
     throw new Error(
-      `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} and the exact saved prompt.`,
+      `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} and the exact saved prompt from ${path.join(runDirectory(base, launch.id), "launch.json")}.`,
     );
   }
   using preparation = new RunnerPreparation(signal);

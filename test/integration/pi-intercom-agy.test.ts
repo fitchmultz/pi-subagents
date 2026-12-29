@@ -18,7 +18,6 @@ import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -29,19 +28,22 @@ import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
   agyConversationIndexPath,
   agyPeerId,
-  agySubagentsStatusPath,
   agyWakeDir,
   agyWakeFilePath,
   prepareAgyControlSocketPath,
-  readAgySubagentsStatus,
 } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { intercomConfigPath } from "../../src/pi-intercom/config.ts";
+import {
+  harnessSubagentsStatusPath,
+  readHarnessSubagentsStatus,
+} from "../../src/pi-intercom/harness/paths.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
+import { waitForValue as waitFor } from "../support/native-readiness.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -59,23 +61,6 @@ function isolatedAgent(t: TestContext): string {
     removeTempDir(directory);
   });
   return directory;
-}
-
-async function waitFor<T>(
-  predicate: () => Promise<T | undefined> | T | undefined,
-  timeoutMs = 5000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const value = await predicate();
-    if (value !== undefined) {
-      return value;
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`Condition not met within ${timeoutMs}ms`);
-    }
-    await delay(50);
-  }
 }
 
 interface McpHarness {
@@ -948,7 +933,7 @@ nodeTest(
     assert.equal(launchReceipt.model, "single-agent-fixture/literal-model");
 
     // Active status snapshot is immediately published for AGY statusline consumers before completion.
-    const liveStatus = readAgySubagentsStatus(convId);
+    const liveStatus = readHarnessSubagentsStatus("agy", convId);
     assert.ok(liveStatus !== undefined, "expected active status snapshot right after delegate");
     assert.equal(liveStatus.activeCount, 1);
     const [liveRun] = liveStatus.active;
@@ -1033,7 +1018,7 @@ nodeTest(
     assert.match(text(wakeArgv[4]), /CHILD_LITERAL_RESULT:HOLD:first/);
     assert.match(text(wakeArgv[4]), /agent_runs/);
     // Status snapshot is removed once active runs drop to zero.
-    assert.equal(existsSync(agySubagentsStatusPath(convId)), false);
+    assert.equal(existsSync(harnessSubagentsStatusPath("agy", convId)), false);
 
     // Durable receipt prevents duplicate hook delivery after agentapi succeeded.
     const stopAfterWake = await runHook({
@@ -1091,7 +1076,7 @@ nodeTest(
       _meta: meta,
     });
     const run3Id = text(record(json(mcpText(stopTargetResp))).id);
-    assert.equal(readAgySubagentsStatus(convId)?.activeCount, 1);
+    assert.equal(readHarnessSubagentsStatus("agy", convId)?.activeCount, 1);
     await waitFor(
       () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:stopme"),
       15_000,
@@ -1111,7 +1096,10 @@ nodeTest(
       const body = mcpText(inspectStopped);
       return /^Agent run \S+: (?:stopped|cancelled)\b/m.test(body) ? body : undefined;
     }, 15_000);
-    await waitFor(() => (!existsSync(agySubagentsStatusPath(convId)) ? true : undefined), 5_000);
+    await waitFor(
+      () => (!existsSync(harnessSubagentsStatusPath("agy", convId)) ? true : undefined),
+      5_000,
+    );
 
     // Drain the stop completion notice if queued, then close MCP server and verify reconnect preserves saved runs without redelivering.
     await runHook({
@@ -1229,7 +1217,7 @@ nodeTest(
     );
     assert.ok(Array.isArray(checkpointWake.argv));
     assert.match(text(checkpointWake.argv[4]), /Overseer checkpoint paused child run/);
-    const pausedStatus = readAgySubagentsStatus(convId);
+    const pausedStatus = readHarnessSubagentsStatus("agy", convId);
     assert.ok(pausedStatus !== undefined, "expected active status snapshot at Overseer checkpoint");
     assert.equal(pausedStatus.activeCount, 1);
     const [pausedRun] = pausedStatus.active;
@@ -1278,7 +1266,7 @@ nodeTest(
     );
     assert.ok(Array.isArray(settledWake.argv));
     assert.match(text(settledWake.argv[4]), /RECOVERED_AFTER_ERROR_STEER/);
-    assert.equal(existsSync(agySubagentsStatusPath(convId)), false);
+    assert.equal(existsSync(harnessSubagentsStatusPath("agy", convId)), false);
   },
 );
 
@@ -1413,7 +1401,10 @@ nodeTest(
     const { wakeLog } = installFakeAgentApiWake(workspace, convA);
     writeFileSync(path.join(testRoot, "release-idletarget"), "ok");
     await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
-    await waitFor(() => (!existsSync(agySubagentsStatusPath(convA)) ? true : undefined), 5_000);
+    await waitFor(
+      () => (!existsSync(harnessSubagentsStatusPath("agy", convA)) ? true : undefined),
+      5_000,
+    );
 
     // Explicitly targeting convA with a tool call must NOT retire convA before returning it.
     const statusResp = await mcp.call("tools/call", {
@@ -1423,5 +1414,42 @@ nodeTest(
     });
     assert.notEqual(record(statusResp.result).isError, true, mcpText(statusResp));
     assert.match(mcpText(statusResp), new RegExp(`Session ID: ${agyPeerId(convA)}`));
+  },
+);
+
+nodeTest(
+  "agy hook rootConversationId classifies subagents and accepts explicit mains",
+  async (t) => {
+    const cwd = isolatedAgent(t);
+    const mcp = await startMcpServer(t);
+    const mainConv = "conv-root-main-1111";
+    const subConv = "conv-root-sub-2222";
+
+    await runHook({
+      hookEventName: "SessionStart",
+      conversationId: mainConv,
+      rootConversationId: mainConv,
+      cwd,
+    });
+    await waitFor(() => (existsSync(agyConversationIndexPath(mainConv)) ? true : undefined));
+
+    const subResponse = await runHook({
+      hookEventName: "SessionStart",
+      conversationId: subConv,
+      rootConversationId: mainConv,
+      cwd,
+    });
+    assert.deepEqual(subResponse, {});
+    assert.equal(existsSync(agyConversationIndexPath(subConv)), false);
+
+    await runHook({
+      hookEventName: "SessionStart",
+      conversationId: subConv,
+      rootConversationId: subConv,
+      cwd,
+    });
+    await waitFor(() => (existsSync(agyConversationIndexPath(subConv)) ? true : undefined));
+
+    await mcp.close();
   },
 );
