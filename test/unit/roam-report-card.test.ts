@@ -9,7 +9,7 @@ import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
 import type { InputNotice, SubagentsDurableOptions } from "../../src/durable/types.ts";
-import { isRecord } from "../../src/shared/unknown.ts";
+import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 
 interface ElementNode {
   readonly type: unknown;
@@ -35,12 +35,18 @@ const VIRTUAL_PREFIX = "roam-test-stub:";
 const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1": `
     import * as schema from "@earendil-works/pi-schema";
-    export const { arr, bool, int, lit, obj, opt, str, union } = schema;
+    export const { arr, bool, int, lit, nul, obj, opt, str, union } = schema;
+    export const keyed = (shape) => shape;
+    export const method = (_input, output) => output;
     export const oneOf = (...values) => schema.oneOf(values);
     export function checkValue(shape, value) {
       const result = schema.compile(shape).validate(value);
       return result.ok ? undefined : (result.errors[0]?.message ?? "invalid");
     }
+    export const forbidden = (message) => new Error(message);
+    export const isChordError = (error, code) => error?.code === code;
+    export const withTicks = (ref, ...ticks) => ticks.every((tick) => ref.granted.has(tick)) ? ref : undefined;
+    export const Translations = { name: "translations" };
     export function described(value, _description) {
       return value;
     }
@@ -56,15 +62,27 @@ const stubModules: Record<string, string> = {
         registry(key, opts) {
           return { key, opts };
         },
-        messages(def) {
-          return def;
+        thing(kind, options) {
+          return { name: name + "." + kind, ...options };
+        },
+        document(_name, options) {
+          return options;
+        },
+        local(_name, options) {
+          return options;
+        },
+        messages(catalogs) {
+          return {
+            message: (key, ...params) => ({ namespace: name, key, params }),
+            translations: Object.entries(catalogs).map(([locale, messages]) => ({ locale, messages })),
+          };
         },
       };
     }
-    export function contribute(_host, _id, init) {
+    export function contribute(host, _id, init) {
       init({
         registry: () => ({ value: undefined }),
-        contribute: () => undefined,
+        ...host,
       });
     }
     export function defineFacet(fn) {
@@ -80,12 +98,27 @@ const stubModules: Record<string, string> = {
     import * as schema from "@earendil-works/pi-schema";
     export const ConversationKey = schema.str({ minLength: 1 });
     export const LocationInput = schema.obj({});
+    export const MANAGE = "manage";
+    export function switchSchemas(verbs) {
+      const Tool = schema.oneOf([...verbs, MANAGE]);
+      return { Tool, Disabled: schema.arr(Tool) };
+    }
+    export const switchOf = (tool) => tool.slice(tool.lastIndexOf("__") + 2);
+    export const toolSwitches = (...args) => {
+      globalThis.__roamTestCapture?.toolSwitches(...args);
+      return {};
+    };
     export function conversationKey(id) {
       return String(id);
     }
     export function inputDraft(sender, content, attachments, entry) {
       return { sender, content, attachments, entry };
     }
+  `,
+  "@earendil-works/pi-roam/v1/server": `
+    export const checkLocks = () => undefined;
+    export const policySnapshot = () => undefined;
+    export const thingServer = (host, kind, options) => host.captureServer(kind, options);
   `,
   "@earendil-works/pi-roam/v1/worker": `
     export const WorkerRuntime = { name: "worker-runtime" };
@@ -99,6 +132,7 @@ const stubModules: Record<string, string> = {
     export const section = (key, render, options) => ({ key, render, options });
     export const configure = async () => undefined;
     export const LiveDoc = { definition: { kind: "live", initial: () => ({}) } };
+    export const InboxDoc = { definition: { kind: "inbox", initial: () => ({ items: [] }) } };
     export const UsageDoc = { definition: { kind: "usage", initial: () => ({ models: {}, tools: {} }) } };
     export const AssistantEntry = { kind: "assistant" };
     export const ToolResultEntry = { kind: "toolResult" };
@@ -109,6 +143,10 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/worker/harness": `
     export const HarnessPlugins = { name: "harness-plugins" };
     export const SessionHarness = { name: "session-harness" };
+    export const thingHarness = (self, kind, part) => self.capturePart(kind, part);
+    export const switchesTools = (self, kind, options) => self.captureManagement(kind, options);
+    export const managedPart = (off) => off.includes("manage") ? { kindTools: "withheld" } : {};
+    export const againWhen = () => () => () => undefined;
   `,
   "@earendil-works/elanor-markdown/core": `
     export const githubTags = [];
@@ -131,11 +169,15 @@ const stubModules: Record<string, string> = {
     };
   `,
   "@earendil-works/pi-roam/v1/web": `
+    export const CheckRow = () => null;
     export const OpenInFullIcon = () => null;
     export const SmartToyIcon = () => null;
     export const useLinkHref = () => (path) => path;
     export const useMessages = () => ({ t: (key) => key });
     export const useRegistry = () => ({});
+  `,
+  "@earendil-works/pi-roam/v1/web/harness": `
+    export const switchesPage = (self, kind, page) => self.capturePage(kind, page);
   `,
   "@earendil-works/pi-roam/v1/web/providers": `
     export const useSessionModels = () => ({ kind: "ready", rows: [] });
@@ -149,6 +191,8 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/web/transcript": `
     export const SessionParts = { name: "session-parts" };
     export const useOpenConversation = () => () => undefined;
+    export const entryRenderer = () => undefined;
+    export const toolCard = () => undefined;
   `,
   react: `
     export const useCallback = (fn) => fn;
@@ -163,7 +207,7 @@ const stubModules: Record<string, string> = {
 };
 
 nodeTest(
-  "Roam worker inputDraft propagates usage into ReportEntry and ReportEntryView renders it",
+  "Roam facets register independent tool switches and carry child usage into transcript cards",
   async (t) => {
     const outDir = mkdtempSync(join(tmpdir(), "roam-card-test-"));
     t.after(() => rmSync(outDir, { recursive: true, force: true }));
@@ -189,11 +233,7 @@ nodeTest(
         repoRoot,
         "--outDir",
         outDir,
-        join(repoRoot, "roam/card.tsx"),
-        join(repoRoot, "roam/card-words.ts"),
-        join(repoRoot, "roam/checkpoint-entry.ts"),
-        join(repoRoot, "roam/messages.ts"),
-        join(repoRoot, "roam/plugin.ts"),
+        join(repoRoot, "roam/web.tsx"),
       ],
       { cwd: repoRoot, encoding: "utf8" },
     );
@@ -236,9 +276,10 @@ nodeTest(
             shortCircuit: true,
             format: "module",
             source: `
-              export function createSubagentsDurableExtensionWithPrimitives(_p, _schema, options) {
-                globalThis.__roamTestCapture?.(options);
-                return { name: "subagents", tools: [], tasks: [], hooks: [], sections: [] };
+              import { createSubagentsDurableExtensionWithPrimitives as create } from ${JSON.stringify(new URL("../../src/durable/core.ts", import.meta.url).href)};
+              export function createSubagentsDurableExtensionWithPrimitives(p, schema, options) {
+                globalThis.__roamTestCapture?.options(options);
+                return create(p, schema, options);
               }
             `,
           };
@@ -254,8 +295,14 @@ nodeTest(
       },
     });
     const prevCapture: unknown = Reflect.get(globalThis, "__roamTestCapture");
-    Reflect.set(globalThis, "__roamTestCapture", (options: SubagentsDurableOptions) => {
-      capturedOptions = options;
+    let switchDeclaration: unknown;
+    Reflect.set(globalThis, "__roamTestCapture", {
+      options: (options: SubagentsDurableOptions) => {
+        capturedOptions = options;
+      },
+      toolSwitches: (...args: unknown[]) => {
+        switchDeclaration = args;
+      },
     });
     t.after(() => {
       hooks.deregister();
@@ -268,16 +315,223 @@ nodeTest(
 
     const workerMod: unknown = await import("../../roam/worker.ts");
     const cardMod: unknown = await import(pathToFileURL(join(outDir, "roam/card.js")).href);
-    assert.ok(isRecord(workerMod) && isRecord(cardMod));
+    const webMod: unknown = await import(pathToFileURL(join(outDir, "roam/web.js")).href);
+    assert.ok(isRecord(workerMod) && isRecord(cardMod) && isRecord(webMod));
 
     const facet = workerMod.default;
-    if (typeof facet !== "function") {
-      throw new Error("Expected worker facet function export");
-    }
-    Reflect.apply(facet, undefined, [{}]);
+    assert.ok(typeof facet === "function");
+    let part: unknown;
+    let registration: unknown;
+    let management: unknown;
+    Reflect.apply(facet, undefined, [
+      {
+        capturePart(_kind: unknown, apply: unknown) {
+          part = apply;
+        },
+        captureManagement(_kind: unknown, options: unknown) {
+          management = options;
+        },
+        writable(value: unknown) {
+          return {
+            value,
+            set(next: unknown) {
+              this.value = next;
+            },
+          };
+        },
+        contribute(_registry: unknown, contribution: unknown) {
+          registration = contribution;
+        },
+      },
+    ]);
     assert.ok(capturedOptions?.inputDraft !== undefined);
 
-    // 1. Report with usage flows from worker inputDraft into ReportEntry and renders in ReportEntryView.
+    await t.test(
+      "nearest switches filter only the selected tools and leave lifecycle installed",
+      async () => {
+        const configurePart = part;
+        assert.ok(typeof configurePart === "function");
+        const extension = () => {
+          assert.ok(isRecord(registration) && isUnknownArray(registration.value));
+          const installed = registration.value[0];
+          assert.ok(isRecord(installed));
+          assert.equal(installed.name, "fitchmultz.subagents");
+          return installed;
+        };
+        const lifecycle = extension();
+        assert.ok(isRecord(management));
+        assert.equal(management.scope, "main");
+        assert.deepEqual(lifecycle.tools, []);
+        assert.equal(Object.hasOwn(lifecycle, "namespace"), false);
+        assert.ok(isUnknownArray(lifecycle.hooks) && lifecycle.hooks.length > 0);
+        const tasks: unknown = lifecycle.tasks;
+        assert.ok(isUnknownArray(tasks));
+        assert.deepEqual(
+          tasks.map((task) => {
+            assert.ok(isRecord(task) && isRecord(task.definition));
+            return task.definition.name;
+          }),
+          [
+            "fitchmultz.subagents.anchor",
+            "fitchmultz.subagents.reporter",
+            "fitchmultz.subagents.checkpoint",
+          ],
+        );
+
+        const names = [
+          "fitchmultz__subagents__tools__delegate",
+          "fitchmultz__subagents__tools__agent_runs",
+          "fitchmultz__subagents__tools__intercom",
+        ];
+        const hold = (thing: string, disabled: string[], use = true) => ({
+          thing,
+          granted: new Set(use ? ["use"] : []),
+          ref: {
+            state: { value: { kind: "live" } },
+            granted: new Set(use ? ["use"] : []),
+            disabled: { value: disabled },
+          },
+        });
+        const selected = (...things: ReturnType<typeof hold>[]) => {
+          const result: unknown = Reflect.apply(configurePart, undefined, [things]);
+          assert.ok(isRecord(result));
+          assert.equal(result.tools, undefined, "the settings kind must not own the direct tools");
+          const installed = extension();
+          assert.equal(installed.hooks, lifecycle.hooks);
+          assert.equal(installed.tasks, lifecycle.tasks);
+          const offered = installed.tools;
+          assert.ok(isUnknownArray(offered));
+          const tools = offered.map((tool) => {
+            assert.ok(isRecord(tool));
+            return tool;
+          });
+          return { tools, kindTools: result.kindTools };
+        };
+        const global = hold("global", []);
+        const project = hold("project", []);
+        assert.deepEqual(
+          selected(global).tools.map((tool) => tool.name),
+          names,
+        );
+        const namespace = extension().namespace;
+        assert.ok(isRecord(namespace));
+        assert.equal(management.description, namespace.description);
+        for (const [index, key] of ["delegate", "agent_runs", "intercom"].entries()) {
+          project.ref.disabled.value = [key];
+          assert.deepEqual(
+            selected(global, project).tools.map((tool) => tool.name),
+            names.filter((_, i) => i !== index),
+          );
+        }
+        project.ref.disabled.value = ["manage"];
+        const visible = selected(global, project);
+        assert.deepEqual(
+          visible.tools.map((tool) => tool.name),
+          names,
+        );
+        assert.equal(visible.kindTools, "withheld");
+        const intercom = visible.tools.find((tool) => tool.name === names[2]);
+        assert.ok(typeof intercom?.execute === "function");
+        project.ref.disabled.value.push("intercom");
+        await assert.rejects(
+          Promise.resolve(Reflect.apply(intercom.execute, undefined, [{}, {}, {}])),
+          /intercom is switched off here/,
+        );
+        project.ref.disabled.value = ["delegate", "agent_runs", "intercom", "manage"];
+        assert.deepEqual(selected(global, project), { tools: [], kindTools: "withheld" });
+        assert.equal(Object.hasOwn(extension(), "namespace"), false);
+        assert.deepEqual(selected(global, hold("ungranted", [], false)).tools, []);
+        assert.deepEqual(selected().tools, []);
+      },
+    );
+
+    await t.test("registers separate Pi Subagents settings with English and German copy", () => {
+      let pageKind: unknown;
+      let switchesPage: unknown;
+      let translations: unknown;
+      assert.ok(typeof webMod.default === "function");
+      Reflect.apply(webMod.default, undefined, [
+        {},
+        {
+          capturePage(kind: unknown, page: unknown) {
+            pageKind = kind;
+            switchesPage = page;
+          },
+          contribute(_registry: unknown, value: unknown) {
+            translations = value;
+          },
+        },
+      ]);
+      assert.ok(isRecord(pageKind) && isRecord(switchesPage));
+      assert.equal(pageKind.name, "fitchmultz.subagents.tools");
+      assert.deepEqual(switchDeclaration, [["delegate", "agent_runs", "intercom"], "Pi Subagents"]);
+      assert.deepEqual(switchesPage.switches, ["delegate", "agent_runs", "intercom"]);
+      assert.ok(isRecord(switchesPage.labels));
+      assert.deepEqual(Object.keys(switchesPage.labels), ["delegate", "agent_runs", "intercom"]);
+      const note = switchesPage.note;
+      assert.ok(isRecord(note) && typeof note.key === "string");
+      const noteKey = note.key;
+      assert.ok(isUnknownArray(translations));
+      const texts = translations.map((entry) => {
+        assert.ok(isRecord(entry) && isRecord(entry.messages));
+        return [entry.locale, entry.messages[noteKey]];
+      });
+      assert.deepEqual(
+        texts.map(([locale]) => locale),
+        ["en", "de"],
+      );
+      assert.match(
+        String(texts[0]?.[1]),
+        /built-in Subagents plugin on.*Turn off its “Start and message subagents”/u,
+      );
+      assert.match(
+        String(texts[1]?.[1]),
+        /Lass .*„Subagenten“ für den seitlichen Bereich.*„Subagenten starten und ihnen schreiben“ aus, wenn du/u,
+      );
+    });
+
+    await t.test("both settings reads normalize switches from an older document", async () => {
+      const server: unknown = await import("../../roam/server.ts");
+      assert.ok(isRecord(server) && typeof server.default === "function");
+      let definitions: unknown;
+      Reflect.apply(server.default, undefined, [
+        {
+          serve() {},
+          captureServer(_kind: unknown, options: unknown) {
+            definitions = options;
+          },
+        },
+      ]);
+      assert.ok(isRecord(definitions) && typeof definitions.implement === "function");
+      const policy = definitions.policy;
+      assert.ok(
+        isRecord(policy) && isRecord(policy.value) && typeof policy.value.read === "function",
+      );
+      const thing = "legacy-switches";
+      const doc = { disabled: ["manage", "intercom", "delegate", "intercom"] };
+      const store = { switches: { at: () => ({ value: doc }), get: async () => doc } };
+      const members: unknown = Reflect.apply(definitions.implement, undefined, [
+        {
+          thing,
+          self: {
+            get: () => store,
+            derive: (
+              sources: readonly { readonly value: unknown }[],
+              map: (values: unknown[]) => unknown,
+            ) => ({ value: map(sources.map(({ value }) => value)) }),
+          },
+        },
+      ]);
+      assert.ok(isRecord(members) && typeof members.disabled === "function");
+      const disabled = ["delegate", "intercom", "manage"];
+      assert.deepEqual(Reflect.apply(members.disabled, undefined, []), { value: disabled });
+      assert.deepEqual(
+        await Reflect.apply(policy.value.read, undefined, [thing, { get: async () => store }]),
+        { disabled },
+      );
+    });
+
+    const inputDraft = capturedOptions.inputDraft;
     const reportWithUsage: InputNotice = {
       kind: "report",
       conversation: "conv-123",
@@ -287,7 +541,7 @@ nodeTest(
       body: "**Done**",
       usage: "$1.25, 150.0K tokens",
     };
-    const draftWithUsage = capturedOptions.inputDraft(reportWithUsage);
+    const draftWithUsage = inputDraft(reportWithUsage);
     assert.ok(draftWithUsage.entry !== undefined);
     assert.equal(draftWithUsage.entry.kind, "fitchmultz.subagents.report");
     assert.deepEqual(draftWithUsage.entry.data, {
@@ -308,7 +562,6 @@ nodeTest(
     assert.ok(usageDiv !== undefined, "expected ReportEntryView to render usage div");
     assert.equal(usageDiv.props.children, "$1.25, 150.0K tokens");
 
-    // 2. Report without usage omits usage from ReportEntry and renders no usage div.
     const reportWithoutUsage: InputNotice = {
       kind: "report",
       conversation: "conv-123",
@@ -317,7 +570,7 @@ nodeTest(
       text: "Subagent Researcher (runId 2) answered: Plain",
       body: "Plain",
     };
-    const draftWithoutUsage = capturedOptions.inputDraft(reportWithoutUsage);
+    const draftWithoutUsage = inputDraft(reportWithoutUsage);
     assert.ok(draftWithoutUsage.entry !== undefined);
     assert.deepEqual(draftWithoutUsage.entry.data, { body: "Plain", outcome: "answered" });
     const renderedWithout: unknown = Reflect.apply(ReportEntryView, undefined, [

@@ -28,6 +28,7 @@ import {
   type RoamOverseerHost,
   runRoamOverseerCheckpointRestartCheck,
 } from "./roam-overseer-check.ts";
+import { checkRoamSettingsStore } from "./roam-settings-check.ts";
 import {
   allConversationEntries,
   findToolResults,
@@ -40,9 +41,24 @@ import {
 const TOOL_DELEGATE = "fitchmultz__subagents__tools__delegate";
 const TOOL_RUNS = "fitchmultz__subagents__tools__agent_runs";
 const TOOL_INTERCOM = "fitchmultz__subagents__tools__intercom";
+const SETTINGS_TOOLS = [
+  "fitchmultz__subagents__tools__config",
+  "fitchmultz__subagents__tools__make",
+  "fitchmultz__subagents__tools__switch",
+] as const;
 
 interface RoamHost extends RoamOverseerHost {
   readonly rootConversationKey: string;
+}
+
+async function settingsTools(conversation: unknown, context: unknown) {
+  const agent = assertRecord(await callAsyncMethod(conversation, "agent", context), "agent");
+  const callable = new Set(
+    assertArray(agent.callable, "agent.callable").map(
+      (tool) => assertRecord(tool, "callable tool").name,
+    ),
+  );
+  return SETTINGS_TOOLS.filter((name) => callable.has(name));
 }
 
 function requestToolNames(requestContext: Record<string, unknown>): readonly string[] {
@@ -165,7 +181,7 @@ async function buildFacets(roamRoot: string, targetRoot: string, context: unknow
     (item) => isRecord(item) && item.dir === resolveRoamPluginDir(targetRoot),
   );
   assert.ok(plugin !== undefined, "Chord must discover the packed roam plugin");
-  for (const kind of ["worker", "web"]) {
+  for (const kind of ["server", "worker", "web"]) {
     const options = {
       ...assertRecord(kinds[kind], kind),
       plugins,
@@ -179,7 +195,7 @@ async function buildFacets(roamRoot: string, targetRoot: string, context: unknow
     assert.equal(built.kind, "script", `${kind} facet: ${JSON.stringify(built.errors)}`);
     assert.equal(built.facet, kind);
   }
-  return "Chord built worker and web";
+  return "Chord built server, worker, and web";
 }
 
 function makeCall(
@@ -332,7 +348,9 @@ function routeRoamChildRequest(
         }
       });
     }
-    return makeText(host, "INFLIGHT_CHILD_RESUMED_AFTER_RESTART");
+    return info.last?.role === "toolResult"
+      ? makeText(host, "INFLIGHT_CHILD_RESUMED_AFTER_RESTART")
+      : makeCall(host, TOOL_INTERCOM, { action: "status" }, "legacy-child-intercom");
   }
   return undefined;
 }
@@ -381,7 +399,7 @@ function buildRoamResponder(
       return makeCall(
         host,
         TOOL_DELEGATE,
-        { task: "ROAM_INFLIGHT_ACROSS_RESTART", name: "roam-inflight-child" },
+        { task: "ROAM_INFLIGHT_ACROSS_RESTART", name: "roam-inflight-child", readOnly: true },
         "roam-del-inflight",
       );
     }
@@ -571,6 +589,14 @@ async function runRoamOrderScenario(options: {
         const durable1 = assertRecord(openHarness1, "openHarness1").durable;
         await waitForHarnessQuiet(host, durable1, "roam initial child & report quiet");
         const initialRoot = await callAsyncMethod(durable1, "root", host.backgroundContext);
+        assert.deepEqual(await settingsTools(initialRoot, host.backgroundContext), SETTINGS_TOOLS);
+        const initialChild = await callAsyncMethod(
+          durable1,
+          "conversation",
+          childConvId,
+          host.backgroundContext,
+        );
+        assert.deepEqual(await settingsTools(initialChild, host.backgroundContext), []);
         const firstEntries = await allConversationEntries(host, initialRoot);
         const report = firstEntries.find((entry) => entry.kind === "fitchmultz.subagents.report");
         assert.ok(
@@ -707,10 +733,9 @@ async function runRoamOrderScenario(options: {
         const inFlightParsed: unknown = JSON.parse(
           assertString(inFlightDel.text, "in-flight delegate text"),
         );
-        state.inFlightRunId = assertNumber(
-          assertRecord(inFlightParsed, "in-flight delegate JSON").runId,
-          "inFlightRunId",
-        );
+        const inFlightRun = assertRecord(inFlightParsed, "in-flight delegate JSON");
+        state.inFlightRunId = assertNumber(inFlightRun.runId, "inFlightRunId");
+        const inFlightId = assertNumber(inFlightRun.conversationId, "in-flight conversation");
         await inFlightStartedSignal;
         assert.equal(
           state.inFlightChildStarted,
@@ -744,16 +769,31 @@ async function runRoamOrderScenario(options: {
           'in-flight run must report status "running" before harness.restart()',
         );
 
+        const inFlightChild = await callAsyncMethod(
+          durable1,
+          "conversation",
+          inFlightId,
+          host.backgroundContext,
+        );
+        assert.deepEqual(await settingsTools(inFlightChild, host.backgroundContext), []);
+        // A child persisted before the settings kind existed only selected this extension.
+        await callAsyncMethod(
+          inFlightChild,
+          "configure",
+          { extensions: [{ name: "fitchmultz.subagents" }] },
+          host.backgroundContext,
+        );
         await callAsyncMethod(harness, "restart", host.backgroundContext);
         installResponder(true);
         const openHarness2 = await callAsyncMethod(harness, "harness", host.backgroundContext);
         const durable2 = assertRecord(openHarness2, "openHarness2").durable;
-        await waitForHarnessQuiet(host, durable2, "roam post-restart in-flight child quiet");
+        // Let Roam resume the worker after readiness; Durable's waitForIdle also starts scheduling.
         await pollUntil(
           async () => state.inFlightCompletionCount >= 1,
           "in-flight child completion after restart",
           15_000,
         );
+        await waitForHarnessQuiet(host, durable2, "roam post-restart in-flight child quiet");
         assert.equal(
           state.parentCompletionCount,
           1,
@@ -763,6 +803,20 @@ async function runRoamOrderScenario(options: {
           state.inFlightCompletionCount,
           1,
           `in-flight child must settle once after restart; count=${state.inFlightCompletionCount}`,
+        );
+
+        const resumedChild = await callAsyncMethod(
+          durable2,
+          "conversation",
+          inFlightId,
+          host.backgroundContext,
+        );
+        const childEntries = await allConversationEntries(host, resumedChild);
+        const legacyIntercom = findToolResults(childEntries, TOOL_INTERCOM).at(-1);
+        assert.equal(
+          legacyIntercom?.isError,
+          false,
+          `the legacy child must still be able to call Intercom: ${messageText(legacyIntercom)}`,
         );
 
         const askAfterRestart = assertRecord(
@@ -906,7 +960,7 @@ async function main(): Promise<void> {
     await runCheck(checks, "roam: Intercom transcript wording", () =>
       checkIntercomWords(roamRoot, roamPluginDir),
     );
-    await runCheck(checks, "roam: Chord discovers and builds worker + web", () =>
+    await runCheck(checks, "roam: Chord discovers and builds server, worker, and web", () =>
       buildFacets(roamRoot, targetRoot, backgroundContext),
     );
     await runRoamOrderScenario({
@@ -931,6 +985,9 @@ async function main(): Promise<void> {
     const { host } = loaded;
     await runCheck(checks, "roam: host placement and live bridge adapters", () =>
       checkRoamAdapters(host, roamRoot, targetRoot, cell),
+    );
+    await runCheck(checks, "roam: native tool switch lifecycle and policy lock", () =>
+      checkRoamSettingsStore(host, roamRoot, targetRoot),
     );
 
     const report: CellReport = {

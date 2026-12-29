@@ -3,14 +3,23 @@
 declare module "@earendil-works/pi-roam/v1" {
   import type { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
   import type { DurableExtension } from "@fitchmultz/pi-subagents/durable";
-  import type { Schema } from "@earendil-works/pi-schema";
+  import type { Schema, Static } from "@earendil-works/pi-schema";
   export { arr, bool, lit, obj, opt, union, type Static } from "@earendil-works/pi-schema";
   export type SessionId = string & { readonly session: unique symbol };
+  export type WorkspaceId = string & { readonly workspace: unique symbol };
   export type PluginName = string & { readonly plugin: unique symbol };
   export type Context = {
     readonly abortSignal?: AbortSignal | undefined;
     readonly telemetry: object;
     readonly value: unknown;
+  };
+  export type PiRoamPrincipal = { readonly kind: string };
+  export type Ctx<P> = Context & {
+    readonly principal: P;
+    get: <M extends LocalMembers>(
+      local: Local<M>,
+      params: object,
+    ) => Promise<LocalImplementation<M>>;
   };
   export type Registry<C, V> = {
     readonly kind: "registry";
@@ -53,37 +62,177 @@ declare module "@earendil-works/pi-roam/v1" {
   };
   export const Translations: { readonly name: "chord.translations" };
   export function formatNumber(value: number): string;
+  export function forbidden(message: string): Error;
+  export function isChordError(error: unknown, code?: "released"): error is Error;
   export function int(bounds?: { min?: number }): Schema<number>;
-  export function str(options?: { min?: number; pattern?: string }): Schema<string>;
+  export function str<T extends string = string>(options?: {
+    min?: number;
+    pattern?: string;
+  }): Schema<T>;
+  export function nul(): Schema<null>;
   export function oneOf<const V extends string[]>(...values: V): Schema<V[number]>;
   export function checkValue(shape: Schema, value: unknown): string | undefined;
   export function described<S>(schema: S, text: string): S;
+
+  export type Method<I extends Schema, O extends Schema> = {
+    readonly kind: "method";
+    readonly input: I;
+    readonly output: O;
+  };
+  export function method<I extends Schema, O extends Schema>(input: I, output: O): Method<I, O>;
+  type Keyed<S extends Schema> = { readonly kind: "keyed"; readonly schema: S };
+  export function keyed<S extends Schema>(schema: S): Keyed<S>;
+  export type StateFields = Readonly<Record<string, Schema>>;
+  export type Methods = Readonly<Record<string, Method<Schema, Schema>>>;
+  type LocalMembers = Readonly<Record<string, Method<Schema, Schema> | Keyed<Schema>>>;
+  type Local<M extends LocalMembers> = { readonly members: M };
+  type Document<S extends Schema> = { readonly schema: S };
+  type KeyedHandle<T> = {
+    at: (key: string) => NativeWatchable<T>;
+    get: (key: string, context: Context) => Promise<T | undefined>;
+    retire: (key: string, context: Context) => Promise<void>;
+  };
+  export type Calls<M> = {
+    [K in keyof M]: M[K] extends Method<infer I, infer O>
+      ? (input: Static<I>, context: Ctx<PiRoamPrincipal>) => Promise<Static<O>>
+      : never;
+  };
+  type LocalImplementation<M extends LocalMembers> = {
+    [K in keyof M]: M[K] extends Keyed<infer S> ? KeyedHandle<Static<S>> : Calls<M>[K];
+  };
+  export type Self = {
+    document: <S extends Schema>(declaration: Document<S>) => KeyedHandle<Static<S>>;
+    get: <M extends LocalMembers>(local: Local<M>, params: object) => LocalImplementation<M>;
+    derive: <T, U>(
+      sources: readonly [NativeWatchable<T>],
+      derive: (values: readonly [T]) => U,
+    ) => NativeWatchable<U>;
+    tx: <T>(
+      change: (tx: {
+        draft: <D>(document: KeyedHandle<D>, key: string) => Promise<D>;
+        check: (check: () => void) => void;
+      }) => Promise<T>,
+      context: Context,
+    ) => Promise<T>;
+  };
+  export type FacetHost = {
+    serve: <M extends LocalMembers>(
+      local: Local<M>,
+      setup: (params: object, self: Self) => LocalImplementation<M>,
+    ) => void;
+  };
+  type TickFields = Readonly<Record<string, { readonly gives: readonly string[] }>>;
+  type ThingContract = {
+    readonly state: StateFields;
+    readonly methods: Methods;
+    readonly ticks: TickFields;
+  };
+  export type ThingKind<
+    I = unknown,
+    C extends ThingContract = ThingContract,
+    N extends string = string,
+  > = {
+    readonly kind: "thing";
+    readonly name: N;
+    readonly "~input"?: I;
+    readonly contract: C;
+  };
+  export type IdOf<K extends ThingKind> = string & { readonly thing: K["name"] };
+  export type StateValues<S extends StateFields> = { [K in keyof S]: Static<S[K]> };
+  type ReferenceState =
+    | { readonly kind: "loading" }
+    | { readonly kind: "live" }
+    | { readonly kind: "failed"; readonly cause: unknown; readonly retryAt: number | undefined }
+    | { readonly kind: "ended"; readonly error: Error };
+  type Members<C extends ThingContract> = {
+    readonly [K in keyof C["state"]]: NativeWatchable<Static<C["state"][K]>>;
+  } & Calls<C["methods"]>;
+  type Tick<C extends ThingContract> = keyof C["ticks"] & string;
+  export type Reference<C extends ThingContract> = {
+    readonly state: NativeWatchable<ReferenceState>;
+    readonly granted: ReadonlySet<Tick<C> | (keyof Members<C> & string)>;
+    readonly "~contract"?: C;
+    readonly retry: () => void;
+    readonly release: () => void;
+  } & Partial<Members<C>>;
+  type Given<C extends ThingContract, N extends string, Seen extends string = never> =
+    N extends Tick<C>
+      ? N extends Seen
+        ? never
+        : Given<C, C["ticks"][N]["gives"][number], Seen | N>
+      : N;
+  type Common<C extends ThingContract, N extends string, All = Given<C, N>> = Exclude<
+    All,
+    N extends string ? Exclude<All, Given<C, N>> : never
+  >;
+  type Granted<C extends ThingContract, T extends readonly string[]> = T extends readonly [
+    infer N extends string,
+    ...infer Rest extends readonly string[],
+  ]
+    ? Common<C, N> | Granted<C, Rest>
+    : never;
+  type Guaranteed<
+    C extends ThingContract,
+    T extends readonly string[],
+    All = Granted<C, T>,
+  > = Exclude<All, T extends readonly string[] ? Exclude<All, Granted<C, T>> : never>;
+  export function withTicks<
+    C extends ThingContract,
+    const T extends readonly [Tick<NoInfer<C>>, ...Tick<NoInfer<C>>[]],
+  >(
+    reference: Reference<C> | undefined,
+    ...ticks: T
+  ): (Reference<C> & Required<Pick<Members<C>, Guaranteed<C, T> & keyof Members<C>>>) | undefined;
+
   export function plugin<const P extends string>(
     name: P,
   ): {
     readonly name: PluginName;
     registry: <I, O>(short: string, options: { version: number }) => Registry<I, O>;
-    messages: <M extends Catalog>(catalogs: { en: M }) => Messages<M>;
+    messages: <M extends Catalog>(catalogs: { en: M; de?: NoInfer<M> }) => Messages<M>;
     entry: <D>(short: string) => Entry<D>;
     id: <const S extends string>(short: S) => `${P}.${S}`;
+    thing: <const N extends string, I extends Schema, C extends ThingContract>(
+      short: N,
+      options: C & { readonly input: I },
+    ) => ThingKind<Static<I>, C, `${P}.${N}`>;
+    document: <S extends Schema>(
+      short: string,
+      options: {
+        readonly schema: S;
+        readonly version: number;
+        readonly keyed: true;
+        readonly persist: true;
+        readonly initial: () => NoInfer<Static<S>>;
+        readonly checkpointWhen: () => boolean;
+      },
+    ) => Document<S>;
+    local: <M extends LocalMembers>(
+      short: string,
+      options: { readonly version: number; readonly params: object; readonly members: M },
+    ) => Local<M>;
   };
   export interface FacetSelf {
     contribute: {
-      (registry: typeof HarnessPlugins, value: readonly DurableExtension[]): void;
+      (
+        registry: typeof HarnessPlugins,
+        value: readonly DurableExtension[] | NativeWatchable<readonly DurableExtension[]>,
+      ): void;
       (registry: typeof Translations, value: readonly Translation[]): void;
     };
   }
   export interface StoreSelf extends FacetSelf {
     registry: <C, V>(registry: Registry<C, V>) => NativeWatchable<V>;
+    writable: <T>(initial: T) => NativeWatchable<T> & { readonly set: (value: T) => void };
   }
   export function contribute(host: object, name: string, register: (part: StoreSelf) => void): void;
-  export function defineFacet(setup: (host: object, self: FacetSelf) => void): {
+  export function defineFacet(setup: (host: FacetHost, self: FacetSelf) => void): {
     readonly setup: typeof setup;
   };
 }
 
 declare module "@earendil-works/pi-roam/v1/harness" {
-  import type { PluginName } from "@earendil-works/pi-roam/v1";
+  import type { Method, PluginName } from "@earendil-works/pi-roam/v1";
   import type { ConversationId } from "@earendil-works/pi-roam/v1/worker";
   import type { Schema } from "@earendil-works/pi-schema";
   import type { Json, SubmissionDraft } from "@fitchmultz/pi-subagents/durable";
@@ -93,6 +242,29 @@ declare module "@earendil-works/pi-roam/v1/harness" {
   export type LocationInput = { machine: string; folder: string };
   export const LocationInput: Schema<LocationInput>;
   export type Location = LocationInput;
+  export function switchOf(tool: string): string;
+  export const MANAGE: "manage";
+  export function switchSchemas<const N extends string>(
+    tools: readonly [N, ...N[]],
+  ): { readonly Tool: Schema<N | "manage">; readonly Disabled: Schema<(N | "manage")[]> };
+  export function toolSwitches<const N extends string>(
+    tools: readonly [N, ...N[]],
+    seed: string,
+  ): {
+    readonly input: Schema<{ disabled: (N | "manage")[] }>;
+    readonly state: { readonly disabled: Schema<(N | "manage")[]> };
+    readonly methods: {
+      readonly switchTool: Method<
+        Schema<{ tool: N | "manage"; on: boolean }>,
+        Schema<(N | "manage")[]>
+      >;
+    };
+    readonly ticks: {
+      readonly read: { readonly gives: readonly ["disabled"] };
+      readonly use: { readonly gives: readonly ["read"] };
+      readonly edit: { readonly gives: readonly ["read", "switchTool"] };
+    };
+  };
   export function inputDraft(
     author:
       | { kind: "plugin"; plugin: PluginName; name: string }
@@ -111,6 +283,78 @@ declare module "@earendil-works/pi-roam/v1/harness" {
     readonly entry: { readonly kind: string; readonly data?: Json };
     readonly onAbort?: "keep";
   };
+}
+
+declare module "@earendil-works/pi-roam/v1/server" {
+  import type {
+    Calls,
+    Context,
+    Ctx,
+    FacetHost,
+    IdOf,
+    MessageData,
+    NativeWatchable,
+    PiRoamPrincipal,
+    Self,
+    StateFields,
+    StateValues,
+    ThingKind,
+  } from "@earendil-works/pi-roam/v1";
+  import type { Json } from "@fitchmultz/pi-subagents/durable";
+
+  type FieldInput =
+    | { readonly kind: "given"; readonly value: Json; readonly recorded: boolean }
+    | { readonly kind: "invalid"; readonly why: MessageData };
+  type Converted<V> =
+    | { readonly kind: "converted"; readonly value: V }
+    | { readonly kind: "leftOut"; readonly why: MessageData }
+    | { readonly kind: "waiting"; readonly on: string };
+  export function policySnapshot(self: Self): Pick<NativeWatchable<object | undefined>, "value">;
+  export function checkLocks(
+    policy: Pick<NativeWatchable<object | undefined>, "value">,
+    kind: string,
+    thing: string,
+    changes: readonly { field: string; from: Json; to: Json }[],
+    context: Context,
+  ): void;
+  export function thingServer<K extends ThingKind, F extends StateFields>(
+    host: FacetHost,
+    kind: K,
+    implementation: {
+      readonly implement: (args: { thing: IdOf<K>; self: Self }) => Calls<
+        K["contract"]["methods"]
+      > & {
+        [N in keyof K["contract"]["state"]]: () => NativeWatchable<
+          StateValues<K["contract"]["state"]>[N]
+        >;
+      };
+      readonly making: (
+        args: { thing: IdOf<K>; input: NonNullable<K["~input"]> },
+        ctx: Ctx<PiRoamPrincipal>,
+      ) => Promise<void>;
+      readonly deleted: (thing: IdOf<K>, ctx: Ctx<PiRoamPrincipal>) => Promise<void>;
+      readonly policy: {
+        readonly value: {
+          readonly fields: F;
+          readonly convert?: (
+            thing: IdOf<K>,
+            fields: Partial<Record<keyof F, FieldInput>>,
+            ctx: Ctx<PiRoamPrincipal>,
+          ) => Promise<{ [N in keyof F]?: Converted<StateValues<F>[N]> }>;
+          readonly read: (
+            thing: IdOf<K>,
+            ctx: Ctx<PiRoamPrincipal>,
+          ) => Promise<Partial<NoInfer<StateValues<F>>>>;
+          readonly apply: (
+            thing: IdOf<K>,
+            value: Partial<NoInfer<StateValues<F>>>,
+            ctx: Ctx<PiRoamPrincipal>,
+          ) => Promise<Partial<Record<keyof F, { kind: "written" }>>>;
+        };
+        readonly lock: { readonly withholds: readonly string[] };
+      };
+    },
+  ): void;
 }
 
 declare module "@earendil-works/pi-roam/v1/worker" {
@@ -146,14 +390,67 @@ declare module "@earendil-works/pi-roam/v1/worker" {
 }
 
 declare module "@earendil-works/pi-roam/v1/worker/harness" {
-  import type { Context, Registry, NativeWatchable } from "@earendil-works/pi-roam/v1";
+  import type {
+    Context,
+    FacetSelf,
+    IdOf,
+    NativeWatchable,
+    Reference,
+    Registry,
+    ThingKind,
+    WorkspaceId,
+  } from "@earendil-works/pi-roam/v1";
   import type { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
   export type OpenHarness = {
     readonly closing: boolean;
+    readonly durable: {
+      root: (context: Context) => Promise<{
+        agent: (context: Context) => Promise<{
+          readonly extensions: readonly {
+            readonly name: string;
+            readonly tools?: readonly { readonly name: string }[];
+          }[];
+        }>;
+      }>;
+    };
     readonly locations: NativeWatchable<Readonly<Record<ConversationKey, Location>>>;
     location: (key: ConversationKey, context: Context) => Promise<Location | undefined>;
     ready: (context: Context) => Promise<void>;
   };
   export const SessionHarness: Registry<OpenHarness, OpenHarness | undefined>;
   export const HarnessPlugins: { readonly name: "pi.harness.plugins" };
+  export type HeldThing<K extends ThingKind> = {
+    readonly thing: IdOf<K>;
+    readonly workspace: WorkspaceId;
+    readonly depth: number;
+    readonly kind: string;
+    readonly implements: string;
+    readonly ref: Reference<K["contract"]>;
+    readonly granted: ReadonlySet<string>;
+  };
+  type HarnessPart = {
+    readonly kindTools?: "withheld";
+    readonly again?: (refresh: () => void) => () => void;
+    readonly ready?: (context: Context) => Promise<void>;
+  };
+  export function againWhen<T>(
+    watchables: readonly NativeWatchable<T>[],
+    decides: (value: T) => unknown,
+  ): NonNullable<HarnessPart["again"]>;
+  export function managedPart(disabled: readonly string[]): Pick<HarnessPart, "kindTools">;
+  export function thingHarness<K extends ThingKind>(
+    self: FacetSelf,
+    kind: K,
+    part: (things: readonly HeldThing<K>[]) => HarnessPart,
+  ): void;
+  export function switchesTools(
+    self: FacetSelf,
+    kind: ThingKind,
+    options: {
+      readonly description: string;
+      readonly names: readonly string[];
+      readonly seed: string;
+      readonly scope?: "main";
+    },
+  ): void;
 }

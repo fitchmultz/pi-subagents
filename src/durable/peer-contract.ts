@@ -30,7 +30,7 @@ function capabilities({ bool, lit, obj, oneOf, opt, str }: SchemaPrimitives) {
     toolHostOnly: opt(bool()),
   });
 }
-const roamNamespace = {
+export const roamNamespace = {
   name: "fitchmultz__subagents__tools",
   description: "Subagent coordination and messaging",
 };

@@ -83,7 +83,15 @@ declare module "@earendil-works/elanor-markdown/react" {
 declare module "@earendil-works/pi-roam/v1/web" {
   import type { Messages, Translator } from "@earendil-works/pi-roam/v1";
   import type { SessionParts } from "@earendil-works/pi-roam/v1/web/transcript";
-  import type { ReactElement } from "react";
+  import type { ComponentType, ReactElement, ReactNode } from "react";
+  export const CheckRow: ComponentType<{
+    readonly label: ReactNode;
+    readonly description?: ReactNode;
+    readonly checked: boolean;
+    readonly onChange?: (checked: boolean) => void;
+    readonly disabled?: boolean;
+    readonly data?: Readonly<Record<`data-${string}`, string | undefined>>;
+  }>;
   export function SmartToyIcon(): ReactElement;
   export function OpenInFullIcon(): ReactElement;
   export function useMessages<M>(messages: Messages<M>): { t: Translator<M> };
@@ -91,6 +99,28 @@ declare module "@earendil-works/pi-roam/v1/web" {
   export function useRegistry(
     registry: typeof SessionParts,
   ): readonly { slot: "side" | "header"; part: string }[] | undefined;
+}
+
+declare module "@earendil-works/pi-roam/v1/web/harness" {
+  import type { FacetSelf, MessageData, ThingKind } from "@earendil-works/pi-roam/v1";
+  import type { CheckRow } from "@earendil-works/pi-roam/v1/web";
+  import type { ComponentType } from "react";
+
+  export function switchesPage<N extends string>(
+    self: FacetSelf,
+    kind: ThingKind,
+    page: {
+      readonly title: MessageData;
+      readonly icon: ComponentType<object>;
+      readonly note: MessageData;
+      readonly hiddenLine: MessageData;
+      readonly switches: readonly N[];
+      readonly labels: Readonly<
+        Record<N, { readonly label: MessageData; readonly line?: MessageData }>
+      >;
+      readonly makeRow?: typeof CheckRow;
+    },
+  ): void;
 }
 
 declare module "@earendil-works/pi-roam/v1/web/providers" {

@@ -1,60 +1,56 @@
 import { formatNumber } from "@earendil-works/pi-roam/v1";
 import { subagentsPlugin } from "./plugin.ts";
 
-function state(status: string): string {
-  switch (status) {
-    case "review":
-      return "Awaiting review";
-    case "pending":
-      return "Pending";
-    case "running":
-      return "Running";
-    case "answered":
-      return "Answered";
-    case "unanswered":
-      return "No answer";
-    case "stopping":
-      return "Stop requested";
-    case "aborted":
-      return "Stopped";
-    case "failed":
-      return "Failed";
-    case "approved":
-      return "Checkpoint approved";
-    case "corrected":
-    case "steered":
-      return "Steered";
-    case "queued":
-      return "Instructions queued";
-    case "messageQueued":
-      return "Message queued";
-    case "read":
-      return "Reply read";
-    case "sent":
-      return "Message sent";
-    case "uncertain":
-      return "Delivery uncertain";
-    case "connected":
-      return "Connected";
-    case "local":
-      return "Local";
-    case "continued":
-      return "Continued";
-    case "updated":
-      return "Activity updated";
-    case "cleared":
-      return "Activity cleared";
-    default:
-      return "";
-  }
+const steered = { en: "Steered", de: "Anweisungen gesendet" };
+const states = new Map([
+  ["review", { en: "Awaiting review", de: "Wartet auf Prüfung" }],
+  ["pending", { en: "Pending", de: "Ausstehend" }],
+  ["running", { en: "Running", de: "Läuft" }],
+  ["answered", { en: "Answered", de: "Beantwortet" }],
+  ["unanswered", { en: "No answer", de: "Keine Antwort" }],
+  ["stopping", { en: "Stop requested", de: "Stopp angefordert" }],
+  ["aborted", { en: "Stopped", de: "Gestoppt" }],
+  ["failed", { en: "Failed", de: "Fehlgeschlagen" }],
+  ["approved", { en: "Checkpoint approved", de: "Prüfpunkt freigegeben" }],
+  ["corrected", steered],
+  ["steered", steered],
+  ["queued", { en: "Instructions queued", de: "Anweisungen in der Warteschlange" }],
+  ["messageQueued", { en: "Message queued", de: "Nachricht in der Warteschlange" }],
+  ["read", { en: "Reply read", de: "Antwort gelesen" }],
+  ["sent", { en: "Message sent", de: "Nachricht gesendet" }],
+  ["uncertain", { en: "Delivery uncertain", de: "Zustellung ungewiss" }],
+  ["connected", { en: "Connected", de: "Verbunden" }],
+  ["local", { en: "Local", de: "Lokal" }],
+  ["continued", { en: "Continued", de: "Fortgesetzt" }],
+  ["updated", { en: "Activity updated", de: "Aktivität aktualisiert" }],
+  ["cleared", { en: "Activity cleared", de: "Aktivität gelöscht" }],
+]);
+
+function state(status: string, locale: "en" | "de"): string {
+  return states.get(status)?.[locale] ?? "";
 }
 
 function count(n: number, noun: string) {
   return `${n === 0 ? "No" : formatNumber(n)} ${noun}${n === 1 ? "" : "s"}`;
 }
 
+function germanCount(n: number, singular: string, plural: string) {
+  return `${formatNumber(n)} ${n === 1 ? singular : plural}`;
+}
+
 export const messages = subagentsPlugin.messages({
   en: {
+    settingsTitle: "Pi Subagents",
+    settingsNote:
+      "These switches control Fitch Pi Subagents tools. Keep Roam’s built-in Subagents plugin on for the side pane and Open buttons. Turn off its “Start and message subagents” switch to use only Fitch Pi’s tools.",
+    settingsHidden:
+      "Agents here and below do not get Fitch Pi Subagents tools. Runs already started still finish and report back.",
+    switchDelegate: "Delegate work",
+    switchDelegateLine: "Start background subagents from the main conversation.",
+    switchRuns: "Manage runs",
+    switchRunsLine: "Inspect, continue, or stop runs, and review checkpoints.",
+    switchIntercom: "Message agents with Intercom",
+    switchIntercomLine: "List agents, send them messages, and read their replies.",
     subagent: "Subagent",
     delegated: "Delegated",
     forked: "Forked",
@@ -63,7 +59,7 @@ export const messages = subagentsPlugin.messages({
     running: "Running…",
     interrupted: "Interrupted",
     callFailed: "The call failed.",
-    uncertain: state("uncertain"),
+    uncertain: state("uncertain", "en"),
     truncation: (offset: number, total: number) =>
       `More available at offset ${formatNumber(offset)} of ${formatNumber(total)}.`,
     showMore: "Show more",
@@ -80,7 +76,8 @@ export const messages = subagentsPlugin.messages({
       [forked ? "Forked" : "Delegated", readOnly ? "Read-only" : "", model]
         .filter(Boolean)
         .join(" · "),
-    result: (name: string, status: string) => [name, state(status)].filter(Boolean).join(" · "),
+    result: (name: string, status: string) =>
+      [name, state(status, "en")].filter(Boolean).join(" · "),
     runs: (n: number) => count(n, "run"),
     unhandled: (n: number) => count(n, "unhandled run"),
     peers: (n: number) => count(n, "peer"),
@@ -90,8 +87,9 @@ export const messages = subagentsPlugin.messages({
       `${place === "first" ? "Used" : "used"} Intercom ${formatNumber(n)} ${n === 1 ? "time" : "times"}`,
     delegate: (name: string, live: boolean) =>
       `${live ? "Delegating" : "Delegated"} to ${name !== "" ? name : "a subagent"}`,
-    list: (live: boolean) => (live ? "Listing runs" : "Listed runs"),
-    listUnhandled: (live: boolean) => (live ? "Checking unhandled runs" : "Checked unhandled runs"),
+    list: (live: boolean): string => (live ? "Listing runs" : "Listed runs"),
+    listUnhandled: (live: boolean): string =>
+      live ? "Checking unhandled runs" : "Checked unhandled runs",
     inspect: (name: string, live: boolean) =>
       `${live ? "Inspecting" : "Inspected"} ${name !== "" ? name : "a subagent"}`,
     stop: (name: string, live: boolean) =>
@@ -106,7 +104,7 @@ export const messages = subagentsPlugin.messages({
       `${live ? "Continuing" : "Continued"} ${name !== "" ? name : "a subagent"}`,
     handled: (name: string, live: boolean) =>
       `${live ? "Marking" : "Marked"} ${name !== "" ? `${name}’s run` : "a run"} as handled`,
-    listPeers: (live: boolean) => (live ? "Listing peers" : "Listed peers"),
+    listPeers: (live: boolean): string => (live ? "Listing peers" : "Listed peers"),
     queuedMessage: (name: string) => `Queued message for ${name !== "" ? name : "a peer"}`,
     failedMessage: (name: string) => `Could not message ${name !== "" ? name : "a peer"}`,
     uncertainMessage: (name: string) =>
@@ -115,10 +113,89 @@ export const messages = subagentsPlugin.messages({
       `${live ? "Messaging" : "Messaged"} ${name !== "" ? name : "a peer"}`,
     last: (name: string, live: boolean) =>
       `${live ? "Reading" : "Read"} ${name !== "" ? `${name}’s reply` : "a reply"}`,
-    update: (live: boolean) => (live ? "Updating activity" : "Updated activity"),
-    clear: (live: boolean) => (live ? "Clearing activity" : "Cleared activity"),
-    status: (live: boolean) => (live ? "Checking connection" : "Checked connection"),
-    manage: (live: boolean) => (live ? "Managing subagents" : "Managed subagents"),
-    communicate: (live: boolean) => (live ? "Using Intercom" : "Used Intercom"),
+    update: (live: boolean): string => (live ? "Updating activity" : "Updated activity"),
+    clear: (live: boolean): string => (live ? "Clearing activity" : "Cleared activity"),
+    status: (live: boolean): string => (live ? "Checking connection" : "Checked connection"),
+    manage: (live: boolean): string => (live ? "Managing subagents" : "Managed subagents"),
+    communicate: (live: boolean): string => (live ? "Using Intercom" : "Used Intercom"),
+  },
+  de: {
+    settingsTitle: "Pi Subagents",
+    settingsNote:
+      "Diese Schalter steuern die Werkzeuge von Fitch Pi Subagents. Lass das integrierte Roam-Plugin „Subagenten“ für den seitlichen Bereich und die Schaltflächen „Öffnen“ aktiv. Schalte dort „Subagenten starten und ihnen schreiben“ aus, wenn du nur die Werkzeuge von Fitch Pi nutzen möchtest.",
+    settingsHidden:
+      "Agenten hier und in untergeordneten Bereichen erhalten keine Werkzeuge von Fitch Pi Subagents. Laufende Aufträge werden abgeschlossen und melden ihre Ergebnisse zurück.",
+    switchDelegate: "Aufgaben delegieren",
+    switchDelegateLine: "Subagenten aus der Hauptunterhaltung im Hintergrund starten.",
+    switchRuns: "Aufträge verwalten",
+    switchRunsLine: "Aufträge prüfen, fortsetzen oder stoppen und Prüfpunkte bearbeiten.",
+    switchIntercom: "Agenten über Intercom kontaktieren",
+    switchIntercomLine: "Agenten auflisten, ihnen Nachrichten senden und ihre Antworten lesen.",
+    subagent: "Subagent",
+    delegated: "Delegiert",
+    forked: "Abgezweigt",
+    readOnly: "Schreibgeschützt",
+    paused: "Zur Prüfung pausiert",
+    running: "Läuft …",
+    interrupted: "Unterbrochen",
+    callFailed: "Der Aufruf ist fehlgeschlagen.",
+    uncertain: state("uncertain", "de"),
+    truncation: (offset, total) =>
+      `Weitere Inhalte ab Position ${formatNumber(offset)} von ${formatNumber(total)}.`,
+    showMore: "Mehr anzeigen",
+    showLess: "Weniger anzeigen",
+    stopped: "Gestoppt",
+    cancelled: "Abgebrochen",
+    cancelledMessage: (name) =>
+      `Nachricht an ${name === "" ? "einen anderen Agenten" : name} abgebrochen`,
+    cancelledDelegation: (name) =>
+      name === "" ? "Delegation abgebrochen" : `Delegation an ${name} abgebrochen`,
+    failed: "Ohne Antwort beendet",
+    answered: "Beantwortet",
+    open: (name) => `Unterhaltung von ${name} öffnen`,
+    delegation: (forked, readOnly, model) =>
+      [forked ? "Abgezweigt" : "Delegiert", readOnly ? "Schreibgeschützt" : "", model]
+        .filter(Boolean)
+        .join(" · "),
+    result: (name, status) => [name, state(status, "de")].filter(Boolean).join(" · "),
+    runs: (n) => germanCount(n, "Auftrag", "Aufträge"),
+    unhandled: (n) => germanCount(n, "offener Auftrag", "offene Aufträge"),
+    peers: (n) => germanCount(n, "anderer Agent", "andere Agenten"),
+    managed: (n) => `Subagenten-Werkzeuge ${formatNumber(n)}-mal verwendet`,
+    communicated: (n) => `Intercom ${formatNumber(n)}-mal verwendet`,
+    delegate: (name, live) =>
+      `Auftrag an ${name === "" ? "einen Subagenten" : name} ${live ? "delegieren" : "delegiert"}`,
+    list: (live) => (live ? "Aufträge werden aufgelistet" : "Aufträge aufgelistet"),
+    listUnhandled: (live) => (live ? "Offene Aufträge werden geprüft" : "Offene Aufträge geprüft"),
+    inspect: (name, live) =>
+      `${name === "" ? "Subagent" : name}: Auftrag ${live ? "wird geprüft" : "geprüft"}`,
+    stop: (name, live) =>
+      `${name === "" ? "Subagent" : name}: Stopp ${live ? "wird angefordert" : "angefordert"}`,
+    approve: (name, live) =>
+      `${name === "" ? "Prüfpunkt" : `Prüfpunkt von ${name}`} ${live ? "wird freigegeben" : "freigegeben"}`,
+    steer: (name, live) =>
+      `Anweisungen an ${name === "" ? "einen Subagenten" : name} ${live ? "werden gesendet" : "gesendet"}`,
+    queue: (name, live) =>
+      `Anweisungen für ${name === "" ? "einen Subagenten" : name} ${live ? "werden eingereiht" : "eingereiht"}`,
+    continue: (name, live) =>
+      `Auftrag von ${name === "" ? "einem Subagenten" : name} ${live ? "wird fortgesetzt" : "fortgesetzt"}`,
+    handled: (name, live) =>
+      `${name === "" ? "Auftrag" : `Auftrag von ${name}`} ${live ? "wird abgehakt" : "abgehakt"}`,
+    listPeers: (live) => (live ? "Agenten werden aufgelistet" : "Agenten aufgelistet"),
+    queuedMessage: (name) =>
+      `Nachricht an ${name === "" ? "einen anderen Agenten" : name} eingereiht`,
+    failedMessage: (name) =>
+      `Nachricht an ${name === "" ? "einen anderen Agenten" : name} fehlgeschlagen`,
+    uncertainMessage: (name) =>
+      `Zustellung an ${name === "" ? "einen anderen Agenten" : name} ungewiss`,
+    send: (name, live) =>
+      `Nachricht an ${name === "" ? "einen anderen Agenten" : name} ${live ? "wird gesendet" : "gesendet"}`,
+    last: (name, live) =>
+      `${name === "" ? "Antwort" : `Antwort von ${name}`} ${live ? "wird gelesen" : "gelesen"}`,
+    update: (live) => (live ? "Aktivität wird aktualisiert" : "Aktivität aktualisiert"),
+    clear: (live) => (live ? "Aktivität wird gelöscht" : "Aktivität gelöscht"),
+    status: (live) => (live ? "Verbindung wird geprüft" : "Verbindung geprüft"),
+    manage: (live) => (live ? "Subagenten werden verwaltet" : "Subagenten verwaltet"),
+    communicate: (live) => (live ? "Intercom wird verwendet" : "Intercom verwendet"),
   },
 });
