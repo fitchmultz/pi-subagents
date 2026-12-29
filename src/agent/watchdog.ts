@@ -139,7 +139,7 @@ export class ChildWatchdog {
         content: [
           `Active child check-in (${activeCount} active, ${overdueCount} due)`,
           ...runs.map(line),
-          "Inspect suspicious runs with `agent_runs`; steer or stop drift. No need to poll.",
+          "Inspect suspicious runs with `agent_runs`; steer or stop drift. No user update needed if on track; no need to poll.",
         ].join("\n"),
         details: { activeCount, overdueCount, runs },
       },

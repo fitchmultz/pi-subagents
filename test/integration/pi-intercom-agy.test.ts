@@ -535,7 +535,10 @@ nodeTest(
     );
     for (const [returnAddress, hint] of [
       [undefined, "no Intercom reply address"],
-      ["grok-bot-fitch-os", "Reply via intercom send to `grok-bot-fitch-os`"],
+      [
+        "grok-bot-fitch-os",
+        "Reply via intercom send to `grok-bot-fitch-os` (if needed; no acknowledgements)",
+      ],
     ] as const) {
       const notice = returnAddress === undefined ? "One-way review notice" : "Replyable review";
       assert.equal((await forwarder.send(peerId, { text: notice, returnAddress })).accepted, true);

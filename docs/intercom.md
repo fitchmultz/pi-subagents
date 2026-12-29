@@ -304,7 +304,7 @@ or shares it with another main. A reply to an address in your current branch
 fails if that ID has left, even if another session has that name or ID prefix.
 
 ```text
-**📨 From web-build@desk** (Native session cwd: /work/web) · Reply via intercom send to `pi-0a1b2c3d4e5f67890123456789abcdef@desk`
+**📨 From web-build@desk** (Native session cwd: /work/web) · Reply via intercom send to `pi-0a1b2c3d4e5f67890123456789abcdef@desk` (if needed; no acknowledgements)
 
 The schema change is merged.
 ```

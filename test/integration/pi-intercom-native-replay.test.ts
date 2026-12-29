@@ -3164,7 +3164,7 @@ nodeTest(
     const senderCwd = path.join(root, "sender-header");
     assert.equal(
       plainContent,
-      `**📨 From sender-sender-header** (Native session cwd: ${senderCwd}) · Reply via intercom send to \`${senderId}\`\n\nCheck schema migration.`,
+      `**📨 From sender-sender-header** (Native session cwd: ${senderCwd}) · Reply via intercom send to \`${senderId}\` (if needed; no acknowledgements)\n\nCheck schema migration.`,
     );
     assert.doesNotMatch(plainContent, /action: "reply"|To reply, use/);
     assert.deepEqual(receiver.errors, []);
@@ -4937,7 +4937,7 @@ nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", asyn
   const header = text(at(visible, "content"));
   assert.equal(
     header,
-    "**📨 Forwarded by pr-review@review-box** · Reply via intercom send to `grok-bot-fitch-os`\n\nPR feedback",
+    "**📨 Forwarded by pr-review@review-box** · Reply via intercom send to `grok-bot-fitch-os` (if needed; no acknowledgements)\n\nPR feedback",
   );
   assert.equal(at(visible, "details", "message", "returnAddress"), mailbox);
   assert.equal(at(visible, "details", "message", "expectsReply"), undefined);
@@ -6084,7 +6084,7 @@ nodeTest(
     assert.equal(replyTarget, `${mainPeer.id}@home`);
     assert.equal(
       at(received, "content"),
-      `**📨 From home-main@home** (Native session cwd: ${mainCwd}) · Reply via intercom send to \`${replyTarget}\`\n\nDeploy finished on home.`,
+      `**📨 From home-main@home** (Native session cwd: ${mainCwd}) · Reply via intercom send to \`${replyTarget}\` (if needed; no acknowledgements)\n\nDeploy finished on home.`,
     );
     assert.equal(at(received, "details", "from", "model"), "remote-cli");
     assert.equal(at(received, "details", "from", "nativeSender"), true);
@@ -6153,7 +6153,7 @@ nodeTest(
     const farPeer = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
     assert.equal(
       at(main.visible(backId)[0], "content"),
-      `**📨 From far-main@far** (Native session cwd: ${path.join(root, "far-main")}) · Reply via intercom send to \`${farPeer.id}@far\`\n\nRollback is ready.`,
+      `**📨 From far-main@far** (Native session cwd: ${path.join(root, "far-main")}) · Reply via intercom send to \`${farPeer.id}@far\` (if needed; no acknowledgements)\n\nRollback is ready.`,
     );
     // A departed ID must not fall back to a different session using that ID as a display name.
     await main.dispose();
