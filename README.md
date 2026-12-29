@@ -6,7 +6,7 @@ Intercom also lets you message other Pi sessions, including those on another dev
 
 ## Install and try it
 
-Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 26.13.1+.
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 26.13.1+, which is tested and supported. Node 24 installs are not blocked, but Node 24 has no support guarantee and zero Node 24 CI testing.
 
 ```sh
 pi install npm:@fitchmultz/pi-subagents
