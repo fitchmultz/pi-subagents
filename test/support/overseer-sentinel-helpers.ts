@@ -248,11 +248,7 @@ async function startSentinelFixture(
 
 export type SentinelFixture = Awaited<ReturnType<typeof startSentinelFixture>>;
 
-export function startSentinel(
-  ...args: Parameters<typeof startSentinelFixture>
-): Promise<SentinelFixture> {
-  return startSentinelFixture(...args);
-}
+export const startSentinel: typeof startSentinelFixture = startSentinelFixture;
 
 export function sendTool(
   fixture: Pick<SentinelFixture, "context" | "toolResult">,
