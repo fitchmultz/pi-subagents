@@ -8,6 +8,7 @@ import { join, posix, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
+import type { Fence } from "../../src/durable/state.ts";
 import type {
   InputNotice,
   ModelReference,
@@ -651,6 +652,7 @@ nodeTest(
         let refused = false;
         let attaching = false;
         let pendingPlacement: string | undefined;
+        let checkpoint: Fence | undefined;
         const chatModels = {
           model(id: string, model: string) {
             const key = `${id}/${model}`;
@@ -692,8 +694,8 @@ nodeTest(
                 13: {
                   runId: 13,
                   conversationId: 3,
-                  status: "running",
-                  checkpoint: { runId: 13, checkpointId: 42 },
+                  status: checkpoint === undefined ? "answered" : "running",
+                  checkpoint,
                 },
               },
             };
@@ -798,6 +800,22 @@ nodeTest(
             await ready();
             assert.deepEqual(catalog.getModel(rotate, "second"), token);
             assert.deepEqual(agents.get(2), { provider: google, modelId: "second" });
+          },
+        );
+
+        await modelsTest.test(
+          "cold startup restores a checkpointed child's model before the decision is consumed",
+          async () => {
+            // A delivered decision leaves the group's fence intact until the task consumes it.
+            checkpoint = { runId: 13, checkpointId: 42, key: "review" };
+            pendingPlacement = undefined;
+            agents.set(3, { provider: rotate, modelId: "second" });
+            loaded = new Map([[`${google}/second`, token]]);
+            workerState.harness = open();
+            const before = fetches.length;
+            await ready();
+            assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
+            assert.deepEqual(catalog.getModel(rotate, "second"), token);
           },
         );
       },

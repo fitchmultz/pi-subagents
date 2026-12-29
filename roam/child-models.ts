@@ -32,12 +32,7 @@ import {
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import * as workerProviders from "@earendil-works/pi-roam/v1/worker/providers";
-import {
-  activeCheckpoint,
-  type Group,
-  modelRef,
-  parseModelReference,
-} from "../src/durable/state.ts";
+import { type Group, modelRef, parseModelReference } from "../src/durable/state.ts";
 import type { ModelCatalog, ModelReference, ResolvedModel } from "../src/durable/types.ts";
 import { errorMessage, isRecord } from "../src/shared/unknown.ts";
 import { isConversationKey } from "./checkpoint-entry.ts";
@@ -248,11 +243,9 @@ async function loadModel(
 }
 
 function resumesOnStartup(group: Readonly<Group>, runId: number): boolean {
-  const run = group.runs[runId];
-  return (
-    run?.status === "pending" ||
-    (run?.status === "running" && activeCheckpoint(group, run) === undefined)
-  );
+  const status = group.runs[runId]?.status;
+  // A committed decision can wake a checkpointed run as soon as the worker resumes.
+  return status === "pending" || status === "running";
 }
 
 async function missingModels(
