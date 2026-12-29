@@ -4391,6 +4391,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `/tmp/evil/sleep 1 && node /skills/watch-pr.mjs ${url}`,
         `node /skills/watch-pr.mjs ${url} | /tmp/evil/tee /tmp/watch.log`,
         `PATH=/tmp/evil sleep 1 && node /skills/watch-pr.mjs ${url}`,
+        `sleep 1 && PATH=/tmp/evil watch-pr ${url} | tee /tmp/watch.log`,
+        `PATH=/tmp/evil watch-pr ${url}`,
         `node /skills/watch-pr.mjs ${url} | PATH=/tmp/evil tee /tmp/watch.log`,
         `GH_CONFIG_DIR="$(id)" node /skills/watch-pr.mjs ${url}`,
         `GH_CONFIG_DIR="\${FOO:=bar}" node /skills/watch-pr.mjs ${url}`,

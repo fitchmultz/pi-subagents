@@ -600,6 +600,7 @@ export interface SimpleSegment {
   readonly tokens: readonly string[];
   readonly tokenQuoted?: readonly boolean[];
   readonly hasEnvAssignment?: boolean;
+  readonly envNames?: readonly string[];
   readonly separator: SimpleSeparator | undefined;
 }
 
@@ -755,10 +756,15 @@ function finalizeSimpleSegment(
       readonly tokens: readonly string[];
       readonly tokenQuoted: readonly boolean[];
       readonly hasEnvAssignment: boolean;
+      readonly envNames: readonly string[];
     }
   | undefined {
   let start = 0;
+  const envNames: string[] = [];
   while (start < tokens.length && tokens[start]?.envAssignment === true) {
+    const raw = tokens[start]?.value ?? "";
+    const eq = raw.indexOf("=");
+    envNames.push(eq > 0 && raw[eq - 1] !== "+" ? raw.slice(0, eq) : "");
     start += 1;
   }
   if (start > 0) {
@@ -770,6 +776,7 @@ function finalizeSimpleSegment(
         tokens: rest.map((token) => token.value),
         tokenQuoted: rest.map((token) => token.quoted),
         hasEnvAssignment: start > 0,
+        envNames,
       }
     : undefined;
 }
@@ -832,6 +839,7 @@ function readSimpleSegment(
       readonly tokens: readonly string[];
       readonly tokenQuoted: readonly boolean[];
       readonly hasEnvAssignment: boolean;
+      readonly envNames: readonly string[];
       readonly separator: SimpleSeparator | undefined;
       readonly next: number;
       readonly expectNext: boolean;
@@ -877,6 +885,7 @@ export function parseSimpleSegments(command: string): SimpleSegmentsParse | unde
       tokens: segment.tokens,
       tokenQuoted: segment.tokenQuoted,
       hasEnvAssignment: segment.hasEnvAssignment,
+      envNames: segment.envNames,
       separator: segment.separator,
     });
     expectNext = segment.expectNext;

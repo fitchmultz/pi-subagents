@@ -29,8 +29,20 @@ const PARENT_SESSION_ID = /_([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl$/u
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
 // Allow leading env assignments only for safe read-only config vars with plain chars or
 // simple `$VAR` / `${VAR}` reads (no `+=`, `:=`, command substitution, or arbitrary vars).
-const SAFE_WATCHER_ENV_NAME =
-  "(?:GH_CONFIG_DIR|GH_HOST|WATCH_PR_CONFIG|NO_COLOR|CI|TZ|LC_ALL|LANG)";
+const SAFE_WATCHER_ENV_NAMES = [
+  "GH_CONFIG_DIR",
+  "GH_HOST",
+  "WATCH_PR_CONFIG",
+  "NO_COLOR",
+  "CI",
+  "TZ",
+  "LC_ALL",
+  "LANG",
+] as const;
+const SAFE_WATCHER_ENV_NAME = `(?:${SAFE_WATCHER_ENV_NAMES.join("|")})`;
+// `watch-pr.mjs` / `watch-run.mjs` strip ambient GH_TOKEN, so a literal non-expanding
+// `GH_TOKEN=...` on the launcher itself stays accepted without allowing `$SECRET` expansion.
+const ALLOWED_LITERAL_LAUNCHER_ENV = new Set<string>([...SAFE_WATCHER_ENV_NAMES, "GH_TOKEN"]);
 const SAFE_WATCHER_ENV_VALUE =
   "(?:\"(?:[A-Za-z0-9_./:@%+=,*?-]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})*\"|'[^'\\n\\r\\0]*'|(?:[A-Za-z0-9_./:@%+=,*?-]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})+)";
 const SAFE_ENV_PREFIX = new RegExp(
@@ -65,11 +77,22 @@ function splitWatcherTail(command: string) {
   return { segments: segments.slice(0, end), hasTee: end < segments.length };
 }
 
+function hasDisallowedLauncherEnv(segment: {
+  readonly hasEnvAssignment?: boolean;
+  readonly envNames?: readonly string[];
+}): boolean {
+  if (segment.hasEnvAssignment !== true) {
+    return false;
+  }
+  return segment.envNames?.some((name) => !ALLOWED_LITERAL_LAUNCHER_ENV.has(name)) ?? true;
+}
+
 function parseWatcherCommand(command: string, depth = 0): { matched: boolean; hasTee: boolean } {
   const { segments, hasTee } = splitWatcherTail(command);
   const target = segments.at(-1);
   if (
     !target ||
+    hasDisallowedLauncherEnv(target) ||
     segments
       .slice(0, -1)
       .some(
