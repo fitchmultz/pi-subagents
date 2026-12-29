@@ -4576,6 +4576,7 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
   await h.runs("continue", 1, { prompt: "withdraw" });
   h.failures.taskId = numberValue(run.reporterId);
   h.failures.result = "closed";
+  h.advanceClock(75);
   const api = h.api(7, 1);
   const control = h.extension.tools.find((tool) => tool.name === "agent_runs");
   assert.ok(control);
@@ -4594,8 +4595,10 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
     /closed/,
   );
   delete h.failures.result;
+  h.advanceClock(250);
   const inspected = await h.runs("inspect", 1);
   assert.equal(inspected.status, "failed");
+  assert.equal(inspected.elapsedMs, 75);
   assert.match(text(inspected.reason), /closed/);
   assert.equal(inspected.checkpoint, undefined);
   assert.deepEqual(h.aborted, [child]);
@@ -4605,6 +4608,15 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
   const dispatch = await h.step(numberValue(successor.reporterId));
   assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep");
   assert.equal(dispatch.status, "sleeping", "the withdrawn prompt was not handed off");
+  // A saved failure without a recorded end must not age like an active run.
+  const group = h.doc(
+    { definition: { kind: "fitchmultz.subagents.group", initial: () => ({}) } },
+    1,
+  );
+  const saved = record(record(group.runs)["1"]);
+  assert.equal(saved.endedAt, 1075);
+  delete saved.endedAt;
+  assert.equal((await h.runs("inspect", 1)).elapsedMs, undefined);
 });
 
 nodeTest(

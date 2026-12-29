@@ -220,10 +220,13 @@ function snapshot(
   { label: _label, startedAt, endedAt, ...run }: Run,
   now: number,
 ): Omit<Run, "label" | "startedAt" | "endedAt"> & { elapsedMs?: number } {
+  const end = endedAt ?? (active(run) ? now : undefined);
   return {
     ...run,
     ...(run.checkpoint === undefined ? {} : { checkpoint: { ...run.checkpoint } }),
-    ...(startedAt === undefined ? {} : { elapsedMs: Math.max(0, (endedAt ?? now) - startedAt) }),
+    ...(startedAt === undefined || end === undefined
+      ? {}
+      : { elapsedMs: Math.max(0, end - startedAt) }),
   };
 }
 export function identity(run: Run): { conversation: string; label?: string } {
