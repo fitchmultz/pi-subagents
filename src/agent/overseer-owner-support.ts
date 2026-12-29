@@ -112,6 +112,37 @@ function isBetterSupport(nextLens: readonly number[], bestLens: readonly number[
   return false;
 }
 
+function attachEarlierPrompts(
+  turns: readonly OwnerTurn[],
+  lines: string[],
+  prompts: readonly { readonly index: number; readonly text: string }[],
+  initialSpare: number,
+): void {
+  const promptTextByIndex = new Map(prompts.map((prompt) => [prompt.index, prompt.text]));
+  let spare = initialSpare;
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index];
+    const earlier = turn?.earlierAssistant;
+    if (turn === undefined || earlier === undefined) {
+      continue;
+    }
+    const baseTurn = turn.text + (turn.rolledOver ? ROLLOVER : "");
+    if (turn.assistant === undefined) {
+      const needed = SUPPORT_OVERHEAD + earlier.length;
+      if (needed <= spare) {
+        spare -= needed;
+        lines[index] = `${ASSISTANT_LABEL}${earlier}\n\n${baseTurn}`;
+      }
+      continue;
+    }
+    const fitted = promptTextByIndex.get(index);
+    if (fitted === turn.assistant && earlier.length + 2 <= spare) {
+      spare -= earlier.length + 2;
+      lines[index] = `${ASSISTANT_LABEL}${earlier}\n\n${fitted}\n\n${baseTurn}`;
+    }
+  }
+}
+
 function formatOwnerTurns(turns: readonly OwnerTurn[], omission: string, available: number) {
   const lines = turns.map((turn) => turn.text + (turn.rolledOver ? ROLLOVER : ""));
   const { prompts, quotes } = fitSupportingContext(turns, available);
@@ -125,17 +156,7 @@ function formatOwnerTurns(turns: readonly OwnerTurn[], omission: string, availab
   }
   // Attach preserved unanswered prompts only when surplus budget remains so they
   // never crowd out owner turns, quotes, or the newest assistant message.
-  const byNewest = [...prompts].sort((a, b) => b.index - a.index);
-  for (const { index, text } of byNewest) {
-    const turn = turns[index];
-    const earlier = turn?.earlierAssistant;
-    if (earlier === undefined || turn?.assistant !== text || earlier.length + 2 > spare) {
-      continue;
-    }
-    spare -= earlier.length + 2;
-    lines[index] =
-      `${ASSISTANT_LABEL}${earlier}\n\n${text}\n\n${turn.text + (turn.rolledOver ? ROLLOVER : "")}`;
-  }
+  attachEarlierPrompts(turns, lines, prompts, spare);
   const plain = omission + lines.join("\n\n");
   if (quotes.size === 0) {
     return { ownerConversation: plain };

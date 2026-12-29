@@ -243,6 +243,19 @@ function formatEarlierContext(ask: string, updates: readonly string[]): string {
   return `${evidenceExcerpt(ask, askBudget)}\n\n${evidenceExcerpt(joined, updateBudget)}`;
 }
 
+function quotesPendingAsk(quote: string, ask: string): boolean {
+  const normQuote = quote.replace(/\s+/gu, " ").trim();
+  const normAsk = ask.replace(/\s+/gu, " ").trim();
+  if (normQuote.length === 0 || normAsk.length === 0) {
+    return false;
+  }
+  return (
+    normQuote === normAsk ||
+    (normQuote.length >= 6 && normAsk.includes(normQuote)) ||
+    (normAsk.length >= 6 && normQuote.includes(normAsk))
+  );
+}
+
 class OwnerTimelineBuilder {
   private readonly turns: OwnerTurn[] = [];
   private length = 0;
@@ -281,7 +294,12 @@ class OwnerTimelineBuilder {
     const { turns, length, omitted } = this;
     return {
       ...fitOwnerTurns(turns, length, omitted, MAX_OWNER_CHARS),
-      ...(turns.some((turn) => turn.assistant !== undefined || turn.quote !== undefined)
+      ...(turns.some(
+        (turn) =>
+          turn.assistant !== undefined ||
+          turn.earlierAssistant !== undefined ||
+          turn.quote !== undefined,
+      )
         ? {
             fitConversation: (budget: number) =>
               fitOwnerTurns(turns, length, omitted, budget).ownerConversation,
@@ -388,8 +406,8 @@ class OwnerTimelineBuilder {
     }
     if (assistant === undefined) {
       return {
-        prompt: formatEarlierContext(ask, after),
-        earlierAssistant: undefined,
+        prompt: undefined,
+        earlierAssistant: formatEarlierContext(ask, after),
       };
     }
     const trailing = after.at(-1) === assistant ? after.slice(0, -1) : after;
@@ -438,6 +456,14 @@ class OwnerTimelineBuilder {
         const text = part.reply.trim();
         if (text === "") {
           continue;
+        }
+        if (
+          part.quote !== null &&
+          this.pendingAsk !== undefined &&
+          quotesPendingAsk(part.quote, this.pendingAsk)
+        ) {
+          this.pendingAsk = undefined;
+          this.pendingAfterAsk = [];
         }
         const quote =
           part.quote === null

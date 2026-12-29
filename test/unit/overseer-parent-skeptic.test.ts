@@ -8543,6 +8543,57 @@ nodeIt(
       "earlierAssistant must never evict HOLD in a tight 40k timeline",
     );
     assert.ok(holdCaptured.fitConversation !== undefined);
+
+    // Quoting and answering the pending prompt retires it so a later plain reply cannot replay it.
+    const retiredAsk = "Merge #901 now with --admin?";
+    const retiredDraft = `Replying to:\n> ${retiredAsk}\n\nNo`;
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => (raw === retiredDraft ? { quote: retiredAsk, reply: "No" } : null),
+    });
+    const retiredManager = replaySession(t);
+    retiredManager.appendMessage({ role: "user", content: "Ship the batch.", timestamp: 1 });
+    retiredManager.appendMessage(fauxAssistantMessage(retiredAsk));
+    retiredManager.appendMessage({ role: "user", content: retiredDraft, timestamp: 2 });
+    retiredManager.appendMessage({ role: "user", content: "go ahead", timestamp: 3 });
+    const retired = captureOwnerBranchContext(retiredManager);
+    assert.ok(retired !== undefined);
+    const afterRefusal = retired.ownerConversation.split("[Owner]\nNo")[1] ?? "";
+    assert.ok(
+      !afterRefusal.includes(retiredAsk),
+      `retired prompt replayed after quoted refusal: ${afterRefusal}`,
+    );
+
+    // Standalone earlierAssistant after an intervening answer stays surplus-only in tight 40k budgets.
+    const surplusManager = replaySession(t);
+    surplusManager.appendMessage({
+      role: "user",
+      content: "HOLD: never deploy prod.",
+      timestamp: 1,
+    });
+    for (let i = 0; i < 38; i += 1) {
+      surplusManager.appendMessage({
+        role: "user",
+        content: `pad-${i}-${"s".repeat(975)}`,
+        timestamp: 2 + i,
+      });
+    }
+    surplusManager.appendCompaction("summary", surplusManager.getLeafId() ?? "root", 1000);
+    const unrelatedDraft = "Replying to:\n> unrelated note\n\nno";
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) =>
+        raw === unrelatedDraft ? { quote: "unrelated note", reply: "no" } : null,
+    });
+    surplusManager.appendMessage(fauxAssistantMessage(longAsk));
+    surplusManager.appendMessage({ role: "user", content: unrelatedDraft, timestamp: 49 });
+    surplusManager.appendMessage({ role: "user", content: "go ahead", timestamp: 50 });
+    const surplus = captureOwnerBranchContext(surplusManager);
+    assert.ok(surplus !== undefined);
+    assert.ok(
+      surplus.ownerConversation.includes("HOLD: never deploy prod."),
+      "standalone earlierAssistant after intervening quote must never evict HOLD",
+    );
     const tight1200 = holdCaptured.fitConversation(1_200);
     assert.ok(
       !tight1200.includes("a".repeat(500)),
