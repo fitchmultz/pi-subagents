@@ -58,17 +58,16 @@ nodeDescribe("loadSDK", () => {
     );
     const probe = `
 import assert from "node:assert/strict";
-import { loadSDK, selectWorkerSDK } from "./src/agent/host.ts";
-import { captureOwnerBranchContext } from "./src/agent/overseer-owner-context.ts";
+import { loadSDK, parseOwnerInputs, selectWorkerSDK } from "./src/agent/host.ts";
 const [full, headless] = process.argv.slice(1);
 assert.equal((await selectWorkerSDK(headless).load()).source, "headless");
-const owner = { getBranch: () => [{type:"message", message:{role:"user",content:"native draft"}}] };
-assert.deepEqual(captureOwnerBranchContext(owner).ownerTexts, ["Owner answer"]);
+const requests = () => Array.from(parseOwnerInputs("native draft"), ({ request }) => request);
+assert.deepEqual(requests(), [""]);
 assert.equal((await loadSDK(headless)).source, "bundled-sdk");
 delete process.env.PI_PACKAGE_DIR;
 assert.equal((await loadSDK(headless)).source, "bundled-sdk", "workers never prime the viewer cache");
 assert.equal((await selectWorkerSDK(full).load()).source, "bundled-sdk");
-assert.deepEqual(captureOwnerBranchContext(owner).ownerTexts, ["native draft"]);
+assert.deepEqual(requests(), ["native draft"]);
 `;
     const result = spawnSync(
       process.execPath,
@@ -757,9 +756,7 @@ try {
     assert.ok(registered !== undefined);
     for (const type of [
       "agent-completion",
-      "agent-escalation",
       "agent-watchdog",
-      "overseer-note",
       "subagent-notify",
       "intercom_message",
       "subagent-human-message",

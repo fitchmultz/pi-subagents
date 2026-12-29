@@ -13,6 +13,7 @@ import {
   type CellCheckResult,
   type CellId,
   type CellReport,
+  type DynamicFn,
   importDynamicModule,
   pollUntil,
   resolvePackageDir,
@@ -24,10 +25,6 @@ import {
 } from "./common.ts";
 import { checkIntercomWords } from "./roam-card-checks.ts";
 import { checkRoamAdapters } from "./roam-adapter-checks.ts";
-import {
-  type RoamOverseerHost,
-  runRoamOverseerCheckpointRestartCheck,
-} from "./roam-overseer-check.ts";
 import { checkRoamSettingsStore } from "./roam-settings-check.ts";
 import {
   allConversationEntries,
@@ -47,7 +44,15 @@ const SETTINGS_TOOLS = [
   "fitchmultz__subagents__tools__switch",
 ] as const;
 
-interface RoamHost extends RoamOverseerHost {
+export interface RoamHost {
+  readonly backgroundContext: unknown;
+  readonly testServer: DynamicFn;
+  readonly testHarness: DynamicFn;
+  readonly builtInPlugin: DynamicFn;
+  readonly testModelProvider: string;
+  readonly fauxAssistantMessage: DynamicFn;
+  readonly fauxText: DynamicFn;
+  readonly fauxToolCall: DynamicFn;
   readonly rootConversationKey: string;
 }
 
@@ -975,11 +980,6 @@ async function main(): Promise<void> {
       roamPluginDir: targetRoot,
       orderLabel: "fitchmultz.subagents first",
       pluginFirst: true,
-      checks,
-    });
-    await runRoamOverseerCheckpointRestartCheck({
-      host: loaded.host,
-      roamPluginDir: targetRoot,
       checks,
     });
     const { host } = loaded;

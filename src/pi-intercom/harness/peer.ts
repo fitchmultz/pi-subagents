@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
-import { readGlobalOverseerEnabled, resolveAgentDir } from "../../agent/overseer.ts";
+import { resolveAgentDir } from "../agent-dir.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import type { WakeResult } from "../../shared/parking.ts";
 import { IntercomClient } from "../broker/client.ts";
@@ -95,7 +95,6 @@ export class ExternalPeer {
   private readonly label: string;
   private readonly adapter: ExternalPeerAdapter;
   private readonly agentBaseDir: string;
-  private readonly initialGlobalOverseer: boolean | null;
   private readonly config: IntercomConfig;
   private readonly devices: RemoteDevices;
   private readonly inboundQueue = new InboundQueue();
@@ -145,7 +144,6 @@ export class ExternalPeer {
     this.status = initial.initialStatus ?? "idle";
     this.devices = new RemoteDevices(config, false);
     const agentDir = resolveAgentDir();
-    this.initialGlobalOverseer = readGlobalOverseerEnabled(agentDir) ?? null;
     this.agentBaseDir = join(agentDir, "sessions", "agent-runs", this.peerId);
   }
 
@@ -158,7 +156,6 @@ export class ExternalPeer {
         const owner = new Owner({
           harness: this.harness,
           sessionId: this.sessionId,
-          initialGlobalOverseer: this.initialGlobalOverseer,
           owner: this.peerId,
           cwd: () => this.cwd,
           deliverNotice: (notice, callbacks) => this.deliverAgentNotice(notice, callbacks),

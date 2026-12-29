@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Launch, OverseerLaunch } from "./contracts.ts";
+import type { Launch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 import { loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import {
@@ -20,7 +20,6 @@ import { generation, parkedFile } from "./generation.ts";
 import { pendingActorReset } from "./run-state.ts";
 import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
-import { captureOwnerContext } from "./overseer.ts";
 import { conversation, runDirectory, write } from "./storage.ts";
 import { recordAt } from "../shared/unknown.ts";
 
@@ -34,38 +33,6 @@ export interface LaunchContext extends ModelContext {
 }
 
 type ModelRegistryView = LaunchContext["modelRegistry"];
-
-function ownerSnapshot(
-  overseer: OverseerLaunch | null | undefined,
-  manager: LaunchContext["sessionManager"] | undefined,
-  standingRules: string | undefined,
-  capture?: () => string | undefined,
-): Pick<Launch, "ownerContext" | "standingRules"> {
-  if (overseer?.enabled !== true) {
-    return {};
-  }
-  const read = capture ?? (() => manager && captureOwnerContext(manager));
-  const ownerContext = read();
-  return {
-    ...(ownerContext !== undefined ? { ownerContext } : {}),
-    ...(standingRules !== undefined ? { standingRules } : {}),
-  };
-}
-
-/** Refresh the branch snapshot on a copy; headless callers only have the saved intent. */
-export function continuationLaunch(
-  launch: Launch,
-  overseer: OverseerLaunch | null | undefined,
-  manager: LaunchContext["sessionManager"] | undefined,
-  standingRules?: string,
-): Launch {
-  const active = overseer === undefined ? launch.overseer : overseer;
-  if (active?.enabled === true && manager === undefined) {
-    return launch;
-  }
-  const { ownerContext: _ownerContext, standingRules: _standingRules, ...rest } = launch;
-  return { ...rest, ...ownerSnapshot(active, manager, standingRules) };
-}
 
 export function resolveTargetTrust(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
@@ -115,13 +82,11 @@ function optionalLaunchFields(options: {
   name?: string | undefined;
   readOnly?: boolean | undefined;
   persistent?: boolean | undefined;
-  overseer?: OverseerLaunch | undefined;
 }) {
   return {
     ...(options.name !== undefined ? { name: options.name } : {}),
     ...(options.readOnly === true ? { readOnly: true } : {}),
     ...(options.persistent === true ? { persistent: true } : {}),
-    ...(options.overseer !== undefined ? { overseer: options.overseer } : {}),
   };
 }
 
@@ -232,7 +197,7 @@ async function selectLaunchModel(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   target: Pick<Launch, "sdk" | "cwd" | "entry" | "trusted" | "agentDir" | "owner">,
 ) {
-  const { input, context, defaultModel, defaultThinking, thinking, modelThinkingLevel } = options;
+  const { input, context, thinking, modelThinkingLevel } = options;
   if (sameDirectory(target.cwd, context.cwd) && target.trusted === context.isProjectTrusted()) {
     let settings: ReturnType<typeof sdk.SettingsManager.create> | undefined;
     const lookup =
@@ -246,8 +211,6 @@ async function selectLaunchModel(
     return selectedModel(
       {
         input,
-        defaultModel,
-        defaultThinking,
         thinking: nativeModelThinking(context.model, thinking, lookup),
       },
       context,
@@ -263,8 +226,6 @@ async function selectLaunchModel(
       ...(context.model
         ? { parent: { provider: context.model.provider, id: context.model.id } }
         : {}),
-      ...(defaultModel === undefined ? {} : { defaultModel }),
-      ...(defaultThinking === undefined ? {} : { defaultThinking }),
     },
     options.signal,
   );
@@ -282,11 +243,6 @@ interface PrepareLaunchOptions {
     | ((provider: string, modelId: string) => ThinkingLevel | undefined)
     | undefined;
   executionCwd: string;
-  defaultModel?: string | undefined;
-  defaultThinking?: ThinkingLevel | undefined;
-  overseer?: OverseerLaunch | undefined;
-  captureOwner?: () => string | undefined;
-  standingRules?: string | undefined;
   onDiagnostic?: ((message: string) => void) | undefined;
 }
 
@@ -370,17 +326,10 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
     provider: selection.model.provider,
     model: selection.model.id,
     thinking: selection.thinking,
-    ...ownerSnapshot(
-      options.overseer,
-      context.sessionManager,
-      options.standingRules,
-      options.captureOwner,
-    ),
     ...optionalLaunchFields({
       name: input.name,
       readOnly: input.readOnly,
       persistent: input.persistent,
-      overseer: options.overseer,
     }),
     createdAt: Date.now(),
   };
@@ -394,11 +343,10 @@ export async function prepareHeadlessLaunch(options: {
   base: string;
   owner: string;
   agentDir: string;
-  globalOverseerEnabled?: boolean | null | undefined;
   executionCwd: string;
   onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
-  const { input, base, owner, agentDir, globalOverseerEnabled } = options;
+  const { input, base, owner, agentDir } = options;
   options.signal?.throwIfAborted();
   validateDelegateInput(input);
   if (input.context === "fork") {
@@ -416,8 +364,6 @@ export async function prepareHeadlessLaunch(options: {
     {
       kind: "headless",
       input: modelInput(input),
-      base,
-      ...(globalOverseerEnabled === undefined ? {} : { globalOverseerEnabled }),
     },
     options.signal,
   );
@@ -452,7 +398,6 @@ export async function prepareHeadlessLaunch(options: {
       name: input.name,
       readOnly: input.readOnly,
       persistent: input.persistent,
-      overseer: selection.overseer,
     }),
     createdAt: Date.now(),
   };

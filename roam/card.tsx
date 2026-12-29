@@ -1,29 +1,12 @@
 import { githubTags } from "@earendil-works/elanor-markdown/core";
 import { imageLinks, Markdown } from "@earendil-works/elanor-markdown/react";
-import {
-  Button,
-  FileCard,
-  Heading,
-  IconButton,
-  Message,
-  TextArea,
-  Tooltip,
-} from "@earendil-works/elanor-react";
-import {
-  checkValue,
-  type Context,
-  reportError,
-  type SessionId,
-  type Translator,
-} from "@earendil-works/pi-roam/v1";
+import { FileCard, Heading, IconButton, Message, Tooltip } from "@earendil-works/elanor-react";
+import { checkValue, type SessionId, type Translator } from "@earendil-works/pi-roam/v1";
 import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import {
   ChevronRightIcon,
-  ErrorLine,
   OpenInFullIcon,
   SmartToyIcon,
-  useAction,
-  useHeld,
   useLinkHref,
   useMessages,
   useRegistry,
@@ -40,9 +23,9 @@ import {
   type ToolCall,
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useCallback, useId, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { useCallback, type ReactElement, type ReactNode } from "react";
 import { description, failed, failure, presentation, refusalReason, words } from "./card-words.ts";
-import { Checkpoint, CheckpointActions, Report } from "./checkpoint-entry.ts";
+import { Report } from "./report-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
 
@@ -350,7 +333,7 @@ export const delegateCard: ToolCard & { readonly itemAllStatuses: true } = {
   item: DelegationCard,
 };
 
-type Tone = "neutral" | "positive" | "negative" | "warning";
+type Tone = "neutral" | "positive" | "negative";
 function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
     <span className={styles.badge} data-tone={tone}>
@@ -409,275 +392,6 @@ function Facts({ rows, code = false }: { rows: readonly DetailFact[]; code?: boo
         </div>
       ))}
     </dl>
-  );
-}
-
-function Findings({ label, findings }: { label: string; findings: Checkpoint["findings"] }) {
-  if (findings === undefined || findings.length === 0) {
-    return null;
-  }
-  return (
-    <div>
-      <div className={styles.evidenceLabel}>{label}</div>
-      <ul className={styles.evidenceList}>
-        {findings.map(({ file, kind, why, excerpt }, index) => (
-          <li key={`${index}:${file}:${kind}`}>
-            <code>{file}</code>
-            <div>{why}</div>
-            {excerpt === "" ? null : <pre className={styles.evidenceCode}>{excerpt}</pre>}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-function DiffEvidence({
-  label,
-  command,
-  excerpt,
-}: {
-  label: string;
-  command: Checkpoint["diffCommand"];
-  excerpt: Checkpoint["diffExcerpt"];
-}) {
-  if (!hasText(command) && !hasText(excerpt)) {
-    return null;
-  }
-  return (
-    <div>
-      <div className={styles.evidenceLabel}>{label}</div>
-      {hasText(command) ? (
-        <div>
-          <code>{command}</code>
-        </div>
-      ) : null}
-      {hasText(excerpt) ? <pre className={styles.evidenceCode}>{excerpt}</pre> : null}
-    </div>
-  );
-}
-
-function ReviewDetails({ data }: { data: Checkpoint }) {
-  const { t } = useMessages(messages);
-  const {
-    changedFiles,
-    findings,
-    diffCommand,
-    diffExcerpt,
-    runId,
-    checkpointId,
-    toolErrorTurns,
-    judgeUnavailable,
-    overseerNotes,
-  } = data;
-  const facts: DetailFact[] = [
-    [t("reviewer"), data.model],
-    [t("childModel"), data.childModel],
-    [t("runId"), runId],
-    [t("checkpointId"), checkpointId],
-    [t("toolErrorTurns"), toolErrorTurns],
-    [t("judgeUnavailable"), judgeUnavailable],
-  ];
-  const notes = [...new Set(overseerNotes)];
-  if (
-    !facts.some(([, value]) => value !== undefined && value !== "") &&
-    ![changedFiles, findings, notes, diffCommand, diffExcerpt].some(
-      (value) => (value?.length ?? 0) > 0,
-    )
-  ) {
-    return null;
-  }
-  return (
-    <Details label={t("reviewDetails")}>
-      <Facts rows={facts} />
-      <ChangedFiles label={t("changedFiles")} files={changedFiles} />
-      <Findings label={t("findings")} findings={findings} />
-      <DiffEvidence label={t("diff")} command={diffCommand} excerpt={diffExcerpt} />
-      {notes.length === 0 ? null : (
-        <div>
-          <div className={styles.evidenceLabel}>{t("overseerNotes")}</div>
-          <ul className={styles.evidenceList}>
-            {notes.map((note) => (
-              <li key={note}>{note}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </Details>
-  );
-}
-
-export function CheckpointEntryView({
-  entry,
-  session,
-  conversation,
-  committed,
-}: EntryRendererProps<Checkpoint>): ReactElement | null {
-  const { t } = useMessages(messages);
-  if (checkValue(Checkpoint, entry.data) !== undefined) {
-    return null;
-  }
-  const { label, reason, runId, checkpointId } = entry.data;
-  return (
-    <div className={styles.checkpoint} data-subagent-entry="checkpoint">
-      <header className={styles.header}>
-        <Badge tone="warning">{t("overseer")}</Badge>
-        <strong className={styles.name}>{label}</strong>
-      </header>
-      <div className={styles.copy}>{reason}</div>
-      {committed === undefined || runId === undefined || checkpointId === undefined ? null : (
-        <CheckpointControls
-          session={session}
-          conversation={conversation}
-          runId={runId}
-          checkpointId={checkpointId}
-        />
-      )}
-      <ReviewDetails data={entry.data} />
-    </div>
-  );
-}
-
-const ACTIVE_CHECKPOINTS = ["active"] as const;
-function CheckpointControls({
-  session,
-  conversation,
-  runId,
-  checkpointId,
-}: {
-  session: SessionId;
-  conversation: ConversationKey;
-  runId: number;
-  checkpointId: number;
-}) {
-  const { t } = useMessages(messages);
-  const hold = useHeld(CheckpointActions, { session, conversation }, ACTIVE_CHECKPOINTS);
-  const held = hold.kind === "ready" ? hold.held : undefined;
-  const reviewing = useAction(held);
-  const stopping = useAction(held);
-  const [steering, setSteering] = useState(false);
-  const [prompt, setPrompt] = useState("");
-  const [sent, setSent] = useState(false);
-  const [error, setError] = useState<string | undefined>(undefined);
-  const form = useId();
-  const focusSteer = useRef<(() => void) | undefined>(undefined);
-  if (
-    held === undefined ||
-    !held.data.active.some((row) => row.runId === runId && row.checkpointId === checkpointId) ||
-    (held.can.send === undefined && held.can.stop === undefined)
-  ) {
-    return null;
-  }
-  const { send: review, stop } = held.can;
-  const ids = { runId, checkpointId };
-  const reviewingPending = reviewing.pending || sent;
-  const stoppingPending = stopping.pending || sent;
-  function send(action: typeof reviewing, request: (context: Context) => Promise<null>) {
-    setError(undefined);
-    action
-      .run(request)
-      .then((result) => {
-        if (result.kind === "done") {
-          setSent(true);
-          setError(undefined);
-        } else if (result.kind === "failed") {
-          setError(result.error);
-        }
-      })
-      .catch((problem: unknown) =>
-        reportError("Cannot apply a Pi Subagents checkpoint action", problem),
-      );
-  }
-  return (
-    <div className={styles.controls}>
-      <div className={styles.buttons}>
-        {review === undefined ? null : (
-          <>
-            <Button
-              type="button"
-              hierarchy="primary"
-              semantic="positive"
-              density="compact"
-              pending={reviewingPending}
-              onClick={() => send(reviewing, (ctx) => review.review(ids, ctx))}
-            >
-              {t("approveCheckpoint")}
-            </Button>
-            <Button
-              ref={(button) => {
-                focusSteer.current = button === null ? undefined : () => button.focus();
-              }}
-              type="button"
-              hierarchy="secondary"
-              density="compact"
-              aria-expanded={steering}
-              aria-controls={steering ? form : undefined}
-              pending={reviewingPending}
-              onClick={() => setSteering(!steering)}
-            >
-              {t("steerCheckpoint")}
-            </Button>
-          </>
-        )}
-        {stop === undefined ? null : (
-          <Button
-            type="button"
-            hierarchy="tertiary"
-            semantic="negative"
-            density="compact"
-            pending={stoppingPending}
-            onClick={() => send(stopping, (ctx) => stop.stopRun(ids, ctx))}
-          >
-            {t("stopCheckpoint")}
-          </Button>
-        )}
-      </div>
-      {steering && review !== undefined ? (
-        <form
-          id={form}
-          className={styles.steer}
-          onSubmit={(event) => {
-            event.preventDefault();
-            const instruction = prompt.trim();
-            if (!reviewingPending && instruction !== "") {
-              send(reviewing, (ctx) => review.review({ ...ids, prompt: instruction }, ctx));
-            }
-          }}
-        >
-          <TextArea
-            aria-label={t("steerInstructions")}
-            placeholder={t("steerInstructions")}
-            value={prompt}
-            onValueChange={setPrompt}
-            rows={3}
-            autoFocus
-          />
-          <div className={styles.buttons}>
-            <Button
-              type="submit"
-              hierarchy="primary"
-              density="compact"
-              pending={reviewingPending}
-              disabled={prompt.trim() === ""}
-            >
-              {t("sendSteer")}
-            </Button>
-            <Button
-              type="button"
-              hierarchy="tertiary"
-              density="compact"
-              onClick={() => {
-                setSteering(false);
-                focusSteer.current?.();
-              }}
-            >
-              {t("cancelSteer")}
-            </Button>
-          </div>
-        </form>
-      ) : null}
-      {sent || error === undefined ? null : <ErrorLine text={error} />}
-    </div>
   );
 }
 

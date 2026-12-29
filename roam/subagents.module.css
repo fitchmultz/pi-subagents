@@ -98,8 +98,7 @@
   }
 }
 
-.reportEntry,
-.checkpoint {
+.reportEntry {
   display: grid;
   gap: var(--semantic-dimension-space-gap-small);
   box-sizing: border-box;
@@ -110,11 +109,6 @@
   border: 1px solid var(--semantic-color-border-secondary);
   border-radius: var(--semantic-dimension-radius-small);
   overflow-wrap: anywhere;
-}
-
-.checkpoint {
-  border-inline-start: 3px solid var(--semantic-color-border-warning);
-  background: var(--semantic-color-background-fill-secondary-warning);
 }
 
 .header {
@@ -150,10 +144,6 @@
 .failureNotice {
   background: var(--semantic-color-background-fill-secondary-negative);
   color: var(--semantic-color-text-negative);
-}
-
-.badge[data-tone="warning"] {
-  color: var(--semantic-color-text-warning);
 }
 
 .usage {
@@ -207,18 +197,6 @@
   color: var(--semantic-color-text-secondary);
   font: var(--semantic-typography-ui-tertiary);
   margin-block-start: var(--semantic-dimension-space-gap-small);
-}
-
-.controls,
-.steer {
-  display: grid;
-  gap: var(--semantic-dimension-space-gap-small);
-}
-
-.buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--semantic-dimension-space-gap-small);
 }
 
 .evidence {
@@ -292,14 +270,8 @@
   margin-block-start: var(--semantic-dimension-space-gap-small);
 }
 
-.evidence code,
-.evidenceCode {
+.evidence code {
   font: var(--semantic-typography-code-secondary);
-}
-
-.evidenceCode {
-  margin-block: 0;
-  white-space: pre-wrap;
 }
 
 .report {
@@ -330,7 +302,6 @@
 @media (pointer: coarse) {
   .open,
   .reportEntry button,
-  .checkpoint button,
   .evidenceTitle {
     min-block-size: 44px;
     min-inline-size: 44px;

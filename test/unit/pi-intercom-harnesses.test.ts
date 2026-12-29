@@ -636,21 +636,21 @@ nodeTest(
       applyCodexHookEvent(peer, { hookEventName, status }, { closePeer: () => undefined });
     const committed: string[] = [];
     event("PreModelRequest");
-    peer.queue.enqueue("note", "Overseer heads-up", { onDrain: () => committed.push("note") });
+    peer.queue.enqueue("note", "Child run completed", { onDrain: () => committed.push("note") });
     peer.queue.enqueue("work", "Work", { onDrain: () => committed.push("work") });
     event("Interrupt");
     assert.equal(peer.queue.length, 2);
     assert.deepEqual(deliveries, []);
     event("PreModelRequest");
     event("PostModelRequest", "failed");
-    assert.deepEqual(deliveries, ["Overseer heads-up\n\n---\n\nWork"]);
+    assert.deepEqual(deliveries, ["Child run completed\n\n---\n\nWork"]);
     assert.equal(peer.canRetireWhenIdle, false);
     assert.deepEqual(committed, []);
     result.resolve({ ok: false });
     await result.promise;
     assert.deepEqual(committed, []);
     const retry = event("UserPromptSubmit");
-    assert.equal(retry.batch?.text, "Overseer heads-up\n\n---\n\nWork");
+    assert.equal(retry.batch?.text, "Child run completed\n\n---\n\nWork");
     retry.batch.commit();
     assert.deepEqual(committed, ["note", "work"]);
     peer.queue.enqueue("late", "Closed before rollback");
@@ -740,7 +740,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
   assert.equal(claudePeer.currentStatus, "working");
 
   let noteCommitted = 0;
-  claudePeer.queue.enqueue("note", "Overseer heads-up", {
+  claudePeer.queue.enqueue("note", "Child run completed", {
     onDrain: () => {
       noteCommitted += 1;
     },
@@ -754,7 +754,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
   assert.equal(noteCommitted, 0);
   stopBlock.batch.commit();
   assert.equal(noteCommitted, 1);
-  assert.deepEqual(stopBlock.response, { decision: "block", reason: "Overseer heads-up" });
+  assert.deepEqual(stopBlock.response, { decision: "block", reason: "Child run completed" });
   assert.equal(claudePeer.currentStatus, "working");
 
   const stopIdle = applyClaudeHookEvent(
@@ -841,7 +841,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     },
   });
 
-  codexPeer.queue.enqueue("note", "Overseer heads-up");
+  codexPeer.queue.enqueue("note", "Child run completed");
   const codexStop = applyCodexHookEvent(
     codexPeer,
     parseCodexHookInput({ hook_event_name: "Stop", last_assistant_message: "Codex reply" }),
@@ -849,7 +849,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
   );
   assert.ok(codexStop.batch);
   codexStop.batch.commit();
-  assert.deepEqual(codexStop.response, { decision: "block", reason: "Overseer heads-up" });
+  assert.deepEqual(codexStop.response, { decision: "block", reason: "Child run completed" });
   assert.equal(codexPeer.queue.hasPending, false);
 
   // Failed PostModelRequest returns Codex to idle so subsequent messages can wake via codex queue.

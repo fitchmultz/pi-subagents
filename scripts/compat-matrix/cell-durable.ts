@@ -44,7 +44,6 @@ import {
   waitForHarnessQuiet,
 } from "./durable-helpers.ts";
 import {
-  checkCheckpointsReopenAndSleepWake,
   checkExternalTransportCrashReplaySafety,
   checkStopNoResurrectionAndIntercomWake,
 } from "./durable-recovery-checks.ts";
@@ -863,7 +862,6 @@ async function main(): Promise<void> {
     await checkCallIdCollisionAndNativeReplay(host, checks, keepTemp);
     await checkReadOnlyAndContinuationUpgrade(host, checks, keepTemp);
     await checkCrashBeforeReporterDispatch(host, checks, keepTemp);
-    await checkCheckpointsReopenAndSleepWake(host, checks, keepTemp);
     await checkStopNoResurrectionAndIntercomWake(host, checks, keepTemp);
     await checkExternalTransportCrashReplaySafety(host, checks, keepTemp);
 

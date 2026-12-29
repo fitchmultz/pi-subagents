@@ -12,7 +12,6 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
-  getCurrentSystemPrompt,
   getCurrentTools,
 } from "@earendil-works/pi-ai";
 import {
@@ -189,42 +188,25 @@ function writeSettledResult(base: string, launch: Launch): void {
   write(path.join(runDirectory(base, launch.id), "result.json"), result);
 }
 
-async function mainPrompt(t: TestContext, enabled: boolean) {
+nodeTest("delegate describes parallel launches, reuse, and automatic completion", async (t) => {
   const { session, faux, dispose } = await createNativeSessionFixture({
     cwd: process.cwd(),
     agentDir: getPiAgentDir(),
     configure: agents,
-    settings: { subagents: { overseer: { enabled, reviewer: "off" } } },
   });
   t.after(dispose);
   let description = "";
-  let prompt = "";
   faux.setResponses([
     ({ messages }) => {
       description =
         getCurrentTools(messages).find((tool) => tool.name === "delegate")?.description ?? "";
-      prompt = getCurrentSystemPrompt(messages);
       return fauxAssistantMessage("Done.");
     },
   ]);
   await session.prompt("Plan the work.");
-  assert.notEqual(prompt, "");
-  return { description, prompt };
-}
-
-nodeTest("Overseer guides mains on batching, reuse and independent checks", async (t) => {
-  const { description, prompt } = await mainPrompt(t, true);
   assert.match(description, /Spawn independent .* as parallel children in one batch/u);
   assert.match(description, /continue the same child via agent_runs to reuse its context/u);
   assert.match(description, /completion is notified automatically.*don’t poll/u);
-  assert.match(prompt, /Spawn independent assignments as parallel children in one batch\./u);
-  assert.match(
-    prompt,
-    /Continue the same child for follow-ups\. Prefer isolated worktrees for edits\./u,
-  );
-  const section = /<overseer>([\s\S]*?)<\/overseer>/u.exec(prompt)?.[1] ?? "";
-  assert.match(section, /delegate .*readOnly:\s*true/u);
-  assert.doesNotMatch((await mainPrompt(t, false)).prompt, /<overseer>/u);
 });
 
 nodeTest("first-turn agent tools join managed readiness and attachment publication", async (t) => {
@@ -371,13 +353,13 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
     messages[3] ?? "",
     /Model delegate-recovery\/missing is unavailable; no fallback was used\./,
   );
-  assert.match(messages[3] ?? "", /Omit model to inherit the session or Overseer default/);
+  assert.match(messages[3] ?? "", /Omit model to inherit the session default/);
   assert.match(messages[3] ?? "", /Available models: delegate-recovery\/active-model/);
   const missingMessage = messages[4] ?? "";
   assert.match(missingMessage, /Missing saved launch/);
   assert.ok(missingMessage.includes(shortId));
   assert.match(missingMessage, /agent_runs list.*full run UUID.*unique prefix.*8 hex digits/);
-  assert.match(messages[5] ?? "", /Pass prompt or use action: "inspect".*paused at a checkpoint/);
+  assert.equal(messages[5], "continue requires the entire new prompt.");
   assert.deepEqual(list(base), [id]);
 });
 
@@ -439,7 +421,7 @@ nodeTest(
       run("chosen/missing", () => []),
       (error: unknown) => {
         assert.ok(error instanceof Error);
-        assert.match(error.message, /Omit model to inherit the session or Overseer default/);
+        assert.match(error.message, /Omit model to inherit the session default/);
         assert.doesNotMatch(error.message, /Available models:/);
         return true;
       },

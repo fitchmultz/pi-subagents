@@ -344,13 +344,8 @@ nodeTest("an admitted actor exit without a result delivers only the interruption
 nodeTest(
   "idle main wakes once for the active roster, then re-arms for another three minutes",
   async (t) => {
-    const { base, owner, session, send, types, faux } = await timedMain(t, [
-      "new",
-      "code",
-      "wait",
-      "review",
-    ]);
-    for (const id of ["code", "wait", "review"]) {
+    const { base, owner, session, send, types, faux } = await timedMain(t, ["new", "code", "wait"]);
+    for (const id of ["code", "wait"]) {
       write(path.join(base, id, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
     }
     write(path.join(base, "code", "telemetry.json"), { turns: 4, compactions: 0, costUsd: 0.01 });
@@ -358,21 +353,8 @@ nodeTest(
       since: Date.now(),
       work: [{ id: "build", description: "compile tests" }],
     });
-    write(path.join(base, "review", "escalation.json"), {
-      id: "check-1",
-      owner,
-      runId: "review",
-      at: Date.now(),
-      pauseNumber: 1,
-      kind: "shape_check",
-      summary: "Review",
-      changedFiles: [],
-      diffDigest: "abc",
-      diffExcerpt: "",
-      since: "launch",
-    });
     faux.setResponses([fauxAssistantMessage("Checked."), fauxAssistantMessage("Checked again.")]);
-    for (const id of ["new", "wait", "review"]) {
+    for (const id of ["new", "wait"]) {
       write(path.join(base, id, "activity.json"), {
         phase: "writing",
         since: Date.now(),
@@ -380,11 +362,9 @@ nodeTest(
         recentTools: [],
       });
     }
-    for (const id of ["wait", "review"]) {
-      const inspection = renderInspection(base, savedLaunch(base, id, owner));
-      assert.equal(record(record(inspection.details).activity).phase, "writing");
-      assert.doesNotMatch(textAt(inspection.content), /Activity:/u);
-    }
+    const inspection = renderInspection(base, savedLaunch(base, "wait", owner));
+    assert.equal(record(record(inspection.details).activity).phase, "writing");
+    assert.doesNotMatch(textAt(inspection.content), /Activity:/u);
     t.mock.timers.tick(179_999);
     assert.deepEqual(types(), []);
     t.mock.timers.tick(1);
@@ -393,25 +373,21 @@ nodeTest(
     assert.equal(notice?.display, true);
     assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
     const content = text(notice.content);
-    assert.match(content, /^Active child check-in \(4 active/u);
+    assert.match(content, /^Active child check-in \(3 active/u);
     assert.match(content, /new "test new".*starting/u);
     assert.match(content, /code "test code".*3m.*4 turns.*running/u);
     assert.match(content, /wait "test wait".*waiting on "compile tests"/u);
-    assert.match(
-      content,
-      /review "test review".*paused: early shape check #1 \(checkpointId=check-1\)/u,
-    );
     assert.ok(
       content.endsWith(
         "Inspect suspicious runs with `agent_runs`; steer or stop drift. No user update needed if on track; no need to poll.",
       ),
     );
     const details = record(notice.details);
-    assert.equal(details.activeCount, 4);
-    assert.equal(details.overdueCount, 4);
+    assert.equal(details.activeCount, 3);
+    assert.equal(details.overdueCount, 3);
     assert.deepEqual(
       new Set(records(details.runs).map((run) => run.id)),
-      new Set(["code", "new", "review", "wait"]),
+      new Set(["code", "new", "wait"]),
     );
     await session.waitForIdle();
     assert.equal(faux.state.callCount, 1);
@@ -540,28 +516,6 @@ nodeTest("idle recovery scan delivers and re-arms after a failed expiry scan", a
   await session.waitForIdle();
   assert.deepEqual(types(), ["agent-watchdog", "agent-watchdog"]);
 });
-
-nodeTest(
-  "malformed notes isolate their diagnostic without blocking watchdog expiry delivery",
-  async (t) => {
-    const { base, session, types, faux } = await timedMain(t, ["first"]);
-    faux.setResponses([fauxAssistantMessage("Checked."), fauxAssistantMessage("Rechecked.")]);
-    const damaged = path.join(base, "first", "overseer-notes.json");
-    fs.writeFileSync(damaged, "{");
-    const errors = t.mock.method(console, "error", () => undefined);
-    t.mock.timers.tick(180_000);
-    await session.waitForIdle();
-    assert.deepEqual(types(), ["agent-watchdog"]);
-    assert.match(
-      text(errors.mock.calls[0]?.arguments[0]),
-      /Run first notes .*overseer-notes\.json/u,
-    );
-    fs.rmSync(damaged);
-    t.mock.timers.tick(180_000);
-    await session.waitForIdle();
-    assert.deepEqual(types(), ["agent-watchdog", "agent-watchdog"]);
-  },
-);
 
 nodeTest(
   "partial inventory still wakes for healthy runs and preserves the repaired child's deadline",

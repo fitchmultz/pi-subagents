@@ -1,7 +1,6 @@
 import { humanLabel } from "./peer-contract.ts";
 import {
   active,
-  activeCheckpoint,
   entryText,
   handle,
   isLatest,
@@ -10,7 +9,6 @@ import {
   normalizeLine,
   pageText,
   requireRun,
-  yieldReviewing,
   type Group,
   type Run,
 } from "./state.ts";
@@ -65,23 +63,6 @@ function delivered(result: SignalResult) {
       throw new Error(`Signal ${result}; inspect the current run before retrying`);
   }
 }
-function holdClosed(run: Run, reason: string, signal: SignalResult): ClosedSignal {
-  if (signal !== "closed" && signal !== "duplicate") {
-    delivered(signal);
-  }
-  // A live reporter owns the abort and failure notice. Only replace a closed reporter.
-  run.status = "stopping";
-  run.reason = reason;
-  delete run.checkpoint;
-  return {
-    closed: {
-      reporterClosed: signal === "closed",
-      reason,
-      runId: run.runId,
-      conversationId: run.conversationId,
-    },
-  };
-}
 async function stop(
   engine: Engine,
   tx: Tx,
@@ -99,56 +80,19 @@ async function stop(
   if (!active(run)) {
     throw new Error(`Run is already ${run.status}`);
   }
-  const checkpoint = run.checkpoint;
-  const reporterSignal = tx.signal(run.reporterId, engine.tasks.stop, "stop", {
+  const signal = await tx.signal(run.reporterId, engine.tasks.stop, "stop", {
     runId: run.runId,
   });
-  const checkpointSignal =
-    checkpoint === undefined
-      ? undefined
-      : tx.signal(checkpoint.checkpointId, engine.tasks.stop, "stop", { runId: run.runId });
-  const [signal] = await Promise.all([reporterSignal, checkpointSignal]);
   if (signal === "closed") {
-    return holdClosed(run, run.reason ?? "Reporter closed unexpectedly", signal);
+    run.status = "stopping";
+    run.reason ??= "Reporter closed unexpectedly";
+    return { closed: { runId: run.runId, conversationId: run.conversationId, reason: run.reason } };
   }
   if (signal !== "duplicate" || run.status !== "stopping") {
     delivered(signal);
   }
-  if (checkpoint !== undefined) {
-    delete run.checkpoint;
-  }
   run.status = "stopping";
   return { runId: run.runId, status: run.status };
-}
-async function decide(
-  engine: Engine,
-  tx: Tx,
-  group: Group,
-  run: Run,
-  args: { checkpointId?: number | undefined; prompt?: string | undefined },
-): Promise<
-  ClosedSignal | { runId: number; checkpointId: number; status: "approved" | "corrected" }
-> {
-  const fence = activeCheckpoint(group, run);
-  if (fence === undefined || args.checkpointId !== fence.checkpointId) {
-    throw new Error("Stale or missing checkpointId; inspect the current run");
-  }
-  const { checkpointId, runId, key } = fence;
-  const result = await tx.signal(checkpointId, engine.tasks.decision, key, {
-    runId,
-    checkpointId,
-    ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
-  });
-  if (result === "closed") {
-    const signal = await tx.signal(run.reporterId, engine.tasks.stop, "stop", { runId });
-    return holdClosed(run, "Checkpoint task closed unexpectedly", signal);
-  }
-  delivered(result);
-  return {
-    runId,
-    checkpointId,
-    status: args.prompt === undefined ? "approved" : "corrected",
-  };
 }
 function requirePlacement(
   engine: Engine,
@@ -185,15 +129,9 @@ function routeDisposition(
   queue: Group["pendingMessages"][string] | undefined,
   changes: boolean,
   live: LiveRun | undefined,
-  reviewing: boolean,
 ): "restart" | "stopping" | "settings" | "queue" | "steer" {
   // Inbox items take precedence over Durable's onYield continuation.
-  const draining =
-    run.checkpoint !== undefined ||
-    run.drainingBefore === true ||
-    live?.yield !== undefined ||
-    reviewing ||
-    queue !== undefined;
+  const draining = run.drainingBefore === true || live?.yield !== undefined || queue !== undefined;
   if (mustRestart(run, live, draining, changes)) {
     return "restart";
   }
@@ -217,13 +155,7 @@ async function childRoute(
 ) {
   requirePlacement(engine, group, run, args, fromChild);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  return routeDisposition(
-    run,
-    group.pendingMessages[run.runId],
-    changesSettings(args),
-    live,
-    await yieldReviewing(tx, live),
-  );
+  return routeDisposition(run, group.pendingMessages[run.runId], changesSettings(args), live);
 }
 async function routeChild(
   engine: Engine,
@@ -233,7 +165,7 @@ async function routeChild(
   request: RouteRequest,
   route?: Awaited<ReturnType<typeof childRoute>>,
 ): Promise<ToolExecutionResult | undefined> {
-  const { taskId, content, args, extra } = request;
+  const { taskId, content, args } = request;
   const disposition = route ?? (await childRoute(engine, tx, group, run, request));
   if (disposition === "restart") {
     return restart(engine, tx, group, run, request);
@@ -258,7 +190,6 @@ async function routeChild(
     conversationId: run.conversationId,
     runId: run.runId,
     status: "queued",
-    ...extra,
   });
 }
 type PrepareChild = { modelFor: Pick<Run, "runId" | "conversationId"> };
@@ -293,39 +224,8 @@ async function resume(
   if (run.successor !== undefined) {
     throw new Error(`Stale child run ${run.runId}: superseded by run ${run.successor}`);
   }
-  if (args.checkpointId !== undefined) {
-    if (changesSettings(args)) {
-      throw new Error("Only settled runs can change settings");
-    }
-    const decision = await decide(engine, tx, group, run, args);
-    return "closed" in decision ? decision : remember(group, taskId, "continue", decision);
-  }
-  if (run.checkpoint !== undefined) {
-    if (changesSettings(args)) {
-      throw new Error("Only settled runs can change settings");
-    }
-    if (args.prompt === undefined) {
-      throw new Error("Continue requires a prompt or checkpointId");
-    }
-    const checkpointId = run.checkpoint.checkpointId;
-    const routed = await routeChild(engine, tx, group, run, {
-      taskId,
-      at: api.now(),
-      content: args.prompt,
-      args,
-      extra: {
-        checkpointId,
-        awaitingReview: true,
-        guidance: `Run is awaiting review at checkpointId ${checkpointId}; prompt queued as guidance. Include checkpointId to approve or correct it.`,
-      },
-    });
-    if (routed === undefined) {
-      throw new Error("Run is not accepting guidance while awaiting review");
-    }
-    return routed;
-  }
   if (args.prompt === undefined) {
-    throw new Error("Continue requires a prompt or checkpointId");
+    throw new Error("Continue requires a prompt");
   }
   const routed = await routeChild(engine, tx, group, run, {
     taskId,
@@ -356,13 +256,10 @@ async function resume(
 }
 async function reconcileClosed(
   engine: Engine,
-  api: CheckpointRuntime,
+  api: ToolExecutionApi,
   context: DurableContext,
   closed: ClosedSignal["closed"],
 ): Promise<ToolExecutionResult> {
-  if (!closed.reporterClosed) {
-    throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is stopping`);
-  }
   const child = await handle(api, closed.conversationId, context);
   const before = await api.snapshot(engine.docs.group, api.conversationId, context);
   const member = (await api.snapshot(engine.docs.member, closed.conversationId, context))?.child;
@@ -386,51 +283,6 @@ async function reconcileClosed(
     throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is no longer active`);
   }
   throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} marked failed`);
-}
-
-export type CheckpointRuntime = Pick<
-  ToolExecutionApi,
-  "commit" | "snapshot" | "conversation" | "now" | "conversationId"
->;
-export type CheckpointRequest = {
-  runId: number;
-  checkpointId: number;
-} & ({ action: "stop" } | { action: "continue"; prompt?: string });
-
-/** A person's checkpoint action takes the same signal and fence path as agent_runs. */
-export async function controlCheckpoint(
-  engine: Engine,
-  request: CheckpointRequest,
-  api: CheckpointRuntime,
-  context: DurableContext,
-): Promise<void> {
-  const checkFence = (group: Readonly<Group> | undefined) => {
-    const run = group?.runs[request.runId];
-    if (
-      group === undefined ||
-      run === undefined ||
-      activeCheckpoint(group, run)?.checkpointId !== request.checkpointId
-    ) {
-      throw new Error("This checkpoint is no longer active.");
-    }
-    return run;
-  };
-  if (request.action === "continue" && engine.options.prepareModels !== undefined) {
-    const saved = await api.snapshot(engine.docs.group, api.conversationId, context);
-    // Stay fenced while the host fetches the paused child's model. A concurrent
-    // approval, stop, or later checkpoint must invalidate the following commit.
-    await engine.options.prepareModels(checkFence(saved).conversationId, context, undefined);
-  }
-  const outcome = await api.commit(async (tx) => {
-    const group = await mainGroup(tx, engine.docs, api.conversationId);
-    const run = checkFence(group);
-    return request.action === "stop"
-      ? stop(engine, tx, group, run)
-      : decide(engine, tx, group, run, request);
-  }, context);
-  if ("closed" in outcome) {
-    await reconcileClosed(engine, api, context, outcome.closed);
-  }
 }
 
 function controlRunId({ runId, id }: Control): number | undefined {
@@ -969,7 +821,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       ...main,
       name: plan.toolNames.agentRuns,
       description:
-        "Use list for compact run summaries, active first then newest by runId. Use unhandled for settled runs not yet marked handled. Both accept offset/length (default 50, max 200). Inspect run details, review evidence, and text by runId with UTF-8 byte offset/endOffset/length (default 32768, output capped at 50 KiB); truncated replies return nextOffset and guidance. Stop or continue by runId; without checkpointId, prompt queues guidance behind a review. Include checkpointId to approve or correct a review. Mark settled runs handled by runId, id, or ids.",
+        "Use list for compact run summaries, active first then newest by runId. Use unhandled for settled runs not yet marked handled. Both accept offset/length (default 50, max 200). Inspect run details and text by runId with UTF-8 byte offset/endOffset/length (default 32768, output capped at 50 KiB); truncated replies return nextOffset and guidance. Stop by runId or continue by runId with a prompt to steer or resume. Mark settled runs handled by runId, id, or ids.",
       parameters: runsSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details),
       execute: (args, api, context) => controls(engine, args, api, context),

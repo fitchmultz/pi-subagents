@@ -587,6 +587,25 @@ export default async function fixture(
         ? cwdAnswer(context, prompt)
         : backgroundAnswer(context, prompt);
     }
+    if (prompt === "READ_ONLY_TRY_WRITE") {
+      const attempt = context.messages.findLast(
+        (message) => message.role === "toolResult" && message.toolCallId === "read-only-write",
+      );
+      if (attempt !== undefined) {
+        return fauxAssistantMessage(contentText(attempt.content, "\n"));
+      }
+      return fauxAssistantMessage(
+        [
+          {
+            type: "toolCall",
+            id: "read-only-write",
+            name: "write",
+            arguments: { path: "blocked.txt", content: "Must not be written." },
+          },
+        ],
+        { stopReason: "toolUse" },
+      );
+    }
     if (prompt === "CUSTOM_BASH_LITERAL") {
       return customBashAnswer(context);
     }

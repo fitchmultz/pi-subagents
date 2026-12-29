@@ -2,13 +2,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  overseerNotesSchema,
   successorSchema,
   wakeFailureSchema,
-  type Escalation,
-  type JudgeCheckpoint,
   type Launch,
-  type OverseerNote,
   type Result,
   type RunTelemetry,
   type Waiting,
@@ -18,18 +14,14 @@ import { plainText } from "./journal-tail.ts";
 import {
   isActiveRow,
   isAttentionRow,
-  type JudgeCheckpointSummary,
   type ObserverRow,
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
-import { judgeUnavailable, readJudgeCheckpoints } from "./overseer-evidence.ts";
 import { actor, observeAlive } from "./process.ts";
 import {
   elapsedTime,
-  pauseLabel,
   persistentLabel,
-  runEscalation,
   runStatusOf,
   runWaiting,
   type RunStatus,
@@ -48,13 +40,10 @@ import { readCanonicalResult, runTelemetry } from "./usage.ts";
 const DEFAULT_ACTIVITY_LIMIT = 4;
 
 function stripPriority(row: ObserverRow): number {
-  if (row.paused !== undefined) {
+  if (isAttentionRow(row)) {
     return 0;
   }
-  if (isAttentionRow(row)) {
-    return 1;
-  }
-  return (row.waitingCount ?? 0) > 0 ? 2 : 3;
+  return (row.waitingCount ?? 0) > 0 ? 1 : 2;
 }
 
 function adoptedJournal(base: string, launch: Launch): boolean {
@@ -117,25 +106,6 @@ function settledElapsedMs(launch: Launch, result: Result | undefined): number | 
   return result.endedAt - launch.createdAt;
 }
 
-function pauseFields(
-  escalation: Escalation | undefined,
-): Pick<
-  ObserverRow,
-  "paused" | "pauseKind" | "pauseNumber" | "pauseSummary" | "pauseSteers" | "pauseFiles"
-> {
-  if (escalation === undefined) {
-    return {};
-  }
-  return {
-    paused: `paused: ${pauseLabel(escalation)}`,
-    pauseKind: escalation.kind,
-    pauseNumber: escalation.pauseNumber,
-    pauseSummary: plainText(escalation.summary, 240),
-    pauseSteers: escalation.steers,
-    pauseFiles: escalation.changedFiles.length,
-  };
-}
-
 function waitingFields(
   waiting: Waiting | undefined,
 ): Pick<ObserverRow, "waitingCount" | "waitingSummary"> {
@@ -171,7 +141,6 @@ function buildObserverRow(input: {
   readonly status: RunStatus;
   readonly result: Result | undefined;
   readonly successorId: string | undefined;
-  readonly escalation: Escalation | undefined;
   readonly waiting: Waiting | undefined;
   readonly telemetry: RunTelemetry | undefined;
   readonly peer: ObservationClient | undefined;
@@ -207,71 +176,11 @@ function buildObserverRow(input: {
     costUsd: resultCostUsd(result, telemetry),
     totalTokens: resultTotalTokens(result),
     error: result?.error === undefined ? undefined : plainText(result.error, 240),
-    overseerEnabled: launch.overseer?.enabled,
     promptPreview: plainText(launch.prompt, 160),
     sessionFile: launch.sessionFile,
-    ...pauseFields(input.escalation),
     ...waitingFields(input.waiting),
     ...peerFields(input.peer),
   };
-}
-
-function formatCheckpointSummary(entry: JudgeCheckpoint): string {
-  const failed =
-    entry.failed === undefined || entry.failed.length === 0
-      ? ""
-      : `failed: ${entry.failed.map((item) => `${item.model}: ${plainText(item.reason, 80)}`).join("; ")}`;
-  if (entry.outcome === "unavailable") {
-    const parts = [entry.error === undefined ? "" : plainText(entry.error, 160), failed].filter(
-      (part) => part.length > 0,
-    );
-    return parts.length > 0 ? parts.join("; ") : "unavailable";
-  }
-  const counts = [
-    entry.blockingCount > 0 ? `${entry.blockingCount} blocking` : "",
-    entry.noteCount > 0 ? `${entry.noteCount} note` : "",
-    entry.droppedUngrounded > 0 ? `${entry.droppedUngrounded} ungrounded dropped` : "",
-  ].filter((part) => part.length > 0);
-  const details = [counts.join(", "), failed].filter((part) => part.length > 0).join("; ");
-  return details.length > 0 ? `${entry.model} (${details})` : entry.model;
-}
-
-function summarizeJudgeCheckpoints(
-  base: string,
-  id: string,
-): readonly JudgeCheckpointSummary[] | undefined {
-  const checkpoints = readJudgeCheckpoints(base, id).slice(-20);
-  if (checkpoints.length === 0) {
-    return undefined;
-  }
-  return checkpoints.map((entry, index) => ({
-    id: `${entry.at}-${index}`,
-    kind: entry.judge,
-    verdict: entry.outcome,
-    summary: formatCheckpointSummary(entry),
-    at: entry.at,
-  }));
-}
-
-function formatOverseerNote(note: OverseerNote): string {
-  if (note.summary !== undefined && note.summary.length > 0) {
-    return `[${note.model}] ${plainText(note.summary, 240)}`;
-  }
-  const findings = note.findings
-    .map((finding) => `[${finding.kind}] ${finding.file}: ${plainText(finding.why, 160)}`)
-    .join("; ");
-  return findings.length > 0 ? `[${note.model}] ${findings}` : `[${note.model}]`;
-}
-
-function summarizeOverseerNotes(base: string, id: string): readonly string[] | undefined {
-  const notes = read(
-    path.join(runDirectory(base, id), "overseer-notes.json"),
-    overseerNotesSchema,
-  )?.notes;
-  if (notes === undefined || notes.length === 0) {
-    return undefined;
-  }
-  return notes.map(formatOverseerNote);
 }
 
 function readWakeFailure(base: string, launch: Launch): string | undefined {
@@ -429,7 +338,6 @@ export class ObserverStore {
       id,
       apply: (live) => {
         const status = runStatusOf(result, live.get(launch.rootId) === true, finished);
-        const escalation = readOptional(() => runEscalation(this.base, launch, status));
         const waiting = readOptional(() => runWaiting(this.base, launch, status));
         const telemetry = loadTelemetry(this.base, launch, status, result);
         const peer = status === "running" ? this.peers.get(id)?.client : undefined;
@@ -442,7 +350,6 @@ export class ObserverStore {
             status,
             result,
             successorId,
-            escalation,
             waiting,
             telemetry,
             peer,
@@ -798,7 +705,6 @@ export class ObserverStore {
     const result = readOptional(() => readCanonicalResult(this.base, launch));
     const successorId = readOptional(() => this.successorId(id));
     const status = this.resolveDetailsStatus(id, launch, result, successorId);
-    const escalation = readOptional(() => runEscalation(this.base, launch, status));
     const waiting = readOptional(() => runWaiting(this.base, launch, status));
     const row =
       this.rows.get(id) ??
@@ -808,7 +714,6 @@ export class ObserverStore {
         status,
         result,
         successorId,
-        escalation,
         waiting,
         telemetry: loadTelemetry(this.base, launch, status, result),
         peer: status === "running" ? this.peers.get(id)?.client : undefined,
@@ -817,13 +722,9 @@ export class ObserverStore {
     return {
       launch,
       row,
-      escalation,
       waiting,
       result,
       wakeFailure: readOptional(() => readWakeFailure(this.base, launch)),
-      judgeUnavailable: readOptional(() => judgeUnavailable(this.base, id)?.summary),
-      judgeCheckpoints: readOptional(() => summarizeJudgeCheckpoints(this.base, id)),
-      overseerNotes: readOptional(() => summarizeOverseerNotes(this.base, id)),
       outputFile: output.outputFile,
       outputBytes: output.outputBytes,
       successorId,

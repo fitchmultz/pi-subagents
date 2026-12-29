@@ -1,11 +1,9 @@
 import * as fs from "node:fs";
-import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
 import { deliver } from "./notifications.ts";
-import { OVERSEER_NOTE_EVENTS } from "./notification-scan-cache.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
@@ -126,8 +124,7 @@ export class CompletionCoordinator {
       return;
     }
     const { base } = this.binding;
-    const noteEvents = path.join(base, OVERSEER_NOTE_EVENTS);
-    const inputs = () => [base, noteEvents, ...this.inputs];
+    const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile(this.binding, check);
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
@@ -143,7 +140,6 @@ export class CompletionCoordinator {
     let reconciled = true;
     let showInventory = true;
     let failure: string | undefined;
-    let warnings: readonly string[] = [];
     try {
       const { compactionSettings, unconsumedBytes } = this;
       const result = this.watches.scan(context, base, owner, {
@@ -158,12 +154,8 @@ export class CompletionCoordinator {
         },
       });
       this.deferred = result.deferredCount > 0;
-      const { watchPaths, outcome, active, warnings: scanWarnings } = result;
-      warnings = scanWarnings;
-      // Awaited runs include missing results and incomplete accounting journals,
-      // but not settled runs watched only for late notes.
+      const { watchPaths, outcome, active } = result;
       this.probeRequired = result.awaitedRunIds.size > 0 || outcome.kind === "partial";
-      this.schedule.expireNotes(this.watches.lateNoteExpiry);
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = active.length > 0;
@@ -187,15 +179,6 @@ export class CompletionCoordinator {
       this.reporter.recover("completion-scan");
     } else {
       this.reporter.report("completion-scan", `Agent completion reconciliation: ${failure}`);
-    }
-    if (warnings.length === 0) {
-      this.reporter.recover("completion-optional");
-    } else {
-      this.reporter.report(
-        "completion-optional",
-        `Agent completion reconciliation: ${warnings.join("\n")}`,
-        "warning",
-      );
     }
     if (this.observerLoading === undefined && interactive && showInventory) {
       // Idle sessions don't need a widget; /agents can still open saved history.

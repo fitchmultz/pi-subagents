@@ -204,7 +204,7 @@ nodeTest(
       cacheWrite: 0,
       cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 },
     });
-    const uSkeptic = makeUsage({
+    const uBackground = makeUsage({
       input: 30,
       output: 10,
       cacheRead: 0,
@@ -261,11 +261,11 @@ nodeTest(
       { type: "branch_summary", id: "e-branch", usage: uBranch },
       {
         type: "usage",
-        id: "e-skeptic",
-        source: "overseer_skeptic",
+        id: "e-background",
+        source: "background_usage",
         provider: "google",
         model: "gemini-4-neon",
-        usage: uSkeptic,
+        usage: uBackground,
       },
       {
         type: "usage",

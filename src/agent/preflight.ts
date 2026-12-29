@@ -7,29 +7,13 @@ import { Writable } from "node:stream";
 import { format } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import {
-  arr,
-  bool,
-  lit,
-  nullable,
-  obj,
-  opt,
-  str,
-  union,
-  type Static,
-} from "@earendil-works/pi-schema";
+import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { assertValid } from "../shared/schema.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
 import { childEnvironment, RunnerPreparation } from "./actor-spawn.ts";
-import {
-  overseerLaunchSchema,
-  overseerLiveStateSchema,
-  reasoningModelSchema,
-  thinkingSchema,
-  type Launch,
-} from "./contracts.ts";
+import { THINKING_LEVELS, reasoningModelSchema, thinkingSchema, type Launch } from "./contracts.ts";
 import {
   errorText,
   loadHostAI,
@@ -38,13 +22,6 @@ import {
   type WorkingState,
 } from "./host.ts";
 import {
-  OVERSEER_STATE_FILE,
-  overseerFromSettings,
-  prepareOverseerFromState,
-  readGlobalOverseerEnabled,
-  splitModelSpec,
-} from "./overseer.ts";
-import {
   assertFixedMode,
   assertLaunchModel,
   assertPersistentModel,
@@ -52,7 +29,7 @@ import {
   hasHostedDeadline,
   reasoningSnapshot,
 } from "./persistent.ts";
-import { read, runDirectory } from "./storage.ts";
+import { runDirectory } from "./storage.ts";
 
 const modelInput = obj({
   model: opt(str()),
@@ -71,15 +48,11 @@ const requestSchema = obj({
       kind: lit("native"),
       input: modelInput,
       thinking: thinkingSchema,
-      defaultModel: opt(str()),
-      defaultThinking: opt(thinkingSchema),
       parent: opt(obj({ provider: str(), id: str() })),
     }),
     obj({
       kind: lit("headless"),
       input: modelInput,
-      base: str(),
-      globalOverseerEnabled: opt(nullable(bool())),
     }),
     obj({
       kind: lit("continue"),
@@ -102,7 +75,6 @@ const selectionSchema = obj({
   thinking: thinkingSchema,
   persistent: opt(bool()),
   diagnostics: opt(arr(str())),
-  overseer: opt(overseerLaunchSchema),
 });
 type Selection = Static<typeof selectionSchema>;
 const replySchema = union([selectionSchema, obj({ error: str() })]);
@@ -203,7 +175,7 @@ function modelRecoveryHint(registry: ModelRegistryView, provider: string): strin
   const suggestions = (sameProvider.length > 0 ? sameProvider : available)
     .slice(0, 6)
     .map((model) => `${model.provider}/${model.id}`);
-  const inherit = "Omit model to inherit the session or Overseer default.";
+  const inherit = "Omit model to inherit the session default.";
   return suggestions.length > 0
     ? `${inherit} Available models: ${suggestions.join(", ")}.`
     : inherit;
@@ -240,7 +212,10 @@ function resolveExplicitModel(
     return { model: resolved.model, suffix: resolved.thinkingLevel };
   }
   // Only diagnose a contradictory request here; never resolve a suffix without Pi.
-  assertReasoningChoice({ persistent, thinking: splitModelSpec(spec).defaultThinking });
+  const colon = rest.lastIndexOf(":");
+  const suffix =
+    colon > 0 ? THINKING_LEVELS.find((level) => level === rest.slice(colon + 1)) : undefined;
+  assertReasoningChoice({ persistent, thinking: suffix });
   throw new Error(
     `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)} This host supports literal IDs only. If you intended a thinking suffix, update Pi for native thinking-suffix support.`,
   );
@@ -267,24 +242,15 @@ export function nativeModelThinking(
 export function selectedModel(
   options: {
     input: ModelInput;
-    defaultModel?: string | undefined;
-    defaultThinking?: ThinkingLevel | undefined;
     thinking: ThinkingLevel | ((model: NonNullable<ModelContext["model"]>) => ThinkingLevel);
   },
   context: ModelContext,
   sdk: WorkerSDK,
 ): { model: NonNullable<ModelContext["model"]>; thinking: ThinkingLevel } {
-  const { input, defaultModel, defaultThinking, thinking } = options;
+  const { input, thinking } = options;
   const inherited = (model: NonNullable<ModelContext["model"]>) =>
     typeof thinking === "function" ? thinking(model) : thinking;
   if (input.model === undefined) {
-    if (defaultModel !== undefined) {
-      const resolved = resolveExplicitModel(defaultModel, context.modelRegistry, sdk);
-      return {
-        model: resolved.model,
-        thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? inherited(resolved.model),
-      };
-    }
     if (!context.model || isPlaceholderModel(context.model)) {
       throw new Error("No selected model; no fallback was used.");
     }
@@ -295,31 +261,6 @@ export function selectedModel(
     model: resolved.model,
     thinking: selectedThinking(input.thinking, inherited(resolved.model), resolved.suffix),
   };
-}
-
-function resolveHeadlessOverseer(
-  base: string,
-  agentDir: string,
-  rawSettings: unknown,
-  // A null snapshot means the owner started without an override.
-  globalOverseerEnabled: boolean | null | undefined = readGlobalOverseerEnabled(agentDir),
-) {
-  const fromSettings = overseerFromSettings(
-    isRecord(rawSettings) ? rawSettings : undefined,
-    false,
-    globalOverseerEnabled ?? undefined,
-  );
-  const live = read(path.join(base, OVERSEER_STATE_FILE), overseerLiveStateSchema);
-  return prepareOverseerFromState(
-    live === undefined
-      ? fromSettings
-      : {
-          ...fromSettings,
-          enabled: live.enabled,
-          judge: live.reviewer ?? live.judge,
-          structuralCheckpoints: live.structuralCheckpoints ?? fromSettings.structuralCheckpoints,
-        },
-  );
 }
 
 type HeadlessServices = Awaited<ReturnType<WorkerSDK["createAgentSessionServices"]>>;
@@ -365,7 +306,6 @@ function resolveExplicitHeadlessSelection(
   sdk: WorkerSDK,
   services: HeadlessServices,
   input: ModelInput,
-  prepared: ReturnType<typeof prepareOverseerFromState>,
 ) {
   const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
   const fallbackThinking = services.settingsManager.getDefaultThinkingLevel() ?? "medium";
@@ -375,8 +315,6 @@ function resolveExplicitHeadlessSelection(
     chosen = selectedModel(
       {
         input,
-        defaultModel: prepared.defaultModel,
-        defaultThinking: prepared.defaultThinking,
         thinking: (model) =>
           services.settingsManager.getModelThinkingLevel(model.provider, model.id) ??
           fallbackThinking,
@@ -394,10 +332,9 @@ async function resolveHeadlessSelection(
   sdk: WorkerSDK,
   services: HeadlessServices,
   input: ModelInput,
-  prepared: ReturnType<typeof prepareOverseerFromState>,
 ) {
-  if (input.model !== undefined || prepared.defaultModel !== undefined) {
-    return resolveExplicitHeadlessSelection(sdk, services, input, prepared);
+  if (input.model !== undefined) {
+    return resolveExplicitHeadlessSelection(sdk, services, input);
   }
   const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
   const registeredProviders = services.modelRuntime.getRegisteredProviderIds();
@@ -537,13 +474,7 @@ async function resolveChoice(
     return resolveContinuation({ sdk, ai: await loadHostAI(request.sdk) }, services, choice, saved);
   }
   if (choice.kind === "headless") {
-    const prepared = resolveHeadlessOverseer(
-      choice.base,
-      request.agentDir,
-      services.settingsManager.getSettings(),
-      choice.globalOverseerEnabled,
-    );
-    const chosen = await resolveHeadlessSelection(sdk, services, choice.input, prepared);
+    const chosen = await resolveHeadlessSelection(sdk, services, choice.input);
     if (choice.input.persistent === true) {
       assertPersistentModel(sdk, await loadHostAI(request.sdk), chosen.model);
     }
@@ -551,7 +482,6 @@ async function resolveChoice(
       model: reasoningSnapshot(chosen.model),
       thinking: chosen.thinking,
       diagnostics: chosen.diagnostics,
-      ...(prepared.overseer === undefined ? {} : { overseer: prepared.overseer }),
     };
   }
   const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);

@@ -87,25 +87,11 @@ export function formatExternalAgentNotice(notice: Completion): {
   const runId = completionRunId(notice);
   const shortId = runId.slice(0, 8);
   const body = completionContentText(notice.message.content);
-  switch (notice.message.customType) {
-    case "agent-escalation":
-      return {
-        title: `Overseer checkpoint (${shortId})`,
-        text: `**Overseer checkpoint paused child run** (\`id\`: \`${runId}\`)\n\n${body}`,
-      };
-    case "overseer-note":
-      return {
-        title: `Overseer heads-up (${shortId})`,
-        text: `**Overseer non-blocking heads-up** (\`id\`: \`${runId}\`)\n\n${body}`,
-      };
-    default: {
-      const status = completionStatusLabel(notice);
-      return {
-        title: `Child run ${status} (${shortId})`,
-        text: `**Child run ${status}** (\`id\`: \`${runId}\`) — use the \`agent_runs\` MCP tool (\`inspect\`, \`continue\`, \`stop\`) if follow-up is needed.\n\n${body}`,
-      };
-    }
-  }
+  const status = completionStatusLabel(notice);
+  return {
+    title: `Child run ${status} (${shortId})`,
+    text: `**Child run ${status}** (\`id\`: \`${runId}\`) — use the \`agent_runs\` MCP tool (\`inspect\`, \`continue\`, \`stop\`) if follow-up is needed.\n\n${body}`,
+  };
 }
 
 function emitBufferLinesFromEnd(

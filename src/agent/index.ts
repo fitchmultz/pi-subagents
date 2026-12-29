@@ -22,23 +22,16 @@ import { isChild, errorText, managedHost, shutdownMode, turnEvents } from "./hos
 import { isHistoryRequest, isWakeRequest, PARKED_HISTORY, WAKE } from "../shared/parking.ts";
 import type { ParkedChildren } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
-import { actor, observeAlive, ownIdentity } from "./process.ts";
-import { runStatus } from "./run-state.ts";
-import type { ParentRun } from "./overseer-parent-evidence.ts";
-import { localActorAlive, RunnerStandby } from "./actor-spawn.ts";
+import { ownIdentity } from "./process.ts";
+import { RunnerStandby } from "./actor-spawn.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import {
-  inventoryReader,
-  latest as latestRun,
-  ownerDirectory,
-  type InventoryReader,
-} from "./storage.ts";
+import { latest as latestRun, ownerDirectory } from "./storage.ts";
 import type { SubagentBackgroundWorkInput } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { isToolHostEvent } from "../shared/tool-host.ts";
-import { OverseerController, resolveAgentDir } from "./overseer.ts";
+import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
@@ -62,37 +55,6 @@ function inspectedRunIds(input: RunsInput, details: unknown): string[] {
   return rows.flatMap((row) => (isRecord(row) && typeof row.id === "string" ? [row.id] : []));
 }
 
-function latestParentLaunches(reader: InventoryReader) {
-  const latest = new Map<string, Launch>();
-  for (const id of reader.ids) {
-    try {
-      const launch = reader.launch(id);
-      if (!launch) {
-        continue;
-      }
-      const previous = latest.get(launch.rootId);
-      if (
-        !previous ||
-        launch.predecessor === previous.id ||
-        launch.createdAt > previous.createdAt
-      ) {
-        latest.set(launch.rootId, launch);
-      }
-    } catch {
-      // Skip unreadable or foreign launches.
-    }
-  }
-  return latest.values();
-}
-
-async function unfinishedStatus(base: string, launch: Launch) {
-  const identity = actor(base, launch);
-  const live =
-    identity !== undefined &&
-    (localActorAlive(identity) ?? (await observeAlive([identity]))[0] === true);
-  return runStatus(base, launch, { kind: "saved-unadmitted" }, { live });
-}
-
 // Memoize lazy imports so delayed warmup and concurrent runtime calls share one promise
 // (preventing Jiti moduleCache:false concurrent-import races). Retain rejected promises instead
 // of retrying: after a mid-evaluation throw, Jiti's moduleCache:false cache returns a partially
@@ -110,12 +72,10 @@ const agentModules = {
   backgroundWork: lazyModule(() => import("./background-work.ts")),
   parking: lazyModule(() => import("./parking.ts")),
   sessionUsage: lazyModule(() => import("./session-usage.ts")),
-  usage: lazyModule(() => import("./usage.ts")),
   completionCoordinator: lazyModule(() => import("./completion-coordinator.ts")),
   cwd: lazyModule(() => import("./cwd.ts")),
   launch: lazyModule(() => import("./launch.ts")),
   notifications: lazyModule(() => import("./notifications.ts")),
-  overseerParentSkeptic: lazyModule(() => import("./overseer-parent-skeptic.ts")),
   runControls: lazyModule(() => import("./run-controls.ts")),
   shutdown: lazyModule(() => import("./shutdown.ts")),
 };
@@ -157,65 +117,12 @@ class AgentRuntime {
   private toolHost = false;
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
-  private readonly overseer: OverseerController;
   private readonly uiObserver: typeof Observer | undefined;
   private readonly compactCards: CompactCards | undefined;
   constructor(pi: ExtensionAPI, ui?: AgentUI) {
     this.pi = pi;
     this.uiObserver = ui?.Observer;
     this.compactCards = ui?.compactCards;
-    this.overseer = new OverseerController(
-      pi,
-      () => this.attachedBasePath(),
-      () => agentModules.overseerParentSkeptic(),
-      { ensureLiveBase: () => this.ensureOverseerBase(), snapshotRuns: () => this.parentRuns() },
-    );
-  }
-  private async parentRuns(): Promise<readonly ParentRun[]> {
-    if (this.attachment.kind === "detached") {
-      return [];
-    }
-    const { base, owner } = this.binding;
-    let reader;
-    try {
-      reader = inventoryReader(this.binding, base, owner);
-    } catch {
-      return [];
-    }
-    const { readCanonicalResult } = await agentModules.usage();
-    const runs: ParentRun[] = [];
-    for (const launch of latestParentLaunches(reader)) {
-      try {
-        const { id, name, cwd, createdAt } = launch;
-        const result = reader.result(id, () => readCanonicalResult(base, launch));
-        const status = result?.status ?? (await unfinishedStatus(base, launch));
-        runs.push({ id, name, cwd, createdAt, status, endedAt: result?.endedAt });
-      } catch {
-        // An unreadable or foreign record cannot establish a run's status.
-      }
-    }
-    return runs;
-  }
-  private attachedBasePath(): string | undefined {
-    return this.attachment.kind === "attached" ? this.base : undefined;
-  }
-  private async ensureOverseerBase(): Promise<string | undefined> {
-    if (this.child || this.toolHost || this.stopping) {
-      return undefined;
-    }
-    const existing = this.attachedBasePath();
-    if (existing !== undefined) {
-      return existing;
-    }
-    if (this.attachment.kind !== "deferred" && this.attachment.kind !== "waiting") {
-      return undefined;
-    }
-    try {
-      await this.awaitAttachment();
-      return this.attachedBasePath();
-    } catch {
-      return undefined;
-    }
   }
   private get binding(): AttachmentBinding {
     if (this.attachment.kind === "detached") {
@@ -450,7 +357,6 @@ class AgentRuntime {
       this.settleRun = settle;
       this.completion = new CompletionCoordinator(this.pi, this.reporter, this.loadObserver);
       this.attachment = { ...attaching, kind: "attached" };
-      this.overseer.publishLive(binding.base, binding.context);
       this.completion.start(binding);
     } catch (error) {
       this.attachment = { ...attaching, kind: "failed" };
@@ -593,14 +499,11 @@ class AgentRuntime {
       signal,
       ctx: this.ctx,
       diagnostics,
-      prepareLaunch: (preparation) => {
-        const prepared = this.overseer.prepareDelegation(input);
-        return prepareLaunch({
+      prepareLaunch: (preparation) =>
+        prepareLaunch({
           signal: preparation,
           input,
           context,
-          captureOwner: () => this.overseer.syncLiveContext(context),
-          standingRules: this.overseer.currentStandingRules,
           base: this.base,
           owner: this.owner,
           agentDir: this.binding.agentDir,
@@ -611,22 +514,9 @@ class AgentRuntime {
           onDiagnostic: (message) => {
             diagnostics.push(message);
           },
-          ...prepared,
-        });
-      },
+        }),
       assertAttached: () => this.checkMain(),
     });
-  }
-  private activeOverseerLaunch() {
-    return this.overseer.current.enabled
-      ? {
-          enabled: true as const,
-          judge: this.overseer.current.judge,
-          ...(this.overseer.current.structuralCheckpoints === true
-            ? { structuralCheckpoints: true as const }
-            : {}),
-        }
-      : undefined;
   }
   private async runs(input: RunsInput, signal: AbortSignal | undefined, context: ExtensionContext) {
     signal?.throwIfAborted();
@@ -639,9 +529,6 @@ class AgentRuntime {
       agentModules.runControls(),
       agentModules.cwd(),
     ]);
-    if (input.action === "continue") {
-      this.overseer.syncLiveContext(context);
-    }
     const completion = this.completion;
     const reply = await executeOwnerRuns(
       {
@@ -652,8 +539,6 @@ class AgentRuntime {
         ctx: this.ctx,
         pi: this.pi,
         executionCwd: () => executionCwd(this.pi, context),
-        activeOverseer: () => this.activeOverseerLaunch() ?? null,
-        standingRules: () => this.overseer.currentStandingRules,
         scanCompletions: () => completion?.scan(),
         report: (message) => this.reporter.report(undefined, message),
       },
@@ -669,12 +554,9 @@ class AgentRuntime {
     if (!this.child) {
       this.compactCards?.registerCompactMessages(this.pi, [
         "agent-completion",
-        "agent-escalation",
         "agent-watchdog",
-        "overseer-note",
         "subagent-notify",
       ]);
-      this.overseer.register();
       this.pi.on("session_tree", () => {
         this.standby.close();
         this.completion?.clearDeferredPhase();

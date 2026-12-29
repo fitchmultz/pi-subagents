@@ -12,13 +12,13 @@ import {
   importDynamicModule,
   pollUntil,
 } from "./common.ts";
-import type { RoamOverseerHost } from "./roam-overseer-check.ts";
+import type { RoamHost } from "./cell-roam.ts";
 
 const KIND = "fitchmultz.subagents.tools";
 const PREFIX = "fitchmultz__subagents__tools__";
 
 export async function checkRoamSettingsStore(
-  host: RoamOverseerHost,
+  host: RoamHost,
   roamRoot: string,
   plugin: string,
 ): Promise<string> {

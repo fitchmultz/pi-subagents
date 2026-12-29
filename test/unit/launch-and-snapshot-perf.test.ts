@@ -546,11 +546,9 @@ nodeTest(
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const cwd = path.join(root, "cwd");
     const agentDir = path.join(root, "agent");
-    const base = path.join(root, "runs");
     const extDir = path.join(agentDir, "extensions");
     fs.mkdirSync(cwd, { recursive: true });
     fs.mkdirSync(extDir, { recursive: true });
-    fs.mkdirSync(base, { recursive: true });
     const refreshLog = path.join(root, "refresh-log.jsonl");
     const sdk = packageRoot();
     const loadNativeAiPath = fileURLToPath(new URL("../support/native-host.ts", import.meta.url));
@@ -591,7 +589,7 @@ nodeTest(
     });
     const selection = await preflight(
       { cwd, agentDir, sdk, entry: runtimeEntry(), owner: "offline-probe", trusted: true },
-      { kind: "headless", input: {}, base },
+      { kind: "headless", input: {} },
       undefined,
     );
     const calls = fs

@@ -1,36 +1,23 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
-import {
-  attachmentSchema,
-  escalationResolutionSchema,
-  successorSchema,
-  type Attachment,
-  type Escalation,
-  type Launch,
-  type OverseerLaunch,
-} from "./contracts.ts";
+import { attachmentSchema, successorSchema, type Attachment, type Launch } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK, runtimeEntry } from "./host.ts";
-import { notifyInventory } from "./inventory-events.ts";
 import {
   assertContinuationMode,
-  continuationLaunch,
   continuationThinkingDiagnostics,
   resolveContinuationTarget,
   resolveTargetTrust,
 } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
-import { checkpointEvidenceLines } from "./overseer-evidence.ts";
-import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
 import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { branchReports, markHandled, resolveReportIds } from "./reports.ts";
-import { continuationDecision, hasQueuedRun, readRunState, runEscalation } from "./run-state.ts";
+import { continuationDecision, hasQueuedRun, readRunState } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
   conversation,
@@ -63,8 +50,7 @@ import {
   type ToolReply,
 } from "./view.ts";
 
-const CONTINUE_PROMPT_REQUIRED =
-  'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
+const CONTINUE_PROMPT_REQUIRED = "continue requires the entire new prompt.";
 // One continue request holds the predecessor's local successor lock across both
 // restore checks. Give it one minute to wait for an existing wake to adopt its cut
 // so a stuck startup hook cannot block every retry. The wake itself has no deadline.
@@ -171,8 +157,6 @@ export interface OwnerRunContext {
   readonly shutdown: AbortSignal;
   readonly ctx?: ExtensionContext | undefined;
   readonly executionCwd?: (() => string) | undefined;
-  readonly activeOverseer: (launch: Launch) => OverseerLaunch | null | undefined;
-  readonly standingRules?: (() => string | undefined) | undefined;
   readonly scanCompletions: () => void;
   readonly report: (message: string) => void;
 }
@@ -329,142 +313,28 @@ async function retryContinuation(
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
 
-function rejectClosedCheckpoint(
-  base: string,
-  id: string,
-  checkpointId: string | undefined,
-  state: "live" | "settled" | "interrupted" | "pending",
-): void {
-  if (checkpointId === undefined) {
-    return;
-  }
-  const resolution = read(
-    path.join(runDirectory(base, id), "escalation-resolution.json"),
-    escalationResolutionSchema,
-  );
-  const released =
-    resolution?.escalationId === checkpointId && resolution.verdict !== "stopped"
-      ? `Checkpoint ${checkpointId} for run ${id} was already ${resolution.verdict === "approved" ? "approved" : "released with a correction"}. `
-      : "";
-  const problem = `${released}Run ${id} has no active Overseer pause.`;
-  switch (state) {
-    case "live":
-      throw new Error(`${problem} Omit checkpointId and pass a prompt to guide the live child.`);
-    case "settled":
-      throw new Error(
-        `${released}Run ${id} has finished. Omit checkpointId and pass a new continuation prompt.`,
-      );
-    case "interrupted":
-      throw new Error(`${problem} Omit checkpointId and pass a new continuation prompt.`);
-    case "pending":
-      throw new Error(
-        `${problem} Omit checkpointId and prompt to retry native admission with the saved prompt.`,
-      );
-  }
-}
-
-function resumeCheckpoint(id: string, checkpointId: string): string {
-  return `Approve with agent_runs({ action: "continue", id: ${JSON.stringify(id)}, checkpointId: ${JSON.stringify(checkpointId)} }); add prompt to steer instead.`;
-}
-
 function queueGuidance(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   prompt: string | undefined,
-  active?: Escalation,
 ): ToolReply {
   const { base, ctx } = ownerCtx;
   if (prompt === undefined) {
-    if (active === undefined) {
-      throw new Error(CONTINUE_PROMPT_REQUIRED);
-    }
-    throw new Error(
-      [
-        `Run ${launch.id} is paused on Overseer checkpoint ${active.id}.`,
-        ...checkpointEvidenceLines(active),
-        resumeCheckpoint(launch.id, active.id),
-      ].join("\n"),
-    );
+    throw new Error(CONTINUE_PROMPT_REQUIRED);
   }
   const command = enqueue(base, launch, { action: "steer", prompt });
   return renderReceipt(base, launch, ctx, {
     receipt: "guidance",
     command,
-    ...(active ? { checkpointId: active.id } : {}),
-    note:
-      active === undefined
-        ? "Guidance queued, not actual completion or model consumption."
-        : `Steer queued behind pause: ${active.summary}\n${resumeCheckpoint(launch.id, active.id)}`,
+    note: "Guidance queued, not actual completion or model consumption.",
   });
-}
-
-function continuePausedCheckpoint(
-  ownerCtx: OwnerRunContext,
-  launch: Launch,
-  active: Escalation,
-  prompt: string | undefined,
-): ToolReply {
-  const { base, ctx } = ownerCtx;
-  const trimmed = prompt?.trim();
-  if (trimmed === "") {
-    throw new Error("Omit prompt to approve this checkpoint or provide a steering correction.");
-  }
-  const steer = trimmed === undefined ? undefined : { id: randomUUID(), prompt: trimmed };
-  const released = resolveActiveEscalation(
-    base,
-    launch,
-    steer === undefined ? "approved" : "steered",
-    steer,
-    active.id,
-  );
-  if (released === undefined) {
-    throw new Error(
-      `Checkpoint ${active.id} is no longer active for run ${launch.id}. Inspect the run before retrying.`,
-    );
-  }
-  if (steer !== undefined) {
-    enqueue(base, launch, { action: "steer", prompt: steer.prompt, id: steer.id });
-  }
-  notifyInventory(base, launch.id);
-  if (steer !== undefined) {
-    return renderReceipt(base, launch, ctx, {
-      receipt: "guidance",
-      command: steer.id,
-      checkpointId: active.id,
-      note: "Checkpoint released with steering correction (re-review required before settling).",
-    });
-  }
-  return renderReceipt(base, launch, ctx, {
-    receipt: "checkpoint-approved",
-    checkpointId: active.id,
-    note: "Checkpoint approved; child released to continue.",
-  });
-}
-
-function continueLiveGuidance(
-  ownerCtx: OwnerRunContext,
-  launch: Launch,
-  input: RunsInput,
-): ToolReply {
-  const active = runEscalation(ownerCtx.base, launch, "running");
-  if (active === undefined) {
-    rejectClosedCheckpoint(ownerCtx.base, launch.id, input.checkpointId, "live");
-  } else if (input.checkpointId !== undefined) {
-    if (input.checkpointId !== active.id) {
-      throw new Error(
-        `Checkpoint ${input.checkpointId} does not match active pause ${active.id}. ${resumeCheckpoint(launch.id, active.id)}`,
-      );
-    }
-    return continuePausedCheckpoint(ownerCtx, launch, active, input.prompt);
-  }
-  return queueGuidance(ownerCtx, launch, input.prompt, active);
 }
 
 function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
   const conflicts = overrideConflicts(launch, input, input.cwd !== undefined);
   if (conflicts.length > 0) {
     throw new Error(
-      `Cannot change ${conflicts.join(", ")} while steering a live or paused child run (${launch.id}). Omit these fields; change them only when resuming a settled run.`,
+      `Cannot change ${conflicts.join(", ")} while steering a live child run (${launch.id}). Omit these fields; change them only when resuming a settled run.`,
     );
   }
 }
@@ -577,15 +447,7 @@ async function continueSettled(
     preparation.discard();
   }
   const { targetCwd, trusted, cwdChanged, resolved } = target;
-  const overseer = ownerCtx.activeOverseer(launch);
-  const source = continuationLaunch(
-    launch,
-    overseer,
-    ctx?.sessionManager,
-    ownerCtx.standingRules?.(),
-  );
-  const next = successor(base, source, input.prompt, {
-    overseer,
+  const next = successor(base, launch, input.prompt, {
     cwd: targetCwd,
     trusted,
     provider: resolved.provider,
@@ -626,15 +488,9 @@ async function continueRun(
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
   if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
     rejectGuidanceOverrides(launch, input);
-    return continueLiveGuidance(ownerCtx, launch, input);
+    return queueGuidance(ownerCtx, launch, input.prompt);
   }
   assertReasoningChoice(input, input.model === undefined ? launch.persistent : false);
-  const checkpointState = {
-    settled: "settled",
-    admitted: "interrupted",
-    "saved-unadmitted": "pending",
-  } as const;
-  rejectClosedCheckpoint(base, launch.id, input.checkpointId, checkpointState[state.kind]);
   if (state.kind === "saved-unadmitted") {
     return retryContinuation(ownerCtx, launch, input, signal);
   }
@@ -673,9 +529,6 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   }
   if (input.action === "continue") {
     return;
-  }
-  if (input.checkpointId !== undefined) {
-    throw new Error('checkpointId is only supported with action: "continue".');
   }
   if (input.cwd !== undefined) {
     throw new Error('cwd is only supported with action: "continue".');

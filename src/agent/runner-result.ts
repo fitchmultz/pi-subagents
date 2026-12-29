@@ -115,19 +115,12 @@ export function captureResult(
   };
 }
 
-export function saveResult(
-  base: string,
-  settled: ReturnType<typeof captureResult>,
-  changedFiles: string[] | undefined,
-): void {
+export function saveResult(base: string, settled: ReturnType<typeof captureResult>): void {
   const directory = runDirectory(base, settled.result.id);
   fs.writeFileSync(path.join(directory, "output.txt"), settled.output, {
     mode: 0o600,
   });
-  write(path.join(directory, "result.json"), {
-    ...settled.result,
-    ...(changedFiles !== undefined ? { changedFiles } : {}),
-  });
+  write(path.join(directory, "result.json"), settled.result);
   if (settled.conversationUsage !== undefined) {
     writeConversationUsageSnapshot(
       base,

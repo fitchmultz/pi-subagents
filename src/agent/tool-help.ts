@@ -18,12 +18,11 @@ export const childToolHelp = {
     "Requires a persistent-capable Fitch Pi model, e.g. openai-codex/gpt-6.3-astra. Omit thinking. Off for new children by default.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   runId: "Run UUID or unique 8+ hex prefix from list; never the display name.",
-  prompt: "Continue: omit to approve a checkpoint or retry a saved prompt awaiting admission.",
-  checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
+  prompt: "Continue: omit to retry a saved prompt awaiting admission.",
   cwd: "Resume directory.",
   delegateCwd: "Working directory for the child (default: the parent session's directory).",
   delegateModel:
-    "Exact provider/model, or provider/model:thinking on hosts supporting thinking suffixes (default: Overseer model or parent).",
+    "Exact provider/model, or provider/model:thinking on hosts supporting thinking suffixes (default: the parent model).",
   delegateContext:
     "Default fresh. Fork reuses parent history; cross-model forks warn that prompt-cache reuse may be lost.",
   resumeModel:

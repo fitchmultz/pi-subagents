@@ -35,7 +35,7 @@ import * as workerProviders from "@earendil-works/pi-roam/v1/worker/providers";
 import { active, type Group, modelRef, parseModelReference } from "../src/durable/state.ts";
 import type { ModelCatalog, ModelReference, ResolvedModel } from "../src/durable/types.ts";
 import { errorMessage, isRecord } from "../src/shared/unknown.ts";
-import { isConversationKey } from "./checkpoint-entry.ts";
+import { isConversationKey } from "./report-entry.ts";
 
 type ChatModelAccess = {
   readonly model: (provider: ProviderId, model: ModelId, context: Context) => Promise<unknown>;

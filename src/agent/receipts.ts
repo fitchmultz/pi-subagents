@@ -3,7 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { scanJournal } from "../shared/journal-frames.ts";
 import { journalStamp, nativeAppend } from "../shared/native-journal.ts";
 import type { Projection } from "../shared/json-projection.ts";
-import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
+import { getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
 const detailFields = new Set(["owner", "id", "completed"]);
@@ -155,40 +155,4 @@ export function completionReceipts(
   const file = manager.getSessionFile();
   const journal = file === undefined ? remembered(manager, owner) : owned(file, owner);
   return journal?.completions ?? new Map<string, string>();
-}
-
-function branchReceipts(
-  manager: ExtensionContext["sessionManager"],
-  owner: string,
-  customType: "agent-escalation" | "overseer-note",
-): ReadonlySet<string> {
-  const seen = new Set<string>();
-  if (manager.getHeader()?.id !== owner) {
-    return seen;
-  }
-  const key = customType === "agent-escalation" ? "escalationId" : "noteId";
-  for (const entry of getDeferredBranch(manager)) {
-    if (entry.type !== "custom_message" || entry.customType !== customType) {
-      continue;
-    }
-    const { details } = entry;
-    if (isRecord(details) && details.owner === owner && typeof details[key] === "string") {
-      seen.add(details[key]);
-    }
-  }
-  return seen;
-}
-
-export function escalationReceipts(
-  manager: ExtensionContext["sessionManager"],
-  owner: string,
-): ReadonlySet<string> {
-  return branchReceipts(manager, owner, "agent-escalation");
-}
-
-export function noteReceipts(
-  manager: ExtensionContext["sessionManager"],
-  owner: string,
-): ReadonlySet<string> {
-  return branchReceipts(manager, owner, "overseer-note");
 }

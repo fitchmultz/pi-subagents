@@ -56,7 +56,6 @@ function resume(base: string, launch: Launch, persistent = false, signal?: Abort
       base,
       owner: launch.owner,
       shutdown: new AbortController().signal,
-      activeOverseer: () => null,
       scanCompletions: () => undefined,
       report: () => undefined,
     },

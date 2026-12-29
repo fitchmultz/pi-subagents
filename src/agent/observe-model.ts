@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
-import type { Escalation, Launch, Result, Waiting } from "./contracts.ts";
+import type { Launch, Result, Waiting } from "./contracts.ts";
 import type { RunStatus } from "./run-state.ts";
 
 export type ObserverTheme = Pick<Theme, "fg" | "bg" | "bold" | "italic" | "inverse">;
@@ -18,7 +18,6 @@ export interface ObserverRow {
   createdAt: number;
   mode?: string | undefined;
   activity?: string | undefined;
-  paused?: string | undefined;
   rootId?: string | undefined;
   predecessor?: string | undefined;
   successorId?: string | undefined;
@@ -36,40 +35,22 @@ export interface ObserverRow {
   costUsd?: number | undefined;
   totalTokens?: number | undefined;
   error?: string | undefined;
-  pauseKind?: string | undefined;
-  pauseNumber?: number | undefined;
-  pauseSummary?: string | undefined;
-  pauseSteers?: number | undefined;
-  pauseFiles?: number | undefined;
   waitingCount?: number | undefined;
   waitingSummary?: string | undefined;
   runningTools?: number | undefined;
   liveModel?: string | undefined;
   liveProvider?: string | undefined;
   liveThinking?: string | undefined;
-  overseerEnabled?: boolean | undefined;
   promptPreview?: string | undefined;
   sessionFile?: string | undefined;
-}
-
-export interface JudgeCheckpointSummary {
-  readonly id: string;
-  readonly kind: string;
-  readonly verdict: string;
-  readonly summary: string;
-  readonly at?: number | undefined;
 }
 
 export interface RunDetailsSnapshot {
   readonly launch: Launch;
   readonly row: ObserverRow;
-  readonly escalation?: Escalation | undefined;
   readonly waiting?: WaitingWork | undefined;
   readonly result?: Result | undefined;
   readonly wakeFailure?: string | undefined;
-  readonly judgeUnavailable?: string | undefined;
-  readonly judgeCheckpoints?: readonly JudgeCheckpointSummary[] | undefined;
-  readonly overseerNotes?: readonly string[] | undefined;
   readonly outputFile?: string | undefined;
   readonly outputBytes?: number | undefined;
   readonly successorId?: string | undefined;
@@ -125,12 +106,7 @@ export function breakpointOf(width: number): ObserverBreakpoint {
 }
 
 export function isAttentionRow(row: ObserverRow): boolean {
-  return (
-    row.paused !== undefined ||
-    row.status === "unavailable" ||
-    row.status === "failed" ||
-    row.status === "interrupted"
-  );
+  return row.status === "unavailable" || row.status === "failed" || row.status === "interrupted";
 }
 
 export function isActiveRow(row: ObserverRow): boolean {
@@ -163,8 +139,6 @@ export function rowSearchText(row: ObserverRow): string {
     row.mode,
     nonEmpty(formatModelLabel(row, { compact: false, forceProvider: true })),
     effectiveThinking(row),
-    row.paused,
-    row.pauseSummary,
     row.activity,
     row.waitingSummary,
     row.error,
@@ -203,25 +177,14 @@ function compareSettledNewest(a: ObserverRow, b: ObserverRow): number {
   return compareNewest(a, b);
 }
 
-function compareLongestWaiting(a: ObserverRow, b: ObserverRow): number {
-  const created = a.createdAt - b.createdAt;
-  return created !== 0 ? created : a.id.localeCompare(b.id);
-}
-
-function activeAttentionTier(row: ObserverRow): number {
-  if (row.paused !== undefined) {
-    return 0;
-  }
-  return row.status === "unavailable" ? 1 : 2;
+function unavailableFirst(a: ObserverRow, b: ObserverRow): number {
+  return Number(b.status === "unavailable") - Number(a.status === "unavailable");
 }
 
 function compareActiveAttention(a: ObserverRow, b: ObserverRow): number {
-  const tierDiff = activeAttentionTier(a) - activeAttentionTier(b);
+  const tierDiff = unavailableFirst(a, b);
   if (tierDiff !== 0) {
     return tierDiff;
-  }
-  if (a.paused !== undefined) {
-    return compareLongestWaiting(a, b);
   }
   return a.status === "unavailable" ? a.id.localeCompare(b.id) : compareSettledNewest(a, b);
 }
@@ -236,7 +199,7 @@ function classifyActiveRow(
   if (!active && !pinnedSettledIds.has(row.id)) {
     return undefined;
   }
-  if (row.paused !== undefined || row.status === "unavailable") {
+  if (row.status === "unavailable") {
     return "attention";
   }
   if (!active) {
@@ -286,21 +249,17 @@ function groupActiveTab(
 
 function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] {
   const buckets: {
-    readonly paused: ObserverRow[];
     readonly unavailable: ObserverRow[];
     readonly failed: ObserverRow[];
     readonly interrupted: ObserverRow[];
   } = {
-    paused: [],
     unavailable: [],
     failed: [],
     interrupted: [],
   };
 
   for (const row of rows) {
-    if (row.paused !== undefined) {
-      buckets.paused.push(row);
-    } else if (row.status === "unavailable") {
+    if (row.status === "unavailable") {
       buckets.unavailable.push(row);
     } else if (row.status === "failed") {
       buckets.failed.push(row);
@@ -313,12 +272,10 @@ function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup
     readonly key: string;
     readonly label: string;
     readonly rows: ObserverRow[];
-    readonly sort: (a: ObserverRow, b: ObserverRow) => number;
   }[] = [
-    { key: "paused", label: "Paused", rows: buckets.paused, sort: compareLongestWaiting },
-    { key: "unavailable", label: "Unavailable", rows: buckets.unavailable, sort: compareNewest },
-    { key: "failed", label: "Failed", rows: buckets.failed, sort: compareNewest },
-    { key: "interrupted", label: "Interrupted", rows: buckets.interrupted, sort: compareNewest },
+    { key: "unavailable", label: "Unavailable", rows: buckets.unavailable },
+    { key: "failed", label: "Failed", rows: buckets.failed },
+    { key: "interrupted", label: "Interrupted", rows: buckets.interrupted },
   ];
 
   return specs
@@ -327,7 +284,7 @@ function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup
       key: spec.key,
       label: spec.label,
       attention: true,
-      rows: spec.rows.toSorted(spec.sort),
+      rows: spec.rows.toSorted(compareNewest),
     }));
 }
 
@@ -347,7 +304,7 @@ function yesterdayDateKey(now: number): string {
 }
 
 function compareAllActive(a: ObserverRow, b: ObserverRow): number {
-  const diff = activeAttentionTier(a) - activeAttentionTier(b);
+  const diff = unavailableFirst(a, b);
   return diff !== 0 ? diff : compareNewest(a, b);
 }
 
@@ -724,9 +681,6 @@ export function displayStatusLabel(status: ObserverRow["status"]): string {
 export function statusGlyph(row: ObserverRow): StatusGlyph {
   if (row.status === "unavailable") {
     return { glyph: "✗", color: "error", label: "unavailable" };
-  }
-  if (row.paused !== undefined) {
-    return { glyph: "…", color: "warning", label: "paused" };
   }
   switch (row.status) {
     case "running":

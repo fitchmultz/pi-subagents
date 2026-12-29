@@ -441,8 +441,6 @@ try {
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/host.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/storage.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/usage.js")).href)}),
-    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/overseer-pause.js")).href)}),
-    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/overseer-skeptic.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/agy/mcp-server.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/claude/mcp-server.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/claude/hook-cli.js")).href)}),

@@ -84,9 +84,8 @@ async function setupRenderer(): Promise<{
   const renderers = createCompactMessageRenderers([
     "intercom_message",
     "agent-completion",
-    "agent-escalation",
     "agent-watchdog",
-    "overseer-note",
+    "subagent-notify",
   ]);
   const loader = new DefaultResourceLoader({
     cwd: process.cwd(),
@@ -434,7 +433,7 @@ nodeDescribe("compact message renderers", () => {
     const notice =
       "[Omitted middle bytes 15-1014 (1000 of 1040 bytes total). Full file: /tmp/report]";
     const output = `\`\`\`text\nexample\n\n${notice}\n\ncode()\n\`\`\`\nDone.`;
-    const parentNote = "\n[Overseer review notes (non-blocking) — test]\n- **Check** line 1.";
+    const parentNote = "\n[Additional context]\n- **Check** line 1.";
     const body = `${header}${output}${parentNote}`;
     const card = new CustomMessageComponent(
       {
@@ -455,7 +454,7 @@ nodeDescribe("compact message renderers", () => {
     card.setExpanded(true);
     const lines = nonBlank(card, 120);
     assert.equal(lines.at(-1), "- Check line 1.");
-    assert.equal(lines.at(-2), "[Overseer review notes (non-blocking) — test]");
+    assert.equal(lines.at(-2), "[Additional context]");
   });
 
   nodeIt("a collapsed summary never splits a surrogate pair at the preview cut", async () => {
@@ -475,14 +474,12 @@ nodeDescribe("compact message renderers", () => {
     assert.equal(nonBlank(card, 80)[1], "summary");
   });
 
-  nodeIt("renders two-row compact summaries for intercom, completion, and escalation", async () => {
+  nodeIt("renders two-row compact summaries for intercom and completion", async () => {
     const { renderers, theme } = await setupRenderer();
     const intercomRenderer = renderers.get("intercom_message");
     const completionRenderer = renderers.get("agent-completion");
-    const escalationRenderer = renderers.get("agent-escalation");
     assert.ok(intercomRenderer !== undefined);
     assert.ok(completionRenderer !== undefined);
-    assert.ok(escalationRenderer !== undefined);
 
     const intercomMsg = makeIntercomFixture();
     for (const width of [50, 120]) {
@@ -542,28 +539,6 @@ nodeDescribe("compact message renderers", () => {
       "Agent 4a98d3c9 · completed",
       "All 18 tests pass.",
     ]);
-
-    const escalationCard = escalationRenderer(
-      {
-        ...makeMessage("[Overseer pause #1] Run 89d68340 (fix-worker)", "agent-escalation"),
-        details: {
-          id: "89d68340-8d71-4eb8-96e2-78bb06546829",
-          name: "fix-worker",
-          escalation: {
-            pauseNumber: 1,
-            summary: "Flagged 2 concerns.",
-            findings: [{ file: "src/worker.ts", why: "Removed retry backoff" }],
-          },
-        },
-      },
-      compactOptions,
-      theme,
-    );
-    assert.ok(escalationCard !== undefined);
-    assert.deepEqual(nonBlank(escalationCard, 80), [
-      "Overseer pause #1 · fix-worker",
-      "src/worker.ts: Removed retry backoff",
-    ]);
   });
 
   nodeIt(
@@ -607,7 +582,7 @@ nodeDescribe("compact message renderers", () => {
     async () => {
       const { renderers, theme } = await setupRenderer();
       const intercomRenderer = renderers.get("intercom_message");
-      const noteRenderer = renderers.get("overseer-note");
+      const noteRenderer = renderers.get("subagent-notify");
       assert.ok(intercomRenderer !== undefined);
       assert.ok(noteRenderer !== undefined);
 
@@ -643,12 +618,12 @@ nodeDescribe("compact message renderers", () => {
       assert.doesNotMatch(unsupportedText, /hidden nested text/);
 
       const noteCard = noteRenderer(
-        makeMessage("Heads-up note.", "overseer-note"),
+        makeMessage("Heads-up note.", "subagent-notify"),
         compactOptions,
         theme,
       );
       assert.ok(noteCard !== undefined);
-      assert.match(plainLines(noteCard, 80).join("\n"), /\[overseer-note\]/);
+      assert.match(plainLines(noteCard, 80).join("\n"), /\[subagent-notify\]/);
 
       const hostComponent = new CustomMessageComponent(intercomMsg, intercomRenderer);
       const setCompactView: unknown = Reflect.get(hostComponent, "setCompactView");

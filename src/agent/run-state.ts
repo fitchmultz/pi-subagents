@@ -3,12 +3,9 @@ import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   commandSchema,
-  escalationResolutionSchema,
-  escalationSchema,
   resultSchema,
   successorSchema,
   waitingSchema,
-  type Escalation,
   type Launch,
   type Result,
   type Waiting,
@@ -46,7 +43,7 @@ export function narrowDuration(hours: number, minutes: number, seconds: number):
   });
 }
 
-/** Wall time since this run's launch, including waits, checkpoints and parent restarts. */
+/** Wall time since this run's launch, including waits and parent restarts. */
 export function elapsedTime(
   createdAt: number,
   status: RunStatus,
@@ -236,41 +233,4 @@ export function runWaiting(
 export function waitingLabel({ work }: Waiting): string {
   const more = work.length > 1 ? ` +${work.length - 1} more` : "";
   return `waiting on ${JSON.stringify(work[0]?.description ?? "")}${more}`;
-}
-
-export function checkpointKindLabel(escalation: Pick<Escalation, "kind">): string {
-  switch (escalation.kind) {
-    case "shape_check":
-      return "early shape check";
-    case "skeptic":
-      return "reviewer flag";
-    case "final_diff":
-      return "final diff check";
-    case "tool_errors":
-      return "tool errors";
-  }
-}
-
-export function pauseLabel(escalation: Escalation): string {
-  const steers = escalation.steers ?? 0;
-  const steered = steers === 0 ? "" : `, ${steers} steer${steers === 1 ? "" : "s"}`;
-  return `${checkpointKindLabel(escalation)} #${escalation.pauseNumber}${steered}`;
-}
-
-export function runEscalation(
-  base: string,
-  launch: Launch,
-  status: RunStatus,
-  load: InventoryReader["metadata"] = read,
-): Escalation | undefined {
-  if (status !== "running") {
-    return undefined;
-  }
-  const dir = runDirectory(base, launch.id);
-  const active = load(path.join(dir, "escalation.json"), escalationSchema);
-  if (active === undefined) {
-    return undefined;
-  }
-  const resolution = load(path.join(dir, "escalation-resolution.json"), escalationResolutionSchema);
-  return resolution?.escalationId === active.id ? undefined : active;
 }

@@ -52,17 +52,6 @@ export type RunLineage = {
   cwd?: string;
   changedFiles?: string[];
 };
-export type ReviewFinding = { kind: string; file: string; excerpt: string; why: string };
-export type ReviewEvidence = {
-  model?: string;
-  changedFiles?: string[];
-  findings?: ReviewFinding[];
-  diffCommand?: string;
-  diffExcerpt?: string;
-  toolErrorTurns?: number;
-  judgeUnavailable?: string;
-  overseerNotes?: string[];
-};
 export type Doc<T> = { readonly definition: { readonly kind: string; initial: () => T } };
 export type SignalKey<T> = { readonly signal: string; readonly key: string; readonly "~value"?: T };
 export type SignalToken<T> = {
@@ -97,23 +86,16 @@ type InputFields = {
       )[];
   entry?: { kind: string; data?: Json };
 };
-export type InputNotice = { label: string; text: string } & (
-  | ({
-      kind: "checkpoint";
-      reason: string;
-      runId: number;
-      checkpointId: number;
-      childModel?: string;
-    } & ReviewEvidence)
-  | ({
-      kind: "report";
-      conversation: string;
-      outcome: "answered" | "failed" | "stopped";
-      body: string;
-      usage?: string;
-      failure?: { readonly reason: string; readonly detail?: string };
-    } & RunLineage)
-);
+export type InputNotice = {
+  kind: "report";
+  label: string;
+  text: string;
+  conversation: string;
+  outcome: "answered" | "failed" | "stopped";
+  body: string;
+  usage?: string;
+  failure?: { readonly reason: string; readonly detail?: string };
+} & RunLineage;
 export type SubmissionDraft =
   | (InputFields & {
       type: "input";
@@ -155,7 +137,6 @@ export type TaskOptions = {
   background: true;
 };
 export type ConversationOptions = { ownership: { kind: "task"; taskId: number } };
-export type TaskMemories = { readonly memos?: Readonly<Record<string, Json>> };
 export type DocumentWatch<T> = {
   readonly value: Readonly<T>;
   start: (
@@ -182,7 +163,6 @@ export interface Tx {
     input: NoInfer<I>,
     options: TaskOptions,
   ) => Promise<number>;
-  task: (id: number) => Promise<TaskMemories | undefined>;
   submission: (id: number) => Promise<Submission | undefined>;
   settleSubmission: (id: number, settlement: SubmissionSettlement) => void;
   signal: <T>(
@@ -201,24 +181,10 @@ export interface Reader {
     context: DurableContext,
   ) => Promise<Readonly<T> | undefined>;
 }
-export interface EntryReader extends Reader {
-  entry: (token: EntryToken, id: number, context: DurableContext) => Promise<Entry | undefined>;
-  entries: (
-    query: Omit<EntryQuery, "conversationId">,
-    limit: number,
-    cursor: Cursor | undefined,
-    context: DurableContext,
-  ) => Promise<Page>;
-}
-export interface HookApi extends EntryReader {
+export interface HookApi extends Reader {
   readonly conversationId: number;
-  readonly taskId: number;
-  memo: {
-    <T extends Json>(key: string, context: DurableContext): Promise<T | undefined>;
-    <T extends Json>(key: string, value: T, context: DurableContext): Promise<T>;
-  };
 }
-export interface Invocation extends EntryReader {
+export interface Invocation extends Reader {
   readonly conversationId: number;
   readonly taskId: number;
   now: () => number;
@@ -291,7 +257,6 @@ export type TaskDefinition<I, S extends Phase> = {
 };
 export type Task<I, S extends Phase> = { definition: TaskDefinition<I, S> };
 export type TaskToken = { readonly definition: { readonly name: string } };
-export type HookTask = { task: TaskToken; input: Json };
 export type Assistant = { content: readonly { type: string; text?: string }[] };
 export type ToolCall = {
   name: string;
@@ -304,17 +269,6 @@ export type HookHandlers = {
     api: HookApi,
     context: DurableContext,
   ) => Promise<{ block: string } | undefined>;
-  afterTools?: (
-    assistant: number,
-    results: readonly number[],
-    api: HookApi,
-    context: DurableContext,
-  ) => Promise<{ tasks: HookTask[] } | undefined>;
-  onYield?: (
-    answer: Assistant,
-    api: HookApi,
-    context: DurableContext,
-  ) => Promise<{ kind: "tasks"; tasks: HookTask[] } | undefined>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
 export type PromptSection<
@@ -389,7 +343,6 @@ export interface SubagentsDurablePrimitives {
   }) => SignalToken<T>;
   defineTask: <I, S extends Phase>(definition: TaskDefinition<I, S>) => Task<I, S>;
   hook: (task: TaskToken, handlers: HookHandlers) => HookRegistration;
-  hookTask: <I extends Json, S extends Phase>(task: Task<I, S>, input: NoInfer<I>) => HookTask;
   section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
@@ -404,23 +357,9 @@ export interface SubagentsDurablePrimitives {
   readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
   readonly CompactionEntry?: EntryToken;
-  readonly ToolResultEntry: EntryToken;
-  readonly GenerationTask: TaskToken;
   readonly ToolTask: TaskToken;
   readonly SubmissionSettled: SignalToken<Submission>;
 }
-export type ReviewInput = {
-  runId: number;
-  conversationId: number;
-  stage: "yield" | "afterTools";
-  answer: string;
-  toolErrors: readonly number[];
-};
-export type ReviewDecision = { prompt: string; evidence?: ReviewEvidence } | undefined;
-export type Review = (
-  input: ReviewInput,
-  context: DurableContext,
-) => ReviewDecision | Promise<ReviewDecision>;
 export type ExternalTransport = {
   list?: (
     input: {
@@ -489,10 +428,6 @@ export type SubagentsHostAdapters = {
   externalTransport?: ExternalTransport;
   /** The configured effort to use when switching to this model without a suffix or override. */
   modelThinkingLevel?: (provider: string, modelId: string) => ThinkingLevel | undefined;
-  review?: Review;
-  reviewAfterTools?: Review;
-  /** Pause after this many consecutive tool-error turns (default 3), or false to disable. */
-  toolErrorStreak?: number | false;
 };
 export type SubagentsDurableOptions = Partial<
   Pick<

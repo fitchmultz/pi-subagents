@@ -5,12 +5,9 @@ import {
   isLatest,
   NAME,
   runActivity,
-  trackCorrection,
-  trackSecondary,
   type Documents,
   type Group,
   type PendingMessage,
-  type PendingCorrection,
   type Run,
   type Secondary,
   type UsageTotals,
@@ -177,14 +174,6 @@ export async function prepareAbandonUnkept(
   } else {
     delete run.secondary;
   }
-  if (run.corrections !== undefined) {
-    const corrections = run.corrections.filter((id) => !dropped.has(id));
-    if (corrections.length > 0) {
-      run.corrections = corrections;
-    } else {
-      delete run.corrections;
-    }
-  }
   return { ids: [...dropped], inbox };
 }
 
@@ -315,22 +304,14 @@ export function waitOrWatch(args: {
   const abortedYield = checkpoint.abortedYield === true || run.yieldAborted === true;
   const outstandingPairs = unsettledSecondary(secondary, stopping);
   const primaryPending = unsettledRecord(record);
-  const corrections = new Set(run.corrections ?? []);
-  const queuedOwned =
-    (record.status === "queued" && inbox.includes(record.id)) ||
-    outstandingPairs.some(
-      ({ entry, record: item }) =>
-        corrections.has(entry.submissionId) &&
-        item?.status === "queued" &&
-        inbox.includes(entry.submissionId),
-    );
+  const queuedPrimary = record.status === "queued" && inbox.includes(record.id);
   const stalled = !primaryPending && live === undefined && outstandingPairs.length > 0;
   if (!primaryPending && (outstandingPairs.length === 0 || stalled)) {
     return undefined;
   }
   if (
     live !== undefined &&
-    canWatch(outstandingPairs, primaryPending, live, stopping, run, queuedOwned)
+    canWatch(outstandingPairs, primaryPending, live, stopping, run, queuedPrimary)
   ) {
     return watchNext(checkpoint, run, live, inbox, abortedYield);
   }
@@ -412,100 +393,6 @@ export async function abortOwnedChild(
   }
 }
 
-export type PendingResolution =
-  | { preempted: true; correction: PendingCorrection }
-  | { preempted: false };
-
-function matchesRejectedDraft(
-  parked: Submission | undefined,
-  correction: PendingCorrection,
-): boolean {
-  if (parked?.status !== "done") {
-    return false;
-  }
-  return correction.answer !== undefined && parked.answer === correction.answer;
-}
-
-function canForgetPending(parked: Submission | undefined): boolean {
-  if (parked === undefined) {
-    return true;
-  }
-  return parked.status === "done" || parked.status === "unanswered";
-}
-
-export async function resolvePendingCorrection(
-  tx: Tx,
-  args: {
-    run: Run;
-    submissionId: number;
-    record: Submission;
-    latest: boolean;
-    stopping: boolean;
-  },
-): Promise<PendingResolution> {
-  const correction = args.run.pendingCorrection;
-  if (correction === undefined) {
-    return { preempted: false };
-  }
-  const parked =
-    correction.submissionId === args.submissionId
-      ? args.record
-      : await tx.submission(correction.submissionId);
-  if (matchesRejectedDraft(parked, correction)) {
-    if (args.stopping || !args.latest) {
-      args.run.yieldAborted = true;
-      delete args.run.pendingCorrection;
-      return { preempted: false };
-    }
-    return { preempted: true, correction };
-  }
-  if (canForgetPending(parked)) {
-    delete args.run.pendingCorrection;
-  }
-  return { preempted: false };
-}
-
-export async function admitPreemptedCorrection(args: {
-  p: Pick<SubagentsDurablePrimitives, "InboxDoc" | "LiveDoc">;
-  tx: Tx;
-  child: ConversationHandle;
-  run: Run;
-  taskId: number;
-  correction: PendingCorrection;
-  secondary: SecondaryRecord[];
-}): Promise<{
-  admitted: number;
-  live: LiveRun | undefined;
-  inboxIds: number[];
-  queuedIds: Set<number>;
-}> {
-  delete args.run.pendingCorrection;
-  const key = `correction:${args.correction.checkpointId}`;
-  const admitted = await args.child.admit(args.tx, {
-    type: "input",
-    content: args.correction.prompt,
-    requestId: `${NAME}:correction:${args.correction.checkpointId}`,
-    whenBusy: "steer",
-    onAbort: "withdraw",
-    notify: { taskId: args.taskId, key },
-  });
-  const entry: Secondary = { submissionId: admitted, key, keep: false };
-  trackSecondary(args.run, entry);
-  trackCorrection(args.run, admitted);
-  const live = (await args.tx.doc(args.p.LiveDoc, args.run.conversationId)).run;
-  const inboxIds = (await args.tx.doc(args.p.InboxDoc, args.run.conversationId)).items.map(
-    (item) => item.id,
-  );
-  const synthetic: Submission = {
-    id: admitted,
-    conversationId: args.run.conversationId,
-    type: "input",
-    status: live?.inputs.includes(admitted) === true ? "placed" : "queued",
-  };
-  args.secondary.push({ entry, record: synthetic });
-  return { admitted, live, inboxIds, queuedIds: new Set(inboxIds) };
-}
-
 function setUnsettledStatus(
   record: Submission & { status: "queued" | "placed" },
   status: "queued" | "placed",
@@ -535,69 +422,20 @@ function updatedUnsettledStatus(
   return record;
 }
 
-export function queuedCorrectionId(
-  run: Run,
-  secondary: readonly SecondaryRecord[],
-  queued: ReadonlySet<number>,
-  preferred: number | undefined,
-  latest: boolean,
-): number | undefined {
-  const ids = new Set<number>(run.corrections ?? []);
-  if (preferred !== undefined) {
-    ids.add(preferred);
-  }
-  for (const id of [...ids].reverse()) {
-    const record = secondary.find(({ entry }) => entry.submissionId === id)?.record;
-    if (!unsettledRecord(record)) {
-      continue;
-    }
-    if (latest && !queued.has(id)) {
-      continue;
-    }
-    return id;
-  }
-  return undefined;
-}
-
-export function queuedOwnedSubmissionId(
-  run: Run,
+function queuedOwnedSubmissionId(
   record: Submission,
   secondary: readonly SecondaryRecord[],
   queued: ReadonlySet<number>,
-  preferred: number | undefined,
 ): number | undefined {
-  const ids: number[] = [];
-  if (preferred !== undefined) {
-    ids.push(preferred);
+  if (unsettledRecord(record) && queued.has(record.id)) {
+    return record.id;
   }
-  for (const id of [...(run.corrections ?? [])].reverse()) {
-    ids.push(id);
-  }
-  if (run.submissionId !== undefined) {
-    ids.push(run.submissionId);
-  }
-  for (const { entry } of [...secondary].reverse()) {
-    ids.push(entry.submissionId);
-  }
-  const seen = new Set<number>();
-  for (const id of ids) {
-    if (seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    const candidate =
-      id === run.submissionId
-        ? record
-        : secondary.find(({ entry }) => entry.submissionId === id)?.record;
-    if (!unsettledRecord(candidate) || !queued.has(id)) {
-      continue;
-    }
-    return id;
-  }
-  return undefined;
+  return secondary.findLast(
+    ({ entry, record: item }) => unsettledRecord(item) && queued.has(entry.submissionId),
+  )?.entry.submissionId;
 }
 
-export async function resumeChildInbox(args: {
+async function resumeChildInbox(args: {
   p: Pick<SubagentsDurablePrimitives, "InboxDoc" | "LiveDoc">;
   tx: Tx;
   child: ConversationHandle;
@@ -789,67 +627,6 @@ export async function watchQueuedPrimary(
   );
 }
 
-export function markQueuedCorrectionYield(
-  run: Run,
-  queuedCorrection: number | undefined,
-  effectiveStopping: boolean,
-  latest: boolean,
-  abortedYield: boolean,
-): boolean {
-  if (queuedCorrection === undefined || (!effectiveStopping && latest)) {
-    return abortedYield;
-  }
-  run.yieldAborted = true;
-  return true;
-}
-
-export async function preemptSettledCorrection(args: {
-  p: Pick<SubagentsDurablePrimitives, "InboxDoc" | "LiveDoc">;
-  tx: Tx;
-  child: ConversationHandle;
-  run: Run;
-  taskId: number;
-  correction: PendingCorrection;
-  secondary: SecondaryRecord[];
-  submissionId: number;
-  abortedYield: boolean;
-  usageStart?: UsageTotals | undefined;
-}): Promise<{
-  live: LiveRun | undefined;
-  inboxIds: number[];
-  queuedIds: Set<number>;
-  resuming?: number;
-  next?: Next<ReporterState>;
-}> {
-  const admitted = await admitPreemptedCorrection({
-    p: args.p,
-    tx: args.tx,
-    child: args.child,
-    run: args.run,
-    taskId: args.taskId,
-    correction: args.correction,
-    secondary: args.secondary,
-  });
-  if (admitted.live !== undefined) {
-    return {
-      live: admitted.live,
-      inboxIds: admitted.inboxIds,
-      queuedIds: admitted.queuedIds,
-    };
-  }
-  return {
-    live: admitted.live,
-    inboxIds: admitted.inboxIds,
-    queuedIds: admitted.queuedIds,
-    resuming: admitted.admitted,
-    next: settledNext(args.submissionId, {
-      abortedYield: args.abortedYield,
-      resumeCorrection: admitted.admitted,
-      usageStart: args.usageStart,
-    }),
-  };
-}
-
 export async function resumeSettledOwned(args: {
   p: Pick<SubagentsDurablePrimitives, "InboxDoc" | "LiveDoc" | "SubmissionSettled">;
   stop: SignalToken<{ runId: number }>;
@@ -861,7 +638,6 @@ export async function resumeSettledOwned(args: {
   live: LiveRun | undefined;
   inboxIds: number[];
   queuedIds: Set<number>;
-  queuedCorrection: number | undefined;
   latest: boolean;
   effectiveStopping: boolean;
   effectiveAbortedYield: boolean;
@@ -885,20 +661,13 @@ export async function resumeSettledOwned(args: {
   }
   const primaryPending = args.record.status === "queued" || args.record.status === "placed";
   const shouldResume =
-    args.queuedCorrection !== undefined ||
     primaryPending ||
     effectiveOutcome(args.record, args.secondary, args.effectiveStopping).result.status ===
       "answered";
   if (!shouldResume) {
     return unchanged;
   }
-  const queuedOwned = queuedOwnedSubmissionId(
-    args.run,
-    args.record,
-    args.secondary,
-    args.queuedIds,
-    args.queuedCorrection,
-  );
+  const queuedOwned = queuedOwnedSubmissionId(args.record, args.secondary, args.queuedIds);
   if (queuedOwned === undefined) {
     return unchanged;
   }
@@ -919,13 +688,7 @@ export async function resumeSettledOwned(args: {
   };
   if (
     resumed.live !== undefined ||
-    queuedOwnedSubmissionId(
-      args.run,
-      resumed.record,
-      args.secondary,
-      resumed.queuedIds,
-      undefined,
-    ) === undefined
+    queuedOwnedSubmissionId(resumed.record, args.secondary, resumed.queuedIds) === undefined
   ) {
     return updated;
   }

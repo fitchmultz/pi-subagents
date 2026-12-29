@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import { assertContinuationMode, prepareHeadlessLaunch } from "../../src/agent/launch.ts";
+import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
 import { hasHostedDeadline } from "../../src/agent/persistent.ts";
 import { actor, inspectActorClaim, ownIdentity, wakeActor } from "../../src/agent/process.ts";
@@ -254,35 +255,29 @@ export default function fixture(pi) {
   );
 }
 
-nodeTest(
-  "headless Overseer preserves a suffix equal to the global default over per-model effort",
-  async () => {
-    const cwd = fs.mkdtempSync(path.join(text(process.env.HOME), "overseer-"));
-    const agentDir = path.join(cwd, "agent");
-    installProvider(agentDir);
-    write(path.join(agentDir, "settings.json"), {
-      defaultThinkingLevel: "medium",
-      modelThinkingLevels: { [astra]: "high" },
-      subagents: { overseer: { enabled: true, model: `${astra}:medium` } },
-    });
-    const launch = await prepareHeadlessLaunch({
+nodeTest("headless delegation uses native suffixes over per-model effort", async () => {
+  const cwd = fs.mkdtempSync(path.join(text(process.env.HOME), "model-effort-"));
+  const agentDir = path.join(cwd, "agent");
+  installProvider(agentDir);
+  write(path.join(agentDir, "settings.json"), {
+    defaultThinkingLevel: "medium",
+    modelThinkingLevels: { [astra]: "high" },
+  });
+  const prepare = (model: string) =>
+    prepareHeadlessLaunch({
       base: cwd,
       owner: "agy",
       agentDir,
       executionCwd: cwd,
-      input: { prompt: "Check" },
+      input: { prompt: "Check", model },
     });
-    assert.equal(launch.thinking, "medium");
-    const perModel = await prepareHeadlessLaunch({
-      base: cwd,
-      owner: "agy",
-      agentDir,
-      executionCwd: cwd,
-      input: { prompt: "Check", model: astra },
-    });
-    assert.equal(perModel.thinking, "high");
-  },
-);
+  assert.equal((await prepare(astra)).thinking, "high");
+  if (typeof (await loadSDK(packageRoot())).resolveModelReference === "function") {
+    assert.equal((await prepare(`${astra}:medium`)).thinking, "medium");
+  } else {
+    await assert.rejects(prepare(`${astra}:medium`), /This host supports literal IDs only/u);
+  }
+});
 
 nodeTest("a bare starting claim defers persistent preflight to the target model", async () => {
   const base = fs.mkdtempSync(path.join(text(process.env.HOME), "starting-"));

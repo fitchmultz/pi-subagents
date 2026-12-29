@@ -92,7 +92,6 @@ function ownerCtx(base: string, owner: string, currentCwd: string) {
     owner,
     shutdown: new AbortController().signal,
     executionCwd: () => currentCwd,
-    activeOverseer: () => null,
     scanCompletions: () => undefined,
     report: () => undefined,
   };
@@ -218,7 +217,7 @@ nodeTest(
             prompt: "Steer with cwd",
             cwd,
           }),
-        /Cannot change cwd while steering a live or paused child run/,
+        /Cannot change cwd while steering a live child run/,
       );
     }
 
@@ -320,7 +319,7 @@ nodeTest(
           prompt: "Steer with changed model",
           model: "google/gemini-4-neon",
         }),
-      /Cannot change model while steering a live or paused child run/,
+      /Cannot change model while steering a live child run/,
     );
     await assert.rejects(
       () =>
@@ -330,7 +329,7 @@ nodeTest(
           prompt: "Steer with model suffix",
           model: "anthropic/claude-sonnet-4-5:high",
         }),
-      /Cannot change model while steering a live or paused child run/,
+      /Cannot change model while steering a live child run/,
     );
     await assert.rejects(
       () =>
@@ -340,7 +339,7 @@ nodeTest(
           prompt: "Steer with changed readOnly",
           readOnly: true,
         }),
-      /Cannot change readOnly while steering a live or paused child run/,
+      /Cannot change readOnly while steering a live child run/,
     );
     await assert.rejects(
       () =>
@@ -350,7 +349,7 @@ nodeTest(
           prompt: "Steer with changed thinking",
           thinking: "high",
         }),
-      /Cannot change thinking while steering a live or paused child run/,
+      /Cannot change thinking while steering a live child run/,
     );
     await assert.rejects(
       executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
@@ -520,10 +519,6 @@ export default function fixture(pi) {
     );
     const ctx = ownerCtx(base, owner, root);
     const request = { action: "continue", id: next.id } as const;
-    await assert.rejects(
-      executeOwnerRuns(ctx, { ...request, checkpointId: "closed", prompt: "An unrelated prompt." }),
-      /Omit checkpointId and prompt to retry native admission with the saved prompt/u,
-    );
     const receipt = await executeOwnerRuns(ctx, request);
     assert.equal(record(receipt.details).receipt, "continuation");
     const log = path.join(dir, "runner.log");

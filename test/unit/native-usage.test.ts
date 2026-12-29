@@ -195,7 +195,7 @@ nodeTest(
       stopReason: "stop",
       timestamp: 2,
     });
-    manager.appendUsage("overseer_skeptic", "p", "abandoned", usage);
+    manager.appendUsage("cache_warm", "p", "abandoned", usage);
     manager.appendCompaction("abandoned summary", terminal, 100, undefined, false, usage);
     manager.branch(terminal);
     manager.appendCustomEntry("checkpoint", {});
@@ -208,7 +208,7 @@ nodeTest(
       usage,
     );
     manager.appendCompaction("unbilled post-reply summary", terminal, 100);
-    const skeptic = manager.appendUsage("overseer_skeptic", "p", "judge", usage);
+    const warm = manager.appendUsage("cache_warm", "p", "warm-model", usage);
     manager.appendCustomEntry("settled", {});
     const reply = settledReply(getDeferredBranch(manager), baseline);
     assert.ok(reply !== undefined, "expected the actual final assistant reply");
@@ -221,7 +221,7 @@ nodeTest(
       { id: `${launch.sessionId}:${liveReply}`, provider: "p", model: "m", usage },
       { id: `${launch.sessionId}:${terminal}`, provider: "p", model: "m", usage },
       { id: `${launch.sessionId}:${postReply}`, provider: "p", model: "selected", usage },
-      { id: `${launch.sessionId}:${skeptic.id}`, provider: "p", model: "judge", usage },
+      { id: `${launch.sessionId}:${warm.id}`, provider: "p", model: "warm-model", usage },
     ];
     const telemetry = { turns: 2, compactions: 3, costUsd: 50 };
     assert.deepEqual(index.read(launch, baseline, terminal, trailingUsage), {

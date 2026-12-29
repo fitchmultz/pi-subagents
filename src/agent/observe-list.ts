@@ -176,7 +176,7 @@ function buildRightMetrics(
 
 function identitySegment(ctx: RowRenderContext, maxWidth: number): Segment {
   const { theme, row, duplicateName } = ctx;
-  const emphasize = row.live || row.paused !== undefined;
+  const emphasize = row.live;
   if (maxWidth <= 0) {
     return { text: "", width: 0 };
   }
@@ -193,9 +193,6 @@ function identitySegment(ctx: RowRenderContext, maxWidth: number): Segment {
 function urgentStatusText(
   row: ObserverRow,
 ): { readonly text: string; readonly color: ThemeColor; readonly bold: boolean } | undefined {
-  if (row.paused !== undefined) {
-    return { text: oneLine(row.paused), color: "warning", bold: true };
-  }
   if (row.status === "unavailable") {
     return { text: "unavailable", color: "error", bold: true };
   }

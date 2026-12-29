@@ -3,7 +3,7 @@ import { localActorAlive } from "../../agent/actor-spawn.ts";
 import { successorSchema, type Launch, type Waiting } from "../../agent/contracts.ts";
 import { plainText } from "../../agent/journal-tail.ts";
 import { actor, observeAlive } from "../../agent/process.ts";
-import { pauseLabel, runEscalation, runWaiting } from "../../agent/run-state.ts";
+import { runWaiting } from "../../agent/run-state.ts";
 import { read, runDirectory } from "../../agent/storage.ts";
 import {
   captureEndpointIdentity,
@@ -41,7 +41,6 @@ function waitingSummary(waiting: Waiting | undefined): string | undefined {
 function toActiveSubagent(base: string, candidate: ActiveCandidate): ExternalActiveSubagent {
   const { launch, identity } = candidate;
   const name = launch.name === undefined ? "" : plainText(launch.name, 80);
-  const escalation = runEscalation(base, launch, "running");
   const waiting = waitingSummary(runWaiting(base, launch, "running"));
   return {
     id: launch.id,
@@ -54,7 +53,6 @@ function toActiveSubagent(base: string, candidate: ActiveCandidate): ExternalAct
     status: "running",
     pid: identity.pid,
     createdAt: launch.createdAt,
-    ...(escalation !== undefined ? { paused: pauseLabel(escalation) } : {}),
     ...(waiting !== undefined ? { waiting } : {}),
   };
 }
@@ -65,10 +63,7 @@ function compareActive(a: ExternalActiveSubagent, b: ExternalActiveSubagent): nu
 }
 
 function watchPathsFor(base: string, active: readonly ExternalActiveSubagent[]): string[] {
-  return active.flatMap((entry) => {
-    const dir = runDirectory(base, entry.id);
-    return [path.join(dir, "waiting.json"), path.join(dir, "escalation-resolution.json")];
-  });
+  return active.map((entry) => path.join(runDirectory(base, entry.id), "waiting.json"));
 }
 
 export class ExternalSubagentsStatusPublisher {

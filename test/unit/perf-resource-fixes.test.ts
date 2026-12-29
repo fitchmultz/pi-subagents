@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { hash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -335,11 +335,8 @@ nodeDescribe("performance and resource-utilization fixes", () => {
     async (t) => {
       t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
       let probes = 0;
-      let scans = 0;
       const schedule = new CompletionSchedule(
-        () => {
-          scans++;
-        },
+        () => undefined,
         () => {
           probes += 1;
         },
@@ -353,11 +350,6 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       schedule.probeIn(1000);
       t.mock.timers.tick(1000);
       assert.equal(probes, 3, "probe re-arms when active work resumes");
-      schedule.expireNotes(Date.now() - 1000);
-      t.mock.timers.tick(0);
-      assert.equal(scans, 0, "an elapsed expiry uses a positive native timeout");
-      t.mock.timers.tick(1);
-      assert.equal(scans, 1);
       schedule.cancel();
       t.mock.timers.reset();
 
@@ -388,59 +380,6 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       }
     },
   );
-
-  nodeIt("overseer bash gate fast-paths routine commands without loading sh-syntax WASM", () => {
-    const probeScript = `
-import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
-import { pathToFileURL } from "node:url";
-
-let loadedShSyntax = false;
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "sh-syntax" || specifier.includes("sh-syntax")) {
-      loadedShSyntax = true;
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-const gate = await import(pathToFileURL(${JSON.stringify(path.join(REPO_ROOT, "src/agent/overseer-bash-gate.ts"))}).href);
-for (const cmd of [
-  "ls -la",
-  "pwd",
-  "echo 'hello world'",
-  'cat "src/index.ts"',
-  "rg pattern src/ 2>/dev/null | head -n 20",
-  "git status && git diff --stat",
-  "npm test",
-  "NODE_ENV=test npm run lint 2>&1",
-  "pnpm --filter app test",
-  "yarn --cwd app run lint",
-  "bun run build",
-]) {
-  assert.equal(await gate.isHighImpactBash(cmd), false, "fast-path high-impact: " + cmd);
-  assert.equal(await gate.hasProtectionBypassFlag(cmd), false, "fast-path bypass: " + cmd);
-}
-assert.equal(loadedShSyntax, false, "routine commands must not instantiate sh-syntax WASM");
-
-assert.equal(await gate.isHighImpactBash("git push origin main"), true);
-assert.equal(loadedShSyntax, true, "high-impact commands fall through to sh-syntax");
-assert.equal(await gate.hasProtectionBypassFlag("git commit --no-verify -m x"), true);
-assert.equal(await gate.isHighImpactBash("for"), true);
-assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
-`;
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    assert.equal(
-      result.status,
-      0,
-      `bash gate fast-path probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
-    );
-  });
 
   nodeIt(
     "resolveSessionGitContext probes Git once for ordinary checkouts and skips non-repos",

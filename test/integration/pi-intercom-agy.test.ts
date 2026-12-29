@@ -22,7 +22,6 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { packageRoot } from "../../src/agent/host.ts";
-import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { delegateSchema, runsSchema } from "../../src/agent/tool-schemas.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
@@ -985,32 +984,11 @@ nodeTest(
     assert.match(mcpText(runsWhileRunning), new RegExp(`${run1Id} running`));
     assert.match(mcpText(runsWhileRunning), /\[read-only\]/);
 
-    // Publish a tripwire note while the child is held: no completion can wake the parent for it.
     const { wakeLog, wakePath } = installFakeAgentApiWake(workspace, convId);
-    const runDir = runDirectory(ownerDirectory(agentDir, peerId), run1Id);
-    write(path.join(runDir, "overseer-notes.json"), {
-      version: 1,
-      notes: [
-        {
-          id: "local-ci",
-          runId: run1Id,
-          owner: peerId,
-          at: Date.now(),
-          model: "overseer-tripwire",
-          summary: "Child ran a full local CI suite.",
-          findings: [],
-        },
-      ],
-    });
-    const noteWake = await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
-    assert.ok(Array.isArray(noteWake.argv));
-    assert.match(text(noteWake.argv[2]), /^--title=Overseer heads-up/u);
-    assert.equal(noteWake.argv[3], convId);
-    assert.match(text(noteWake.argv[4]), /Child ran a full local CI suite/u);
 
     writeFileSync(path.join(testRoot, "release-first"), "ok");
 
-    const wakeEntry = await waitFor(() => readJsonLines(wakeLog)[1], 15_000);
+    const wakeEntry = await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
     const wakeArgv = wakeEntry.argv;
     assert.ok(Array.isArray(wakeArgv));
     assert.equal(wakeArgv[0], "agentapi");
@@ -1131,147 +1109,60 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "agy MCP server enforces readOnly write-blocking and delivers Overseer checkpoints for agent_runs approval",
-  async (t) => {
-    const agentDir = isolatedAgent(t);
-    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-overseer-root-"));
-    const gitRepo = path.join(testRoot, "repo");
-    const skepticLog = path.join(testRoot, "skeptic.log");
-    mkdirSync(path.join(gitRepo, "src"), { recursive: true });
-    deferCleanup(t, () => removeTempDir(testRoot));
+nodeTest("agy MCP server preserves the native read-only write restriction", async (t) => {
+  const agentDir = isolatedAgent(t);
+  const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-read-only-"));
+  const workspace = path.join(testRoot, "workspace");
+  mkdirSync(workspace);
+  deferCleanup(t, () => removeTempDir(testRoot));
 
-    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gitRepo });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: gitRepo });
-    writeFileSync(path.join(gitRepo, "src", "timer.ts"), "export const INTERVAL_MS = 0;\n");
-    execFileSync("git", ["add", "."], { cwd: gitRepo });
-    execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: gitRepo });
+  writeFileSync(
+    path.join(agentDir, "settings.json"),
+    JSON.stringify({
+      defaultProvider: "single-agent-fixture",
+      defaultModel: "literal-model",
+      defaultThinkingLevel: "off",
+      extensions: [path.join(repoRoot, "test/fixtures/single-agent-provider.mjs")],
+      defaultProjectTrust: "always",
+      retry: { enabled: false },
+      compaction: { enabled: false },
+    }),
+  );
 
-    writeFileSync(
-      path.join(agentDir, "settings.json"),
-      JSON.stringify({
-        defaultProvider: "overseer-fixture",
-        defaultModel: "native-overseer",
-        defaultThinkingLevel: "off",
-        extensions: [path.join(repoRoot, "test/fixtures/overseer-steer-provider.ts")],
-        defaultProjectTrust: "always",
-        retry: { enabled: false },
-        compaction: { enabled: false },
-        subagents: {
-          overseer: {
-            enabled: true,
-            judge: "overseer-skeptic-fixture/grounded-skeptic",
-          },
-        },
+  const mcp = await startMcpServer(t, {
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_PACKAGE_DIR: packageRoot(),
+    SINGLE_AGENT_TEST_ROOT: testRoot,
+    PI_OFFLINE: "1",
+  });
+  const convId = "conv-read-only-22223333";
+  const meta = {
+    "antigravity.google/conversation_id": convId,
+    "antigravity.google/root_conversation_id": convId,
+  };
+  await runHook({ hookEventName: "SessionStart", conversationId: convId, cwd: workspace });
+  const { wakeLog } = installFakeAgentApiWake(testRoot, convId);
+
+  const roResp = await mcp.call("tools/call", {
+    name: "delegate",
+    arguments: { prompt: "READ_ONLY_TRY_WRITE", readOnly: true },
+    _meta: meta,
+  });
+  const roRunId = text(record(json(mcpText(roResp))).id);
+  const roWake = await waitFor(
+    () =>
+      readJsonLines(wakeLog).find((entry) => {
+        const argv = entry.argv;
+        return Array.isArray(argv) && text(argv[4]).includes(roRunId);
       }),
-    );
+    15_000,
+  );
+  assert.ok(Array.isArray(roWake.argv));
+  assert.match(text(roWake.argv[4]), /This child is read-only/iu);
+  assert.equal(existsSync(path.join(workspace, "blocked.txt")), false);
 
-    const mcp = await startMcpServer(t, {
-      OVERSEER_TEST_REPO: gitRepo,
-      OVERSEER_TEST_SKEPTIC_LOG: skepticLog,
-      PI_OFFLINE: "1",
-    });
-    const convId = "conv-overseer-22223333";
-    const meta = {
-      "antigravity.google/conversation_id": convId,
-      "antigravity.google/root_conversation_id": convId,
-    };
-    await runHook({ hookEventName: "SessionStart", conversationId: convId, cwd: gitRepo });
-    const { wakeLog } = installFakeAgentApiWake(testRoot, convId);
-
-    // 1. Real readOnly write tool_call is blocked in the child without creating src/blocked.ts.
-    const roResp = await mcp.call("tools/call", {
-      name: "delegate",
-      arguments: { prompt: "READ_ONLY_TRY_WRITE", readOnly: true },
-      _meta: meta,
-    });
-    const roRunId = text(record(json(mcpText(roResp))).id);
-    const roWake = await waitFor(
-      () =>
-        readJsonLines(wakeLog).find((entry) => {
-          const argv = entry.argv;
-          return Array.isArray(argv) && text(argv[4]).includes(roRunId);
-        }),
-      15_000,
-    );
-    assert.ok(Array.isArray(roWake.argv));
-    assert.match(text(roWake.argv[4]), /BLOCKED_AS_EXPECTED/);
-    assert.equal(existsSync(path.join(gitRepo, "src", "blocked.ts")), false);
-
-    // 2. Real Overseer checkpoint pause wakes agy via agentapi, and agent_runs continue (without prompt) approves and resumes.
-    const loopResp = await mcp.call("tools/call", {
-      name: "delegate",
-      arguments: { prompt: "TOOL_ERROR_LOOP" },
-      _meta: meta,
-    });
-    const loopRunId = text(record(json(mcpText(loopResp))).id);
-    const checkpointWake = await waitFor(
-      () =>
-        readJsonLines(wakeLog).find((entry) => {
-          const argv = entry.argv;
-          return (
-            Array.isArray(argv) &&
-            text(argv[2]).startsWith("--title=Overseer checkpoint") &&
-            text(argv[4]).includes(loopRunId)
-          );
-        }),
-      15_000,
-    );
-    assert.ok(Array.isArray(checkpointWake.argv));
-    assert.match(text(checkpointWake.argv[4]), /Overseer checkpoint paused child run/);
-    const pausedStatus = readHarnessSubagentsStatus("agy", convId);
-    assert.ok(pausedStatus !== undefined, "expected active status snapshot at Overseer checkpoint");
-    assert.equal(pausedStatus.activeCount, 1);
-    const [pausedRun] = pausedStatus.active;
-    assert.ok(pausedRun !== undefined);
-    assert.equal(pausedRun.id, loopRunId);
-    assert.ok(
-      typeof pausedRun.paused === "string" && pausedRun.paused.length > 0,
-      "expected active status snapshot to carry Overseer checkpoint pause label",
-    );
-
-    const wakeBody = text(checkpointWake.argv[4]);
-    const checkpointMatch = /checkpointId:\s*"([^"]+)"/u.exec(wakeBody);
-    assert.ok(
-      checkpointMatch?.[1] !== undefined,
-      `expected checkpointId in wake body: ${wakeBody}`,
-    );
-    const checkpointId = checkpointMatch[1];
-
-    const unfencedResp = await mcp.call("tools/call", {
-      name: "agent_runs",
-      arguments: { action: "continue", id: loopRunId },
-      _meta: meta,
-    });
-    assert.equal(record(unfencedResp.result).isError, true, "unfenced continue must not approve");
-    assert.match(mcpText(unfencedResp), new RegExp(checkpointId));
-
-    const approveResp = await mcp.call("tools/call", {
-      name: "agent_runs",
-      arguments: { action: "continue", id: loopRunId, checkpointId },
-      _meta: meta,
-    });
-    assert.notEqual(record(approveResp.result).isError, true, mcpText(approveResp));
-    assert.equal(record(json(mcpText(approveResp))).receipt, "checkpoint-approved");
-
-    const settledWake = await waitFor(
-      () =>
-        readJsonLines(wakeLog).find((entry) => {
-          const argv = entry.argv;
-          return (
-            Array.isArray(argv) &&
-            text(argv[2]).startsWith("--title=Child run completed") &&
-            text(argv[4]).includes(loopRunId)
-          );
-        }),
-      15_000,
-    );
-    assert.ok(Array.isArray(settledWake.argv));
-    assert.match(text(settledWake.argv[4]), /RECOVERED_AFTER_ERROR_STEER/);
-    assert.equal(existsSync(harnessSubagentsStatusPath("agy", convId)), false);
-  },
-);
+  assert.equal(existsSync(harnessSubagentsStatusPath("agy", convId)), false);
+});
 
 nodeTest(
   "agy preserves queued messages across USER_CANCELED Stop on a non-active conversation",

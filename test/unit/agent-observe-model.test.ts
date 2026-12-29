@@ -98,61 +98,50 @@ nodeTest("the roster changes layout at 72 and 120 columns", () => {
   ]);
 });
 
-nodeTest(
-  "Active prioritizes the oldest pauses, then newest running and waiting work, retaining in-view settlements",
-  () => {
-    const rows = [
-      row("waiting-old", "running", { waitingCount: 1, createdAt: 10 }),
-      row("running-old", "running", { createdAt: 20 }),
-      row("unreadable", "unavailable", { createdAt: 0 }),
-      row("recent-pause", "running", { paused: "review", createdAt: 40 }),
-      row("finished", "completed"),
-      row("failed", "failed"),
-      row("waiting-new", "running", { waitingCount: 2, createdAt: 50 }),
-      row("running-new", "running", { waitingCount: 0, createdAt: 60 }),
-      row("long-pause", "running", { paused: "shape", waitingCount: 1, createdAt: 30 }),
-      row("other", "stopped"),
-    ];
-    assert.deepEqual(groups(rows, "active"), [
-      ["Needs attention", "long-pause", "recent-pause", "unreadable"],
-      ["Running", "running-new", "running-old"],
-      ["Waiting", "waiting-new", "waiting-old"],
-    ]);
-    const pinnedSettledIds = new Set(["finished", "failed"]);
-    assert.deepEqual(groups(rows, "active", { pinnedSettledIds }), [
-      ["Needs attention", "long-pause", "recent-pause", "unreadable", "failed"],
-      ["Running", "running-new", "running-old", "finished"],
-      ["Waiting", "waiting-new", "waiting-old"],
-    ]);
-    assert.deepEqual(tabCounts(rows, 83, pinnedSettledIds), { active: 9, attention: 4, all: 83 });
-    assert.deepEqual(tabCounts(rows, 0, new Set()), { active: 7, attention: 4, all: 10 });
-  },
-);
+nodeTest("Active puts unavailable runs first and keeps in-view settlements", () => {
+  const rows = [
+    row("waiting-old", "running", { waitingCount: 1, createdAt: 10 }),
+    row("running-old", "running", { createdAt: 20 }),
+    row("unreadable", "unavailable", { createdAt: 0 }),
+    row("finished", "completed"),
+    row("failed", "failed"),
+    row("waiting-new", "running", { waitingCount: 2, createdAt: 50 }),
+    row("running-new", "running", { waitingCount: 0, createdAt: 60 }),
+    row("other", "stopped"),
+  ];
+  assert.deepEqual(groups(rows, "active"), [
+    ["Needs attention", "unreadable"],
+    ["Running", "running-new", "running-old"],
+    ["Waiting", "waiting-new", "waiting-old"],
+  ]);
+  const pinnedSettledIds = new Set(["finished", "failed"]);
+  assert.deepEqual(groups(rows, "active", { pinnedSettledIds }), [
+    ["Needs attention", "unreadable", "failed"],
+    ["Running", "running-new", "running-old", "finished"],
+    ["Waiting", "waiting-new", "waiting-old"],
+  ]);
+  assert.deepEqual(tabCounts(rows, 83, pinnedSettledIds), { active: 7, attention: 2, all: 83 });
+  assert.deepEqual(tabCounts(rows, 0, new Set()), { active: 5, attention: 2, all: 8 });
+});
 
-nodeTest(
-  "Attention orders paused runs longest-waiting first and unavailable/failed/interrupted newest first",
-  () => {
-    const rows = [
-      row("lost-old", "interrupted", { createdAt: 10 }),
-      row("lost-new", "interrupted", { createdAt: 20 }),
-      row("healthy"),
-      row("done", "completed"),
-      row("error-old", "failed", { createdAt: 30 }),
-      row("error-new", "failed", { createdAt: 40 }),
-      row("cancelled", "stopped"),
-      row("missing-old", "unavailable", { createdAt: 50 }),
-      row("missing-new", "unavailable", { createdAt: 60 }),
-      row("review-new", "running", { paused: "approval", createdAt: 80 }),
-      row("review-old", "running", { paused: "shape", createdAt: 70 }),
-    ];
-    assert.deepEqual(groups(rows, "attention"), [
-      ["Paused", "review-old", "review-new"],
-      ["Unavailable", "missing-new", "missing-old"],
-      ["Failed", "error-new", "error-old"],
-      ["Interrupted", "lost-new", "lost-old"],
-    ]);
-  },
-);
+nodeTest("Attention groups unavailable, failed, and interrupted runs newest first", () => {
+  const rows = [
+    row("lost-old", "interrupted", { createdAt: 10 }),
+    row("lost-new", "interrupted", { createdAt: 20 }),
+    row("healthy"),
+    row("done", "completed"),
+    row("error-old", "failed", { createdAt: 30 }),
+    row("error-new", "failed", { createdAt: 40 }),
+    row("cancelled", "stopped"),
+    row("missing-old", "unavailable", { createdAt: 50 }),
+    row("missing-new", "unavailable", { createdAt: 60 }),
+  ];
+  assert.deepEqual(groups(rows, "attention"), [
+    ["Unavailable", "missing-new", "missing-old"],
+    ["Failed", "error-new", "error-old"],
+    ["Interrupted", "lost-new", "lost-old"],
+  ]);
+});
 
 nodeTest("All orders live rows ahead of local settlement dates across a year boundary", () => {
   const yesterday = new Date(2025, 11, 31, 23, 59).getTime();
@@ -175,7 +164,7 @@ nodeTest("All orders live rows ahead of local settlement dates across a year bou
 });
 
 nodeTest(
-  "search combines case-insensitive terms across identity, model, pause, error and directory fields",
+  "search combines case-insensitive terms across identity, model, error, and directory fields",
   () => {
     const rows = [
       row("a91bc", "running", {
@@ -183,24 +172,12 @@ nodeTest(
         provider: "Anthropic",
         model: "Sonnet",
         thinking: "xhigh",
-        paused: "approval pending",
-        pauseSummary: "Schema migration",
         cwd: "/projects/ledger",
       }),
       row("broken", "failed", { name: "Builder", error: "Compiler timed out" }),
       row("unrelated"),
     ];
-    for (const query of [
-      "view",
-      "91b",
-      "THROP",
-      "onne",
-      "xhi",
-      "proval",
-      "migrat",
-      "edger",
-      "  SONNET   reviewer  ",
-    ]) {
+    for (const query of ["view", "91b", "THROP", "onne", "xhi", "edger", "  SONNET   reviewer  "]) {
       assert.deepEqual(groups(rows, "all", { query }), [["Active", "a91bc"]], query);
     }
     assert.deepEqual(groups(rows, "all", { query: "compiler" }), [["Today", "broken"]]);
@@ -231,14 +208,8 @@ nodeTest(
         model: "gemini-4-neon",
         thinking: "high",
       }),
-      row("pause-new", "running", {
-        paused: "reviewer flag #2",
-        createdAt: 20,
-      }),
-      row("pause-old", "running", {
-        paused: "reviewer flag #1",
-        createdAt: 10,
-      }),
+      row("error-new", "failed", { error: "Build flagged", createdAt: 20 }),
+      row("error-old", "failed", { error: "Build flagged", createdAt: 10 }),
     ];
     assert.deepEqual(groups(rows, "active", { query: "neon" }), [
       ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456", "2b3c4d5e-6f70-8192-a3b4-cdef01234567"],
@@ -256,7 +227,7 @@ nodeTest(
       ["Running", "0e1a2b3c-4d5e-6f70-8901-abcdef123456", "2b3c4d5e-6f70-8192-a3b4-cdef01234567"],
     ]);
     assert.deepEqual(groups(rows, "attention", { query: "flag" }), [
-      ["Paused", "pause-old", "pause-new"],
+      ["Failed", "error-new", "error-old"],
     ]);
   },
 );
@@ -400,10 +371,9 @@ nodeTest(
   },
 );
 
-nodeTest("status glyphs distinguish pauses, waiting, errors and cancellations", () => {
+nodeTest("status glyphs distinguish running, waiting, settlement, and cancellation", () => {
   const rows = [
     row("live"),
-    row("paused", "running", { paused: "approval" }),
     row("idle", "running", { waitingCount: 2 }),
     row("ok", "completed"),
     row("error", "failed"),
@@ -413,7 +383,6 @@ nodeTest("status glyphs distinguish pauses, waiting, errors and cancellations", 
   ];
   assert.deepEqual(rows.map(statusGlyph), [
     { glyph: "…", color: "warning", label: "running" },
-    { glyph: "…", color: "warning", label: "paused" },
     { glyph: "…", color: "muted", label: "waiting" },
     { glyph: "✓", color: "success", label: "done" },
     { glyph: "✗", color: "error", label: "failed" },
@@ -564,40 +533,29 @@ nodeTest(
   },
 );
 
-nodeTest("the strip puts a paused worker and waiting worker ahead of 23 newer runs", async (t) => {
-  const { base, store } = fixture(t);
-  const paused = saveActor(base, "paused", 1);
-  write(path.join(paused, "escalation.json"), {
-    id: "pause",
-    runId: "paused",
-    owner: "parent",
-    at: 300,
-    pauseNumber: 1,
-    kind: "final_diff",
-    summary: "Review deletion",
-    changedFiles: ["old.ts"],
-    diffExcerpt: "-old",
-    diffDigest: "digest",
-    since: "launch",
-    steers: 1,
-  });
-  const waiting = saveActor(base, "waiting", 2);
-  write(path.join(waiting, "waiting.json"), {
-    since: 400,
-    work: [{ id: "build", description: "Running CI" }],
-  });
-  for (let i = 3; i <= 25; i++) {
-    saveActor(base, `worker-${i}`, i);
-  }
-  await store.scanNow();
-  assert.deepEqual(
-    store
-      .strip()
-      .slice(0, 4)
-      .map(({ id }) => id),
-    ["paused", "waiting", "worker-25", "worker-24"],
-  );
-});
+nodeTest(
+  "the strip puts unavailable and waiting workers ahead of newer running workers",
+  async (t) => {
+    const { base, store } = fixture(t);
+    write(path.join(base, "broken", "launch.json"), { version: 1 });
+    const waiting = saveActor(base, "waiting", 2);
+    write(path.join(waiting, "waiting.json"), {
+      since: 400,
+      work: [{ id: "build", description: "Running CI" }],
+    });
+    for (let i = 3; i <= 25; i++) {
+      saveActor(base, `worker-${i}`, i);
+    }
+    await store.scanNow();
+    assert.deepEqual(
+      store
+        .strip()
+        .slice(0, 4)
+        .map(({ id }) => id),
+      ["broken", "waiting", "worker-25", "worker-24"],
+    );
+  },
+);
 
 nodeTest(
   "inventory keeps failures, All keeps completions, and only live or unavailable runs reach the strip",
@@ -662,20 +620,6 @@ nodeTest(
     const dir = saveActor(base, "active", 100);
     saveRun(base, "lost", 200);
     write(path.join(dir, "telemetry.json"), { turns: 13, compactions: 1, costUsd: 0.42 });
-    write(path.join(dir, "escalation.json"), {
-      id: "pause",
-      runId: "active",
-      owner: "parent",
-      at: 300,
-      pauseNumber: 2,
-      kind: "final_diff",
-      summary: "Review deletion",
-      changedFiles: ["old.ts"],
-      diffExcerpt: "-old",
-      diffDigest: "digest",
-      since: "launch",
-      steers: 1,
-    });
     const scan = store.scanNow();
     assert.equal(store.checking(), true);
     assert.equal(store.totalCount(), 2);
@@ -689,15 +633,9 @@ nodeTest(
       status: "running",
       turns: 13,
       costUsd: 0.42,
-      paused: "paused: final diff check #2, 1 steer",
-      pauseKind: "final_diff",
-      pauseNumber: 2,
-      pauseSummary: "Review deletion",
-      pauseSteers: 1,
-      pauseFiles: 1,
     });
     const before = store.details("active");
-    assert.equal(before?.escalation?.diffExcerpt, "-old");
+    assert.ok(before);
     assert.equal(before.outputBytes, undefined);
     assert.equal(before.waiting, undefined);
     const outputFile = path.join(dir, "output.txt");
@@ -707,49 +645,12 @@ nodeTest(
       work: [{ id: "build", description: "Running CI" }],
     });
     write(path.join(dir, "wake-failure.json"), { at: 500, reason: "Missing session" });
-    write(path.join(dir, "judge-checkpoints.json"), {
-      version: 1,
-      checkpoints: [
-        {
-          at: 600,
-          judge: "skeptic",
-          outcome: "flagged",
-          model: "reviewer",
-          blockingCount: 1,
-          noteCount: 2,
-          droppedUngrounded: 0,
-        },
-        { at: 700, judge: "sentinel", outcome: "unavailable", error: "Timeout" },
-      ],
-    });
-    write(path.join(dir, "overseer-notes.json"), {
-      version: 1,
-      notes: [
-        {
-          id: "note",
-          runId: "active",
-          owner: "parent",
-          at: 800,
-          model: "reviewer",
-          findings: [],
-          summary: "Inspect migrations",
-        },
-      ],
-    });
     const after = store.details("active");
     assert.ok(after);
     assert.equal(after.outputFile, outputFile);
     assert.equal(after.outputBytes, 8);
     assert.equal(after.wakeFailure, "Missing session");
     assert.deepEqual(after.waiting?.work, [{ id: "build", description: "Running CI" }]);
-    assert.deepEqual(
-      after.judgeCheckpoints?.map(({ kind, verdict, summary }) => [kind, verdict, summary]),
-      [
-        ["skeptic", "flagged", "reviewer (1 blocking, 2 note)"],
-        ["sentinel", "unavailable", "Timeout"],
-      ],
-    );
-    assert.deepEqual(after.overseerNotes, ["[reviewer] Inspect migrations"]);
   },
 );
 
@@ -766,28 +667,19 @@ nodeTest(
       endedAt: 5000,
     });
     fs.writeFileSync(path.join(activeDir, "waiting.json"), "{broken json");
-    fs.writeFileSync(path.join(activeDir, "escalation.json"), "{broken json");
     fs.writeFileSync(path.join(activeDir, "telemetry.json"), "{broken json");
     await store.scanNow();
     assert.equal(store.error(), "");
     assert.equal(store.row("active-corrupt")?.status, "running");
     assert.equal(store.row("active-corrupt")?.waitingCount, undefined);
-    assert.equal(store.row("active-corrupt")?.paused, undefined);
     assert.equal(store.row("completed-sibling")?.status, "completed");
 
-    fs.writeFileSync(path.join(activeDir, "overseer-notes.json"), "{broken json");
     fs.writeFileSync(path.join(activeDir, "wake-failure.json"), "{broken json");
-    fs.writeFileSync(path.join(activeDir, "judge-unavailable.json"), "{broken json");
-    fs.writeFileSync(path.join(activeDir, "judge-checkpoints.json"), "{broken json");
     const snapshot = store.details("active-corrupt");
     assert.ok(snapshot);
     assert.equal(snapshot.row.status, "running");
     assert.equal(snapshot.waiting, undefined);
-    assert.equal(snapshot.escalation, undefined);
-    assert.equal(snapshot.overseerNotes, undefined);
     assert.equal(snapshot.wakeFailure, undefined);
-    assert.equal(snapshot.judgeUnavailable, undefined);
-    assert.equal(snapshot.judgeCheckpoints, undefined);
   },
 );
 
@@ -821,16 +713,15 @@ function makeRoster(rows: readonly ObserverRow[], selected: string) {
 }
 
 nodeTest(
-  "RosterList enables 2-line rows when zoomed at medium width and preserves model + thinking badge on paused rows",
+  "RosterList enables 2-line rows when zoomed at medium width and preserves model and thinking badges",
   () => {
-    const paused = row("paused", "running", {
+    const running = row("running", "running", {
       name: "Reviewer",
-      paused: "paused: reviewer flag #1",
       provider: "chatgpt-rotate",
       model: "gpt-6.3-astra",
       thinking: "high",
     });
-    const { roster, baseState } = makeRoster([paused], "paused");
+    const { roster, baseState } = makeRoster([running], "running");
     roster.update({
       ...baseState,
       breakpoint: "medium",
@@ -1273,14 +1164,13 @@ nodeTest(
 nodeTest(
   "RosterList two-line layout drops non-colliding provider under tight model budget and preserves colliding providers",
   () => {
-    const paused = row("p1", "running", {
+    const running = row("p1", "running", {
       name: "parity-mesh-batch",
       provider: "google",
       model: "gemini-4-neon",
       thinking: "xhigh",
-      paused: "reviewer flag #1",
     });
-    const { roster, baseState } = makeRoster([paused], "p1");
+    const { roster, baseState } = makeRoster([running], "p1");
     roster.update({ ...baseState, breakpoint: "wide", zoomed: false, bodyHeight: 20 });
     const singlePlain = roster.render(48).map(tui.stripTerminalSequences).join("\n");
     assert.ok(
@@ -1299,13 +1189,10 @@ nodeTest(
       model: "gemini-4-neon",
       thinking: "high",
     });
-    const colliding = makeRoster([paused, peer], "p1");
+    const colliding = makeRoster([running, peer], "p1");
     colliding.roster.update({
       ...colliding.baseState,
-      groups: [
-        { key: "attention", label: "Needs attention", rows: [paused] },
-        { key: "running", label: "Running", rows: [peer] },
-      ],
+      groups: [{ key: "running", label: "Running", rows: [running, peer] }],
       breakpoint: "wide",
       zoomed: false,
       bodyHeight: 20,
@@ -1970,41 +1857,22 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "DetailsDrawer hangs wrapped values under their labels and formats checkpoint names",
-  () => {
-    const drawer = new DetailsDrawer({ theme: plainTheme });
-    const launch = usageLaunch("/tmp/session.jsonl");
-    drawer.update(
-      {
-        launch: { ...launch, cwd: "/very/long/project/path/that/wraps/across/several/columns" },
-        row: row("r1", "running"),
-        escalation: {
-          id: "checkpoint-1",
-          runId: "r1",
-          owner: "parent",
-          at: now,
-          pauseNumber: 2,
-          kind: "final_diff",
-          summary: "Review this change",
-          changedFiles: ["src/a.ts"],
-          diffExcerpt: "",
-          diffDigest: "digest",
-          since: "launch",
-          steers: 1,
-        },
-      },
-      now,
-    );
-    const lines = drawer.render(44).map((line) => tui.stripTerminalSequences(line));
-    assert.ok(lines.some((line) => line.includes("Paused: final diff check #2, 1 steer")));
-    assert.ok(!lines.some((line) => line.includes("final_diff")));
-    const cwdIndex = lines.findIndex((line) => line.trimStart().startsWith("Cwd:"));
-    assert.ok(cwdIndex >= 0);
-    const continuation = lines[cwdIndex + 1] ?? "";
-    assert.match(continuation, /^ {5}\S/u, "wrapped value starts under the value column");
-  },
-);
+nodeTest("DetailsDrawer hangs wrapped values under their labels", () => {
+  const drawer = new DetailsDrawer({ theme: plainTheme });
+  const launch = usageLaunch("/tmp/session.jsonl");
+  drawer.update(
+    {
+      launch: { ...launch, cwd: "/very/long/project/path/that/wraps/across/several/columns" },
+      row: row("r1", "running"),
+    },
+    now,
+  );
+  const lines = drawer.render(44).map((line) => tui.stripTerminalSequences(line));
+  const cwdIndex = lines.findIndex((line) => line.trimStart().startsWith("Cwd:"));
+  assert.ok(cwdIndex >= 0);
+  const continuation = lines[cwdIndex + 1] ?? "";
+  assert.match(continuation, /^ {5}\S/u, "wrapped value starts under the value column");
+});
 
 nodeTest("roster Down starts at the first row and roster End is never Follow Live", () => {
   assert.equal(nextMovedId(["a", "b", "c"], "", 1), "a");
@@ -2040,24 +1908,21 @@ nodeTest("entry-relative anchors clamp offsets to the current card height", () =
 });
 
 nodeTest("peek rows keep a readable urgent status fallback at narrow widths", () => {
-  const paused = row("paused", "running", {
-    name: "worker",
-    paused: "paused: reviewer flag #1",
-  });
+  const unavailable = row("unavailable", "unavailable", { name: "worker", live: false });
   const failed = row("failed", "failed", {
     name: "worker",
     live: false,
     error: "Compiler timed out with a very long diagnostic message",
   });
-  const { roster, baseState } = makeRoster([paused, failed], "paused");
+  const { roster, baseState } = makeRoster([unavailable, failed], "unavailable");
   roster.update({
     ...baseState,
     breakpoint: "narrow",
     zoomed: false,
     bodyHeight: 10,
   });
-  const pausedLine = tui.stripTerminalSequences(roster.render(28)[0] ?? "").trimEnd();
-  assert.match(pausedLine, /\bpaused\b/u);
+  const unavailableLine = tui.stripTerminalSequences(roster.render(28)[0] ?? "").trimEnd();
+  assert.match(unavailableLine, /\bunavail…/u);
   const failedLine = tui.stripTerminalSequences(roster.render(28)[1] ?? "").trimEnd();
   assert.match(failedLine, /\bfailed\b/u);
 });

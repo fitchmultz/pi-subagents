@@ -120,10 +120,6 @@ function expandUnitFiles(/** @type {string[]} */ patterns) {
 
 // Approximate relative costs. Discovery, not this list, determines suite membership.
 const priorities = new Map([
-  ["overseer-sentinel", 120],
-  ["overseer-worktree-attribution", 120],
-  ["overseer-sentinel-shared", 100],
-  ["overseer-sentinel-settlement", 100],
   ["single-agent-runtime-journals", 45],
   ["single-agent-control", 40],
   ["single-agent-runtime-death", 35],
@@ -134,7 +130,6 @@ const priorities = new Map([
   ["pi-intercom-native-replay", 22],
   ["real-pi-smoke-cleanup", 18],
   ["pi-intercom-broker", 16],
-  ["overseer-runner", 14],
   ["agent-observe", 12],
   ["pi-intercom-runtime", 10],
 ]);

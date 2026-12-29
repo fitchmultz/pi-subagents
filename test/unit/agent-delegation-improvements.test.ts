@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
 import { prepareLaunch, type LaunchContext } from "../../src/agent/launch.ts";
-import { deliver, notifications, type Completion } from "../../src/agent/notifications.ts";
+import { deliver, notifications } from "../../src/agent/notifications.ts";
 import { nativeModelThinking } from "../../src/agent/preflight.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
@@ -568,7 +568,6 @@ nodeTest(
       owner: "owner-2c",
       shutdown: new AbortController().signal,
       ctx: undefined,
-      activeOverseer: () => undefined,
       report: () => undefined,
       scanCompletions: () => undefined,
     };
@@ -741,39 +740,21 @@ nodeTest("completion journals store the output once and retain the next byte cur
 });
 
 nodeTest(
-  "2E(b): deliver() always delivers completions, escalations, and Overseer notes via steer",
+  "2E(b): deliver() steers every completion and wakes an idle main once per batch",
   async (t) => {
     const root = makeTempDir(t, "pi-subagents-2e-");
     const base = path.join(root, "owner-2e");
     fs.mkdirSync(base, { recursive: true });
 
-    const id = "55667788-1111-4111-8111-111111111111";
-    const launch = makeLaunch(base, "owner-2e", id, root);
-    writeResult(base, launch, "completed");
+    for (const tail of ["111111111111", "222222222222", "333333333333"]) {
+      const launch = makeLaunch(base, "owner-2e", `55667788-1111-4111-8111-${tail}`, root);
+      writeResult(base, launch, "completed");
+    }
 
     const sessionManager = SessionManager.inMemory(root);
     const rec = notifications({ sessionManager }, base, "owner-2e");
-    assert.equal(rec.notices.length, 1);
-    assert.equal(rec.notices[0]?.message.customType, "agent-completion");
-
-    const escalation: Completion = {
-      owner: "owner-2e",
-      id: "escalation:esc-1",
-      message: {
-        customType: "agent-escalation",
-        display: true,
-        content: "checkpoint paused",
-      },
-    };
-    const note: Completion = {
-      owner: "owner-2e",
-      id: "note:note-1",
-      message: {
-        customType: "overseer-note",
-        display: true,
-        content: "non-blocking note",
-      },
-    };
+    assert.equal(rec.notices.length, 3);
+    assert.ok(rec.notices.every(({ message }) => message.customType === "agent-completion"));
 
     const { pi, ctx } = await createBoundSession(t, {
       cwd: root,
@@ -792,7 +773,7 @@ nodeTest(
       isIdle: () => false,
     };
 
-    const batch = [...rec.notices, escalation, note];
+    const batch = rec.notices;
     deliver(spyPi, busyCtx, batch);
     assert.deepEqual(sent, [
       {
@@ -800,11 +781,11 @@ nodeTest(
         options: { triggerTurn: true, deliverAs: "steer" },
       },
       {
-        customType: "agent-escalation",
+        customType: "agent-completion",
         options: { triggerTurn: true, deliverAs: "steer" },
       },
       {
-        customType: "overseer-note",
+        customType: "agent-completion",
         options: { triggerTurn: true, deliverAs: "steer" },
       },
     ]);
@@ -821,98 +802,11 @@ nodeTest(
         options: { triggerTurn: false, deliverAs: "steer" },
       },
       {
-        customType: "agent-escalation",
+        customType: "agent-completion",
         options: { triggerTurn: false, deliverAs: "steer" },
       },
       {
-        customType: "overseer-note",
-        options: { triggerTurn: true, deliverAs: "steer" },
-      },
-    ]);
-  },
-);
-
-nodeTest(
-  "notifications() queues blocking escalations ahead of routine Overseer notes across unfinished runs",
-  async (t) => {
-    const root = makeTempDir(t, "pi-subagents-esc-priority-");
-    const owner = "owner-esc-priority";
-    const base = path.join(root, owner);
-    fs.mkdirSync(base, { recursive: true });
-
-    const runA = "11111111-1111-4111-8111-111111111111";
-    const runB = "22222222-2222-4222-8222-222222222222";
-    const launchA = makeLaunch(base, owner, runA, root);
-    const launchB = makeLaunch(base, owner, runB, root);
-    const overseer = { enabled: true as const, judge: "auto" as const };
-    write(path.join(runDirectory(base, runA), "launch.json"), { ...launchA, overseer });
-    write(path.join(runDirectory(base, runB), "launch.json"), { ...launchB, overseer });
-
-    write(path.join(runDirectory(base, runA), "overseer-notes.json"), {
-      version: 1,
-      notes: [
-        {
-          id: "note-run-a",
-          runId: runA,
-          owner,
-          at: Date.now(),
-          model: "test-provider/test-model",
-          findings: [
-            {
-              kind: "invented_constraint",
-              file: "src/a.ts",
-              excerpt: "const a = 1;",
-              why: "Non-blocking heads-up on run A.",
-              blocking: false,
-            },
-          ],
-        },
-      ],
-    });
-    write(path.join(runDirectory(base, runB), "escalation.json"), {
-      id: "esc-run-b",
-      runId: runB,
-      owner,
-      at: Date.now(),
-      pauseNumber: 1,
-      kind: "skeptic",
-      summary: "Blocking pause on run B.",
-      changedFiles: ["src/b.ts"],
-      diffExcerpt: "+const b = 2;",
-      diffDigest: "digest-b",
-      since: "launch",
-    });
-
-    const sessionManager = SessionManager.inMemory(root);
-    const rec = notifications({ sessionManager }, base, owner);
-    assert.deepEqual(
-      rec.notices.map((notice) => ({ id: notice.id, customType: notice.message.customType })),
-      [
-        { id: "escalation:esc-run-b", customType: "agent-escalation" },
-        { id: "note:note-run-a", customType: "overseer-note" },
-      ],
-    );
-
-    const { pi, ctx } = await createBoundSession(t, {
-      cwd: root,
-      agentDir: root,
-      sessionManager,
-    });
-    const sent: Array<{ customType: string; options: unknown }> = [];
-    const spyPi: ExtensionAPI = {
-      ...pi,
-      sendMessage: (message, options) => {
-        sent.push({ customType: message.customType, options });
-      },
-    };
-    deliver(spyPi, { ...ctx, isIdle: () => false }, rec.notices);
-    assert.deepEqual(sent, [
-      {
-        customType: "agent-escalation",
-        options: { triggerTurn: true, deliverAs: "steer" },
-      },
-      {
-        customType: "overseer-note",
+        customType: "agent-completion",
         options: { triggerTurn: true, deliverAs: "steer" },
       },
     ]);

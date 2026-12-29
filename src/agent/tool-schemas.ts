@@ -23,7 +23,7 @@ export const delegateSchema = Type.Object(
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
         description:
-          "Without suffix or Overseer default: inherit parent effort, or target model's configured level when switching models.",
+          "Without a suffix, inherit parent effort or the target model's configured level when switching models.",
       }),
     ),
     persistent: Type.Optional(Type.Boolean({ description: childToolHelp.persistent })),
@@ -59,12 +59,6 @@ export const runsSchema = Type.Object(
       Type.String({
         minLength: 1,
         description: childToolHelp.prompt,
-      }),
-    ),
-    checkpointId: Type.Optional(
-      Type.String({
-        minLength: 1,
-        description: childToolHelp.checkpointId,
       }),
     ),
     cwd: Type.Optional(
