@@ -151,6 +151,7 @@ export function writeLiveOverseer(
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
+  notifyInventory(base);
 }
 
 export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): ActiveOverseer {
@@ -720,7 +721,6 @@ export class OverseerController {
     const base = this.attachedBase?.() ?? (await this.ensureLiveBase?.());
     if (base !== undefined) {
       this.publishLive(base, ctx, true);
-      notifyInventory(base);
     }
   }
 

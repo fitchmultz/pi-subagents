@@ -110,9 +110,13 @@ export async function stopChildren(
   }
   const { targets, cooperativeActors } = phase1;
   const owned = [...targets, ...cooperativeActors];
-  await waitForExit(owned, STOP_ESCALATION_TIMEOUT_MS, canContinue);
+  const remaining = await waitForExit(owned, STOP_ESCALATION_TIMEOUT_MS, canContinue);
+  if (remaining.length === 0) {
+    return;
+  }
+  const liveTargets = targets.filter((target) => remaining.includes(target));
   const killed = await runPhase(() => {
-    for (const target of targets) {
+    for (const target of liveTargets) {
       try {
         signalProcess(target, "SIGKILL");
       } catch (error) {
@@ -124,8 +128,8 @@ export async function stopChildren(
   if (killed !== true) {
     return;
   }
-  await waitForExit(owned, 1000);
-  if (owned.some(alive)) {
+  const unconfirmed = await waitForExit(remaining, 1000);
+  if (unconfirmed.length > 0) {
     report("Child shutdown could not confirm every owned process exit.");
   }
 }
@@ -134,10 +138,13 @@ async function waitForExit(
   targets: readonly (OwnedProcess | ActorIdentity)[],
   timeout: number,
   canContinue: () => boolean = () => true,
-): Promise<void> {
+): Promise<(OwnedProcess | ActorIdentity)[]> {
   const deadline = Date.now() + timeout;
-  while (Date.now() < deadline && canContinue() && targets.some(alive)) {
+  let remaining = targets.filter(alive);
+  while (remaining.length > 0 && Date.now() < deadline && canContinue()) {
     // Join actual process exit while native abort persists the interrupted turn.
     await delay(25);
+    remaining = remaining.filter(alive);
   }
+  return remaining;
 }

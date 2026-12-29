@@ -120,7 +120,10 @@ function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" |
   if (status?.identity === identity.identity) {
     return "live";
   }
-  return replaced(identity) ? "exited" : "uncertain";
+  if (replaced(identity)) {
+    return "exited";
+  }
+  return status === undefined && probe(identity) === false ? "exited" : "uncertain";
 }
 export function alive(identity: ClaimedProcess | ActorIdentity): boolean {
   // Uncertain identity remains possibly owned; only death/replacement authorizes reuse.

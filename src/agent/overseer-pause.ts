@@ -11,6 +11,7 @@ import {
   type Launch,
 } from "./contracts.ts";
 import { read, runDirectory, write } from "./storage.ts";
+import { notifyInventory, subscribeInventory } from "./inventory-events.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { OVERSEER_STATE_FILE } from "./overseer.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
@@ -184,6 +185,11 @@ export class EscalationPause {
     write(escalationFile, escalation);
     const watchRun = new DirectoryWatch(runDir, () => true, this.wake.raise);
     const watchBase = watchLiveState(base, shouldRelease, this.wake.raise);
+    const unsubscribe = subscribeInventory(base, (id) => {
+      if (id === undefined || id === this.runId) {
+        this.wake.raise();
+      }
+    });
     const abort = signal === undefined ? undefined : addAbortListener(signal, this.wake.raise);
     let resolution: EscalationResolution | undefined;
     try {
@@ -197,6 +203,7 @@ export class EscalationPause {
       });
     } finally {
       abort?.[Symbol.dispose]();
+      unsubscribe();
       watchRun.close();
       watchBase?.close();
       fs.rmSync(escalationFile, { force: true });
@@ -229,11 +236,12 @@ export class EscalationPause {
       const runWatch = input.watchRun.ensure();
       const baseWatch = input.watchBase?.ensure();
       const watched = runWatch !== "unwatched" && baseWatch !== "unwatched";
+      const newlyArmed = runWatch === "armed" || baseWatch === "armed";
       const published = pauseResolution(input.resolutionFile, input.escalationId);
       if (published !== undefined || input.shouldRelease?.() === true) {
         return published;
       }
-      await this.wake.sleep(watched ? 2000 : 200);
+      await this.wake.sleep(watched && !newlyArmed ? 2000 : 200);
     }
     return undefined;
   }
@@ -268,5 +276,6 @@ export function resolveActiveEscalation(
     ...(effectiveVerdict === "steered" && steer !== undefined ? { steer } : {}),
     at: Date.now(),
   });
+  notifyInventory(base, launch.id);
   return active;
 }

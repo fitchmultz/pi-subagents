@@ -708,7 +708,8 @@ export function runDirectories(base: string): string[] {
     return fs
       .readdirSync(base, { withFileTypes: true })
       .filter((e) => e.isDirectory())
-      .map((e) => e.name);
+      .map((e) => e.name)
+      .sort();
   } catch (error) {
     if (missing(error)) {
       return [];

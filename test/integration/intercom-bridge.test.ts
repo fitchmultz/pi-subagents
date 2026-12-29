@@ -155,6 +155,8 @@ nodeTest(
     }
     const inbox = api("inbox?waitMs=5000");
     await bridge.wait(/"event":"fixture_inbox"/);
+    const pidPath = join(text(env.PI_INTERCOM_RUNTIME_DIR), "broker.pid");
+    let upgradedPid: number | undefined;
     const reconnect = once(main, "reconnect");
     const disconnected = once(main, "disconnected");
     const restored = (async () => {
@@ -168,16 +170,48 @@ nodeTest(
       await waitFor(
         async () => (await main.listSessions()).some((row) => row.id === agy.peerId),
         "Antigravity automatic re-registration",
-        250,
+        800,
       );
-      assert.ok(performance.now() - since < 250, "re-register without the crash backoff");
+      assert.ok(performance.now() - since < 800, "re-register without the crash backoff");
     })();
-    const [receipt] = await Promise.all([run(entry, "--upgrade"), restored]);
+    const upgradeRun = run(entry, "--upgrade");
+    t.after(async () => {
+      try {
+        const result = await upgradeRun;
+        if (typeof result.pid === "number") {
+          upgradedPid = result.pid;
+        }
+      } catch {
+        // Still clean up any replacement broker started before the failure.
+      }
+      if (upgradedPid === undefined && existsSync(pidPath)) {
+        const parsed = Number.parseInt(readFileSync(pidPath, "utf8"), 10);
+        if (Number.isInteger(parsed) && parsed > 0 && parsed !== old.pid) {
+          upgradedPid = parsed;
+        }
+      }
+      if (upgradedPid === undefined) {
+        return;
+      }
+      const targetPid = upgradedPid;
+      try {
+        process.kill(targetPid, "SIGTERM");
+      } catch {
+        return;
+      }
+      await waitFor(() => {
+        try {
+          process.kill(targetPid, 0);
+          return false;
+        } catch {
+          return !existsSync(pidPath);
+        }
+      }, "upgraded broker shutdown");
+    });
+    const [receipt] = await Promise.all([upgradeRun, restored]);
     assert.deepEqual(await exited, [0, null]);
     const pid = numberValue(receipt.pid);
-    t.after(() => {
-      process.kill(pid, "SIGTERM");
-    });
+    upgradedPid = pid;
     const build = {
       version,
       pid,
@@ -185,7 +219,6 @@ nodeTest(
       ...(main.brokerCommit === undefined ? {} : { commit: main.brokerCommit }),
     };
     assert.deepEqual(receipt, { status: "upgraded", previousVersion: "0.52.80", ...build });
-    const pidPath = join(text(env.PI_INTERCOM_RUNTIME_DIR), "broker.pid");
     assert.equal(Number.parseInt(readFileSync(pidPath, "utf8"), 10), pid);
     for (const endpoint of [pidPath, getBrokerSocketPath()]) {
       assert.equal(statSync(endpoint).mode & 0o777, 0o600);

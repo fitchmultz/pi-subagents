@@ -771,3 +771,86 @@ nodeTest(
     assert.equal(fs.existsSync(path.join(dir, "commands")), true);
   },
 );
+
+nodeTest(
+  "alive treats a Linux process reaped between signal-0 probe and procfs lookup as exited",
+  (t) => {
+    const pid = 987654;
+    t.mock.property(process, "platform", "linux");
+    let probes = 0;
+    t.mock.method(process, "kill", (target: number, signal?: number | string) => {
+      assert.equal(target, pid);
+      assert.equal(signal, 0);
+      probes += 1;
+      if (probes === 1) {
+        return true;
+      }
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    assert.equal(
+      alive({
+        pid,
+        token: "reaped-between-probes",
+        identity: "linux-v1 00000000-0000-0000-0000-000000000000 pid:[1] time:[1] 1",
+        published: undefined,
+      }),
+      false,
+    );
+    assert.equal(probes, 2);
+  },
+);
+
+nodeTest(
+  "stopChildren returns once every target is confirmed exited without re-probing reused PIDs",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-shutdown-no-reprobe-"));
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const exited = once(child, "exit");
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+      await exited;
+      fs.rmSync(base, { recursive: true, force: true });
+    });
+    await once(child, "spawn");
+    assert.ok(child.pid !== undefined);
+    const childPid = child.pid;
+    const launch = usageLaunch(path.join(base, "child.jsonl"));
+    const dir = path.join(base, launch.id);
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...ownIdentity(childPid),
+      token: "tok-reused-after-exit",
+    });
+    const realKill = process.kill.bind(process);
+    let sawSigterm = false;
+    let sawEsrch = false;
+    let probesAfterEsrch = 0;
+    t.mock.method(process, "kill", (pid: number, signal?: number | string) => {
+      if ((pid === childPid || pid === -childPid) && signal === "SIGTERM") {
+        sawSigterm = true;
+        return realKill(pid, signal);
+      }
+      if (pid === childPid && signal === 0 && sawSigterm) {
+        if (sawEsrch) {
+          probesAfterEsrch += 1;
+          // Simulate another user's process reusing the PID after exit was already confirmed.
+          throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        }
+        sawEsrch = true;
+        throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      }
+      return realKill(pid, signal);
+    });
+    const reports: string[] = [];
+    await stopChildren(base, launch.owner, (message) => reports.push(message));
+    assert.equal(sawSigterm, true);
+    assert.equal(sawEsrch, true, "expected child exit confirmation via ESRCH");
+    assert.equal(probesAfterEsrch, 0, "already-exited PIDs must not be re-probed after Phase 1");
+    assert.deepEqual(reports, []);
+  },
+);
