@@ -6,6 +6,8 @@ import {
   type Context,
   defineFacet,
   described,
+  type FacetSelf,
+  forbidden,
   int,
   lit,
   obj,
@@ -18,6 +20,7 @@ import {
   union,
   until,
   untilAborted,
+  withTicks,
 } from "@earendil-works/pi-roam/v1";
 import {
   conversationKey,
@@ -25,23 +28,36 @@ import {
   inputDraft,
   LocationInput,
   type Location,
+  switchOf,
 } from "@earendil-works/pi-roam/v1/harness";
 import * as worker from "@earendil-works/pi-roam/v1/worker";
 import {
+  againWhen,
   HarnessPlugins,
+  type HeldThing,
+  managedPart,
   type OpenHarness,
   SessionHarness,
+  switchesTools,
+  thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { roamStringOptions } from "../src/durable/peer-contract.ts";
 import { recordAt } from "../src/shared/unknown.ts";
 import type {
   DurableContext,
+  DurableExtension,
   Json,
   SchemaPrimitives,
   SubagentsHostAdapters as BridgeHostAdapterBundle,
 } from "../src/durable/types.ts";
 import { CheckpointEntry, isConversationKey, ReportEntry } from "./checkpoint-entry.ts";
+import {
+  SUBAGENTS_SWITCHES,
+  SUBAGENTS_TOOLS_NAME,
+  type SubagentsToolsId,
+  SubagentsToolsKind,
+} from "./contract.ts";
 import { subagentsPlugin } from "./plugin.ts";
 
 // Roam's Chord builders take short bounds and variadic literals. Its `compile`
@@ -111,11 +127,71 @@ async function waitForSeal(context: Context) {
   context.abortSignal?.throwIfAborted();
 }
 
+async function waitForSwitches(
+  ref: HeldThing<typeof SubagentsToolsKind>["ref"],
+  context: DurableContext,
+) {
+  assertContext(context);
+  try {
+    await until(ref.state, (state) => state.kind !== "loading", context);
+  } catch {
+    context.abortSignal?.throwIfAborted();
+  }
+}
+
+function offerTools(
+  self: FacetSelf,
+  tools: DurableExtension["tools"],
+  namespace: DurableExtension["namespace"],
+) {
+  let nearestNow: SubagentsToolsId | undefined;
+  // Unlike the harness's code-mode-only switchedTools helper, keep these tools direct.
+  thingHarness(self, SubagentsToolsKind, (things) => {
+    const nearest = things.at(-1);
+    nearestNow = nearest?.thing;
+    const use = nearest === undefined ? undefined : withTicks(nearest.ref, "use");
+    if (nearest === undefined || use === undefined) {
+      return {};
+    }
+    const disabled = use.disabled.value;
+    return {
+      tools: tools.flatMap((tool) => {
+        const name = switchOf(tool.name);
+        if (disabled.some((entry) => entry === name)) {
+          return [];
+        }
+        return [
+          {
+            ...tool,
+            ...(namespace === undefined ? {} : { namespace }),
+            execute: async (...[args, api, context]: Parameters<typeof tool.execute>) => {
+              const { ref } = nearest;
+              if (ref.state.value.kind === "loading") {
+                await waitForSwitches(ref, context);
+              }
+              const liveUse = ref.state.value.kind === "live" ? withTicks(ref, "use") : undefined;
+              if (nearestNow !== nearest.thing || liveUse === undefined) {
+                throw forbidden(`${tool.name} is no longer available here`);
+              }
+              if (liveUse.disabled.value.some((entry) => entry === name)) {
+                throw forbidden(`${tool.name} is switched off here`);
+              }
+              return tool.execute(args, api, context);
+            },
+          },
+        ];
+      }),
+      ...managedPart(disabled),
+      again: againWhen([use.disabled], (off) => off.join(",")),
+    };
+  });
+}
+
 export default defineFacet((host) => {
   contribute(host, subagentsPlugin.id("worker"), (part) => {
     const runtime = part.registry(worker.WorkerRuntime);
     const harness = part.registry(SessionHarness);
-    const ext = createSubagentsDurableExtensionWithPrimitives(worker, schema, {
+    const extension = createSubagentsDurableExtensionWithPrimitives(worker, schema, {
       host: "roam",
       // Optional registries must not park our contribution when the bridge is absent.
       hostAdapters: () => runtime.value.host.usableRegistry(SubagentsHostAdapters)?.value,
@@ -208,6 +284,14 @@ export default defineFacet((host) => {
         });
       },
     });
-    part.contribute(HarnessPlugins, [ext]);
+    const { tools, namespace, ...lifecycle } = extension;
+    // Task definitions, hooks, and report delivery outlive the tool switches.
+    part.contribute(HarnessPlugins, [{ ...lifecycle, tools: [] }]);
+    switchesTools(part, SubagentsToolsKind, {
+      description: "Switch Fitch Pi Subagents tools on or off.",
+      names: SUBAGENTS_SWITCHES,
+      seed: SUBAGENTS_TOOLS_NAME,
+    });
+    offerTools(part, tools, namespace);
   });
 });

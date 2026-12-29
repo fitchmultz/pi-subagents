@@ -165,7 +165,7 @@ async function buildFacets(roamRoot: string, targetRoot: string, context: unknow
     (item) => isRecord(item) && item.dir === resolveRoamPluginDir(targetRoot),
   );
   assert.ok(plugin !== undefined, "Chord must discover the packed roam plugin");
-  for (const kind of ["worker", "web"]) {
+  for (const kind of ["server", "worker", "web"]) {
     const options = {
       ...assertRecord(kinds[kind], kind),
       plugins,
@@ -179,7 +179,7 @@ async function buildFacets(roamRoot: string, targetRoot: string, context: unknow
     assert.equal(built.kind, "script", `${kind} facet: ${JSON.stringify(built.errors)}`);
     assert.equal(built.facet, kind);
   }
-  return "Chord built worker and web";
+  return "Chord built server, worker, and web";
 }
 
 function makeCall(
@@ -906,7 +906,7 @@ async function main(): Promise<void> {
     await runCheck(checks, "roam: Intercom transcript wording", () =>
       checkIntercomWords(roamRoot, roamPluginDir),
     );
-    await runCheck(checks, "roam: Chord discovers and builds worker + web", () =>
+    await runCheck(checks, "roam: Chord discovers and builds server, worker, and web", () =>
       buildFacets(roamRoot, targetRoot, backgroundContext),
     );
     await runRoamOrderScenario({
