@@ -5,99 +5,193 @@
 }
 
 .column .card {
-  flex: 1 1 auto;
+  inline-size: 100%;
   min-inline-size: 0;
   max-inline-size: none;
   grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr) auto;
+  grid-template-rows: minmax(var(--semantic-dimension-size-medium), auto);
 }
 
 .title {
-  max-inline-size: 55cqi;
+  min-inline-size: 0;
 }
 
 .description {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-self: stretch;
+  gap: var(--semantic-dimension-space-gap-small);
   margin-inline-start: var(--semantic-dimension-space-gap-small);
   min-inline-size: 0;
-  max-block-size: 1lh;
-  overflow: hidden;
 }
 
-.status {
-  flex: 0 1 auto;
+@container (inline-size < 24rem) {
+  .column .card {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .description {
+    grid-area: 2 / 2;
+    margin-inline-start: 0;
+    padding-block-end: var(--semantic-dimension-space-gap-small);
+  }
+
+  .column .card > :has(> .open) {
+    grid-area: 1 / 3;
+  }
+}
+
+.flag,
+.model,
+.usage {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+}
+
+.model {
   min-inline-size: 0;
+  max-inline-size: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.flag {
-  flex: 0 0 auto;
-  white-space: pre;
+.header .model {
+  background: var(--semantic-color-background-fill-secondary);
+  border-radius: var(--semantic-dimension-radius-small);
+  padding: 0.15em 0.5em;
 }
 
-.model {
-  flex: 1 1 7ch;
+/* Our entries draw their own cards. Let them fill the message track, whether
+   Roam wraps drawn entries in a bubble or Fitch's structured event shell. */
+:global([data-transcript-user]):has(> * [data-transcript-drawn] > [data-subagent-entry]) {
+  grid-template-areas: "bubble" "footer";
+  grid-template-columns: minmax(0, 1fr);
+  inline-size: 100%;
   min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: pre;
+  max-inline-size: none;
 }
 
-@media (pointer: coarse) {
-  .open::after {
-    content: "";
-    position: absolute;
-    inset: calc((var(--semantic-dimension-size-x-large) - 100%) / -2);
-  }
+:global([data-transcript-user]) > :has(> [data-transcript-drawn] > [data-subagent-entry]),
+:global([data-transcript-event-card]):has(> * > [data-transcript-drawn] > [data-subagent-entry]) {
+  grid-column: 1 / -1;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
 
-  .reportEntry button {
-    min-block-size: 24px;
-    min-inline-size: 24px;
-  }
+:global([data-transcript-user]):has([data-subagent-entry]) :global([data-transcript-sender]) {
+  display: none;
+}
 
-  .evidenceTitle {
-    min-block-size: var(--semantic-dimension-size-large);
-    align-content: center;
+:global([data-transcript-event-card])
+  > :has(+ * > [data-transcript-drawn] > [data-subagent-entry]) {
+  justify-content: flex-end;
+
+  &:not(:has(time, [data-transcript-note])) {
+    display: none;
   }
+}
+
+.reportEntry,
+.checkpoint {
+  display: grid;
+  gap: var(--semantic-dimension-space-gap-small);
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: none;
+  padding: var(--semantic-dimension-space-padding-medium);
+  border: 1px solid var(--semantic-color-border-secondary);
+  border-radius: var(--semantic-dimension-radius-small);
+  overflow-wrap: anywhere;
 }
 
 .checkpoint {
-  display: grid;
+  border-inline-start: 3px solid var(--semantic-color-border-warning);
+  background: var(--semantic-color-background-fill-secondary-warning);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--semantic-dimension-space-gap-small);
   min-inline-size: 0;
-  overflow-wrap: anywhere;
 }
 
 .name {
   color: var(--semantic-color-text-primary);
   font: var(--semantic-typography-ui-label);
+  min-inline-size: 0;
 }
 
-.pause,
-.usage {
+.badge {
+  flex: none;
+  padding: 0.15em 0.55em;
+  border-radius: 999px;
+  background: var(--semantic-color-background-fill-secondary);
   color: var(--semantic-color-text-secondary);
   font: var(--semantic-typography-ui-tertiary);
-  margin-block-end: var(--semantic-dimension-space-gap-small);
+  white-space: nowrap;
+}
+
+.badge[data-tone="positive"] {
+  background: var(--semantic-color-background-fill-secondary-positive);
+  color: var(--semantic-color-text-positive);
+}
+
+.badge[data-tone="negative"],
+.failureNotice {
+  background: var(--semantic-color-background-fill-secondary-negative);
+  color: var(--semantic-color-text-negative);
+}
+
+.badge[data-tone="warning"] {
+  color: var(--semantic-color-text-warning);
+}
+
+.usage {
+  margin-inline-start: auto;
+  text-align: end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .copy,
 .error,
+.failureNotice,
 .report {
   min-inline-size: 0;
   overflow-wrap: anywhere;
   -webkit-user-select: text;
   user-select: text;
-  font-variant-numeric: tabular-nums;
 }
 
 .copy,
-.error {
+.error,
+.failureNotice {
   white-space: pre-wrap;
   font: var(--semantic-typography-ui-secondary);
+}
+
+.copy {
   color: var(--semantic-color-text-primary);
+}
+
+.failureNotice {
+  padding: var(--semantic-dimension-space-padding-small);
+  border-inline-start: 2px solid var(--semantic-color-border-negative);
+  border-radius: var(--semantic-dimension-radius-small);
+}
+
+.column > .failureNotice {
+  margin-block-start: var(--semantic-dimension-space-gap-small);
 }
 
 .error {
@@ -115,12 +209,19 @@
   margin-block-start: var(--semantic-dimension-space-gap-small);
 }
 
-.reportEntry {
-  min-inline-size: 0;
+.controls,
+.steer {
+  display: grid;
+  gap: var(--semantic-dimension-space-gap-small);
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--semantic-dimension-space-gap-small);
 }
 
 .evidence {
-  margin-block-start: var(--semantic-dimension-space-gap-small);
   color: var(--semantic-color-text-primary);
   font: var(--semantic-typography-ui-secondary);
   min-inline-size: 0;
@@ -135,13 +236,31 @@
 }
 
 .evidenceTitle {
+  display: flex;
+  align-items: center;
+  gap: var(--semantic-dimension-space-gap-small);
   inline-size: fit-content;
   max-inline-size: 100%;
+  list-style: none;
   cursor: pointer;
+}
+
+.evidenceTitle::-webkit-details-marker {
+  display: none;
 }
 
 .evidenceTitle:hover {
   color: var(--semantic-color-text-primary);
+}
+
+.evidenceTitle > svg {
+  flex: none;
+  inline-size: 1em;
+  block-size: 1em;
+}
+
+.evidence[open] > .evidenceTitle > svg {
+  transform: rotate(90deg);
 }
 
 .evidenceBody {
@@ -183,7 +302,7 @@
   white-space: pre-wrap;
 }
 
-.reportBody {
+.report {
   tab-size: 2;
   --semantic-typography-code-primary: var(--semantic-typography-code-secondary);
   --semantic-typography-prose-primary-font-family: var(
@@ -194,15 +313,26 @@
   );
 }
 
-.reportBody :not(pre) > code {
+.report :not(pre) > code {
   font: var(--semantic-typography-code-primary);
   overflow-wrap: anywhere;
 }
 
+/* Match the native Message.Text disclosure's measurement and visual clamp. */
 .report > span[aria-hidden]:first-child {
   block-size: 4lh;
 }
 
 .report[data-truncated]:not([data-expanded]) {
   max-block-size: 4lh;
+}
+
+@media (pointer: coarse) {
+  .open,
+  .reportEntry button,
+  .checkpoint button,
+  .evidenceTitle {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
 }

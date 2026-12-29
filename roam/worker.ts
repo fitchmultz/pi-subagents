@@ -45,8 +45,10 @@ import {
   switchesTools,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
+import { createSubagentsDurableRuntime } from "../src/durable/core.ts";
 import { roamNamespace, roamStringOptions } from "../src/durable/peer-contract.ts";
+import { groupDefinition } from "../src/durable/state.ts";
+import type { CheckpointRequest, CheckpointRuntime } from "../src/durable/tools.ts";
 import { recordAt } from "../src/shared/unknown.ts";
 import type {
   DurableContext,
@@ -55,6 +57,8 @@ import type {
   SchemaPrimitives,
   SubagentsHostAdapters as BridgeHostAdapterBundle,
 } from "../src/durable/types.ts";
+import { childModels } from "./child-models.ts";
+import { serveCheckpointActions } from "./checkpoint-actions.ts";
 import { CheckpointEntry, isConversationKey, ReportEntry } from "./checkpoint-entry.ts";
 import { SUBAGENTS_SWITCHES, SUBAGENTS_TOOLS_NAME, SubagentsToolsKind } from "./contract.ts";
 import { subagentsPlugin } from "./plugin.ts";
@@ -162,6 +166,7 @@ function offerTools(
   self: Pick<StoreSelf, "contribute" | "writable">,
   extension: DurableExtension,
   harness: NativeWatchable<OpenHarness | undefined>,
+  recoverModels: (open: OpenHarness, context: Context) => Promise<void>,
 ) {
   const { namespace, sections, ...lifecycle } = extension;
   const contribution = (tools: DurableExtension["tools"]): DurableExtension => ({
@@ -210,6 +215,9 @@ function offerTools(
     if (open === undefined || !current()) {
       return;
     }
+    // Only work that can resume without another user action needs a model here:
+    // Durable checks availability before hooks, and Roam resumes after readiness.
+    await recoverModels(open, context);
     const root = await open.durable.root(context);
     // In Roam 1.12, Chord can deliver the change on the next turn, after the holding is already ready.
     while (current()) {
@@ -265,14 +273,36 @@ function offerTools(
 }
 
 export default defineFacet((host) => {
+  const group = worker.defineDoc(groupDefinition);
+  let checkpoint:
+    | ((request: CheckpointRequest, api: CheckpointRuntime, context: Context) => Promise<void>)
+    | undefined;
+  serveCheckpointActions(host, group, async (request, api, context) => {
+    if (checkpoint === undefined) {
+      throw forbidden("Pi Subagents is not ready in this session.");
+    }
+    await checkpoint(request, api, context);
+  });
   contribute(host, subagentsPlugin.id("worker"), (part) => {
     const runtime = part.registry(worker.WorkerRuntime);
     const harness = part.registry(SessionHarness);
+    const models = childModels(part, runtime, harness, group);
     const adapters = () => runtime.value.host.usableRegistry(SubagentsHostAdapters)?.value;
-    const extension = createSubagentsDurableExtensionWithPrimitives(worker, schema, {
+    const subagents = createSubagentsDurableRuntime(worker, schema, {
       host: "roam",
       // Optional registries must not park our contribution when the bridge is absent.
       hostAdapters: adapters,
+      resolveModel(requested, context, catalog) {
+        assertContext(context);
+        return models.resolve(requested, context, catalog);
+      },
+      prepareModels(inheritedFrom, context, catalog) {
+        assertContext(context);
+        if (inheritedFrom !== undefined) {
+          assertId(inheritedFrom);
+        }
+        return models.prepare(inheritedFrom, context, catalog);
+      },
       modelThinkingLevel(provider, modelId) {
         // The worker can read its shared session defaults, not a person's private picker preferences.
         const settings = runtime.value.host.usableRegistry(SessionSettings)?.value;
@@ -367,6 +397,7 @@ export default defineFacet((host) => {
         return inputDraft({ kind: "subagent", conversation, name: label, outcome }, text, [], {
           kind: ReportEntry.kind,
           data: {
+            label,
             ...(failure === undefined ? { body, outcome } : { body: "", outcome, failure }),
             ...(usage === undefined ? {} : { usage }),
             ...(model === undefined ? {} : { model }),
@@ -382,6 +413,7 @@ export default defineFacet((host) => {
       seed: SUBAGENTS_TOOLS_NAME,
       scope: "main",
     });
-    offerTools(part, extension, harness);
+    checkpoint = subagents.checkpoint;
+    offerTools(part, subagents.extension, harness, models.recover);
   });
 });

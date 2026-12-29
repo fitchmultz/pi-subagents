@@ -4,6 +4,6 @@
   "title": "Pi Subagents",
   "icon": "smart_toy",
   "description": "Background delegation, run controls, Intercom messaging, and Overseer checkpoints.",
-  "requires": ["pi.harness"],
+  "requires": ["pi.harness", "pi.providers", "pi.sessions", "pi.subagents", "pi.transcript"],
   "default": "on"
 }

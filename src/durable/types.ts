@@ -33,8 +33,9 @@ export type Json = string | number | boolean | null | Json[] | { [key: string]: 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ToolNamespace = { name: string; description: string; instructions?: string };
 export type AgentTool = { readonly name: string; readonly scope?: "main" };
+export type ModelReference = { readonly provider: string; readonly modelId: string };
 export type AgentChange = {
-  model?: { provider: string; modelId: string };
+  model?: ModelReference;
   thinkingLevel?: ThinkingLevel;
   cwd?: string;
   extensions?: readonly { name: string }[];
@@ -223,11 +224,13 @@ export interface Invocation extends EntryReader {
   now: () => number;
   conversation: (id: number, context: DurableContext) => Promise<ConversationHandle | undefined>;
 }
+export interface ModelCatalog {
+  getModel: (provider: string, id: string) => { readonly reasoning: boolean } | undefined;
+}
+
 export interface ToolExecutionApi extends Invocation {
   readonly callId: string;
-  readonly models?: {
-    getModel: (provider: string, id: string) => { readonly reasoning: boolean } | undefined;
-  };
+  readonly models?: ModelCatalog;
   readonly env?: { readonly cwd: string } | undefined;
   agent: (context: DurableContext) => Promise<Agent>;
   commit: <T>(change: (tx: Tx) => Promise<T>, context: DurableContext) => Promise<T>;
@@ -477,6 +480,11 @@ export type HostLocationAdapter = {
     context: DurableContext,
   ) => Promise<void> | Promise<string | undefined>;
 };
+export type ResolvedModel = {
+  readonly model: ModelReference;
+  readonly suffix?: ThinkingLevel | undefined;
+  readonly target?: { readonly reasoning: boolean } | undefined;
+};
 export type SubagentsHostAdapters = {
   externalTransport?: ExternalTransport;
   /** The configured effort to use when switching to this model without a suffix or override. */
@@ -498,5 +506,17 @@ export type SubagentsDurableOptions = Partial<
     mainOnlyTools?: readonly string[];
     moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
     hostLocation?: HostLocationAdapter;
+    /** Resolve an explicit tool choice and make it available to Durable before configuring the child. */
+    resolveModel?: (
+      requested: ModelReference,
+      context: DurableContext,
+      models: ModelCatalog | undefined,
+    ) => Promise<ResolvedModel>;
+    /** Retry host model recovery before submission, checking the inherited model when there is no override. */
+    prepareModels?: (
+      inheritedFrom: number | undefined,
+      context: DurableContext,
+      models: ModelCatalog | undefined,
+    ) => Promise<void>;
     hostAdapters?: () => SubagentsHostAdapters | undefined;
   };

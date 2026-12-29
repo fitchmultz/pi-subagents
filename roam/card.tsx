@@ -1,10 +1,29 @@
 import { githubTags } from "@earendil-works/elanor-markdown/core";
 import { imageLinks, Markdown } from "@earendil-works/elanor-markdown/react";
-import { FileCard, Heading, IconButton, Message, Tooltip } from "@earendil-works/elanor-react";
-import { checkValue, type SessionId, type Translator } from "@earendil-works/pi-roam/v1";
 import {
+  Button,
+  FileCard,
+  Heading,
+  IconButton,
+  Message,
+  TextArea,
+  Tooltip,
+} from "@earendil-works/elanor-react";
+import {
+  checkValue,
+  type Context,
+  reportError,
+  type SessionId,
+  type Translator,
+} from "@earendil-works/pi-roam/v1";
+import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
+import {
+  ChevronRightIcon,
+  ErrorLine,
   OpenInFullIcon,
   SmartToyIcon,
+  useAction,
+  useHeld,
   useLinkHref,
   useMessages,
   useRegistry,
@@ -21,51 +40,117 @@ import {
   type ToolCall,
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useCallback, type ReactElement, type ReactNode } from "react";
+import { useCallback, useId, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { description, failed, failure, presentation, refusalReason, words } from "./card-words.ts";
-import { Checkpoint, Report } from "./checkpoint-entry.ts";
+import { Checkpoint, CheckpointActions, Report } from "./checkpoint-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
 
-function ModelName({ session, model }: { session: SessionId; model: string }) {
-  const models = useSessionModels(session, "own");
-  if (models.kind !== "ready") {
-    return null;
+type ModelTable = Extract<
+  ReturnType<typeof useSessionModels>,
+  { kind: "ready" }
+>["rows"][number]["models"];
+const modelNames = new WeakMap<ModelTable, ReadonlyMap<string, string>>();
+
+function modelIndex(rows: ModelTable): ReadonlyMap<string, string> {
+  let index = modelNames.get(rows);
+  if (index === undefined) {
+    const names = new Map<string, string>();
+    for (const { model, name } of rows) {
+      if (name !== "") {
+        names.set(model, name);
+      }
+    }
+    modelNames.set(rows, names);
+    index = names;
   }
+  return index;
+}
+
+function ModelName({ session, model }: { session: SessionId; model: string }) {
+  const catalog = useSessionModels(session, "own");
   const slash = model.indexOf("/");
-  const provider = models.rows.find((row) => row.provider === model.slice(0, slash));
-  const name = provider?.models.find((row) => row.model === model.slice(slash + 1))?.name;
-  return name === undefined || name === "" ? null : (
-    <span className={styles.model} title={name}>
-      {" "}
-      · {name}
+  const id = model.slice(slash + 1);
+  // The hook rebuilds provider rows per component. Its underlying model
+  // tables come from shared Chord state and only change with the catalog.
+  const provider =
+    catalog.kind === "ready" && slash > 0
+      ? catalog.rows.find((row) => row.provider === model.slice(0, slash))
+      : undefined;
+  const name = provider === undefined ? undefined : modelIndex(provider.models).get(id);
+  return (
+    <span className={styles.model} title={model}>
+      {name ?? id}
     </span>
   );
 }
 
-function Delegated({ call }: { call: ItemCall }) {
-  if (call.status !== "done" || call.error !== undefined) {
-    return null;
-  }
-  return <DelegationCard call={call} />;
-}
-
-function DelegationCard({ call }: { call: ItemCall }) {
-  const { t } = useMessages(messages);
-  const { label, conversation, forked, readOnly, model } = presentation(call);
-  const name = label ?? t("subagent");
+function useOpenChild(conversation: ConversationKey | undefined) {
   const open = useOpenConversation();
   const pane = useRegistry(SessionParts)?.some(
     (part) => part.slot === "side" && part.part === SubagentPane.part,
   );
-  const press =
-    pane === true && conversation !== undefined && open !== undefined
-      ? () => open(conversation)
-      : undefined;
-  const hint = t("open", name);
+  return pane === true && conversation !== undefined && open !== undefined
+    ? () => open(conversation)
+    : undefined;
+}
+
+function OpenChild({ label, press }: { label: string; press: () => void }) {
+  const { t } = useMessages(messages);
+  const hint = t("open", label);
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <IconButton
+            className={styles.open}
+            aria-label={hint}
+            data-subagent-card-open={label}
+            hierarchy="tertiary"
+            onClick={press}
+          >
+            <OpenInFullIcon />
+          </IconButton>
+        }
+      />
+      <Tooltip.Portal>
+        <Tooltip.Positioner>
+          <Tooltip.Popup>{hint}</Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  );
+}
+
+function delegationStatus(call: DescribedCall, forked: boolean) {
+  if (call.status === "cancelled") {
+    return "cancelled";
+  }
+  if (failed(call)) {
+    return "failedBadge";
+  }
+  if (call.status === "done") {
+    return forked ? "forked" : "delegated";
+  }
+  return call.status === "running" ? "running" : "pending";
+}
+
+function DelegationCard({ call }: { call: DescribedCall }) {
+  const { t } = useMessages(messages);
+  const data = presentation(call);
+  const { label, conversation, forked, readOnly, model } = data;
+  const name = label ?? t("subagent");
+  const press = useOpenChild(conversation);
+  const status = delegationStatus(call, forked);
+  const errored = status === "failedBadge";
+  const detail = errored ? statusMessage(call, data, t)?.text : undefined;
   return (
     <div className={styles.column}>
-      <FileCard.Root className={styles.card} data-subagent-card={name}>
+      <FileCard.Root
+        className={styles.card}
+        data-subagent-card={name}
+        data-delegation-status={call.status}
+      >
         <FileCard.Icon>
           <SmartToyIcon />
         </FileCard.Icon>
@@ -76,40 +161,17 @@ function DelegationCard({ call }: { call: ItemCall }) {
           {name}
         </FileCard.Title>
         <FileCard.Description className={styles.description}>
-          <span className={styles.status}>{t(forked ? "forked" : "delegated")}</span>
-          {readOnly ? (
-            <span className={styles.flag}>
-              {" · "}
-              {t("readOnly")}
-            </span>
-          ) : null}
+          <Badge tone={errored ? "negative" : "neutral"}>{t(status)}</Badge>
+          {readOnly ? <span className={styles.flag}>{t("readOnly")}</span> : null}
           {model === undefined ? null : <ModelName model={model} session={call.session} />}
         </FileCard.Description>
         {press === undefined ? null : (
           <FileCard.Actions>
-            <Tooltip.Root>
-              <Tooltip.Trigger
-                render={
-                  <IconButton
-                    className={styles.open}
-                    aria-label={hint}
-                    data-subagent-card-open={name}
-                    hierarchy="tertiary"
-                    onClick={press}
-                  >
-                    <OpenInFullIcon />
-                  </IconButton>
-                }
-              />
-              <Tooltip.Portal>
-                <Tooltip.Positioner>
-                  <Tooltip.Popup>{hint}</Tooltip.Popup>
-                </Tooltip.Positioner>
-              </Tooltip.Portal>
-            </Tooltip.Root>
+            <OpenChild label={name} press={press} />
           </FileCard.Actions>
         )}
       </FileCard.Root>
+      {detail === undefined ? null : <div className={styles.failureNotice}>{detail}</div>}
     </div>
   );
 }
@@ -147,26 +209,21 @@ function answer(call: ItemCall) {
   return answerText(call.details) ?? outputPreview(call.output ?? "");
 }
 
-function failureText(call: ToolCall | NestedCall, intercom: boolean) {
-  const error = "error" in call ? call.error : undefined;
-  const diagnostic =
-    "diagnostics" in call
-      ? call.diagnostics.find((item) => item.severity === "error")?.message
-      : undefined;
+type DescribedCall = ItemCall & { diagnostics?: ToolCall["diagnostics"] };
+
+function failureText(call: DescribedCall, intercom: boolean) {
+  const diagnostic = call.diagnostics?.find((item) => item.severity === "error")?.message;
   return (
     (intercom ? refusalReason(call) : undefined) ??
-    outputPreview(error ?? "") ??
+    outputPreview(call.error ?? "") ??
     outputPreview(call.output ?? "") ??
     outputPreview(diagnostic ?? "")
   );
 }
 
-function diagnosticLine(call: ToolCall | NestedCall): string | undefined {
-  if (!("diagnostics" in call)) {
-    return;
-  }
+function diagnosticLine(call: DescribedCall): string | undefined {
   const diagnostic =
-    call.diagnostics.find((item) => item.severity === "error") ?? call.diagnostics.at(-1);
+    call.diagnostics?.find((item) => item.severity === "error") ?? call.diagnostics?.at(-1);
   return outputPreview(diagnostic?.message ?? "");
 }
 
@@ -180,7 +237,7 @@ type Copy = Translator<{
   truncation: (offset: number, total: number) => string;
 }>;
 function statusMessage(
-  call: ToolCall | NestedCall,
+  call: DescribedCall,
   data: ReturnType<typeof presentation>,
   t: Copy,
 ): { className: string | undefined; text: string } | undefined {
@@ -284,12 +341,31 @@ export const intercomCard: ToolCard = {
   },
 };
 
-export const delegateCard: ToolCard = { ...runsCard, standalone: true, item: Delegated };
+// Official Roam uses item on success only and keeps its native step row for
+// other states. Fitch Roam honors the opt-in for both direct and nested calls.
+export const delegateCard: ToolCard & { readonly itemAllStatuses: true } = {
+  ...runsCard,
+  standalone: true,
+  itemAllStatuses: true,
+  item: DelegationCard,
+};
+
+type Tone = "neutral" | "positive" | "negative" | "warning";
+function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
+  return (
+    <span className={styles.badge} data-tone={tone}>
+      {children}
+    </span>
+  );
+}
 
 function Details({ label, children }: { label: string; children: ReactNode }) {
   return (
     <details className={styles.evidence}>
-      <summary className={styles.evidenceTitle}>{label}</summary>
+      <summary className={styles.evidenceTitle}>
+        <ChevronRightIcon aria-hidden />
+        {label}
+      </summary>
       <div className={styles.evidenceBody}>{children}</div>
     </details>
   );
@@ -433,26 +509,174 @@ function ReviewDetails({ data }: { data: Checkpoint }) {
 
 export function CheckpointEntryView({
   entry,
+  session,
+  conversation,
+  committed,
 }: EntryRendererProps<Checkpoint>): ReactElement | null {
   const { t } = useMessages(messages);
   if (checkValue(Checkpoint, entry.data) !== undefined) {
     return null;
   }
-  const { label, reason, model: reviewer } = entry.data;
+  const { label, reason, runId, checkpointId } = entry.data;
   return (
-    <div className={styles.checkpoint}>
-      <div className={styles.name}>{label}</div>
-      <div className={styles.pause}>
-        {hasText(reviewer) ? `${t("paused")} · ${reviewer}` : t("paused")}
-      </div>
-      <Message.Text
-        className={styles.copy}
-        showLessLabel={t("showLess")}
-        showMoreLabel={t("showMore")}
-      >
-        {reason}
-      </Message.Text>
+    <div className={styles.checkpoint} data-subagent-entry="checkpoint">
+      <header className={styles.header}>
+        <Badge tone="warning">{t("overseer")}</Badge>
+        <strong className={styles.name}>{label}</strong>
+      </header>
+      <div className={styles.copy}>{reason}</div>
+      {committed === undefined || runId === undefined || checkpointId === undefined ? null : (
+        <CheckpointControls
+          session={session}
+          conversation={conversation}
+          runId={runId}
+          checkpointId={checkpointId}
+        />
+      )}
       <ReviewDetails data={entry.data} />
+    </div>
+  );
+}
+
+const ACTIVE_CHECKPOINTS = ["active"] as const;
+function CheckpointControls({
+  session,
+  conversation,
+  runId,
+  checkpointId,
+}: {
+  session: SessionId;
+  conversation: ConversationKey;
+  runId: number;
+  checkpointId: number;
+}) {
+  const { t } = useMessages(messages);
+  const hold = useHeld(CheckpointActions, { session, conversation }, ACTIVE_CHECKPOINTS);
+  const held = hold.kind === "ready" ? hold.held : undefined;
+  const reviewing = useAction(held);
+  const stopping = useAction(held);
+  const [steering, setSteering] = useState(false);
+  const [prompt, setPrompt] = useState("");
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+  const form = useId();
+  const focusSteer = useRef<(() => void) | undefined>(undefined);
+  if (
+    held === undefined ||
+    !held.data.active.some((row) => row.runId === runId && row.checkpointId === checkpointId) ||
+    (held.can.send === undefined && held.can.stop === undefined)
+  ) {
+    return null;
+  }
+  const { send: review, stop } = held.can;
+  const ids = { runId, checkpointId };
+  const reviewingPending = reviewing.pending || sent;
+  const stoppingPending = stopping.pending || sent;
+  function send(action: typeof reviewing, request: (context: Context) => Promise<null>) {
+    setError(undefined);
+    action
+      .run(request)
+      .then((result) => {
+        if (result.kind === "done") {
+          setSent(true);
+          setError(undefined);
+        } else if (result.kind === "failed") {
+          setError(result.error);
+        }
+      })
+      .catch((problem: unknown) =>
+        reportError("Cannot apply a Pi Subagents checkpoint action", problem),
+      );
+  }
+  return (
+    <div className={styles.controls}>
+      <div className={styles.buttons}>
+        {review === undefined ? null : (
+          <>
+            <Button
+              type="button"
+              hierarchy="primary"
+              semantic="positive"
+              density="compact"
+              pending={reviewingPending}
+              onClick={() => send(reviewing, (ctx) => review.review(ids, ctx))}
+            >
+              {t("approveCheckpoint")}
+            </Button>
+            <Button
+              ref={(button) => {
+                focusSteer.current = button === null ? undefined : () => button.focus();
+              }}
+              type="button"
+              hierarchy="secondary"
+              density="compact"
+              aria-expanded={steering}
+              aria-controls={steering ? form : undefined}
+              pending={reviewingPending}
+              onClick={() => setSteering(!steering)}
+            >
+              {t("steerCheckpoint")}
+            </Button>
+          </>
+        )}
+        {stop === undefined ? null : (
+          <Button
+            type="button"
+            hierarchy="tertiary"
+            semantic="negative"
+            density="compact"
+            pending={stoppingPending}
+            onClick={() => send(stopping, (ctx) => stop.stopRun(ids, ctx))}
+          >
+            {t("stopCheckpoint")}
+          </Button>
+        )}
+      </div>
+      {steering && review !== undefined ? (
+        <form
+          id={form}
+          className={styles.steer}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const instruction = prompt.trim();
+            if (!reviewingPending && instruction !== "") {
+              send(reviewing, (ctx) => review.review({ ...ids, prompt: instruction }, ctx));
+            }
+          }}
+        >
+          <TextArea
+            aria-label={t("steerInstructions")}
+            placeholder={t("steerInstructions")}
+            value={prompt}
+            onValueChange={setPrompt}
+            rows={3}
+            autoFocus
+          />
+          <div className={styles.buttons}>
+            <Button
+              type="submit"
+              hierarchy="primary"
+              density="compact"
+              pending={reviewingPending}
+              disabled={prompt.trim() === ""}
+            >
+              {t("sendSteer")}
+            </Button>
+            <Button
+              type="button"
+              hierarchy="tertiary"
+              density="compact"
+              onClick={() => {
+                setSteering(false);
+                focusSteer.current?.();
+              }}
+            >
+              {t("cancelSteer")}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+      {sent || error === undefined ? null : <ErrorLine text={error} />}
     </div>
   );
 }
@@ -517,7 +741,7 @@ function routedAddress(address: string, href: (path: string) => string): string 
   return linked === `${path}${url.hash}` ? address : linked;
 }
 
-export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactElement | null {
+function ReportText({ data }: { data: Report }) {
   const { t } = useMessages(messages);
   const href = useLinkHref();
   const urlTransform = useCallback(
@@ -525,41 +749,69 @@ export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactEle
       address === null ? null : routedAddress(address, href),
     [href],
   );
+  const { body, failure: runFailure, outcome } = data;
+  const failureWords = useFailureWords(outcome === "failed" ? runFailure : undefined);
+  if (outcome === "failed") {
+    const detail = runFailure?.detail;
+    const fallback = body === "" ? (failureWords ?? t("failed")) : body;
+    return <div className={styles.failureNotice}>{hasText(detail) ? detail : fallback}</div>;
+  }
+  if (body === "") {
+    return null;
+  }
+  return (
+    <Message.Text
+      className={styles.report}
+      showLessLabel={t("showLess")}
+      showMoreLabel={t("showMore")}
+    >
+      <Markdown
+        allowedTags={githubTags}
+        breaks
+        components={REPORT_COMPONENTS}
+        text={body}
+        urlTransform={urlTransform}
+      />
+    </Message.Text>
+  );
+}
+
+const REPORT_BADGES = {
+  answered: ["positive", "done"],
+  failed: ["negative", "failedBadge"],
+  stopped: ["neutral", "cancelled"],
+} as const;
+
+export function ReportEntryView({
+  entry,
+  session,
+  committed,
+}: EntryRendererProps<Report>): ReactElement | null {
+  const { t } = useMessages(messages);
   const report = checkValue(Report, entry.data) === undefined ? entry.data : undefined;
-  const failureWords = useFailureWords(report?.outcome === "failed" ? report.failure : undefined);
+  const author = inputAuthor(committed);
+  const child = author?.kind === "subagent" ? author : undefined;
+  const open = useOpenChild(child?.conversation);
   if (report === undefined) {
     return null;
   }
-  const { body, outcome, usage } = report;
-  const content = () => {
-    if (outcome === "failed") {
-      return failureWords ?? (body === "" ? t("failed") : body);
-    }
-    if (body === "") {
-      return t(outcome);
-    }
-    return (
-      <div className={styles.reportBody}>
-        <Markdown
-          allowedTags={githubTags}
-          breaks
-          components={REPORT_COMPONENTS}
-          text={body}
-          urlTransform={urlTransform}
-        />
-      </div>
-    );
-  };
+  const { outcome, usage, model } = report;
+  const label = report.label ?? child?.name ?? t("subagent");
+  const [tone, status] = REPORT_BADGES[outcome];
   return (
-    <div className={styles.reportEntry}>
-      <Message.Text
-        className={styles.report}
-        showLessLabel={t("showLess")}
-        showMoreLabel={t("showMore")}
-      >
-        {usage !== undefined && usage !== "" ? <div className={styles.usage}>{usage}</div> : null}
-        {content()}
-      </Message.Text>
+    <div className={styles.reportEntry} data-subagent-entry="report">
+      <header className={styles.header}>
+        <Badge tone={tone}>{t(status)}</Badge>
+        <strong className={styles.name}>{label}</strong>
+        {hasText(model) ? <ModelName model={model} session={session} /> : null}
+        {hasText(usage) ? (
+          <span className={styles.usage} title={usage}>
+            {usage.replace(/ tokens?$/u, "").replace(", ", " · ")}
+          </span>
+        ) : null}
+        {open === undefined ? null : <OpenChild label={label} press={open} />}
+      </header>
+      <ReportText data={report} />
       <ReportLineage data={report} />
     </div>
   );

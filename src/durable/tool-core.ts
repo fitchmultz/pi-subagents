@@ -5,8 +5,10 @@ import {
   agentSettings,
   active,
   answerText,
+  isLatest,
   modelRef,
   pageBytes,
+  parseModelReference,
   requireRun,
   runActivity,
   THINKING_LEVELS,
@@ -18,7 +20,7 @@ import {
   type Run,
   type Settings,
 } from "./state.ts";
-import { background, startRun, type Tasks } from "./tasks.ts";
+import { background, freezePredecessorUsage, startRun, type Tasks } from "./tasks.ts";
 import type {
   Agent,
   AgentChange,
@@ -553,16 +555,24 @@ function configuredThinking(
     options.modelThinkingLevel?.(provider, modelId)
   );
 }
-export function modelSettings(
+async function modelSettings(
   { model, readOnly, thinking }: Delegate | Control,
   { models }: ToolExecutionApi,
   options: SubagentsDurableOptions,
-): Settings {
+  context: DurableContext,
+): Promise<Settings> {
   const settings = readOnly === undefined ? {} : { readOnly };
   if (model === undefined) {
     return { ...settings, ...(thinking === undefined ? {} : { thinking }) };
   }
-  const { model: ref, suffix, target } = modelRef(model, models);
+  const requested = parseModelReference(model);
+  const {
+    model: ref,
+    suffix,
+    target,
+  } = options.resolveModel === undefined
+    ? modelRef(requested, models)
+    : await options.resolveModel(requested, context, models);
   if (thinking !== undefined && suffix !== undefined && thinking !== suffix) {
     throw new Error("thinking conflicts with the model's thinking suffix.");
   }
@@ -577,12 +587,25 @@ export function modelSettings(
     ...(defaultThinking === undefined ? {} : { defaultThinking }),
   };
 }
-export async function preparePlacement(
+export async function prepareRun(
   engine: Engine,
   args: Delegate | Control,
   api: ToolExecutionApi,
   context: DurableContext,
-): Promise<ToolExecutionResult | { placement?: Placement }> {
+  group: Readonly<Group> | undefined,
+  inheritedFrom: number | undefined,
+): Promise<ToolExecutionResult | { settings: Settings; placement?: Placement }> {
+  // A committed receipt outranks fresh provider or placement lookups on replay.
+  const prior = group === undefined ? undefined : replay(group, api.taskId, args);
+  if (prior !== undefined) {
+    return prior;
+  }
+  const settings = await modelSettings(args, api, engine.options, context);
+  await engine.options.prepareModels?.(
+    args.model === undefined ? inheritedFrom : undefined,
+    context,
+    api.models,
+  );
   const { hostLocation, moveLocation } = engine.options;
   const { cwd } = args;
   if (
@@ -591,20 +614,14 @@ export async function preparePlacement(
     moveLocation !== undefined ||
     hostLocation === undefined
   ) {
-    return {};
+    return { settings };
   }
-  const group = await api.snapshot(engine.docs.group, api.conversationId, context);
-  const prior = group === undefined ? undefined : replay(group, api.taskId, args);
-  if (prior !== undefined) {
-    return prior;
-  }
-  const settings = modelSettings(args, api, engine.options);
   const target = await hostLocation.prepare(
     { parentConversationId: api.conversationId, cwd },
     context,
   );
   const fresh = !("action" in args);
-  return { placement: { target, fresh, ...(fresh ? {} : { settings }) } };
+  return { settings, placement: { target, fresh, ...(fresh ? {} : { settings }) } };
 }
 export async function configure(
   engine: Engine,
@@ -657,13 +674,83 @@ async function forkPoint(engine: Engine, tx: Tx, parentId: number, args: Delegat
   }
   return at;
 }
+export type Resume = Control & { settings: Settings };
+export type RouteRequest = {
+  readonly taskId: number;
+  readonly at: number;
+  readonly content: string;
+  readonly args?: Resume;
+  readonly fromChild?: boolean;
+  readonly extra?: Record<string, string | number | boolean>;
+};
+export function changesSettings(args: Control | undefined): boolean {
+  if (args === undefined) {
+    return false;
+  }
+  return (
+    args.readOnly !== undefined ||
+    args.cwd !== undefined ||
+    args.model !== undefined ||
+    args.thinking !== undefined
+  );
+}
+export async function restart(
+  engine: Engine,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  { taskId, at, content: prompt, args }: RouteRequest,
+): Promise<ToolExecutionResult> {
+  const { conversationId, anchorId } = run;
+  const member = (await tx.doc(engine.docs.member, conversationId)).child;
+  if (member?.latestRunId !== run.runId) {
+    throw new Error(`Stale child run ${run.runId}: a newer run owns this child`);
+  }
+  if (!isLatest(group, run)) {
+    if (run.successor !== undefined) {
+      throw new Error(`Stale child run ${run.runId}: superseded by run ${run.successor}`);
+    }
+    if (group.children[conversationId] === undefined) {
+      throw new Error(
+        `Stale child run ${run.runId}: the unplaced child was retired; delegate a new child instead`,
+      );
+    }
+    throw new Error(`Stale child run ${run.runId}: no longer current`);
+  }
+  await freezePredecessorUsage(engine.p, tx, run);
+  member.latestRunId = taskId;
+  if (args !== undefined && args.placement === undefined && changesSettings(args)) {
+    await configure(engine, tx, conversationId, member, args.settings, args.cwd);
+  }
+  return creation(
+    group,
+    await startRun(
+      engine.p,
+      engine.tasks.reporter,
+      tx,
+      group,
+      member,
+      {
+        conversationId,
+        anchorId,
+        startedAt: at,
+        prompt,
+        message: args === undefined,
+        ...(args?.placement === undefined ? {} : { placement: args.placement }),
+      },
+      run,
+    ),
+    args ?? { action: "send" },
+  );
+}
 export async function delegate(
   engine: Engine,
   args: Delegate,
   api: ToolExecutionApi,
   context: DurableContext,
 ): Promise<ToolExecutionResult> {
-  const prepared = await preparePlacement(engine, args, api, context);
+  const saved = await api.snapshot(engine.docs.group, api.conversationId, context);
+  const prepared = await prepareRun(engine, args, api, context, saved, api.conversationId);
   if ("output" in prepared) {
     return prepared;
   }
@@ -674,7 +761,6 @@ export async function delegate(
     if (prior !== undefined) {
       return prior;
     }
-    const settings = modelSettings(args, api, engine.options);
     const at = await forkPoint(engine, tx, api.conversationId, args);
     const anchorId = await tx.createTask(engine.tasks.anchor, null, background(api.conversationId));
     const options = { ownership: { kind: "task", taskId: anchorId } } as const;
@@ -691,7 +777,7 @@ export async function delegate(
       readOnly: args.readOnly ?? false,
       ...baseline(agent, engine),
     };
-    await configure(engine, tx, child.id, member, settings, args.cwd, agent);
+    await configure(engine, tx, child.id, member, prepared.settings, args.cwd, agent);
     const doc = await tx.doc(engine.docs.member, child.id);
     doc.child = member;
     return creation(
@@ -704,7 +790,7 @@ export async function delegate(
         message: false,
         context: at === undefined ? "fresh" : "fork",
         inheritedCwd: api.env?.cwd ?? agent.cwd,
-        ...prepared,
+        ...(prepared.placement === undefined ? {} : { placement: prepared.placement }),
       }),
       args,
     );

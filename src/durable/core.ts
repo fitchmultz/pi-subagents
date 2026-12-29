@@ -2,8 +2,14 @@ import { hooks } from "./hooks.ts";
 import { negotiateSubagentsComposition, SUBAGENTS_PEER_PROTOCOL } from "./peer-contract.ts";
 import { documents, NAME } from "./state.ts";
 import { tasks } from "./tasks.ts";
-import { registrations } from "./tools.ts";
+import {
+  type CheckpointRequest,
+  type CheckpointRuntime,
+  controlCheckpoint,
+  registrations,
+} from "./tools.ts";
 import type {
+  DurableContext,
   DurableExtension,
   SchemaPrimitives,
   SubagentsDurableOptions,
@@ -58,6 +64,35 @@ export function createSubagentsDurableExtensionWithPrimitives(
   schema: SchemaPrimitives,
   options: SubagentsDurableOptions = {},
 ): DurableExtension {
+  return buildSubagentsRuntime(p, schema, options).extension;
+}
+
+type SubagentsRuntime<E> = {
+  readonly extension: E;
+  readonly checkpoint: (
+    request: CheckpointRequest,
+    api: CheckpointRuntime,
+    context: DurableContext,
+  ) => Promise<void>;
+};
+
+export function createSubagentsDurableRuntime<H extends DurableModule>(
+  p: H,
+  schema: SchemaPrimitives,
+  options?: SubagentsDurableOptions,
+): SubagentsRuntime<ReturnType<H["defineExtension"]>>;
+export function createSubagentsDurableRuntime(
+  p: DurableModule,
+  schema: SchemaPrimitives,
+  options?: SubagentsDurableOptions,
+): SubagentsRuntime<DurableExtension> {
+  return buildSubagentsRuntime(p, schema, options);
+}
+function buildSubagentsRuntime(
+  p: DurableModule,
+  schema: SchemaPrimitives,
+  options: SubagentsDurableOptions = {},
+): SubagentsRuntime<DurableExtension> {
   if (!isHost(p)) {
     throw new TypeError("Expected a Pi Durable host");
   }
@@ -69,6 +104,8 @@ export function createSubagentsDurableExtensionWithPrimitives(
     modelThinkingLevel: _thinking,
     moveLocation,
     hostLocation,
+    resolveModel: _resolveModel,
+    prepareModels: _prepareModels,
     hostAdapters: _adapters,
     externalTransport,
     inputDraft,
@@ -100,11 +137,16 @@ export function createSubagentsDurableExtensionWithPrimitives(
   }
   const docs = documents(p);
   const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, inputDraft, hostLocation);
-  return p.defineExtension({
+  const engine = { p, docs, tasks: definitions, plan, options };
+  const extension = p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),
-    tools: registrations({ p, docs, tasks: definitions, plan, options }, schema),
+    tools: registrations(engine, schema),
     tasks: [definitions.anchor, definitions.reporter, definitions.checkpoint],
     ...hooks(p, docs, definitions, plan, options),
   });
+  return {
+    extension,
+    checkpoint: (request, api, context) => controlCheckpoint(engine, request, api, context),
+  };
 }

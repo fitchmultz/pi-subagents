@@ -2,10 +2,13 @@
 // slice of the peer API; the published facets resolve the host's declarations.
 declare module "@earendil-works/pi-roam/v1" {
   import type { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+  import type { Observer, Observation } from "@earendil-works/pi-roam/v1/worker";
   import type { DurableExtension } from "@fitchmultz/pi-subagents/durable";
   import type { Schema, Static } from "@earendil-works/pi-schema";
   export { arr, bool, lit, obj, opt, union, type Static } from "@earendil-works/pi-schema";
   export type SessionId = string & { readonly session: unique symbol };
+  export const SessionId: Schema<SessionId>;
+  export function Session(params: { session: SessionId }): object;
   export type WorkspaceId = string & { readonly workspace: unique symbol };
   export type PluginName = string & { readonly plugin: unique symbol };
   export type Context = {
@@ -29,7 +32,7 @@ declare module "@earendil-works/pi-roam/v1" {
   };
   export type NativeWatchable<T> = {
     readonly value: T;
-    watch: (context: Context) => Promise<{ readonly value: T }>;
+    watch: (context: Context) => Promise<{ readonly value: T; stop: () => Promise<void> }>;
   };
   export const TypedPath: Schema<string>;
   export function resolvedPath(folder: string, relative: string): string | undefined;
@@ -63,6 +66,7 @@ declare module "@earendil-works/pi-roam/v1" {
   export const Translations: { readonly name: "chord.translations" };
   export function formatNumber(value: number): string;
   export function forbidden(message: string): Error;
+  export function reportError(message: string, error: unknown, context?: Context): void;
   export function isChordError(error: unknown, code?: "released"): error is Error;
   export function int(bounds?: { min?: number }): Schema<number>;
   export function str<T extends string = string>(options?: {
@@ -115,14 +119,28 @@ declare module "@earendil-works/pi-roam/v1" {
       context: Context,
     ) => Promise<T>;
   };
-  export type FacetHost = {
-    serve: <M extends LocalMembers>(
-      local: Local<M>,
-      setup: (params: object, self: Self) => LocalImplementation<M>,
-    ) => void;
+  export type FacetHost<P = PiRoamPrincipal> = {
+    serve: {
+      <M extends LocalMembers>(
+        local: Local<M>,
+        setup: (params: object, self: Self) => LocalImplementation<M>,
+      ): void;
+      <F extends StateFields, C extends ThingContract>(
+        remote: RemoteContract<F, C>,
+        setup: (
+          params: StateValues<F>,
+          principal: P | undefined,
+          admitted: object,
+          self: StoreSelf & Pick<Self, "derive">,
+        ) => Calls<C["methods"]> & {
+          [K in keyof C["state"]]: () => NativeWatchable<Static<C["state"][K]>>;
+        },
+        options: { readonly admit: object },
+      ): void;
+    };
   };
   type TickFields = Readonly<Record<string, { readonly gives: readonly string[] }>>;
-  type ThingContract = {
+  export type ThingContract = {
     readonly state: StateFields;
     readonly methods: Methods;
     readonly ticks: TickFields;
@@ -137,7 +155,16 @@ declare module "@earendil-works/pi-roam/v1" {
     readonly "~input"?: I;
     readonly contract: C;
   };
-  export type IdOf<K extends ThingKind> = string & { readonly thing: K["name"] };
+  export type ThingInterface<C extends ThingContract = ThingContract, N extends string = string> = {
+    readonly kind: "interface";
+    readonly name: N;
+    readonly contract: C;
+  };
+  export type IdOf<K extends ThingKind | ThingInterface> = string & { readonly thing: K["name"] };
+  export type RemoteContract<F extends StateFields, C extends ThingContract> = {
+    readonly params: F;
+    readonly contract: C;
+  };
   export type StateValues<S extends StateFields> = { [K in keyof S]: Static<S[K]> };
   type ReferenceState =
     | { readonly kind: "loading" }
@@ -155,6 +182,8 @@ declare module "@earendil-works/pi-roam/v1" {
     readonly retry: () => void;
     readonly release: () => void;
   } & Partial<Members<C>>;
+  export type PlainReference<C extends ThingContract> = Reference<C> &
+    Required<Pick<Members<C>, keyof C["state"] & keyof Members<C>>>;
   type Given<C extends ThingContract, N extends string, Seen extends string = never> =
     N extends Tick<C>
       ? N extends Seen
@@ -189,6 +218,15 @@ declare module "@earendil-works/pi-roam/v1" {
   ): {
     readonly name: PluginName;
     registry: <I, O>(short: string, options: { version: number }) => Registry<I, O>;
+    remote: <F extends StateFields, C extends ThingContract>(
+      short: string,
+      options: C & {
+        readonly version: number;
+        readonly params: F;
+        readonly hostAddress: (params: StateValues<F>) => object;
+        readonly admission: Schema;
+      },
+    ) => RemoteContract<F, C>;
     messages: <M extends Catalog>(catalogs: { en: M; de?: NoInfer<M> }) => Messages<M>;
     entry: <D>(short: string) => Entry<D>;
     id: <const S extends string>(short: S) => `${P}.${S}`;
@@ -224,6 +262,11 @@ declare module "@earendil-works/pi-roam/v1" {
   export interface StoreSelf extends FacetSelf {
     registry: <C, V>(registry: Registry<C, V>) => NativeWatchable<V>;
     writable: <T>(initial: T) => NativeWatchable<T> & { readonly set: (value: T) => void };
+    retryOn: (source: NativeWatchable<unknown>) => void;
+    follow: <T, V>(
+      source: NativeWatchable<T | undefined>,
+      attach: (value: T, observer: Observer<V>, context: Context) => Promise<Observation<V>>,
+    ) => NativeWatchable<V>;
   }
   export function contribute(host: object, name: string, register: (part: StoreSelf) => void): void;
   export function defineFacet(setup: (host: FacetHost, self: FacetSelf) => void): {
@@ -239,6 +282,7 @@ declare module "@earendil-works/pi-roam/v1/harness" {
   export type ConversationKey = string & { readonly conversation: unique symbol };
   export const ConversationKey: Schema<ConversationKey>;
   export function conversationKey(id: ConversationId): ConversationKey;
+  export function conversationId(key: ConversationKey): ConversationId;
   export type LocationInput = { machine: string; folder: string };
   export const LocationInput: Schema<LocationInput>;
   export type Location = LocationInput;
@@ -265,15 +309,19 @@ declare module "@earendil-works/pi-roam/v1/harness" {
       readonly edit: { readonly gives: readonly ["read", "switchTool"] };
     };
   };
+  type InputAuthor =
+    | { kind: "plugin"; plugin: PluginName; name: string }
+    | {
+        kind: "subagent";
+        conversation: ConversationKey;
+        name: string;
+        outcome: "answered" | "failed" | "stopped";
+      };
+  export function inputAuthor(
+    entry: { readonly kind: string; readonly data?: unknown } | undefined,
+  ): InputAuthor | undefined;
   export function inputDraft(
-    author:
-      | { kind: "plugin"; plugin: PluginName; name: string }
-      | {
-          kind: "subagent";
-          conversation: ConversationKey;
-          name: string;
-          outcome: "answered" | "failed" | "stopped";
-        },
+    author: InputAuthor,
     text: string,
     expansions: readonly [],
     drawn: { kind: string; data: Json },
@@ -358,17 +406,41 @@ declare module "@earendil-works/pi-roam/v1/server" {
 }
 
 declare module "@earendil-works/pi-roam/v1/worker" {
-  import type { Registry, NativeWatchable } from "@earendil-works/pi-roam/v1";
+  import type {
+    Context,
+    NativeWatchable,
+    PlainReference,
+    Registry,
+    RemoteContract,
+    StateFields,
+    StateValues,
+    ThingContract,
+  } from "@earendil-works/pi-roam/v1";
+  import type {
+    Cursor,
+    Doc,
+    SubagentsDurablePrimitives as Worker,
+  } from "@fitchmultz/pi-subagents/durable";
+  export type { Cursor };
   export type ConversationId = number & { readonly conversation: unique symbol };
-  export const WorkerRuntime: Registry<
-    never,
-    {
-      readonly host: {
-        usableRegistry: <C, V>(registry: Registry<C, V>) => NativeWatchable<V> | undefined;
-      };
-    }
-  >;
-  import type { SubagentsDurablePrimitives as Worker } from "@fitchmultz/pi-subagents/durable";
+  export type ConversationDocToken<T> = Doc<T>;
+  export type WorkerRuntime = {
+    readonly host: {
+      usableRegistry: <C, V>(registry: Registry<C, V>) => NativeWatchable<V> | undefined;
+    };
+  };
+  export const WorkerRuntime: Registry<never, WorkerRuntime>;
+  export type Observer<T> = {
+    advance: (call: { kind: "value"; value: T }, context: Context) => void;
+  };
+  export type Observation<T> = { readonly value: T; detach: () => void };
+  export function admitBySessionAccess(value: RemoteContract<StateFields, ThingContract>): object;
+  export function hold<F extends StateFields, C extends ThingContract>(
+    remote: RemoteContract<F, C>,
+    params: StateValues<F>,
+    context: Context,
+  ): PlainReference<C>;
+  export function withChordHost(host: WorkerRuntime["host"], context: Context): Context;
   export const defineDoc: Worker["defineDoc"];
   export const defineExtension: Worker["defineExtension"];
   export const defineSignal: Worker["defineSignal"];
@@ -389,22 +461,94 @@ declare module "@earendil-works/pi-roam/v1/worker" {
   export const SubmissionSettled: Worker["SubmissionSettled"];
 }
 
+declare module "@earendil-works/pi-roam/v1/providers" {
+  import type {
+    IdOf,
+    RemoteContract,
+    ThingInterface,
+    WorkspaceId,
+  } from "@earendil-works/pi-roam/v1";
+  import type { Schema } from "@earendil-works/pi-schema";
+  export type ModelId = string & { readonly model: unique symbol };
+  export type ProviderId = IdOf<typeof ModelProvider>;
+  export type ModelInfo = { readonly model: ModelId; readonly reasoning: boolean };
+  export type ListedProvider = {
+    readonly provider: ProviderId;
+    readonly name: string;
+    readonly fileKey?: string;
+  };
+  export const ModelProvider: ThingInterface<
+    {
+      readonly state: {
+        readonly info: Schema<{
+          readonly providerName: string;
+          readonly providerType: string;
+          readonly status: "signedIn" | "signInAgain";
+        }>;
+        readonly models: Schema<{ readonly rows: readonly ModelInfo[] }>;
+      };
+      readonly methods: Readonly<Record<string, never>>;
+      readonly ticks: { readonly use: { readonly gives: readonly [] } };
+    },
+    "pi.providers.model-provider"
+  >;
+  export const SessionModels: RemoteContract<
+    {
+      readonly workspace: Schema<WorkspaceId>;
+      readonly agents: Schema<"own" | "new">;
+    },
+    {
+      readonly state: {
+        readonly complete: Schema<boolean>;
+        readonly listed: Schema<{ readonly rows: readonly ListedProvider[] }>;
+      };
+      readonly methods: Readonly<Record<string, never>>;
+      readonly ticks: Readonly<Record<string, never>>;
+    }
+  >;
+}
+
+declare module "@earendil-works/pi-roam/v1/worker/providers" {}
+
 declare module "@earendil-works/pi-roam/v1/worker/harness" {
   import type {
     Context,
     FacetSelf,
     IdOf,
     NativeWatchable,
+    PlainReference,
     Reference,
     Registry,
     ThingKind,
+    ThingInterface,
     WorkspaceId,
   } from "@earendil-works/pi-roam/v1";
   import type { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
-  import type { ThinkingLevel } from "@fitchmultz/pi-subagents/durable";
+  import type { ConversationId, Observation, Observer } from "@earendil-works/pi-roam/v1/worker";
+  import type { Cursor, Doc, Reader, ThinkingLevel, Tx } from "@fitchmultz/pi-subagents/durable";
+  type OpenTx = Tx & {
+    scanConversations: (
+      query: object,
+      limit: number,
+      cursor?: Cursor,
+    ) => Promise<{ items: readonly { id: ConversationId; owner?: unknown }[]; next?: Cursor }>;
+  };
   export type OpenHarness = {
     readonly closing: boolean;
+    readonly objects:
+      | {
+          readonly here: { readonly info: NativeWatchable<{ readonly workspace: WorkspaceId }> };
+        }
+      | undefined;
     readonly durable: {
+      commit: <T>(change: (tx: OpenTx) => Promise<T>, context: Context) => Promise<T>;
+      snapshot: Reader["snapshot"];
+      observeDoc: <T extends object>(
+        token: Doc<T>,
+        id: ConversationId,
+        observer: Observer<Readonly<T>>,
+        context: Context,
+      ) => Promise<Observation<Readonly<T>> | undefined>;
       root: (context: Context) => Promise<{
         agent: (context: Context) => Promise<{
           readonly extensions: readonly {
@@ -452,6 +596,12 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     readonly ref: Reference<K["contract"]>;
     readonly granted: ReadonlySet<string>;
   };
+  export type InterfaceHeld<I extends ThingInterface> = {
+    readonly thing: IdOf<I>;
+    readonly kind: string;
+    readonly ref: PlainReference<I["contract"]>;
+    readonly granted: ReadonlySet<string>;
+  };
   type HarnessPart = {
     readonly kindTools?: "withheld";
     readonly again?: (refresh: () => void) => () => void;
@@ -466,6 +616,11 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     self: FacetSelf,
     kind: K,
     part: (things: readonly HeldThing<K>[]) => HarnessPart,
+  ): void;
+  export function thingHarness<I extends ThingInterface>(
+    self: FacetSelf,
+    kind: I,
+    part: (things: readonly InterfaceHeld<I>[]) => HarnessPart,
   ): void;
   export function switchesTools(
     self: FacetSelf,

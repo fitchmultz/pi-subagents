@@ -6,13 +6,14 @@ export function formatCompactTokens(tokens: number, unit: TokenUnit): string {
     return "";
   }
   const pluralUnit = unit === "token" ? "tokens" : "tok";
-  if (tokens >= 1_000_000_000) {
+  // Promote at the first value that would round to 1000.0 in the smaller unit.
+  if (tokens >= 999_950_000) {
     return `${(tokens / 1_000_000_000).toFixed(1)}B ${pluralUnit}`;
   }
-  if (tokens >= 1_000_000) {
+  if (tokens >= 999_950) {
     return `${(tokens / 1_000_000).toFixed(1)}M ${pluralUnit}`;
   }
-  if (tokens >= 1_000) {
+  if (tokens >= 999.5) {
     return `${(tokens / 1_000).toFixed(1)}K ${pluralUnit}`;
   }
   const rounded = Math.round(tokens);
@@ -25,5 +26,6 @@ export function formatCompactUsd(costUsd: number): string {
   if (!Number.isFinite(costUsd) || costUsd <= 0) {
     return "";
   }
-  return costUsd >= 0.01 ? `$${costUsd.toFixed(2)}` : `$${costUsd.toFixed(4)}`;
+  const rounded = costUsd >= 0.01 ? costUsd : Math.round(costUsd * 10_000) / 10_000;
+  return `$${rounded.toFixed(rounded >= 0.01 ? 2 : 4)}`;
 }
