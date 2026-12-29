@@ -20,7 +20,7 @@ export function formatMessageBody({ content }: Message): string {
 function replyRoute(target: string | undefined): string {
   return target === undefined
     ? "no Intercom reply address"
-    : `Reply via intercom send to \`${target}\``;
+    : `Reply via intercom send to \`${target}\` (if needed; no acknowledgements)`;
 }
 
 function senderLabel(from: SessionInfo, target: string | undefined): string {

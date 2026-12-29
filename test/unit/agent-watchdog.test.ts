@@ -403,7 +403,7 @@ nodeTest(
     );
     assert.ok(
       content.endsWith(
-        "Inspect suspicious runs with `agent_runs`; steer or stop drift. No need to poll.",
+        "Inspect suspicious runs with `agent_runs`; steer or stop drift. No user update needed if on track; no need to poll.",
       ),
     );
     const details = record(notice.details);
