@@ -548,22 +548,52 @@ nodeTest(
       assert.ok(isRecord(note) && typeof note.key === "string");
       const noteKey = note.key;
       assert.ok(isUnknownArray(translations));
-      const texts = translations.map((entry) => {
-        assert.ok(isRecord(entry) && isRecord(entry.messages));
-        return [entry.locale, entry.messages[noteKey]];
+      const entries = translations.map((entry) => {
+        assert.ok(isRecord(entry) && isRecord(entry.messages) && typeof entry.locale === "string");
+        return [entry.locale, entry.messages] as const;
       });
       assert.deepEqual(
-        texts.map(([locale]) => locale),
+        entries.map(([locale]) => locale),
         ["en", "de"],
       );
+      const catalogs = new Map(entries);
+      const en = catalogs.get("en");
+      const de = catalogs.get("de");
+      assert.ok(en !== undefined && de !== undefined);
+      assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
+      for (const key of [noteKey, "settingsHidden"] as const) {
+        assert.doesNotMatch(String(en[key]), /Fitch Pi/u);
+        assert.doesNotMatch(String(de[key]), /Fitch Pi/u);
+      }
       assert.match(
-        String(texts[0]?.[1]),
-        /built-in Subagents plugin on.*Turn off its “Start and message subagents”/u,
+        String(en[noteKey]),
+        /built-in Subagents plugin on.*side pane and Open buttons.*Turn off its “Start and message subagents”.*Pi Subagents tools/u,
       );
       assert.match(
-        String(texts[1]?.[1]),
-        /Lass .*„Subagenten“ für den seitlichen Bereich.*„Subagenten starten und ihnen schreiben“ aus, wenn du/u,
+        String(de[noteKey]),
+        /Lass .*„Subagenten“ für den seitlichen Bereich.*„Öffnen“.*„Subagenten starten und ihnen schreiben“ aus.*Pi Subagents/u,
       );
+      assert.equal(en.overseerNotes, "Review notes");
+      assert.equal(de.overseerNotes, "Prüfnotizen");
+      assert.equal(de.runDetails, "Auftragsdetails");
+      assert.equal(de.runId, "Auftrags-ID");
+      const callMessage = (
+        catalog: Record<string, unknown>,
+        key: string,
+        ...args: unknown[]
+      ): string => {
+        const entry = catalog[key];
+        assert.ok(typeof entry === "function");
+        return String(Reflect.apply(entry, undefined, args));
+      };
+      assert.equal(callMessage(en, "managed", 1, "first"), "Used subagent controls");
+      assert.equal(callMessage(en, "managed", 3, "later"), "used subagent controls 3 times");
+      assert.equal(callMessage(en, "communicated", 1, "first"), "Used Intercom");
+      assert.equal(callMessage(en, "communicated", 3, "later"), "used Intercom 3 times");
+      assert.equal(callMessage(de, "managed", 1, "first"), "Subagenten-Steuerung genutzt");
+      assert.equal(callMessage(de, "managed", 3, "later"), "Subagenten-Steuerung 3-mal genutzt");
+      assert.equal(callMessage(de, "communicated", 1, "first"), "Intercom genutzt");
+      assert.equal(callMessage(de, "communicated", 3, "later"), "Intercom 3-mal genutzt");
     });
 
     await t.test("both settings reads normalize switches from an older document", async () => {

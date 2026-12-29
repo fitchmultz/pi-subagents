@@ -141,11 +141,19 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     assert.equal(render(uncertainFailure), "Delivery uncertain");
     assert.equal(
       render(callMethod(messages, "message", "managed", 1, "first")),
-      "Used subagent tools once",
+      "Used subagent controls",
     );
     assert.equal(
       render(callMethod(messages, "message", "managed", 3, "later")),
-      "used subagent tools 3 times",
+      "used subagent controls 3 times",
+    );
+    assert.equal(
+      render(callMethod(messages, "message", "communicated", 1, "first")),
+      "Used Intercom",
+    );
+    assert.equal(
+      render(callMethod(messages, "message", "communicated", 3, "later")),
+      "used Intercom 3 times",
     );
     const continuedCall = {
       name: roamTools.agentRuns,
