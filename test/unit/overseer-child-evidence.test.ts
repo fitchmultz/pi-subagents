@@ -452,9 +452,9 @@ nodeTest(
     const large = `diff --git a/large.ts b/large.ts\n--- /dev/null\n+++ b/large.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(4000)}\n`;
     const supplementalContext = "extra context ".repeat(550);
     for (const [contextWindow, rejects, compact] of [
-      [2048, 0, false],
+      [2400, 0, false],
       [32_000, 1, false],
-      [2048, 0, true],
+      [2400, 0, true],
       [32_000, 2, true],
     ] as const) {
       const diff = compact ? large + source : source;

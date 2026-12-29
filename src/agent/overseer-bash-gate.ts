@@ -586,11 +586,28 @@ const UNSAFE_SINGLE_QUOTE_CHARS = /[\n\r\0]/u;
 interface SimpleToken {
   readonly value: string;
   readonly envAssignment: boolean;
+  readonly quoted: boolean;
 }
 
 interface SimpleParseState {
   hasFileOutput: boolean;
   hasEnvAssignment: boolean;
+}
+
+export type SimpleSeparator = ";" | "&&" | "||" | "|";
+
+export interface SimpleSegment {
+  readonly tokens: readonly string[];
+  readonly tokenQuoted?: readonly boolean[];
+  readonly hasEnvAssignment?: boolean;
+  readonly envNames?: readonly string[];
+  readonly separator: SimpleSeparator | undefined;
+}
+
+interface SimpleSegmentsParse {
+  readonly segments: readonly SimpleSegment[];
+  readonly hasFileOutput: boolean;
+  readonly hasEnvAssignment: boolean;
 }
 
 interface SimpleParse {
@@ -644,7 +661,15 @@ function readSimpleWord(
       i = chunk.next;
       continue;
     }
-    if (!PLAIN_SAFE_WORD_CHAR.test(ch)) {
+    if (
+      !PLAIN_SAFE_WORD_CHAR.test(ch) &&
+      !(
+        ch === "~" &&
+        i === start &&
+        !seenQuote &&
+        (source[i + 1] === "/" || isSimpleSeparator(source[i + 1]))
+      )
+    ) {
       return undefined;
     }
     if (!seenQuote) {
@@ -657,7 +682,11 @@ function readSimpleWord(
     return undefined;
   }
   return {
-    token: { value, envAssignment: SIMPLE_ENV_ASSIGNMENT.test(unquotedPrefix) },
+    token: {
+      value,
+      envAssignment: SIMPLE_ENV_ASSIGNMENT.test(unquotedPrefix),
+      quoted: seenQuote,
+    },
     next: i,
   };
 }
@@ -722,36 +751,56 @@ function isSafeSimpleCommand(tokens: readonly string[]): boolean {
 function finalizeSimpleSegment(
   tokens: readonly SimpleToken[],
   state: SimpleParseState,
-): readonly string[] | undefined {
+):
+  | {
+      readonly tokens: readonly string[];
+      readonly tokenQuoted: readonly boolean[];
+      readonly hasEnvAssignment: boolean;
+      readonly envNames: readonly string[];
+    }
+  | undefined {
   let start = 0;
+  const envNames: string[] = [];
   while (start < tokens.length && tokens[start]?.envAssignment === true) {
+    const raw = tokens[start]?.value ?? "";
+    const eq = raw.indexOf("=");
+    envNames.push(eq > 0 && raw[eq - 1] !== "+" ? raw.slice(0, eq) : "");
     start += 1;
   }
   if (start > 0) {
     state.hasEnvAssignment = true;
   }
-  const cmdTokens = tokens.slice(start).map((token) => token.value);
-  return cmdTokens.length > 0 ? cmdTokens : undefined;
+  const rest = tokens.slice(start);
+  return rest.length > 0
+    ? {
+        tokens: rest.map((token) => token.value),
+        tokenQuoted: rest.map((token) => token.quoted),
+        hasEnvAssignment: start > 0,
+        envNames,
+      }
+    : undefined;
 }
 
 function consumeSimpleSeparator(
   command: string,
   index: number,
-): { readonly next: number; readonly expectNext: boolean } | undefined {
+):
+  | { readonly separator: SimpleSeparator; readonly next: number; readonly expectNext: boolean }
+  | undefined {
   const ch = command[index];
   if (ch === ";") {
-    return { next: index + 1, expectNext: false };
+    return { separator: ";", next: index + 1, expectNext: false };
   }
   if (ch === "&") {
     return command[index + 1] === "&" && command[index + 2] !== "&"
-      ? { next: index + 2, expectNext: true }
+      ? { separator: "&&", next: index + 2, expectNext: true }
       : undefined;
   }
   if (ch === "|" && command[index + 1] !== "&") {
     const step = command[index + 1] === "|" ? 2 : 1;
     return step === 2 && command[index + 2] === "|"
       ? undefined
-      : { next: index + step, expectNext: true };
+      : { separator: step === 2 ? "||" : "|", next: index + step, expectNext: true };
   }
   return undefined;
 }
@@ -788,6 +837,10 @@ function readSimpleSegment(
 ):
   | {
       readonly tokens: readonly string[];
+      readonly tokenQuoted: readonly boolean[];
+      readonly hasEnvAssignment: boolean;
+      readonly envNames: readonly string[];
+      readonly separator: SimpleSeparator | undefined;
       readonly next: number;
       readonly expectNext: boolean;
     }
@@ -797,10 +850,10 @@ function readSimpleSegment(
   while (i < command.length) {
     const sep = consumeSimpleSeparator(command, i);
     if (sep !== undefined) {
-      const tokens = finalizeSimpleSegment(current, state);
-      return tokens === undefined
+      const finalized = finalizeSimpleSegment(current, state);
+      return finalized === undefined
         ? undefined
-        : { tokens, next: sep.next, expectNext: sep.expectNext };
+        : { ...finalized, separator: sep.separator, next: sep.next, expectNext: sep.expectNext };
     }
     const next = consumeSimpleSegmentItem(command, i, current, state);
     if (next === undefined) {
@@ -808,8 +861,43 @@ function readSimpleSegment(
     }
     i = skipHorizontalSpace(command, next);
   }
-  const tokens = finalizeSimpleSegment(current, state);
-  return tokens === undefined ? undefined : { tokens, next: i, expectNext: false };
+  const finalized = finalizeSimpleSegment(current, state);
+  return finalized === undefined
+    ? undefined
+    : { ...finalized, separator: undefined, next: i, expectNext: false };
+}
+
+/**
+ * Literal single-line commands and pipelines (`&&`, `||`, `|`, `;`) with each
+ * segment's trailing separator. Callers must check command heads and separators.
+ */
+export function parseSimpleSegments(command: string): SimpleSegmentsParse | undefined {
+  const segments: SimpleSegment[] = [];
+  const state: SimpleParseState = { hasFileOutput: false, hasEnvAssignment: false };
+  let i = skipHorizontalSpace(command, 0);
+  let expectNext = false;
+  while (i < command.length) {
+    const segment = readSimpleSegment(command, i, state);
+    if (segment === undefined) {
+      return undefined;
+    }
+    segments.push({
+      tokens: segment.tokens,
+      tokenQuoted: segment.tokenQuoted,
+      hasEnvAssignment: segment.hasEnvAssignment,
+      envNames: segment.envNames,
+      separator: segment.separator,
+    });
+    expectNext = segment.expectNext;
+    i = skipHorizontalSpace(command, segment.next);
+  }
+  return !expectNext && segments.length > 0
+    ? {
+        segments,
+        hasFileOutput: state.hasFileOutput,
+        hasEnvAssignment: state.hasEnvAssignment,
+      }
+    : undefined;
 }
 
 /**
@@ -819,26 +907,14 @@ function readSimpleSegment(
  * check command heads.
  */
 export function parseSimpleCommands(command: string): SimpleParse | undefined {
-  const segments: (readonly string[])[] = [];
-  const state: SimpleParseState = { hasFileOutput: false, hasEnvAssignment: false };
-  let i = skipHorizontalSpace(command, 0);
-  let expectNext = false;
-  while (i < command.length) {
-    const segment = readSimpleSegment(command, i, state);
-    if (segment === undefined) {
-      return undefined;
-    }
-    segments.push(segment.tokens);
-    expectNext = segment.expectNext;
-    i = skipHorizontalSpace(command, segment.next);
-  }
-  return !expectNext && segments.length > 0
-    ? {
-        commands: segments,
-        hasFileOutput: state.hasFileOutput,
-        hasEnvAssignment: state.hasEnvAssignment,
-      }
-    : undefined;
+  const parsed = parseSimpleSegments(command);
+  return parsed === undefined
+    ? undefined
+    : {
+        commands: parsed.segments.map((segment) => segment.tokens),
+        hasFileOutput: parsed.hasFileOutput,
+        hasEnvAssignment: parsed.hasEnvAssignment,
+      };
 }
 
 function canFastPathSafe(command: string): boolean {

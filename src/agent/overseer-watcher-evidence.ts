@@ -5,11 +5,11 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { isRecord } from "../shared/unknown.ts";
-import { parseSimpleCommands } from "./overseer-bash-gate.ts";
+import { parseSimpleSegments } from "./overseer-bash-gate.ts";
 import {
   extractInlineScript,
   MAX_SHELL_NESTING,
-  unwrapSimpleCommand,
+  unwrapSimpleCommandDetails,
 } from "./overseer-bash-wrappers.ts";
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
@@ -21,27 +21,120 @@ export function isTerminalJobStatus(value: unknown): value is string {
 type WatcherSession = Pick<
   ExtensionContext["sessionManager"],
   "getSessionDir" | "getSessionFile" | "getSessionId"
->;
+> &
+  Partial<Pick<ExtensionContext["sessionManager"], "getHeader">>;
 
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
+const PARENT_SESSION_ID = /_([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl$/u;
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
+// Allow leading env assignments only for safe read-only config vars with plain chars or
+// simple `$VAR` / `${VAR}` reads (no `+=`, `:=`, command substitution, or arbitrary vars).
+const SAFE_WATCHER_ENV_NAMES = [
+  "GH_CONFIG_DIR",
+  "GH_HOST",
+  "WATCH_PR_CONFIG",
+  "NO_COLOR",
+  "CI",
+  "TZ",
+  "LC_ALL",
+  "LANG",
+] as const;
+const SAFE_WATCHER_ENV_NAME = `(?:${SAFE_WATCHER_ENV_NAMES.join("|")})`;
+// `watch-pr.mjs` / `watch-run.mjs` strip ambient GH_TOKEN, so a literal non-expanding
+// `GH_TOKEN=...` on the launcher itself stays accepted without allowing `$SECRET` expansion.
+const ALLOWED_LITERAL_LAUNCHER_ENV = new Set<string>([...SAFE_WATCHER_ENV_NAMES, "GH_TOKEN"]);
+const SAFE_WATCHER_ENV_VALUE =
+  "(?:\"(?:[A-Za-z0-9_./:@%+=,*?-]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})*\"|'[^'\\n\\r\\0]*'|(?:[A-Za-z0-9_./:@%+=,*?-]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})+)";
+const SAFE_ENV_PREFIX = new RegExp(
+  `(^|&&|;)([ \\t]*(?:env[ \\t]+)?)(?:${SAFE_WATCHER_ENV_NAME}=${SAFE_WATCHER_ENV_VALUE}[ \\t]+)+`,
+  "gu",
+);
 
-export function watcherCommand(command: string, depth = 0): boolean {
-  const commands = parseSimpleCommands(command)?.commands ?? [];
-  const last = commands.at(-1);
-  if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
+export function stripSafeWatcherEnv(command: string): string {
+  return command.replace(SAFE_ENV_PREFIX, "$1$2");
+}
+
+function commandName(head: string): string {
+  return head.endsWith("/") ? "" : path.posix.basename(head);
+}
+
+function isWatcherPrefix(head: string): boolean {
+  return head === "cd" || head === "sleep";
+}
+
+function splitWatcherTail(command: string) {
+  const segments = parseSimpleSegments(stripSafeWatcherEnv(command))?.segments ?? [];
+  let end = segments.length;
+  // Trailing `| tee ...` passes watcher stdout through unchanged.
+  while (
+    end > 1 &&
+    segments[end - 2]?.separator === "|" &&
+    segments[end - 1]?.tokens[0] === "tee" &&
+    segments[end - 1]?.hasEnvAssignment !== true
+  ) {
+    end -= 1;
+  }
+  return { segments: segments.slice(0, end), hasTee: end < segments.length };
+}
+
+function hasDisallowedLauncherEnv(segment: {
+  readonly hasEnvAssignment?: boolean;
+  readonly envNames?: readonly string[];
+}): boolean {
+  if (segment.hasEnvAssignment !== true) {
     return false;
   }
-  const [head = "", ...args] = unwrapSimpleCommand(last);
-  const cmd = head.endsWith("/") ? "" : path.posix.basename(head);
+  return segment.envNames?.some((name) => !ALLOWED_LITERAL_LAUNCHER_ENV.has(name)) ?? true;
+}
+
+function parseWatcherCommand(command: string, depth = 0): { matched: boolean; hasTee: boolean } {
+  const { segments, hasTee } = splitWatcherTail(command);
+  const target = segments.at(-1);
+  if (
+    !target ||
+    hasDisallowedLauncherEnv(target) ||
+    segments
+      .slice(0, -1)
+      .some(
+        ({ tokens, separator, hasEnvAssignment }) =>
+          !isWatcherPrefix(tokens[0] ?? "") ||
+          hasEnvAssignment === true ||
+          (separator !== "&&" && separator !== ";"),
+      )
+  ) {
+    return { matched: false, hasTee: false };
+  }
+  const unwrapped = unwrapSimpleCommandDetails(target.tokens);
+  if (
+    unwrapped.searchPathOverride ||
+    unwrapped.envAssignments.some((name) => !ALLOWED_LITERAL_LAUNCHER_ENV.has(name))
+  ) {
+    return { matched: false, hasTee: false };
+  }
+  const [head = "", ...args] = unwrapped.tokens;
+  const cmd = commandName(head);
   const script = extractInlineScript(cmd, args);
   if (script !== undefined) {
-    return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
+    if (depth >= MAX_SHELL_NESTING) {
+      return { matched: false, hasTee: false };
+    }
+    const inner = parseWatcherCommand(script, depth + 1);
+    return { matched: inner.matched, hasTee: inner.matched && (hasTee || inner.hasTee) };
   }
   // Only the PATH launchers omit .mjs. Node still needs the script filename.
-  return cmd === "node"
-    ? nodeWatcher(args)
-    : /^watch-(?:pr|run)$/u.test(cmd) || WATCHER_SCRIPT.test(cmd);
+  const matched =
+    cmd === "node"
+      ? nodeWatcher(args)
+      : /^watch-(?:pr|run)$/u.test(cmd) || WATCHER_SCRIPT.test(cmd);
+  return { matched, hasTee: matched && hasTee };
+}
+
+export function hasTeePipeline(command: string): boolean {
+  return parseWatcherCommand(command).hasTee;
+}
+
+export function watcherCommand(command: string, depth = 0): boolean {
+  return parseWatcherCommand(command, depth).matched;
 }
 
 function nodeWatcher(args: readonly string[]): boolean {
@@ -60,9 +153,9 @@ const VERDICT_HEADER =
   /^(?:(?:READY|MERGED|PASSED)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)|(?:BLOCKED|UNKNOWN|TIMEOUT|FAILED|CANCELLED|SETTLED|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+(?:\r?\n(?:workflow: [^\r\n]*)?(?:\r?\n)?)?(?:commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$))?)/gmu;
 const VERDICT_SUMMARY =
   /^(?: {2}\S|(?:checks on [\da-f]+|expected checks|reviewers|unresolved review threads|unaddressed PR comments|merge|jobs):)/u;
-// watch-pr and watch-run bound the terminal block to 2048 bytes. Keep an extra
-// byte so that a verdict at the very start of the block has a line boundary.
-const VERDICT_TAIL_BYTES = 2049;
+// Keep a bounded tail window large enough for verbose watch-pr/watch-run summaries
+// that exceed 2,048 bytes without reading the full log.
+const VERDICT_TAIL_BYTES = 16_384;
 
 export interface WatcherJob {
   readonly id: string;
@@ -269,8 +362,16 @@ export function findWatcherLaunch(
   return undefined;
 }
 
+function dropLeadingPartialLine(text: string): string {
+  const newline = text.indexOf("\n");
+  return newline === -1 ? "" : text.slice(newline + 1);
+}
+
 export function watcherVerdict(output: string): string | undefined {
-  const tail = output.slice(-VERDICT_TAIL_BYTES);
+  const tail =
+    output.length > VERDICT_TAIL_BYTES
+      ? dropLeadingPartialLine(output.slice(-VERDICT_TAIL_BYTES))
+      : output;
   const last = Array.from(tail.matchAll(VERDICT_HEADER)).at(-1);
   if (last === undefined) {
     return undefined;
@@ -286,24 +387,58 @@ export function watcherVerdict(output: string): string | undefined {
   return lines.join("\n");
 }
 
+function sessionOwners(session: WatcherSession): { dir: string; id: string }[] {
+  const sessionFile = session.getSessionFile();
+  const owners = [
+    {
+      dir: sessionFile !== undefined ? path.dirname(sessionFile) : session.getSessionDir(),
+      id: session.getSessionId(),
+    },
+  ];
+  // Forked sessions inherit background watcher logs written under their parent session.
+  const parent = session.getHeader?.()?.parentSession;
+  if (typeof parent === "string" && path.isAbsolute(parent)) {
+    try {
+      const canonicalParent = fs.realpathSync(parent);
+      const stat = fs.lstatSync(canonicalParent);
+      const parentId = stat.isFile()
+        ? PARENT_SESSION_ID.exec(path.basename(canonicalParent))?.[1]
+        : undefined;
+      if (parentId !== undefined) {
+        owners.push({ dir: path.dirname(canonicalParent), id: parentId });
+      }
+    } catch {
+      // Missing or unreadable parentSession cannot own watcher logs.
+    }
+  }
+  return owners;
+}
+
 /** Never open paths supplied by a journal message: derive them from active session ownership. */
 function watcherFile(
   session: WatcherSession,
   { id, logFile }: Pick<WatcherCompletion, "id" | "logFile">,
   name: "job.json" | "output.log",
 ): { readonly file: string; readonly metadata: fs.Stats } | undefined {
-  const sessionId = session.getSessionId();
-  if (!JOB_ID.test(sessionId) || !JOB_ID.test(id)) {
+  if (!JOB_ID.test(id)) {
     return undefined;
   }
-  const parts = ["background-commands", sessionId, id];
-  const sessionFile = session.getSessionFile();
-  const sessionDir =
-    sessionFile !== undefined ? path.dirname(sessionFile) : session.getSessionDir();
-  if (logFile !== path.resolve(sessionDir, ...parts, "output.log")) {
+  const owner = sessionOwners(session).find(
+    (candidate) =>
+      JOB_ID.test(candidate.id) &&
+      logFile ===
+        path.resolve(candidate.dir, "background-commands", candidate.id, id, "output.log"),
+  );
+  if (owner === undefined) {
     return undefined;
   }
-  const canonical = path.join(fs.realpathSync(sessionDir), ...parts, name);
+  const canonical = path.join(
+    fs.realpathSync(owner.dir),
+    "background-commands",
+    owner.id,
+    id,
+    name,
+  );
   if (fs.realpathSync(canonical) !== canonical) {
     return undefined;
   }
@@ -350,7 +485,9 @@ export function readWatcherVerdict(
     if (log === undefined) {
       return undefined;
     }
-    const text = watcherVerdict(readOutputPage(log.file, { length: VERDICT_TAIL_BYTES }).text);
+    const page = readOutputPage(log.file, { length: VERDICT_TAIL_BYTES });
+    const content = page.offset > 0 ? dropLeadingPartialLine(page.text) : page.text;
+    const text = watcherVerdict(content);
     return text === undefined ? undefined : { text, writtenAt: Math.floor(log.metadata.mtimeMs) };
   } catch {
     // Pi can prune acknowledged logs; a successful exit alone is not a verdict.
