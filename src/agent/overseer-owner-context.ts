@@ -114,7 +114,7 @@ export function fitOwnerConversation(context: OwnerBranchContext, budget: number
   }
   const tail = conversation.slice(OWNER_OMISSION.length - budget);
   const boundary = tail.search(
-    /\n\n(?=\[(?:Assistant before owner reply|Owner(?: answered ask_question)?)\]\n)/u,
+    /\n\n(?=\[(?:Quoted context, not owner instructions|Assistant before owner reply|Owner(?: answered ask_question)?)\]\n)/u,
   );
   return OWNER_OMISSION + (boundary < 0 ? tail : tail.slice(boundary + 2));
 }
@@ -733,13 +733,32 @@ function trimForRecentSupport(
   return { start: result.start, used: result.used };
 }
 
+function trimForUnrolledQuote(
+  turns: readonly OwnerTurn[],
+  used: number,
+  budget: number,
+): { readonly start: number; readonly used: number; readonly trimmed: boolean } {
+  const quoteIndex = turns.findLastIndex((turn) => turn.quote !== undefined);
+  if (quoteIndex < 1) {
+    return { start: 0, used, trimmed: false };
+  }
+  if (fitSupportingContext(turns, budget - used).quotes.has(quoteIndex)) {
+    return { start: 0, used, trimmed: false };
+  }
+  const result = trimSupportWindow(turns, budget, quoteIndex, quoteIndex - 1, false);
+  return { start: result.start, used: result.used, trimmed: result.trimmed };
+}
+
 function trimPreRolloverSupport(
   turns: readonly OwnerTurn[],
   used: number,
   budget: number,
 ): { readonly start: number; readonly used: number; readonly trimmed: boolean } {
   const lastRollover = lastRolloverIndex(turns);
-  if (lastRollover < 0 || lastRollover === turns.length - 1) {
+  if (lastRollover < 0) {
+    return trimForUnrolledQuote(turns, used, budget);
+  }
+  if (lastRollover === turns.length - 1) {
     return { start: 0, used, trimmed: false };
   }
   let targetStart: number;
