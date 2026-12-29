@@ -68,10 +68,18 @@ export class DirectoryWatch {
       return "unwatched";
     }
   }
-  close(): void {
+  close({ abandon = false }: { readonly abandon?: boolean } = {}): void {
     if (this.state.kind === "armed") {
-      this.state.watcher.close();
+      const { watcher } = this.state;
       this.state = { kind: "unarmed" };
+      if (abandon && process.platform === "darwin") {
+        // FSEventStreamStop can block the main thread during process exit.
+        watcher.removeAllListeners();
+        watcher.on("error", () => undefined);
+        watcher.unref();
+      } else {
+        watcher.close();
+      }
     }
   }
 }

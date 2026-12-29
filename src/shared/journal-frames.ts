@@ -13,6 +13,7 @@ export interface JournalOptions {
   readonly requireNewline?: boolean;
   readonly start?: number;
   readonly end?: number;
+  readonly firstRecordOnly?: boolean;
   readonly stringChunk?: StringChunk | undefined;
 }
 
@@ -78,7 +79,7 @@ export class JournalFrames {
       return undefined;
     }
   }
-  private commit(end: number): void {
+  private commit(end: number): boolean {
     const start = this.start;
     const record = this.finishRecord(end);
     const state = this.state;
@@ -95,17 +96,22 @@ export class JournalFrames {
     if (record) {
       this.record(record);
     }
+    return record !== undefined;
   }
-  write(bytes: Buffer): void {
+  write(bytes: Buffer): boolean {
     const offset = this.offset;
     this.offset += bytes.length;
     let from = 0;
     for (let newline = bytes.indexOf(10); newline >= 0; newline = bytes.indexOf(10, from)) {
       this.part(bytes.subarray(from, newline));
-      this.commit(offset + newline + 1);
+      if (this.commit(offset + newline + 1) && this.options.firstRecordOnly === true) {
+        this.offset = this.start;
+        return true;
+      }
       from = newline + 1;
     }
     this.part(bytes.subarray(from));
+    return false;
   }
   finish(): number {
     if (this.requireNewline) {
@@ -135,7 +141,9 @@ export function scanJournal(
       if (count === 0) {
         throw new Error("Journal truncated while reading");
       }
-      frames.write(buffer.subarray(0, count));
+      if (frames.write(buffer.subarray(0, count))) {
+        break;
+      }
       offset += count;
     }
     return frames.finish();

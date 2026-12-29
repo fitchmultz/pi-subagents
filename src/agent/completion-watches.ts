@@ -166,12 +166,12 @@ export class CompletionWatches {
     }
   }
 
-  close(): void {
+  close(options?: Parameters<DirectoryWatch["close"]>[0]): void {
     this.remoteActors = [];
     this.checking = undefined;
     this.observedActors.clear();
     for (const [directory, watch] of this.watches) {
-      watch.close();
+      watch.close(options);
       this.reporter.recover(`watch:${directory}`);
     }
     this.watches.clear();

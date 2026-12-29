@@ -373,7 +373,7 @@ export class CompletionCoordinator {
     }
     this.scan("boundary");
   };
-  close(): void {
+  close(options?: Parameters<CompletionWatches["close"]>[0]): void {
     this.binding = undefined;
     this.unconsumedBytes = 0;
     this.deferred = false;
@@ -382,7 +382,7 @@ export class CompletionCoordinator {
     this.schedule.cancel();
     this.observed.clear();
     this.probeRequired = false;
-    this.watches.close();
+    this.watches.close(options);
     this.inputs = new Set();
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;

@@ -39,7 +39,13 @@ type TaskSlot =
   | { readonly kind: "idle" }
   | { readonly kind: "owned"; readonly task: Promise<void> };
 interface DeliveryWork {
-  restoration: TaskSlot;
+  restoration:
+    | { readonly kind: "idle" }
+    | {
+        readonly kind: "owned";
+        readonly task: Promise<void>;
+        readonly controller: AbortController;
+      };
   batch: TaskSlot;
 }
 type DeliveryPhase = DeliveryWork &
@@ -87,6 +93,9 @@ export class InboundDeliveryOwner {
       return phase.task;
     }
     this.clearTimer();
+    if (phase.restoration.kind === "owned") {
+      phase.restoration.controller.abort();
+    }
     const task = Promise.allSettled([this.restoring, this.batchTask]).then(() => {
       this.clearTimer();
       if (this.phase.kind === "draining" && this.phase.task === task) {
@@ -108,10 +117,13 @@ export class InboundDeliveryOwner {
   }
   async start(ctx: ExtensionContext, reason: string, generation: number): Promise<void> {
     this.journal.reset();
-    const task = Promise.resolve().then(() => this.restore(ctx, generation, reason === "reload"));
-    this.phase.restoration = { kind: "owned", task };
+    const controller = new AbortController();
+    const task = Promise.resolve().then(() =>
+      this.restore(ctx, generation, reason === "reload", controller.signal),
+    );
+    this.phase.restoration = { kind: "owned", task, controller };
     await task;
-    if (!this.lifecycle.live(ctx, generation)) {
+    if (controller.signal.aborted || !this.lifecycle.live(ctx, generation)) {
       return;
     }
     if (this.restoring === task) {
@@ -124,9 +136,14 @@ export class InboundDeliveryOwner {
       this.schedule();
     }
   }
-  private async restore(ctx: ExtensionContext, generation: number, reload: boolean): Promise<void> {
-    await runCooperatively(this.journal.restore(ctx, generation, reload));
-    if (!this.lifecycle.live(ctx, generation)) {
+  private async restore(
+    ctx: ExtensionContext,
+    generation: number,
+    reload: boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await runCooperatively(this.journal.restore(ctx, generation, reload, signal));
+    if (signal.aborted || !this.lifecycle.live(ctx, generation)) {
       return;
     }
     this.journal.reconcileConsumed(ctx);

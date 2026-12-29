@@ -217,12 +217,16 @@ export class IntercomClient extends EventEmitter {
     return connection.socket;
   }
 
-  async connect(session: Omit<SessionInfo, "id">, requestedId?: string): Promise<void> {
+  async connect(
+    session: Omit<SessionInfo, "id">,
+    requestedId?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (this.connection || this.phase.kind !== "idle") {
       throw new Error("Already connected");
     }
     this.reconnectRequested = false;
-    const task = this.establish(session, requestedId);
+    const task = this.establish(session, requestedId, signal);
     this.phase = { kind: "connecting", task };
     try {
       await task;
@@ -235,11 +239,12 @@ export class IntercomClient extends EventEmitter {
 
   private async establish(
     session: Omit<SessionInfo, "id">,
-    requestedId?: string,
+    requestedId: string | undefined,
+    signal: AbortSignal | undefined,
     remainingRedirects = 8,
     deadline = Date.now() + BROKER_REGISTRATION_TIMEOUT_MS,
   ): Promise<void> {
-    const socket = await connectBrokerSocket();
+    const socket = await connectBrokerSocket(signal);
     const connection = new BrokerConnection(socket, {
       message: (message) => this.handleBrokerMessage(message),
       error: (error) => {
@@ -264,7 +269,7 @@ export class IntercomClient extends EventEmitter {
     });
     this.connection = connection;
     if (this.phase.kind === "closing") {
-      await connection.disconnect();
+      await connection.disconnect(signal);
       throw new Error("Client disconnecting");
     }
     try {
@@ -280,12 +285,14 @@ export class IntercomClient extends EventEmitter {
           ...this.wakes.registration(),
         },
         deadline - Date.now(),
+        signal,
       );
+      signal?.throwIfAborted();
       if (this.registrationSettled(result, connection)) {
         return;
       }
       if (result === "reconnect" || this.reconnectRequested) {
-        await connection.disconnect();
+        await connection.disconnect(signal);
         if (
           remainingRedirects === 0 ||
           Date.now() >= deadline ||
@@ -294,13 +301,13 @@ export class IntercomClient extends EventEmitter {
           throw new Error("Broker registration interrupted during upgrade");
         }
         this.reconnectRequested = false;
-        await this.establish(session, requestedId, remainingRedirects - 1, deadline);
+        await this.establish(session, requestedId, signal, remainingRedirects - 1, deadline);
         return;
       }
-      await connection.disconnect();
+      await connection.disconnect(signal);
       throw new Error("Connection closed before registration");
     } catch (error) {
-      await connection.disconnect();
+      await connection.disconnect(signal);
       throw error;
     }
   }
@@ -492,27 +499,30 @@ export class IntercomClient extends EventEmitter {
     );
   }
 
-  disconnect(): Promise<void> {
+  disconnect(signal?: AbortSignal): Promise<void> {
     const phase = this.phase;
     if (phase.kind === "closing") {
       return phase.task;
     }
     const connecting = phase.kind === "connecting" ? phase.task : undefined;
-    const task = Promise.resolve().then(() => this.close(connecting));
+    const task = Promise.resolve().then(() => this.close(connecting, signal));
     this.phase = { kind: "closing", task };
     return task;
   }
 
-  private async close(connecting: Promise<void> | undefined): Promise<void> {
+  private async close(
+    connecting: Promise<void> | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
     this.failPending(new Error("Client disconnected"));
     try {
-      await this.connection?.disconnect();
+      await this.connection?.disconnect(signal);
       try {
         await connecting;
       } catch {
         // The connect caller owns acquisition failure; close still joins any acquired socket.
       }
-      await this.connection?.disconnect();
+      await this.connection?.disconnect(signal);
     } finally {
       this.phase = { kind: "idle" };
     }

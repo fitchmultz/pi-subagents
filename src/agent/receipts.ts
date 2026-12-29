@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
+import { hash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { scanJournal } from "../shared/journal-frames.ts";
+import { scanJournal, type JournalRecord } from "../shared/journal-frames.ts";
 import { journalStamp, nativeAppend } from "../shared/native-journal.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { getDeferredEntries } from "../shared/session-entries.ts";
-import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
+import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.ts";
+import { writeLiveSnapshot } from "./storage.ts";
 
 const detailFields = new Set(["owner", "id", "completed"]);
 const receiptProjection: Projection = (keys) => {
@@ -26,11 +28,12 @@ interface ReceiptIndex {
   stamp: string;
   end: number;
   stat: fs.BigIntStats;
-  entries: UnknownRecord[];
+  header: UnknownRecord;
   completions: Map<string, string | undefined>;
 }
 const indexes = new Map<string, ReceiptIndex>();
-type Prefix = Pick<ReceiptIndex, "end" | "entries" | "completions">;
+type Prefix = Pick<ReceiptIndex, "end" | "completions">;
+const journalOptions = { policy: "inspect", requireNewline: true } as const;
 
 export function ownedCompletion(
   details: unknown,
@@ -44,61 +47,182 @@ export function ownedCompletion(
   );
 }
 
-function recordCompletionReceipt(journal: Prefix, owner: string, entry: UnknownRecord): void {
+function recordCompletionReceipt(
+  completions: Map<string, string | undefined>,
+  owner: string,
+  entry: UnknownRecord,
+): void {
   if (entry.type !== "custom_message" || entry.customType !== "agent-completion") {
     return;
   }
   const { details } = entry;
-  if (ownedCompletion(details, owner) && !journal.completions.has(details.id)) {
-    journal.completions.set(details.id, typeof entry.id === "string" ? entry.id : undefined);
+  if (ownedCompletion(details, owner) && !completions.has(details.id)) {
+    completions.set(details.id, typeof entry.id === "string" ? entry.id : undefined);
   }
 }
-function addEntry(journal: Prefix, entry: UnknownRecord) {
-  const header = journal.entries.at(0);
-  const owner = header?.type === "session" ? header.id : undefined;
-  if (typeof owner === "string") {
-    recordCompletionReceipt(journal, owner, entry);
+
+function sidecar(file: string): string {
+  return `${file}.agent-completions.json`;
+}
+
+function cachedCompletions(receipts: unknown): Prefix["completions"] | undefined {
+  if (!isUnknownArray(receipts)) {
+    return;
   }
-  journal.entries.push(entry);
+  const completions = new Map<string, string | undefined>();
+  for (const receipt of receipts) {
+    if (!isUnknownArray(receipt) || receipt.length !== 2) {
+      return;
+    }
+    const [id, entryId] = receipt;
+    if (
+      typeof id !== "string" ||
+      (entryId !== null && typeof entryId !== "string") ||
+      completions.has(id)
+    ) {
+      return;
+    }
+    completions.set(id, entryId ?? undefined);
+  }
+  return completions;
 }
-function prefix(stat: fs.BigIntStats, cached: ReceiptIndex | undefined): Prefix {
-  return cached && nativeAppend(cached.stat, stat, cached.entries[0])
-    ? cached
-    : { end: 0, entries: [], completions: new Map() };
+
+function readCachedReceipts(
+  file: string,
+  owner: string,
+  stamp: string,
+  start: number,
+  size: number,
+): Prefix | undefined {
+  try {
+    const cache: unknown = JSON.parse(fs.readFileSync(sidecar(file), "utf8"));
+    if (!isRecord(cache)) {
+      return;
+    }
+    const { checksum, ...data } = cache;
+    const { version, end, receipts } = data;
+    if (
+      version !== 1 ||
+      data.owner !== owner ||
+      data.stamp !== stamp ||
+      typeof end !== "number" ||
+      !Number.isSafeInteger(end) ||
+      end < start ||
+      end > size ||
+      checksum !== hash("sha256", JSON.stringify(data))
+    ) {
+      return;
+    }
+    const completions = cachedCompletions(receipts);
+    return completions === undefined ? undefined : { end, completions };
+  } catch {
+    // The native journal remains authoritative if its disposable cache is unreadable.
+    return undefined;
+  }
 }
-function index(file: string, observed: fs.BigIntStats): ReceiptIndex {
+
+function cacheReceipts(file: string, owner: string, { stamp, end, completions }: ReceiptIndex) {
+  const data = { version: 1, owner, stamp, end, receipts: [...completions] };
+  try {
+    writeLiveSnapshot(sidecar(file), {
+      ...data,
+      checksum: hash("sha256", JSON.stringify(data)),
+    });
+  } catch {
+    // A failed write doesn't change the receipts computed from the native journal.
+  }
+}
+
+function readHeader(fd: number): JournalRecord | undefined {
+  let first: JournalRecord | undefined;
+  scanJournal(
+    fd,
+    receiptProjection,
+    (record) => {
+      first = record;
+    },
+    { ...journalOptions, firstRecordOnly: true },
+  );
+  return first;
+}
+
+function scanCompletions(
+  fd: number,
+  owner: string,
+  start: number,
+  retained?: Prefix["completions"],
+): Prefix {
+  const completions = new Map(retained);
+  const end = scanJournal(
+    fd,
+    receiptProjection,
+    ({ value }) => recordCompletionReceipt(completions, owner, value),
+    { ...journalOptions, start },
+  );
+  return { end, completions };
+}
+
+function ownedPrefix(
+  fd: number,
+  owner: string,
+  stat: fs.BigIntStats,
+  cached: ReceiptIndex | undefined,
+) {
+  if (cached !== undefined && nativeAppend(cached.stat, stat, cached.header)) {
+    return cached.header.id === owner
+      ? { header: cached.header, start: cached.end, retained: cached.completions }
+      : undefined;
+  }
+  const first = readHeader(fd);
+  return first?.value.type === "session" && first.value.id === owner
+    ? { header: first.value, start: first.end, retained: undefined }
+    : undefined;
+}
+
+function readIndex(
+  fd: number,
+  file: string,
+  owner: string,
+  stat: fs.BigIntStats,
+  cached: ReceiptIndex | undefined,
+): ReceiptIndex | undefined {
+  const stamp = journalStamp(stat);
+  const prefix = ownedPrefix(fd, owner, stat, cached);
+  if (prefix === undefined) {
+    return;
+  }
+  const { header, start, retained } = prefix;
+  const restored =
+    cached === undefined
+      ? readCachedReceipts(file, owner, stamp, start, Number(stat.size))
+      : undefined;
+  const indexed = restored ?? scanCompletions(fd, owner, start, retained);
+  if (journalStamp(fs.fstatSync(fd, { bigint: true })) !== stamp) {
+    throw new Error("Native receipt journal changed while reading.");
+  }
+  const result = { header, stamp, stat, ...indexed };
+  if (restored === undefined) {
+    cacheReceipts(file, owner, result);
+  }
+  return result;
+}
+
+function index(file: string, owner: string, observed: fs.BigIntStats): ReceiptIndex | undefined {
   const cached = indexes.get(file);
   if (cached?.stamp === journalStamp(observed)) {
-    return cached;
+    return cached.header.id === owner ? cached : undefined;
   }
   const fd = fs.openSync(file, "r");
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
     const stamp = journalStamp(stat);
     if (cached?.stamp === stamp) {
-      return cached;
+      return cached.header.id === owner ? cached : undefined;
     }
-    const retained = prefix(stat, cached);
-    const appended: UnknownRecord[] = [];
-    const end = scanJournal(
-      fd,
-      receiptProjection,
-      ({ value }) => {
-        appended.push(value);
-      },
-      {
-        policy: "inspect",
-        requireNewline: true,
-        start: retained.end,
-      },
-    );
-    if (journalStamp(fs.fstatSync(fd, { bigint: true })) !== stamp) {
-      throw new Error("Native receipt journal changed while reading.");
+    const result = readIndex(fd, file, owner, stat, cached);
+    if (result === undefined) {
+      return;
     }
-    for (const entry of appended) {
-      addEntry(retained, entry);
-    }
-    const result = { ...retained, stamp, end, stat };
     indexes.delete(file);
     indexes.set(file, result);
     if (indexes.size > 8) {
@@ -122,30 +246,24 @@ function owned(file: string | undefined, owner: string): ReceiptIndex | undefine
   if (file === undefined || stat === undefined) {
     return;
   }
-  const journal = index(file, stat);
-  const header = journal.entries.at(0);
-  return header?.type === "session" && header.id === owner ? journal : undefined;
+  return index(file, owner, stat);
 }
 
 function remembered(
   manager: ExtensionContext["sessionManager"],
   owner: string,
-): Prefix | undefined {
+): ReadonlyMap<string, string | undefined> | undefined {
   const header = manager.getHeader();
   if (header?.id !== owner) {
     return;
   }
-  const journal: Prefix = {
-    end: 0,
-    entries: [],
-    completions: new Map(),
-  };
-  for (const entry of [header, ...getDeferredEntries(manager)]) {
+  const completions = new Map<string, string | undefined>();
+  for (const entry of getDeferredEntries(manager)) {
     if (isRecord(entry)) {
-      addEntry(journal, entry);
+      recordCompletionReceipt(completions, owner, entry);
     }
   }
-  return journal;
+  return completions;
 }
 
 export function completionReceipts(
@@ -153,6 +271,7 @@ export function completionReceipts(
   owner: string,
 ): ReadonlyMap<string, string | undefined> {
   const file = manager.getSessionFile();
-  const journal = file === undefined ? remembered(manager, owner) : owned(file, owner);
-  return journal?.completions ?? new Map<string, string>();
+  const completions =
+    file === undefined ? remembered(manager, owner) : owned(file, owner)?.completions;
+  return completions ?? new Map<string, string>();
 }

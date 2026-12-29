@@ -418,13 +418,16 @@ class AgentRuntime {
       beginRetainedHandoff(this.runtime, handoff);
     }
   }
-  private async dispose(event: SessionShutdownEvent): Promise<void> {
+  private async dispose(event: SessionShutdownEvent, context: ExtensionContext): Promise<void> {
     this.clearDeferredInventory();
     clearTimeout(this.warmup);
     this.warmup = undefined;
     this.standby.close();
     this.reporter.shutdown();
-    this.completion?.close();
+    // TUI and RPC quit exit the process explicitly. Print and SDK runtimes can
+    // keep running or close watches in Node's natural exit cleanup.
+    const exitsProcess = context.mode === "tui" || context.mode === "rpc";
+    this.completion?.close({ abandon: event.reason === "quit" && exitsProcess });
     this.shutdown.abort();
     await this.attachmentTail;
     const state = this.attachment;
@@ -694,7 +697,7 @@ class AgentRuntime {
       }
     });
     this.pi.on("agent_settled", () => this.completion?.settled());
-    this.pi.on("session_shutdown", (event) => this.dispose(event));
+    this.pi.on("session_shutdown", (event, context) => this.dispose(event, context));
     const current = (): SubagentBackgroundWorkInput | undefined => {
       if (
         this.child ||

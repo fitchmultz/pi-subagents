@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import net from "node:net";
 import { errorMessage } from "../../shared/unknown.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./paths.ts";
@@ -7,14 +8,13 @@ export const BROKER_REGISTRATION_TIMEOUT_MS = 10000;
 export const BROKER_DISCONNECT_TIMEOUT_MS = 2000;
 export const BROKER_CONNECT_TIMEOUT_MS = 500;
 
-function connectSocket(
-  socketPath: string,
-  timeoutMs = BROKER_CONNECT_TIMEOUT_MS,
-): Promise<net.Socket> {
+function connectSocket(socketPath: string, signal?: AbortSignal): Promise<net.Socket> {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const socket = net.connect(socketPath);
     const finish = (error?: Readonly<Error>) => {
       clearTimeout(timeout);
+      abort?.[Symbol.dispose]();
       socket.off("connect", onConnect);
       socket.off("error", onError);
       if (error) {
@@ -30,18 +30,24 @@ function connectSocket(
     socket.once("error", onError);
     const timeout = setTimeout(
       () => finish(new Error(`Connection timeout: ${socketPath}`)),
-      timeoutMs,
+      BROKER_CONNECT_TIMEOUT_MS,
     );
     timeout.unref();
+    const abort = signal && addAbortListener(signal, () => finish(connectionCancelled()));
   });
 }
 
-export async function connectBrokerSocket(): Promise<net.Socket> {
+function connectionCancelled(): Error {
+  return new Error("Intercom connection cancelled");
+}
+
+export async function connectBrokerSocket(signal?: AbortSignal): Promise<net.Socket> {
+  signal?.throwIfAborted();
   const socketPath = getBrokerSocketPath();
   if (!isOwnedBrokerSocket(socketPath)) {
     throw new Error(`Intercom broker socket is unavailable: ${socketPath}`);
   }
-  return await connectSocket(socketPath);
+  return await connectSocket(socketPath, signal);
 }
 
 interface TimedRequest {
@@ -95,6 +101,7 @@ type ConnectionPhase =
       readonly resolve: (result: "registered" | "reconnect") => void;
       readonly reject: (error: Readonly<Error>) => void;
       readonly timer: NodeJS.Timeout;
+      readonly abort: Disposable | undefined;
     }
   | { readonly kind: "closing"; readonly task: Promise<void>; readonly registered: boolean };
 
@@ -116,14 +123,21 @@ export class BrokerConnection {
     socket.on("close", this.onClose);
   }
 
-  start(registration: unknown, timeoutMs: number): Promise<"registered" | "reconnect"> {
+  start(
+    registration: unknown,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<"registered" | "reconnect"> {
+    signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => this.failRegistration(new Error("Connection timeout")),
         timeoutMs,
       );
       timer.unref();
-      this.phase = { kind: "registering", resolve, reject, timer };
+      const abort =
+        signal && addAbortListener(signal, () => this.failRegistration(connectionCancelled()));
+      this.phase = { kind: "registering", resolve, reject, timer, abort };
       try {
         writeMessage(this.socket, registration);
       } catch (error) {
@@ -150,6 +164,7 @@ export class BrokerConnection {
       return;
     }
     clearTimeout(pending.timer);
+    pending.abort?.[Symbol.dispose]();
     this.phase = { kind: "acquired" };
     return pending;
   }
@@ -208,9 +223,12 @@ export class BrokerConnection {
     );
   }
 
-  disconnect(): Promise<void> {
+  disconnect(signal?: AbortSignal): Promise<void> {
     const phase = this.phase;
     if (phase.kind === "closing") {
+      if (signal?.aborted === true) {
+        this.socket.destroy();
+      }
       return phase.task;
     }
     if (phase.kind === "closed") {
@@ -222,6 +240,7 @@ export class BrokerConnection {
     const task = new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timeout);
+        abort?.[Symbol.dispose]();
         this.socket.off("close", finish);
         this.socket.off("error", onError);
         resolve();
@@ -232,12 +251,14 @@ export class BrokerConnection {
       const timeout = setTimeout(() => {
         this.socket.destroy();
       }, BROKER_DISCONNECT_TIMEOUT_MS);
+      timeout.unref();
+      const abort = signal && addAbortListener(signal, onError);
       this.socket.once("close", finish);
       this.socket.once("error", onError);
     });
     this.phase = { kind: "closing", task, registered: phase.kind === "active" };
     try {
-      if (phase.kind === "active" || phase.kind === "registering") {
+      if (signal?.aborted !== true && (phase.kind === "active" || phase.kind === "registering")) {
         writeMessage(this.socket, { type: "unregister" });
         this.socket.end();
       } else {

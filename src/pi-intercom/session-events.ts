@@ -135,10 +135,11 @@ export class IntercomSessionEvents {
     clearImmediate(this.pendingGitRefresh);
     this.pendingGitRefresh = undefined;
     delivery.clearTimer();
-    // Reload keeps the outgoing runner valid until native handoff completes.
-    await delivery.drain();
+    // Reload has already checkpointed native ownership. Fence new work before
+    // joining the cancelled scan, the delivery batch, and the broker transport.
+    const draining = delivery.drain();
     lifecycle.invalidate();
-    await connection.shutdown();
+    await Promise.all([draining, connection.shutdown()]);
     delivery.reset();
     journal.reset();
     lifecycle.clear();

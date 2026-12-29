@@ -382,7 +382,7 @@ export class IntercomLifecycle {
       ...(this.turnError !== undefined ? { lastTurnError: this.turnError } : {}),
     };
   }
-  async registration(): Promise<{
+  async registration(signal?: AbortSignal): Promise<{
     readonly registration: Omit<SessionInfo, "id">;
     readonly headSnapshot: NativeGitHeadSnapshot | null;
   }> {
@@ -395,14 +395,18 @@ export class IntercomLifecycle {
     let { context: git, headSnapshot } = await resolveGitHeadContext(
       cwd,
       await readNativeGitHeadSnapshot(cwd),
+      signal,
     );
+    signal?.throwIfAborted();
     if (this.live(live, generation)) {
       const latestCwd = this.currentCwd(live);
       if (latestCwd !== cwd) {
         const refreshed = await resolveGitHeadContext(
           latestCwd,
           await readNativeGitHeadSnapshot(latestCwd),
+          signal,
         );
+        signal?.throwIfAborted();
         git = refreshed.context;
         headSnapshot = refreshed.headSnapshot;
       }

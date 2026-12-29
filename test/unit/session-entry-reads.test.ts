@@ -40,6 +40,79 @@ nodeTest("inbound checkpoints accept explicit queue ownership only for native st
 });
 
 nodeTest(
+  "inbound restore filters non-delivery entries and drain cancels replay before reconciliation",
+  { timeout: 3500 },
+  async (t) => {
+    const manager = SessionManager.inMemory();
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir: getPiAgentDir(),
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const sessionId = manager.getSessionId();
+    const lifecycle = {
+      generation: 1,
+      currentSessionId: sessionId,
+      live: () => native.context,
+      deliveryMode: () => "queue" as const,
+    };
+    const journal = new InboundJournal(native.pi, lifecycle);
+    for (let i = 0; i < 8192; i++) {
+      manager.appendCustomEntry("unrelated-extension", { i });
+    }
+    const append = (id: string) => {
+      manager.appendCustomEntry("intercom_delivery", {
+        sessionId,
+        entry: {
+          from: { id: "peer", cwd: "/tmp", model: "test" },
+          message: { id, timestamp: 1, content: { text: id } },
+          stage: "queued",
+          receivedAt: 1,
+        },
+      });
+    };
+    append("first");
+    const steps = Array.from(journal.restore(native.context, 1));
+    assert.equal(
+      steps.filter((step) => step === undefined).length,
+      1,
+      "only the checkpoint is delivery work",
+    );
+    assert.equal(journal.hasQueued, true);
+    for (let i = 0; i < 128; i++) {
+      append(`pending-${i}`);
+    }
+    const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, {
+      syncStatus: () => undefined,
+      reporter: new BackgroundReporter(() => null),
+    });
+    t.after(() => delivery.reset());
+    const reached = Promise.withResolvers<undefined>();
+    const getEntry = manager.getEntry.bind(manager);
+    const processed = t.mock.method(manager, "getEntry", (...args: Parameters<typeof getEntry>) => {
+      reached.resolve(undefined);
+      return getEntry(...args);
+    });
+    const reconcile = t.mock.method(journal, "reconcileConsumed");
+    const starting = delivery.start(native.context, "startup", 1);
+    await reached.promise;
+    const beforeDrain = processed.mock.callCount();
+    assert.ok(beforeDrain < 129, "shutdown must overlap a real restoration batch");
+    await delivery.drain();
+    await starting;
+    assert.equal(
+      processed.mock.callCount(),
+      beforeDrain,
+      "drain prevents processing the unread tail",
+    );
+    assert.equal(reconcile.mock.callCount(), 0);
+    Array.from(journal.restore(native.context, 1));
+    assert.equal(journal.size, 129, "a fresh restore still finds every durable checkpoint");
+  },
+);
+
+nodeTest(
   "InboundJournal tracks live native ownership and explicit queue-ownership across reload",
   async (t) => {
     const sessionManager = SessionManager.inMemory();

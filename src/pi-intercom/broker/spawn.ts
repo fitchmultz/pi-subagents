@@ -82,8 +82,12 @@ function isTransientListenerError(error: Error, connected: boolean): boolean {
   );
 }
 
-function readBrokerStatusOnce(path: string, timeout: number): Promise<BrokerStatusAttempt> {
-  const socket = net.connect(path);
+function readBrokerStatusOnce(
+  path: string,
+  timeout: number,
+  signal?: AbortSignal,
+): Promise<BrokerStatusAttempt> {
+  const socket = net.connect({ path, signal });
   let connected = false;
   return new Promise<BrokerStatusAttempt>((resolve) => {
     socket.setTimeout(timeout, () =>
@@ -123,18 +127,22 @@ function readBrokerStatusOnce(path: string, timeout: number): Promise<BrokerStat
   }).finally(() => socket.destroy());
 }
 
-async function waitForStatusRetry(deadline: number): Promise<void> {
+async function waitForStatusRetry(deadline: number, signal?: AbortSignal): Promise<void> {
   if (Date.now() >= deadline) {
     throw new Error("Broker status timed out.");
   }
-  await sleep(25);
+  await sleep(25, undefined, { signal });
 }
 
 /** Query the live socket without creating a runtime directory or acquiring a spawn claim. */
-export async function readBrokerStatus(timeout = 1000): Promise<BrokerStatus> {
+export async function readBrokerStatus(
+  timeout = 1000,
+  signal?: AbortSignal,
+): Promise<BrokerStatus> {
   const deadline = Date.now() + timeout;
   let handoff = false;
   for (;;) {
+    signal?.throwIfAborted();
     const path = getBrokerSocketPath();
     if (!isOwnedBrokerSocket(path)) {
       if (!handoff && !isSpawnClaimActive(brokerSpawnLockPath())) {
@@ -146,7 +154,8 @@ export async function readBrokerStatus(timeout = 1000): Promise<BrokerStatus> {
       if (remaining <= 0) {
         throw new Error("Broker status timed out.");
       }
-      const attempt = await readBrokerStatusOnce(path, remaining);
+      const attempt = await readBrokerStatusOnce(path, remaining, signal);
+      signal?.throwIfAborted();
       switch (attempt.kind) {
         case "status":
           return attempt.build;
@@ -169,7 +178,7 @@ export async function readBrokerStatus(timeout = 1000): Promise<BrokerStatus> {
           break;
       }
     }
-    await waitForStatusRetry(deadline);
+    await waitForStatusRetry(deadline, signal);
   }
 }
 
@@ -210,10 +219,11 @@ type UpgradeReceipt =
 type UpgradeBlocked = { readonly status: "blocked"; readonly reason: string };
 type UpgradeOutcome = UpgradeReceipt | UpgradeBlocked;
 
-async function hasExited(owner: LiveOwner): Promise<boolean> {
+async function hasExited(owner: LiveOwner, signal?: AbortSignal): Promise<boolean> {
   try {
     process.kill(owner.pid, 0);
-    const status = await observeChildProcessStatus(owner.pid);
+    const status = await observeChildProcessStatus(owner.pid, signal);
+    signal?.throwIfAborted();
     return (
       status?.zombie === true ||
       (status?.identity !== undefined && status.identity !== owner.identity)
@@ -240,6 +250,7 @@ export async function waitForOwnerExit(owner: LiveOwner, timeoutMs: number): Pro
 type Launch = ReturnType<typeof getBrokerLaunchSpec> & {
   readonly upgrade?: boolean;
   readonly agentDir?: string;
+  readonly signal?: AbortSignal | undefined;
 };
 
 type ReplaceProgress =
@@ -252,11 +263,13 @@ interface ClaimOrderedOwner {
   readonly owner: Owner;
 }
 
-async function readClaimOrderedOwner(): Promise<ClaimOrderedOwner> {
+async function readClaimOrderedOwner(signal?: AbortSignal): Promise<ClaimOrderedOwner> {
   // Candidates write broker.pid before releasing broker.spawn.lock, so readers
   // must inspect the claim first and broker.pid second.
   const claiming = isSpawnClaimActive(brokerSpawnLockPath());
-  return { claiming, owner: await runningOwner() };
+  const owner = await runningOwner(signal);
+  signal?.throwIfAborted();
+  return { claiming, owner };
 }
 
 async function replacementExitOutcome(
@@ -270,7 +283,7 @@ async function replacementExitOutcome(
   if (replacement.exitCode === 0) {
     return "progressed";
   }
-  const { claiming, owner: after } = await readClaimOrderedOwner();
+  const { claiming, owner: after } = await readClaimOrderedOwner(launch.signal);
   if (
     claiming ||
     after.kind !== "live" ||
@@ -286,8 +299,8 @@ async function replacementExitOutcome(
   return { failed: exit, phase: "launcher" };
 }
 
-async function readMatchingStatus(owner: LiveOwner): Promise<BrokerStatus> {
-  const status = await readBrokerStatus();
+async function readMatchingStatus(owner: LiveOwner, signal?: AbortSignal): Promise<BrokerStatus> {
+  const status = await readBrokerStatus(undefined, signal);
   if (status.pid !== owner.pid) {
     throw new Error("Broker status does not match the observed owner.");
   }
@@ -339,23 +352,40 @@ function statusFailureMessage(error: unknown): string {
     : toError(error).message;
 }
 
+async function replacementStatus(
+  owner: LiveOwner,
+  launch: Launch,
+): Promise<{ status: BrokerStatus | undefined } | { outcome: ReplaceOutcome }> {
+  const { signal } = launch;
+  try {
+    return { status: await readMatchingStatus(owner, signal) };
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (allowsLegacyStatusFallback(launch, error)) {
+      return { status: undefined };
+    }
+    const current = await runningOwner(signal);
+    signal?.throwIfAborted();
+    return {
+      outcome:
+        current.kind !== "live" || current.pid !== owner.pid
+          ? "progressed"
+          : { failed: statusFailureMessage(error), phase: "status" },
+    };
+  }
+}
+
 async function replaceOwner(
   owner: LiveOwner,
   launch: Launch,
   deadline: number,
 ): Promise<ReplaceOutcome> {
-  let status: BrokerStatus | undefined;
-  try {
-    status = await readMatchingStatus(owner);
-  } catch (error) {
-    if (!allowsLegacyStatusFallback(launch, error)) {
-      const current = await runningOwner();
-      if (current.kind !== "live" || current.pid !== owner.pid) {
-        return "progressed";
-      }
-      return { failed: statusFailureMessage(error), phase: "status" };
-    }
+  const { signal } = launch;
+  const incumbent = await replacementStatus(owner, launch);
+  if ("outcome" in incumbent) {
+    return incumbent.outcome;
   }
+  const { status } = incumbent;
   let resolved: UpgradeLaunchSpec = {
     agentDir: launch.agentDir,
     command: launch.command,
@@ -372,6 +402,8 @@ async function replaceOwner(
   if (Date.now() >= deadline) {
     return "progressed";
   }
+  signal?.throwIfAborted();
+  // A detached replacement owns its own handoff; cancelling this waiter must not kill it.
   const replacement = spawn(
     resolved.command,
     [
@@ -388,11 +420,12 @@ async function replaceOwner(
     failed = error;
   });
   while (Date.now() < deadline) {
-    await sleep(25);
+    await sleep(25, undefined, { signal });
     if (failed !== undefined) {
       throw failed;
     }
-    const next = await runningOwner();
+    const next = await runningOwner(signal);
+    signal?.throwIfAborted();
     if (next.kind === "live" && next.pid !== owner.pid) {
       return "progressed";
     }
@@ -419,14 +452,18 @@ function notRunningReceipt(): UpgradeReceipt {
   return { status: "not-running", version: brokerPackageVersion() };
 }
 
-async function waitForSettledOwner(deadline: number, initial: ClaimOrderedOwner): Promise<Owner> {
+async function waitForSettledOwner(
+  deadline: number,
+  initial: ClaimOrderedOwner,
+  signal?: AbortSignal,
+): Promise<Owner> {
   if (!initial.claiming) {
     return initial.owner;
   }
   let rollbackDeadline: number | undefined;
   while (Date.now() < deadline) {
-    await sleep(25);
-    const { claiming, owner } = await readClaimOrderedOwner();
+    await sleep(25, undefined, { signal });
+    const { claiming, owner } = await readClaimOrderedOwner(signal);
     if (claiming) {
       rollbackDeadline = undefined;
       continue;
@@ -445,12 +482,13 @@ async function upgradeHealthyBroker(
   firstRead?: ClaimOrderedOwner,
 ): Promise<UpgradeOutcome> {
   const deadline = Date.now() + 8000;
-  const read = firstRead ?? (await readClaimOrderedOwner());
+  const read = firstRead ?? (await readClaimOrderedOwner(launch.signal));
   // An older incumbent can still be upgraded while another launcher contends for its claim.
   const initial =
     read.owner.kind === "live" && brokerNeedsUpgrade(read.owner)
       ? read.owner
-      : await waitForSettledOwner(deadline, read);
+      : await waitForSettledOwner(deadline, read, launch.signal);
+  launch.signal?.throwIfAborted();
   if (initial.kind !== "live") {
     return {
       status: "blocked",
@@ -467,17 +505,18 @@ async function upgradeHealthyBroker(
 async function nextUpgradeOwner(
   deadline: number,
   initialPid: number,
+  signal?: AbortSignal,
 ): Promise<LiveOwner | "not-running"> {
-  let read = await readClaimOrderedOwner();
+  let read = await readClaimOrderedOwner(signal);
   while (Date.now() < deadline) {
-    const owner = await waitForSettledOwner(deadline, read);
+    const owner = await waitForSettledOwner(deadline, read, signal);
     if (owner.kind === "live") {
       return owner;
     }
     if (owner.kind === "absent") {
-      const connectable = await isBrokerRunning();
+      const connectable = await checkSocketConnectable(signal);
       // A cold starter can claim and publish while the async socket probe is in flight.
-      read = await readClaimOrderedOwner();
+      read = await readClaimOrderedOwner(signal);
       if (read.claiming) {
         continue;
       }
@@ -493,9 +532,13 @@ async function nextUpgradeOwner(
   throw new Error(`Broker upgrade did not complete for PID ${initialPid} within timeout.`);
 }
 
-async function recordFailure(outcome: ReplaceProgress, failures: number): Promise<number> {
+async function recordFailure(
+  outcome: ReplaceProgress,
+  failures: number,
+  signal?: AbortSignal,
+): Promise<number> {
   if (outcome === "progressed") {
-    await sleep(25);
+    await sleep(25, undefined, { signal });
     return 0;
   }
   if (failures + 1 >= 2) {
@@ -505,7 +548,7 @@ async function recordFailure(outcome: ReplaceProgress, failures: number): Promis
         : `Intercom broker upgrade launcher exited before takeover (${outcome.failed}).`,
     );
   }
-  await sleep(100);
+  await sleep(100, undefined, { signal });
   return failures + 1;
 }
 
@@ -513,14 +556,18 @@ function isBlockedUpgrade(outcome: ReplaceOutcome): outcome is UpgradeBlocked {
   return typeof outcome === "object" && "status" in outcome;
 }
 
-async function isUpgradeComplete(initial: LiveOwner, owner: LiveOwner): Promise<boolean> {
-  const settled = await readClaimOrderedOwner();
+async function isUpgradeComplete(
+  initial: LiveOwner,
+  owner: LiveOwner,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const settled = await readClaimOrderedOwner(signal);
   return (
     !settled.claiming &&
     settled.owner.kind === "live" &&
     settled.owner.pid === owner.pid &&
-    (await hasExited(initial)) &&
-    (await isBrokerRunning())
+    (await hasExited(initial, signal)) &&
+    (await checkSocketConnectable(signal))
   );
 }
 
@@ -529,14 +576,16 @@ async function upgradeFrom(
   launch: Launch,
   deadline: number,
 ): Promise<UpgradeOutcome> {
+  const { signal } = launch;
   let owner = initial;
   let failures = 0;
   for (;;) {
+    signal?.throwIfAborted();
     if (!brokerNeedsUpgrade(owner, launch.upgrade)) {
-      if (await isUpgradeComplete(initial, owner)) {
+      if (await isUpgradeComplete(initial, owner, signal)) {
         return receipt(initial, owner);
       }
-      await sleep(25);
+      await sleep(25, undefined, { signal });
     } else if (!owner.hasNativeIdentity) {
       return {
         status: "blocked",
@@ -547,9 +596,9 @@ async function upgradeFrom(
       if (isBlockedUpgrade(outcome)) {
         return outcome;
       }
-      failures = await recordFailure(outcome, failures);
+      failures = await recordFailure(outcome, failures, signal);
     }
-    const next = await nextUpgradeOwner(deadline, initial.pid);
+    const next = await nextUpgradeOwner(deadline, initial.pid, signal);
     if (next === "not-running") {
       return notRunningReceipt();
     }
@@ -623,13 +672,14 @@ async function prepareRunningBroker(
   launch: Launch,
   warning: (message?: string) => void,
 ): Promise<"not-running" | "unchanged" | "replaced"> {
-  if (!(await isBrokerRunning())) {
+  const { signal } = launch;
+  if (!(await checkSocketConnectable(signal))) {
     return "not-running";
   }
-  let firstRead = await readClaimOrderedOwner();
+  let firstRead = await readClaimOrderedOwner(signal);
   if (firstRead.claiming && firstRead.owner.kind === "absent") {
-    await waitForBroker();
-    firstRead = await readClaimOrderedOwner();
+    await waitForBroker(undefined, signal);
+    firstRead = await readClaimOrderedOwner(signal);
   }
   if (launch.command !== process.execPath) {
     warning(skippedUpgradeWarning(launch, firstRead.owner));
@@ -660,27 +710,32 @@ export async function ensureBrokerReady(
     }
   },
   agentDir?: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   prepareBrokerSocketPath();
   const launch: Launch = {
     ...getBrokerLaunchSpec(brokerRuntimePath(), brokerCommand, brokerArgs),
     ...(agentDir === undefined ? {} : { agentDir }),
+    signal,
   };
   const running = await prepareRunningBroker(launch, warning);
+  signal?.throwIfAborted();
   if (running !== "not-running") {
     return running === "replaced";
   }
 
   warning();
-  await stopUnhealthyBrokerBeforeSpawn();
+  await stopUnhealthyBrokerBeforeSpawn(signal);
+  signal?.throwIfAborted();
 
   const child = spawn(launch.command, launch.args, getBrokerSpawnOptions(launch.agentDir));
   child.unref();
 
   await new Promise<void>((resolve, reject) => {
     const controller = new AbortController();
+    const waiting = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const cleanup = () => {
-      child.off("error", onError);
       child.off("exit", onExit);
       controller.abort();
     };
@@ -690,14 +745,14 @@ export async function ensureBrokerReady(
     };
     // An already-published competitor counts as success when our candidate exits.
     // Otherwise fail promptly so the connection owner can retry a failed launch.
-    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      isBrokerReady(controller.signal)
+    const onExit = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      isBrokerReady(waiting)
         .then((ready) => {
           cleanup();
           if (ready) {
             resolve();
           } else {
-            const exit = signal === null ? `code ${code ?? "unknown"}` : `signal ${signal}`;
+            const exit = exitSignal === null ? `code ${code ?? "unknown"}` : `signal ${exitSignal}`;
             reject(new Error(`Intercom broker exited before startup with ${exit}`));
           }
         })
@@ -708,7 +763,7 @@ export async function ensureBrokerReady(
     };
     child.once("error", onError);
     child.once("exit", onExit);
-    waitForBroker(undefined, controller.signal)
+    waitForBroker(undefined, waiting)
       .then(() => {
         cleanup();
         resolve();
@@ -718,13 +773,15 @@ export async function ensureBrokerReady(
         reject(toError(error));
       });
   });
+  signal?.throwIfAborted();
   if (launch.command === process.execPath) {
     const upgrade = await upgradeHealthyBroker(launch);
     if (upgrade.status === "blocked") {
       warning(blockedUpgradeWarning(upgrade.reason));
     }
   } else {
-    const deferredWarning = skippedUpgradeWarning(launch, await runningOwner());
+    const deferredWarning = skippedUpgradeWarning(launch, await runningOwner(signal));
+    signal?.throwIfAborted();
     if (deferredWarning !== undefined) {
       warning(deferredWarning);
     }
@@ -759,6 +816,7 @@ async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
   brokerArgs: readonly string[],
   handlers: ConnectFirstHandlers<T>,
   agentDir?: string,
+  signal?: AbortSignal,
 ): Promise<T | undefined> {
   if (
     !isBrokerVersion(client.brokerVersion) ||
@@ -769,7 +827,13 @@ async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
   }
   let replaced: boolean;
   try {
-    replaced = await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning, agentDir);
+    replaced = await ensureBrokerReady(
+      brokerCommand,
+      brokerArgs,
+      handlers.warning,
+      agentDir,
+      signal,
+    );
   } catch (error) {
     await handlers.discard(client);
     throw toError(error);
@@ -787,27 +851,40 @@ export async function connectOrSpawnBroker<T extends ConnectableBrokerClient>(
   brokerArgs: readonly string[],
   handlers: ConnectFirstHandlers<T>,
   agentDir?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
+  signal?.throwIfAborted();
   prepareBrokerSocketPath();
   const first = handlers.create();
   let connected = false;
   try {
     await handlers.connect(first);
+    signal?.throwIfAborted();
     connected = true;
   } catch {
     await handlers.discard(first);
+    signal?.throwIfAborted();
   }
   if (connected) {
-    const kept = await tryUpgradeAfterConnect(first, brokerCommand, brokerArgs, handlers, agentDir);
+    const kept = await tryUpgradeAfterConnect(
+      first,
+      brokerCommand,
+      brokerArgs,
+      handlers,
+      agentDir,
+      signal,
+    );
     if (kept !== undefined) {
       return kept;
     }
   } else {
-    await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning, agentDir);
+    await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning, agentDir, signal);
   }
+  signal?.throwIfAborted();
   const second = handlers.create();
   try {
     await handlers.connect(second);
+    signal?.throwIfAborted();
     return second;
   } catch (error) {
     await handlers.discard(second);
@@ -830,11 +907,12 @@ export async function assertBrokerCanStart(): Promise<void> {
   await stopUnhealthyBrokerBeforeSpawn();
 }
 
-export async function stopUnhealthyBrokerBeforeSpawn(): Promise<void> {
-  if (await checkSocketConnectable()) {
+export async function stopUnhealthyBrokerBeforeSpawn(signal?: AbortSignal): Promise<void> {
+  if (await checkSocketConnectable(signal)) {
     return;
   }
-  const owner = await runningOwner();
+  const owner = await runningOwner(signal);
+  signal?.throwIfAborted();
   switch (owner.kind) {
     case "absent":
       return;
@@ -850,6 +928,7 @@ export async function stopUnhealthyBrokerBeforeSpawn(): Promise<void> {
 }
 
 async function checkSocketConnectable(signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
   const socketPath = getBrokerSocketPath();
   return isOwnedBrokerSocket(socketPath) && (await checkOneSocket(socketPath, signal));
 }

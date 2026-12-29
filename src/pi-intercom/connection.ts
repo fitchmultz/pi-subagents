@@ -63,6 +63,7 @@ type AttemptState =
       readonly kind: "connecting";
       readonly generation: number;
       readonly task: Promise<IntercomTransport>;
+      readonly controller: AbortController;
     };
 
 function importBroker() {
@@ -526,12 +527,12 @@ export class IntercomConnection {
       this.reporter.report("older-broker", message, "warning");
     }
   }
-  private async discardClient(client: IntercomClient): Promise<void> {
+  private async discardClient(client: IntercomClient, signal: AbortSignal): Promise<void> {
     if (this.client === client) {
       this.client = null;
     }
     // A failed registration still owns its socket.
-    await client.disconnect().catch((cleanupError: unknown) => {
+    await client.disconnect(signal).catch((cleanupError: unknown) => {
       this.reporter.report(
         "connection-cleanup",
         `Intercom failed connection cleanup: ${asError(cleanupError).message}`,
@@ -542,9 +543,12 @@ export class IntercomConnection {
     ctx: ExtensionContext,
     generation: number,
     sessionId: string,
+    signal: AbortSignal,
   ): Promise<IntercomTransport> {
+    signal.throwIfAborted();
     const [{ registration, headSnapshot }, [{ IntercomClient }, { connectOrSpawnBroker }]] =
-      await Promise.all([this.lifecycle.registration(), this.loadBroker()]);
+      await Promise.all([this.lifecycle.registration(signal), this.loadBroker()]);
+    signal.throwIfAborted();
     if (!this.lifecycle.live(ctx, generation)) {
       throw new Error("Intercom runtime no longer active");
     }
@@ -555,16 +559,17 @@ export class IntercomConnection {
       this.config.brokerArgs,
       {
         create: () => this.createClient(IntercomClient),
-        connect: (client) => client.connect(registration, peerId),
-        discard: (client) => this.discardClient(client),
+        connect: (client) => client.connect(registration, peerId, signal),
+        discard: (client) => this.discardClient(client, signal),
         isCurrent: (client) => this.client === client,
         warning: (message) => this.reportOlderBroker(message),
       },
       this.hooks.agentDir?.(),
+      signal,
     );
     try {
+      signal.throwIfAborted();
       if (!this.lifecycle.live(ctx, generation)) {
-        await this.discardClient(next);
         throw new Error("Intercom runtime no longer active");
       }
       this.client = next;
@@ -576,19 +581,20 @@ export class IntercomConnection {
       if (gitRefreshPending) {
         await this.syncGitContextIfCwdChanged(ctx);
       }
+      signal.throwIfAborted();
       this.attempt = 0;
       this.reporter.recover("connection");
       this.reporter.recover("connection-cleanup");
       return next;
     } catch (error) {
-      await this.discardClient(next);
+      await this.discardClient(next, signal);
       throw asError(error);
     }
   }
   async ensure(): Promise<IntercomTransport> {
     const generation = this.lifecycle.generation;
     const ctx = this.lifecycle.live();
-    if (!ctx || generation !== this.lifecycle.generation) {
+    if (!ctx || generation !== this.lifecycle.generation || this.acquisition.kind === "shutdown") {
       throw new Error("Intercom shutting down");
     }
     if (this.acquisition.kind === "connecting" && this.acquisition.generation === generation) {
@@ -603,8 +609,11 @@ export class IntercomConnection {
     }
     this.clearTimers();
     // Publish ownership before registration, which can synchronously invoke subscribers.
-    const attempt = Promise.resolve().then(() => this.connect(ctx, generation, sessionId));
-    this.acquisition = { kind: "connecting", task: attempt, generation };
+    const controller = new AbortController();
+    const attempt = Promise.resolve().then(() =>
+      this.connect(ctx, generation, sessionId, controller.signal),
+    );
+    this.acquisition = { kind: "connecting", task: attempt, generation, controller };
     return await this.finishAttempt(attempt, ctx, generation);
   }
   private async finishAttempt(
@@ -621,9 +630,9 @@ export class IntercomConnection {
     } finally {
       if (this.acquisition.kind === "connecting" && this.acquisition.task === attempt) {
         this.acquisition = { kind: "idle" };
-      }
-      if (retry) {
-        this.scheduleReconnect();
+        if (retry) {
+          this.scheduleReconnect();
+        }
       }
     }
   }
@@ -634,12 +643,15 @@ export class IntercomConnection {
     this.gitRefresh = null;
     this.gitHeadCache = null;
     this.gitRefreshPending = false;
+    const acquisition = this.acquisition;
     const task =
-      this.acquisition.kind === "connecting" || this.acquisition.kind === "shutdown"
-        ? this.acquisition.task
+      acquisition.kind === "connecting" || acquisition.kind === "shutdown"
+        ? acquisition.task
         : undefined;
     this.acquisition = { kind: "shutdown", task };
-    // The bounded launcher attempt is joined before socket shutdown.
+    if (acquisition.kind === "connecting") {
+      acquisition.controller.abort();
+    }
     await Promise.allSettled([task]);
     if (this.client) {
       await this.client.disconnect();
