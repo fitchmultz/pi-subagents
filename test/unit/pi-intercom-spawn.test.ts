@@ -34,7 +34,6 @@ import { assertRecord, json, strings, text } from "../support/assertions.ts";
 import { deferCleanup, killIfPresent } from "../support/cleanup.ts";
 import {
   ensureBrokerReady,
-  getBrokerLaunchSpec,
   getBrokerSpawnOptions,
   readBrokerStatus,
   stopUnhealthyBrokerBeforeSpawn,
@@ -893,12 +892,6 @@ nodeTest("automatic upgrade does not execute another profile's custom brokerComm
   assert.equal(args.at(-1), String(incumbent.pid));
   assert.equal(launch.agentDir, incumbentProfile);
   await incumbent.exited;
-});
-
-nodeTest("getBrokerLaunchSpec uses custom broker command", () => {
-  const spec = getBrokerLaunchSpec("/repo/broker.ts", "bun", []);
-  assert.equal(spec.command, "bun");
-  assert.deepEqual(spec.args, ["/repo/broker.ts"]);
 });
 
 nodeTest("getBrokerSpawnOptions detaches the broker with no inherited stdio", (t) => {

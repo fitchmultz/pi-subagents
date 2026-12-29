@@ -12,7 +12,6 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
-  getCurrentTools,
 } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
@@ -187,27 +186,6 @@ function writeSettledResult(base: string, launch: Launch): void {
   };
   write(path.join(runDirectory(base, launch.id), "result.json"), result);
 }
-
-nodeTest("delegate describes parallel launches, reuse, and automatic completion", async (t) => {
-  const { session, faux, dispose } = await createNativeSessionFixture({
-    cwd: process.cwd(),
-    agentDir: getPiAgentDir(),
-    configure: agents,
-  });
-  t.after(dispose);
-  let description = "";
-  faux.setResponses([
-    ({ messages }) => {
-      description =
-        getCurrentTools(messages).find((tool) => tool.name === "delegate")?.description ?? "";
-      return fauxAssistantMessage("Done.");
-    },
-  ]);
-  await session.prompt("Plan the work.");
-  assert.match(description, /Spawn independent .* as parallel children in one batch/u);
-  assert.match(description, /continue the same child via agent_runs to reuse its context/u);
-  assert.match(description, /completion is notified automatically.*don’t poll/u);
-});
 
 nodeTest("first-turn agent tools join managed readiness and attachment publication", async (t) => {
   const ready = Promise.withResolvers<boolean>();

@@ -225,7 +225,7 @@ nodeDescribe("lazy extension factory startup", () => {
         );
       }
       for (const tool of ["delegate", "agent_runs", "intercom"]) {
-        assert.ok(registered.tools.has(tool), `missing synchronous tool ${tool}`);
+        assert.equal(typeof registered.tools.get(tool)?.definition.renderResult, "function", tool);
       }
       const intercom = registered.tools.get("intercom")?.definition.description ?? "";
       assert.match(intercom, /`send`: wakes idle or steers busy peers/iu);

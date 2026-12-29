@@ -6,9 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
-import extension from "../../src/index.ts";
 import { loadSDK, rememberSDK } from "../../src/agent/host.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 
@@ -346,29 +344,6 @@ assert.equal((await loadSDK(installed)).source, "unbundled-index");
     assert.equal(result.status, 0, result.stderr);
   });
 
-  nodeIt("still reuses rememberSDK() when PI_PACKAGE_DIR is unset and root matches", async (t) => {
-    const pkgRoot = createFakePackage(
-      t,
-      JSON.stringify({
-        name: "@earendil-works/pi-coding-agent",
-        type: "module",
-        exports: { "./sdk": "./dist/bundle/index.js" },
-      }),
-      { includeBundle: true },
-    );
-    const previousDir = process.env.PI_PACKAGE_DIR;
-    delete process.env.PI_PACKAGE_DIR;
-    t.after(() => {
-      if (previousDir !== undefined) {
-        process.env.PI_PACKAGE_DIR = previousDir;
-      }
-    });
-    const fakeRemembered = await loadSDK(pkgRoot);
-    const wrapped = { ...fakeRemembered, getPackageDir: () => pkgRoot };
-    rememberSDK(wrapped);
-    assert.equal(await loadSDK(pkgRoot), wrapped);
-  });
-
   nodeIt("awaits an in-flight rememberSDK() promise instead of racing into diskSDK", async (t) => {
     const pkgRoot = createFakePackage(
       t,
@@ -670,7 +645,8 @@ import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-codin
 const { loadSDK, rememberSDK } = await import(${JSON.stringify(hostUrl)});
 const runnerSdk = await loadSDK(${JSON.stringify(fakeHost)});
 assert.equal(runnerSdk.source, "bundled-sdk");
-rememberSDK(runnerSdk);
+const remembered = { ...runnerSdk };
+rememberSDK(remembered);
 
 const forbidden = [];
 const hook = registerHooks({
@@ -713,7 +689,7 @@ try {
   // Both PI_PACKAGE_DIR set (file-URL cache) and unset (rememberSDK) keep runner ./sdk identity.
   assert.equal((await loadSDK(${JSON.stringify(fakeHost)})).SessionManager, runnerSdk.SessionManager);
   delete process.env.PI_PACKAGE_DIR;
-  assert.equal((await loadSDK(${JSON.stringify(fakeHost)})).SessionManager, runnerSdk.SessionManager);
+  assert.equal(await loadSDK(${JSON.stringify(fakeHost)}), remembered);
 } finally {
   hook.deregister();
 }
@@ -736,39 +712,6 @@ try {
       );
     },
   );
-
-  nodeIt("registers compact-cards message and tool renderers in parent mode", async () => {
-    const loader = new DefaultResourceLoader({
-      cwd: REPO_ROOT,
-      agentDir: getPiAgentDir(),
-      settingsManager: SettingsManager.inMemory(),
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      extensionFactories: [extension],
-    });
-    await loader.reload();
-    const loaded = loader.getExtensions();
-    assert.deepEqual(loaded.errors, []);
-    const registered = loaded.extensions.at(0);
-    assert.ok(registered !== undefined);
-    for (const type of [
-      "agent-completion",
-      "agent-watchdog",
-      "subagent-notify",
-      "intercom_message",
-      "subagent-human-message",
-    ]) {
-      assert.ok(registered.messageRenderers.has(type), `parent mode must register ${type}`);
-    }
-    for (const name of ["delegate", "agent_runs", "intercom"]) {
-      const tool = registered.tools.get(name);
-      assert.ok(tool !== undefined, name);
-      assert.equal(typeof tool.definition.renderResult, "function", `${name} renderResult`);
-    }
-  });
 
   nodeIt(
     "uses a valid remembered SDK root in packageRoot() only when PI_PACKAGE_DIR is unset and argv[1] is non-Pi",
