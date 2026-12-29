@@ -76,6 +76,7 @@ type Parkable = AgentSession & {
 /** The runner's view of its own work; parking never admits or runs commands itself. */
 interface Resident {
   readonly pi: ExtensionAPI;
+  readonly busy: boolean;
   /**
    * False once queued commands, work, stopping or a viewer appeared. Never admits: a prompt
    * started under the native hold fails, so the runner admits only after release.
@@ -110,7 +111,7 @@ function fence(pi: ExtensionAPI, park: boolean): Promise<boolean> {
 async function cut(
   pi: ExtensionAPI,
   session: Parkable,
-  { quiet, errors, signal }: Omit<Resident, "pi">,
+  { quiet, errors, signal }: Omit<Resident, "pi" | "busy">,
 ): Promise<WorkingHold | undefined> {
   try {
     // Save handlers may legitimately append entries; only the pre-cut leaf proves idleness.
@@ -323,8 +324,11 @@ export class Parking {
       // Leftovers are safe to retry in maintenance; housekeeping cannot fail native startup/exit.
     }
   }
-  /** The caller checks eligibility. Both exit outcomes dispose the runtime; only one parks it. */
+  /** Both exit outcomes have disposed the runtime; only one publishes parked authority. */
   async park(runtime: Runtime, actor: Resident): Promise<ParkOutcome> {
+    if (!this.eligible(runtime.session, actor.busy)) {
+      return "resident";
+    }
     const hold = await this.prepare(runtime, actor);
     return hold ? this.commit(runtime, hold, actor.errors) : "resident";
   }

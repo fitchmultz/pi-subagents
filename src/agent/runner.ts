@@ -776,19 +776,28 @@ class Actor {
     const actor = this.actor;
     const busy =
       this.exiting || this.work.kind === "running" || actor?.observation.watched === true;
-    if (!actor?.context.pi || !parked.eligible(runtime.session, busy)) {
+    if (!actor?.context.pi) {
       return false;
     }
-    const owner = new AbortController();
-    const watch = setInterval(() => {
-      if (this.shouldExit() || this.stopping) {
-        owner.abort();
-      }
-    }, 100);
+    let watch: { signal: AbortSignal; timer: NodeJS.Timeout } | undefined;
+    const startWatch = () => {
+      const owner = new AbortController();
+      const timer = setInterval(() => {
+        if (this.shouldExit() || this.stopping) {
+          owner.abort();
+        }
+      }, 100);
+      return { signal: owner.signal, timer };
+    };
     try {
       this.parkOutcome = await parked.park(runtime, {
-        signal: owner.signal,
         pi: actor.context.pi,
+        busy,
+        // Preparation requests the signal only after eligibility passes.
+        get signal() {
+          watch ??= startWatch();
+          return watch.signal;
+        },
         // Raced commands and viewers keep this actor resident; the loop admits after release.
         quiet: () => {
           const queued = this.pending().some((command) => this.commandLaunch(command));
@@ -801,7 +810,7 @@ class Actor {
         errors: this.errors,
       });
     } finally {
-      clearInterval(watch);
+      clearInterval(watch?.timer);
     }
     return this.parkOutcome !== "resident";
   }
