@@ -1,5 +1,6 @@
 import {
   active,
+  agentLineage,
   agentSettings,
   handle,
   isLatest,
@@ -33,13 +34,16 @@ import {
   settledNext,
   startRun,
   type BeforeSubmission,
+  type FinishRun,
   type MoveCheckpoint,
+  type NoticeDraft,
   type Report,
   type ReporterState,
   type SecondaryRecord,
 } from "./reporter.ts";
 import {
   abortCheckpoint,
+  recordCheckpoint,
   resolveCheckpointDecision,
   stopCheckpointDecision,
   type Checkpoint,
@@ -74,14 +78,12 @@ import {
 import { beginRunUsage, freezePredecessorUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
-  Json,
   ConversationHandle,
   DurableContext,
   Task,
   SchemaPrimitives,
   SignalToken,
   Next,
-  SubmissionDraft,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
   TaskRuntime,
@@ -116,13 +118,10 @@ export function tasks(
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
 
-  const notice = (
-    run: Run,
-    status: Run["status"],
-    text?: string,
-    record?: { reason: string; detail?: Json },
-    usage?: UsageTotals,
-  ): SubmissionDraft => noticeDraft(run, status, text, record, agentRuns, inputDraft, usage);
+  const notice: NoticeDraft = (at, run, status, text, record, usage) => {
+    run.endedAt ??= at;
+    return noticeDraft(run, status, text, record, agentRuns, inputDraft, usage);
+  };
   async function reporterRun(tx: Tx, runtime: TaskRuntime<ReporterState>, input: Report) {
     const group = await tx.doc(docs.group, runtime.conversationId);
     const run = requireRun(group, input.runId);
@@ -145,13 +144,15 @@ export function tasks(
     adopt: boolean,
     messages: PendingMessage[],
     stopping: boolean,
+    at: number,
   ) {
     const abandoned = stopping ? await prepareAbandonUnkept(p, tx, run) : undefined;
     if (isLatest(group, run)) {
+      const source = { run, startedAt: at };
       if (adopt) {
-        await adoptKept(p, reporter, docs.member, tx, group, run, messages);
+        await adoptKept(p, reporter, docs.member, tx, group, source, messages);
       } else {
-        await handoff(p, reporter, docs.member, tx, group, run, messages);
+        await handoff(p, reporter, docs.member, tx, group, source, messages);
       }
     }
     if (abandoned !== undefined) {
@@ -165,6 +166,7 @@ export function tasks(
     input: Report,
     parent: ConversationHandle,
     before: BeforeSubmission | undefined,
+    at: number,
   ): Promise<Next<ReporterState>> {
     const messages = pending(group, input.runId);
     const prior = before === undefined ? undefined : await tx.submission(before.submissionId);
@@ -173,7 +175,7 @@ export function tasks(
       return raced;
     }
     const keptEntries = await hasKeptEntries(p, tx, run);
-    await parent.admit(tx, notice(run, "aborted"));
+    await parent.admit(tx, notice(at, run, "aborted"));
     run.status = "aborted";
     // An adopted continuation has no user prompt of its own; its successor keeps the
     // adoption and queued keep items instead of manufacturing an empty user message.
@@ -205,7 +207,7 @@ export function tasks(
         return outcome;
       }
     }
-    await handOff(tx, group, run, keptEntries, kept, true);
+    await handOff(tx, group, run, keptEntries, kept, true, at);
     return completed({ status: "aborted" });
   }
   async function place(
@@ -229,11 +231,11 @@ export function tasks(
       if (hostLocation === undefined) {
         throw new Error("This host inherits its location. Omit cwd.");
       }
-      await hostLocation.apply(
+      const cwd = await hostLocation.apply(
         { conversationId: input.conversationId, target: placement.target },
         context,
       );
-      return { status: "placed" } as const;
+      return { status: "placed", cwd } as const;
     } catch (error) {
       if (context.abortSignal?.aborted === true) {
         throw error;
@@ -244,7 +246,7 @@ export function tasks(
       } as const;
     }
   }
-  async function stopMove(tx: Tx, group: Group, run: Run, parent: ConversationHandle) {
+  async function stopMove(tx: Tx, group: Group, run: Run, parent: ConversationHandle, at: number) {
     const kept = pending(group, run.runId).filter((message) => message.keep);
     const keptEntries = await hasKeptEntries(p, tx, run);
     const fenced = group.children[run.conversationId]?.placementIncomplete === true;
@@ -254,9 +256,9 @@ export function tasks(
       delete group.pendingMessages[run.runId];
     }
     run.status = "aborted";
-    await parent.admit(tx, notice(run, run.status));
+    await parent.admit(tx, notice(at, run, run.status));
     if (!fenced && (keptEntries || kept.length > 0)) {
-      await handOff(tx, group, run, keptEntries, kept, true);
+      await handOff(tx, group, run, keptEntries, kept, true, at);
     } else {
       await abandonUnkeptEntries(p, tx, run);
     }
@@ -281,6 +283,7 @@ export function tasks(
       return;
     }
     await p.configure(tx, conversationId, change);
+    Object.assign(run, agentLineage(await tx.doc(p.AgentDoc, conversationId)));
     run.readOnly = member.readOnly;
   }
   async function markParkedYield(tx: Tx, run: Run) {
@@ -334,11 +337,11 @@ export function tasks(
     await abortOwnedChild(p, docs, runtime, input, context, true);
     return { stopping, abortedYield };
   }
-  async function finish(tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) {
+  const finish: FinishRun = async (tx, group, run, adopt, stopping, at) => {
     const remaining = pending(group, run.runId);
     const messages = stopping ? remaining.filter((message) => message.keep) : remaining;
     if (isLatest(group, run)) {
-      await handOff(tx, group, run, adopt, messages, stopping);
+      await handOff(tx, group, run, adopt, messages, stopping, at);
     } else {
       if (stopping) {
         await abandonUnkeptEntries(p, tx, run);
@@ -349,18 +352,19 @@ export function tasks(
     delete run.drainingBefore;
     delete run.secondary;
     delete run.pendingCorrection;
-  }
+  };
   async function failClosed(
     tx: Tx,
     group: Group,
     run: Run,
     parent: ConversationHandle,
     reason: string,
+    at: number,
     secondary?: SecondaryRecord[],
   ) {
     const adopt = hasUnsettledKept(secondary ?? (await secondaryRecords(tx, run)));
-    await parent.admit(tx, notice(run, "failed", reason, { reason }));
-    await finish(tx, group, run, adopt, true);
+    await parent.admit(tx, notice(at, run, "failed", reason, { reason }));
+    await finish(tx, group, run, adopt, true, at);
     run.status = "failed";
     run.reason = reason;
   }
@@ -388,7 +392,7 @@ export function tasks(
             }
             if (run.status === "stopping") {
               interruptedPlacement(group, run, placement, "skipped");
-              return stopMove(tx, group, run, parent);
+              return stopMove(tx, group, run, parent, runtime.now());
             }
             intent.attempted = true;
             return { status: "running", checkpoint: intent };
@@ -412,19 +416,25 @@ export function tasks(
             const status = priorAttempt && result.status !== "placed" ? "unknown" : result.status;
             interruptedPlacement(group, run, placement, status);
             if (run.status === "stopping" || result.status === "skipped") {
-              return stopMove(tx, group, run, parent);
+              return stopMove(tx, group, run, parent, runtime.now());
             }
             if (result.status === "failed") {
               run.status = "failed";
               run.reason = result.detail;
               await parent.admit(
                 tx,
-                notice(run, run.status, result.detail, { reason: "failed", detail: result.detail }),
+                notice(runtime.now(), run, run.status, result.detail, {
+                  reason: "failed",
+                  detail: result.detail,
+                }),
               );
             }
             return completed({ status: run.status });
           }
           await applyPlacementSettings(tx, run, conversationId, placement);
+          if (result.cwd !== undefined) {
+            run.cwd = result.cwd;
+          }
           delete entry.placementIncomplete;
           return { status: "running", checkpoint: { phase: "dispatch" } };
         }, context);
@@ -450,7 +460,7 @@ export function tasks(
           const { group, run } = await current(tx, runtime, input);
           // Stop and dispatch serialize on the group document. The primary is not admitted yet.
           if (run.status === "stopping") {
-            return stopBeforeDispatch(tx, group, run, input, parent, storedBefore);
+            return stopBeforeDispatch(tx, group, run, input, parent, storedBefore, runtime.now());
           }
           const usageNow = await readRunUsage(p, tx, run.conversationId);
           const pred = group.runs[String(run.predecessor)];
@@ -494,6 +504,7 @@ export function tasks(
             run,
             adopt: input.adopt === true,
             parent,
+            at: runtime.now(),
             notice,
             finish,
             usageStart,
@@ -549,7 +560,7 @@ export function tasks(
           const messages = pending(group, input.runId);
           const adopt =
             (input.adopt === true && messages.length > 0) || (await hasKeptEntries(p, tx, run));
-          await handOff(tx, group, run, adopt, messages, true);
+          await handOff(tx, group, run, adopt, messages, true, runtime.now());
           delete run.drainingBefore;
           return completed({ status: "aborted" });
         }, context);
@@ -727,7 +738,7 @@ export function tasks(
               return pendingNext;
             }
             if (run.status === "stopping" && run.reason !== undefined) {
-              await failClosed(tx, group, run, parent, run.reason, secondary);
+              await failClosed(tx, group, run, parent, run.reason, runtime.now(), secondary);
               return completed({ status: "failed", reason: run.reason });
             }
             if (unsettledRecord(record)) {
@@ -750,6 +761,7 @@ export function tasks(
               stopping: effectiveStopping,
               abortedYield: effectiveAbortedYield,
               queuedIds,
+              at: runtime.now(),
               notice,
               finish,
               usageStart,
@@ -824,8 +836,9 @@ export function tasks(
         if (!active(run) && !run.drainingBefore) {
           return aborted;
         }
+        const at = runtime.now();
         if (run.status === "stopping" && run.reason !== undefined) {
-          await failClosed(tx, group, run, parent, run.reason);
+          await failClosed(tx, group, run, parent, run.reason, at);
           return aborted;
         }
         if (state.checkpoint.phase === "move" && input.placement !== undefined) {
@@ -840,12 +853,12 @@ export function tasks(
           if (run.checkpoint !== undefined) {
             await tx.signal(run.checkpoint.checkpointId, stop, "stop", { runId: input.runId });
           }
-          await finish(tx, group, run, false, true);
+          await finish(tx, group, run, false, true, at);
           return aborted;
         }
         deferredCheckpoint = run.checkpoint;
         const secondary = moving ? undefined : await secondaryRecords(tx, run);
-        await notifyAbortedRun(tx, run, parent, notice);
+        await notifyAbortedRun(tx, run, parent, notice, at);
         // A placement-only abort leaves the existing child's inbox intact for retry.
         if (!moving) {
           const kept = pending(group, input.runId).filter((message) => message.keep);
@@ -856,6 +869,7 @@ export function tasks(
             shouldAdoptAborted(input.adopt === true, run, secondary),
             kept,
             true,
+            at,
           );
         }
         delete run.secondary;
@@ -887,7 +901,6 @@ export function tasks(
     initial: () => ({ phase: "pause" }),
     phases: {
       pause: async ({ input }, runtime, context) => {
-        const { prompt } = input;
         const parent = await handle(runtime, input.parentId, context);
         return runtime.commit(async (tx): Promise<Next<ReviewState>> => {
           const run = requireRun(await tx.doc(docs.group, input.parentId), input.runId);
@@ -915,15 +928,10 @@ export function tasks(
           const checkpointId = runtime.taskId;
           const key = `review:${input.runId}:${checkpointId}`;
           const fence: Fence = { checkpointId, runId: input.runId, key };
-          const text = `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${prompt}`;
+          const observation = recordCheckpoint(run, input, checkpointId);
           await parent.admit(tx, {
             type: "input",
-            ...(inputDraft?.({
-              kind: "checkpoint",
-              label: run.label ?? "Subagent",
-              reason: prompt,
-              text,
-            }) ?? { content: text }),
+            ...(inputDraft?.(observation) ?? { content: observation.text }),
             requestId: `${NAME}:review:${checkpointId}`,
             whenBusy: "followUp",
             onAbort: "keep",
@@ -985,5 +993,6 @@ export type Tasks = {
     run: Run,
     parent: ConversationHandle,
     reason: string,
+    at: number,
   ) => Promise<void>;
 };

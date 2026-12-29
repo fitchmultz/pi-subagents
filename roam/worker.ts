@@ -41,6 +41,7 @@ import {
   managedPart,
   type OpenHarness,
   SessionHarness,
+  SessionSettings,
   switchesTools,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
@@ -72,11 +73,8 @@ const schema: SchemaPrimitives = {
   opt,
   union,
   int: (bounds) => {
-    const { description, ...rest } = bounds ?? {};
-    return annotated(
-      int(rest.minimum === undefined ? undefined : { min: rest.minimum }),
-      description,
-    );
+    const { description, minimum } = bounds ?? {};
+    return annotated(int(minimum === undefined ? undefined : { min: minimum }), description);
   },
   str: (options) => {
     const { description, ...rest } = options ?? {};
@@ -99,6 +97,30 @@ type PlacementHarness = OpenHarness & {
 };
 function isLocation(target: Json): target is LocationInput {
   return checkValue(LocationInput, target) === undefined;
+}
+async function expandHomePath(
+  open: OpenHarness,
+  parent: Location,
+  cwd: string,
+  context: Context,
+): Promise<string | undefined> {
+  const env = await open.env(parent, context);
+  const home = await env?.absolutePath("~", context);
+  const homeFolder = home?.ok === true ? resolvedPath(home.value, ".") : undefined;
+  const homePath = cwd.startsWith("~\\") ? `~/${cwd.slice(2).replaceAll("\\", "/")}` : cwd;
+  const expanded = cwd === "~" ? home : await env?.absolutePath(homePath, context);
+  // A suffix with ".." can make expanded and literal paths agree. Check the bare "~".
+  if (
+    homeFolder === undefined ||
+    homeFolder === resolvedPath(parent.folder, "~") ||
+    expanded?.ok !== true
+  ) {
+    context.abortSignal?.throwIfAborted();
+    throw new Error(
+      "This working machine did not resolve its home folder. Use an absolute path for cwd.",
+    );
+  }
+  return resolvedPath(expanded.value, ".");
 }
 function assertContext(context: DurableContext): asserts context is Context {
   if (!("telemetry" in context && "value" in context)) {
@@ -246,10 +268,19 @@ export default defineFacet((host) => {
   contribute(host, subagentsPlugin.id("worker"), (part) => {
     const runtime = part.registry(worker.WorkerRuntime);
     const harness = part.registry(SessionHarness);
+    const adapters = () => runtime.value.host.usableRegistry(SubagentsHostAdapters)?.value;
     const extension = createSubagentsDurableExtensionWithPrimitives(worker, schema, {
       host: "roam",
       // Optional registries must not park our contribution when the bridge is absent.
-      hostAdapters: () => runtime.value.host.usableRegistry(SubagentsHostAdapters)?.value,
+      hostAdapters: adapters,
+      modelThinkingLevel(provider, modelId) {
+        // The worker can read its shared session defaults, not a person's private picker preferences.
+        const settings = runtime.value.host.usableRegistry(SessionSettings)?.value;
+        const choice = settings?.known === true ? settings.model : undefined;
+        return choice?.provider === provider && choice.model === modelId
+          ? choice.thinking
+          : undefined;
+      },
       locationPolicy: "host-adapter",
       hostLocation: {
         async prepare({ parentConversationId, cwd }, context) {
@@ -257,18 +288,16 @@ export default defineFacet((host) => {
           if (open === undefined || typeof open.moveLocation !== "function") {
             throw new Error("This host inherits its location. Omit cwd.");
           }
-          if (cwd === "~" || cwd.startsWith("~/") || cwd.startsWith("~\\")) {
-            throw new Error(
-              "Roam workers do not expand ~ paths. Provide an absolute or relative path.",
-            );
-          }
           assertId(parentConversationId);
           assertContext(context);
           const parent = await open.location(conversationKey(parentConversationId), context);
           if (parent === undefined) {
             throw new Error("The parent conversation has no location to resolve cwd against.");
           }
-          const folder = resolvedPath(parent.folder, cwd);
+          const folder =
+            cwd === "~" || cwd.startsWith("~/") || cwd.startsWith("~\\")
+              ? await expandHomePath(open, parent, cwd, context)
+              : resolvedPath(parent.folder, cwd);
           if (folder === undefined || checkValue(TypedPath, folder) !== undefined) {
             throw new Error("Invalid Roam working folder. Provide an absolute or relative path.");
           }
@@ -279,7 +308,8 @@ export default defineFacet((host) => {
           const open: PlacementHarness | undefined =
             harness.value ?? (await until(harness, (value) => value !== undefined, context));
           if (open === undefined || open.closing || harness.value !== open) {
-            return waitForSeal(context);
+            await waitForSeal(context);
+            return;
           }
           if (typeof open.moveLocation !== "function") {
             throw new Error("This host inherits its location. Omit cwd.");
@@ -305,28 +335,32 @@ export default defineFacet((host) => {
               context,
             );
             await open.ready(context);
+            if (harness.value !== open || harness.value.closing) {
+              await waitForSeal(context);
+              return;
+            }
+            return placed.folder;
           } catch (error) {
             if (harness.value !== open || harness.value.closing || workEnded(error)) {
-              return waitForSeal(context);
+              await waitForSeal(context);
+              return;
             }
             throw error;
-          }
-          if (harness.value !== open || harness.value.closing) {
-            return waitForSeal(context);
           }
         },
       },
       inputDraft(notice) {
         const { label, text } = notice;
         if (notice.kind === "checkpoint") {
+          const { kind: _kind, text: _text, ...data } = notice;
           return inputDraft(
             { kind: "plugin", plugin: subagentsPlugin.name, name: "Overseer" },
             text,
             [],
-            { kind: CheckpointEntry.kind, data: { label, reason: notice.reason } },
+            { kind: CheckpointEntry.kind, data },
           );
         }
-        const { conversation, outcome, body, usage, failure } = notice;
+        const { conversation, outcome, body, usage, failure, model, cwd, changedFiles } = notice;
         if (!isConversationKey(conversation)) {
           throw new Error("Invalid child conversation");
         }
@@ -335,6 +369,9 @@ export default defineFacet((host) => {
           data: {
             ...(failure === undefined ? { body, outcome } : { body: "", outcome, failure }),
             ...(usage === undefined ? {} : { usage }),
+            ...(model === undefined ? {} : { model }),
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(changedFiles === undefined ? {} : { changedFiles }),
           },
         });
       },

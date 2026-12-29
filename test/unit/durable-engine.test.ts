@@ -23,6 +23,7 @@ import {
   type SubmissionDraft,
   type SubagentsDurableOptions,
   type SubagentsHostAdapters,
+  type ToolExecutionApi,
   type TaskOptions,
   type TaskToken,
 } from "../../src/durable/index.ts";
@@ -44,16 +45,19 @@ nodeTest("Durable stays host-injected and separate from the Node Intercom client
   const folder = resolve(dist, "durable");
   const files = readdirSync(folder).filter((name) => name.endsWith(".js"));
   assert.ok(files.includes("index.js"));
-  for (const file of [...files, "../shared/utf16-page.js"]) {
+  const shared = new Set(["../shared/utf16-page.js", "../shared/inspect-limit.js"]);
+  for (const file of [...files, ...shared]) {
     const source = readFileSync(resolve(folder, file), "utf8");
     assert.doesNotMatch(
       source,
       /node:|@earendil-works\/(?:pi-coding-agent|pi-roam|chord)|(?:from|import)\s*[("'\s]+@earendil-works\/pi-durable/,
     );
     for (const [, specifier] of source.matchAll(/(?:from|import)\s*["']([^"']+)["']/g)) {
-      assert.notEqual(file, "../shared/utf16-page.js", "shared paging must stay dependency-free");
+      assert.equal(shared.has(file), false, "shared paging must stay dependency-free");
       if (specifier === "../shared/utf16-page.js") {
         assert.equal(file, "state.js");
+      } else if (specifier === "../shared/inspect-limit.js") {
+        assert.equal(file, "tool-core.js");
       } else {
         assert.match(text(specifier), /^(?:\.\/[^/]+\.js|@earendil-works\/pi-schema)$/);
       }
@@ -203,9 +207,18 @@ type Stored = {
 };
 function memory(
   options: SubagentsDurableOptions = {},
-  { withUsageDoc = false }: { readonly withUsageDoc?: boolean } = {},
+  {
+    withUsageDoc = false,
+    parent = {},
+    models,
+  }: {
+    readonly withUsageDoc?: boolean;
+    readonly parent?: Pick<AgentChange, "model" | "thinkingLevel">;
+    readonly models?: ToolExecutionApi["models"];
+  } = {},
 ) {
   let next = 100;
+  let now = 1000;
   let inside = false;
   let written = false;
   const docs = new Map<string, Record<string, unknown>>();
@@ -263,14 +276,16 @@ function memory(
   const inboxToken = {
     definition: { kind: "pi.inbox", initial: (): FakeInboxState => ({ items: [] }) },
   };
+  const agentToken = { definition: { kind: "pi.agent", initial: () => ({}) } };
   const primitives = {
     LiveDoc: live,
     ...(withUsageDoc ? { UsageDoc: usageDoc } : {}),
     InboxDoc: inboxToken,
-    AgentDoc: { definition: { kind: "pi.agent", initial: () => ({}) } },
+    AgentDoc: agentToken,
     ToolTask: { definition: { name: "pi.tool" } },
     GenerationTask: { definition: { name: "pi.generation" } },
     AssistantEntry: { kind: "pi.assistant" },
+    CompactionEntry: { kind: "pi.compaction" },
     ToolResultEntry: { kind: "pi.tool-result" },
     SubmissionSettled: signal("pi.submission-settled"),
     defineTool: (tool: object) => tool,
@@ -289,6 +304,11 @@ function memory(
       return token;
     },
     configure: (_tx: object, id: number, change: AgentChange) => {
+      const { tools, modelTools, ...rest } = change;
+      Object.assign(doc(agentToken, id), rest, {
+        ...(tools === undefined ? {} : { tools: tools.map((tool) => tool.name) }),
+        ...(modelTools === undefined ? {} : { modelTools: modelTools.map((tool) => tool.name) }),
+      });
       config.set(id, change);
     },
     section: (key: string, render: object, opts: object) => ({ key, render, ...opts }),
@@ -780,6 +800,7 @@ function memory(
     cwd: "/parent",
     extensions: [named("base"), named(extension.name)],
     thinkingLevel: "off",
+    ...parent,
     tools: [...extension.tools, "read", "write", "edit", "ask_question", "private"].map((tool) =>
       typeof tool === "string" ? named(tool) : tool,
     ),
@@ -790,7 +811,9 @@ function memory(
     return {
       taskId,
       conversationId,
+      now: () => now,
       callId: "same-provider-id",
+      models,
       conversation,
       commit,
       agent: () => agent,
@@ -872,6 +895,7 @@ function memory(
     const output = json(textAt(result.output));
     return {
       output,
+      rawOutput: textAt(result.output),
       isError: result.isError,
       details: record(result.details),
       subject: () => record(invoke(tool.subject, args, result)),
@@ -922,6 +946,9 @@ function memory(
     );
   }
   return {
+    advanceClock: (ms: number) => {
+      now += ms;
+    },
     inCommit: () => inside,
     member: (id: number) => record(docs.get(`fitchmultz.subagents.member:${id}`)?.child),
     call,
@@ -1118,7 +1145,11 @@ nodeTest(
         entry: { kind: notice.kind, data: notice },
       }),
     });
-    const first = await h.call("delegate", { task: "Review", name: "Editor" }, 1);
+    const first = await h.call(
+      "delegate",
+      { task: "Review", name: "Editor", model: "vendor/child" },
+      1,
+    );
     const child = numberValue(first.conversationId);
     const reporter = numberValue(first.reporterId);
     await h.step(reporter);
@@ -1135,6 +1166,10 @@ nodeTest(
       kind: "checkpoint",
       label: "Editor",
       reason: "2 consecutive turns reported tool errors.",
+      runId: 1,
+      checkpointId,
+      childModel: "vendor/child",
+      toolErrorTurns: 2,
     });
     const approve = () =>
       h.execution("agent_runs", { action: "continue", runId: 1, checkpointId }, 2);
@@ -1153,6 +1188,8 @@ nodeTest(
       conversation: String(child),
       outcome: "answered",
       body: "**Done**",
+      cwd: "/parent",
+      model: "vendor/child",
     });
     assert.equal(textAt(report.content), "Subagent Editor (runId 1) answered: **Done**");
     const next = await h.runs("continue", 1, { prompt: "Review the rest" }, 3);
@@ -1297,6 +1334,56 @@ nodeTest(
   },
 );
 
+nodeTest("structured Overseer evidence survives publication and child completion", async () => {
+  const evidence = {
+    model: "vendor/reviewer",
+    changedFiles: ["parser.ts"],
+    findings: [{ kind: "bug", file: "parser.ts", excerpt: "+return;", why: "Drops empty input" }],
+    diffCommand: "git diff",
+    diffExcerpt: "+return;",
+    judgeUnavailable: "Fallback reviewer timed out",
+    overseerNotes: ["Check blank lines"],
+  };
+  const h = memory({
+    reviewAfterTools: () => ({ prompt: "Review the fallback.", evidence }),
+    inputDraft: ({ text: content, ...notice }) => ({
+      content,
+      entry: { kind: notice.kind, data: notice },
+    }),
+  });
+  const run = await h.call("delegate", { task: "Review", model: "vendor/child" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const request = checkpointRequest(await h.round(child, false));
+  const checkpointId = h.spawn(request.task, request.input, child);
+  await h.step(checkpointId);
+  assert.deepEqual(h.admissions.at(-1)?.draft.entry?.data, {
+    ...evidence,
+    kind: "checkpoint",
+    label: "Review",
+    reason: "Review the fallback.",
+    runId: 1,
+    checkpointId,
+    childModel: "vendor/child",
+  });
+  const paused = await h.runs("inspect", 1);
+  assert.equal(paused.model, "vendor/child");
+  assert.deepEqual(paused.changedFiles, evidence.changedFiles);
+  assert.deepEqual(paused.judgeCheckpoints, [
+    { checkpointId, stage: "afterTools", model: "vendor/reviewer" },
+  ]);
+  assert.equal(paused.judgeUnavailable, evidence.judgeUnavailable);
+  assert.deepEqual(paused.overseerNotes, evidence.overseerNotes);
+  await h.runs("continue", 1, { checkpointId });
+  await h.step(checkpointId);
+  h.settle(numberValue(h.admissions[0]?.id), "Done");
+  await h.step(reporter);
+  const report = record(h.admissions.at(-1)?.draft.entry?.data);
+  assert.deepEqual(report.changedFiles, ["parser.ts"]);
+  assert.equal(report.model, "vendor/child");
+});
+
 nodeTest("completion previews stop at a UTF-8 boundary and inspect reads the rest", async () => {
   const h = memory();
   const run = await h.call("delegate", { task: "report", name: "writer" }, 7);
@@ -1316,6 +1403,297 @@ nodeTest("completion previews stop at a UTF-8 boundary and inspect reads the res
   const rest = await h.runs("inspect", 7, { offset: 32_767 });
   assert.equal(preview + text(rest.text), answer);
 });
+
+nodeTest("delegation and continuation select effort for the actual target model", async () => {
+  let adapterPresent = true;
+  const h = memory(
+    {
+      modelThinkingLevel: (_provider, model) =>
+        model === "target" || model === "shared-default" ? "high" : undefined,
+      hostAdapters: () =>
+        adapterPresent
+          ? {
+              modelThinkingLevel: (_provider, model) => (model === "target" ? "low" : undefined),
+            }
+          : undefined,
+    },
+    {
+      parent: { model: { provider: "vendor", modelId: "parent" }, thinkingLevel: "xhigh" },
+      models: {
+        getModel: (_provider, model) =>
+          ["parent", "target", "chat", "other", "shared-default", "literal:high"].includes(model)
+            ? { reasoning: model !== "chat" }
+            : undefined,
+      },
+    },
+  );
+  let first: Record<string, unknown> | undefined;
+  for (const [spec, thinking, expectedModel, expectedThinking] of [
+    [undefined, undefined, "parent", "xhigh"],
+    ["vendor/parent", undefined, "parent", "xhigh"],
+    ["vendor/target", undefined, "target", "low"],
+    ["vendor/target:max", undefined, "target", "max"],
+    ["vendor/parent:off", undefined, "parent", "off"],
+    ["vendor/target", "high", "target", "high"],
+    ["vendor/other", undefined, "other", "medium"],
+    ["vendor/shared-default", undefined, "shared-default", "high"],
+    ["vendor/chat", undefined, "chat", "off"],
+    ["vendor/literal:high", undefined, "literal:high", "medium"],
+  ] as const) {
+    const run = await h.call("delegate", {
+      task: "Review",
+      ...(spec === undefined ? {} : { model: spec }),
+      ...(thinking === undefined ? {} : { thinking }),
+    });
+    first ??= run;
+    const change = h.config.get(numberValue(run.conversationId));
+    assert.deepEqual(change?.model, { provider: "vendor", modelId: expectedModel });
+    assert.equal(change.thinkingLevel, expectedThinking);
+  }
+  await assert.rejects(
+    h.call("delegate", { task: "Review", model: "vendor/target:high", thinking: "low" }),
+    /thinking conflicts with the model's thinking suffix/u,
+  );
+  assert.ok(first);
+  const child = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  await h.step(reporter);
+  h.settle(numberValue(h.admissions.at(-1)?.id), "Done");
+  await h.step(reporter);
+  const next = await h.runs("continue", numberValue(first.runId), {
+    prompt: "Review again",
+    model: "vendor/target",
+  });
+  assert.deepEqual(h.config.get(child)?.model, { provider: "vendor", modelId: "target" });
+  assert.equal(h.config.get(child)?.thinkingLevel, "low");
+  assert.equal((await h.runs("inspect", numberValue(next.runId))).rootId, first.runId);
+  adapterPresent = false;
+  const fallback = await h.call("delegate", { task: "Review", model: "vendor/target" });
+  assert.equal(h.config.get(numberValue(fallback.conversationId))?.thinkingLevel, "high");
+});
+
+nodeTest("active and settled run snapshots use the harness clock and owned entries", async () => {
+  const h = memory(
+    {},
+    {
+      parent: { model: { provider: "vendor", modelId: "parent" }, thinkingLevel: "high" },
+    },
+  );
+  const run = await h.call("delegate", { task: "Review", cwd: "/work" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const submissionId = numberValue(h.admissions.at(-1)?.id);
+  const submission = h.submissions.get(submissionId);
+  assert.ok(submission);
+  submission.entry = h.addEntry({ conversationId: child, kind: "pi.user" });
+  h.addEntry({
+    conversationId: child,
+    kind: "pi.assistant",
+    model: [{ role: "assistant", content: [{ type: "toolCall" }] }],
+  });
+  h.addEntry({ conversationId: child, kind: "pi.compaction" });
+  h.advanceClock(240);
+  const active = await h.runs("inspect", 1);
+  assert.equal(active.elapsedMs, 240);
+  assert.equal(active.cwd, "/work");
+  assert.equal(active.model, "vendor/parent");
+  assert.equal(active.thinking, "high");
+  assert.equal(active.context, "fresh");
+  assert.equal(active.rootId, 1);
+  assert.equal(active.turns, 1);
+  assert.equal(active.compactions, 1);
+  assert.equal(records((await h.call("agent_runs", { action: "list" })).runs)[0]?.elapsedMs, 240);
+  h.advanceClock(130);
+  h.settle(submissionId, "Done");
+  await h.step(reporter);
+  h.advanceClock(750);
+  const settled = await h.runs("inspect", 1);
+  assert.equal(settled.elapsedMs, 370);
+  assert.equal(settled.turns, 2);
+  assert.equal(settled.compactions, 1);
+});
+
+nodeTest("inspect caps the model reply at 50 KiB and resumes at a UTF-8 boundary", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "Review" }, 1);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const answer = '\u0000🌱"'.repeat(6_000);
+  h.settle(numberValue(h.admissions.at(-1)?.id), answer);
+  await h.step(reporter);
+  let offset = 0;
+  let reconstructed = "";
+  while (offset < Buffer.byteLength(answer)) {
+    const { output, rawOutput } = await h.execution("agent_runs", {
+      action: "inspect",
+      id: "1",
+      offset,
+      length: 100_000,
+    });
+    assert.ok(Buffer.byteLength(rawOutput) <= 50 * 1024);
+    assert.equal(output.offset, offset);
+    reconstructed += text(output.text);
+    const end = numberValue(output.endOffset);
+    assert.ok(end > offset);
+    assert.equal(output.nextOffset, output.truncated === true ? end : undefined);
+    offset = end;
+  }
+  assert.equal(reconstructed, answer);
+});
+
+nodeTest("run pages summarize bulky review evidence", async () => {
+  const h = memory({
+    reviewAfterTools: () => ({
+      prompt: "Review the cross-project change.",
+      evidence: {
+        changedFiles: Array.from(
+          { length: 900 },
+          (_, index) =>
+            `packages/agent-runtime/src/features/generated-configuration/schema-variants/model-${index}.ts`,
+        ),
+        overseerNotes: ["Check compatibility with the old schema."],
+      },
+    }),
+  });
+  const run = await h.call(
+    "delegate",
+    {
+      task: "Review",
+      name: "Editor",
+      model: "vendor/editor:low",
+      cwd: "/work",
+      readOnly: true,
+    },
+    1,
+  );
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = numberValue(h.admissions.at(-1)?.id);
+  const request = checkpointRequest(await h.round(child, false));
+  const checkpointId = h.spawn(request.task, request.input, child);
+  await h.step(checkpointId);
+  h.advanceClock(75);
+
+  async function compactRow(action: "list" | "unhandled") {
+    const page = await h.execution("agent_runs", { action });
+    const bytes = Buffer.byteLength(page.rawOutput);
+    assert.ok(bytes < 1024, `${action} returned ${bytes} bytes for one run`);
+    assert.deepEqual(page.subject(), { action, total: 1 });
+    const [row] = records(page.output.runs);
+    assert.ok(row);
+    for (const key of ["changedFiles", "overseerNotes", "judgeCheckpoints"]) {
+      assert.equal(key in row, false);
+    }
+    assert.equal(row.runId, 1);
+    assert.equal(row.model, "vendor/editor");
+    assert.equal(row.cwd, "/work");
+    assert.equal(row.handled, false);
+    assert.equal(row.changedFileCount, 900);
+    assert.equal(row.judgeCheckpointCount, 1);
+    assert.equal(row.overseerNoteCount, 1);
+    return row;
+  }
+  const paused = await compactRow("list");
+  assert.equal(paused.status, "running");
+  assert.equal(paused.elapsedMs, 75);
+  assert.deepEqual(paused.checkpoint, { runId: 1, checkpointId, stage: "afterTools" });
+
+  const { output, rawOutput } = await h.execution("agent_runs", { action: "inspect", runId: 1 });
+  assert.ok(Buffer.byteLength(rawOutput) <= 50 * 1024);
+  assert.equal(output.metadataTruncated, true);
+  assert.equal(output.changedFiles, undefined);
+  assert.deepEqual(output.overseerNotes, ["Check compatibility with the old schema."]);
+  assert.equal(record(output.checkpoint).checkpointId, checkpointId);
+  assert.deepEqual(
+    [
+      output.name,
+      output.model,
+      output.cwd,
+      output.thinking,
+      output.elapsedMs,
+      output.readOnly,
+      output.handled,
+      output.rootId,
+      output.context,
+      output.anchorId,
+      output.reporterId,
+    ],
+    [
+      "Editor",
+      "vendor/editor",
+      "/work",
+      "low",
+      75,
+      true,
+      false,
+      1,
+      "fresh",
+      run.anchorId,
+      run.reporterId,
+    ],
+  );
+
+  await h.runs("continue", 1, { checkpointId });
+  await h.wake(checkpointId);
+  h.settle(primary, "Done");
+  await h.step(reporter);
+  const settled = await compactRow("unhandled");
+  assert.equal(settled.status, "answered");
+  assert.equal(settled.checkpoint, undefined);
+});
+
+nodeTest("inspect works in a Durable host without Node's Buffer global", async () => {
+  const h = memory();
+  await h.call("delegate", { task: "Review" }, 1);
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "Buffer");
+  assert.ok(descriptor);
+  assert.equal(Reflect.deleteProperty(globalThis, "Buffer"), true);
+  try {
+    assert.equal((await h.runs("inspect", 1)).runId, 1);
+  } finally {
+    Object.defineProperty(globalThis, "Buffer", descriptor);
+  }
+});
+
+nodeTest(
+  "handled batches validate every run, deduplicate IDs, and replay the receipt",
+  async () => {
+    const h = memory();
+    for (const id of [1, 2, 3]) {
+      const run = await h.call("delegate", { task: `Task ${id}` }, id);
+      if (id === 3) {
+        continue;
+      }
+      const reporter = numberValue(run.reporterId);
+      await h.step(reporter);
+      h.settle(numberValue(h.admissions.at(-1)?.id), "done");
+      await h.step(reporter);
+    }
+    const handle = (ids: string[], taskId?: number) =>
+      h.call("agent_runs", { action: "handled", ids }, taskId);
+    await assert.rejects(handle(["1", "3"]), /Run 3 has not settled/u);
+    assert.equal((await h.runs("inspect", 1)).handled, false);
+    await assert.rejects(handle([]), /non-empty ids/u);
+    await assert.rejects(
+      h.call("agent_runs", { action: "handled", runId: 1, ids: ["2"] }),
+      /Pass runId, id, or/u,
+    );
+    const ids = ["2", "1", "2"];
+    const receipt = { ids: ["2", "1"], handled: true };
+    assert.deepEqual(await handle(ids, 20), receipt);
+    assert.deepEqual(await handle(ids, 20), receipt);
+    assert.deepEqual(
+      (await h.call("agent_runs", { action: "unhandled", length: 100_000 })).runs,
+      [],
+    );
+    assert.deepEqual(await h.call("agent_runs", { action: "handled", id: "1" }), {
+      runId: 1,
+      handled: true,
+    });
+  },
+);
 
 nodeTest("list and unhandled page matching runs without gaps or duplicates", async () => {
   const h = memory();
@@ -1605,6 +1983,7 @@ nodeTest("Overseer resets on tool success, approval, or correction", async () =>
       parentId: 1,
       runId: 1,
       prompt: "3 consecutive turns reported tool errors.",
+      evidence: { toolErrorTurns: 3 },
       afterEntryId,
     });
     const checkpointId = h.spawn(request.task, request.input, child);
@@ -2788,7 +3167,7 @@ nodeTest(
           return { text: "ok" };
         },
         status: async (_context, input) => {
-          assert.deepEqual(input, { scope: "project" });
+          assert.deepEqual(input, { scope: "project", conversationId: 64 });
           return { connected: true };
         },
         claim: async (input) => {
@@ -2802,16 +3181,16 @@ nodeTest(
         },
       },
     });
-    const call = (action: string, args: Json, id: number) =>
-      h.call("intercom", { external: true, action, ...record(args) }, id);
+    const call = (action: string, args: Json, id: number, conversationId?: number) =>
+      h.call("intercom", { external: true, action, ...record(args) }, id, conversationId);
     assert.deepEqual(await call("list", { to: "away", scope: "project", children: true }, 1), {
       peers: ["away"],
     });
     const page = { to: "away", device: "desk", offset: 0, limit: 2, entryId: "entry" };
-    assert.deepEqual(await call("last", page, 2), { text: "ok" });
-    assert.deepEqual(await call("status", { scope: "project" }, 3), { connected: true });
+    assert.deepEqual(await call("last", page, 2, 64), { text: "ok" });
+    assert.deepEqual(await call("status", { scope: "project" }, 3, 64), { connected: true });
     const claim = (message: string, id: number) =>
-      h.execution("intercom", { external: true, action: "claim", message }, id);
+      h.execution("intercom", { external: true, action: "claim", message }, id, 64);
     assert.equal((await claim("docs", 4)).details.status, "updated");
     assert.equal(
       (await h.execution("intercom", { external: true, action: "claim", workingOn: "" }, 5)).details
@@ -2829,10 +3208,10 @@ nodeTest(
     assert.equal(receipt.queued, true);
     assert.deepEqual(await call("send", send, 6), receipt);
     assert.deepEqual(calls, [
-      { resolveTarget: "away", scope: "project", children: true },
-      page,
-      { workingOn: "docs" },
-      { workingOn: "" },
+      { resolveTarget: "away", scope: "project", children: true, conversationId: 1 },
+      { ...page, conversationId: 64 },
+      { workingOn: "docs", conversationId: 64 },
+      { workingOn: "", conversationId: 1 },
       { ...send, operationId: 6, conversationId: 1 },
     ]);
   },
@@ -3716,12 +4095,21 @@ async function queuedContinuation(cwd = "/next") {
   const options = {
     cwd,
     readOnly: true,
-    model: "new/large",
-    thinking: "high",
+    model: "new/large:high",
     prompt: "next",
   };
-  const run = await h.runs("continue", 1, options, 2);
+  const { output: run, details } = await h.execution(
+    "agent_runs",
+    {
+      action: "continue",
+      runId: 1,
+      ...options,
+    },
+    2,
+  );
   assert.equal(run.readOnly, true);
+  assert.equal(run.model, "new/large");
+  assert.equal(details.model, "new/large");
   assert.equal(h.member(to).readOnly, false);
   const replay = async () => {
     const receipt = await h.runs("continue", 1, options, 2);
@@ -3748,10 +4136,12 @@ nodeTest(
     ]);
     assert.deepEqual(childInputs(), []);
     assert.equal(h.config.get(to)?.thinkingLevel, "low");
+    assert.equal((await h.runs("inspect", 2)).model, "base/small");
     placed.resolve(undefined);
     assert.deepEqual((await moving).checkpoint, { phase: "dispatch" });
     await replay();
     assert.equal((await h.runs("inspect", 2)).readOnly, true);
+    assert.equal((await h.runs("inspect", 2)).model, "new/large");
     assert.equal(h.member(to).readOnly, true);
     assert.deepEqual(childInputs(), []);
     assert.equal(h.config.get(to)?.thinkingLevel, "high");
@@ -4327,6 +4717,7 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
   await h.runs("continue", 1, { prompt: "withdraw" });
   h.failures.taskId = numberValue(run.reporterId);
   h.failures.result = "closed";
+  h.advanceClock(75);
   const api = h.api(7, 1);
   const control = h.extension.tools.find((tool) => tool.name === "agent_runs");
   assert.ok(control);
@@ -4345,8 +4736,10 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
     /closed/,
   );
   delete h.failures.result;
+  h.advanceClock(250);
   const inspected = await h.runs("inspect", 1);
   assert.equal(inspected.status, "failed");
+  assert.equal(inspected.elapsedMs, 75);
   assert.match(text(inspected.reason), /closed/);
   assert.equal(inspected.checkpoint, undefined);
   assert.deepEqual(h.aborted, [child]);
@@ -4356,6 +4749,15 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
   const dispatch = await h.step(numberValue(successor.reporterId));
   assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep");
   assert.equal(dispatch.status, "sleeping", "the withdrawn prompt was not handed off");
+  // A saved failure without a recorded end must not age like an active run.
+  const group = h.doc(
+    { definition: { kind: "fitchmultz.subagents.group", initial: () => ({}) } },
+    1,
+  );
+  const saved = record(record(group.runs)["1"]);
+  assert.equal(saved.endedAt, 1075);
+  delete saved.endedAt;
+  assert.equal((await h.runs("inspect", 1)).elapsedMs, undefined);
 });
 
 nodeTest(

@@ -401,6 +401,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     WorkspaceId,
   } from "@earendil-works/pi-roam/v1";
   import type { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
+  import type { ThinkingLevel } from "@fitchmultz/pi-subagents/durable";
   export type OpenHarness = {
     readonly closing: boolean;
     readonly durable: {
@@ -415,9 +416,32 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     };
     readonly locations: NativeWatchable<Readonly<Record<ConversationKey, Location>>>;
     location: (key: ConversationKey, context: Context) => Promise<Location | undefined>;
+    env: (
+      location: Location,
+      context: Context,
+    ) => Promise<
+      | {
+          absolutePath: (
+            path: string,
+            context: Context,
+          ) => Promise<{ ok: true; value: string } | { ok: false; error: unknown }>;
+        }
+      | undefined
+    >;
     ready: (context: Context) => Promise<void>;
   };
   export const SessionHarness: Registry<OpenHarness, OpenHarness | undefined>;
+  type Settings =
+    | { readonly known: false }
+    | {
+        readonly known: true;
+        readonly model: {
+          readonly provider: string;
+          readonly model: string;
+          readonly thinking: ThinkingLevel;
+        } | null;
+      };
+  export const SessionSettings: Registry<Settings, Settings | undefined | null>;
   export const HarnessPlugins: { readonly name: "pi.harness.plugins" };
   export type HeldThing<K extends ThingKind> = {
     readonly thing: IdOf<K>;

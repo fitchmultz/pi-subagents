@@ -4,6 +4,7 @@ import {
   handle,
   isLatest,
   NAME,
+  runActivity,
   trackCorrection,
   trackSecondary,
   type Documents,
@@ -26,18 +27,18 @@ import {
   type ReporterCheckpoint,
   type SecondaryRecord,
   type BeforeSubmission,
+  type FinishRun,
+  type NoticeDraft,
   type ReporterState,
 } from "./reporter.ts";
 import { settledRunUsage } from "./usage.ts";
 import type {
   ConversationHandle,
   DurableContext,
-  Json,
   LiveRun,
   Next,
   SignalToken,
   Submission,
-  SubmissionDraft,
   SubagentsDurablePrimitives,
   TaskRuntime,
   Tx,
@@ -942,14 +943,6 @@ export async function resumeSettledOwned(args: {
   };
 }
 
-type Notice = (
-  run: Run,
-  status: Run["status"],
-  text?: string,
-  record?: { reason: string; detail?: Json },
-  usage?: UsageTotals,
-) => SubmissionDraft;
-
 export async function publishSettlement(args: {
   p: SubagentsDurablePrimitives;
   tx: Tx;
@@ -962,8 +955,9 @@ export async function publishSettlement(args: {
   stopping: boolean;
   abortedYield: boolean;
   queuedIds: ReadonlySet<number>;
-  notice: Notice;
-  finish: (tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) => Promise<void>;
+  at: number;
+  notice: NoticeDraft;
+  finish: FinishRun;
   usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
   const outcome = effectiveOutcome(args.record, args.secondary, args.stopping);
@@ -981,9 +975,11 @@ export async function publishSettlement(args: {
       ? await answerText(args.p, args.tx, args.run.conversationId, result.answerEntryId)
       : result.reason;
   const runUsage = await settledRunUsage(args.p, args.tx, args.run, args.usageStart);
+  Object.assign(args.run, await runActivity(args.p, args.tx, args.run, result.answerEntryId));
   await args.parent.admit(
     args.tx,
     args.notice(
+      args.at,
       args.run,
       result.status,
       text,
@@ -995,7 +991,7 @@ export async function publishSettlement(args: {
     args.latest &&
     (hasUnsettledKept(args.secondary) ||
       (!args.stopping && hasQueuedSecondary(args.secondary, args.queuedIds)));
-  await args.finish(args.tx, args.group, args.run, adopt, args.stopping);
+  await args.finish(args.tx, args.group, args.run, adopt, args.stopping, args.at);
   Object.assign(args.run, result);
   return completed(result);
 }
@@ -1004,16 +1000,17 @@ export async function notifyAbortedRun(
   tx: Tx,
   run: Run,
   parent: ConversationHandle,
-  notice: Notice,
+  notice: NoticeDraft,
+  at: number,
 ): Promise<void> {
   if (run.status === "stopping") {
     run.status = "aborted";
-    await parent.admit(tx, notice(run, run.status));
+    await parent.admit(tx, notice(at, run, run.status));
     return;
   }
   run.status = "failed";
   run.reason = "Reporter aborted";
-  await parent.admit(tx, notice(run, run.status, run.reason, { reason: run.reason }));
+  await parent.admit(tx, notice(at, run, run.status, run.reason, { reason: run.reason }));
 }
 
 export function shouldAdoptAborted(

@@ -58,6 +58,11 @@
     min-block-size: 24px;
     min-inline-size: 24px;
   }
+
+  .evidenceTitle {
+    min-block-size: var(--semantic-dimension-size-large);
+    align-content: center;
+  }
 }
 
 .checkpoint {
@@ -112,6 +117,70 @@
 
 .reportEntry {
   min-inline-size: 0;
+}
+
+.evidence {
+  margin-block-start: var(--semantic-dimension-space-gap-small);
+  color: var(--semantic-color-text-primary);
+  font: var(--semantic-typography-ui-secondary);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.evidenceTitle,
+.evidenceLabel,
+.facts dt {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+}
+
+.evidenceTitle {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  cursor: pointer;
+}
+
+.evidenceTitle:hover {
+  color: var(--semantic-color-text-primary);
+}
+
+.evidenceBody {
+  display: grid;
+  gap: var(--semantic-dimension-space-gap-medium);
+  margin-block-start: var(--semantic-dimension-space-gap-small);
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.facts,
+.facts dd {
+  margin: 0;
+}
+
+.facts > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--semantic-dimension-space-gap-small);
+}
+
+.evidenceList {
+  margin-block: 0;
+  padding-inline-start: 1.25em;
+}
+
+.evidenceList li + li {
+  margin-block-start: var(--semantic-dimension-space-gap-small);
+}
+
+.evidence code,
+.evidenceCode {
+  font: var(--semantic-typography-code-secondary);
+}
+
+.evidenceCode {
+  margin-block: 0;
+  white-space: pre-wrap;
 }
 
 .reportBody {

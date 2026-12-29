@@ -9,7 +9,9 @@ import {
 import { aborted, completed } from "./reporter.ts";
 import type {
   ConversationHandle,
+  InputNotice,
   Next,
+  ReviewEvidence,
   Submission,
   SubagentsDurablePrimitives,
   Tx,
@@ -21,6 +23,7 @@ export type Checkpoint = {
   prompt: string;
   stage: "yield" | "afterTools";
   afterEntryId?: number;
+  evidence?: ReviewEvidence;
 };
 export type ReviewState = { phase: "pause" } | { phase: "decide"; key: string };
 export type CheckpointDecision = { runId: number; checkpointId: number; prompt?: string };
@@ -28,6 +31,38 @@ export type DecisionSignal =
   | { kind: "value"; value: CheckpointDecision }
   | { kind: "expired" }
   | undefined;
+
+export function recordCheckpoint(
+  run: Run,
+  { prompt, stage, evidence }: Checkpoint,
+  checkpointId: number,
+): Extract<InputNotice, { kind: "checkpoint" }> {
+  run.judgeCheckpoints ??= [];
+  run.judgeCheckpoints.push({
+    checkpointId,
+    stage,
+    ...(evidence?.model === undefined ? {} : { model: evidence.model }),
+  });
+  if (evidence?.changedFiles !== undefined) {
+    run.changedFiles = [...evidence.changedFiles];
+  }
+  if (evidence?.judgeUnavailable !== undefined) {
+    run.judgeUnavailable = evidence.judgeUnavailable;
+  }
+  if (evidence?.overseerNotes !== undefined) {
+    run.overseerNotes = [...new Set([...(run.overseerNotes ?? []), ...evidence.overseerNotes])];
+  }
+  return {
+    ...evidence,
+    kind: "checkpoint",
+    label: run.label ?? "Subagent",
+    reason: prompt,
+    runId: run.runId,
+    checkpointId,
+    ...(run.model === undefined ? {} : { childModel: run.model }),
+    text: `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${prompt}`,
+  };
+}
 
 export async function stopCheckpointDecision(
   tx: Tx,

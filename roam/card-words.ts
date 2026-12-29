@@ -142,6 +142,23 @@ function sendState(status: string | undefined) {
   return status;
 }
 
+function retainedCount(
+  kept: ReturnType<typeof retained>,
+  args: Readonly<Record<string, unknown>>,
+  intercom: boolean,
+  action: string,
+) {
+  const count = kept(intercom || action === "handled" ? "count" : "total");
+  if (typeof count === "number") {
+    return count;
+  }
+  // Direct labels can lack a receipt. Complete arguments still show the batch.
+  if (action === "handled" && Array.isArray(args.ids) && args.ids.length > 0) {
+    return new Set(args.ids).size;
+  }
+  return;
+}
+
 export function presentation(call: ItemCall): Presentation {
   const args = argumentsOf(call.args);
   const kept = retained(call);
@@ -154,14 +171,13 @@ export function presentation(call: ItemCall): Presentation {
     string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, action, args);
   const conversation = kept("conversation");
   const status = callStatus(kept, intercom, action, call);
-  const count = kept(intercom ? "count" : "total");
   return {
     action,
     label,
     intercom,
     status,
     conversation: isConversationKey(conversation) ? conversation : undefined,
-    count: typeof count === "number" ? count : undefined,
+    count: retainedCount(kept, args, intercom, action),
     ...metadata(kept, args),
     decision: string(kept("decision")) ?? status,
     checkpoint: args.checkpointId !== undefined,
@@ -192,6 +208,16 @@ function continuation({ decision, checkpoint, prompt }: Presentation, args: Card
   return "continue";
 }
 
+function cancelledVerb(action: string, name: string) {
+  if (action === "send") {
+    return messages.message("cancelledMessage", name);
+  }
+  if (action === "delegate") {
+    return messages.message("cancelledDelegation", name);
+  }
+  return messages.message("cancelled");
+}
+
 export function words(call: ItemCall, running = false): Label {
   // Roam calls describe even on failed, interrupted, and parked steps. Its own
   // status marker says how the attempt ended; only a done or cancelled call is terminal.
@@ -204,13 +230,7 @@ export function words(call: ItemCall, running = false): Label {
   const name = label ?? "";
   const verb = () => {
     if (call.status === "cancelled") {
-      if (action === "send") {
-        return messages.message("cancelledMessage", name);
-      }
-      if (action === "delegate") {
-        return messages.message("cancelledDelegation", name);
-      }
-      return messages.message("cancelled");
+      return cancelledVerb(action, name);
     }
     if (action === "send" && status === "uncertain") {
       return messages.message("uncertainMessage", name);
@@ -226,10 +246,13 @@ export function words(call: ItemCall, running = false): Label {
         return messages.message("delegate", name, live);
       case "inspect":
       case "stop":
-      case "handled":
       case "send":
       case "last":
         return messages.message(action, name, live);
+      case "handled":
+        return data.count === undefined
+          ? messages.message("handled", name, live)
+          : messages.message("handledRuns", data.count, live);
       case "list":
         return messages.message(intercom ? "listPeers" : "list", live);
       case "unhandled":
@@ -274,6 +297,14 @@ export function refusalReason(call: ItemCall): string | undefined {
   );
 }
 
+function countDescription(action: string, intercom: boolean, count: number) {
+  if (action === "handled") {
+    return ""; // The headline already includes the count.
+  }
+  const runs = action === "unhandled" ? "unhandled" : "runs";
+  return messages.message(intercom ? "peers" : runs, count);
+}
+
 export function description(call: ItemCall): MessageData | "" | undefined {
   if (failed(call)) {
     // The panel owns the error. Suppress the steps view's raw first-line fallback.
@@ -288,8 +319,7 @@ export function description(call: ItemCall): MessageData | "" | undefined {
   const { action, label, count, status, decision, intercom, forked, readOnly, model } =
     presentation(call);
   if (count !== undefined) {
-    const runs = action === "unhandled" ? "unhandled" : "runs";
-    return messages.message(intercom ? "peers" : runs, count);
+    return countDescription(action, intercom, count);
   }
   if (action === "delegate") {
     return messages.message("delegation", forked, readOnly, model ?? "");

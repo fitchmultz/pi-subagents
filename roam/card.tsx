@@ -286,6 +286,151 @@ export const intercomCard: ToolCard = {
 
 export const delegateCard: ToolCard = { ...runsCard, standalone: true, item: Delegated };
 
+function Details({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <details className={styles.evidence}>
+      <summary className={styles.evidenceTitle}>{label}</summary>
+      <div className={styles.evidenceBody}>{children}</div>
+    </details>
+  );
+}
+
+function ChangedFiles({ label, files }: { label: string; files?: readonly string[] | undefined }) {
+  if (files === undefined || files.length === 0) {
+    return null;
+  }
+  return (
+    <div>
+      <div className={styles.evidenceLabel}>{label}</div>
+      <ul className={styles.evidenceList}>
+        {[...new Set(files)].map((file) => (
+          <li key={file}>
+            <code>{file}</code>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function hasText(value: string | undefined): value is string {
+  return value !== undefined && value !== "";
+}
+
+type DetailFact = readonly [label: string, value: string | number | undefined];
+
+function Facts({ rows, code = false }: { rows: readonly DetailFact[]; code?: boolean }) {
+  const present = rows.filter(([, value]) => value !== undefined && value !== "");
+  if (present.length === 0) {
+    return null;
+  }
+  return (
+    <dl className={styles.facts}>
+      {present.map(([label, value]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{code ? <code>{value}</code> : value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function Findings({ label, findings }: { label: string; findings: Checkpoint["findings"] }) {
+  if (findings === undefined || findings.length === 0) {
+    return null;
+  }
+  return (
+    <div>
+      <div className={styles.evidenceLabel}>{label}</div>
+      <ul className={styles.evidenceList}>
+        {findings.map(({ file, kind, why, excerpt }, index) => (
+          <li key={`${index}:${file}:${kind}`}>
+            <code>{file}</code>
+            <div>{why}</div>
+            {excerpt === "" ? null : <pre className={styles.evidenceCode}>{excerpt}</pre>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function DiffEvidence({
+  label,
+  command,
+  excerpt,
+}: {
+  label: string;
+  command: Checkpoint["diffCommand"];
+  excerpt: Checkpoint["diffExcerpt"];
+}) {
+  if (!hasText(command) && !hasText(excerpt)) {
+    return null;
+  }
+  return (
+    <div>
+      <div className={styles.evidenceLabel}>{label}</div>
+      {hasText(command) ? (
+        <div>
+          <code>{command}</code>
+        </div>
+      ) : null}
+      {hasText(excerpt) ? <pre className={styles.evidenceCode}>{excerpt}</pre> : null}
+    </div>
+  );
+}
+
+function ReviewDetails({ data }: { data: Checkpoint }) {
+  const { t } = useMessages(messages);
+  const {
+    changedFiles,
+    findings,
+    diffCommand,
+    diffExcerpt,
+    runId,
+    checkpointId,
+    toolErrorTurns,
+    judgeUnavailable,
+    overseerNotes,
+  } = data;
+  const facts: DetailFact[] = [
+    [t("reviewer"), data.model],
+    [t("childModel"), data.childModel],
+    [t("runId"), runId],
+    [t("checkpointId"), checkpointId],
+    [t("toolErrorTurns"), toolErrorTurns],
+    [t("judgeUnavailable"), judgeUnavailable],
+  ];
+  const notes = [...new Set(overseerNotes)];
+  if (
+    !facts.some(([, value]) => value !== undefined && value !== "") &&
+    ![changedFiles, findings, notes, diffCommand, diffExcerpt].some(
+      (value) => (value?.length ?? 0) > 0,
+    )
+  ) {
+    return null;
+  }
+  return (
+    <Details label={t("reviewDetails")}>
+      <Facts rows={facts} />
+      <ChangedFiles label={t("changedFiles")} files={changedFiles} />
+      <Findings label={t("findings")} findings={findings} />
+      <DiffEvidence label={t("diff")} command={diffCommand} excerpt={diffExcerpt} />
+      {notes.length === 0 ? null : (
+        <div>
+          <div className={styles.evidenceLabel}>{t("overseerNotes")}</div>
+          <ul className={styles.evidenceList}>
+            {notes.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Details>
+  );
+}
+
 export function CheckpointEntryView({
   entry,
 }: EntryRendererProps<Checkpoint>): ReactElement | null {
@@ -293,12 +438,41 @@ export function CheckpointEntryView({
   if (checkValue(Checkpoint, entry.data) !== undefined) {
     return null;
   }
+  const { label, reason, model: reviewer } = entry.data;
   return (
     <div className={styles.checkpoint}>
-      <div className={styles.name}>{entry.data.label}</div>
-      <div className={styles.pause}>{t("paused")}</div>
-      <div className={styles.copy}>{entry.data.reason}</div>
+      <div className={styles.name}>{label}</div>
+      <div className={styles.pause}>
+        {hasText(reviewer) ? `${t("paused")} · ${reviewer}` : t("paused")}
+      </div>
+      <Message.Text
+        className={styles.copy}
+        showLessLabel={t("showLess")}
+        showMoreLabel={t("showMore")}
+      >
+        {reason}
+      </Message.Text>
+      <ReviewDetails data={entry.data} />
     </div>
+  );
+}
+
+function ReportLineage({ data: { model, cwd, changedFiles } }: { data: Report }) {
+  const { t } = useMessages(messages);
+  if (!hasText(model) && !hasText(cwd) && (changedFiles?.length ?? 0) === 0) {
+    return null;
+  }
+  return (
+    <Details label={t("runDetails")}>
+      <Facts
+        rows={[
+          [t("model"), model],
+          [t("cwd"), cwd],
+        ]}
+        code
+      />
+      <ChangedFiles label={t("changedFiles")} files={changedFiles} />
+    </Details>
   );
 }
 
@@ -386,6 +560,7 @@ export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactEle
         {usage !== undefined && usage !== "" ? <div className={styles.usage}>{usage}</div> : null}
         {content()}
       </Message.Text>
+      <ReportLineage data={report} />
     </div>
   );
 }

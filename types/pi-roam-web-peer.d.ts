@@ -18,14 +18,25 @@ declare module "react/jsx-runtime" {
   export namespace JSX {
     type Element = ReactElement;
     type ElementChildrenAttribute = { children: ReactNode };
+    type IntrinsicAttributes = { key?: string | number };
     type TextProps = {
       className?: string | undefined;
       title?: string | undefined;
+      key?: string | number;
       children?: ReactNode;
     };
     type IntrinsicElements = {
       div: TextProps;
       span: TextProps;
+      details: TextProps;
+      summary: TextProps;
+      dl: TextProps;
+      dt: TextProps;
+      dd: TextProps;
+      ul: TextProps;
+      li: TextProps;
+      code: TextProps;
+      pre: TextProps;
       button: TextProps & { type: "button"; onClick: () => void };
     };
   }

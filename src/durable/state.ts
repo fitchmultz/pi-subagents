@@ -14,13 +14,17 @@ import type {
   Invocation,
   Json,
   LiveRun,
+  RunLineage,
   SubagentsDurablePrimitives,
   ThinkingLevel,
+  ToolExecutionApi,
   Tx,
 } from "./types.ts";
 
 export const NAME = "fitchmultz.subagents";
 export const YIELD_REVIEW_MEMO = `${NAME}.yieldReview`;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const utf8 = new TextEncoder();
 const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 function baseName(name: string): string {
   const split = name.lastIndexOf("__");
@@ -35,23 +39,44 @@ export function mutatingTool(name: string, op?: unknown): boolean {
 function mutatingName(name: string): boolean {
   return edits.has(baseName(name));
 }
-type Settings = {
+export type Settings = {
   readonly readOnly?: boolean;
-  readonly model?: string;
+  readonly model?: NonNullable<AgentChange["model"]>;
+  readonly defaultThinking?: ThinkingLevel;
   readonly thinking?: ThinkingLevel;
 };
 export type Placement = {
   readonly target: Json;
   readonly fresh: boolean;
-  readonly settings?: Settings;
+  readonly settings?: Omit<Settings, "model"> & { model?: Settings["model"] | string };
 };
 
-export function modelRef(model: string): NonNullable<AgentChange["model"]> {
+export function modelRef(
+  model: string,
+  catalog: ToolExecutionApi["models"],
+): {
+  model: NonNullable<AgentChange["model"]>;
+  suffix: ThinkingLevel | undefined;
+  target: { readonly reasoning: boolean } | undefined;
+} {
   const split = model.indexOf("/");
   if (split <= 0 || split === model.length - 1) {
     throw new Error("Expected model provider/modelId");
   }
-  return { provider: model.slice(0, split), modelId: model.slice(split + 1) };
+  const provider = model.slice(0, split);
+  const modelId = model.slice(split + 1);
+  const exact = catalog?.getModel(provider, modelId);
+  const colon = modelId.lastIndexOf(":");
+  const suffix =
+    exact === undefined && colon > 0
+      ? THINKING_LEVELS.find((level) => level === modelId.slice(colon + 1))
+      : undefined;
+  const id = suffix === undefined ? modelId : modelId.slice(0, colon);
+  return {
+    model: { provider, modelId: id },
+    suffix,
+    target: exact ?? catalog?.getModel(provider, id),
+  };
 }
 
 function isToolList(filter: AgentToolFilter | undefined): filter is readonly string[] {
@@ -96,19 +121,38 @@ function orderedRestore(
   }
   return result;
 }
+function modelChange(
+  settings: NonNullable<Placement["settings"]>,
+  currentModel: AgentDocState["model"],
+): AgentChange {
+  // A reporter parked by an earlier version can still hold a string model override.
+  const { model, suffix } =
+    typeof settings.model === "string"
+      ? modelRef(settings.model, undefined)
+      : { model: settings.model, suffix: undefined };
+  const modelChanged =
+    model !== undefined &&
+    (model.provider !== currentModel?.provider || model.modelId !== currentModel.modelId);
+  const thinking =
+    settings.thinking ??
+    suffix ??
+    (modelChanged ? (settings.defaultThinking ?? "medium") : undefined);
+  return {
+    ...(model === undefined ? {} : { model }),
+    ...(thinking === undefined ? {} : { thinkingLevel: thinking }),
+  };
+}
+
 export function agentSettings(
   member: Member,
-  settings: Settings,
+  settings: NonNullable<Placement["settings"]>,
   current?: AgentDocState,
   fresh = false,
 ): AgentChange {
   const wasReadOnly = member.readOnly;
   const readOnly = settings.readOnly ?? wasReadOnly;
   member.readOnly = readOnly;
-  const change: AgentChange = {
-    ...(settings.model === undefined ? {} : { model: modelRef(settings.model) }),
-    ...(settings.thinking === undefined ? {} : { thinkingLevel: settings.thinking }),
-  };
+  const change = modelChange(settings, current?.model);
   if (!fresh && readOnly === wasReadOnly) {
     return change;
   }
@@ -123,10 +167,14 @@ export function agentSettings(
     tools = baseTools.filter((name) => !mutatingName(name));
     modelTools = baseModelTools.filter((name) => !mutatingName(name));
   } else if (!fresh) {
-    const legacy =
+    const legacyExclusions =
       member.readOnlyExcluded === undefined && member.readOnlyExcludedModelTools === undefined;
     const restore = (base: string[], currentList: string[], excluded?: string[]) =>
-      orderedRestore(base, currentList, legacy ? base.filter(mutatingName) : (excluded ?? []));
+      orderedRestore(
+        base,
+        currentList,
+        legacyExclusions ? base.filter(mutatingName) : (excluded ?? []),
+      );
     tools = restore(member.tools, baseTools, member.readOnlyExcluded);
     modelTools = restore(member.modelTools, baseModelTools, member.readOnlyExcludedModelTools);
     delete member.readOnlyExcluded;
@@ -143,7 +191,7 @@ export function agentSettings(
 }
 export type UsageTotals = { readonly costUsd: number; readonly totalTokens: number };
 export type Fence = { checkpointId: number; runId: number; key: string };
-export type Run = {
+export type Run = RunLineage & {
   runId: number;
   conversationId: number;
   name: string;
@@ -153,6 +201,16 @@ export type Run = {
   status: "pending" | "running" | "stopping" | "answered" | "unanswered" | "aborted" | "failed";
   readOnly: boolean;
   handled: boolean;
+  rootId?: number;
+  context?: "fresh" | "fork";
+  thinking?: ThinkingLevel;
+  startedAt?: number;
+  endedAt?: number;
+  turns?: number;
+  compactions?: number;
+  judgeCheckpoints?: { checkpointId: number; stage: "yield" | "afterTools"; model?: string }[];
+  judgeUnavailable?: string;
+  overseerNotes?: string[];
   submissionId?: number;
   answerEntryId?: number;
   reason?: string;
@@ -168,6 +226,69 @@ export type Run = {
   usageEnd?: UsageTotals;
   usageOverlapped?: true;
 };
+export function runLineage({ model, cwd, changedFiles }: RunLineage): RunLineage {
+  return {
+    ...(model === undefined ? {} : { model }),
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(changedFiles === undefined ? {} : { changedFiles: [...changedFiles] }),
+  };
+}
+
+export function agentLineage({
+  model,
+  thinkingLevel,
+  cwd,
+}: AgentDocState): Pick<Run, "model" | "thinking" | "cwd"> {
+  return {
+    ...(model === undefined ? {} : { model: `${model.provider}/${model.modelId}` }),
+    ...(thinkingLevel === undefined ? {} : { thinking: thinkingLevel }),
+    ...(cwd === undefined ? {} : { cwd }),
+  };
+}
+
+function successfulTurn(entry: Entry): boolean {
+  return (
+    entry.model?.some(
+      (item) =>
+        item.role === "assistant" &&
+        item.isError !== true &&
+        item.stopReason !== "error" &&
+        item.stopReason !== "aborted",
+    ) === true
+  );
+}
+
+export async function runActivity(
+  p: Pick<SubagentsDurablePrimitives, "AssistantEntry" | "CompactionEntry">,
+  tx: Tx,
+  run: Run,
+  answerEntryId = run.answerEntryId,
+): Promise<Pick<Run, "turns" | "compactions">> {
+  const first = run.submissionId === undefined ? undefined : await tx.submission(run.submissionId);
+  if (first?.entry === undefined || (answerEntryId === undefined && run.successor !== undefined)) {
+    return {};
+  }
+  const query = {
+    conversationId: run.conversationId,
+    minEntryId: first.entry,
+    ...(answerEntryId === undefined ? {} : { maxEntryId: answerEntryId }),
+  };
+  let turns = 0;
+  let compactions = 0;
+  let cursor: Cursor | undefined;
+  do {
+    const page = await tx.scanEntries(query, 64, cursor);
+    for (const entry of page.items) {
+      if (entry.kind === p.AssistantEntry.kind && successfulTurn(entry)) {
+        turns++;
+      } else if (entry.kind === p.CompactionEntry?.kind) {
+        compactions++;
+      }
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+  return { turns, ...(p.CompactionEntry === undefined ? {} : { compactions }) };
+}
 export type PendingCorrection = {
   prompt: string;
   checkpointId: number;
@@ -212,7 +333,7 @@ export type Group = {
   children: Record<string, { name: string; latestRunId: number; placementIncomplete?: true }>;
   claims: Record<string, string>;
   pendingMessages: Record<string, PendingMessage[]>;
-  receipts: Record<string, Record<string, string | number | boolean>>;
+  receipts: Record<string, Record<string, string | number | boolean | string[]>>;
 };
 export function documents(p: SubagentsDurablePrimitives): Documents {
   const common = {
@@ -336,10 +457,9 @@ export function entryText(entry: Entry | undefined, conversationId: number): str
     : assistantText({ content: message.content });
 }
 export function pageBytes(
-  value: string,
+  bytes: Uint8Array,
   args: { offset?: number; endOffset?: number; length?: number },
 ): { offset: number; endOffset: number; length: number; text: string } {
-  const bytes = new TextEncoder().encode(value);
   const start = args.offset ?? 0;
   if (start > bytes.length || (args.endOffset !== undefined && args.endOffset <= start)) {
     throw new Error("Invalid byte range");

@@ -1,5 +1,5 @@
 // Shared by Pi and the MCP adapters without loading either host's runtime.
-export const INSPECT_MAX_BYTES = 50 * 1024;
+export { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 
 export const intercomToolHelp =
   "Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. " +
@@ -18,7 +18,7 @@ export const childToolHelp = {
     "Requires a persistent-capable Fitch Pi model, e.g. openai-codex/gpt-6.3-astra. Omit thinking. Off for new children by default.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   runId: "Run UUID or unique 8+ hex prefix from list; never the display name.",
-  prompt: "Continue: omit only to approve a checkpoint.",
+  prompt: "Continue: omit to approve a checkpoint or retry a saved prompt awaiting admission.",
   checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
   cwd: "Resume directory.",
   delegateCwd: "Working directory for the child (default: the parent session's directory).",

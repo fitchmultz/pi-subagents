@@ -1877,7 +1877,23 @@ for (const verdict of ["approved", "steered"] as const) {
       }
       await assert.rejects(
         executeOwnerRuns(ctx, input),
-        /checkpoint active-checkpoint is already closed/u,
+        verdict === "approved"
+          ? /Checkpoint active-checkpoint.*already approved.*guide the live child/u
+          : /Checkpoint active-checkpoint.*already released with a correction.*guide the live child/u,
+      );
+      await assert.rejects(
+        executeOwnerRuns(ctx, { ...input, checkpointId: "unknown" }),
+        /^Error: Run child has no active Overseer pause.*guide the live child/u,
+      );
+      write(path.join(runDirectory(ctx.base, id), "result.json"), {
+        id,
+        owner: ctx.owner,
+        status: "completed",
+        endedAt: Date.now(),
+      });
+      await assert.rejects(
+        executeOwnerRuns(ctx, { ...input, checkpointId: "unknown" }),
+        /^Error: Run child has finished.*new continuation prompt/u,
       );
     },
   );
