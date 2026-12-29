@@ -539,7 +539,6 @@ export function CheckpointEntryView({
 }
 
 const ACTIVE_CHECKPOINTS = ["active"] as const;
-type CheckpointAction = "review" | "stop";
 function CheckpointControls({
   session,
   conversation,
@@ -559,7 +558,7 @@ function CheckpointControls({
   const [steering, setSteering] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [sent, setSent] = useState(false);
-  const [lastAction, setLastAction] = useState<CheckpointAction | undefined>(undefined);
+  const [error, setError] = useState<string | undefined>(undefined);
   const form = useId();
   const focusSteer = useRef<(() => void) | undefined>(undefined);
   if (
@@ -573,15 +572,16 @@ function CheckpointControls({
   const ids = { runId, checkpointId };
   const reviewingPending = reviewing.pending || sent;
   const stoppingPending = stopping.pending || sent;
-  const error = lastAction === "stop" ? stopping.error : reviewing.error;
-  function send(which: CheckpointAction, request: (context: Context) => Promise<null>) {
-    const action = which === "stop" ? stopping : reviewing;
-    setLastAction(which);
+  function send(action: typeof reviewing, request: (context: Context) => Promise<null>) {
+    setError(undefined);
     action
       .run(request)
       .then((result) => {
         if (result.kind === "done") {
           setSent(true);
+          setError(undefined);
+        } else if (result.kind === "failed") {
+          setError(result.error);
         }
       })
       .catch((problem: unknown) =>
@@ -599,7 +599,7 @@ function CheckpointControls({
               semantic="positive"
               density="compact"
               pending={reviewingPending}
-              onClick={() => send("review", (ctx) => review.review(ids, ctx))}
+              onClick={() => send(reviewing, (ctx) => review.review(ids, ctx))}
             >
               {t("approveCheckpoint")}
             </Button>
@@ -626,7 +626,7 @@ function CheckpointControls({
             semantic="negative"
             density="compact"
             pending={stoppingPending}
-            onClick={() => send("stop", (ctx) => stop.stopRun(ids, ctx))}
+            onClick={() => send(stopping, (ctx) => stop.stopRun(ids, ctx))}
           >
             {t("stopCheckpoint")}
           </Button>
@@ -640,7 +640,7 @@ function CheckpointControls({
             event.preventDefault();
             const instruction = prompt.trim();
             if (!reviewingPending && instruction !== "") {
-              send("review", (ctx) => review.review({ ...ids, prompt: instruction }, ctx));
+              send(reviewing, (ctx) => review.review({ ...ids, prompt: instruction }, ctx));
             }
           }}
         >
@@ -676,7 +676,7 @@ function CheckpointControls({
           </div>
         </form>
       ) : null}
-      {error === undefined ? null : <ErrorLine text={error} />}
+      {sent || error === undefined ? null : <ErrorLine text={error} />}
     </div>
   );
 }

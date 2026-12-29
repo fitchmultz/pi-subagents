@@ -6,9 +6,10 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
-import type { Fence } from "../../src/durable/state.ts";
+import type { Fence, Run } from "../../src/durable/state.ts";
 import type {
   InputNotice,
   ModelReference,
@@ -651,6 +652,8 @@ nodeTest(
         const fetches: string[] = [];
         let refused = false;
         let attaching = false;
+        let firstStatus: Run["status"] = "running";
+        let secondary: Run["secondary"];
         let pendingPlacement: string | undefined;
         let checkpoint: Fence | undefined;
         const chatModels = {
@@ -689,7 +692,8 @@ nodeTest(
                 12: {
                   runId: 12,
                   conversationId: 2,
-                  status: pendingPlacement === undefined ? "running" : "pending",
+                  status: firstStatus,
+                  secondary,
                 },
                 13: {
                   runId: 13,
@@ -794,6 +798,7 @@ nodeTest(
         await modelsTest.test(
           "restart loads the pending placement model before it is saved",
           async () => {
+            firstStatus = "pending";
             pendingPlacement = `${rotate}/second`;
             workerState.harness = open();
             loaded.set(`${google}/second`, token);
@@ -808,6 +813,7 @@ nodeTest(
           async () => {
             // A delivered decision leaves the group's fence intact until the task consumes it.
             checkpoint = { runId: 13, checkpointId: 42, key: "review" };
+            firstStatus = "running";
             pendingPlacement = undefined;
             agents.set(3, { provider: rotate, modelId: "second" });
             loaded = new Map([[`${google}/second`, token]]);
@@ -818,6 +824,28 @@ nodeTest(
             assert.deepEqual(catalog.getModel(rotate, "second"), token);
           },
         );
+
+        await modelsTest.test("restart restores a stopping child with a kept message", async () => {
+          firstStatus = "stopping";
+          secondary = [{ submissionId: 14, key: "secondary:14", keep: true }];
+          checkpoint = undefined;
+          loaded = new Map([[`${google}/main`, token]]);
+          workerState.harness = open();
+          await ready();
+          assert.deepEqual(catalog.getModel(google, "second"), token);
+        });
+
+        await modelsTest.test("a corrupt placement receipt cannot skip other models", async () => {
+          firstStatus = "pending";
+          secondary = undefined;
+          pendingPlacement = "invalid-placement-model";
+          checkpoint = { runId: 13, checkpointId: 42, key: "review" };
+          loaded = new Map([[`${google}/main`, token]]);
+          workerState.harness = open();
+          await ready();
+          assert.deepEqual(catalog.getModel(google, "second"), token);
+          assert.deepEqual(catalog.getModel(rotate, "second"), token);
+        });
       },
     );
 
@@ -1455,22 +1483,52 @@ nodeTest(
       { action: "review", args: { ...ids, prompt: "Test the fallback first." } },
     ]);
 
-    await t.test("checkpoint shows the refusal from the last action", async () => {
-      await Promise.resolve();
-      hookStates.length = 0;
-      const refuse = (error: string) => () => {
-        throw new Error(error);
-      };
-      heldCheckpoint = active([ids], {
-        send: { review: refuse("The reviewer is unavailable") },
-        stop: { stopRun: refuse("Stop was refused") },
-      });
-      const visibleError = () =>
-        check(draftData, {}).find((el) => el.type === "ErrorLine")?.props.text;
-      click("stopCheckpoint");
-      assert.equal(visibleError(), "Stop was refused");
-      click("approveCheckpoint");
-      assert.equal(visibleError(), "The reviewer is unavailable");
-    });
+    await t.test(
+      "checkpoint errors follow settlement order and clear on retry and success",
+      async () => {
+        await nextTurn();
+        hookStates.length = 0;
+        let approval = Promise.withResolvers<null>();
+        let stop = Promise.withResolvers<null>();
+        heldCheckpoint = active([ids], {
+          send: { review: () => approval.promise },
+          stop: { stopRun: () => stop.promise },
+        });
+        const visibleError = () =>
+          check(draftData, {}).find((el) => el.type === "ErrorLine")?.props.text;
+        click("stopCheckpoint");
+        click("approveCheckpoint");
+        approval.reject(new Error("The reviewer is unavailable"));
+        await nextTurn();
+        assert.equal(visibleError(), "The reviewer is unavailable");
+        stop.reject(new Error("Stop was refused"));
+        await nextTurn();
+        assert.equal(visibleError(), "Stop was refused");
+
+        for (const stopSettlesFirst of [true, false]) {
+          if (!stopSettlesFirst) {
+            hookStates.length = 0;
+          }
+          approval = Promise.withResolvers();
+          stop = Promise.withResolvers();
+          click("approveCheckpoint");
+          assert.equal(visibleError(), undefined, "a retry clears an earlier refusal");
+          click("stopCheckpoint");
+          if (stopSettlesFirst) {
+            stop.reject(new Error("Stop retry was refused"));
+            await nextTurn();
+            assert.equal(visibleError(), "Stop retry was refused");
+          }
+          approval.resolve(null);
+          await nextTurn();
+          assert.equal(visibleError(), undefined, "an approval clears a concurrent refusal");
+          if (!stopSettlesFirst) {
+            stop.reject(new Error("Stop was refused after approval"));
+            await nextTurn();
+            assert.equal(visibleError(), undefined, "a later refusal cannot undo an approval");
+          }
+        }
+      },
+    );
   },
 );

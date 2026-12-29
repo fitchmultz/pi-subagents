@@ -58,7 +58,7 @@
 }
 
 .header .model {
-  background: var(--semantic-color-background-fill-secondary-neutral);
+  background: var(--semantic-color-background-fill-secondary);
   border-radius: var(--semantic-dimension-radius-small);
   padding: 0.15em 0.5em;
 }
@@ -90,10 +90,12 @@
 }
 
 :global([data-transcript-event-card])
-  > :has(+ * > [data-transcript-drawn] > [data-subagent-entry]):not(
-    :has(time, [data-transcript-note])
-  ) {
-  display: none;
+  > :has(+ * > [data-transcript-drawn] > [data-subagent-entry]) {
+  justify-content: flex-end;
+
+  &:not(:has(time, [data-transcript-note])) {
+    display: none;
+  }
 }
 
 .reportEntry,
@@ -133,7 +135,7 @@
   flex: none;
   padding: 0.15em 0.55em;
   border-radius: 999px;
-  background: var(--semantic-color-background-fill-secondary-neutral);
+  background: var(--semantic-color-background-fill-secondary);
   color: var(--semantic-color-text-secondary);
   font: var(--semantic-typography-ui-tertiary);
   white-space: nowrap;
@@ -151,7 +153,6 @@
 }
 
 .badge[data-tone="warning"] {
-  background: var(--semantic-color-background-fill-secondary-neutral);
   color: var(--semantic-color-text-warning);
 }
 

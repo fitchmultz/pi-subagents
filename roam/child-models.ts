@@ -32,7 +32,7 @@ import {
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import * as workerProviders from "@earendil-works/pi-roam/v1/worker/providers";
-import { type Group, modelRef, parseModelReference } from "../src/durable/state.ts";
+import { active, type Group, modelRef, parseModelReference } from "../src/durable/state.ts";
 import type { ModelCatalog, ModelReference, ResolvedModel } from "../src/durable/types.ts";
 import { errorMessage, isRecord } from "../src/shared/unknown.ts";
 import { isConversationKey } from "./checkpoint-entry.ts";
@@ -215,9 +215,9 @@ async function loadModel(
       `Model "${selected.model.modelId}" is not offered by "${requested.provider}". Choose a chat model from the session's model picker.`,
     );
   }
-  const active = models.getModel(provider.thing, offered.model);
-  if (active !== undefined) {
-    return { ...selected, target: active };
+  const cached = models.getModel(provider.thing, offered.model);
+  if (cached !== undefined) {
+    return { ...selected, target: cached };
   }
   if (chat === undefined) {
     throw new Error(
@@ -242,10 +242,16 @@ async function loadModel(
   return { ...selected, target };
 }
 
-function resumesOnStartup(group: Readonly<Group>, runId: number): boolean {
-  const status = group.runs[runId]?.status;
-  // A committed decision can wake a checkpointed run as soon as the worker resumes.
-  return status === "pending" || status === "running";
+function placementModel(value: unknown, context: Context): ModelReference | undefined {
+  if (typeof value !== "string") {
+    return;
+  }
+  try {
+    return parseModelReference(value);
+  } catch (error) {
+    reportError("Cannot restore a Pi Subagents placement model", error, context);
+    return undefined;
+  }
 }
 
 async function missingModels(
@@ -280,15 +286,20 @@ async function missingModels(
         continue;
       }
       for (const [key, { latestRunId }] of Object.entries(saved.children)) {
-        if (!isConversationKey(key) || !resumesOnStartup(saved, latestRunId)) {
+        const run = saved.runs[latestRunId];
+        // A committed decision or a kept message can resume work after restart.
+        if (!isConversationKey(key) || run === undefined || !active(run)) {
           continue;
         }
         const child = conversationId(key);
         // A cwd + model continuation records its resolved target in the receipt
         // before the reporter can finish the move and update AgentDoc.
-        const placement = saved.receipts[latestRunId]?.model;
-        if (saved.runs[latestRunId]?.status === "pending" && typeof placement === "string") {
-          add(parseModelReference(placement));
+        const placement =
+          run.status === "pending"
+            ? placementModel(saved.receipts[latestRunId]?.model, context)
+            : undefined;
+        if (placement !== undefined) {
+          add(placement);
         }
         const model = (await open.durable.snapshot(AgentDoc, child, context))?.model;
         if (model !== undefined) {
