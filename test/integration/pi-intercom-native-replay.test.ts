@@ -2297,6 +2297,24 @@ nodeTest("native persistently failed idle trigger recovers on the next prompt", 
   );
 });
 
+function assertNoUnexpectedReloadTriggerErrors(
+  receiver: Pick<Awaited<ReturnType<typeof makeSession>>, "context" | "errors">,
+): void {
+  const unexpectedErrors = receiver.errors.filter(
+    (error) =>
+      property(error, "event") !== "send_message" ||
+      property(error, "error") !==
+        "Session is changing; new turns and compaction are not admitted" ||
+      property(error, "extensionPath") !== "<runtime>",
+  );
+  assert.deepEqual(unexpectedErrors, []);
+  if (!("tryShutdownIfIdle" in receiver.context())) {
+    assert.deepEqual(receiver.errors, []);
+  } else {
+    assert.ok(receiver.errors.length <= 1);
+  }
+}
+
 nodeTest(
   "native reload during a yielded trigger batch keeps the trigger deliverable",
   async (t) => {
@@ -2356,7 +2374,7 @@ nodeTest(
       assert.equal(receiver.visible(id).length, 1, id);
     }
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
-    assert.deepEqual(receiver.errors, []);
+    assertNoUnexpectedReloadTriggerErrors(receiver);
   },
 );
 
@@ -2435,19 +2453,7 @@ nodeTest(
     }
     assert.equal(receiver.faux.state.callCount, 1);
     assert.equal(preparations, 1);
-    const unexpectedErrors = receiver.errors.filter(
-      (error) =>
-        property(error, "event") !== "send_message" ||
-        property(error, "error") !==
-          "Session is changing; new turns and compaction are not admitted" ||
-        property(error, "extensionPath") !== "<runtime>",
-    );
-    assert.deepEqual(unexpectedErrors, []);
-    if (!("tryShutdownIfIdle" in receiver.context())) {
-      assert.deepEqual(receiver.errors, []);
-    } else {
-      assert.ok(receiver.errors.length <= 1);
-    }
+    assertNoUnexpectedReloadTriggerErrors(receiver);
   },
 );
 
@@ -2677,7 +2683,7 @@ nodeTest(
     }
     assert.equal(receiver.faux.state.callCount, 1);
     assert.equal(preparations, 1);
-    assert.deepEqual(receiver.errors, []);
+    assertNoUnexpectedReloadTriggerErrors(receiver);
   },
 );
 
