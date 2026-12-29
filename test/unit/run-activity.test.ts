@@ -28,15 +28,21 @@ import { nativeSdkRoot } from "../support/native-sdk.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { ObservedChild } from "../support/observation-child.ts";
 
-nodeTest("run durations retain elapsed seconds and carry overflow into minutes and hours", (t) => {
-  assert.equal(narrowDuration(0, 4, 61), "5m 1s");
-  assert.equal(narrowDuration(0, 59, 62), "1h 2s");
-  assert.equal(narrowDuration(0, 0, Infinity), "0s");
-  const now = 1_798_045_504_999;
-  t.mock.timers.enable({ apis: ["Date"], now });
-  assert.equal(elapsedTime(now - 304_999, "running", undefined), "5m 4s");
-  assert.equal(elapsedTime(now - 62_999, "running", undefined), "1m 2s");
-});
+nodeTest(
+  "run durations carry overflow and elapsed time drops seconds from one hour onward",
+  (t) => {
+    assert.equal(narrowDuration(0, 4, 61), "5m 1s");
+    assert.equal(narrowDuration(0, 59, 62), "1h 2s");
+    assert.equal(narrowDuration(0, 0, Infinity), "0s");
+    const now = 1_798_045_504_999;
+    t.mock.timers.enable({ apis: ["Date"], now });
+    assert.equal(elapsedTime(now - 304_999, "running", undefined), "5m 4s");
+    assert.equal(elapsedTime(now - 62_999, "running", undefined), "1m 2s");
+    assert.equal(elapsedTime(now - 3_599_999, "running", undefined), "59m 59s");
+    assert.equal(elapsedTime(now - 3_659_999, "running", undefined), "1h");
+    assert.equal(elapsedTime(now - 7_501_999, "running", undefined), "2h 5m");
+  },
+);
 
 nodeTest("activity ages keep seconds below one hour and show the current phase first", () => {
   assert.equal(formatActivityAge(1, 0), "0s");

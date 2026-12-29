@@ -62,7 +62,8 @@ export function elapsedTime(
   ) {
     return undefined;
   }
-  return narrowDuration(0, 0, (end - createdAt) / 1000);
+  const seconds = (end - createdAt) / 1000;
+  return narrowDuration(0, 0, seconds >= 3600 ? Math.floor(seconds / 60) * 60 : seconds);
 }
 
 export function persistentLabel(elapsed?: string): string {
