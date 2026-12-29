@@ -98,6 +98,29 @@ type PlacementHarness = OpenHarness & {
 function isLocation(target: Json): target is LocationInput {
   return checkValue(LocationInput, target) === undefined;
 }
+async function expandHomePath(
+  open: OpenHarness,
+  parent: Location,
+  cwd: string,
+  context: Context,
+): Promise<string | undefined> {
+  const env = await open.env(parent, context);
+  const home = await env?.absolutePath("~", context);
+  const homeFolder = home?.ok === true ? resolvedPath(home.value, ".") : undefined;
+  const expanded = cwd === "~" ? home : await env?.absolutePath(cwd, context);
+  // A suffix with ".." can make expanded and literal paths agree. Check the bare "~".
+  if (
+    homeFolder === undefined ||
+    homeFolder === resolvedPath(parent.folder, "~") ||
+    expanded?.ok !== true
+  ) {
+    context.abortSignal?.throwIfAborted();
+    throw new Error(
+      "This working machine did not resolve its home folder. Use an absolute path for cwd.",
+    );
+  }
+  return resolvedPath(expanded.value, ".");
+}
 function assertContext(context: DurableContext): asserts context is Context {
   if (!("telemetry" in context && "value" in context)) {
     throw new Error("Missing Roam worker context");
@@ -274,18 +297,10 @@ export default defineFacet((host) => {
           if (parent === undefined) {
             throw new Error("The parent conversation has no location to resolve cwd against.");
           }
-          let folder = resolvedPath(parent.folder, cwd);
-          if (cwd === "~" || cwd.startsWith("~/") || cwd.startsWith("~\\")) {
-            const env = await open.env(parent, context);
-            const expanded = await env?.absolutePath(cwd, context);
-            if (expanded?.ok !== true || expanded.value === folder) {
-              context.abortSignal?.throwIfAborted();
-              throw new Error(
-                "This working machine did not resolve its home folder. Use an absolute path for cwd.",
-              );
-            }
-            folder = resolvedPath(expanded.value, ".");
-          }
+          const folder =
+            cwd === "~" || cwd.startsWith("~/") || cwd.startsWith("~\\")
+              ? await expandHomePath(open, parent, cwd, context)
+              : resolvedPath(parent.folder, cwd);
           if (folder === undefined || checkValue(TypedPath, folder) !== undefined) {
             throw new Error("Invalid Roam working folder. Provide an absolute or relative path.");
           }

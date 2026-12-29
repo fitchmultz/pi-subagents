@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
@@ -94,7 +94,7 @@ const stubModules: Record<string, string> = {
       return fn;
     }
     export const TypedPath = schema.str({ pattern: "^/" });
-    export const resolvedPath = (folder, path) => posix.resolve(folder, path);
+    export const resolvedPath = (folder, path) => posix.isAbsolute(folder) ? posix.resolve(folder, path) : undefined;
     export const until = async () => undefined;
     export const untilAborted = async () => undefined;
     export const formatNumber = (value) => String(value);
@@ -400,7 +400,7 @@ nodeTest(
       env: () => ({
         absolutePath: (path: string) => {
           assert.ok(path === "~" || path.startsWith("~/"));
-          return { ok: true, value: home + path.slice(1) };
+          return { ok: true, value: path === "~" ? home : posix.resolve(home, path.slice(2)) };
         },
       }),
     };
@@ -408,6 +408,11 @@ nodeTest(
     assert.deepEqual(await prepare("~"), { machine: "remote", folder: "/remote/home" });
     assert.deepEqual(await prepare("../work"), { machine: "remote", folder: "/projects/work" });
     home = "/projects/parent/~";
+    await assert.rejects(prepare("~/work"), /working machine did not resolve its home folder/u);
+    parent.folder = "/Users";
+    home = "/Users/mitch";
+    assert.deepEqual(await prepare("~/../Shared"), { machine: "remote", folder: "/Users/Shared" });
+    home = "~";
     await assert.rejects(prepare("~/work"), /working machine did not resolve its home folder/u);
 
     await t.test(
