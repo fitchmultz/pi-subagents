@@ -771,3 +771,93 @@ nodeTest(
     assert.equal(fs.existsSync(path.join(dir, "commands")), true);
   },
 );
+
+nodeTest(
+  "alive treats a Linux process reaped between signal-0 probe and procfs lookup as exited",
+  (t) => {
+    const pid = 987654;
+    t.mock.property(process, "platform", "linux");
+    let probes = 0;
+    t.mock.method(process, "kill", (target: number, signal?: number | string) => {
+      assert.equal(target, pid);
+      assert.equal(signal, 0);
+      probes += 1;
+      if (probes === 1) {
+        return true;
+      }
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    assert.equal(
+      alive({
+        pid,
+        token: "reaped-between-probes",
+        identity: "linux-v1 00000000-0000-0000-0000-000000000000 pid:[1] time:[1] 1",
+        published: undefined,
+      }),
+      false,
+    );
+    assert.equal(probes, 2);
+  },
+);
+
+nodeTest(
+  "stopChildren returns once every target is confirmed exited without re-probing reused PIDs",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-shutdown-no-reprobe-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    // Reparent the detached sleeper to init (like an orphaned native shell) so SIGTERM reaps to ESRCH.
+    const orphanPid = Number(
+      childProcess
+        .execFileSync(
+          process.execPath,
+          [
+            "-e",
+            "const { spawn } = require('node:child_process'); const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);",
+          ],
+          { encoding: "utf8" },
+        )
+        .trim(),
+    );
+    assert.ok(Number.isSafeInteger(orphanPid) && orphanPid > 0);
+    t.after(() => {
+      try {
+        process.kill(-orphanPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    });
+    const launch = usageLaunch(path.join(base, "child.jsonl"));
+    const dir = path.join(base, launch.id);
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...ownIdentity(orphanPid),
+      token: "tok-reused-after-exit",
+    });
+    const realKill = process.kill.bind(process);
+    let sawEsrch = false;
+    let probesAfterEsrch = 0;
+    t.mock.method(process, "kill", (pid: number, signal?: number | string) => {
+      if (pid === orphanPid && signal === 0) {
+        if (sawEsrch) {
+          probesAfterEsrch += 1;
+          // Simulate another user's process reusing the PID after exit was already confirmed.
+          throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        }
+        try {
+          return realKill(pid, signal);
+        } catch (error) {
+          if (hasErrorCode(error, "ESRCH")) {
+            sawEsrch = true;
+          }
+          throw error;
+        }
+      }
+      return realKill(pid, signal);
+    });
+    const reports: string[] = [];
+    await stopChildren(base, launch.owner, (message) => reports.push(message));
+    assert.equal(sawEsrch, true, "expected child exit confirmation via ESRCH");
+    assert.equal(probesAfterEsrch, 0, "already-exited PIDs must not be re-probed after Phase 1");
+    assert.deepEqual(reports, []);
+  },
+);
