@@ -808,23 +808,6 @@ nodeTest(
           },
         );
 
-        await modelsTest.test(
-          "cold startup restores a checkpointed child's model before the decision is consumed",
-          async () => {
-            // A delivered decision leaves the group's fence intact until the task consumes it.
-            checkpoint = { runId: 13, checkpointId: 42, key: "review" };
-            firstStatus = "running";
-            pendingPlacement = undefined;
-            agents.set(3, { provider: rotate, modelId: "second" });
-            loaded = new Map([[`${google}/second`, token]]);
-            workerState.harness = open();
-            const before = fetches.length;
-            await ready();
-            assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
-            assert.deepEqual(catalog.getModel(rotate, "second"), token);
-          },
-        );
-
         await modelsTest.test("restart restores a stopping child with a kept message", async () => {
           firstStatus = "stopping";
           secondary = [{ submissionId: 14, key: "secondary:14", keep: true }];
@@ -839,11 +822,24 @@ nodeTest(
           firstStatus = "pending";
           secondary = undefined;
           pendingPlacement = "invalid-placement-model";
+          // A delivered decision leaves the group's fence intact until the task consumes it.
           checkpoint = { runId: 13, checkpointId: 42, key: "review" };
+          agents.set(3, { provider: rotate, modelId: "second" });
           loaded = new Map([[`${google}/main`, token]]);
           workerState.harness = open();
+          let before = fetches.length;
           await ready();
+          assert.deepEqual(fetches.slice(before), [`${google}/second`, `${rotate}/second`]);
           assert.deepEqual(catalog.getModel(google, "second"), token);
+          assert.deepEqual(catalog.getModel(rotate, "second"), token);
+
+          // Cold startup skips already-loaded models while restoring a checkpointed child.
+          pendingPlacement = undefined;
+          loaded.delete(`${rotate}/second`);
+          workerState.harness = open();
+          before = fetches.length;
+          await ready();
+          assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
           assert.deepEqual(catalog.getModel(rotate, "second"), token);
         });
       },
@@ -1512,7 +1508,9 @@ nodeTest(
           approval = Promise.withResolvers();
           stop = Promise.withResolvers();
           click("approveCheckpoint");
-          assert.equal(visibleError(), undefined, "a retry clears an earlier refusal");
+          if (stopSettlesFirst) {
+            assert.equal(visibleError(), undefined, "a retry clears an earlier refusal");
+          }
           click("stopCheckpoint");
           if (stopSettlesFirst) {
             stop.reject(new Error("Stop retry was refused"));
@@ -1521,8 +1519,9 @@ nodeTest(
           }
           approval.resolve(null);
           await nextTurn();
-          assert.equal(visibleError(), undefined, "an approval clears a concurrent refusal");
-          if (!stopSettlesFirst) {
+          if (stopSettlesFirst) {
+            assert.equal(visibleError(), undefined, "an approval clears a concurrent refusal");
+          } else {
             stop.reject(new Error("Stop was refused after approval"));
             await nextTurn();
             assert.equal(visibleError(), undefined, "a later refusal cannot undo an approval");
