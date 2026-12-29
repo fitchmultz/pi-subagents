@@ -21,8 +21,12 @@ export interface IntercomConfig {
   readonly device?: string | undefined;
   /** SSH aliases of the owner's other devices. Unset: no other device is reachable. */
   readonly otherDevices: readonly string[];
+  /** Prefer published leads and reconcile on demand only while a stream is missing. */
+  readonly passiveDevices?: readonly string[];
+  /** Share local lead changes with other devices while work is active. */
+  readonly publishLeads?: boolean;
 }
-const defaults: IntercomConfig = {
+const defaults = {
   brokerCommand: process.execPath,
   brokerArgs: [],
   confirmSend: false,
@@ -31,7 +35,9 @@ const defaults: IntercomConfig = {
   listTimeoutMs: 5000,
   device: undefined,
   otherDevices: [],
-};
+  passiveDevices: [],
+  publishLeads: false,
+} satisfies IntercomConfig;
 function configuredString(
   parsed: Readonly<Record<string, unknown>>,
   key: "brokerCommand" | "status",
@@ -68,7 +74,10 @@ function configuredArgs(parsed: Readonly<Record<string, unknown>>): readonly str
     return arg;
   });
 }
-function configuredBoolean(parsed: Readonly<Record<string, unknown>>, key: "confirmSend"): boolean {
+function configuredBoolean(
+  parsed: Readonly<Record<string, unknown>>,
+  key: "confirmSend" | "publishLeads",
+): boolean {
   if (!Object.hasOwn(parsed, key)) {
     return defaults[key];
   }
@@ -101,21 +110,22 @@ function configuredDevice(parsed: Readonly<Record<string, unknown>>): string | u
   }
   return parsed.device;
 }
-function configuredOtherDevices(
+function configuredDevices(
   parsed: Readonly<Record<string, unknown>>,
+  key: "otherDevices" | "passiveDevices",
   self: string | undefined,
 ): readonly string[] {
-  if (!Object.hasOwn(parsed, "otherDevices")) {
-    return defaults.otherDevices;
+  if (!Object.hasOwn(parsed, key)) {
+    return defaults[key];
   }
-  const { otherDevices } = parsed;
-  if (!isUnknownArray(otherDevices) || !otherDevices.every(isAddressName)) {
+  const devices = parsed[key];
+  if (!isUnknownArray(devices) || !devices.every(isAddressName)) {
     throw new Error(
-      '"otherDevices" must be an array of SSH aliases of letters, digits, ".", "_" and "-"',
+      `"${key}" must be an array of SSH aliases of letters, digits, ".", "_" and "-"`,
     );
   }
   // One list can be shared by every device: a device skips its own alias.
-  return otherDevices.filter((alias) => alias !== self);
+  return devices.filter((alias) => alias !== self);
 }
 export function intercomConfigPath(agentDir: string = getPiAgentDir()): string {
   return join(agentDir, "intercom", "config.json");
@@ -142,7 +152,9 @@ export function loadConfig(
       sendTimeoutMs: configuredTimeout(parsed, "sendTimeoutMs"),
       listTimeoutMs: configuredTimeout(parsed, "listTimeoutMs"),
       device,
-      otherDevices: configuredOtherDevices(parsed, device),
+      otherDevices: configuredDevices(parsed, "otherDevices", device),
+      passiveDevices: configuredDevices(parsed, "passiveDevices", device),
+      publishLeads: configuredBoolean(parsed, "publishLeads"),
     };
   } catch (error) {
     report(

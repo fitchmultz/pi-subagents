@@ -1,20 +1,45 @@
 import { loadConfig } from "../config.ts";
 import { setImmediate as yieldToBroker } from "node:timers/promises";
-import { listDeviceLeads } from "../devices.ts";
+import type { Socket } from "node:net";
+import { listDeviceLeads, publishDeviceLeads } from "../devices.ts";
 import { isLeadSignals, LEAD_REFRESH_MS, overlap, type LeadSignals } from "../lead-signals.ts";
-import type { SessionInfo } from "../types.ts";
-import { writeMessage } from "./framing.ts";
+import { normalizeSessionInfo, type SessionInfo } from "../types.ts";
+import { isAddressName } from "../validation.ts";
+import type { UnknownRecord } from "../../shared/unknown.ts";
+import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import { reachable, type ParkablePeer } from "./parked.ts";
+import { exportLeads } from "./project-leads.ts";
 
 interface RemoteLead {
   readonly id: string;
   readonly name?: string | undefined;
   readonly signals: LeadSignals;
 }
+type LeadReader = Pick<ParkablePeer, "lead">;
 interface Snapshot {
   readonly rows: readonly RemoteLead[];
   readonly refreshed: number;
   readonly pending: boolean;
+  readonly retryMs: number;
+  readonly passiveEmpty?: boolean;
+}
+const HANDOFF_BACKOFF_MS = 2500;
+const HANDOFF_DELAYS = [250, 1000, HANDOFF_BACKOFF_MS];
+const PUBLISH_LIVENESS_STALE_MS = 60_000;
+const PUBLISH_PROBE_TIMEOUT_MS = 5000;
+const PASSIVE_RECONCILE_MS = 300_000;
+interface Publication {
+  readonly socket: Socket;
+  rows: readonly RemoteLead[];
+  pending: RemoteLead[];
+  lastHeardAt: number;
+  deadline?: NodeJS.Timeout | undefined;
+}
+
+function heard(publication: Publication): void {
+  clearTimeout(publication.deadline);
+  publication.deadline = undefined;
+  publication.lastHeardAt = Date.now();
 }
 
 function lead(row: SessionInfo): RemoteLead[] {
@@ -26,7 +51,15 @@ function lead(row: SessionInfo): RemoteLead[] {
 
 /** Shared across requesting mains. No polling or SSH on the session's prompt path. */
 export class DeviceLeads {
+  private config = loadConfig();
   private readonly cache = new Map<string, Snapshot>();
+  private readonly readers = new WeakSet<LeadReader>();
+  private readonly incoming = new Map<string, Publication>();
+  private readonly outgoing = new Map<string, ReturnType<typeof publishDeviceLeads>>();
+  private readonly retries = new Map<string, NodeJS.Timeout>();
+  private readonly retryAfter = new Map<string, number>();
+  private readonly targets = new Set<string>();
+  private scheduled?: NodeJS.Immediate | undefined;
   private readonly abort = new AbortController();
   private readonly peers: ReadonlyMap<string, ParkablePeer>;
 
@@ -36,21 +69,227 @@ export class DeviceLeads {
 
   stop(): void {
     this.abort.abort();
+    clearImmediate(this.scheduled);
+    for (const publication of this.incoming.values()) {
+      clearTimeout(publication.deadline);
+    }
+    this.incoming.clear();
+    for (const stream of this.outgoing.values()) {
+      stream.stop();
+    }
+    this.outgoing.clear();
+    for (const timer of this.retries.values()) {
+      clearTimeout(timer);
+    }
+    this.retries.clear();
+    this.retryAfter.clear();
+    this.targets.clear();
   }
 
-  matches(local: LeadSignals, requested: readonly string[]): SessionInfo[] {
-    const { device: self, otherDevices } = loadConfig();
+  changed(): void {
+    this.schedulePublication(true);
+  }
+
+  /** A running broker follows profile edits without keeping old streams or
+   * letting a queued lookup contact an alias that was just removed. */
+  private reload(): void {
+    const previous = this.config;
+    const next = loadConfig();
+    this.config = next;
+    for (const target of previous.otherDevices) {
+      const removed = next.device !== previous.device || !next.otherDevices.includes(target);
+      if (
+        removed ||
+        previous.passiveDevices?.includes(target) !== next.passiveDevices?.includes(target)
+      ) {
+        this.cache.delete(target);
+        const live = this.incoming.get(target);
+        if (live) {
+          clearTimeout(live.deadline);
+          this.incoming.delete(target);
+          live.socket.destroy();
+          this.notify(target, live.rows);
+        }
+      }
+      if (removed || (previous.publishLeads === true && next.publishLeads !== true)) {
+        this.targets.delete(target);
+        clearTimeout(this.retries.get(target));
+        this.retries.delete(target);
+        this.retryAfter.delete(target);
+        this.outgoing.get(target)?.stop();
+        this.outgoing.delete(target);
+      }
+    }
+  }
+
+  private schedulePublication(changed: boolean): void {
+    this.reload();
+    const { device, publishLeads, otherDevices } = this.config;
+    if (device === undefined || publishLeads !== true || this.abort.signal.aborted) {
+      return;
+    }
+    for (const target of otherDevices) {
+      // A turn can restore a missing publication even if this main doesn't
+      // request that device's leads. Never interrupt a handoff burst for a turn.
+      if (
+        changed ||
+        (!this.outgoing.has(target) &&
+          !this.retries.has(target) &&
+          Date.now() >= (this.retryAfter.get(target) ?? 0))
+      ) {
+        this.targets.add(target);
+      }
+    }
+    if (this.targets.size === 0) {
+      return;
+    }
+    this.scheduled ??= setImmediate(() => {
+      this.scheduled = undefined;
+      this.reload();
+      const origin = this.config.device;
+      if (origin === undefined) {
+        return;
+      }
+      for (const target of this.targets) {
+        this.publish(target, origin);
+      }
+      this.targets.clear();
+    });
+  }
+
+  private publish(device: string, origin: string, retry?: number): void {
+    const header = { type: "publish-leads", version: 1, origin };
+    const rows = exportLeads(this.peers, intercomMessageSizeBytes({ ...header, row: null }));
+    const current = this.outgoing.get(device);
+    clearTimeout(this.retries.get(device));
+    this.retries.delete(device);
+    this.retryAfter.delete(device);
+    if (rows.length === 0) {
+      this.outgoing.delete(device);
+      current?.stop();
+      return;
+    }
+    const stream =
+      current ??
+      publishDeviceLeads(device, origin, (published) => {
+        if (this.outgoing.get(device) === stream) {
+          this.outgoing.delete(device);
+          // Only a previously live connection gets a bounded handoff retry.
+          // A longer outage waits for a natural turn, lead change or inbound query.
+          const attempt = published ? 0 : retry;
+          if (attempt !== undefined && attempt < HANDOFF_DELAYS.length) {
+            this.retries.set(
+              device,
+              setTimeout(() => {
+                this.reload();
+                if (this.retries.has(device)) {
+                  this.publish(device, origin, attempt + 1);
+                }
+              }, HANDOFF_DELAYS[attempt]).unref(),
+            );
+          } else {
+            const delay = retry === undefined ? LEAD_REFRESH_MS : HANDOFF_BACKOFF_MS;
+            this.retryAfter.set(device, Date.now() + delay);
+          }
+        }
+      });
+    this.outgoing.set(device, stream);
+    stream.update([
+      ...rows.map((row) => JSON.stringify({ ...header, row })),
+      JSON.stringify(header),
+    ]);
+  }
+
+  private accepts(socket: Socket, origin: string, commit: boolean): boolean {
+    if (commit || this.incoming.get(origin)?.socket !== socket) {
+      this.reload();
+    }
+    return (
+      !socket.destroyed &&
+      this.config.otherDevices.includes(origin) &&
+      this.config.passiveDevices?.includes(origin) === true
+    );
+  }
+
+  /** A row per frame preserves large inventories. Publish only complete snapshots,
+   * and let only the current connection withdraw one on EOF. */
+  receive(socket: Socket, msg: UnknownRecord): void {
+    const { origin, row } = msg;
+    if (
+      msg.version !== 1 ||
+      !isAddressName(origin) ||
+      !this.accepts(socket, origin, row === undefined)
+    ) {
+      socket.end();
+      return;
+    }
+    if (msg.pong === true) {
+      const current = this.incoming.get(origin);
+      if (current?.socket === socket) {
+        heard(current);
+      }
+      return;
+    }
+    const publication = this.publication(origin, socket);
+    if (row !== undefined) {
+      const normalized = normalizeSessionInfo(row);
+      const [item] = normalized ? lead(normalized) : [];
+      if (!item) {
+        socket.destroy();
+        return;
+      }
+      publication.pending.push(item);
+      return;
+    }
+    heard(publication);
+    const previous = publication.rows;
+    publication.rows = publication.pending;
+    publication.pending = [];
+    if (JSON.stringify(previous) !== JSON.stringify(publication.rows)) {
+      this.notify(origin, [...previous, ...publication.rows]);
+    }
+    writeMessage(socket, { type: "published" });
+  }
+
+  private publication(origin: string, socket: Socket): Publication {
+    const previous = this.incoming.get(origin);
+    if (previous?.socket === socket) {
+      return previous;
+    }
+    clearTimeout(previous?.deadline);
+    previous?.socket.destroy();
+    const rows = previous?.rows ?? this.cache.get(origin)?.rows ?? [];
+    const publication: Publication = { socket, rows, pending: [], lastHeardAt: Date.now() };
+    this.cache.delete(origin);
+    this.incoming.set(origin, publication);
+    socket.once("close", () => {
+      clearTimeout(publication.deadline);
+      if (this.incoming.get(origin) === publication) {
+        this.incoming.delete(origin);
+        this.notify(origin, publication.rows);
+      }
+    });
+    return publication;
+  }
+
+  matches(reader: LeadReader): SessionInfo[] {
+    this.schedulePublication(false);
+    const { device: self, otherDevices } = this.config;
     const matches: SessionInfo[] = [];
-    if (self === undefined) {
+    const { lead: local } = reader;
+    if (self === undefined || !local?.signals || local.devices.length === 0) {
       return matches;
     }
+    // The peer survives lead updates and repeated turns in the same session.
+    const first = !this.readers.has(reader);
+    this.readers.add(reader);
     for (const device of otherDevices) {
-      // Only contact aliases configured by the broker owner and the requesting main.
-      if (!requested.includes(device)) {
+      // Only pull aliases configured by both the broker owner and the requesting main.
+      if (!local.devices.includes(device)) {
         continue;
       }
-      for (const row of this.snapshot(device)) {
-        const leadMatch = overlap(local, row.signals);
+      for (const row of this.snapshot(device, first)) {
+        const leadMatch = overlap(local.signals, row.signals);
         if (leadMatch !== undefined) {
           const peer = {
             id: `${row.id}@${device}`,
@@ -67,13 +306,42 @@ export class DeviceLeads {
     return matches;
   }
 
-  private snapshot(device: string): readonly RemoteLead[] {
-    const snapshot = this.cache.get(device) ?? { rows: [], refreshed: 0, pending: false };
+  private snapshot(device: string, first: boolean): readonly RemoteLead[] {
+    const live = this.incoming.get(device);
+    if (live) {
+      if (!live.deadline && Date.now() - live.lastHeardAt >= PUBLISH_LIVENESS_STALE_MS) {
+        writeMessage(live.socket, { type: "ping" });
+        live.deadline = setTimeout(() => {
+          // Back off a failed stream just like an unreachable bootstrap. The
+          // next turn must not immediately open a new connection to probe it.
+          this.cache.set(device, {
+            rows: [],
+            refreshed: Date.now(),
+            pending: false,
+            retryMs: PUBLISH_LIVENESS_STALE_MS,
+          });
+          live.socket.destroy();
+        }, PUBLISH_PROBE_TIMEOUT_MS).unref();
+      }
+      return live.socket.destroyed ? [] : live.rows;
+    }
+    const snapshot = this.cache.get(device) ?? {
+      rows: [],
+      refreshed: 0,
+      pending: false,
+      retryMs: 0,
+    };
     const age = Date.now() - snapshot.refreshed;
-    if (!snapshot.pending && age >= LEAD_REFRESH_MS) {
-      this.cache.set(device, { ...snapshot, pending: true });
-      void this.refresh(device, snapshot).catch(() => {
-        this.cache.set(device, { rows: [], refreshed: Date.now(), pending: false });
+    if (
+      !snapshot.pending &&
+      (age >= snapshot.retryMs || (first && snapshot.passiveEmpty === true))
+    ) {
+      const pending = { ...snapshot, pending: true };
+      this.cache.set(device, pending);
+      void this.refresh(device, pending).catch(() => {
+        if (this.cache.get(device) === pending) {
+          this.cache.delete(device);
+        }
       });
     }
     return age < 2 * LEAD_REFRESH_MS ? snapshot.rows : [];
@@ -82,21 +350,41 @@ export class DeviceLeads {
   private async refresh(device: string, snapshot: Snapshot): Promise<void> {
     // Flush local replies before starting even the SSH processes.
     await yieldToBroker(undefined, { signal: this.abort.signal });
-    const { device: self, otherDevices } = loadConfig();
-    if (self === undefined || !otherDevices.includes(device)) {
-      this.cache.set(device, { rows: [], refreshed: 0, pending: false });
+    this.reload();
+    const { device: self, otherDevices } = this.config;
+    if (
+      self === undefined ||
+      !otherDevices.includes(device) ||
+      this.cache.get(device) !== snapshot
+    ) {
       return;
     }
-    const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(LEAD_REFRESH_MS)]);
-    const rows = (await listDeviceLeads(device, self, signal)).flatMap(lead);
-    this.cache.set(device, { rows, refreshed: Date.now(), pending: false });
+    const result = await listDeviceLeads(device, self, this.abort.signal).catch(() => undefined);
+    if (this.abort.signal.aborted || this.cache.get(device) !== snapshot) {
+      return;
+    }
+    const rows = result?.flatMap(lead) ?? [];
+    let retryMs = LEAD_REFRESH_MS;
+    let passiveEmpty = false;
+    if (this.config.passiveDevices?.includes(device) === true && rows.length === 0) {
+      // A one-way connection still needs the normal refresh cadence while
+      // there are visible leads. Only an empty desktop cache can wait longer.
+      passiveEmpty = result !== undefined;
+      retryMs = passiveEmpty
+        ? PASSIVE_RECONCILE_MS
+        : Math.min(PASSIVE_RECONCILE_MS, Math.max(60_000, snapshot.retryMs * 2));
+    }
+    this.cache.set(device, { rows, refreshed: Date.now(), pending: false, retryMs, passiveEmpty });
     if (
       Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS &&
       JSON.stringify(snapshot.rows) === JSON.stringify(rows)
     ) {
       return;
     }
-    const changed = [...snapshot.rows, ...rows];
+    this.notify(device, [...snapshot.rows, ...rows]);
+  }
+
+  private notify(device: string, changed: readonly RemoteLead[]): void {
     for (const peer of this.peers.values()) {
       const local = peer.lead?.signals;
       if (

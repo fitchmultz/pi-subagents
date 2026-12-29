@@ -144,11 +144,11 @@ export class CompletionWatches {
       dirtyRunIds: this.revalidateAll ? undefined : this.dirtyRunIds,
       damagedOptionalFiles: this.damagedOptionalFiles,
     });
+    this.noteExpiry = result.lateNoteExpiry;
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
       // successor, or removed claim no longer does.
       this.observedActors = result.retainedActors;
-      this.noteExpiry = result.lateNoteExpiry;
       this.baseStamp = currentBaseStamp;
       if (eventsBefore !== undefined) {
         this.noteEventsOffset = eventsBefore.offset;

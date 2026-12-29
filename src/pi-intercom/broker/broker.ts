@@ -380,6 +380,10 @@ class IntercomBroker {
       socket.end();
       return;
     }
+    if (msg.type === "publish-leads") {
+      this.deviceLeads.receive(socket, msg);
+      return;
+    }
     if (msg.type !== "register") {
       throw new Error(`Received ${String(msg.type)} before register`);
     }
@@ -415,6 +419,7 @@ class IntercomBroker {
     this.setSession(id, {
       socket,
       info,
+      lead: resumed?.lead ? updateProjectLead(this.sessions, resumed, info, {}) : undefined,
       lastMessages: msg.lastMessages === true,
       ...this.parking.features(msg),
       receiptReads: msg.receiptReads === 1,
@@ -438,6 +443,9 @@ class IntercomBroker {
       ...(msg.guardedDelivery === 1 ? { guardedDelivery: 1 } : {}),
     });
     this.parking.registered(id, resumed);
+    if (resumed?.lead) {
+      this.deviceLeads.changed();
+    }
     this.scheduleOrphanSweep();
   }
 
@@ -478,6 +486,9 @@ class IntercomBroker {
     for (const orphan of expired) {
       this.lastMessages.disconnected(orphan.info.id);
       this.deleteSession(orphan.info);
+      if (orphan.lead) {
+        this.deviceLeads.changed();
+      }
       this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
     }
     this.scheduleOrphanSweep();
@@ -492,11 +503,12 @@ class IntercomBroker {
       return;
     }
     this.lastMessages.disconnected(sessionId);
+    if (session.lead !== undefined) {
+      projectChanged(this.sessions, session);
+      this.deviceLeads.changed();
+    }
     if (!this.parking.closed(sessionId)) {
       this.deleteSession(session.info);
-      if (session.lead !== undefined) {
-        projectChanged(this.sessions, session);
-      }
       this.broadcast({ type: "session_left", sessionId }, session.info);
       this.parking.mainDisconnected(session.info, socket);
     }
@@ -693,7 +705,11 @@ class IntercomBroker {
       throw new Error("Invalid presence update");
     }
     assertSessionInfoFitsFrame(nextInfo);
+    const previous = session.lead;
     session.lead = updateProjectLead(this.sessions, session, nextInfo, msg);
+    if (previous !== session.lead || (previous && session.info.name !== nextInfo.name)) {
+      this.deviceLeads.changed();
+    }
     if (siblingChanged(session.info, nextInfo)) {
       this.group(nextInfo).revision++;
     }

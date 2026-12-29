@@ -1092,7 +1092,9 @@ nodeTest("overlapping remote sends keep one sender and deliver independently", a
 
   const broker = prepareBrokerSocketPath();
   const runtime = mkdtempSync(path.join(path.dirname(broker), "proxy-"));
-  const proxy = net.createServer();
+  // Each pipe forwards its own FIN. A sender can unregister while the broker
+  // still has session_left frames in flight from another concurrent sender.
+  const proxy = net.createServer({ allowHalfOpen: true });
   deferCleanup(t, () => proxy[Symbol.asyncDispose]());
   proxy.listen(path.join(runtime, path.basename(broker)));
   await once(proxy, "listening");

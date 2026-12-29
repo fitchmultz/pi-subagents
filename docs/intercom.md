@@ -135,12 +135,26 @@ claim alone doesn't. Children, adapters and mailboxes aren't lead candidates.
   task link or `Fix MOB-421`. Two leading hints alone don't count, nor do
   matching folder names or ordinary file paths.
 
-The local broker shares one background SSH lookup per configured device
+By default the local broker shares one background SSH lookup per configured device
 across active mains. Each lookup reads only that device's own active leads:
 addresses, names and hashes of repository and work references. It doesn't
 forward requests, origin URLs, claims or tracked paths. A slow device doesn't
 delay local work or other results. Natural turns can refresh a snapshot after
 30 seconds; snapshots older than a minute aren't used. There is no idle poll.
+
+To reduce lookups on a phone, set `"publishLeads": true` on the
+phone and `"passiveDevices": ["phone"]` on its peers. Keep both sides in
+`otherDevices`. The phone shares changes over SSH while it has active work.
+Unchanged leads stay visible until withdrawn or disconnected. After a minute
+of silence, a turn that needs the snapshot checks the existing stream and
+withdraws stale leads if it gets no answer within five seconds. The publisher
+uses a private SSH connection with 60-second keepalives only while work is active.
+Without a stream, a peer looks up leads on demand and backs off failed attempts.
+If the phone has active leads, the normal 30-second refresh applies even when
+the phone can't connect back. After an empty reply, routine turns wait five
+minutes before checking again. A new main can check once on its first lead
+query. A live stream stops these lookups. Explicit lists, `/peers`, and
+messages still reach the phone normally.
 
 Updates ride the next prompt or continuing tool turn, so a new peer can miss
 the first request. Seeing a peer doesn't send mail, set a claim or start a
@@ -329,13 +343,15 @@ Device names come from `intercom/config.json` under `PI_CODING_AGENT_DIR`
 }
 ```
 
-| Key            | Value                                                                                                                                                      |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `device`       | The name of this device: the SSH alias that the other devices use for it.                                                                                  |
-| `otherDevices` | The other devices: the SSH aliases that this device uses for them. An entry equal to `device` is skipped, so the same list can be written on every device. |
+| Key              | Value                                                                                                                                                      |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `device`         | The name of this device: the SSH alias that the other devices use for it.                                                                                  |
+| `otherDevices`   | The other devices: the SSH aliases that this device uses for them. An entry equal to `device` is skipped, so the same list can be written on every device. |
+| `passiveDevices` | Aliases in `otherDevices` that publish [active project leads](#active-project-leads). Lookups pause while a stream is connected. Defaults to `[]`.         |
+| `publishLeads`   | Publish active project leads to all peers in `otherDevices`, including passive devices. Defaults to `false`.                                               |
 
 A device alias consists of letters, digits, `.`, `_` and `-`, and starts with a
-letter or a digit. Set both keys to contact another device: a recipient needs
+letter or a digit. Set `device` and `otherDevices` to contact another device: a recipient needs
 the sender's device in its own `otherDevices` to send a message back. Local
 qualification with this device's configured alias works without `otherDevices`.
 A session reads the file when it starts or reloads.

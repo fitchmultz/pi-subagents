@@ -27,6 +27,7 @@ export class CompletionCoordinator {
     () => this.recover(),
   );
   private inputs: ReadonlySet<string> = new Set();
+  private probeRequired = false;
   private observed = new Map<string, string>();
   private binding?: AttachmentBinding | undefined;
   private observer?: Observer | undefined;
@@ -94,7 +95,11 @@ export class CompletionCoordinator {
     }
   };
   private readonly refreshProbe = (): void => {
-    const active = this.inputs.size > 0 || this.observer?.needsRefresh === true;
+    const active =
+      this.probeRequired ||
+      this.deferred ||
+      this.unconsumedBytes > 0 ||
+      this.observer?.needsRefresh === true;
     if (active) {
       this.schedule.probeIn(this.observer?.hasPendingBatch === true ? 250 : 5000);
     } else {
@@ -107,11 +112,6 @@ export class CompletionCoordinator {
       return;
     }
     this.watches.checkRemoteActors();
-    const expiry = this.watches.lateNoteExpiry;
-    if (expiry !== undefined && Date.now() >= expiry) {
-      this.wake();
-      return;
-    }
     for (const [file, seen] of this.observed) {
       if (pathStamp(file) !== seen) {
         this.wake();
@@ -131,7 +131,9 @@ export class CompletionCoordinator {
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile(this.binding, check);
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    this.schedule.afterScan(reconciled, this.watches.update(base, this.inputs));
+    const state = this.watches.update(base, this.inputs);
+    this.probeRequired ||= state === "poll" && this.inputs.size > 0;
+    this.schedule.afterScan(reconciled, state);
     this.observer?.scan();
     this.refreshProbe();
   };
@@ -158,6 +160,10 @@ export class CompletionCoordinator {
       this.deferred = result.deferredCount > 0;
       const { watchPaths, outcome, active, warnings: scanWarnings } = result;
       warnings = scanWarnings;
+      // Awaited runs include missing results and incomplete accounting journals,
+      // but not settled runs watched only for late notes.
+      this.probeRequired = result.awaitedRunIds.size > 0 || outcome.kind === "partial";
+      this.schedule.expireNotes(this.watches.lateNoteExpiry);
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = active.length > 0;
@@ -371,6 +377,7 @@ export class CompletionCoordinator {
   }
   consumed(): void {
     this.unconsumedBytes = 0;
+    this.refreshProbe();
     if (this.deferred) {
       this.wake();
     }
@@ -391,6 +398,7 @@ export class CompletionCoordinator {
     this.watchdog.close();
     this.schedule.cancel();
     this.observed.clear();
+    this.probeRequired = false;
     this.watches.close();
     this.inputs = new Set();
     this.unsubscribeInventory?.();

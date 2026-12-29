@@ -1,34 +1,132 @@
-import { execFile, type ExecFileException } from "node:child_process";
+import { execFile, spawn, type ExecFileException } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { SendError, sendPacket } from "./broker/client-send.ts";
-import { MAX_FRAME_SIZE_BYTES } from "./broker/framing.ts";
+import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
+import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import type { RemoteMessage, RemoteRequest } from "./remote-cli.ts";
+import { shellQuote } from "./shell-quote.ts";
 import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
 import { normalizeSessionInfo, type SendResult, type SessionInfo } from "./types.ts";
 import { finiteNumber, isRecord, isUnknownArray } from "./validation.ts";
 
 const NOT_INSTALLED = 44;
+const CLI_PATHS = ["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map(
+  (root) => `~/.pi/agent/${root}/pi-subagents/dist/pi-intercom/remote-cli.js`,
+);
 // `echo` answers before stdin is written, proving whether a silent connection ever received the request.
 const REMOTE_COMMAND = [
   "echo",
-  ...["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map((root) => {
-    const cli = `~/.pi/agent/${root}/pi-subagents/dist/pi-intercom/remote-cli.js`;
-    return `test -f ${cli} && exec node ${cli}`;
-  }),
+  ...CLI_PATHS.map((cli) => `test -f ${cli} && exec node ${cli}`),
   `exit ${NOT_INSTALLED}`,
 ].join("; ");
-const SSH_OPTIONS = [
+// The SSH shell can't know Node's platform. Check both the Unix and Android
+// defaults. Leave ambiguous or invalid paths and ownership checks to the CLI.
+function readCommand(publish: boolean): string {
+  const missing = publish
+    ? "exit 0"
+    : `printf '{"version":1,"now":%s000,"sessions":[]}\\n' "\${EPOCHSECONDS:-$(date +%s)}"; exit 0`;
+  const script = [
+    ...(publish ? [] : ["echo"]),
+    `for cli in ${CLI_PATHS.join(" ")}; do test -f "$cli" && break; done`,
+    `test -f "$cli" || exit ${NOT_INSTALLED}`,
+    `if [ "\${PI_INTERCOM_SOCKET+x}" ]; then sock=""`,
+    `elif [ "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then sock="\${PI_INTERCOM_RUNTIME_DIR:+$PI_INTERCOM_RUNTIME_DIR/${BROKER_SOCKET_NAME}}"`,
+    `else suffix="pi-intercom-\${UID:-$(id -u)}/${BROKER_SOCKET_NAME}"; sock="/tmp/$suffix"`,
+    `for root in "\${TMPDIR:-\${TMP:-\${TEMP:-/tmp}}}" "\${PREFIX:+$PREFIX/tmp}"; do if [ -n "$root" ] && [ -S "$root/$suffix" ]; then sock="$root/$suffix"; break; fi; done; fi`,
+    // tcsh expands ![ as history even inside a single-quoted command.
+    `case "$sock" in */../*|*[[:cntrl:]]*) ;; /*) if [ "\${#sock}" -le ${MAX_UNIX_SOCKET_PATH_BYTES} ] && [ ! -S "$sock" ]; then ${missing}; fi ;; esac`,
+    `exec node "$cli"${publish ? " publish-leads" : ""}`,
+  ].join("; ");
+  // SSH gives the command to the account's login shell, which need not be POSIX.
+  return `exec sh -c ${shellQuote(script)}`;
+}
+// An auto-created ControlMaster retains its creator's keepalives after we exit.
+const SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+// Only live publications have a private transport. Its failure detector must
+// neither inherit a shared master nor change keepalives for interactive shells.
+const PUBLISH_OPTIONS = [
+  ...SSH_OPTIONS,
+  "-S",
+  "none",
   "-o",
-  "BatchMode=yes",
-  "-o",
-  "ConnectTimeout=10",
-  "-o",
-  "ServerAliveInterval=5",
+  "ServerAliveInterval=60",
   "-o",
   "ServerAliveCountMax=2",
 ];
+const SSH_TIMEOUT_MS = 30_000;
+
+/** One stream per destination, only while there is work to publish. EOF withdraws
+ * the snapshot even when the sending broker is killed without running cleanup. */
+export function publishDeviceLeads(
+  device: string,
+  origin: string,
+  closed: (published: boolean) => void,
+): {
+  readonly update: (frames: readonly string[]) => void;
+  readonly stop: () => void;
+} {
+  const ssh = spawn("ssh", [...PUBLISH_OPTIONS, device, readCommand(true)], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  let published = false;
+  let deadline: NodeJS.Timeout | undefined;
+  let pending: readonly string[] | undefined;
+  let sent: readonly string[] = [];
+  function stop() {
+    ssh.stdin.end();
+    ssh.kill();
+  }
+  function flush() {
+    if (!pending || deadline) {
+      return;
+    }
+    sent = pending;
+    pending = undefined;
+    deadline = setTimeout(stop, SSH_TIMEOUT_MS).unref();
+    for (const frame of sent) {
+      writeFrame(ssh.stdin, frame);
+    }
+  }
+  ssh.on("error", stop);
+  ssh.stdin.on("error", stop);
+  ssh.stdout.on(
+    "data",
+    createMessageReader((message) => {
+      if (isRecord(message) && message.type === "ping") {
+        writeFrame(
+          ssh.stdin,
+          JSON.stringify({ type: "publish-leads", version: 1, origin, pong: true }),
+        );
+        return;
+      }
+      if (!isRecord(message) || message.type !== "published") {
+        stop();
+        return;
+      }
+      published = true;
+      clearTimeout(deadline);
+      deadline = undefined;
+      flush();
+    }, stop),
+  );
+  ssh.once("close", () => {
+    clearTimeout(deadline);
+    closed(published);
+  });
+  return {
+    update(frames: readonly string[]): void {
+      if (frames.length === sent.length && frames.every((frame, index) => frame === sent[index])) {
+        pending = undefined;
+        return;
+      }
+      pending = frames;
+      flush();
+    },
+    stop,
+  };
+}
 const SSH_FAILED = 255;
 const NOT_RUN: ReadonlyMap<unknown, string> = new Map([
   [NOT_INSTALLED, "its pi-subagents has no cross-device command; update pi-subagents there"],
@@ -70,11 +168,17 @@ type Reply = Readonly<Record<string, unknown>>;
 function run(device: string, request: RemoteRequest, signal?: AbortSignal): Promise<Exit> {
   return new Promise((resolve) => {
     let requested = false;
+    const readOnly = request.command === "leads" || request.command === "list";
+    const timeout = readOnly ? AbortSignal.timeout(SSH_TIMEOUT_MS) : undefined;
     const child = execFile(
       "ssh",
-      [...SSH_OPTIONS, device, REMOTE_COMMAND],
+      [...SSH_OPTIONS, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
       // A reply holds at most one broker frame.
-      { encoding: "utf8", signal, maxBuffer: 2 * MAX_FRAME_SIZE_BYTES },
+      {
+        encoding: "utf8",
+        signal: signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout),
+        maxBuffer: 2 * MAX_FRAME_SIZE_BYTES,
+      },
       (error, stdout, stderr) => {
         resolve({ error, stdout, stderr, requested });
       },
@@ -255,11 +359,11 @@ type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices">;
 export async function listDeviceLeads(
   device: string,
   origin: string,
-  signal: AbortSignal,
-): Promise<readonly SessionInfo[]> {
+  signal?: AbortSignal,
+): Promise<readonly SessionInfo[] | undefined> {
   const exit = await run(device, { version: 1, command: "leads", origin }, signal);
   const result = listing(device, exit);
-  return "sessions" in result ? result.sessions : [];
+  return "sessions" in result ? result.sessions : undefined;
 }
 
 function access(config: DeviceConfig, child: boolean, configPath: string): Access {
