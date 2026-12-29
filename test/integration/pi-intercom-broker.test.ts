@@ -1092,10 +1092,35 @@ nodeTest("overlapping remote sends keep one sender and deliver independently", a
 
   const broker = prepareBrokerSocketPath();
   const runtime = mkdtempSync(path.join(path.dirname(broker), "proxy-"));
+  deferCleanup(t, () => removeTempDir(runtime));
   // Each pipe forwards its own FIN. A sender can unregister while the broker
   // still has session_left frames in flight from another concurrent sender.
   const proxy = net.createServer({ allowHalfOpen: true });
-  deferCleanup(t, () => proxy[Symbol.asyncDispose]());
+  const proxySockets = new Set<net.Socket>();
+  const trackSocket = (stream: net.Socket, partner: net.Socket): net.Socket => {
+    proxySockets.add(stream);
+    stream.on("error", () => {
+      if (!partner.destroyed) {
+        partner.destroy();
+      }
+    });
+    stream.on("close", () => {
+      proxySockets.delete(stream);
+    });
+    return stream;
+  };
+  const connectUpstream = (peer: net.Socket): net.Socket => {
+    const target = net.connect(broker);
+    trackSocket(peer, target);
+    trackSocket(target, peer);
+    return peer.pipe(target);
+  };
+  deferCleanup(t, async () => {
+    for (const active of proxySockets) {
+      active.destroy();
+    }
+    await proxy[Symbol.asyncDispose]();
+  });
   proxy.listen(path.join(runtime, path.basename(broker)));
   await once(proxy, "listening");
   const send = (to: string, messageId: string, body: string) => {
@@ -1126,9 +1151,11 @@ nodeTest("overlapping remote sends keep one sender and deliver independently", a
   ]);
   const [socket] = connection;
   assert.ok(socket instanceof net.Socket);
-  const upstream = socket.pipe(net.connect(broker));
+  const upstream = connectUpstream(socket);
   await once(upstream, "readable");
-  proxy.on("connection", (peer) => peer.pipe(net.connect(broker)).pipe(peer));
+  proxy.on("connection", (peer) => {
+    connectUpstream(peer).pipe(peer);
+  });
   const later = await Promise.allSettled([
     send("peer-alpha", "same", "another for alpha"),
     send("peer-bravo", "other", "only for bravo"),

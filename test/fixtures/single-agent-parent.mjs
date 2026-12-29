@@ -3292,8 +3292,10 @@ try {
         const claims = sleepers.map((child) => ({ ...ownIdentity(child.pid), token: actor.token }));
         assert.ok(claims.every((claim) => claim.identity !== "unverified"));
         await stop(sleepers[0]);
+        fs.mkdirSync(ledger, { recursive: true });
+        const deadClaimPayload = `${JSON.stringify(claims[0])}\n`;
         Array.from({ length: 580 }).forEach((_, index) => {
-          write(path.join(ledger, `history-${index}.json`), claims[0]);
+          fs.writeFileSync(path.join(ledger, `history-${index}.json`), deadClaimPayload);
         });
         const claim = (/** @type {string} */ name, /** @type {unknown} */ identity) =>
           write(path.join(ledger, name), identity);

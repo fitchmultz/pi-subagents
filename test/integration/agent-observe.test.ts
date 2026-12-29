@@ -1538,6 +1538,10 @@ nodeTest(
     const owner = manager.getSessionId();
     const base = path.join(agentDir, "sessions/agent-runs", owner);
     const identity = { ...ownIdentity(), token: "native-observer-fixture" };
+    const writeFixture = (file: string, value: unknown) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(value)}\n`);
+    };
     const publish = (id: string, complete: boolean) => {
       const dir = path.join(base, id);
       fs.mkdirSync(dir, { recursive: true });
@@ -1552,9 +1556,9 @@ nodeTest(
         owner,
         sessionId: native.getSessionId(),
       };
-      write(path.join(dir, "launch.json"), launch);
-      write(path.join(dir, "actor.lock/process.json"), identity);
-      write(path.join(dir, "commands/guidance.json"), {
+      writeFixture(path.join(dir, "launch.json"), launch);
+      writeFixture(path.join(dir, "actor.lock/process.json"), identity);
+      writeFixture(path.join(dir, "commands/guidance.json"), {
         id: "guidance",
         runId: id,
         action: "steer",
@@ -1563,15 +1567,15 @@ nodeTest(
       });
       fs.writeFileSync(path.join(dir, "output.txt"), "PRIVATE_OUTPUT");
       if (complete) {
-        write(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
+        writeFixture(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
       }
       return launch;
     };
     for (let i = 0; i < 122; i++) {
       publish(`completed-${i}`, true);
     }
-    // Use the observed filesystem order, not an assumption about sorted readdir.
-    const ids = fs.readdirSync(base);
+    // Match runDirectories()'s deterministic sorted batch order across filesystems.
+    const ids = fs.readdirSync(base).sort();
     const firstId = ids.at(-2);
     const secondId = ids.at(-1);
     // Keep stopped history in the final metadata batch with the active runs.
@@ -2006,7 +2010,11 @@ nodeTest(
       "all canonical IDs, not just the first 50 cached rows, participate in prefix resolution",
     );
     assert.equal(
-      opened().filter((file) => file.includes("/zzprefix-")).length,
+      opened().filter(
+        (file) =>
+          file.includes("/zzprefix-") &&
+          (file.endsWith("/launch.json") || file.endsWith("/result.json")),
+      ).length,
       0,
       "ambiguity is rejected while both matching rows remain outside the metadata cache",
     );

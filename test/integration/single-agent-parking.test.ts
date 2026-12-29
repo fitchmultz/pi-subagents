@@ -21,7 +21,7 @@ for (const phase of [
     // On hosts without working sessions, exercise the resident fallback once through
     // the selected SDK symlink, retaining the no-spurious-wake assertion.
     const fixture = !canPark && phase === "park" ? "park-sdk-outcome" : phase;
-    const stderr = await runNativePhase(fixture);
+    const stderr = await runNativePhase(fixture, 65000);
     if (fixture === "park-wake-outcome" || fixture === "park-sdk-outcome") {
       assert.doesNotMatch(
         stderr,

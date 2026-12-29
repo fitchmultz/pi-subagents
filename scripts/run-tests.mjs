@@ -122,6 +122,8 @@ function expandUnitFiles(/** @type {string[]} */ patterns) {
 const priorities = new Map([
   ["overseer-sentinel", 120],
   ["overseer-worktree-attribution", 120],
+  ["overseer-sentinel-shared", 100],
+  ["overseer-sentinel-settlement", 100],
   ["single-agent-runtime-journals", 45],
   ["single-agent-control", 40],
   ["single-agent-runtime-death", 35],

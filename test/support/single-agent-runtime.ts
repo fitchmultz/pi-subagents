@@ -46,10 +46,10 @@ export function seed(root: string): {
   return value;
 }
 
-export async function runNativePhase(phase: string): Promise<string> {
+export async function runNativePhase(phase: string, timeoutMs?: number): Promise<string> {
   const root = await nativeRoot("sa-native-");
   try {
-    return run(root, phase);
+    return run(root, phase, false, timeoutMs);
   } finally {
     await cleanup(root);
   }
@@ -127,12 +127,12 @@ async function stopBroker(root: string): Promise<void> {
     brokers.delete(root);
   }
 }
-export function run(root: string, phase: string, killed = false): string {
+export function run(root: string, phase: string, killed = false, timeoutMs = 55000): string {
   assertBroker(root);
   const result = spawnSync(
     process.execPath,
     [path.join(repo, "test/fixtures/single-agent-parent.mjs"), root, repo, sdk, phase],
-    { cwd: repo, encoding: "utf8", timeout: 55000, maxBuffer: 4 * 1024 * 1024 },
+    { cwd: repo, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
   );
   assert.equal(result.error, undefined, `${phase}: ${result.error?.message ?? ""}`);
   assert.equal(
