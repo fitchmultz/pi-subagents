@@ -87,6 +87,24 @@ function hasDisallowedLauncherEnv(segment: {
   return segment.envNames?.some((name) => !ALLOWED_LITERAL_LAUNCHER_ENV.has(name)) ?? true;
 }
 
+function hasDisallowedWrapperEnv(tokens: readonly string[], unwrapped: readonly string[]): boolean {
+  const prefix = tokens.slice(0, Math.max(0, tokens.length - unwrapped.length));
+  return prefix.some((token) => {
+    if (token.startsWith("-P")) {
+      return true;
+    }
+    if (token.startsWith("-")) {
+      return false;
+    }
+    const eq = token.indexOf("=");
+    if (eq < 0) {
+      return false;
+    }
+    const name = eq > 0 && token[eq - 1] !== "+" ? token.slice(0, eq) : "";
+    return !ALLOWED_LITERAL_LAUNCHER_ENV.has(name);
+  });
+}
+
 function parseWatcherCommand(command: string, depth = 0): { matched: boolean; hasTee: boolean } {
   const { segments, hasTee } = splitWatcherTail(command);
   const target = segments.at(-1);
@@ -104,7 +122,11 @@ function parseWatcherCommand(command: string, depth = 0): { matched: boolean; ha
   ) {
     return { matched: false, hasTee: false };
   }
-  const [head = "", ...args] = unwrapSimpleCommand(target.tokens);
+  const unwrapped = unwrapSimpleCommand(target.tokens);
+  if (hasDisallowedWrapperEnv(target.tokens, unwrapped)) {
+    return { matched: false, hasTee: false };
+  }
+  const [head = "", ...args] = unwrapped;
   const cmd = commandName(head);
   const script = extractInlineScript(cmd, args);
   if (script !== undefined) {
