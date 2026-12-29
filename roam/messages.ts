@@ -139,7 +139,7 @@ export const messages = subagentsPlugin.messages({
   de: {
     settingsTitle: "Pi Subagents",
     settingsNote:
-      "Lass das integrierte Plugin „Subagenten“ für den seitlichen Bereich und die Schaltflächen „Öffnen“ aktiv. Schalte dort „Subagenten starten und ihnen schreiben“ aus, um nur Pi Subagents zu nutzen.",
+      "Lass das integrierte Plugin „Subagenten“ für den seitlichen Bereich und die Schaltflächen „Öffnen“ aktiv. Schalte dort „Subagenten starten und ihnen schreiben“ aus, um nur die Werkzeuge von Pi Subagents zu nutzen.",
     settingsHidden:
       "Agenten hier und in untergeordneten Bereichen erhalten keine Werkzeuge von Pi Subagents. Bereits laufende Aufträge werden abgeschlossen und melden ihre Ergebnisse zurück.",
     switchDelegate: "Aufgaben delegieren",
