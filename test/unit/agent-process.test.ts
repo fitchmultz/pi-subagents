@@ -18,6 +18,7 @@ import {
   requestStop,
   shells,
   signalProcess,
+  verifyProcess,
 } from "../../src/agent/process.ts";
 import { OwnershipLock, serializeLocalOwnership } from "../../src/agent/ownership-lock.ts";
 import { publishAttachment } from "../../src/agent/attachment.ts";
@@ -390,11 +391,9 @@ nodeTest(
       ["process.json"],
       "no replacement claim or process was published",
     );
-    assert.throws(
-      () => signalProcess({ ...identity, published: undefined }, "SIGTERM"),
-      /liveness is ambiguous/,
-    );
-    assert.deepEqual(signals, [0, 0], "only liveness probes, never termination signals");
+    const owned = { ...identity, published: undefined };
+    assert.throws(() => signalProcess(owned, "SIGTERM"), /liveness is ambiguous/);
+    assert.deepEqual(signals, process.platform === "darwin" ? [0, 0, 0] : [0, 0]);
   },
 );
 
@@ -475,6 +474,9 @@ nodeTest(
       process.platform === "linux" ? 0 : 1,
       "one UTC snapshot for all comparable live claims, or native Linux birth reads",
     );
+    assert.equal(alive(dead), false);
+    assert.equal(verifyProcess({ ...dead, token: "dead-shell" }), false);
+    assert.equal(ps(blocking.mock.calls), 0, "a reaped PID needs no synchronous ps lookup");
     assert.deepEqual(
       cases.map(([claim]) => alive(claim)),
       verdicts,

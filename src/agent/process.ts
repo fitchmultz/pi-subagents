@@ -105,13 +105,17 @@ function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" |
   if (local !== undefined) {
     return local ? "live" : "exited";
   }
+  const probed = probe(identity);
+  if (probed === false) {
+    return "exited";
+  }
+  // Signal 0 succeeds for zombies, so existing PIDs still need a status lookup.
   const status = readChildProcessStatus(identity.pid);
   if (status?.zombie === true) {
     return "exited";
   }
-  const probed = probe(identity);
-  if (probed !== undefined) {
-    return probed ? "uncertain" : "exited";
+  if (probed === true) {
+    return "uncertain";
   }
   if (status?.identity === identity.identity) {
     return "live";
@@ -442,7 +446,12 @@ function verifyDarwinBirth(identity: OwnedProcess, actual: string | undefined): 
   throw new Error("Cannot verify actor process identity; no signal sent.");
 }
 export function verifyProcess(identity: OwnedProcess | ActorIdentity): boolean {
-  if ("directory" in identity && hasExitReceipt(identity)) {
+  // On macOS, skip spawning ps for reaped shell entries during stop preflight.
+  if (
+    "directory" in identity
+      ? hasExitReceipt(identity)
+      : process.platform === "darwin" && probe(identity) === false
+  ) {
     return false;
   }
   const status = readChildProcessStatus(identity.pid);
@@ -571,28 +580,39 @@ export function shell(file: string, token: string): OwnedProcess | undefined {
   }
   return identity;
 }
+/** Read the whole ledger before callers change ownership or send signals. */
 export function shells(
   base: string,
   launch: Launch,
   token: string,
 ): (OwnedProcess & { readonly file: string })[] {
+  return [...shellEntries(base, launch, token)];
+}
+export function liveShellFile(base: string, launch: Launch, token: string): string | undefined {
+  return shellEntries(base, launch, token).find(alive)?.file;
+}
+function* shellEntries(
+  base: string,
+  launch: Launch,
+  token: string,
+): Generator<OwnedProcess & { readonly file: string }> {
   const dir = path.join(conversation(base, launch), "shells", token);
-  return directoryEntries(dir)
-    .map((entry) => entry.name)
-    .filter((name) => name.endsWith(".json"))
-    .flatMap((name) => {
-      const file = path.join(dir, name);
-      const identity = shell(file, token);
-      if (!identity) {
-        // A closed generation can be reclaimed after enumeration. A dangling
-        // publication is different: its missing contents are still ambiguous.
-        if (fs.lstatSync(file, { throwIfNoEntry: false })) {
-          throw new Error("Foreign or missing native shell identity.");
-        }
-        return [];
+  for (const { name } of directoryEntries(dir)) {
+    if (!name.endsWith(".json")) {
+      continue;
+    }
+    const file = path.join(dir, name);
+    const identity = shell(file, token);
+    if (!identity) {
+      // A closed generation can be reclaimed after enumeration. A dangling
+      // publication is different: its missing contents are still ambiguous.
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+        throw new Error("Foreign or missing native shell identity.");
       }
-      return Object.assign(identity, { file });
-    });
+      continue;
+    }
+    yield { ...identity, file };
+  }
 }
 function directoryEntries(dir: string): fs.Dirent[] {
   try {

@@ -16,7 +16,7 @@ import {
   type PreparedChild,
 } from "../../src/agent/child-runtime.ts";
 import { changeWorkingDirExtension } from "../../src/agent/cwd.ts";
-import type { Launch } from "../../src/agent/contracts.ts";
+import { RUNNER_IDLE_PARK_MS, type Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { parkedState, Parking } from "../../src/agent/parking.ts";
 import { runDirectory } from "../../src/agent/storage.ts";
@@ -610,20 +610,27 @@ async function parkChildFixture(
     signal: new AbortController().signal,
   };
   // The broker normally acknowledges its input fence. The native cut and wake stay real.
+  const fences: boolean[] = [];
   const unsubscribe = api.events.on(PARK, (request) => {
     if (isParkRequest(request)) {
+      fences.push(request.park);
       request.reply(Promise.resolve(true));
     }
   });
   const session = runtime.session;
   assert.ok(hasNativeAcquire(session));
   const acquire = t.mock.method(session, "acquireWorkingSession");
-  let now = performance.now();
+  let now = Math.ceil(performance.now());
   const clock = t.mock.method(performance, "now", () => now);
   try {
     assert.equal(await parking.park(runtime, actor), "resident");
-    now += 10 * 60_000;
+    assert.deepEqual(fences, [], "initial idle observation does not fence broker input");
+    now += RUNNER_IDLE_PARK_MS - 1;
+    assert.equal(await parking.park(runtime, actor), "resident");
+    assert.deepEqual(fences, [], "broker input stays open throughout the idle interval");
+    now += 1;
     assert.equal(await parking.park(runtime, actor), "exit-parked", errors.join("; "));
+    assert.deepEqual(fences, [true], "parking fences broker input once after the idle interval");
     assert.deepEqual(
       acquire.mock.calls.map(({ arguments: args }) => args),
       [
@@ -939,6 +946,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       );
       withChildEnv(t, launch.owner);
       const initial = await openChildFixture(sdk, launch, root);
+      t.after(() => initial.runtime.dispose());
       assert.deepEqual(initial.runtime.services.settingsManager.getPackages(), old);
       await initial.runtime.session.prompt(launch.prompt);
       await initial.runtime.session.waitForIdle();

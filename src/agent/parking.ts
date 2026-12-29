@@ -23,11 +23,11 @@ import {
 import {
   actor as claimedActor,
   alive,
+  liveShellFile,
   observeAlive,
   parkFailure,
   pruneParkingOrphans,
   shell,
-  shells,
   wakeActor,
   type ActorIdentity,
 } from "./process.ts";
@@ -75,7 +75,7 @@ type Parkable = AgentSession & {
 };
 /** The runner's view of its own work; parking never admits or runs commands itself. */
 interface Resident {
-  readonly pi: ExtensionAPI | undefined;
+  readonly pi: ExtensionAPI;
   readonly busy: boolean;
   /**
    * False once queued commands, work, stopping or a viewer appeared. Never admits: a prompt
@@ -326,16 +326,16 @@ export class Parking {
   }
   /** Both exit outcomes have disposed the runtime; only one publishes parked authority. */
   async park(runtime: Runtime, actor: Resident): Promise<ParkOutcome> {
-    if (!actor.pi || !this.eligible(runtime.session, actor.busy)) {
+    if (!this.eligible(runtime.session, actor.busy)) {
       return "resident";
     }
-    const hold = await this.prepare(runtime, actor.pi, actor);
+    const hold = await this.prepare(runtime, actor);
     return hold ? this.commit(runtime, hold, actor.errors) : "resident";
   }
   private hasShell(): boolean {
     const witness = this.shell === undefined ? undefined : shell(this.shell, this.token);
     if (!witness || !alive(witness)) {
-      this.shell = shells(this.base, this.launch, this.token).find(alive)?.file;
+      this.shell = liveShellFile(this.base, this.launch, this.token);
     }
     return this.shell !== undefined;
   }
@@ -435,8 +435,7 @@ export class Parking {
    */
   private async prepare(
     runtime: Runtime,
-    pi: ExtensionAPI,
-    { quiet, errors, signal }: Resident,
+    { pi, quiet, errors, signal }: Resident,
   ): Promise<WorkingHold | undefined> {
     const { session } = runtime;
     this.since = performance.now();
