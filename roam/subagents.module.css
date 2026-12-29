@@ -9,6 +9,7 @@
   min-inline-size: 0;
   max-inline-size: none;
   grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr) auto;
+  grid-template-rows: minmax(var(--semantic-dimension-size-medium), auto);
 }
 
 .title {
@@ -62,16 +63,22 @@
   padding: 0.15em 0.5em;
 }
 
-/* Roam 1.12 wraps drawn plugin entries in a message shell. Remove its bubble
-   treatment only when the body is one of our own structured entries. */
-:global([data-transcript-user]):has([data-subagent-entry]),
-:global([data-transcript-user]) > :has(> [data-transcript-drawn] > [data-subagent-entry]) {
+/* Our entries draw their own cards. Let them fill the message track, whether
+   Roam wraps drawn entries in a bubble or Fitch's structured event shell. */
+:global([data-transcript-user]):has(> * [data-transcript-drawn] > [data-subagent-entry]) {
+  grid-template-areas: "bubble" "footer";
+  grid-template-columns: minmax(0, 1fr);
   inline-size: 100%;
   min-inline-size: 0;
   max-inline-size: none;
 }
 
-:global([data-transcript-user]) > :has(> [data-transcript-drawn] > [data-subagent-entry]) {
+:global([data-transcript-user]) > :has(> [data-transcript-drawn] > [data-subagent-entry]),
+:global([data-transcript-event-card]):has(> * > [data-transcript-drawn] > [data-subagent-entry]) {
+  grid-column: 1 / -1;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: none;
   padding: 0;
   border: 0;
   background: none;
@@ -79,6 +86,13 @@
 }
 
 :global([data-transcript-user]):has([data-subagent-entry]) :global([data-transcript-sender]) {
+  display: none;
+}
+
+:global([data-transcript-event-card])
+  > :has(+ * > [data-transcript-drawn] > [data-subagent-entry]):not(
+    :has(time, [data-transcript-note])
+  ) {
   display: none;
 }
 

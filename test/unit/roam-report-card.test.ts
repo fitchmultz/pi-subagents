@@ -226,18 +226,24 @@ const stubModules: Record<string, string> = {
     export const useMessages = () => ({ t: (key) => key });
     export const useRegistry = () => [];
     export const useHeld = (...args) => globalThis.__roamTestCapture.useHeld(...args);
-    export const useAction = () => ({
-      pending: globalThis.__roamTestCapture.actionPending(),
-      error: undefined,
-      async run(fn) {
-        try {
-          const value = await fn({});
-          return { kind: "done", value };
-        } catch (error) {
-          return { kind: "failed", error };
-        }
-      },
-    });
+    export const useAction = () => {
+      const state = globalThis.__roamTestCapture.actionState();
+      return {
+        pending: state.pending,
+        error: state.error,
+        async run(fn) {
+          state.setError(undefined);
+          try {
+            const value = await fn({});
+            return { kind: "done", value };
+          } catch (error) {
+            const text = error instanceof Error ? error.message : String(error);
+            state.setError(text);
+            return { kind: "failed", error: text };
+          }
+        },
+      };
+    };
   `,
   "@earendil-works/pi-roam/v1/web/harness": `
     export const switchesPage = (self, kind, page) => self.capturePage(kind, page);
@@ -369,6 +375,7 @@ nodeTest(
     let hookIndex = 0;
     let actionIndex = 0;
     let reviewPending = false;
+    const actionErrors: (string | undefined)[] = [];
     let modelRows: () => readonly unknown[] = () => [];
     const restoreErrors: string[] = [];
     const capture = {
@@ -380,7 +387,16 @@ nodeTest(
       },
       hold: (...args: unknown[]) => holdModelCatalog(...args),
       useHeld: () => heldCheckpoint,
-      actionPending: () => actionIndex++ === 0 && reviewPending,
+      actionState() {
+        const index = actionIndex++;
+        return {
+          pending: index === 0 && reviewPending,
+          error: actionErrors[index],
+          setError: (error: string | undefined) => {
+            actionErrors[index] = error;
+          },
+        };
+      },
       modelRows: () => modelRows(),
       useState(initial: unknown) {
         const index = hookIndex++;
@@ -531,7 +547,7 @@ nodeTest(
 
     await t.test(
       "the Roam provider adapter resolves model choices and restores a restarted worker",
-      async () => {
+      async (modelsTest) => {
         const { resolveModel, prepareModels } = capturedOptions ?? {};
         assert.ok(resolveModel && prepareModels);
         const captureProviders = providersPart;
@@ -633,10 +649,18 @@ nodeTest(
         const catalog = { getModel: (id: string, model: string) => loaded.get(`${id}/${model}`) };
         const fetches: string[] = [];
         let refused = false;
+        let attaching = false;
+        let pendingPlacement: string | undefined;
         const chatModels = {
           model(id: string, model: string) {
             const key = `${id}/${model}`;
             fetches.push(key);
+            if (attaching) {
+              attaching = false;
+              throw Object.assign(new Error("providers: the session's models are still loading"), {
+                code: "pi.providers.loading",
+              });
+            }
             if (refused) {
               throw new Error("Transient provider outage");
             }
@@ -658,8 +682,13 @@ nodeTest(
             assert.equal(id, 1);
             return {
               children: { 2: { latestRunId: 12 }, 3: { latestRunId: 13 } },
+              receipts: pendingPlacement === undefined ? {} : { 12: { model: pendingPlacement } },
               runs: {
-                12: { runId: 12, conversationId: 2, status: "running" },
+                12: {
+                  runId: 12,
+                  conversationId: 2,
+                  status: pendingPlacement === undefined ? "running" : "pending",
+                },
                 13: {
                   runId: 13,
                   conversationId: 3,
@@ -729,7 +758,11 @@ nodeTest(
         workerState.chatModels = chatModels;
         const offered: unknown = Reflect.apply(part, undefined, [[]]);
         assert.ok(isRecord(offered) && typeof offered.ready === "function");
-        await Reflect.apply(offered.ready, undefined, [context]);
+        const runReady = offered.ready;
+        const ready = async (): Promise<void> => {
+          await Reflect.apply(runReady, undefined, [context]);
+        };
+        await ready();
         assert.equal(catalog.getModel(google, "second"), undefined);
         assert.equal(restoreErrors.length, 1);
         assert.ok(restoreErrors.every((message) => message.includes("Transient provider outage")));
@@ -740,6 +773,33 @@ nodeTest(
         await prepareModels(3, context, undefined);
         assert.deepEqual(agents.get(3), { provider: google, modelId: "second" });
         assert.deepEqual(fetches.slice(2), [`${google}/second`, `${google}/second`]);
+
+        await modelsTest.test(
+          "startup and inherited run wait for providers to attach",
+          async () => {
+            for (const hydrate of [ready, () => prepareModels(2, context, catalog)]) {
+              workerState.harness = open();
+              loaded.delete(`${google}/second`);
+              const before = fetches.length;
+              attaching = true;
+              await hydrate();
+              assert.deepEqual(fetches.slice(before), [`${google}/second`, `${google}/second`]);
+              assert.deepEqual(catalog.getModel(google, "second"), token);
+            }
+          },
+        );
+
+        await modelsTest.test(
+          "restart loads the pending placement model before it is saved",
+          async () => {
+            pendingPlacement = `${rotate}/second`;
+            workerState.harness = open();
+            loaded.set(`${google}/second`, token);
+            await ready();
+            assert.deepEqual(catalog.getModel(rotate, "second"), token);
+            assert.deepEqual(agents.get(2), { provider: google, modelId: "second" });
+          },
+        );
       },
     );
 
@@ -1376,5 +1436,23 @@ nodeTest(
       { action: "stop", args: ids },
       { action: "review", args: { ...ids, prompt: "Test the fallback first." } },
     ]);
+
+    await t.test("checkpoint shows the refusal from the last action", async () => {
+      await Promise.resolve();
+      hookStates.length = 0;
+      const refuse = (error: string) => () => {
+        throw new Error(error);
+      };
+      heldCheckpoint = active([ids], {
+        send: { review: refuse("The reviewer is unavailable") },
+        stop: { stopRun: refuse("Stop was refused") },
+      });
+      const visibleError = () =>
+        check(draftData, {}).find((el) => el.type === "ErrorLine")?.props.text;
+      click("stopCheckpoint");
+      assert.equal(visibleError(), "Stop was refused");
+      click("approveCheckpoint");
+      assert.equal(visibleError(), "The reviewer is unavailable");
+    });
   },
 );

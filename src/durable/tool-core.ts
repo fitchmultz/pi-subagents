@@ -5,6 +5,7 @@ import {
   agentSettings,
   active,
   answerText,
+  isLatest,
   modelRef,
   pageBytes,
   parseModelReference,
@@ -19,7 +20,7 @@ import {
   type Run,
   type Settings,
 } from "./state.ts";
-import { background, startRun, type Tasks } from "./tasks.ts";
+import { background, freezePredecessorUsage, startRun, type Tasks } from "./tasks.ts";
 import type {
   Agent,
   AgentChange,
@@ -672,6 +673,75 @@ async function forkPoint(engine: Engine, tx: Tx, parentId: number, args: Delegat
     throw new Error("No visible fork entry. Use fresh context or a visible forkEntryId.");
   }
   return at;
+}
+export type Resume = Control & { settings: Settings };
+export type RouteRequest = {
+  readonly taskId: number;
+  readonly at: number;
+  readonly content: string;
+  readonly args?: Resume;
+  readonly fromChild?: boolean;
+  readonly extra?: Record<string, string | number | boolean>;
+};
+export function changesSettings(args: Control | undefined): boolean {
+  if (args === undefined) {
+    return false;
+  }
+  return (
+    args.readOnly !== undefined ||
+    args.cwd !== undefined ||
+    args.model !== undefined ||
+    args.thinking !== undefined
+  );
+}
+export async function restart(
+  engine: Engine,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  { taskId, at, content: prompt, args }: RouteRequest,
+): Promise<ToolExecutionResult> {
+  const { conversationId, anchorId } = run;
+  const member = (await tx.doc(engine.docs.member, conversationId)).child;
+  if (member?.latestRunId !== run.runId) {
+    throw new Error(`Stale child run ${run.runId}: a newer run owns this child`);
+  }
+  if (!isLatest(group, run)) {
+    if (run.successor !== undefined) {
+      throw new Error(`Stale child run ${run.runId}: superseded by run ${run.successor}`);
+    }
+    if (group.children[conversationId] === undefined) {
+      throw new Error(
+        `Stale child run ${run.runId}: the unplaced child was retired; delegate a new child instead`,
+      );
+    }
+    throw new Error(`Stale child run ${run.runId}: no longer current`);
+  }
+  await freezePredecessorUsage(engine.p, tx, run);
+  member.latestRunId = taskId;
+  if (args !== undefined && args.placement === undefined && changesSettings(args)) {
+    await configure(engine, tx, conversationId, member, args.settings, args.cwd);
+  }
+  return creation(
+    group,
+    await startRun(
+      engine.p,
+      engine.tasks.reporter,
+      tx,
+      group,
+      member,
+      {
+        conversationId,
+        anchorId,
+        startedAt: at,
+        prompt,
+        message: args === undefined,
+        ...(args?.placement === undefined ? {} : { placement: args.placement }),
+      },
+      run,
+    ),
+    args ?? { action: "send" },
+  );
 }
 export async function delegate(
   engine: Engine,

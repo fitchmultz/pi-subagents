@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   type Context,
   type NativeWatchable,
@@ -31,7 +32,12 @@ import {
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import * as workerProviders from "@earendil-works/pi-roam/v1/worker/providers";
-import { activeCheckpoint, type Group, modelRef } from "../src/durable/state.ts";
+import {
+  activeCheckpoint,
+  type Group,
+  modelRef,
+  parseModelReference,
+} from "../src/durable/state.ts";
 import type { ModelCatalog, ModelReference, ResolvedModel } from "../src/durable/types.ts";
 import { errorMessage, isRecord } from "../src/shared/unknown.ts";
 import { isConversationKey } from "./checkpoint-entry.ts";
@@ -159,6 +165,30 @@ async function withListedProviders<T>(
   }
 }
 
+async function fetchChatModel(
+  chat: ChatModelAccess,
+  provider: ProviderId,
+  model: ModelId,
+  context: Context,
+): Promise<void> {
+  // The providers part attaches alongside our own readiness callback. Its
+  // SessionModels hold is independent of the one we use to resolve aliases.
+  const deadline = performance.now() + 10_000; // Roam's harness readiness bound.
+  for (;;) {
+    context.abortSignal?.throwIfAborted();
+    try {
+      await chat.model(provider, model, context);
+      return;
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || !isRecord(error) || error.code !== "pi.providers.loading") {
+        throw error;
+      }
+      await delay(Math.min(50, remaining), undefined, { signal: context.abortSignal });
+    }
+  }
+}
+
 async function loadModel(
   models: ModelCatalog,
   requested: ModelReference,
@@ -200,7 +230,7 @@ async function loadModel(
     );
   }
   try {
-    await chat.model(provider.thing, offered.model, context);
+    await fetchChatModel(chat, provider.thing, offered.model, context);
   } catch (error) {
     context.abortSignal?.throwIfAborted();
     throw new Error(
@@ -232,6 +262,20 @@ async function missingModels(
   context: Context,
 ): Promise<ReadonlyMap<string, SavedModel>> {
   const missing = new Map<string, SavedModel>();
+  function add(model: ModelReference, child?: ConversationId) {
+    if (models.getModel(model.provider, model.modelId) !== undefined) {
+      return;
+    }
+    const key = `${model.provider}/${model.modelId}`;
+    let saved = missing.get(key);
+    if (saved === undefined) {
+      saved = { model, children: [] };
+      missing.set(key, saved);
+    }
+    if (child !== undefined) {
+      saved.children.push(child);
+    }
+  }
   for (let cursor: Cursor | undefined; ;) {
     const page = await open.durable.commit((tx) => tx.scanConversations({}, 100, cursor), context);
     for (const { id, owner } of page.items) {
@@ -247,16 +291,15 @@ async function missingModels(
           continue;
         }
         const child = conversationId(key);
-        const model = (await open.durable.snapshot(AgentDoc, child, context))?.model;
-        if (model === undefined || models.getModel(model.provider, model.modelId) !== undefined) {
-          continue;
+        // A cwd + model continuation records its resolved target in the receipt
+        // before the reporter can finish the move and update AgentDoc.
+        const placement = saved.receipts[latestRunId]?.model;
+        if (saved.runs[latestRunId]?.status === "pending" && typeof placement === "string") {
+          add(parseModelReference(placement));
         }
-        const modelKey = `${model.provider}/${model.modelId}`;
-        const previous = missing.get(modelKey);
-        if (previous === undefined) {
-          missing.set(modelKey, { model, children: [child] });
-        } else {
-          previous.children.push(child);
+        const model = (await open.durable.snapshot(AgentDoc, child, context))?.model;
+        if (model !== undefined) {
+          add(model, child);
         }
       }
     }

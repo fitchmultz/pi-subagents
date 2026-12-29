@@ -3309,6 +3309,63 @@ nodeTest(
   },
 );
 
+nodeTest("Intercom restores a settled child's model before waking it", async () => {
+  const model = { provider: "alternate", modelId: "target" };
+  let loaded = true;
+  let loadingRefused = true;
+  const attempts: number[] = [];
+  const catalog = {
+    getModel: () => (loaded ? { reasoning: true } : undefined),
+  };
+  const h = memory(
+    {
+      async prepareModels(id, _context, models) {
+        if (id === undefined || id === 1) {
+          return;
+        }
+        assert.equal(h.inCommit(), false);
+        assert.equal(models, catalog);
+        assert.deepEqual(h.config.get(id)?.model, model);
+        attempts.push(id);
+        if (loadingRefused) {
+          throw new Error("Alternate provider cannot load");
+        }
+        await Promise.resolve();
+        loaded = true;
+      },
+    },
+    { models: catalog },
+  );
+  const first = await h.call("delegate", { task: "Review", model: "alternate/target" }, 1);
+  const child = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  const send = { action: "send", to: child, message: "Take another look" };
+  assert.equal(
+    (await h.call("intercom", { ...send, message: "Guide the first run" }, 2)).status,
+    "queued",
+  );
+  assert.deepEqual(attempts, []);
+  await h.step(reporter);
+  await h.step(reporter);
+  for (const admission of h.admissions.filter(({ conversationId }) => conversationId === child)) {
+    h.settle(admission.id, "Done");
+  }
+  await h.step(reporter);
+
+  loaded = false;
+  await assert.rejects(h.call("intercom", send, 3), /Alternate provider cannot load/u);
+  assert.equal((await h.runs("inspect", 1)).status, "answered");
+  loadingRefused = false;
+  const wake = await h.call("intercom", send, 3);
+  assert.equal(wake.predecessor, 1);
+  assert.equal(wake.conversationId, child);
+  assert.ok(loaded);
+  assert.deepEqual(await h.call("intercom", send, 3), wake);
+  assert.deepEqual(attempts, [child, child]);
+  await h.step(numberValue(wake.reporterId));
+  assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: Take another look");
+});
+
 nodeTest(
   "external Intercom routes discovery, reads, presence, and replayable rich sends",
   async () => {

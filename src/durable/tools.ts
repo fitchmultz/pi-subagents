@@ -13,14 +13,11 @@ import {
   yieldReviewing,
   type Group,
   type Run,
-  type Settings,
 } from "./state.ts";
-import { freezePredecessorUsage, startRun } from "./tasks.ts";
 import {
   mainGroup,
   prepareRun,
-  configure,
-  creation,
+  changesSettings,
   delegate,
   delegatePanel,
   intercomPanel,
@@ -29,6 +26,7 @@ import {
   remember,
   replay,
   reply,
+  restart,
   sent,
   subject,
   toolSchemas,
@@ -36,6 +34,8 @@ import {
   type Control,
   type Engine,
   type Intercom,
+  type Resume,
+  type RouteRequest,
   type ToolOutcome,
 } from "./tool-core.ts";
 import type {
@@ -169,15 +169,6 @@ function requirePlacement(
 }
 // Submission settlement and the reporter's notice are separate commits. Decide
 // whether to wake, queue, or steer on the same transaction line as the input.
-type Resume = Control & { settings: Settings };
-type RouteRequest = {
-  readonly taskId: number;
-  readonly at: number;
-  readonly content: string;
-  readonly args?: Resume;
-  readonly fromChild?: boolean;
-  readonly extra?: Record<string, string | number | boolean>;
-};
 function mustRestart(
   run: Run,
   live: LiveRun | undefined,
@@ -217,13 +208,33 @@ function routeDisposition(
   }
   return "steer";
 }
-async function routeChild(engine: Engine, tx: Tx, group: Group, run: Run, request: RouteRequest) {
-  const { taskId, content, args, fromChild = false, extra } = request;
+async function childRoute(
+  engine: Engine,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  { args, fromChild = false }: RouteRequest,
+) {
   requirePlacement(engine, group, run, args, fromChild);
-  const queue = group.pendingMessages[run.runId];
-  const changes = changesSettings(args);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  const disposition = routeDisposition(run, queue, changes, live, await yieldReviewing(tx, live));
+  return routeDisposition(
+    run,
+    group.pendingMessages[run.runId],
+    changesSettings(args),
+    live,
+    await yieldReviewing(tx, live),
+  );
+}
+async function routeChild(
+  engine: Engine,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  request: RouteRequest,
+  route?: Awaited<ReturnType<typeof childRoute>>,
+): Promise<ToolExecutionResult | undefined> {
+  const { taskId, content, args, extra } = request;
+  const disposition = route ?? (await childRoute(engine, tx, group, run, request));
   if (disposition === "restart") {
     return restart(engine, tx, group, run, request);
   }
@@ -236,6 +247,7 @@ async function routeChild(engine: Engine, tx: Tx, group: Group, run: Run, reques
   if (disposition === "steer") {
     return;
   }
+  const queue = group.pendingMessages[run.runId];
   const message = { operationId: taskId, content, keep: args === undefined };
   if (queue === undefined) {
     group.pendingMessages[run.runId] = [message];
@@ -249,16 +261,24 @@ async function routeChild(engine: Engine, tx: Tx, group: Group, run: Run, reques
     ...extra,
   });
 }
-function changesSettings(args: Control | undefined) {
-  if (args === undefined) {
-    return false;
+type PrepareChild = { modelFor: Pick<Run, "runId" | "conversationId"> };
+async function routeIntercomChild(
+  engine: Engine,
+  tx: Tx,
+  group: Group,
+  run: Run,
+  request: RouteRequest,
+  preparedRunId: number | undefined,
+): Promise<ToolExecutionResult | PrepareChild | undefined> {
+  const disposition = await childRoute(engine, tx, group, run, request);
+  if (
+    disposition === "restart" &&
+    engine.options.prepareModels !== undefined &&
+    preparedRunId !== run.runId
+  ) {
+    return { modelFor: { runId: run.runId, conversationId: run.conversationId } };
   }
-  return (
-    args.readOnly !== undefined ||
-    args.cwd !== undefined ||
-    args.model !== undefined ||
-    args.thinking !== undefined
-  );
+  return routeChild(engine, tx, group, run, request, disposition);
 }
 async function resume(
   engine: Engine,
@@ -333,55 +353,6 @@ async function resume(
     submissionId,
     status: "steered",
   });
-}
-async function restart(
-  engine: Engine,
-  tx: Tx,
-  group: Group,
-  run: Run,
-  { taskId, at, content: prompt, args }: RouteRequest,
-) {
-  const { conversationId, anchorId } = run;
-  const member = (await tx.doc(engine.docs.member, conversationId)).child;
-  if (member?.latestRunId !== run.runId) {
-    throw new Error(`Stale child run ${run.runId}: a newer run owns this child`);
-  }
-  if (!isLatest(group, run)) {
-    if (run.successor !== undefined) {
-      throw new Error(`Stale child run ${run.runId}: superseded by run ${run.successor}`);
-    }
-    if (group.children[conversationId] === undefined) {
-      throw new Error(
-        `Stale child run ${run.runId}: the unplaced child was retired; delegate a new child instead`,
-      );
-    }
-    throw new Error(`Stale child run ${run.runId}: no longer current`);
-  }
-  await freezePredecessorUsage(engine.p, tx, run);
-  member.latestRunId = taskId;
-  if (args !== undefined && args.placement === undefined && changesSettings(args)) {
-    await configure(engine, tx, conversationId, member, args.settings, args.cwd);
-  }
-  return creation(
-    group,
-    await startRun(
-      engine.p,
-      engine.tasks.reporter,
-      tx,
-      group,
-      member,
-      {
-        conversationId,
-        anchorId,
-        startedAt: at,
-        prompt,
-        message: args === undefined,
-        ...(args?.placement === undefined ? {} : { placement: args.placement }),
-      },
-      run,
-    ),
-    args ?? { action: "send" },
-  );
 }
 async function reconcileClosed(
   engine: Engine,
@@ -872,7 +843,9 @@ async function intercom(
     args.action === "send"
       ? await handle(api, resolve(view, parentId, args.to).conversationId, context)
       : undefined;
-  return api.commit(async (tx) => {
+  const { prepareModels } = engine.options;
+  let preparedRunId: number | undefined;
+  const route = async (tx: Tx): Promise<ToolExecutionResult | PrepareChild> => {
     const group = await tx.doc(engine.docs.group, parentId);
     const receipt = replay(group, api.taskId, args);
     if (receipt !== undefined) {
@@ -919,12 +892,14 @@ async function intercom(
         const content = `Intercom from ${api.conversationId}: ${args.message}`;
         if (target.latestRunId !== undefined) {
           const run = requireRun(group, target.latestRunId);
-          const routed = await routeChild(engine, tx, group, run, {
-            taskId: api.taskId,
-            at: api.now(),
-            content,
-            fromChild: member !== undefined,
-          });
+          const routed = await routeIntercomChild(
+            engine,
+            tx,
+            group,
+            run,
+            { taskId: api.taskId, at: api.now(), content, fromChild: member !== undefined },
+            preparedRunId,
+          );
           if (routed !== undefined) {
             return routed;
           }
@@ -960,7 +935,17 @@ async function intercom(
         });
       }
     }
-  }, context);
+  };
+  for (;;) {
+    const outcome = await api.commit(route, context);
+    if (!("modelFor" in outcome)) {
+      return outcome;
+    }
+    // A provider can call the host or update saved settings. Do not hold a
+    // Durable transaction across that work; check the current run again after.
+    await prepareModels?.(outcome.modelFor.conversationId, context, api.models);
+    preparedRunId = outcome.modelFor.runId;
+  }
 }
 export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<never>[] {
   const { p, plan } = engine;
