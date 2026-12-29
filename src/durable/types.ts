@@ -97,7 +97,13 @@ type InputFields = {
   entry?: { kind: string; data?: Json };
 };
 export type InputNotice = { label: string; text: string } & (
-  | ({ kind: "checkpoint"; reason: string; runId: number; checkpointId: number } & ReviewEvidence)
+  | ({
+      kind: "checkpoint";
+      reason: string;
+      runId: number;
+      checkpointId: number;
+      childModel?: string;
+    } & ReviewEvidence)
   | ({
       kind: "report";
       conversation: string;

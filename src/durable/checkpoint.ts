@@ -37,7 +37,6 @@ export function recordCheckpoint(
   { prompt, stage, evidence }: Checkpoint,
   checkpointId: number,
 ): Extract<InputNotice, { kind: "checkpoint" }> {
-  const model = evidence?.model ?? run.model;
   run.judgeCheckpoints ??= [];
   run.judgeCheckpoints.push({
     checkpointId,
@@ -60,7 +59,7 @@ export function recordCheckpoint(
     reason: prompt,
     runId: run.runId,
     checkpointId,
-    ...(model === undefined ? {} : { model }),
+    ...(run.model === undefined ? {} : { childModel: run.model }),
     text: `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${prompt}`,
   };
 }

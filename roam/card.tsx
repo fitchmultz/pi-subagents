@@ -395,6 +395,8 @@ function ReviewDetails({ data }: { data: Checkpoint }) {
     overseerNotes,
   } = data;
   const facts: DetailFact[] = [
+    [t("reviewer"), data.model],
+    [t("childModel"), data.childModel],
     [t("runId"), runId],
     [t("checkpointId"), checkpointId],
     [t("toolErrorTurns"), toolErrorTurns],
@@ -436,12 +438,12 @@ export function CheckpointEntryView({
   if (checkValue(Checkpoint, entry.data) !== undefined) {
     return null;
   }
-  const { label, reason, model } = entry.data;
+  const { label, reason, model: reviewer } = entry.data;
   return (
     <div className={styles.checkpoint}>
       <div className={styles.name}>{label}</div>
       <div className={styles.pause}>
-        {hasText(model) ? `${t("paused")} · ${model}` : t("paused")}
+        {hasText(reviewer) ? `${t("paused")} · ${reviewer}` : t("paused")}
       </div>
       <Message.Text
         className={styles.copy}

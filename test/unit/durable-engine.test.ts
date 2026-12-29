@@ -1145,7 +1145,11 @@ nodeTest(
         entry: { kind: notice.kind, data: notice },
       }),
     });
-    const first = await h.call("delegate", { task: "Review", name: "Editor" }, 1);
+    const first = await h.call(
+      "delegate",
+      { task: "Review", name: "Editor", model: "vendor/child" },
+      1,
+    );
     const child = numberValue(first.conversationId);
     const reporter = numberValue(first.reporterId);
     await h.step(reporter);
@@ -1164,6 +1168,7 @@ nodeTest(
       reason: "2 consecutive turns reported tool errors.",
       runId: 1,
       checkpointId,
+      childModel: "vendor/child",
       toolErrorTurns: 2,
     });
     const approve = () =>
@@ -1184,6 +1189,7 @@ nodeTest(
       outcome: "answered",
       body: "**Done**",
       cwd: "/parent",
+      model: "vendor/child",
     });
     assert.equal(textAt(report.content), "Subagent Editor (runId 1) answered: **Done**");
     const next = await h.runs("continue", 1, { prompt: "Review the rest" }, 3);
@@ -1359,6 +1365,7 @@ nodeTest("structured Overseer evidence survives publication and child completion
     reason: "Review the fallback.",
     runId: 1,
     checkpointId,
+    childModel: "vendor/child",
   });
   const paused = await h.runs("inspect", 1);
   assert.equal(paused.model, "vendor/child");

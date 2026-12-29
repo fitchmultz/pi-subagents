@@ -16,6 +16,7 @@ export const Checkpoint = obj({
   label: str(),
   reason: str(),
   ...work,
+  childModel: opt(str()),
   findings: opt(arr(obj({ kind: str(), file: str(), excerpt: str(), why: str() }))),
   diffCommand: opt(str()),
   diffExcerpt: opt(str()),

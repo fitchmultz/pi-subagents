@@ -673,6 +673,7 @@ nodeTest(
       label: "Researcher",
       reason: "Review the fallback",
       model: "vendor/reviewer",
+      childModel: "vendor/child",
       runId: 17,
       checkpointId: 42,
       changedFiles: ["parser.ts"],
@@ -687,14 +688,34 @@ nodeTest(
     assert.equal(checkpoint.find((el) => el.type === "summary")?.props.children, "reviewDetails");
     assert.deepEqual(
       checkpoint.filter((el) => el.type === "dd").map((el) => el.props.children),
-      [17, 42, 3, "Provider timeout"],
+      ["vendor/reviewer", "vendor/child", 17, 42, 3, "Provider timeout"],
     );
-    assert.ok(checkpoint.some((el) => el.props.children === "paused · vendor/reviewer"));
+    assert.deepEqual(
+      checkpoint
+        .filter((el) => el.type === "dt")
+        .slice(0, 2)
+        .map((el) => el.props.children),
+      ["reviewer", "childModel"],
+    );
+    const heading = (card: ElementNode[]) =>
+      card.find((el) => el.props.className === "pause")?.props.children;
+    assert.equal(heading(checkpoint), "paused · vendor/reviewer");
     assert.ok(checkpoint.some((el) => el.props.children === "Drops empty input"));
     assert.ok(checkpoint.some((el) => el.props.children === "Check blank lines"));
     assert.ok(checkpoint.some((el) => el.type === "code" && el.props.children === "git diff"));
     assert.ok(checkpoint.some((el) => el.type === "pre" && el.props.children === "+return;"));
     assert.ok(!checkpoint.some((el) => el.type === "button"));
     assert.ok(!checkpoint.some((el) => el.props.children === "Private model protocol"));
+    const toolErrors = check({
+      label: "Researcher",
+      reason: "3 consecutive turns reported tool errors.",
+      childModel: "vendor/child",
+      toolErrorTurns: 3,
+    });
+    assert.equal(heading(toolErrors), "paused");
+    assert.deepEqual(
+      toolErrors.filter((el) => el.type === "dt").map((el) => el.props.children),
+      ["childModel", "toolErrorTurns"],
+    );
   },
 );
