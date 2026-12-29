@@ -8564,6 +8564,44 @@ nodeIt(
       `retired prompt replayed after quoted refusal: ${afterRefusal}`,
     );
 
+    // Quoting only status prose from the same message keeps the unanswered question pending.
+    const statusAsk = "Checks passed.\n\n[[Needs you]] Merge #901 now?";
+    const statusQuoteDraft = "Replying to:\n> Checks passed.\n\nThanks";
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) =>
+        raw === statusQuoteDraft ? { quote: "Checks passed.", reply: "Thanks" } : null,
+    });
+    const statusQuoteManager = replaySession(t);
+    statusQuoteManager.appendMessage({ role: "user", content: "Ship the batch.", timestamp: 1 });
+    statusQuoteManager.appendMessage(fauxAssistantMessage(statusAsk));
+    statusQuoteManager.appendMessage({ role: "user", content: statusQuoteDraft, timestamp: 2 });
+    statusQuoteManager.appendMessage({ role: "user", content: "go ahead", timestamp: 3 });
+    const statusQuoted = captureOwnerBranchContext(statusQuoteManager);
+    assert.ok(statusQuoted !== undefined);
+    const afterThanks = statusQuoted.ownerConversation.split("[Owner]\nThanks")[1] ?? "";
+    assert.ok(
+      afterThanks.includes("[[Needs you]] Merge #901 now?"),
+      `same-message status quote cleared unanswered prompt: ${afterThanks}`,
+    );
+
+    // Quoting the question paragraph itself (even without the [[Needs you]] tag) retires it.
+    const qQuoteDraft = "Replying to:\n> Merge #901 now?\n\nNo";
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) =>
+        raw === qQuoteDraft ? { quote: "Merge #901 now?", reply: "No" } : null,
+    });
+    const qQuoteManager = replaySession(t);
+    qQuoteManager.appendMessage({ role: "user", content: "Ship the batch.", timestamp: 1 });
+    qQuoteManager.appendMessage(fauxAssistantMessage(statusAsk));
+    qQuoteManager.appendMessage({ role: "user", content: qQuoteDraft, timestamp: 2 });
+    qQuoteManager.appendMessage({ role: "user", content: "go ahead", timestamp: 3 });
+    const qQuoted = captureOwnerBranchContext(qQuoteManager);
+    assert.ok(qQuoted !== undefined);
+    const afterQNo = qQuoted.ownerConversation.split("[Owner]\nNo")[1] ?? "";
+    assert.ok(!afterQNo.includes("Merge #901 now?"), afterQNo);
+
     // Standalone earlierAssistant after an intervening answer stays surplus-only in tight 40k budgets.
     const surplusManager = replaySession(t);
     surplusManager.appendMessage({

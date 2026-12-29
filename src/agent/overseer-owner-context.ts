@@ -243,16 +243,23 @@ function formatEarlierContext(ask: string, updates: readonly string[]): string {
   return `${evidenceExcerpt(ask, askBudget)}\n\n${evidenceExcerpt(joined, updateBudget)}`;
 }
 
+const normalizeWs = (text: string): string => text.replace(/\s+/gu, " ").trim();
+
 function quotesPendingAsk(quote: string, ask: string): boolean {
-  const normQuote = quote.replace(/\s+/gu, " ").trim();
-  const normAsk = ask.replace(/\s+/gu, " ").trim();
-  if (normQuote.length === 0 || normAsk.length === 0) {
+  const normQuote = normalizeWs(quote);
+  if (normQuote.length === 0) {
     return false;
   }
+  if (normQuote === normalizeWs(ask)) {
+    return true;
+  }
+  const questionParagraph = ask.split(/\n[ \t]*\n/u).findLast((paragraph) => asksOwner(paragraph));
+  if (questionParagraph === undefined) {
+    return false;
+  }
+  const normQuestion = normalizeWs(questionParagraph);
   return (
-    normQuote === normAsk ||
-    (normQuote.length >= 6 && normAsk.includes(normQuote)) ||
-    (normAsk.length >= 6 && normQuote.includes(normAsk))
+    normQuote === normQuestion || normQuote === normQuestion.replace(/^\[\[Needs you\]\]\s*/iu, "")
   );
 }
 
