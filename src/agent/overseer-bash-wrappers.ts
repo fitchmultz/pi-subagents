@@ -5,6 +5,7 @@ interface WrapperSpec {
   readonly longValueFlags?: ReadonlySet<string>;
   readonly allowAssignments?: boolean;
   readonly allowBareDashFlag?: boolean;
+  readonly searchPathShort?: string;
   readonly positionalBeforeCommand?: number;
   readonly splitStringShort?: string;
   readonly splitStringLong?: string;
@@ -22,7 +23,13 @@ type WrapperStep =
   | { readonly kind: "split_next" }
   | { readonly kind: "call_inline"; readonly payload: string }
   | { readonly kind: "call_next" }
-  | { readonly kind: "advance"; readonly count: number; readonly shellMode?: boolean }
+  | {
+      readonly kind: "advance";
+      readonly count: number;
+      readonly shellMode?: boolean;
+      readonly envName?: string;
+      readonly searchPathOverride?: boolean;
+    }
   | { readonly kind: "stop" };
 
 export interface ShellRunnerArgs {
@@ -117,6 +124,7 @@ const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
       longValueFlags: new Set(["--argv0", "--chdir", "--split-string", "--unset"]),
       allowAssignments: true,
       allowBareDashFlag: true,
+      searchPathShort: "P",
       splitStringShort: "S",
       splitStringLong: "--split-string",
     },
@@ -400,10 +408,20 @@ function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
         : { kind: "split_next" };
     }
     if (spec.shortValueFlags?.has(ch) === true) {
-      return { kind: "advance", count: j === arg.length - 1 ? 2 : 1, shellMode };
+      return {
+        kind: "advance",
+        count: j === arg.length - 1 ? 2 : 1,
+        shellMode,
+        searchPathOverride: spec.searchPathShort === ch,
+      };
     }
   }
   return { kind: "advance", count: 1, shellMode };
+}
+
+function envAssignmentName(token: string): string {
+  const eq = token.indexOf("=");
+  return eq > 0 && token[eq - 1] !== "+" ? token.slice(0, eq) : "";
 }
 
 function classifyWrapperOption(
@@ -421,7 +439,7 @@ function classifyWrapperOption(
     return classifyShortWrapperFlag(arg, spec);
   }
   if (spec.allowAssignments === true && ENV_ASSIGNMENT.test(arg)) {
-    return { kind: "advance", count: 1 };
+    return { kind: "advance", count: 1, envName: envAssignmentName(arg) };
   }
   return { kind: "stop" };
 }
@@ -430,12 +448,14 @@ function skipPostOptionAssignments(
   args: readonly string[],
   start: number,
   allowAssignments: boolean,
+  envAssignments?: string[],
 ): number {
   if (!allowAssignments) {
     return start;
   }
   let index = start;
   while (index < args.length && ENV_ASSIGNMENT.test(args[index] ?? "")) {
+    envAssignments?.push(envAssignmentName(args[index] ?? ""));
     index += 1;
   }
   return index;
@@ -505,9 +525,22 @@ function positionalWrapperTokens(
   return;
 }
 
+function recordEnvStep(
+  step: Extract<WrapperStep, { readonly kind: "advance" }>,
+  flags: { shellMode: boolean; searchPathOverride: boolean },
+  envAssignments: string[],
+): void {
+  if (step.envName !== undefined) {
+    envAssignments.push(step.envName);
+  }
+  flags.shellMode ||= step.shellMode === true;
+  flags.searchPathOverride ||= step.searchPathOverride === true;
+}
+
 function wrapperOperands(spec: WrapperSpec, args: readonly string[], initialCallPayload?: string) {
   let index = 0;
-  let shellMode = false;
+  const flags = { shellMode: false, searchPathOverride: false };
+  const envAssignments: string[] = [];
   let callPayload = normalizeCallPayload(initialCallPayload);
   while (index < args.length) {
     const step = classifyWrapperOption(args[index] ?? "", spec, args[index + 1]);
@@ -515,14 +548,19 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[], initialCall
       break;
     }
     if (step.kind === "non_exec") {
-      return { tokens: [] };
+      return { tokens: [], envAssignments, searchPathOverride: flags.searchPathOverride };
     }
     if (step.kind === "end_options") {
-      index = skipPostOptionAssignments(args, index + 1, spec.allowAssignments === true);
+      index = skipPostOptionAssignments(
+        args,
+        index + 1,
+        spec.allowAssignments === true,
+        envAssignments,
+      );
       break;
     }
     if (step.kind === "advance") {
-      shellMode ||= step.shellMode === true;
+      recordEnvStep(step, flags, envAssignments);
       index += step.count;
       continue;
     }
@@ -537,16 +575,28 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[], initialCall
       index += next === undefined ? 1 : 2;
       continue;
     }
-    return { index, step };
+    return { index, step, envAssignments, searchPathOverride: flags.searchPathOverride };
   }
   if (callPayload !== undefined) {
-    return { tokens: shellRunnerTokens(callPayload) };
+    return {
+      tokens: shellRunnerTokens(callPayload),
+      envAssignments,
+      searchPathOverride: flags.searchPathOverride,
+    };
   }
   const rest = args.slice(index + (spec.positionalBeforeCommand ?? 0));
-  if (shellMode) {
-    return { tokens: shellRunnerTokens(rest.join(" ")) };
+  if (flags.shellMode) {
+    return {
+      tokens: shellRunnerTokens(rest.join(" ")),
+      envAssignments,
+      searchPathOverride: flags.searchPathOverride,
+    };
   }
-  return { tokens: positionalWrapperTokens(spec, rest) ?? rest };
+  return {
+    tokens: positionalWrapperTokens(spec, rest) ?? rest,
+    envAssignments,
+    searchPathOverride: flags.searchPathOverride,
+  };
 }
 
 function scanPackageRunnerOptions(
@@ -614,22 +664,37 @@ function wrapperInvocation(tokens: readonly string[]):
   };
 }
 
-/** Literal command arguments only. env -S needs a separate shell parse. */
-export function unwrapSimpleCommand(tokens: readonly string[]): readonly string[] {
+export interface UnwrappedSimpleCommand {
+  readonly tokens: readonly string[];
+  readonly envAssignments: readonly string[];
+  readonly searchPathOverride: boolean;
+}
+
+/** Literal command arguments plus consumed env assignments and search-path overrides. */
+export function unwrapSimpleCommandDetails(tokens: readonly string[]): UnwrappedSimpleCommand {
   let current = tokens;
+  const envAssignments: string[] = [];
+  let searchPathOverride = false;
   while (current.length > 0) {
     const invocation = wrapperInvocation(current);
     if (invocation === undefined) {
       break;
     }
-    current =
-      wrapperOperands(
-        invocation.spec,
-        current.slice(invocation.consumed),
-        invocation.initialCallPayload,
-      ).tokens ?? [];
+    const result = wrapperOperands(
+      invocation.spec,
+      current.slice(invocation.consumed),
+      invocation.initialCallPayload,
+    );
+    envAssignments.push(...result.envAssignments);
+    searchPathOverride ||= result.searchPathOverride;
+    current = result.tokens ?? [];
   }
-  return current;
+  return { tokens: current, envAssignments, searchPathOverride };
+}
+
+/** Literal command arguments only. env -S needs a separate shell parse. */
+export function unwrapSimpleCommand(tokens: readonly string[]): readonly string[] {
+  return unwrapSimpleCommandDetails(tokens).tokens;
 }
 
 export async function unwrapCommandTokens(
