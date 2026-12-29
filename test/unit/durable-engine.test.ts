@@ -3965,12 +3965,21 @@ async function queuedContinuation(cwd = "/next") {
   const options = {
     cwd,
     readOnly: true,
-    model: "new/large",
-    thinking: "high",
+    model: "new/large:high",
     prompt: "next",
   };
-  const run = await h.runs("continue", 1, options, 2);
+  const { output: run, details } = await h.execution(
+    "agent_runs",
+    {
+      action: "continue",
+      runId: 1,
+      ...options,
+    },
+    2,
+  );
   assert.equal(run.readOnly, true);
+  assert.equal(run.model, "new/large");
+  assert.equal(details.model, "new/large");
   assert.equal(h.member(to).readOnly, false);
   const replay = async () => {
     const receipt = await h.runs("continue", 1, options, 2);
@@ -3997,10 +4006,12 @@ nodeTest(
     ]);
     assert.deepEqual(childInputs(), []);
     assert.equal(h.config.get(to)?.thinkingLevel, "low");
+    assert.equal((await h.runs("inspect", 2)).model, "base/small");
     placed.resolve(undefined);
     assert.deepEqual((await moving).checkpoint, { phase: "dispatch" });
     await replay();
     assert.equal((await h.runs("inspect", 2)).readOnly, true);
+    assert.equal((await h.runs("inspect", 2)).model, "new/large");
     assert.equal(h.member(to).readOnly, true);
     assert.deepEqual(childInputs(), []);
     assert.equal(h.config.get(to)?.thinkingLevel, "high");

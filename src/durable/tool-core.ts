@@ -367,6 +367,7 @@ function operation(group: Group, action: Operation, value: Receipt) {
     ...identity(run),
     status,
     ...(action === "continue" ? { decision: status === "pending" ? "continued" : status } : {}),
+    ...(typeof value.model === "string" ? { model: value.model } : {}),
     ...(value.awaitingReview === true ? { awaitingReview: true } : {}),
     ...(typeof value.checkpointId === "number" ? { checkpointId: value.checkpointId } : {}),
   });
@@ -401,7 +402,14 @@ export function creation(
   if ("action" in args) {
     // The receipt describes the request. The member still uses its old settings until placement.
     if (args.action === "continue" && args.placement !== undefined) {
-      return remember(group, runId, args.action, { ...value, readOnly: args.readOnly ?? readOnly });
+      const requested = args.placement.settings?.model;
+      return remember(group, runId, args.action, {
+        ...value,
+        readOnly: args.readOnly ?? readOnly,
+        ...(typeof requested === "object"
+          ? { model: `${requested.provider}/${requested.modelId}` }
+          : {}),
+      });
     }
     return operation(group, args.action, value);
   }

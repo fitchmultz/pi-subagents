@@ -410,6 +410,7 @@ async function reconcileClosed(
     if (run?.status !== "stopping" || childMember?.latestRunId !== run.runId) {
       return false;
     }
+    run.endedAt ??= runClock(tx);
     await engine.tasks.failClosed(tx, group, run, parent, closed.reason);
     return true;
   }, context);
