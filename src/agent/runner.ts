@@ -789,7 +789,6 @@ class Actor {
       this.parkOutcome = await parked.park(runtime, {
         signal: owner.signal,
         pi: actor.context.pi,
-        busy,
         // Raced commands and viewers keep this actor resident; the loop admits after release.
         quiet: () => {
           const queued = this.pending().some((command) => this.commandLaunch(command));
