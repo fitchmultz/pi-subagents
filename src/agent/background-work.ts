@@ -6,7 +6,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Waiting } from "./contracts.ts";
 import type { WorkerSDK } from "./host.ts";
-import { steerTogether, type DeferredCheckpoint } from "./overseer-pause.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
@@ -19,8 +18,6 @@ export interface BackgroundWork {
   readonly description: string;
   readonly cancel: () => Promise<void>;
   readonly survivesRestart?: boolean;
-  readonly paused?: true;
-  readonly escalationId?: string;
 }
 export interface SubagentBackgroundWorkInput {
   readonly base: string;
@@ -33,7 +30,6 @@ function toBackgroundWorkItem(
   launch: Launch,
   survivesRestart: boolean,
   stop: SubagentBackgroundWorkInput["stop"],
-  escalationId?: string,
 ): BackgroundWork {
   const description =
     launch.name !== undefined && launch.name !== ""
@@ -43,39 +39,25 @@ function toBackgroundWorkItem(
     id: launch.id,
     description,
     survivesRestart,
-    ...(escalationId !== undefined ? { paused: true, escalationId } : {}),
     cancel: () => Promise.try(() => stop(launch)),
   };
 }
-type PendingNotice =
-  | { readonly pending: false }
-  | { readonly pending: true; readonly escalationId?: string };
-
 async function pendingNotice(
   base: string,
   launch: Launch,
   stateModule: typeof RunState,
-): Promise<PendingNotice> {
+): Promise<boolean> {
   const state = stateModule.readRunState(base, launch);
   if (state.kind === "settled") {
-    return { pending: state.result.owner === launch.owner && state.result.id === launch.id };
+    return state.result.owner === launch.owner && state.result.id === launch.id;
   }
   const claim = actor(base, launch);
   if (!claim) {
-    return { pending: false };
+    return false;
   }
   // After admission the actor owes a notice even if it exits without a result.
   const pending = state.kind === "admitted" || (await observeAlive([claim]))[0] === true;
-  if (stateModule.runStatus(base, launch, state, { live: pending }) !== "running") {
-    return { pending: false };
-  }
-  let escalationId: string | undefined;
-  try {
-    escalationId = stateModule.runEscalation(base, launch, "running")?.id;
-  } catch {
-    // Optional pause metadata; keep the running child visible to background_work.
-  }
-  return escalationId === undefined ? { pending: true } : { pending: true, escalationId };
+  return stateModule.runStatus(base, launch, state, { live: pending }) === "running";
 }
 /** Reports active or undelivered subagent runs for the fork's `background_work` event. */
 export async function subagentBackgroundWork(
@@ -95,11 +77,8 @@ export async function subagentBackgroundWork(
     }
     try {
       const launch = launchAt(base, id, owner);
-      const notice = await pendingNotice(base, launch, stateModule);
-      if (notice.pending) {
-        work.push(
-          toBackgroundWorkItem(launch, input.survivesRestart, input.stop, notice.escalationId),
-        );
+      if (await pendingNotice(base, launch, stateModule)) {
+        work.push(toBackgroundWorkItem(launch, input.survivesRestart, input.stop));
       }
     } catch {
       // Reconciliation reports the damaged run and watches for repair.
@@ -122,9 +101,6 @@ export function reporting(session: AgentSession): session is Reporting {
     typeof Reflect.get(session, "isSettling") === "boolean"
   );
 }
-export async function hasBackgroundWork(session: AgentSession): Promise<boolean> {
-  return reporting(session) && (await session.getBackgroundWork()).length > 0;
-}
 /** The host's `background_command`, only where a run can wait for the jobs it starts. */
 export function backgroundCommands(sdk: WorkerSDK): ExtensionFactory | undefined {
   return typeof Reflect.get(sdk.AgentSession.prototype, "getBackgroundWork") === "function"
@@ -139,9 +115,8 @@ type WaitPhase = "waiting" | "ended" | "finished";
  * first moment the session is idle, is not settling and lists no background work.
  */
 export class BackgroundWait {
-  private readonly pause = new Wake();
+  private readonly wake = new Wake();
   private readonly prompts: Promise<void>[] = [];
-  checkpoint: DeferredCheckpoint | undefined;
   private phase: WaitPhase = "waiting";
   /** The durable record, or undefined when the run waits on nothing. */
   private recorded?: Waiting | undefined;
@@ -157,67 +132,36 @@ export class BackgroundWait {
    * an idle session would hold job notices back. A wake that starts first takes it as steering.
    */
   guide(prompt: string): void {
-    if (this.checkpoint) {
-      this.checkpoint.push({ role: "user", content: prompt, timestamp: Date.now() });
-      return;
-    }
-    this.track(
-      this.session.prompt(prompt, { expandPromptTemplates: false, streamingBehavior: "steer" }),
-    );
-  }
-  private track(prompted: Promise<void>): void {
+    const prompted = this.session.prompt(prompt, {
+      expandPromptTemplates: false,
+      streamingBehavior: "steer",
+    });
     prompted.catch(() => {
       // settled() observes this failure.
     });
     this.prompts.push(prompted);
     this.record([]);
-    this.pause.raise();
-  }
-  private resume([first, ...rest]: DeferredCheckpoint): void {
-    this.checkpoint = undefined;
-    if (this.phase !== "waiting" || !first) {
-      return;
-    }
-    // Pi journals the initiating message first, then drains steering before the first request.
-    // Stage the entire tail synchronously so one turn receives the batch in admission order.
-    steerTogether(this.session, rest);
-    if (first.role === "user") {
-      this.guide(first.content);
-    } else {
-      this.track(this.session.sendCustomMessage(first, { triggerTurn: true }));
-    }
+    this.wake.raise();
   }
   /** Stop ends the wait; the stopping owner cancels the work and aborts the session. */
   end(): void {
     if (this.phase === "waiting") {
       this.phase = "ended";
     }
-    this.pause.raise();
+    this.wake.raise();
   }
-  async settled(reviewDeferred: () => Promise<unknown> | undefined): Promise<void> {
+  async settled(): Promise<void> {
     try {
-      for (;;) {
-        while (!(await this.done())) {
-          await this.pause.sleep(POLL_MS);
-        }
-        this.record([]);
-        this.checkpoint = [];
-        const review = this.phase === "waiting" ? reviewDeferred() : undefined;
-        if (!review) {
-          return;
-        }
-        await review;
-        this.resume(this.checkpoint);
-        // A parent correction can start a turn that owns more background work.
+      while (!(await this.done())) {
+        await this.wake.sleep(POLL_MS);
       }
     } finally {
-      this.checkpoint = undefined;
       this.phase = "finished";
       this.record([]);
     }
   }
   private async done(): Promise<boolean> {
-    this.pause.take();
+    this.wake.take();
     if (!this.session.isIdle) {
       this.record([]);
     }

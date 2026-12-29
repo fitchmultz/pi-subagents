@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -20,9 +20,7 @@ import {
   formatCompletionOutput,
 } from "../../src/agent/completion-budget.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
-import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { packageRoot } from "../../src/agent/host.ts";
-import { LATE_OVERSEER_NOTE_WINDOW_MS } from "../../src/agent/notification-scan-cache.ts";
 import { subagentBackgroundWork } from "../../src/agent/background-work.ts";
 import agents from "../../src/agent/index.ts";
 import {
@@ -594,161 +592,6 @@ nodeTest(
 );
 
 nodeTest(
-  "malformed notes and escalation files stay isolated while healthy notices deliver",
-  (t) => {
-    const { base, owner, sessionManager, finish } = reports(t);
-    const healthy = finish("Healthy output");
-    const incomplete = (id: string) => {
-      const dir = runDirectory(base, id);
-      write(path.join(dir, "launch.json"), {
-        ...usageLaunch(path.join(dir, "child.jsonl")),
-        id,
-        rootId: id,
-        owner,
-        prompt: id,
-        overseer: { enabled: true, judge: "auto" },
-      });
-      return dir;
-    };
-    const notesDir = incomplete("bad-notes");
-    fs.writeFileSync(path.join(notesDir, "overseer-notes.json"), "{");
-    const escalationDir = incomplete("bad-escalation");
-    fs.writeFileSync(path.join(escalationDir, "escalation.json"), "{");
-    const resolutionDir = incomplete("bad-resolution");
-    write(path.join(resolutionDir, "escalation.json"), {
-      id: "esc-bad-resolution",
-      runId: "bad-resolution",
-      owner,
-      at: Date.now(),
-      pauseNumber: 1,
-      kind: "skeptic",
-      summary: "Paused for review.",
-      changedFiles: [],
-      diffExcerpt: "",
-      diffDigest: "digest",
-      since: "launch",
-    });
-    fs.writeFileSync(path.join(resolutionDir, "escalation-resolution.json"), "{");
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
-    t.after(() => watches.close());
-    const result = watches.scan({ sessionManager }, base, owner);
-    assert.equal(result.outcome.kind, "complete");
-    assert.ok(result.notices.some((notice) => notice.id === healthy.launch.id));
-    for (const id of ["bad-notes", "bad-escalation", "bad-resolution"]) {
-      assert.ok(
-        result.warnings.some((warning) => new RegExp(`Run ${id} `).test(warning)),
-        `missing warning for ${id}`,
-      );
-    }
-    const damagedFiles = [
-      path.join(notesDir, "overseer-notes.json"),
-      path.join(escalationDir, "escalation.json"),
-      path.join(resolutionDir, "escalation-resolution.json"),
-    ];
-    for (const file of damagedFiles) {
-      assert.equal(result.watchPaths.has(file), true, `${file} must stay watched`);
-    }
-    const repeated = watches.scan({ sessionManager }, base, owner);
-    assert.equal(repeated.outcome.kind, "complete");
-    assert.deepEqual(repeated.warnings, []);
-    for (const file of damagedFiles) {
-      assert.equal(repeated.watchPaths.has(file), true, `${file} must stay watched`);
-    }
-    const retained = watches.scan(
-      {
-        where: "file",
-        completions: () => new Map([[healthy.launch.id, "receipt-healthy"]]),
-        escalations: () => new Set(["kept-escalation"]),
-        notes: () => new Set(["kept-note"]),
-      },
-      base,
-      owner,
-    );
-    assert.equal(retained.outcome.kind, "complete");
-    assert.equal(retained.outcome.liveNotes.has("kept-note"), true);
-    assert.equal(retained.outcome.liveEscalations.has("kept-escalation"), true);
-    // Closing the watches deterministically releases damaged-file state so a fresh attachment re-checks.
-    watches.close();
-    const reopened = watches.scan({ sessionManager }, base, owner);
-    assert.equal(reopened.outcome.kind, "complete");
-    assert.equal(reopened.warnings.length, 3);
-  },
-);
-
-nodeTest(
-  "aged runs with uncached noteIds read overseer-notes.json without freezing receipt pruning",
-  (t) => {
-    const { base, owner } = reports(t);
-    const agedId = "aged-uncached-notes";
-    const dir = runDirectory(base, agedId);
-    const agedEndedAt = Date.now() - LATE_OVERSEER_NOTE_WINDOW_MS - 60_000;
-    write(path.join(dir, "launch.json"), {
-      ...usageLaunch(path.join(dir, "child.jsonl")),
-      id: agedId,
-      rootId: agedId,
-      owner,
-      prompt: "aged",
-    });
-    write(path.join(dir, "result.json"), {
-      id: agedId,
-      owner,
-      status: "completed",
-      endedAt: agedEndedAt,
-    });
-    const notesFile = path.join(dir, "overseer-notes.json");
-    write(notesFile, {
-      version: 1,
-      notes: [
-        {
-          id: "note-aged-live",
-          runId: agedId,
-          owner,
-          at: agedEndedAt,
-          model: "test/model",
-          findings: [
-            {
-              kind: "bug",
-              file: "src/aged.ts",
-              excerpt: "const aged = 1;",
-              why: "Still live on disk.",
-              blocking: false,
-            },
-          ],
-        },
-      ],
-    });
-    const receipts = {
-      where: "file" as const,
-      completions: () => new Map([[agedId, "receipt-aged"]]),
-      escalations: () => new Set<string>(),
-      notes: () => new Set(["note-aged-live", "note-stale-deleted"]),
-    };
-    // A cold incremental scan (e.g. after restart or cache eviction) populates settled without noteIds;
-    // collectCompletedNotes must read overseer-notes.json instead of freezing receipt pruning.
-    const incremental = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
-    assert.equal(incremental.outcome.kind, "complete");
-    assert.equal(incremental.outcome.liveNotes.has("note-aged-live"), true);
-    assert.equal(
-      incremental.outcome.liveNotes.has("note-stale-deleted"),
-      false,
-      "missing noteIds must read overseer-notes.json instead of freezing receipt pruning",
-    );
-
-    // A follow-up incremental scan reuses the cached noteIds while still pruning stale receipts.
-    const cachedScan = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
-    assert.equal(cachedScan.outcome.kind, "complete");
-    assert.equal(cachedScan.outcome.liveNotes.has("note-aged-live"), true);
-    assert.equal(cachedScan.outcome.liveNotes.has("note-stale-deleted"), false);
-
-    // Deleting overseer-notes.json on the aged run updates hasNotes to false and clears noteIds.
-    fs.rmSync(notesFile);
-    const pruned = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
-    assert.equal(pruned.outcome.kind, "complete");
-    assert.equal(pruned.outcome.liveNotes.has("note-aged-live"), false);
-  },
-);
-
-nodeTest(
   "manual compaction delivers deferred completions after a later async session_compact handler finishes",
   async (t) => {
     const reachedCompact = Promise.withResolvers<undefined>();
@@ -889,84 +732,6 @@ nodeTest("overflow retry deferral clears on settlement or terminal end", async (
   assert.deepEqual(sent, [first, second, third]);
 });
 
-nodeTest("expiry notes stay eligible when delivery is deferred", async (t) => {
-  const { base, owner, agentDir, finish, sessionManager } = reports(t);
-  const native = await createNativeSessionFixture({
-    cwd: process.cwd(),
-    agentDir,
-    sessionManager,
-  });
-  const { pi, context } = native;
-  const reporter = new BackgroundReporter(() => context);
-  const coordinator = new CompletionCoordinator(pi, reporter, () =>
-    Promise.reject(new Error("unused")),
-  );
-  t.after(async () => {
-    coordinator.close();
-    await native.dispose();
-  });
-  const binding = { context, base, owner, agentDir, host: undefined };
-  let now = 1_000_000;
-  t.mock.method(Date, "now", () => now);
-  t.mock.method(pi, "getSettings");
-  t.mock.method(context, "getContextUsage", () => ({
-    contextWindow: 100_000,
-    tokens: 0,
-    percent: 0,
-  }));
-  const sent: string[] = [];
-  t.mock.method(pi, "sendMessage", (message: Completion["message"]) => {
-    const details = record(message.details);
-    sent.push(typeof details.noteId === "string" ? `note:${details.noteId}` : String(details.id));
-    sessionManager.appendCustomMessageEntry(
-      message.customType,
-      message.content,
-      true,
-      message.details,
-    );
-  });
-  const { launch } = finish("output");
-  const dir = runDirectory(base, launch.id);
-  write(path.join(dir, "result.json"), {
-    owner,
-    id: launch.id,
-    status: "completed",
-    endedAt: now,
-  });
-  hold(owner, launch.id);
-  coordinator.start(binding);
-  coordinator.scan();
-  assert.deepEqual(sent, []);
-  now += LATE_OVERSEER_NOTE_WINDOW_MS - 1;
-  write(path.join(dir, "overseer-notes.json"), {
-    version: 1,
-    notes: [
-      {
-        id: "note-deferred",
-        runId: launch.id,
-        owner,
-        at: now,
-        model: "test/model",
-        findings: [
-          {
-            kind: "bug",
-            file: "src/deferred.ts",
-            excerpt: "const deferred = 1;",
-            why: "Published just before the late-note cutoff.",
-            blocking: false,
-          },
-        ],
-      },
-    ],
-  });
-  now += 2;
-  coordinator.beginDeferredPhase();
-  coordinator.scan();
-  assert.deepEqual(sent, []);
-  coordinator.endDeferredPhase(true, context);
-  await t.waitFor(() => assert.deepEqual(sent, ["note:note-deferred"]));
-});
-
 nodeTest("tree deferral recovers after abort or cancelled navigation", async (t) => {
   const { base, owner, agentDir, finish, sessionManager } = reports(t);
   const native = await createNativeSessionFixture({
@@ -1087,8 +852,6 @@ nodeTest(
     const source = {
       where: "file" as const,
       completions: () => new Map<string, string | undefined>([[launch.id, undefined]]),
-      escalations: () => new Set<string>(),
-      notes: () => new Set<string>(),
     };
     const reconciled = notifications(source, base, owner);
     assert.deepEqual(reconciled.notices, []);
@@ -1128,79 +891,6 @@ nodeTest(
     assert.equal(completionDelivery(owner, "leaked-on-quit", undefined).kind, "held");
     await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     assert.equal(completionDelivery(owner, "leaked-on-quit", undefined).kind, "deliverable");
-  },
-);
-
-nodeTest(
-  "subagentBackgroundWork marks paused running children with escalationId until resolved",
-  async (t) => {
-    const { base, owner, sessionManager } = reports(t);
-    const makeRunning = (id: string, name: string) => {
-      const dir = runDirectory(base, id);
-      const launch = {
-        ...usageLaunch(path.join(dir, "child.jsonl")),
-        id,
-        rootId: id,
-        owner,
-        name,
-      };
-      write(path.join(dir, "launch.json"), launch);
-      write(path.join(dir, "admission.json"), { owner, id, at: Date.now() });
-      write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: id });
-      return dir;
-    };
-
-    makeRunning("active-child", "Active");
-    const pausedDir = makeRunning("paused-child", "Paused");
-    const escalationId = "esc-bg-1";
-    write(path.join(pausedDir, "escalation.json"), {
-      id: escalationId,
-      runId: "paused-child",
-      owner,
-      at: Date.now(),
-      pauseNumber: 1,
-      kind: "skeptic",
-      summary: "Needs parent review.",
-      changedFiles: [],
-      diffExcerpt: "",
-      diffDigest: "digest-1",
-      since: "launch",
-    });
-
-    const listWork = () =>
-      subagentBackgroundWork({
-        base,
-        owner,
-        sessionManager,
-        survivesRestart: true,
-        stop: () => assert.fail("Background work listing must not stop children."),
-      });
-
-    const initial = await listWork();
-    const byId = new Map(initial.map((item) => [item.id, item]));
-    assert.deepEqual([...byId.keys()].sort(), ["active-child", "paused-child"]);
-
-    const activeItem = byId.get("active-child");
-    assert.ok(activeItem !== undefined);
-    assert.equal("paused" in activeItem, false);
-    assert.equal("escalationId" in activeItem, false);
-
-    const pausedItem = byId.get("paused-child");
-    assert.ok(pausedItem !== undefined);
-    assert.equal(pausedItem.paused, true);
-    assert.equal(pausedItem.escalationId, escalationId);
-
-    write(path.join(pausedDir, "escalation-resolution.json"), {
-      escalationId,
-      verdict: "approved",
-      at: Date.now(),
-    });
-
-    const afterResolution = await listWork();
-    const resolvedItem = afterResolution.find((item) => item.id === "paused-child");
-    assert.ok(resolvedItem !== undefined);
-    assert.equal("paused" in resolvedItem, false);
-    assert.equal("escalationId" in resolvedItem, false);
   },
 );
 
@@ -1266,6 +956,7 @@ nodeTest(
     fs.writeFileSync(
       fixtureFile,
       `import * as fs from "node:fs";
+import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from ${JSON.stringify(piAiUrl)};
 const control = ${JSON.stringify(controlDir)};
 const requests = ${JSON.stringify(requestsFile)};
@@ -1277,11 +968,14 @@ export default function (pi) {
   const outputs = ["FIRST_OK", "WAKE_OK", "DEFERRED_WAKE_OK", "DEFERRED_USER_OK", "SECOND_OK"];
   let calls = 0, wakeQueued = false, queued = false, deferredStarted = false, inputBlocked = false;
   const waitForControl = (name) => new Promise((resolve) => {
-    const watcher = fs.watch(control, (_event, file) => {
-      if (String(file) !== name) return;
-      watcher.close();
+    const file = join(control, name);
+    const check = () => {
+      if (!fs.existsSync(file)) return;
+      fs.unwatchFile(file, check);
       resolve();
-    });
+    };
+    fs.watchFile(file, { interval: 25, persistent: false }, check);
+    check();
   });
   const provider = fauxProvider({ provider: "settlement-test", models: [{ id: "m1", reasoning: false }] });
   provider.setResponses(Array.from({ length: 5 }, () => () => {
@@ -1292,13 +986,11 @@ export default function (pi) {
   }));
   pi.registerProvider(provider.provider);
   pi.on("session_start", () => {
-    const watcher = fs.watch(control, (_event, name) => {
-      if (String(name) !== "wake" || !fs.existsSync(wake)) return;
+    void waitForControl("wake").then(() => {
       fs.rmSync(wake, { force: true });
       wakeQueued = true;
       pi.sendMessage({ customType: "wake", content: "Independent wake", display: false }, { triggerTurn: true });
     });
-    pi.on("session_shutdown", () => watcher.close());
   });
   pi.on("before_agent_start", async (event) => {
     if (deferredStarted || event.messageType !== "custom" || event.message.customType !== "deferred-wake") return;
@@ -1444,244 +1136,94 @@ export default function (pi) {
   },
 );
 
-nodeTest("stop during deferred input preflight exits stopped without escalation", async (t) => {
-  const runnerPath = fileURLToPath(new URL("../../src/agent/runner.ts", import.meta.url));
-  const sdk = fs.realpathSync(packageRoot());
-  const piAiUrl = pathToFileURL(fileURLToPath(import.meta.resolve("@earendil-works/pi-ai"))).href;
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-stop-preflight-"));
-  const agentDir = path.join(workDir, "agent-dir");
-  const cwd = path.join(workDir, "cwd");
-  const controlDir = path.join(workDir, "control");
-  fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
-  fs.mkdirSync(cwd, { recursive: true });
-  fs.mkdirSync(controlDir, { recursive: true });
-  const inputFile = path.join(controlDir, "input");
-  const holdGitFile = path.join(controlDir, "hold-git");
-  const releaseGitFile = path.join(controlDir, "release-git");
-  const gitDoneLog = path.join(workDir, "git-done.log");
-  const fakeBin = path.join(workDir, "bin");
-  fs.mkdirSync(fakeBin, { recursive: true });
-  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-  fs.writeFileSync(
-    path.join(fakeBin, "git"),
-    [
-      "#!/bin/sh",
-      `while [ -e ${JSON.stringify(holdGitFile)} ] && [ ! -e ${JSON.stringify(releaseGitFile)} ]; do sleep 0.01; done`,
-      `${JSON.stringify(realGit)} "$@"`,
-      "status=$?",
-      `printf '%s\\n' "$*" >> ${JSON.stringify(gitDoneLog)}`,
-      "exit $status",
-      "",
-    ].join("\n"),
-    { mode: 0o755 },
-  );
-  const unexpectedFile = path.join(controlDir, "unexpected-submit");
-  const afterInputFile = path.join(controlDir, "after-input");
-  const settledFile = path.join(controlDir, "settled");
-  const extraCallFile = path.join(controlDir, "extra-model-call");
-  const owner = "owner-stop-preflight";
-  const base = ownerDirectory(agentDir, owner);
-  const firstId = "run-stop-first";
-  const firstDir = runDirectory(base, firstId);
-  const admissionsDir = path.join(base, firstId, "admissions");
-  const sessionFile = path.join(firstDir, "child.jsonl");
-  fs.mkdirSync(firstDir, { recursive: true });
-  fs.mkdirSync(admissionsDir, { recursive: true });
-  fs.writeFileSync(sessionFile, "");
-  write(path.join(base, "attachment.json"), {
-    ...ownIdentity(),
-    generation: "gen-stop-preflight",
-    attached: true,
-  });
-  const fixtureFile = path.join(agentDir, "extensions", "fixture.mjs");
-  fs.writeFileSync(
-    fixtureFile,
-    `import * as fs from "node:fs";
+nodeTest(
+  "stop during independent native input preflight does not submit the continuation",
+  async (t) => {
+    const runner = startCompletionRunner(t, {
+      prefix: "stop-native-input",
+      provider: "stop-native-input-test",
+      prompt: "First delegated run",
+      extension: ({ piAiUrl, controlDir }) => `import * as fs from "node:fs";
 import { fauxAssistantMessage, fauxProvider } from ${JSON.stringify(piAiUrl)};
-const input = ${JSON.stringify(inputFile)};
-const unexpected = ${JSON.stringify(unexpectedFile)};
-const afterInput = ${JSON.stringify(afterInputFile)};
-const settled = ${JSON.stringify(settledFile)};
-const extraCall = ${JSON.stringify(extraCallFile)};
-const admissions = ${JSON.stringify(admissionsDir)};
-const firstAdmission = ${JSON.stringify(`${firstId}.json`)};
+const control = ${JSON.stringify(controlDir)};
 export default function (pi) {
-  const provider = fauxProvider({ provider: "stop-input-test", models: [{ id: "m1", reasoning: false }] });
-  let calls = 0;
-  provider.setResponses(Array.from({ length: 4 }, () => () => {
-    calls++;
-    if (calls > 1) fs.writeFileSync(extraCall, "");
-    return fauxAssistantMessage(calls === 1 ? "FIRST_OK" : "UNEXPECTED");
-  }));
+  const provider = fauxProvider({ provider: "stop-native-input-test", models: [{ id: "m1", reasoning: true }] });
+  provider.setResponses([
+    fauxAssistantMessage("FIRST_OK"),
+    () => {
+      fs.writeFileSync(control + "/extra-model-call", "");
+      return fauxAssistantMessage("UNEXPECTED");
+    },
+  ]);
   pi.registerProvider(provider.provider);
-  let nativeStarted = false;
   let releaseInput;
   const gate = new Promise((resolve) => { releaseInput = resolve; });
   let reachedAfterInput;
-  const afterInputReached = new Promise((resolve) => { reachedAfterInput = resolve; });
+  const afterInput = new Promise((resolve) => { reachedAfterInput = resolve; });
   let reachedSettled;
-  const settledReached = new Promise((resolve) => { reachedSettled = resolve; });
+  const settled = new Promise((resolve) => { reachedSettled = resolve; });
   let wakeBlocked = false;
-  pi.on("session_start", () => {
-    const watcher = fs.watch(admissions, (_event, name) => {
-      const file = String(name);
-      if (nativeStarted || !file.endsWith(".json") || file === firstAdmission) return;
-      nativeStarted = true;
-      pi.sendUserMessage("Blocked native wake");
-    });
-    pi.on("session_shutdown", async () => {
-      watcher.close();
-      if (!wakeBlocked) return;
-      releaseInput();
-      // Official Pi reaches the model prompt guard and settles the refused wake; Fitch Pi
-      // closes turn admission before session_shutdown, so the resumed input is the deepest path.
-      await (process.env.PI_COMPAT_HOST === "fork" ? afterInputReached : settledReached);
-    });
+  pi.on("thinking_level_select", ({ level }) => {
+    if (level === "low") pi.sendUserMessage("Blocked native wake");
   });
   pi.on("input", async (event) => {
     if (event.text === "Blocked continuation") {
-      fs.writeFileSync(unexpected, "");
-      await new Promise(() => {});
+      fs.writeFileSync(control + "/unexpected-submit", "");
       return;
     }
     if (event.text !== "Blocked native wake" || wakeBlocked) return;
     wakeBlocked = true;
-    fs.writeFileSync(input, "");
+    fs.writeFileSync(control + "/input", "");
     await gate;
-  });
-  pi.on("input", (event) => {
-    if (!wakeBlocked || event.text !== "Blocked native wake") return;
-    fs.writeFileSync(afterInput, "");
+    fs.writeFileSync(control + "/after-input", "");
     reachedAfterInput();
   });
   pi.on("agent_settled", () => {
     if (!wakeBlocked) return;
-    fs.writeFileSync(settled, "");
+    fs.writeFileSync(control + "/settled", "");
     reachedSettled();
+  });
+  pi.on("session_shutdown", async () => {
+    if (!wakeBlocked) return;
+    releaseInput();
+    // Fitch Pi closes turn admission before session_shutdown.
+    await (process.env.PI_COMPAT_HOST === "fork" ? afterInput : settled);
   });
 }
 `,
-  );
-  fs.writeFileSync(
-    path.join(agentDir, "settings.json"),
-    JSON.stringify({
-      extensions: [fixtureFile],
-      compaction: { enabled: false },
-      retry: { enabled: false },
-    }),
-  );
-  const launch = {
-    ...usageLaunch(sessionFile),
-    id: firstId,
-    rootId: firstId,
-    owner,
-    cwd,
-    agentDir,
-    sdk,
-    entry: fileURLToPath(new URL("../../src/index.ts", import.meta.url)),
-    trusted: true,
-    provider: "stop-input-test",
-    model: "m1",
-    prompt: "First delegated run",
-  };
-  write(path.join(firstDir, "launch.json"), launch);
-  enqueue(base, launch, { action: "run" });
-  const runtimeDir = fs.mkdtempSync(
-    path.join(process.platform === "android" ? os.tmpdir() : "/tmp", "pi-rd-"),
-  );
-  const child = spawn(process.execPath, [runnerPath, base, firstId, "tok-stop-input", firstId], {
-    cwd,
-    env: {
-      ...childEnvironment(launch),
-      PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
-      PI_INTERCOM_RUNTIME_DIR: runtimeDir,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await once(child, "exit").catch(() => undefined);
-    }
-    fs.rmSync(workDir, { recursive: true, force: true });
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
-    fs.rmSync(`${runtimeDir}-agents`, { recursive: true, force: true });
-  });
-  const waitForFile = (file: string, label: string, timeout = 15_000) =>
-    t.waitFor(
-      () => assert.equal(fs.existsSync(file), true, `${label} not written yet: ${stderr}`),
-      { timeout },
+    });
+    await runner.waitForFile(path.join(runner.firstDir, "result.json"), "first result.json");
+    assert.equal(runner.resultOf(runner.firstId).status, "completed", runner.stderr());
+    assert.equal(runner.outputOf(runner.firstId), "FIRST_OK");
+    // Updating effort during this admission lets a native hook start an independent prompt.
+    const second = successor(runner.base, runner.launch, "Blocked continuation", {
+      thinking: "low",
+    });
+    assert.ok(second);
+    const secondDir = runDirectory(runner.base, second.id);
+    enqueue(runner.base, second, { action: "run" });
+    await runner.waitForFile(
+      path.join(runner.controlDir, "input"),
+      "independent native input preflight",
     );
-  const resultOf = (id: string) =>
-    record(JSON.parse(fs.readFileSync(path.join(base, id, "result.json"), "utf8")));
-  const outputOf = (id: string) => fs.readFileSync(path.join(base, id, "output.txt"), "utf8");
-
-  await waitForFile(path.join(firstDir, "result.json"), "first result.json");
-  assert.equal(resultOf(firstId).status, "completed", `first run failed: ${stderr}`);
-  assert.equal(outputOf(firstId), "FIRST_OK");
-  const gitDone = () =>
-    fs.existsSync(gitDoneLog)
-      ? fs.readFileSync(gitDoneLog, "utf8").split("\n").filter(Boolean).length
-      : 0;
-  const gitBefore = gitDone();
-  fs.writeFileSync(holdGitFile, "");
-  const secondLaunch = successor(base, launch, "Blocked continuation");
-  assert.ok(secondLaunch);
-  const secondId = secondLaunch.id;
-  const secondDir = runDirectory(base, secondId);
-  enqueue(base, secondLaunch, { action: "run" });
-  await waitForFile(inputFile, "separate native prompt input preflight");
-  assert.equal(
-    fs.existsSync(path.join(admissionsDir, `${secondId}.json`)),
-    true,
-    "the continuation must have been admitted before the separate prompt blocked its join",
-  );
-  assert.equal(
-    fs.existsSync(unexpectedFile),
-    false,
-    "the continuation must remain parked on native turn waiting, not submit a prompt",
-  );
-  fs.writeFileSync(releaseGitFile, "");
-  await t.waitFor(
-    () =>
-      assert.ok(
-        gitDone() >= gitBefore + 2,
-        `deferred wake preflight did not join the parked continuation: ${stderr}`,
-      ),
-    { timeout: 10_000 },
-  );
-  assert.equal(fs.existsSync(unexpectedFile), false);
-  enqueue(base, secondLaunch, { action: "stop", actorToken: "tok-stop-input" });
-  await waitForFile(path.join(secondDir, "result.json"), "stopped result.json", 10_000);
-  assert.equal(resultOf(secondId).status, "stopped", `stop result failed: ${stderr}`);
-  await t.waitFor(
-    () =>
-      assert.ok(
-        child.exitCode !== null || child.signalCode !== null,
-        `runner did not exit after stop: ${stderr}`,
-      ),
-    { timeout: 10_000 },
-  );
-  assert.equal(
-    child.exitCode,
-    0,
-    `stop exited with ${String(child.exitCode)}/${String(child.signalCode)}: ${stderr}`,
-  );
-  await waitForFile(afterInputFile, "released native wake input hook");
-  if (process.env.PI_COMPAT_HOST !== "fork") {
-    await waitForFile(settledFile, "refused native wake settlement");
-  }
-  assert.equal(
-    fs.existsSync(extraCallFile),
-    false,
-    `no model request may start after stop: ${stderr}`,
-  );
-});
+    assert.ok(fs.existsSync(path.join(runner.firstDir, "admissions", `${second.id}.json`)));
+    enqueue(runner.base, second, { action: "stop", actorToken: runner.token });
+    await runner.waitForFile(path.join(secondDir, "result.json"), "stopped result.json");
+    assert.equal(runner.resultOf(second.id).status, "stopped", runner.stderr());
+    await t.waitFor(() => assert.equal(runner.child.exitCode, 0, runner.stderr()), {
+      timeout: 10_000,
+    });
+    await runner.waitForFile(path.join(runner.controlDir, "after-input"), "released native input");
+    if (process.env.PI_COMPAT_HOST !== "fork") {
+      await runner.waitForFile(
+        path.join(runner.controlDir, "settled"),
+        "refused native wake settlement",
+      );
+    }
+    assert.equal(fs.existsSync(path.join(runner.controlDir, "unexpected-submit")), false);
+    assert.equal(fs.existsSync(path.join(runner.controlDir, "extra-model-call")), false);
+  },
+);
 
 interface CompletionRunner {
   readonly workDir: string;
@@ -1714,10 +1256,6 @@ function startCompletionRunner(
       readonly firstDir: string;
       readonly token: string;
     }) => string;
-    readonly environment?: (paths: {
-      readonly workDir: string;
-      readonly controlDir: string;
-    }) => Record<string, string>;
   },
 ): CompletionRunner {
   const runnerPath = fileURLToPath(new URL("../../src/agent/runner.ts", import.meta.url));
@@ -1784,7 +1322,6 @@ function startCompletionRunner(
     env: {
       ...childEnvironment(launch),
       PI_INTERCOM_RUNTIME_DIR: runtimeDir,
-      ...options.environment?.({ workDir, controlDir }),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -1889,7 +1426,6 @@ nodeTest(
       provider: "deferred-reject-test",
       prompt: "First delegated run",
       extension: ({ piAiUrl, controlDir }) => {
-        const control = controlDir;
         const wake = path.join(controlDir, "wake");
         const settled = path.join(controlDir, "settled");
         const rejected = path.join(controlDir, "rejected");
@@ -1897,7 +1433,6 @@ nodeTest(
         const secondStarted = path.join(controlDir, "second-started");
         return `import * as fs from "node:fs";
 import { fauxAssistantMessage, fauxProvider } from ${JSON.stringify(piAiUrl)};
-const control = ${JSON.stringify(control)};
 const wake = ${JSON.stringify(wake)};
 const settled = ${JSON.stringify(settled)};
 const rejected = ${JSON.stringify(rejected)};
@@ -1917,13 +1452,16 @@ export default function (pi) {
   pi.registerProvider(provider.provider);
   let wakeQueued = false, queued = false;
   pi.on("session_start", () => {
-    const watcher = fs.watch(control, (_event, name) => {
-      if (String(name) !== "wake" || !fs.existsSync(wake)) return;
+    const check = () => {
+      if (!fs.existsSync(wake)) return;
+      fs.unwatchFile(wake, check);
       fs.rmSync(wake, { force: true });
       wakeQueued = true;
       pi.sendUserMessage("Native wake");
-    });
-    pi.on("session_shutdown", () => watcher.close());
+    };
+    fs.watchFile(wake, { interval: 25, persistent: false }, check);
+    check();
+    pi.on("session_shutdown", () => fs.unwatchFile(wake, check));
   });
   pi.on("before_agent_start", (event) => {
     if (event.messageType === "custom" && event.message?.customType === "second-deferred") {
@@ -2312,53 +1850,25 @@ export default function (pi) {
   );
 });
 
-nodeTest(
-  "stop-abandoned preflight cancels post-stop compaction without a model request",
-  async (t) => {
-    const large = "y".repeat(4000);
-    const runner = startCompletionRunner(t, {
-      prefix: "stop-compact",
-      provider: "stop-compact-test",
-      prompt: `First delegated run ${"x".repeat(4000)}`,
-      settings: {
-        retry: { enabled: false },
-        compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
-      },
-      environment: ({ workDir, controlDir }) => {
-        const fakeBin = path.join(workDir, "bin");
-        fs.mkdirSync(fakeBin, { recursive: true });
-        const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-        const holdGit = path.join(controlDir, "hold-git");
-        const releaseGit = path.join(controlDir, "release-git");
-        const gitBlocked = path.join(controlDir, "git-blocked");
-        fs.writeFileSync(
-          path.join(fakeBin, "git"),
-          [
-            "#!/bin/sh",
-            `if [ -e ${JSON.stringify(holdGit)} ] && [ ! -e ${JSON.stringify(releaseGit)} ]; then`,
-            `  : > ${JSON.stringify(gitBlocked)}`,
-            `  while [ -e ${JSON.stringify(holdGit)} ] && [ ! -e ${JSON.stringify(releaseGit)} ]; do sleep 0.01; done`,
-            "fi",
-            `exec ${JSON.stringify(realGit)} "$@"`,
-            "",
-          ].join("\n"),
-          { mode: 0o755 },
-        );
-        return { PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}` };
-      },
-      extension: ({ piAiUrl, controlDir, firstDir, token }) => {
-        const input = path.join(controlDir, "input");
-        const beforeStart = path.join(controlDir, "before-start");
-        const compactionCancelled = path.join(controlDir, "compaction-cancelled");
-        const extraCall = path.join(controlDir, "extra-model-call");
-        const stopping = path.join(firstDir, `stopping-${token}.json`);
-        return `import * as fs from "node:fs";
+nodeTest("Stop cancels native preflight compaction before any model request", async (t) => {
+  const large = "y".repeat(4000);
+  const runner = startCompletionRunner(t, {
+    prefix: "stop-compact",
+    provider: "stop-compact-test",
+    prompt: `First delegated run ${"x".repeat(4000)}`,
+    settings: {
+      retry: { enabled: false },
+      compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
+    },
+    extension: ({ piAiUrl, controlDir }) => {
+      const compactionReady = path.join(controlDir, "compaction-ready");
+      const compactionCancelled = path.join(controlDir, "compaction-cancelled");
+      const extraCall = path.join(controlDir, "extra-model-call");
+      return `import * as fs from "node:fs";
 import { fauxAssistantMessage, fauxProvider } from ${JSON.stringify(piAiUrl)};
-const input = ${JSON.stringify(input)};
-const beforeStart = ${JSON.stringify(beforeStart)};
+const compactionReady = ${JSON.stringify(compactionReady)};
 const compactionCancelled = ${JSON.stringify(compactionCancelled)};
 const extraCall = ${JSON.stringify(extraCall)};
-const stopping = ${JSON.stringify(stopping)};
 export default function (pi) {
   const provider = fauxProvider({
     provider: "stop-compact-test",
@@ -2373,26 +1883,10 @@ export default function (pi) {
       : fauxAssistantMessage("UNEXPECTED");
   }));
   pi.registerProvider(provider.provider);
-  let releaseInput;
-  const gate = new Promise((resolve) => { releaseInput = resolve; });
-  let blocked = false;
-  let released = false;
-  const watcher = setInterval(() => {
-    if (released || !fs.existsSync(stopping)) return;
-    released = true;
-    clearInterval(watcher);
-    releaseInput();
-  }, 5);
-  pi.on("session_shutdown", () => clearInterval(watcher));
-  pi.on("input", async (event) => {
-    if (event.text !== "Blocked continuation" || blocked) return;
-    blocked = true;
-    fs.writeFileSync(input, "");
-    await gate;
-  });
-  pi.on("before_agent_start", (event) => {
-    if (event.messageType === "user" && String(event.prompt ?? "").includes("Blocked continuation")) {
-      fs.writeFileSync(beforeStart, "");
+  pi.on("session_before_compact", async ({ signal }) => {
+    fs.writeFileSync(compactionReady, "");
+    if (!signal.aborted) {
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
     }
   });
   pi.on("session_compact_failed", (event) => {
@@ -2400,66 +1894,56 @@ export default function (pi) {
   });
 }
 `;
-      },
-    });
-    await runner.waitForFile(path.join(runner.firstDir, "result.json"), "first result.json");
-    const second = successor(runner.base, runner.launch, "Blocked continuation");
-    assert.ok(second);
-    const secondDir = runDirectory(runner.base, second.id);
-    enqueue(runner.base, second, { action: "run" });
-    await runner.waitForFile(path.join(runner.controlDir, "input"), "blocked input preflight");
-    fs.writeFileSync(path.join(runner.controlDir, "hold-git"), "");
-    enqueue(runner.base, second, { action: "stop", actorToken: runner.token });
-    await runner.waitForFile(path.join(runner.controlDir, "git-blocked"), "held terminal git work");
-    await runner.waitForFile(
-      path.join(runner.controlDir, "before-start"),
-      "released late input preflight",
-    );
-    assert.equal(
-      fs.existsSync(path.join(runner.controlDir, "extra-model-call")),
-      false,
-      `post-stop compaction must not call the model: ${runner.stderr()}`,
-    );
-    fs.writeFileSync(path.join(runner.controlDir, "release-git"), "");
-    await runner.waitForFile(path.join(secondDir, "result.json"), "stopped result.json", 10_000);
-    assert.equal(
-      runner.resultOf(second.id).status,
-      "stopped",
-      `stop result failed: ${runner.stderr()}`,
-    );
-    await t.waitFor(
-      () =>
-        assert.ok(
-          runner.child.exitCode !== null || runner.child.signalCode !== null,
-          `runner did not exit after stop: ${runner.stderr()}`,
-        ),
-      { timeout: 10_000 },
-    );
-    assert.equal(
-      runner.child.exitCode,
-      0,
-      `stop exited with ${String(runner.child.exitCode)}/${String(runner.child.signalCode)}: ${runner.stderr()}`,
-    );
-    const cancelled = record(
-      JSON.parse(fs.readFileSync(path.join(runner.controlDir, "compaction-cancelled"), "utf8")),
-    );
-    assert.equal(cancelled.reason, "threshold");
-    assert.equal(cancelled.aborted, true);
-    assert.equal(
-      fs.existsSync(path.join(runner.controlDir, "extra-model-call")),
-      false,
-      `post-stop compaction must not call the model: ${runner.stderr()}`,
-    );
-    assert.doesNotMatch(
-      fs.readFileSync(path.join(runner.firstDir, "child.jsonl"), "utf8"),
-      /"type":"compaction"/u,
-      "cancelled compaction must not append a compaction entry",
-    );
-    const shutdown = record(
-      JSON.parse(
-        fs.readFileSync(path.join(runner.firstDir, `shutdown-${runner.token}.json`), "utf8"),
+    },
+  });
+  await runner.waitForFile(path.join(runner.firstDir, "result.json"), "first result.json");
+  const second = successor(runner.base, runner.launch, "Blocked continuation");
+  assert.ok(second);
+  const secondDir = runDirectory(runner.base, second.id);
+  enqueue(runner.base, second, { action: "run" });
+  await runner.waitForFile(
+    path.join(runner.controlDir, "compaction-ready"),
+    "native preflight compaction",
+  );
+  enqueue(runner.base, second, { action: "stop", actorToken: runner.token });
+  await runner.waitForFile(path.join(secondDir, "result.json"), "stopped result.json", 10_000);
+  assert.equal(
+    runner.resultOf(second.id).status,
+    "stopped",
+    `stop result failed: ${runner.stderr()}`,
+  );
+  await t.waitFor(
+    () =>
+      assert.ok(
+        runner.child.exitCode !== null || runner.child.signalCode !== null,
+        `runner did not exit after stop: ${runner.stderr()}`,
       ),
-    );
-    assert.deepEqual(shutdown.errors, [], `stop shutdown recorded errors: ${runner.stderr()}`);
-  },
-);
+    { timeout: 10_000 },
+  );
+  assert.equal(
+    runner.child.exitCode,
+    0,
+    `stop exited with ${String(runner.child.exitCode)}/${String(runner.child.signalCode)}: ${runner.stderr()}`,
+  );
+  const cancelled = record(
+    JSON.parse(fs.readFileSync(path.join(runner.controlDir, "compaction-cancelled"), "utf8")),
+  );
+  assert.equal(cancelled.reason, "threshold");
+  assert.equal(cancelled.aborted, true);
+  assert.equal(
+    fs.existsSync(path.join(runner.controlDir, "extra-model-call")),
+    false,
+    `cancelled compaction must not call the model: ${runner.stderr()}`,
+  );
+  assert.doesNotMatch(
+    fs.readFileSync(path.join(runner.firstDir, "child.jsonl"), "utf8"),
+    /"type":"compaction"/u,
+    "cancelled compaction must not append a compaction entry",
+  );
+  const shutdown = record(
+    JSON.parse(
+      fs.readFileSync(path.join(runner.firstDir, `shutdown-${runner.token}.json`), "utf8"),
+    ),
+  );
+  assert.deepEqual(shutdown.errors, [], `stop shutdown recorded errors: ${runner.stderr()}`);
+});

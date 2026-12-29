@@ -239,40 +239,6 @@ function completionCompactSummary(
   return { title, ...(body === undefined ? {} : { body }) };
 }
 
-function firstFindingReason(escalation: Readonly<Record<string, unknown>>): string | undefined {
-  const first: unknown = Array.isArray(escalation.findings) ? escalation.findings[0] : undefined;
-  if (!isRecord(first)) {
-    return undefined;
-  }
-  const file = normalizeLine(first.file);
-  const why = normalizeLine(first.why);
-  return file !== undefined && why !== undefined ? `${file}: ${why}` : undefined;
-}
-
-function pauseNumberLabel(value: unknown): string {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? ` #${value}` : "";
-}
-
-function escalationCompactSummary(
-  message: Parameters<MessageRenderer>[0],
-  theme: Theme,
-): CompactCardSummary | undefined {
-  const { details } = message;
-  const escalation = recordAt(details, "escalation");
-  if (!isRecord(details) || escalation === undefined) {
-    return undefined;
-  }
-  const actor =
-    normalizeLine(details.name) ?? shortRunId(details.id) ?? shortRunId(escalation.runId);
-  const reason = firstFindingReason(escalation) ?? normalizeLine(escalation.summary);
-  if (actor === undefined || reason === undefined) {
-    return undefined;
-  }
-  const heading = `Overseer pause${pauseNumberLabel(escalation.pauseNumber)}`;
-  const title = `${theme.fg("warning", theme.bold(heading))} ${theme.fg("dim", "·")} ${theme.fg("customMessageLabel", theme.bold(actor))}`;
-  return { title, body: theme.fg("customMessageText", reason) };
-}
-
 function watchdogCompactSummary(
   { details }: Parameters<MessageRenderer>[0],
   theme: Theme,
@@ -304,8 +270,6 @@ function compactCardSummary(
       return intercomCompactSummary(message, theme);
     case "agent-completion":
       return completionCompactSummary(message, theme);
-    case "agent-escalation":
-      return escalationCompactSummary(message, theme);
     case "agent-watchdog":
       return watchdogCompactSummary(message, theme);
     default:

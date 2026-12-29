@@ -1,5 +1,5 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
-import type { Escalation, Launch, Waiting } from "./contracts.ts";
+import type { Launch, Waiting } from "./contracts.ts";
 import { plainText } from "./journal-tail.ts";
 import { Container, ScrollView, Text, truncateToWidth, visibleWidth } from "./observe-layout.ts";
 import {
@@ -8,11 +8,9 @@ import {
   effectiveThinking,
   formatCompactDuration,
   formatCost,
-  type JudgeCheckpointSummary,
   type ObserverTheme,
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
-import { pauseLabel } from "./run-state.ts";
 
 export interface DetailsDrawerOptions {
   readonly theme: ObserverTheme;
@@ -96,21 +94,6 @@ function formatTelemetryLine(snapshot: RunDetailsSnapshot): string | undefined {
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
-function changedFilesPreview(files: readonly string[]): string {
-  const limit = 12;
-  const head = files.slice(0, limit).join(", ");
-  return files.length > limit ? `${head} (+${files.length - limit} more)` : head;
-}
-
-function hasOverseerDetails(snapshot: RunDetailsSnapshot): boolean {
-  return (
-    snapshot.escalation !== undefined ||
-    (snapshot.judgeUnavailable !== undefined && snapshot.judgeUnavailable.length > 0) ||
-    (snapshot.judgeCheckpoints !== undefined && snapshot.judgeCheckpoints.length > 0) ||
-    (snapshot.overseerNotes !== undefined && snapshot.overseerNotes.length > 0)
-  );
-}
-
 function hasWaitingOrError(snapshot: RunDetailsSnapshot): boolean {
   const errorText = snapshot.result?.error ?? snapshot.row.error;
   return (
@@ -118,12 +101,6 @@ function hasWaitingOrError(snapshot: RunDetailsSnapshot): boolean {
     (errorText !== undefined && errorText.length > 0) ||
     (snapshot.wakeFailure !== undefined && snapshot.wakeFailure.length > 0)
   );
-}
-
-function formatCheckpointLine(checkpoint: JudgeCheckpointSummary): string {
-  const when = isoUtc(checkpoint.at);
-  const timeSuffix = when !== undefined ? ` · ${when}` : "";
-  return `- ${checkpoint.kind} [${checkpoint.verdict}] ${checkpoint.id}${timeSuffix}: ${plainText(checkpoint.summary, 256)}`;
 }
 
 class KeyValueLine {
@@ -183,9 +160,6 @@ export class DetailsDrawer extends ScrollView {
     this.addContextNotice(snapshot.launch);
     this.addIdentitySection(snapshot);
     this.addModelSection(snapshot, now);
-    if (hasOverseerDetails(snapshot)) {
-      this.addOverseerSection(snapshot);
-    }
     if (hasWaitingOrError(snapshot)) {
       this.addWaitingAndErrorSection(snapshot);
     }
@@ -270,49 +244,6 @@ export class DetailsDrawer extends ScrollView {
     const telemetry = formatTelemetryLine(snapshot);
     if (telemetry !== undefined) {
       this.addKeyValue("Telemetry", telemetry);
-    }
-  }
-
-  private addEscalationDetails(escalation: Escalation): void {
-    const header = `Paused: ${pauseLabel(escalation)} · checkpoint ${escalation.id}`;
-    this.addLine(this.theme.bold(this.theme.fg("warning", header)));
-    this.addKeyValue("Summary", plainText(escalation.summary, 1024), "warning");
-    if (escalation.changedFiles.length > 0) {
-      this.addKeyValue(
-        `Changed files (${escalation.changedFiles.length})`,
-        changedFilesPreview(escalation.changedFiles),
-      );
-    }
-    const findings = escalation.findings;
-    if (findings !== undefined && findings.length > 0) {
-      this.addLine(this.theme.fg("warning", "Findings:"));
-      for (const finding of findings) {
-        this.addLine(`- [${finding.kind}] ${finding.file}: ${plainText(finding.why, 512)}`);
-      }
-    }
-  }
-
-  private addOverseerSection(snapshot: RunDetailsSnapshot): void {
-    this.addHeading("Overseer");
-    if (snapshot.escalation !== undefined) {
-      this.addEscalationDetails(snapshot.escalation);
-    }
-    if (snapshot.judgeUnavailable !== undefined && snapshot.judgeUnavailable.length > 0) {
-      this.addKeyValue("Judge unavailable", plainText(snapshot.judgeUnavailable, 512), "warning");
-    }
-    if (snapshot.judgeCheckpoints !== undefined && snapshot.judgeCheckpoints.length > 0) {
-      this.addLine(
-        this.theme.fg("muted", `Judge checkpoints (${snapshot.judgeCheckpoints.length}):`),
-      );
-      for (const checkpoint of snapshot.judgeCheckpoints) {
-        this.addLine(formatCheckpointLine(checkpoint));
-      }
-    }
-    if (snapshot.overseerNotes !== undefined && snapshot.overseerNotes.length > 0) {
-      this.addLine(this.theme.fg("muted", `Overseer notes (${snapshot.overseerNotes.length}):`));
-      for (const note of snapshot.overseerNotes) {
-        this.addLine(`- ${plainText(note, 512)}`);
-      }
     }
   }
 

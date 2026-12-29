@@ -16,7 +16,6 @@ import {
   type Command,
   type Launch,
   type Result,
-  type OverseerLaunch,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { availableSDKRoot, runtimeEntry, tryAvailableSDKRoot } from "./host.ts";
@@ -247,8 +246,6 @@ export function launchAt(base: string, id: string, owner: string): Launch {
 }
 
 export interface SuccessorOptions {
-  /** Overrides inherited overseer config on the successor (`null` clears it). */
-  readonly overseer?: OverseerLaunch | null | undefined;
   /** Overrides inherited working directory on the successor. */
   readonly cwd?: string | undefined;
   /** Overrides inherited project trust on the successor when `cwd` changes. */
@@ -264,23 +261,6 @@ export interface SuccessorOptions {
   readonly persistent?: boolean | undefined;
 }
 
-function resolveSuccessorReadOnly(
-  inherited: boolean | undefined,
-  override: boolean | undefined,
-): true | undefined {
-  if (override === undefined) {
-    return inherited === true ? true : undefined;
-  }
-  return override ? true : undefined;
-}
-
-function resolveSuccessorOverseer(
-  inherited: OverseerLaunch | undefined,
-  override: OverseerLaunch | null | undefined,
-): OverseerLaunch | undefined {
-  return override === undefined ? inherited : (override ?? undefined);
-}
-
 function buildSuccessorLaunch(input: {
   readonly launch: Launch;
   readonly id: string;
@@ -289,32 +269,35 @@ function buildSuccessorLaunch(input: {
 }): Launch {
   const { launch, id, prompt } = input;
   const opts = input.options ?? {};
-  const { overseer: inheritedOverseer, readOnly: inheritedReadOnly, ...rest } = launch;
-  const overseer = resolveSuccessorOverseer(inheritedOverseer, opts.overseer);
-  const readOnly = resolveSuccessorReadOnly(inheritedReadOnly, opts.readOnly);
-  const next: Launch = {
-    ...rest,
+  const persistent = opts.persistent ?? launch.persistent;
+  // Historical launches are open for reading, but new ones only carry known fields.
+  return {
+    version: launch.version,
     id,
-    entry: runtimeEntry(),
-    sdk: availableSDKRoot(launch.sdk),
+    rootId: launch.rootId,
     predecessor: launch.id,
-    prompt,
+    owner: launch.owner,
     cwd: opts.cwd ?? launch.cwd,
     explicitCwd: opts.cwd !== undefined,
-    trusted: opts.trusted ?? launch.trusted,
+    agentDir: launch.agentDir,
+    sdk: availableSDKRoot(launch.sdk),
+    entry: runtimeEntry(),
+    sessionFile: launch.sessionFile,
+    sessionId: launch.sessionId,
+    prompt,
+    context: launch.context,
+    ...(launch.forkParentEntryId === undefined
+      ? {}
+      : { forkParentEntryId: launch.forkParentEntryId }),
     provider: opts.provider ?? launch.provider,
     model: opts.model ?? launch.model,
     thinking: opts.thinking ?? launch.thinking,
-    ...(opts.persistent !== undefined ? { persistent: opts.persistent } : {}),
+    ...(persistent === undefined ? {} : { persistent }),
+    trusted: opts.trusted ?? launch.trusted,
+    ...(launch.name === undefined ? {} : { name: launch.name }),
+    ...((opts.readOnly ?? launch.readOnly) === true ? { readOnly: true } : {}),
     createdAt: Date.now(),
   };
-  if (readOnly === true) {
-    next.readOnly = true;
-  }
-  if (overseer !== undefined) {
-    next.overseer = overseer;
-  }
-  return next;
 }
 
 export function successor(
@@ -469,9 +452,8 @@ function fact<T>(
   return value;
 }
 
-// Only for inventory: the process and telemetry readers accept Launch, but need no prompt,
-// standing rules, owner transcript, reviewer configuration or unknown extension fields.
-function inventoryLaunch(launch: Launch): Launch {
+/** Inventory readers need no prompt or unknown extension fields. */
+export function inventoryLaunch(launch: Launch): Launch {
   return {
     version: launch.version,
     id: launch.id,
@@ -498,12 +480,6 @@ function inventoryLaunch(launch: Launch): Launch {
     ...(launch.readOnly === true ? { readOnly: true } : {}),
     ...(launch.persistent === true ? { persistent: true } : {}),
   };
-}
-
-/** Retains Overseer config while dropping multi-megabyte prompt and owner transcripts. */
-export function notificationLaunch(launch: Launch): Launch {
-  const compact = inventoryLaunch(launch);
-  return launch.overseer === undefined ? compact : { ...compact, overseer: launch.overseer };
 }
 
 function inventoryResult(result: Result | undefined): Result | undefined {

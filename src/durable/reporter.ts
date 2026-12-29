@@ -73,7 +73,6 @@ export type ReporterState =
       submissionId: number;
       stopping?: true;
       abortedYield?: true;
-      resumeCorrection?: number;
       usageStart?: UsageTotals | undefined;
     }
   | {
@@ -133,18 +132,14 @@ export function settledCheckpoint(
   options: {
     stopping?: boolean;
     abortedYield?: boolean;
-    resumeCorrection?: number;
     usageStart?: UsageTotals | undefined;
   } = {},
-): ReporterCheckpoint & { phase: "settled"; resumeCorrection?: number } {
-  const checkpoint: ReporterCheckpoint & { phase: "settled"; resumeCorrection?: number } = {
+): ReporterCheckpoint & { phase: "settled" } {
+  const checkpoint: ReporterCheckpoint & { phase: "settled" } = {
     phase: "settled",
     submissionId,
     ...(options.stopping === true ? { stopping: true } : {}),
     ...(options.abortedYield === true ? { abortedYield: true } : {}),
-    ...(options.resumeCorrection === undefined
-      ? {}
-      : { resumeCorrection: options.resumeCorrection }),
   };
   if (options.usageStart !== undefined) {
     checkpoint.usageStart = options.usageStart;
@@ -157,7 +152,6 @@ export function settledNext(
   options: {
     stopping?: boolean;
     abortedYield?: boolean;
-    resumeCorrection?: number;
     usageStart?: UsageTotals | undefined;
   } = {},
 ): Next<ReporterState> {
@@ -280,13 +274,9 @@ async function inheritedSecondary(
   const queued = new Set((await tx.doc(p.InboxDoc, conversationId)).items.map((item) => item.id));
   const secondary: Secondary[] = [];
   const remaining: Secondary[] = [];
-  let movedCorrection = false;
   for (const entry of predecessor.secondary ?? []) {
     if (queued.has(entry.submissionId)) {
       secondary.push({ ...entry, inherited: true });
-      if (predecessor.corrections?.includes(entry.submissionId) === true) {
-        movedCorrection = true;
-      }
     } else {
       remaining.push(entry);
     }
@@ -295,11 +285,6 @@ async function inheritedSecondary(
     predecessor.secondary = remaining;
   } else {
     delete predecessor.secondary;
-  }
-  if (movedCorrection || predecessor.pendingCorrection !== undefined) {
-    // The rejected draft's correction no longer belongs to this reporter. Never
-    // publish the draft itself as the superseded run's settled answer.
-    predecessor.yieldAborted = true;
   }
   return secondary.length === 0 ? undefined : secondary;
 }

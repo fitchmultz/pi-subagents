@@ -10,7 +10,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { test as nodeTest, type TestContext } from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   DefaultResourceLoader,
   SessionManager,
@@ -26,7 +25,6 @@ import { packageRoot } from "../../src/agent/host.ts";
 import { ObservationChannel } from "../../src/agent/observe-client.ts";
 import { initTheme } from "../../src/agent/observe-layout.ts";
 import { Observer } from "../../src/agent/observe.ts";
-import { readJudgeCheckpoints, recordJudgeCheckpoint } from "../../src/agent/overseer-evidence.ts";
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { hasQueuedRun } from "../../src/agent/run-state.ts";
@@ -236,99 +234,6 @@ nodeTest(
       }),
       {},
     );
-  },
-);
-
-nodeTest(
-  "dynamic session_start toolHost suppresses Overseer execution without overwriting branch enabled state",
-  async (t) => {
-    const agentDir = getPiAgentDir();
-    const eventAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-event-agent-"));
-    t.after(() => fs.rmSync(eventAgentDir, { recursive: true, force: true }));
-    const manager = SessionManager.inMemory(process.cwd());
-    manager.appendCustomEntry("subagents-overseer", {
-      version: 1,
-      enabled: true,
-      model: "inherit",
-      judge: "auto",
-      reviewer: "auto",
-    });
-    const native = await createNativeSessionFixture({
-      cwd: process.cwd(),
-      agentDir,
-      sessionManager: manager,
-      configure: agents,
-    });
-    t.after(() => native.dispose());
-    const { session, faux } = native;
-    const model = faux.getModel();
-    await session.prompt(`/overseer-judge ${model.provider}/${model.id}`);
-    manager.appendMessage({
-      role: "user",
-      content: "Wait for review before merging.",
-      timestamp: 1,
-    });
-    const review = () =>
-      session.extensionRunner.emitToolCall({
-        type: "tool_call",
-        toolCallId: randomUUID(),
-        toolName: "bash",
-        input: { command: "gh pr merge 42" },
-      });
-    const ok = () => fauxAssistantMessage('{"action":"ok","findings":[]}');
-    faux.setResponses([ok, ok]);
-    const streamCalls = t.mock.method(native.context.modelRegistry, "streamSimple");
-    await review();
-    assert.equal(streamCalls.mock.callCount(), 1);
-    const statusCalls: Array<[string, string | undefined]> = [];
-    t.mock.method(native.context.ui, "setStatus", (key: string, text: string | undefined) => {
-      statusCalls.push([key, text]);
-    });
-    const startEvent: SessionStartEvent = Object.assign(
-      { type: "session_start" as const, reason: "startup" as const },
-      { toolHost: true, agentDir: eventAgentDir },
-    );
-    await session.extensionRunner.emit(startEvent);
-
-    const delegate = session.agent.state.tools.find((item) => item.name === "delegate");
-    assert.ok(delegate !== undefined);
-    await assert.rejects(
-      delegate.execute(randomUUID(), { prompt: "do not spawn" }),
-      /tool-host mode/i,
-    );
-    await review();
-    const notices = t.mock.method(native.context.ui, "notify");
-    await session.prompt("/overseer status");
-    assert.match(notices.mock.calls.at(-1)?.arguments[0] ?? "", /Overseer mode: on/);
-    const latestOverseerEntry = manager
-      .getBranch()
-      .findLast((entry) => entry.type === "custom" && entry.customType === "subagents-overseer");
-    assert.ok(latestOverseerEntry?.type === "custom");
-    assert.equal(
-      record(latestOverseerEntry.data).enabled,
-      true,
-      "toolHost must never persist enabled: false to branch entries",
-    );
-    assert.equal(streamCalls.mock.callCount(), 1, "tool host must not run another review");
-    assert.ok(statusCalls.every(([key, text]) => key !== "overseer" || text === undefined));
-
-    // Re-enable execution in a new profile without changing the branch's reviewer.
-    const settings = {
-      ...session.settingsManager.getSettings(),
-      subagents: { overseer: { shadowJudge: `${model.provider}/${model.id}` } },
-    };
-    session.settingsManager.applyOverrides(settings);
-    await session.extensionRunner.emit(Object.assign({}, startEvent, { toolHost: false }));
-    faux.setResponses([ok, ok]);
-    await review();
-    const profile: unknown = Reflect.get(native.context, "agentDir");
-    const shadow = path.join(
-      typeof profile === "string" ? profile : eventAgentDir,
-      "overseer-shadow",
-      "comparisons.jsonl",
-    );
-    await t.waitFor(() => assert.match(fs.readFileSync(shadow, "utf8"), /parent-shell/));
-    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   },
 );
 
@@ -592,7 +497,6 @@ nodeTest(
       base,
       owner: launch.owner,
       shutdown: new AbortController().signal,
-      activeOverseer: () => null,
       scanCompletions: () => undefined,
       report: () => undefined,
     };
@@ -851,27 +755,5 @@ nodeTest(
       );
       assert.equal(channel.current?.activity, "token-two");
     });
-  },
-);
-
-nodeTest(
-  "recordJudgeCheckpoint caps persisted judge-checkpoints.json at 200 most recent entries",
-  (t) => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-judge-cap-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const runId = "run-cap";
-    fs.mkdirSync(runDirectory(base, runId), { recursive: true });
-    for (let i = 0; i < 215; i++) {
-      recordJudgeCheckpoint(base, runId, {
-        at: i,
-        judge: "sentinel",
-        outcome: "unavailable",
-        error: `err-${i}`,
-      });
-    }
-    const saved = readJudgeCheckpoints(base, runId);
-    assert.equal(saved.length, 200);
-    assert.equal(saved[0]?.at, 15);
-    assert.equal(saved[199]?.at, 214);
   },
 );

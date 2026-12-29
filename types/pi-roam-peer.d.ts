@@ -449,15 +449,12 @@ declare module "@earendil-works/pi-roam/v1/worker" {
   export const configure: Worker["configure"];
   export const section: Worker["section"];
   export const hook: Worker["hook"];
-  export const hookTask: Worker["hookTask"];
   export const LiveDoc: Worker["LiveDoc"];
   export const InboxDoc: Worker["InboxDoc"];
   export const AgentDoc: Worker["AgentDoc"];
   export const UsageDoc: Worker["UsageDoc"];
   export const AssistantEntry: Worker["AssistantEntry"];
-  export const ToolResultEntry: Worker["ToolResultEntry"];
   export const ToolTask: Worker["ToolTask"];
-  export const GenerationTask: Worker["GenerationTask"];
   export const SubmissionSettled: Worker["SubmissionSettled"];
 }
 

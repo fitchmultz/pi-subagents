@@ -18,7 +18,7 @@ import { Parking } from "../../src/agent/parking.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { readRunState } from "../../src/agent/run-state.ts";
-import { enqueue, write } from "../../src/agent/storage.ts";
+import { enqueue, runDirectory, savedLaunch, successor, write } from "../../src/agent/storage.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { record, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -92,11 +92,48 @@ function ownerCtx(base: string, owner: string, currentCwd: string) {
     owner,
     shutdown: new AbortController().signal,
     executionCwd: () => currentCwd,
-    activeOverseer: () => null,
     scanCompletions: () => undefined,
     report: () => undefined,
   };
 }
+
+nodeTest("a successor preserves known launch fields without copying retired metadata", () => {
+  using fixture = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "successor-launch-"));
+  const base = fixture.path;
+  const launch: Launch = {
+    ...buildLaunch({
+      id: "run-old",
+      owner: "owner",
+      cwd: base,
+      agentDir: base,
+      sessionFile: path.join(base, "child.jsonl"),
+    }),
+    sdk: packageRoot(),
+    context: "fork",
+    forkParentEntryId: null,
+    name: "Historical child",
+    persistent: false,
+  };
+  const retired = {
+    overseer: { enabled: true },
+    ownerContext: "Old owner context",
+    standingRules: "Old standing rules",
+  };
+  write(path.join(runDirectory(base, launch.id), "launch.json"), { ...launch, ...retired });
+  const next = successor(base, savedLaunch(base, launch.id, launch.owner), "Follow up");
+  assert.ok(next);
+  const saved = record(
+    JSON.parse(fs.readFileSync(path.join(runDirectory(base, next.id), "launch.json"), "utf8")),
+  );
+  for (const key of Object.keys(retired)) {
+    assert.equal(Object.hasOwn(saved, key), false, `${key} must not be copied`);
+  }
+  assert.equal(saved.name, "Historical child");
+  assert.equal(saved.forkParentEntryId, null);
+  assert.equal(saved.persistent, false);
+  assert.equal(saved.predecessor, launch.id);
+  assert.equal(saved.prompt, "Follow up");
+});
 
 nodeTest(
   "executeOwnerRuns validates cwd across actions, settled deletion, live guidance, and unadmitted retries before creating successors",
@@ -218,7 +255,7 @@ nodeTest(
             prompt: "Steer with cwd",
             cwd,
           }),
-        /Cannot change cwd while steering a live or paused child run/,
+        /Cannot change cwd while steering a live child run/,
       );
     }
 
@@ -320,7 +357,7 @@ nodeTest(
           prompt: "Steer with changed model",
           model: "google/gemini-4-neon",
         }),
-      /Cannot change model while steering a live or paused child run/,
+      /Cannot change model while steering a live child run/,
     );
     await assert.rejects(
       () =>
@@ -330,7 +367,7 @@ nodeTest(
           prompt: "Steer with model suffix",
           model: "anthropic/claude-sonnet-4-5:high",
         }),
-      /Cannot change model while steering a live or paused child run/,
+      /Cannot change model while steering a live child run/,
     );
     await assert.rejects(
       () =>
@@ -340,7 +377,7 @@ nodeTest(
           prompt: "Steer with changed readOnly",
           readOnly: true,
         }),
-      /Cannot change readOnly while steering a live or paused child run/,
+      /Cannot change readOnly while steering a live child run/,
     );
     await assert.rejects(
       () =>
@@ -350,7 +387,7 @@ nodeTest(
           prompt: "Steer with changed thinking",
           thinking: "high",
         }),
-      /Cannot change thinking while steering a live or paused child run/,
+      /Cannot change thinking while steering a live child run/,
     );
     await assert.rejects(
       executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
@@ -520,10 +557,6 @@ export default function fixture(pi) {
     );
     const ctx = ownerCtx(base, owner, root);
     const request = { action: "continue", id: next.id } as const;
-    await assert.rejects(
-      executeOwnerRuns(ctx, { ...request, checkpointId: "closed", prompt: "An unrelated prompt." }),
-      /Omit checkpointId and prompt to retry native admission with the saved prompt/u,
-    );
     const receipt = await executeOwnerRuns(ctx, request);
     assert.equal(record(receipt.details).receipt, "continuation");
     const log = path.join(dir, "runner.log");

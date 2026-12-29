@@ -159,7 +159,7 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       name: roamTools.agentRuns,
       args: { kind: "object", value: { action: "continue", runId: 1, prompt: "next" } },
       status: "done",
-      subject: { action: "continue", label: "Editor", decision: "continued", status: "pending" },
+      subject: { action: "continue", label: "Editor", status: "pending" },
     };
     const continuedLabel = assertRecord(
       callMethod(cards, "words", continuedCall),

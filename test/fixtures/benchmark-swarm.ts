@@ -26,8 +26,6 @@ const startup = performance.now() - start;
 assert.equal(typeof extension.default, "function");
 const { write, writeActorRecord, enqueue, savedLaunch } =
   await import("../../src/agent/storage.ts");
-const { writeLiveOverseerContext, readLiveOverseerContext } =
-  await import("../../src/agent/overseer.ts");
 const { executeOwnerRuns } = await import("../../src/agent/run-controls.ts");
 const { trackedRequestPaths } = await import("../../src/pi-intercom/session-targets.ts");
 const { sessionListFrames } = await import("../../src/pi-intercom/broker/framing.ts");
@@ -40,8 +38,7 @@ const launches = Array.from({ length: 50 }, () => {
     ...usageLaunch(join(base, id, "session.jsonl")),
     id,
     rootId: id,
-    ownerContext: "context ".repeat(500),
-    standingRules: "rule ".repeat(800),
+    prompt: "assignment details ".repeat(400),
   };
 });
 function hasSync(value: object | null): value is Pick<fs.promises.FileHandle, "sync"> {
@@ -57,7 +54,6 @@ const begin = performance.now();
 const results = await Promise.allSettled(
   launches.map(async (launch) => {
     const dir = join(base, launch.id);
-    writeLiveOverseerContext(base, launch);
     write(join(dir, "launch.json"), launch, true);
     enqueue(base, launch, { action: "run" });
     const identity = { pid: process.pid, identity: "unverified", token: launch.id };
@@ -72,7 +68,6 @@ blocking.mock.restore();
 asynchronous.mock.restore();
 syncBuiltinESMExports();
 assert.ok(results.every((result) => result.status === "fulfilled"));
-assert.equal(readLiveOverseerContext(base)?.ownerContext, launches[0]?.ownerContext);
 for (const launch of launches) {
   assert.deepEqual(savedLaunch(base, launch.id, launch.owner), launch);
   for (const file of [
@@ -87,7 +82,6 @@ const context = {
   base,
   owner: "parent",
   shutdown: new AbortController().signal,
-  activeOverseer: () => null,
   scanCompletions: () => undefined,
   report: () => undefined,
 };

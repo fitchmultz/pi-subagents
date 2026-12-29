@@ -11,7 +11,6 @@ import {
   type ActorIdentity,
   type OwnedProcess,
 } from "./process.ts";
-import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { launchAt, list } from "./storage.ts";
 
 export function stopRun(
@@ -20,10 +19,6 @@ export function stopRun(
   report: (message: string) => void,
 ): ReturnType<typeof requestStop> {
   const stop = requestStop(base, launch);
-  // Only the live actor releases its pause on stop, after suppressing further model work.
-  if (stop.command === undefined) {
-    resolveActiveEscalation(base, launch, "stopped");
-  }
   if (stop.targets.length > 0) {
     const escalation = setTimeout(() => {
       for (const target of stop.targets) {

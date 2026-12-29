@@ -39,8 +39,7 @@ const help = {
   name: "Short task label shared with siblings, e.g. review-parser.",
   forkEntryId:
     'Only with context: "fork". Copy through this session entry ID (default: current tip). Files stay as-is; use cwd for a separate worktree.',
-  prompt: "Continue: omit only to approve a checkpoint.",
-  checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
+  prompt: "Continue: prompt to steer a live child or resume a settled one.",
   cwd: "Resume directory.",
   resumeModel: "Exact provider/model ID, optionally followed by :thinking.",
   editing: "False restores editing tools; true restricts them, not shell writes.",
@@ -79,7 +78,6 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     id: opt(stringId("Run ID as a string, instead of runId.")),
     ids: opt(arr(stringId("Handled only: run IDs as strings, instead of id or runId."))),
     prompt: opt(text(help.prompt)),
-    checkpointId: opt(id(help.checkpointId)),
     offset: opt(
       int({ minimum: 0, description: "List/unhandled rows or inspect UTF-8 bytes (default 0)." }),
     ),
@@ -142,7 +140,6 @@ export type Engine = {
 };
 export type ClosedSignal = {
   readonly closed: {
-    readonly reporterClosed: boolean;
     readonly reason: string;
     readonly runId: number;
     readonly conversationId: number;
@@ -175,9 +172,6 @@ export function subject(action: string, details: unknown): Record<string, unknow
     "label",
     "targetLabel",
     "status",
-    "decision",
-    "awaitingReview",
-    "checkpointId",
     "forked",
     "readOnly",
     "total",
@@ -225,17 +219,7 @@ function elapsed(run: Run, now: number): { elapsedMs?: number } {
     : { elapsedMs: Math.max(0, end - startedAt) };
 }
 
-// Keep private presentation state out of the model-facing inspect response.
-function snapshot(run: Run, now: number) {
-  const { label: _label, startedAt: _startedAt, endedAt: _endedAt, ...facts } = run;
-  return {
-    ...facts,
-    ...(run.checkpoint === undefined ? {} : { checkpoint: { ...run.checkpoint } }),
-    ...elapsed(run, now),
-  };
-}
-
-// List pages should never inherit new evidence fields from the saved run.
+// Project known fields so saved runs cannot leak removed or private metadata.
 const summaryFields = [
   "runId",
   "conversationId",
@@ -258,37 +242,32 @@ const summaryFields = [
   "predecessor",
   "successor",
   "drainingBefore",
-  "lastErrorCheckpointEntryId",
   "yieldAborted",
   "usageEnd",
   "usageOverlapped",
 ] as const satisfies readonly (keyof Run)[];
 
-function listRow(run: Run, now: number) {
-  const { checkpoint, changedFiles, judgeCheckpoints, overseerNotes } = run;
-  const activeReview = judgeCheckpoints?.at(-1);
+function runFields(run: Run, fields: readonly (keyof Run)[]) {
+  return Object.fromEntries(
+    fields.flatMap((key) => {
+      const value = run[key];
+      return value === undefined ? [] : [[key, value] as const];
+    }),
+  );
+}
+
+function snapshot(run: Run, now: number) {
   return {
-    ...Object.fromEntries(
-      summaryFields.flatMap((key) => {
-        const value = run[key];
-        return value === undefined ? [] : [[key, value] as const];
-      }),
-    ),
+    ...runFields(run, [...summaryFields, "changedFiles", "secondary"]),
     ...elapsed(run, now),
-    ...(changedFiles === undefined ? {} : { changedFileCount: changedFiles.length }),
-    ...(judgeCheckpoints === undefined ? {} : { judgeCheckpointCount: judgeCheckpoints.length }),
-    ...(overseerNotes === undefined ? {} : { overseerNoteCount: overseerNotes.length }),
-    ...(checkpoint === undefined
-      ? {}
-      : {
-          checkpoint: {
-            runId: checkpoint.runId,
-            checkpointId: checkpoint.checkpointId,
-            ...(activeReview?.checkpointId === checkpoint.checkpointId
-              ? { stage: activeReview.stage }
-              : {}),
-          },
-        }),
+  };
+}
+
+function listRow(run: Run, now: number) {
+  return {
+    ...runFields(run, summaryFields),
+    ...elapsed(run, now),
+    ...(run.changedFiles === undefined ? {} : { changedFileCount: run.changedFiles.length }),
   };
 }
 
@@ -334,12 +313,8 @@ function shortenInspectHeader(
   fits: (header: Record<string, Json>) => boolean,
 ): Record<string, Json> {
   const header: Record<string, Json> = { ...metadata, metadataTruncated: true };
-  // Drop the largest review evidence first. Only consider unbounded identity strings last.
-  const groups = [
-    ["overseerNotes", "changedFiles", "judgeCheckpoints", "judgeUnavailable", "reason"],
-    ["pendingCorrection", "secondary", "corrections"],
-    ["name", "cwd", "model"],
-  ];
+  // Prefer trimming detail before dropping identity fields.
+  const groups = [["changedFiles", "reason"], ["secondary"], ["name", "cwd", "model"]];
   for (const group of groups) {
     const fields = group.flatMap((key) => {
       const value = header[key];
@@ -389,7 +364,6 @@ export async function inspectRun(
         action: "inspect",
         ...identity(run),
         status: run.status,
-        awaitingReview: run.checkpoint !== undefined,
         ...range,
         ...(page.text === "" ? {} : { text: page.text }),
       },
@@ -454,10 +428,7 @@ function operation(group: Group, action: Operation, value: Receipt) {
     action,
     ...identity(run),
     status,
-    ...(action === "continue" ? { decision: status === "pending" ? "continued" : status } : {}),
     ...(typeof value.model === "string" ? { model: value.model } : {}),
-    ...(value.awaitingReview === true ? { awaitingReview: true } : {}),
-    ...(typeof value.checkpointId === "number" ? { checkpointId: value.checkpointId } : {}),
   });
 }
 export function remember(
@@ -681,7 +652,6 @@ export type RouteRequest = {
   readonly content: string;
   readonly args?: Resume;
   readonly fromChild?: boolean;
-  readonly extra?: Record<string, string | number | boolean>;
 };
 export function changesSettings(args: Control | undefined): boolean {
   if (args === undefined) {

@@ -175,7 +175,7 @@ nodeTest("the unit command starts long files first and reports failed assertions
     'import assert from "node:assert/strict";\nimport { test as nodeTest } from "node:test";\nnodeTest("assertion control", () => { assert.equal(1, 1); });\n';
   writeFileSync(file, source);
   writeFileSync(
-    join(root, "test/unit/overseer-sentinel.test.ts"),
+    join(root, "test/unit/pi-intercom-runtime.test.ts"),
     'import { test } from "node:test";\ntest(`long file on worker ${process.env.NODE_TEST_WORKER_ID}`, () => {});\n',
   );
   let run = npm(root, "test:unit");

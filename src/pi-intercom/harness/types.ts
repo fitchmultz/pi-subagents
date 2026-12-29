@@ -21,7 +21,6 @@ export interface ExternalActiveSubagent {
   readonly status: "running";
   readonly pid: number;
   readonly createdAt: number;
-  readonly paused?: string | undefined;
   readonly waiting?: string | undefined;
 }
 

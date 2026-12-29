@@ -3,14 +3,8 @@ import { CheckRow, SmartToyIcon } from "@earendil-works/pi-roam/v1/web";
 import { switchesPage } from "@earendil-works/pi-roam/v1/web/harness";
 import { entryRenderer, toolCard } from "@earendil-works/pi-roam/v1/web/transcript";
 import { roamTools } from "../src/durable/peer-contract.ts";
-import {
-  CheckpointEntryView,
-  delegateCard,
-  intercomCard,
-  ReportEntryView,
-  runsCard,
-} from "./card.tsx";
-import { CheckpointEntry, ReportEntry } from "./checkpoint-entry.ts";
+import { delegateCard, intercomCard, ReportEntryView, runsCard } from "./card.tsx";
+import { ReportEntry } from "./report-entry.ts";
 import { SUBAGENTS_SWITCHES, SubagentsToolsKind } from "./contract.ts";
 import { messages } from "./messages.ts";
 
@@ -41,6 +35,5 @@ export default defineFacet((_host, self) => {
   toolCard(self, roamTools.delegate, delegateCard);
   toolCard(self, roamTools.agentRuns, runsCard);
   toolCard(self, roamTools.intercom, intercomCard);
-  entryRenderer(self, CheckpointEntry, CheckpointEntryView);
   entryRenderer(self, ReportEntry, ReportEntryView);
 });

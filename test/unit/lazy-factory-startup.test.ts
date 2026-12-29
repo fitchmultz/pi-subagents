@@ -59,9 +59,7 @@ nodeDescribe("lazy extension factory startup", () => {
       const cwd = makeTempSessionDir(t, "ps-lazy-resume-");
       const messageTypes = [
         "agent-completion",
-        "agent-escalation",
         "agent-watchdog",
-        "overseer-note",
         "subagent-notify",
         "intercom_message",
         "subagent-human-message",
@@ -217,16 +215,7 @@ nodeDescribe("lazy extension factory startup", () => {
       const registered = loaded.extensions.at(0);
       assert.ok(registered !== undefined);
 
-      assert.deepEqual(registered.flags.get("overseer")?.type, "boolean");
-      assert.equal(registered.flags.get("overseer")?.default, false);
-      for (const command of [
-        "agents",
-        "peers",
-        "overseer",
-        "overseer-model",
-        "overseer-judge",
-        "overseer-reviewer",
-      ]) {
+      for (const command of ["agents", "peers"]) {
         assert.ok(registered.commands.has(command), `missing synchronous command ${command}`);
       }
       for (const type of messageTypes) {
@@ -315,12 +304,9 @@ const deferred = [
   "agent/background-work.ts",
   "agent/parking.ts",
   "agent/session-usage.ts",
-  "agent/usage.ts",
-  "agent/overseer-evidence.ts",
   "agent/completion-coordinator.ts",
   "agent/launch.ts",
   "agent/run-controls.ts",
-  "agent/overseer-parent-skeptic.ts",
   "agent/shutdown.ts",
   "pi-intercom/broker/client.ts",
   "pi-intercom/broker/spawn.ts",
@@ -398,7 +384,7 @@ try {
   const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
   try {
     await session.bindExtensions({ mode });
-    const delayed = ["agent/overseer-parent-skeptic.ts", "pi-intercom/tools.ts", "pi-intercom/peers.ts", ...observer];
+    const delayed = ["agent/run-controls.ts", "pi-intercom/tools.ts", "pi-intercom/peers.ts", ...observer];
     assert.deepEqual(missing(delayed), delayed, "execution modules warmed during startup");
     if (stopBeforeWarmup) {
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });

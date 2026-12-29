@@ -869,7 +869,7 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
 - **Native Pi delegation (`delegate` and `agent_runs`)**: Spawns real native Pi
   child runs scoped to `owner = agy-<conversationId>` (same run storage, IDs,
   `readOnly`, `cwd` defaulting to the Antigravity workspace directory, `model`,
-  `thinking`, `name`, Overseer checkpoints when configured in Pi settings, and
+  `thinking`, `name`, and
   Intercom group membership so `intercom({ action: "list" })` counts and lists
   the session's children). Because Antigravity sessions are external IDE
   conversations without a native Pi `.jsonl` journal, `context: "fork"` is
@@ -886,9 +886,9 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
   `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy-wake/<conversationId>.env`
   (containing loopback `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
   optional `ANTIGRAVITY_AGENTAPI_EXE` from a shell `run_command`), inbound
-  `send` messages, child-run completions, and Overseer checkpoints and heads-ups call
-  `agentapi send-message` to wake idle `agy` sessions and steer active ones at
-  the next tool boundary. Heads-ups do not pause the child. The wake file is
+  `send` messages and child-run completions call `agentapi send-message` to
+  wake idle `agy` sessions and steer active ones at the next tool boundary.
+  The wake file is
   owned by the shell session, not the MCP server, so MCP restarts leave live
   wake credentials intact. At startup, the MCP server removes orphaned wake
   files from previous system boots. Without wake
@@ -906,7 +906,7 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
   session has active native Pi child runs, `ExternalAgentOwner` atomically writes
   `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy/subagents-<conversationId>.json`
   (`0600`) with `activeCount` and each active run's `id`, `name`, `provider`,
-  `model`, `thinking`, `pid`, and optional `paused` / `waiting` labels, removing
+  `model`, `thinking`, `pid`, and an optional `waiting` label, removing
   the inode-owned file when active work reaches `0` or the session closes.
   `node dist/pi-intercom/agy/observe-cli.js [--owner <peer-id> | --conversation <id> | --pane <%id>] [run-id]`
   opens Pi's read-only `/agents` live transcript viewer against that session's

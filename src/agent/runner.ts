@@ -30,12 +30,10 @@ import {
   renewExhaustedDeadline,
 } from "./persistent.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
-import { BackgroundWait, endSession, hasBackgroundWork, reporting } from "./background-work.ts";
+import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure, workingPath } from "./generation.ts";
 import { matchesActorLaunch, runCommandFenced } from "./run-state.ts";
-import { OverseerSentinel } from "./overseer-sentinel.ts";
-import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
 type PromptDisposition = "started" | "handled";
@@ -48,7 +46,6 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
   let settled: PromiseWithResolvers<undefined> | undefined;
   let turnWait: PromiseWithResolvers<undefined> | undefined;
   let activeTurns = 0;
-  let settlements = 0;
   let handlers: NativeTurnHandlers | undefined;
   const agent = session.agent;
   const agentPrompt = agent.prompt.bind(agent);
@@ -120,7 +117,6 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
       handlers?.refreshUsage();
     } else if (event.type === "agent_settled") {
       handlers?.onSettled();
-      settlements++;
       settled?.resolve(undefined);
       settled = undefined;
       wake();
@@ -141,9 +137,6 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
       if (session.sendUserMessage === observedSendUserMessage) {
         Reflect.deleteProperty(session, "sendUserMessage");
       }
-    },
-    get settlements() {
-      return settlements;
     },
     get busy(): boolean {
       return !session.isIdle || settled !== undefined || activeTurns > 0;
@@ -201,7 +194,7 @@ class Actor {
         baseline?: ReadonlySet<string>;
         /** Set once the run stays open for the session's own background work. */
         wait?: BackgroundWait | undefined;
-        /** Set once terminal result saving begins; blocks late steering during async Git diffing. */
+        /** Blocks new steering once terminal result saving begins. */
         finalizing?: boolean;
       } = { kind: "idle" };
   private phase: ActorPhase = { kind: "unopened" };
@@ -221,7 +214,6 @@ class Actor {
   // Actor-local validation metadata only; never retain command prompts or receipt authority.
   private readonly validated = new Map<string, { identity: string; id: string }>();
   private readonly accounting = new UsageIndex();
-  private readonly sentinel: OverseerSentinel;
   private readonly base: string;
   private readonly initial: Launch;
   private latestLaunch: Launch;
@@ -232,25 +224,6 @@ class Actor {
     this.latestLaunch = initial;
     this.token = token;
     this.parent = new ParentCheck(path.join(base, "attachment.json"), this.stop, this.errors);
-    this.sentinel = new OverseerSentinel({
-      base,
-      signal: this.stoppingController.signal,
-      activeLaunch: () => this.activeLaunch(),
-      activeRunBaseline: () =>
-        this.work.kind === "running" && this.work.finalizing !== true
-          ? this.work.baseline
-          : undefined,
-      isStopping: () => this.stopping,
-      hasActiveBackgroundWork: () => hasBackgroundWork(this.requireActor().session),
-      admitPending: () => this.admitPending(),
-      admitInlineSteer: (command) => {
-        admitInlineSteer(this.dir, this.started, command);
-        // Only earlier ordinary steers may precede this matching checkpoint correction.
-        this.admitGuidance(this.activeLaunch(), command.createdAt);
-      },
-      queueCorrections: (commands) =>
-        queueCorrections(this.requireActor().session, commands, this.work.wait?.checkpoint),
-    });
   }
   private activeLaunch(): Launch {
     return this.work.kind === "running" ? this.work.launch : this.latestLaunch;
@@ -337,14 +310,11 @@ class Actor {
       write(path.join(this.dir, `stopping-${this.token}.json`), { at: Date.now() });
     }
   }
-  private publishRunResult(
-    settled: ReturnType<typeof captureResult>,
-    changedFiles: string[] | undefined,
-  ): void {
+  private publishRunResult(settled: ReturnType<typeof captureResult>): void {
     if (settled.terminalFailure) {
       this.requestExitWhenIdle();
     }
-    saveResult(this.base, settled, changedFiles);
+    saveResult(this.base, settled);
   }
   /** A run whose own save failed still ends with a terminal result and a recorded fault. */
   private observeBrokenRun(launch: Launch, error: unknown): void {
@@ -371,7 +341,7 @@ class Actor {
     }
   }
   /** Pi has reserved our prompt but has not rendered directory context yet. */
-  private async beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+  private beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): void {
     const work = this.work;
     if (
       work.kind !== "running" ||
@@ -384,7 +354,6 @@ class Actor {
     try {
       this.stoppingController.signal.throwIfAborted();
       selectCwd(pi, ctx, work.launch.cwd);
-      await this.sentinel.enter(pi, ctx);
       work.entered = true;
     } catch (error) {
       // Pi reports hook errors and continues. Abort before any request can use the wrong cwd.
@@ -405,19 +374,6 @@ class Actor {
         continue;
       }
       this.stoppingController.signal.throwIfAborted();
-      const settlements = turns.settlements;
-      if (launch.explicitCwd !== true) {
-        await this.sentinel.enter(context.pi, context.ctx);
-      }
-      // Native wake turns can start during the entry snapshot. Join them before submitting.
-      for (let idle = turns.waiting(); idle !== undefined; idle = turns.waiting()) {
-        await this.waitUnlessStopped(idle);
-      }
-      this.stoppingController.signal.throwIfAborted();
-      // A wake may have switched checkouts, even if it settled before we checked for it.
-      if (settlements !== turns.settlements) {
-        continue;
-      }
       let disposition: PromptDisposition | undefined;
       const admission = { started: false };
       try {
@@ -561,7 +517,7 @@ class Actor {
           // No await since the prompt: guidance for the now idle session always finds the wait.
           const file = path.join(runDirectory(this.base, launch.id), "waiting.json");
           work.wait = new BackgroundWait(session, file);
-          await work.wait.settled(() => this.sentinel.reviewDeferred(context));
+          await work.wait.settled();
         }
       } catch (failure) {
         work.error ??= errorText(failure);
@@ -579,8 +535,7 @@ class Actor {
       });
       tracking.dispose();
       telemetry = undefined;
-      const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
-      this.publishRunResult(settled, changedFiles);
+      this.publishRunResult(settled);
     } finally {
       stopWatching();
       tracking.dispose();
@@ -607,14 +562,14 @@ class Actor {
       this.accept(command);
     }
   }
-  private admitGuidance(launch: Launch, beforeCorrection?: number): void {
+  private admitGuidance(launch: Launch): void {
     for (const command of this.pending()) {
       if (command.action === "steer" && command.runId === launch.id) {
-        this.accept(command, beforeCorrection);
+        this.accept(command);
       }
     }
   }
-  private accept(command: Command, beforeCorrection?: number): void {
+  private accept(command: Command): void {
     const { session, turns } = this.requireActor();
     const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
     const launch = this.commandLaunch(command);
@@ -629,7 +584,7 @@ class Actor {
       this.deferredRun = true;
       return;
     }
-    const disposition = this.disposition(command, launch, session, beforeCorrection);
+    const disposition = this.disposition(command, launch, session);
     if (disposition === "pending") {
       return;
     }
@@ -654,15 +609,12 @@ class Actor {
     command: Command,
     launch: Launch,
     session: AgentSession,
-    beforeCorrection?: number,
   ): "accepted" | "pending" | "stale" {
     switch (command.action) {
       case "stop":
         return command.actorToken !== this.token ? "stale" : "accepted";
-      case "steer": {
-        const earlier = beforeCorrection !== undefined && command.createdAt < beforeCorrection;
-        return this.guidanceDisposition(launch, session, earlier);
-      }
+      case "steer":
+        return this.guidanceDisposition(launch, session);
       case "run":
         return "accepted";
     }
@@ -670,7 +622,6 @@ class Actor {
   private guidanceDisposition(
     launch: Launch,
     session: AgentSession,
-    precedesCorrection: boolean,
   ): "accepted" | "pending" | "stale" {
     const work = this.work;
     if (
@@ -681,8 +632,8 @@ class Actor {
     ) {
       return "stale";
     }
-    // Keep guidance on disk during preflight and until a checkpoint is explicitly resolved.
-    if (work.baseline === undefined || (this.sentinel.isPaused() && !precedesCorrection)) {
+    // Keep guidance on disk during preflight.
+    if (work.baseline === undefined) {
       return "pending";
     }
     return session.isIdle && work.wait === undefined ? "stale" : "accepted";
@@ -831,7 +782,6 @@ class Actor {
             started = { pi, ctx };
           },
           tool: (event) => this.actor?.observation.tool(event),
-          sentinel: this.sentinel,
           stopping: () => this.stopping,
         },
         preparedFor(this.initial, this.dir, parked, validated),

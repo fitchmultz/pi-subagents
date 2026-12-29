@@ -148,9 +148,6 @@ export function activityLabel(options: ActivityLabelOptions): string {
   if (row?.live !== true) {
     return row === undefined ? "checking" : displayStatusLabel(row.status);
   }
-  if (row.paused !== undefined) {
-    return row.paused;
-  }
   if (client !== undefined) {
     return client.connected ? client.activity : "Reconnecting";
   }
@@ -184,9 +181,6 @@ function effectiveRow(
 }
 
 function activityColor(row: ObserverRow): ThemeColor {
-  if (row.paused !== undefined) {
-    return "warning";
-  }
   if (row.status === "failed" || row.status === "unavailable") {
     return "error";
   }
@@ -499,21 +493,6 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
   return header;
 }
 
-function buildPausedBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
-  if (row.paused === undefined) {
-    return undefined;
-  }
-  const parts = [theme.bold(theme.fg("warning", row.paused))];
-  if (row.pauseSummary !== undefined && row.pauseSummary.length > 0) {
-    parts.push(theme.fg("warning", row.pauseSummary));
-  }
-  const pauseFiles = row.pauseFiles;
-  if (pauseFiles !== undefined && pauseFiles > 0) {
-    parts.push(theme.fg("dim", `${pauseFiles} ${pauseFiles === 1 ? "file" : "files"}`));
-  }
-  return new TruncatedText(parts.join(theme.fg("dim", " · ")), 0, 0);
-}
-
 function buildErrorBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
   if (row.error !== undefined && row.error.length > 0) {
     return new TruncatedText(
@@ -547,9 +526,7 @@ function buildWaitingBanner(theme: ObserverTheme, row: ObserverRow): Component |
 /** Conditional 1-row Attention/Error/Waiting banner; undefined when normal. */
 export function buildStatusBanner(options: StatusBannerOptions): Component | undefined {
   const { theme, row } = options;
-  return (
-    buildPausedBanner(theme, row) ?? buildErrorBanner(theme, row) ?? buildWaitingBanner(theme, row)
-  );
+  return buildErrorBanner(theme, row) ?? buildWaitingBanner(theme, row);
 }
 
 /** Truthful 1-row Follow / Terminal strip that never claims Following live on settled runs. */

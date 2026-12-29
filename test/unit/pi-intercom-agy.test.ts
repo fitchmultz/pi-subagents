@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { test as nodeTest, type TestContext } from "node:test";
+import { test as nodeTest } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { publishAttachment } from "../../src/agent/attachment.ts";
@@ -20,13 +20,11 @@ import type { Launch, Result } from "../../src/agent/contracts.ts";
 import { packageRoot } from "../../src/agent/host.ts";
 import { prepareHeadlessLaunch } from "../../src/agent/launch.ts";
 import type { Completion } from "../../src/agent/notifications.ts";
-import { writeGlobalOverseerEnabled } from "../../src/agent/overseer.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerDelegate, releaseOwnerAttachment } from "../../src/agent/run-controls.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
 import { AgyInboundQueue, applyHookTransition } from "../../src/pi-intercom/agy/inbound-queue.ts";
 import { inspectConversationLineage } from "../../src/pi-intercom/agy/delivery.ts";
-import { AgyPeer } from "../../src/pi-intercom/agy/peer.ts";
 import { agyPeerId, parseWakeCredentials } from "../../src/pi-intercom/agy/paths.ts";
 import {
   parseObserveCliArgs,
@@ -34,7 +32,6 @@ import {
   resolveAgyObserverTarget,
 } from "../../src/pi-intercom/agy/observe-cli.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
-import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
 import { formatExternalAgentNotice } from "../../src/pi-intercom/harness/delivery.ts";
 import {
@@ -271,23 +268,6 @@ nodeTest(
   },
 );
 
-nodeTest("agy Stop delivers a heads-up on its own and commits it only once", () => {
-  const queue = new AgyInboundQueue();
-  const committed: string[] = [];
-  queue.enqueue("note", "Overseer heads-up", { onDrain: () => committed.push("note") });
-  const stop = { hookEventName: "Stop" };
-  const delivery = applyHookTransition(stop, queue);
-  assert.deepEqual(delivery.response, {
-    decision: "continue",
-    reason: "Overseer heads-up",
-  });
-  assert.deepEqual(committed, []);
-  assert.ok(delivery.batch);
-  delivery.batch.commit();
-  assert.deepEqual(applyHookTransition(stop, queue), { status: "idle", response: {} });
-  assert.deepEqual(committed, ["note"]);
-});
-
 nodeTest("AgyInboundQueue invokes onDrain on commit and onEvict on overflow or clear", () => {
   const queue = new AgyInboundQueue();
   const drained: string[] = [];
@@ -331,7 +311,7 @@ nodeTest("AgyInboundQueue invokes onDrain on commit and onEvict on overflow or c
   assert.equal(queue.remember("notice-clear"), true);
 });
 
-nodeTest("formatExternalAgentNotice formats completions, checkpoints, and heads-up notes", () => {
+nodeTest("formatExternalAgentNotice explains how to inspect or continue a completion", () => {
   const completion: Completion = {
     id: "run-12345678-aaaa",
     owner: "agy-conv-1",
@@ -347,35 +327,6 @@ nodeTest("formatExternalAgentNotice formats completions, checkpoints, and heads-
   assert.match(formattedCompletion.text, /Child run completed.*run-12345678-aaaa/);
   assert.match(formattedCompletion.text, /agent_runs/);
   assert.match(formattedCompletion.text, /Child finished auditing auth routes\./);
-
-  const escalation: Completion = {
-    id: "escalation:run-87654321-bbbb:turn-2",
-    owner: "agy-conv-1",
-    message: {
-      customType: "agent-escalation",
-      content: "Paused before deleting fixture directory.",
-      display: true,
-      details: { id: "run-87654321-bbbb" },
-    },
-  };
-  const formattedEscalation = formatExternalAgentNotice(escalation);
-  assert.equal(formattedEscalation.title, "Overseer checkpoint (run-8765)");
-  assert.match(formattedEscalation.text, /Overseer checkpoint paused child run/);
-  assert.match(formattedEscalation.text, /run-87654321-bbbb/);
-
-  const note: Completion = {
-    id: "note:run-87654321-bbbb:1",
-    owner: "agy-conv-1",
-    message: {
-      customType: "overseer-note",
-      content: "Child adjusted test helper scope.",
-      display: true,
-      details: { id: "run-87654321-bbbb" },
-    },
-  };
-  const formattedNote = formatExternalAgentNotice(note);
-  assert.equal(formattedNote.title, "Overseer heads-up (run-8765)");
-  assert.match(formattedNote.text, /Overseer non-blocking heads-up/);
 });
 
 nodeTest(
@@ -410,108 +361,6 @@ nodeTest(
     assert.match(text(noModelResult.content[0]?.text), /No selected model; no fallback was used\./);
   },
 );
-
-function headlessProfile(t: TestContext) {
-  const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-overseer-"));
-  const agentDir = path.join(cwd, "agent");
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  t.after(() => {
-    if (previous === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
-    } else {
-      process.env.PI_CODING_AGENT_DIR = previous;
-    }
-    rmSync(cwd, { recursive: true, force: true });
-  });
-  return { cwd, agentDir };
-}
-
-nodeTest(
-  "prepareHeadlessLaunch reads global on and off ahead of opposite Pi settings",
-  async (t) => {
-    const { cwd, agentDir } = headlessProfile(t);
-    const extension = path.join(cwd, "provider.mjs");
-    const host = fileURLToPath(new URL("../support/native-host.ts", import.meta.url));
-    writeFileSync(
-      extension,
-      [
-        `import { loadNativeAI } from ${JSON.stringify(host)};`,
-        "export default async function fixture(pi) {",
-        `  const { fauxProvider } = await loadNativeAI(${JSON.stringify(packageRoot())});`,
-        '  pi.registerProvider(fauxProvider({ provider: "fixture", models: [{ id: "worker" }] }).provider);',
-        "}",
-      ].join("\n"),
-    );
-    for (const enabled of [true, false]) {
-      write(path.join(agentDir, "settings.json"), {
-        extensions: [extension],
-        subagents: { overseer: { enabled: !enabled, reviewer: "off" } },
-      });
-      writeGlobalOverseerEnabled(agentDir, enabled);
-      const launch = await prepareHeadlessLaunch({
-        agentDir,
-        base: cwd,
-        executionCwd: cwd,
-        owner: agyPeerId("conv-overseer"),
-        input: { prompt: "Review", model: "fixture/worker" },
-      });
-      assert.deepEqual(launch.overseer, enabled ? { enabled: true, judge: "off" } : undefined);
-    }
-  },
-);
-
-for (const [kind, name] of [
-  ["owner", "external owners keep the absent, on or off global snapshot through preflight"],
-  ["peer", "an external peer snapshots Overseer before its first delegate creates the owner"],
-] as const) {
-  nodeTest(name, async (t) => {
-    const { cwd, agentDir } = headlessProfile(t);
-    // Two distinct offline selection failures expose which model the actual owner
-    // delegated to, without launching a worker or contacting a provider.
-    const overseer = /Model fixture\/overseer is unavailable; no fallback was used\./u;
-    const unconfigured = /No selected model; no fallback was used\./u;
-    for (const [settings, initial, later, expected] of [
-      [false, undefined, true, unconfigured],
-      [true, undefined, false, overseer],
-      [false, true, false, overseer],
-      [true, false, true, unconfigured],
-    ] as const) {
-      write(path.join(agentDir, "settings.json"), {
-        subagents: { overseer: { enabled: settings, model: "fixture/overseer" } },
-      });
-      writeGlobalOverseerEnabled(agentDir, initial);
-      const id = `conv-snapshot-${String(settings)}-${String(initial)}`;
-      const target =
-        kind === "peer"
-          ? new AgyPeer(
-              id,
-              loadConfig(() => undefined),
-              { cwd },
-            )
-          : new ExternalAgentOwner({
-              owner: agyPeerId(id),
-              cwd: () => cwd,
-              deliverNotice: async () => assert.fail("unexpected delivery"),
-            });
-      const base = ownerDirectory(agentDir, agyPeerId(id));
-      try {
-        assert.equal(existsSync(base), false);
-        writeGlobalOverseerEnabled(agentDir, later);
-        const input = { prompt: "Review" };
-        const result =
-          target instanceof AgyPeer
-            ? await target.executeDelegate(input, undefined)
-            : await target.delegate(input, undefined);
-        assert.equal(existsSync(base), true);
-        assert.equal(result.isError, true);
-        assert.match(text(result.content[0]?.text), expected);
-      } finally {
-        await target.close();
-      }
-    }
-  });
-}
 
 nodeTest(
   "prepareHeadlessLaunch settles healthy extension providers without failing on an unrelated broken provider",
@@ -774,49 +623,22 @@ nodeTest(
     const dropFileStored = seedStoredRun(owner.base, dropFileLaunch, 2001);
     const dropDirStored = seedStoredRun(owner.base, dropDirLaunch, 2002);
     const settlingStored = seedStoredRun(owner.base, settlingLaunch);
-    write(path.join(settlingStored.runDir, "overseer-notes.json"), {
-      version: 1,
-      notes: [
-        {
-          id: "note-settling-1",
-          runId: settlingLaunch.id,
-          owner: ownerId,
-          at: 1500,
-          model: "judge-model",
-          findings: [
-            {
-              kind: "bug",
-              file: "src/index.ts",
-              excerpt: "const x = 1;",
-              why: "Check variable scope.",
-              blocking: false,
-            },
-          ],
-        },
-      ],
-    });
 
     await owner.runs({ action: "list" });
     owner.scan();
 
     const receiptsFile = path.join(owner.base, "agy-receipts.json");
-    assert.deepEqual(delivered, [
-      "note:note-settling-1",
-      "run-keep",
-      "run-drop-file",
-      "run-drop-dir",
-    ]);
+    assert.deepEqual(delivered, ["run-keep", "run-drop-file", "run-drop-dir"]);
     const initialReceipts = record(readJson(receiptsFile));
     assert.deepEqual(strings(initialReceipts.completions), [
       "run-keep",
       "run-drop-file",
       "run-drop-dir",
     ]);
-    assert.deepEqual(strings(initialReceipts.notes), ["note-settling-1"]);
 
     // Re-scanning while completion files remain keeps them deduplicated and retained.
     owner.scan();
-    assert.equal(delivered.length, 4);
+    assert.equal(delivered.length, 3);
     assert.deepEqual(strings(record(readJson(receiptsFile)).completions), [
       "run-keep",
       "run-drop-file",
@@ -834,23 +656,11 @@ nodeTest(
     });
     owner.scan();
 
-    assert.deepEqual(delivered, [
-      "note:note-settling-1",
-      "run-keep",
-      "run-drop-file",
-      "run-drop-dir",
-      "run-settling",
-    ]);
+    assert.deepEqual(delivered, ["run-keep", "run-drop-file", "run-drop-dir", "run-settling"]);
     const prunedReceipts = record(readJson(receiptsFile));
     assert.deepEqual(strings(prunedReceipts.completions), ["run-keep", "run-settling"]);
-    // Settlement no longer retires an Overseer note: its independent receipt
-    // must prevent redelivery until the note itself leaves the inventory.
-    assert.deepEqual(strings(prunedReceipts.notes), ["note-settling-1"]);
     owner.scan();
-    assert.equal(delivered.filter((id) => id === "note:note-settling-1").length, 1);
-    rmSync(path.join(settlingStored.runDir, "overseer-notes.json"));
-    owner.scan();
-    assert.deepEqual(strings(record(readJson(receiptsFile)).notes), []);
+    assert.equal(delivered.filter((id) => id === "run-settling").length, 1);
 
     writeFileSync(dropFileStored.resultFile, "{");
     owner.scan();
@@ -861,17 +671,7 @@ nodeTest(
     owner.scan();
     assert.equal(owner.hasActiveWork(), true, "an unfinished run still prevents retirement");
 
-    // A receipt-file write failure or disabled-overseer malformed escalation never blocks notice delivery.
-    const nonOverseerLaunch = buildTestLaunch({
-      id: "run-non-overseer-unfinished",
-      owner: ownerId,
-      cwd,
-      agentDir,
-      createdAt: 3000,
-    });
-    const nonOverseerStored = seedStoredRun(owner.base, nonOverseerLaunch);
-    writeFileSync(path.join(nonOverseerStored.runDir, "escalation.json"), "{invalid-json\n");
-
+    // A receipt-file write failure must not block notice delivery.
     const lateLaunch = buildTestLaunch({
       id: "run-late-complete",
       owner: ownerId,
@@ -895,7 +695,6 @@ nodeTest(
         "run-late-complete",
       ]);
     }
-    rmSync(nonOverseerStored.runDir, { recursive: true, force: true });
     rmSync(lateStored.runDir, { recursive: true, force: true });
 
     // Reconnecting after all remaining completion files are gone prunes the ledger to empty.
@@ -911,8 +710,6 @@ nodeTest(
     owner2.scan();
     const emptyReceipts = record(readJson(receiptsFile));
     assert.deepEqual(strings(emptyReceipts.completions), []);
-    assert.deepEqual(strings(emptyReceipts.escalations), []);
-    assert.deepEqual(strings(emptyReceipts.notes), []);
   },
 );
 

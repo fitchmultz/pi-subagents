@@ -8,9 +8,7 @@ import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
 import { localActorAlive } from "./actor-spawn.ts";
 import {
   wakeFailureSchema,
-  type Escalation,
   type Exit,
-  type JudgeCheckpoint,
   type Launch,
   type Result,
   type RunActivity,
@@ -34,7 +32,6 @@ import { published } from "./notifications.ts";
 import { completionReceipts } from "./receipts.ts";
 import type { BranchReports } from "./reports.ts";
 import { exitReceipt, stoppingGeneration } from "./generation.ts";
-import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
   accountingState,
   readCanonicalResult,
@@ -44,10 +41,8 @@ import {
 } from "./usage.ts";
 import {
   elapsedTime,
-  pauseLabel,
   persistentLabel,
   runAdmission,
-  runEscalation,
   runState,
   runStatus,
   runWaiting,
@@ -90,7 +85,6 @@ interface RunSummary {
   telemetry?: RunTelemetry | undefined;
   result?: Pick<Result, "status" | "endedAt" | "error"> | undefined;
   waiting?: Waiting | undefined;
-  escalation?: Escalation | undefined;
   nativeReceipt: string | null;
   process: ReturnType<typeof processView>;
   lastWakeFailure?: { at: number; reason: string } | undefined;
@@ -103,7 +97,6 @@ interface RunSummary {
 interface RunView extends Omit<RunSummary, "result"> {
   result?: Result | undefined;
   activity?: RunActivity | undefined;
-  judgeCheckpoints?: JudgeCheckpoint[] | undefined;
   output: ReturnType<typeof readOutputPage> | undefined;
 }
 
@@ -121,12 +114,6 @@ type Receipt =
       readonly receipt: "guidance";
       readonly command: string;
       readonly note: string;
-      readonly checkpointId?: string;
-    }
-  | {
-      readonly receipt: "checkpoint-approved";
-      readonly note: string;
-      readonly checkpointId: string;
     }
   | {
       readonly stopRequest?: string | undefined;
@@ -215,7 +202,7 @@ function processView(
   };
 }
 
-// Keep room for a useful output page even when diagnostics or checkpoint evidence are huge.
+// Keep room for a useful output page even when diagnostics are large.
 // The same exact prefix is used for the byte cursor and the model.
 const MAX_LINES = 2000;
 type InspectRange = Pick<RunsInput, "offset" | "endOffset" | "length">;
@@ -379,7 +366,6 @@ function metadata(
   return {
     ...facts,
     waiting: runWaiting(base, launch, facts.status, options.reader?.metadata),
-    escalation: runEscalation(base, launch, facts.status, options.reader?.metadata),
     lastWakeFailure: (options.reader?.metadata ?? read)(
       path.join(conversation(base, launch), "wake-failure.json"),
       wakeFailureSchema,
@@ -532,8 +518,7 @@ function receiptNote(receipt: Receipt): string | undefined {
     case "launch":
       return "Completion arrives automatically.";
     case "guidance":
-      return receipt.checkpointId === undefined ? "Queued; consumption unconfirmed." : receipt.note;
-    case "checkpoint-approved":
+      return "Queued; consumption unconfirmed.";
     case "continuation":
     case "existing-successor":
       return;
@@ -607,7 +592,6 @@ function inventoryRow(
     compactUsage(run.telemetry),
     !allReadOnly && run.readOnly === true ? "[read-only]" : "",
     run.waiting ? `[${waitingLabel(run.waiting)}]` : "",
-    run.escalation ? `[paused: ${pauseLabel(run.escalation)}]` : "",
     run.lastWakeFailure ? "[wake failed: inspect]" : "",
   ]
     .filter(Boolean)
@@ -732,30 +716,11 @@ function waitingLines(waiting: Waiting | undefined): string[] {
       ];
 }
 
-function escalationLines(escalation: Escalation | undefined): string[] {
-  if (escalation === undefined) {
-    return [];
-  }
-  const changedFilesText =
-    escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)";
-  return [
-    `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
-    `checkpointId: ${escalation.id}`,
-    ...checkpointEvidenceLines(escalation).filter((line) => line.length > 0),
-    `Changed files: ${changedFilesText}`,
-  ];
+function activityText({ activity, waiting }: RunView): string {
+  return activity && !waiting ? `Activity: ${activitySummary(activity)}.` : "";
 }
 
-function activityText({ activity, waiting, escalation }: RunView): string {
-  return activity && !waiting && !escalation ? `Activity: ${activitySummary(activity)}.` : "";
-}
-
-function inspectionHeader(
-  details: RunView,
-  lines: readonly string[],
-  hasOutput: boolean,
-  launchFile: string,
-): string {
+function inspectionHeader(details: RunView, hasOutput: boolean, launchFile: string): string {
   const guidance = details.guidance
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
@@ -769,10 +734,8 @@ function inspectionHeader(
     (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
     (details.admission !== "admitted" || details.result === undefined) &&
       `Launch file: ${launchFile}`,
-    ...escalationLines(details.escalation),
     details.telemetry === undefined ? "" : `Usage: ${telemetryText(details.telemetry)}.`,
     activityText(details),
-    ...lines,
     ...waitingLines(details.waiting),
     receiptText(details),
     exitText(details),
@@ -841,21 +804,17 @@ export function renderInspection(
   input: InspectRange & { scanCompletions?: () => void } = {},
 ): ToolReply {
   const view = inspectionMetadata(base, launch, ctx, input.scanCompletions);
-  const judge = inspectJudgeCheckpoints(base, launch.id, utc);
   const details: RunView = {
     ...view,
     output: undefined,
     telemetry: runTelemetry(base, launch, view.result),
     activity: readRunActivity(base, launch, view.status),
-    ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
   const hasOutput = fs.existsSync(details.outputFile);
   const launchFile = path.join(runDirectory(base, details.id), "launch.json");
   const continuation = hasOutput && (input.offset ?? 0) > 0;
   const header = boundedHeader(
-    continuation
-      ? continuationHeader(details)
-      : inspectionHeader(details, judge.lines, hasOutput, launchFile),
+    continuation ? continuationHeader(details) : inspectionHeader(details, hasOutput, launchFile),
   );
   details.output = hasOutput ? outputView(details.outputFile, input, header) : undefined;
   const text =

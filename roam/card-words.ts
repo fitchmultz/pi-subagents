@@ -2,7 +2,7 @@ import type { MessageData } from "@earendil-works/pi-roam/v1";
 import type { PaneConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import type { CardArgs, ItemCall, Label } from "@earendil-works/pi-roam/v1/web/transcript";
 import { humanLabel, roamTools } from "../src/durable/peer-contract.ts";
-import { isConversationKey } from "./checkpoint-entry.ts";
+import { isConversationKey } from "./report-entry.ts";
 import { messages } from "./messages.ts";
 
 function string(value: unknown) {
@@ -65,9 +65,6 @@ type Presentation = {
   forked: boolean;
   readOnly: boolean;
   model: string | undefined;
-  decision: string | undefined;
-  checkpoint: boolean;
-  prompt: boolean;
   clearing: boolean;
 };
 
@@ -111,18 +108,6 @@ function callStatus(
   call: ItemCall,
 ) {
   const status = string(kept("status"));
-  if (
-    status === "stopping" ||
-    status === "aborted" ||
-    status === "failed" ||
-    status === "answered" ||
-    status === "unanswered"
-  ) {
-    return status;
-  }
-  if (kept("awaitingReview") === true) {
-    return "review";
-  }
   if (status !== undefined) {
     return status;
   }
@@ -179,9 +164,6 @@ export function presentation(call: ItemCall): Presentation {
     conversation: isConversationKey(conversation) ? conversation : undefined,
     count: retainedCount(kept, args, intercom, action),
     ...metadata(kept, args),
-    decision: string(kept("decision")) ?? status,
-    checkpoint: args.checkpointId !== undefined,
-    prompt: typeof args.prompt === "string",
     clearing:
       status === "cleared" ||
       (status === undefined &&
@@ -189,23 +171,11 @@ export function presentation(call: ItemCall): Presentation {
   };
 }
 
-function continuation({ decision, checkpoint, prompt }: Presentation, args: CardArgs) {
-  if (decision === "queued") {
+function continuation(status: string | undefined) {
+  if (status === "queued") {
     return "queue";
   }
-  // Direct labels get no details. With whole arguments, resume → decide
-  // rejects stale fences and undelivered signals, so done without a prompt
-  // proves approval. A cut argument preview might have lost the prompt.
-  if (
-    decision === "approved" ||
-    (decision === undefined && checkpoint && !prompt && args.kind === "object")
-  ) {
-    return "approve";
-  }
-  if (decision === "steered" || decision === "corrected" || (checkpoint && prompt)) {
-    return "steer";
-  }
-  return "continue";
+  return status === "steered" ? "steer" : "continue";
 }
 
 function cancelledVerb(action: string, name: string) {
@@ -262,7 +232,7 @@ export function words(call: ItemCall, running = false): Label {
       case "status":
         return messages.message("status", live);
       case "continue":
-        return messages.message(continuation(data, call.args), name, live);
+        return messages.message(continuation(status), name, live);
       default:
         return messages.message(intercom ? "communicate" : "manage", live);
     }
@@ -316,8 +286,7 @@ export function description(call: ItemCall): MessageData | "" | undefined {
   if (call.status !== "done") {
     return;
   }
-  const { action, label, count, status, decision, intercom, forked, readOnly, model } =
-    presentation(call);
+  const { action, label, count, status, intercom, forked, readOnly, model } = presentation(call);
   if (count !== undefined) {
     return countDescription(action, intercom, count);
   }
@@ -328,8 +297,8 @@ export function description(call: ItemCall): MessageData | "" | undefined {
     let result = status;
     if (action === "send") {
       result = sendState(status);
-    } else if (action === "continue") {
-      result = decision;
+    } else if (action === "continue" && status === "pending") {
+      result = "continued";
     }
     return messages.message("result", label ?? "", result ?? "");
   }

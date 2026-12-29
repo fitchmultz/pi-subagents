@@ -3,10 +3,6 @@ import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { OVERSEER_ENTRY_TYPE, OverseerController } from "../../src/agent/overseer.ts";
-import { checkpointGuidance } from "../../src/agent/overseer-guidance.ts";
-import { OVERSEER_CORRECTION } from "../../src/agent/overseer-pause.ts";
-import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import { isInboundCheckpoint } from "../../src/pi-intercom/inbound-record.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
@@ -18,33 +14,7 @@ import { readLastMessage } from "../../src/pi-intercom/last-message.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { sliceUtf16Page } from "../../src/shared/utf16-page.ts";
-import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
-
-nodeTest("checkpoint guidance matches admitted IDs and exact new or legacy text once", () => {
-  const manager = SessionManager.inMemory();
-  const prompt = "Keep the existing choice.\nChange only the title.";
-  const labeled = `Parent agent checkpoint correction:\n${prompt}`;
-  const append = (commandId: string, content: string) =>
-    manager.appendCustomMessageEntry(OVERSEER_CORRECTION, content, true, { commandId });
-  manager.appendMessage({ role: "user", content: labeled, timestamp: 1 });
-  append("unknown", labeled);
-  append("changed", `${labeled} `);
-  append("current", labeled);
-  append("current", labeled);
-  append("legacy", prompt);
-  assert.deepEqual(
-    checkpointGuidance(manager, usageLaunch("fixture"), {
-      baseline: new Set(),
-      admittedCorrections: new Map([
-        ["changed", { prompt, checkpoint: 1 }],
-        ["current", { prompt, checkpoint: 2 }],
-        ["legacy", { prompt, checkpoint: 3 }],
-      ]),
-    }),
-    [labeled, `Checkpoint #2 correction: ${prompt}`, `Checkpoint #3 correction: ${prompt}`],
-  );
-});
 
 nodeTest("UTF-16 pages never split surrogate pairs and report returned offsets", () => {
   const text = "a😀b";
@@ -239,19 +209,11 @@ nodeTest("Intercom replays one durable body per checkpoint and visible message",
   }
   assert.ok(typeof visible.content === "string");
   assert.match(visible.content, /To publish a correlated reply, use publish_reply/);
-  assert.match(prepareParentEvidence(sessionManager)().peers[0] ?? "", /attached text/);
   sessionManager.appendCustomMessageEntry("intercom_message", "old header\n\nold", true, {
     from,
     message: { id: "old", timestamp: 2, content: { text: "old" } },
     bodyText: "old",
   });
-  assert.deepEqual(
-    checkpointGuidance(sessionManager, usageLaunch("fixture"), {
-      baseline: new Set(),
-      admittedCorrections: new Map(),
-    }),
-    [text, "old"],
-  );
   journal.reset();
   Array.from(journal.restore(native.context, 1));
   assert.equal(journal.size, 0);
@@ -354,43 +316,6 @@ nodeTest(
       entries.mock.calls.map(({ arguments: args }) => args),
       [[{ images: "defer" }]],
     );
-    assert.deepEqual(
-      branch.mock.calls.map(({ arguments: args }) => args),
-      [[undefined, { images: "defer" }]],
-    );
-  },
-);
-
-nodeTest(
-  "overseer startup restores its branch settings without materializing images",
-  async (t) => {
-    const sessionManager = SessionManager.inMemory();
-    sessionManager.appendCustomEntry(OVERSEER_ENTRY_TYPE, {
-      enabled: true,
-      model: "inherit",
-      judge: "off",
-    });
-    let controller: OverseerController | undefined;
-    const native = await createNativeSessionFixture({
-      cwd: process.cwd(),
-      agentDir: getPiAgentDir(),
-      sessionManager,
-      configure: (pi) => {
-        controller = new OverseerController(pi);
-        controller.register();
-      },
-      bindExtensions: false,
-    });
-    t.after(native.dispose);
-    const branch = t.mock.method(sessionManager, "getBranch");
-    await native.session.bindExtensions({ mode: "print" });
-
-    assert.deepEqual(controller?.current, {
-      enabled: true,
-      model: "inherit",
-      judge: "off",
-      structuralCheckpoints: false,
-    });
     assert.deepEqual(
       branch.mock.calls.map(({ arguments: args }) => args),
       [[undefined, { images: "defer" }]],

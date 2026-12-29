@@ -478,10 +478,6 @@ async function runFitchSpecificChecks(
       buildProviderExtensionSource(piAiUrl, typeboxUrl, controlDir),
     );
     writeFileSync(
-      join(profileDir, "subagents-overseer.json"),
-      JSON.stringify({ enabled: false, updatedAt: Date.now() }),
-    );
-    writeFileSync(
       join(profileDir, "settings.json"),
       JSON.stringify({
         packages: [packageRoot],
@@ -607,7 +603,7 @@ async function runFitchSpecificChecks(
       assert.deepEqual(
         readdirSync(trapEnvDir),
         [],
-        "Fitch session bound to profileDir must not write runs or overseer state into ambient PI_CODING_AGENT_DIR",
+        "Fitch session bound to profileDir must not write child runs into ambient PI_CODING_AGENT_DIR",
       );
       return `child ${childId} persisted under ${join(profileDir, "sessions", "agent-runs")}; trap env dir empty`;
     } finally {

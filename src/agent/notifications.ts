@@ -2,22 +2,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AttachmentState } from "./attachment.ts";
-import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
+import { completionReceipts } from "./receipts.ts";
 import { interruption, notification, type Completion } from "./completion-notice.ts";
 import { allocateCompletionBudgets, type WaveBudget } from "./completion-budget.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import {
   activeLaunches,
   cachedResult,
-  LATE_OVERSEER_NOTE_WINDOW_MS,
   pendingJournal,
-  pruneDamagedOptionalFiles,
   readCachedLaunch,
-  readOptionalFile,
   rememberOwner,
   retryableIO,
   settledRuns,
-  shouldCheckLateNotes,
   stamp,
   unchangedSettled,
   type CachedLaunch,
@@ -26,26 +22,11 @@ import {
   type Loaded,
   type Settled,
 } from "./notification-scan-cache.ts";
-import {
-  attachmentSchema,
-  escalationResolutionSchema,
-  type Escalation,
-  type Launch,
-  type OverseerNote,
-  type Result,
-} from "./contracts.ts";
-import { activeOverseer } from "./overseer.ts";
-import {
-  checkpointEvidenceLines,
-  checkpointKindLabel,
-  formatFindingsLines,
-} from "./overseer-evidence.ts";
-import { readEscalation } from "./overseer-pause.ts";
-import { readOverseerNotes } from "./overseer-sentinel.ts";
+import { attachmentSchema, type Launch, type Result } from "./contracts.ts";
 import {
   conversation,
   launchAt,
-  notificationLaunch,
+  inventoryLaunch,
   read,
   runDirectories,
   runDirectory,
@@ -88,8 +69,6 @@ export function release(owner: string, id: string): void {
 export interface ReceiptSource {
   readonly where: "file" | "memory";
   readonly completions: () => ReadonlyMap<string, string | undefined>;
-  readonly escalations: () => ReadonlySet<string>;
-  readonly notes: () => ReadonlySet<string>;
 }
 
 function resolveReceiptSource(
@@ -103,8 +82,6 @@ function resolveReceiptSource(
   return {
     where: sessionManager.getSessionFile() === undefined ? "memory" : "file",
     completions: () => completionReceipts(sessionManager, owner),
-    escalations: () => escalationReceipts(sessionManager, owner),
-    notes: () => noteReceipts(sessionManager, owner),
   };
 }
 
@@ -180,375 +157,13 @@ export function deliver(
   }
 }
 
-function changeLines(escalation: Escalation): string[] {
-  const { changedFiles, diffExcerpt, diffCommand } = escalation;
-  const shown = changedFiles.slice(0, 6);
-  const more = changedFiles.length - shown.length;
-  const files = shown.length === 0 ? "(none)" : shown.join(", ");
-  const excerpt = diffCommand === undefined ? diffExcerpt : diffExcerpt.slice(0, 1000);
-  return [
-    `Changed (${changedFiles.length} ${changedFiles.length === 1 ? "file" : "files"}): ${files}${more > 0 ? `, +${more} more` : ""}`,
-    excerpt.trimEnd(),
-    diffCommand === undefined ? "" : `Full diff: ${diffCommand}`,
-  ];
-}
-
-function escalationNotice(launch: Launch, escalation: Escalation): Completion {
-  const label = launch.name === undefined ? launch.id : `${launch.id} (${launch.name})`;
-  return {
-    owner: launch.owner,
-    id: `escalation:${escalation.id}`,
-    message: {
-      customType: "agent-escalation",
-      display: true,
-      content: [
-        `[Overseer pause #${escalation.pauseNumber} (${escalation.id}) — ${checkpointKindLabel(escalation)}] Run ${label} in ${escalation.reviewedWorktree ?? launch.cwd}`,
-        ...checkpointEvidenceLines(escalation),
-        ...changeLines(escalation),
-        `Answer: agent_runs({ action: "continue", id: "${launch.id}", checkpointId: "${escalation.id}" }) to approve, add prompt to steer, or action: "stop".`,
-      ]
-        .filter((line) => line.length > 0)
-        .join("\n"),
-      details: {
-        owner: launch.owner,
-        id: launch.id,
-        ...(launch.name === undefined ? {} : { name: launch.name }),
-        escalationId: escalation.id,
-        escalation,
-      },
-    },
-  };
-}
-
-function noteNotice(launch: Launch, note: OverseerNote): Completion {
-  const label = launch.name === undefined ? launch.id : `${launch.id} (${launch.name})`;
-  return {
-    owner: launch.owner,
-    id: `note:${note.id}`,
-    message: {
-      customType: "overseer-note",
-      display: true,
-      content: [
-        `[Overseer reviewer heads-up (non-blocking) — ${note.model}] Run ${label}:`,
-        ...(note.summary === undefined ? [] : [note.summary]),
-        ...formatFindingsLines(note.findings),
-      ].join("\n"),
-      details: {
-        owner: launch.owner,
-        id: launch.id,
-        noteId: note.id,
-        note,
-      },
-    },
-  };
-}
-
-function inspectRunEscalation(
-  base: string,
-  launch: Launch,
-  watchPaths: Set<string>,
-  diagnostics: string[],
-  incomplete: { escalations: boolean },
-  damagedOptionalFiles: Map<string, string> | undefined,
-): { launch: Launch; escalation: Escalation } | undefined {
-  const live = activeOverseer(base, launch);
-  if (!live.enabled) {
-    return undefined;
-  }
-  const dir = runDirectory(base, launch.id);
-  const escFile = path.join(dir, "escalation.json");
-  watchPaths.add(escFile);
-  const escalationResult = readOptionalFile(
-    damagedOptionalFiles,
-    escFile,
-    `Run ${launch.id} escalation (${escFile})`,
-    watchPaths,
-    diagnostics,
-    () => readEscalation(escFile),
-  );
-  if (escalationResult === undefined) {
-    incomplete.escalations = true;
-    return undefined;
-  }
-  const escalation = escalationResult.value;
-  if (escalation === undefined) {
-    return undefined;
-  }
-  if (escalation.kind === "skeptic" && live.judge === "off") {
-    return undefined;
-  }
-  const resolutionFile = path.join(dir, "escalation-resolution.json");
-  const resolutionResult = readOptionalFile(
-    damagedOptionalFiles,
-    resolutionFile,
-    `Run ${launch.id} escalation resolution (${resolutionFile})`,
-    watchPaths,
-    diagnostics,
-    () => read(resolutionFile, escalationResolutionSchema),
-  );
-  if (resolutionResult === undefined) {
-    incomplete.escalations = true;
-    return undefined;
-  }
-  const resolution = resolutionResult.value;
-  return resolution?.escalationId === escalation.id ? undefined : { launch, escalation };
-}
-
-function collectEscalationNotice(input: {
-  readonly found: { readonly launch: Launch; readonly escalation: Escalation };
-  readonly owner: string;
-  readonly where: "file" | "memory";
-  readonly seen: ReadonlySet<string>;
-}): Completion | undefined {
-  const { found, owner, where, seen } = input;
-  const key = `escalation:${found.escalation.id}`;
-  const state = completionDelivery(owner, key, seen.has(found.escalation.id) ? where : undefined);
-  if (state.kind === "published") {
-    release(owner, key);
-    return;
-  }
-  return state.kind === "deliverable"
-    ? escalationNotice(found.launch, found.escalation)
-    : undefined;
-}
-
-function collectNoteNotices(input: {
-  readonly launch: Launch;
-  readonly notes: readonly OverseerNote[];
-  readonly where: "file" | "memory";
-  readonly seen: ReadonlySet<string>;
-}): Completion[] {
-  const { launch, notes, where, seen } = input;
-  const notices: Completion[] = [];
-  for (const note of notes) {
-    const key = `note:${note.id}`;
-    const state = completionDelivery(launch.owner, key, seen.has(note.id) ? where : undefined);
-    if (state.kind === "published") {
-      release(launch.owner, key);
-    } else if (state.kind === "deliverable") {
-      notices.push(noteNotice(launch, note));
-    }
-  }
-  return notices;
-}
-
-function markNotesPending(settled: Map<string, Settled>, id: string, pending: boolean): void {
-  const entry = settled.get(id);
-  if (entry === undefined || (entry.notesPending === true) === pending) {
-    return;
-  }
-  settled.set(id, { ...entry, notesPending: pending });
-}
-
-function cacheNoteIds(settled: Map<string, Settled>, id: string, noteIds: readonly string[]): void {
-  const entry = settled.get(id);
-  if (
-    entry === undefined ||
-    (entry.noteIds?.length === noteIds.length &&
-      entry.noteIds.every((noteId, index) => noteId === noteIds[index]))
-  ) {
-    return;
-  }
-  settled.set(id, { ...entry, noteIds });
-}
-
-interface NoteScan {
-  readonly base: string;
-  readonly owner: string;
-  readonly where: "file" | "memory";
-  readonly receipts: ReceiptSource;
-  readonly watchPaths: Set<string>;
-  readonly liveNotes: Set<string>;
-  readonly diagnostics: string[];
-  readonly settled: Map<string, Settled>;
-  readonly seenNotes: { value?: ReadonlySet<string> | undefined };
-  readonly notes: Completion[];
-  readonly incomplete: { notes: boolean; escalations: boolean };
-  readonly damagedOptionalFiles: Map<string, string> | undefined;
-}
-
-function collectRunNotes(scan: NoteScan, id: string, loaded: Launch | undefined): boolean {
-  const {
-    base,
-    owner,
-    where,
-    receipts,
-    watchPaths,
-    liveNotes,
-    diagnostics,
-    settled,
-    seenNotes,
-    incomplete,
-    damagedOptionalFiles,
-  } = scan;
-  const notesFile = path.join(runDirectory(base, id), "overseer-notes.json");
-  const notesResult = readOptionalFile(
-    damagedOptionalFiles,
-    notesFile,
-    `Run ${id} notes (${notesFile})`,
-    watchPaths,
-    diagnostics,
-    () => readOverseerNotes(base, id),
-  );
-  if (notesResult === undefined) {
-    incomplete.notes = true;
-    for (const noteId of settled.get(id)?.noteIds ?? []) {
-      liveNotes.add(noteId);
-    }
-    return true;
-  }
-  const foundNotes = notesResult.value;
-  if (foundNotes.length === 0) {
-    cacheNoteIds(settled, id, []);
-    return false;
-  }
-  const noteIds = foundNotes.map((note) => note.id);
-  cacheNoteIds(settled, id, noteIds);
-  for (const noteId of noteIds) {
-    liveNotes.add(noteId);
-  }
-  seenNotes.value ??= receipts.notes();
-  const seen = seenNotes.value;
-  if (foundNotes.every((note) => seen.has(note.id))) {
-    for (const note of foundNotes) {
-      if (completionDelivery(owner, `note:${note.id}`, where).kind === "published") {
-        release(owner, `note:${note.id}`);
-      }
-    }
-    return false;
-  }
-  const launch = loaded ?? notificationLaunch(launchAt(base, id, owner));
-  scan.notes.push(...collectNoteNotices({ launch, notes: foundNotes, where, seen }));
-  return true;
-}
-
-function collectCompletedNotes(
-  scan: NoteScan,
-  completedRuns: readonly Completed[],
-  dirtyRunIds: ReadonlySet<string> | undefined,
-  now: number,
-): void {
-  const { base, watchPaths, liveNotes, settled } = scan;
-  for (const run of completedRuns) {
-    const recent = shouldCheckLateNotes(run, now);
-    const dirty = dirtyRunIds === undefined || dirtyRunIds.has(run.id);
-    const cached = run.hasNotes ? settled.get(run.id)?.noteIds : undefined;
-    if (run.hasNotes && (recent || dirty || run.finalNotesCheck === true || cached === undefined)) {
-      const undelivered = collectRunNotes(scan, run.id, run.loaded?.launch);
-      if (!recent) {
-        markNotesPending(settled, run.id, undelivered);
-      }
-    } else if (cached !== undefined) {
-      for (const noteId of cached) {
-        liveNotes.add(noteId);
-      }
-    }
-    if (recent) {
-      // Keep the notes file watched directly too: external/legacy writers can replace it
-      // without appending the shared .overseer-note-events.jsonl hint log.
-      watchPaths.add(path.join(runDirectory(base, run.id), "overseer-notes.json"));
-    }
-  }
-}
-
-function pendingOverseerNotices(
-  receipts: ReceiptSource,
-  options: {
-    base: string;
-    owner: string;
-    unfinished: readonly Launch[];
-    completed: readonly Completed[];
-    watchPaths: Set<string>;
-    liveEscalations: Set<string>;
-    liveNotes: Set<string>;
-    dirtyRunIds: ReadonlySet<string> | undefined;
-    diagnostics: string[];
-    settled: Map<string, Settled>;
-    now: number;
-    damagedOptionalFiles: Map<string, string> | undefined;
-  },
-): Completion[] {
-  const {
-    base,
-    owner,
-    unfinished,
-    watchPaths,
-    liveEscalations,
-    liveNotes,
-    diagnostics,
-    settled,
-    damagedOptionalFiles,
-  } = options;
-  let seenEsc: ReadonlySet<string> | undefined;
-  const seenNotes: { value?: ReadonlySet<string> | undefined } = {};
-  const { where } = receipts;
-  const escalations: Completion[] = [];
-  const notes: Completion[] = [];
-  const incomplete = { notes: false, escalations: false };
-  const noteScan: NoteScan = {
-    base,
-    owner,
-    where,
-    receipts,
-    watchPaths,
-    liveNotes,
-    diagnostics,
-    settled,
-    seenNotes,
-    notes,
-    incomplete,
-    damagedOptionalFiles,
-  };
-  for (const launch of unfinished) {
-    let found: { launch: Launch; escalation: Escalation } | undefined;
-    try {
-      found = inspectRunEscalation(
-        base,
-        launch,
-        watchPaths,
-        diagnostics,
-        incomplete,
-        damagedOptionalFiles,
-      );
-    } catch (error) {
-      diagnostics.push(`Run ${launch.id} escalation: ${errorMessage(error)}`);
-      incomplete.escalations = true;
-    }
-    if (found !== undefined) {
-      liveEscalations.add(found.escalation.id);
-      seenEsc ??= receipts.escalations();
-      const notice = collectEscalationNotice({ found, owner, where, seen: seenEsc });
-      if (notice !== undefined) {
-        escalations.push(notice);
-      }
-    }
-    // Direct writers can replace overseer-notes.json without the shared hint log.
-    watchPaths.add(path.join(runDirectory(base, launch.id), "overseer-notes.json"));
-    collectRunNotes(noteScan, launch.id, launch);
-  }
-  // A final note can already be on disk when the first scan sees the result, or a second
-  // note can arrive later across processes (including if Overseer was enabled mid-run).
-  collectCompletedNotes(noteScan, options.completed, options.dirtyRunIds, options.now);
-  if (incomplete.notes) {
-    for (const noteId of receipts.notes()) {
-      liveNotes.add(noteId);
-    }
-  }
-  if (incomplete.escalations) {
-    for (const escalationId of receipts.escalations()) {
-      liveEscalations.add(escalationId);
-    }
-  }
-  return [...escalations, ...notes];
-}
-
 function load(
   base: string,
   id: string,
   owner: string,
   options: { readonly cachedLaunch?: Launch; readonly checkResult?: boolean } = {},
 ): Loaded {
-  const launch = options.cachedLaunch ?? notificationLaunch(launchAt(base, id, owner));
+  const launch = options.cachedLaunch ?? inventoryLaunch(launchAt(base, id, owner));
   if (options.checkResult === false) {
     return { launch, result: undefined };
   }
@@ -687,25 +302,21 @@ function settleMissingResult(
   const loaded = load(base, id, owner, { cachedLaunch: candidate });
   if (loaded.result !== undefined) {
     const order = { endedAt: loaded.result.endedAt, createdAt: loaded.launch.createdAt };
-    const hasNotes = stamp(path.join(directory, "overseer-notes.json")) !== undefined;
     if (cachedLaunch.cacheable) {
       nextLaunches.set(id, { stamp: launch, launch: candidate });
     }
-    return { id, ...order, hasNotes, loaded };
+    return { id, ...order, loaded };
   }
   if (stamp(path.join(directory, "successor.json")) !== undefined) {
     return undefined;
   }
   const endedAt = state.observedExit;
-  const hasNotes = stamp(path.join(directory, "overseer-notes.json")) !== undefined;
   if (cachedLaunch.cacheable) {
     nextLaunches.set(id, { stamp: launch, launch: candidate });
     scan.settled.set(id, {
       launch,
       result: undefined,
       interrupted: candidate,
-      hasNotes,
-      lateWatched: shouldCheckLateNotes({ endedAt }, scan.now),
       endedAt,
       createdAt: candidate.createdAt,
     });
@@ -715,7 +326,6 @@ function settleMissingResult(
     interrupted: candidate,
     endedAt,
     createdAt: candidate.createdAt,
-    hasNotes,
   };
 }
 function recordLoadedResult(
@@ -731,22 +341,17 @@ function recordLoadedResult(
 ): Completed {
   const order = { endedAt: loaded.result.endedAt, createdAt: loaded.launch.createdAt };
   const pending = accountingState(loaded.result).kind === "pending" ? loaded : undefined;
-  const hasNotes =
-    stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-  const lateWatched = shouldCheckLateNotes(order, scan.now);
   if (meta.resultStamp !== undefined && cacheableResult(loaded)) {
     scan.settled.set(id, {
       launch: meta.launchStamp,
       result: meta.resultStamp,
       pending,
-      hasNotes,
-      lateWatched,
       ...order,
     });
   } else if (meta.cacheable) {
     scan.nextLaunches.set(id, { stamp: meta.launchStamp, launch: meta.launch });
   }
-  return { id, ...order, hasNotes, loaded };
+  return { id, ...order, loaded };
 }
 function completedRun(scan: Scan, id: string): Completed | { unfinished: Launch } | undefined {
   const skipped = unchangedSettled(scan, id);
@@ -792,20 +397,17 @@ interface PartialScan {
 function completed(
   inputs: ScanInputs,
   unfinished: Launch[],
-  now: number,
 ): {
   runs: Completed[];
   awaitedRunIds: Set<string>;
   failure: PartialScan | undefined;
   remoteActors: ActorIdentity[];
-  settled: Map<string, Settled>;
 } {
   const remoteActors: ActorIdentity[] = [];
   const { base, owner, watchPaths } = inputs;
   const key = JSON.stringify([base, owner]);
   const scan = {
     ...inputs,
-    now,
     remoteActors,
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
@@ -860,14 +462,12 @@ function completed(
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
-  return { runs, awaitedRunIds, failure, remoteActors, settled: scan.settled };
+  return { runs, awaitedRunIds, failure, remoteActors };
 }
 export interface CompletionInventory {
   readonly kind: "complete";
   readonly unfinished: readonly Launch[];
   readonly completedIds: ReadonlySet<string>;
-  readonly liveEscalations: ReadonlySet<string>;
-  readonly liveNotes: ReadonlySet<string>;
 }
 interface Reconciliation {
   readonly notices: readonly Completion[];
@@ -878,8 +478,6 @@ interface Reconciliation {
   /** A run can switch between waiting on its result and its accounting journal. */
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
-  readonly lateNoteExpiry: number | undefined;
-  readonly warnings: readonly string[];
   readonly outcome: CompletionInventory | PartialScan;
 }
 export function notifications(
@@ -890,50 +488,26 @@ export function notifications(
     observedActors,
     waveBudget,
     dirtyRunIds,
-    damagedOptionalFiles,
   }: {
     readonly observedActors?: ReadonlyMap<string, ActorObservation>;
     readonly waveBudget?: WaveBudget | undefined;
     readonly dirtyRunIds?: ReadonlySet<string> | undefined;
-    readonly damagedOptionalFiles?: Map<string, string> | undefined;
   } = {},
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
   const watchPaths = new Set<string>();
   const unfinished: Launch[] = [];
-  const liveEscalations = new Set<string>();
-  const liveNotes = new Set<string>();
   const active: Launch[] = [];
   const retainedActors = new Map<string, ActorObservation>();
-  const now = Date.now();
-  const diagnostics: string[] = [];
   const {
     runs,
     awaitedRunIds,
     failure: scanFailure,
     remoteActors,
-    settled,
   } = completed(
     { base, owner, watchPaths, observedActors, retainedActors, active, dirtyRunIds },
     unfinished,
-    now,
-  );
-  notices.push(
-    ...pendingOverseerNotices(receiptSource, {
-      base,
-      owner,
-      unfinished,
-      completed: runs,
-      watchPaths,
-      liveEscalations,
-      liveNotes,
-      dirtyRunIds,
-      diagnostics,
-      settled,
-      now,
-      damagedOptionalFiles,
-    }),
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
   const pending = runs.flatMap((run) => {
@@ -962,7 +536,7 @@ export function notifications(
     const loaded = run.loaded ?? load(base, run.id, owner);
     if (loaded.result !== undefined) {
       notices.push(
-        notification(base, loaded.launch, loaded.result, {
+        notification(loaded.launch, loaded.result, {
           file,
           size,
           budget: budgets[index] ?? 0,
@@ -972,46 +546,22 @@ export function notifications(
   }
   const deferredCount = pending.length - budgets.length;
   appendQueueHint(notices, deferredCount);
-  if (scanFailure === undefined) {
-    pruneDamagedOptionalFiles(damagedOptionalFiles, base, [
-      ...unfinished.map((run) => run.id),
-      ...runs.map((run) => run.id),
-    ]);
-  }
-  const lateNoteExpiry = nextLateNoteExpiry(runs, now);
   return {
     notices,
     deferredCount,
     active,
     awaitedRunIds,
     watchPaths,
-    lateNoteExpiry,
-    warnings: diagnostics,
     remoteActors,
     retainedActors,
     outcome: scanFailure ?? {
       kind: "complete",
       unfinished,
       completedIds: new Set(runs.map((run) => run.id)),
-      liveEscalations,
-      liveNotes,
     },
   };
 }
 
-function nextLateNoteExpiry(runs: readonly Completed[], now: number): number | undefined {
-  let earliest: number | undefined;
-  for (const run of runs) {
-    if (!shouldCheckLateNotes(run, now)) {
-      continue;
-    }
-    const expiry = run.endedAt + LATE_OVERSEER_NOTE_WINDOW_MS;
-    if (earliest === undefined || expiry < earliest) {
-      earliest = expiry;
-    }
-  }
-  return earliest;
-}
 function appendQueueHint(notices: Completion[], deferredCount: number): void {
   const last = notices.at(-1)?.message;
   if (

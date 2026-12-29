@@ -5,7 +5,6 @@ import { arr, lit, obj, str } from "@earendil-works/pi-schema";
 import { publishAttachment } from "../../agent/attachment.ts";
 import { CompletionSchedule } from "../../agent/completion-schedule.ts";
 import { CompletionWatches } from "../../agent/completion-watches.ts";
-import type { Launch } from "../../agent/contracts.ts";
 import { errorText } from "../../agent/host.ts";
 import { subscribeInventory } from "../../agent/inventory-events.ts";
 import { prepareHeadlessLaunch } from "../../agent/launch.ts";
@@ -17,11 +16,7 @@ import {
   type CompletionInventory,
   type ReceiptSource,
 } from "../../agent/notifications.ts";
-import {
-  activeOverseer,
-  readGlobalOverseerEnabled,
-  resolveAgentDir,
-} from "../../agent/overseer.ts";
+import { resolveAgentDir } from "../agent-dir.ts";
 import { ParkedChildren } from "../../agent/parking.ts";
 import { ownIdentity } from "../../agent/process.ts";
 import {
@@ -48,8 +43,6 @@ const receiptsSchema = obj(
   {
     version: lit(1),
     completions: arr(str()),
-    escalations: arr(str()),
-    notes: arr(str()),
   },
   { open: true },
 );
@@ -59,8 +52,6 @@ class ExternalReceiptLedger implements ReceiptSource {
   private readonly harness: HarnessKind;
   private readonly file: string;
   private readonly completionMap = new Map<string, string | undefined>();
-  private readonly escalationSet = new Set<string>();
-  private readonly noteSet = new Set<string>();
   private loaded = false;
 
   constructor(base: string, harness: HarnessKind) {
@@ -77,12 +68,6 @@ class ExternalReceiptLedger implements ReceiptSource {
       for (const id of saved.completions) {
         this.completionMap.set(id, this.harness);
       }
-      for (const id of saved.escalations) {
-        this.escalationSet.add(id);
-      }
-      for (const id of saved.notes) {
-        this.noteSet.add(id);
-      }
     }
     this.loaded = true;
   }
@@ -91,8 +76,6 @@ class ExternalReceiptLedger implements ReceiptSource {
     write(this.file, {
       version: 1,
       completions: [...this.completionMap.keys()],
-      escalations: [...this.escalationSet],
-      notes: [...this.noteSet],
     });
   }
 
@@ -101,60 +84,25 @@ class ExternalReceiptLedger implements ReceiptSource {
     return this.completionMap;
   }
 
-  escalations(): ReadonlySet<string> {
-    this.ensureLoaded();
-    return this.escalationSet;
-  }
-
-  notes(): ReadonlySet<string> {
-    this.ensureLoaded();
-    return this.noteSet;
-  }
-
   record(noticeId: string): void {
     this.ensureLoaded();
-    if (noticeId.startsWith("escalation:")) {
-      this.escalationSet.add(noticeId.slice("escalation:".length));
-    } else if (noticeId.startsWith("note:")) {
-      this.noteSet.add(noticeId.slice("note:".length));
-    } else {
-      this.completionMap.set(noticeId, this.harness);
-    }
+    this.completionMap.set(noticeId, this.harness);
     this.save();
   }
 
   prune(live: CompletionInventory): void {
     this.ensureLoaded();
-    if (this.completionMap.size === 0 && this.escalationSet.size === 0 && this.noteSet.size === 0) {
-      return;
-    }
     const completions = [...this.completionMap.keys()].filter((id) => live.completedIds.has(id));
-    const escalations = [...this.escalationSet].filter((id) => live.liveEscalations.has(id));
-    const notes = [...this.noteSet].filter((id) => live.liveNotes.has(id));
-    if (
-      completions.length === this.completionMap.size &&
-      escalations.length === this.escalationSet.size &&
-      notes.length === this.noteSet.size
-    ) {
+    if (completions.length === this.completionMap.size) {
       return;
     }
     write(this.file, {
       version: 1,
       completions,
-      escalations,
-      notes,
     });
     this.completionMap.clear();
     for (const id of completions) {
       this.completionMap.set(id, this.harness);
-    }
-    this.escalationSet.clear();
-    for (const id of escalations) {
-      this.escalationSet.add(id);
-    }
-    this.noteSet.clear();
-    for (const id of notes) {
-      this.noteSet.add(id);
     }
   }
 }
@@ -183,7 +131,6 @@ export class ExternalAgentOwner {
   readonly base: string;
   private readonly label: string;
   private readonly agentDir: string;
-  private readonly initialGlobalOverseer: boolean | null;
   private readonly cwd: () => string;
   private readonly deliverNotice: ExternalNoticeDeliverer;
   private readonly reporter = new BackgroundReporter(() => undefined);
@@ -205,7 +152,6 @@ export class ExternalAgentOwner {
   constructor(options: {
     readonly harness?: HarnessKind | undefined;
     readonly sessionId?: string | undefined;
-    readonly initialGlobalOverseer?: boolean | null | undefined;
     readonly owner: string;
     readonly cwd: () => string;
     readonly deliverNotice: ExternalNoticeDeliverer;
@@ -217,10 +163,6 @@ export class ExternalAgentOwner {
     this.cwd = options.cwd;
     this.deliverNotice = options.deliverNotice;
     this.agentDir = resolveAgentDir();
-    this.initialGlobalOverseer =
-      options.initialGlobalOverseer !== undefined
-        ? options.initialGlobalOverseer
-        : (readGlobalOverseerEnabled(this.agentDir) ?? null);
     this.base = ownerDirectory(this.agentDir, this.owner);
     this.receipts = new ExternalReceiptLedger(this.base, this.harness);
     this.watches = new CompletionWatches(this.reporter, this.wake);
@@ -354,7 +296,7 @@ export class ExternalAgentOwner {
 
   private reconcile(): boolean {
     try {
-      const { notices, awaitedRunIds, watchPaths, outcome, warnings } = this.watches.scan(
+      const { notices, awaitedRunIds, watchPaths, outcome } = this.watches.scan(
         this.receipts,
         this.base,
         this.owner,
@@ -370,15 +312,6 @@ export class ExternalAgentOwner {
       }
       for (const notice of notices) {
         this.dispatchNotice(notice);
-      }
-      if (warnings.length === 0) {
-        this.reporter.recover(`${this.harness}-completion-optional`);
-      } else {
-        this.reporter.report(
-          `${this.harness}-completion-optional`,
-          `${this.label} completion reconciliation: ${warnings.join("\n")}`,
-          "warning",
-        );
       }
       if (outcome.kind === "partial") {
         this.reportScanError(outcome.error);
@@ -449,17 +382,6 @@ export class ExternalAgentOwner {
     }
   }
 
-  private activeOverseerFor(launch: Launch) {
-    const live = activeOverseer(this.base, launch);
-    return live.enabled
-      ? {
-          enabled: true as const,
-          judge: live.judge,
-          ...(live.structuralCheckpoints ? { structuralCheckpoints: true as const } : {}),
-        }
-      : null;
-  }
-
   async delegate(input: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {
     try {
       assertReasoningChoice(input);
@@ -482,7 +404,6 @@ export class ExternalAgentOwner {
             base: this.base,
             owner: this.owner,
             agentDir: this.agentDir,
-            globalOverseerEnabled: this.initialGlobalOverseer,
             executionCwd: this.cwd(),
             onDiagnostic: (message) => {
               diagnostics.push(message);
@@ -515,7 +436,6 @@ export class ExternalAgentOwner {
           owner: this.owner,
           shutdown: this.shutdown.signal,
           executionCwd: this.cwd,
-          activeOverseer: (launch) => this.activeOverseerFor(launch),
           scanCompletions: () => this.scan(),
           report: (message) => this.reporter.report(undefined, message),
         },

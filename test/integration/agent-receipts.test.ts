@@ -228,7 +228,7 @@ for (const kind of ["native", "agy"]) {
     fs.mkdirSync(base, { recursive: true });
     const ledger = path.join(base, "agy-receipts.json");
     if (coordinator instanceof ExternalAgentOwner) {
-      write(ledger, { version: 1, completions: ["old"], escalations: [], notes: [] });
+      write(ledger, { version: 1, completions: ["old"] });
       await coordinator.runs({ action: "list" });
     } else {
       coordinator.start({
@@ -459,98 +459,20 @@ nodeTest(
 );
 
 nodeTest(
-  "a non-blocking Overseer note wakes an idle parent once as a steer and completions still deliver",
+  "a queued completion stays deduplicated across async turn_end while a dropped completion recovers",
   async (t) => {
-    const h = await fixture(t);
-    const base = path.join(h.launch.cwd, "runs");
-    const launch = { ...h.launch, overseer: { enabled: true as const, judge: "auto" as const } };
-    write(path.join(base, launch.id, "launch.json"), launch);
-    write(path.join(base, launch.id, "overseer-notes.json"), {
-      version: 1,
-      notes: [
-        {
-          id: "note-1",
-          runId: launch.id,
-          owner: launch.owner,
-          at: Date.now(),
-          model: "cloudflare-ai-gateway/claude-haiku-5-5",
-          findings: [
-            {
-              kind: "invented_constraint",
-              file: "src/update.ts",
-              excerpt: "const extraCap = 10;",
-              why: "Minor heads-up.",
-              blocking: false,
-            },
-          ],
-        },
-      ],
-    });
-    const first = notifications(h.context, base, launch.owner);
-    assert.equal(first.notices.length, 1);
-    assert.equal(first.notices[0]?.message.customType, "overseer-note");
-    h.faux.setResponses([
-      fauxAssistantMessage("Reviewed the note."),
-      fauxAssistantMessage("Reviewed the completion."),
-    ]);
-    const send = t.mock.method(h.pi, "sendMessage");
-    assert.equal(h.context.isIdle(), true);
-    deliver(h.pi, h.context, first.notices);
-    assert.deepEqual(send.mock.calls[0]?.arguments[1], {
-      triggerTurn: true,
-      deliverAs: "steer",
-    });
-    await h.session.waitForIdle();
-    assert.equal(h.faux.state.callCount, 1);
-    assert.equal(
-      h.manager
-        .getEntries()
-        .filter((entry) => entry.type === "custom_message" && entry.customType === "overseer-note")
-        .length,
-      1,
-      "the wake publishes exactly one durable note receipt",
-    );
-    // Releasing admissions at turn end must not duplicate the note on the next scan.
-    settle(launch.owner, false);
-    const second = notifications(h.context, base, launch.owner);
-    assert.equal(second.notices.length, 0);
-
-    write(path.join(base, launch.id, "result.json"), {
-      id: launch.id,
-      owner: launch.owner,
-      status: "completed",
-      endedAt: Date.now(),
-      changedFiles: ["src/update.ts"],
-    });
-    const comp = notifications(h.context, base, launch.owner);
-    assert.equal(comp.notices.length, 1);
-    deliver(h.pi, h.context, comp.notices);
-    await h.session.waitForIdle();
-    assert.equal(h.faux.state.callCount, 2);
-    const receipt = published(h.context, launch);
-    assert.ok(receipt !== undefined, "the SDK published the queued completion");
-    const notice = h.manager.getEntries().find((entry) => entry.id === receipt);
-    assert.ok(notice?.type === "custom_message" && typeof notice.content === "string");
-    assert.doesNotMatch(notice.content, /Overseer review required|approved.*changes_requested/u);
-  },
-);
-
-nodeTest(
-  "a queued overseer-note stays deduplicated across async turn_end while a dropped completion recovers",
-  async (t) => {
-    const root = fs.mkdtempSync(path.join(tmpdir(), "pi-agent-note-race-"));
+    const root = fs.mkdtempSync(path.join(tmpdir(), "pi-agent-completion-race-"));
     const agentDir = getPiAgentDir();
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
-    const noteRunId = "overseen-child-race";
+    const queuedRunId = "queued-child-race";
     const doneRunId = "completed-child-dropped";
-    write(path.join(base, noteRunId, "launch.json"), {
-      ...usageLaunch(path.join(root, "unused-note-child.jsonl")),
-      id: noteRunId,
-      rootId: noteRunId,
+    write(path.join(base, queuedRunId, "launch.json"), {
+      ...usageLaunch(path.join(root, "unused-queued-child.jsonl")),
+      id: queuedRunId,
+      rootId: queuedRunId,
       owner,
-      overseer: { enabled: true as const, judge: "auto" as const },
     });
     write(path.join(base, doneRunId, "launch.json"), {
       ...usageLaunch(path.join(root, "unused-done-child.jsonl")),
@@ -564,7 +486,7 @@ nodeTest(
     let asyncTurnEndRan = false;
     const faux = createFauxCore({
       api: "anthropic-messages",
-      provider: "note-race-provider",
+      provider: "completion-race-provider",
       models: [{ id: "race-model" }],
     });
     const [model] = faux.models;
@@ -574,7 +496,7 @@ nodeTest(
         await releaseStream.promise;
         return fauxAssistantMessage("Parent turn complete.");
       },
-      fauxAssistantMessage("Handled the note."),
+      fauxAssistantMessage("Handled the queued completion."),
       fauxAssistantMessage("Handled the recovered completion."),
     ]);
 
@@ -655,71 +577,52 @@ nodeTest(
           ),
       "the child completion queued during the parent turn",
     );
-    // Drop only the completion. The note below must stay steered across turn_end.
+    // Drop the first completion. The second must stay steered across turn_end.
     session.clearQueue();
     const steer = t.mock.method(session.agent, "steer");
     const followUp = t.mock.method(session.agent, "followUp");
-    write(path.join(base, noteRunId, "overseer-notes.json"), {
-      version: 1,
-      notes: [
-        {
-          id: "note-race-1",
-          runId: noteRunId,
-          owner,
-          at: Date.now(),
-          model: "cloudflare-ai-gateway/claude-haiku-5-5",
-          findings: [
-            {
-              kind: "invented_constraint",
-              file: "src/race.ts",
-              excerpt: "const x = 1;",
-              why: "Steered while parent is streaming.",
-              blocking: false,
-            },
-          ],
-        },
-      ],
+    fs.writeFileSync(path.join(base, queuedRunId, "output.txt"), "Second child output");
+    write(path.join(base, queuedRunId, "result.json"), {
+      id: queuedRunId,
+      owner,
+      status: "completed",
+      endedAt: Date.now(),
     });
     await waitFor(
       () =>
-        completionDelivery(owner, "note:note-race-1", undefined).kind === "held" &&
+        completionDelivery(owner, queuedRunId, undefined).kind === "held" &&
         session.agent
           .peekQueuedMessages()
           .some(
             (message) =>
               message.role === "custom" &&
-              message.customType === "overseer-note" &&
-              record(message.details).noteId === "note-race-1",
+              message.customType === "agent-completion" &&
+              record(message.details).id === queuedRunId,
           ),
-      "the note queued during the parent turn",
+      "the second child completion queued during the parent turn",
     );
     assert.equal(completionDelivery(owner, doneRunId, undefined).kind, "held");
     const queued = steer.mock.calls[0]?.arguments[0];
-    assert.ok(queued?.role === "custom" && queued.customType === "overseer-note");
-    assert.equal(followUp.mock.callCount(), 0, "overseer-note must never use followUp");
+    assert.ok(queued?.role === "custom" && queued.customType === "agent-completion");
+    assert.equal(record(queued.details).id, queuedRunId);
 
     releaseStream.resolve(undefined);
     await promptPromise;
     await session.waitForIdle();
     assert.equal(asyncTurnEndRan, true);
 
-    const noteEntries = manager
+    assert.equal(followUp.mock.callCount(), 0, "completions must never use followUp");
+    const completionIds = manager
       .getEntries()
-      .filter((entry) => entry.type === "custom_message" && entry.customType === "overseer-note");
-    assert.equal(noteEntries.length, 1, "overseer-note must be journaled exactly once");
-
-    const completionEntries = manager
-      .getEntries()
-      .filter(
-        (entry) =>
-          entry.type === "custom_message" &&
-          entry.customType === "agent-completion" &&
-          record(entry.details).id === doneRunId,
+      .flatMap((entry) =>
+        entry.type === "custom_message" && entry.customType === "agent-completion"
+          ? [record(entry.details).id]
+          : [],
       );
-    assert.equal(
-      completionEntries.length,
-      1,
-      "the dropped completion must recover after the queued note drains",
+    assert.deepEqual(
+      completionIds,
+      [queuedRunId, doneRunId],
+      "the dropped completion recovers exactly once after the queued one drains",
     );
   },
 );
@@ -1153,22 +1056,22 @@ nodeTest(
 );
 
 nodeTest(
-  "subagent completions and non-blocking Overseer notes steer mid-tool-loop and never wait in followUp",
+  "multiple subagent completions steer at consecutive tool boundaries without followUp",
   async (t) => {
     const root = fs.mkdtempSync(path.join(tmpdir(), "pi-agent-loop-steer-"));
     const agentDir = getPiAgentDir();
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
-    const runId = "mid-loop-child";
-    const childLaunch = {
-      ...usageLaunch(path.join(root, "unused-child.jsonl")),
-      id: runId,
-      rootId: runId,
-      owner,
-      overseer: { enabled: true as const, judge: "auto" as const },
-    };
-    write(path.join(base, runId, "launch.json"), childLaunch);
+    const runs = ["mid-loop-first", "mid-loop-second"];
+    for (const runId of runs) {
+      write(path.join(base, runId, "launch.json"), {
+        ...usageLaunch(path.join(root, `${runId}.jsonl`)),
+        id: runId,
+        rootId: runId,
+        owner,
+      });
+    }
 
     const native = await createNativeSessionFixture({
       cwd: root,
@@ -1200,49 +1103,28 @@ nodeTest(
 
     const steer = t.mock.method(session.agent, "steer");
     const followUp = t.mock.method(session.agent, "followUp");
-    const seenPerTurn: Array<{ notes: number; completions: number }> = [];
-    const countNotices = (context: TranscriptContext) => ({
-      notes: context.messages.filter((message) =>
-        JSON.stringify(message.content).includes("Non-blocking heads-up during active tool loop."),
-      ).length,
-      completions: context.messages.filter((message) =>
-        JSON.stringify(message.content).includes("Mid-loop child finished."),
-      ).length,
-    });
+    const seenPerTurn: string[][] = [];
+    const completionsSeen = (context: TranscriptContext) =>
+      runs.filter((runId) =>
+        context.messages.some((message) =>
+          JSON.stringify(message.content).includes(`Finished ${runId}.`),
+        ),
+      );
 
     faux.setResponses([
       async () => {
-        write(path.join(base, runId, "overseer-notes.json"), {
-          version: 1,
-          notes: [
-            {
-              id: "loop-note-1",
-              runId,
-              owner,
-              at: Date.now(),
-              model: "cloudflare-ai-gateway/claude-haiku-5-5",
-              findings: [
-                {
-                  kind: "invented_constraint",
-                  file: "src/loop.ts",
-                  excerpt: "const guard = true;",
-                  why: "Non-blocking heads-up during active tool loop.",
-                  blocking: false,
-                },
-              ],
-            },
-          ],
-        });
-        fs.writeFileSync(path.join(base, runId, "output.txt"), "Mid-loop child finished.");
-        write(path.join(base, runId, "result.json"), {
-          id: runId,
-          owner,
-          status: "completed",
-          endedAt: Date.now(),
-        });
+        for (const [index, runId] of runs.entries()) {
+          fs.writeFileSync(path.join(base, runId, "output.txt"), `Finished ${runId}.`);
+          write(path.join(base, runId, "result.json"), {
+            id: runId,
+            owner,
+            status: "completed",
+            endedAt: Date.now() + index,
+          });
+        }
         await waitFor(
-          () => steer.mock.callCount() >= 2,
-          "both non-blocking note and completion steered before first tool boundary",
+          () => steer.mock.callCount() === 2,
+          "both completions steered before the first tool boundary",
         );
         // Never stop with stopReason="stop": keep the parent in a continuous tool loop.
         return fauxAssistantMessage(fauxToolCall("loop_step", { step: 1 }), {
@@ -1250,13 +1132,13 @@ nodeTest(
         });
       },
       (context: TranscriptContext) => {
-        seenPerTurn.push(countNotices(context));
+        seenPerTurn.push(completionsSeen(context));
         return fauxAssistantMessage(fauxToolCall("loop_step", { step: 2 }), {
           stopReason: "toolUse",
         });
       },
       (context: TranscriptContext) => {
-        seenPerTurn.push(countNotices(context));
+        seenPerTurn.push(completionsSeen(context));
         return fauxAssistantMessage("Received both steered notices inside the active tool loop.");
       },
     ]);
@@ -1265,20 +1147,15 @@ nodeTest(
     await session.waitForIdle();
 
     assert.equal(followUp.mock.callCount(), 0, "notices must never queue in followUp");
-    const steeredTypes = new Set(
-      steer.mock.calls.map((call) => {
-        const [msg] = call.arguments;
-        return msg.role === "custom" ? msg.customType : undefined;
-      }),
+    const steeredIds = steer.mock.calls.flatMap(({ arguments: [message] }) =>
+      message.role === "custom" && message.customType === "agent-completion"
+        ? [record(message.details).id]
+        : [],
     );
-    assert.ok(steeredTypes.has("overseer-note"), "non-blocking Overseer note must steer");
-    assert.ok(steeredTypes.has("agent-completion"), "subagent completion must steer");
+    assert.deepEqual(steeredIds, runs);
     assert.deepEqual(
       seenPerTurn,
-      [
-        { notes: 1, completions: 0 },
-        { notes: 1, completions: 1 },
-      ],
+      [["mid-loop-first"], runs],
       "both notices must be delivered at consecutive tool boundaries before any stop turn",
     );
   },

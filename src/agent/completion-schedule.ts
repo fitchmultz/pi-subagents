@@ -7,7 +7,6 @@ export class CompletionSchedule {
   private poll?: NodeJS.Timeout | undefined;
   private retryMs = pollMs;
   private hint?: NodeJS.Immediate | undefined;
-  private expiry?: NodeJS.Timeout | undefined;
   private probe?: NodeJS.Timeout | undefined;
   private probeMs?: number | undefined;
   private readonly scan: () => void;
@@ -58,20 +57,8 @@ export class CompletionSchedule {
     this.probe = undefined;
     this.probeMs = undefined;
   }
-  expireNotes(through: number | undefined): void {
-    clearTimeout(this.expiry);
-    // The window includes its last millisecond. The final scan also recovers missed hints.
-    this.expiry =
-      through === undefined
-        ? undefined
-        : setTimeout(
-            this.scan,
-            Math.max(1, Math.min(2_147_483_647, through + 1 - Date.now())),
-          ).unref();
-  }
   cancel(): void {
     this.cancelPoll();
-    this.expireNotes(undefined);
     this.retryMs = pollMs;
     this.stopProbe();
     clearImmediate(this.hint);

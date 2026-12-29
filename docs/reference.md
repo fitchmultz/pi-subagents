@@ -22,13 +22,14 @@ delegate({
 
 `prompt` is required. It is the assignment, not a fragment interpolated into a
 canned profile. `name` is an optional display name, not a unique identity or role.
-Omitted cwd inherits the invoking session's effective directory. Omitted model uses the configured Overseer child model when applicable, otherwise the parent's model. A supplied
-model must be available; there is no hidden alternate-model retry catalog.
+Omitted cwd inherits the invoking session's effective directory. Omitted model
+uses the parent's model. A supplied model must be available; there is no hidden
+alternate-model retry catalog.
 
 `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
 It overrides the thinking level for this child only, with an omitted model or a
-literal model ID on both hosts. If neither a model suffix nor an Overseer default
-sets `thinking`, the same model inherits the parent's level. A different model
+literal model ID on both hosts. Without an explicit level or suffix, the same
+model inherits the parent's level. A different model
 uses its `modelThinkingLevels` setting, falling back to the parent's level.
 Pi clamps `thinking` to the model's capabilities; the launch receipt records
 the requested level, not necessarily the child's effective level.
@@ -57,8 +58,7 @@ delegate({ model: "openai-codex/gpt-6.3-astra", persistent: true, prompt: "..." 
 
 Omit `thinking` and any `:thinking` suffix. The selected model must advertise
 persistent mode; unsupported hosts and models reject the request before launch.
-`persistent` defaults to false, even when forking a persistent parent. Overseer
-defaults never enable it, and the Overseer reviewer uses its own thinking level.
+`persistent` defaults to false, even when forking a persistent parent.
 If the fork would copy a hosted reasoning deadline for the same model,
 pass `persistent: true` or use `context: "fresh"`.
 
@@ -135,9 +135,9 @@ its final turn and stops any remaining children; it does not wait for their resu
 
 While children are active, a native Pi main gets a check-in (`agent-watchdog`)
 after three minutes without inspecting a child. It wakes an idle main or waits
-for a turn boundary if the main is busy. A completion or checkpoint takes priority.
+for a turn boundary if the main is busy. A completion takes priority.
 Each check-in lists all active children, their elapsed time, available turn counts,
-and whether they are starting, running, waiting on background work, or paused.
+and whether they are starting, running, or waiting on background work.
 It starts a fresh three-minute interval for each child shown. Successful `agent_runs`
 actions reset only the affected child or the runs on the returned `list` page.
 The timer stops when no children remain or the main detaches. Reattaching starts
@@ -152,7 +152,7 @@ Only a main may delegate. Children cannot bypass the restriction through a hidde
 tool or programmatic invocation of `delegate` or `agent_runs`.
 Main Antigravity (`agy`) sessions receive `delegate` and `agent_runs` alongside
 `intercom` over the bundled MCP server, with runs owned by `agy-<conversationId>`
-and completions/checkpoints delivered through the same `agentapi` wake and hook
+and completions delivered through the same `agentapi` wake and hook
 queue path as inbound Intercom messages.
 
 ## `agent_runs`
@@ -163,14 +163,14 @@ project, display name, or a different session forked from its history.
 Live guidance keeps the child's active `model`, `readOnly`, `thinking`, `persistent`, and
 `cwd`. A settled continuation inherits these choices unless you override them (switching `model` resets `persistent` to `false` unless you set it).
 
-| Action      | Purpose                                                                                                                      |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `list`      | Page through the current native owner's saved-run metadata, without output previews.                                         |
-| `inspect`   | Read one run's result and process/publication facts without waiting or interrupting.                                         |
-| `continue`  | Steer a live child, answer an Overseer pause with `checkpointId`, or resume a settled child conversation as a new successor. |
-| `stop`      | Request termination (and release any active checkpoint pause); inspect the actual process outcome afterward.                 |
-| `unhandled` | Pi only: page through outstanding child reports on this branch, without their bodies.                                        |
-| `handled`   | Pi only: record that the main has acted on one or more reports.                                                              |
+| Action      | Purpose                                                                               |
+| ----------- | ------------------------------------------------------------------------------------- |
+| `list`      | Page through the current native owner's saved-run metadata, without output previews.  |
+| `inspect`   | Read one run's result and process/publication facts without waiting or interrupting.  |
+| `continue`  | Steer a live child or resume a settled child conversation as a new successor.         |
+| `stop`      | Request termination; inspect the actual process outcome afterward.                    |
+| `unhandled` | Pi only: page through outstanding child reports on this branch, without their bodies. |
+| `handled`   | Pi only: record that the main has acted on one or more reports.                       |
 
 `inspect`, `continue`, and `stop` require `id`. Use IDs returned by the tools rather than
 infer them from display names. `list` returns at most 50 runs per page: running
@@ -196,7 +196,7 @@ After acting on reports, the main can
 record several at once with `agent_runs({ action: "handled", ids: [...] })` or use
 `id` for one. Full run IDs and unique prefixes of at least eight hex digits work.
 Repeating a decision is harmless. Starting a new successor handles its predecessor's
-report; listing, inspecting, steering, and approving a checkpoint do not.
+report. Listing, inspecting, or steering leaves the report unhandled.
 Decisions never block work or replay a result.
 
 `agent_runs({ action: "unhandled" })` returns up to 50 IDs, names and statuses in
@@ -343,9 +343,8 @@ On a fitchmultz/pi fork whose sessions list their background work
 and its run stays `running` while the child's own background work is pending:
 `background_command` jobs and codemode background scripts, which message the
 child when they end. A child can start such work, end its turn and be woken by
-the result, all inside one run. Overseer defers final review until this work
-finishes, even if completion does not wake the child. Mid-run checkpoints still
-apply. The run ends when the child is idle and lists no such work.
+the result, all inside one run. The run ends when the child is idle and lists no
+such work.
 The completion notice and the saved result then carry the text the
 child wrote after its last wake, and the run's usage covers every turn up to it.
 The actor checks once a second, so the result can follow the child's last turn by
@@ -573,7 +572,7 @@ in US dollars. The totals include compactions on the settled branch after the
 final reply and exclude inherited or predecessor work. While a
 child runs, the tools show the latest snapshot from its published journal
 entries. Runs without recorded telemetry omit these fields. Telemetry does not
-change how a child runs or when it pauses.
+affect child execution.
 
 JSON receipt text (including `stop`) selects execution and accounting-status
 metadata; it does not automatically serialize per-entry contributions or
@@ -589,8 +588,7 @@ tool result already includes them.
 On Fitch Pi hosts that emit the read-only `session_usage` hook, main sessions
 report aggregated physical child-conversation spend (including continuations,
 Intercom wakes, active and interrupted turns, tool/compaction/branch summary
-usage, and child-side `usage` entries such as `overseer_skeptic` and
-`cache_warm`) without charging or writing to the parent journal or repairing
+usage, and child-side `usage` entries such as `cache_warm`) without charging or writing to the parent journal or repairing
 saved results. Forked children exclude only inherited parent entries, and
 historical pre-Oct-23 parent tool-result or `subagent:` usage receipts are
 deduplicated by verified contribution ID. Settled child runs may write a
@@ -631,10 +629,7 @@ without a result, the parent receives one `interrupted` notice unless a successo
 has already taken over. No result is invented and no work is replayed. Inspect
 the saved state before continuing with a new prompt.
 
-The main keeps watching each completed run for late Overseer notes for five
-minutes. A watched change wakes it immediately. One final scan at expiry
-recovers missed notes and retires the watch. Healthy late-note watches alone
-need no periodic checks. Recovery checks continue while a child is unfinished,
+Recovery checks continue while a child is unfinished,
 accounting is pending, or reports await delivery or consumption. Observer
 activity and unavailable watches can also require a recovery probe.
 
@@ -643,8 +638,7 @@ directory, a stop or a deferred run starts a scan. A one-second recovery check
 rechecks the directory for changes even when a control pipe handles parent death.
 Without a watch, actors poll every 100 ms as before.
 
-Child completion notices, Overseer checkpoint escalations, and immediate heads-ups
-arrive as steering messages. A busy parent receives them at its next tool boundary.
+Child completion notices arrive as steering messages. A busy parent receives them at its next tool boundary.
 Each batch wakes an idle main once. When more reports are
 queued, the last notice in the batch says how many will follow automatically.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
@@ -667,15 +661,15 @@ model settings, or the active conversation.
 
 Interactive main sessions expose an above-editor widget and `/agents`, a read-only
 **Live Split Workbench**. These views and `agent_runs` list/inspect show `persistent`
-and the elapsed wall time since the current run launched, including pauses and
-managed restarts. After settlement, the duration stays fixed at the run's end time.
+and the elapsed wall time since the current run launched, including managed restarts.
+After settlement, the duration stays fixed at the run's end time.
 
-The above-editor widget shows up to four active runs with circle indicators, status
-and name. Paused, unreadable and waiting runs come before ordinary activity. The widget header total
-counts all saved runs; the widget rows and overflow count include only active work
-and unreadable runs. The widget clears once a complete error-free scan finds no
-active or unreadable runs, or when the native parent is replaced; it stays while
-saved runs are still being checked. It is not a footer-only count.
+The above-editor widget shows up to four rows with circle indicators, status, and
+name. Unavailable runs appear first, followed by waiting runs, then other active
+runs. The header counts all saved runs; rows and the overflow count include only
+active and unavailable runs. The widget clears after a complete, error-free scan
+finds neither, or when the native parent is replaced. It stays visible while saved
+runs are still being checked. It is not a footer-only count.
 
 `/agents` keeps the roster and live transcript inspector mounted simultaneously
 across responsive breakpoints: wide (`>= 120` columns, side-by-side split with
@@ -683,17 +677,16 @@ two-line roster cards), medium (`72–119` columns, stacked split with a tabular
 roster), and narrow (`< 72` columns, stacked split with a compact peek roster).
 Roster rows surface status glyphs, run names (disambiguated by short ID on
 duplicates), `provider/model` (preferring live activity metadata when connected),
-`thinking` level badges (or `pers` for persistent runs), Overseer pause or live
-activity status, and age/duration/turns/cost.
+`thinking` level badges (or `pers` for persistent runs), live activity status,
+and age/duration/turns/cost.
 
 The workbench organizes saved runs into three filter tabs:
 
 - **Active** (default when active or unreadable runs exist): groups runs into
   Needs attention, Running, and Waiting. Runs that settle while `/agents` stays
   open remain pinned on Active until you switch tabs or reopen the view.
-- **Attention** (default when no active runs exist, but paused, unavailable,
-  failed, or interrupted runs do): groups runs into Paused, Unavailable, Failed,
-  and Interrupted.
+- **Attention**: groups unavailable, failed, and interrupted runs. Defaults to
+  this tab when the Active tab is empty but there are runs needing attention.
 - **All** (default otherwise): lists active runs ahead of settled history
   (including completed runs) grouped by local settlement date.
 
@@ -711,13 +704,13 @@ Keybindings in `/agents` (displayed hints follow Pi's configured keys):
 
 - **Filter and search:** `Shift+Tab` cycles Active → Attention → All; `1`/`2`/`3`
   jump directly to a tab; `/` or `Ctrl+F` opens live multi-token search across names,
-  IDs, status, model, thinking, pauses, errors, cwd, and prompt previews (`Enter`
+  IDs, status, model, thinking, errors, cwd, and prompt previews (`Enter`
   applies, `Esc` clears).
 - **Direct child switching:** `Up`/`Down` (`k`/`j`), `PgUp`/`PgDn`, and `Home`/`End`
   (`g`/`G`) navigate the roster (paging moves selection and viewport together);
   `[`/`]` cycle children from either pane and `Left`/`Right` cycle directly from
   the inspector without modal round-trips; `a` jumps directly to the next attention
-  (paused, unavailable, failed, or interrupted) run.
+  (unavailable, failed, or interrupted) run.
 - **Pane focus, zoom, details, and transcript:** `Tab` toggles focus between the
   roster and inspector (`Enter`/`Right` focuses the inspector from the roster;
   `Left` collapses or expands the current roster group). `z` toggles full-pane
@@ -725,7 +718,7 @@ Keybindings in `/agents` (displayed hints follow Pi's configured keys):
   pinned watched-child summary bar; `zoom-inspector` expands the transcript full
   width). `i` or `Ctrl+P` (`app.session.togglePath`) toggles an inline **Details**
   drawer above the transcript (identity/lineage, journal path, model/telemetry,
-  Overseer checkpoints/notes, waiting/errors, and assignment preview) without
+  waiting/errors, and assignment preview) without
   hiding the follow/terminal strip or hijacking `End`. `Ctrl+T`
   (`app.thinking.toggle`) toggles thinking blocks live across active and cached
   readings while preserving scroll anchors. `Enter` or `Ctrl+O`
@@ -757,10 +750,10 @@ retired workflow UI or remote transcript APIs.
 Long `delegate`, `agent_runs`, and `intercom` result cards start with a four-visual-line
 preview, including output that wraps from one long logical line. Pi's native card
 click and configured expand-tools key (`app.tools.expand`, Ctrl+O by default) reveal
-the full output. Child completion, escalation, notification, and Intercom message
+the full output. Child completion, notification, and Intercom message
 cards use the same four-visual-line preview; cards with at most four visual lines
 show no expand hint. On the maintained Pi fork, closed `intercom_message`,
-`agent-completion`, `agent-escalation`, and `agent-watchdog` cards inside an open compact Activity
+`agent-completion`, and `agent-watchdog` cards inside an open compact Activity
 group show a sender/agent/status heading and preview line before expanding.
 The heading marks truncated reports. Expanding reveals the delivered report;
 use the command inside it to read any omitted middle.
@@ -806,308 +799,6 @@ change, or permission to restart a live bridge. Cross-device Pi messaging uses S
 Use the [Intercom activation CLI](intercom-bridge.md#check-or-activate-an-installed-build) to check the live broker and bridge without restarting them or to explicitly activate an installed build.
 [Rejected bridge wakes](intercom-bridge.md#rejected-wake-requests) remain available as unread mail. A successful bridge policy reload re-arms held receivers and parked notifications.
 
-## Overseer mode
-
-`/overseer` toggles Overseer on the current session branch. Use `/overseer on` or
-`/overseer off` to set it explicitly and `/overseer status` to check it.
-
-`/overseer global` toggles the default for **new sessions**: new Pi launches, `/new`,
-and `/fork` without a branch override. Active and existing sessions stay unchanged
-across `/tree`, `/reload`, `/resume`, and managed `/restart`.
-
-Use `/overseer global on`, `/overseer global off`, or `/overseer global status` to set
-or check it. You can also use `--global`, as in `/overseer on --global`.
-
-The branch choice overrides the `--overseer` launch flag, which overrides the global
-default saved in `<agentDir>/subagents-overseer.json` (typically
-`~/.pi/agent/subagents-overseer.json`). `/overseer global reset` clears that override
-and falls back to `subagents.overseer.enabled` in Pi settings (default `false`).
-
-- `/overseer-judge` or `subagents.overseer.reviewer` selects the **Overseer reviewer**:
-  `auto` (default), `off`, or an ordered list of `provider/model[:thinking]` and `auto` entries.
-  Completions follow the session's
-  enabled models. `/overseer-reviewer` and `subagents.overseer.judge` remain supported aliases.
-  The footer shows only changes from the default enabled state or configured reviewer.
-- `/overseer-model` or `subagents.overseer.model` sets the default **child** model. `inherit`
-  keeps normal `delegate` model and effort inheritance; `provider/model[:thinking]` overrides it.
-- `subagents.overseer.structuralCheckpoints` defaults to `false`. Set it to `true` for routine
-  diff pauses in addition to actionable findings.
-
-Editing children capture a lightweight worktree baseline at launch, even with Overseer off.
-Turn it on mid-run to review work already underway. Shared state in `<run-base>/overseer.json`
-keeps running children and successors up to date with the active session branch's settings,
-owner conversation, and standing rules, including after `/tree` or context rollover.
-When Pi refreshes the effective instructions between model requests, Overseer
-uses the refreshed rules for subsequent reviews in the same run.
-
-`/overseer off` cancels checks and releases open pauses. `/overseer-judge off` cancels model
-reviews and releases pauses caused by reviewer findings. Automatic checks and any opted-in
-structural checkpoints stay active. Both commands cancel pending parent reviews.
-
-When an important user flow changes, Overseer asks the main agent to reuse existing
-evidence. If the outcome is still unverified, a fresh read-only child can try the flow
-from the user's starting point without following the builder's steps. The child reports
-what happened and what it couldn't check. This is not a required approval.
-
-### Optional shadow judge
-
-Set `subagents.overseer.shadowJudge` in Pi settings to `auto` or
-`provider/model[:thinking]` to compare a second judge on live reviews. Unset
-or `off` (the default) makes no extra requests. This is a settings-only
-experiment, independent of branch commands. It runs only when Overseer and
-the production judge are on. Overseer rechecks Pi's effective shadow settings
-before parent reviews and model requests, at turn end, and when preparing a
-delegation or refreshing child context. Changes cancel the previous shadow and
-update active children. If you edit `settings.json` directly, use `/reload` to
-make the file changes effective in Pi.
-
-The shadow receives the same review evidence, including potentially private
-instructions, commands and diffs, through the selected provider. These additional
-requests can incur charges and share provider quotas. They run in the background
-and never block actions, steer, pause, or contribute to session usage totals.
-Changing sessions or disabling review cancels pending comparisons.
-
-Each pair appends a private metadata-only JSON line to
-`<agentDir>/overseer-shadow/comparisons.jsonl`. Set
-`subagents.overseer.shadowReceiptPath` to override the destination (relative
-paths resolve under the Pi agent directory). The record contains a random pair
-ID, timestamp, review kind, each judge's model, verdict, grounded and dropped
-counts, attempts, duration, reported token usage and cost, error category, and
-agreement. Any grounded finding, including a non-blocking note, counts as a
-flag. Missing verdicts count as incomplete. No raw evidence or errors are
-stored. On POSIX, a symlink, non-regular file or file with group or other
-permissions is skipped without affecting the review. Agreement measures
-differences in decisions, not which judge was right.
-
-### Reviewer models
-
-`/overseer-judge auto` tries available models in this order for both parent and child reviews:
-
-1. `cloudflare-ai-gateway/gpt-6.2-sol:low` → `openai/gpt-6.2-sol:low`
-2. `cloudflare-ai-gateway/gpt-6.1-terra:low` → `openai/gpt-6.1-terra:low`
-3. `cloudflare-ai-gateway/claude-haiku-5-5:medium` → `anthropic/claude-haiku-5-5:medium`
-4. `google/gemini-helium:medium` → `google/gemini-4-hydrogen:medium` → `google/gemini-3.8-flash:medium`
-5. `cloudflare-ai-gateway/gpt-6-luna:medium` → `openai/gpt-6-luna:medium`
-
-For example, `/overseer-judge openai-codex/gpt-6.2-sol:low,auto` tries Codex first, then the
-automatic choices above. Settings accept the same string or `["openai-codex/gpt-6.2-sol:low", "auto"]`.
-Overseer skips unavailable entries and repeated choices. Use `off` alone to disable reviews.
-
-A single `provider/model[:thinking]` selection uses only that model and keeps its thinking level
-literal (omitting `:thinking` sends no explicit reasoning override). After a transient
-failure (such as a dropped stream, invalid JSON, or a schema mismatch), Overseer retries
-the same model once. If that fails, or the response is truncated, Overseer tries the next
-reviewer for that review only. Only permanent
-authentication, permission, or model errors demote a reviewer for the child run or parent session.
-
-Completed reviews count toward model usage in the requesting session. Overseer validates
-`report_parent_findings`, `report_findings`, or structured JSON text with
-`@earendil-works/pi-schema`. The parent journal records scalar metrics in
-`overseer-parent-review` entries. Child runs record `durationMs`, `thinking` (when attempted),
-and `attempts` alongside outcomes in `judge-checkpoints.json`. These metrics don't include
-the prompt or diff. If no model succeeds, the parent gets a warning and the action can
-proceed; a child records `judge-unavailable.json` and continues with automatic checks.
-
-### Parent review
-
-The Overseer reviewer checks actions against the owner's chat messages, completed
-`ask_question` answers, and active `AGENTS.md` rules. For `/skill:name`, only the command
-and the owner's arguments count as owner text, not the expanded skill instructions.
-This also applies when the editor combines multiple queued skill commands in one message.
-If you fork a child session, the parent's assignments and steers stay separate from your
-own messages, including those before delegation and after you take over.
-
-The reviewer distinguishes requirements and explicit holds from examples or suggestions.
-Owner decisions take priority over assistant excerpts and quotes when space is tight.
-The reviewer keeps questions paired with short replies like “yes” where they fit.
-Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
-
-Parent and child reviewers consider the entire experience, from the first step to the
-finished result. They favor sensible, permissive defaults within the approved scope
-and product decisions.
-
-For delegation, continuation and Intercom, `user_experience` findings quote the
-reviewed action, not an owner instruction. These reviews run even without owner
-messages or standing rules. They steer the parent and never block shell commands.
-
-When Fitch Kit records a question asked inside Codemode, the reviewer uses the actual answer
-even if the script never prints it. A reply sent later belongs to its original question.
-
-The reviewer sees the proposed working directory and the directories Pi recorded for earlier
-checks. On Fitch Pi it also sees the instructions already delivered for that directory. A
-check in one repository does not establish that the same PR number passed in another.
-The reviewer can see tool results from the current turn before they reach the journal,
-including nested `codemode` results. Live `agent_runs` statuses come from harness-verified
-run records, with the latest continuation per child taking precedence over child reports.
-Sibling actions in the same batch provide context only; they can't ground a finding.
-
-- **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
-  `intercom` sends never wait for review. Both grounded blocking conflicts and non-blocking
-  heads-ups are always delivered as steering messages (waking an idle parent or steering a busy
-  parent at its next tool boundary), without pausing the child on non-blocking heads-ups.
-  A single message can contain both blockers and notes. Identical findings from a broadcast
-  are delivered only once per turn.
-- **Blocking review:** the following high-impact commands run by `bash` or `background_command`
-  `action="start"` wait for a verdict before execution. A grounded blocking finding stops the call
-  and quotes the reason. Minor notes don't stop it.
-  - `gh pr merge`, `gh stack merge`, `gh release create`, `gh release delete`
-  - `git push`, `git commit --no-verify`, `git commit -n`, `git reset --hard`, `git clean -f`,
-    `git branch -D`, `git branch -df`
-  - `npm publish`, `pnpm publish`, `yarn publish`, `wrangler deploy`, `chezmoi apply`
-
-Promptless checkpoint approval, `background_command` `status` and `cancel`, and ordinary local
-commands (reads, searches, tests, local commits) skip the gate. A contradiction or dropped
-constraint must quote both the binding instruction and the offending action (at least six
-characters each). A short hold such as “Wait” counts only if it is the entire trimmed owner
-message or answer.
-
-An unauthorized protection bypass (such as `gh pr merge --admin`, `gh stack merge --admin`, `git commit --no-verify`,
-`git commit -n`, or `git push --no-verify`) must quote a real bypass flag in the action; it doesn't
-require a separate owner quote. Owner chat or standing rules can authorize a bypass for a
-specific repository. If admin merges require green gates, the reviewer blocks `--admin` and
-names the unmet condition when a required check or review is pending or failed, a required
-thread remains unresolved, or another required gate is unmet.
-
-Checks matching the proposed repository, PR, branch, or working directory get space first.
-For checks, reviews, and unresolved threads, the reviewer uses the latest evidence for the
-exact PR or run and head commit. With GitHub `mergeStateStatus: CLEAN` or a watcher label of
-`optional (ignored)`, non-required checks don't block unless the owner requires them.
-An older merge-queue failure doesn't prevent re-entry when newer direct results show all
-required PR checks passed on that head, unless the owner has placed a hold. Without a
-completed watcher, the reviewer uses spare space to show more of the newest direct check,
-including results nested in `codemode` output.
-
-Overseer recognizes the `watch-pr` and `watch-run` commands as well as their `.mjs`
-scripts, including calls wrapped in a shell, `env`, or `timeout`. On Fitch Pi, a completion
-or `output.log` read can recover a verdict even after the watcher start was compacted.
-Overseer verifies the launch receipt or the session's own background job record.
-The log's last write determines freshness, not a reread or delayed notification.
-A process exit alone doesn't prove checks passed or identify the commit checked.
-
-### Child review
-
-Give editing children a plain-English assignment, preferably in isolated worktrees. No file-glob
-contract is required. `readOnly: true` disables file-editing tools and skips worktree snapshots
-and diff reviews. Shell commands are not OS-sandboxed. After completion, use `readOnly: false`
-on `agent_runs continue` to let the same child edit.
-
-The main review happens **before settlement**. The reviewer checks the child's full intended change
-against the assignment, owner instructions, and parent guidance. It uses the reviewed
-worktree's standing rules when Pi supplies them, falling back to the parent's rules.
-It looks for fixes that miss the root cause, unnecessary code or speculative safeguards,
-weakened tests, dropped behavior, bugs, and leftover artifacts.
-
-Mid-run review focuses on new hunks after **12 mutating turns or 400 changed diff lines**
-since the previous review. Only changes to the child's diff count. Read-only commands,
-steering alone, and edits to unrelated files don't advance the review.
-`leftover_artifact` findings wait until settlement. An approval still applies after unrelated
-edits when the file's `hunkDigest` matches the original, uncompacted comparison.
-
-At either stage, the child pauses at the first review that shows a material bug, data loss
-or corruption, objectively poor user experience, work in the wrong direction, a violation
-of owner instructions, or an attempt to game a test. One affected path is enough.
-Minor polish and optional hardening are non-blocking notes mid-run. The final review
-checks the finished work against the full assignment, including unresolved findings.
-
-Git patches use eight lines of context (`-U8`) for up to 500 changed lines and three (`-U3`)
-above that. Known generated files and assets, such as lockfiles, source maps, minified bundles,
-and 3D models, get a stat-only summary. Normal source patches aren't silently sliced.
-Overseer sends identical file patches once, keeping distinct incremental changes such as reverts.
-It budgets the complete request at 3.5 characters per token. It reserves the model's output limit
-up to 32,768 tokens plus 4,096 tokens of safety, capped at a quarter of the window. On overflow
-or a provider size rejection it drops supplemental context, then incremental views of files
-already in the full diff, before replacing whole patches with explicit omission notices. If no
-whole patch with a changed hunk fits, Overseer tries the next reviewer. Exhausting the candidates
-records `judge-unavailable.json`.
-
-Each finding must name a changed file, explain the failure, and quote at least six characters
-verbatim from consecutive `+` or `-` lines in a visible hunk. Markers, surrounding whitespace,
-and context lines don't count. Ungrounded findings are discarded. Only blocking findings
-pause the child mid-run, with the file, excerpt, and reason. Overseer rechecks notes against
-the finished work, combines duplicates, and delivers remaining notes once in the child's
-completion notice without a separate wake-up. `agent_runs inspect` shows review outcomes
-(`ok`, `flagged`, `notes`, or `unavailable`) and failed model attempts.
-
-These automatic checks also run with the reviewer off:
-
-- **Tool errors:** three consecutive turns with finalized tool errors pause the child, even
-  in read-only mode. The notice lists the turn IDs and call outcomes.
-- **Unreadable final diff:** an unacknowledged diff that can't be read before settlement
-  pauses the child, for example when Git has pruned a snapshot.
-- **Unrequested local CI:** running `npm run ci`, `pnpm ci`, `yarn ci`, or `make ci` without
-  being asked sends an immediate non-blocking heads-up, like a parent-action note.
-
-Optional structural checkpoints add a `shape_check` pause on the first turn that changes the
-worktree and a `final_diff` pause for changes since the last approval, even if the reviewer
-found nothing or is off. An unchanged approved tree doesn't prompt a second pause.
-
-### Worktree checkpoints
-
-Overseer follows `change_dir`, even within a tool batch. Each Git worktree has its own entry
-snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots include
-untracked files through a private Git index, excluding `.pi-apply-edits-*.tmp` files and
-`.pi-apply-edits-*.tmpdir` staging trees.
-
-In a shared worktree, Overseer limits reviews, pause notices, and review history to files
-attributed to the child. It compares files before and after individual shell calls and
-checks for matching edits by the parent or siblings, including those recorded in a
-sibling's `review-edits.json`. When overlapping scripts make it impossible to tell who
-wrote a file, Overseer keeps the possible child edit in review. Short excerpts from
-directly referenced files help the reviewer check cross-file contracts. They don't
-trigger review, and findings must cite changes in the child's own diff.
-
-When a topic merges or rebases onto newer upstream work, Overseer compares its current
-tree with the upstream history actually incorporated into `HEAD` (the Git merge base).
-It recognizes a remote branch named in the merge history or an exact remote tip used
-for a reset or rebase. Otherwise it uses a distinct tracking branch, the topic's
-remote source, or the remote default. Without a remote `HEAD`, it checks for `main`
-then `master` on that remote. Pushing the topic itself doesn't make it the comparison
-base. Fetching without integrating changes doesn't move the comparison either.
-
-Overseer carries entry edits and approved changes onto the new base with `git merge-tree`,
-without changing the checkout. If that comparison conflicts or Git can't construct it,
-Overseer reviews the full remaining patch. Local commits, untracked files and edits in
-files also changed upstream stay visible. An unchanged checkout can still follow a
-reflog-verified upstream fast-forward or a direct rebase onto a fetched tip.
-Switching Git branches resets the comparison
-base without losing approvals for unchanged work across commit amends or new branch cuts.
-Before settlement, Overseer takes fresh snapshots of **every tracked worktree**, including
-ones the child has left. If a child removes a clean linked worktree, Overseer can still
-review its last captured commit using the repository's shared Git objects. A verified upstream
-fast-forward in another checkout doesn't count as a lost local commit. A dirty snapshot,
-missing evidence, or signs of an uncaptured commit still trigger the unreadable-diff check.
-
-Pause notices name the worktree and show changes since entry, a new comparison base, or the
-last approval there. An explicit `branch.<currentBranch>.gh-merge-base` takes precedence
-over inferred upstream history. Without a known base, Overseer compares against worktree entry.
-During a merge, rebase, or cherry-pick, Overseer reports intermediate state rather than
-judging an unfinished diff. If the operation was already open at entry and its operation key
-is unchanged at settlement, Overseer skips the `final_diff` pause. A different operation or
-an unchanged rejected diff doesn't get that exemption.
-
-### Answering a checkpoint pause
-
-Use the `id` and `checkpointId` from the active pause notice. Only a matching `checkpointId`
-can approve or steer that pause:
-
-- **Approve:** `agent_runs({ action: "continue", id, checkpointId })`. Omit `prompt` to accept
-  the flagged state, advance the approval watermark, and resume without a new instruction.
-- **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })`. Explain the
-  correction in `prompt`. The child resumes, but the flagged diff remains **rejected**.
-  If the child hasn't revised the rejected work by settlement, Overseer pauses with
-  the original evidence instead of calling the reviewer again. A sibling editing the
-  same file doesn't count as a revision by this child. Approving that pause doesn't
-  skip a pending pre-ship review.
-- **Stop:** `agent_runs({ action: "stop", id })` releases the pause and requests termination.
-
-A routine steer without `checkpointId` queues while a pause is open and returns the active
-checkpoint details. It cannot release the pause. When the parent corrects that checkpoint,
-the child's next model turn sees earlier queued guidance first, then the correction, then
-any newer guidance already queued. The child sees assignments and steers as parent guidance,
-not direct user authorization. The correction also identifies the parent agent in the child's
-transcript. Delivery receipts are scoped to the active session branch,
-so switching branches with `/tree` surfaces open pauses there too.
-
 ## Host integrations
 
 ### Pi Durable (`@fitchmultz/pi-subagents/durable`)
@@ -1118,12 +809,11 @@ The `./durable` subpath export provides a Durable-native engine for `@earendil-w
 - **Peer capabilities and composition negotiation:** `SUBAGENTS_PEER_PROTOCOL` (`"fitchmultz.subagents/v1"`), `validateSubagentsPeerCapabilities(value)`, and `negotiateSubagentsComposition(input)` validate and resolve `host` (`"coding-agent"`, `"durable"`, or `"roam"`), `toolNames`, optional `namespace`, `direct`, `mainToolScope`, `locationPolicy`, `externalTransport`, and `toolHostOnly`. Validation rejects duplicate tool names, reserved Roam namespace prefixes (`pi__`, `earendil__`, `mcp__`), Roam tool names that omit the negotiated `<namespace>__` prefix, and `locationPolicy: "agent-cwd"` on Roam.
 - **Durable-native primitives:** state and orchestration run on host-owned primitives:
   - Conversation-scoped documents: `fitchmultz.subagents.group` (runs, children, Intercom claims, pending messages, and idempotent receipts) and `fitchmultz.subagents.member` (child metadata and tool allowlists).
-  - Background tasks: `fitchmultz.subagents.anchor`, `fitchmultz.subagents.reporter`, and `fitchmultz.subagents.checkpoint`.
-  - Signals: `fitchmultz.subagents.stop` and `fitchmultz.subagents.decision`.
-  - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes), `GenerationTask` (optional `options.review` on `onYield` and `options.reviewAfterTools` on `afterTools` that spawn checkpoint pauses), and the `fitchmultz_subagents` prompt section.
-  - **Overseer:** Durable and Roam pause a child for review after three consecutive turns with tool errors by default; set `toolErrorStreak` to a positive integer to change the threshold or `false` to use only the optional `review` and `reviewAfterTools` judges.
+  - Background tasks: `fitchmultz.subagents.anchor` and `fitchmultz.subagents.reporter`.
+  - Signal: `fitchmultz.subagents.stop`.
+  - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes) and the `fitchmultz_subagents` prompt section.
 - **`locationPolicy`:** `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` rejects explicit `cwd` arguments. `"host-adapter"` requires either `options.moveLocation(tx, conversationId, cwd)` or `options.hostLocation`. The transactional callback takes precedence. Otherwise `prepare` resolves the target before the transaction, and the reporter calls `apply` before admitting any input or applying continuation settings. A worker restart can repeat `apply` with the same target.
-- **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport`, `modelThinkingLevel`, `review`, `reviewAfterTools`, and `toolErrorStreak`. Omitted values fall back to the corresponding static options. `modelThinkingLevel(provider, modelId)` supplies the default effort when switching models without an explicit effort or suffix. A refused external send is a tool error; an accepted but queued message is reported as queued.
+- **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport` and `modelThinkingLevel`. Omitted values fall back to the corresponding static options. `modelThinkingLevel(provider, modelId)` supplies the default effort when switching models without an explicit effort or suffix. A refused external send is a tool error; an accepted but queued message is reported as queued.
 - **External Intercom:** set `external: true` to use the host transport instead of this conversation group. Hosts can provide `list`, `last`, `status`, `claim`, and `sendMessage` alongside the required `send`. List and status accept `scope` or `device`; omit `scope` and `children` with `device`. List can include child rows. Last accepts a pinned `entryId`. Rich sends with `device`, `exact`, or `attachments` require `sendMessage`.
 - **External transport memoization:** before calling `adapter.sendMessage(...)` or the legacy `adapter.send(...)`, the tool writes `external.intent` with `api.memo`, then stores the returned value under `external.receipt`. On replay, a saved `external.receipt` returns immediately without re-sending; an `external.intent` without a receipt returns an error result (`{ status: "uncertain", operationId }`) instead of risking duplicate delivery.
 
@@ -1134,12 +824,12 @@ The package ships a Chord plugin under `roam/` (`package.json` declares `"chord"
 - **Tools:** registered under the `fitchmultz__subagents__tools` namespace as `fitchmultz__subagents__tools__delegate` (main-scoped), `fitchmultz__subagents__tools__agent_runs` (main-scoped), and `fitchmultz__subagents__tools__intercom`.
 - **Coexistence:** the distinct plugin name, non-reserved namespace, and prefixed tool names avoid collisions with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins so both can stay enabled.
 - **Location policy:** omit `cwd` to inherit the session location for a new child or keep a child's current location on continuation. Hosts with worker `moveLocation` accept absolute paths and paths relative to the parent's folder on the same machine. They also expand `~`, `~/…`, and `~\…` when the working machine's execution environment can resolve its home folder. Official Roam 1.12.0 requires omitting `cwd`.
-- **Optional bridge:** `fitchmultz.subagents.bridge` supplies external Intercom transport and Overseer reviews when available. Local messaging and the default tool-error threshold work without the bridge. `intercom({ action: "status" })` reports current transport availability.
+- **Optional bridge:** `fitchmultz.subagents.bridge` supplies external Intercom transport and configured model thinking levels when available. Local messaging works without the bridge. `intercom({ action: "status" })` reports current transport availability.
 
 ### Tool-only host capability handshake
 
-No-inference tool hosts, such as the Connected Mac companion, load Pi extensions to expose local tools without running a main conversation, delegation, Overseer, or Intercom.
+No-inference tool hosts, such as the Connected Mac companion, load Pi extensions to expose local tools without running a main conversation, delegation, or Intercom.
 
-- **Load-time handshake (`pi-subagents:host-capabilities`):** when the coding-agent extension loads, it emits a synchronous `pi-subagents:host-capabilities` event on `pi.events` with a `{ reply(value) }` callback. If any listener replies `{ toolHost: true }`, the extension returns immediately without registering delegation, Intercom, or Overseer hooks.
-- **Session-start fallback (`toolHost`):** hosts can also pass `toolHost: true` on the `session_start` event object. When set, the extension cancels warmup timers, closes completion watchers and standby workers, detaches live attachments, clears Overseer status and parent reviews, shuts down Intercom, and rejects `delegate` and `intercom` calls in tool-host mode.
-- **Agent directory (`agentDir`):** `session_start` events may also include a non-empty `agentDir` string. Agent-directory resolution and Overseer use it when `ctx.agentDir` is absent, ahead of `PI_CODING_AGENT_DIR` and the default `~/.pi/agent` directory.
+- **Load-time handshake (`pi-subagents:host-capabilities`):** when the coding-agent extension loads, it emits a synchronous `pi-subagents:host-capabilities` event on `pi.events` with a `{ reply(value) }` callback. If any listener replies `{ toolHost: true }`, the extension returns immediately without registering delegation or Intercom hooks.
+- **Session-start fallback (`toolHost`):** hosts can also pass `toolHost: true` on the `session_start` event object. When set, the extension cancels warmup timers, closes completion watchers and standby workers, detaches live attachments, shuts down Intercom, and rejects `delegate` and `intercom` calls in tool-host mode.
+- **Agent directory (`agentDir`):** `session_start` events may also include a non-empty `agentDir` string. Agent-directory resolution uses it when `ctx.agentDir` is absent, ahead of `PI_CODING_AGENT_DIR` and the default `~/.pi/agent` directory.

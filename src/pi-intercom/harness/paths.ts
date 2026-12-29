@@ -28,7 +28,6 @@ const externalActiveSubagentSchema = obj(
     status: lit("running"),
     pid: int({ minimum: 1 }),
     createdAt: num(),
-    paused: opt(str()),
     waiting: opt(str()),
   },
   { open: true },

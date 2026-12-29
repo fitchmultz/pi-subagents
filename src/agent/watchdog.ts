@@ -3,14 +3,7 @@ import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { activityLabel, readRunActivity } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
-import {
-  elapsedTime,
-  pauseLabel,
-  runAdmission,
-  runEscalation,
-  runWaiting,
-  waitingLabel,
-} from "./run-state.ts";
+import { elapsedTime, runAdmission, runWaiting, waitingLabel } from "./run-state.ts";
 import { runTelemetry } from "./usage.ts";
 
 const WATCHDOG_INTERVAL_MS = 180_000;
@@ -18,10 +11,6 @@ const WATCHDOG_INTERVAL_MS = 180_000;
 function childState(base: string, launch: Launch, now: number): string {
   if (runAdmission(base, launch) !== "admitted") {
     return "starting";
-  }
-  const pause = runEscalation(base, launch, "running");
-  if (pause) {
-    return `paused: ${pauseLabel(pause)} (checkpointId=${pause.id})`;
   }
   const waiting = runWaiting(base, launch, "running");
   if (waiting) {

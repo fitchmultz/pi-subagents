@@ -23,11 +23,10 @@ import {
 } from "./host.ts";
 import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
-import { EDIT_TOOLS, rememberShellCommand } from "./mutation-input.ts";
+import { EDIT_TOOLS } from "./mutation-input.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
 import { backgroundCommands } from "./background-work.ts";
-import type { OverseerSentinel } from "./overseer-sentinel.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import {
@@ -266,9 +265,7 @@ function rewriteLocalBash(
   }
   const owner = pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo;
   if (owner && (owner.source === "builtin" || localCwdOwner(owner))) {
-    const input = event.input;
-    rememberShellCommand(input, event.input.command);
-    input.command = shellCommand(event.input.command, directory, token);
+    event.input.command = shellCommand(event.input.command, directory, token);
   }
 }
 
@@ -405,9 +402,8 @@ interface ChildHooks {
   readonly activeLaunch?: (() => Launch) | undefined;
   readonly saved: WorkingState | undefined;
   readonly started: (pi: ExtensionAPI, ctx: ExtensionContext) => void;
-  readonly beforeUserStart?: (pi: ExtensionAPI, ctx: ExtensionContext) => Promise<void>;
+  readonly beforeUserStart?: (pi: ExtensionAPI, ctx: ExtensionContext) => void;
   readonly tool: (event: ToolEvent) => void;
-  readonly sentinel?: OverseerSentinel | undefined;
   readonly stopping?: (() => boolean) | undefined;
 }
 
@@ -591,7 +587,6 @@ export async function prepareChildServices(
           },
           { readOnly: true },
         );
-        hooks.sentinel?.attach(pi, services.modelRuntime);
         pi.on("session_start", (_event, ctx) => {
           hooks.started(pi, ctx);
         });

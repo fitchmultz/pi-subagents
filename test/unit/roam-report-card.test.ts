@@ -6,10 +6,9 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
-import type { Fence, Run } from "../../src/durable/state.ts";
+import type { Run } from "../../src/durable/state.ts";
 import type {
   InputNotice,
   ModelReference,
@@ -108,12 +107,7 @@ const stubModules: Record<string, string> = {
     }
     export const TypedPath = schema.str({ pattern: "^/" });
     export const resolvedPath = (folder, path) => posix.isAbsolute(folder) ? posix.resolve(folder, path) : undefined;
-    export const until = async (source, predicate) => {
-      if (globalThis.__roamTestCapture?.rejectWaiting && !predicate(source.value)) {
-        throw new Error("Cannot wait for an unopened harness");
-      }
-      return source.value;
-    };
+    export const until = async (source) => source.value;
     export const untilAborted = async () => undefined;
     export const formatNumber = (value) => String(value);
   `,
@@ -153,10 +147,8 @@ const stubModules: Record<string, string> = {
     export const defineSignal = (def) => ({ ...def, key: (k) => ({ signal: def.name, key: k }) });
     export const defineTask = (def) => ({ definition: def });
     export const hook = (task, handlers) => ({ task, handlers });
-    export const hookTask = (task, input) => ({ task, input });
     export const section = (key, render, options) => ({ key, render, options });
     export const configure = async (tx, id, change) => tx.configure?.(id, change);
-    export const admitBySessionAccess = (remote) => remote;
     export const hold = (...args) => globalThis.__roamTestCapture.hold(...args);
     export const withChordHost = (_host, context) => context;
     export const LiveDoc = { definition: { kind: "live", initial: () => ({}) } };
@@ -164,8 +156,6 @@ const stubModules: Record<string, string> = {
     export const InboxDoc = { definition: { kind: "inbox", initial: () => ({ items: [] }) } };
     export const UsageDoc = { definition: { kind: "usage", initial: () => ({ models: {}, tools: {} }) } };
     export const AssistantEntry = { kind: "assistant" };
-    export const ToolResultEntry = { kind: "toolResult" };
-    export const GenerationTask = { name: "gen" };
     export const ToolTask = { name: "tool" };
     export const SubmissionSettled = { name: "settled", version: 1, key: (k) => ({ signal: "settled", key: k }) };
   `,
@@ -221,31 +211,11 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/web": `
     export const CheckRow = () => null;
     export const ChevronRightIcon = (props) => ({ type: "svg", props });
-    export const ErrorLine = (props) => ({ type: "ErrorLine", props });
     export const OpenInFullIcon = () => null;
     export const SmartToyIcon = () => null;
     export const useLinkHref = () => (path) => path;
     export const useMessages = () => ({ t: (key) => key });
     export const useRegistry = () => [];
-    export const useHeld = (...args) => globalThis.__roamTestCapture.useHeld(...args);
-    export const useAction = () => {
-      const state = globalThis.__roamTestCapture.actionState();
-      return {
-        pending: state.pending,
-        error: state.error,
-        async run(fn) {
-          state.setError(undefined);
-          try {
-            const value = await fn({});
-            return { kind: "done", value };
-          } catch (error) {
-            const text = error instanceof Error ? error.message : String(error);
-            state.setError(text);
-            return { kind: "failed", error: text };
-          }
-        },
-      };
-    };
   `,
   "@earendil-works/pi-roam/v1/web/harness": `
     export const switchesPage = (self, kind, page) => self.capturePage(kind, page);
@@ -269,7 +239,6 @@ const stubModules: Record<string, string> = {
     export const useCallback = (fn) => fn;
     export const useId = () => "steer-id";
     export const useRef = (value) => ({ current: value });
-    export const useState = (value) => globalThis.__roamTestCapture.useState(value);
   `,
   "react/jsx-runtime": `
     export function jsx(type, props, key) {
@@ -350,8 +319,8 @@ nodeTest(
             shortCircuit: true,
             format: "module",
             source: `
-              import { createSubagentsDurableRuntime as create } from ${JSON.stringify(new URL("../../src/durable/core.ts", import.meta.url).href)};
-              export function createSubagentsDurableRuntime(p, schema, options) {
+              import { createSubagentsDurableExtensionWithPrimitives as create } from ${JSON.stringify(new URL("../../src/durable/core.ts", import.meta.url).href)};
+              export function createSubagentsDurableExtensionWithPrimitives(p, schema, options) {
                 globalThis.__roamTestCapture?.options(options);
                 return create(p, schema, options);
               }
@@ -372,12 +341,6 @@ nodeTest(
     let switchDeclaration: unknown;
     let holdModelCatalog: (...args: unknown[]) => unknown = () =>
       assert.fail("Unexpected model catalog hold");
-    let heldCheckpoint: unknown = { kind: "loading" };
-    const hookStates: unknown[] = [];
-    let hookIndex = 0;
-    let actionIndex = 0;
-    let reviewPending = false;
-    const actionErrors: (string | undefined)[] = [];
     let modelRows: () => readonly unknown[] = () => [];
     const restoreErrors: string[] = [];
     const capture = {
@@ -388,31 +351,7 @@ nodeTest(
         switchDeclaration = args;
       },
       hold: (...args: unknown[]) => holdModelCatalog(...args),
-      useHeld: () => heldCheckpoint,
-      actionState() {
-        const index = actionIndex++;
-        return {
-          pending: index === 0 && reviewPending,
-          error: actionErrors[index],
-          setError: (error: string | undefined) => {
-            actionErrors[index] = error;
-          },
-        };
-      },
       modelRows: () => modelRows(),
-      useState(initial: unknown) {
-        const index = hookIndex++;
-        if (index >= hookStates.length) {
-          hookStates[index] = initial;
-        }
-        return [
-          hookStates[index],
-          (value: unknown) => {
-            hookStates[index] = value;
-          },
-        ];
-      },
-      rejectWaiting: false,
       reportError(message: string, error: unknown) {
         restoreErrors.push(`${message}: ${String(error)}`);
       },
@@ -436,7 +375,6 @@ nodeTest(
     assert.ok(typeof facet === "function");
     let part: unknown;
     let providersPart: unknown;
-    let checkpointService: unknown;
     let registration: unknown;
     let management: unknown;
     const workerState: {
@@ -476,11 +414,6 @@ nodeTest(
             providersPart = apply;
           } else {
             part = apply;
-          }
-        },
-        serve(contract: { name?: unknown }, setup: unknown) {
-          if (contract.name === "checkpoint-actions") {
-            checkpointService = setup;
           }
         },
         captureManagement(_kind: unknown, options: unknown) {
@@ -655,7 +588,7 @@ nodeTest(
         let firstStatus: Run["status"] = "running";
         let secondary: Run["secondary"];
         let pendingPlacement: string | undefined;
-        let checkpoint: Fence | undefined;
+        let secondStatus: Run["status"] = "answered";
         const chatModels = {
           model(id: string, model: string) {
             const key = `${id}/${model}`;
@@ -698,8 +631,7 @@ nodeTest(
                 13: {
                   runId: 13,
                   conversationId: 3,
-                  status: checkpoint === undefined ? "answered" : "running",
-                  checkpoint,
+                  status: secondStatus,
                 },
               },
             };
@@ -811,7 +743,6 @@ nodeTest(
         await modelsTest.test("restart restores a stopping child with a kept message", async () => {
           firstStatus = "stopping";
           secondary = [{ submissionId: 14, key: "secondary:14", keep: true }];
-          checkpoint = undefined;
           loaded = new Map([[`${google}/main`, token]]);
           workerState.harness = open();
           await ready();
@@ -822,8 +753,7 @@ nodeTest(
           firstStatus = "pending";
           secondary = undefined;
           pendingPlacement = "invalid-placement-model";
-          // A delivered decision leaves the group's fence intact until the task consumes it.
-          checkpoint = { runId: 13, checkpointId: 42, key: "review" };
+          secondStatus = "running";
           agents.set(3, { provider: rotate, modelId: "second" });
           loaded = new Map([[`${google}/main`, token]]);
           workerState.harness = open();
@@ -833,7 +763,7 @@ nodeTest(
           assert.deepEqual(catalog.getModel(google, "second"), token);
           assert.deepEqual(catalog.getModel(rotate, "second"), token);
 
-          // Cold startup skips already-loaded models while restoring a checkpointed child.
+          // Startup skips the already-loaded model while restoring the running child's model.
           pendingPlacement = undefined;
           loaded.delete(`${rotate}/second`);
           workerState.harness = open();
@@ -842,60 +772,6 @@ nodeTest(
           assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
           assert.deepEqual(catalog.getModel(rotate, "second"), token);
         });
-      },
-    );
-
-    await t.test(
-      "checkpoint Stop refuses a closed worker and ignores model readiness in an open worker",
-      async () => {
-        assert.ok(typeof checkpointService === "function");
-        const sessionState: { harness?: unknown } = {};
-        const service: unknown = Reflect.apply(checkpointService, undefined, [
-          { conversation: "1" },
-          undefined,
-          {},
-          {
-            registry: () => ({
-              get value() {
-                return sessionState.harness;
-              },
-            }),
-            retryOn() {},
-            follow() {},
-          },
-        ]);
-        assert.ok(
-          isRecord(service) &&
-            typeof service.review === "function" &&
-            typeof service.stopRun === "function",
-        );
-        capture.rejectWaiting = true;
-        for (const action of [service.review, service.stopRun]) {
-          const result: unknown = Reflect.apply(action, undefined, [
-            { runId: 17, checkpointId: 42 },
-            context,
-          ]);
-          assert.ok(result instanceof Promise);
-          await assert.rejects(result, /session is closed or not ready/u);
-        }
-        sessionState.harness = {
-          closing: false,
-          ready: () => assert.fail("Stop waited for model readiness"),
-          durable: {
-            commit: () => {
-              throw new Error("Reached the fenced stop transaction");
-            },
-            snapshot: () => assert.fail("Stop looked up a model"),
-            conversation: () => undefined,
-          },
-        };
-        const stop: unknown = Reflect.apply(service.stopRun, undefined, [
-          { runId: 17, checkpointId: 42 },
-          context,
-        ]);
-        assert.ok(stop instanceof Promise);
-        await assert.rejects(stop, /Reached the fenced stop transaction/u);
-        capture.rejectWaiting = false;
       },
     );
 
@@ -924,11 +800,7 @@ nodeTest(
             assert.ok(isRecord(task) && isRecord(task.definition));
             return task.definition.name;
           }),
-          [
-            "fitchmultz.subagents.anchor",
-            "fitchmultz.subagents.reporter",
-            "fitchmultz.subagents.checkpoint",
-          ],
+          ["fitchmultz.subagents.anchor", "fitchmultz.subagents.reporter"],
         );
 
         const names = [
@@ -1050,10 +922,7 @@ nodeTest(
         String(de[noteKey]),
         /Lass .*„Subagenten“ für den seitlichen Bereich.*„Öffnen“.*„Subagenten starten und ihnen schreiben“ aus.*Pi Subagents/u,
       );
-      assert.equal(en.overseerNotes, "Review notes");
-      assert.equal(de.overseerNotes, "Prüfnotizen");
       assert.equal(de.runDetails, "Auftragsdetails");
-      assert.equal(de.runId, "Auftrags-ID");
       const callMessage = (
         catalog: Record<string, unknown>,
         key: string,
@@ -1327,6 +1196,20 @@ nodeTest(
       args: { kind: "cut", text: '{"action":"handled","ids":[' },
       subject: { action: "handled", status: "handled", count: 2 },
     };
+    const steered = {
+      name: retainedBatch.name,
+      status: "done",
+      args: {
+        kind: "object",
+        value: { action: "continue", runId: 1, prompt: "Focus on the parser." },
+      },
+      subject: { action: "continue", status: "steered", label: "Editor" },
+    };
+    assert.deepEqual(Reflect.apply(runsCard.describe, undefined, [steered]), {
+      kind: "agent",
+      verb: { namespace: "fitchmultz.subagents", key: "steer", params: ["Editor", false] },
+      object: "Editor",
+    });
     for (const call of [directBatch, retainedBatch]) {
       assert.deepEqual(Reflect.apply(runsCard.describe, undefined, [call]), {
         kind: "agent",
@@ -1334,200 +1217,5 @@ nodeTest(
       });
       assert.equal(Reflect.apply(runsCard.description, undefined, [call]), "");
     }
-
-    const CheckpointEntryView = cardMod.CheckpointEntryView;
-    if (typeof CheckpointEntryView !== "function") {
-      throw new Error("Expected CheckpointEntryView function export");
-    }
-    const check = (data: unknown, committed?: object) => {
-      hookIndex = 0;
-      actionIndex = 0;
-      return collectElements(
-        Reflect.apply(CheckpointEntryView, undefined, [
-          {
-            entry: { data },
-            committed,
-            session: "session",
-            conversation: "1",
-          },
-        ]),
-      );
-    };
-    assert.ok(
-      !check({ label: "Researcher", reason: "Review the fallback" }).some(
-        (el) => el.type === "details",
-      ),
-    );
-    const draft = inputDraft({
-      kind: "checkpoint",
-      text: "Private model protocol",
-      label: "Researcher",
-      reason: "Review the fallback",
-      model: "vendor/reviewer",
-      childModel: "vendor/child",
-      runId: 17,
-      checkpointId: 42,
-      changedFiles: ["parser.ts"],
-      findings: [
-        { kind: "bug", file: "parser.ts", why: "Drops empty input", excerpt: "+return;" },
-        { kind: "bug", file: "parser.ts", why: "Skips fallback validation", excerpt: "+return;" },
-      ],
-      diffCommand: "git diff",
-      diffExcerpt: "+return;",
-      toolErrorTurns: 3,
-      judgeUnavailable: "Provider timeout",
-      overseerNotes: ["Check blank lines"],
-    });
-    const checkpoint = check(draft.entry?.data);
-    assertDisclosure(checkpoint, "reviewDetails");
-    assert.deepEqual(
-      checkpoint.filter((el) => el.type === "dd").map((el) => el.props.children),
-      ["vendor/reviewer", "vendor/child", 17, 42, 3, "Provider timeout"],
-    );
-    assert.deepEqual(
-      checkpoint
-        .filter((el) => el.type === "dt")
-        .slice(0, 2)
-        .map((el) => el.props.children),
-      ["reviewer", "childModel"],
-    );
-    assert.ok(checkpoint.some((el) => el.props.children === "overseer"));
-    assert.ok(checkpoint.some((el) => el.type === "strong" && el.props.children === "Researcher"));
-    assert.ok(
-      checkpoint.some(
-        (el) => el.props.className === "copy" && el.props.children === "Review the fallback",
-      ),
-    );
-    assert.ok(checkpoint.some((el) => el.props.children === "Drops empty input"));
-    assert.ok(checkpoint.some((el) => el.props.children === "Skips fallback validation"));
-    const findingKeys = checkpoint
-      .filter(
-        (el) => el.type === "li" && typeof el.key === "string" && el.key.includes(":parser.ts:bug"),
-      )
-      .map((el) => el.key);
-    assert.equal(new Set(findingKeys).size, 2);
-    assert.ok(checkpoint.some((el) => el.props.children === "Check blank lines"));
-    assert.ok(checkpoint.some((el) => el.type === "code" && el.props.children === "git diff"));
-    assert.ok(checkpoint.some((el) => el.type === "pre" && el.props.children === "+return;"));
-    assert.ok(!checkpoint.some((el) => el.type === "button"));
-    assert.ok(!checkpoint.some((el) => el.props.children === "Private model protocol"));
-    const toolErrors = check({
-      label: "Researcher",
-      reason: "3 consecutive turns reported tool errors.",
-      childModel: "vendor/child",
-      toolErrorTurns: 3,
-    });
-    assert.ok(toolErrors.some((el) => el.props.children === "overseer"));
-    assert.deepEqual(
-      toolErrors.filter((el) => el.type === "dt").map((el) => el.props.children),
-      ["childModel", "toolErrorTurns"],
-    );
-
-    const decisions: { action: string; args: unknown }[] = [];
-    const apply = (action: string) => (args: unknown) => {
-      decisions.push({ action, args });
-      return null;
-    };
-    const active = (ids: { runId: number; checkpointId: number }[], can: object) => ({
-      kind: "ready",
-      held: { data: { active: ids }, can },
-    });
-    const ids = { runId: 17, checkpointId: 42 };
-    const can = { send: { review: apply("review") }, stop: { stopRun: apply("stop") } };
-    const draftData = draft.entry?.data;
-    for (const [fences, granted] of [
-      [[{ runId: 17, checkpointId: 43 }], can],
-      [[ids], {}],
-    ] as const) {
-      heldCheckpoint = active([...fences], granted);
-      assert.ok(!check(draftData, {}).some((el) => el.type === "button"));
-    }
-    heldCheckpoint = active([ids], can);
-    const click = (label: string) => {
-      const button = check(draftData, {}).find(
-        (el) => el.type === "button" && el.props.children === label,
-      );
-      assert.ok(typeof button?.props.onClick === "function");
-      Reflect.apply(button.props.onClick, undefined, []);
-    };
-    click("approveCheckpoint");
-    hookStates.length = 0;
-    reviewPending = true;
-    const waiting = check(draftData, {});
-    assert.equal(
-      waiting.find((el) => el.props.children === "approveCheckpoint")?.props.pending,
-      true,
-    );
-    assert.equal(
-      waiting.find((el) => el.props.children === "stopCheckpoint")?.props.pending,
-      false,
-    );
-    click("stopCheckpoint");
-    hookStates.length = 0;
-    reviewPending = false;
-    click("steerCheckpoint");
-    const form = check(draftData, {});
-    const editor = form.find((el) => el.type === "textarea");
-    assert.ok(typeof editor?.props.onValueChange === "function");
-    Reflect.apply(editor.props.onValueChange, undefined, [" Test the fallback first. "]);
-    const steerSubmit = check(draftData, {}).find((el) => el.type === "form");
-    assert.ok(typeof steerSubmit?.props.onSubmit === "function");
-    Reflect.apply(steerSubmit.props.onSubmit, undefined, [{ preventDefault() {} }]);
-    assert.deepEqual(decisions, [
-      { action: "review", args: ids },
-      { action: "stop", args: ids },
-      { action: "review", args: { ...ids, prompt: "Test the fallback first." } },
-    ]);
-
-    await t.test(
-      "checkpoint errors follow settlement order and clear on retry and success",
-      async () => {
-        await nextTurn();
-        hookStates.length = 0;
-        let approval = Promise.withResolvers<null>();
-        let stop = Promise.withResolvers<null>();
-        heldCheckpoint = active([ids], {
-          send: { review: () => approval.promise },
-          stop: { stopRun: () => stop.promise },
-        });
-        const visibleError = () =>
-          check(draftData, {}).find((el) => el.type === "ErrorLine")?.props.text;
-        click("stopCheckpoint");
-        click("approveCheckpoint");
-        approval.reject(new Error("The reviewer is unavailable"));
-        await nextTurn();
-        assert.equal(visibleError(), "The reviewer is unavailable");
-        stop.reject(new Error("Stop was refused"));
-        await nextTurn();
-        assert.equal(visibleError(), "Stop was refused");
-
-        for (const stopSettlesFirst of [true, false]) {
-          if (!stopSettlesFirst) {
-            hookStates.length = 0;
-          }
-          approval = Promise.withResolvers();
-          stop = Promise.withResolvers();
-          click("approveCheckpoint");
-          if (stopSettlesFirst) {
-            assert.equal(visibleError(), undefined, "a retry clears an earlier refusal");
-          }
-          click("stopCheckpoint");
-          if (stopSettlesFirst) {
-            stop.reject(new Error("Stop retry was refused"));
-            await nextTurn();
-            assert.equal(visibleError(), "Stop retry was refused");
-          }
-          approval.resolve(null);
-          await nextTurn();
-          if (stopSettlesFirst) {
-            assert.equal(visibleError(), undefined, "an approval clears a concurrent refusal");
-          } else {
-            stop.reject(new Error("Stop was refused after approval"));
-            await nextTurn();
-            assert.equal(visibleError(), undefined, "a later refusal cannot undo an approval");
-          }
-        }
-      },
-    );
   },
 );

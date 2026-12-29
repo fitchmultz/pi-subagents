@@ -35,7 +35,7 @@ import * as workerProviders from "@earendil-works/pi-roam/v1/worker/providers";
 import { active, type Group, modelRef, parseModelReference } from "../src/durable/state.ts";
 import type { ModelCatalog, ModelReference, ResolvedModel } from "../src/durable/types.ts";
 import { errorMessage, isRecord } from "../src/shared/unknown.ts";
-import { isConversationKey } from "./checkpoint-entry.ts";
+import { isConversationKey } from "./report-entry.ts";
 
 type ChatModelAccess = {
   readonly model: (provider: ProviderId, model: ModelId, context: Context) => Promise<unknown>;
@@ -287,7 +287,7 @@ async function missingModels(
       }
       for (const [key, { latestRunId }] of Object.entries(saved.children)) {
         const run = saved.runs[latestRunId];
-        // A committed decision or a kept message can resume work after restart.
+        // Active children may resume saved work after restart.
         if (!isConversationKey(key) || run === undefined || !active(run)) {
           continue;
         }

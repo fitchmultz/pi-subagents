@@ -45,10 +45,9 @@ import {
   switchesTools,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { createSubagentsDurableRuntime } from "../src/durable/core.ts";
+import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { roamNamespace, roamStringOptions } from "../src/durable/peer-contract.ts";
 import { groupDefinition } from "../src/durable/state.ts";
-import type { CheckpointRequest, CheckpointRuntime } from "../src/durable/tools.ts";
 import { recordAt } from "../src/shared/unknown.ts";
 import type {
   DurableContext,
@@ -58,8 +57,7 @@ import type {
   SubagentsHostAdapters as BridgeHostAdapterBundle,
 } from "../src/durable/types.ts";
 import { childModels } from "./child-models.ts";
-import { serveCheckpointActions } from "./checkpoint-actions.ts";
-import { CheckpointEntry, isConversationKey, ReportEntry } from "./checkpoint-entry.ts";
+import { isConversationKey, ReportEntry } from "./report-entry.ts";
 import { SUBAGENTS_SWITCHES, SUBAGENTS_TOOLS_NAME, SubagentsToolsKind } from "./contract.ts";
 import { subagentsPlugin } from "./plugin.ts";
 
@@ -274,21 +272,12 @@ function offerTools(
 
 export default defineFacet((host) => {
   const group = worker.defineDoc(groupDefinition);
-  let checkpoint:
-    | ((request: CheckpointRequest, api: CheckpointRuntime, context: Context) => Promise<void>)
-    | undefined;
-  serveCheckpointActions(host, group, async (request, api, context) => {
-    if (checkpoint === undefined) {
-      throw forbidden("Pi Subagents is not ready in this session.");
-    }
-    await checkpoint(request, api, context);
-  });
   contribute(host, subagentsPlugin.id("worker"), (part) => {
     const runtime = part.registry(worker.WorkerRuntime);
     const harness = part.registry(SessionHarness);
     const models = childModels(part, runtime, harness, group);
     const adapters = () => runtime.value.host.usableRegistry(SubagentsHostAdapters)?.value;
-    const subagents = createSubagentsDurableRuntime(worker, schema, {
+    const subagents = createSubagentsDurableExtensionWithPrimitives(worker, schema, {
       host: "roam",
       // Optional registries must not park our contribution when the bridge is absent.
       hostAdapters: adapters,
@@ -381,15 +370,6 @@ export default defineFacet((host) => {
       },
       inputDraft(notice) {
         const { label, text } = notice;
-        if (notice.kind === "checkpoint") {
-          const { kind: _kind, text: _text, ...data } = notice;
-          return inputDraft(
-            { kind: "plugin", plugin: subagentsPlugin.name, name: "Overseer" },
-            text,
-            [],
-            { kind: CheckpointEntry.kind, data },
-          );
-        }
         const { conversation, outcome, body, usage, failure, model, cwd, changedFiles } = notice;
         if (!isConversationKey(conversation)) {
           throw new Error("Invalid child conversation");
@@ -413,7 +393,6 @@ export default defineFacet((host) => {
       seed: SUBAGENTS_TOOLS_NAME,
       scope: "main",
     });
-    checkpoint = subagents.checkpoint;
-    offerTools(part, subagents.extension, harness, models.recover);
+    offerTools(part, subagents, harness, models.recover);
   });
 });

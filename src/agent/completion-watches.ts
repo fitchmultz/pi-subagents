@@ -4,14 +4,7 @@ import { errorMessage } from "../shared/unknown.ts";
 import { actorKey } from "./actor-spawn.ts";
 import type { WaveBudget } from "./completion-budget.ts";
 import { notifications, type ActorObservation } from "./notifications.ts";
-import {
-  drainNoteEvents,
-  noteEventsBaseline,
-  noteEventsInfo,
-  OVERSEER_NOTE_EVENTS,
-  stamp,
-  type NoteEventsInfo,
-} from "./notification-scan-cache.ts";
+import { stamp } from "./notification-scan-cache.ts";
 import { observeAlive, type ActorIdentity } from "./process.ts";
 import type { Launch } from "./contracts.ts";
 import { runDirectory } from "./storage.ts";
@@ -23,12 +16,8 @@ export function observerInputs(base: string, active: readonly Launch[]): Readonl
   for (const launch of active) {
     const run = runDirectory(base, launch.id);
     files.add(path.join(run, "successor.json"));
-    files.add(path.join(run, "escalation.json"));
-    files.add(path.join(run, "escalation-resolution.json"));
     files.add(path.join(run, "telemetry.json"));
     files.add(path.join(run, "waiting.json"));
-    files.add(path.join(run, "judge-checkpoints.json"));
-    files.add(path.join(run, "judge-unavailable.json"));
   }
   return files;
 }
@@ -40,24 +29,15 @@ export class CompletionWatches {
   private baseDir = "";
   private revalidateAll = true;
   private readonly dirtyRunIds = new Set<string>();
-  private noteEventsOffset = 0;
-  private noteEventsIdentity = "";
-  private noteEventsStamp = "";
   private baseStamp = "";
-  private noteExpiry: number | undefined;
   private remoteActors: readonly ActorIdentity[] = [];
   private checking: readonly ActorIdentity[] | undefined;
   private observedActors = new Map<string, ActorObservation>();
-  private readonly damagedOptionalFiles = new Map<string, string>();
   private readonly reporter: BackgroundReporter;
   private readonly wake: () => void;
   constructor(reporter: BackgroundReporter, wake: () => void) {
     this.reporter = reporter;
     this.wake = wake;
-  }
-
-  get lateNoteExpiry(): number | undefined {
-    return this.noteExpiry;
   }
 
   invalidate(runId?: string): void {
@@ -68,93 +48,27 @@ export class CompletionWatches {
     }
   }
 
-  private noteEventsChanged(currentEvents: NoteEventsInfo | undefined): boolean {
-    if (currentEvents === undefined) {
-      return true;
-    }
-    if (this.noteEventsIdentity !== "" && currentEvents.identity !== this.noteEventsIdentity) {
-      return true;
-    }
-    if (currentEvents.size < this.noteEventsOffset) {
-      return true;
-    }
-    return (
-      currentEvents.size === this.noteEventsOffset &&
-      this.noteEventsStamp !== "" &&
-      currentEvents.stamp !== this.noteEventsStamp
-    );
-  }
-
-  private syncNoteEvents(
-    base: string,
-    currentBaseStamp: string,
-    currentEvents: NoteEventsInfo | undefined,
-  ) {
-    if (this.revalidateAll) {
-      return;
-    }
-    if (currentEvents === undefined || this.noteEventsChanged(currentEvents)) {
-      this.revalidateAll = true;
-      return;
-    }
-    if (currentEvents.size > this.noteEventsOffset) {
-      this.consumeNoteEvents(base);
-    }
-    if (this.baseStamp !== "" && currentBaseStamp !== this.baseStamp) {
-      this.revalidateAll = true;
-    }
-  }
-
-  private consumeNoteEvents(base: string): void {
-    const drained = drainNoteEvents(base, this.noteEventsOffset);
-    if (
-      drained === undefined ||
-      (this.noteEventsIdentity !== "" && drained.identity !== this.noteEventsIdentity)
-    ) {
-      this.revalidateAll = true;
-      return;
-    }
-    if (drained.offset > this.noteEventsOffset) {
-      this.noteEventsOffset = drained.offset;
-      this.noteEventsIdentity = drained.identity;
-      this.noteEventsStamp = drained.stamp;
-      for (const runId of drained.runIds) {
-        this.dirtyRunIds.add(runId);
-      }
-    }
-  }
-
   scan(
     source: Parameters<typeof notifications>[0],
     base: string,
     owner: string,
     budget?: WaveBudget,
   ): ReturnType<typeof notifications> {
-    if (this.baseDir !== "" && this.baseDir !== base) {
-      this.damagedOptionalFiles.clear();
-    }
     this.baseDir = base;
     const currentBaseStamp = stamp(base) ?? "";
-    const currentEvents = noteEventsInfo(base);
-    this.syncNoteEvents(base, currentBaseStamp, currentEvents);
-    const eventsBefore = this.revalidateAll ? noteEventsBaseline(base) : undefined;
+    if (this.baseStamp !== "" && currentBaseStamp !== this.baseStamp) {
+      this.revalidateAll = true;
+    }
     const result = notifications(source, base, owner, {
       observedActors: this.observedActors,
       waveBudget: budget,
       dirtyRunIds: this.revalidateAll ? undefined : this.dirtyRunIds,
-      damagedOptionalFiles: this.damagedOptionalFiles,
     });
-    this.noteExpiry = result.lateNoteExpiry;
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
       // successor, or removed claim no longer does.
       this.observedActors = result.retainedActors;
       this.baseStamp = currentBaseStamp;
-      if (eventsBefore !== undefined) {
-        this.noteEventsOffset = eventsBefore.offset;
-        this.noteEventsIdentity = eventsBefore.identity;
-        this.noteEventsStamp = eventsBefore.stamp;
-      }
       this.revalidateAll = false;
       this.dirtyRunIds.clear();
     }
@@ -228,9 +142,7 @@ export class CompletionWatches {
           if (!every) {
             return file === null || this.files.has(path.join(directory, file));
           }
-          if (file !== OVERSEER_NOTE_EVENTS) {
-            this.revalidateAll = true;
-          }
+          this.revalidateAll = true;
           return true;
         },
         () => {
@@ -258,7 +170,6 @@ export class CompletionWatches {
     this.remoteActors = [];
     this.checking = undefined;
     this.observedActors.clear();
-    this.damagedOptionalFiles.clear();
     for (const [directory, watch] of this.watches) {
       watch.close();
       this.reporter.recover(`watch:${directory}`);
@@ -268,10 +179,6 @@ export class CompletionWatches {
     this.baseDir = "";
     this.revalidateAll = true;
     this.dirtyRunIds.clear();
-    this.noteEventsOffset = 0;
-    this.noteEventsIdentity = "";
-    this.noteEventsStamp = "";
     this.baseStamp = "";
-    this.noteExpiry = undefined;
   }
 }

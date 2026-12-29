@@ -1851,65 +1851,28 @@ nodeTest(
       shown,
     );
     assert.doesNotMatch(shown(), /active-first|stopped-history/, "strip lists active work only");
-    write(path.join(base, secondId, "escalation.json"), {
-      id: "esc-active-second",
-      runId: secondId,
-      owner,
-      at: 1,
-      pauseNumber: 1,
-      kind: "skeptic",
-      summary: "Grounded concern in README.md",
-      changedFiles: ["README.md"],
-      diffExcerpt: "+# touched",
-      diffDigest: "digest-second",
-      since: "launch",
-    });
-    reconcile();
+    terminal.click(screen, "● active-second");
     await until(
       () =>
-        shown().includes("○ active-second · persistent · 2h 5m elapsed · paused: reviewer flag #1"),
-      "strip renders paused overseer escalations distinctly",
-      shown,
-    );
-    terminal.click(screen, "○ active-second");
-    await until(
-      () =>
+        shown().includes("Agents · read-only") &&
         shown().includes("active-second") &&
-        shown().includes("paused: reviewer flag #1") &&
-        shown().includes("p/selected · persistent · 2h 5m elapsed") &&
-        shown().includes("Grounded concern in README.md"),
-      "/agents header, banner, and roster surface paused overseer escalation state",
+        shown().includes("p/selected · persistent · 2h 5m elapsed"),
+      "clicking the strip opens the live successor",
       shown,
     );
     terminal.send("2");
     await until(
       () =>
-        shown().includes("◉ Attention 2") &&
-        shown().includes("active-second") &&
-        shown().includes("paused: reviewer flag #1") &&
+        shown().includes("◉ Attention 1") &&
         shown().includes("active-first") &&
         shown().includes("interrupted"),
-      "Attention tab surfaces both the paused run and the interrupted predecessor",
+      "Attention surfaces the interrupted predecessor while its successor runs",
       shown,
     );
     terminal.send("3");
     await until(
-      () =>
-        shown().includes("◉ All 122") &&
-        shown().includes("paused: reviewer flag #1") &&
-        shown().includes("stopped-history") &&
-        shown().includes("cancelled"),
-      "All tab surfaces saved history alongside the paused run",
-      shown,
-    );
-    fs.rmSync(path.join(base, secondId, "escalation.json"), { force: true });
-    reconcile();
-    await until(
-      () =>
-        shown().includes("active-second") &&
-        shown().includes("running") &&
-        !shown().includes("paused: reviewer flag #1"),
-      "clearing escalation restores normal running display",
+      () => shown().includes("◉ All 122") && shown().includes("active-second"),
+      "All surfaces live and historical runs",
       shown,
     );
     terminal.send("\x1b");
@@ -2279,7 +2242,6 @@ interface WorkbenchRunSpec {
     readonly endedAt: number;
     readonly error?: string;
   };
-  readonly escalation?: { readonly summary: string; readonly changedFiles: readonly string[] };
   readonly messages: readonly (string | AssistantMessage)[];
 }
 
@@ -2326,21 +2288,6 @@ function publishWorkbenchRun(options: {
   if (spec.result !== undefined) {
     write(path.join(dir, "result.json"), { id: spec.id, owner, ...spec.result });
   }
-  if (spec.escalation !== undefined) {
-    write(path.join(dir, "escalation.json"), {
-      id: `esc-${spec.id}`,
-      runId: spec.id,
-      owner,
-      at: spec.createdAt + 1000,
-      pauseNumber: 1,
-      kind: "skeptic",
-      summary: spec.escalation.summary,
-      changedFiles: [...spec.escalation.changedFiles],
-      diffExcerpt: "+lock()",
-      diffDigest: `digest-${spec.id}`,
-      since: "launch",
-    });
-  }
 }
 
 function populateWorkbenchRuns(root: string, base: string, owner: string): void {
@@ -2386,17 +2333,13 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
     spec: {
       id: "wb-worker-02",
       name: "worker-02",
-      createdAt: now - 11_000,
+      createdAt: now - 9_000,
       provider: "openai",
       model: "gpt-5.4",
       thinking: "xhigh",
       live: true,
-      escalation: { summary: "Review payment lock", changedFiles: ["pay.ts"] },
       messages: [
-        fauxAssistantMessage([
-          fauxThinking("SECRET_THOUGHT_02 paused reasoning"),
-          fauxText("W02_MARKER"),
-        ]),
+        fauxAssistantMessage([fauxThinking("SECRET_THOUGHT_02 reasoning"), fauxText("W02_MARKER")]),
       ],
     },
   });
@@ -2457,6 +2400,18 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
     owner,
     identity,
     spec: {
+      id: "wb-lost-run",
+      name: "lost-run",
+      createdAt: now - 41_000,
+      messages: ["LOST_TRANSCRIPT"],
+    },
+  });
+  publishWorkbenchRun({
+    root,
+    base,
+    owner,
+    identity,
+    spec: {
       id: "wb-stop-run",
       name: "stop-run",
       createdAt: now - 40_000,
@@ -2488,15 +2443,11 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
     );
     assert.match(shown(), /\bhigh\b/, `worker-01 high thinking badge surfaces at width ${width}`);
     assert.match(shown(), /\bxhigh\b/, `worker-02 xhigh thinking badge surfaces at width ${width}`);
-    assert.match(shown(), /paused: reviewer flag #1/, `pause metadata surfaces at width ${width}`);
   }
   terminal.setSize(150, 32);
   await until(
-    () =>
-      shown().includes("anthropic/claude-sonnet-4") &&
-      shown().includes("openai/gpt-5.4") &&
-      shown().includes("Review payment lock"),
-    "wide split roster and banner surface provider/model, thinking, and pause metadata",
+    () => shown().includes("anthropic/claude-sonnet-4") && shown().includes("openai/gpt-5.4"),
+    "wide split roster and banner surface both provider and model",
     shown,
   );
   // Direct in-place cycling in inspector (←/→) and anywhere ([/]) with zero modal round-trips.
@@ -2522,25 +2473,30 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
   await until(() => shown().includes("W03_MARKER"), "] cycles forward from roster", shown);
   terminal.send("[");
   await until(() => shown().includes("W01_TAIL"), "[ cycles backward from roster", shown);
-  // `a` jumps directly to paused worker-02 and then failed fail-run.
-  terminal.send("a");
-  await until(
-    () => shown().includes("W02_MARKER") && shown().includes("paused: reviewer flag #1"),
-    "a jumps directly to paused child",
-    shown,
-  );
+  // `a` cycles through failed and interrupted work.
   terminal.send("a");
   await until(
     () =>
       shown().includes("FAIL_TRANSCRIPT") &&
       shown().includes("Failed · end of transcript") &&
       shown().includes("◉ Attention"),
-    "second a jumps directly to failed child on Attention tab",
+    "a jumps directly to the failed child on Attention",
     shown,
   );
   assert.doesNotMatch(shown(), /Following live/, "failed run never claims Following live");
   terminal.send("a");
-  await until(() => shown().includes("W02_MARKER"), "a cycles back to paused worker-02", shown);
+  await until(
+    () =>
+      shown().includes("LOST_TRANSCRIPT") && shown().includes("Interrupted · end of transcript"),
+    "a cycles to the interrupted child",
+    shown,
+  );
+  terminal.send("a");
+  await until(
+    () => shown().includes("FAIL_TRANSCRIPT"),
+    "a cycles back to the failed child",
+    shown,
+  );
 }
 
 async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
@@ -2626,7 +2582,19 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
   terminal.send("\x1b[Z");
   await until(() => shown().includes("◉ Attention 2"), "⇧Tab switches Active → Attention", shown);
   terminal.send("\x1b[Z");
-  await until(() => shown().includes("◉ All 20"), "⇧Tab switches Attention → All", shown);
+  await until(() => shown().includes("◉ All 21"), "⇧Tab switches Attention → All", shown);
+  if (shown().includes("tab list")) {
+    terminal.send("\t");
+    await until(
+      () => shown().includes("enter read"),
+      "focus roster before jumping to its top",
+      shown,
+    );
+  }
+  terminal.send("g");
+  await until(() => shown().includes("W02_MARKER"), "newest worker is selected", shown);
+  terminal.send("\x1b[<64;10;5M");
+  await until(() => shown().includes("▾ Active"), "Active group header is visible", shown);
   terminal.click(screen, "▾ Active");
   await until(
     () => shown().includes("▸ Active") && shown().includes("done-run"),
@@ -2639,9 +2607,9 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
     "clicking Active tab hides completed runs",
     shown,
   );
-  terminal.click(screen, "All 20");
+  terminal.click(screen, "All 21");
   await until(
-    () => shown().includes("◉ All 20") && shown().includes("done-run"),
+    () => shown().includes("◉ All 21") && shown().includes("done-run"),
     "clicking All tab restores completed runs",
     shown,
   );
@@ -2783,6 +2751,8 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
     "clicking trailing padded whitespace of roster row selects child",
     shown,
   );
+  terminal.send("\x1b[<64;10;5M");
+  await until(() => shown().includes("▾ Running"), "Running group header is visible", shown);
   terminal.click(screen, "▾ Running");
   await until(
     () => shown().includes("▸ Running"),
@@ -2938,7 +2908,7 @@ nodeTest(
     terminal.send("\r");
     await until(
       () => shown().includes("Agents · read-only") && shown().includes("W02_MARKER"),
-      "live split workbench opens on Active tab with paused worker-02 selected",
+      "live split workbench opens on Active with newest worker-02 selected",
       shown,
     );
     const fx: WorkbenchFixture = {

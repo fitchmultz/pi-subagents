@@ -2,7 +2,7 @@
   "name": "@fitchmultz/pi-subagents-roam",
   "version": "1.0.0",
   "private": true,
-  "description": "Background delegation, run controls, Intercom messaging, and Overseer checkpoints.",
+  "description": "Background delegation, run controls, and Intercom messaging.",
   "keywords": [
     "pi-roam-plugin"
   ],

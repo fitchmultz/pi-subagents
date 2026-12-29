@@ -179,7 +179,6 @@ nodeTest(
         pi: native.pi,
         ctx: native.context,
         shutdown: new AbortController().signal,
-        activeOverseer: () => null,
         scanCompletions: () => undefined,
         report: (message) => assert.fail(message),
       },

@@ -13,7 +13,6 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { BROKER_DISCONNECT_TIMEOUT_MS } from "../pi-intercom/broker/connection.ts";
-import { stringEnum } from "../shared/schema.ts";
 
 export const STOP_ABORT_TIMEOUT_MS = 3000;
 /** Session/tool abort budget plus BrokerConnection.disconnect's graceful socket close ceiling. */
@@ -23,248 +22,6 @@ export const RUNNER_IDLE_PARK_MS = 5 * 60_000;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const thinkingSchema = oneOf(THINKING_LEVELS);
-
-const shadowSettings = {
-  shadowJudge: opt(str({ minLength: 1 })),
-  shadowReceiptPath: opt(str({ minLength: 1 })),
-};
-
-export const overseerLaunchSchema = obj(
-  {
-    enabled: lit(true),
-    ...shadowSettings,
-    judge: opt(str({ minLength: 1 })),
-    reviewer: opt(str({ minLength: 1 })),
-    structuralCheckpoints: opt(bool()),
-  },
-  { open: true },
-);
-export type OverseerLaunch = Static<typeof overseerLaunchSchema>;
-
-export const overseerGlobalStateSchema = obj(
-  {
-    version: lit(1),
-    enabled: opt(bool()),
-    updatedAt: num(),
-    history: opt(arr(obj({ at: num(), enabled: nullable(bool()) }, { open: true }))),
-  },
-  { open: true },
-);
-export type OverseerGlobalState = Static<typeof overseerGlobalStateSchema>;
-
-export const overseerLiveStateSchema = obj(
-  {
-    version: lit(1),
-    enabled: bool(),
-    baselineGlobalEnabled: opt(nullable(bool())),
-    ...shadowSettings,
-    judge: str({ minLength: 1 }),
-    reviewer: opt(str({ minLength: 1 })),
-    structuralCheckpoints: opt(bool()),
-    updatedAt: num(),
-  },
-  { open: true },
-);
-
-/** Live bounded owner intent and standing rules synced for mid-run Overseer activation. */
-export const overseerLiveContextSchema = obj(
-  {
-    version: lit(1),
-    ownerContext: opt(str({ minLength: 1 })),
-    standingRules: opt(str({ minLength: 1 })),
-    updatedAt: num(),
-  },
-  { open: true },
-);
-export type OverseerLiveContext = Static<typeof overseerLiveContextSchema>;
-
-export const skepticFindingKindSchema = stringEnum([
-  "intent_drift",
-  "invented_constraint",
-  "dropped_behavior",
-  "custom_plumbing",
-  "weakened_test",
-  "bug",
-  "slop",
-  "leftover_artifact",
-]);
-
-export const skepticFindingSchema = obj(
-  {
-    kind: skepticFindingKindSchema,
-    file: str({ minLength: 1 }),
-    excerpt: str({ minLength: 1 }),
-    why: str({ minLength: 1 }),
-    blocking: bool(),
-  },
-  { open: true },
-);
-export type SkepticFinding = Static<typeof skepticFindingSchema>;
-
-export interface PriorFinding extends Omit<SkepticFinding, "blocking"> {
-  readonly checkpoint: number;
-  readonly status: "observed" | "noted" | "approved" | "steered";
-  readonly tree: string | undefined;
-  readonly hunkDigest?: string | undefined;
-}
-
-export const finalNotesSchema = obj({
-  version: lit(1),
-  reviews: arr(obj({ model: str({ minLength: 1 }), findings: arr(skepticFindingSchema) })),
-});
-export type FinalNotes = Static<typeof finalNotesSchema>;
-
-export const checkpointKindSchema = oneOf(["shape_check", "skeptic", "final_diff", "tool_errors"]);
-export type CheckpointKind = Static<typeof checkpointKindSchema>;
-
-export const toolErrorTurnSchema = obj(
-  {
-    messageEntryId: str(),
-    tools: arr(
-      obj(
-        {
-          toolName: str(),
-          toolCallId: str(),
-          isError: bool(),
-          repeatedFrom: opt(str()),
-        },
-        { open: true },
-      ),
-    ),
-  },
-  { open: true },
-);
-export type ToolErrorTurn = Static<typeof toolErrorTurnSchema>;
-
-export const escalationSchema = obj(
-  {
-    id: str(),
-    runId: str(),
-    owner: str(),
-    at: num(),
-    pauseNumber: int({ minimum: 1 }),
-    kind: checkpointKindSchema,
-    summary: str(),
-    model: opt(str({ minLength: 1 })),
-    findings: opt(arr(skepticFindingSchema)),
-    changedFiles: arr(str()),
-    diffExcerpt: str(),
-    diffDigest: str(),
-    since: oneOf(["launch", "entry", "base", "checkpoint"]),
-    reviewedWorktree: opt(str()),
-    comparisonBase: opt(str()),
-    intendedDiffCommand: opt(str()),
-    stat: opt(str()),
-    diffCommand: opt(str()),
-    steers: opt(int({ minimum: 0 })),
-    toolErrorTurns: opt(arr(toolErrorTurnSchema)),
-  },
-  { open: true },
-);
-export type Escalation = Static<typeof escalationSchema>;
-
-export const escalationResolutionSchema = obj(
-  {
-    escalationId: str(),
-    verdict: oneOf(["approved", "steered", "stopped"]),
-    diffDigest: opt(str()),
-    steer: opt(
-      obj(
-        {
-          id: str(),
-          prompt: str(),
-        },
-        { open: true },
-      ),
-    ),
-    at: num(),
-  },
-  { open: true },
-);
-export type EscalationResolution = Static<typeof escalationResolutionSchema>;
-
-/** Immediate heads-up notices with their own delivery receipts. */
-export const overseerNoteSchema = obj(
-  {
-    id: str(),
-    runId: str(),
-    owner: str(),
-    at: num(),
-    model: str({ minLength: 1 }),
-    summary: opt(str({ minLength: 1 })),
-    findings: arr(skepticFindingSchema),
-  },
-  { open: true },
-);
-export type OverseerNote = Static<typeof overseerNoteSchema>;
-
-export const overseerNotesSchema = obj(
-  {
-    version: lit(1),
-    notes: arr(overseerNoteSchema),
-  },
-  { open: true },
-);
-export type OverseerNotes = Static<typeof overseerNotesSchema>;
-
-export const judgeUnavailableSchema = obj(
-  {
-    at: num(),
-    summary: str(),
-  },
-  { open: true },
-);
-export type JudgeUnavailable = Static<typeof judgeUnavailableSchema>;
-
-export const judgeFailureSchema = obj(
-  {
-    model: str({ minLength: 1 }),
-    reason: str({ minLength: 1 }),
-  },
-  { open: true },
-);
-export type JudgeFailure = Static<typeof judgeFailureSchema>;
-
-const judgeCheckpointFields = {
-  at: num(),
-  judge: str({ minLength: 1 }),
-  durationMs: opt(num({ minimum: 0 })),
-  thinking: opt(str({ minLength: 1 })),
-  attempts: opt(int({ minimum: 0 })),
-  failed: opt(arr(judgeFailureSchema, { minItems: 1 })),
-};
-
-export const judgeCheckpointSchema = union([
-  obj(
-    {
-      ...judgeCheckpointFields,
-      outcome: oneOf(["ok", "flagged", "notes"]),
-      model: str({ minLength: 1 }),
-      blockingCount: int({ minimum: 0 }),
-      noteCount: int({ minimum: 0 }),
-      droppedUngrounded: int({ minimum: 0 }),
-    },
-    { open: true },
-  ),
-  obj(
-    {
-      ...judgeCheckpointFields,
-      outcome: lit("unavailable"),
-      error: opt(str({ minLength: 1 })),
-    },
-    { open: true },
-  ),
-]);
-export type JudgeCheckpoint = Static<typeof judgeCheckpointSchema>;
-
-export const judgeCheckpointsSchema = obj(
-  {
-    version: lit(1),
-    checkpoints: arr(judgeCheckpointSchema, { minItems: 1 }),
-  },
-  { open: true },
-);
-export type JudgeCheckpoints = Static<typeof judgeCheckpointsSchema>;
 
 export const launchSchema = obj(
   {
@@ -291,9 +48,6 @@ export const launchSchema = obj(
     trusted: bool(),
     name: opt(str()),
     readOnly: opt(bool()),
-    ownerContext: opt(str({ minLength: 1 })),
-    standingRules: opt(str({ minLength: 1 })),
-    overseer: opt(overseerLaunchSchema),
     createdAt: num(),
   },
   { open: true },
@@ -420,7 +174,6 @@ export const resultSchema = obj(
     endedAt: num(),
     terminalEntryId: opt(str()),
     error: opt(str()),
-    changedFiles: opt(arr(str())),
     contributions: opt(contributionsSchema),
     telemetry: opt(telemetrySchema),
     accountingError: opt(str()),
