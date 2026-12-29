@@ -721,7 +721,6 @@ export class OverseerController {
     const base = this.attachedBase?.() ?? (await this.ensureLiveBase?.());
     if (base !== undefined) {
       this.publishLive(base, ctx, true);
-      notifyInventory(base);
     }
   }
 
