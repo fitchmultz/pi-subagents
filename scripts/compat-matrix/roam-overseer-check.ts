@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isRecord } from "../../src/shared/unknown.ts";
 import {
   allConversationEntries,
@@ -213,15 +215,6 @@ function buildOverseerResponder(
     if (userText.includes("ROAM_OVERSEER_LIST_AFTER_RESTART")) {
       return makeCall(host, TOOL_RUNS, { action: "list" }, "roam-overseer-list-after");
     }
-    if (userText.includes("ROAM_OVERSEER_APPROVE_CHECKPOINT")) {
-      state.approvalDispatched = true;
-      return makeCall(
-        host,
-        TOOL_RUNS,
-        { action: "continue", runId: state.runId, checkpointId: state.checkpointId },
-        "roam-overseer-approve",
-      );
-    }
     if (userText.includes("ROAM_OVERSEER_LIST_AFTER_SETTLE")) {
       return makeCall(host, TOOL_RUNS, { action: "list" }, "roam-overseer-list-final");
     }
@@ -251,6 +244,49 @@ async function openDurableFromHarness(
 ): Promise<unknown> {
   const openHarness = await callAsyncMethod(harness, "harness", host.backgroundContext);
   return assertRecord(openHarness, label).durable;
+}
+
+async function approveFromCheckpointCard(
+  harness: unknown,
+  pluginDir: string,
+  conversation: string,
+  state: OverseerScenarioState,
+  context: unknown,
+): Promise<void> {
+  const entry: unknown = await import(
+    pathToFileURL(join(pluginDir, "roam", "checkpoint-entry.ts")).href
+  );
+  const contract = assertRecord(entry, "checkpoint card contract").CheckpointActions;
+  const { host, session } = assertRecord(harness, "Roam test harness");
+  await callAsyncMethod(
+    host,
+    "root",
+    async (ctx: unknown) => {
+      const control = assertRecord(
+        await callAsyncMethod(ctx, "get", contract, { session, conversation }),
+        "checkpoint control",
+      );
+      const watch = assertRecord(
+        await callAsyncMethod(control.active, "watch", ctx),
+        "active checkpoint watch",
+      );
+      const ids = { runId: state.runId, checkpointId: state.checkpointId };
+      try {
+        const active = assertArray(watch.value, "active checkpoints");
+        assert.ok(
+          active.some(
+            (row) =>
+              isRecord(row) && row.runId === ids.runId && row.checkpointId === ids.checkpointId,
+          ),
+        );
+        state.approvalDispatched = true;
+        assert.equal(await callAsyncMethod(control, "review", ids, ctx), null);
+      } finally {
+        await callAsyncMethod(watch, "stop");
+      }
+    },
+    context,
+  );
 }
 
 export async function runRoamOverseerCheckpointRestartCheck(options: {
@@ -417,20 +453,29 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           `runId=${state.runId} must preserve exact checkpointId=${preCheckpointId} across harness.restart(), got ${postCheckpointId}`,
         );
 
-        const approveJson = await askForToolJson(
-          host,
+        const root = await callAsyncMethod(durable2, "root", host.backgroundContext);
+        const conversation = String(
+          assertNumber(assertRecord(root, "root conversation").id, "root id"),
+        );
+        const child = await callAsyncMethod(
+          durable2,
+          "conversation",
+          assertNumber(delJson.conversationId, "delegate child ID"),
+          host.backgroundContext,
+        );
+        const agent = assertRecord(
+          await callAsyncMethod(child, "agent", host.backgroundContext),
+          "paused child agent",
+        );
+        const model = assertRecord(agent.model, "paused child model reference");
+        const childModel = `${assertString(model.provider, "paused child provider")}/${assertString(model.modelId, "paused model id")}`;
+        await approveFromCheckpointCard(
           harness,
-          "ROAM_OVERSEER_APPROVE_CHECKPOINT",
-          TOOL_RUNS,
-          "approve Overseer checkpoint",
+          roamPluginDir,
+          conversation,
+          state,
+          host.backgroundContext,
         );
-        assert.equal(
-          approveJson.status,
-          "approved",
-          `expected continue approval status "approved", got ${JSON.stringify(approveJson)}`,
-        );
-        assert.equal(approveJson.runId, state.runId);
-        assert.equal(approveJson.checkpointId, preCheckpointId);
 
         await pollUntil(
           () => state.finalCompletionNotices.length >= 1,
@@ -438,7 +483,6 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           20_000,
         );
         await waitForHarnessQuiet(host, durable2, "durable quiet after Overseer approval");
-        const root = await callAsyncMethod(durable2, "root", host.backgroundContext);
         const entries = await allConversationEntries(host, root);
         const drawn = (kind: string) =>
           entries
@@ -448,7 +492,14 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           {
             harness: "drawn",
             author: { kind: "plugin", plugin: "fitchmultz.subagents", name: "Overseer" },
-            drawn: { label: CHILD_NAME, reason: "3 consecutive turns reported tool errors." },
+            drawn: {
+              label: CHILD_NAME,
+              reason: "3 consecutive turns reported tool errors.",
+              childModel,
+              runId: state.runId,
+              checkpointId: preCheckpointId,
+              toolErrorTurns: 3,
+            },
           },
         ]);
         const reportEntries = drawn("report");
@@ -462,6 +513,7 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
           outcome: "answered",
         });
         const reportDrawn = assertRecord(reportEntry.drawn, "drawn report body");
+        assert.equal(reportDrawn.label, CHILD_NAME);
         assert.equal(reportDrawn.body, FINAL_ANSWER);
         assert.equal(reportDrawn.outcome, "answered");
         assert.ok(typeof reportDrawn.usage === "string" && /tokens/u.test(reportDrawn.usage));

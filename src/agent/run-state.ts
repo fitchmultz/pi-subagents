@@ -34,9 +34,16 @@ export type RunStatus = Result["status"] | "running" | "interrupted";
 
 let duration: Intl.DurationFormat | undefined;
 export function narrowDuration(hours: number, minutes: number, seconds: number): string {
+  const total = Math.trunc(hours * 3600 + minutes * 60 + seconds);
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    return "0s";
+  }
   duration ??= new Intl.DurationFormat("en", { style: "narrow" });
-  const formatted = duration.format({ hours, minutes, seconds });
-  return formatted.length === 0 ? "0s" : formatted;
+  return duration.format({
+    hours: Math.floor(total / 3600),
+    minutes: Math.floor(total / 60) % 60,
+    seconds: total % 60,
+  });
 }
 
 /** Wall time since this run's launch, including waits, checkpoints and parent restarts. */
@@ -55,9 +62,7 @@ export function elapsedTime(
   ) {
     return undefined;
   }
-  const seconds = Math.floor((end - createdAt) / 1000);
-  const minutes = Math.floor(seconds / 60);
-  return narrowDuration(Math.floor(minutes / 60), minutes % 60, minutes === 0 ? seconds : 0);
+  return narrowDuration(0, 0, (end - createdAt) / 1000);
 }
 
 export function persistentLabel(elapsed?: string): string {

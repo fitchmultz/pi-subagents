@@ -7,6 +7,7 @@ import {
   answerText,
   modelRef,
   pageBytes,
+  parseModelReference,
   requireRun,
   runActivity,
   THINKING_LEVELS,
@@ -553,16 +554,24 @@ function configuredThinking(
     options.modelThinkingLevel?.(provider, modelId)
   );
 }
-export function modelSettings(
+async function modelSettings(
   { model, readOnly, thinking }: Delegate | Control,
   { models }: ToolExecutionApi,
   options: SubagentsDurableOptions,
-): Settings {
+  context: DurableContext,
+): Promise<Settings> {
   const settings = readOnly === undefined ? {} : { readOnly };
   if (model === undefined) {
     return { ...settings, ...(thinking === undefined ? {} : { thinking }) };
   }
-  const { model: ref, suffix, target } = modelRef(model, models);
+  const requested = parseModelReference(model);
+  const {
+    model: ref,
+    suffix,
+    target,
+  } = options.resolveModel === undefined
+    ? modelRef(requested, models)
+    : await options.resolveModel(requested, context, models);
   if (thinking !== undefined && suffix !== undefined && thinking !== suffix) {
     throw new Error("thinking conflicts with the model's thinking suffix.");
   }
@@ -577,12 +586,25 @@ export function modelSettings(
     ...(defaultThinking === undefined ? {} : { defaultThinking }),
   };
 }
-export async function preparePlacement(
+export async function prepareRun(
   engine: Engine,
   args: Delegate | Control,
   api: ToolExecutionApi,
   context: DurableContext,
-): Promise<ToolExecutionResult | { placement?: Placement }> {
+  group: Readonly<Group> | undefined,
+  inheritedFrom: number | undefined,
+): Promise<ToolExecutionResult | { settings: Settings; placement?: Placement }> {
+  // A committed receipt outranks fresh provider or placement lookups on replay.
+  const prior = group === undefined ? undefined : replay(group, api.taskId, args);
+  if (prior !== undefined) {
+    return prior;
+  }
+  const settings = await modelSettings(args, api, engine.options, context);
+  await engine.options.prepareModels?.(
+    args.model === undefined ? inheritedFrom : undefined,
+    context,
+    api.models,
+  );
   const { hostLocation, moveLocation } = engine.options;
   const { cwd } = args;
   if (
@@ -591,20 +613,14 @@ export async function preparePlacement(
     moveLocation !== undefined ||
     hostLocation === undefined
   ) {
-    return {};
+    return { settings };
   }
-  const group = await api.snapshot(engine.docs.group, api.conversationId, context);
-  const prior = group === undefined ? undefined : replay(group, api.taskId, args);
-  if (prior !== undefined) {
-    return prior;
-  }
-  const settings = modelSettings(args, api, engine.options);
   const target = await hostLocation.prepare(
     { parentConversationId: api.conversationId, cwd },
     context,
   );
   const fresh = !("action" in args);
-  return { placement: { target, fresh, ...(fresh ? {} : { settings }) } };
+  return { settings, placement: { target, fresh, ...(fresh ? {} : { settings }) } };
 }
 export async function configure(
   engine: Engine,
@@ -663,7 +679,8 @@ export async function delegate(
   api: ToolExecutionApi,
   context: DurableContext,
 ): Promise<ToolExecutionResult> {
-  const prepared = await preparePlacement(engine, args, api, context);
+  const saved = await api.snapshot(engine.docs.group, api.conversationId, context);
+  const prepared = await prepareRun(engine, args, api, context, saved, api.conversationId);
   if ("output" in prepared) {
     return prepared;
   }
@@ -674,7 +691,6 @@ export async function delegate(
     if (prior !== undefined) {
       return prior;
     }
-    const settings = modelSettings(args, api, engine.options);
     const at = await forkPoint(engine, tx, api.conversationId, args);
     const anchorId = await tx.createTask(engine.tasks.anchor, null, background(api.conversationId));
     const options = { ownership: { kind: "task", taskId: anchorId } } as const;
@@ -691,7 +707,7 @@ export async function delegate(
       readOnly: args.readOnly ?? false,
       ...baseline(agent, engine),
     };
-    await configure(engine, tx, child.id, member, settings, args.cwd, agent);
+    await configure(engine, tx, child.id, member, prepared.settings, args.cwd, agent);
     const doc = await tx.doc(engine.docs.member, child.id);
     doc.child = member;
     return creation(
@@ -704,7 +720,7 @@ export async function delegate(
         message: false,
         context: at === undefined ? "fresh" : "fork",
         inheritedCwd: api.env?.cwd ?? agent.cwd,
-        ...prepared,
+        ...(prepared.placement === undefined ? {} : { placement: prepared.placement }),
       }),
       args,
     );

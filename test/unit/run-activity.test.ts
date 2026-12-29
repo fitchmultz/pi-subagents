@@ -17,6 +17,7 @@ import {
 } from "../../src/agent/activity.ts";
 import type { RunActivity } from "../../src/agent/contracts.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
+import { elapsedTime, narrowDuration } from "../../src/agent/run-state.ts";
 import { runDirectory, write } from "../../src/agent/storage.ts";
 import { renderInspection } from "../../src/agent/view.ts";
 import { ChildWatchdog } from "../../src/agent/watchdog.ts";
@@ -26,6 +27,16 @@ import { record, text, textAt } from "../support/assertions.ts";
 import { nativeSdkRoot } from "../support/native-sdk.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { ObservedChild } from "../support/observation-child.ts";
+
+nodeTest("run durations retain elapsed seconds and carry overflow into minutes and hours", (t) => {
+  assert.equal(narrowDuration(0, 4, 61), "5m 1s");
+  assert.equal(narrowDuration(0, 59, 62), "1h 2s");
+  assert.equal(narrowDuration(0, 0, Infinity), "0s");
+  const now = 1_798_045_504_999;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  assert.equal(elapsedTime(now - 304_999, "running", undefined), "5m 4s");
+  assert.equal(elapsedTime(now - 62_999, "running", undefined), "1m 2s");
+});
 
 nodeTest("activity ages keep seconds below one hour and show the current phase first", () => {
   assert.equal(formatActivityAge(1, 0), "0s");

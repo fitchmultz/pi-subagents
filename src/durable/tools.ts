@@ -1,6 +1,7 @@
 import { humanLabel } from "./peer-contract.ts";
 import {
   active,
+  activeCheckpoint,
   entryText,
   handle,
   isLatest,
@@ -17,7 +18,7 @@ import {
 import { freezePredecessorUsage, startRun } from "./tasks.ts";
 import {
   mainGroup,
-  preparePlacement,
+  prepareRun,
   configure,
   creation,
   delegate,
@@ -25,7 +26,6 @@ import {
   intercomPanel,
   inspectRun,
   listRuns,
-  modelSettings,
   remember,
   replay,
   reply,
@@ -87,8 +87,7 @@ async function stop(
   tx: Tx,
   group: Group,
   run: Run,
-  taskId: number,
-): Promise<ToolOutcome> {
+): Promise<ClosedSignal | { runId: number; status: "stopping" }> {
   if (!isLatest(group, run)) {
     if (run.successor !== undefined) {
       throw new Error(`Cannot stop a superseded run; use run ${run.successor}`);
@@ -119,23 +118,19 @@ async function stop(
     delete run.checkpoint;
   }
   run.status = "stopping";
-  return remember(group, taskId, "stop", { runId: run.runId, status: run.status });
+  return { runId: run.runId, status: run.status };
 }
 async function decide(
   engine: Engine,
   tx: Tx,
   group: Group,
   run: Run,
-  args: Control,
-  taskId: number,
-): Promise<ToolOutcome> {
-  const fence = run.checkpoint;
-  if (
-    fence === undefined ||
-    args.checkpointId !== fence.checkpointId ||
-    fence.runId !== run.runId ||
-    run.status !== "running"
-  ) {
+  args: { checkpointId?: number | undefined; prompt?: string | undefined },
+): Promise<
+  ClosedSignal | { runId: number; checkpointId: number; status: "approved" | "corrected" }
+> {
+  const fence = activeCheckpoint(group, run);
+  if (fence === undefined || args.checkpointId !== fence.checkpointId) {
     throw new Error("Stale or missing checkpointId; inspect the current run");
   }
   const { checkpointId, runId, key } = fence;
@@ -149,11 +144,11 @@ async function decide(
     return holdClosed(run, "Checkpoint task closed unexpectedly", signal);
   }
   delivered(result);
-  return remember(group, taskId, "continue", {
+  return {
     runId,
     checkpointId,
     status: args.prompt === undefined ? "approved" : "corrected",
-  });
+  };
 }
 function requirePlacement(
   engine: Engine,
@@ -282,7 +277,8 @@ async function resume(
     if (changesSettings(args)) {
       throw new Error("Only settled runs can change settings");
     }
-    return decide(engine, tx, group, run, args, taskId);
+    const decision = await decide(engine, tx, group, run, args);
+    return "closed" in decision ? decision : remember(group, taskId, "continue", decision);
   }
   if (run.checkpoint !== undefined) {
     if (changesSettings(args)) {
@@ -389,7 +385,7 @@ async function restart(
 }
 async function reconcileClosed(
   engine: Engine,
-  api: ToolExecutionApi,
+  api: CheckpointRuntime,
   context: DurableContext,
   closed: ClosedSignal["closed"],
 ): Promise<ToolExecutionResult> {
@@ -419,6 +415,51 @@ async function reconcileClosed(
     throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is no longer active`);
   }
   throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} marked failed`);
+}
+
+export type CheckpointRuntime = Pick<
+  ToolExecutionApi,
+  "commit" | "snapshot" | "conversation" | "now" | "conversationId"
+>;
+export type CheckpointRequest = {
+  runId: number;
+  checkpointId: number;
+} & ({ action: "stop" } | { action: "continue"; prompt?: string });
+
+/** A person's checkpoint action takes the same signal and fence path as agent_runs. */
+export async function controlCheckpoint(
+  engine: Engine,
+  request: CheckpointRequest,
+  api: CheckpointRuntime,
+  context: DurableContext,
+): Promise<void> {
+  const checkFence = (group: Readonly<Group> | undefined) => {
+    const run = group?.runs[request.runId];
+    if (
+      group === undefined ||
+      run === undefined ||
+      activeCheckpoint(group, run)?.checkpointId !== request.checkpointId
+    ) {
+      throw new Error("This checkpoint is no longer active.");
+    }
+    return run;
+  };
+  if (request.action === "continue" && engine.options.prepareModels !== undefined) {
+    const saved = await api.snapshot(engine.docs.group, api.conversationId, context);
+    // Stay fenced while the host fetches the paused child's model. A concurrent
+    // approval, stop, or later checkpoint must invalidate the following commit.
+    await engine.options.prepareModels(checkFence(saved).conversationId, context, undefined);
+  }
+  const outcome = await api.commit(async (tx) => {
+    const group = await mainGroup(tx, engine.docs, api.conversationId);
+    const run = checkFence(group);
+    return request.action === "stop"
+      ? stop(engine, tx, group, run)
+      : decide(engine, tx, group, run, request);
+  }, context);
+  if ("closed" in outcome) {
+    await reconcileClosed(engine, api, context, outcome.closed);
+  }
 }
 
 function controlRunId({ runId, id }: Control): number | undefined {
@@ -464,15 +505,18 @@ async function controls(
     throw new Error('ids is only supported with action: "handled"');
   }
   const runId = controlRunId(args);
+  const saved =
+    args.action === "continue"
+      ? await api.snapshot(engine.docs.group, api.conversationId, context)
+      : undefined;
+  const prior = runId === undefined ? undefined : saved?.runs[runId];
   const prepared =
-    args.action === "continue" ? await preparePlacement(engine, args, api, context) : {};
-  if ("output" in prepared) {
+    args.action === "continue"
+      ? await prepareRun(engine, args, api, context, saved, prior?.conversationId)
+      : undefined;
+  if (prepared !== undefined && "output" in prepared) {
     return prepared;
   }
-  const prior =
-    args.action === "continue" && runId !== undefined
-      ? (await api.snapshot(engine.docs.group, api.conversationId, context))?.runs[runId]
-      : undefined;
   const child = prior === undefined ? undefined : await handle(api, prior.conversationId, context);
   const outcome = await api.commit(async (tx): Promise<ToolOutcome> => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
@@ -490,26 +534,15 @@ async function controls(
     switch (args.action) {
       case "inspect":
         return inspectRun(engine, tx, run, args, api.now());
-      case "stop":
-        return stop(engine, tx, group, run, api.taskId);
+      case "stop": {
+        const stopped = await stop(engine, tx, group, run);
+        return "closed" in stopped ? stopped : remember(group, api.taskId, "stop", stopped);
+      }
       case "continue":
-        if (child?.id !== run.conversationId) {
+        if (prepared === undefined || child?.id !== run.conversationId) {
           throw new Error(`Child conversation ${run.conversationId} is unavailable`);
         }
-        return resume(
-          engine,
-          tx,
-          group,
-          run,
-          api,
-          {
-            ...args,
-            ...prepared,
-            settings:
-              prepared.placement === undefined ? modelSettings(args, api, engine.options) : {},
-          },
-          child,
-        );
+        return resume(engine, tx, group, run, api, { ...args, ...prepared }, child);
     }
   }, context);
   return "closed" in outcome ? reconcileClosed(engine, api, context, outcome.closed) : outcome;

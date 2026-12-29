@@ -8,7 +8,11 @@ import { join, posix, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
-import type { InputNotice, SubagentsDurableOptions } from "../../src/durable/types.ts";
+import type {
+  InputNotice,
+  ModelReference,
+  SubagentsDurableOptions,
+} from "../../src/durable/types.ts";
 import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 
 interface ElementNode {
@@ -45,11 +49,14 @@ const stubModules: Record<string, string> = {
     export const keyed = (shape) => shape;
     export const method = (_input, output) => output;
     export const oneOf = (...values) => schema.oneOf(values);
+    export const SessionId = schema.str();
+    export const Session = (params) => params;
     export function checkValue(shape, value) {
       const result = schema.compile(shape).validate(value);
       return result.ok ? undefined : (result.errors[0]?.message ?? "invalid");
     }
     export const forbidden = (message) => new Error(message);
+    export const reportError = (message, error) => globalThis.__roamTestCapture.reportError(message, error);
     export const isChordError = (error, code) => error?.code === code;
     export const withTicks = (ref, ...ticks) => ticks.every((tick) => ref.granted.has(tick)) ? ref : undefined;
     export const Translations = { name: "translations" };
@@ -77,6 +84,9 @@ const stubModules: Record<string, string> = {
         local(_name, options) {
           return options;
         },
+        remote(name, options) {
+          return { name, ...options };
+        },
         messages(catalogs) {
           return {
             message: (key, ...params) => ({ namespace: name, key, params }),
@@ -96,7 +106,12 @@ const stubModules: Record<string, string> = {
     }
     export const TypedPath = schema.str({ pattern: "^/" });
     export const resolvedPath = (folder, path) => posix.isAbsolute(folder) ? posix.resolve(folder, path) : undefined;
-    export const until = async () => undefined;
+    export const until = async (source, predicate) => {
+      if (globalThis.__roamTestCapture?.rejectWaiting && !predicate(source.value)) {
+        throw new Error("Cannot wait for an unopened harness");
+      }
+      return source.value;
+    };
     export const untilAborted = async () => undefined;
     export const formatNumber = (value) => String(value);
   `,
@@ -117,6 +132,8 @@ const stubModules: Record<string, string> = {
     export function conversationKey(id) {
       return String(id);
     }
+    export const conversationId = Number;
+    export const inputAuthor = (entry) => entry?.data?.author;
     export function inputDraft(sender, content, attachments, entry) {
       return { sender, content, attachments, entry };
     }
@@ -136,7 +153,10 @@ const stubModules: Record<string, string> = {
     export const hook = (task, handlers) => ({ task, handlers });
     export const hookTask = (task, input) => ({ task, input });
     export const section = (key, render, options) => ({ key, render, options });
-    export const configure = async () => undefined;
+    export const configure = async (tx, id, change) => tx.configure?.(id, change);
+    export const admitBySessionAccess = (remote) => remote;
+    export const hold = (...args) => globalThis.__roamTestCapture.hold(...args);
+    export const withChordHost = (_host, context) => context;
     export const LiveDoc = { definition: { kind: "live", initial: () => ({}) } };
     export const AgentDoc = { definition: { kind: "agent", initial: () => ({}) } };
     export const InboxDoc = { definition: { kind: "inbox", initial: () => ({ items: [] }) } };
@@ -156,6 +176,11 @@ const stubModules: Record<string, string> = {
     export const managedPart = (off) => off.includes("manage") ? { kindTools: "withheld" } : {};
     export const againWhen = () => () => () => undefined;
   `,
+  "@earendil-works/pi-roam/v1/providers": `
+    export const ModelProvider = { name: "pi.providers.model-provider" };
+    export const SessionModels = { name: "pi.providers.session-models" };
+  `,
+  "@earendil-works/pi-roam/v1/worker/providers": `export {};`,
   "@earendil-works/elanor-markdown/core": `
     export const githubTags = [];
   `,
@@ -166,10 +191,25 @@ const stubModules: Record<string, string> = {
     }
   `,
   "@earendil-works/elanor-react": `
-    export const FileCard = () => null;
+    const element = (type) => (props) => ({ type, props });
+    export const FileCard = Object.assign(element("FileCard"), {
+      Root: element("FileCard.Root"),
+      Title: element("FileCard.Title"),
+      Icon: element("FileCard.Icon"),
+      Description: element("FileCard.Description"),
+      Actions: element("FileCard.Actions"),
+    });
+    export const Button = element("button");
+    export const TextArea = element("textarea");
     export const Heading = () => null;
-    export const IconButton = () => null;
-    export const Tooltip = () => null;
+    export const IconButton = element("IconButton");
+    export const Tooltip = {
+      Root: element("Tooltip.Root"),
+      Trigger: element("Tooltip.Trigger"),
+      Portal: element("Tooltip.Portal"),
+      Positioner: element("Tooltip.Positioner"),
+      Popup: element("Tooltip.Popup"),
+    };
     export const Message = {
       Text(props) {
         return { type: "Message.Text", props };
@@ -178,17 +218,32 @@ const stubModules: Record<string, string> = {
   `,
   "@earendil-works/pi-roam/v1/web": `
     export const CheckRow = () => null;
+    export const ChevronRightIcon = (props) => ({ type: "svg", props });
+    export const ErrorLine = (props) => ({ type: "ErrorLine", props });
     export const OpenInFullIcon = () => null;
     export const SmartToyIcon = () => null;
     export const useLinkHref = () => (path) => path;
     export const useMessages = () => ({ t: (key) => key });
-    export const useRegistry = () => ({});
+    export const useRegistry = () => [];
+    export const useHeld = (...args) => globalThis.__roamTestCapture.useHeld(...args);
+    export const useAction = () => ({
+      pending: globalThis.__roamTestCapture.actionPending(),
+      error: undefined,
+      async run(fn) {
+        try {
+          const value = await fn({});
+          return { kind: "done", value };
+        } catch (error) {
+          return { kind: "failed", error };
+        }
+      },
+    });
   `,
   "@earendil-works/pi-roam/v1/web/harness": `
     export const switchesPage = (self, kind, page) => self.capturePage(kind, page);
   `,
   "@earendil-works/pi-roam/v1/web/providers": `
-    export const useSessionModels = () => ({ kind: "ready", rows: [] });
+    export const useSessionModels = () => ({ kind: "ready", rows: globalThis.__roamTestCapture.modelRows() });
   `,
   "@earendil-works/pi-roam/v1/web/sessions": `
     export const useFailureWords = () => undefined;
@@ -204,6 +259,9 @@ const stubModules: Record<string, string> = {
   `,
   react: `
     export const useCallback = (fn) => fn;
+    export const useId = () => "steer-id";
+    export const useRef = (value) => ({ current: value });
+    export const useState = (value) => globalThis.__roamTestCapture.useState(value);
   `,
   "react/jsx-runtime": `
     export function jsx(type, props, key) {
@@ -284,8 +342,8 @@ nodeTest(
             shortCircuit: true,
             format: "module",
             source: `
-              import { createSubagentsDurableExtensionWithPrimitives as create } from ${JSON.stringify(new URL("../../src/durable/core.ts", import.meta.url).href)};
-              export function createSubagentsDurableExtensionWithPrimitives(p, schema, options) {
+              import { createSubagentsDurableRuntime as create } from ${JSON.stringify(new URL("../../src/durable/core.ts", import.meta.url).href)};
+              export function createSubagentsDurableRuntime(p, schema, options) {
                 globalThis.__roamTestCapture?.options(options);
                 return create(p, schema, options);
               }
@@ -304,14 +362,44 @@ nodeTest(
     });
     const prevCapture: unknown = Reflect.get(globalThis, "__roamTestCapture");
     let switchDeclaration: unknown;
-    Reflect.set(globalThis, "__roamTestCapture", {
+    let holdModelCatalog: (...args: unknown[]) => unknown = () =>
+      assert.fail("Unexpected model catalog hold");
+    let heldCheckpoint: unknown = { kind: "loading" };
+    const hookStates: unknown[] = [];
+    let hookIndex = 0;
+    let actionIndex = 0;
+    let reviewPending = false;
+    let modelRows: () => readonly unknown[] = () => [];
+    const restoreErrors: string[] = [];
+    const capture = {
       options: (options: SubagentsDurableOptions) => {
         capturedOptions = options;
       },
       toolSwitches: (...args: unknown[]) => {
         switchDeclaration = args;
       },
-    });
+      hold: (...args: unknown[]) => holdModelCatalog(...args),
+      useHeld: () => heldCheckpoint,
+      actionPending: () => actionIndex++ === 0 && reviewPending,
+      modelRows: () => modelRows(),
+      useState(initial: unknown) {
+        const index = hookIndex++;
+        if (index >= hookStates.length) {
+          hookStates[index] = initial;
+        }
+        return [
+          hookStates[index],
+          (value: unknown) => {
+            hookStates[index] = value;
+          },
+        ];
+      },
+      rejectWaiting: false,
+      reportError(message: string, error: unknown) {
+        restoreErrors.push(`${message}: ${String(error)}`);
+      },
+    };
+    Reflect.set(globalThis, "__roamTestCapture", capture);
     t.after(() => {
       hooks.deregister();
       if (prevCapture === undefined) {
@@ -329,9 +417,16 @@ nodeTest(
     const facet = workerMod.default;
     assert.ok(typeof facet === "function");
     let part: unknown;
+    let providersPart: unknown;
+    let checkpointService: unknown;
     let registration: unknown;
     let management: unknown;
-    const workerState: { harness?: unknown; settings?: unknown; adapters?: unknown } = {};
+    const workerState: {
+      harness?: unknown;
+      settings?: unknown;
+      adapters?: unknown;
+      chatModels?: unknown;
+    } = {};
     Reflect.apply(facet, undefined, [
       {
         registry(registry: { name: string }) {
@@ -346,6 +441,9 @@ nodeTest(
                     if (definition.name === "session-settings") {
                       return { value: workerState.settings };
                     }
+                    if (definition.name === "pi.providers.chat-models") {
+                      return { value: workerState.chatModels };
+                    }
                     return {
                       value: definition.key === "host-adapters" ? workerState.adapters : undefined,
                     };
@@ -355,8 +453,17 @@ nodeTest(
             },
           };
         },
-        capturePart(_kind: unknown, apply: unknown) {
-          part = apply;
+        capturePart(kind: { name: string }, apply: unknown) {
+          if (kind.name === "pi.providers.model-provider") {
+            providersPart = apply;
+          } else {
+            part = apply;
+          }
+        },
+        serve(contract: { name?: unknown }, setup: unknown) {
+          if (contract.name === "checkpoint-actions") {
+            checkpointService = setup;
+          }
         },
         captureManagement(_kind: unknown, options: unknown) {
           management = options;
@@ -421,6 +528,274 @@ nodeTest(
     assert.deepEqual(await prepare("~/../Shared"), { machine: "remote", folder: "/Users/Shared" });
     home = "~";
     await assert.rejects(prepare("~/work"), /working machine did not resolve its home folder/u);
+
+    await t.test(
+      "the Roam provider adapter resolves model choices and restores a restarted worker",
+      async () => {
+        const { resolveModel, prepareModels } = capturedOptions ?? {};
+        assert.ok(resolveModel && prepareModels);
+        const captureProviders = providersPart;
+        assert.ok(typeof captureProviders === "function" && typeof part === "function");
+        const google = "01a2c343-26c5-7510-9e5b-954d010a969f";
+        const rotate = "01a2c343-26c5-7510-9e5b-954d010a9700";
+        const denied = "01a2c343-26c5-7510-9e5b-954d010a9701";
+        const rows = [
+          { provider: google, name: "Google Gemini", fileKey: "google-team" },
+          { provider: rotate, name: "ChatGPT Rotate" },
+        ];
+        const granted = new Set(["use"]);
+        const state = { value: { kind: "live" } };
+        const models = {
+          watch: () => ({
+            value: {
+              rows: [
+                { model: "main", reasoning: false },
+                { model: "second", reasoning: true },
+                { model: "literal:high", reasoning: false },
+              ],
+            },
+            stop() {},
+          }),
+        };
+        const held = [
+          {
+            thing: google,
+            kind: "pi.providers.google",
+            granted,
+            ref: {
+              state,
+              granted,
+              models,
+              info: {
+                value: {
+                  status: "signedIn",
+                  providerName: "Google",
+                  providerType: "google",
+                },
+              },
+            },
+          },
+          {
+            thing: rotate,
+            kind: "fitchmultz.chatgpt-rotate",
+            granted,
+            ref: {
+              state,
+              granted,
+              models,
+              info: {
+                value: {
+                  status: "signedIn",
+                  providerName: "ChatGPT Rotate",
+                  providerType: "openai-compatible",
+                },
+              },
+            },
+          },
+          {
+            thing: denied,
+            kind: "pi.providers.anthropic",
+            granted: new Set<string>(),
+            ref: {
+              state,
+              granted: new Set<string>(),
+              models,
+              info: {
+                value: {
+                  status: "signedIn",
+                  providerName: "Anthropic",
+                  providerType: "anthropic",
+                },
+              },
+            },
+          },
+        ];
+        Reflect.apply(captureProviders, undefined, [held]);
+        let released = 0;
+        holdModelCatalog = (definition, params) => {
+          assert.deepEqual(definition, { name: "pi.providers.session-models" });
+          assert.deepEqual(params, { workspace: "workspace", agents: "own" });
+          return {
+            complete: { value: true },
+            listed: { watch: () => ({ value: { rows }, stop() {} }) },
+            release() {
+              released++;
+            },
+          };
+        };
+        const agents = new Map<number, ModelReference>([
+          [1, { provider: google, modelId: "main" }],
+          [2, { provider: google, modelId: "second" }],
+          [3, { provider: "google", modelId: "second" }],
+        ]);
+        const token = { reasoning: true };
+        let loaded = new Map<string, typeof token>([[`${google}/main`, token]]);
+        const catalog = { getModel: (id: string, model: string) => loaded.get(`${id}/${model}`) };
+        const fetches: string[] = [];
+        let refused = false;
+        const chatModels = {
+          model(id: string, model: string) {
+            const key = `${id}/${model}`;
+            fetches.push(key);
+            if (refused) {
+              throw new Error("Transient provider outage");
+            }
+            loaded.set(key, token);
+          },
+        };
+        workerState.chatModels = chatModels;
+        const durable = {
+          root: () => ({
+            agent: () => {
+              assert.ok(isRecord(registration) && isUnknownArray(registration.value));
+              return { extensions: registration.value };
+            },
+          }),
+          snapshot: (doc: { definition: { kind: string } }, id: number) => {
+            if (doc.definition.kind === "agent") {
+              return { model: agents.get(id) };
+            }
+            assert.equal(id, 1);
+            return {
+              children: { 2: { latestRunId: 12 }, 3: { latestRunId: 13 } },
+              runs: {
+                12: { runId: 12, conversationId: 2, status: "running" },
+                13: {
+                  runId: 13,
+                  conversationId: 3,
+                  status: "running",
+                  checkpoint: { runId: 13, checkpointId: 42 },
+                },
+              },
+            };
+          },
+          commit(change: (tx: unknown) => Promise<unknown>) {
+            return change({
+              scanConversations: () => ({
+                items: [{ id: 1 }, { id: 2, owner: 1 }, { id: 3, owner: 1 }],
+              }),
+              doc: (_doc: unknown, id: number) => ({ model: agents.get(id) }),
+              configure: (id: number, next: { model: ModelReference }) =>
+                agents.set(id, next.model),
+            });
+          },
+        };
+        const open = () => ({
+          closing: false,
+          durable,
+          models: catalog,
+          objects: { here: { info: { value: { workspace: "workspace" } } } },
+        });
+        workerState.harness = open();
+        const resolveChoice = (provider: string, modelId: string) =>
+          resolveModel({ provider, modelId }, context, catalog);
+        assert.deepEqual(await resolveChoice("google", "second:high"), {
+          model: { provider: google, modelId: "second" },
+          suffix: "high",
+          target: token,
+        });
+        for (const spelling of [google, "gOoGlE gEmInI", "google-team"]) {
+          assert.deepEqual((await resolveChoice(spelling, "second")).model, {
+            provider: google,
+            modelId: "second",
+          });
+        }
+        assert.deepEqual((await resolveChoice("chatgpt-rotate", "literal:high")).model, {
+          provider: rotate,
+          modelId: "literal:high",
+        });
+        assert.deepEqual(fetches, [`${google}/second`, `${rotate}/literal:high`]);
+        await assert.rejects(resolveChoice("anthropic", "second"), /not granted Use/u);
+        await assert.rejects(resolveChoice("missing", "second"), /Unknown model provider/u);
+        await assert.rejects(resolveChoice(google, "missing"), /is not offered/u);
+
+        // Official workers expose the catalog to the tool, not on OpenHarness.
+        workerState.chatModels = undefined;
+        const { models: _models, ...official } = open();
+        workerState.harness = official;
+        assert.deepEqual((await resolveChoice("google", "main")).model, {
+          provider: google,
+          modelId: "main",
+        });
+        await assert.rejects(
+          resolveChoice("chatgpt-rotate", "main"),
+          /cannot load chat models on demand/u,
+        );
+        assert.equal(released, 10);
+
+        loaded = new Map([[`${google}/main`, token]]);
+        workerState.harness = open();
+        refused = true;
+        workerState.chatModels = chatModels;
+        const offered: unknown = Reflect.apply(part, undefined, [[]]);
+        assert.ok(isRecord(offered) && typeof offered.ready === "function");
+        await Reflect.apply(offered.ready, undefined, [context]);
+        assert.equal(catalog.getModel(google, "second"), undefined);
+        assert.equal(restoreErrors.length, 1);
+        assert.ok(restoreErrors.every((message) => message.includes("Transient provider outage")));
+        refused = false;
+        await prepareModels(2, context, catalog);
+        assert.deepEqual(catalog.getModel(google, "second"), token);
+        assert.deepEqual(agents.get(3), { provider: "google", modelId: "second" });
+        await prepareModels(3, context, undefined);
+        assert.deepEqual(agents.get(3), { provider: google, modelId: "second" });
+        assert.deepEqual(fetches.slice(2), [`${google}/second`, `${google}/second`]);
+      },
+    );
+
+    await t.test(
+      "checkpoint Stop refuses a closed worker and ignores model readiness in an open worker",
+      async () => {
+        assert.ok(typeof checkpointService === "function");
+        const sessionState: { harness?: unknown } = {};
+        const service: unknown = Reflect.apply(checkpointService, undefined, [
+          { conversation: "1" },
+          undefined,
+          {},
+          {
+            registry: () => ({
+              get value() {
+                return sessionState.harness;
+              },
+            }),
+            retryOn() {},
+            follow() {},
+          },
+        ]);
+        assert.ok(
+          isRecord(service) &&
+            typeof service.review === "function" &&
+            typeof service.stopRun === "function",
+        );
+        capture.rejectWaiting = true;
+        for (const action of [service.review, service.stopRun]) {
+          const result: unknown = Reflect.apply(action, undefined, [
+            { runId: 17, checkpointId: 42 },
+            context,
+          ]);
+          assert.ok(result instanceof Promise);
+          await assert.rejects(result, /session is closed or not ready/u);
+        }
+        sessionState.harness = {
+          closing: false,
+          ready: () => assert.fail("Stop waited for model readiness"),
+          durable: {
+            commit: () => {
+              throw new Error("Reached the fenced stop transaction");
+            },
+            snapshot: () => assert.fail("Stop looked up a model"),
+            conversation: () => undefined,
+          },
+        };
+        const stop: unknown = Reflect.apply(service.stopRun, undefined, [
+          { runId: 17, checkpointId: 42 },
+          context,
+        ]);
+        assert.ok(stop instanceof Promise);
+        await assert.rejects(stop, /Reached the fenced stop transaction/u);
+        capture.rejectWaiting = false;
+      },
+    );
 
     await t.test(
       "nearest switches filter only the selected tools and leave lifecycle installed",
@@ -654,6 +1029,7 @@ nodeTest(
     assert.ok(draftWithUsage.entry !== undefined);
     assert.equal(draftWithUsage.entry.kind, "fitchmultz.subagents.report");
     assert.deepEqual(draftWithUsage.entry.data, {
+      label: "Researcher",
       body: "**Done**",
       outcome: "answered",
       usage: "$1.25, 150.0K tokens",
@@ -670,14 +1046,57 @@ nodeTest(
       { entry: { data: draftWithUsage.entry.data } },
     ]);
     const elements = collectElements(rendered);
-    const usageDiv = elements.find((el) => el.type === "div" && el.props.className === "usage");
-    assert.ok(usageDiv !== undefined, "expected ReportEntryView to render usage div");
-    assert.equal(usageDiv.props.children, "$1.25, 150.0K tokens");
+    const usage = elements.find((el) => el.type === "span" && el.props.className === "usage");
+    assert.ok(usage !== undefined, "expected the report header to include its usage");
+    assert.equal(usage.props.children, "$1.25 · 150.0K");
+    assert.equal(usage.props.title, "$1.25, 150.0K tokens");
+    assert.ok(elements.some((el) => el.type === "strong" && el.props.children === "Researcher"));
+    assert.ok(elements.some((el) => el.props.children === "done"));
+    const preview = elements.find((el) => el.type === "Message.Text");
+    assert.equal(preview?.props.showMoreLabel, "showMore");
+    assert.equal(preview.props.showLessLabel, "showLess");
     assert.deepEqual(
       elements.filter((el) => el.type === "code").map((el) => el.props.children),
       ["vendor/child", "/work", "parser.ts"],
     );
-    assert.equal(elements.find((el) => el.type === "summary")?.props.children, "runDetails");
+    const assertDisclosure = (card: ElementNode[], label: string) => {
+      const summary = card.find((el) => el.type === "summary");
+      assert.ok(isUnknownArray(summary?.props.children));
+      assert.ok(summary.props.children.includes(label));
+      assert.ok(collectElements(summary.props.children).some((el) => el.type === "svg"));
+    };
+    assertDisclosure(elements, "runDetails");
+    await t.test("report cards reuse the shared provider model index", () => {
+      let indexed = 0;
+      const models = [
+        {
+          model: "child",
+          get name() {
+            indexed++;
+            return "Display name";
+          },
+        },
+      ];
+      modelRows = () => [{ provider: "vendor", models }];
+      try {
+        for (let index = 0; index < 2; index++) {
+          const card = collectElements(
+            Reflect.apply(ReportEntryView, undefined, [
+              { entry: { data: draftWithUsage.entry?.data } },
+            ]),
+          );
+          assert.ok(
+            card.some(
+              (element) =>
+                element.props.title === "vendor/child" && element.props.children === "Display name",
+            ),
+          );
+        }
+        assert.equal(indexed, 1);
+      } finally {
+        modelRows = () => [];
+      }
+    });
 
     const reportWithoutUsage: InputNotice = {
       kind: "report",
@@ -689,15 +1108,83 @@ nodeTest(
     };
     const draftWithoutUsage = inputDraft(reportWithoutUsage);
     assert.ok(draftWithoutUsage.entry !== undefined);
-    assert.deepEqual(draftWithoutUsage.entry.data, { body: "Plain", outcome: "answered" });
+    assert.deepEqual(draftWithoutUsage.entry.data, {
+      label: "Researcher",
+      body: "Plain",
+      outcome: "answered",
+    });
     const renderedWithout: unknown = Reflect.apply(ReportEntryView, undefined, [
       { entry: { data: draftWithoutUsage.entry.data } },
     ]);
-    const usageDivWithout = collectElements(renderedWithout).find(
-      (el) => el.type === "div" && el.props.className === "usage",
-    );
-    assert.equal(usageDivWithout, undefined);
+    assert.ok(!collectElements(renderedWithout).some((el) => el.props.className === "usage"));
     assert.ok(!collectElements(renderedWithout).some((el) => el.type === "details"));
+    const failure = "Provider rejected this request: account not signed in.";
+    const failedReport = collectElements(
+      Reflect.apply(ReportEntryView, undefined, [
+        {
+          entry: {
+            data: {
+              outcome: "failed",
+              body: "",
+              failure: { reason: "provider_error", detail: failure },
+            },
+          },
+          committed: {
+            data: { author: { kind: "subagent", conversation: "123", name: "Legacy name" } },
+          },
+        },
+      ]),
+    );
+    assert.ok(
+      failedReport.some((el) => el.type === "strong" && el.props.children === "Legacy name"),
+    );
+    assert.ok(
+      failedReport.some(
+        (el) => el.props.className === "failureNotice" && el.props.children === failure,
+      ),
+    );
+    assert.ok(failedReport.some((el) => el.props.children === "failedBadge"));
+
+    await t.test("delegation renders the same row throughout its lifecycle", () => {
+      const delegateCard = cardMod.delegateCard;
+      assert.ok(isRecord(delegateCard) && typeof delegateCard.item === "function");
+      assert.equal(delegateCard.itemAllStatuses, true);
+      for (const [status, badge] of [
+        ["pending", "pending"],
+        ["running", "running"],
+        ["error", "failedBadge"],
+        ["done", "delegated"],
+        ["cancelled", "cancelled"],
+      ] as const) {
+        const card = collectElements(
+          Reflect.apply(delegateCard.item, undefined, [
+            {
+              call: {
+                name: "fitchmultz__subagents__tools__delegate",
+                status,
+                args: { kind: "object", value: { name: "Researcher" } },
+                ...(status === "error" ? { error: failure } : {}),
+              },
+            },
+          ]),
+        );
+        assert.ok(
+          card.some(
+            (el) =>
+              el.props["data-subagent-card"] === "Researcher" &&
+              el.props["data-delegation-status"] === status,
+          ),
+        );
+        assert.ok(card.some((el) => el.props.children === badge));
+        if (status === "error") {
+          assert.ok(
+            card.some(
+              (el) => el.props.className === "failureNotice" && el.props.children === failure,
+            ),
+          );
+        }
+      }
+    });
 
     const runsCard = cardMod.runsCard;
     assert.ok(
@@ -747,10 +1234,23 @@ nodeTest(
     }
 
     const CheckpointEntryView = cardMod.CheckpointEntryView;
-    assert.equal(typeof CheckpointEntryView, "function");
-    assert.ok(typeof CheckpointEntryView === "function");
-    const check = (data: unknown) =>
-      collectElements(Reflect.apply(CheckpointEntryView, undefined, [{ entry: { data } }]));
+    if (typeof CheckpointEntryView !== "function") {
+      throw new Error("Expected CheckpointEntryView function export");
+    }
+    const check = (data: unknown, committed?: object) => {
+      hookIndex = 0;
+      actionIndex = 0;
+      return collectElements(
+        Reflect.apply(CheckpointEntryView, undefined, [
+          {
+            entry: { data },
+            committed,
+            session: "session",
+            conversation: "1",
+          },
+        ]),
+      );
+    };
     assert.ok(
       !check({ label: "Researcher", reason: "Review the fallback" }).some(
         (el) => el.type === "details",
@@ -777,7 +1277,7 @@ nodeTest(
       overseerNotes: ["Check blank lines"],
     });
     const checkpoint = check(draft.entry?.data);
-    assert.equal(checkpoint.find((el) => el.type === "summary")?.props.children, "reviewDetails");
+    assertDisclosure(checkpoint, "reviewDetails");
     assert.deepEqual(
       checkpoint.filter((el) => el.type === "dd").map((el) => el.props.children),
       ["vendor/reviewer", "vendor/child", 17, 42, 3, "Provider timeout"],
@@ -789,9 +1289,13 @@ nodeTest(
         .map((el) => el.props.children),
       ["reviewer", "childModel"],
     );
-    const heading = (card: ElementNode[]) =>
-      card.find((el) => el.props.className === "pause")?.props.children;
-    assert.equal(heading(checkpoint), "paused · vendor/reviewer");
+    assert.ok(checkpoint.some((el) => el.props.children === "overseer"));
+    assert.ok(checkpoint.some((el) => el.type === "strong" && el.props.children === "Researcher"));
+    assert.ok(
+      checkpoint.some(
+        (el) => el.props.className === "copy" && el.props.children === "Review the fallback",
+      ),
+    );
     assert.ok(checkpoint.some((el) => el.props.children === "Drops empty input"));
     assert.ok(checkpoint.some((el) => el.props.children === "Skips fallback validation"));
     const findingKeys = checkpoint
@@ -811,10 +1315,66 @@ nodeTest(
       childModel: "vendor/child",
       toolErrorTurns: 3,
     });
-    assert.equal(heading(toolErrors), "paused");
+    assert.ok(toolErrors.some((el) => el.props.children === "overseer"));
     assert.deepEqual(
       toolErrors.filter((el) => el.type === "dt").map((el) => el.props.children),
       ["childModel", "toolErrorTurns"],
     );
+
+    const decisions: { action: string; args: unknown }[] = [];
+    const apply = (action: string) => (args: unknown) => {
+      decisions.push({ action, args });
+      return null;
+    };
+    const active = (ids: { runId: number; checkpointId: number }[], can: object) => ({
+      kind: "ready",
+      held: { data: { active: ids }, can },
+    });
+    const ids = { runId: 17, checkpointId: 42 };
+    const can = { send: { review: apply("review") }, stop: { stopRun: apply("stop") } };
+    const draftData = draft.entry?.data;
+    for (const [fences, granted] of [
+      [[{ runId: 17, checkpointId: 43 }], can],
+      [[ids], {}],
+    ] as const) {
+      heldCheckpoint = active([...fences], granted);
+      assert.ok(!check(draftData, {}).some((el) => el.type === "button"));
+    }
+    heldCheckpoint = active([ids], can);
+    const click = (label: string) => {
+      const button = check(draftData, {}).find(
+        (el) => el.type === "button" && el.props.children === label,
+      );
+      assert.ok(typeof button?.props.onClick === "function");
+      Reflect.apply(button.props.onClick, undefined, []);
+    };
+    click("approveCheckpoint");
+    hookStates.length = 0;
+    reviewPending = true;
+    const waiting = check(draftData, {});
+    assert.equal(
+      waiting.find((el) => el.props.children === "approveCheckpoint")?.props.pending,
+      true,
+    );
+    assert.equal(
+      waiting.find((el) => el.props.children === "stopCheckpoint")?.props.pending,
+      false,
+    );
+    click("stopCheckpoint");
+    hookStates.length = 0;
+    reviewPending = false;
+    click("steerCheckpoint");
+    const form = check(draftData, {});
+    const editor = form.find((el) => el.type === "textarea");
+    assert.ok(typeof editor?.props.onValueChange === "function");
+    Reflect.apply(editor.props.onValueChange, undefined, [" Test the fallback first. "]);
+    const steerSubmit = check(draftData, {}).find((el) => el.type === "form");
+    assert.ok(typeof steerSubmit?.props.onSubmit === "function");
+    Reflect.apply(steerSubmit.props.onSubmit, undefined, [{ preventDefault() {} }]);
+    assert.deepEqual(decisions, [
+      { action: "review", args: ids },
+      { action: "stop", args: ids },
+      { action: "review", args: { ...ids, prompt: "Test the fallback first." } },
+    ]);
   },
 );

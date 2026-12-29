@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
+import * as builders from "@earendil-works/pi-schema";
 import { compile, type Schema } from "@earendil-works/pi-schema";
+import { createSubagentsDurableRuntime } from "../../src/durable/core.ts";
 import {
-  createSubagentsDurableExtension,
   loadSubagentsDurableExtension,
   negotiateSubagentsComposition,
   SUBAGENTS_PEER_PROTOCOL,
@@ -315,7 +316,19 @@ function memory(
     hook: (task: TaskToken, handlers: object) => ({ task: task.definition.name, handlers }),
     hookTask: (task: TaskToken, input: Json) => ({ task, input }),
   };
-  const extension = createSubagentsDurableExtension(primitives, options);
+  const { extension, checkpoint } = createSubagentsDurableRuntime(
+    primitives,
+    {
+      ...builders,
+      checkValue(shape, value) {
+        const result = compile(shape).validate(value);
+        return result.ok
+          ? undefined
+          : result.errors.map((error) => `${error.path}: ${error.message}`).join("; ");
+      },
+    },
+    options,
+  );
   function doc(token: typeof live, id: number): FakeLiveState;
   function doc(token: typeof inboxToken, id: number): FakeInboxState;
   function doc(token: Doc<Record<string, unknown>>, id: number): Record<string, unknown>;
@@ -975,6 +988,7 @@ function memory(
     forks,
     config,
     extension,
+    checkpoint,
     hook,
     spawn,
     hostAdmit,
@@ -1472,6 +1486,89 @@ nodeTest("delegation and continuation select effort for the actual target model"
   assert.equal(h.config.get(numberValue(fallback.conversationId))?.thinkingLevel, "high");
 });
 
+nodeTest(
+  "host model admission finishes before delegate and continue configure the child",
+  async () => {
+    const loaded = new Set<string>();
+    const attempts: string[] = [];
+    const inherited: Array<number | undefined> = [];
+    const provider = "01a2c343-26c5-7510-9e5b-954d010a969f";
+    let blocked = false;
+    const h = memory(
+      {
+        async resolveModel(requested) {
+          attempts.push(`${requested.provider}/${requested.modelId}`);
+          await Promise.resolve();
+          if (blocked) {
+            throw new Error("Provider does not grant Use");
+          }
+          const modelId = requested.modelId === "first:low" ? "first" : requested.modelId;
+          const model = { provider, modelId };
+          loaded.add(modelId);
+          return {
+            model,
+            ...(requested.modelId === "first:low" ? { suffix: "low" } : {}),
+            target: { reasoning: true },
+          };
+        },
+        prepareModels(id) {
+          inherited.push(id);
+          return Promise.resolve();
+        },
+      },
+      {
+        models: {
+          getModel: (owner, id) =>
+            owner === provider && loaded.has(id) ? { reasoning: true } : undefined,
+        },
+      },
+    );
+    const input = { task: "Review", model: "google/first:low" };
+    const first = await h.call("delegate", input, 1);
+    const child = numberValue(first.conversationId);
+    assert.deepEqual(h.config.get(child)?.model, { provider, modelId: "first" });
+    assert.equal(h.config.get(child)?.thinkingLevel, "low");
+    assert.deepEqual([...loaded], ["first"]);
+
+    blocked = true;
+    const replay = await h.call("delegate", input, 1);
+    assert.equal(replay.runId, first.runId);
+    assert.deepEqual(attempts, ["google/first:low"]);
+    await assert.rejects(
+      h.call("delegate", { task: "Refused", model: "google/not-offered" }),
+      /does not grant Use/u,
+    );
+    assert.deepEqual(
+      [...h.config.keys()].filter((id) => id !== 1),
+      [child],
+    );
+
+    const reporter = numberValue(first.reporterId);
+    await h.step(reporter);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "Done");
+    await h.step(reporter);
+    await assert.rejects(
+      h.runs("continue", numberValue(first.runId), { prompt: "Try again", model: "google/second" }),
+      /does not grant Use/u,
+    );
+    assert.deepEqual(h.config.get(child)?.model, { provider, modelId: "first" });
+
+    blocked = false;
+    const second = await h.runs("continue", numberValue(first.runId), {
+      prompt: "Try again",
+      model: `${provider}/second`,
+    });
+    assert.deepEqual(h.config.get(child)?.model, { provider, modelId: "second" });
+    assert.deepEqual([...loaded], ["first", "second"]);
+    const nextReporter = numberValue(second.reporterId);
+    await h.step(nextReporter);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "Done again");
+    await h.step(nextReporter);
+    await h.runs("continue", numberValue(second.runId), { prompt: "Keep the model" });
+    assert.deepEqual(inherited, [undefined, undefined, child]);
+  },
+);
+
 nodeTest("active and settled run snapshots use the harness clock and owned entries", async () => {
   const h = memory(
     {},
@@ -1907,6 +2004,67 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   const third = await park();
   await h.step(numberValue(third.checkpointId), true);
   assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
+});
+
+nodeTest("inline checkpoint review waits for the child model and cannot race a stop", async () => {
+  const loading = Promise.withResolvers<undefined>();
+  const loaded = Promise.withResolvers<undefined>();
+  let recovery: "refuse" | "ready" | "loading" = "refuse";
+  const hydrated: number[] = [];
+  const h = memory({
+    review: () => ({ prompt: "Review the draft" }),
+    async prepareModels(id): Promise<void> {
+      if (id === undefined || id === 1) {
+        return;
+      }
+      assert.equal(h.inCommit(), false);
+      hydrated.push(id);
+      if (recovery === "refuse") {
+        throw new Error("Provider is still unavailable");
+      }
+      if (recovery === "loading") {
+        loading.resolve(undefined);
+        await loaded.promise;
+      }
+    },
+  });
+  const run = await h.call("delegate", { task: "Review" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const api = h.api(0, 1);
+  const control = (request: Parameters<typeof h.checkpoint>[0]) =>
+    Promise.resolve(invoke(h.checkpoint, request, api, {}));
+  async function pause() {
+    const checkpoint = await invokeYieldTask(h, child, "Draft");
+    assert.ok(checkpoint);
+    assert.equal((await h.step(checkpoint.id)).status, "sleeping");
+    return { runId: 1, checkpointId: checkpoint.id };
+  }
+  const approve = await pause();
+  await assert.rejects(
+    control({ ...approve, action: "continue" }),
+    /Provider is still unavailable/u,
+  );
+  assert.equal(record((await h.runs("inspect", 1)).checkpoint).checkpointId, approve.checkpointId);
+  recovery = "ready";
+  await control({ ...approve, action: "continue" });
+  assert.deepEqual(record((await h.step(approve.checkpointId)).outcome).result, {});
+
+  const steer = await pause();
+  await control({ ...steer, action: "continue", prompt: "Check the fallback" });
+  assert.deepEqual(record((await h.step(steer.checkpointId)).outcome).result, {
+    continue: "Check the fallback",
+  });
+
+  const stop = await pause();
+  recovery = "loading";
+  const approving = control({ ...stop, action: "continue" });
+  await loading.promise;
+  await control({ ...stop, action: "stop" });
+  assert.deepEqual(hydrated, [child, child, child, child]);
+  loaded.resolve(undefined);
+  await assert.rejects(approving, /checkpoint is no longer active/u);
+  assert.equal((await h.runs("inspect", 1)).status, "stopping");
 });
 
 nodeTest("pending guidance queues while yield review is in progress", async () => {

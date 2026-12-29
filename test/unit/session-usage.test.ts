@@ -23,11 +23,21 @@ import {
 } from "../../src/agent/session-usage.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { UsageIndex } from "../../src/agent/usage.ts";
+import { formatCompactTokens, formatCompactUsd } from "../../src/durable/usage-format.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { numberValue, record, records } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { observeReads } from "../support/runtime-fs.ts";
+
+nodeTest("compact usage promotes a unit at its rounding boundary", () => {
+  assert.equal(formatCompactTokens(999_949, "token"), "999.9K tokens");
+  assert.equal(formatCompactTokens(999_950, "token"), "1.0M tokens");
+  assert.equal(formatCompactTokens(999_949_999, "token"), "999.9M tokens");
+  assert.equal(formatCompactTokens(999_950_000, "token"), "1.0B tokens");
+  assert.equal(formatCompactUsd(0.00994), "$0.0099");
+  assert.equal(formatCompactUsd(0.00996), "$0.01");
+});
 
 function makeCost(overrides?: Partial<Usage["cost"]>): Usage["cost"] {
   const input = overrides?.input ?? 0.01;

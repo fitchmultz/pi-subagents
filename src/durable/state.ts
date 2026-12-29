@@ -14,6 +14,8 @@ import type {
   Invocation,
   Json,
   LiveRun,
+  ModelReference,
+  ResolvedModel,
   RunLineage,
   SubagentsDurablePrimitives,
   ThinkingLevel,
@@ -51,20 +53,18 @@ export type Placement = {
   readonly settings?: Omit<Settings, "model"> & { model?: Settings["model"] | string };
 };
 
-export function modelRef(
-  model: string,
-  catalog: ToolExecutionApi["models"],
-): {
-  model: NonNullable<AgentChange["model"]>;
-  suffix: ThinkingLevel | undefined;
-  target: { readonly reasoning: boolean } | undefined;
-} {
+export function parseModelReference(model: string): ModelReference {
   const split = model.indexOf("/");
   if (split <= 0 || split === model.length - 1) {
     throw new Error("Expected model provider/modelId");
   }
-  const provider = model.slice(0, split);
-  const modelId = model.slice(split + 1);
+  return { provider: model.slice(0, split), modelId: model.slice(split + 1) };
+}
+
+export function modelRef(
+  { provider, modelId }: ModelReference,
+  catalog: ToolExecutionApi["models"],
+): ResolvedModel {
   const exact = catalog?.getModel(provider, modelId);
   const colon = modelId.lastIndexOf(":");
   const suffix =
@@ -128,7 +128,7 @@ function modelChange(
   // A reporter parked by an earlier version can still hold a string model override.
   const { model, suffix } =
     typeof settings.model === "string"
-      ? modelRef(settings.model, undefined)
+      ? modelRef(parseModelReference(settings.model), undefined)
       : { model: settings.model, suffix: undefined };
   const modelChanged =
     model !== undefined &&
@@ -335,23 +335,24 @@ export type Group = {
   pendingMessages: Record<string, PendingMessage[]>;
   receipts: Record<string, Record<string, string | number | boolean | string[]>>;
 };
+const conversationDoc = {
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: (_value: object, _ops: readonly unknown[], info: { deltasSinceBase: number }) =>
+    info.deltasSinceBase >= 32,
+} as const;
+export const groupDefinition = {
+  ...conversationDoc,
+  kind: `${NAME}.group`,
+  initial: (): Group => ({ runs: {}, children: {}, claims: {}, pendingMessages: {}, receipts: {} }),
+};
 export function documents(p: SubagentsDurablePrimitives): Documents {
-  const common = {
-    version: 1,
-    scope: "conversation",
-    history: "latest",
-    fork: "initial",
-    checkpointWhen: (_value: object, _ops: readonly unknown[], info: { deltasSinceBase: number }) =>
-      info.deltasSinceBase >= 32,
-  } as const;
   return {
-    group: p.defineDoc<Group>({
-      ...common,
-      kind: `${NAME}.group`,
-      initial: () => ({ runs: {}, children: {}, claims: {}, pendingMessages: {}, receipts: {} }),
-    }),
+    group: p.defineDoc(groupDefinition),
     member: p.defineDoc<{ child?: Member }>({
-      ...common,
+      ...conversationDoc,
       kind: `${NAME}.member`,
       initial: () => ({}),
     }),
@@ -376,6 +377,12 @@ export function isLatest(group: Readonly<Group>, run: Run): boolean {
     run.successor === undefined && group.children[run.conversationId]?.latestRunId === run.runId
   );
 }
+export function activeCheckpoint(group: Readonly<Group>, run: Run): Fence | undefined {
+  const fence = run.checkpoint;
+  return run.status === "running" && fence?.runId === run.runId && isLatest(group, run)
+    ? fence
+    : undefined;
+}
 // Durable lists placed submissions here, never inputs still waiting in the inbox.
 export function isRunActive(live: LiveRun | undefined, run: Run): boolean {
   if (live === undefined) {
@@ -394,7 +401,7 @@ export async function yieldReviewing(tx: Tx, live: LiveRun | undefined): Promise
   return (await tx.task(taskId))?.memos?.[YIELD_REVIEW_MEMO] === true;
 }
 export async function handle(
-  api: Invocation,
+  api: Pick<Invocation, "conversation">,
   id: number,
   context: DurableContext,
 ): Promise<ConversationHandle> {
