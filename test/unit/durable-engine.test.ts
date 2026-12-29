@@ -1369,6 +1369,7 @@ nodeTest("structured Overseer evidence survives publication and child completion
   });
   const paused = await h.runs("inspect", 1);
   assert.equal(paused.model, "vendor/child");
+  assert.deepEqual(paused.changedFiles, evidence.changedFiles);
   assert.deepEqual(paused.judgeCheckpoints, [
     { checkpointId, stage: "afterTools", model: "vendor/reviewer" },
   ]);
@@ -1541,7 +1542,7 @@ nodeTest("inspect caps the model reply at 50 KiB and resumes at a UTF-8 boundary
   assert.equal(reconstructed, answer);
 });
 
-nodeTest("inspect drops bulky review evidence before the run and checkpoint facts", async () => {
+nodeTest("run pages summarize bulky review evidence", async () => {
   const h = memory({
     reviewAfterTools: () => ({
       prompt: "Review the cross-project change.",
@@ -1567,11 +1568,38 @@ nodeTest("inspect drops bulky review evidence before the run and checkpoint fact
     1,
   );
   const child = numberValue(run.conversationId);
-  await h.step(numberValue(run.reporterId));
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const primary = numberValue(h.admissions.at(-1)?.id);
   const request = checkpointRequest(await h.round(child, false));
   const checkpointId = h.spawn(request.task, request.input, child);
   await h.step(checkpointId);
   h.advanceClock(75);
+
+  async function compactRow(action: "list" | "unhandled") {
+    const page = await h.execution("agent_runs", { action });
+    const bytes = Buffer.byteLength(page.rawOutput);
+    assert.ok(bytes < 1024, `${action} returned ${bytes} bytes for one run`);
+    assert.deepEqual(page.subject(), { action, total: 1 });
+    const [row] = records(page.output.runs);
+    assert.ok(row);
+    for (const key of ["changedFiles", "overseerNotes", "judgeCheckpoints"]) {
+      assert.equal(key in row, false);
+    }
+    assert.equal(row.runId, 1);
+    assert.equal(row.model, "vendor/editor");
+    assert.equal(row.cwd, "/work");
+    assert.equal(row.handled, false);
+    assert.equal(row.changedFileCount, 900);
+    assert.equal(row.judgeCheckpointCount, 1);
+    assert.equal(row.overseerNoteCount, 1);
+    return row;
+  }
+  const paused = await compactRow("list");
+  assert.equal(paused.status, "running");
+  assert.equal(paused.elapsedMs, 75);
+  assert.deepEqual(paused.checkpoint, { runId: 1, checkpointId, stage: "afterTools" });
+
   const { output, rawOutput } = await h.execution("agent_runs", { action: "inspect", runId: 1 });
   assert.ok(Buffer.byteLength(rawOutput) <= 50 * 1024);
   assert.equal(output.metadataTruncated, true);
@@ -1606,6 +1634,14 @@ nodeTest("inspect drops bulky review evidence before the run and checkpoint fact
       run.reporterId,
     ],
   );
+
+  await h.runs("continue", 1, { checkpointId });
+  await h.wake(checkpointId);
+  h.settle(primary, "Done");
+  await h.step(reporter);
+  const settled = await compactRow("unhandled");
+  assert.equal(settled.status, "answered");
+  assert.equal(settled.checkpoint, undefined);
 });
 
 nodeTest("inspect works in a Durable host without Node's Buffer global", async () => {

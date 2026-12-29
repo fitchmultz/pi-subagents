@@ -673,8 +673,31 @@ nodeTest(
     assert.ok(
       isRecord(runsCard) &&
         typeof runsCard.describe === "function" &&
-        typeof runsCard.description === "function",
+        typeof runsCard.description === "function" &&
+        typeof runsCard.detail === "function",
     );
+    for (const [action, verb, description] of [
+      ["list", "list", "runs"],
+      ["unhandled", "listUnhandled", "unhandled"],
+    ] as const) {
+      const call = {
+        name: "fitchmultz__subagents__tools__agent_runs",
+        status: "done",
+        args: { kind: "object", value: { action } },
+        subject: { action, total: 1 },
+        output: '{"runs":[{"runId":1,"name":"Editor","status":"answered"}],"offset":0,"total":1}',
+      };
+      assert.deepEqual(Reflect.apply(runsCard.describe, undefined, [call]), {
+        kind: "agent",
+        verb: { namespace: "fitchmultz.subagents", key: verb, params: [false] },
+      });
+      assert.deepEqual(Reflect.apply(runsCard.description, undefined, [call]), {
+        namespace: "fitchmultz.subagents",
+        key: description,
+        params: [1],
+      });
+      assert.equal(Reflect.apply(runsCard.detail, undefined, [{ call }]), null);
+    }
     const directBatch = {
       name: "fitchmultz__subagents__tools__agent_runs",
       status: "done",

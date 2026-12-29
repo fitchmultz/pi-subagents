@@ -951,7 +951,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       ...main,
       name: plan.toolNames.agentRuns,
       description:
-        "Page list/unhandled active first, then newest by runId, with offset/length (default 50, max 200). Inspect by runId with UTF-8 byte offset/endOffset/length (default 32768, output capped at 50 KiB); truncated replies return nextOffset and guidance. Stop or continue by runId; without checkpointId, prompt queues guidance behind a review. Include checkpointId to approve or correct a review. Mark settled runs handled by runId, id, or ids.",
+        "Use list for compact run summaries, active first then newest by runId. Use unhandled for settled runs not yet marked handled. Both accept offset/length (default 50, max 200). Inspect run details, review evidence, and text by runId with UTF-8 byte offset/endOffset/length (default 32768, output capped at 50 KiB); truncated replies return nextOffset and guidance. Stop or continue by runId; without checkpointId, prompt queues guidance behind a review. Include checkpointId to approve or correct a review. Mark settled runs handled by runId, id, or ids.",
       parameters: runsSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details),
       execute: (args, api, context) => controls(engine, args, api, context),

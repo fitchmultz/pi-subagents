@@ -215,20 +215,81 @@ export function intercomPanel(args: Intercom): Record<string, unknown> {
       : {}),
   };
 }
-// Keep private presentation state out of the existing model-facing protocol.
-function snapshot(
-  { label: _label, startedAt, endedAt, ...run }: Run,
-  now: number,
-): Omit<Run, "label" | "startedAt" | "endedAt"> & { elapsedMs?: number } {
+function elapsed(run: Run, now: number): { elapsedMs?: number } {
+  const { startedAt, endedAt } = run;
   const end = endedAt ?? (active(run) ? now : undefined);
+  return startedAt === undefined || end === undefined
+    ? {}
+    : { elapsedMs: Math.max(0, end - startedAt) };
+}
+
+// Keep private presentation state out of the model-facing inspect response.
+function snapshot(run: Run, now: number) {
+  const { label: _label, startedAt: _startedAt, endedAt: _endedAt, ...facts } = run;
   return {
-    ...run,
+    ...facts,
     ...(run.checkpoint === undefined ? {} : { checkpoint: { ...run.checkpoint } }),
-    ...(startedAt === undefined || end === undefined
-      ? {}
-      : { elapsedMs: Math.max(0, end - startedAt) }),
+    ...elapsed(run, now),
   };
 }
+
+// List pages should never inherit new evidence fields from the saved run.
+const summaryFields = [
+  "runId",
+  "conversationId",
+  "name",
+  "anchorId",
+  "reporterId",
+  "status",
+  "readOnly",
+  "handled",
+  "rootId",
+  "context",
+  "model",
+  "cwd",
+  "thinking",
+  "turns",
+  "compactions",
+  "submissionId",
+  "answerEntryId",
+  "reason",
+  "predecessor",
+  "successor",
+  "drainingBefore",
+  "lastErrorCheckpointEntryId",
+  "yieldAborted",
+  "usageEnd",
+  "usageOverlapped",
+] as const satisfies readonly (keyof Run)[];
+
+function listRow(run: Run, now: number) {
+  const { checkpoint, changedFiles, judgeCheckpoints, overseerNotes } = run;
+  const activeReview = judgeCheckpoints?.at(-1);
+  return {
+    ...Object.fromEntries(
+      summaryFields.flatMap((key) => {
+        const value = run[key];
+        return value === undefined ? [] : [[key, value] as const];
+      }),
+    ),
+    ...elapsed(run, now),
+    ...(changedFiles === undefined ? {} : { changedFileCount: changedFiles.length }),
+    ...(judgeCheckpoints === undefined ? {} : { judgeCheckpointCount: judgeCheckpoints.length }),
+    ...(overseerNotes === undefined ? {} : { overseerNoteCount: overseerNotes.length }),
+    ...(checkpoint === undefined
+      ? {}
+      : {
+          checkpoint: {
+            runId: checkpoint.runId,
+            checkpointId: checkpoint.checkpointId,
+            ...(activeReview?.checkpointId === checkpoint.checkpointId
+              ? { stage: activeReview.stage }
+              : {}),
+          },
+        }),
+  };
+}
+
 export function identity(run: Run): { conversation: string; label?: string } {
   return {
     conversation: String(run.conversationId),
@@ -253,7 +314,7 @@ export function listRuns(
   const nextOffset = end < runs.length ? end : undefined;
   return reply(
     {
-      runs: runs.slice(offset, end).map((run) => snapshot(run, now)),
+      runs: runs.slice(offset, end).map((run) => listRow(run, now)),
       offset,
       total: runs.length,
       ...(nextOffset === undefined ? {} : { nextOffset }),
