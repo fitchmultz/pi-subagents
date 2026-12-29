@@ -19,6 +19,8 @@ export interface BackgroundWork {
   readonly description: string;
   readonly cancel: () => Promise<void>;
   readonly survivesRestart?: boolean;
+  readonly paused?: true;
+  readonly escalationId?: string;
 }
 export interface SubagentBackgroundWorkInput {
   readonly base: string;
@@ -31,6 +33,7 @@ function toBackgroundWorkItem(
   launch: Launch,
   survivesRestart: boolean,
   stop: SubagentBackgroundWorkInput["stop"],
+  escalationId?: string,
 ): BackgroundWork {
   const description =
     launch.name !== undefined && launch.name !== ""
@@ -40,25 +43,39 @@ function toBackgroundWorkItem(
     id: launch.id,
     description,
     survivesRestart,
+    ...(escalationId !== undefined ? { paused: true, escalationId } : {}),
     cancel: () => Promise.try(() => stop(launch)),
   };
 }
+type PendingNotice =
+  | { readonly pending: false }
+  | { readonly pending: true; readonly escalationId?: string };
+
 async function pendingNotice(
   base: string,
   launch: Launch,
   stateModule: typeof RunState,
-): Promise<boolean> {
+): Promise<PendingNotice> {
   const state = stateModule.readRunState(base, launch);
   if (state.kind === "settled") {
-    return state.result.owner === launch.owner && state.result.id === launch.id;
+    return { pending: state.result.owner === launch.owner && state.result.id === launch.id };
   }
   const claim = actor(base, launch);
   if (!claim) {
-    return false;
+    return { pending: false };
   }
   // After admission the actor owes a notice even if it exits without a result.
   const pending = state.kind === "admitted" || (await observeAlive([claim]))[0] === true;
-  return stateModule.runStatus(base, launch, state, { live: pending }) === "running";
+  if (stateModule.runStatus(base, launch, state, { live: pending }) !== "running") {
+    return { pending: false };
+  }
+  let escalationId: string | undefined;
+  try {
+    escalationId = stateModule.runEscalation(base, launch, "running")?.id;
+  } catch {
+    // Optional pause metadata; keep the running child visible to background_work.
+  }
+  return escalationId === undefined ? { pending: true } : { pending: true, escalationId };
 }
 /** Reports active or undelivered subagent runs for the fork's `background_work` event. */
 export async function subagentBackgroundWork(
@@ -78,8 +95,11 @@ export async function subagentBackgroundWork(
     }
     try {
       const launch = launchAt(base, id, owner);
-      if (await pendingNotice(base, launch, stateModule)) {
-        work.push(toBackgroundWorkItem(launch, input.survivesRestart, input.stop));
+      const notice = await pendingNotice(base, launch, stateModule);
+      if (notice.pending) {
+        work.push(
+          toBackgroundWorkItem(launch, input.survivesRestart, input.stop, notice.escalationId),
+        );
       }
     } catch {
       // Reconciliation reports the damaged run and watches for repair.

@@ -1131,6 +1131,79 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "subagentBackgroundWork marks paused running children with escalationId until resolved",
+  async (t) => {
+    const { base, owner, sessionManager } = reports(t);
+    const makeRunning = (id: string, name: string) => {
+      const dir = runDirectory(base, id);
+      const launch = {
+        ...usageLaunch(path.join(dir, "child.jsonl")),
+        id,
+        rootId: id,
+        owner,
+        name,
+      };
+      write(path.join(dir, "launch.json"), launch);
+      write(path.join(dir, "admission.json"), { owner, id, at: Date.now() });
+      write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: id });
+      return dir;
+    };
+
+    makeRunning("active-child", "Active");
+    const pausedDir = makeRunning("paused-child", "Paused");
+    const escalationId = "esc-bg-1";
+    write(path.join(pausedDir, "escalation.json"), {
+      id: escalationId,
+      runId: "paused-child",
+      owner,
+      at: Date.now(),
+      pauseNumber: 1,
+      kind: "skeptic",
+      summary: "Needs parent review.",
+      changedFiles: [],
+      diffExcerpt: "",
+      diffDigest: "digest-1",
+      since: "launch",
+    });
+
+    const listWork = () =>
+      subagentBackgroundWork({
+        base,
+        owner,
+        sessionManager,
+        survivesRestart: true,
+        stop: () => assert.fail("Background work listing must not stop children."),
+      });
+
+    const initial = await listWork();
+    const byId = new Map(initial.map((item) => [item.id, item]));
+    assert.deepEqual([...byId.keys()].sort(), ["active-child", "paused-child"]);
+
+    const activeItem = byId.get("active-child");
+    assert.ok(activeItem !== undefined);
+    assert.equal("paused" in activeItem, false);
+    assert.equal("escalationId" in activeItem, false);
+
+    const pausedItem = byId.get("paused-child");
+    assert.ok(pausedItem !== undefined);
+    assert.equal(pausedItem.paused, true);
+    assert.equal(pausedItem.escalationId, escalationId);
+
+    write(path.join(pausedDir, "escalation-resolution.json"), {
+      escalationId,
+      verdict: "approved",
+      at: Date.now(),
+    });
+
+    const afterResolution = await listWork();
+    const resolvedItem = afterResolution.find((item) => item.id === "paused-child");
+    assert.ok(resolvedItem !== undefined);
+    assert.equal("paused" in resolvedItem, false);
+    assert.equal("escalationId" in resolvedItem, false);
+  },
+);
+
 nodeTest("a superseded runtime cannot release its replacement's completion holds", async (t) => {
   const { owner, sessionManager, agentDir } = reports(t);
   const attach = async () => {
