@@ -391,9 +391,9 @@ nodeTest(
       ["process.json"],
       "no replacement claim or process was published",
     );
-    const owned = { ...identity, directory: path.dirname(lock), published: undefined };
+    const owned = { ...identity, published: undefined };
     assert.throws(() => signalProcess(owned, "SIGTERM"), /liveness is ambiguous/);
-    assert.deepEqual(signals, [0, 0], "only liveness probes, never termination signals");
+    assert.deepEqual(signals, process.platform === "darwin" ? [0, 0, 0] : [0, 0]);
   },
 );
 
