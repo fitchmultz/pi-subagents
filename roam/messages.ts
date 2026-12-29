@@ -42,7 +42,7 @@ export const messages = subagentsPlugin.messages({
   en: {
     settingsTitle: "Pi Subagents",
     settingsNote:
-      "These switches control Fitch Pi Subagents (delegate, agent_runs, and intercom). Keep Roam’s built-in Subagents plugin on for the side pane and Open buttons. In the separate Subagents settings, leave “Start and message subagents” off to use only Fitch Pi’s tools.",
+      "These switches control Fitch Pi Subagents tools. Keep Roam’s built-in Subagents plugin on for the side pane and Open buttons. Turn off its “Start and message subagents” switch to use only Fitch Pi’s tools.",
     settingsHidden:
       "Agents here and below do not get Fitch Pi Subagents tools. Runs already started still finish and report back.",
     switchDelegate: "Delegate work",
@@ -122,7 +122,7 @@ export const messages = subagentsPlugin.messages({
   de: {
     settingsTitle: "Pi Subagents",
     settingsNote:
-      "Diese Schalter steuern die Werkzeuge von Fitch Pi Subagents (delegate, agent_runs und intercom). Lassen Sie das integrierte Roam-Plugin „Subagents“ für die Seitenleiste und die Schaltflächen „Öffnen“ aktiviert. Schalten Sie in den separaten Subagents-Einstellungen „Subagenten starten und ihnen schreiben“ aus, um nur die Werkzeuge von Fitch Pi zu verwenden.",
+      "Diese Schalter steuern die Werkzeuge von Fitch Pi Subagents. Lassen Sie Roams integriertes Plugin „Subagents“ für die Seitenleiste und die Schaltflächen „Öffnen“ aktiviert. Schalten Sie dort „Subagenten starten und ihnen schreiben“ aus, um nur die Werkzeuge von Fitch Pi zu verwenden.",
     settingsHidden:
       "Agenten hier und in untergeordneten Bereichen erhalten keine Werkzeuge von Fitch Pi Subagents. Laufende Aufträge werden abgeschlossen und melden ihre Ergebnisse zurück.",
     switchDelegate: "Aufgaben delegieren",

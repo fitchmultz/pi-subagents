@@ -42,6 +42,7 @@ const stubModules: Record<string, string> = {
       return result.ok ? undefined : (result.errors[0]?.message ?? "invalid");
     }
     export const forbidden = (message) => new Error(message);
+    export const isChordError = (error, code) => error?.code === code;
     export const withTicks = (ref, ...ticks) => ticks.every((tick) => ref.granted.has(tick)) ? ref : undefined;
     export const Translations = { name: "translations" };
     export function described(value, _description) {
@@ -125,7 +126,7 @@ const stubModules: Record<string, string> = {
     export const HarnessPlugins = { name: "harness-plugins" };
     export const SessionHarness = { name: "session-harness" };
     export const thingHarness = (self, kind, part) => self.capturePart(kind, part);
-    export const switchesTools = () => undefined;
+    export const switchesTools = (self, kind, options) => self.captureManagement(kind, options);
     export const managedPart = (off) => off.includes("manage") ? { kindTools: "withheld" } : {};
     export const againWhen = () => () => () => undefined;
   `,
@@ -302,15 +303,26 @@ nodeTest(
     const facet = workerMod.default;
     assert.ok(typeof facet === "function");
     let part: unknown;
-    let lifecycle: unknown;
+    let registration: unknown;
+    let management: unknown;
     Reflect.apply(facet, undefined, [
       {
         capturePart(_kind: unknown, apply: unknown) {
           part = apply;
         },
+        captureManagement(_kind: unknown, options: unknown) {
+          management = options;
+        },
+        writable(value: unknown) {
+          return {
+            value,
+            set(next: unknown) {
+              this.value = next;
+            },
+          };
+        },
         contribute(_registry: unknown, contribution: unknown) {
-          assert.ok(isUnknownArray(contribution));
-          [lifecycle] = contribution;
+          registration = contribution;
         },
       },
     ]);
@@ -321,7 +333,17 @@ nodeTest(
       async () => {
         const configurePart = part;
         assert.ok(typeof configurePart === "function");
-        assert.ok(isRecord(lifecycle));
+        const extension = () => {
+          assert.ok(isRecord(registration) && isUnknownArray(registration.value));
+          const installed = registration.value[0];
+          assert.ok(isRecord(installed));
+          assert.equal(installed.name, "fitchmultz.subagents");
+          return installed;
+        };
+        const lifecycle = extension();
+        assert.ok(isRecord(management) && isRecord(lifecycle.namespace));
+        assert.equal(management.scope, "main");
+        assert.equal(management.description, lifecycle.namespace.description);
         assert.deepEqual(lifecycle.tools, []);
         assert.ok(isUnknownArray(lifecycle.hooks) && lifecycle.hooks.length > 0);
         const tasks: unknown = lifecycle.tasks;
@@ -345,6 +367,7 @@ nodeTest(
         ];
         const hold = (thing: string, disabled: string[], use = true) => ({
           thing,
+          granted: new Set(use ? ["use"] : []),
           ref: {
             state: { value: { kind: "live" } },
             granted: new Set(use ? ["use"] : []),
@@ -354,7 +377,11 @@ nodeTest(
         const selected = (...things: ReturnType<typeof hold>[]) => {
           const result: unknown = Reflect.apply(configurePart, undefined, [things]);
           assert.ok(isRecord(result));
-          const offered: unknown = result.tools ?? [];
+          assert.equal(result.tools, undefined, "the settings kind must not own the direct tools");
+          const installed = extension();
+          assert.equal(installed.hooks, lifecycle.hooks);
+          assert.equal(installed.tasks, lifecycle.tasks);
+          const offered = installed.tools;
           assert.ok(isUnknownArray(offered));
           const tools = offered.map((tool) => {
             assert.ok(isRecord(tool));
@@ -431,11 +458,11 @@ nodeTest(
       );
       assert.match(
         String(texts[0]?.[1]),
-        /built-in Subagents plugin on.*“Start and message subagents” off/u,
+        /built-in Subagents plugin on.*Turn off its “Start and message subagents”/u,
       );
       assert.match(
         String(texts[1]?.[1]),
-        /integrierte Roam-Plugin.*„Subagenten starten und ihnen schreiben“ aus/u,
+        /integriertes Plugin „Subagents“.*„Subagenten starten und ihnen schreiben“ aus/u,
       );
     });
 

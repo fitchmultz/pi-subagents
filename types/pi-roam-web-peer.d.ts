@@ -83,8 +83,15 @@ declare module "@earendil-works/elanor-markdown/react" {
 declare module "@earendil-works/pi-roam/v1/web" {
   import type { Messages, Translator } from "@earendil-works/pi-roam/v1";
   import type { SessionParts } from "@earendil-works/pi-roam/v1/web/transcript";
-  import type { ReactElement } from "react";
-  export function CheckRow(): ReactElement;
+  import type { ComponentType, ReactElement, ReactNode } from "react";
+  export const CheckRow: ComponentType<{
+    readonly label: ReactNode;
+    readonly description?: ReactNode;
+    readonly checked: boolean;
+    readonly onChange?: (checked: boolean) => void;
+    readonly disabled?: boolean;
+    readonly data?: Readonly<Record<`data-${string}`, string | undefined>>;
+  }>;
   export function SmartToyIcon(): ReactElement;
   export function OpenInFullIcon(): ReactElement;
   export function useMessages<M>(messages: Messages<M>): { t: Translator<M> };

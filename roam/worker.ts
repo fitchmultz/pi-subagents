@@ -1,3 +1,4 @@
+import { setTimeout as nextTurn } from "node:timers/promises";
 import {
   arr,
   bool,
@@ -6,15 +7,17 @@ import {
   type Context,
   defineFacet,
   described,
-  type FacetSelf,
   forbidden,
   int,
+  isChordError,
   lit,
+  type NativeWatchable,
   obj,
   oneOf,
   opt,
   plugin,
   resolvedPath,
+  type StoreSelf,
   str,
   TypedPath,
   union,
@@ -42,7 +45,7 @@ import {
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
-import { roamStringOptions } from "../src/durable/peer-contract.ts";
+import { roamNamespace, roamStringOptions } from "../src/durable/peer-contract.ts";
 import { recordAt } from "../src/shared/unknown.ts";
 import type {
   DurableContext,
@@ -52,12 +55,7 @@ import type {
   SubagentsHostAdapters as BridgeHostAdapterBundle,
 } from "../src/durable/types.ts";
 import { CheckpointEntry, isConversationKey, ReportEntry } from "./checkpoint-entry.ts";
-import {
-  SUBAGENTS_SWITCHES,
-  SUBAGENTS_TOOLS_NAME,
-  type SubagentsToolsId,
-  SubagentsToolsKind,
-} from "./contract.ts";
+import { SUBAGENTS_SWITCHES, SUBAGENTS_TOOLS_NAME, SubagentsToolsKind } from "./contract.ts";
 import { subagentsPlugin } from "./plugin.ts";
 
 // Roam's Chord builders take short bounds and variadic literals. Its `compile`
@@ -127,10 +125,9 @@ async function waitForSeal(context: Context) {
   context.abortSignal?.throwIfAborted();
 }
 
-async function waitForSwitches(
-  ref: HeldThing<typeof SubagentsToolsKind>["ref"],
-  context: DurableContext,
-) {
+type SwitchesRef = HeldThing<typeof SubagentsToolsKind>["ref"];
+
+async function waitForSwitches(ref: SwitchesRef, context: DurableContext) {
   assertContext(context);
   try {
     await until(ref.state, (state) => state.kind !== "loading", context);
@@ -140,49 +137,102 @@ async function waitForSwitches(
 }
 
 function offerTools(
-  self: FacetSelf,
-  tools: DurableExtension["tools"],
-  namespace: DurableExtension["namespace"],
+  self: Pick<StoreSelf, "contribute" | "writable">,
+  extension: DurableExtension,
+  harness: NativeWatchable<OpenHarness | undefined>,
 ) {
-  let nearestNow: SubagentsToolsId | undefined;
-  // Unlike the harness's code-mode-only switchedTools helper, keep these tools direct.
+  // Saved children select this extension by name. Keep its tasks, hooks, and sections installed even without tools.
+  const installed = self.writable<readonly [DurableExtension]>([{ ...extension, tools: [] }]);
+  self.contribute(HarnessPlugins, installed);
+  let active: { readonly ref: SwitchesRef } | undefined;
+  const tools = extension.tools.map((tool) => {
+    const name = switchOf(tool.name);
+    return {
+      name,
+      tool: {
+        ...tool,
+        execute: async (...[args, api, context]: Parameters<typeof tool.execute>) => {
+          const ref = active?.ref;
+          if (ref?.state.value.kind === "loading") {
+            await waitForSwitches(ref, context);
+          }
+          const liveUse = ref?.state.value.kind === "live" ? withTicks(ref, "use") : undefined;
+          if (active?.ref !== ref || liveUse === undefined) {
+            throw forbidden(`${tool.name} is no longer available here`);
+          }
+          if (liveUse.disabled.value.some((entry) => entry === name)) {
+            throw forbidden(`${tool.name} is switched off here`);
+          }
+          return tool.execute(args, api, context);
+        },
+      },
+    };
+  });
+  const publish = (next: DurableExtension["tools"]) => {
+    const before = installed.value[0].tools;
+    if (before.length !== next.length || before.some((tool, index) => tool !== next[index])) {
+      installed.set([{ ...extension, tools: next }]);
+    }
+  };
+  const ready = async (context: Context) => {
+    const open = harness.value;
+    const current = () => harness.value === open && harness.value?.closing === false;
+    if (open === undefined || !current()) {
+      return;
+    }
+    const root = await open.durable.root(context);
+    // In Roam 1.12, Chord can deliver the change on the next turn, after the holding is already ready.
+    while (current()) {
+      const { extensions } = await root.agent(context);
+      const given = extensions.find(({ name }) => name === extension.name);
+      const expected = installed.value[0].tools;
+      const actual = given?.tools ?? [];
+      if (
+        given === undefined ||
+        (actual.length === expected.length &&
+          actual.every((tool, i) => tool.name === expected[i]?.name))
+      ) {
+        return;
+      }
+      await nextTurn(0, undefined, { signal: context.abortSignal });
+    }
+  };
   thingHarness(self, SubagentsToolsKind, (things) => {
     const nearest = things.at(-1);
-    nearestNow = nearest?.thing;
-    const use = nearest === undefined ? undefined : withTicks(nearest.ref, "use");
-    if (nearest === undefined || use === undefined) {
-      return {};
+    const use = nearest?.granted.has("use") === true ? withTicks(nearest.ref, "use") : undefined;
+    if (use === undefined) {
+      active = undefined;
+      publish([]);
+      return { ready };
     }
+    const give = { ref: use };
+    active = give;
     const disabled = use.disabled.value;
+    publish(
+      tools.filter(({ name }) => !disabled.some((entry) => entry === name)).map(({ tool }) => tool),
+    );
+    const follow = againWhen([use.disabled], (off) => off.join(","));
     return {
-      tools: tools.flatMap((tool) => {
-        const name = switchOf(tool.name);
-        if (disabled.some((entry) => entry === name)) {
-          return [];
-        }
-        return [
-          {
-            ...tool,
-            ...(namespace === undefined ? {} : { namespace }),
-            execute: async (...[args, api, context]: Parameters<typeof tool.execute>) => {
-              const { ref } = nearest;
-              if (ref.state.value.kind === "loading") {
-                await waitForSwitches(ref, context);
-              }
-              const liveUse = ref.state.value.kind === "live" ? withTicks(ref, "use") : undefined;
-              if (nearestNow !== nearest.thing || liveUse === undefined) {
-                throw forbidden(`${tool.name} is no longer available here`);
-              }
-              if (liveUse.disabled.value.some((entry) => entry === name)) {
-                throw forbidden(`${tool.name} is switched off here`);
-              }
-              return tool.execute(args, api, context);
-            },
-          },
-        ];
-      }),
       ...managedPart(disabled),
-      again: againWhen([use.disabled], (off) => off.join(",")),
+      ready,
+      again(refresh) {
+        const stop = follow(refresh);
+        return () => {
+          stop();
+          // Refreshes install the new give before releasing the old one. Withdrawal has no replacement.
+          if (active === give) {
+            active = undefined;
+            try {
+              publish([]);
+            } catch (error) {
+              // The plugin's contribution is already withdrawn when its owner ended first.
+              if (!isChordError(error, "released")) {
+                throw error;
+              }
+            }
+          }
+        };
+      },
     };
   });
 }
@@ -284,14 +334,12 @@ export default defineFacet((host) => {
         });
       },
     });
-    const { tools, namespace, ...lifecycle } = extension;
-    // Task definitions, hooks, and report delivery outlive the tool switches.
-    part.contribute(HarnessPlugins, [{ ...lifecycle, tools: [] }]);
     switchesTools(part, SubagentsToolsKind, {
-      description: "Switch Fitch Pi Subagents tools on or off.",
+      description: roamNamespace.description,
       names: SUBAGENTS_SWITCHES,
       seed: SUBAGENTS_TOOLS_NAME,
+      scope: "main",
     });
-    offerTools(part, tools, namespace);
+    offerTools(part, extension, harness);
   });
 });
