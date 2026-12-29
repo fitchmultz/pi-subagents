@@ -222,14 +222,39 @@ interface OwnerTurn {
 }
 
 const ASSISTANT_LABEL = "[Assistant before owner reply]\n";
+const SUPPORT_OVERHEAD = ASSISTANT_LABEL.length + 2;
+const RECENT_SUPPORT_RESERVE_CHARS = 3_000;
 
 function turnChars(turn: OwnerTurn): number {
   return turn.text.length + 2 + (turn.rolledOver ? ROLLOVER.length : 0);
 }
 
+function turnSupportChars(turn: OwnerTurn, overhead: number): number {
+  const prompt = turn.assistant === undefined ? 0 : overhead + turn.assistant.length;
+  const quote = turn.quote?.length ?? 0;
+  return prompt + quote;
+}
+
+function recentSupportChars(turns: readonly OwnerTurn[], start: number, maxChars: number): number {
+  if (maxChars <= 0) {
+    return 0;
+  }
+  let total = 0;
+  for (let index = turns.length - 1; index >= start; index -= 1) {
+    const turn = turns[index];
+    if (turn === undefined) {
+      continue;
+    }
+    total += turnSupportChars(turn, SUPPORT_OVERHEAD);
+    if (total >= maxChars) {
+      return maxChars;
+    }
+  }
+  return total;
+}
+
 function fitSupportingContext(turns: readonly OwnerTurn[], available: number) {
-  const overhead = ASSISTANT_LABEL.length + 2;
-  const prompts = [];
+  const prompts: { readonly index: number; readonly text: string }[] = [];
   const quotes = new Map<number, string>();
   let spare = available;
   let newerPrompts = 0;
@@ -239,22 +264,76 @@ function fitSupportingContext(turns: readonly OwnerTurn[], available: number) {
     const turn = turns[index];
     if (turn?.assistant !== undefined) {
       prompts.push({ index, text: turn.assistant });
-      newerPrompts += overhead + turn.assistant.length;
+      newerPrompts += SUPPORT_OVERHEAD + turn.assistant.length;
     } else if (turn?.quote !== undefined && turn.quote.length <= spare - newerPrompts) {
       quotes.set(index, turn.quote);
       spare -= turn.quote.length;
     }
   }
-  // Preserve the newest prompt first, sharing spare space among earlier questions.
-  return {
-    prompts: fitPriorityExcerpts(
-      prompts,
-      spare - overhead,
-      overhead,
-      MIN_RECENT_UPDATE_BUDGET_CHARS,
-    ),
-    quotes,
-  };
+  const lastRollover = lastRolloverIndex(turns);
+  const postPrompts = prompts.filter(({ index }) => index > lastRollover);
+  const prePrompts = prompts.filter(({ index }) => index <= lastRollover);
+  const fittedPost = fitPriorityExcerpts(
+    postPrompts,
+    spare - SUPPORT_OVERHEAD,
+    SUPPORT_OVERHEAD,
+    MIN_RECENT_UPDATE_BUDGET_CHARS,
+  );
+  spare -= fittedPost.reduce((sum, prompt) => sum + SUPPORT_OVERHEAD + prompt.text.length, 0);
+  const fittedPre = fitPriorityExcerpts(
+    prePrompts,
+    spare - SUPPORT_OVERHEAD,
+    SUPPORT_OVERHEAD,
+    MIN_RECENT_UPDATE_BUDGET_CHARS,
+  );
+  return { prompts: [...fittedPost, ...fittedPre], quotes };
+}
+
+function retainedSupportVector(
+  turns: readonly OwnerTurn[],
+  sliceStart: number,
+  available: number,
+  targetStart: number,
+): readonly number[] {
+  const minIndex = Math.max(0, targetStart - sliceStart);
+  const slice = turns.slice(sliceStart);
+  const lengths = Array.from({ length: slice.length }, () => 0);
+  if (available > 0) {
+    const { prompts, quotes } = fitSupportingContext(slice, available);
+    for (const prompt of prompts) {
+      if (prompt.index >= minIndex) {
+        lengths[prompt.index] = SUPPORT_OVERHEAD + prompt.text.length;
+      }
+    }
+    for (const [index, quote] of quotes) {
+      if (index >= minIndex) {
+        lengths[index] = quote.length;
+      }
+    }
+  }
+  const vector: number[] = [];
+  for (let index = slice.length - 1; index >= minIndex; index -= 1) {
+    const turn = slice[index];
+    if (turn?.assistant !== undefined || turn?.quote !== undefined) {
+      vector.push(lengths[index] ?? 0);
+    }
+  }
+  return vector;
+}
+
+function isBetterSupport(nextLens: readonly number[], bestLens: readonly number[]): boolean {
+  const size = Math.max(nextLens.length, bestLens.length);
+  for (let k = 0; k < size; k += 1) {
+    const a = nextLens[k] ?? 0;
+    const b = bestLens[k] ?? 0;
+    if (a > b) {
+      return true;
+    }
+    if (a < b || a === 0) {
+      return false;
+    }
+  }
+  return false;
 }
 
 function formatOwnerTurns(turns: readonly OwnerTurn[], omission: string, available: number) {
@@ -271,6 +350,229 @@ function formatOwnerTurns(turns: readonly OwnerTurn[], omission: string, availab
     lines[index] = quote + (lines[index] ?? "");
   }
   return { ownerConversation: omission + lines.join("\n\n"), withoutQuotes: plain };
+}
+
+function lastRolloverIndex(turns: readonly OwnerTurn[]): number {
+  return turns.findLastIndex((turn) => turn.rolledOver);
+}
+
+function sumLengths(lens: readonly number[], count = lens.length): number {
+  let total = 0;
+  const limit = Math.min(count, lens.length);
+  for (let index = 0; index < limit; index += 1) {
+    total += lens[index] ?? 0;
+  }
+  return total;
+}
+
+function supportingTurnCount(turns: readonly OwnerTurn[], fromIndex: number): number {
+  let count = 0;
+  for (let index = fromIndex; index < turns.length; index += 1) {
+    const turn = turns[index];
+    if (turn?.assistant !== undefined || turn?.quote !== undefined) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function newestSupportIndex(turns: readonly OwnerTurn[], fromIndex = 0): number {
+  for (let index = turns.length - 1; index >= fromIndex; index -= 1) {
+    const turn = turns[index];
+    if (turn?.assistant !== undefined || turn?.quote !== undefined) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function priorSupportWindow(
+  turns: readonly OwnerTurn[],
+): { readonly targetStart: number; readonly maxTrimIndex: number } | undefined {
+  const newestSupport = newestSupportIndex(turns, 0);
+  const priorRollover = turns.findLastIndex(
+    (turn, index) => index < newestSupport && turn.rolledOver,
+  );
+  if (priorRollover < 0) {
+    return undefined;
+  }
+  return { targetStart: priorRollover + 1, maxTrimIndex: priorRollover };
+}
+
+function postRolloverSupportChars(turns: readonly OwnerTurn[]): number {
+  const lastRollover = lastRolloverIndex(turns);
+  if (lastRollover < 0) {
+    return 0;
+  }
+  let total = 0;
+  for (let index = lastRollover + 1; index < turns.length; index += 1) {
+    const turn = turns[index];
+    if (turn !== undefined) {
+      total += turnSupportChars(turn, SUPPORT_OVERHEAD);
+    }
+  }
+  return total;
+}
+
+function allQuoteChars(turns: readonly OwnerTurn[], fromIndex = 0): number {
+  let total = 0;
+  for (let index = fromIndex; index < turns.length; index += 1) {
+    const quote = turns[index]?.quote;
+    if (quote !== undefined) {
+      total += quote.length;
+    }
+  }
+  return total;
+}
+
+function supportReserveCap(turns: readonly OwnerTurn[], budget: number, fromIndex = 0): number {
+  const lastTurn = turns.at(-1);
+  if (lastTurn === undefined) {
+    return 0;
+  }
+  const firstQuote = turns.findIndex(
+    (turn, index) => index >= fromIndex && turn.quote !== undefined,
+  );
+  const quoteSpanSupport =
+    firstQuote < 0 ? 0 : recentSupportChars(turns, firstQuote, Number.POSITIVE_INFINITY);
+  return Math.min(
+    Math.max(
+      allQuoteChars(turns, fromIndex) + RECENT_SUPPORT_RESERVE_CHARS,
+      postRolloverSupportChars(turns),
+      quoteSpanSupport,
+    ),
+    Math.max(0, budget - OWNER_OMISSION.length - (turnChars(lastTurn) - 2)),
+  );
+}
+
+function trimForRecentSupport(
+  turns: readonly OwnerTurn[],
+  used: number,
+  budget: number,
+): { readonly start: number; readonly used: number } {
+  if (turns.length <= 1) {
+    return { start: 0, used };
+  }
+  const lastRollover = lastRolloverIndex(turns);
+  if (lastRollover === turns.length - 1) {
+    return { start: 0, used };
+  }
+  let targetStart: number;
+  let maxTrimIndex: number;
+  if (lastRollover < 0) {
+    targetStart = 0;
+    maxTrimIndex = turns.length - 2;
+  } else if (postRolloverSupportChars(turns) > 0) {
+    targetStart = lastRollover + 1;
+    maxTrimIndex = turns.length - 2;
+  } else {
+    const priorWindow = priorSupportWindow(turns);
+    if (priorWindow === undefined) {
+      return { start: 0, used };
+    }
+    targetStart = priorWindow.targetStart;
+    maxTrimIndex = priorWindow.maxTrimIndex;
+  }
+  const initialReserveStart = Math.max(1, targetStart);
+  const baseline = retainedSupportVector(
+    turns,
+    0,
+    budget - used - OWNER_OMISSION.length,
+    targetStart,
+  );
+  const initialSupportCap = supportReserveCap(turns, budget, initialReserveStart);
+  const targetNeeded = recentSupportChars(turns, initialReserveStart, initialSupportCap);
+  if (
+    targetNeeded === 0 ||
+    sumLengths(baseline, supportingTurnCount(turns, initialReserveStart)) >= targetNeeded
+  ) {
+    return { start: 0, used };
+  }
+  let best = {
+    start: 0,
+    used,
+    lens: baseline,
+  };
+  let nextStart = 0;
+  let nextUsed = used;
+  while (nextStart <= maxTrimIndex) {
+    const reserveStart = Math.max(nextStart + 1, targetStart);
+    const supportCap = supportReserveCap(turns, budget, reserveStart);
+    const reserve = recentSupportChars(turns, reserveStart, supportCap);
+    if (sumLengths(best.lens, supportingTurnCount(turns, reserveStart)) >= reserve) {
+      break;
+    }
+    const removed = turns[nextStart];
+    if (removed === undefined) {
+      break;
+    }
+    nextUsed -= turnChars(removed);
+    nextStart += 1;
+    const nextAvailable = budget - nextUsed - OWNER_OMISSION.length;
+    if (nextAvailable >= 0) {
+      const nextLens = retainedSupportVector(turns, nextStart, nextAvailable, targetStart);
+      if (isBetterSupport(nextLens, best.lens)) {
+        best = { start: nextStart, used: nextUsed, lens: nextLens };
+      }
+    }
+  }
+  return { start: best.start, used: best.used };
+}
+
+function trimPreRolloverSupport(
+  turns: readonly OwnerTurn[],
+  used: number,
+  budget: number,
+): { readonly start: number; readonly used: number; readonly trimmed: boolean } {
+  const lastRollover = lastRolloverIndex(turns);
+  if (lastRollover < 0 || lastRollover === turns.length - 1) {
+    return { start: 0, used, trimmed: false };
+  }
+  let targetStart: number;
+  let maxTrimIndex: number;
+  if (postRolloverSupportChars(turns) > 0) {
+    targetStart = lastRollover + 1;
+    maxTrimIndex = lastRollover;
+  } else {
+    const priorWindow = priorSupportWindow(turns);
+    if (priorWindow === undefined) {
+      return { start: 0, used, trimmed: false };
+    }
+    targetStart = priorWindow.targetStart;
+    maxTrimIndex = priorWindow.maxTrimIndex;
+  }
+  const supportCap = supportReserveCap(turns, budget, targetStart);
+  const requiredSupport = recentSupportChars(turns, targetStart, supportCap);
+  if (requiredSupport === 0) {
+    return { start: 0, used, trimmed: false };
+  }
+  const baseline = retainedSupportVector(turns, 0, budget - used, targetStart);
+  if (sumLengths(baseline) >= requiredSupport) {
+    return { start: 0, used, trimmed: false };
+  }
+  let best = {
+    start: 0,
+    used,
+    lens: baseline,
+  };
+  let nextStart = 0;
+  let nextUsed = used;
+  while (nextStart <= maxTrimIndex && sumLengths(best.lens) < requiredSupport) {
+    const removed = turns[nextStart];
+    if (removed === undefined) {
+      break;
+    }
+    nextUsed -= turnChars(removed);
+    nextStart += 1;
+    const nextAvailable = budget - nextUsed - OWNER_OMISSION.length;
+    if (nextAvailable >= 0) {
+      const nextLens = retainedSupportVector(turns, nextStart, nextAvailable, targetStart);
+      if (isBetterSupport(nextLens, best.lens)) {
+        best = { start: nextStart, used: nextUsed, lens: nextLens };
+      }
+    }
+  }
+  return { start: best.start, used: best.used, trimmed: best.start > 0 };
 }
 
 function fitOwnerTurns(
@@ -292,7 +594,22 @@ function fitOwnerTurns(
     omission = OWNER_OMISSION;
     start += 1;
   }
-  return formatOwnerTurns(turns.slice(start), omission, budget - used - omission.length);
+  const retained = start === 0 ? turns : turns.slice(start);
+  if (omission !== "") {
+    // Reserve space for recent support so an overflowing owner timeline never
+    // starves the newest question or reply quote.
+    const trimmed = trimForRecentSupport(retained, used, budget);
+    start = trimmed.start;
+    used = trimmed.used;
+  } else {
+    const trimmed = trimPreRolloverSupport(retained, used, budget);
+    start = trimmed.start;
+    used = trimmed.used;
+    if (trimmed.trimmed) {
+      omission = OWNER_OMISSION;
+    }
+  }
+  return formatOwnerTurns(retained.slice(start), omission, budget - used - omission.length);
 }
 
 class OwnerTimelineBuilder {
