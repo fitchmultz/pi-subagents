@@ -522,7 +522,31 @@ function hasTruncatedPrompt(
   return false;
 }
 
-function bestCaseAStart(probe: SupportProbe, stopStart: number, upper: number): number {
+function earliestMatchingStart(
+  turns: readonly OwnerTurn[],
+  targetStart: number,
+  candidate: number,
+  candidateVec: readonly number[],
+  probe: SupportProbe,
+): number {
+  if (candidate <= 1 || hasTruncatedPrompt(turns, targetStart, candidate, candidateVec)) {
+    return candidate;
+  }
+  const needed = sumLengths(candidateVec);
+  return findFirstIndex(
+    1,
+    candidate,
+    (start) => probe.availAt(start) >= needed && !isBetterSupport(candidateVec, probe.vecAt(start)),
+  );
+}
+
+function bestCaseAStart(
+  turns: readonly OwnerTurn[],
+  targetStart: number,
+  probe: SupportProbe,
+  stopStart: number,
+  upper: number,
+): number {
   let bestStart = 0;
   let bestVec = probe.vecAt(0);
   for (let start = stopStart; start <= upper; start += 1) {
@@ -537,7 +561,9 @@ function bestCaseAStart(probe: SupportProbe, stopStart: number, upper: number): 
       }
     }
   }
-  return bestStart;
+  return bestStart > 0
+    ? earliestMatchingStart(turns, targetStart, bestStart, bestVec, probe)
+    : bestStart;
 }
 
 function bestCaseBStart(
@@ -559,11 +585,7 @@ function bestCaseBStart(
     if (!isBetterSupport(candidateVec, baselineVec)) {
       return 0;
     }
-    return findFirstIndex(
-      1,
-      candidate,
-      (start) => probe.availAt(start) >= 0 && !isBetterSupport(candidateVec, probe.vecAt(start)),
-    );
+    return earliestMatchingStart(turns, targetStart, candidate, candidateVec, probe);
   }
   const avail0 = probe.availAt(0);
   const candidateAvail = probe.availAt(candidate);
@@ -665,7 +687,7 @@ function trimSupportWindow(
   );
   const probe: SupportProbe = { availAt, vecAt, satisfied };
   if (stopStart <= maxTrimIndex && availAt(stopStart) >= 0) {
-    const bestStart = bestCaseAStart(probe, stopStart, upper);
+    const bestStart = bestCaseAStart(turns, targetStart, probe, stopStart, upper);
     return { start: bestStart, used: usedAt(bestStart), trimmed: bestStart > 0 };
   }
   let candidate = upper;
