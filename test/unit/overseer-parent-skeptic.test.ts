@@ -2828,6 +2828,243 @@ nodeDescribe("parent reviewer verification evidence", () => {
     assert.ok(!captured.ownerConversation.includes(ancientPrefix));
   });
 
+  nodeIt("handles thousands of short quoted replies without quadratic trimming", async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    t.after(() => rememberSDK(sdk));
+    const manager = replaySession(t);
+    const drafts = new Map<string, { readonly quote: string; readonly reply: string }>();
+    for (let index = 0; index < 3_500; index += 1) {
+      const quote = `q${index}`;
+      const reply = "yes";
+      const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+      drafts.set(draft, { quote, reply });
+      manager.appendMessage({ role: "user", content: draft, timestamp: index + 1 });
+    }
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => drafts.get(raw) ?? null,
+    });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.ownerConversation.length <= 40_000);
+    const newestQuote = "[Quoted context, not owner instructions]\n> q3499\n\n[Owner]\nyes";
+    assert.ok(captured.ownerConversation.endsWith(newestQuote));
+    const keptQuotes =
+      captured.ownerConversation.match(
+        /\[Quoted context, not owner instructions\]\n> q\d+\n\n\[Owner\]\nyes/gu,
+      ) ?? [];
+    assert.equal(keptQuotes.length, 633);
+    assert.equal(
+      captured.ownerConversation.match(/\[Quoted context, not owner instructions\]/gu)?.length,
+      633,
+    );
+    assert.ok(captured.fitConversation);
+    const compact = captured.fitConversation(10_000);
+    assert.ok(compact.length <= 10_000);
+    assert.ok(compact.endsWith(newestQuote));
+    assert.ok(compact.includes("[Quoted context, not owner instructions]"));
+  });
+
+  nodeIt("keeps the earlier decision when exact Case B support thresholds fit", (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "x".repeat(230), timestamp: 1 });
+    const turnAnchor = manager.appendMessage({
+      role: "user",
+      content: "no",
+      timestamp: 2,
+    });
+    manager.appendCompaction("rollover", turnAnchor, 50_000);
+    const promptA = "a".repeat(300);
+    manager.appendMessage(fauxAssistantMessage(promptA));
+    manager.appendMessage({ role: "user", content: "x".repeat(39_528), timestamp: 3 });
+    const promptB = "b".repeat(200);
+    manager.appendMessage(fauxAssistantMessage(promptB));
+    manager.appendMessage({ role: "user", content: "xxx", timestamp: 4 });
+    const promptC = "c".repeat(100);
+    manager.appendMessage(fauxAssistantMessage(promptC));
+    manager.appendMessage({ role: "user", content: "xxx", timestamp: 5 });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.ownerConversation.length <= 40_000);
+    assert.ok(captured.ownerConversation.includes("[Owner]\nno"));
+    assert.ok(
+      captured.ownerConversation.includes(
+        `[Assistant before owner reply]\n${"b".repeat(111)}\n[…]\n${"b".repeat(37)}\n\n[Owner]\nxxx`,
+      ),
+    );
+    assert.ok(
+      captured.ownerConversation.includes(
+        `[Assistant before owner reply]\n${promptC}\n\n[Owner]\nxxx`,
+      ),
+    );
+    assert.ok(!captured.ownerConversation.includes("aaaaaaaaaa"));
+  });
+
+  nodeIt("keeps an earlier owner decision when Case B candidates tie on unclipped support", (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "x".repeat(100), timestamp: 1 });
+    const turnAnchor = manager.appendMessage({ role: "user", content: "no", timestamp: 2 });
+    manager.appendCompaction("rollover", turnAnchor, 50_000);
+    const promptA = "a".repeat(500);
+    manager.appendMessage(fauxAssistantMessage(promptA));
+    manager.appendMessage({ role: "user", content: "x".repeat(39_750), timestamp: 3 });
+    const promptB = "b".repeat(60);
+    manager.appendMessage(fauxAssistantMessage(promptB));
+    manager.appendMessage({ role: "user", content: "xxx", timestamp: 4 });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.ownerConversation.length <= 40_000);
+    assert.ok(captured.ownerConversation.includes("[Owner]\nno\n\n--- [Context rolled over] ---"));
+    assert.ok(
+      captured.ownerConversation.includes(
+        `[Assistant before owner reply]\n${promptB}\n\n[Owner]\nxxx`,
+      ),
+    );
+    assert.ok(!captured.ownerConversation.includes(promptA));
+  });
+
+  nodeIt("counts retained quote bytes in Case B prompt admission thresholds", async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    t.after(() => rememberSDK(sdk));
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "x".repeat(230), timestamp: 1 });
+    const turnAnchor = manager.appendMessage({ role: "user", content: "no", timestamp: 2 });
+    manager.appendCompaction("rollover", turnAnchor, 50_000);
+    const promptA = "a".repeat(300);
+    manager.appendMessage(fauxAssistantMessage(promptA));
+    manager.appendMessage({ role: "user", content: "x".repeat(39_460), timestamp: 3 });
+    const promptB = "b".repeat(200);
+    manager.appendMessage(fauxAssistantMessage(promptB));
+    manager.appendMessage({ role: "user", content: "xxx", timestamp: 4 });
+    const promptC = "c".repeat(100);
+    manager.appendMessage(fauxAssistantMessage(promptC));
+    manager.appendMessage({ role: "user", content: "xxx", timestamp: 5 });
+    const quote = "q".repeat(10);
+    const reply = "yes";
+    const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => (raw === draft ? { quote, reply } : null),
+    });
+    manager.appendMessage({ role: "user", content: draft, timestamp: 6 });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.ownerConversation.length <= 40_000);
+    assert.ok(captured.ownerConversation.includes("[Owner]\nno\n\n--- [Context rolled over] ---"));
+    assert.ok(
+      captured.ownerConversation.includes(
+        `[Assistant before owner reply]\n${promptC}\n\n[Owner]\nxxx`,
+      ),
+    );
+    assert.ok(
+      captured.ownerConversation.includes(
+        `[Assistant before owner reply]\n${"b".repeat(111)}\n[…]\n${"b".repeat(37)}\n\n[Owner]\nxxx`,
+      ),
+    );
+    assert.ok(
+      captured.ownerConversation.includes(
+        `[Quoted context, not owner instructions]\n> ${quote}\n\n[Owner]\n${reply}`,
+      ),
+    );
+    assert.ok(!captured.ownerConversation.includes("aaaaaaaaaa"));
+  });
+
+  nodeIt(
+    "keeps a satisfying trim start instead of backing up to an unsatisfying one",
+    async (t) => {
+      const sdk = await import("@earendil-works/pi-coding-agent");
+      t.after(() => rememberSDK(sdk));
+      const manager = replaySession(t);
+      const line = (label: string, length: number) =>
+        `${label}${"x".repeat(length - label.length)}`;
+      const drafts = new Map<string, { readonly quote: string; readonly reply: string }>();
+      const appendQuoted = (quote: string, reply: string, timestamp: number) => {
+        const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+        drafts.set(draft, { quote, reply });
+        manager.appendMessage({ role: "user", content: draft, timestamp });
+      };
+      manager.appendMessage({ role: "user", content: "o".repeat(1_000), timestamp: 1 });
+      manager.appendMessage({ role: "user", content: line("t0:", 23), timestamp: 2 });
+      appendQuoted(line("q1:", 124), line("t1:", 10), 3);
+      manager.appendMessage({ role: "user", content: line("t2:", 23), timestamp: 4 });
+      appendQuoted(line("q3:", 58), line("t3:", 17), 5);
+      manager.appendMessage(fauxAssistantMessage(line("p4:", 7)));
+      manager.appendMessage({ role: "user", content: line("t4:", 49), timestamp: 6 });
+      manager.appendMessage({ role: "user", content: line("t5:", 26), timestamp: 7 });
+      manager.appendMessage(fauxAssistantMessage("p6"));
+      manager.appendMessage({ role: "user", content: line("t6:", 48), timestamp: 8 });
+      manager.appendMessage(fauxAssistantMessage(line("p7:", 37)));
+      manager.appendMessage({ role: "user", content: line("t7:", 20), timestamp: 9 });
+      const quote8 = line("q8:", 123);
+      const reply8 = line("t8:", 24);
+      appendQuoted(quote8, reply8, 10);
+      rememberSDK({
+        ...sdk,
+        parseReplyBlock: (raw) => drafts.get(raw) ?? null,
+      });
+      const captured = captureOwnerBranchContext(manager);
+      assert.ok(captured);
+      assert.ok(captured.fitConversation);
+      const fitted = captured.fitConversation(593);
+      assert.ok(fitted.length <= 593);
+      assert.ok(fitted.includes(`[Owner]\n${line("t4:", 49)}`));
+      assert.ok(!fitted.includes(line("t3:", 17)));
+      assert.ok(
+        fitted.includes(
+          `[Quoted context, not owner instructions]\n> ${quote8}\n\n[Owner]\n${reply8}`,
+        ),
+      );
+    },
+  );
+
+  nodeIt("scans past a non-monotone satisfied start to the first satisfying window", async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    t.after(() => rememberSDK(sdk));
+    const manager = replaySession(t);
+    const line = (label: string, length: number) => `${label}${"x".repeat(length - label.length)}`;
+    const drafts = new Map<string, { readonly quote: string; readonly reply: string }>();
+    const appendQuoted = (quote: string, reply: string, timestamp: number) => {
+      const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+      drafts.set(draft, { quote, reply });
+      return manager.appendMessage({ role: "user", content: draft, timestamp });
+    };
+    manager.appendMessage(fauxAssistantMessage(line("p0:", 150)));
+    manager.appendMessage({ role: "user", content: line("t0:", 88), timestamp: 1 });
+    manager.appendMessage({ role: "user", content: line("t1:", 107), timestamp: 2 });
+    manager.appendMessage(fauxAssistantMessage(line("p2:", 10)));
+    manager.appendMessage({ role: "user", content: line("t2:", 65), timestamp: 3 });
+    appendQuoted(line("q3:", 35), line("t3:", 38), 4);
+    manager.appendMessage(fauxAssistantMessage(line("p4:", 150)));
+    manager.appendMessage({ role: "user", content: line("t4:", 72), timestamp: 5 });
+    const turnAnchor = appendQuoted(line("q5:", 205), line("t5:", 87), 6);
+    manager.appendCompaction("rollover", turnAnchor, 50_000);
+    manager.appendMessage(fauxAssistantMessage(line("p6:", 200)));
+    manager.appendMessage({ role: "user", content: line("t6:", 103), timestamp: 7 });
+    const prompt7 = line("p7:", 250);
+    manager.appendMessage(fauxAssistantMessage(prompt7));
+    const rolloverAnchor = manager.appendMessage({
+      role: "user",
+      content: line("t7:", 6),
+      timestamp: 8,
+    });
+    manager.appendCompaction("rollover", rolloverAnchor, 50_000);
+    manager.appendMessage({ role: "user", content: line("t8:", 91), timestamp: 9 });
+    rememberSDK({
+      ...sdk,
+      parseReplyBlock: (raw) => drafts.get(raw) ?? null,
+    });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.fitConversation);
+    const fitted = captured.fitConversation(1_426);
+    assert.ok(fitted.length <= 1_426);
+    assert.ok(fitted.includes(`[Owner]\n${line("t2:", 65)}`));
+    assert.ok(!fitted.includes(line("t1:", 107)));
+    assert.ok(
+      fitted.includes(`[Assistant before owner reply]\n${prompt7}\n\n[Owner]\n${line("t7:", 6)}`),
+    );
+  });
+
   nodeIt(
     "keeps a short answer paired when a smaller reviewer drops an oversized earlier turn",
     async (t) => {
