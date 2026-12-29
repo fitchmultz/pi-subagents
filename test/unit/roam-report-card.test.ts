@@ -408,7 +408,10 @@ nodeTest(
       }),
     };
     assert.deepEqual(await prepare("~/work"), { machine: "remote", folder: "/remote/home/work" });
-    assert.deepEqual(await prepare("~\\work"), { machine: "remote", folder: "/remote/home/work" });
+    assert.deepEqual(await prepare("~\\sub\\work"), {
+      machine: "remote",
+      folder: "/remote/home/sub/work",
+    });
     assert.deepEqual(await prepare("~"), { machine: "remote", folder: "/remote/home" });
     assert.deepEqual(await prepare("../work"), { machine: "remote", folder: "/projects/work" });
     home = "/projects/parent/~";
@@ -687,11 +690,7 @@ nodeTest(
         kind: "agent",
         verb: { namespace: "fitchmultz.subagents", key: "handledRuns", params: [2, false] },
       });
-      assert.deepEqual(Reflect.apply(runsCard.description, undefined, [call]), {
-        namespace: "fitchmultz.subagents",
-        key: "runs",
-        params: [2],
-      });
+      assert.equal(Reflect.apply(runsCard.description, undefined, [call]), "");
     }
 
     const CheckpointEntryView = cardMod.CheckpointEntryView;

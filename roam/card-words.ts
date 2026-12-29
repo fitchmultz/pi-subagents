@@ -297,6 +297,14 @@ export function refusalReason(call: ItemCall): string | undefined {
   );
 }
 
+function countDescription(action: string, intercom: boolean, count: number) {
+  if (action === "handled") {
+    return ""; // The headline already includes the count.
+  }
+  const runs = action === "unhandled" ? "unhandled" : "runs";
+  return messages.message(intercom ? "peers" : runs, count);
+}
+
 export function description(call: ItemCall): MessageData | "" | undefined {
   if (failed(call)) {
     // The panel owns the error. Suppress the steps view's raw first-line fallback.
@@ -311,8 +319,7 @@ export function description(call: ItemCall): MessageData | "" | undefined {
   const { action, label, count, status, decision, intercom, forked, readOnly, model } =
     presentation(call);
   if (count !== undefined) {
-    const runs = action === "unhandled" ? "unhandled" : "runs";
-    return messages.message(intercom ? "peers" : runs, count);
+    return countDescription(action, intercom, count);
   }
   if (action === "delegate") {
     return messages.message("delegation", forked, readOnly, model ?? "");

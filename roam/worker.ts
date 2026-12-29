@@ -107,7 +107,7 @@ async function expandHomePath(
   const env = await open.env(parent, context);
   const home = await env?.absolutePath("~", context);
   const homeFolder = home?.ok === true ? resolvedPath(home.value, ".") : undefined;
-  const homePath = cwd.startsWith("~\\") ? `~/${cwd.slice(2)}` : cwd;
+  const homePath = cwd.startsWith("~\\") ? `~/${cwd.slice(2).replaceAll("\\", "/")}` : cwd;
   const expanded = cwd === "~" ? home : await env?.absolutePath(homePath, context);
   // A suffix with ".." can make expanded and literal paths agree. Check the bare "~".
   if (
