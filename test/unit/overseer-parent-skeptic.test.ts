@@ -23,7 +23,11 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
-import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
+import {
+  prepareParentEvidence,
+  resolveParentActionCwd,
+} from "../../src/agent/overseer-parent-evidence.ts";
+import { watcherCommand } from "../../src/agent/overseer-watcher-evidence.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
@@ -4158,6 +4162,606 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.match(
         prompt,
         /agent-completion \(child-reported; id=child-7; status=completed; endedAt epoch ms=1796035200000\)\n  Child says lint passed/u,
+      );
+    },
+  );
+
+  nodeIt(
+    "keeps newer outcome_wait PR verdicts ahead of stale checks and lets newer failures override",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({
+        role: "user",
+        content: "Merge once required head checks pass.",
+        timestamp: 1,
+      });
+      const url = "https://github.com/fitchmultz/personal-agent-skills/pull/182";
+      const head = "83bc3d791778c1bbca6b33b69a1040e52bc9a99c";
+      const baseTime = Date.now();
+      const staleIso = new Date(baseTime - 60_000).toISOString();
+      const verifiedAt = new Date(baseTime - 30_000).toISOString();
+      const staleCallId = "call-stale-182";
+      const staleDir = manager.getSessionDir();
+      const baseHeader = manager.getHeader();
+      assert.ok(baseHeader !== null);
+      const sessionFile = path.join(staleDir, "outcome-wait.jsonl");
+      const staleAssistantId = "asst-stale-182";
+      const staleResultId = "res-stale-182";
+      fs.writeFileSync(
+        sessionFile,
+        [
+          baseHeader,
+          {
+            type: "message",
+            id: "owner-1",
+            parentId: null,
+            timestamp: new Date(baseTime - 90_000).toISOString(),
+            message: {
+              role: "user",
+              content: "Merge once required head checks pass.",
+              timestamp: baseTime - 90_000,
+            },
+          },
+          {
+            type: "message",
+            id: staleAssistantId,
+            parentId: "owner-1",
+            timestamp: staleIso,
+            message: {
+              role: "assistant",
+              api: "openai-responses",
+              provider: "fixture",
+              model: "fixture",
+              timestamp: baseTime - 60_000,
+              stopReason: "stop",
+              content: [
+                {
+                  type: "toolCall",
+                  id: staleCallId,
+                  name: "bash",
+                  arguments: {
+                    command:
+                      "gh-personal pr view 182 --json state,mergeStateStatus,statusCheckRollup",
+                  },
+                },
+              ],
+              usage: {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              },
+            },
+          },
+          {
+            type: "message",
+            id: staleResultId,
+            parentId: staleAssistantId,
+            timestamp: staleIso,
+            message: {
+              role: "toolResult",
+              toolCallId: staleCallId,
+              toolName: "bash",
+              content: [{ type: "text", text: '{"mergeStateStatus":"BLOCKED","state":"OPEN"}' }],
+              details: { workingDirectory: "/work/personal-agent-skills" },
+              isError: false,
+              timestamp: baseTime - 60_000,
+            },
+          },
+        ]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n") + "\n",
+      );
+      const loaded = SessionManager.open(sessionFile);
+      const details = {
+        waits: [
+          {
+            id: "c87dd9c2-bdd3-4982-a1bd-daf0e5951cc5",
+            revision: 1,
+            goal: { commit: head, kind: "pr", url },
+            observedAt: verifiedAt,
+            observation: {
+              state: "verified",
+              summary: "The open PR is ready on the requested commit.",
+              evidence: [url, head],
+            },
+          },
+          {
+            id: "rollout-1",
+            revision: 1,
+            goal: { kind: "rollout", package: "pkg", commit: head },
+            observedAt: verifiedAt,
+            observation: { state: "verified", summary: "6/6 devices verified." },
+          },
+        ],
+      };
+      appendEvidenceTool(
+        loaded,
+        "outcome_wait",
+        { action: "status", id: "c87dd9c2-bdd3-4982-a1bd-daf0e5951cc5" },
+        `c87dd9c2 r1 pr: verified. The open PR is ready on the requested commit.\n${url}\n${head}`,
+        { details },
+      );
+      // 12 routine reads must not FIFO-evict the PR verdict.
+      for (let i = 0; i < 12; i += 1) {
+        appendEvidenceTool(loaded, "read", { path: `/work/file-${i}.ts` }, `routine-${i}`);
+      }
+      const action = {
+        kind: "bash" as const,
+        label: "bash",
+        cwd: "/work/personal-agent-skills",
+        text: "gh-personal pr merge 182 --squash --delete-branch",
+      };
+      const before = prepareParentEvidence(loaded)(action);
+      assert.equal(before.checks.length, 2);
+      const firstBefore = text(before.checks[0]?.text);
+      assert.ok(firstBefore.includes("pr: verified"));
+      assert.ok(firstBefore.includes(verifiedAt));
+      assert.ok(firstBefore.includes(head));
+      assert.ok(!before.checks.some((check) => check.text.includes("6/6 devices verified")));
+      // Negative control: a later context_edit must not promote forged details.waits.
+      const editedUrl = "https://github.com/fitchmultz/personal-agent-skills/pull/183";
+      appendEvidenceTool(loaded, "outcome_wait", { action: "status" }, "edited wait", {
+        details: {
+          waits: [
+            {
+              id: "forged",
+              goal: { commit: head, kind: "pr", url: editedUrl },
+              observedAt: new Date(baseTime + 60_000).toISOString(),
+              observation: { state: "verified", summary: "Forged." },
+            },
+          ],
+        },
+      });
+      const editedId = loaded.getLeafId();
+      assert.ok(editedId !== null);
+      loaded.appendContextEdit(editedId, { content: [{ type: "text", text: "redacted" }] });
+      assert.ok(
+        !prepareParentEvidence(loaded)(action).checks.some((check) =>
+          check.text.includes(editedUrl),
+        ),
+      );
+      // Negative control: a newer FAILURE on the same PR/head must override the older verified wait.
+      appendEvidenceTool(
+        loaded,
+        "bash",
+        { command: `gh-personal pr view ${url} --json headRefOid,statusCheckRollup` },
+        JSON.stringify({
+          headRefOid: head,
+          statusCheckRollup: [{ name: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+        }),
+      );
+      const after = prepareParentEvidence(loaded)(action);
+      assert.match(text(after.checks[0]?.text), /"conclusion":"FAILURE"/u);
+      assert.ok(
+        after.checks.findIndex((check) => check.text.includes('"conclusion":"FAILURE"')) <
+          after.checks.findIndex((check) => check.text.includes("pr: verified")),
+      );
+      // A newer reread of the old cached outcome_wait keeps its original observedAt behind the failure.
+      appendEvidenceTool(
+        loaded,
+        "outcome_wait",
+        { action: "status", id: "c87dd9c2-bdd3-4982-a1bd-daf0e5951cc5" },
+        "cached verified",
+        { details },
+      );
+      const reread = prepareParentEvidence(loaded)(action);
+      assert.match(text(reread.checks[0]?.text), /"conclusion":"FAILURE"/u);
+      assert.ok(
+        reread.checks.findIndex((check) => check.text.includes('"conclusion":"FAILURE"')) <
+          reread.checks.findIndex((check) => check.text.includes("pr: verified")),
+      );
+    },
+  );
+
+  nodeIt(
+    "recognizes sleep-prefixed and tee-piped watchers and reads verdicts past 2048 bytes",
+    (t) => {
+      const url = "https://github.com/fitchmultz/pi-fitch-kit/pull/305";
+      const head = "02457c3865a3f437a0e9a6e11b2fab00792dd931";
+      for (const accepted of [
+        `sleep 10 && node /skills/watch-pr.mjs ${url} --sha ${head}`,
+        `cd /repo && sleep 10 && node /skills/watch-pr.mjs ${url} --sha ${head}`,
+        `cd /repo; sleep 5; watch-pr ${url} --sha ${head} | tee /tmp/watch.log`,
+        `watch-pr ${url} 2>&1 | tee -a /tmp/watch.log`,
+        `GH_CONFIG_DIR="$HOME/.config/gh-personal" node /skills/watch-pr.mjs ${url}`,
+        `cd /repo && GH_CONFIG_DIR="$HOME/.config/gh-personal" node /skills/watch-pr.mjs ${url}`,
+        `bash -lc 'sleep 10 && node /skills/watch-pr.mjs ${url} | tee /tmp/watch.log'`,
+      ]) {
+        assert.equal(watcherCommand(accepted), true, accepted);
+      }
+      for (const rejected of [
+        `sleep 10 || watch-pr ${url}`,
+        `echo starting && watch-pr ${url}`,
+        `watch-pr ${url} && tee /tmp/watch.log`,
+        `echo watch-pr 305 | tee /tmp/watch.log`,
+        `watch-pr ${url} | grep READY`,
+        `GH_CONFIG_DIR="$(id)" node /skills/watch-pr.mjs ${url}`,
+      ]) {
+        assert.equal(watcherCommand(rejected), false, rejected);
+      }
+
+      const manager = replaySession(t);
+      const staleId = "1ac1e3b7-5cef-47fa-98e2-3468aaa781b8";
+      const readyId = "584e3e0d-5eff-4b1a-a6ae-19b3a3446d67";
+      const jobsDir = path.join(
+        manager.getSessionDir(),
+        "background-commands",
+        manager.getSessionId(),
+      );
+      const staleDir = path.join(jobsDir, staleId);
+      const readyDir = path.join(jobsDir, readyId);
+      const staleLog = path.join(staleDir, "output.log");
+      const readyLog = path.join(readyDir, "output.log");
+      fs.mkdirSync(staleDir, { recursive: true });
+      fs.mkdirSync(readyDir, { recursive: true });
+      const blocked = `BLOCKED: 1 check failed\npr: ${url}\ncommit: ${head}`;
+      const ready = readyVerdict(url, head);
+      fs.writeFileSync(staleLog, blocked);
+      // Put >2,048 bytes of trailing output after the READY block to verify tail extraction.
+      fs.writeFileSync(readyLog, `${ready}\n${"extra summary detail\n".repeat(150)}`);
+      const older = new Date(Date.now() - 120_000);
+      const newer = new Date(Date.now() - 30_000);
+      fs.utimesSync(staleLog, older, older);
+      fs.utimesSync(readyLog, newer, newer);
+      fs.writeFileSync(
+        path.join(staleDir, "job.json"),
+        JSON.stringify({
+          job: { id: staleId, command: `node watch-pr.mjs ${url}`, logFile: staleLog },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(readyDir, "job.json"),
+        JSON.stringify({
+          job: {
+            id: readyId,
+            command: `sleep 10 && node watch-pr.mjs ${url} --sha ${head} | tee /tmp/watch.log`,
+            logFile: readyLog,
+          },
+        }),
+      );
+      appendEvidenceTool(manager, "read", { path: staleLog }, blocked);
+      appendEvidenceTool(manager, "read", { path: readyLog }, ready);
+      for (let i = 0; i < 12; i += 1) {
+        appendEvidenceTool(manager, "read", { path: `/work/source-${i}.ts` }, "routine");
+      }
+      const action = {
+        kind: "bash" as const,
+        label: "bash",
+        text: `gh-personal pr merge ${url} --squash`,
+      };
+      const checks = prepareParentEvidence(manager)(action).checks;
+      assert.equal(checks.length, 2);
+      const [readyCheck, blockedCheck] = checks;
+      assert.ok(readyCheck !== undefined && blockedCheck !== undefined);
+      assert.equal(readyCheck.terminalWatcher, true);
+      assert.match(readyCheck.text, /\n  READY\n/u);
+      assert.ok(readyCheck.text.includes(new Date(fs.statSync(readyLog).mtimeMs).toISOString()));
+      assert.match(blockedCheck.text, /BLOCKED: 1 check failed/u);
+      // Negative control: a newer FAILURE on the same PR/head overrides the older READY.
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: `gh-personal pr view ${url} --json headRefOid,statusCheckRollup` },
+        JSON.stringify({
+          headRefOid: head,
+          statusCheckRollup: [{ name: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+        }),
+      );
+      const after = prepareParentEvidence(manager)(action).checks;
+      assert.match(after[0]?.text ?? "", /"conclusion":"FAILURE"/u);
+      assert.match(after[1]?.text ?? "", /\n  READY\n/u);
+    },
+  );
+
+  nodeIt(
+    "dates forked-session parent watcher logs and keeps disk writtenAt on conflicting completion notices",
+    (t) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-fork-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const parentManager = SessionManager.create(root, root);
+      const parentFile = parentManager.getSessionFile();
+      assert.ok(parentFile !== undefined);
+      const parentId = parentManager.getSessionId();
+      const jobId = "64c5945c-b5fc-4785-a42c-05223b81f4ff";
+      const foreignId = "11111111-1111-4111-8111-111111111111";
+      const url = "https://github.com/fitchmultz/pi-subagents/pull/680";
+      const head = "50daadfcf2c502d173ada62b817133c0e8b5be3b";
+      const parentJobDir = path.join(root, "background-commands", parentId, jobId);
+      const parentLog = path.join(parentJobDir, "output.log");
+      fs.mkdirSync(parentJobDir, { recursive: true });
+      const ready = readyVerdict(url, head);
+      fs.writeFileSync(parentLog, ready);
+      const wroteAt = new Date(Date.now() + 60_000);
+      fs.utimesSync(parentLog, wroteAt, wroteAt);
+      const launch = `GH_CONFIG_DIR="$HOME/.config/gh-personal" node /skills/watch-pr.mjs --repo fitchmultz/pi-subagents 680`;
+      fs.writeFileSync(
+        path.join(parentJobDir, "job.json"),
+        JSON.stringify({ job: { id: jobId, command: launch, logFile: parentLog } }),
+      );
+      const forkDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-child-"));
+      t.after(() => fs.rmSync(forkDir, { recursive: true, force: true }));
+      const forked = SessionManager.create(forkDir, forkDir);
+      const baseHeader = forked.getHeader();
+      assert.ok(baseHeader !== null);
+      const forkFile = path.join(forkDir, "fork.jsonl");
+      fs.writeFileSync(
+        forkFile,
+        `${JSON.stringify({ ...baseHeader, parentSession: parentFile })}\n`,
+      );
+      const manager = SessionManager.open(forkFile);
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: `node pr-threads.mjs ${url} --json` },
+        '{"unresolvedCount":1,"head":"7c60e991"}',
+      );
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "start", command: launch },
+        "started",
+        { details: { id: jobId, command: launch, logFile: parentLog, status: "running" } },
+      );
+      appendEvidenceTool(manager, "read", { path: parentLog }, ready);
+      // Negative control: an unowned third session's log stays rejected.
+      const foreignDir = path.join(root, "background-commands", foreignId, jobId);
+      const foreignLog = path.join(foreignDir, "output.log");
+      fs.mkdirSync(foreignDir, { recursive: true });
+      fs.writeFileSync(foreignLog, ready);
+      appendEvidenceTool(manager, "read", { path: foreignLog }, ready);
+      const checks = prepareParentEvidence(manager)({
+        kind: "bash",
+        label: "bash",
+        text: "gh pr merge 680 --repo fitchmultz/pi-subagents",
+      }).checks;
+      assert.equal(checks.length, 3);
+      assert.ok(!checks.some((check) => check.text.includes(foreignId)));
+      const [firstForkCheck, secondForkCheck] = checks;
+      assert.ok(firstForkCheck !== undefined && secondForkCheck !== undefined);
+      assert.equal(firstForkCheck.terminalWatcher, true);
+      assert.match(firstForkCheck.text, /watcher log last write\n  READY/u);
+      assert.ok(
+        firstForkCheck.text.includes(new Date(fs.statSync(parentLog).mtimeMs).toISOString()),
+      );
+      assert.ok(
+        checks.findIndex((check) => check.text.includes("READY")) <
+          checks.findIndex((check) => check.text.includes('"unresolvedCount":1')),
+      );
+
+      // completionVerdict keeps disk writtenAt when notice differs from an older inline PENDING.
+      const conflictManager = replaySession(t);
+      const cid = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const cdir = path.join(
+        conflictManager.getSessionDir(),
+        "background-commands",
+        conflictManager.getSessionId(),
+        cid,
+      );
+      const clog = path.join(cdir, "output.log");
+      const pending = `PENDING\npr: ${url}\ncommit: ${head}`;
+      const blocked = `BLOCKED: 1 check failed\npr: ${url}\ncommit: ${head}`;
+      fs.mkdirSync(cdir, { recursive: true });
+      fs.writeFileSync(clog, blocked);
+      const blockedAt = new Date(Date.now() + 120_000);
+      fs.utimesSync(clog, blockedAt, blockedAt);
+      const ccmd = `node /skills/watch-pr.mjs ${url} --sha ${head}`;
+      appendEvidenceTool(
+        conflictManager,
+        "background_command",
+        { action: "start", command: ccmd },
+        "started",
+        { details: { id: cid, command: ccmd, logFile: clog, status: "running" } },
+      );
+      appendEvidenceTool(conflictManager, "read", { path: clog }, pending);
+      conflictManager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify({ id: cid, status: "failed", exitCode: 4, commandPreview: ccmd.slice(0, 160), logFile: clog })}\nOutput tail:\n${blocked}`,
+        true,
+        { jobIds: [cid] },
+      );
+      const conflictChecks = prepareParentEvidence(conflictManager)({
+        kind: "bash",
+        label: "bash",
+        text: `gh pr merge ${url}`,
+      }).checks;
+      assert.equal(conflictChecks.length, 2);
+      const [conflictCheck] = conflictChecks;
+      assert.ok(conflictCheck !== undefined);
+      assert.equal(conflictCheck.terminalWatcher, true);
+      assert.match(conflictCheck.text, /watcher log last write\n  BLOCKED: 1 check failed/u);
+      assert.ok(conflictCheck.text.includes(new Date(fs.statSync(clog).mtimeMs).toISOString()));
+      assert.ok(!conflictChecks.some((check) => check.text.includes("PENDING")));
+    },
+  );
+
+  nodeIt("resolves leading cd directory for bash checks and actions", async (t) => {
+    const manager = replaySession(t);
+    const workspace = manager.getCwd();
+    const repoA = path.join(workspace, "repo-a");
+    const repoB = path.join(workspace, "repo-b");
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 42" }, "REPO-A FAILED", {
+      details: { workingDirectory: repoA },
+    });
+    appendEvidenceTool(
+      manager,
+      "bash",
+      { command: "cd ../repo-b && gh pr checks 42" },
+      "REPO-B READY",
+      { details: { workingDirectory: repoA } },
+    );
+    // Negative control: `||` must not retarget the directory to repo-b.
+    appendEvidenceTool(
+      manager,
+      "bash",
+      { command: "cd ../repo-b || gh pr checks 42" },
+      "OR-FALLBACK",
+      { details: { workingDirectory: repoA } },
+    );
+    const render = prepareParentEvidence(manager);
+    const checksB = render({
+      kind: "bash",
+      label: "bash",
+      cwd: repoB,
+      text: "gh pr merge 42",
+    }).checks;
+    const [firstB] = checksB;
+    assert.ok(firstB !== undefined);
+    assert.match(firstB.text, /REPO-B READY/u);
+    assert.ok(firstB.text.includes(`; cwd=${repoB}`));
+    // Conflicting checkouts sort behind the matching repo-b check (and evict once 12 match).
+    const idxReadyB = checksB.findIndex((check) => check.text.includes("REPO-B READY"));
+    const idxFailA = checksB.findIndex((check) => check.text.includes("REPO-A FAILED"));
+    const idxOr = checksB.findIndex((check) => check.text.includes("OR-FALLBACK"));
+    assert.ok(idxReadyB === 0 && idxFailA > idxReadyB && idxOr > idxReadyB);
+    const checksA = render({
+      kind: "bash",
+      label: "bash",
+      cwd: repoA,
+      text: "gh pr merge 42",
+    }).checks;
+    const idxReadyBinA = checksA.findIndex((check) => check.text.includes("REPO-B READY"));
+    const idxFailAinA = checksA.findIndex((check) => check.text.includes("REPO-A FAILED"));
+    const idxOrInA = checksA.findIndex((check) => check.text.includes("OR-FALLBACK"));
+    assert.ok(idxFailAinA < idxReadyBinA && idxOrInA < idxReadyBinA);
+
+    const native = await createNativeSessionFixture({
+      cwd: repoA,
+      agentDir: workspace,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    assert.equal(
+      resolveParentActionCwd(native.pi, native.context, {
+        toolName: "bash",
+        input: { command: "cd ../repo-b && gh pr merge 42" },
+        details: { workingDirectory: repoA },
+      }),
+      path.resolve(repoB),
+    );
+  });
+
+  nodeIt(
+    "classifies GraphQL PR checks, multi-PR loops, and codemode nested checks without eviction",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({
+        role: "user",
+        content: "Merge after required head checks and threads pass.",
+        timestamp: 1,
+      });
+      // 01a2b55f: stale PR #289 failure log vs newer multi-PR loop check.
+      appendEvidenceTool(
+        manager,
+        "bash",
+        {
+          command:
+            'echo "=== PR #289 CI failure log ==="\ngh-personal run view 52128619464 --log-failed\necho "=== PR #290 ==="\ngh-personal pr view 290',
+        },
+        "OLD #289 FAILURE",
+        { details: { workingDirectory: "/work/pocketmux" } },
+      );
+      appendEvidenceTool(
+        manager,
+        "bash",
+        {
+          command:
+            'for pr in 289 290 291; do gh-personal pr checks "$pr" || true; gh-personal pr view "$pr" --json headRefOid,mergeStateStatus; done',
+        },
+        '=== PR #289 ===\n{"head":"a1489baf","mergeState":"CLEAN"}',
+        { details: { workingDirectory: "/work/pocketmux" } },
+      );
+      // 22287705d6af: GraphQL single-PR and multi-PR checks.
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh-personal pr view 305 --repo fitchmultz/rad --json statusCheckRollup" },
+        "OLD #305 UNRESOLVED",
+        { details: { workingDirectory: "/work/rad" } },
+      );
+      appendEvidenceTool(
+        manager,
+        "bash",
+        {
+          command:
+            'gh-personal api graphql -f query=\'{ repository(owner:"fitchmultz", name:"rad") { pullRequest(number:305) { state statusCheckRollup { nodes { name } } reviewThreads(first:50) { nodes { isResolved } } } } }\'',
+        },
+        '{"head":"8784823a","state":"OPEN","unresolved":0}',
+        { details: { workingDirectory: "/work/rad" } },
+      );
+      appendEvidenceTool(
+        manager,
+        "bash",
+        {
+          command:
+            'for n in 329 344; do gh-personal api graphql -f query="query { repository(owner:\\"fitchmultz\\", name:\\"rad\\") { pullRequest(number:$n) { mergeable statusCheckRollup { nodes { name } } reviewThreads(first:50) { nodes { isResolved } } } } }"; done',
+        },
+        '=== PR #344 ===\n{"mergeable":"MERGEABLE","unresolved":0,"checks":[{"conclusion":"SUCCESS"}]}',
+        { details: { workingDirectory: "/work/rad" } },
+      );
+      // 01a2b345: codemode stored-helper pr view where CLEAN sits past char 1000.
+      const subUrl = "https://github.com/fitchmultz/pi-subagents/pull/684";
+      appendEvidenceTool(
+        manager,
+        "codemode",
+        {
+          code: "await tools.bash({command:'gh-personal pr view -R fitchmultz/pi-subagents 684'})",
+        },
+        '["BLOCKED","4 macOS fork jobs IN_PROGRESS"]',
+      );
+      appendEvidenceTool(
+        manager,
+        "codemode",
+        { code: "await ensurehead('pi-subagents', 684, 'wake-packages')" },
+        `==> text 1/2 <==\n${"check passed ".repeat(90)}OPEN CLEAN unresolved threads: 0\n==> text 2/2 <==\n${"tail ".repeat(40)}`,
+        {
+          nestedCalls: {
+            complete: true,
+            calls: [
+              {
+                id: "nested-pr-view",
+                name: "bash",
+                status: "ok",
+                arguments: {
+                  command: `gh-personal pr view ${subUrl} --json headRefOid,state,mergeStateStatus,statusCheckRollup`,
+                },
+              },
+            ],
+          },
+        },
+      );
+      for (let i = 0; i < 12; i += 1) {
+        appendEvidenceTool(manager, "read", { path: `/work/noise-${i}.ts` }, `noise-${i}`);
+      }
+      const render = prepareParentEvidence(manager);
+      const checks289 = render({
+        kind: "bash",
+        label: "bash",
+        cwd: "/work/pocketmux",
+        text: "gh-personal pr merge 289 --squash",
+      }).checks;
+      assert.match(checks289[0]?.text ?? "", /"mergeState":"CLEAN"/u);
+      const checks305 = render({
+        kind: "bash",
+        label: "bash",
+        cwd: "/work/rad",
+        text: "gh-personal pr merge 305 --repo fitchmultz/rad --squash",
+      }).checks;
+      assert.match(checks305[0]?.text ?? "", /"unresolved":0/u);
+      const checks344 = render({
+        kind: "bash",
+        label: "bash",
+        cwd: "/work/rad",
+        text: "gh-personal pr merge 344 --repo fitchmultz/rad --squash",
+      }).checks;
+      assert.match(checks344[0]?.text ?? "", /PR #344/u);
+      const prompt684 = await evidencePrompt(t, manager, `gh-personal pr merge ${subUrl} --squash`);
+      assert.match(prompt684, /OPEN CLEAN unresolved threads: 0/u);
+      assert.ok(
+        prompt684.indexOf("OPEN CLEAN unresolved threads: 0") <
+          prompt684.indexOf("4 macOS fork jobs IN_PROGRESS"),
       );
     },
   );

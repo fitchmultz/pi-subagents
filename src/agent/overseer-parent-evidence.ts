@@ -16,6 +16,7 @@ import { safeLabel } from "../pi-intercom/validation.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
+import { parseSimpleSegments } from "./overseer-bash-gate.ts";
 import { executionCwd, resolveCwd } from "./cwd.ts";
 import {
   evidenceExcerpt,
@@ -44,6 +45,7 @@ export const TOOL_NAMES: ReadonlySet<string> = new Set([
   "agent_runs",
   "codemode",
   "change_dir",
+  "outcome_wait",
   "macuse_act",
   "macuse_observe",
   "agent_browser",
@@ -107,7 +109,8 @@ export interface LiveObservation {
 type ParentSession = Pick<
   ExtensionContext["sessionManager"],
   "buildSessionProjection" | "getBranch" | "getSessionDir" | "getSessionFile" | "getSessionId"
->;
+> &
+  Partial<Pick<ExtensionContext["sessionManager"], "getHeader">>;
 type ProjectedMessage = ProjectedSessionEntry["messages"][number];
 type ToolResult = Extract<ProjectedMessage, { role: "toolResult" }>;
 type ObservedCall = { readonly name: string; readonly arguments: Record<string, unknown> };
@@ -197,6 +200,52 @@ function stampedTargetCwd(details: unknown): string | undefined {
   return directoryField(details, "workingDirectory") ?? directoryField(details, "cwd");
 }
 
+function expandHome(directory: string): string {
+  if (directory === "~" || directory.startsWith("~/") || directory.startsWith(`~${path.sep}`)) {
+    return path.join(os.homedir(), directory.slice(2));
+  }
+  return directory;
+}
+
+function cdTarget(tokens: readonly string[]): string | undefined {
+  const args = tokens[1] === "--" ? tokens.slice(2) : tokens.slice(1);
+  if (args.length === 0) {
+    return os.homedir();
+  }
+  const target = args[0];
+  return args.length === 1 && target !== undefined && target.length > 0 && target !== "-"
+    ? target
+    : undefined;
+}
+
+function resolveLeadingCd(command: string, baseCwd: string | undefined): string | undefined {
+  const segments = parseSimpleSegments(command)?.segments;
+  if (segments === undefined || segments.length < 2) {
+    return undefined;
+  }
+  let current = baseCwd;
+  let changed = false;
+  for (const { tokens, separator } of segments) {
+    if (tokens[0] !== "cd" || (separator !== "&&" && separator !== ";")) {
+      break;
+    }
+    const target = cdTarget(tokens);
+    if (target === undefined) {
+      return undefined;
+    }
+    const expanded = expandHome(target);
+    if (path.isAbsolute(expanded)) {
+      current = path.resolve(expanded);
+    } else if (current !== undefined) {
+      current = resolveCwd(current, expanded);
+    } else {
+      return undefined;
+    }
+    changed = true;
+  }
+  return changed ? current : undefined;
+}
+
 // Background commands use Pi's shell path forms. Delegated directories are literal paths.
 function requestedDirectory(toolName: string, input: unknown): string | undefined {
   if (toolName === "bash") {
@@ -206,13 +255,7 @@ function requestedDirectory(toolName: string, input: unknown): string | undefine
   if (toolName !== "background_command" || directory === undefined) {
     return directory;
   }
-  if (directory.startsWith("file://")) {
-    return fileURLToPath(directory);
-  }
-  if (directory === "~" || directory.startsWith("~/") || directory.startsWith(`~${path.sep}`)) {
-    return path.join(os.homedir(), directory.slice(2));
-  }
-  return directory;
+  return directory.startsWith("file://") ? fileURLToPath(directory) : expandHome(directory);
 }
 
 export function resolveParentActionCwd(
@@ -227,9 +270,14 @@ export function resolveParentActionCwd(
   if (event.toolName === "intercom") {
     return undefined;
   }
+  const bashCommand =
+    event.toolName === "bash" && typeof event.input.command === "string"
+      ? event.input.command
+      : undefined;
   const stamped = stampedTargetCwd(event.details);
   if (stamped !== undefined) {
-    return path.isAbsolute(stamped) ? path.resolve(stamped) : undefined;
+    const base = path.isAbsolute(stamped) ? path.resolve(stamped) : undefined;
+    return (bashCommand === undefined ? undefined : resolveLeadingCd(bashCommand, base)) ?? base;
   }
   try {
     const target = requestedDirectory(event.toolName, event.input);
@@ -240,7 +288,8 @@ export function resolveParentActionCwd(
     if (target !== undefined && path.isAbsolute(target)) {
       return path.resolve(target);
     }
-    return resolveCwd(executionCwd(pi, ctx), target);
+    const base = resolveCwd(executionCwd(pi, ctx), target);
+    return (bashCommand === undefined ? undefined : resolveLeadingCd(bashCommand, base)) ?? base;
   } catch {
     // The directory owner can be unavailable. Don't attribute work to a guessed directory.
     return undefined;
@@ -256,11 +305,17 @@ export function reviewDirectory(cwd: string | undefined, label = "cwd"): string 
   return `; ${label}=${evidenceExcerpt(name, MAX_TARGET_CHARS).replaceAll("\n", " ")}`;
 }
 
-function toolDirectory(name: string, details: unknown, job: WatcherJob | undefined) {
+function toolDirectory(call: ObservedCall, details: unknown, job: WatcherJob | undefined) {
   if (job?.cwd !== undefined) {
     return { cwd: job.cwd, label: reviewDirectory(job.cwd, "watcher cwd") };
   }
-  const cwd = name === "read" ? undefined : stampedTargetCwd(details);
+  const baseCwd = call.name === "read" ? undefined : stampedTargetCwd(details);
+  const bashCommand =
+    call.name === "bash" && typeof call.arguments.command === "string"
+      ? call.arguments.command
+      : undefined;
+  const cwd =
+    (bashCommand === undefined ? undefined : resolveLeadingCd(bashCommand, baseCwd)) ?? baseCwd;
   return { cwd, label: reviewDirectory(cwd) };
 }
 
@@ -274,23 +329,50 @@ function isLauncherCheck(command: unknown): boolean {
   return typeof command === "string" && command.includes("watch-") && watcherCommand(command);
 }
 
-function isCheckCommand(
-  { name, arguments: args }: ObservedCall,
+function isDirectCheckCommand(command: string): boolean {
+  return (
+    CHECK_COMMAND.test(command) ||
+    (/\bapi\s+graphql\b/u.test(command) &&
+      /\bpullRequest\b/u.test(command) &&
+      /\b(?:statusCheckRollup|reviewThreads|mergeStateStatus|mergeable)\b/u.test(command))
+  );
+}
+
+function nestedCheckCommands(
+  { name }: ObservedCall,
   message: ToolResult | ToolResultEvent,
-): boolean {
-  const command = args.command ?? args.code;
-  if (!["bash", "background_command", "codemode"].includes(name) || typeof command !== "string") {
+): string[] {
+  if (name !== "codemode" || !("role" in message)) {
+    return [];
+  }
+  const commands: string[] = [];
+  for (const nested of message.nestedCalls?.calls ?? []) {
+    const command = nested.arguments?.command;
+    if (
+      nested.name === "bash" &&
+      typeof command === "string" &&
+      (isDirectCheckCommand(command) || isLauncherCheck(command))
+    ) {
+      commands.push(command);
+    }
+  }
+  return commands;
+}
+
+function isCheckCommand(call: ObservedCall, message: ToolResult | ToolResultEvent): boolean {
+  const command = call.arguments.command ?? call.arguments.code;
+  if (
+    !["bash", "background_command", "codemode"].includes(call.name) ||
+    typeof command !== "string"
+  ) {
     return false;
   }
   // Direct results can include composite checks. Only a verified job can yield a terminal verdict.
-  if (CHECK_COMMAND.test(command)) {
+  if (isDirectCheckCommand(command)) {
     return true;
   }
-  return name === "codemode"
-    ? "role" in message &&
-        message.nestedCalls?.calls.some(
-          (call) => call.name === "bash" && isLauncherCheck(call.arguments?.command),
-        ) === true
+  return call.name === "codemode"
+    ? nestedCheckCommands(call, message).length > 0
     : isLauncherCheck(command);
 }
 
@@ -299,16 +381,55 @@ function isCheckCommand(
 interface ReviewTarget {
   readonly repo: string | undefined;
   readonly pr?: string;
+  readonly prs?: readonly string[];
   readonly branch?: string | undefined;
   readonly cwd: string | undefined;
+}
+
+function graphqlRepo(text: string): string | undefined {
+  const match =
+    /\brepository\s*\(\s*owner\s*:\s*\\?["']([\w.-]+)\\?["']\s*,\s*name\s*:\s*\\?["']([\w.-]+)\\?["']/iu.exec(
+      text,
+    );
+  const owner = match?.[1];
+  const name = match?.[2];
+  return owner !== undefined && name !== undefined ? `${owner}/${name}`.toLowerCase() : undefined;
+}
+
+function graphqlPr(text: string): string | undefined {
+  return /\bpullRequest\s*\(\s*number\s*:\s*(\d+)\s*\)/u.exec(text)?.[1];
+}
+
+function loopPrs(text: string): readonly string[] | undefined {
+  const match = /\bfor\s+([A-Za-z_]\w*)\s+in\s+(\d+(?:\s+\d+)*)\s*(?:;|\n)/u.exec(text);
+  if (!match) {
+    return undefined;
+  }
+  const [, variable = "", list = ""] = match;
+  if (
+    !new RegExp(`\\$(?:\\{${variable}\\}|${variable}\\b)`, "u").test(
+      text.slice(match.index + match[0].length),
+    )
+  ) {
+    return undefined;
+  }
+  const numbers = list.trim().split(/\s+/u);
+  return numbers.length > 0 ? numbers : undefined;
 }
 
 function reviewTarget(text: string, cwd?: string): ReviewTarget {
   const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/iu.exec(text);
   const repoFlag = /(?:--repo[=\s]+|-R\s*)["']?([\w.-]+\/[\w.-]+)["']?/u;
-  const repo = (url?.[1] ?? repoFlag.exec(text)?.[1])?.toLowerCase();
-  const ref = url?.[2] ?? commandRef(text.replace(repoFlag, ""));
-  return { repo, cwd, ...targetRef(ref, text) };
+  const repo = (url?.[1] ?? repoFlag.exec(text)?.[1])?.toLowerCase() ?? graphqlRepo(text);
+  const ref = url?.[2] ?? commandRef(text.replace(repoFlag, "")) ?? graphqlPr(text);
+  const target = targetRef(ref, text);
+  if (target.pr === undefined) {
+    const prs = loopPrs(text);
+    if (prs !== undefined) {
+      return { repo, cwd, prs };
+    }
+  }
+  return { repo, cwd, ...target };
 }
 
 function commandRef(command: string): string | undefined {
@@ -336,26 +457,54 @@ function same(a: string | undefined, b: string | undefined): boolean {
   return a !== undefined && a === b;
 }
 
+function targetPrs(target: ReviewTarget): readonly string[] | undefined {
+  return target.pr !== undefined ? [target.pr] : target.prs;
+}
+
+function repoMatchesCwd(repo: string | undefined, cwd: string | undefined): boolean {
+  const name = repo?.split("/")[1];
+  return (
+    name !== undefined &&
+    cwd !== undefined &&
+    cwd.toLowerCase().split(path.sep).includes(name.toLowerCase())
+  );
+}
+
+function isScoped(target: ReviewTarget, candidate: ReviewTarget, repo: boolean): boolean {
+  return (
+    repo ||
+    same(target.cwd, candidate.cwd) ||
+    (target.repo === undefined &&
+      candidate.cwd === undefined &&
+      repoMatchesCwd(candidate.repo, target.cwd))
+  );
+}
+
 function relevance(action: ParentAction) {
   const target = reviewTarget(action.text, action.cwd);
+  const wantedPrs = targetPrs(target);
   return (candidate: ReviewTarget) => {
     const repo = same(target.repo, candidate.repo);
-    if (conflicts(target.repo, candidate.repo) || conflicts(target.pr, candidate.pr)) {
+    const candidatePrs = targetPrs(candidate);
+    const prOverlap =
+      wantedPrs !== undefined &&
+      candidatePrs !== undefined &&
+      wantedPrs.some((id) => candidatePrs.includes(id));
+    if (
+      conflicts(target.repo, candidate.repo) ||
+      (wantedPrs !== undefined && candidatePrs !== undefined && !prOverlap)
+    ) {
       return -1;
     }
-    const pr = same(target.pr, candidate.pr);
     const differentCheckout = !repo && conflicts(target.cwd, candidate.cwd);
-    if (differentCheckout && (target.repo === undefined || !pr)) {
+    if (differentCheckout && (target.repo === undefined || !prOverlap)) {
       return -1;
     }
-    const scoped = repo || same(target.cwd, candidate.cwd);
-    if (pr) {
+    const scoped = isScoped(target, candidate, repo);
+    if (prOverlap) {
       return 2 + Number(scoped);
     }
-    if (same(target.branch, candidate.branch)) {
-      return 2;
-    }
-    return Number(scoped);
+    return same(target.branch, candidate.branch) ? 2 : Number(scoped);
   };
 }
 
@@ -385,6 +534,63 @@ function renderRuns(action: ParentAction, runs: readonly ParentRun[]): string[] 
       ({ id, name, status, cwd, endedAt }) =>
         "- " + JSON.stringify({ id, name, status, cwd, endedAt }),
     );
+}
+
+function parseOutcomeWait(wait: unknown) {
+  if (
+    !isRecord(wait) ||
+    !isRecord(wait.goal) ||
+    (wait.goal.kind !== "pr" && wait.goal.kind !== "run") ||
+    typeof wait.goal.url !== "string" ||
+    !isRecord(wait.observation)
+  ) {
+    return;
+  }
+  const { kind, url, commit } = wait.goal;
+  const state = typeof wait.observation.state === "string" ? wait.observation.state : "unknown";
+  const summary =
+    typeof wait.observation.summary === "string" ? wait.observation.summary.trim() : "";
+  const observedAt =
+    typeof wait.observedAt === "string"
+      ? observationTime(wait.observedAt)
+      : Number.NEGATIVE_INFINITY;
+  const evidence = Array.isArray(wait.observation.evidence)
+    ? wait.observation.evidence.filter((item): item is string => typeof item === "string")
+    : [];
+  const body = [
+    `${kind}: ${state}${summary.length > 0 ? `. ${summary}` : ""}`,
+    `${kind}: ${url}`,
+    ...(typeof commit === "string" ? [`commit: ${commit}`] : []),
+    ...evidence,
+  ].join("\n");
+  const id = typeof wait.id === "string" ? wait.id : undefined;
+  return { url, observedAt, body, id };
+}
+
+function checkSource(
+  target: ReviewTarget,
+  entry: { readonly id: string; readonly timestamp: string },
+  source: string,
+  observedAt: number,
+  order: number,
+  body: string,
+): CheckSource {
+  return {
+    target,
+    render: () => {
+      const clipped = body.length > PARENT_EVIDENCE_BUDGET.resultChars;
+      return {
+        target,
+        observedAt,
+        order,
+        verdictKey: undefined,
+        text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
+        expand: clipped
+          ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
+          : undefined,
+      };
+    },
+  };
 }
 
 function childReport(entry: CustomMessageEntry): string | undefined {
@@ -590,6 +796,74 @@ class EvidenceCollector {
     this.recordToolResult(entry, call, message, message === entry.message);
   }
 
+  private recordOutcomeWaits(
+    entry: Pick<SessionMessageEntry, "id" | "timestamp">,
+    call: ObservedCall,
+    message: ToolResult | ToolResultEvent,
+    cwd: string | undefined,
+  ): boolean {
+    if (call.name !== "outcome_wait" || !isRecord(message.details)) {
+      return false;
+    }
+    const waits = message.details.waits;
+    if (!Array.isArray(waits)) {
+      return false;
+    }
+    let recorded = false;
+    const action = typeof call.arguments.action === "string" ? call.arguments.action : "status";
+    for (const raw of waits) {
+      const wait = parseOutcomeWait(raw);
+      if (wait === undefined) {
+        continue;
+      }
+      const dated = Number.isFinite(wait.observedAt);
+      const timestamp = dated ? new Date(wait.observedAt).toISOString() : "time unknown";
+      const waitId =
+        wait.id !== undefined ? ` id=${evidenceExcerpt(wait.id, MAX_TARGET_CHARS)}` : "";
+      const source = `outcome_wait ${evidenceExcerpt(action, MAX_TARGET_CHARS)}${waitId}${dated ? "; observedAt" : ""}`;
+      this.checks.push(
+        checkSource(
+          reviewTarget(wait.url, cwd),
+          { id: entry.id, timestamp },
+          source,
+          wait.observedAt,
+          this.order,
+          wait.body,
+        ),
+      );
+      recorded = true;
+    }
+    return recorded;
+  }
+
+  private recordCheckCommand(
+    entry: Pick<SessionMessageEntry, "id" | "timestamp">,
+    call: ObservedCall,
+    message: ToolResult | ToolResultEvent,
+    source: string,
+    cwd: string | undefined,
+    job: WatcherJob | undefined,
+    target: string,
+  ): void {
+    const rawCommand = call.arguments.command ?? call.arguments.code;
+    const targetText =
+      job?.command ??
+      [
+        ...(typeof rawCommand === "string" ? [rawCommand] : []),
+        ...nestedCheckCommands(call, message),
+      ].join("\n");
+    this.checks.push(
+      checkSource(
+        reviewTarget(targetText.length > 0 ? targetText : target, cwd),
+        entry,
+        source,
+        observationTime(entry.timestamp),
+        this.order,
+        textContent(message.content).trim(),
+      ),
+    );
+  }
+
   private recordToolResult(
     entry: Pick<SessionMessageEntry, "id" | "timestamp">,
     call: ObservedCall,
@@ -598,9 +872,8 @@ class EvidenceCollector {
   ): void {
     const target = summarizeCall(call);
     const { inline, job } = message.isError || !original ? {} : this.inlineWatcher(call, message);
-    const { cwd, label } = toolDirectory(call.name, original ? message.details : undefined, job);
+    const { cwd, label } = toolDirectory(call, original ? message.details : undefined, job);
     const source = `${target} (isError=${message.isError})${label}`;
-    const order = this.order;
     if (inline !== undefined) {
       this.rememberInline({
         ...inline,
@@ -609,26 +882,10 @@ class EvidenceCollector {
         source,
         finishedAt: job?.finishedAt,
       });
+    } else if (!message.isError && original && this.recordOutcomeWaits(entry, call, message, cwd)) {
+      return;
     } else if (job !== undefined || isCheckCommand(call, message)) {
-      const observedAt = observationTime(entry.timestamp);
-      const checkTarget = reviewTarget(job?.command ?? target, cwd);
-      this.checks.push({
-        target: checkTarget,
-        render: () => {
-          const body = textContent(message.content).trim();
-          const clipped = body.length > PARENT_EVIDENCE_BUDGET.resultChars;
-          return {
-            target: checkTarget,
-            observedAt,
-            order,
-            verdictKey: undefined,
-            text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
-            expand: clipped
-              ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
-              : undefined,
-          };
-        },
-      });
+      this.recordCheckCommand(entry, call, message, source, cwd, job, target);
     } else {
       remember(this.other, () =>
         observation(entry, source, evidenceExcerpt(textContent(message.content))),
@@ -735,13 +992,16 @@ class EvidenceCollector {
   private completionVerdict(completion: WatcherCompletion, logFile: string): CompletionVerdict {
     const notice = watcherVerdict(completion.outputTail);
     const inline = this.inlineVerdicts.findLast((row) => row.logFile === logFile);
-    if (inline !== undefined) {
-      if (notice === inline.text || (notice === undefined && completion.status === "succeeded")) {
-        return { inline };
-      }
-      return { text: notice };
+    if (inline !== undefined && notice === undefined && completion.status === "succeeded") {
+      return { inline };
     }
     const disk = readWatcherVerdict(this.session, completion, logFile);
+    if (inline !== undefined) {
+      if (notice === inline.text) {
+        return { inline };
+      }
+      return notice === disk?.text ? (disk ?? { text: notice }) : { text: notice };
+    }
     return notice === undefined || notice === disk?.text ? (disk ?? {}) : { text: notice };
   }
 

@@ -5,7 +5,7 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { isRecord } from "../shared/unknown.ts";
-import { parseSimpleCommands } from "./overseer-bash-gate.ts";
+import { parseSimpleSegments } from "./overseer-bash-gate.ts";
 import {
   extractInlineScript,
   MAX_SHELL_NESTING,
@@ -21,19 +21,57 @@ export function isTerminalJobStatus(value: unknown): value is string {
 type WatcherSession = Pick<
   ExtensionContext["sessionManager"],
   "getSessionDir" | "getSessionFile" | "getSessionId"
->;
+> &
+  Partial<Pick<ExtensionContext["sessionManager"], "getHeader">>;
 
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
+const PARENT_SESSION_ID = /_([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl$/iu;
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
+// Allow leading env assignments with simple variable expansion (e.g. GH_CONFIG_DIR="$HOME/..."),
+// rejecting command substitutions because `(` and backticks are excluded.
+const SAFE_ENV_PREFIX =
+  /(^|&&|;)([ \t]*)(?:[A-Za-z_][A-Za-z0-9_]*\+?=(?:"[A-Za-z0-9_./:@%+=,*?${}-]*"|'[^'\n\r\0]*'|[A-Za-z0-9_./:@%+=,*?${}-]+)[ \t]+)+/gu;
+
+function commandName(head: string): string {
+  return head.endsWith("/") ? "" : path.posix.basename(head);
+}
+
+function isWatcherPrefix(head: string): boolean {
+  const name = commandName(head);
+  return name === "cd" || name === "sleep";
+}
+
+function watcherSegments(command: string) {
+  const normalized = command.replace(SAFE_ENV_PREFIX, "$1$2");
+  const segments = parseSimpleSegments(normalized)?.segments ?? [];
+  let end = segments.length;
+  // Trailing `| tee ...` passes watcher stdout through unchanged.
+  while (
+    end > 1 &&
+    segments[end - 2]?.separator === "|" &&
+    commandName(segments[end - 1]?.tokens[0] ?? "") === "tee"
+  ) {
+    end -= 1;
+  }
+  return segments.slice(0, end);
+}
 
 export function watcherCommand(command: string, depth = 0): boolean {
-  const commands = parseSimpleCommands(command)?.commands ?? [];
-  const last = commands.at(-1);
-  if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
+  const segments = watcherSegments(command);
+  const target = segments.at(-1);
+  if (
+    !target ||
+    segments
+      .slice(0, -1)
+      .some(
+        ({ tokens, separator }) =>
+          !isWatcherPrefix(tokens[0] ?? "") || (separator !== "&&" && separator !== ";"),
+      )
+  ) {
     return false;
   }
-  const [head = "", ...args] = unwrapSimpleCommand(last);
-  const cmd = head.endsWith("/") ? "" : path.posix.basename(head);
+  const [head = "", ...args] = unwrapSimpleCommand(target.tokens);
+  const cmd = commandName(head);
   const script = extractInlineScript(cmd, args);
   if (script !== undefined) {
     return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
@@ -60,9 +98,9 @@ const VERDICT_HEADER =
   /^(?:(?:READY|MERGED|PASSED)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)|(?:BLOCKED|UNKNOWN|TIMEOUT|FAILED|CANCELLED|SETTLED|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+(?:\r?\n(?:workflow: [^\r\n]*)?(?:\r?\n)?)?(?:commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$))?)/gmu;
 const VERDICT_SUMMARY =
   /^(?: {2}\S|(?:checks on [\da-f]+|expected checks|reviewers|unresolved review threads|unaddressed PR comments|merge|jobs):)/u;
-// watch-pr and watch-run bound the terminal block to 2048 bytes. Keep an extra
-// byte so that a verdict at the very start of the block has a line boundary.
-const VERDICT_TAIL_BYTES = 2049;
+// Keep a bounded tail window large enough for verbose watch-pr/watch-run summaries
+// that exceed 2,048 bytes without reading the full log.
+const VERDICT_TAIL_BYTES = 16_384;
 
 export interface WatcherJob {
   readonly id: string;
@@ -286,24 +324,50 @@ export function watcherVerdict(output: string): string | undefined {
   return lines.join("\n");
 }
 
+function sessionOwners(session: WatcherSession): { dir: string; id: string }[] {
+  const sessionFile = session.getSessionFile();
+  const owners = [
+    {
+      dir: sessionFile !== undefined ? path.dirname(sessionFile) : session.getSessionDir(),
+      id: session.getSessionId(),
+    },
+  ];
+  // Forked sessions inherit background watcher logs written under their parent session.
+  const parent = session.getHeader?.()?.parentSession;
+  if (typeof parent === "string" && path.isAbsolute(parent)) {
+    const parentId = PARENT_SESSION_ID.exec(path.basename(parent))?.[1];
+    if (parentId !== undefined) {
+      owners.push({ dir: path.dirname(parent), id: parentId });
+    }
+  }
+  return owners;
+}
+
 /** Never open paths supplied by a journal message: derive them from active session ownership. */
 function watcherFile(
   session: WatcherSession,
   { id, logFile }: Pick<WatcherCompletion, "id" | "logFile">,
   name: "job.json" | "output.log",
 ): { readonly file: string; readonly metadata: fs.Stats } | undefined {
-  const sessionId = session.getSessionId();
-  if (!JOB_ID.test(sessionId) || !JOB_ID.test(id)) {
+  if (!JOB_ID.test(id)) {
     return undefined;
   }
-  const parts = ["background-commands", sessionId, id];
-  const sessionFile = session.getSessionFile();
-  const sessionDir =
-    sessionFile !== undefined ? path.dirname(sessionFile) : session.getSessionDir();
-  if (logFile !== path.resolve(sessionDir, ...parts, "output.log")) {
+  const owner = sessionOwners(session).find(
+    (candidate) =>
+      JOB_ID.test(candidate.id) &&
+      logFile ===
+        path.resolve(candidate.dir, "background-commands", candidate.id, id, "output.log"),
+  );
+  if (owner === undefined) {
     return undefined;
   }
-  const canonical = path.join(fs.realpathSync(sessionDir), ...parts, name);
+  const canonical = path.join(
+    fs.realpathSync(owner.dir),
+    "background-commands",
+    owner.id,
+    id,
+    name,
+  );
   if (fs.realpathSync(canonical) !== canonical) {
     return undefined;
   }
