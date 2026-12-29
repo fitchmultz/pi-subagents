@@ -757,8 +757,19 @@ nodeTest(
           agents.set(3, { provider: rotate, modelId: "second" });
           loaded = new Map([[`${google}/main`, token]]);
           workerState.harness = open();
+          let before = fetches.length;
           await ready();
+          assert.deepEqual(fetches.slice(before), [`${google}/second`, `${rotate}/second`]);
           assert.deepEqual(catalog.getModel(google, "second"), token);
+          assert.deepEqual(catalog.getModel(rotate, "second"), token);
+
+          // Startup skips the already-loaded model while restoring the running child's model.
+          pendingPlacement = undefined;
+          loaded.delete(`${rotate}/second`);
+          workerState.harness = open();
+          before = fetches.length;
+          await ready();
+          assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
           assert.deepEqual(catalog.getModel(rotate, "second"), token);
         });
       },
