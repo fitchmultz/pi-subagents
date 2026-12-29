@@ -64,7 +64,10 @@ export class CompletionSchedule {
     this.expiry =
       through === undefined
         ? undefined
-        : setTimeout(this.scan, Math.min(2_147_483_647, through + 1 - Date.now())).unref();
+        : setTimeout(
+            this.scan,
+            Math.max(1, Math.min(2_147_483_647, through + 1 - Date.now())),
+          ).unref();
   }
   cancel(): void {
     this.cancelPoll();

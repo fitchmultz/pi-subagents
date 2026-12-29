@@ -30,6 +30,7 @@ import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-wor
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { listDeviceLeads, RemoteDevices } from "../../src/pi-intercom/devices.ts";
+import { SendError } from "../../src/pi-intercom/broker/client-send.ts";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
 import { Type } from "typebox";
@@ -4429,10 +4430,12 @@ function standInDevices(t: TestContext) {
   }
   writeFileSync(path.join(cli, "package.json"), JSON.stringify({ type: "module" }));
   // The installed command of a device: this checkout's source, at the installed path.
-  writeFileSync(
-    path.join(cli, "remote-cli.js"),
-    `import ${JSON.stringify(pathToFileURL(path.join(repo, "src/pi-intercom/remote-cli.ts")).href)};\n`,
-  );
+  for (const entry of ["remote-cli", "publish-leads"]) {
+    writeFileSync(
+      path.join(cli, `${entry}.js`),
+      `import ${JSON.stringify(pathToFileURL(path.join(repo, `src/pi-intercom/${entry}.ts`)).href)};\n`,
+    );
+  }
   const scripts = {
     node: `#!/bin/sh\nprintf '%s\\n' "$PI_INTERCOM_RUNTIME_DIR" >> '${fixture}/boots.log'\nexec '${process.execPath}' "$@"\n`,
     // `down` does not answer. `old` has no command installed.
@@ -4449,17 +4452,20 @@ case "$device" in
   stalled) read -r unused; exit 255 ;;
   down) echo "ssh: connect to host down port 22: Operation timed out" >&2; exit 255 ;;
   old) export HOME='${fixture}/old-home' ;;
+  legacy) export HOME='${fixture}/old-home' PI_INTERCOM_RUNTIME_DIR='${farRuntime}' ;;
   quiet) export PI_INTERCOM_RUNTIME_DIR='${quietRuntime}' ;;
   broken) export PI_INTERCOM_RUNTIME_DIR=relative ;;
   deadline) read -r -t 5 unused; exit 255 ;;
+  handed) echo; cat > '${fixture}/handed'; exec sleep 5 ;;
   mobile) export PI_INTERCOM_RUNTIME_DIR='${path.join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "local")}' ;;
   offline) test -f '${fixture}/online' || exit 255; export PI_INTERCOM_RUNTIME_DIR='${quietRuntime}' ;;
   far | drop | fade) export PI_INTERCOM_RUNTIME_DIR='${farRuntime}' ;;
 esac
-if [[ "$command" = *" publish-leads"* ]]; then
+if [[ "$command" = *"/publish-leads.js"* ]]; then
   sh -c "$command"
+  status=$?
   echo "$device" >> '${fixture}/ended.log'
-  exit
+  exit "$status"
 fi
 remote() {
   tee -a "${fixture}/request-$device.json" | sh -c "$command" | tee "${fixture}/reply-$device.json"
@@ -4498,6 +4504,7 @@ exit 255
   const callsLog = path.join(fixture, "calls.log");
   return {
     fixture,
+    legacyCli: path.join(fixture, "old-home", installed, "remote-cli.js"),
     quietRuntime,
     farRuntime,
     boots: () => {
@@ -4740,7 +4747,7 @@ nodeTest(
     const shells = ["sh", ...["/bin/zsh", "/bin/tcsh"].filter((shell) => existsSync(shell))];
     for (const shell of shells) {
       assert.match(probe(shell), /"sessions":\[\]/u);
-      assert.equal(probe(shell, { PI_INTERCOM_SOCKET: path.join(temp, "custom.sock") }), "found");
+      assert.equal(probe(shell, { PI_INTERCOM_RUNTIME_DIR: "relative" }), "found");
     }
     await using server = net.createServer().listen(path.join(dir, "broker.sock"));
     await once(server, "listening");
@@ -4773,6 +4780,63 @@ nodeTest("device list bounds a stalled SSH process even without a caller deadlin
   const result = await pending;
   assert.ok("listings" in result && result.listings.some((row) => "failure" in row));
 });
+
+nodeTest(
+  "SSH deadlines bound sends before and after handoff without losing delivery uncertainty",
+  async (t) => {
+    const devices = standInDevices(t);
+    const remote = new RemoteDevices(
+      { device: "home", otherDevices: ["deadline", "handed"] },
+      false,
+    );
+    for (const [device, exact, cancel] of [
+      ["deadline", false, false],
+      ["handed", true, false],
+      ["handed", false, true],
+    ] as const) {
+      const caller = new AbortController();
+      const handed = device === "handed";
+      const timer = new AbortController();
+      const timeout = t.mock.method(AbortSignal, "timeout", () => timer.signal);
+      const messageId = randomUUID();
+      const outcome = assert.rejects(
+        remote.send(
+          fixtureClient,
+          {
+            kind: "remote",
+            origin: "home",
+            device,
+            name: "peer",
+            ...(exact ? { exact } : {}),
+          },
+          { signal: caller.signal, options: { text: "test", messageId } },
+        ),
+        (error: unknown) => {
+          assert.ok(error instanceof SendError);
+          assert.deepEqual(error.outcome, { kind: handed ? "unconfirmed" : "not-sent", messageId });
+          if (cancel) {
+            assert.match(error.message, /Cancelled/u);
+          } else {
+            assert.match(error.message, handed ? /Delivery unknown/u : /Not sent/u);
+          }
+          return true;
+        },
+      );
+      await waitFor(
+        () =>
+          handed
+            ? existsSync(path.join(devices.fixture, "handed")) &&
+              readFileSync(path.join(devices.fixture, "handed"), "utf8").includes(messageId)
+            : devices.calls().length === 1,
+        "SSH reached the intended send phase",
+      );
+      (cancel ? caller : timer).abort();
+      await outcome;
+      assert.equal(timeout.mock.callCount(), 1);
+      timeout.mock.restore();
+    }
+  },
+);
 
 nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", async (t) => {
   const recipient = await makeSession(t, "review-recipient");
@@ -4987,10 +5051,14 @@ function publicationFixture(t: TestContext) {
       otherDevices: ["mobile"],
       passiveDevices: ["mobile"],
     });
-  const sender = (runtime = "local", passiveDevices: readonly string[] = []) =>
+  const sender = (
+    runtime = "local",
+    passiveDevices: readonly string[] = [],
+    otherDevices = ["far"],
+  ) =>
     startDevice(path.join(original, runtime), {
       device: "mobile",
-      otherDevices: ["far"],
+      otherDevices,
       passiveDevices,
       publishLeads: true,
     });
@@ -5035,6 +5103,253 @@ function observeDeviceProcesses(t: TestContext) {
   });
   return children;
 }
+
+async function localDevice(
+  t: TestContext,
+  f: ReturnType<typeof publicationFixture>,
+  config: object,
+) {
+  const file = path.join(agentDir, "intercom/config.json");
+  writeFileSync(file, JSON.stringify(config));
+  const endpoint = path.join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "local-test.sock");
+  const server = net.createServer().listen(endpoint);
+  await once(server, "listening");
+  const accepted = once(server, "connection");
+  const reader = net.connect(endpoint);
+  const socket: unknown = (await accepted)[0];
+  assert.ok(socket instanceof net.Socket);
+  const peer = {
+    ...f.reader,
+    socket,
+    info: { id: "local", cwd: root, model: "fixture", name: "first" },
+    parking: false,
+    wakeResults: false,
+    wakeNotices: false,
+    lastMessages: false,
+    receiptReads: false,
+  };
+  const leads = new DeviceLeads(new Map([["local", peer]]));
+  t.after(async () => {
+    leads.stop();
+    reader.destroy();
+    socket.destroy();
+    await server[Symbol.asyncDispose]();
+    rmSync(endpoint, { force: true });
+  });
+  return { peer, leads, file, reader };
+}
+
+nodeTest(
+  "passive device leads back off disconnected publications across real lead changes",
+  async (t) => {
+    const f = publicationFixture(t);
+    const { peer, leads } = await localDevice(t, f, {
+      device: "mobile",
+      otherDevices: ["quiet", "far", "down"],
+      publishLeads: true,
+    });
+    const children = observeDeviceProcesses(t);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const change = async (elapsed: number) => {
+      now += elapsed;
+      peer.info.name = randomUUID();
+      leads.changed();
+      await nextTurn();
+      await Promise.allSettled(children);
+    };
+    await change(0);
+    await change(1000);
+    await change(1000);
+    assert.equal(f.devices.calls().length, 3);
+    await change(28_000);
+    assert.equal(f.devices.calls().length, 6);
+    await change(30_000);
+    assert.equal(f.devices.calls().length, 6);
+    await change(30_000);
+    assert.equal(f.devices.calls().length, 9);
+  },
+);
+
+nodeTest("passive device leads bootstrap the requesting alias only", async (t) => {
+  const f = publicationFixture(t);
+  const { client } = await f.sender("local", [], ["quiet", "far"]);
+  client.updatePresence(f.work);
+  const ended = path.join(f.devices.fixture, "ended.log");
+  await t.waitFor(() => assert.equal(readFileSync(ended, "utf8").trim().split("\n").length, 2));
+  const receiver = await f.receiver();
+  receiver.client.updatePresence(f.watch);
+  await receiver.client.listSessions();
+  await f.change(
+    receiver.client,
+    async () => {
+      await listDeviceLeads("mobile", "far", undefined, true);
+    },
+    ["main"],
+  );
+  assert.equal(f.devices.calls().filter((line) => line.includes(" quiet ")).length, 1);
+});
+
+nodeTest(
+  "passive device leads probe a silent publisher transport on an unchanged turn",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const { leads } = await localDevice(t, f, {
+      device: "mobile",
+      otherDevices: ["far"],
+      publishLeads: true,
+    });
+    mkdirSync(f.devices.farRuntime, { recursive: true });
+    await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+    await once(server, "listening");
+    const children = observeDeviceProcesses(t);
+    const connected = once(server, "connection");
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    leads.changed();
+    const socket: unknown = (await connected)[0];
+    assert.ok(socket instanceof net.Socket);
+    const acknowledged: PromiseWithResolvers<void> = Promise.withResolvers();
+    const ping: PromiseWithResolvers<void> = Promise.withResolvers();
+    try {
+      const frames: unknown[] = [];
+      socket.on(
+        "data",
+        createMessageReader((value) => {
+          const frame = record(value);
+          if (frame.row !== undefined) {
+            return;
+          }
+          if (frame.ping === true) {
+            frames.push("ping");
+            ping.resolve();
+          } else if (frame.pong === true) {
+            acknowledged.resolve();
+          } else {
+            writeMessage(socket, { type: "published" });
+            // The pong proves the publisher processed the preceding ACK.
+            writeMessage(socket, { type: "ping" });
+          }
+        }, acknowledged.reject),
+      );
+      await acknowledged.promise;
+      t.mock.timers.tick(300_000);
+      assert.deepEqual(frames, []);
+      leads.matches(f.reader);
+      leads.matches(f.reader);
+      await ping.promise;
+      t.mock.timers.tick(4999);
+      assert.equal(socket.destroyed, false);
+      t.mock.timers.tick(1);
+      await children[0];
+      assert.deepEqual(frames, ["ping"]);
+      assert.equal(children.length, 1);
+    } finally {
+      leads.stop();
+      socket.destroy();
+      t.mock.timers.reset();
+    }
+  },
+);
+
+nodeTest("passive device leads never start a legacy stdin reader for a publication", async (t) => {
+  const f = publicationFixture(t);
+  mkdirSync(path.dirname(f.devices.legacyCli), { recursive: true });
+  writeFileSync(f.devices.legacyCli, "process.stdin.resume();");
+  const { leads } = await localDevice(t, f, {
+    device: "mobile",
+    otherDevices: ["legacy"],
+    publishLeads: true,
+  });
+  mkdirSync(f.devices.farRuntime, { recursive: true });
+  await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+  await once(server, "listening");
+  const children = observeDeviceProcesses(t);
+  leads.changed();
+  await nextTurn();
+  await waitFor(
+    () => f.devices.boots().length > 0 || existsSync(path.join(f.devices.fixture, "ended.log")),
+    "legacy capability check",
+  );
+  assert.deepEqual(f.devices.boots(), []);
+  await children[0];
+  leads.changed();
+  await nextTurn();
+  assert.equal(children.length, 1);
+  const later = Date.now() + 30_000;
+  t.mock.method(Date, "now", () => later);
+  writeFileSync(
+    path.join(path.dirname(f.devices.legacyCli), "publish-leads.js"),
+    "process.stdin.once('data', () => process.stdin.destroy());",
+  );
+  leads.changed();
+  await nextTurn();
+  assert.equal(children.length, 2, "the publisher retries on demand after an upgrade");
+  await children[1];
+  assert.deepEqual(f.devices.boots(), [f.devices.farRuntime]);
+});
+
+nodeTest(
+  "passive device leads discard an in-flight lookup when its alias is removed",
+  async (t) => {
+    const f = publicationFixture(t);
+    const config = { device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] };
+    const { leads, file } = await localDevice(t, f, config);
+    const sender = await f.sender();
+    sender.client.updatePresence(f.work);
+    await sender.client.listSessions();
+    const children = observeDeviceProcesses(t);
+    leads.matches(f.reader);
+    await nextTurn();
+    assert.equal(children.length, 1);
+    writeFileSync(file, JSON.stringify({ device: "far", otherDevices: [] }));
+    await children[0];
+    await nextTurn();
+    assert.ok(
+      records(record(readJson(path.join(f.devices.fixture, "reply-mobile.json"))).sessions).length >
+        0,
+    );
+    writeFileSync(file, JSON.stringify(config));
+    assert.deepEqual(leads.matches(f.reader), []);
+  },
+);
+
+nodeTest(
+  "passive device leads notify on a matching publication after the cached pull expired",
+  async (t) => {
+    const f = publicationFixture(t);
+    const { leads, reader, peer } = await localDevice(t, f, {
+      device: "far",
+      otherDevices: ["mobile"],
+      passiveDevices: ["mobile"],
+    });
+    const sender = await f.sender();
+    sender.client.updatePresence(f.work);
+    await sender.client.listSessions();
+    const children = observeDeviceProcesses(t);
+    const notices: unknown[] = [];
+    reader.on(
+      "data",
+      createMessageReader(
+        (msg) => notices.push(record(msg).type),
+        () => assert.fail("bad frame"),
+      ),
+    );
+    leads.matches(f.reader);
+    await nextTurn();
+    await children[0];
+    await waitFor(() => notices.length === 1, "initial match");
+    const reply = record(readJson(path.join(f.devices.fixture, "reply-mobile.json")));
+    const future = Date.now() + 61_000;
+    t.mock.method(Date, "now", () => future);
+    assert.deepEqual(leads.matches(f.reader), []);
+    const header = { type: "publish-leads", version: 1, origin: "mobile" };
+    leads.receive(peer.socket, { ...header, row: records(reply.sessions)[0] });
+    leads.receive(peer.socket, header);
+    await waitFor(() => notices.includes("published"), "snapshot accepted");
+    assert.deepEqual(notices, ["project_changed", "project_changed", "published"]);
+  },
+);
 
 nodeTest(
   "passive device leads back off failed bootstraps on demand, then reconcile after an empty reply",
@@ -5280,7 +5595,7 @@ nodeTest(
       assert.equal(f.devices.calls().length, 1, "a probe must not start another SSH client");
       assert.match(
         text(f.devices.calls()[0]),
-        /-S none -o ServerAliveInterval=60 -o ServerAliveCountMax=2 far /u,
+        /-S none -o ServerAliveInterval=0 -o TCPKeepAlive=no far /u,
       );
     } finally {
       t.mock.timers.reset();

@@ -31,31 +31,36 @@ function readCommand(publish: boolean): string {
     ...(publish ? [] : ["echo"]),
     `for cli in ${CLI_PATHS.join(" ")}; do test -f "$cli" && break; done`,
     `test -f "$cli" || exit ${NOT_INSTALLED}`,
-    `if [ "\${PI_INTERCOM_SOCKET+x}" ]; then sock=""`,
-    `elif [ "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then sock="\${PI_INTERCOM_RUNTIME_DIR:+$PI_INTERCOM_RUNTIME_DIR/${BROKER_SOCKET_NAME}}"`,
+    // An old request/reply CLI reads until EOF. Never give it a live stream.
+    ...(publish
+      ? [`cli="\${cli%/*}/publish-leads.js"`, `test -f "$cli" || exit ${NOT_INSTALLED}`]
+      : []),
+    `if [ "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then sock="\${PI_INTERCOM_RUNTIME_DIR:+$PI_INTERCOM_RUNTIME_DIR/${BROKER_SOCKET_NAME}}"`,
     `else suffix="pi-intercom-\${UID:-$(id -u)}/${BROKER_SOCKET_NAME}"; sock="/tmp/$suffix"`,
     `for root in "\${TMPDIR:-\${TMP:-\${TEMP:-/tmp}}}" "\${PREFIX:+$PREFIX/tmp}"; do if [ -n "$root" ] && [ -S "$root/$suffix" ]; then sock="$root/$suffix"; break; fi; done; fi`,
     // tcsh expands ![ as history even inside a single-quoted command.
     `case "$sock" in */../*|*[[:cntrl:]]*) ;; /*) if [ "\${#sock}" -le ${MAX_UNIX_SOCKET_PATH_BYTES} ] && [ ! -S "$sock" ]; then ${missing}; fi ;; esac`,
-    `exec node "$cli"${publish ? " publish-leads" : ""}`,
+    `exec node "$cli"`,
   ].join("; ");
   // SSH gives the command to the account's login shell, which need not be POSIX.
   return `exec sh -c ${shellQuote(script)}`;
 }
 // An auto-created ControlMaster retains its creator's keepalives after we exit.
 const SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
-// Only live publications have a private transport. Its failure detector must
-// neither inherit a shared master nor change keepalives for interactive shells.
+// The two ends probe on demand. A private transport must not inherit the
+// interactive master's periodic keepalives or change them for other clients.
 const PUBLISH_OPTIONS = [
   ...SSH_OPTIONS,
   "-S",
   "none",
   "-o",
-  "ServerAliveInterval=60",
+  "ServerAliveInterval=0",
   "-o",
-  "ServerAliveCountMax=2",
+  "TCPKeepAlive=no",
 ];
 const SSH_TIMEOUT_MS = 30_000;
+export const PUBLISH_LIVENESS_STALE_MS = 60_000;
+export const PUBLISH_PROBE_TIMEOUT_MS = 5000;
 
 /** One stream per destination, only while there is work to publish. EOF withdraws
  * the snapshot even when the sending broker is killed without running cleanup. */
@@ -65,18 +70,32 @@ export function publishDeviceLeads(
   closed: (published: boolean) => void,
 ): {
   readonly update: (frames: readonly string[]) => void;
+  readonly probe: () => void;
   readonly stop: () => void;
 } {
   const ssh = spawn("ssh", [...PUBLISH_OPTIONS, device, readCommand(true)], {
     stdio: ["pipe", "pipe", "ignore"],
   });
-  let published = false;
+  let lastHeardAt: number | undefined;
   let deadline: NodeJS.Timeout | undefined;
   let pending: readonly string[] | undefined;
   let sent: readonly string[] = [];
   function stop() {
     ssh.stdin.end();
     ssh.kill();
+  }
+  function probe() {
+    if (
+      !deadline &&
+      lastHeardAt !== undefined &&
+      Date.now() - lastHeardAt >= PUBLISH_LIVENESS_STALE_MS
+    ) {
+      deadline = setTimeout(stop, PUBLISH_PROBE_TIMEOUT_MS).unref();
+      writeFrame(
+        ssh.stdin,
+        JSON.stringify({ type: "publish-leads", version: 1, origin, ping: true }),
+      );
+    }
   }
   function flush() {
     if (!pending || deadline) {
@@ -95,6 +114,7 @@ export function publishDeviceLeads(
     "data",
     createMessageReader((message) => {
       if (isRecord(message) && message.type === "ping") {
+        lastHeardAt = Date.now();
         writeFrame(
           ssh.stdin,
           JSON.stringify({ type: "publish-leads", version: 1, origin, pong: true }),
@@ -105,7 +125,7 @@ export function publishDeviceLeads(
         stop();
         return;
       }
-      published = true;
+      lastHeardAt = Date.now();
       clearTimeout(deadline);
       deadline = undefined;
       flush();
@@ -113,18 +133,20 @@ export function publishDeviceLeads(
   );
   ssh.once("close", () => {
     clearTimeout(deadline);
-    closed(published);
+    closed(lastHeardAt !== undefined);
   });
   return {
     update(frames: readonly string[]): void {
       if (frames.length === sent.length && frames.every((frame, index) => frame === sent[index])) {
         pending = undefined;
+        probe();
         return;
       }
       pending = frames;
       flush();
     },
     stop,
+    probe,
   };
 }
 const SSH_FAILED = 255;
@@ -169,14 +191,14 @@ function run(device: string, request: RemoteRequest, signal?: AbortSignal): Prom
   return new Promise((resolve) => {
     let requested = false;
     const readOnly = request.command === "leads" || request.command === "list";
-    const timeout = readOnly ? AbortSignal.timeout(SSH_TIMEOUT_MS) : undefined;
+    const timeout = AbortSignal.timeout(SSH_TIMEOUT_MS);
     const child = execFile(
       "ssh",
       [...SSH_OPTIONS, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
       // A reply holds at most one broker frame.
       {
         encoding: "utf8",
-        signal: signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         maxBuffer: 2 * MAX_FRAME_SIZE_BYTES,
       },
       (error, stdout, stderr) => {
@@ -360,8 +382,15 @@ export async function listDeviceLeads(
   device: string,
   origin: string,
   signal?: AbortSignal,
+  subscribe = false,
 ): Promise<readonly SessionInfo[] | undefined> {
-  const exit = await run(device, { version: 1, command: "leads", origin }, signal);
+  const request = {
+    version: 1,
+    command: "leads",
+    origin,
+    ...(subscribe && { subscribe }),
+  } as const;
+  const exit = await run(device, request, signal);
   const result = listing(device, exit);
   return "sessions" in result ? result.sessions : undefined;
 }

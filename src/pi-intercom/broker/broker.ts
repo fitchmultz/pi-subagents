@@ -599,7 +599,13 @@ class IntercomBroker {
     }
     const rows =
       msg.projectLeads === true
-        ? projectLeads(this.sessions, session, this.deviceLeads, STREAM_SESSION_FRAME_OVERHEAD)
+        ? projectLeads(
+            this.sessions,
+            session,
+            this.deviceLeads,
+            STREAM_SESSION_FRAME_OVERHEAD,
+            msg.publishTo,
+          )
         : this.listedRows(session, msg.resolveTarget);
     return sessionListFrames(requestId, rows, msg.stream === true);
   }

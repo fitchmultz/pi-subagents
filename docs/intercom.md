@@ -146,9 +146,10 @@ To reduce lookups on a phone, set `"publishLeads": true` on the
 phone and `"passiveDevices": ["phone"]` on its peers. Keep both sides in
 `otherDevices`. The phone shares changes over SSH while it has active work.
 Unchanged leads stay visible until withdrawn or disconnected. After a minute
-of silence, a turn that needs the snapshot checks the existing stream and
-withdraws stale leads if it gets no answer within five seconds. The publisher
-uses a private SSH connection with 60-second keepalives only while work is active.
+of silence, a turn on either side checks the existing stream and closes it if
+there's no answer within five seconds. The private SSH connection has no
+periodic keepalives. Failed publications back off on later turns or edits,
+up to five minutes. A device requesting leads can reconnect its own stream.
 Without a stream, a peer looks up leads on demand and backs off failed attempts.
 If the phone has active leads, the normal 30-second refresh applies even when
 the phone can't connect back. After an empty reply, routine turns wait five
@@ -362,17 +363,16 @@ For each list of a device and each send, the tool runs one `ssh`
 command. With `all`, the list commands run at the same time.
 
 ```sh
-ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 <device> '<command>'
+ssh -o BatchMode=yes -o ConnectTimeout=10 <device> '<command>'
 ```
 
-`<command>` is the same for every device and every request. It prints an empty
-line, runs the first installed copy of this package's
-`dist/pi-intercom/remote-cli.js` under the home directory, and exits with status
-44 when there is none. The tool writes the request only after that first line:
-
-```sh
-echo; test -f ~/.pi/agent/git/github.com/fitchmultz/pi-subagents/dist/pi-intercom/remote-cli.js && exec node ~/.pi/agent/git/github.com/fitchmultz/pi-subagents/dist/pi-intercom/remote-cli.js; test -f ~/.pi/agent/npm/node_modules/@fitchmultz/pi-subagents/dist/pi-intercom/remote-cli.js && exec node ~/.pi/agent/npm/node_modules/@fitchmultz/pi-subagents/dist/pi-intercom/remote-cli.js; exit 44
-```
+The remote command prints an empty line before the tool writes the request.
+It uses the first installed `dist/pi-intercom/remote-cli.js` under the home
+directory, or exits with status 44 if none is installed. Lists and lead
+lookups can return an empty result without starting Node when there is no
+broker socket. Publications require a separate `publish-leads.js` entry point.
+Ordinary requests have a 30-second deadline. A send that times out after the
+request was handed over has unknown delivery status.
 
 The other device needs:
 

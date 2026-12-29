@@ -335,8 +335,11 @@ nodeDescribe("performance and resource-utilization fixes", () => {
     async (t) => {
       t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
       let probes = 0;
+      let scans = 0;
       const schedule = new CompletionSchedule(
-        () => undefined,
+        () => {
+          scans++;
+        },
         () => {
           probes += 1;
         },
@@ -350,6 +353,11 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       schedule.probeIn(1000);
       t.mock.timers.tick(1000);
       assert.equal(probes, 3, "probe re-arms when active work resumes");
+      schedule.expireNotes(Date.now() - 1000);
+      t.mock.timers.tick(0);
+      assert.equal(scans, 0, "an elapsed expiry uses a positive native timeout");
+      t.mock.timers.tick(1);
+      assert.equal(scans, 1);
       schedule.cancel();
       t.mock.timers.reset();
 

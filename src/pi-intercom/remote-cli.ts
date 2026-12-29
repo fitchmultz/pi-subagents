@@ -1,8 +1,6 @@
 import { hash } from "node:crypto";
-import net from "node:net";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
-import { createMessageReader, writeMessage } from "./broker/framing.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
 import { resolveConnectedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
@@ -140,7 +138,7 @@ async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> 
     await client.disconnect();
   }
 }
-async function list(request: RemoteRequest): Promise<RemoteReply> {
+async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
   const client = await joinBroker({
     name: `intercom-list@${request.origin}`,
     cwd: process.cwd(),
@@ -150,7 +148,10 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
   }
   try {
     if (request.command === "leads") {
-      const sessions = await client.projectLeads(true);
+      const sessions = await client.projectLeads(
+        true,
+        input.subscribe === true ? request.origin : undefined,
+      );
       return sessions === undefined
         ? { version: 1, error: "Could not read project leads" }
         : { version: 1, now: Date.now(), sessions };
@@ -329,40 +330,9 @@ async function answer(input: string): Promise<RemoteReply> {
   }
 }
 
-/** A publication is not a session. It must never start a broker, keep an idle
- * broker alive, or forward arbitrary broker operations from SSH stdin. */
-function publishLeads(): void {
-  const path = getBrokerSocketPath();
-  if (!isOwnedBrokerSocket(path)) {
-    return;
-  }
-  const socket = net.connect(path);
-  const stop = () => socket.destroy();
-  socket.on("error", stop);
-  socket.on("close", () => process.stdin.destroy());
-  process.stdout.on("error", stop);
-  socket.pipe(process.stdout);
-  process.stdin.on("error", stop);
-  process.stdin.on("end", () => socket.end());
-  process.stdin.on(
-    "data",
-    createMessageReader((msg) => {
-      if (!isRecord(msg) || msg.type !== "publish-leads" || msg.version !== 1) {
-        stop();
-        return;
-      }
-      writeMessage(socket, msg);
-    }, stop),
-  );
-}
-
 process.stdout.on("error", () => {
   // The caller is gone; nobody reads the reply.
 });
-if (process.argv[2] === "publish-leads") {
-  publishLeads();
-} else {
-  const reply = await answer(await text(process.stdin));
-  print(reply);
-  process.exitCode = "error" in reply ? 1 : 0;
-}
+const reply = await answer(await text(process.stdin));
+print(reply);
+process.exitCode = "error" in reply ? 1 : 0;

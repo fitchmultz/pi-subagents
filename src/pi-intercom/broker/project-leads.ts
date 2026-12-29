@@ -106,10 +106,13 @@ export function projectLeads(
   from: ParkablePeer,
   devices: DeviceLeads,
   overhead: number,
+  publishTo?: unknown,
 ): SessionInfo[] {
   if (isRemoteReader(from.info)) {
     // A newly started receiver can bootstrap a publisher that missed its startup.
-    devices.changed();
+    if (isAddressName(publishTo)) {
+      devices.bootstrap(publishTo);
+    }
     return exportLeads(peers, overhead);
   }
   if (!from.lead) {
