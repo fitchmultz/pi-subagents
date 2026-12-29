@@ -138,7 +138,7 @@ async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> 
     await client.disconnect();
   }
 }
-async function list(request: RemoteRequest): Promise<RemoteReply> {
+async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
   const client = await joinBroker({
     name: `intercom-list@${request.origin}`,
     cwd: process.cwd(),
@@ -148,7 +148,13 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
   }
   try {
     if (request.command === "leads") {
-      return { version: 1, now: Date.now(), sessions: (await client.projectLeads(true)) ?? [] };
+      const sessions = await client.projectLeads(
+        true,
+        input.subscribe === true ? request.origin : undefined,
+      );
+      return sessions === undefined
+        ? { version: 1, error: "Could not read project leads" }
+        : { version: 1, now: Date.now(), sessions };
     }
     const sessions = await client.listSessions();
     return {

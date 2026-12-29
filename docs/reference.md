@@ -631,10 +631,12 @@ without a result, the parent receives one `interrupted` notice unless a successo
 has already taken over. No result is invented and no work is replayed. Inspect
 the saved state before continuing with a new prompt.
 
-To recover dropped hints, the main checks input timestamps once a second while
-it is tracking active runs, awaiting results, or waiting for accounting. With
-none of those and no observer refresh pending, the periodic probe stops.
-A watched change still wakes an idle main immediately.
+The main keeps watching each completed run for late Overseer notes for five
+minutes. A watched change wakes it immediately. One final scan at expiry
+recovers missed notes and retires the watch. Healthy late-note watches alone
+need no periodic checks. Recovery checks continue while a child is unfinished,
+accounting is pending, or reports await delivery or consumption. Observer
+activity and unavailable watches can also require a recovery probe.
 
 Actors admit durable commands the same way: a change to their `commands`
 directory, a stop or a deferred run starts a scan. A one-second recovery check

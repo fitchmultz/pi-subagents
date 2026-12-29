@@ -540,13 +540,13 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
-  async projectLeads(force: boolean): Promise<SessionInfo[] | undefined> {
+  async projectLeads(force: boolean, publishTo?: string): Promise<SessionInfo[] | undefined> {
     if (!this.supportsProjectLeads || !(force || this.projectChanged)) {
       return;
     }
     this.projectChanged = false;
     try {
-      return await this.requestSessions(undefined, true);
+      return await this.requestSessions(undefined, { publishTo });
     } catch {
       // Keep the change for the next natural boundary, without polling here.
       this.projectChanged = true;
@@ -579,7 +579,7 @@ export class IntercomClient extends EventEmitter {
 
   private requestSessions(
     resolveTarget?: string,
-    projectLeads?: true,
+    leads?: { readonly publishTo: string | undefined },
     siblings = false,
   ): Promise<SessionInfo[]> {
     let socket: net.Socket;
@@ -599,7 +599,7 @@ export class IntercomClient extends EventEmitter {
           sessions: [],
           siblings,
         },
-        projectLeads === true
+        leads !== undefined
           ? Math.min(BROKER_CONNECT_TIMEOUT_MS, this.listTimeoutMs)
           : this.listTimeoutMs,
         () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
@@ -610,7 +610,7 @@ export class IntercomClient extends EventEmitter {
           requestId,
           stream: true,
           resolveTarget,
-          projectLeads,
+          ...(leads && { projectLeads: true, publishTo: leads.publishTo }),
           ...(siblings ? { siblings, siblingRevision: this.siblingSnapshot?.revision } : {}),
         });
       } catch (error) {

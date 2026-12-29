@@ -6,6 +6,7 @@ import type { IntercomSessionScope } from "../runtime-types.ts";
 import type { DeviceListing } from "../devices.ts";
 import type { IntercomTransport } from "../transport.ts";
 import { normalizeLine } from "../message-format.ts";
+import { shellQuote } from "../shell-quote.ts";
 import { filterProjectSessions, sessionTargetFormatter } from "../session-targets.ts";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -15,10 +16,6 @@ const STALE_IDLE_MS = 10 * 60_000;
 export function formatBrokerStatus(active: IntercomTransport): string {
   const revision = active.brokerCommit === undefined ? "" : ` @ ${active.brokerCommit.slice(0, 8)}`;
   return `Broker: ${active.brokerVersion ?? "unknown"}${revision}\nBroker root: ${normalizeLine(active.brokerRoot) ?? "unknown"}`;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function localForkStartCommand(): string {

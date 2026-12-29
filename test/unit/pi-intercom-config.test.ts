@@ -44,15 +44,21 @@ nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t
   assert.equal("askTimeoutMs" in config, false);
   assert.equal(config.device, undefined);
   assert.deepEqual(config.otherDevices, [], "no device is reachable until one is configured");
+  assert.deepEqual(config.passiveDevices, []);
+  assert.equal(config.publishLeads, false);
 });
 
 nodeTest("device aliases load, and a name that ssh would read as an option is refused", (t) => {
   const file = configFile(t, {
     device: "desk",
     otherDevices: ["desk", "laptop", "phone.tailnet.example"],
+    passiveDevices: ["desk", "phone.tailnet.example"],
+    publishLeads: true,
   });
   const shared = loadConfig();
   assert.equal(shared.device, "desk");
+  assert.deepEqual(shared.passiveDevices, ["phone.tailnet.example"]);
+  assert.equal(shared.publishLeads, true);
   assert.deepEqual(
     shared.otherDevices,
     ["laptop", "phone.tailnet.example"],
@@ -64,6 +70,9 @@ nodeTest("device aliases load, and a name that ssh would read as an option is re
     ["otherDevices", ["laptop", "-oProxyCommand=id"]],
     ["otherDevices", ["laptop", "user@host"]],
     ["otherDevices", "laptop"],
+    ["passiveDevices", ["-V"]],
+    ["passiveDevices", "phone"],
+    ["publishLeads", "true"],
   ] as const) {
     writeFileSync(file, JSON.stringify({ device: "desk", otherDevices: ["laptop"], [key]: value }));
     const reports: string[] = [];

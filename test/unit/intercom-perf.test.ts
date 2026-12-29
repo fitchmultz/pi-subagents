@@ -525,14 +525,13 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: ["far"] }));
       const deviceLeads = new DeviceLeads(new Map());
       t.after(() => deviceLeads.stop());
-      const local = { refs: [ref], dependencies: [] };
-      await waitFor(
-        () => deviceLeads.matches(local, ["far"]).length > 0,
-        "remote device lead loaded",
-      );
-      assert.equal(deviceLeads.matches(local, ["far"])[0]?.id, "remote-peer@far");
+      const reader = {
+        lead: { signals: { refs: [ref], dependencies: [] }, devices: ["far"], paths: [] },
+      };
+      await waitFor(() => deviceLeads.matches(reader).length > 0, "remote device lead loaded");
+      assert.equal(deviceLeads.matches(reader)[0]?.id, "remote-peer@far");
       fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: [] }));
-      assert.deepEqual(deviceLeads.matches(local, ["far"]), []);
+      assert.deepEqual(deviceLeads.matches(reader), []);
     },
   );
 

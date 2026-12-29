@@ -84,10 +84,11 @@ export function projectChanged(peers: Peers, from: ParkablePeer, next?: Parkable
 }
 
 /** The SSH reader gets only local activity, never paths, claims, or remote discoveries. */
-function exportLeads(peers: Peers, overhead: number): SessionInfo[] {
+export function exportLeads(peers: Peers, overhead: number): SessionInfo[] {
   const rows: SessionInfo[] = [];
   for (const peer of peers.values()) {
-    if (peer.lead?.signals && reachable(peer)) {
+    // Unregister can precede transport EOF. A parked lead belongs to its next connection.
+    if (peer.lead?.signals && peer.parked?.kind !== "parked" && reachable(peer)) {
       const { id, name } = peer.info;
       const row = { id, name, cwd: ".", model: "pi", leadSignals: peer.lead.signals };
       const fitted = fitLeadSignals(row.leadSignals, overhead + intercomMessageSizeBytes(row));
@@ -105,8 +106,13 @@ export function projectLeads(
   from: ParkablePeer,
   devices: DeviceLeads,
   overhead: number,
+  publishTo?: unknown,
 ): SessionInfo[] {
   if (isRemoteReader(from.info)) {
+    // A newly started receiver can bootstrap a publisher that missed its startup.
+    if (isAddressName(publishTo)) {
+      devices.bootstrap(publishTo);
+    }
     return exportLeads(peers, overhead);
   }
   if (!from.lead) {
@@ -127,9 +133,7 @@ export function projectLeads(
       rows.push(row);
     }
   }
-  if (from.lead.signals) {
-    rows.push(...devices.matches(from.lead.signals, from.lead.devices));
-  }
+  rows.push(...devices.matches(from));
   return rows;
 }
 

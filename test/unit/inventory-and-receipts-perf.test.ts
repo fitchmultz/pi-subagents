@@ -645,6 +645,43 @@ nodeTest(
   },
 );
 
+nodeTest("recovery probes follow an unfinished run through pending accounting", async (t) => {
+  const sessionManager = SessionManager.inMemory();
+  const { base, dir, launch } = fixture(t, sessionManager.getSessionId());
+  const native = await createNativeSessionFixture({ cwd: base, agentDir: base, sessionManager });
+  t.after(native.dispose);
+  const coordinator = new CompletionCoordinator(
+    native.pi,
+    new BackgroundReporter(() => undefined),
+    () => Promise.reject(new Error("observer unused")),
+  );
+  t.after(() => coordinator.close());
+  t.mock.method(native.pi, "sendMessage", () => undefined);
+  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
+  coordinator.start({
+    base,
+    agentDir: base,
+    host: undefined,
+    owner: launch.owner,
+    context: { ...native.context, mode: "print" },
+  });
+  const checks = t.mock.method(CompletionWatches.prototype, "checkRemoteActors");
+  coordinator.scan();
+  t.mock.timers.tick(5000);
+  assert.equal(checks.mock.callCount(), 1, "the result is still missing");
+  const result = { id: launch.id, owner: launch.owner, status: "completed", endedAt: Date.now() };
+  const file = path.join(dir, "result.json");
+  write(file, { ...result, accountingPending: { terminalCandidate: "e2", baseline: [] } });
+  coordinator.scan();
+  coordinator.consumed();
+  t.mock.timers.tick(5000);
+  assert.equal(checks.mock.callCount(), 2, "the native accounting journal is still missing");
+  write(file, result);
+  coordinator.scan();
+  t.mock.timers.tick(5000);
+  assert.equal(checks.mock.callCount(), 2, "only the late-note watch remains");
+});
+
 nodeTest(
   "mid-run Overseer notes, cross-process note hints after the window, and idle watcher retirement all work",
   async (t) => {
@@ -738,7 +775,7 @@ nodeTest(
       "cross-process note event log must surface late notes for long-settled runs",
     );
 
-    // CompletionCoordinator retires expired late-note watchers on idle recovery ticks.
+    // A healthy watch needs just one deadline, even if the owner stays idle.
     const coordBase = fs.mkdtempSync(path.join(tmpdir(), "scan-coord-retire-"));
     t.after(() => fs.rmSync(coordBase, { recursive: true, force: true }));
     const native = await createNativeSessionFixture({ cwd: coordBase, agentDir: coordBase });
@@ -749,7 +786,7 @@ nodeTest(
       () => Promise.reject(new Error("observer unused")),
     );
     t.after(() => coordinator.close());
-    t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
     const startNow = Date.now();
     t.mock.timers.setTime(startNow);
     const expiredId = "settled-expiring";
@@ -761,6 +798,7 @@ nodeTest(
       owner: native.session.sessionId,
       prompt: "expiring",
     });
+    fs.writeFileSync(path.join(expiredDir, "output.txt"), "unconsumed inline report");
     write(path.join(expiredDir, "result.json"), {
       id: expiredId,
       owner: native.session.sessionId,
@@ -789,15 +827,20 @@ nodeTest(
     const remoteChecks = t.mock.method(CompletionWatches.prototype, "checkRemoteActors");
     try {
       t.mock.timers.tick(5000);
+      assert.equal(remoteChecks.mock.callCount(), 1, "the parent has not consumed the report yet");
+      coordinator.consumed();
+      remoteChecks.mock.resetCalls();
+      t.mock.timers.tick(LATE_OVERSEER_NOTE_WINDOW_MS - 5000);
       await new Promise<void>((resolve) => {
         setImmediate(resolve);
       });
-      assert.ok(
-        remoteChecks.mock.callCount() >= 1,
-        "recovery probe keeps running while a late-note window is active",
+      assert.equal(
+        remoteChecks.mock.callCount(),
+        0,
+        "healthy late-note watches must not wake every five seconds",
       );
-      t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
-      t.mock.timers.tick(5000);
+      assert.equal(coordinatorWatches.lateNoteExpiry, startNow + LATE_OVERSEER_NOTE_WINDOW_MS);
+      t.mock.timers.tick(1);
       await new Promise<void>((resolve) => {
         setImmediate(resolve);
       });
@@ -806,7 +849,7 @@ nodeTest(
       assert.equal(
         remaining.size,
         0,
-        `expired late-note watchers must retire on idle ticks; got ${JSON.stringify([...remaining])}`,
+        `expired late-note watchers must retire at their deadline; got ${JSON.stringify([...remaining])}`,
       );
       assert.equal(coordinatorWatches.lateNoteExpiry, undefined);
       remoteChecks.mock.resetCalls();
@@ -824,7 +867,7 @@ nodeTest(
     }
 
     // A dropped fs.watch event appending to .overseer-note-events.jsonl inside the window
-    // is recovered by the coordinator's recovery probe without directory mtime changing.
+    // is recovered by the final deadline scan without directory mtime changing.
     const dropBase = fs.mkdtempSync(path.join(tmpdir(), "scan-coord-drop-"));
     t.after(() => fs.rmSync(dropBase, { recursive: true, force: true }));
     const dropEvents = path.join(dropBase, OVERSEER_NOTE_EVENTS);
@@ -881,6 +924,9 @@ nodeTest(
       try {
         t.mock.timers.setTime(startNow + 10_000);
         dropCoord.scan();
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
         const dropInputs: unknown = Reflect.get(dropCoord, "inputs");
         assert.ok(dropInputs instanceof Set);
         assert.equal(dropInputs.has(path.join(dropDir, "overseer-notes.json")), true);
@@ -908,19 +954,14 @@ nodeTest(
         });
         fs.appendFileSync(dropEvents, `${JSON.stringify(dropId)}\n`);
         assert.equal(fs.statSync(dropBase).mtimeMs, dropBaseMtime);
-        t.mock.timers.tick(5000);
+        t.mock.timers.tick(LATE_OVERSEER_NOTE_WINDOW_MS - 10_000 + 1);
         await new Promise<void>((resolve) => {
           setImmediate(resolve);
         });
         assert.ok(
           delivered.some((body) => body.includes("before expiry.")),
-          `recovery probe must recover in-window dropped hint wake; delivered=${JSON.stringify(delivered)}`,
+          `final scan must recover in-window dropped hint; delivered=${JSON.stringify(delivered)}`,
         );
-        t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
-        t.mock.timers.tick(5000);
-        await new Promise<void>((resolve) => {
-          setImmediate(resolve);
-        });
         const afterExpireInputs: unknown = Reflect.get(dropCoord, "inputs");
         assert.ok(afterExpireInputs instanceof Set && afterExpireInputs.size === 0);
         const dropWatches: unknown = Reflect.get(dropCoord, "watches");
@@ -1785,7 +1826,7 @@ nodeTest("expiry scan rechecks a missed late-note file once before retiring its 
       },
     ],
   });
-  // The recovery probe wakes after expiry and triggers the expiry scan.
+  // The one-shot deadline wakes after expiry and triggers the expiry scan.
   t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
   const stats = t.mock.method(fs, "statSync");
   const opens = t.mock.method(fs, "openSync");

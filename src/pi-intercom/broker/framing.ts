@@ -1,4 +1,5 @@
 import type { Socket } from "node:net";
+import type { Writable } from "node:stream";
 import type { SessionInfo } from "../types.ts";
 import { errorMessage } from "../../shared/unknown.ts";
 
@@ -66,7 +67,7 @@ export function writeMessage(socket: Socket, msg: unknown): void {
 }
 
 /** Write serialized JSON; false means Node accepted it but the caller should wait for drain. */
-export function writeFrame(socket: Socket, json: string, limit = MAX_FRAME_SIZE_BYTES): boolean {
+export function writeFrame(socket: Writable, json: string, limit = MAX_FRAME_SIZE_BYTES): boolean {
   const size = Buffer.byteLength(json, "utf-8");
   const error = frameSizeError(size, limit);
   if (error) {

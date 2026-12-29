@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { hasErrorCode } from "../../shared/unknown.ts";
 
-const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+export const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+export const BROKER_SOCKET_NAME = "broker.sock";
 const OBSERVATION_SUFFIX = "-agents";
 const OBSERVATION_GRACE_MS = 30_000;
 
@@ -47,7 +48,7 @@ function runtimeDirectory(socketName: string, sibling = ""): string {
 
 /** A deployment can explicitly opt out of same-user discovery with a private runtime directory. */
 export function getBrokerRuntimeDir(): string {
-  return runtimeDirectory("broker.sock");
+  return runtimeDirectory(BROKER_SOCKET_NAME);
 }
 
 /** Read-only child observation endpoints share the runtime policy, not the broker namespace.
@@ -142,7 +143,7 @@ export function harnessControlSocketPath(): string {
 }
 
 export function getBrokerSocketPath(): string {
-  return join(getBrokerRuntimeDir(), "broker.sock");
+  return join(getBrokerRuntimeDir(), BROKER_SOCKET_NAME);
 }
 
 function ownedDirectoryMode(directory: string): number {
