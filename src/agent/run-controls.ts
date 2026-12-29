@@ -6,6 +6,7 @@ import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
 import {
   attachmentSchema,
+  escalationResolutionSchema,
   successorSchema,
   type Attachment,
   type Escalation,
@@ -286,12 +287,13 @@ async function retryContinuation(
     );
   }
   assertRetryOverridesUnchanged(ownerCtx, launch, input);
+  const prompt = input.prompt ?? launch.prompt;
   const queued = hasQueuedRun(base, launch);
   const claim = inspectActorClaim(base, launch);
   const canRecover =
     !queued &&
     claim.kind === "absent" &&
-    input.prompt === launch.prompt &&
+    prompt === launch.prompt &&
     hasPublishedSuccessor(base, launch);
   if (!queued && !canRecover) {
     throw new Error(
@@ -308,9 +310,9 @@ async function retryContinuation(
       `Actor launch is ambiguous for run ${launch.id}. No retry was launched. Check agent_runs inspect id=${launch.id} before retrying.`,
     );
   }
-  if (input.prompt !== launch.prompt) {
+  if (prompt !== launch.prompt) {
     throw new Error(
-      `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} and the exact saved prompt from ${path.join(runDirectory(base, launch.id), "launch.json")}.`,
+      `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} without prompt to reuse the saved prompt.`,
     );
   }
   using preparation = new RunnerPreparation(signal);
@@ -327,11 +329,37 @@ async function retryContinuation(
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
 
-function rejectClosedCheckpoint(id: string, checkpointId: string | undefined): void {
-  if (checkpointId !== undefined) {
-    throw new Error(
-      `No active Overseer pause for run ${id}; checkpoint ${checkpointId} is already closed.`,
-    );
+function rejectClosedCheckpoint(
+  base: string,
+  id: string,
+  checkpointId: string | undefined,
+  state: "live" | "settled" | "interrupted" | "pending",
+): void {
+  if (checkpointId === undefined) {
+    return;
+  }
+  const resolution = read(
+    path.join(runDirectory(base, id), "escalation-resolution.json"),
+    escalationResolutionSchema,
+  );
+  const released =
+    resolution?.escalationId === checkpointId && resolution.verdict !== "stopped"
+      ? `Checkpoint ${checkpointId} for run ${id} was already ${resolution.verdict === "approved" ? "approved" : "released with a correction"}. `
+      : "";
+  const problem = `${released}Run ${id} has no active Overseer pause.`;
+  switch (state) {
+    case "live":
+      throw new Error(`${problem} Omit checkpointId and pass a prompt to guide the live child.`);
+    case "settled":
+      throw new Error(
+        `${released}Run ${id} has finished. Omit checkpointId and pass a new continuation prompt.`,
+      );
+    case "interrupted":
+      throw new Error(`${problem} Omit checkpointId and pass a new continuation prompt.`);
+    case "pending":
+      throw new Error(
+        `${problem} Omit checkpointId to retry native admission with the saved prompt.`,
+      );
   }
 }
 
@@ -420,7 +448,7 @@ function continueLiveGuidance(
 ): ToolReply {
   const active = runEscalation(ownerCtx.base, launch, "running");
   if (active === undefined) {
-    rejectClosedCheckpoint(launch.id, input.checkpointId);
+    rejectClosedCheckpoint(ownerCtx.base, launch.id, input.checkpointId, "live");
   } else if (input.checkpointId !== undefined) {
     if (input.checkpointId !== active.id) {
       throw new Error(
@@ -601,12 +629,17 @@ async function continueRun(
     return continueLiveGuidance(ownerCtx, launch, input);
   }
   assertReasoningChoice(input, input.model === undefined ? launch.persistent : false);
-  rejectClosedCheckpoint(launch.id, input.checkpointId);
-  if (input.prompt === undefined) {
-    throw new Error(CONTINUE_PROMPT_REQUIRED);
-  }
+  const checkpointState = {
+    settled: "settled",
+    admitted: "interrupted",
+    "saved-unadmitted": "pending",
+  } as const;
+  rejectClosedCheckpoint(base, launch.id, input.checkpointId, checkpointState[state.kind]);
   if (state.kind === "saved-unadmitted") {
     return retryContinuation(ownerCtx, launch, input, signal);
+  }
+  if (input.prompt === undefined) {
+    throw new Error(CONTINUE_PROMPT_REQUIRED);
   }
   // Async preflights must not reorder parallel prompts for the same predecessor.
   const request = { ...input, prompt: input.prompt };

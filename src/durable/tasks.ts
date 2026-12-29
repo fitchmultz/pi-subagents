@@ -1,11 +1,13 @@
 import {
   active,
+  agentLineage,
   agentSettings,
   handle,
   isLatest,
   isRunActive,
   NAME,
   requireRun,
+  runClock,
   trackSecondary,
   yieldReviewing,
   type Documents,
@@ -34,12 +36,14 @@ import {
   startRun,
   type BeforeSubmission,
   type MoveCheckpoint,
+  type NoticeDraft,
   type Report,
   type ReporterState,
   type SecondaryRecord,
 } from "./reporter.ts";
 import {
   abortCheckpoint,
+  recordCheckpoint,
   resolveCheckpointDecision,
   stopCheckpointDecision,
   type Checkpoint,
@@ -74,14 +78,12 @@ import {
 import { beginRunUsage, freezePredecessorUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
-  Json,
   ConversationHandle,
   DurableContext,
   Task,
   SchemaPrimitives,
   SignalToken,
   Next,
-  SubmissionDraft,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
   TaskRuntime,
@@ -116,13 +118,10 @@ export function tasks(
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
 
-  const notice = (
-    run: Run,
-    status: Run["status"],
-    text?: string,
-    record?: { reason: string; detail?: Json },
-    usage?: UsageTotals,
-  ): SubmissionDraft => noticeDraft(run, status, text, record, agentRuns, inputDraft, usage);
+  const notice: NoticeDraft = (tx, run, status, text, record, usage) => {
+    run.endedAt ??= runClock(tx);
+    return noticeDraft(run, status, text, record, agentRuns, inputDraft, usage);
+  };
   async function reporterRun(tx: Tx, runtime: TaskRuntime<ReporterState>, input: Report) {
     const group = await tx.doc(docs.group, runtime.conversationId);
     const run = requireRun(group, input.runId);
@@ -173,7 +172,7 @@ export function tasks(
       return raced;
     }
     const keptEntries = await hasKeptEntries(p, tx, run);
-    await parent.admit(tx, notice(run, "aborted"));
+    await parent.admit(tx, notice(tx, run, "aborted"));
     run.status = "aborted";
     // An adopted continuation has no user prompt of its own; its successor keeps the
     // adoption and queued keep items instead of manufacturing an empty user message.
@@ -229,11 +228,11 @@ export function tasks(
       if (hostLocation === undefined) {
         throw new Error("This host inherits its location. Omit cwd.");
       }
-      await hostLocation.apply(
+      const cwd = await hostLocation.apply(
         { conversationId: input.conversationId, target: placement.target },
         context,
       );
-      return { status: "placed" } as const;
+      return { status: "placed", cwd } as const;
     } catch (error) {
       if (context.abortSignal?.aborted === true) {
         throw error;
@@ -254,7 +253,7 @@ export function tasks(
       delete group.pendingMessages[run.runId];
     }
     run.status = "aborted";
-    await parent.admit(tx, notice(run, run.status));
+    await parent.admit(tx, notice(tx, run, run.status));
     if (!fenced && (keptEntries || kept.length > 0)) {
       await handOff(tx, group, run, keptEntries, kept, true);
     } else {
@@ -281,6 +280,7 @@ export function tasks(
       return;
     }
     await p.configure(tx, conversationId, change);
+    Object.assign(run, agentLineage(await tx.doc(p.AgentDoc, conversationId)));
     run.readOnly = member.readOnly;
   }
   async function markParkedYield(tx: Tx, run: Run) {
@@ -359,7 +359,7 @@ export function tasks(
     secondary?: SecondaryRecord[],
   ) {
     const adopt = hasUnsettledKept(secondary ?? (await secondaryRecords(tx, run)));
-    await parent.admit(tx, notice(run, "failed", reason, { reason }));
+    await parent.admit(tx, notice(tx, run, "failed", reason, { reason }));
     await finish(tx, group, run, adopt, true);
     run.status = "failed";
     run.reason = reason;
@@ -419,12 +419,18 @@ export function tasks(
               run.reason = result.detail;
               await parent.admit(
                 tx,
-                notice(run, run.status, result.detail, { reason: "failed", detail: result.detail }),
+                notice(tx, run, run.status, result.detail, {
+                  reason: "failed",
+                  detail: result.detail,
+                }),
               );
             }
             return completed({ status: run.status });
           }
           await applyPlacementSettings(tx, run, conversationId, placement);
+          if (result.cwd !== undefined) {
+            run.cwd = result.cwd;
+          }
           delete entry.placementIncomplete;
           return { status: "running", checkpoint: { phase: "dispatch" } };
         }, context);
@@ -887,7 +893,6 @@ export function tasks(
     initial: () => ({ phase: "pause" }),
     phases: {
       pause: async ({ input }, runtime, context) => {
-        const { prompt } = input;
         const parent = await handle(runtime, input.parentId, context);
         return runtime.commit(async (tx): Promise<Next<ReviewState>> => {
           const run = requireRun(await tx.doc(docs.group, input.parentId), input.runId);
@@ -915,15 +920,10 @@ export function tasks(
           const checkpointId = runtime.taskId;
           const key = `review:${input.runId}:${checkpointId}`;
           const fence: Fence = { checkpointId, runId: input.runId, key };
-          const text = `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${prompt}`;
+          const observation = recordCheckpoint(run, input, checkpointId);
           await parent.admit(tx, {
             type: "input",
-            ...(inputDraft?.({
-              kind: "checkpoint",
-              label: run.label ?? "Subagent",
-              reason: prompt,
-              text,
-            }) ?? { content: text }),
+            ...(inputDraft?.(observation) ?? { content: observation.text }),
             requestId: `${NAME}:review:${checkpointId}`,
             whenBusy: "followUp",
             onAbort: "keep",

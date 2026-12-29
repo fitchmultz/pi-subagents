@@ -1,14 +1,22 @@
 import type { Static } from "@earendil-works/pi-schema";
+import { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 import { humanLabel, type SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   agentSettings,
+  active,
+  answerText,
   modelRef,
+  pageBytes,
   requireRun,
+  runActivity,
+  runClock,
+  THINKING_LEVELS,
   type Documents,
   type Group,
   type Member,
   type Placement,
   type Run,
+  type Settings,
 } from "./state.ts";
 import { background, startRun, type Tasks } from "./tasks.ts";
 import type {
@@ -32,22 +40,20 @@ const help = {
   prompt: "Continue: omit only to approve a checkpoint.",
   checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
   cwd: "Resume directory.",
-  resumeModel: "Exact provider/model ID.",
+  resumeModel: "Exact provider/model ID, optionally followed by :thinking.",
   editing: "False restores editing tools; true restricts them, not shell writes.",
-  thinking: "Changing effort can reduce cache reuse.",
+  thinking: "Omit to keep effort on the same model or use the target model's default on a switch.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   endOffset: "Inspect up to this exclusive UTF-8 byte offset.",
-  length: "List/unhandled rows (default 50, max 200) or inspect UTF-8 bytes (default 32768).",
+  length:
+    "List/unhandled rows (default 50, max 200) or inspect UTF-8 bytes (default 32768; replies capped at 50 KiB).",
 } as const;
 function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
   const text = (description: string) => str({ minLength: 1, description });
   const id = (description: string) => int({ minimum: 1, description });
+  const stringId = (description: string) => str({ pattern: "^[1-9][0-9]*$", description });
   const model = opt(str({ pattern: "^[^/]+/.+$", description: help.resumeModel }));
-  const thinking = opt(
-    oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"], {
-      description: help.thinking,
-    }),
-  );
+  const thinking = opt(oneOf(THINKING_LEVELS, { description: help.thinking }));
   const cwd = opt(text(help.cwd));
   const delegateSchema = obj({
     task: text(help.assignment),
@@ -68,6 +74,8 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
       description: "List/unhandled page runs; inspect, continue, stop, or handled by runId.",
     }),
     runId: opt(id("Run ID from list or creation receipt; never the display name.")),
+    id: opt(stringId("Run ID as a string, instead of runId.")),
+    ids: opt(arr(stringId("Handled only: run IDs as strings, instead of id or runId."))),
     prompt: opt(text(help.prompt)),
     checkpointId: opt(id(help.checkpointId)),
     offset: opt(
@@ -208,8 +216,15 @@ export function intercomPanel(args: Intercom): Record<string, unknown> {
   };
 }
 // Keep private presentation state out of the existing model-facing protocol.
-export function snapshot({ label: _label, ...run }: Run): Run {
-  return { ...run, ...(run.checkpoint === undefined ? {} : { checkpoint: { ...run.checkpoint } }) };
+function snapshot(
+  { label: _label, startedAt, endedAt, ...run }: Run,
+  now: number,
+): Omit<Run, "label" | "startedAt" | "endedAt"> & { elapsedMs?: number } {
+  return {
+    ...run,
+    ...(run.checkpoint === undefined ? {} : { checkpoint: { ...run.checkpoint } }),
+    ...(startedAt === undefined ? {} : { elapsedMs: Math.max(0, (endedAt ?? now) - startedAt) }),
+  };
 }
 export function identity(run: Run): { conversation: string; label?: string } {
   return {
@@ -217,6 +232,107 @@ export function identity(run: Run): { conversation: string; label?: string } {
     ...(run.label === undefined ? {} : { label: run.label }),
   };
 }
+export function listRuns(
+  group: Group,
+  action: "list" | "unhandled",
+  args: Control,
+  now: number,
+): ToolExecutionResult {
+  const runs = Object.values(group.runs)
+    .filter((run) => action === "list" || (!active(run) && !run.handled))
+    .sort((left, right) => {
+      const activeDiff = Number(active(right)) - Number(active(left));
+      return activeDiff === 0 ? right.runId - left.runId : activeDiff;
+    });
+  const offset = args.offset ?? 0;
+  const length = Math.min(200, Math.max(1, args.length ?? 50));
+  const end = offset + length;
+  const nextOffset = end < runs.length ? end : undefined;
+  return reply(
+    {
+      runs: runs.slice(offset, end).map((run) => snapshot(run, now)),
+      offset,
+      total: runs.length,
+      ...(nextOffset === undefined ? {} : { nextOffset }),
+    },
+    { action, total: runs.length },
+  );
+}
+export async function inspectRun(
+  engine: Engine,
+  tx: Tx,
+  run: Run,
+  args: Control,
+): Promise<ToolExecutionResult> {
+  const value =
+    run.answerEntryId === undefined
+      ? ""
+      : await answerText(engine.p, tx, run.conversationId, run.answerEntryId);
+  const bytes = new TextEncoder().encode(value);
+  const activity = active(run) ? await runActivity(engine.p, tx, run) : {};
+  const metadata = { ...snapshot(run, runClock(tx)), ...activity };
+  const renderPage = (page: ReturnType<typeof pageBytes>, header: Record<string, Json>) => {
+    const truncated = page.endOffset < page.length;
+    const range = {
+      offset: page.offset,
+      endOffset: page.endOffset,
+      length: page.length,
+      truncated,
+      ...(truncated
+        ? {
+            nextOffset: page.endOffset,
+            guidance: `Text truncated at byte ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.agentRuns} inspect runId=${run.runId} offset=${page.endOffset}.`,
+          }
+        : {}),
+    };
+    return reply(
+      { ...header, ...range, text: page.text },
+      {
+        action: "inspect",
+        ...identity(run),
+        status: run.status,
+        awaitingReview: run.checkpoint !== undefined,
+        ...range,
+        ...(page.text === "" ? {} : { text: page.text }),
+      },
+    );
+  };
+  const render = (length: number, details: Record<string, Json>) =>
+    renderPage(pageBytes(bytes, { ...args, length }), details);
+  const fits = (result: ToolExecutionResult) =>
+    Buffer.byteLength(result.output[0]?.text ?? "") <= INSPECT_MAX_BYTES;
+  const length = Math.min(args.length ?? 32_768, INSPECT_MAX_BYTES);
+  let result = render(length, metadata);
+  if (fits(result)) {
+    return result;
+  }
+  // JSON escaping can make a UTF-8 page larger than its raw byte range.
+  let low = 1;
+  let high = length - 1;
+  let header: Record<string, Json> = metadata;
+  result = render(low, header);
+  if (!fits(result)) {
+    header = {
+      runId: run.runId,
+      conversationId: run.conversationId,
+      status: run.status,
+      metadataTruncated: true,
+    };
+    result = render(low, header);
+  }
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = render(middle, header);
+    if (fits(candidate)) {
+      result = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return result;
+}
+
 type Receipt = Group["receipts"][string];
 type Operation = Control["action"] | Intercom["action"];
 export function sent(
@@ -229,6 +345,9 @@ export function sent(
   return { status, ...(targetLabel === undefined ? {} : { targetLabel }) };
 }
 function operation(group: Group, action: Operation, value: Receipt) {
+  if (action === "handled" && Array.isArray(value.ids)) {
+    return reply(value, { action, status: "handled", count: value.ids.length });
+  }
   if (action === "claim") {
     return reply(value, { action, status: value.workingOn === "" ? "cleared" : "updated" });
   }
@@ -288,7 +407,7 @@ export function creation(
     ...identity(run),
     forked: args.context === "fork" || args.forkEntryId !== undefined,
     readOnly,
-    ...(args.model === undefined ? {} : { model: args.model }),
+    ...(args.model === undefined || run.model === undefined ? {} : { model: run.model }),
   });
 }
 export function replay(
@@ -328,6 +447,31 @@ function baseline(agent: Agent, engine: Engine) {
     modelTools: agent.tools.map((tool) => tool.name).filter((name) => tools.has(name)),
   };
 }
+export function modelSettings(
+  { model, readOnly, thinking }: Delegate | Control,
+  { models }: ToolExecutionApi,
+  options: SubagentsDurableOptions,
+): Settings {
+  const settings = readOnly === undefined ? {} : { readOnly };
+  if (model === undefined) {
+    return { ...settings, ...(thinking === undefined ? {} : { thinking }) };
+  }
+  const { model: ref, suffix, target } = modelRef(model, models);
+  if (thinking !== undefined && suffix !== undefined && thinking !== suffix) {
+    throw new Error("thinking conflicts with the model's thinking suffix.");
+  }
+  const selected = thinking ?? suffix;
+  if (selected !== undefined) {
+    return { ...settings, model: ref, thinking: selected };
+  }
+  const defaultThinking =
+    target?.reasoning === false ? "off" : options.modelThinkingLevel?.(ref.provider, ref.modelId);
+  return {
+    ...settings,
+    model: ref,
+    ...(defaultThinking === undefined ? {} : { defaultThinking }),
+  };
+}
 export async function preparePlacement(
   engine: Engine,
   args: Delegate | Control,
@@ -335,7 +479,7 @@ export async function preparePlacement(
   context: DurableContext,
 ): Promise<ToolExecutionResult | { placement?: Placement }> {
   const { hostLocation, moveLocation } = engine.options;
-  const { cwd, model, readOnly, thinking } = args;
+  const { cwd } = args;
   if (
     cwd === undefined ||
     engine.plan.locationPolicy !== "host-adapter" ||
@@ -349,19 +493,12 @@ export async function preparePlacement(
   if (prior !== undefined) {
     return prior;
   }
-  if (model !== undefined) {
-    modelRef(model);
-  }
+  const settings = modelSettings(args, api, engine.options);
   const target = await hostLocation.prepare(
     { parentConversationId: api.conversationId, cwd },
     context,
   );
   const fresh = !("action" in args);
-  const settings = {
-    ...(readOnly === undefined ? {} : { readOnly }),
-    ...(model === undefined ? {} : { model }),
-    ...(thinking === undefined ? {} : { thinking }),
-  };
   return { placement: { target, fresh, ...(fresh ? {} : { settings }) } };
 }
 export async function configure(
@@ -369,7 +506,8 @@ export async function configure(
   tx: Tx,
   conversationId: number,
   member: Member,
-  args: Delegate | Control,
+  settings: Settings,
+  requestedCwd: string | undefined,
   parent?: Agent,
 ): Promise<void> {
   const current = await tx.doc(engine.p.AgentDoc, conversationId);
@@ -378,18 +516,23 @@ export async function configure(
       ? {}
       : { extensions: parent.extensions, thinkingLevel: parent.thinkingLevel }),
     ...(parent?.model === undefined ? {} : { model: parent.model }),
-    ...agentSettings(member, args, current, parent !== undefined),
+    ...agentSettings(
+      member,
+      settings,
+      parent === undefined ? current : { model: parent.model },
+      parent !== undefined,
+    ),
   };
   if (engine.plan.locationPolicy === "agent-cwd") {
-    const cwd = args.cwd ?? parent?.cwd;
+    const cwd = requestedCwd ?? parent?.cwd;
     if (cwd !== undefined) {
       change.cwd = cwd;
     }
-  } else if (args.cwd !== undefined) {
+  } else if (requestedCwd !== undefined) {
     if (engine.plan.locationPolicy !== "host-adapter") {
       throw new Error("This host inherits its location. Omit cwd.");
     }
-    await engine.options.moveLocation?.(tx, conversationId, args.cwd);
+    await engine.options.moveLocation?.(tx, conversationId, requestedCwd);
   }
   await engine.p.configure(tx, conversationId, change);
 }
@@ -426,6 +569,7 @@ export async function delegate(
     if (prior !== undefined) {
       return prior;
     }
+    const settings = modelSettings(args, api, engine.options);
     const at = await forkPoint(engine, tx, api.conversationId, args);
     const anchorId = await tx.createTask(engine.tasks.anchor, null, background(api.conversationId));
     const options = { ownership: { kind: "task", taskId: anchorId } } as const;
@@ -442,7 +586,7 @@ export async function delegate(
       readOnly: args.readOnly ?? false,
       ...baseline(agent, engine),
     };
-    await configure(engine, tx, child.id, member, args, agent);
+    await configure(engine, tx, child.id, member, settings, args.cwd, agent);
     const doc = await tx.doc(engine.docs.member, child.id);
     doc.child = member;
     return creation(
@@ -452,6 +596,8 @@ export async function delegate(
         anchorId,
         prompt: args.task,
         message: false,
+        context: at === undefined ? "fresh" : "fork",
+        inheritedCwd: api.env?.cwd ?? agent.cwd,
         ...prepared,
       }),
       args,

@@ -1,6 +1,9 @@
 import {
+  agentLineage,
   NAME,
   pageBytes,
+  runClock,
+  runLineage,
   type Group,
   type Member,
   type PendingMessage,
@@ -228,7 +231,7 @@ export function noticeDraft(
   let preview = text;
   let body = "";
   if (status === "answered" && text !== undefined) {
-    const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
+    const page = pageBytes(new TextEncoder().encode(text), { length: MAX_NOTICE_BYTES });
     body = page.text;
     if (page.endOffset < page.length) {
       body += "…";
@@ -246,6 +249,7 @@ export function noticeDraft(
     outcome,
     text: `Subagent ${run.name} (runId ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
     body,
+    ...runLineage(run),
     ...(usageSummary === undefined ? {} : { usage: usageSummary }),
     ...(outcome === "failed" && record !== undefined
       ? {
@@ -337,17 +341,41 @@ export function interruptedPlacement(
   }
 }
 
+function rootRunId(group: Group, runId: number, predecessor: Run | undefined): number {
+  if (predecessor === undefined) {
+    return runId;
+  }
+  let prior = predecessor;
+  while (prior.rootId === undefined && prior.predecessor !== undefined) {
+    const previous: Run | undefined = group.runs[prior.predecessor];
+    if (previous === undefined) {
+      break;
+    }
+    prior = previous;
+  }
+  return prior.rootId ?? prior.runId;
+}
+
 export async function startRun(
-  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  p: Pick<SubagentsDurablePrimitives, "AgentDoc" | "InboxDoc">,
   reporter: Task<Report, ReporterState>,
   tx: Tx,
   group: Group,
   member: Member,
-  input: Omit<Report, "runId"> & { anchorId: number },
+  input: Omit<Report, "runId"> & {
+    anchorId: number;
+    context?: Run["context"];
+    inheritedCwd?: string | undefined;
+  },
   predecessor?: Run,
 ): Promise<Run> {
   const runId = member.latestRunId;
-  const { anchorId, ...report } = input;
+  const {
+    anchorId,
+    context = predecessor?.context,
+    inheritedCwd = predecessor?.cwd,
+    ...report
+  } = input;
   const { conversationId, message } = report;
   const secondary =
     predecessor === undefined
@@ -366,6 +394,7 @@ export async function startRun(
     { runId, ...report },
     background(member.parentId),
   );
+  const lineage = agentLineage(await tx.doc(p.AgentDoc, conversationId));
   const run: Run = {
     runId,
     conversationId,
@@ -376,6 +405,11 @@ export async function startRun(
     status: "pending",
     readOnly: member.readOnly,
     handled: false,
+    startedAt: runClock(tx),
+    rootId: rootRunId(group, runId, predecessor),
+    ...(context === undefined ? {} : { context }),
+    ...(inheritedCwd === undefined ? {} : { cwd: inheritedCwd }),
+    ...lineage,
     ...(secondary === undefined ? {} : { secondary }),
   };
   if (predecessor !== undefined) {
@@ -479,11 +513,13 @@ export function watchAdoptNext(
   return { status: "running", checkpoint };
 }
 
-type NoticeDraft = (
+export type NoticeDraft = (
+  tx: Tx,
   run: Run,
   status: Run["status"],
   text?: string,
   record?: { reason: string; detail?: Json },
+  usage?: UsageTotals,
 ) => SubmissionDraft;
 
 async function settleAdoptWithoutWork(args: {
@@ -523,7 +559,7 @@ async function settleAdoptWithoutWork(args: {
   if (chosen !== undefined) {
     return settledNext(chosen.entry.submissionId, { usageStart });
   }
-  await parent.admit(tx, notice(run, "aborted"));
+  await parent.admit(tx, notice(tx, run, "aborted"));
   run.status = "aborted";
   await finish(tx, group, run, false, false);
   return completed({ status: "aborted" });
@@ -571,7 +607,7 @@ export async function adoptDispatch(args: {
 }
 
 export async function handoff(
-  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  p: Pick<SubagentsDurablePrimitives, "AgentDoc" | "InboxDoc">,
   reporter: Task<Report, ReporterState>,
   memberDoc: Doc<{ child?: Member }>,
   tx: Tx,
@@ -610,7 +646,7 @@ export async function handoff(
 }
 
 export async function adoptKept(
-  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  p: Pick<SubagentsDurablePrimitives, "AgentDoc" | "InboxDoc">,
   reporter: Task<Report, ReporterState>,
   memberDoc: Doc<{ child?: Member }>,
   tx: Tx,

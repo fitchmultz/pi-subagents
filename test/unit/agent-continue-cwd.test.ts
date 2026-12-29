@@ -17,9 +17,11 @@ import {
 import { Parking } from "../../src/agent/parking.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { readRunState } from "../../src/agent/run-state.ts";
 import { enqueue, write } from "../../src/agent/storage.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
-import { text } from "../support/assertions.ts";
+import { record, text } from "../support/assertions.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 nodeTest("missing delegate cwd suggests directories beside the first missing component", (t) => {
@@ -270,7 +272,7 @@ nodeTest(
         prompt: "different",
       }),
       {
-        message: `Run ${unadmittedId} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${unadmittedId} and the exact saved prompt from ${path.join(unadmittedDir, "launch.json")}.`,
+        message: `Run ${unadmittedId} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${unadmittedId} without prompt to reuse the saved prompt.`,
       },
     );
     fs.rmSync(parentCwd, { recursive: true });
@@ -446,6 +448,99 @@ nodeTest(
     assert.equal(resolveTargetTrust(sdk, parentCwd, agentDir, trustedContext), true);
     assert.equal(resolveTargetTrust(sdk, untrustedDir, agentDir, trustedContext), false);
     assert.equal(resolveTargetTrust(sdk, rememberedDir, agentDir, trustedContext), true);
+  },
+);
+
+nodeTest(
+  "retry guidance resumes a published unadmitted continuation with its saved prompt",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "saved-continuation-"));
+    const owner = "parent";
+    const base = path.join(root, "runs", owner);
+    const dir = path.join(base, "previous");
+    const manager = SessionManager.create(root, dir);
+    const sessionFile = manager.getSessionFile();
+    assert.ok(sessionFile !== undefined);
+    const previous = buildLaunch({
+      id: "previous",
+      owner,
+      cwd: root,
+      agentDir: root,
+      sessionFile,
+      sessionId: manager.getSessionId(),
+    });
+    const next: Launch = {
+      ...previous,
+      id: "next",
+      predecessor: previous.id,
+      sdk: packageRoot(),
+      entry: runtimeEntry(),
+      provider: "fixture",
+      model: "offline",
+      thinking: "off",
+      prompt: "Reuse this exact saved prompt.",
+    };
+    const attachment = path.join(base, "attachment.json");
+    const lease = { ...ownIdentity(), generation: "retry-test" };
+    t.after(async () => {
+      try {
+        write(attachment, { ...lease, attached: false });
+        await waitFor(
+          () =>
+            !fs.existsSync(path.join(dir, "actor.lock")) ||
+            fs.readdirSync(dir).some((name) => name.startsWith("exit-")),
+          "the retry actor to exit",
+        );
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+    write(sessionFile, manager.getHeader());
+    write(path.join(dir, "launch.json"), previous);
+    write(path.join(dir, "result.json"), {
+      id: previous.id,
+      owner,
+      status: "completed",
+      endedAt: 1001,
+    });
+    write(path.join(dir, "successor.json"), { id: next.id });
+    write(path.join(base, next.id, "launch.json"), next);
+    write(attachment, { ...lease, attached: true });
+    fs.mkdirSync(path.join(root, "extensions"));
+    fs.writeFileSync(
+      path.join(root, "extensions", "offline.js"),
+      `
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default function fixture(pi) {
+  const fixture = fauxProvider({ provider: "fixture", models: [{ id: "offline", reasoning: false }] });
+  fixture.setResponses([fauxAssistantMessage("Continued with the saved prompt.")]);
+  pi.registerProvider(fixture.provider);
+}
+`,
+    );
+    const ctx = ownerCtx(base, owner, root);
+    const request = { action: "continue", id: next.id } as const;
+    await assert.rejects(
+      executeOwnerRuns(ctx, { ...request, checkpointId: "closed" }),
+      /Omit checkpointId to retry native admission with the saved prompt/u,
+    );
+    const receipt = await executeOwnerRuns(ctx, request);
+    assert.equal(record(receipt.details).receipt, "continuation");
+    const log = path.join(dir, "runner.log");
+    try {
+      await waitFor(
+        () => readRunState(base, next).kind === "settled",
+        "the saved continuation to settle",
+      );
+    } catch (error) {
+      throw new Error(fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "Runner did not log", {
+        cause: error,
+      });
+    }
+    const settled = readRunState(base, next);
+    assert.ok(settled.kind === "settled");
+    assert.equal(settled.result.status, "completed", settled.result.error);
+    assert.match(fs.readFileSync(sessionFile, "utf8"), /Reuse this exact saved prompt\./u);
   },
 );
 

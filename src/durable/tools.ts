@@ -1,19 +1,19 @@
 import { humanLabel } from "./peer-contract.ts";
 import {
   active,
-  answerText,
   entryText,
   handle,
   isLatest,
   isRunActive,
   NAME,
   normalizeLine,
-  pageBytes,
   pageText,
   requireRun,
+  runClock,
   yieldReviewing,
   type Group,
   type Run,
+  type Settings,
 } from "./state.ts";
 import { freezePredecessorUsage, startRun } from "./tasks.ts";
 import {
@@ -23,13 +23,14 @@ import {
   creation,
   delegate,
   delegatePanel,
-  identity,
   intercomPanel,
+  inspectRun,
+  listRuns,
+  modelSettings,
   remember,
   replay,
   reply,
   sent,
-  snapshot,
   subject,
   toolSchemas,
   type ClosedSignal,
@@ -174,10 +175,11 @@ function requirePlacement(
 }
 // Submission settlement and the reporter's notice are separate commits. Decide
 // whether to wake, queue, or steer on the same transaction line as the input.
+type Resume = Control & { settings: Settings };
 type RouteRequest = {
   readonly taskId: number;
   readonly content: string;
-  readonly args?: Control;
+  readonly args?: Resume;
   readonly fromChild?: boolean;
   readonly extra?: Record<string, string | number | boolean>;
 };
@@ -269,7 +271,7 @@ async function resume(
   group: Group,
   run: Run,
   taskId: number,
-  args: Control,
+  args: Resume,
   child: ConversationHandle,
 ): Promise<ToolOutcome> {
   if (run.successor !== undefined) {
@@ -340,7 +342,7 @@ async function restart(
   run: Run,
   taskId: number,
   prompt: string,
-  args?: Control,
+  args?: Resume,
 ) {
   const { conversationId, anchorId } = run;
   const member = (await tx.doc(engine.docs.member, conversationId)).child;
@@ -361,7 +363,7 @@ async function restart(
   await freezePredecessorUsage(engine.p, tx, run);
   member.latestRunId = taskId;
   if (args !== undefined && args.placement === undefined && changesSettings(args)) {
-    await configure(engine, tx, conversationId, member, args);
+    await configure(engine, tx, conversationId, member, args.settings, args.cwd);
   }
   return creation(
     group,
@@ -383,8 +385,6 @@ async function restart(
     args ?? { action: "send" },
   );
 }
-const DEFAULT_LIST_PAGE = 50;
-
 async function reconcileClosed(
   engine: Engine,
   api: ToolExecutionApi,
@@ -419,68 +419,38 @@ async function reconcileClosed(
   throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} marked failed`);
 }
 
-function listRuns(group: Group, action: "list" | "unhandled", args: Control): ToolExecutionResult {
-  const runs = Object.values(group.runs)
-    .filter((run) => action === "list" || (!active(run) && !run.handled))
-    .sort((left, right) => {
-      const activeDiff = Number(active(right)) - Number(active(left));
-      return activeDiff === 0 ? right.runId - left.runId : activeDiff;
-    });
-  const offset = args.offset ?? 0;
-  const length = Math.min(200, Math.max(1, args.length ?? DEFAULT_LIST_PAGE));
-  const end = offset + length;
-  const nextOffset = end < runs.length ? end : undefined;
-  return reply(
-    {
-      runs: runs.slice(offset, end).map(snapshot),
-      offset,
-      total: runs.length,
-      ...(nextOffset === undefined ? {} : { nextOffset }),
-    },
-    { action, total: runs.length },
-  );
+function controlRunId({ runId, id }: Control): number | undefined {
+  if (runId !== undefined && id !== undefined) {
+    throw new Error("Pass runId or id, not both");
+  }
+  return runId ?? (id === undefined ? undefined : Number(id));
 }
-async function inspectRun(
-  engine: Engine,
-  tx: Tx,
-  run: Run,
-  args: Control,
-): Promise<ToolExecutionResult> {
-  const value =
-    run.answerEntryId === undefined
-      ? ""
-      : await answerText(engine.p, tx, run.conversationId, run.answerEntryId);
-  const page = pageBytes(value, args);
-  const truncated = page.endOffset < page.length;
-  const nextOffset = truncated ? page.endOffset : undefined;
-  const guidance = truncated
-    ? `Text truncated at byte ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.agentRuns} inspect runId=${run.runId} offset=${page.endOffset}.`
-    : undefined;
-  return reply(
-    {
-      ...snapshot(run),
-      offset: page.offset,
-      endOffset: page.endOffset,
-      length: page.length,
-      text: page.text,
-      truncated,
-      ...(nextOffset === undefined ? {} : { nextOffset }),
-      ...(guidance === undefined ? {} : { guidance }),
-    },
-    {
-      action: "inspect",
-      ...identity(run),
-      status: run.status,
-      awaitingReview: run.checkpoint !== undefined,
-      offset: page.offset,
-      endOffset: page.endOffset,
-      length: page.length,
-      truncated,
-      ...(nextOffset === undefined ? {} : { nextOffset }),
-      ...(guidance === undefined ? {} : { guidance }),
-      ...(page.text === "" ? {} : { text: page.text }),
-    },
-  );
+
+function markHandled(group: Group, args: Control, runId: number | undefined, taskId: number) {
+  if (args.ids === undefined) {
+    const run = requireRun(group, runId);
+    if (active(run)) {
+      throw new Error("Run has not settled");
+    }
+    run.handled = true;
+    return remember(group, taskId, "handled", { runId: run.runId, handled: true });
+  }
+  if (runId !== undefined || args.ids.length === 0) {
+    throw new Error("Pass runId, id, or a non-empty ids list");
+  }
+  const runs = [...new Set(args.ids.map(Number))].map((id) => requireRun(group, id));
+  for (const run of runs) {
+    if (active(run)) {
+      throw new Error(`Run ${run.runId} has not settled`);
+    }
+  }
+  for (const run of runs) {
+    run.handled = true;
+  }
+  return remember(group, taskId, "handled", {
+    ids: runs.map((run) => String(run.runId)),
+    handled: true,
+  });
 }
 async function controls(
   engine: Engine,
@@ -488,14 +458,18 @@ async function controls(
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
+  if (args.ids !== undefined && args.action !== "handled") {
+    throw new Error('ids is only supported with action: "handled"');
+  }
+  const runId = controlRunId(args);
   const prepared =
     args.action === "continue" ? await preparePlacement(engine, args, api, context) : {};
   if ("output" in prepared) {
     return prepared;
   }
   const prior =
-    args.action === "continue" && args.runId !== undefined
-      ? (await api.snapshot(engine.docs.group, api.conversationId, context))?.runs[args.runId]
+    args.action === "continue" && runId !== undefined
+      ? (await api.snapshot(engine.docs.group, api.conversationId, context))?.runs[runId]
       : undefined;
   const child = prior === undefined ? undefined : await handle(api, prior.conversationId, context);
   const outcome = await api.commit(async (tx): Promise<ToolOutcome> => {
@@ -505,25 +479,35 @@ async function controls(
       return receipt;
     }
     if (args.action === "list" || args.action === "unhandled") {
-      return listRuns(group, args.action, args);
+      return listRuns(group, args.action, args, runClock(tx));
     }
-    const run = requireRun(group, args.runId);
+    if (args.action === "handled") {
+      return markHandled(group, args, runId, api.taskId);
+    }
+    const run = requireRun(group, runId);
     switch (args.action) {
       case "inspect":
         return inspectRun(engine, tx, run, args);
-      case "handled":
-        if (active(run)) {
-          throw new Error("Run has not settled");
-        }
-        run.handled = true;
-        return remember(group, api.taskId, args.action, { runId: run.runId, handled: true });
       case "stop":
         return stop(engine, tx, group, run, api.taskId);
       case "continue":
         if (child?.id !== run.conversationId) {
           throw new Error(`Child conversation ${run.conversationId} is unavailable`);
         }
-        return resume(engine, tx, group, run, api.taskId, { ...args, ...prepared }, child);
+        return resume(
+          engine,
+          tx,
+          group,
+          run,
+          api.taskId,
+          {
+            ...args,
+            ...prepared,
+            settings:
+              prepared.placement === undefined ? modelSettings(args, api, engine.options) : {},
+          },
+          child,
+        );
     }
   }, context);
   return "closed" in outcome ? reconcileClosed(engine, api, context, outcome.closed) : outcome;
@@ -673,19 +657,23 @@ async function external(
     return externalSend(engine, args, api, context);
   }
   const adapter = transport(engine.options);
+  const source = { conversationId: api.conversationId };
   let result: Json | undefined;
   switch (action) {
     case "list":
-      result = await adapter?.list?.(listInput(args), context);
+      result = await adapter?.list?.({ ...listInput(args), ...source }, context);
       break;
     case "last":
-      result = await adapter?.last?.(lastInput(args), context);
+      result = await adapter?.last?.({ ...lastInput(args), ...source }, context);
       break;
     case "status":
-      result = await adapter?.status?.(context, statusInput(args));
+      result = await adapter?.status?.(context, { ...statusInput(args), ...source });
       break;
     case "claim":
-      result = await adapter?.claim?.({ workingOn: args.workingOn ?? args.message ?? "" }, context);
+      result = await adapter?.claim?.(
+        { workingOn: args.workingOn ?? args.message ?? "", ...source },
+        context,
+      );
       break;
   }
   if (result === undefined) {
@@ -960,7 +948,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       ...main,
       name: plan.toolNames.agentRuns,
       description:
-        "Page list/unhandled active first, then newest by runId, with offset/length (default 50, max 200). Inspect by runId with UTF-8 byte offset/endOffset/length (default 32768); truncated replies return nextOffset and guidance. Stop or continue by runId; without checkpointId, prompt queues guidance behind a review. Include checkpointId to approve or correct a review. Mark settled runs handled.",
+        "Page list/unhandled active first, then newest by runId, with offset/length (default 50, max 200). Inspect by runId with UTF-8 byte offset/endOffset/length (default 32768, output capped at 50 KiB); truncated replies return nextOffset and guidance. Stop or continue by runId; without checkpointId, prompt queues guidance behind a review. Include checkpointId to approve or correct a review. Mark settled runs handled by runId, id, or ids.",
       parameters: runsSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details),
       execute: (args, api, context) => controls(engine, args, api, context),

@@ -25,7 +25,11 @@ function collectElements(node: unknown, out: ElementNode[] = []): ElementNode[] 
   }
   if (isRecord(node) && "type" in node && isRecord(node.props)) {
     out.push({ type: node.type, props: node.props });
-    collectElements(node.props.children, out);
+    const children: unknown =
+      typeof node.type === "function"
+        ? Reflect.apply(node.type, undefined, [node.props])
+        : node.props.children;
+    collectElements(children, out);
   }
   return out;
 }
@@ -35,6 +39,7 @@ const VIRTUAL_PREFIX = "roam-test-stub:";
 const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1": `
     import * as schema from "@earendil-works/pi-schema";
+    import { posix } from "node:path";
     export const { arr, bool, int, lit, nul, obj, opt, str, union } = schema;
     export const keyed = (shape) => shape;
     export const method = (_input, output) => output;
@@ -88,8 +93,8 @@ const stubModules: Record<string, string> = {
     export function defineFacet(fn) {
       return fn;
     }
-    export class TypedPath {}
-    export const resolvedPath = {};
+    export const TypedPath = schema.str({ pattern: "^/" });
+    export const resolvedPath = (folder, path) => posix.resolve(folder, path);
     export const until = async () => undefined;
     export const untilAborted = async () => undefined;
     export const formatNumber = (value) => String(value);
@@ -132,6 +137,7 @@ const stubModules: Record<string, string> = {
     export const section = (key, render, options) => ({ key, render, options });
     export const configure = async () => undefined;
     export const LiveDoc = { definition: { kind: "live", initial: () => ({}) } };
+    export const AgentDoc = { definition: { kind: "agent", initial: () => ({}) } };
     export const InboxDoc = { definition: { kind: "inbox", initial: () => ({ items: [] }) } };
     export const UsageDoc = { definition: { kind: "usage", initial: () => ({ models: {}, tools: {} }) } };
     export const AssistantEntry = { kind: "assistant" };
@@ -143,6 +149,7 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/worker/harness": `
     export const HarnessPlugins = { name: "harness-plugins" };
     export const SessionHarness = { name: "session-harness" };
+    export const SessionSettings = { name: "session-settings" };
     export const thingHarness = (self, kind, part) => self.capturePart(kind, part);
     export const switchesTools = (self, kind, options) => self.captureManagement(kind, options);
     export const managedPart = (off) => off.includes("manage") ? { kindTools: "withheld" } : {};
@@ -323,8 +330,30 @@ nodeTest(
     let part: unknown;
     let registration: unknown;
     let management: unknown;
+    const workerState: { harness?: unknown; settings?: unknown; adapters?: unknown } = {};
     Reflect.apply(facet, undefined, [
       {
+        registry(registry: { name: string }) {
+          return {
+            get value() {
+              if (registry.name === "session-harness") {
+                return workerState.harness;
+              }
+              return {
+                host: {
+                  usableRegistry: (definition: { name?: string; key?: string }) => {
+                    if (definition.name === "session-settings") {
+                      return { value: workerState.settings };
+                    }
+                    return {
+                      value: definition.key === "host-adapters" ? workerState.adapters : undefined,
+                    };
+                  },
+                },
+              };
+            },
+          };
+        },
         capturePart(_kind: unknown, apply: unknown) {
           part = apply;
         },
@@ -345,6 +374,41 @@ nodeTest(
       },
     ]);
     assert.ok(capturedOptions?.inputDraft !== undefined);
+    const modelThinkingLevel = capturedOptions.modelThinkingLevel;
+    assert.ok(modelThinkingLevel);
+    assert.equal(modelThinkingLevel("vendor", "target"), undefined);
+    workerState.settings = {
+      known: true,
+      model: { provider: "vendor", model: "target", thinking: "low" },
+    };
+    assert.equal(modelThinkingLevel("vendor", "target"), "low");
+    assert.equal(modelThinkingLevel("vendor", "other"), undefined);
+    workerState.adapters = { modelThinkingLevel: () => "high" };
+    assert.equal(modelThinkingLevel("vendor", "target"), "high");
+    workerState.adapters = undefined;
+
+    const placement = capturedOptions.hostLocation;
+    assert.ok(placement);
+    const context = { telemetry: {}, value: {}, abortSignal: new AbortController().signal };
+    const parent = { machine: "remote", folder: "/projects/parent" };
+    const prepare = (cwd: string) => placement.prepare({ parentConversationId: 1, cwd }, context);
+    await assert.rejects(prepare("~/work"), /This host inherits its location/u);
+    let home = "/remote/home";
+    workerState.harness = {
+      moveLocation: () => assert.fail("prepare must not move the conversation"),
+      location: () => parent,
+      env: () => ({
+        absolutePath: (path: string) => {
+          assert.ok(path === "~" || path.startsWith("~/"));
+          return { ok: true, value: home + path.slice(1) };
+        },
+      }),
+    };
+    assert.deepEqual(await prepare("~/work"), { machine: "remote", folder: "/remote/home/work" });
+    assert.deepEqual(await prepare("~"), { machine: "remote", folder: "/remote/home" });
+    assert.deepEqual(await prepare("../work"), { machine: "remote", folder: "/projects/work" });
+    home = "/projects/parent/~";
+    await assert.rejects(prepare("~/work"), /working machine did not resolve its home folder/u);
 
     await t.test(
       "nearest switches filter only the selected tools and leave lifecycle installed",
@@ -540,6 +604,9 @@ nodeTest(
       text: "Subagent Researcher (runId 1) answered [$1.25, 150.0K tokens]: Done",
       body: "**Done**",
       usage: "$1.25, 150.0K tokens",
+      model: "vendor/child",
+      cwd: "/work",
+      changedFiles: ["parser.ts"],
     };
     const draftWithUsage = inputDraft(reportWithUsage);
     assert.ok(draftWithUsage.entry !== undefined);
@@ -548,6 +615,9 @@ nodeTest(
       body: "**Done**",
       outcome: "answered",
       usage: "$1.25, 150.0K tokens",
+      model: "vendor/child",
+      cwd: "/work",
+      changedFiles: ["parser.ts"],
     });
 
     const ReportEntryView = cardMod.ReportEntryView;
@@ -561,6 +631,11 @@ nodeTest(
     const usageDiv = elements.find((el) => el.type === "div" && el.props.className === "usage");
     assert.ok(usageDiv !== undefined, "expected ReportEntryView to render usage div");
     assert.equal(usageDiv.props.children, "$1.25, 150.0K tokens");
+    assert.deepEqual(
+      elements.filter((el) => el.type === "code").map((el) => el.props.children),
+      ["vendor/child", "/work", "parser.ts"],
+    );
+    assert.equal(elements.find((el) => el.type === "summary")?.props.children, "runDetails");
 
     const reportWithoutUsage: InputNotice = {
       kind: "report",
@@ -580,5 +655,46 @@ nodeTest(
       (el) => el.type === "div" && el.props.className === "usage",
     );
     assert.equal(usageDivWithout, undefined);
+    assert.ok(!collectElements(renderedWithout).some((el) => el.type === "details"));
+
+    const CheckpointEntryView = cardMod.CheckpointEntryView;
+    assert.equal(typeof CheckpointEntryView, "function");
+    assert.ok(typeof CheckpointEntryView === "function");
+    const check = (data: unknown) =>
+      collectElements(Reflect.apply(CheckpointEntryView, undefined, [{ entry: { data } }]));
+    assert.ok(
+      !check({ label: "Researcher", reason: "Review the fallback" }).some(
+        (el) => el.type === "details",
+      ),
+    );
+    const draft = inputDraft({
+      kind: "checkpoint",
+      text: "Private model protocol",
+      label: "Researcher",
+      reason: "Review the fallback",
+      model: "vendor/reviewer",
+      runId: 17,
+      checkpointId: 42,
+      changedFiles: ["parser.ts"],
+      findings: [{ kind: "bug", file: "parser.ts", why: "Drops empty input", excerpt: "+return;" }],
+      diffCommand: "git diff",
+      diffExcerpt: "+return;",
+      toolErrorTurns: 3,
+      judgeUnavailable: "Provider timeout",
+      overseerNotes: ["Check blank lines"],
+    });
+    const checkpoint = check(draft.entry?.data);
+    assert.equal(checkpoint.find((el) => el.type === "summary")?.props.children, "reviewDetails");
+    assert.deepEqual(
+      checkpoint.filter((el) => el.type === "dd").map((el) => el.props.children),
+      [17, 42, 3, "Provider timeout"],
+    );
+    assert.ok(checkpoint.some((el) => el.props.children === "paused · vendor/reviewer"));
+    assert.ok(checkpoint.some((el) => el.props.children === "Drops empty input"));
+    assert.ok(checkpoint.some((el) => el.props.children === "Check blank lines"));
+    assert.ok(checkpoint.some((el) => el.type === "code" && el.props.children === "git diff"));
+    assert.ok(checkpoint.some((el) => el.type === "pre" && el.props.children === "+return;"));
+    assert.ok(!checkpoint.some((el) => el.type === "button"));
+    assert.ok(!checkpoint.some((el) => el.props.children === "Private model protocol"));
   },
 );

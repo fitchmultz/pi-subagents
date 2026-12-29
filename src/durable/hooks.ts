@@ -169,7 +169,7 @@ export function hooks(
             stage: "yield",
             parentId: child.parentId,
             runId,
-            prompt: decision.prompt,
+            ...decision,
           }),
         ],
       };
@@ -203,7 +203,7 @@ export function hooks(
       );
       const target = { stage: "afterTools", parentId: child.parentId, runId } as const;
       if (result !== undefined) {
-        return { tasks: [p.hookTask(tasks.checkpoint, { ...target, prompt: result.prompt })] };
+        return { tasks: [p.hookTask(tasks.checkpoint, { ...target, ...result })] };
       }
       if (toolErrorStreak === false || toolErrors.length === 0 || child.first === undefined) {
         return;
@@ -218,6 +218,7 @@ export function hooks(
             ...target,
             prompt: `${toolErrorStreak} consecutive turns reported tool errors.`,
             afterEntryId: Math.max(...results),
+            evidence: { toolErrorTurns: toolErrorStreak },
           }),
         ],
       };

@@ -66,6 +66,7 @@ export function createSubagentsDurableExtensionWithPrimitives(
     reviewAfterTools: _after,
     toolErrorStreak,
     mainOnlyTools: _main,
+    modelThinkingLevel: _thinking,
     moveLocation,
     hostLocation,
     hostAdapters: _adapters,

@@ -19,6 +19,9 @@ export type AgentToolFilter =
   | readonly string[]
   | { readonly remove?: readonly string[]; readonly add?: readonly string[] };
 export type AgentDocState = {
+  model?: AgentChange["model"];
+  thinkingLevel?: ThinkingLevel;
+  cwd?: string;
   tools?: AgentToolFilter;
   modelTools?: AgentToolFilter;
 };
@@ -43,6 +46,22 @@ export type Agent = Required<Pick<AgentChange, "extensions" | "tools" | "thinkin
     callable: readonly AgentTool[];
     deferred: readonly AgentTool[];
   };
+export type RunLineage = {
+  model?: string;
+  cwd?: string;
+  changedFiles?: string[];
+};
+export type ReviewFinding = { kind: string; file: string; excerpt: string; why: string };
+export type ReviewEvidence = {
+  model?: string;
+  changedFiles?: string[];
+  findings?: ReviewFinding[];
+  diffCommand?: string;
+  diffExcerpt?: string;
+  toolErrorTurns?: number;
+  judgeUnavailable?: string;
+  overseerNotes?: string[];
+};
 export type Doc<T> = { readonly definition: { readonly kind: string; initial: () => T } };
 export type SignalKey<T> = { readonly signal: string; readonly key: string; readonly "~value"?: T };
 export type SignalToken<T> = {
@@ -78,15 +97,15 @@ type InputFields = {
   entry?: { kind: string; data?: Json };
 };
 export type InputNotice = { label: string; text: string } & (
-  | { kind: "checkpoint"; reason: string }
-  | {
+  | ({ kind: "checkpoint"; reason: string; runId: number; checkpointId: number } & ReviewEvidence)
+  | ({
       kind: "report";
       conversation: string;
       outcome: "answered" | "failed" | "stopped";
       body: string;
       usage?: string;
       failure?: { readonly reason: string; readonly detail?: string };
-    }
+    } & RunLineage)
 );
 export type SubmissionDraft =
   | (InputFields & {
@@ -143,6 +162,7 @@ export type DocumentWatch<T> = {
   readonly closed: Promise<unknown>;
 };
 export interface Tx {
+  now?: () => number;
   doc: <T extends object>(token: Doc<T>, id: number) => Promise<T>;
   conversation: (id: number) => Promise<Conversation | undefined>;
   createConversation: (options: ConversationOptions) => Promise<Conversation>;
@@ -199,6 +219,10 @@ export interface Invocation extends EntryReader {
 }
 export interface ToolExecutionApi extends Invocation {
   readonly callId: string;
+  readonly models?: {
+    getModel: (provider: string, id: string) => { readonly reasoning: boolean } | undefined;
+  };
+  readonly env?: { readonly cwd: string } | undefined;
   agent: (context: DurableContext) => Promise<Agent>;
   commit: <T>(change: (tx: Tx) => Promise<T>, context: DurableContext) => Promise<T>;
   memo: {
@@ -370,6 +394,7 @@ export interface SubagentsDurablePrimitives {
   }>;
   readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
+  readonly CompactionEntry?: EntryToken;
   readonly ToolResultEntry: EntryToken;
   readonly GenerationTask: TaskToken;
   readonly ToolTask: TaskToken;
@@ -382,7 +407,7 @@ export type ReviewInput = {
   answer: string;
   toolErrors: readonly number[];
 };
-export type ReviewDecision = { prompt: string } | undefined;
+export type ReviewDecision = { prompt: string; evidence?: ReviewEvidence } | undefined;
 export type Review = (
   input: ReviewInput,
   context: DurableContext,
@@ -395,17 +420,28 @@ export type ExternalTransport = {
       resolveTarget?: string;
       scope?: "project" | "all";
       children?: boolean;
+      conversationId?: number;
     },
     context: DurableContext,
   ) => Promise<Json>;
   last?: (
-    input: { to: string; device?: string; entryId?: string; offset?: number; limit?: number },
+    input: {
+      to: string;
+      device?: string;
+      entryId?: string;
+      offset?: number;
+      limit?: number;
+      conversationId?: number;
+    },
     context: DurableContext,
   ) => Promise<Json>;
-  claim?: (input: { workingOn: string }, context: DurableContext) => Promise<Json>;
+  claim?: (
+    input: { workingOn: string; conversationId?: number },
+    context: DurableContext,
+  ) => Promise<Json>;
   status?: (
     context: DurableContext,
-    input?: { scope?: "project" | "all"; device?: string },
+    input?: { scope?: "project" | "all"; device?: string; conversationId?: number },
   ) => Promise<Json>;
   sendMessage?: (
     input: {
@@ -433,10 +469,12 @@ export type HostLocationAdapter = {
   readonly apply: (
     input: { readonly conversationId: number; readonly target: Json },
     context: DurableContext,
-  ) => Promise<void>;
+  ) => Promise<void> | Promise<string | undefined>;
 };
 export type SubagentsHostAdapters = {
   externalTransport?: ExternalTransport;
+  /** The configured effort to use when switching to this model without a suffix or override. */
+  modelThinkingLevel?: (provider: string, modelId: string) => ThinkingLevel | undefined;
   review?: Review;
   reviewAfterTools?: Review;
   /** Pause after this many consecutive tool-error turns (default 3), or false to disable. */
