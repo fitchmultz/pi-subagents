@@ -1236,6 +1236,7 @@ nodeTest(
     fs.mkdirSync(externalDir, { recursive: true });
     const verifiedExternal = path.join(externalDir, "verified.jsonl");
     const unverifiedExternal = path.join(externalDir, "unverified.jsonl");
+    const malformedModality = { text: 50, audio: 10, ["__proto__"]: 999, bogus: 123 };
     writeJournal(verifiedExternal, [
       { type: "session", version: 3, id: "adopted-sess" },
       assistantEntry("ad1", {
@@ -1246,7 +1247,7 @@ nodeTest(
       assistantEntry("ad2", {
         ...makeUsage({ cost: { total: 0.35 } }),
         cacheWrite12h: 80,
-        inputTokensByModality: JSON.parse('{"text":50,"audio":10,"__proto__":999,"bogus":123}'),
+        inputTokensByModality: malformedModality,
       }),
     ]);
     writeJournal(unverifiedExternal, [
