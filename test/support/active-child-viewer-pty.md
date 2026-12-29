@@ -4,7 +4,7 @@ Opt-in driver (`test/support/active-child-viewer-pty.ts`) exercising `/agents` a
 
 ## Usage
 
-Run with a supported Node binary (`package.json#engines.node`). `--output` must not exist yet; keep it outside any directory tree containing `node_modules/@earendil-works/*`.
+Run with Node 26.13.1+, which is tested and supported. `package.json#engines.node` also admits Node 24 installs without support or CI testing. `--output` must not exist yet; keep it outside any directory tree containing `node_modules/@earendil-works/*`.
 
 ```sh
 node test/support/active-child-viewer-pty.ts \
