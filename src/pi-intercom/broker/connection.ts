@@ -198,8 +198,11 @@ export class BrokerConnection {
       return;
     }
     this.failure = error;
-    this.handlers.error(error);
-    this.socket.destroy();
+    try {
+      this.handlers.error(error);
+    } finally {
+      this.socket.destroy();
+    }
   };
 
   private readonly onClose = (): void => {

@@ -104,7 +104,7 @@ export function workReferences(text: string, presence = false): LeadSignals {
   const dependencies = new Set<string>();
   // Do not infer dependencies from bare path-shaped tokens such as src/client.
   for (const match of text.matchAll(
-    /(?:\bgithub\.com\/|\b(?:depends on|dependency:|repo(?:sitory)?:?)\s+`?|(?<![\w./-])(?=[\w.-]+\/[\w.-]+#\d+))([\w.-]+\/[\w.-]+)(?:(?:#|\/(?:issues|pull)\/)(\d+))?/giu,
+    /(?:\bgithub\.com\/|\b(?:depends on|dependency:|repo(?:sitory)?:?)\s+`?(?:github\.com\/)?|(?<![\w./-])(?=[\w.-]+\/[\w.-]+#\d+))([\w.-]+\/[\w.-]+)(?:(?:#|\/(?:issues|pull)\/)(\d+))?/giu,
   )) {
     const repo = repository("github.com", match[1]?.replace(/\.$/u, "") ?? "");
     if (repo === undefined) {

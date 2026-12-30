@@ -7,6 +7,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { lastRequest, LastMessageRequests } from "../../src/pi-intercom/broker/client-last.ts";
 import { BrokerConnection, PendingRequests } from "../../src/pi-intercom/broker/connection.ts";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
+import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
 import { LastMessageRelay } from "../../src/pi-intercom/broker/last.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import { PUBLISH_LIVENESS_STALE_MS } from "../../src/pi-intercom/devices.ts";
@@ -60,7 +61,11 @@ nodeTest(
       lastMessages: true,
       receiptReads: false,
     });
-    relay.request(fromInfo.id, input, reader);
+    assert.throws(
+      () => relay.request(fromInfo.id, { ...input, requestId: "x".repeat(257) }, reader),
+      /Invalid last message request/u,
+    );
+    relay.request(fromInfo.id, { ...input, query: { messageId: undefined } }, reader);
     const token = text(via.frames[0]?.requestId);
     assert.deepEqual(via.frames[0]?.parked, child);
 
@@ -125,12 +130,26 @@ nodeTest("device lead snapshots discard ending publishers before ping or acknowl
   devices.receive(socket, publish);
   assert.equal(devices.matches(reader)[0]?.id, "remote@away");
   assert.deepEqual(frames, [{ type: "published" }]);
+  const invalid = transport(t);
+  devices.receive(invalid.socket, { ...publish, row: { id: "incomplete" } });
+  assert.equal(invalid.socket.destroyed, true);
+  assert.equal(socket.destroyed, false);
+  assert.equal(devices.matches(reader)[0]?.id, "remote@away");
   socket.end();
   now += PUBLISH_LIVENESS_STALE_MS;
   assert.deepEqual(devices.matches(reader), []);
   devices.receive(socket, { ...publish, ping: true });
   devices.receive(socket, publish);
   assert.deepEqual(frames, [{ type: "published" }]);
+});
+
+nodeTest("non-stream lists and empty stream trailers obey the frame limit", () => {
+  const big = "x".repeat(MAX_FRAME_SIZE_BYTES);
+  assert.throws(
+    () => sessionListFrames("list", [{ id: "peer", cwd: big, model: "fixture" }], false),
+    /message too large/u,
+  );
+  assert.throws(() => sessionListFrames(big, [], true), /message too large/u);
 });
 
 nodeTest(

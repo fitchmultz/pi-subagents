@@ -36,9 +36,68 @@ type ActiveMessageState =
       readonly entry: PendingInboundMessage & { readonly stage: "native" };
     };
 
+/** A restore builds a complete record set off to the side before making it visible. */
+class InboundRecords {
+  readonly active = new Map<string, ActiveMessageState>();
+  readonly retired = new Map<string, string | undefined>();
+  readonly retiredTargets = new Map<string, number>();
+
+  get(id: string): PendingInboundMessage | undefined {
+    return this.active.get(id)?.entry;
+  }
+  private removeRetired(id: string): void {
+    const target = this.retired.get(id);
+    this.retired.delete(id);
+    if (target !== undefined) {
+      const remaining = (this.retiredTargets.get(target) ?? 0) - 1;
+      if (remaining > 0) {
+        this.retiredTargets.set(target, remaining);
+      } else {
+        this.retiredTargets.delete(target);
+      }
+    }
+  }
+  consume(id: string, entry: InboundMessageEntry | undefined = this.get(id)): void {
+    const target = entry ? replyAddress(entry.from)?.toLowerCase() : this.retired.get(id);
+    this.active.delete(id);
+    this.removeRetired(id);
+    this.retired.set(id, target);
+    if (target !== undefined) {
+      this.retiredTargets.set(target, (this.retiredTargets.get(target) ?? 0) + 1);
+    }
+  }
+  store(entry: PendingInboundMessage): void {
+    const id = entry.message.id;
+    this.removeRetired(id);
+    if (entry.stage === "queued") {
+      this.active.set(id, { kind: "queued", entry: { ...entry, stage: "queued" } });
+    } else {
+      this.active.set(id, {
+        kind: this.active.get(id)?.kind === "queue-owned" ? "queue-owned" : "handoff",
+        entry: { ...entry, stage: "native" },
+      });
+    }
+  }
+  releaseNative(id: string): void {
+    const state = this.active.get(id);
+    if (state?.kind === "queue-owned") {
+      this.active.set(id, { kind: "handoff", entry: state.entry });
+    }
+  }
+  markNative(id: string): void {
+    const state = this.active.get(id);
+    if (state?.kind === "handoff") {
+      this.active.set(id, { kind: "queue-owned", entry: state.entry });
+    }
+  }
+}
+
 export class InboundJournal {
-  private readonly active = new Map<string, ActiveMessageState>();
-  private readonly retired = new Map<string, string | undefined>();
+  private records = new InboundRecords();
+
+  private get active() {
+    return this.records.active;
+  }
   private reconciledLeaf: string | null = null;
   private readonly pi: ExtensionAPI;
   private readonly lifecycle: Lifecycle;
@@ -153,7 +212,7 @@ export class InboundJournal {
     const id = entry.message.id;
     return "stage" in entry
       ? this.get(id) === entry
-      : !this.active.has(id) && !this.retired.has(id);
+      : !this.active.has(id) && !this.records.retired.has(id);
   }
   checkpoint(update: InboundCheckpoint): void {
     const sessionId = this.lifecycle.currentSessionId;
@@ -162,13 +221,12 @@ export class InboundJournal {
     }
   }
   consume(id: string, entry: InboundMessageEntry | undefined = this.get(id)): void {
-    this.active.delete(id);
-    this.retired.set(id, entry ? replyAddress(entry.from)?.toLowerCase() : this.retired.get(id));
+    this.records.consume(id, entry);
   }
   /** Only an address received on this branch proves that a name or prefix is a reply. */
   isReply(ctx: ExtensionContext, address: string): boolean {
     const normalized = address.toLowerCase();
-    if (!this.retired.values().some((target) => target === normalized)) {
+    if (!this.records.retiredTargets.has(normalized)) {
       return false;
     }
     return getDeferredBranch(ctx.sessionManager).some((item) => {
@@ -201,33 +259,15 @@ export class InboundJournal {
     }
   }
   reset(): void {
-    this.active.clear();
-    this.retired.clear();
+    this.records = new InboundRecords();
     this.reconciledLeaf = null;
-  }
-  keep(entry: PendingInboundMessage): void {
-    this.store(entry);
-  }
-  private store(entry: PendingInboundMessage): void {
-    this.retired.delete(entry.message.id);
-    if (entry.stage === "queued") {
-      this.active.set(entry.message.id, {
-        kind: "queued",
-        entry: { ...entry, stage: "queued" },
-      });
-      return;
-    }
-    this.active.set(entry.message.id, {
-      kind: this.active.get(entry.message.id)?.kind === "queue-owned" ? "queue-owned" : "handoff",
-      entry: { ...entry, stage: "native" },
-    });
   }
   setStage(entry: PendingInboundMessage, stage: PendingInboundMessage["stage"]): void {
     if (entry.stage === stage) {
       return;
     }
-    this.store({ ...entry, stage });
     this.checkpoint({ messageId: entry.message.id, stage });
+    this.records.store({ ...entry, stage });
   }
   remember(entry: InboundMessageEntry, stage: PendingInboundMessage["stage"]): void {
     const pending = this.get(entry.message.id);
@@ -237,20 +277,14 @@ export class InboundJournal {
     }
     const { from, message } = entry;
     const saved: PendingInboundMessage = { from, message, stage, receivedAt: Date.now() };
-    this.keep(saved);
     this.checkpoint({ entry: saved });
+    this.records.store(saved);
   }
   releaseNative(id: string): void {
-    const state = this.active.get(id);
-    if (state?.kind === "queue-owned") {
-      this.active.set(id, { kind: "handoff", entry: state.entry });
-    }
+    this.records.releaseNative(id);
   }
   markNative(id: string): void {
-    const state = this.active.get(id);
-    if (state?.kind === "handoff") {
-      this.active.set(id, { kind: "queue-owned", entry: state.entry });
-    }
+    this.records.markNative(id);
   }
   freshRuntime(): void {
     for (const entry of this.entries()) {
@@ -266,44 +300,54 @@ export class InboundJournal {
     }
     return result;
   }
-  private restoreCheckpoint(data: unknown, reload: boolean, explicitHandoffs: Set<string>): void {
+  private restoreCheckpoint(
+    records: InboundRecords,
+    data: unknown,
+    reload: boolean,
+    explicitHandoffs: Set<string>,
+  ): void {
     if (!isInboundCheckpoint(data) || data.sessionId !== this.lifecycle.currentSessionId) {
       return;
     }
     if ("entry" in data) {
       const { from, message, stage, receivedAt } = data.entry;
-      if (!this.retired.has(message.id)) {
-        this.keep({ from, message, stage, receivedAt });
+      if (!records.retired.has(message.id)) {
+        records.store({ from, message, stage, receivedAt });
       }
       return;
     }
     if (data.stage === "discarded") {
-      this.consume(data.messageId);
+      records.consume(data.messageId);
       return;
     }
     if (data.stage === "native" && data.queueOwned === false) {
       explicitHandoffs.add(data.messageId);
     }
-    const pending = this.get(data.messageId);
+    const pending = records.get(data.messageId);
     if (pending) {
-      this.store({ ...pending, stage: data.stage });
+      records.store({ ...pending, stage: data.stage });
       if (data.stage === "native") {
         if (data.queueOwned === false) {
-          this.releaseNative(data.messageId);
+          records.releaseNative(data.messageId);
         } else if (reload) {
-          this.markNative(data.messageId);
+          records.markNative(data.messageId);
         }
       }
     }
   }
-  private restoreEntry(item: SessionEntry, reload: boolean, explicitHandoffs: Set<string>): void {
+  private restoreEntry(
+    records: InboundRecords,
+    item: SessionEntry,
+    reload: boolean,
+    explicitHandoffs: Set<string>,
+  ): void {
     if (item.type === "custom_message") {
       const id = inboundIdFromCustomMessage(item);
       if (id !== undefined) {
-        this.consume(id, readInboundEntry(item));
+        records.consume(id, readInboundEntry(item));
       }
     } else if (item.type === "custom" && item.customType === INBOUND_CHECKPOINT_TYPE) {
-      this.restoreCheckpoint(item.data, reload, explicitHandoffs);
+      this.restoreCheckpoint(records, item.data, reload, explicitHandoffs);
     }
   }
   *restore(
@@ -316,7 +360,7 @@ export class InboundJournal {
     if (!live()) {
       return;
     }
-    this.retired.clear();
+    const next = new InboundRecords();
     const leaf = ctx.sessionManager.getLeafId();
     const explicitHandoffs = new Set<string>();
     let skipped = 0;
@@ -339,6 +383,7 @@ export class InboundJournal {
         return;
       }
       this.restoreEntry(
+        next,
         ctx.sessionManager.getEntry(metadata.id) ?? metadata,
         reload,
         explicitHandoffs,
@@ -351,12 +396,13 @@ export class InboundJournal {
       // Legacy native entries/checkpoints (queueOwned undefined) only survived a reload
       // upgrade from releases whose prepareReload demoted every non-queue-owned handoff to
       // "queued"; remaining legacy native entries were already queue-owned retained steers.
-      for (const entry of this.entries()) {
+      for (const { entry } of next.active.values()) {
         if (entry.stage === "native" && !explicitHandoffs.has(entry.message.id)) {
-          this.markNative(entry.message.id);
+          next.markNative(entry.message.id);
         }
       }
     }
+    this.records = next;
     this.reconciledLeaf = leaf;
   }
   private isRelevant(entry: SessionEntry): boolean {

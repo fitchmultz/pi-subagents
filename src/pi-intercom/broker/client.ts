@@ -2,7 +2,7 @@ import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
-import { serializeFrame, writeFrame, writeMessage } from "./framing.ts";
+import { MAX_FRAME_SIZE_BYTES, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 import { SendError, prepareSend } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
 import {
@@ -78,23 +78,32 @@ class ParkRequests {
         readonly kind: "pending";
         readonly promise: Promise<boolean>;
         readonly resolve: (parked: boolean) => void;
+        readonly timer: NodeJS.Timeout;
       } = { kind: "idle" };
   settle(parked: boolean): void {
     const state = this.state;
     this.state = { kind: "idle" };
     if (state.kind === "pending") {
+      clearTimeout(state.timer);
       state.resolve(parked);
     }
   }
   /** True once the broker retains later input; false when it cannot or the socket closed. */
-  request(socket: () => net.Socket, on: boolean, supported: boolean): Promise<boolean> {
+  request(
+    socket: () => net.Socket,
+    on: boolean,
+    supported: boolean,
+    timeout: number,
+  ): Promise<boolean> {
     if (on && this.state.kind === "pending") {
       return this.state.promise;
     }
     const { promise, resolve, reject } = Promise.withResolvers<boolean>();
     this.settle(false);
     if (on && supported) {
-      this.state = { kind: "pending", promise, resolve };
+      const timer = setTimeout(() => this.settle(false), timeout);
+      timer.unref();
+      this.state = { kind: "pending", promise, resolve, timer };
     }
     try {
       if (supported) {
@@ -104,8 +113,8 @@ class ParkRequests {
         resolve(false);
       }
     } catch (error) {
-      this.state = { kind: "idle" };
       reject(error);
+      this.settle(false);
     }
     return promise;
   }
@@ -262,6 +271,7 @@ export class IntercomClient extends EventEmitter {
           this.phase = { kind: "idle" };
         }
         this.failPending(error);
+        this.emit("project_changed");
         if (established && !expected) {
           this.emit("disconnected", error, this.reconnectRequested);
         }
@@ -349,6 +359,8 @@ export class IntercomClient extends EventEmitter {
     switch (msg.type) {
       case "reconnect":
         this.reconnectRequested = true;
+        this.parking.settle(false);
+        this.emit("project_changed");
         this.emit("reconnect");
         // The old broker has frozen admissions. All completed sends and lists on
         // this socket were acknowledged before this frame.
@@ -500,6 +512,7 @@ export class IntercomClient extends EventEmitter {
       () => this.requireActiveSocket(),
       on,
       this.registration?.parking === true,
+      this.sendTimeoutMs,
     );
   }
 
@@ -546,7 +559,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   async waitForProjectChange(signal: AbortSignal): Promise<void> {
-    if (!this.projectChanged) {
+    if (!this.projectChanged && this.isConnected()) {
       await once(this, "project_changed", { signal }).catch(() => undefined);
     }
   }
@@ -719,10 +732,30 @@ export class IntercomClient extends EventEmitter {
   }
 }
 
+/** Keep whole list items and leave room for identity and matching signals. */
+function boundedPresenceList(values: readonly string[], budget: number): readonly string[] {
+  const fitted: string[] = [];
+  let bytes = 2;
+  for (const value of values) {
+    const next = bytes + Buffer.byteLength(JSON.stringify(value)) + (fitted.length > 0 ? 1 : 0);
+    if (next <= budget) {
+      fitted.push(value);
+      bytes = next;
+    }
+  }
+  return fitted;
+}
+
 // Pasted inventories can expand into many fingerprints. Check each publication,
 // including the one that replaces pending paths with verified Git paths.
 function presenceFrame(updates: Parameters<IntercomClient["updatePresence"]>[0]) {
   const frame = { type: "presence", ...updates };
+  if (frame.leadPaths !== undefined && frame.leadPaths !== null && frame.leadPaths !== "pending") {
+    frame.leadPaths = boundedPresenceList(frame.leadPaths, MAX_FRAME_SIZE_BYTES / 2);
+  }
+  if (frame.leadDevices !== undefined) {
+    frame.leadDevices = boundedPresenceList(frame.leadDevices, MAX_FRAME_SIZE_BYTES / 8);
+  }
   const serialized = serializeFrame(frame);
   if (!frame.leadSignals) {
     return serialized;

@@ -28,7 +28,7 @@ export function sessionListFrames(
   siblingRevision?: string,
 ): string[] {
   if (!stream) {
-    return [JSON.stringify({ type: "sessions", requestId, sessions: infos })];
+    return [boundedJson({ type: "sessions", requestId, sessions: infos })];
   }
   const frames: string[] = [];
   const prefix = `{"type":"sessions","requestId":${JSON.stringify(requestId)},"more":true,"sessions":[`;
@@ -54,13 +54,22 @@ export function sessionListFrames(
     frames.push(`${prefix}${batch.join(",")}]}`);
   }
   frames.push(
-    JSON.stringify({ type: "sessions", requestId, more: false, sessions: [], siblingRevision }),
+    boundedJson({ type: "sessions", requestId, more: false, sessions: [], siblingRevision }),
   );
   return frames;
 }
 
 export function validateIntercomMessageSize(msg: unknown): Error | null {
   return frameSizeError(intercomMessageSizeBytes(msg));
+}
+
+function boundedJson(message: unknown): string {
+  const { json, size } = serializeFrame(message);
+  const error = frameSizeError(size);
+  if (error !== null) {
+    throw error;
+  }
+  return json;
 }
 
 export function frameSizeError(size: number, limit = MAX_FRAME_SIZE_BYTES): Error | null {

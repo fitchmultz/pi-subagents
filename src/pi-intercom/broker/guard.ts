@@ -26,8 +26,15 @@ export function guardedDeliveryError(
   ) {
     return "Guarded target changed";
   }
-  const mains = [...sessions.values()].filter(
-    ({ info }) => info.rootSessionId === guard.rootSessionId && info.parentSessionId === undefined,
-  );
-  return mains.length === 1 ? null : "Guarded root is ambiguous";
+  // The target already matched. Stop at the first other main with this root.
+  for (const { info } of sessions.values()) {
+    if (
+      info.id !== to &&
+      info.rootSessionId === guard.rootSessionId &&
+      info.parentSessionId === undefined
+    ) {
+      return "Guarded root is ambiguous";
+    }
+  }
+  return null;
 }

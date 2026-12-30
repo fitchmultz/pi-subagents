@@ -125,8 +125,15 @@ function configuredDevices(
     );
   }
   // One list can be shared by every device: a device skips its own alias.
-  const localAlias = self?.toLowerCase();
-  return devices.filter((alias) => alias.toLowerCase() !== localAlias);
+  const seen = new Set(self === undefined ? [] : [self.toLowerCase()]);
+  return devices.filter((alias) => {
+    const normalized = alias.toLowerCase();
+    if (seen.has(normalized)) {
+      return false;
+    }
+    seen.add(normalized);
+    return true;
+  });
 }
 export function intercomConfigPath(agentDir: string = getPiAgentDir()): string {
   return join(agentDir, "intercom", "config.json");

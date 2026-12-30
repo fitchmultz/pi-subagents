@@ -228,6 +228,40 @@ async function connectGitSession(t: TestContext, repo: string) {
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
+  nodeIt("oversized presence is reported and identical updates can retry", async (t) => {
+    await startIsolatedBroker(t);
+    const { connection, lifecycle, native, reporter } = await connectionFixture(
+      t,
+      makeTempDir(t, "ic-presence-error-"),
+    );
+    const client = await connection.ensure();
+    assert.ok(client instanceof IntercomClient);
+    const name = "x".repeat(MAX_FRAME_SIZE_BYTES);
+    const identity = t.mock.method(lifecycle, "identity", () => ({ name }));
+    const update = t.mock.method(client, "updatePresence");
+    const report = t.mock.method(reporter, "report");
+    const id = native.context.sessionManager.getSessionId();
+
+    connection.syncIdentity(id);
+    connection.syncIdentity(id);
+    assert.equal(update.mock.callCount(), 2);
+    assert.ok(update.mock.calls.every(({ arguments: [patch] }) => patch.name === name));
+    assert.deepEqual(
+      report.mock.calls.map(({ arguments: [key] }) => key),
+      ["presence", "presence"],
+    );
+    for (const {
+      arguments: [, message],
+    } of report.mock.calls) {
+      assert.match(message, /Intercom presence update failed: Intercom message too large/u);
+    }
+
+    identity.mock.mockImplementation(() => ({ name: "Valid name" }));
+    connection.syncIdentity(id);
+    const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
+    assert.equal(row?.name, "Valid name");
+  });
+
   nodeIt(
     "a failed post-registration connection revokes the transport and cancels wakes",
     async (t) => {
@@ -560,12 +594,13 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       clock += 5 * 60_000;
       assert.deepEqual(parking.evictExpiredOrphans(clock), []);
       assert.equal(
-        parking.retain(mailChild, mainA.info, {
-          id: "msg-1",
-          content: { text: "keep alive" },
-          timestamp: clock,
-        }),
-        true,
+        parking.retain(
+          mailChild,
+          mainA.info,
+          { id: "msg-1", content: { text: "keep alive" }, timestamp: clock },
+          256,
+        ),
+        null,
       );
 
       // Past 10m TTL with no intervening list: evicting before main reconnect prevents revival.
@@ -647,6 +682,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         {
           from: main.info,
           sender: undefined,
+          size: 256,
           message: { id: "mail-1", timestamp: clock, content: { text: "kept" } },
         },
       ],
@@ -1534,6 +1570,28 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       result.content[0]?.text,
       'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"previous","offset":12}) on laptop.',
     );
+    const cancelled = AbortSignal.abort();
+    for (const params of [
+      { action: "list" },
+      { action: "status" },
+      { action: "last", to: "worker" },
+      { action: "send", to: "worker", message: "hello" },
+      { action: "claim", message: "done" },
+    ] as const) {
+      const stopped = await tools.execute(params, cancelled, native.context);
+      assert.equal(stopped.isError, true);
+      assert.match(stopped.content[0]?.text ?? "", /cancelled/u);
+    }
+    for (const action of ["send", "last"] as const) {
+      const invalid = await tools.execute(
+        { action, to: "   ", ...(action === "send" ? { message: "hello" } : {}) },
+        undefined,
+        native.context,
+      );
+      assert.equal(invalid.isError, true);
+      assert.match(invalid.content[0]?.text ?? "", /nonempty name or ID/u);
+    }
+    assert.equal(ensure.mock.callCount(), 0);
   });
 
   nodeIt(
@@ -2037,7 +2095,6 @@ rl.on("line", (line) => {
           piRef = pi;
         },
       });
-      t.after(() => native.dispose());
       assert.ok(piRef);
 
       const config = loadConfig();
@@ -2054,7 +2111,13 @@ rl.on("line", (line) => {
         },
         reporter,
       );
-      t.after(() => connection.shutdown());
+      t.after(async () => {
+        try {
+          await connection.shutdown();
+        } finally {
+          await native.dispose();
+        }
+      });
 
       lifecycle.start(native.context);
       await connection.ensure();

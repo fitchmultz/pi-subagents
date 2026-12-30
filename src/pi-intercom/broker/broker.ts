@@ -30,7 +30,7 @@ import {
 } from "./spawn.ts";
 import { acquireSpawnClaim } from "./spawn-claim.ts";
 import { LastMessageRelay } from "./last.ts";
-import { canSeeSession, findSessions, parseBrokerTarget } from "./targets.ts";
+import { assertMainParent, canSeeSession, findSessions, parseBrokerTarget } from "./targets.ts";
 import { projectChanged, projectLeads, updateProjectLead } from "./project-leads.ts";
 import { DeviceLeads } from "./device-leads.ts";
 import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
@@ -88,7 +88,13 @@ const STREAM_SESSION_FRAME_OVERHEAD = intercomMessageSizeBytes({
 });
 
 function assertSessionInfoFitsFrame(info: SessionInfo): void {
-  const error = frameSizeError(STREAM_SESSION_FRAME_OVERHEAD + intercomMessageSizeBytes(info));
+  const listed = {
+    ...info,
+    lastSeen: Number.MAX_SAFE_INTEGER,
+    lastIntercomActivity: Number.MAX_SAFE_INTEGER,
+    lastReader: false,
+  };
+  const error = frameSizeError(STREAM_SESSION_FRAME_OVERHEAD + intercomMessageSizeBytes(listed));
   if (error) {
     throw error;
   }
@@ -142,7 +148,11 @@ class IntercomBroker {
   private serving = false;
   private stopping = false;
   private readonly lastMessages = new LastMessageRelay(this.sessions);
-  private readonly parking = new ParkedSessions(this.sessions, this.deliverMessage.bind(this));
+  private readonly parking = new ParkedSessions(
+    this.sessions,
+    (id, from, message) =>
+      guardedDeliveryError(this.sessions, id, message) ?? this.deliverMessage(id, from, message),
+  );
   private readonly server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
   private orphanTimer: NodeJS.Timeout | null = null;
@@ -290,17 +300,22 @@ class IntercomBroker {
         peer.pause();
       }
     }
-    socket.setTimeout(5000, () => socket.destroy());
+    socket.setTimeout(5000);
     socket.once("close", () => {
       if (this.stopping) {
         return;
       }
-      this.publication?.rollback();
-      this.control = undefined;
-      for (const peer of this.sockets) {
-        peer.resume();
+      try {
+        this.publication?.rollback();
+      } catch (error) {
+        console.error("Broker upgrade rollback failed:", error);
+      } finally {
+        this.control = undefined;
+        for (const peer of this.sockets) {
+          peer.resume();
+        }
+        this.scheduleShutdownCheck();
       }
-      this.scheduleShutdownCheck();
     });
     sendParked(socket, this.sessions.values());
   }
@@ -325,6 +340,9 @@ class IntercomBroker {
     currentId: string | null,
     setId: (id: string | null) => void,
   ): void {
+    if (this.stopping) {
+      return;
+    }
     if (!isRecord(msg) || typeof msg.type !== "string") {
       throw new Error("Invalid client message");
     }
@@ -342,6 +360,7 @@ class IntercomBroker {
       case "unregister":
         this.removeSession(currentId, socket);
         setId(null);
+        socket.setTimeout(5000);
         break;
       case "list":
         this.list(socket, msg, currentId);
@@ -351,7 +370,12 @@ class IntercomBroker {
         break;
       case "last_request":
         // Reads never spawn a parked child.
-        this.lastMessages.request(currentId, msg, (id) => this.parking.reader(id));
+        this.lastMessages.request(
+          currentId,
+          msg,
+          (id) => this.parking.reader(id),
+          this.visibleCandidates(currentId),
+        );
         break;
       case "last_response":
         this.lastMessages.respond(currentId, msg);
@@ -424,9 +448,10 @@ class IntercomBroker {
 
   private register(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
     this.flushExpiredOrphans();
-    const registered = registeredSessionInfo(msg, this.sessions);
+    const registered = registeredSessionInfo(msg);
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
+    assertMainParent(info, this.sessions);
     assertSessionInfoFitsFrame(info);
     resumed?.socket?.destroy();
     this.setSession(id, {
@@ -438,6 +463,7 @@ class IntercomBroker {
       receiptReads: msg.receiptReads === 1,
     });
     setId(id);
+    socket.setTimeout(0);
     if (this.shutdownTimer) {
       clearTimeout(this.shutdownTimer);
       this.shutdownTimer = null;
@@ -483,7 +509,7 @@ class IntercomBroker {
         this.nextOrphanSweepAt = null;
         this.evictExpiredOrphans();
       },
-      Math.max(0, nextAt - Date.now()),
+      Math.min(2_147_483_647, Math.max(0, nextAt - Date.now())),
     );
     this.orphanTimer.unref();
   }
@@ -520,8 +546,8 @@ class IntercomBroker {
     if (!this.parking.closed(sessionId)) {
       this.deleteSession(session.info);
       this.broadcast({ type: "session_left", sessionId }, session.info);
-      this.parking.mainDisconnected(session.info, socket);
     }
+    this.parking.mainDisconnected(session.info, socket);
     this.flushExpiredOrphans();
     this.scheduleOrphanSweep();
     this.scheduleShutdownCheck();
@@ -542,13 +568,20 @@ class IntercomBroker {
       return undefined;
     }
     const trimmed = resolveTarget.trim();
-    if (this.lowerSessionIds.get(trimmed.toLowerCase())?.size !== 1) {
+    const bucket = this.lowerSessionIds.get(trimmed.toLowerCase());
+    if (bucket?.size !== 1) {
       return undefined;
     }
-    const exact = this.sessions.get(trimmed);
+    const [onlyId] = bucket;
+    const exact = onlyId === undefined ? undefined : this.sessions.get(onlyId);
     return exact !== undefined && canSeeSession(session.info, exact.info)
       ? this.listed(exact)
       : undefined;
+  }
+
+  private visibleCandidates(id: string): ReadonlyMap<string, ParkablePeer> {
+    const from = this.sessions.get(id);
+    return from?.info.parentSessionId === undefined ? this.sessions : this.group(from.info).members;
   }
 
   private listedRows(session: ParkablePeer, resolveTarget: unknown): readonly SessionInfo[] {
@@ -556,7 +589,7 @@ class IntercomBroker {
     if (exact !== undefined) {
       return [exact];
     }
-    const infos = [...this.sessions.values()]
+    const infos = [...this.visibleCandidates(session.info.id).values()]
       .filter((entry) => canSeeSession(session.info, entry.info))
       .map((entry) => this.listed(entry));
     // Resolve only among visible peers. Ambiguity diagnostics need the entire
@@ -582,12 +615,17 @@ class IntercomBroker {
         writeFrame(socket, frame);
       }
     } catch (error) {
-      writeMessage(socket, {
+      const frame = serializeFrame({
         type: "sessions",
         requestId,
         sessions: [],
         error: errorMessage(error),
       });
+      if (frameSizeError(frame.size) === null) {
+        writeFrame(socket, frame);
+      } else {
+        socket.destroy();
+      }
     }
   }
 
@@ -625,17 +663,31 @@ class IntercomBroker {
     const message = normalizeMessage(msg.message);
     const address = parseBrokerTarget(msg);
     if (!address || !message) {
-      writeMessage(socket, {
+      const frame = {
         type: "delivery_failed",
         messageId: isRecord(msg.message) && safeLabel(msg.message.id) ? msg.message.id : "unknown",
         reason: "Invalid message format",
-      });
+      };
+      const serialized = serializeFrame(frame);
+      if (frameSizeError(serialized.size) === null) {
+        writeFrame(socket, serialized);
+      } else {
+        writeMessage(socket, { ...frame, messageId: "unknown" });
+      }
       return;
     }
-    const targets = findSessions(this.sessions, address.to, currentId, address.exact);
+    const targets = findSessions(
+      this.visibleCandidates(currentId),
+      address.to,
+      currentId,
+      address.exact,
+    );
     const target = targets[0];
     if (targets.length === 1 && target !== undefined) {
-      const guardError = guardedDeliveryError(this.sessions, address.to, message);
+      const guardError =
+        message.guard !== undefined && address.to !== target.info.id
+          ? "Guarded target not found"
+          : guardedDeliveryError(this.sessions, target.info.id, message);
       if (guardError !== null) {
         writeMessage(socket, {
           type: "delivery_failed",
@@ -765,16 +817,16 @@ class IntercomBroker {
     const target = this.sessions.get(toId);
     // Size the frame we actually send. Parked mail retains the connection for handoff and wakes.
     const sender = target?.parked === undefined ? messageSender(from) : from;
-    const refused = guardedDeliveryError(this.sessions, toId, message);
-    if (refused !== null) {
-      return refused;
-    }
     const frame = serializeFrame({ type: "message", from: sender, message });
     const invalid = frameSizeError(frame.size);
     if (invalid) {
       return invalid.message;
     }
-    if (this.parking.retain(target, from, message)) {
+    if (target?.parked !== undefined) {
+      const refused = this.parking.retain(target, from, message, frame.size);
+      if (refused !== null) {
+        return refused;
+      }
       if (this.orphanTimer !== null) {
         this.scheduleOrphanSweep();
       }

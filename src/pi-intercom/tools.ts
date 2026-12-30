@@ -74,10 +74,6 @@ export function formatLastPage(
   };
 }
 
-function cancelledSend(params: IntercomToolParams, signal?: AbortSignal): boolean {
-  return params.action === "send" && signal?.aborted === true;
-}
-
 interface ToolOwners {
   readonly connection: Readonly<
     Pick<
@@ -148,8 +144,10 @@ export class IntercomTools {
     if (invalid) {
       return invalid;
     }
-    if (cancelledSend(params, signal)) {
-      return sendCancelled();
+    if (signal?.aborted === true) {
+      return params.action === "send"
+        ? sendCancelled()
+        : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
     }
     const lastAddress =
       params.action === "last" && params.to !== undefined

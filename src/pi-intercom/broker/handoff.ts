@@ -2,11 +2,15 @@ import net from "node:net";
 import { isRecord } from "../../shared/unknown.ts";
 import { normalizeMessage, normalizeSessionInfo } from "../types.ts";
 import { finiteNumber } from "../validation.ts";
-import { createMessageReader, writeMessage } from "./framing.ts";
+import { createMessageReader, intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import type { BrokerPublication, candidatePaths } from "./pid.ts";
 import type { ParkablePeer } from "./parked.ts";
 import { waitForOwnerExit, type takeoverOwner } from "./spawn.ts";
 import { brokerPackageBuild } from "./version.ts";
+
+function orphanTimestamp(value: unknown): value is number {
+  return finiteNumber(value) && value >= 0;
+}
 
 /** Keep each frame within its original admission bound, including full-sized deliveries. */
 export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): void {
@@ -20,7 +24,7 @@ export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): v
     writeMessage(socket, {
       type: "upgrade_parked",
       info: peer.info,
-      ...(finiteNumber(orphanedAt) ? { orphanedAt } : {}),
+      ...(orphanTimestamp(orphanedAt) ? { orphanedAt } : {}),
     });
     writeMessage(socket, {
       type: "features",
@@ -46,7 +50,8 @@ function retainedDelivery(frame: Record<string, unknown>) {
   if (!from || !message) {
     throw new Error("Invalid retained delivery");
   }
-  return { from, message, sender: undefined };
+  const size = intercomMessageSizeBytes({ type: "message", from, message });
+  return { from, message, sender: undefined, size };
 }
 
 /** Unpublished until upgrade_prepared; all sockets and wake attempts belong to the old process. */
@@ -70,7 +75,7 @@ function importer(peers: Map<string, ParkablePeer>) {
           kind: "parked",
           retained: [],
           wake: { kind: "idle" },
-          ...(finiteNumber(frame.orphanedAt) ? { orphanedAt: frame.orphanedAt } : {}),
+          ...(orphanTimestamp(frame.orphanedAt) ? { orphanedAt: frame.orphanedAt } : {}),
         },
       };
       peers.set(info.id, current);
@@ -135,7 +140,7 @@ export async function prepareHandoff(
             }
             if (frame.type === "upgrade_prepared") {
               prepared = true;
-              socket.setTimeout(0);
+              socket.setTimeout(5000);
               writeMessage(socket, { type: "ready_to_commit" });
             } else if (frame.type === "upgrade_committed") {
               if (!prepared || !publication.isSocketPublished()) {

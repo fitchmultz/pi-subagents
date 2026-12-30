@@ -19,8 +19,8 @@ export async function resolveSendTarget(
   if (device?.kind === "remote") {
     return isReply(to.trim()) ? { ...device, exact: true } : device;
   }
-  const { name, suffix } = device ?? { name: to.trim(), suffix: "" };
-  const resolved = await resolveConnectedTarget(active, name, suffix);
+  const name = (device?.name ?? to).trim();
+  const resolved = await resolveConnectedTarget(active, name, device?.suffix ?? "");
   // A departed peer's exact ID must not become another peer's name or prefix.
   if (resolved !== name && isReply(name)) {
     return null;

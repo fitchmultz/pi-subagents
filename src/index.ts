@@ -181,8 +181,8 @@ export default function extension(pi: ExtensionAPI): void {
     return;
   }
   if (isChild()) {
-    agents(pi);
     intercom(pi);
+    agents(pi);
     return;
   }
   const { compactCards, ensureLoaded } = createCompactCardsBridge();
@@ -193,8 +193,8 @@ export default function extension(pi: ExtensionAPI): void {
       ? ensureLoaded()
       : preloadSDK(() => import("@earendil-works/pi-coding-agent")),
   );
-  agents(pi, { compactCards });
   intercom(pi, compactCards);
+  agents(pi, { compactCards });
 }
 
 extension.supportsLiveSteering = true as const;

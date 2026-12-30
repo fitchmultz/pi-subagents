@@ -11,6 +11,7 @@ import {
   type NativeReadResult,
 } from "./last.ts";
 import {
+  isReceiptQuery,
   normalizeSessionInfo,
   type LastMessageQuery,
   type LastMessageResult,
@@ -103,7 +104,7 @@ export class LastMessageRequests {
     if (!isNativeReadQuery(query)) {
       return Promise.reject(new Error("Invalid last-message query"));
     }
-    if ("messageId" in query && !supported.receiptReads) {
+    if (isReceiptQuery(query) && !supported.receiptReads) {
       return Promise.reject(new Error("publication_unavailable"));
     }
     return new Promise((resolve, reject) => {

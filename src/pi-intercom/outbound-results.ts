@@ -47,16 +47,7 @@ export function sendFailure(error: unknown, progress: SendProgress): ToolResultL
   );
 }
 function deliveryCategory(reason: string | undefined): SendFailureCategory {
-  if (reason === undefined) {
-    return "target";
-  }
-  if (/message too large|Invalid message format/iu.test(reason)) {
-    return "validation";
-  }
-  if (/Upgrade the .*Intercom broker|Exact-ID format rejected/iu.test(reason)) {
-    return "version";
-  }
-  return "target";
+  return sendFailureCategory(new Error(reason ?? "Session not found"), { kind: "not-sent" });
 }
 export function deliveryFailure(to: string, result: SendResult): ToolResultLike {
   const category = deliveryCategory(result.reason);

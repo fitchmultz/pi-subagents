@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import intercom from "../../src/pi-intercom/index.ts";
@@ -237,6 +238,104 @@ nodeTest("InboundJournal promotes legacy native records on reload", async (t) =>
     Array.from(journal.restore(native.context, 1, true));
     assert.equal(journal.pendingKind(id), "queue-owned");
   }
+});
+
+nodeTest(
+  "failed journal appends and cancelled restores leave committed inbound state intact",
+  async (t) => {
+    const sessionManager = SessionManager.inMemory();
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir: getPiAgentDir(),
+      sessionManager,
+    });
+    t.after(native.dispose);
+    const sessionId = sessionManager.getSessionId();
+    const journal = new InboundJournal(native.pi, {
+      currentSessionId: sessionId,
+      live: () => native.context,
+    });
+    const entry = (id: string) => ({
+      from: { id: "peer", cwd: "/tmp", model: "fixture" },
+      message: { id, timestamp: 1, content: { text: id } },
+    });
+    journal.remember(entry("committed"), "queued");
+    const append = t.mock.method(native.pi, "appendEntry", () => {
+      throw new Error("disk full");
+    });
+    assert.throws(() => journal.remember(entry("new"), "queued"), /disk full/u);
+    assert.throws(() => journal.remember(entry("committed"), "native"), /disk full/u);
+    assert.equal(journal.pendingKind("new"), undefined);
+    assert.equal(journal.pendingKind("committed"), "queued");
+    append.mock.restore();
+
+    for (const id of ["restore-first", "restore-second"]) {
+      sessionManager.appendCustomEntry("intercom_delivery", {
+        sessionId,
+        entry: { ...entry(id), stage: "queued", receivedAt: 1 },
+      });
+    }
+    const abort = new AbortController();
+    const restore = journal.restore(native.context, 1, false, abort.signal);
+    restore.next(); // Before the first durable entry.
+    restore.next(); // After reading the first durable entry.
+    restore.next(); // After reading restore-first; restore-second has not been read.
+    assert.equal(journal.pendingKind("restore-first"), undefined);
+    abort.abort();
+    assert.equal(restore.next().done, true);
+    assert.deepEqual(
+      journal.entries().map(({ message }) => message.id),
+      ["committed"],
+    );
+    Array.from(journal.restore(native.context, 1));
+    assert.deepEqual(
+      journal.entries().map(({ message }) => message.id),
+      ["committed", "restore-first", "restore-second"],
+    );
+  },
+);
+
+nodeTest("failed native delivery retries the handoff on the fallback schedule", async (t) => {
+  const sessionManager = SessionManager.inMemory();
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    sessionManager,
+  });
+  t.after(native.dispose);
+  const lifecycle = {
+    generation: 1,
+    currentSessionId: sessionManager.getSessionId(),
+    live: () => native.context,
+    deliveryMode: () => "trigger" as const,
+  };
+  const journal = new InboundJournal(native.pi, lifecycle);
+  const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, {
+    reporter: new BackgroundReporter(() => null),
+    syncStatus: () => undefined,
+  });
+  t.after(() => delivery.reset());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const send = t.mock.method(native.pi, "sendMessage", () => {
+    throw new Error("native input queue unavailable");
+  });
+  const entry = {
+    from: { id: "peer", cwd: "/tmp", model: "fixture" },
+    message: { id: "retry", timestamp: 1, content: { text: "retry" } },
+  };
+  journal.remember(entry, "queued");
+  await assert.rejects(async () => delivery.flush(), /native input queue unavailable/u);
+  assert.equal(journal.pendingKind("retry"), "handoff");
+  t.mock.timers.tick(199);
+  assert.equal(send.mock.callCount(), 1);
+  t.mock.timers.tick(1);
+  await yieldToLoop();
+  assert.equal(send.mock.callCount(), 2);
+  t.mock.timers.tick(499);
+  assert.equal(send.mock.callCount(), 2);
+  t.mock.timers.tick(1);
+  await yieldToLoop();
+  assert.equal(send.mock.callCount(), 3);
 });
 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
