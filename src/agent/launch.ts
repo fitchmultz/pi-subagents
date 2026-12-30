@@ -246,15 +246,6 @@ interface PrepareLaunchOptions {
   onDiagnostic?: ((message: string) => void) | undefined;
 }
 
-function fsyncFile(file: string): void {
-  const fd = fs.openSync(file, "r");
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
 function pinnedForkBranch(
   input: DelegateInput,
   context: LaunchContext,
@@ -332,10 +323,11 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const savedHeader = savedSessionHeader(input, header, context);
   fs.writeFileSync(
     sessionFile,
-    [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    { flag: "wx", mode: 0o600 },
+    Buffer.from(
+      [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    ),
+    { flag: "wx", mode: 0o600, flush: true },
   );
-  fsyncFile(sessionFile);
   const launch: Launch = {
     version: 1,
     id,
@@ -404,8 +396,11 @@ export async function prepareHeadlessLaunch(options: {
   if (sessionFile === undefined || !header) {
     throw new Error("Native session did not allocate a durable identity.");
   }
-  fs.writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
-  fsyncFile(sessionFile);
+  fs.writeFileSync(sessionFile, Buffer.from(`${JSON.stringify(header)}\n`), {
+    flag: "wx",
+    mode: 0o600,
+    flush: true,
+  });
   const launch: Launch = {
     version: 1,
     id,
