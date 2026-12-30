@@ -132,6 +132,18 @@ export class ActorObservation {
     }
     return observation;
   }
+  private unlinkSocket(socketPath: string, inode?: number): void {
+    try {
+      const stat = fs.lstatSync(socketPath, { throwIfNoEntry: false });
+      if (stat !== undefined && (inode === undefined || stat.ino === inode)) {
+        fs.unlinkSync(socketPath);
+      }
+    } catch (error) {
+      if (!(isRecord(error) && error.code === "ENOENT")) {
+        this.stats.error ??= `Observation endpoint removal failed: ${errorMessage(error)}`;
+      }
+    }
+  }
   private async listen(): Promise<void> {
     const socketPath = preparePrivateSocketPath(agentObservationSocketPath(this.identity.token));
     if (fs.lstatSync(socketPath, { throwIfNoEntry: false }) !== undefined) {
@@ -139,17 +151,24 @@ export class ActorObservation {
     }
     const server = net.createServer(this.accept);
     server.on("error", (error) => this.fail(error));
+    let bound = false;
+    let inode: number | undefined;
     try {
       server.listen(socketPath);
       await once(server, "listening");
+      bound = true;
       fs.chmodSync(socketPath, 0o600);
-      const endpoint = { server, socketPath, inode: fs.lstatSync(socketPath).ino };
+      inode = fs.lstatSync(socketPath).ino;
       if (this.phase.kind === "opening") {
-        this.phase = { kind: "listening", ...endpoint };
+        this.phase = { kind: "listening", server, socketPath, inode };
       } else {
+        this.unlinkSocket(socketPath, inode);
         server.close();
       }
     } catch (error) {
+      if (bound) {
+        this.unlinkSocket(socketPath, inode);
+      }
       server.close();
       throw error;
     }

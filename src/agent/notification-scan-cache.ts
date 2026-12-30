@@ -11,6 +11,8 @@ export interface Loaded {
   readonly launch: Launch;
   readonly result: Result | undefined;
   readonly journal?: PendingJournal | undefined;
+  readonly repaired?: true | undefined;
+  readonly resultStamp?: string | undefined;
 }
 export interface Settled {
   readonly launch: string;
@@ -43,7 +45,7 @@ export interface CacheState {
   readonly nextLaunches: Map<string, CachedLaunch>;
 }
 
-const MAX_CACHED_OWNERS = 8;
+const MAX_CACHED_OWNERS = 64;
 export const settledRuns = new Map<string, Map<string, Settled>>();
 export const activeLaunches = new Map<string, Map<string, CachedLaunch>>();
 

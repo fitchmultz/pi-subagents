@@ -164,7 +164,7 @@ export class Viewer {
         this.tools.delete(id);
       }
     }
-    const message = this.message(frame, state);
+    const message = frame.full ? undefined : this.message(frame, state);
     if (!frame.full) {
       this.seen = state.version;
     }

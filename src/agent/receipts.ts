@@ -284,15 +284,6 @@ function index(file: string, owner: string, observed: fs.BigIntStats): ReceiptIn
   }
 }
 
-function owned(file: string | undefined, owner: string): ReceiptIndex | undefined {
-  const stat =
-    file === undefined ? undefined : fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  if (file === undefined || stat === undefined) {
-    return;
-  }
-  return index(file, owner, stat);
-}
-
 interface RememberedReceipts {
   readonly header: NonNullable<ReturnType<ExtensionContext["sessionManager"]["getHeader"]>>;
   readonly owner: string;
@@ -383,7 +374,12 @@ export function completionReceipts(
   owner: string,
 ): ReadonlyMap<string, string | undefined> {
   const file = manager.getSessionFile();
-  const completions =
-    file === undefined ? remembered(manager, owner) : owned(file, owner)?.completions;
-  return completions ?? new Map<string, string>();
+  if (file === undefined) {
+    return remembered(manager, owner) ?? new Map<string, string>();
+  }
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) {
+    return remembered(manager, owner) ?? new Map<string, string>();
+  }
+  return index(file, owner, stat)?.completions ?? new Map<string, string>();
 }

@@ -8,6 +8,7 @@ import { nativeProjection } from "../shared/journal-projections.ts";
 import { scanJournal } from "../shared/journal-frames.ts";
 import { assertValid } from "../shared/schema.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
+import { formatCompactUsd } from "../durable/usage-format.ts";
 import {
   contributionsSchema,
   resultSchema,
@@ -159,6 +160,7 @@ function identify(header: UnknownRecord, launch: Launch): void {
 interface LiveAggregate {
   readonly prefix?: Prefix | undefined;
   readonly count: number;
+  readonly seen: Set<string>;
   readonly turns: number;
   readonly compactions: number;
   readonly costUsd: number;
@@ -208,11 +210,18 @@ function accumulateLive(
   start: number,
   baseline: ReadonlySet<string>,
   seed: RunTelemetry,
-): RunTelemetry {
+  priorSeen: ReadonlySet<string>,
+): { readonly telemetry: RunTelemetry; readonly added: readonly string[] } {
   let { turns, compactions, costUsd } = seed;
+  const batchSeen = new Set<string>();
   for (let i = start; i < entries.length; i++) {
     const entry = entries[i];
-    if (entry === undefined || baseline.has(entry.id)) {
+    if (
+      entry === undefined ||
+      baseline.has(entry.id) ||
+      priorSeen.has(entry.id) ||
+      batchSeen.has(entry.id)
+    ) {
       continue;
     }
     if (entry.billing === "missing") {
@@ -222,10 +231,11 @@ function accumulateLive(
       assertValid(usageValidator, entry.billing.usage);
       costUsd += entry.billing.usage.cost.total;
     }
+    batchSeen.add(entry.id);
     turns += Number(entry.turn);
     compactions += Number(entry.compaction);
   }
-  return { turns, compactions, costUsd };
+  return { telemetry: { turns, compactions, costUsd }, added: [...batchSeen] };
 }
 /** An unchanged or native v3 appended journal keeps its prefix; any other change rebuilds it. */
 function reusable(cached: Prefix | undefined, stat: fs.BigIntStats): Prefix {
@@ -274,11 +284,14 @@ export class UsageIndex {
     let compactions = 0;
     const reachedBoundary = new Error("Native usage boundary reached.");
     const remainingUsage = new Set(trailingUsage);
+    const seen = new Set<string>();
     let pastAssistant = false;
     const charge = (entry: Entry): void => {
       // Count the physical prefix through the reply, then only selected settled branch entries.
       const inCut = !pastAssistant || remainingUsage.delete(entry.id);
-      const current = inCut && !baseline.has(entry.id);
+      const duplicate = seen.has(entry.id);
+      seen.add(entry.id);
+      const current = !duplicate && inCut && !baseline.has(entry.id);
       if (current) {
         turns += Number(entry.turn);
         compactions += Number(entry.compaction);
@@ -386,17 +399,22 @@ export class UsageIndex {
       }
       const samePrefix = live.prefix === prefix;
       const start = samePrefix ? live.count : 0;
-      const telemetry = accumulateLive(
+      const seen = samePrefix ? live.seen : new Set<string>();
+      const { telemetry, added } = accumulateLive(
         prefix.entries,
         start,
         baseline,
         samePrefix ? live : emptyTelemetry,
+        seen,
       );
+      for (const id of added) {
+        seen.add(id);
+      }
       prefix.stat = stat;
       this.prefix = prefix;
       return {
         telemetry,
-        live: { prefix, count: prefix.entries.length, ...telemetry },
+        live: { prefix, count: prefix.entries.length, seen, ...telemetry },
       };
     } finally {
       fs.closeSync(fd);
@@ -410,7 +428,7 @@ export class UsageIndex {
     baseline: ReadonlySet<string>,
   ): { refresh: () => void; close: () => void } {
     const file = telemetryFile(base, launch);
-    let live: LiveAggregate = { count: 0, turns: 0, compactions: 0, costUsd: 0 };
+    let live: LiveAggregate = { count: 0, seen: new Set(), turns: 0, compactions: 0, costUsd: 0 };
     let last: RunTelemetry | undefined;
     let stamp: string | undefined;
     const publish = (telemetry: RunTelemetry): void => {
@@ -477,7 +495,9 @@ export function runTelemetry(
 
 export function telemetryText(telemetry: RunTelemetry): string {
   const { turns, compactions, costUsd } = telemetry;
-  return `${turns} ${turns === 1 ? "turn" : "turns"}, ${compactions} ${compactions === 1 ? "compaction" : "compactions"}, $${costUsd.toFixed(2)}`;
+  const formatted = formatCompactUsd(costUsd);
+  const cost = formatted === "" ? "$0.00" : formatted;
+  return `${turns} ${turns === 1 ? "turn" : "turns"}, ${compactions} ${compactions === 1 ? "compaction" : "compactions"}, ${cost}`;
 }
 export function readCanonicalResult(base: string, launch: Launch): Result | undefined {
   const file = path.join(runDirectory(base, launch.id), "result.json");

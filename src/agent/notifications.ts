@@ -1,9 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AttachmentState } from "./attachment.ts";
+import { releasesAttachment, type AttachmentState } from "./attachment.ts";
 import { completionReceipts } from "./receipts.ts";
-import { interruption, notification, type Completion } from "./completion-notice.ts";
+import {
+  interruption,
+  notification,
+  notificationHeader,
+  type Completion,
+} from "./completion-notice.ts";
 import { allocateCompletionBudgets, type WaveBudget } from "./completion-budget.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import {
@@ -103,6 +108,17 @@ export function completionDelivery(
   return deliveryDecision(receipt, admissions.has(`${owner}/${id}`));
 }
 
+function ownsAdmissions(state: AttachmentState): boolean {
+  if (state.kind === "detached") {
+    return false;
+  }
+  const current = read(path.join(state.binding.base, "attachment.json"), attachmentSchema);
+  if (state.kind === "attached") {
+    return current?.attached === true && current.generation === state.generation;
+  }
+  return current?.attached !== true || releasesAttachment(state, current);
+}
+
 export function settle(owner: string, pending: boolean, state?: AttachmentState): boolean {
   if (pending) {
     return false;
@@ -112,14 +128,8 @@ export function settle(owner: string, pending: boolean, state?: AttachmentState)
   for (const key of admissions) {
     if (key.startsWith(prefix)) {
       // A replacement SDK runtime can start before the old one finishes its turn or quits.
-      if (!released && state !== undefined) {
-        if (state.kind !== "attached") {
-          return false;
-        }
-        const current = read(path.join(state.binding.base, "attachment.json"), attachmentSchema);
-        if (current?.attached !== true || current.generation !== state.generation) {
-          return false;
-        }
+      if (!released && state !== undefined && !ownsAdmissions(state)) {
+        return false;
       }
       admissions.delete(key);
       released = true;
@@ -134,11 +144,18 @@ export function published(ctx: ExtensionContext, launch: Launch): string | undef
 
 export type { Completion };
 
+function noticeContentBytes(notice: Completion): number {
+  const { content } = notice.message;
+  return typeof content === "string"
+    ? Buffer.byteLength(content, "utf8")
+    : (notice.inlineBytes ?? 0);
+}
+
 export function deliver(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   notices: readonly Completion[],
-  dispatched?: (inlineBytes: number) => void,
+  dispatched?: (contentBytes: number) => void,
 ): void {
   const idle = ctx.isIdle();
   for (const [index, notice] of notices.entries()) {
@@ -153,7 +170,7 @@ export function deliver(
       release(notice.owner, notice.id);
       throw error;
     }
-    dispatched?.(notice.inlineBytes ?? 0);
+    dispatched?.(noticeContentBytes(notice));
   }
 }
 
@@ -172,7 +189,12 @@ function load(
     return { launch, result };
   }
   const journal = pendingJournal(launch.sessionFile);
-  return { launch, result: readResult(base, launch, result), journal };
+  const resolved = readResult(base, launch, result);
+  if (resolved !== result) {
+    const resultStamp = stamp(path.join(runDirectory(base, id), "result.json"));
+    return { launch, result: resolved, journal, repaired: true, resultStamp };
+  }
+  return { launch, result: resolved, journal };
 }
 function cacheableResult(loaded: Loaded): boolean {
   return accountingState(loaded.result).kind !== "pending" || loaded.journal !== undefined;
@@ -384,12 +406,13 @@ function completedRun(scan: Scan, id: string): Completed | { unfinished: Launch 
     cachedLaunch: launchInfo.launch,
     checkResult: result !== undefined,
   });
+  const resultStamp = loaded.repaired === true ? loaded.resultStamp : result;
   return loaded.result === undefined
     ? settleMissingResult(scan, id, launch, launchInfo)
     : recordLoadedResult(
         scan,
         id,
-        { launchStamp: launch, resultStamp: result, ...launchInfo },
+        { launchStamp: launch, resultStamp, ...launchInfo },
         { ...loaded, result: loaded.result },
       );
 }
@@ -401,49 +424,66 @@ interface PartialScan {
   readonly retryRunIds: ReadonlySet<string>;
 }
 
+interface FailureTracker {
+  failure: PartialScan | undefined;
+  readonly retryRunIds: Set<string>;
+  readonly unfinished: Launch[];
+}
+
+function recordPartialFailure(
+  tracker: FailureTracker,
+  base: string,
+  watchPaths: Set<string>,
+  id: string,
+  error: unknown,
+  options: { readonly includeOutput?: boolean; readonly forceRetry?: boolean } = {},
+): void {
+  const directory = runDirectory(base, id);
+  watchPaths.add(path.join(directory, "launch.json"));
+  watchPaths.add(path.join(directory, "result.json"));
+  if (options.includeOutput === true) {
+    watchPaths.add(path.join(directory, "output.txt"));
+  }
+  const retry = options.forceRetry === true || retryableIO(error);
+  if (retry) {
+    tracker.retryRunIds.add(id);
+  }
+  if (!tracker.failure || retry) {
+    tracker.failure = {
+      kind: "partial",
+      unfinished: tracker.unfinished,
+      error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
+      retryRunIds: tracker.retryRunIds,
+    };
+  }
+}
+
 function completed(
   inputs: ScanInputs,
-  unfinished: Launch[],
+  tracker: FailureTracker,
+  cacheKey: string,
 ): {
   runs: Completed[];
   awaitedRunIds: Set<string>;
-  failure: PartialScan | undefined;
   remoteActors: ActorIdentity[];
 } {
   const remoteActors: ActorIdentity[] = [];
-  const { base, owner, watchPaths } = inputs;
-  const key = JSON.stringify([base, owner]);
+  const { base, watchPaths } = inputs;
   const scan = {
     ...inputs,
     remoteActors,
-    known: settledRuns.get(key) ?? new Map<string, Settled>(),
+    known: settledRuns.get(cacheKey) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
-    knownLaunches: activeLaunches.get(key) ?? new Map<string, CachedLaunch>(),
+    knownLaunches: activeLaunches.get(cacheKey) ?? new Map<string, CachedLaunch>(),
     nextLaunches: new Map<string, CachedLaunch>(),
   };
-  let failure: PartialScan | undefined;
   const awaitedRunIds = new Set<string>();
-  const retryRunIds = new Set<string>();
   const runs = runDirectories(base).flatMap((id) => {
     let run;
     try {
       run = completedRun(scan, id);
     } catch (error) {
-      const directory = runDirectory(base, id);
-      watchPaths.add(path.join(directory, "launch.json"));
-      watchPaths.add(path.join(directory, "result.json"));
-      const retry = retryableIO(error);
-      if (retry) {
-        retryRunIds.add(id);
-      }
-      if (!failure || retry) {
-        failure = {
-          kind: "partial",
-          unfinished,
-          error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
-          retryRunIds,
-        };
-      }
+      recordPartialFailure(tracker, base, watchPaths, id, error);
       return [];
     }
     if (run === undefined) {
@@ -452,7 +492,7 @@ function completed(
     if ("unfinished" in run) {
       awaitedRunIds.add(id);
       watchPaths.add(path.join(runDirectory(base, id), "result.json"));
-      unfinished.push(run.unfinished);
+      tracker.unfinished.push(run.unfinished);
       return [];
     }
     if (run.loaded && accountingState(run.loaded.result).kind === "pending") {
@@ -461,16 +501,129 @@ function completed(
     }
     return run;
   });
-  rememberOwner(settledRuns, key, scan.settled);
-  rememberOwner(activeLaunches, key, scan.nextLaunches);
+  rememberOwner(settledRuns, cacheKey, scan.settled);
+  rememberOwner(activeLaunches, cacheKey, scan.nextLaunches);
   runs.sort((a, b) => {
     if (a.endedAt !== b.endedAt) {
       return a.endedAt - b.endedAt;
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
-  return { runs, awaitedRunIds, failure, remoteActors };
+  return { runs, awaitedRunIds, remoteActors };
 }
+
+type PreparedNotice =
+  | { readonly kind: "interrupted"; readonly notice: Completion; readonly totalBytes: number }
+  | {
+      readonly kind: "result";
+      readonly runId: string;
+      readonly loaded: Loaded & { readonly result: Result };
+      readonly file: string;
+      readonly size: number | undefined;
+      readonly header: string;
+      readonly headerBytes: number;
+      readonly totalBytes: number;
+    };
+
+function preparePendingNotices(
+  deliverable: readonly Completed[],
+  context: {
+    readonly base: string;
+    readonly owner: string;
+    readonly cacheKey: string;
+    readonly watchPaths: Set<string>;
+    readonly tracker: FailureTracker;
+    readonly omittedIds: Set<string>;
+  },
+): PreparedNotice[] {
+  const { base, owner, cacheKey, watchPaths, tracker, omittedIds } = context;
+  const prepared: PreparedNotice[] = [];
+  for (const run of deliverable) {
+    if ("interrupted" in run) {
+      const notice = interruption(run.interrupted);
+      prepared.push({ kind: "interrupted", notice, totalBytes: noticeContentBytes(notice) });
+      continue;
+    }
+    try {
+      const loaded = run.loaded ?? load(base, run.id, owner);
+      if (loaded.result === undefined) {
+        settledRuns.get(cacheKey)?.delete(run.id);
+        omittedIds.add(run.id);
+        recordPartialFailure(
+          tracker,
+          base,
+          watchPaths,
+          run.id,
+          new Error(`Cached settled run ${run.id} is missing result.json.`),
+          { forceRetry: true },
+        );
+        continue;
+      }
+      const file = path.join(runDirectory(base, run.id), "output.txt");
+      const size = fs.statSync(file, { throwIfNoEntry: false })?.size;
+      const header = notificationHeader(loaded.launch, loaded.result);
+      const headerBytes = Buffer.byteLength(header, "utf8");
+      prepared.push({
+        kind: "result",
+        runId: run.id,
+        loaded: { ...loaded, result: loaded.result },
+        file,
+        size,
+        header,
+        headerBytes,
+        totalBytes: headerBytes + (size ?? 0),
+      });
+    } catch (error) {
+      if (run.loaded === undefined) {
+        settledRuns.get(cacheKey)?.delete(run.id);
+      }
+      omittedIds.add(run.id);
+      recordPartialFailure(tracker, base, watchPaths, run.id, error, { includeOutput: true });
+    }
+  }
+  return prepared;
+}
+
+function buildWaveNotices(
+  prepared: readonly PreparedNotice[],
+  waveBudget: WaveBudget | undefined,
+  context: {
+    readonly base: string;
+    readonly watchPaths: Set<string>;
+    readonly tracker: FailureTracker;
+  },
+): { readonly notices: Completion[]; readonly deferredCount: number } {
+  const notices: Completion[] = [];
+  const budgets = allocateCompletionBudgets(
+    prepared.map((item) => item.totalBytes),
+    waveBudget,
+  );
+  for (const [index, item] of prepared.slice(0, budgets.length).entries()) {
+    if (item.kind === "interrupted") {
+      notices.push(item.notice);
+      continue;
+    }
+    try {
+      const budget = Math.max(0, (budgets[index] ?? 0) - item.headerBytes);
+      notices.push(
+        notification(item.loaded.launch, item.loaded.result, {
+          file: item.file,
+          size: item.size,
+          budget,
+          header: item.header,
+        }),
+      );
+    } catch (error) {
+      recordPartialFailure(context.tracker, context.base, context.watchPaths, item.runId, error, {
+        includeOutput: true,
+      });
+    }
+  }
+  const deferredCount = prepared.length - budgets.length;
+  appendQueueHint(notices, deferredCount);
+  return { notices, deferredCount };
+}
+
 export interface CompletionInventory {
   readonly kind: "complete";
   readonly unfinished: readonly Launch[];
@@ -495,64 +648,51 @@ export function notifications(
     observedActors,
     waveBudget,
     dirtyRunIds,
+    deferNotices = false,
   }: {
     readonly observedActors?: ReadonlyMap<string, ActorObservation>;
     readonly waveBudget?: WaveBudget | undefined;
     readonly dirtyRunIds?: ReadonlySet<string> | undefined;
+    readonly deferNotices?: boolean | undefined;
   } = {},
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
-  const notices: Completion[] = [];
   const watchPaths = new Set<string>();
   const unfinished: Launch[] = [];
   const active: Launch[] = [];
   const retainedActors = new Map<string, ActorObservation>();
-  const {
-    runs,
-    awaitedRunIds,
-    failure: scanFailure,
-    remoteActors,
-  } = completed(
+  const cacheKey = JSON.stringify([base, owner]);
+  const tracker: FailureTracker = { failure: undefined, retryRunIds: new Set(), unfinished };
+  const { runs, awaitedRunIds, remoteActors } = completed(
     { base, owner, watchPaths, observedActors, retainedActors, active, dirtyRunIds },
-    unfinished,
+    tracker,
+    cacheKey,
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
-  const pending = runs.flatMap((run) => {
+  const deliverable = runs.filter((run) => {
     const where = receipts?.has(run.id) === true ? receiptSource.where : undefined;
     const state = completionDelivery(owner, run.id, where);
     if (state.kind === "published") {
       release(owner, run.id);
     }
-    if (state.kind !== "deliverable") {
-      return [];
-    }
-    const file = path.join(runDirectory(base, run.id), "output.txt");
-    const size =
-      "interrupted" in run ? undefined : fs.statSync(file, { throwIfNoEntry: false })?.size;
-    return { run, file, size };
+    return state.kind === "deliverable";
   });
-  const budgets = allocateCompletionBudgets(
-    pending.map(({ size }) => size ?? 0),
-    waveBudget,
-  );
-  for (const [index, { run, file, size }] of pending.slice(0, budgets.length).entries()) {
-    if ("interrupted" in run) {
-      notices.push(interruption(run.interrupted));
-      continue;
-    }
-    const loaded = run.loaded ?? load(base, run.id, owner);
-    if (loaded.result !== undefined) {
-      notices.push(
-        notification(loaded.launch, loaded.result, {
-          file,
-          size,
-          budget: budgets[index] ?? 0,
-        }),
-      );
-    }
+  const omittedIds = new Set<string>();
+  let notices: Completion[] = [];
+  let deferredCount = deliverable.length;
+  if (!deferNotices) {
+    const prepared = preparePendingNotices(deliverable, {
+      base,
+      owner,
+      cacheKey,
+      watchPaths,
+      tracker,
+      omittedIds,
+    });
+    const wave = buildWaveNotices(prepared, waveBudget, { base, watchPaths, tracker });
+    notices = wave.notices;
+    deferredCount = wave.deferredCount;
   }
-  const deferredCount = pending.length - budgets.length;
-  appendQueueHint(notices, deferredCount);
   return {
     notices,
     deferredCount,
@@ -561,10 +701,10 @@ export function notifications(
     watchPaths,
     remoteActors,
     retainedActors,
-    outcome: scanFailure ?? {
+    outcome: tracker.failure ?? {
       kind: "complete",
       unfinished,
-      completedIds: new Set(runs.map((run) => run.id)),
+      completedIds: new Set(runs.filter((run) => !omittedIds.has(run.id)).map((run) => run.id)),
     },
   };
 }

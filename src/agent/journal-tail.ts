@@ -30,6 +30,27 @@ const metadata: Projection = (keys, root) => {
   }
   return nativeProjection(keys, root);
 };
+const toolCallProjection: Projection = (keys) => {
+  if (keys.length === 0) {
+    return true;
+  }
+  if (keys[0] !== "message") {
+    return false;
+  }
+  if (keys.length === 1) {
+    return true;
+  }
+  if (keys[1] !== "content") {
+    return false;
+  }
+  if (keys.length <= 3) {
+    return true;
+  }
+  if (keys[3] === "arguments") {
+    return true;
+  }
+  return keys.length === 4 && callFields.has(String(keys[3])) ? 2048 : false;
+};
 function contentIndex(keys: readonly (string | number)[]): number | undefined {
   if (keys[0] !== "message" || keys[1] !== "content") {
     return undefined;
@@ -189,7 +210,11 @@ export class ConversationJournal {
         break;
       }
     }
-    const content = entry && (await this.page(entry, 0, { signal })).message.content;
+    if (entry === undefined) {
+      return undefined;
+    }
+    const projected = await this.native.project(entry, toolCallProjection, undefined, signal);
+    const content = recordAt(projected, "message")?.content;
     return Array.isArray(content)
       ? content.find(
           (part: unknown): part is UnknownRecord =>
