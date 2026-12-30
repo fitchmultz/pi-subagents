@@ -306,11 +306,11 @@ export class ExternalAgentOwner {
     if (this.isStopping() || this.generation === null) {
       return;
     }
-    const tracked = () => [this.base, ...this.inputs, ...this.statusPublisher.extraObservedPaths()];
-    const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
+    const inputs = () => [...this.inputs, ...this.statusPublisher.extraObservedPaths()];
+    const before = new Map([this.base, ...inputs()].map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile();
-    const after = new Set(tracked());
-    this.observed = new Map([...after].map((file) => [file, before.get(file) ?? ""]));
+    const after = new Set(inputs());
+    this.observed = new Map([this.base, ...after].map((file) => [file, before.get(file) ?? ""]));
     this.schedule.afterScan(reconciled, this.watches.update(this.base, after));
     this.refreshProbe();
   };

@@ -96,7 +96,7 @@ function isOwnerDead(entry: ManagedPeer): boolean {
 }
 
 function updateOwner(entry: ManagedPeer, pid: number | undefined): void {
-  if (entry.ownerPid === pid && (pid === undefined || entry.ownerIdentity !== undefined)) {
+  if (entry.ownerPid === pid) {
     return;
   }
   entry.ownerPid = pid;

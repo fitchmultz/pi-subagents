@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -684,6 +684,22 @@ nodeTest("pre-aborted external delegate and runs do not publish an owner attachm
   assert.equal(fs.existsSync(path.join(owner.base, "attachment.json")), false);
 });
 
+nodeTest("external completion watches stay inside the owner's inventory", async (t) => {
+  const owner = makeOwner(t, "watch-owner", async () => assert.fail("unexpected delivery"));
+  fs.mkdirSync(owner.base, { recursive: true });
+  const watches = t.mock.method(fs, "watch");
+  syncBuiltinESMExports();
+  t.after(() => {
+    watches.mock.restore();
+    syncBuiltinESMExports();
+  });
+  await owner.runs({ action: "list" });
+  owner.scan();
+  const directories = new Set(watches.mock.calls.map((call) => call.arguments[0]));
+  assert.ok(directories.has(owner.base), "the owner watch is armed");
+  assert.ok(!directories.has(path.dirname(owner.base)), "the shared inventory is not watched");
+});
+
 nodeTest(
   "a failed async completion wake retries without another filesystem event",
   { timeout: 5000 },
@@ -850,6 +866,35 @@ nodeTest(
     hold.resolve(undefined);
     assert.equal(textAt((await pending).content), "in-flight result");
     await closing;
+  },
+);
+
+nodeTest(
+  "macOS hub probes a non-group-leader owner only once for repeated hooks",
+  { skip: process.platform !== "darwin", timeout: 8000 },
+  async (t) => {
+    const { proc } = child(t, ["--eval", "setInterval(() => {}, 1000)"]);
+    await once(proc, "spawn");
+    const pid = proc.pid;
+    assert.ok(pid !== undefined);
+    assert.notEqual(Number(execFileSync("/bin/ps", ["-p", String(pid), "-o", "pgid="])), pid);
+    const lookups = t.mock.method(childProcess, "execFileSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      lookups.mock.restore();
+      syncBuiltinESMExports();
+    });
+    const hub = new ExternalHarnessHub();
+    t.after(() => hub.close());
+    const socket = text(await hub.start());
+    for (const event of ["SessionStart", "CwdChanged", "Stop"]) {
+      assert.equal((await claudeHook(socket, "unqualified-owner", event, pid)).line, "{}");
+    }
+    const birthLookups = lookups.mock.calls.filter(
+      ({ arguments: [command, args] }) =>
+        command === "/bin/ps" && args?.[1] === String(pid) && args.includes("lstart="),
+    );
+    assert.equal(birthLookups.length, 1);
   },
 );
 
@@ -1269,6 +1314,87 @@ nodeTest(
     }
   },
 );
+
+nodeTest("Codex install times out on an empty lock without removing it", async (t) => {
+  const home = fixture(t);
+  const lock = path.join(home, ".pi-intercom-hooks.lock");
+  fs.writeFileSync(lock, "");
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const install = installCodexHooks({ codexHome: home, codexExe: path.join(home, "unused") });
+  now = 20_000;
+  try {
+    await assert.rejects(
+      Promise.race([install, delay(1000, undefined, { ref: false })]),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /timed out/i);
+        assert.ok(error.message.includes(lock));
+        return true;
+      },
+    );
+    assert.equal(fs.readFileSync(lock, "utf8"), "");
+    assert.equal(fs.existsSync(path.join(home, "hooks.json")), false);
+  } finally {
+    fs.rmSync(lock, { force: true });
+    await install.catch(() => {
+      // A failed deadline assertion must not strand the installer.
+    });
+  }
+});
+
+for (const failure of ["rename", "directory fsync"] as const) {
+  nodeTest(
+    failure === "rename"
+      ? "Codex install leaves hooks.json untouched when rename fails"
+      : "Codex install restores hooks.json when directory fsync fails after replacement",
+    { skip: failure === "directory fsync" && fs.constants.O_DIRECTORY === 0, timeout: 9000 },
+    async (t) => {
+      const home = fixture(t);
+      const exe = executable(t, hookInstallerFixture);
+      const hookPath = path.join(home, "hooks.json");
+      const original = '{"hooks":{}}\n';
+      const fault = Object.assign(new Error(`${failure} failed`), { code: "EIO" });
+      fs.writeFileSync(hookPath, original);
+      fs.writeFileSync(
+        path.join(home, "test-config.json"),
+        '{"features":{"hooks":true},"hooks":{"state":{}}}',
+      );
+      const rename = fs.renameSync;
+      const sync = fs.fsyncSync;
+      let renames = 0;
+      t.mock.method(fs, "renameSync", (...args: Parameters<typeof rename>) => {
+        if (args[1] === hookPath) {
+          renames += 1;
+          if (failure === "rename") {
+            throw fault;
+          }
+        }
+        rename(...args);
+      });
+      if (failure === "directory fsync") {
+        t.mock.method(fs, "fsyncSync", (fd: number) => {
+          if (renames === 1 && fs.fstatSync(fd).isDirectory()) {
+            assert.notEqual(fs.readFileSync(hookPath, "utf8"), original);
+            throw fault;
+          }
+          sync(fd);
+        });
+      }
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      await assert.rejects(
+        installCodexHooks({ codexHome: home, codexExe: exe, hookCommand: "test hook" }),
+        (error) => error === fault,
+      );
+      assert.equal(renames, failure === "rename" ? 1 : 2);
+      assert.equal(fs.readFileSync(hookPath, "utf8"), original);
+    },
+  );
+}
 
 nodeTest(
   "Codex installer reclaims a dead lock and fsyncs the directory while serializing installs",

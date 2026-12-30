@@ -32,6 +32,7 @@ import {
 export { hasTrustedSteeringHooks } from "./hook-state.ts";
 
 const CONTEXT_EVENTS = new Set(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]);
+const INSTALL_LOCK_TIMEOUT_MS = 15_000;
 const EVENTS = [
   ...CONTEXT_EVENTS,
   "PreModelRequest",
@@ -67,7 +68,12 @@ function syncParentDirectory(filePath: string): void {
   }
 }
 
-function writeFileAtomically(filePath: string, data: string | Buffer, mode: number): void {
+function writeFileAtomically(
+  filePath: string,
+  data: string | Buffer,
+  mode: number,
+  onRenamed?: () => void,
+): void {
   const tmp = join(
     dirname(filePath),
     `.${basename(filePath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
@@ -87,6 +93,7 @@ function writeFileAtomically(filePath: string, data: string | Buffer, mode: numb
     fd = undefined;
     renameSync(tmp, filePath);
     renamed = true;
+    onRenamed?.();
     syncParentDirectory(filePath);
   } finally {
     if (fd !== undefined) {
@@ -465,15 +472,26 @@ async function rollback(options: {
   }
 }
 
+async function acquireInstallLock(lock: string): Promise<() => void> {
+  const deadline = performance.now() + INSTALL_LOCK_TIMEOUT_MS;
+  do {
+    const release = acquireSpawnClaim(lock);
+    if (release !== undefined) {
+      return release;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      break;
+    }
+    await delay(Math.min(50, remaining));
+  } while (performance.now() < deadline);
+  throw new Error(`Timed out waiting for the Codex hooks install lock: ${lock}`);
+}
+
 export async function installCodexHooks(options: HookOptions = {}): Promise<void> {
   const home = resolve(options.codexHome ?? defaultCodexHome());
   mkdirSync(home, { recursive: true });
-  const lock = join(home, ".pi-intercom-hooks.lock");
-  let release = acquireSpawnClaim(lock);
-  while (release === undefined) {
-    await delay(50);
-    release = acquireSpawnClaim(lock);
-  }
+  const release = await acquireInstallLock(join(home, ".pi-intercom-hooks.lock"));
   try {
     await installLocked(home, options);
   } finally {
@@ -546,8 +564,9 @@ async function applyInstallation({
   }
   const previous = (await listHooks(request, home, command)).map(hookKey);
   if (snapshotBefore.original !== updated) {
-    progress.wroteHooks = true;
-    writeFileAtomically(snapshotBefore.targetPath, updated, snapshotBefore.mode);
+    writeFileAtomically(snapshotBefore.targetPath, updated, snapshotBefore.mode, () => {
+      progress.wroteHooks = true;
+    });
   }
   const hooks = await listHooks(request, home, command);
   const hashes = hookHashes(hooks, command);

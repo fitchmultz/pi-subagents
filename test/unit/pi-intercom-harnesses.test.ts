@@ -1440,7 +1440,6 @@ nodeTest("harness hub rejects Codex hook payloads with mismatched thread IDs", a
 
 nodeTest("failed tool-triggered reconnect keeps the scheduled reconnect timer", async (t) => {
   const dir = mkdtempSync(path.join(text(process.env.HOME), "reconnect-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = path.join(dir, "attempts.log");
   const script = path.join(dir, "failing-broker.mjs");
   writeFileSync(
@@ -1477,7 +1476,21 @@ nodeTest("failed tool-triggered reconnect keeps the scheduled reconnect timer", 
     },
     { cwd: dir },
   );
-  t.after(() => peer.close());
+  // A broker started by an earlier test would bypass this fixture's failing executable.
+  const previousRuntime = process.env.PI_INTERCOM_RUNTIME_DIR;
+  process.env.PI_INTERCOM_RUNTIME_DIR = path.join(dir, "ic");
+  t.after(async () => {
+    try {
+      await peer.close();
+    } finally {
+      if (previousRuntime === undefined) {
+        delete process.env.PI_INTERCOM_RUNTIME_DIR;
+      } else {
+        process.env.PI_INTERCOM_RUNTIME_DIR = previousRuntime;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   peer.start();
   await waitFor(
     () => (attempts() >= 1 && Reflect.get(peer, "reconnectTimer") !== null ? true : undefined),
