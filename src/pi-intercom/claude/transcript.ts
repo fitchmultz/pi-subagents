@@ -51,6 +51,9 @@ function sameTranscript(previous: Cursor, path: string, stat: fs.Stats): boolean
 /** Scan a single open file snapshot, newest first. A custom title outranks every AI title. */
 function scan(fd: number, path: string, previous: Cursor | undefined): Cursor {
   const stat = fs.fstatSync(fd);
+  if (!stat.isFile()) {
+    throw new Error("Claude transcript is not a regular file.");
+  }
   const prior = previous && sameTranscript(previous, path, stat) ? previous : undefined;
   if (prior?.stat.size === stat.size) {
     return prior;
@@ -84,7 +87,7 @@ export function readClaudeTranscriptTitle(
   }
   let fd: number;
   try {
-    fd = fs.openSync(path, "r");
+    fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch {
     cursors.delete(peer);
     return undefined;
@@ -93,6 +96,9 @@ export function readClaudeTranscriptTitle(
     const cursor = scan(fd, path, cursors.get(peer));
     cursors.set(peer, cursor);
     return cursor.title?.text;
+  } catch {
+    cursors.delete(peer);
+    return undefined;
   } finally {
     fs.closeSync(fd);
   }

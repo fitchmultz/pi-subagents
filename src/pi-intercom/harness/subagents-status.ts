@@ -39,7 +39,7 @@ function waitingSummary(waiting: Waiting | undefined): string | undefined {
 function toActiveSubagent(base: string, candidate: ActiveCandidate): ExternalActiveSubagent {
   const { launch, identity } = candidate;
   const name = launch.name === undefined ? "" : plainText(launch.name, 80);
-  const waiting = waitingSummary(runWaiting(base, launch, "running"));
+  const waiting = readWaitingSummary(base, launch);
   return {
     id: launch.id,
     ...(name !== "" ? { name } : {}),
@@ -53,6 +53,15 @@ function toActiveSubagent(base: string, candidate: ActiveCandidate): ExternalAct
     createdAt: launch.createdAt,
     ...(waiting !== undefined ? { waiting } : {}),
   };
+}
+
+function readWaitingSummary(base: string, launch: Launch): string | undefined {
+  try {
+    return waitingSummary(runWaiting(base, launch, "running"));
+  } catch {
+    // Corrupt wait metadata cannot hide an otherwise live child.
+    return undefined;
+  }
 }
 
 function compareActive(a: ExternalActiveSubagent, b: ExternalActiveSubagent): number {
@@ -89,11 +98,16 @@ export class ExternalSubagentsStatusPublisher {
   }
 
   extraObservedPaths(): readonly string[] {
-    return this.activeWatchPaths;
+    return this.ownedEndpoint === undefined
+      ? this.activeWatchPaths
+      : [...this.activeWatchPaths, this.ownedEndpoint.path];
   }
 
   hasStaleState(): boolean {
-    return this.activePids.some((pid) => isPidDead(pid));
+    return (
+      (this.ownedEndpoint !== undefined && !isOwnedEndpointCurrent(this.ownedEndpoint)) ||
+      this.activePids.some((pid) => isPidDead(pid))
+    );
   }
 
   sync(unfinished: readonly Launch[]): void {
@@ -125,12 +139,16 @@ export class ExternalSubagentsStatusPublisher {
   private collectCandidates(unfinished: readonly Launch[]): ActiveCandidate[] {
     const candidates: ActiveCandidate[] = [];
     for (const launch of unfinished) {
-      if (hasSuccessor(this.base, launch.id)) {
-        continue;
-      }
-      const identity = actor(this.base, launch);
-      if (identity !== undefined) {
-        candidates.push({ launch, identity });
+      try {
+        if (hasSuccessor(this.base, launch.id)) {
+          continue;
+        }
+        const identity = actor(this.base, launch);
+        if (identity !== undefined) {
+          candidates.push({ launch, identity });
+        }
+      } catch {
+        // One unreadable child record cannot hide its siblings.
       }
     }
     return candidates;

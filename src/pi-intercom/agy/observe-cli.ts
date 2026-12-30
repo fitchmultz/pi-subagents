@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import type { ThemeBg, ThemeColor } from "@earendil-works/pi-coding-agent";
@@ -11,8 +10,8 @@ import { inspectActorClaim } from "../../agent/process.ts";
 import { launchAt, ownerDirectory, read, runDirectory } from "../../agent/storage.ts";
 import { readCanonicalResult } from "../../agent/usage.ts";
 import { DirectoryWatch, type WatchState } from "../../agent/wake.ts";
-import { isRecord } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { parseJsonRecord } from "../harness/daemon-protocol.ts";
 import { listAllHarnessSubagentsStatuses } from "../harness/paths.ts";
 import {
   externalPeerId,
@@ -20,7 +19,7 @@ import {
   type ExternalSubagentsStatus,
 } from "../harness/types.ts";
 import { errorMessage } from "../validation.ts";
-import { agyPeerId, isValidConversationId } from "./paths.ts";
+import { agyPeerId, isValidConversationId, readAgyStateFile } from "./paths.ts";
 
 const PANE_ID_RE = /^%(\d+)$/;
 const ACTIVE_PROBE_MS = 1000;
@@ -106,16 +105,10 @@ export function readPaneConversationId(paneId: string, home = homedir()): string
     return;
   }
   const file = path.join(home, ".cache", "pocketmux", "agy", `pane_${digits}.json`);
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!isRecord(parsed)) {
-      return;
-    }
-    const id = typeof parsed.conversation_id === "string" ? parsed.conversation_id.trim() : "";
-    return isValidConversationId(id) ? id : undefined;
-  } catch {
-    return;
-  }
+  const snapshot = readAgyStateFile(file);
+  const parsed = snapshot === undefined ? undefined : parseJsonRecord(snapshot.text);
+  const id = typeof parsed?.conversation_id === "string" ? parsed.conversation_id.trim() : "";
+  return isValidConversationId(id) ? id : undefined;
 }
 
 function isFinishedRun(base: string, launch: Launch): boolean {
@@ -241,13 +234,31 @@ function waitForKeypress(): Promise<void> {
   return new Promise((resolve) => {
     const stdin = process.stdin;
     const wasRaw = stdin.isRaw;
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.once("data", () => {
-      stdin.setRawMode(wasRaw);
+    const events = ["data", "end", "close", "error"] as const;
+    const signals = ["SIGINT", "SIGTERM"] as const;
+    const cleanup = () => {
+      for (const event of events) {
+        stdin.off(event, cleanup);
+      }
+      for (const signal of signals) {
+        process.off(signal, cleanup);
+      }
+      try {
+        stdin.setRawMode(wasRaw);
+      } catch {
+        // A disconnected terminal can no longer restore its mode.
+      }
       stdin.pause();
       resolve();
-    });
+    };
+    stdin.setRawMode(true);
+    for (const event of events) {
+      stdin.once(event, cleanup);
+    }
+    for (const signal of signals) {
+      process.once(signal, cleanup);
+    }
+    stdin.resume();
   });
 }
 

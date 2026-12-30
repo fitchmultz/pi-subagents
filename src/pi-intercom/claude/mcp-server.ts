@@ -46,7 +46,7 @@ async function dispatchClaudeTool(
   return parseHubToolResult(response);
 }
 
-export async function runClaudeMcpServer(): Promise<void> {
+async function runClaudeMcpServer(): Promise<void> {
   const ownerPid = resolveHarnessOwnerPid("claude");
   await runExternalStdioMcpServer<ClaudeToolContext>({
     dispatcher: {
@@ -69,6 +69,9 @@ export async function runClaudeMcpServer(): Promise<void> {
 }
 
 if (import.meta.main) {
+  process.stderr.on("error", () => {
+    // The MCP client may close its diagnostic pipe first.
+  });
   try {
     await runClaudeMcpServer();
   } catch (error: unknown) {

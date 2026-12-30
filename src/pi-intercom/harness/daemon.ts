@@ -1,5 +1,10 @@
 import net from "node:net";
 import { join } from "node:path";
+import {
+  isChildProcessReplaced,
+  readChildProcessIdentity,
+  readProcessClock,
+} from "../../shared/post-exit-stdio-guard.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import {
   getHarnessRuntimeDir,
@@ -35,6 +40,7 @@ import {
   type CodexToolContext,
   type DaemonHarness,
 } from "./daemon-protocol.ts";
+import { BoundedLineBuffer } from "./line-buffer.ts";
 import { parseExternalToolCall } from "./mcp-server.ts";
 import {
   captureEndpointIdentity,
@@ -59,6 +65,7 @@ function shouldRefreshCodexTitle(event: string | undefined): boolean {
 const IDLE_SHUTDOWN_MS = 5000;
 const LIVENESS_SWEEP_MS = 5000;
 const MAX_TOOL_CORRELATIONS = 512;
+const CONTROL_DRAIN_MS = 350;
 
 const CLAUDE_SUPPRESS_CLEAR_EVENTS = new Set([
   "SessionStart",
@@ -72,6 +79,32 @@ const CLAUDE_SUPPRESS_CLEAR_EVENTS = new Set([
   "Interrupt",
   "SessionEnd",
 ]);
+
+function isOwnerDead(entry: ManagedPeer): boolean {
+  const { ownerPid, ownerIdentity } = entry;
+  return (
+    ownerPid !== undefined &&
+    (isPidDead(ownerPid) ||
+      (ownerIdentity !== undefined &&
+        isChildProcessReplaced(
+          ownerPid,
+          ownerIdentity.birth,
+          ownerIdentity.observedAt,
+          ownerIdentity.clock,
+        )))
+  );
+}
+
+function updateOwner(entry: ManagedPeer, pid: number | undefined): void {
+  if (entry.ownerPid === pid && (pid === undefined || entry.ownerIdentity !== undefined)) {
+    return;
+  }
+  entry.ownerPid = pid;
+  const observedAt = Date.now();
+  const clock = pid === undefined ? undefined : readProcessClock();
+  const birth = pid === undefined ? undefined : readChildProcessIdentity(pid);
+  entry.ownerIdentity = birth === undefined ? undefined : { birth, observedAt, clock };
+}
 
 export class ExternalHarnessHub {
   private readonly config: IntercomConfig;
@@ -190,7 +223,7 @@ export class ExternalHarnessHub {
   private sweepDeadOwners(): void {
     const deadKeys: string[] = [];
     for (const entry of this.peers.values()) {
-      if (entry.ownerPid !== undefined && isPidDead(entry.ownerPid)) {
+      if (isOwnerDead(entry)) {
         deadKeys.push(entry.key);
       }
     }
@@ -254,7 +287,9 @@ export class ExternalHarnessHub {
     const existing = this.peers.get(key);
     if (existing) {
       if (options.ownerPid !== undefined) {
-        existing.ownerPid = options.ownerPid;
+        updateOwner(existing, options.ownerPid);
+      } else if (isOwnerDead(existing)) {
+        updateOwner(existing, undefined);
       }
       if (options.codexHome !== undefined && options.codexHome !== "") {
         existing.codexHome = options.codexHome;
@@ -278,7 +313,7 @@ export class ExternalHarnessHub {
             codexHome: options.codexHome,
             initial,
           });
-    entry.ownerPid = options.ownerPid;
+    updateOwner(entry, options.ownerPid);
     this.peers.set(key, entry);
     entry.peer.start();
     if (options.harness === "codex" && options.title === undefined) {
@@ -312,10 +347,8 @@ export class ExternalHarnessHub {
     }
     this.clearIdleTimer();
     this.activeSockets.add(socket);
-    let buffer = "";
-    let bufferedBytes = 0;
+    const buffer = new BoundedLineBuffer(MAX_FRAME_SIZE_BYTES);
     let handled = false;
-    socket.setEncoding("utf8");
 
     socket.on("close", () => {
       this.activeSockets.delete(socket);
@@ -324,27 +357,21 @@ export class ExternalHarnessHub {
     socket.on("error", () => {
       // Short-lived hook or cancelled waiter connections may close early.
     });
-    socket.on("data", (chunk: string) => {
+    socket.on("data", (chunk: Buffer) => {
       if (handled || this.closed) {
         return;
       }
-      bufferedBytes += Buffer.byteLength(chunk);
-      if (bufferedBytes > MAX_FRAME_SIZE_BYTES) {
+      const newline = chunk.indexOf(10);
+      if (!buffer.append(newline === -1 ? chunk : chunk.subarray(0, newline))) {
         handled = true;
-        buffer = "";
-        bufferedBytes = 0;
         writeJsonLineAndEnd(socket, {});
         return;
       }
-      buffer += chunk;
-      const newline = buffer.indexOf("\n");
       if (newline === -1) {
         return;
       }
       handled = true;
-      const line = buffer.slice(0, newline);
-      buffer = "";
-      bufferedBytes = 0;
+      const line = buffer.take() ?? "";
       void this.dispatchLine(socket, line).catch(() => {
         writeJsonLineAndEnd(socket, {});
       });
@@ -429,7 +456,7 @@ export class ExternalHarnessHub {
     }
     const ownerPid = optionalPositivePid(request, "ownerPid");
     if (ownerPid !== undefined) {
-      entry.ownerPid = ownerPid;
+      updateOwner(entry, ownerPid);
     }
     const suppressed =
       entry.suppressWaitUntil !== undefined && Date.now() < entry.suppressWaitUntil;
@@ -796,15 +823,23 @@ export class ExternalHarnessHub {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
-    const stopped = closeControlServer(this.server, this.ownedSocket, this.activeSockets);
+    const stopped = closeControlServer(
+      this.server,
+      this.ownedSocket,
+      this.activeSockets,
+      CONTROL_DRAIN_MS,
+    );
     this.server = null;
     this.ownedSocket = null;
     this.socketPath = null;
     for (const key of this.peers.keys()) {
+      this.cancelWaiterByKey(key);
+    }
+    await Promise.allSettled([stopped, this.binding]);
+    for (const key of this.peers.keys()) {
       this.retirePeerByKey(key);
     }
-    this.codexAppServers.closeAll();
-    await Promise.allSettled([stopped, this.binding, ...this.closingPeers]);
+    await Promise.allSettled([this.codexAppServers[Symbol.asyncDispose](), ...this.closingPeers]);
   }
 }
 

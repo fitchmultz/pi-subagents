@@ -2,19 +2,24 @@ import * as fs from "node:fs";
 import { homedir, uptime } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import { agyControlSocketPath, preparePrivateSocketPath } from "../broker/paths.ts";
 import { optionalPositivePid, parseJsonRecord } from "../harness/daemon-protocol.ts";
 import {
   captureEndpointIdentity,
   harnessStateDir,
-  isOwnedRegularFile,
   isPidDead,
   preparePrivateDir,
+  readOwnedRegularText,
   removeOwnedEndpoint,
 } from "../harness/paths.ts";
 import type { OwnedEndpoint } from "../harness/types.ts";
 
 export { captureEndpointIdentity, preparePrivateDir, removeOwnedEndpoint, type OwnedEndpoint };
+
+export function readAgyStateFile(filePath: string): ReturnType<typeof readOwnedRegularText> {
+  return readOwnedRegularText(filePath, MAX_FRAME_SIZE_BYTES);
+}
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
 const LOOPBACK_LS_ADDRESS_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/;
@@ -111,15 +116,8 @@ export function readWakeCredentials(conversationId: string): AgyWakeCredentials 
   if (!isValidConversationId(conversationId)) {
     return;
   }
-  const filePath = agyWakeFilePath(conversationId);
-  if (!isOwnedRegularFile(filePath)) {
-    return;
-  }
-  try {
-    return parseWakeCredentials(fs.readFileSync(filePath, "utf8"));
-  } catch {
-    return;
-  }
+  const file = readAgyStateFile(agyWakeFilePath(conversationId));
+  return file === undefined ? undefined : parseWakeCredentials(file.text);
 }
 
 export function writeConversationIndex(
@@ -144,8 +142,8 @@ export function writeConversationIndex(
   }
 }
 
-function parseConversationIndex(filePath: string): AgyConversationIndex | undefined {
-  const parsed = parseJsonRecord(fs.readFileSync(filePath, "utf8"));
+function parseConversationIndex(text: string): AgyConversationIndex | undefined {
+  const parsed = parseJsonRecord(text);
   if (!parsed) {
     return;
   }
@@ -173,12 +171,12 @@ export function readConversationIndex(conversationId: string): AgyConversationIn
   if (!isValidConversationId(conversationId)) {
     return;
   }
-  const filePath = agyConversationIndexPath(conversationId);
-  if (!isOwnedRegularFile(filePath)) {
+  const file = readAgyStateFile(agyConversationIndexPath(conversationId));
+  if (file === undefined) {
     return;
   }
   try {
-    const index = parseConversationIndex(filePath);
+    const index = parseConversationIndex(file.text);
     return index && isLocalIndex(index) ? index : undefined;
   } catch {
     return;
@@ -245,19 +243,20 @@ function maybePruneConversationIndex(
     return undefined;
   }
   const conversationId = name.slice("conv-".length, -".json".length);
-  const filePath = join(dir, name);
-  if (!isValidConversationId(conversationId) || !isOwnedRegularFile(filePath)) {
+  if (!isValidConversationId(conversationId)) {
+    return undefined;
+  }
+  const file = readAgyStateFile(join(dir, name));
+  if (file === undefined) {
     return undefined;
   }
   try {
-    const stat = fs.lstatSync(filePath, { bigint: true });
-    const owned = { path: filePath, dev: stat.dev, ino: stat.ino };
-    const index = parseConversationIndex(filePath);
+    const index = parseConversationIndex(file.text);
     if (index === undefined) {
-      removeOwnedEndpoint(owned);
+      removeOwnedEndpoint(file.endpoint);
       return undefined;
     }
-    return [conversationId, pruneIndexOwner(index, owned, Number(stat.mtimeMs))];
+    return [conversationId, pruneIndexOwner(index, file.endpoint, Number(file.stat.mtimeMs))];
   } catch {
     return undefined;
   }
@@ -293,23 +292,23 @@ function bootLowerBoundMs(): number | undefined {
 }
 
 function isStaleWakeFile(
-  filePath: string,
+  file: NonNullable<ReturnType<typeof readAgyStateFile>>,
   owner: WakeOwner | undefined,
   bootMs: number | undefined,
 ): boolean {
-  const stat = fs.lstatSync(filePath);
-  const pid = parseWakeFilePid(fs.readFileSync(filePath, "utf8"));
+  const mtimeMs = Number(file.stat.mtimeMs);
+  const pid = parseWakeFilePid(file.text);
   if (pid !== undefined) {
     return isPidDead(pid);
   }
   if (owner === "live") {
     return false;
   }
-  if (owner !== undefined && stat.mtimeMs <= owner.deadIndexMtimeMs + 1000) {
+  if (owner !== undefined && mtimeMs <= owner.deadIndexMtimeMs + 1000) {
     return true;
   }
   // A copied file can preserve an old mtime. Only infer expiry without a live PID.
-  return bootMs !== undefined && Math.max(stat.mtimeMs, stat.ctimeMs) < bootMs;
+  return bootMs !== undefined && Math.max(mtimeMs, Number(file.stat.ctimeMs)) < bootMs;
 }
 
 function maybePruneWakeEnvFile(
@@ -322,20 +321,12 @@ function maybePruneWakeEnvFile(
     return;
   }
   const conversationId = name.slice(0, -".env".length);
-  const filePath = join(dir, name);
   if (!isValidConversationId(conversationId)) {
     return;
   }
-  const owned = captureEndpointIdentity(filePath);
-  if (!owned || !isOwnedRegularFile(filePath)) {
-    return;
-  }
-  try {
-    if (isStaleWakeFile(filePath, owners.get(conversationId), bootMs)) {
-      removeOwnedEndpoint(owned);
-    }
-  } catch {
-    // Ignore racing or unreadable wake files during best-effort pruning.
+  const file = readAgyStateFile(join(dir, name));
+  if (file !== undefined && isStaleWakeFile(file, owners.get(conversationId), bootMs)) {
+    removeOwnedEndpoint(file.endpoint);
   }
 }
 

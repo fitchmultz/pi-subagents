@@ -3,7 +3,7 @@ import { resolveHarnessOwnerPid } from "../harness/process-owner.ts";
 
 const HOOK_TIMEOUT_MS = 2000;
 
-export async function runCodexHookCli(): Promise<number> {
+async function runCodexHookCli(): Promise<number> {
   const raw = await readStdinText();
   const payload = parseJsonRecord(raw) ?? {};
   const ownerPid = resolveHarnessOwnerPid("codex");
@@ -27,6 +27,9 @@ export async function runCodexHookCli(): Promise<number> {
 }
 
 if (import.meta.main) {
+  process.stdout.on("error", () => {
+    // A closed pipe must not make a hook fail closed.
+  });
   try {
     process.exitCode = await runCodexHookCli();
   } catch {

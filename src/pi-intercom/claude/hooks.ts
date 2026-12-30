@@ -41,10 +41,10 @@ function optionalString(
 
 function errorDetailText(record: Readonly<Record<string, unknown>>): string | undefined {
   const details = record.error_details;
-  if (typeof details === "string" && details !== "") {
+  if (typeof details === "string" && details.trim() !== "") {
     return details;
   }
-  if (isRecord(details) && typeof details.message === "string" && details.message !== "") {
+  if (isRecord(details) && typeof details.message === "string" && details.message.trim() !== "") {
     return details.message;
   }
   return optionalString(record, "error");
@@ -137,7 +137,7 @@ export function applyClaudeHookEvent(
     case "Stop":
       return handleStopEvent(peer, input, callbacks);
     case "StopFailure":
-      peer.recordTurnError(input.lastAssistantMessage ?? input.error);
+      peer.recordTurnError(normalizeLine(input.lastAssistantMessage) ?? normalizeLine(input.error));
       peer.setStatus("idle");
       return { response: {} };
     case "Interrupt":

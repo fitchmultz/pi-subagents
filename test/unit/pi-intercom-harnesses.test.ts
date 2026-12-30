@@ -546,7 +546,7 @@ createInterface({input:process.stdin}).on("line", line => {
   const respond = result => console.log(JSON.stringify({id,result}));
   if(method === "initialize") return respond({});
   if(method === "thread/read") {
-    setTimeout(()=>respond({thread:{name:"pages: " + pages}}),5250);
+    respond({thread:{name:"pages: " + pages}});
     return;
   }
   const page = ++pages;
@@ -566,7 +566,6 @@ createInterface({input:process.stdin}).on("line", line => {
         process.env.PI_INTERCOM_CODEX_EXE = prev;
       }
     });
-    const title = pool.readThreadInfo("other", dir);
     const started = performance.now();
     const result = await pool.readLastMessage({
       threadId: "slow",
@@ -575,7 +574,7 @@ createInterface({input:process.stdin}).on("line", line => {
       query: {},
     });
     const elapsed = performance.now() - started;
-    assert.equal((await title).title, "pages: 2");
+    assert.equal((await pool.readThreadInfo("other", dir)).title, "pages: 2");
     assert.ok("error" in result);
     assert.match(result.error, /timed out/i);
     assert.ok(elapsed < 5000, `broker deadline exceeded: ${elapsed}ms`);

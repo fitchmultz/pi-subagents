@@ -109,6 +109,7 @@ export class ExternalPeer {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private pendingInbound = 0;
+  private inboundDelivery = Promise.resolve();
   private activeOperations = 0;
   private closed = false;
   private closePromise: Promise<void> | null = null;
@@ -283,14 +284,11 @@ export class ExternalPeer {
 
   private gitPresence() {
     const git = this.gitContext?.cwd === this.cwd ? this.gitContext : undefined;
-    if (git === undefined) {
-      return {};
-    }
     return {
-      cwd: git.cwd,
-      projectId: git.projectId,
-      gitRepo: git.gitRepo ?? null,
-      gitBranch: git.gitBranch ?? null,
+      cwd: this.cwd,
+      projectId: git?.projectId ?? null,
+      gitRepo: git?.gitRepo ?? null,
+      gitBranch: git?.gitBranch ?? null,
     };
   }
 
@@ -388,9 +386,7 @@ export class ExternalPeer {
       listTimeoutMs: this.config.listTimeoutMs,
     });
     next.on("message", (from: SessionInfo, message: Message) => {
-      void this.handleIncomingMessage(from, message).catch(() => {
-        // Inbound delivery handles its own fallback queue.
-      });
+      this.handleIncomingMessage(from, message);
     });
     next.on("last_request", (request: LastRequest) => this.handleLastRequest(next, request));
     next.on("wake", (peer: string) => {
@@ -550,38 +546,42 @@ export class ExternalPeer {
     }
   }
 
-  private async handleIncomingMessage(from: SessionInfo, message: Message): Promise<void> {
-    if (this.closed) {
-      return;
-    }
-    if (!this.inboundQueue.remember(message.id)) {
+  private handleIncomingMessage(from: SessionInfo, message: Message): void {
+    if (this.closed || !this.inboundQueue.remember(message.id)) {
       return;
     }
     this.pendingInbound += 1;
-    try {
-      this.markActivity();
-      const formatted = formatExternalInboundMessage(from, message);
-      const title = formatExternalInboundTitle(from);
-      let delivery: WakeDeliveryResult;
-      try {
-        delivery = await this.adapter.deliverWake(this.sessionId, title, formatted, {
-          isIdle: this.isIdle,
-          isAgentNotice: false,
-        });
-      } catch (error) {
+    this.inboundDelivery = this.inboundDelivery
+      .then(() => this.deliverIncomingMessage(from, message))
+      .catch(() => {
+        // Malformed messages cannot strand later deliveries or their pending count.
         this.inboundQueue.forget(message.id);
-        throw error;
-      }
+      })
+      .finally(() => {
+        this.pendingInbound -= 1;
+      });
+  }
+
+  private async deliverIncomingMessage(from: SessionInfo, message: Message): Promise<void> {
+    if (this.isClosed()) {
+      return;
+    }
+    this.markActivity();
+    const formatted = formatExternalInboundMessage(from, message);
+    const title = formatExternalInboundTitle(from);
+    try {
+      const delivery = await this.adapter.deliverWake(this.sessionId, title, formatted, {
+        isIdle: this.isIdle,
+        isAgentNotice: false,
+      });
       if (delivery.ok) {
         return;
       }
-      if (this.isClosed()) {
-        this.inboundQueue.forget(message.id);
-        return;
-      }
+    } catch {
+      // The hook queue is the fallback when the native wake transport rejects.
+    }
+    if (!this.isClosed()) {
       this.inboundQueue.enqueue(message.id, formatted);
-    } finally {
-      this.pendingInbound -= 1;
     }
   }
 
@@ -625,7 +625,11 @@ export class ExternalPeer {
         throw error;
       }
       if (delivery.ok) {
-        this.commitAgentNotice(key, callbacks);
+        if (!this.isClosed()) {
+          this.commitAgentNotice(key, callbacks);
+        } else {
+          callbacks.release();
+        }
         return;
       }
       if (this.isClosed()) {
@@ -758,6 +762,7 @@ export class ExternalPeer {
     const nextCwd = nonEmpty(update.cwd);
     if (nextCwd !== undefined && nextCwd !== this.cwd) {
       this.cwd = nextCwd;
+      this.gitContext = undefined;
       this.refreshGitContext();
       changed = true;
     }

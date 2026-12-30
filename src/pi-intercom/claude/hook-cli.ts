@@ -87,9 +87,7 @@ async function handleTitle(raw: string): Promise<number> {
   return 0;
 }
 
-export async function runClaudeHookCli(
-  argv: readonly string[] = process.argv.slice(2),
-): Promise<number> {
+async function runClaudeHookCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const raw = await readStdinText();
   const mode = argv[0];
   if (mode === "wait") {
@@ -102,6 +100,12 @@ export async function runClaudeHookCli(
 }
 
 if (import.meta.main) {
+  process.stdout.on("error", () => {
+    // A closed pipe must not make a hook fail closed.
+  });
+  process.stderr.on("error", () => {
+    // A closed wake-result pipe must not crash the hook.
+  });
   try {
     process.exitCode = await runClaudeHookCli();
   } catch {

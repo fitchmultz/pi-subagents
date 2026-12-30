@@ -53,6 +53,9 @@ export async function runAgyMcpServer(): Promise<void> {
 }
 
 if (import.meta.main) {
+  process.stderr.on("error", () => {
+    // The MCP client may close its diagnostic pipe first.
+  });
   try {
     await runAgyMcpServer();
   } catch (error: unknown) {

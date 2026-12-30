@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { agyControlSocketPath } from "../broker/paths.ts";
-import { readLineFromSocket } from "../harness/daemon-protocol.ts";
+import { readLineFromSocket, readStdinText } from "../harness/daemon-protocol.ts";
 import { isRecord } from "../validation.ts";
 import { isValidConversationId, readConversationIndex } from "./paths.ts";
 
@@ -8,14 +8,6 @@ const HOOK_TIMEOUT_MS = 2000;
 const SESSION_START_RETRY_MS = 100;
 const SESSION_START_MAX_WAIT_MS = 1500;
 const TITLE_TIMEOUT_MS = 300;
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
 
 async function sendControlRequest(
   socketPath: string,
@@ -135,7 +127,7 @@ async function handleTitleCommand(raw: string): Promise<void> {
 export async function runAgyHookCli(
   argv: readonly string[] = process.argv.slice(2),
 ): Promise<void> {
-  const raw = await readStdin();
+  const raw = await readStdinText();
   if (argv[0] === "title") {
     await handleTitleCommand(raw);
     return;
@@ -144,6 +136,9 @@ export async function runAgyHookCli(
 }
 
 if (import.meta.main) {
+  process.stdout.on("error", () => {
+    // agy can close its pipe before it reads a hook result.
+  });
   await runAgyHookCli().catch(() => {
     // Always fail open so agy hooks are never disrupted.
     process.stdout.write("{}\n");
