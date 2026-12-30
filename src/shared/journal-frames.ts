@@ -89,7 +89,7 @@ export class JournalFrames {
       return undefined;
     }
   }
-  private commit(end: number): boolean {
+  private commit(end: number): void {
     const start = this.start;
     const record = this.finishRecord(end);
     const state = this.state;
@@ -110,7 +110,6 @@ export class JournalFrames {
     if (record) {
       this.record(record);
     }
-    return record !== undefined;
   }
   write(bytes: Buffer): boolean {
     const offset = this.offset;
@@ -118,7 +117,9 @@ export class JournalFrames {
     let from = 0;
     for (let newline = bytes.indexOf(10); newline >= 0; newline = bytes.indexOf(10, from)) {
       this.part(bytes.subarray(from, newline));
-      if (this.commit(offset + newline + 1) && this.options.firstRecordOnly === true) {
+      const sawContent = this.state.kind !== "blank";
+      this.commit(offset + newline + 1);
+      if (this.options.firstRecordOnly === true && sawContent) {
         this.offset = this.start;
         return true;
       }
@@ -145,9 +146,12 @@ export function scanJournal(
   record: (record: JournalRecord) => void,
   options: JournalOptions = {},
 ): number {
+  const start = options.start ?? 0;
+  if (!Number.isSafeInteger(start) || start < 0) {
+    throw new RangeError("Journal start offset must be a non-negative safe integer.");
+  }
   const fd = typeof file === "number" ? file : fs.openSync(file, "r");
   try {
-    const start = options.start ?? 0;
     const end = Math.min(options.end ?? Infinity, fs.fstatSync(fd).size);
     if (end <= start) {
       return start;
@@ -186,6 +190,16 @@ function fullRecord(source: string): UnknownRecord {
   return value;
 }
 
+function parseOwner<T>(file: string, parse: () => T): T {
+  try {
+    return parse();
+  } catch (error) {
+    throw new SyntaxError(`Invalid JSON file ${file}: ${errorDescription(error)}`, {
+      cause: error,
+    });
+  }
+}
+
 /** Compact owner reads never hydrate transcript arrays or historical output strings. */
 export function readJsonProjection(file: string, select?: Projection): UnknownRecord {
   // ponytail: selected frozen schemas and acceptance values fit their consumer's
@@ -196,29 +210,31 @@ export function readJsonProjection(file: string, select?: Projection): UnknownRe
     const end = fs.fstatSync(fd).size;
     const bytes = Buffer.allocUnsafe(Math.min(64 * 1024, end));
     let projection: JsonProjection | undefined;
+    const parser = () => {
+      projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
+      return projection;
+    };
     for (let offset = 0; offset < end;) {
       const count = fs.readSync(fd, bytes, 0, Math.min(bytes.length, end - offset), offset);
       if (count === 0) {
         throw new Error("JSON file truncated while reading");
       }
-      if (select === undefined && offset === 0 && count === end) {
-        // A complete single-frame record needs neither projection nor streaming.
-        return fullRecord(decoder.decode(bytes.subarray(0, count)));
+      const chunk = bytes.subarray(0, count);
+      if (select === undefined && count === end) {
+        // A complete single-frame record needs no streaming.
+        return parseOwner(file, () => fullRecord(decoder.decode(chunk)));
       }
-      projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
-      projection.write(decoder.decode(bytes.subarray(0, count), { stream: true }));
+      parseOwner(file, () => parser().write(decoder.decode(chunk, { stream: true })));
       offset += count;
     }
-    projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
-    projection.write(decoder.decode());
-    const value = projection.finish();
-    if (!isRecord(value)) {
-      throw new SyntaxError("Owner records must be objects");
-    }
-    return value;
-  } catch (error) {
-    throw new SyntaxError(`Invalid JSON file ${file}: ${errorDescription(error)}`, {
-      cause: error,
+    return parseOwner(file, () => {
+      const stream = parser();
+      stream.write(decoder.decode());
+      const value = stream.finish();
+      if (!isRecord(value)) {
+        throw new SyntaxError("Owner records must be objects");
+      }
+      return value;
     });
   } finally {
     fs.closeSync(fd);

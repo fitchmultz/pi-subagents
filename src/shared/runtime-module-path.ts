@@ -66,6 +66,38 @@ const runningCheckout = checkout(fileURLToPath(import.meta.url));
 const runningSelector =
   runningCheckout === undefined ? undefined : managedSelector(runningCheckout);
 
+function realpathOrSelf(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+function isRunningCheckout(dir: string): boolean {
+  return (
+    runningCheckout !== undefined &&
+    (dir === runningCheckout ||
+      (path.basename(dir) === path.basename(runningCheckout) &&
+        realpathOrSelf(path.dirname(dir)) === realpathOrSelf(path.dirname(runningCheckout))))
+  );
+}
+
+function possibleSymlink(entry: fs.Dirent): boolean {
+  // Some directory readers cannot determine the type. readlink verifies it.
+  return (
+    entry.isSymbolicLink() ||
+    !(
+      entry.isFile() ||
+      entry.isDirectory() ||
+      entry.isBlockDevice() ||
+      entry.isCharacterDevice() ||
+      entry.isFIFO() ||
+      entry.isSocket()
+    )
+  );
+}
+
 /** Only our own executables have a known package identity after Pi retires the
  * old sidecar. Never guess the owner of an arbitrary saved resource. */
 function selectedRuntime(parent: string): string | undefined {
@@ -77,7 +109,7 @@ function selectedRuntime(parent: string): string | undefined {
     return undefined;
   }
   for (const sibling of siblings) {
-    if (!sibling.isSymbolicLink()) {
+    if (!possibleSymlink(sibling)) {
       continue;
     }
     const live = path.join(parent, sibling.name);
@@ -112,7 +144,7 @@ function localManagedGitPath(filePath: string, runtime: boolean): string {
   if (dir === undefined) {
     return filePath;
   }
-  const owner = (dir === runningCheckout ? runningSelector : undefined) ?? managedSelector(dir);
+  const owner = (isRunningCheckout(dir) ? runningSelector : undefined) ?? managedSelector(dir);
   if (owner !== undefined) {
     // pi remove leaves a pinned checkout usable. Never switch it to another install.
     return selectedCheckout(owner) === undefined

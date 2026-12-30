@@ -73,6 +73,10 @@ nodeTest("bounded live previews never run accessors, proxy traps or custom seria
   };
   const traps = {
     get: run,
+    has: () => {
+      run();
+      return false;
+    },
     ownKeys: () => [run()],
     getPrototypeOf: () => {
       run();
@@ -83,6 +87,7 @@ nodeTest("bounded live previews never run accessors, proxy traps or custom seria
     Object.defineProperty({}, "lazy", { enumerable: true, get: run }),
     Object.defineProperty([1], "0", { enumerable: true, get: run }),
     new Proxy({}, traps),
+    Object.setPrototypeOf({ own: true }, new Proxy({}, traps)),
     { nested: [new Proxy([], traps)] },
     Object.defineProperty({}, "toJSON", { get: run }),
   ];
@@ -92,6 +97,17 @@ nodeTest("bounded live previews never run accessors, proxy traps or custom seria
   const date = Object.assign(new Date(0), { getTime: run, toISOString: run });
   assert.deepEqual(boundedJson(date, budget), { json: '"1970-01-01T00:00:00.000Z"' });
   assert.equal(calls, 0);
+});
+
+nodeTest("bounded previews unbox primitive wrappers without calling their overrides", () => {
+  const wrapped: unknown[] = [Object("雪"), Object(-0), Object(Number.NaN), Object(true)];
+  assert.deepEqual(boundedJson(wrapped, budget), { json: JSON.stringify(wrapped) });
+  const get = () => assert.fail("should use the intrinsic value");
+  const number: unknown = Object.defineProperty(Object(7), "valueOf", { get });
+  assert.deepEqual(boundedJson(number, budget), { json: "7" });
+  const string: unknown = Object.defineProperty(Object("x"), "toJSON", { get });
+  assert.deepEqual(boundedJson(string, budget), { unavailable: "unsupported" });
+  assert.deepEqual(boundedJson(Object(1n), budget), { unavailable: "unsupported" });
 });
 
 nodeTest("bounded live previews skip omitted key bytes while still enforcing node budgets", () => {

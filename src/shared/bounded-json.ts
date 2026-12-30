@@ -21,12 +21,19 @@ class Limit extends Error {
  * values allocate their full representation. None of them is read.
  */
 function opaque(value: object): boolean {
-  return (
-    types.isProxy(value) ||
-    ArrayBuffer.isView(value) ||
-    types.isAnyArrayBuffer(value) ||
-    "toJSON" in value
-  );
+  if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) {
+    return true;
+  }
+  for (
+    let current: object | null = value;
+    current !== null;
+    current = Reflect.getPrototypeOf(current)
+  ) {
+    if (types.isProxy(current) || Object.hasOwn(current, "toJSON")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** An own data property's value, without invoking a getter. */
@@ -111,6 +118,9 @@ class Writer {
     if (opaque(value)) {
       throw new Limit("unsupported");
     }
+    if (this.boxed(value)) {
+      return;
+    }
     this.ancestors.add(value);
     if (Array.isArray(value)) {
       this.array(value, depth + 1);
@@ -118,6 +128,21 @@ class Writer {
       this.record(value, depth + 1);
     }
     this.ancestors.delete(value);
+  }
+  private boxed(value: object): boolean {
+    if (types.isStringObject(value)) {
+      this.string(String.prototype.valueOf.call(value));
+    } else if (types.isNumberObject(value)) {
+      const number = Number.prototype.valueOf.call(value);
+      this.add(Number.isFinite(number) ? String(number) : "null");
+    } else if (types.isBooleanObject(value)) {
+      this.add(String(Boolean.prototype.valueOf.call(value)));
+    } else if (types.isBigIntObject(value)) {
+      throw new Limit("unsupported");
+    } else {
+      return false;
+    }
+    return true;
   }
   private array(value: readonly unknown[], depth: number): void {
     this.add("[");

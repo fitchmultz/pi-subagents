@@ -85,16 +85,20 @@ for (const [action, owner, sibling] of [
     const old = install(root, owner, ".pi-git-Ab12Cd");
     fs.cpSync(join(repo, "dist"), join(old, "dist"), { recursive: true });
     fs.symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
+    const alias = join(root, "alias");
+    fs.symlinkSync(root, alias, "dir");
     const probe = `
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {pathToFileURL} from "node:url";
-import {join} from "node:path";
+import {basename, join} from "node:path";
 const [root, old, action, owner] = process.argv.slice(1);
 const spawn = await import(pathToFileURL(join(old, "dist/pi-intercom/broker/spawn.js")));
 const runtime = await import(pathToFileURL(join(old, "dist/shared/runtime-module-path.js")));
 const live = join(root, owner);
 const moduleUrl = pathToFileURL(join(old, "dist/agent/actor-spawn.js")).href;
+const aliasDir = join(root, "alias", basename(old));
+const aliasModule = pathToFileURL(join(aliasDir, "dist/agent/actor-spawn.js")).href;
 function expectInstall(dir) {
   assert.equal(spawn.getBrokerSpawnOptions().cwd, dir);
   assert.equal(runtime.resolveRuntimeModulePath(moduleUrl, "./runner"), join(dir, "dist/agent/runner.js"));
@@ -103,6 +107,8 @@ expectInstall(live);
 fs.unlinkSync(live);
 if (action === "remove") {
   expectInstall(old);
+  assert.equal(runtime.resolveRuntimeModulePath(aliasModule, "./runner"),
+    join(aliasDir, "dist/agent/runner.js"));
   // A valid sibling checkout under the wrong owner is not a replacement.
   fs.symlinkSync(".pi-git-Xx1234", live, "dir");
   expectInstall(old);
@@ -112,6 +118,7 @@ if (action === "remove") {
   fs.renameSync(old + ".state", join(root, next + ".state"));
   fs.symlinkSync(next, live, "dir");
   expectInstall(live);
+  assert.equal(runtime.resolveRuntimeModulePath(aliasModule, "./runner"), join(live, "dist/agent/runner.js"));
 }
 `;
     const result = spawnSync(
@@ -149,6 +156,27 @@ nodeTest("a legacy runtime without a sidecar follows only a unique matching inst
   fs.writeFileSync(join(`${old}.state`, "extra"), "");
   // A dirty checkout (even with unknown sidecar contents) is no longer a managed generation once stamp is removed.
   assert.equal(withRuntime({ ...usageLaunch("unused"), entry }).entry, join(live, "dist/index.js"));
+  const readdir = fs.readdirSync;
+  const unknownType = t.mock.method(fs, "readdirSync", () =>
+    readdir(root, { withFileTypes: true }).map((dirent) =>
+      Object.assign(dirent, {
+        isSymbolicLink: () => false,
+        isDirectory: () => false,
+        isFile: () => false,
+        isBlockDevice: () => false,
+        isCharacterDevice: () => false,
+        isFIFO: () => false,
+        isSocket: () => false,
+      }),
+    ),
+  );
+  syncBuiltinESMExports();
+  try {
+    assert.equal(stableManagedGitPath(entry, true), join(live, "dist", "index.js"));
+  } finally {
+    unknownType.mock.restore();
+    syncBuiltinESMExports();
+  }
   fs.rmSync(`${old}.state`, { recursive: true });
   const probe = `
 import assert from "node:assert/strict";

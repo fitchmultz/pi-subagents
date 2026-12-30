@@ -1,5 +1,7 @@
 import { isRecord, type UnknownRecord } from "./unknown.ts";
+import { isSurrogatePairAt } from "./utf16-page.ts";
 
+/** The path passed to projection, key-limit, and string-chunk callbacks is borrowed. */
 export type Projection = (
   path: readonly (string | number)[],
   root?: UnknownRecord,
@@ -11,7 +13,6 @@ export type StringChunk = (
   root?: UnknownRecord,
 ) => void;
 interface Container {
-  readonly path: readonly (string | number)[];
   readonly value?: Record<string, unknown> | unknown[] | undefined;
   readonly array: boolean;
   key: string;
@@ -84,15 +85,21 @@ function retained(keep: boolean | number): boolean {
   return keep === true || (typeof keep === "number" && keep > 0);
 }
 
+function endsWithHighSurrogate(text: string): boolean {
+  const last = text.charCodeAt(text.length - 1);
+  return last >= 0xd800 && last <= 0xdbff;
+}
+
 /** Validate all JSON text, assembling selected values only. Skipped strings are never decoded. */
 export class JsonProjection {
   private readonly stack: Container[] = [];
+  private readonly path: (string | number)[] = [];
   private state = VALUE;
   private carry = "";
-  private path: readonly (string | number)[] = [];
   private key = false;
   private textCap = 0;
   private text = "";
+  private clipped = false;
   private numberState = 0;
   private readonly select: Projection;
   private readonly stringChunk?: StringChunk | undefined;
@@ -113,16 +120,15 @@ export class JsonProjection {
   private start(): boolean | number {
     const parent = this.stack.at(-1);
     if (!parent) {
-      this.path = [];
       return this.selected();
     }
-    const step = parent.array ? parent.index++ : parent.key;
-    if (parent.value !== undefined) {
-      this.path = [...parent.path, step];
-      return this.selected();
+    if (this.tracksChildren(parent)) {
+      this.path.push(parent.array ? parent.index++ : parent.key);
     }
-    this.path = this.stringChunk ? [...parent.path, step] : parent.path;
-    return false;
+    return parent.value === undefined ? false : this.selected();
+  }
+  private tracksChildren(parent: Container): boolean {
+    return parent.value !== undefined || this.stringChunk !== undefined;
   }
   private put(value: unknown): void {
     const parent = this.stack.at(-1);
@@ -139,7 +145,11 @@ export class JsonProjection {
     }
   }
   private ended(): void {
-    this.state = this.stack.length === 0 ? DONE : AFTER;
+    const parent = this.stack.at(-1);
+    if (parent && this.tracksChildren(parent)) {
+      this.path.pop();
+    }
+    this.state = parent === undefined ? DONE : AFTER;
   }
   private close(index: number): number {
     this.stack.pop();
@@ -147,16 +157,32 @@ export class JsonProjection {
     return index + 1;
   }
   private scalar(state: number, key: boolean, keep: boolean | number): void {
-    const cap = keep === true ? Infinity : Number(keep);
+    const cap = keep === true || (state === NUMBER && retained(keep)) ? Infinity : Number(keep);
     this.state = state;
     this.key = key;
     this.textCap = Number.isNaN(cap) || cap <= 0 ? 0 : cap;
     this.text = "";
+    this.clipped = false;
     this.numberState = 0;
   }
   private append(text: string): void {
-    if (this.text.length < this.textCap) {
-      this.text += text.slice(0, this.textCap - this.text.length);
+    if (this.textCap === 0 || this.clipped) {
+      return;
+    }
+    const remaining = Math.trunc(this.textCap - this.text.length);
+    if (text.length <= remaining) {
+      this.text += text;
+      return;
+    }
+    this.clipped = true;
+    if (remaining > 0) {
+      const end = remaining - Number(isSurrogatePairAt(text, remaining - 1));
+      this.text += text.slice(0, end);
+    } else {
+      const next = text.charCodeAt(0);
+      if (next >= 0xdc00 && next <= 0xdfff && endsWithHighSurrogate(this.text)) {
+        this.text = this.text.slice(0, -1);
+      }
     }
   }
   private container(array: boolean): void {
@@ -165,7 +191,7 @@ export class JsonProjection {
       value = array ? [] : {};
       this.put(value);
     }
-    this.stack.push({ path: this.path, value, array, key: "", index: 0 });
+    this.stack.push({ value, array, key: "", index: 0 });
     this.state = array ? FIRST_VALUE : FIRST_KEY;
   }
   private literal(text: string, index: number, code: number): number {
@@ -210,7 +236,7 @@ export class JsonProjection {
     if (code !== 34 || !parent) {
       throw unexpected();
     }
-    this.scalar(STRING, true, parent.value === undefined ? 0 : this.keys(parent.path, this.root()));
+    this.scalar(STRING, true, parent.value === undefined ? 0 : this.keys(this.path, this.root()));
     return index + 1;
   }
   private after(index: number, code: number): number {
@@ -268,7 +294,12 @@ export class JsonProjection {
   }
   /** Observed values and unfinished selections need text; others are only validated. */
   private decoding(): boolean {
-    return (this.stringChunk !== undefined && !this.key) || this.text.length < this.textCap;
+    return (
+      (this.stringChunk !== undefined && !this.key) ||
+      (this.textCap !== 0 &&
+        !this.clipped &&
+        (this.text.length < this.textCap || endsWithHighSurrogate(this.text)))
+    );
   }
   private string(text: string, start: number): number {
     for (let index = start; ;) {

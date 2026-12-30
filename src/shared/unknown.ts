@@ -11,9 +11,9 @@ export function isUnknownArray(value: unknown): value is readonly unknown[] {
 
 export function recordAt(value: unknown, key: string | number): UnknownRecord | undefined {
   let child: unknown;
-  if (isRecord(value)) {
+  if (isRecord(value) && Object.hasOwn(value, key)) {
     child = value[key];
-  } else if (isUnknownArray(value) && typeof key === "number") {
+  } else if (isUnknownArray(value) && typeof key === "number" && Object.hasOwn(value, key)) {
     child = value[key];
   }
   return isRecord(child) ? child : undefined;
