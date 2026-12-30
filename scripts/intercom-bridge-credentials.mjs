@@ -8,6 +8,7 @@ import {
   renameSync,
   rmSync,
   rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { resolve, join } from "node:path";
@@ -99,8 +100,44 @@ function atomicConfig(/** @type {string} */ path, /** @type {unknown} */ config)
   try {
     writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     renameSync(temp, path);
-  } finally {
-    rmSync(temp, { force: true });
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true });
+    } catch (cleanupError) {
+      console.error(`Could not remove ${temp}: ${errorMessage(cleanupError)}`);
+    }
+    throw error;
+  }
+}
+
+function publishIssuedCredential(
+  /** @type {string} */ path,
+  /** @type {unknown} */ config,
+  /** @type {{ cert: string, key: string }} */ issued,
+) {
+  try {
+    atomicConfig(path, config);
+  } catch (error) {
+    for (const file of [issued.cert, issued.key]) {
+      try {
+        unlinkSync(file);
+      } catch (cleanupError) {
+        console.error(`Could not remove ${file}: ${errorMessage(cleanupError)}`);
+      }
+    }
+    throw error;
+  }
+}
+
+function releaseLock(/** @type {string} */ lock, /** @type {boolean} */ failed) {
+  try {
+    rmSync(join(lock, "owner"), { force: true });
+    rmdirSync(lock);
+  } catch (error) {
+    if (!failed) {
+      throw error;
+    }
+    console.error(`Could not release ${lock}: ${errorMessage(error)}`);
   }
 }
 
@@ -257,6 +294,9 @@ try {
 }
 
 /** @type {string | undefined} */ let lock;
+/** @type {string | undefined} */ let createdDir;
+let committed = false;
+let failed = false;
 try {
   process.umask(0o077);
   const [action, rawDir, suppliedName] = args.positionals;
@@ -270,6 +310,7 @@ try {
   if (action === "init") {
     // Never overwrite a CA.
     mkdirSync(dir, { mode: 0o700 });
+    createdDir = dir;
   }
   privatePath(dir, true);
   const lockPath = join(dir, ".credentials.lock");
@@ -336,7 +377,7 @@ try {
     });
     config.cert = server.cert;
     config.key = server.key;
-    atomicConfig(configPath, config);
+    publishIssuedCredential(configPath, config, server);
     console.log(
       JSON.stringify({
         renewed: "server",
@@ -359,7 +400,12 @@ try {
       name,
       cwd: resolve(firstValue([args.values.cwd, previous?.cwd]) ?? process.cwd()),
     });
-    atomicConfig(configPath, config);
+    if (action === "init") {
+      atomicConfig(configPath, config);
+      committed = true;
+    } else {
+      publishIssuedCredential(configPath, config, credential);
+    }
     console.log(
       JSON.stringify({
         name,
@@ -371,11 +417,19 @@ try {
     );
   }
 } catch (error) {
+  failed = true;
   console.error(errorMessage(error));
   process.exitCode = 1;
 } finally {
+  if (createdDir !== undefined && !committed) {
+    try {
+      rmSync(createdDir, { recursive: true, force: true });
+      lock = undefined;
+    } catch (error) {
+      console.error(`Could not remove ${createdDir}: ${errorMessage(error)}`);
+    }
+  }
   if (lock !== undefined) {
-    rmSync(join(lock, "owner"), { force: true });
-    rmdirSync(lock);
+    releaseLock(lock, failed);
   }
 }

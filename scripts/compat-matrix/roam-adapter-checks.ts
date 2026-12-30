@@ -207,10 +207,15 @@ export async function checkRoamAdapters(
   cell: 5 | 6,
 ): Promise<string> {
   const repoRoot = assertString(process.env.COMPAT_REPO_ROOT, "COMPAT_REPO_ROOT");
-  const bridge =
-    process.env.PI_ROAM_FITCH_BRIDGE_DIR ??
-    resolve(repoRoot, "../pi-roam-fitch/plugins/fitch-subagents-bridge");
+  const configuredBridge = process.env.PI_ROAM_FITCH_BRIDGE_DIR;
+  const explicitBridge = configuredBridge !== undefined && configuredBridge !== "";
+  const bridge = explicitBridge
+    ? configuredBridge
+    : resolve(repoRoot, "../pi-roam-fitch/plugins/fitch-subagents-bridge");
   const hasBridge = existsSync(bridge);
+  if (explicitBridge) {
+    assert.ok(hasBridge, `PI_ROAM_FITCH_BRIDGE_DIR does not exist: ${bridge}`);
+  }
   const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
   const dir = createShortTempDir("ps-ra-");
   try {

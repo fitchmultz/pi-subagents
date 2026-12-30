@@ -12,9 +12,11 @@ import { isolatedSmokeEnv } from "./smoke-env.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const smokeTestRoot = process.env.PI_REAL_SMOKE_TEST_ROOT;
+const DEFAULT_TEMP_PARENT =
+  process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
 const TEMP_PARENT =
-  process.env.PI_REAL_SMOKE_TEST_ROOT ??
-  (process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp");
+  smokeTestRoot !== undefined && smokeTestRoot !== "" ? smokeTestRoot : DEFAULT_TEMP_PARENT;
 
 function usage() {
   console.log(
@@ -171,6 +173,42 @@ function createProject(/** @type {string} */ root) {
   return projectRoot;
 }
 
+function cleanSmokeFiles(
+  /** @type {string} */ root,
+  /** @type {string} */ agentDir,
+  /** @type {string} */ runtimeDir,
+  /** @type {boolean} */ keepTemp,
+  /** @type {boolean} */ failed,
+) {
+  const paths = [
+    { path: runtimeDir, recursive: true },
+    { path: join(agentDir, "auth.json"), recursive: false },
+    { path: join(agentDir, "models.json"), recursive: false },
+    ...(keepTemp ? [] : [{ path: root, recursive: true }]),
+  ];
+  /** @type {{ path: string, error: unknown }[]} */
+  const errors = [];
+  for (const { path, recursive } of paths) {
+    try {
+      rmSync(path, { recursive, force: true });
+    } catch (error) {
+      errors.push({ path, error });
+    }
+  }
+  if (keepTemp) {
+    console.log(`[real-pi-smoke] kept temp root ${root}`);
+  }
+  const [first] = errors;
+  if (!failed && first !== undefined) {
+    throw first.error instanceof Error ? first.error : new Error(String(first.error));
+  }
+  for (const { path, error } of errors) {
+    console.error(
+      `[real-pi-smoke] could not remove ${path}: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
+    );
+  }
+}
+
 async function main() {
   let options;
   try {
@@ -194,8 +232,10 @@ async function main() {
     path: process.env.PATH ?? "",
   });
   const cancellation = new AbortController();
-  const cancel = (/** @type {NodeJS.Signals} */ signal) =>
+  const cancel = (/** @type {NodeJS.Signals} */ signal) => {
+    process.exitCode = 1;
     cancellation.abort(new Error(`Cancelled by ${signal}`));
+  };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, cancel);
   }
@@ -208,6 +248,7 @@ async function main() {
   };
   const runOptions = { ...smokeOptions, processes: new SmokeProcesses(smokeOptions) };
 
+  let failed = false;
   try {
     await runPi("pi install pi-subagents", ["install", repoRoot, "--approve"], runOptions);
     const list = await runPi("pi list", ["list", "--approve"], runOptions);
@@ -225,6 +266,7 @@ async function main() {
       await runLiveSmoke(options, runOptions, agentDir);
     }
 
+    cancellation.signal.throwIfAborted();
     console.log(
       `[real-pi-smoke] installed the single pi-subagents package, loaded bundled intercom, and verified pi list in ${agentDir}`,
     );
@@ -233,18 +275,13 @@ async function main() {
         "[real-pi-smoke] live model subagent prompts skipped; pass --llm to exercise launch receipts and completion notifications.",
       );
     }
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     try {
       await runOptions.processes.stop();
-      rmSync(env.PI_INTERCOM_RUNTIME_DIR, { recursive: true, force: true });
-      for (const name of ["auth.json", "models.json"]) {
-        rmSync(join(agentDir, name), { force: true });
-      }
-      if (options.keepTemp) {
-        console.log(`[real-pi-smoke] kept temp root ${root}`);
-      } else {
-        rmSync(root, { recursive: true, force: true });
-      }
+      cleanSmokeFiles(root, agentDir, env.PI_INTERCOM_RUNTIME_DIR, options.keepTemp, failed);
     } finally {
       for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
         process.off(signal, cancel);

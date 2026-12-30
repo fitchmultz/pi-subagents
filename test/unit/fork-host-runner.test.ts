@@ -190,6 +190,10 @@ for (const key of [
   "PI_MANAGED_WORKER",
   "PI_ROAM_TOKEN",
   "PI_ROAM_HOST",
+  "CODEX_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_CUSTOM_HOME",
 ]) {
   assert.equal(process.env[key], undefined, key + " must be stripped");
 }
@@ -215,6 +219,10 @@ assert.equal(process.env.PI_MANAGED_INSTALL_ROOT, "/opt/fitch-pi");
       PI_ROAM_TOKEN: "secret",
       PI_ROAM_HOST: "roam.local",
       PI_MANAGED_INSTALL_ROOT: "/opt/fitch-pi",
+      CODEX_HOME: "/ambient/codex",
+      XDG_CONFIG_HOME: "/ambient/config",
+      XDG_CACHE_HOME: "/ambient/cache",
+      XDG_CUSTOM_HOME: "/ambient/custom",
     },
   });
   assert.equal(officialClean.status, 0, officialClean.stdout + officialClean.stderr);
@@ -236,3 +244,27 @@ nodeIt("rejects explicit unit globs that match no files", () => {
     /No unit test files matched: test\/unit\/does-not-exist-\*\.test\.ts/,
   );
 });
+
+nodeIt(
+  "fork discovery distinguishes a missing pi from an executable permission error",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "ps-fork-probe-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
+    const probe = () =>
+      spawnSync(process.execPath, [runner, "unit", "--fork"], {
+        cwd: directory,
+        env: { PATH: directory },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+    const missing = probe();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /No Fitch Pi package found/);
+    writeFileSync(join(directory, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+    const denied = probe();
+    assert.equal(denied.status, 1);
+    assert.match(denied.stderr, /Could not probe pi --build-info: spawnSync pi EACCES/);
+  },
+);

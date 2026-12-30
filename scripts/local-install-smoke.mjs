@@ -2,9 +2,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
 import process from "node:process";
 import { hostCli } from "./compat-host.mjs";
+import { installProcessCancellation, runDetached } from "./process-cancellation.mjs";
 import { isolatedSmokeEnv } from "./smoke-env.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
@@ -14,23 +14,28 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.exit(0);
 }
 
-function runPi(/** @type {string[]} */ args, /** @type {NodeJS.ProcessEnv} */ env) {
-  const result = spawnSync(process.execPath, [hostCli, ...args], {
+async function runPi(
+  /** @type {string[]} */ args,
+  /** @type {NodeJS.ProcessEnv} */ env,
+  /** @type {AbortSignal} */ signal,
+) {
+  const result = await runDetached(process.execPath, [hostCli, ...args], {
     cwd: process.cwd(),
     env,
-    encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
+    signal,
+    timeout: 120_000,
   });
   return {
-    ok: !result.error && result.status === 0,
-    output: result.error ? result.error.message : `${result.stdout}${result.stderr}`,
-    status: result.status,
+    ok: result.status === 0,
+    output: `${result.stdout}${result.stderr}`,
+    status: result.status ?? result.signal,
   };
 }
 
 function requireSuccess(
   /** @type {string} */ label,
-  /** @type {{ ok: boolean, output: string, status: number | null }} */ result,
+  /** @type {{ ok: boolean, output: string, status: number | string | null }} */ result,
 ) {
   if (result.ok) {
     return;
@@ -40,6 +45,7 @@ function requireSuccess(
 
 const repoRoot = resolve(process.cwd());
 const home = mkdtempSync(join(tmpdir(), "pi-subagents-install-smoke-"));
+const cancellation = installProcessCancellation();
 
 try {
   const env = isolatedSmokeEnv({
@@ -48,9 +54,12 @@ try {
     runtimeDir: join(home, "ic"),
     path: process.env.PATH ?? "",
   });
-  requireSuccess("pi install pi-subagents", runPi(["install", repoRoot, "--approve"], env));
+  requireSuccess(
+    "pi install pi-subagents",
+    await runPi(["install", repoRoot, "--approve"], env, cancellation.signal),
+  );
 
-  const list = runPi(["list", "--approve"], env);
+  const list = await runPi(["list", "--approve"], env, cancellation.signal);
   requireSuccess("pi list", list);
   if (!list.output.includes(repoRoot)) {
     throw new Error(`pi list did not include installed local path ${repoRoot}:\n${list.output}`);
@@ -65,5 +74,9 @@ try {
   );
   process.exitCode = 1;
 } finally {
-  rmSync(home, { recursive: true, force: true });
+  try {
+    rmSync(home, { recursive: true, force: true });
+  } finally {
+    cancellation.finish();
+  }
 }

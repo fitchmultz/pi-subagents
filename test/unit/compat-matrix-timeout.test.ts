@@ -7,12 +7,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -131,9 +132,11 @@ nodeTest(
     writeFileSync(join(root, "package.json"), '{"type":"module","version":"0.0.0"}');
     const cellSource = `
       import { writeFileSync, writeSync } from "node:fs";
+      import { join } from "node:path";
       const cell = Number(process.env.COMPAT_CELL);
       const file = process.env.COMPAT_REPORT_FILE;
       if (cell === 3) {
+        writeFileSync(join(process.env.TMPDIR, "owned-state"), "interrupted fixture");
         writeFileSync(file, "{");
         writeSync(1, "cell stdout diagnostic\\n");
         writeSync(2, "cell stderr diagnostic\\n");
@@ -148,7 +151,12 @@ nodeTest(
     const result = spawnSync(
       process.execPath,
       [entry, "--cells", "1,3,5", "--hosts-dir", root, "--json"],
-      { cwd: root, encoding: "utf8", timeout: 10_000 },
+      {
+        cwd: root,
+        env: { ...process.env, TMPDIR: root, COMPAT_REPORT_FILE: join(root, "outer-report.json") },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
     );
     assert.ifError(result.error);
     assert.equal(result.status, 1, result.stderr);
@@ -166,6 +174,10 @@ nodeTest(
     assert.match(diagnostic, /cell stdout diagnostic/);
     assert.match(diagnostic, /cell stderr diagnostic/);
     assert.match(diagnostic, /Could not read cell report .*: .*JSON/);
+    const retained = /kept interrupted cell 3 directory (.+)/.exec(result.stderr)?.[1];
+    assert.ok(retained !== undefined, result.stderr);
+    assert.equal(readFileSync(join(retained, "owned-state"), "utf8"), "interrupted fixture");
+    assert.deepEqual(readdirSync(dirname(retained)), ["3"]);
   },
 );
 
@@ -237,6 +249,71 @@ nodeTest(
 );
 
 nodeTest(
+  "smoke cleanup discovers a detached child when pgrep is unavailable",
+  { skip: process.platform === "win32", timeout: 15_000 },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "ps-smoke-ps-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    if (process.platform !== "darwin") {
+      const ps = process.env.PATH?.split(delimiter)
+        .map((dir) => join(dir, "ps"))
+        .find((path) => existsSync(path));
+      assert.ok(ps !== undefined, "fixture needs the system ps");
+      symlinkSync(resolve(ps), join(bin, "ps"));
+    }
+    const marker = join(root, "detached.pid");
+    const child = `
+import { renameSync, writeFileSync } from "node:fs";
+writeFileSync("pending", String(process.pid));
+renameSync("pending", "detached.pid");
+setInterval(() => {}, 1000);`;
+    const leader = `
+import { spawn } from "node:child_process";
+spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(child)}], {
+  detached: true, stdio: "ignore",
+});
+setInterval(() => {}, 1000);`;
+    const processes = new SmokeProcesses({
+      cwd: root,
+      env: {
+        PATH: bin,
+        PI_CODING_AGENT_DIR: join(root, "agent"),
+        PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
+      },
+      signal: t.signal,
+      timeoutMs: 12_000,
+      root,
+    });
+    const run = processes
+      .run("fixture launcher", process.execPath, ["--input-type=module", "-e", leader])
+      .catch(() => {
+        // The owned launcher is stopped during cleanup.
+      });
+    let pid: number | undefined;
+    let stopping = false;
+    try {
+      await waitForFile(marker, AbortSignal.timeout(3000));
+      pid = Number(readFileSync(marker, "utf8"));
+      assert.ok(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid);
+      stopping = true;
+      await processes.stop();
+      assert.equal(await waitForDead(pid), true, "detached child must be discovered through ps");
+    } finally {
+      try {
+        if (!stopping) {
+          await processes.stop();
+        }
+      } finally {
+        forceKillTree(undefined, pid);
+        await run;
+      }
+    }
+  },
+);
+
+nodeTest(
   "coding-agent cleanup restores the environment but retains files when process ownership is unresolved",
   async (t) => {
     const root = mkdtempSync(join(tmpdir(), "ps-cell-retain-"));
@@ -273,6 +350,7 @@ nodeTest(
 
     await assert.rejects(
       openBaseSession({
+        signal: t.signal,
         packageRoot: repository,
         hostRoot: join(repository, "node_modules/@earendil-works/pi-coding-agent"),
         inMemory: false,
@@ -378,6 +456,46 @@ setInterval(() => {}, 1000);`,
       forceKillTree(leaderPid, grandchildPid);
       await pending.catch(() => undefined);
       t.mock.timers.reset();
+    }
+  },
+);
+
+nodeTest(
+  "runNodeChild gives a cancelled cell its configured cleanup grace",
+  { skip: process.platform === "win32", timeout: 10_000 },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "ps-cell-grace-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = join(dir, "cell.mjs");
+    writeFileSync(
+      script,
+      `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {
+  writeFileSync("stopping", "");
+  setTimeout(() => {
+    writeFileSync("cleaned", "");
+    process.exit(0);
+  }, 3300);
+});
+writeFileSync("ready", "");
+setInterval(() => {}, 1000);`,
+    );
+    const cancellation = new AbortController();
+    const pending = runNodeChild([script], {
+      cwd: dir,
+      env: process.env,
+      signal: cancellation.signal,
+      killGraceMs: 5000,
+      timeoutMs: 4000,
+    });
+    try {
+      await waitForFile(join(dir, "ready"), AbortSignal.timeout(3000));
+    } finally {
+      cancellation.abort();
+      const result = await pending;
+      assert.equal(result.status, 0);
+      assert.equal(existsSync(join(dir, "stopping")), true);
+      assert.equal(existsSync(join(dir, "cleaned")), true);
     }
   },
 );

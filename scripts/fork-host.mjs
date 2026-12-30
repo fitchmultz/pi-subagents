@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isRecord } from "../src/shared/unknown.ts";
+import { hasErrorCode, isRecord } from "../src/shared/unknown.ts";
 
 /** Known short temp parent, or the supervisor-owned cell temp root inherited by matrix cells. */
 export function tempRootParent() {
@@ -45,6 +45,7 @@ function probeBuildInfo(
   /** @type {string} */ command,
   /** @type {string[]} */ args,
   /** @type {NodeJS.ProcessEnv} */ baseEnv,
+  { allowMissing = false } = {},
 ) {
   const probeRoot = mkdtempSync(join(tempRootParent(), "pi-fork-probe-"));
   try {
@@ -60,6 +61,11 @@ function probeBuildInfo(
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    if (result.error !== undefined && !(allowMissing && hasErrorCode(result.error, "ENOENT"))) {
+      throw new Error(`Could not probe ${command} ${args.join(" ")}: ${result.error.message}`, {
+        cause: result.error,
+      });
+    }
     return result.status === 0 ? parseBuildInfo(result.stdout) : null;
   } finally {
     rmSync(probeRoot, { recursive: true, force: true });
@@ -72,7 +78,14 @@ function installedFork() {
   const path = process.env.PATH?.split(delimiter)
     .filter((directory) => resolve(directory) !== localBin)
     .join(delimiter);
-  return probeBuildInfo("pi", ["--build-info"], { ...sanitizedEnv(), PATH: path });
+  return probeBuildInfo(
+    "pi",
+    ["--build-info"],
+    { ...sanitizedEnv(), PATH: path },
+    {
+      allowMissing: true,
+    },
+  );
 }
 
 function builtFork(/** @type {string} */ dir) {

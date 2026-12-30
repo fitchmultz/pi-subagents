@@ -10,7 +10,6 @@
  * Invariants/Assumptions: deleting `dist/` is safe generated output.
  */
 
-import { execFile as execFileCallback } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -18,11 +17,12 @@ import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
-import { compilerInvocation } from "./typescript.mjs";
+import {
+  compilerInvocation,
+  execFileUntilClose,
+  installProcessCancellation,
+} from "./typescript.mjs";
 
-/** @type {(file: string, args: readonly string[], options: import("node:child_process").ExecFileOptions) => Promise<{ stdout: string, stderr: string }>} */
-const execFile = promisify(execFileCallback);
 const RM_OPTIONS = { force: true, maxRetries: 5, recursive: true, retryDelay: 100 };
 
 function isErrno(/** @type {unknown} */ error, /** @type {string} */ code) {
@@ -105,11 +105,13 @@ async function compileProject(
   /** @type {string} */ stagingDir,
   /** @type {{ command: string, args: string[] }} */ compiler,
   /** @type {string} */ project,
+  /** @type {AbortSignal} */ signal,
 ) {
-  const { stderr, stdout } = await execFile(
+  signal.throwIfAborted();
+  const { stderr, stdout } = await execFileUntilClose(
     compiler.command,
     [...compiler.args, "-p", project, "--outDir", stagingDir],
-    { cwd, maxBuffer: 10 * 1024 * 1024 },
+    { cwd, maxBuffer: 10 * 1024 * 1024, encoding: "utf8", signal },
   );
   if (stdout !== "") {
     process.stdout.write(stdout);
@@ -123,10 +125,11 @@ async function compileToStaging(
   /** @type {string} */ cwd,
   /** @type {string} */ stagingDir,
   /** @type {{ command: string, args: string[] }} */ compiler,
+  /** @type {AbortSignal} */ signal,
 ) {
   try {
-    await compileProject(cwd, stagingDir, compiler, "tsconfig.build.json");
-    await compileProject(cwd, stagingDir, compiler, "tsconfig.client.json");
+    await compileProject(cwd, stagingDir, compiler, "tsconfig.build.json", signal);
+    await compileProject(cwd, stagingDir, compiler, "tsconfig.client.json", signal);
     await stampBuild(cwd, stagingDir);
   } catch (error) {
     if (typeof error === "object" && error !== null) {
@@ -137,7 +140,6 @@ async function compileToStaging(
         process.stderr.write(error.stderr);
       }
     }
-    await discardStaging(stagingDir);
     throw error;
   }
 }
@@ -168,6 +170,7 @@ async function tryPublish(
   /** @type {string} */ stagingDir,
   /** @type {string} */ distDir,
   /** @type {number} */ retry,
+  /** @type {AbortSignal} */ signal,
 ) {
   try {
     await rename(stagingDir, distDir);
@@ -183,12 +186,16 @@ async function tryPublish(
     if (!existsSync(stagingDir) || retry >= RENAME_RETRY_LIMIT) {
       throw error;
     }
-    await delay(RENAME_RETRY_MS);
+    await delay(RENAME_RETRY_MS, undefined, { signal });
     return false;
   }
 }
 
-async function publishStaging(/** @type {string} */ stagingDir, /** @type {string} */ distDir) {
+async function publishStaging(
+  /** @type {string} */ stagingDir,
+  /** @type {string} */ distDir,
+  /** @type {AbortSignal} */ signal,
+) {
   const previousDir = `${stagingDir}.previous`;
   try {
     // Retire dist exactly once, outside the retry loop, so retries never retire a concurrent winner.
@@ -199,29 +206,29 @@ async function publishStaging(/** @type {string} */ stagingDir, /** @type {strin
     });
     for (let retry = 0; ; retry++) {
       // Each retry must observe publication before another rename can race it.
-      if (await tryPublish(stagingDir, distDir, retry)) {
+      signal.throwIfAborted();
+      if (await tryPublish(stagingDir, distDir, retry, signal)) {
         break;
       }
     }
     await discardStaging(previousDir);
   } catch (error) {
     // ENOENT: nothing was retired. Otherwise a concurrent winner may already own dist.
-    await rename(previousDir, distDir).catch((/** @type {unknown} */ restoreError) => {
-      if (isErrno(restoreError, "ENOENT")) {
-        return;
-      }
-      const message =
-        restoreError instanceof Error ? restoreError.message : JSON.stringify(restoreError);
-      console.warn(`could not restore ${previousDir} to dist: ${message}`);
-    });
+    if (!(await hasPublishedDist(distDir))) {
+      await rename(previousDir, distDir).catch((/** @type {unknown} */ restoreError) => {
+        if (isErrno(restoreError, "ENOENT")) {
+          return;
+        }
+        const message =
+          restoreError instanceof Error ? restoreError.message : JSON.stringify(restoreError);
+        console.warn(`could not restore ${previousDir} to dist: ${message}`);
+      });
+    }
     throw error;
-  } finally {
-    // Safe after success too: rename moved stagingDir, so force makes this a no-op.
-    await discardStaging(stagingDir);
   }
 }
 
-async function main() {
+async function main(/** @type {AbortSignal} */ signal) {
   const cwd = process.cwd();
   const compiler = compilerInvocation(process.argv[2]);
   const previous = await reapStrandedBuilds(cwd);
@@ -230,13 +237,16 @@ async function main() {
   await rm(stagingDir, RM_OPTIONS);
   await rm(`${stagingDir}.previous`, RM_OPTIONS);
   try {
-    await compileToStaging(cwd, stagingDir, compiler);
-    await publishStaging(stagingDir, join(cwd, "dist"));
+    await compileToStaging(cwd, stagingDir, compiler, signal);
+    signal.throwIfAborted();
+    await publishStaging(stagingDir, join(cwd, "dist"), signal);
   } catch (error) {
     for (const retained of previous.filter(existsSync)) {
       console.warn(`Previous build retained for recovery: ${retained}`);
     }
     throw error;
+  } finally {
+    await discardStaging(stagingDir);
   }
   // A complete published winner now replaces these older rollback candidates.
   for (const retired of previous) {
@@ -244,7 +254,12 @@ async function main() {
   }
 }
 
-main().catch((/** @type {unknown} */ error) => {
+const cancellation = installProcessCancellation();
+try {
+  await main(cancellation.signal);
+} catch (error) {
   console.error(error instanceof Error ? error.message : JSON.stringify(error));
   process.exitCode = 1;
-});
+} finally {
+  cancellation.finish();
+}

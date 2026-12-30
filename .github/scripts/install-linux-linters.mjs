@@ -2,6 +2,38 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
 
+/** @param {string} url */
+async function download(url) {
+  for (let attempt = 1; ; attempt++) {
+    const signal = AbortSignal.timeout(30_000);
+    const response = await fetch(url, { signal }).catch((/** @type {unknown} */ error) => {
+      if (attempt === 3) {
+        throw error;
+      }
+      return null;
+    });
+    if (response === null) {
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {
+        // The HTTP status still determines whether this attempt is retryable.
+      });
+      if (attempt < 3 && (response.status === 429 || response.status >= 500)) {
+        continue;
+      }
+      throw new Error(`${url}: HTTP ${response.status}`);
+    }
+    try {
+      return await response.bytes();
+    } catch (error) {
+      if (attempt === 3) {
+        throw error;
+      }
+    }
+  }
+}
+
 // Both the static job and the Docker smoke use npm's project-local PATH.
 assert.equal(process.platform, "linux");
 assert.ok(process.arch === "x64" || process.arch === "arm64");
@@ -24,9 +56,7 @@ for (const { url, digest, member, strip } of [
     strip: 0,
   },
 ]) {
-  const response = await fetch(url);
-  assert.ok(response.ok, `${url}: HTTP ${response.status}`);
-  const input = await response.bytes();
+  const input = await download(url);
   if (hash("sha256", input) !== digest) {
     throw new Error(`Checksum mismatch: ${url}`);
   }

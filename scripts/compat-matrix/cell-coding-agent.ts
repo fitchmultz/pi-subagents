@@ -6,16 +6,18 @@ import { pathToFileURL } from "node:url";
 import * as ai from "@earendil-works/pi-ai";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
+import { installProcessCancellation, raceWithAbort } from "../process-cancellation.mjs";
 import { SmokeProcesses } from "../real-pi-processes.mjs";
 import {
   buildProviderExtensionSource,
   cleanupCodingAgentFixture,
-  execTool,
+  execTool as executeTool,
   EXPECTED_TOOLS,
   HOST_CAPABILITIES_EVENT,
   openBaseSession,
+  startFixtureBroker,
   verifyCodingAgentGraph,
-  waitForRunStatus,
+  waitForRunStatus as waitForStatus,
 } from "./coding-agent-fixture.ts";
 import {
   assertDeepSame,
@@ -28,11 +30,22 @@ import {
   createShortTempDir,
   getProp,
   isCallable,
-  pollUntil,
+  pollUntil as poll,
   runCheck,
-  runCommandSync,
+  runNodeChild,
   writeReportFile,
 } from "./common.ts";
+
+const cancellation = installProcessCancellation();
+const { signal } = cancellation;
+const execTool = (session: sdk.AgentSession, name: string, input: Record<string, unknown>) =>
+  executeTool(session, name, input, signal);
+const waitForRunStatus = (session: sdk.AgentSession, id: string, statuses: readonly string[]) =>
+  waitForStatus(session, id, statuses, signal);
+const pollUntil: typeof poll = (check, description, timeoutMs, intervalMs) =>
+  poll(check, description, timeoutMs, intervalMs, signal);
+const waitForIdle = (session: sdk.AgentSession) =>
+  raceWithAbort(signal, () => session.waitForIdle());
 
 async function runFileBackedLifecycle(
   checks: CellCheckResult[],
@@ -40,7 +53,13 @@ async function runFileBackedLifecycle(
   hostRoot: string,
   keepTemp: boolean,
 ): Promise<void> {
-  const fixture = await openBaseSession({ packageRoot, hostRoot, inMemory: false, keepTemp });
+  const fixture = await openBaseSession({
+    packageRoot,
+    hostRoot,
+    inMemory: false,
+    keepTemp,
+    signal,
+  });
   const controlDir = join(fixture.root, "control");
   try {
     let detachedId = "";
@@ -78,7 +97,7 @@ async function runFileBackedLifecycle(
         `parent custom_message(agent-completion) receipt for ${detachedId}`,
         15_000,
       );
-      await fixture.session.waitForIdle();
+      await waitForIdle(fixture.session);
       return `run ${detachedId} completed & parent receipt delivered`;
     });
 
@@ -104,21 +123,28 @@ async function runFileBackedLifecycle(
         () =>
           fixture.session.sessionManager
             .getEntries()
-            .some((entry) => JSON.stringify(entry).includes("readonly-probe")),
+            .some(
+              (entry) =>
+                entry.type === "custom_message" &&
+                entry.customType === "agent-completion" &&
+                JSON.stringify(entry).includes(id),
+            ),
         "parent completion receipt for readonly-probe",
         15_000,
       );
-      await fixture.session.waitForIdle();
+      await waitForIdle(fixture.session);
       return `disk file immutable; ${text}`;
     });
 
     await runCheck(checks, "file-backed: fork inherits parent conversation", async () => {
-      await fixture.session.waitForIdle();
-      await fixture.session.prompt("PARENT_SEED_FORK PARENT_FORK_SECRET_TOKEN", {
-        expandPromptTemplates: false,
-        streamingBehavior: "followUp",
-      });
-      await fixture.session.waitForIdle();
+      await waitForIdle(fixture.session);
+      await raceWithAbort(signal, () =>
+        fixture.session.prompt("PARENT_SEED_FORK PARENT_FORK_SECRET_TOKEN", {
+          expandPromptTemplates: false,
+          streamingBehavior: "followUp",
+        }),
+      );
+      await waitForIdle(fixture.session);
       const launched = await execTool(fixture.session, "delegate", {
         prompt: "[SCENARIO:FORK] check parent history",
         name: "fork-probe",
@@ -255,7 +281,13 @@ async function runInMemoryLifecycle(
   hostRoot: string,
   keepTemp: boolean,
 ): Promise<void> {
-  const fixture = await openBaseSession({ packageRoot, hostRoot, inMemory: true, keepTemp });
+  const fixture = await openBaseSession({
+    packageRoot,
+    hostRoot,
+    inMemory: true,
+    keepTemp,
+    signal,
+  });
   try {
     await runCheck(checks, "in-memory: delegate & completion", async () => {
       assertDeepSame([...fixture.session.getActiveToolNames()].sort(), EXPECTED_TOOLS);
@@ -297,6 +329,7 @@ async function runConnectedMacToolHostCheck(
     checks,
     "connected-mac tool-host handshake (zero broker/spawn/inference)",
     async () => {
+      signal.throwIfAborted();
       const prevEnv = {
         HOME: process.env.HOME,
         PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
@@ -397,12 +430,14 @@ async function runConnectedMacToolHostCheck(
         };
 
         const errors: unknown[] = [];
-        await session.bindExtensions({
-          mode: "print",
-          onError: (err) => {
-            errors.push(err);
-          },
-        });
+        await raceWithAbort(signal, () =>
+          created.session.bindExtensions({
+            mode: "print",
+            onError: (err) => {
+              errors.push(err);
+            },
+          }),
+        );
 
         const activeTools = session.getActiveToolNames();
         for (const forbidden of EXPECTED_TOOLS) {
@@ -440,6 +475,7 @@ async function runFitchSpecificChecks(
   keepTemp: boolean,
 ): Promise<void> {
   await runCheck(checks, "fitch: ctx.agentDir profile binding end-to-end", async () => {
+    signal.throwIfAborted();
     const prevEnv = {
       HOME: process.env.HOME,
       PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
@@ -448,8 +484,7 @@ async function runFitchSpecificChecks(
       PI_OFFLINE: process.env.PI_OFFLINE,
     };
     let runtimeDir: string | undefined;
-    let processes: SmokeProcesses | undefined;
-    let brokerRun: Promise<unknown> | undefined;
+    let broker: ReturnType<typeof startFixtureBroker> | undefined;
     let session: sdk.AgentSession | undefined;
     const root = createShortTempDir("ps-6cell-fitch-profile-");
     try {
@@ -488,27 +523,19 @@ async function runFitchSpecificChecks(
       process.env.PI_PACKAGE_DIR = hostRoot;
       process.env.PI_OFFLINE = "1";
 
-      processes = new SmokeProcesses({
+      const processes = new SmokeProcesses({
         cwd: root,
         env: process.env,
         root,
-        timeoutMs: 60_000,
+        timeoutMs: 300_000,
         signal: new AbortController().signal,
       });
-      let brokerErr: unknown;
-      brokerRun = processes
-        .run("fitch-profile-broker", process.execPath, [
-          join(packageRoot, "dist/pi-intercom/broker/broker.js"),
-        ])
-        .catch((err: unknown) => {
-          brokerErr = err;
-        });
+      const profileBroker = startFixtureBroker(processes, packageRoot, "fitch-profile-broker");
+      broker = profileBroker;
 
       await pollUntil(
         () => {
-          if (brokerErr !== undefined) {
-            throw new Error(`Fitch profile broker failed: ${errorMessage(brokerErr)}`);
-          }
+          profileBroker.assertRunning();
           return existsSync(join(icDir, "broker.pid"));
         },
         "fitch profile broker pid publication",
@@ -561,12 +588,14 @@ async function runFitchSpecificChecks(
       });
       session = created.session;
       const errors: unknown[] = [];
-      await session.bindExtensions({
-        mode: "print",
-        onError: (err) => {
-          errors.push(err);
-        },
-      });
+      await raceWithAbort(signal, () =>
+        created.session.bindExtensions({
+          mode: "print",
+          onError: (err) => {
+            errors.push(err);
+          },
+        }),
+      );
       assert.deepEqual(errors, [], `Fitch profile session errors: ${JSON.stringify(errors)}`);
       assert.equal(
         observedCtxAgentDir,
@@ -603,9 +632,9 @@ async function runFitchSpecificChecks(
       } finally {
         let stopped = false;
         try {
-          await processes?.stop();
+          await broker?.stop();
           stopped = true;
-          await brokerRun;
+          await broker?.checkExit();
         } finally {
           cleanupCodingAgentFixture(root, runtimeDir, prevEnv, keepTemp || !stopped);
         }
@@ -617,10 +646,11 @@ async function runFitchSpecificChecks(
     const unitFiles = [
       join(repoRoot, "test/unit/pi-coding-agent-dir.test.ts"),
       join(repoRoot, "test/unit/agent-host-sdk-loader.test.ts"),
-    ].filter((file) => existsSync(file));
-    assert.ok(unitFiles.length > 0, "Expected fork parity unit test files in repo");
-    const res = runCommandSync(
-      process.execPath,
+    ];
+    for (const file of unitFiles) {
+      assert.ok(existsSync(file), `Expected fork parity unit test: ${file}`);
+    }
+    const res = await runNodeChild(
       [
         join(repoRoot, "scripts/run-tests.mjs"),
         "unit",
@@ -629,8 +659,9 @@ async function runFitchSpecificChecks(
         hostRoot,
         ...unitFiles,
       ],
-      { cwd: repoRoot, env: process.env, timeoutMs: 120_000 },
+      { cwd: repoRoot, env: process.env, timeoutMs: 120_000, signal },
     );
+    signal.throwIfAborted();
     assert.equal(
       res.status,
       0,
@@ -673,6 +704,7 @@ async function main(): Promise<void> {
     if (cell === 2) {
       await runFitchSpecificChecks(checks, targetRoot, hostRoot, repoRoot, keepTemp);
     }
+    signal.throwIfAborted();
     const report: CellReport = {
       cell,
       label,
@@ -698,4 +730,8 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+try {
+  await main();
+} finally {
+  cancellation.finish();
+}

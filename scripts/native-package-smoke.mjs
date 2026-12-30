@@ -19,7 +19,8 @@ import { createRequire } from "node:module";
 import { hostCli, hostIndex, hostRoot } from "./compat-host.mjs";
 import { SmokeProcesses } from "./real-pi-processes.mjs";
 import { isolatedSmokeEnv } from "./smoke-env.mjs";
-import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
+import { errorMessage, hasErrorCode, isRecord, isUnknownArray } from "../src/shared/unknown.ts";
+import { raceWithAbort } from "./process-cancellation.mjs";
 import { isContextTarget } from "../src/pi-intercom/types.ts";
 
 /** @type {(file: string, args: readonly string[], options: import("node:child_process").ExecFileOptions) => Promise<{ stdout: string, stderr: string }>} */
@@ -146,7 +147,6 @@ const consumerScript = process.argv[4];
 /** @type {import("@earendil-works/pi-coding-agent").AgentSession | undefined} */ let session;
 /** @type {SmokeProcesses | undefined} */ let processes;
 /** @type {Promise<unknown> | undefined} */ let brokerRun;
-/** @type {ReturnType<typeof setTimeout> | undefined} */ let watchdog;
 let cliStopped = true;
 const cancellation = new AbortController();
 const cancel = (/** @type {NodeJS.Signals} */ signal) => {
@@ -421,13 +421,13 @@ export default function(pi) {
     session.subscribe((event) => {
       events.push(event);
     });
-    watchdog = setTimeout(() => {
+    const watchdog = setTimeout(() => {
+      cancellation.abort(new Error("Native package actor timed out after 30000ms"));
       // Interrupt a stuck turn, retaining abort failures in the smoke's error evidence.
       session?.abort().catch((/** @type {unknown} */ error) => {
         errors.push(error);
       });
     }, 30_000);
-    await session.prompt("Exercise the packed native delegate.", { expandPromptTemplates: false });
     const relevantEvents = () =>
       events.filter(
         (event) =>
@@ -435,24 +435,25 @@ export default function(pi) {
           event.type === "tool_execution_end",
       );
 
-    await session.waitForIdle();
-    assert.equal(
-      session.getLastAssistantText(),
-      "PACKED_LAUNCH_RECEIPT_SEEN",
-      JSON.stringify({ errors, messages: relevantEvents() }),
-    );
-    const completionDeadline = Date.now() + 30_000;
-    while (session.getLastAssistantText() !== "PACKED_PARENT_COMPLETE") {
-      cancellation.signal.throwIfAborted();
-      // Observe the native completion notification turn, not a fixed delay.
-      assert.ok(
-        Date.now() < completionDeadline,
-        `native completion notification resumes the parent: ${JSON.stringify(session.messages.slice(-3))}`,
+    const actor = session;
+    try {
+      await raceWithAbort(cancellation.signal, () =>
+        actor.prompt("Exercise the packed native delegate.", { expandPromptTemplates: false }),
       );
-      await delay(25);
+      await raceWithAbort(cancellation.signal, () => actor.waitForIdle());
+      assert.equal(
+        actor.getLastAssistantText(),
+        "PACKED_LAUNCH_RECEIPT_SEEN",
+        JSON.stringify({ errors, messages: relevantEvents() }),
+      );
+      while (actor.getLastAssistantText() !== "PACKED_PARENT_COMPLETE") {
+        // Observe the native completion notification turn, not a fixed delay.
+        await delay(25, undefined, { signal: cancellation.signal });
+      }
+      await raceWithAbort(cancellation.signal, () => actor.waitForIdle());
+    } finally {
+      clearTimeout(watchdog);
     }
-    await session.waitForIdle();
-    clearTimeout(watchdog);
     assert.equal(
       session.getLastAssistantText(),
       "PACKED_PARENT_COMPLETE",
@@ -495,6 +496,10 @@ export default function(pi) {
       const consumerHome = join(root, "consumer-home");
       mkdirSync(consumerHome);
       const brokerPid = Number(readFileSync(join(runtime, "broker.pid"), "utf8").split("\n")[0]);
+      assert.ok(
+        Number.isSafeInteger(brokerPid) && brokerPid > 1 && brokerPid !== process.pid,
+        `Invalid fixture broker PID: ${brokerPid}`,
+      );
       const consumerOptions = {
         cwd: consumerDir,
         env: {
@@ -512,6 +517,7 @@ export default function(pi) {
         maxBuffer: 1024 * 1024,
       };
       const turns = events.filter((event) => event.type === "turn_start").length;
+      let consumerFailed = false;
       try {
         const { stdout, stderr } = await execFile(
           process.execPath,
@@ -528,12 +534,15 @@ export default function(pi) {
         );
         process.stdout.write(stdout);
         process.stderr.write(stderr);
-        await session.waitForIdle();
+        await raceWithAbort(cancellation.signal, () => actor.waitForIdle());
         assert.equal(events.filter((event) => event.type === "turn_start").length, turns + 1);
         assert.equal(session.getLastAssistantText(), "PACKED_STEERED_INTERCOM_SEEN");
+      } catch (error) {
+        consumerFailed = true;
+        throw error;
       } finally {
         // The consumer's failure/timeout must never leave this fixture's broker stopped.
-        process.kill(brokerPid, "SIGCONT");
+        resumeBroker(brokerPid, consumerFailed);
       }
     }
   }
@@ -630,7 +639,6 @@ export default function(pi) {
       : "[native-package-smoke] one entry, eager tools, native actor, journal, completion and bundled CLI passed (local faux provider, zero paid/network model calls)",
   );
 } finally {
-  clearTimeout(watchdog);
   try {
     if (session) {
       await shutdownSession(session);
@@ -648,6 +656,21 @@ export default function(pi) {
       if (stopped && cliStopped) {
         rmSync(root, { recursive: true, force: true });
       }
+    }
+  }
+}
+
+function resumeBroker(/** @type {number} */ pid, /** @type {boolean} */ consumerFailed) {
+  try {
+    process.kill(pid, "SIGCONT");
+  } catch (error) {
+    if (!hasErrorCode(error, "ESRCH")) {
+      if (!consumerFailed) {
+        throw error;
+      }
+      console.error(
+        `[native-package-smoke] could not resume broker ${pid}: ${errorMessage(error)}`,
+      );
     }
   }
 }

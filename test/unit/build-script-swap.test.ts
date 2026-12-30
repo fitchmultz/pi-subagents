@@ -378,6 +378,48 @@ nodeTest(
 );
 
 nodeTest(
+  "build.mjs: SIGTERM in the publication gap restores dist before exiting",
+  { skip: process.platform === "win32" },
+  () =>
+    withFixture(async (dir) => {
+      assert.equal((await runBuild(dir, { TSC_STUB_MARKER: "last good" })).code, 0);
+      const original = readFileSync(join(dir, "dist/index.js"), "utf8");
+      const preload = join(dir, "interrupt-publication.mjs");
+      writeFileSync(
+        preload,
+        `import fs from "node:fs/promises";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
+const rename = fs.rename;
+fs.rename = async (from, to) => {
+  await rename(from, to);
+  if (basename(from) === "dist" && to.endsWith(".previous")) {
+    const observed = process.listenerCount("SIGTERM") > 0 ? once(process, "SIGTERM") : undefined;
+    const keepAlive = setInterval(() => {}, 1000);
+    try {
+      process.kill(process.pid, "SIGTERM");
+      await observed;
+    } finally {
+      clearInterval(keepAlive);
+    }
+  }
+};
+syncBuiltinESMExports();`,
+      );
+      const result = spawnSync(process.execPath, ["--import", preload, buildScript], {
+        cwd: dir,
+        env: { ...process.env, TSC_STUB_MARKER: "interrupted" },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.equal(result.signal, "SIGTERM", result.stderr);
+      assert.equal(readFileSync(join(dir, "dist/index.js"), "utf8"), original);
+      assert.deepEqual(stagingDirs(dir), []);
+    }),
+);
+
+nodeTest(
   "build.mjs: rethrows when the staged emit disappears before publication",
   { timeout: 10_000 },
   () =>

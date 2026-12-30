@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as ai from "@earendil-works/pi-ai";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
+import { raceWithAbort } from "../process-cancellation.mjs";
 import { SmokeProcesses } from "../real-pi-processes.mjs";
 import {
   assertRecord,
@@ -274,12 +275,58 @@ export function cleanupCodingAgentFixture(
   }
 }
 
+export function startFixtureBroker(
+  processes: SmokeProcesses,
+  packageRoot: string,
+  label: string,
+): {
+  assertRunning: () => void;
+  stop: () => Promise<void>;
+  checkExit: () => Promise<void>;
+} {
+  let stopping = false;
+  let brokerErr: Error | undefined;
+  const run = async () => {
+    try {
+      await processes.run(label, process.execPath, [
+        join(packageRoot, "dist/pi-intercom/broker/broker.js"),
+      ]);
+      if (!stopping) {
+        brokerErr = new Error(`${label} exited before fixture shutdown`);
+      }
+    } catch (error) {
+      if (!stopping) {
+        brokerErr = error instanceof Error ? error : new Error(errorMessage(error));
+      }
+    }
+  };
+  const exited = run();
+  const assertRunning = () => {
+    if (brokerErr !== undefined) {
+      throw brokerErr;
+    }
+  };
+  return {
+    assertRunning,
+    stop: (): Promise<void> => {
+      stopping = true;
+      return processes.stop();
+    },
+    async checkExit(): Promise<void> {
+      await exited;
+      assertRunning();
+    },
+  };
+}
+
 export async function openBaseSession(options: {
   readonly packageRoot: string;
   readonly hostRoot: string;
   readonly inMemory: boolean;
   readonly keepTemp: boolean;
+  readonly signal: AbortSignal;
 }): Promise<SessionFixture> {
+  options.signal.throwIfAborted();
   const hostIndex = join(options.hostRoot, "dist/index.js");
   const hostRequire = createRequire(hostIndex);
   const piAiUrl = import.meta.resolve("@earendil-works/pi-ai");
@@ -292,8 +339,7 @@ export async function openBaseSession(options: {
     PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
     PI_OFFLINE: process.env.PI_OFFLINE,
   };
-  let processes: SmokeProcesses | undefined;
-  let brokerRun: Promise<unknown> | undefined;
+  let broker: ReturnType<typeof startFixtureBroker> | undefined;
   let session: sdk.AgentSession | undefined;
   let runtimeDir: string | undefined;
   const root = createShortTempDir("ps-6cell-base-");
@@ -302,17 +348,20 @@ export async function openBaseSession(options: {
       if (session !== undefined) {
         try {
           await session.abort();
-          await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
         } finally {
-          await Promise.try(session.dispose.bind(session));
+          try {
+            await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+          } finally {
+            await Promise.try(session.dispose.bind(session));
+          }
         }
       }
     } finally {
       let stopped = false;
       try {
-        await processes?.stop();
+        await broker?.stop();
         stopped = true;
-        await brokerRun;
+        await broker?.checkExit();
       } finally {
         cleanupCodingAgentFixture(root, runtimeDir, prevEnv, options.keepTemp || !stopped);
       }
@@ -348,31 +397,25 @@ export async function openBaseSession(options: {
     process.env.PI_PACKAGE_DIR = options.hostRoot;
     process.env.PI_OFFLINE = "1";
 
-    processes = new SmokeProcesses({
+    const processes = new SmokeProcesses({
       cwd: root,
       env: process.env,
       root,
-      timeoutMs: 90_000,
+      timeoutMs: 300_000,
       signal: new AbortController().signal,
     });
-    let brokerErr: unknown;
-    brokerRun = processes
-      .run("private-broker", process.execPath, [
-        join(options.packageRoot, "dist/pi-intercom/broker/broker.js"),
-      ])
-      .catch((err: unknown) => {
-        brokerErr = err;
-      });
+    const privateBroker = startFixtureBroker(processes, options.packageRoot, "private-broker");
+    broker = privateBroker;
 
     await pollUntil(
       () => {
-        if (brokerErr !== undefined) {
-          throw new Error(`Private broker failed: ${errorMessage(brokerErr)}`);
-        }
+        privateBroker.assertRunning();
         return existsSync(join(icDir, "broker.pid"));
       },
       "private broker pid publication",
       15_000,
+      25,
+      options.signal,
     );
 
     const settingsManager = sdk.SettingsManager.create(workDir, agentDir, { projectTrusted: true });
@@ -423,12 +466,14 @@ export async function openBaseSession(options: {
     session.subscribe((event) => {
       events.push(event);
     });
-    await session.bindExtensions({
-      mode: "print",
-      onError: (err) => {
-        errors.push(err);
-      },
-    });
+    await raceWithAbort(options.signal, () =>
+      created.session.bindExtensions({
+        mode: "print",
+        onError: (err) => {
+          errors.push(err);
+        },
+      }),
+    );
 
     return {
       root,
@@ -459,13 +504,13 @@ export async function execTool(
   session: sdk.AgentSession,
   name: string,
   input: Record<string, unknown>,
+  signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
+  signal.throwIfAborted();
   const tool = session.agent.state.tools.find((candidate) => candidate.name === name);
   assert.ok(tool !== undefined, `Expected registered tool ${name}`);
-  const result: unknown = await tool.execute(
-    `call-${name}-${Date.now()}`,
-    input,
-    new AbortController().signal,
+  const result: unknown = await raceWithAbort(signal, () =>
+    tool.execute(`call-${name}-${Date.now()}`, input, signal),
   );
   return assertRecord(result, `tool ${name} result`);
 }
@@ -474,18 +519,20 @@ export async function waitForRunStatus(
   session: sdk.AgentSession,
   id: string,
   expectedStatuses: readonly string[],
-  timeoutMs = 30_000,
+  signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   let latest: Record<string, unknown> = {};
   await pollUntil(
     async () => {
-      const inspected = await execTool(session, "agent_runs", { action: "inspect", id });
+      const inspected = await execTool(session, "agent_runs", { action: "inspect", id }, signal);
       const details = assertRecord(inspected.details, "agent_runs inspect details");
       latest = details;
       return typeof details.status === "string" && expectedStatuses.includes(details.status);
     },
     `run ${id} to reach ${expectedStatuses.join("|")}`,
-    timeoutMs,
+    30_000,
+    25,
+    signal,
   );
   return latest;
 }

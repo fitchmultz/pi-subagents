@@ -74,6 +74,43 @@ nodeTest("credential options require decimal ports and certificate lifetimes", a
   }
 });
 
+nodeTest("failed config publication rolls back only this command's credentials", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pib-rollback-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "keys");
+  const configPath = join(dir, "config.json");
+  const fault = join(root, "fail-config.mjs");
+  writeFileSync(
+    fault,
+    `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(configPath)}) {
+    throw new Error("fixture config rename failed");
+  }
+  return rename(from, to);
+};
+syncBuiltinESMExports();`,
+  );
+  const failPublish = (action: string, ...args: string[]) =>
+    assert.rejects(
+      exec(process.execPath, ["--import", fault, tool, action, dir, ...args]),
+      /fixture config rename failed/,
+    );
+
+  await failPublish("init");
+  assert.equal(existsSync(dir), false);
+  await exec(process.execPath, [tool, "init", dir]);
+  const files = readdirSync(dir).sort();
+  const config = readJson(configPath);
+  await failPublish("issue", "new-client");
+  assert.deepEqual(readdirSync(dir).sort(), files);
+  await failPublish("renew-server");
+  assert.deepEqual(readdirSync(dir).sort(), files);
+  assert.deepEqual(readJson(configPath), config);
+});
+
 nodeTest(
   "failed signing removes new credentials and leaves installed credentials intact",
   async (t) => {

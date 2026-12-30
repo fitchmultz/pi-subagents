@@ -303,17 +303,19 @@ export async function checkStopNoResurrectionAndIntercomWake(
             stopChildConvId,
             host.backgroundContext,
           );
-          if (stoppedChildConv !== undefined) {
-            const childEntries = await allConversationEntries(host, stoppedChildConv);
-            const childUserOrAssistant = childEntries.filter(
-              (entry) => entry.kind === "pi.user" || entry.kind === "pi.assistant",
-            );
-            assert.equal(
-              childUserOrAssistant.length,
-              0,
-              `stopped-before-dispatch child must have 0 UserEntry/AssistantEntry rows, got ${JSON.stringify(childUserOrAssistant)}`,
-            );
-          }
+          assert.ok(
+            stoppedChildConv !== undefined,
+            "stopped child conversation must survive reopen",
+          );
+          const childEntries = await allConversationEntries(host, stoppedChildConv);
+          const childUserOrAssistant = childEntries.filter(
+            (entry) => entry.kind === "pi.user" || entry.kind === "pi.assistant",
+          );
+          assert.equal(
+            childUserOrAssistant.length,
+            0,
+            `stopped-before-dispatch child must have 0 UserEntry/AssistantEntry rows, got ${JSON.stringify(childUserOrAssistant)}`,
+          );
 
           await submitAndWait(host, opened2.root, "INSPECT_STOPPED_RUN");
           const stoppedInspect = parseToolResultMessageJson(

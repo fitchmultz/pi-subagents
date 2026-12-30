@@ -8,17 +8,14 @@
  * Usage: package.json prepare script.
  */
 
-import { execFile as execFileCallback } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { promisify } from "node:util";
+import { execFileUntilClose, installProcessCancellation } from "./typescript.mjs";
 
-/** @type {(file: string, args: readonly string[], options: import("node:child_process").ExecFileOptions) => Promise<{ stdout: string, stderr: string }>} */
-const execFile = promisify(execFileCallback);
 const cwd = process.cwd();
 const buildScript = join(cwd, "scripts", "build.mjs");
 const tscBin = (/** @type {string} */ root) =>
@@ -33,10 +30,13 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
 
 // No shell: process.execPath runs scripts and npm's cli.js directly, which is safe for
 // paths containing spaces on every platform (shell:true concatenates args unescaped).
-async function runNode(/** @type {string[]} */ args) {
-  const { stderr, stdout } = await execFile(process.execPath, args, {
+async function runNode(/** @type {string[]} */ args, /** @type {AbortSignal} */ signal) {
+  signal.throwIfAborted();
+  const { stderr, stdout } = await execFileUntilClose(process.execPath, args, {
     cwd,
+    encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
+    signal,
   });
   // Forward output on success too: install-time diagnostics such as the
   // concurrent-swap race-loss warning are otherwise swallowed.
@@ -48,9 +48,22 @@ async function runNode(/** @type {string[]} */ args) {
   }
 }
 
-async function main() {
+async function cleanupPrefix(/** @type {string} */ prefix, /** @type {boolean} */ failed) {
+  try {
+    await rm(prefix, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    if (!failed) {
+      throw error;
+    }
+    console.warn(
+      `Could not remove ${prefix}: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
+    );
+  }
+}
+
+async function main(/** @type {AbortSignal} */ signal) {
   if (process.platform === "android" || existsSync(tscBin(cwd))) {
-    await runNode([buildScript]);
+    await runNode([buildScript], signal);
     return;
   }
   const npmExecPath = process.env.npm_execpath;
@@ -68,26 +81,36 @@ async function main() {
       typeof devDependencies.typescript === "string",
   );
   const prefix = await mkdtemp(join(tmpdir(), "pi-subagents-tsc-"));
+  let failed = false;
   try {
-    await runNode([
-      npmExecPath,
-      "install",
-      `typescript@${devDependencies.typescript}`,
-      "--prefix",
-      prefix,
-      "--no-save",
-      "--no-package-lock",
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-    ]);
-    await runNode([buildScript, tscBin(prefix)]);
+    await runNode(
+      [
+        npmExecPath,
+        "install",
+        `typescript@${devDependencies.typescript}`,
+        "--prefix",
+        prefix,
+        "--no-save",
+        "--no-package-lock",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+      ],
+      signal,
+    );
+    await runNode([buildScript, tscBin(prefix)], signal);
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    await rm(prefix, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
+    await cleanupPrefix(prefix, failed);
   }
 }
 
-main().catch((/** @type {unknown} */ error) => {
+const cancellation = installProcessCancellation();
+try {
+  await main(cancellation.signal);
+} catch (error) {
   if (typeof error === "object" && error !== null) {
     if ("stdout" in error && typeof error.stdout === "string") {
       process.stdout.write(error.stdout);
@@ -98,4 +121,6 @@ main().catch((/** @type {unknown} */ error) => {
   }
   console.error(error instanceof Error ? error.message : JSON.stringify(error));
   process.exitCode = 1;
-});
+} finally {
+  cancellation.finish();
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { installProcessCancellation, runDetached } from "./process-cancellation.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
@@ -41,38 +41,40 @@ if (phaseArgs.length > 0) {
   }
 }
 await import("./compat-host.mjs");
-const run = (
+const cancellation = installProcessCancellation();
+const run = async (
   /** @type {string} */ command,
   /** @type {string[]} */ args,
-  /** @type {import("node:child_process").SpawnSyncOptions} */ options = {},
+  /** @type {import("node:child_process").SpawnOptions} */ options = {},
 ) => {
   // Outlasts the 1_200_000 ms integration watchdog in scripts/run-tests.mjs.
-  // Inherited stdio produces null at runtime despite SpawnSyncReturns<T>'s declaration.
-  /** @type {import("node:child_process").SpawnSyncReturns<string | Buffer | null>} */
-  const result = spawnSync(command, args, { stdio: "inherit", timeout: 1_500_000, ...options });
-  if (result.error) {
-    throw result.error;
-  }
+  const result = await runDetached(command, args, {
+    stdio: "inherit",
+    ...options,
+    timeout: 1_500_000,
+    signal: cancellation.signal,
+  });
   assert.equal(
     result.status,
     0,
     `${command} ${args.join(" ")} failed (${result.status ?? result.signal ?? "unknown"})`,
   );
-  return result.stdout === null ? undefined : result.stdout.toString().trim();
+  return result.stdout.trim();
 };
 const git = (/** @type {string} */ cwd, /** @type {string[]} */ args) =>
-  run("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
+  run("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
 const root = mkdtempSync(join(tmpdir(), "ps-editor-"));
 let editor = join(root, "source");
 try {
   const supplied = process.env.PI_EDITOR_RECEIPT_TEST_ROOT;
   const prepared = supplied !== undefined && process.env.PI_EDITOR_RECEIPT_PREPARED === "1";
+  /** @type {string | undefined} */
   let expectedRef;
   if (supplied !== undefined) {
     const source = resolve(supplied);
-    expectedRef = git(source, ["rev-parse", "HEAD"]);
+    expectedRef = await git(source, ["rev-parse", "HEAD"]);
     assert.equal(
-      git(source, ["status", "--porcelain", "--untracked-files=all"]),
+      await git(source, ["status", "--porcelain", "--untracked-files=all"]),
       "",
       "Supplied editor source must be clean",
     );
@@ -80,11 +82,11 @@ try {
       assert.ok(existsSync(join(source, "node_modules")), "Prepared editor lacks dependencies");
       editor = source;
     } else {
-      run("git", ["clone", "--no-hardlinks", "--quiet", source, editor]);
-      git(editor, ["checkout", "--quiet", "--detach", expectedRef ?? ""]);
+      await run("git", ["clone", "--no-hardlinks", "--quiet", source, editor]);
+      await git(editor, ["checkout", "--quiet", "--detach", expectedRef]);
     }
   } else {
-    run("git", [
+    await run("git", [
       "clone",
       "--depth",
       "1",
@@ -96,9 +98,9 @@ try {
       editor,
     ]);
   }
-  const ref = git(editor, ["rev-parse", "HEAD"]);
-  assert.match(ref ?? "", /^[a-f0-9]{40}$/);
-  if (expectedRef !== undefined) {
+  const ref = await git(editor, ["rev-parse", "HEAD"]);
+  assert.match(ref, /^[a-f0-9]{40}$/);
+  if (supplied !== undefined) {
     assert.equal(ref, expectedRef);
   }
   assert.ok(
@@ -107,13 +109,13 @@ try {
   );
   if (!prepared) {
     // Only the editor's real third-party runtime dependencies; Pi supplies its own peers through the loader.
-    run(
+    await run(
       "npm",
       ["ci", "--omit=dev", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"],
       { cwd: editor },
     );
   }
-  git(editor, ["diff", "--exit-code"]);
+  await git(editor, ["diff", "--exit-code"]);
   console.log(
     JSON.stringify({
       nativeEditor: {
@@ -124,9 +126,17 @@ try {
     }),
   );
   const env = { ...process.env, PI_EDITOR_RECEIPT_TEST_ROOT: editor };
-  run("npm", ["run", ...(phaseArgs.length > 0 ? ["ci:runtime", "--", ...phaseArgs] : ["ci"])], {
-    env,
-  });
+  await run(
+    "npm",
+    ["run", ...(phaseArgs.length > 0 ? ["ci:runtime", "--", ...phaseArgs] : ["ci"])],
+    {
+      env,
+    },
+  );
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } finally {
+    cancellation.finish();
+  }
 }
