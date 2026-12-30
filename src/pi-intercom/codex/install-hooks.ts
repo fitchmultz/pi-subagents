@@ -476,8 +476,8 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
       }
       const previous = (await listHooks(request, home, command)).map(hookKey);
       if (hooksChanged) {
-        wroteHooks = true;
         writeFileAtomically(targetPath, updated, mode);
+        wroteHooks = true;
       }
       const hooks = await listHooks(request, home, command);
       const hashes = hookHashes(hooks, command);
