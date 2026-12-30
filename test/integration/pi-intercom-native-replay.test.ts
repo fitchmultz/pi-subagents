@@ -5672,6 +5672,74 @@ nodeTest(
 );
 
 nodeTest(
+  "passive device leads preserve the 5s ping deadline when a withdrawal is canceled during a probe",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const { peer, leads } = await localDevice(t, f, {
+      device: "mobile",
+      otherDevices: ["far"],
+      publishLeads: true,
+    });
+    mkdirSync(f.devices.farRuntime, { recursive: true });
+    await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+    await once(server, "listening");
+    const children = observeDeviceProcesses(t);
+    const connected = once(server, "connection");
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    t.mock.method(performance, "now", () => Date.now());
+    leads.changed();
+    const socket: unknown = (await connected)[0];
+    assert.ok(socket instanceof net.Socket);
+    const acknowledged: PromiseWithResolvers<void> = Promise.withResolvers();
+    const pingArrived: PromiseWithResolvers<void> = Promise.withResolvers();
+    try {
+      socket.on(
+        "data",
+        createMessageReader((value) => {
+          const frame = record(value);
+          if (frame.row !== undefined) {
+            return;
+          }
+          if (frame.ping === true) {
+            pingArrived.resolve();
+          } else if (frame.pong === true) {
+            acknowledged.resolve();
+          } else {
+            writeMessage(socket, { type: "published" });
+            writeMessage(socket, { type: "ping" });
+          }
+        }, acknowledged.reject),
+      );
+      await acknowledged.promise;
+      t.mock.timers.tick(60_000);
+      leads.matches(f.reader);
+      await pingArrived.promise;
+
+      // Withdraw and resume while the 5s liveness probe is still unanswered.
+      t.mock.timers.tick(1000);
+      peer.lead = undefined;
+      leads.changed();
+      await nextTurn();
+      t.mock.timers.tick(1000);
+      peer.lead = f.reader.lead;
+      leads.changed();
+      await nextTurn();
+      // The remaining 3s of the original 5s probe deadline must still expire on time.
+      t.mock.timers.tick(2999);
+      assert.equal(socket.destroyed, false);
+      t.mock.timers.tick(1);
+      await children[0];
+      assert.equal(children.length, 1);
+    } finally {
+      leads.stop();
+      socket.destroy();
+      t.mock.timers.reset();
+    }
+  },
+);
+
+nodeTest(
   "passive device leads preserve a parked cache when an uncommitted push drops",
   async (t) => {
     const f = publicationFixture(t);

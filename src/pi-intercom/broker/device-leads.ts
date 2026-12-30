@@ -48,7 +48,6 @@ interface Publication {
   rows: readonly RemoteLead[];
   pending: RemoteLead[];
   lastHeardAt: number;
-  committed: boolean;
   deadline?: NodeJS.Timeout | undefined;
 }
 
@@ -232,18 +231,15 @@ export class DeviceLeads {
     ]);
   }
 
-  private isPassive(origin: string): boolean {
-    return (
-      this.config.otherDevices.includes(origin) &&
-      this.config.passiveDevices?.includes(origin) === true
-    );
-  }
-
   private accepts(socket: Socket, origin: string, commit: boolean): boolean {
     if (commit || this.incoming.get(origin)?.socket !== socket) {
       this.reload();
     }
-    return !socket.destroyed && this.isPassive(origin);
+    return (
+      !socket.destroyed &&
+      this.config.otherDevices.includes(origin) &&
+      this.config.passiveDevices?.includes(origin) === true
+    );
   }
 
   /** A row per frame preserves large inventories. Publish only complete snapshots,
@@ -280,26 +276,23 @@ export class DeviceLeads {
       return;
     }
     heard(publication);
-    this.cache.delete(origin);
-    publication.committed = true;
     const previous = publication.rows;
     publication.rows = publication.pending;
     publication.pending = [];
-    if (JSON.stringify(previous) !== JSON.stringify(publication.rows)) {
-      this.notify(origin, [...previous, ...publication.rows]);
-    }
-    writeMessage(socket, { type: "published" });
-  }
-
-  private parkEmpty(origin: string): void {
-    if (!this.cache.has(origin) && this.isPassive(origin)) {
+    if (publication.rows.length === 0) {
       this.cache.set(origin, {
         rows: [],
         refreshed: Date.now(),
         pending: false,
         retryMs: Number.POSITIVE_INFINITY,
       });
+    } else {
+      this.cache.delete(origin);
     }
+    if (JSON.stringify(previous) !== JSON.stringify(publication.rows)) {
+      this.notify(origin, [...previous, ...publication.rows]);
+    }
+    writeMessage(socket, { type: "published" });
   }
 
   private publication(origin: string, socket: Socket): Publication {
@@ -308,26 +301,14 @@ export class DeviceLeads {
       return previous;
     }
     clearTimeout(previous?.deadline);
-    if (previous?.committed === true && previous.rows.length === 0) {
-      this.parkEmpty(origin);
-    }
     previous?.socket.destroy();
     const rows = previous?.rows ?? currentRows(this.cache.get(origin));
-    const publication: Publication = {
-      socket,
-      rows,
-      pending: [],
-      lastHeardAt: Date.now(),
-      committed: false,
-    };
+    const publication: Publication = { socket, rows, pending: [], lastHeardAt: Date.now() };
     this.incoming.set(origin, publication);
     socket.once("close", () => {
       clearTimeout(publication.deadline);
       if (this.incoming.get(origin) === publication) {
         this.incoming.delete(origin);
-        if (publication.committed && publication.rows.length === 0) {
-          this.parkEmpty(origin);
-        }
         this.notify(origin, publication.rows);
       }
     });
@@ -374,12 +355,9 @@ export class DeviceLeads {
           if (this.incoming.get(device) !== live) {
             return;
           }
-          // Back off a failed active stream like an unreachable bootstrap, but
-          // keep a committed empty withdrawal parked if EOF was blackholed,
-          // and preserve any prior cache if the stream never committed.
-          if (live.committed && live.rows.length === 0) {
-            this.parkEmpty(device);
-          } else if (live.committed || live.rows.length > 0 || !this.cache.has(device)) {
+          // Back off a failed active stream like an unreachable bootstrap, while
+          // preserving any parked empty cache across blackholed EOF or uncommitted drops.
+          if (live.rows.length > 0 || !this.cache.has(device)) {
             this.cache.set(device, {
               rows: [],
               refreshed: Date.now(),

@@ -100,7 +100,7 @@ export function publishDeviceLeads(
       lastHeardAt !== undefined &&
       Date.now() - lastHeardAt >= PUBLISH_LIVENESS_STALE_MS
     ) {
-      publishDeadlineAt ??= performance.now() + SSH_TIMEOUT_MS;
+      publishDeadlineAt ??= performance.now() + PUBLISH_PROBE_TIMEOUT_MS;
       deadline = setTimeout(stop, PUBLISH_PROBE_TIMEOUT_MS).unref();
       writeFrame(
         ssh.stdin,
