@@ -34,7 +34,7 @@ const MISSING_CODEX_ENTRY_ERROR =
   "Requested completed assistant response is not in the Codex thread history.";
 
 export function defaultCodexHome(): string {
-  const configured = process.env.CODEX_HOME;
+  const configured = process.env["CODEX_HOME"];
   return configured !== undefined && configured !== "" ? configured : join(homedir(), ".codex");
 }
 
@@ -48,9 +48,9 @@ function extractTurnError(errorValue: unknown): string {
   }
   if (isRecord(errorValue)) {
     const candidate =
-      nonEmptyString(errorValue.message) ??
-      nonEmptyString(errorValue.error) ??
-      nonEmptyString(errorValue.codexErrorInfo);
+      nonEmptyString(errorValue["message"]) ??
+      nonEmptyString(errorValue["error"]) ??
+      nonEmptyString(errorValue["codexErrorInfo"]);
     if (candidate !== undefined) {
       return previewText(candidate, MAX_TURN_ERROR_LENGTH) ?? "assistant turn failed";
     }
@@ -65,14 +65,14 @@ function extractAgentMessageFromItems(items: unknown): string | undefined {
   let unphased: string | undefined;
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
-    if (!isRecord(item) || item.type !== "agentMessage" || item.phase === "commentary") {
+    if (!isRecord(item) || item["type"] !== "agentMessage" || item["phase"] === "commentary") {
       continue;
     }
-    const text = nonEmptyString(item.text);
+    const text = nonEmptyString(item["text"]);
     if (text === undefined) {
       continue;
     }
-    if (item.phase === "final_answer") {
+    if (item["phase"] === "final_answer") {
       return text;
     }
     unphased ??= text;
@@ -97,17 +97,17 @@ function classifyCodexTurn(turn: unknown): ClassifiedCodexTurn | undefined {
   if (!isRecord(turn)) {
     return undefined;
   }
-  const turnId = nonEmptyString(turn.id);
+  const turnId = nonEmptyString(turn["id"]);
   if (turnId === undefined) {
     return undefined;
   }
-  if (turn.status === "failed") {
-    return { kind: "failed", entryId: turnId, error: extractTurnError(turn.error) };
+  if (turn["status"] === "failed") {
+    return { kind: "failed", entryId: turnId, error: extractTurnError(turn["error"]) };
   }
-  if (turn.status !== "completed") {
+  if (turn["status"] !== "completed") {
     return undefined;
   }
-  const text = extractAgentMessageFromItems(turn.items);
+  const text = extractAgentMessageFromItems(turn["items"]);
   return text === undefined ? undefined : { kind: "completed", entryId: turnId, text };
 }
 
@@ -264,25 +264,31 @@ class CodexAppServerConnection {
     } catch {
       return;
     }
-    if (!isRecord(parsed) || typeof parsed.id !== "number" || typeof parsed.method === "string") {
+    if (
+      !isRecord(parsed) ||
+      typeof parsed["id"] !== "number" ||
+      typeof parsed["method"] === "string"
+    ) {
       return;
     }
-    const entry = this.pending.get(parsed.id);
+    const entry = this.pending.get(parsed["id"]);
     if (!entry) {
       return;
     }
-    this.pending.delete(parsed.id);
+    this.pending.delete(parsed["id"]);
     entry.cleanup();
     this.scheduleIdleClose();
-    if (isRecord(parsed.error)) {
-      entry.reject(new Error(nonEmptyString(parsed.error.message) ?? "codex app-server RPC error"));
+    if (isRecord(parsed["error"])) {
+      entry.reject(
+        new Error(nonEmptyString(parsed["error"]["message"]) ?? "codex app-server RPC error"),
+      );
       return;
     }
     if (!("result" in parsed)) {
       entry.reject(new Error("codex app-server RPC response missing result"));
       return;
     }
-    entry.resolve(parsed.result);
+    entry.resolve(parsed["result"]);
   }
 
   private failAll(error: Error): void {
@@ -395,8 +401,8 @@ export function latestTurnParams(threadId: string): Readonly<Record<string, unkn
 }
 
 export function activeTurnSummary(result: unknown): Readonly<Record<string, unknown>> | undefined {
-  const latest = isRecord(result) && isUnknownArray(result.data) ? result.data[0] : undefined;
-  return isRecord(latest) && latest.status === "inProgress" ? latest : undefined;
+  const latest = isRecord(result) && isUnknownArray(result["data"]) ? result["data"][0] : undefined;
+  return isRecord(latest) && latest["status"] === "inProgress" ? latest : undefined;
 }
 
 interface CodexThreadInfo {
@@ -458,11 +464,12 @@ export class CodexAppServerPool {
       const deadline = AbortSignal.timeout(METADATA_TIMEOUT_MS);
       const conn = await wait(this.getConnection(codexHome), deadline);
       const result = await conn.request("thread/read", { threadId }, deadline);
-      if (!isRecord(result) || !isRecord(result.thread)) {
+      if (!isRecord(result) || !isRecord(result["thread"])) {
         return {};
       }
-      const raw = nonEmptyString(result.thread.name) ?? nonEmptyString(result.thread.preview);
-      return { title: normalizeLine(raw), createdAtMs: timestampMs(result.thread.createdAt) };
+      const raw =
+        nonEmptyString(result["thread"]["name"]) ?? nonEmptyString(result["thread"]["preview"]);
+      return { title: normalizeLine(raw), createdAtMs: timestampMs(result["thread"]["createdAt"]) };
     } catch {
       return {};
     }
@@ -519,14 +526,14 @@ export class CodexAppServerPool {
         },
         deadline,
       );
-      if (!isRecord(result) || !isUnknownArray(result.data)) {
+      if (!isRecord(result) || !isUnknownArray(result["data"])) {
         return { kind: "incomplete", error: "Codex app-server returned an unexpected turn list." };
       }
-      scan = scanCodexTurnPage(result.data, requestedEntryId, scan);
+      scan = scanCodexTurnPage(result["data"], requestedEntryId, scan);
       if (scan.matched !== undefined) {
         return { kind: "ok", scan };
       }
-      cursor = nonEmptyString(result.nextCursor);
+      cursor = nonEmptyString(result["nextCursor"]);
       if (cursor === undefined) {
         return { kind: "ok", scan };
       }

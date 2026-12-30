@@ -4,13 +4,13 @@ import { isSessionRegistration, type SessionInfo } from "../types.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 
 export function registeredSessionInfo(msg: UnknownRecord): Omit<SessionInfo, "id"> {
-  if (!isSessionRegistration(msg.session)) {
+  if (!isSessionRegistration(msg["session"])) {
     throw new Error("Invalid register message");
   }
   return {
-    ...msg.session,
-    guardedDelivery: msg.guardedDelivery === 1 ? msg.session.guardedDelivery : undefined,
-    lastSeen: msg.session.lastSeen ?? Date.now(),
+    ...msg["session"],
+    guardedDelivery: msg["guardedDelivery"] === 1 ? msg["session"].guardedDelivery : undefined,
+    lastSeen: msg["session"].lastSeen ?? Date.now(),
   };
 }
 

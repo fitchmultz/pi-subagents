@@ -63,9 +63,9 @@ function buildStopIntercomResponses(
     const userText = latestUserText(ctx);
 
     if (userText.includes("INTERCOM_WAKE_PING_99")) {
-      if (last?.role === "toolResult" && last.toolName === "intercom") {
+      if (last?.["role"] === "toolResult" && last["toolName"] === "intercom") {
         assert.notEqual(
-          last.isError,
+          last["isError"],
           true,
           `child intercom send to parent failed: ${JSON.stringify(last)}`,
         );
@@ -84,7 +84,7 @@ function buildStopIntercomResponses(
       state.parentReceivedChildIntercom = true;
       return makeTextMessage(helpers, "PARENT_ACK_CHILD_INTERCOM_99");
     }
-    if (last?.role === "toolResult") {
+    if (last?.["role"] === "toolResult") {
       return makeTextMessage(helpers, "PARENT_STOP_IC_TOOL_ACK");
     }
     if (userText === "STOP_BEFORE_DISPATCH_TASK") {
@@ -180,7 +180,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
           responses: makeResponses(),
           // Gate fitchmultz.subagents.reporter BEFORE its dispatch phase runs (0 child UserEntry/AssistantEntry rows & 0 model calls).
           beforeReporterPhase: async (_task, runtime) => {
-            const signal = runtime.signal instanceof AbortSignal ? runtime.signal : undefined;
+            const signal = runtime["signal"] instanceof AbortSignal ? runtime["signal"] : undefined;
             reporterDispatchGateSeen = true;
             dispatchGateResolver?.();
             if (signal?.aborted === true) {
@@ -207,27 +207,27 @@ export async function checkStopNoResurrectionAndIntercomWake(
             if (stopChildConvId === undefined) {
               const childCreate = writes.find(
                 (write) =>
-                  write.type === "conversation" &&
-                  isRecord(write.value) &&
-                  typeof write.value.id === "number" &&
-                  write.value.id !== parentConvId,
+                  write["type"] === "conversation" &&
+                  isRecord(write["value"]) &&
+                  typeof write["value"]["id"] === "number" &&
+                  write["value"]["id"] !== parentConvId,
               );
               if (
                 childCreate !== undefined &&
-                isRecord(childCreate.value) &&
-                typeof childCreate.value.id === "number"
+                isRecord(childCreate["value"]) &&
+                typeof childCreate["value"]["id"] === "number"
               ) {
-                stopChildConvId = childCreate.value.id;
+                stopChildConvId = childCreate["value"]["id"];
               }
             }
             if (!reporterPendingSeen) {
               const pendingReporter = writes.find(
                 (write) =>
-                  write.type === "task" &&
-                  isRecord(write.value) &&
-                  write.value.kind === "fitchmultz.subagents.reporter" &&
-                  isRecord(write.value.state) &&
-                  write.value.state.status === "pending",
+                  write["type"] === "task" &&
+                  isRecord(write["value"]) &&
+                  write["value"]["kind"] === "fitchmultz.subagents.reporter" &&
+                  isRecord(write["value"]["state"]) &&
+                  write["value"]["state"]["status"] === "pending",
               );
               if (pendingReporter !== undefined) {
                 reporterPendingSeen = true;
@@ -245,8 +245,8 @@ export async function checkStopNoResurrectionAndIntercomWake(
             findToolResults(entries, "delegate")[0] ?? {},
             "stop delegate",
           );
-          state.stopRunId = assertNumber(stopReceipt.runId, "stopRunId");
-          stopChildConvId = assertNumber(stopReceipt.conversationId, "stopChildConvId");
+          state.stopRunId = assertNumber(stopReceipt["runId"], "stopRunId");
+          stopChildConvId = assertNumber(stopReceipt["conversationId"], "stopChildConvId");
 
           const gatesTimeout = new AbortController();
           try {
@@ -269,7 +269,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
             "agent_runs",
           ).at(-1);
           assert.notEqual(
-            assertRecord(stopToolMsg, "agent_runs stop result").isError,
+            assertRecord(stopToolMsg, "agent_runs stop result")["isError"],
             true,
             `agent_runs stop failed: ${JSON.stringify(stopToolMsg)}`,
           );
@@ -309,7 +309,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
           );
           const childEntries = await allConversationEntries(host, stoppedChildConv);
           const childUserOrAssistant = childEntries.filter(
-            (entry) => entry.kind === "pi.user" || entry.kind === "pi.assistant",
+            (entry) => entry["kind"] === "pi.user" || entry["kind"] === "pi.assistant",
           );
           assert.equal(
             childUserOrAssistant.length,
@@ -325,9 +325,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
             "inspect stopped run after reopen",
           );
           assert.equal(
-            stoppedInspect.status,
+            stoppedInspect["status"],
             "aborted",
-            `expected stopped run status "aborted" after reopen, got ${String(stoppedInspect.status)}`,
+            `expected stopped run status "aborted" after reopen, got ${String(stoppedInspect["status"])}`,
           );
 
           // Intercom group membership (structured match on BOTH name and conversationId) + bidirectional group routing + idle wake.
@@ -338,8 +338,8 @@ export async function checkStopNoResurrectionAndIntercomWake(
             findToolResults(entriesAfterIdle, "delegate").at(-1) ?? {},
             "idle child delegate",
           );
-          idleInitialRunId = assertNumber(icDelegate.runId, "idleInitialRunId");
-          state.idleChildConvId = assertNumber(icDelegate.conversationId, "idleChildConvId");
+          idleInitialRunId = assertNumber(icDelegate["runId"], "idleInitialRunId");
+          state.idleChildConvId = assertNumber(icDelegate["conversationId"], "idleChildConvId");
 
           await submitAndWait(host, opened2.root, "INTERCOM_LIST_GROUP");
           const groupEntries = await allConversationEntries(host, opened2.root);
@@ -351,9 +351,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
           const matchedMember = groupMembers.find(
             (member) =>
               isRecord(member) &&
-              member.name === "ic-child" &&
-              (member.conversationId === state.idleChildConvId ||
-                member.id === state.idleChildConvId),
+              member["name"] === "ic-child" &&
+              (member["conversationId"] === state.idleChildConvId ||
+                member["id"] === state.idleChildConvId),
           );
           assertRecord(
             matchedMember,
@@ -380,19 +380,19 @@ export async function checkStopNoResurrectionAndIntercomWake(
             ) ?? {},
             "list after wake",
           );
-          const runs = assertArray(listJson.runs, "runs after wake");
+          const runs = assertArray(listJson["runs"], "runs after wake");
           const wokenRun = runs.find(
             (r) =>
               isRecord(r) &&
-              r.conversationId === state.idleChildConvId &&
-              r.runId !== idleInitialRunId &&
-              r.predecessor === idleInitialRunId,
+              r["conversationId"] === state.idleChildConvId &&
+              r["runId"] !== idleInitialRunId &&
+              r["predecessor"] === idleInitialRunId,
           );
           const wokenRec = assertRecord(
             wokenRun,
             `expected new tracked run on child conversation ${state.idleChildConvId} with predecessor=${idleInitialRunId} after intercom wake`,
           );
-          state.wokenRunId = assertNumber(wokenRec.runId, "wokenRunId");
+          state.wokenRunId = assertNumber(wokenRec["runId"], "wokenRunId");
 
           await submitAndWait(host, opened2.root, "INSPECT_WOKEN_RUN");
           const wokenInspect = parseToolResultMessageJson(
@@ -401,10 +401,12 @@ export async function checkStopNoResurrectionAndIntercomWake(
             ) ?? {},
             "inspect woken run",
           );
-          assert.equal(wokenInspect.status, "answered");
+          assert.equal(wokenInspect["status"], "answered");
           assert.ok(
-            assertString(wokenInspect.text, "woken run text").includes("INTERCOM_WOKEN_REPLY_99"),
-            `expected woken run answer to include INTERCOM_WOKEN_REPLY_99, got ${String(wokenInspect.text)}`,
+            assertString(wokenInspect["text"], "woken run text").includes(
+              "INTERCOM_WOKEN_REPLY_99",
+            ),
+            `expected woken run answer to include INTERCOM_WOKEN_REPLY_99, got ${String(wokenInspect["text"])}`,
           );
           return `stopped run ${state.stopRunId} via agent_runs stop before dispatch (0 calls, 0 child entries); intercom group verified & woke conv ${state.idleChildConvId} -> run ${state.wokenRunId}`;
         } finally {
@@ -443,7 +445,7 @@ export async function checkExternalTransportCrashReplaySafety(
       const makeTransport = (crashMidFlight: boolean) => ({
         send: async (req: unknown, sendCtx: unknown) => {
           const rec = assertRecord(req, "externalTransport.send req");
-          const opId = assertNumber(rec.operationId, "externalTransport operationId");
+          const opId = assertNumber(rec["operationId"], "externalTransport operationId");
           receiverEffectCount += 1;
           seenOperationIds.push(opId);
           if (crashMidFlight) {
@@ -462,7 +464,7 @@ export async function checkExternalTransportCrashReplaySafety(
               });
             });
           }
-          return { delivered: true, operationId: opId, to: rec.to };
+          return { delivered: true, operationId: opId, to: rec["to"] };
         },
       });
 
@@ -470,7 +472,7 @@ export async function checkExternalTransportCrashReplaySafety(
         createRoutedResponder((ctx) => {
           const last = lastNonSystemMessage(ctx);
           const userText = latestUserText(ctx);
-          if (last?.role === "toolResult") {
+          if (last?.["role"] === "toolResult") {
             return makeTextMessage(helpers, "EXTERNAL_SEND_DONE");
           }
           if (userText === "SEND_EXTERNAL_MSG") {
@@ -535,7 +537,7 @@ export async function checkExternalTransportCrashReplaySafety(
             "replayed external intercom receipt",
           );
           assert.equal(
-            receipt.status,
+            receipt["status"],
             "uncertain",
             `expected status:"uncertain" after interrupted external send, got ${JSON.stringify(receipt)}`,
           );

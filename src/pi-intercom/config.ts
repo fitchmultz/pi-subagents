@@ -64,10 +64,10 @@ function configuredArgs(parsed: Readonly<Record<string, unknown>>): readonly str
   if (!Object.hasOwn(parsed, "brokerArgs")) {
     return defaults.brokerArgs;
   }
-  if (!isUnknownArray(parsed.brokerArgs)) {
+  if (!isUnknownArray(parsed["brokerArgs"])) {
     throw new Error('"brokerArgs" must be an array');
   }
-  return parsed.brokerArgs.map((arg) => {
+  return parsed["brokerArgs"].map((arg) => {
     if (typeof arg !== "string") {
       throw new Error('"brokerArgs" items must be strings');
     }
@@ -105,10 +105,10 @@ function configuredDevice(parsed: Readonly<Record<string, unknown>>): string | u
   if (!Object.hasOwn(parsed, "device")) {
     return defaults.device;
   }
-  if (!isAddressName(parsed.device)) {
+  if (!isAddressName(parsed["device"])) {
     throw new Error('"device" must be an SSH alias of letters, digits, ".", "_" and "-"');
   }
-  return parsed.device;
+  return parsed["device"];
 }
 function configuredDevices(
   parsed: Readonly<Record<string, unknown>>,

@@ -181,7 +181,7 @@ nodeTest(
     const shutdown = record(
       readJson(path.join(resident.directory, `shutdown-${resident.token}.json`)),
     );
-    assert.deepEqual(shutdown.errors, []);
+    assert.deepEqual(shutdown["errors"], []);
     assert.equal(fs.existsSync(admission), false);
     assert.equal(fs.existsSync(resultPath(base, next.id)), false);
 
@@ -216,12 +216,12 @@ nodeTest(
     ]);
     const a = record(first.details);
     const b = record(second.details);
-    assert.deepEqual([text(a.receipt), text(b.receipt)].sort(), [
+    assert.deepEqual([text(a["receipt"]), text(b["receipt"])].sort(), [
       "continuation",
       "existing-successor",
     ]);
-    const id = text(a.id);
-    assert.equal(b.id, id);
+    const id = text(a["id"]);
+    assert.equal(b["id"], id);
     await waitFor(
       () => fs.existsSync(path.join(agentDir, "moved-request")),
       "winner's held native request",
@@ -257,7 +257,7 @@ nodeTest(
         prompt: "Prepare for an idle wake",
         readOnly: nextReadOnly,
       });
-      await completed(base, text(record(resumed.details).id));
+      await completed(base, text(record(resumed.details)["id"]));
       assert.equal(actor(base, launch)?.token, resident.token);
 
       fs.writeFileSync(path.join(agentDir, "trigger-idle-wake"), "");

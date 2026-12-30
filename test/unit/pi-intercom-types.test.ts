@@ -328,10 +328,10 @@ nodeDescribe("intercomSchema strict property validation", () => {
   nodeIt("describes action-specific fields and leaves content diagnostics to execute", () => {
     const fields = intercomSchema.properties;
     for (const field of [fields.scope, fields.children, fields.device]) {
-      assert.match(text(record(field).description), /list/);
+      assert.match(text(record(field)["description"]), /list/);
     }
     for (const field of [fields.entryId, fields.limit, fields.offset]) {
-      assert.match(text(record(field).description), /last/);
+      assert.match(text(record(field)["description"]), /last/);
     }
     for (const invalid of [{ name: "" }, { language: "" }, { content: "\u001b[1mmarked" }]) {
       validateToolArguments(tool, {
@@ -378,7 +378,7 @@ nodeDescribe("intercomSchema strict property validation", () => {
     const failed = sendFailure(new Error("Connection closed"), { kind: "unconfirmed" });
     assert.match(textAt(failed.content), /Run `intercom` with `action: "list"`/);
     assert.match(textAt(failed.content), /Check the recipient before retrying.*may still arrive/);
-    assert.equal(failed.details?.deliveryUnknown, true);
+    assert.equal(failed.details?.["deliveryUnknown"], true);
 
     const externalIntercom = EXTERNAL_TOOL_DEFINITIONS.find(({ name }) => name === "intercom");
     assert.ok(externalIntercom);
@@ -416,7 +416,7 @@ nodeDescribe("intercomSchema strict property validation", () => {
     const failed = (
       error: string,
       progress: Parameters<typeof sendFailure>[1] = { kind: "not-sent" },
-    ) => sendFailure(new Error(error), progress).details?.nextActions;
+    ) => sendFailure(new Error(error), progress).details?.["nextActions"];
 
     assert.deepEqual(failed("Only a main session reaches other devices. Ask your main to do it."), [
       { action: "send", guidance: "Ask your main to send to the other device." },

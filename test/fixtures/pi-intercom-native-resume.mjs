@@ -22,7 +22,7 @@ assert.ok(
 );
 const mode = modeArgument;
 const directory = directoryArgument;
-const agentDir = process.env.PI_CODING_AGENT_DIR;
+const agentDir = process.env["PI_CODING_AGENT_DIR"];
 if (agentDir === undefined) {
   throw new Error("PI_CODING_AGENT_DIR is required");
 }
@@ -59,7 +59,7 @@ const loader = new DefaultResourceLoader({
   noContextFiles: true,
   systemPrompt: "Native restart regression fixture.",
   additionalExtensionPaths: [
-    process.env.PI_INTERCOM_TEST_EXTENSION ?? path.join(repo, "src/pi-intercom/index.ts"),
+    process.env["PI_INTERCOM_TEST_EXTENSION"] ?? path.join(repo, "src/pi-intercom/index.ts"),
   ],
   extensionFactories: [
     (/** @type {import("@earendil-works/pi-coding-agent").ExtensionAPI} */ pi) => {
@@ -192,7 +192,7 @@ await session.bindExtensions({
 
 if (mode === "seed") {
   process.on("message", (/** @type {unknown} */ message) => {
-    if (record(message).action === "snapshot") {
+    if (record(message)["action"] === "snapshot") {
       summary()
         .then((snapshot) => {
           send({ type: "snapshot", ...snapshot });

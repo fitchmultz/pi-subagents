@@ -120,7 +120,7 @@ function mayInvalidateCacheOnThinkingChange(
     return true;
   }
   return (
-    recordAt(model, "compat")?.supportsMidConvoEffort !== true ||
+    recordAt(model, "compat")?.["supportsMidConvoEffort"] !== true ||
     togglesClaudeThinking(model, previous, next)
   );
 }

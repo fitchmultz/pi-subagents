@@ -132,10 +132,10 @@ function fingerprints(value: unknown): boolean {
 export function isLeadSignals(value: unknown): value is LeadSignals {
   return (
     isRecord(value) &&
-    optionalProjectId(value.repo) &&
-    fingerprints(value.refs) &&
-    (value.hints === undefined || fingerprints(value.hints)) &&
-    fingerprints(value.dependencies)
+    optionalProjectId(value["repo"]) &&
+    fingerprints(value["refs"]) &&
+    (value["hints"] === undefined || fingerprints(value["hints"])) &&
+    fingerprints(value["dependencies"])
   );
 }
 

@@ -21,6 +21,7 @@ The npm package `@fitchmultz/pi-subagents` loads `dist/index.js`. Official Pi an
 
 ## Invariants and gotchas
 
+- Before writing new code, search the repository for existing functions that already do what you need, and call them instead of writing your own.
 - Keep native receipt, cold-crash, shutdown, continuation, and broker safety contracts at their real SDK, journal, filesystem, or process boundary. Do not add production exports or dependency injection solely for tests.
 - Carry distinct assertions into the keeper before deleting an overlapping test; prefer deleting tests whose setup guarantees success over counting them as coverage.
 - Expected values must be independent of the code under test. Observe real publication or readiness before checking negative outcomes—a `sleep` does not prove an owner processed input.
@@ -31,7 +32,7 @@ The npm package `@fitchmultz/pi-subagents` loads `dist/index.js`. Official Pi an
 
 ## Verification
 
-- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) and [current Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). Keep the [adoption record and scoped exceptions](docs/quality-exceptions.md) tied to verified revisions.
+- Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-baseline.md) and [current Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). Pinned standard versions and standing waivers live in [.fitchhub/standards-record.json](.fitchhub/standards-record.json); opt-in `QX-*` directive contracts and repository quality notes live in [docs/quality-exceptions.md](docs/quality-exceptions.md).
 - Docs: `npm run format:check` and `npm run check:quality`. `npm run smoke:package` checks packaged files and isolated actors.
-- Run narrow checks locally for behavior the change can affect (`npm run lint`, `npm run format:check`, `npm run typecheck`, `npm run check:quality`, and targeted `scripts/run-tests.mjs` suites). Keep full `npm run ci` in hosted CI, and never edit source or tests while checks run in that checkout.
+- Run narrow checks locally for behavior the change can affect (`npm run lint`, `npm run format:check`, `npm run typecheck`, `npm run check:quality`, `npm run check:size`, `npm run check:waivers`, `npm run check:workflow-pins`, and targeted `scripts/run-tests.mjs` suites). Keep full `npm run ci` in hosted CI, and never edit source or tests while checks run in that checkout.
 - Qualify official Pi and `fitchmultz/pi` separately (`npm run test:fork` redirects `@earendil-works/pi-*` and `typebox` to the installed fork build without mutating `node_modules`); matching version numbers do not prove matching runtime behavior.

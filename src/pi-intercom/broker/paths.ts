@@ -25,11 +25,11 @@ function defaultRuntimeRoot(): string {
   if (process.platform !== "android") {
     return "/tmp";
   }
-  return process.env.PREFIX === undefined ? tmpdir() : join(process.env.PREFIX, "tmp");
+  return process.env["PREFIX"] === undefined ? tmpdir() : join(process.env["PREFIX"], "tmp");
 }
 
 function runtimeDirectory(socketName: string, sibling = ""): string {
-  const configured = process.env.PI_INTERCOM_RUNTIME_DIR;
+  const configured = process.env["PI_INTERCOM_RUNTIME_DIR"];
   const uid = process.getuid?.();
   if (uid === undefined) {
     throw new Error("Intercom requires Unix user IDs and Unix domain sockets.");

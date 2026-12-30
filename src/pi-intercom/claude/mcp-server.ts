@@ -17,13 +17,14 @@ export function extractClaudeToolContext(
   env: NodeJS.ProcessEnv = process.env,
   ownerPid?: number,
 ): ClaudeToolContext {
-  const meta = isRecord(params._meta) ? params._meta : undefined;
+  const meta = isRecord(params["_meta"]) ? params["_meta"] : undefined;
   return {
     toolUseId: optionalString(meta?.["claudecode/toolUseId"]),
     sessionId:
-      optionalString(meta?.["claudecode/sessionId"]) ?? optionalString(env.CLAUDE_CODE_SESSION_ID),
+      optionalString(meta?.["claudecode/sessionId"]) ??
+      optionalString(env["CLAUDE_CODE_SESSION_ID"]),
     agentId: optionalString(meta?.["claudecode/agentId"]),
-    cwd: optionalString(env.CLAUDE_PROJECT_DIR) ?? process.cwd(),
+    cwd: optionalString(env["CLAUDE_PROJECT_DIR"]) ?? process.cwd(),
     ...(ownerPid !== undefined ? { ownerPid } : {}),
   };
 }

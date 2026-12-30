@@ -14,17 +14,17 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test as nodeTest } from "node:test";
 
-const editor = process.env.PI_EDITOR_RECEIPT_TEST_ROOT;
+const editor = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
 nodeTest(
   "actual editor receipts survive the single extension through native publication",
   { skip: editor === undefined || editor === "", timeout: 30_000 },
   async (t) => {
     assert.ok(editor !== undefined && editor !== "", "actual native editor checkout is configured");
-    const sdkRoot = nativeSdkRoot(process.env.PI_EDITOR_RECEIPT_TEST_SDK);
+    const sdkRoot = nativeSdkRoot(process.env["PI_EDITOR_RECEIPT_TEST_SDK"]);
     const sdk = await import("@earendil-works/pi-coding-agent");
     const { fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore } =
       await import("@earendil-works/pi-ai");
-    const evidenceRoot = process.env.PI_EDITOR_RECEIPT_EVIDENCE_DIR;
+    const evidenceRoot = process.env["PI_EDITOR_RECEIPT_EVIDENCE_DIR"];
     if (evidenceRoot !== undefined && evidenceRoot !== "") {
       fs.mkdirSync(evidenceRoot, { recursive: true });
     }
@@ -74,7 +74,7 @@ nodeTest(
                 update: AgentToolUpdateCallback<unknown> | undefined,
                 ctx: ExtensionToolContext,
               ) => {
-                if (array(record(params).files).length !== 3) {
+                if (array(record(params)["files"]).length !== 3) {
                   return execute(id, params, signal, update, ctx);
                 }
                 const cancellation = new AbortController();
@@ -189,16 +189,16 @@ nodeTest(
       true,
       "native error hook preserves the real partial-publication error",
     );
-    assert.deepEqual(record(failedReceipt.details).modifiedFiles, [path.join(cwd, "a")]);
+    assert.deepEqual(record(failedReceipt.details)["modifiedFiles"], [path.join(cwd, "a")]);
     assert.deepEqual(
-      records(record(failedReceipt.details).files).map((file) => file.status),
+      records(record(failedReceipt.details)["files"]).map((file) => file["status"]),
       ["applied", "failed", "unattempted"],
     );
     const unchangedReceipt = receipts[3];
     assert.ok(unchangedReceipt !== undefined, "expected the unchanged receipt");
-    const [unchangedFile] = records(record(unchangedReceipt.details).files);
+    const [unchangedFile] = records(record(unchangedReceipt.details)["files"]);
     assert.ok(unchangedFile !== undefined, "expected one unchanged file record");
-    assert.equal(unchangedFile.status, "unchanged");
+    assert.equal(unchangedFile["status"], "unchanged");
     const published = sdk.SessionManager.open(manager.getSessionFile() ?? "")
       .getEntries()
       .filter((entry) => entry.type === "message" && entry.message.role === "toolResult");

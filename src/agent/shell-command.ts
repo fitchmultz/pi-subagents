@@ -68,7 +68,8 @@ function darwinRegistrar(directory: string, token: string): string {
   fs.mkdirSync(ledger, { recursive: true, mode: 0o700 });
   // lstart is zone-local. A command prefix can change TZ; record in the
   // actor's zone without changing the environment of the user's shell.
-  const zone = process.env.TZ === undefined ? "unset TZ" : `export TZ=${quote(process.env.TZ)}`;
+  const zone =
+    process.env["TZ"] === undefined ? "unset TZ" : `export TZ=${quote(process.env["TZ"])}`;
   return [
     "/bin/sh",
     "-c",

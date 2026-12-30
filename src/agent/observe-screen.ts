@@ -238,6 +238,7 @@ export class ObserverScreen extends layout.VStack {
   private createReading(watch: Watch): Reading {
     const reading: Reading = new Reading(watch, {
       tui: this.options.tui,
+      theme: this.options.theme,
       hideThinking: this.hideThinking,
       initiallyPaused: this.layoutMode === "zoom-roster",
       width: this.lastWidth,

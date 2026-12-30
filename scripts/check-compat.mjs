@@ -66,8 +66,8 @@ const git = (/** @type {string} */ cwd, /** @type {string[]} */ args) =>
 const root = mkdtempSync(join(tmpdir(), "ps-editor-"));
 let editor = join(root, "source");
 try {
-  const supplied = process.env.PI_EDITOR_RECEIPT_TEST_ROOT;
-  const prepared = supplied !== undefined && process.env.PI_EDITOR_RECEIPT_PREPARED === "1";
+  const supplied = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
+  const prepared = supplied !== undefined && process.env["PI_EDITOR_RECEIPT_PREPARED"] === "1";
   /** @type {string | undefined} */
   let expectedRef;
   if (supplied !== undefined) {

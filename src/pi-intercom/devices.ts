@@ -127,7 +127,7 @@ export function publishDeviceLeads(
   ssh.stdout.on(
     "data",
     createMessageReader((message) => {
-      if (isRecord(message) && message.type === "ping") {
+      if (isRecord(message) && message["type"] === "ping") {
         lastHeardAt = Date.now();
         writeFrame(
           ssh.stdin,
@@ -135,7 +135,7 @@ export function publishDeviceLeads(
         );
         return;
       }
-      if (!isRecord(message) || message.type !== "published") {
+      if (!isRecord(message) || message["type"] !== "published") {
         stop();
         return;
       }
@@ -268,7 +268,7 @@ function lastLine(text: string): string {
 function replyOf({ stdout }: Exit): Reply | undefined {
   try {
     const reply: unknown = JSON.parse(lastLine(stdout));
-    return isRecord(reply) && reply.version === 1 ? reply : undefined;
+    return isRecord(reply) && reply["version"] === 1 ? reply : undefined;
   } catch {
     return undefined;
   }
@@ -295,7 +295,7 @@ function noReply({ error, stderr, requested }: Exit): {
 function stopped(error: ExecFileException | null): string {
   if (
     error?.name === "TimeoutError" ||
-    (isRecord(error?.cause) && error.cause.name === "TimeoutError")
+    (isRecord(error?.cause) && error.cause["name"] === "TimeoutError")
   ) {
     return "ssh timed out";
   }
@@ -309,21 +309,21 @@ function stopped(error: ExecFileException | null): string {
 }
 
 function sessionsOf(reply: Reply): readonly SessionInfo[] | undefined {
-  if (!isUnknownArray(reply.sessions)) {
+  if (!isUnknownArray(reply["sessions"])) {
     return undefined;
   }
-  const sessions = reply.sessions.map(normalizeSessionInfo);
+  const sessions = reply["sessions"].map(normalizeSessionInfo);
   return sessions.every((session) => session !== null) ? sessions : undefined;
 }
 
 function listing(device: string, exit: Exit): DeviceListing {
   const reply = replyOf(exit);
-  if (typeof reply?.error === "string") {
-    return { device, failure: `not listed: ${lastLine(reply.error).slice(0, 200)}` };
+  if (typeof reply?.["error"] === "string") {
+    return { device, failure: `not listed: ${lastLine(reply["error"]).slice(0, 200)}` };
   }
   const sessions = reply === undefined ? undefined : sessionsOf(reply);
-  if (sessions !== undefined && finiteNumber(reply?.now)) {
-    return { device, sessions, now: reply.now };
+  if (sessions !== undefined && finiteNumber(reply?.["now"])) {
+    return { device, sessions, now: reply["now"] };
   }
   const { reason, unreachable } = noReply(exit);
   return { device, failure: unreachable ? `unreachable (${reason})` : `not listed: ${reason}` };
@@ -332,18 +332,18 @@ function listing(device: string, exit: Exit): DeviceListing {
 function receiptOf(value: unknown): SendResult | undefined {
   if (
     !isRecord(value) ||
-    typeof value.id !== "string" ||
-    typeof value.accepted !== "boolean" ||
-    typeof value.delivered !== "boolean"
+    typeof value["id"] !== "string" ||
+    typeof value["accepted"] !== "boolean" ||
+    typeof value["delivered"] !== "boolean"
   ) {
     return undefined;
   }
   return {
-    id: value.id,
-    accepted: value.accepted,
-    delivered: value.delivered,
-    ...(value.queued === true ? { queued: true } : {}),
-    ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+    id: value["id"],
+    accepted: value["accepted"],
+    delivered: value["delivered"],
+    ...(value["queued"] === true ? { queued: true } : {}),
+    ...(typeof value["reason"] === "string" ? { reason: value["reason"] } : {}),
   };
 }
 
@@ -389,8 +389,8 @@ function unanswered(
 }
 
 function exchange(device: string, messageId: string, reply: Reply): Exchange {
-  const receipt = receiptOf(reply.receipt);
-  if (typeof reply.error !== "string") {
+  const receipt = receiptOf(reply["receipt"]);
+  if (typeof reply["error"] !== "string") {
     if (receipt === undefined) {
       return {
         kind: "unknown",
@@ -405,18 +405,18 @@ function exchange(device: string, messageId: string, reply: Reply): Exchange {
   if (receipt !== undefined) {
     return { kind: "accepted", receipt };
   }
-  if (reply.deliveryUnknown === true) {
+  if (reply["deliveryUnknown"] === true) {
     return {
       kind: "unknown",
       error: unknown(
         messageId,
-        `Delivery unknown: ${device} did not confirm the delivery (${reply.error}). ${CHECK_FIRST}`,
+        `Delivery unknown: ${device} did not confirm the delivery (${reply["error"]}). ${CHECK_FIRST}`,
       ),
     };
   }
   return {
     kind: "not-sent",
-    error: notSent(messageId, refusal(reply.error, reply.code)),
+    error: notSent(messageId, refusal(reply["error"], reply["code"])),
   };
 }
 

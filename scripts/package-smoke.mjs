@@ -36,12 +36,12 @@ assert.ok(process.argv.length <= 3, "Expected at most one package tarball; use -
 /** @type {unknown} */
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 assert.ok(isRecord(packageJson));
-assert.ok(typeof packageJson.name === "string" && typeof packageJson.version === "string");
-assert.ok(isRecord(packageJson.devDependencies));
-const packageName = packageJson.name;
-const piPin = packageJson.devDependencies["@earendil-works/pi-coding-agent"];
+assert.ok(typeof packageJson["name"] === "string" && typeof packageJson["version"] === "string");
+assert.ok(isRecord(packageJson["devDependencies"]));
+const packageName = packageJson["name"];
+const piPin = packageJson["devDependencies"]["@earendil-works/pi-coding-agent"];
 assert.ok(typeof piPin === "string");
-const tarball = process.argv[2] ?? process.env.PI_COMPAT_TARBALL;
+const tarball = process.argv[2] ?? process.env["PI_COMPAT_TARBALL"];
 const candidate = tarball === undefined ? undefined : resolve(tarball);
 const root = mkdtempSync(join(tmpdir(), "ps-package-"));
 const packDir = join(root, "pack");
@@ -140,15 +140,15 @@ async function run(command, args, cwd = process.cwd(), env = process.env, option
 }
 
 function verifyManifest(/** @type {unknown} */ manifest) {
-  assert.ok(isRecord(manifest) && isRecord(manifest.pi));
-  assert.equal(manifest.name, "@fitchmultz/pi-subagents");
-  assert.notEqual(manifest.private, true);
-  assert.deepEqual(manifest.publishConfig, { access: "public" });
-  assert.equal(manifest.bin, undefined, "no legacy installer");
-  assert.deepEqual(manifest.pi.extensions, ["./dist/index.js"]);
-  assert.equal(manifest.pi.skills, undefined);
-  assert.equal(manifest.pi.agents, undefined);
-  assert.equal(manifest.pi.prompts, undefined);
+  assert.ok(isRecord(manifest) && isRecord(manifest["pi"]));
+  assert.equal(manifest["name"], "@fitchmultz/pi-subagents");
+  assert.notEqual(manifest["private"], true);
+  assert.deepEqual(manifest["publishConfig"], { access: "public" });
+  assert.equal(manifest["bin"], undefined, "no legacy installer");
+  assert.deepEqual(manifest["pi"]["extensions"], ["./dist/index.js"]);
+  assert.equal(manifest["pi"]["skills"], undefined);
+  assert.equal(manifest["pi"]["agents"], undefined);
+  assert.equal(manifest["pi"]["prompts"], undefined);
 }
 
 async function installProduction(
@@ -227,18 +227,20 @@ async function verifyRemoteCommand(/** @type {string} */ packageRoot) {
   );
   /** @type {unknown} */
   const reply = JSON.parse(stdout);
-  assert.ok(isRecord(reply) && typeof reply.now === "number", stdout);
+  assert.ok(isRecord(reply) && typeof reply["now"] === "number", stdout);
   assert.deepEqual({ ...reply, now: 0 }, { version: 1, now: 0, sessions: [] });
 }
 
 async function verifyDeclarations(/** @type {string} */ consumerDir) {
   const contract = join(consumerDir, "public-client.test-d.ts");
   const consumer = join(consumerDir, "intercom-client-consumer.test-d.mts");
+  const durableConsumer = join(consumerDir, "durable-consumer.test-d.mts");
   cpSync(new URL("../test/fixtures/intercom-client-contract.test-d.ts", import.meta.url), contract);
   cpSync(
     new URL("../test/fixtures/intercom-client-consumer.test-d.mts", import.meta.url),
     consumer,
   );
+  cpSync(new URL("../test/fixtures/durable-consumer.test-d.mts", import.meta.url), durableConsumer);
   const compiler = compilerInvocation();
   await run(
     compiler.command,
@@ -263,6 +265,7 @@ async function verifyDeclarations(/** @type {string} */ consumerDir) {
       fileURLToPath(new URL("../node_modules/@types", import.meta.url)),
       contract,
       consumer,
+      durableConsumer,
     ],
     consumerDir,
   );
@@ -278,9 +281,9 @@ async function verifyHostSdk(
   const hostManifest = JSON.parse(readFileSync(join(hostRoot, "package.json"), "utf8"));
   assert.ok(isRecord(hostManifest), "selected host package.json must be an object");
   if (
-    isRecord(hostManifest.exports) &&
-    hostManifest.exports["./sdk"] !== undefined &&
-    hostManifest.exports["./sdk"] !== null
+    isRecord(hostManifest["exports"]) &&
+    hostManifest["exports"]["./sdk"] !== undefined &&
+    hostManifest["exports"]["./sdk"] !== null
   ) {
     const bundlePath = join(hostRoot, "dist/bundle/index.js");
     assert.ok(
@@ -404,7 +407,7 @@ async function verifyDetachedValidation(/** @type {string} */ packageRoot) {
   symlinkSync(fakeCli, join(fakeBin, "pi"));
   const expectedSdk = realpathSync(fakeSdk);
   const smokeEnv = sanitizedEnv();
-  delete smokeEnv.PREFIX;
+  delete smokeEnv["PREFIX"];
   await run(
     process.execPath,
     [
@@ -454,7 +457,7 @@ try {
 try {
   mkdirSync(packDir);
   verifyManifest(packageJson);
-  process.env.PI_PACKAGE_DIR = hostRoot;
+  process.env["PI_PACKAGE_DIR"] = hostRoot;
   const packValidator = compile(
     arr(
       obj(
@@ -472,6 +475,7 @@ try {
   const report = JSON.parse(
     await run("npm", [
       "pack",
+      "--ignore-scripts",
       "--json",
       "--pack-destination",
       packDir,
@@ -485,8 +489,8 @@ try {
   const pack = packReports[0];
   assert.ok(pack !== undefined && Array.isArray(pack.files), "npm pack must report files");
   if (candidate !== undefined) {
-    assert.equal(pack.name, packageJson.name);
-    assert.equal(pack.version, packageJson.version, "Candidate version differs from source");
+    assert.equal(pack.name, packageJson["name"]);
+    assert.equal(pack.version, packageJson["version"], "Candidate version differs from source");
     assert.ok(
       readFileSync(join(packDir, pack.filename)).equals(readFileSync(candidate)),
       "npm changed the candidate tarball",

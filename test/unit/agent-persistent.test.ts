@@ -32,7 +32,7 @@ const hostError = "persistent: true requires Fitch Pi persistent mode support on
 nodeTest(
   "cold fixed continuation screens journal bytes before loading Pi or parsing entries",
   async () => {
-    const base = fs.mkdtempSync(path.join(text(process.env.HOME), "deadline-"));
+    const base = fs.mkdtempSync(path.join(text(process.env["HOME"]), "deadline-"));
     const file = path.join(base, "child.jsonl");
     const launch = usageLaunch(file);
     // A selected SDK with no entry cannot run a probe or parse the journal.
@@ -112,7 +112,7 @@ nodeTest(
 );
 
 nodeTest("persistent inventory and inspection stop the clock at settlement", async () => {
-  const base = fs.mkdtempSync(path.join(text(process.env.HOME), "elapsed-"));
+  const base = fs.mkdtempSync(path.join(text(process.env["HOME"]), "elapsed-"));
   const launch = {
     ...usageLaunch(path.join(base, "child.jsonl")),
     createdAt: 1000,
@@ -256,7 +256,7 @@ export default function fixture(pi) {
 }
 
 nodeTest("headless delegation uses native suffixes over per-model effort", async () => {
-  const cwd = fs.mkdtempSync(path.join(text(process.env.HOME), "model-effort-"));
+  const cwd = fs.mkdtempSync(path.join(text(process.env["HOME"]), "model-effort-"));
   const agentDir = path.join(cwd, "agent");
   installProvider(agentDir);
   write(path.join(agentDir, "settings.json"), {
@@ -280,7 +280,7 @@ nodeTest("headless delegation uses native suffixes over per-model effort", async
 });
 
 nodeTest("a bare starting claim defers persistent preflight to the target model", async () => {
-  const base = fs.mkdtempSync(path.join(text(process.env.HOME), "starting-"));
+  const base = fs.mkdtempSync(path.join(text(process.env["HOME"]), "starting-"));
   const agentDir = path.join(base, "agent");
   installProvider(agentDir);
   const launch = await prepareHeadlessLaunch({
@@ -320,7 +320,7 @@ async function failedModeChange(
   const journal = fs.readFileSync(launch.sessionFile);
   const saved = fs.readFileSync(marker);
   write(marker, {});
-  const id = text(json(await resume()).id);
+  const id = text(json(await resume())["id"]);
   const failed = actor(base, launch);
   assert.ok(failed);
   await until(
@@ -331,7 +331,7 @@ async function failedModeChange(
   assert.deepEqual(fs.readFileSync(launch.sessionFile), journal);
   const result = path.join(base, id, "result.json");
   const terminal = fs.readFileSync(result, "utf8");
-  assert.equal(json(terminal).status, "failed");
+  assert.equal(json(terminal)["status"], "failed");
   fs.writeFileSync(marker, saved);
   const next = launchAt(base, id, launch.owner);
   const steer = enqueue(base, next, { action: "steer", prompt: "barrier" });
@@ -349,7 +349,7 @@ nodeTest(
   "persistent delegation validates before launch and drives native child requests across continuations",
   async (t) => {
     const agentDir = getPiAgentDir();
-    const cwd = text(process.env.HOME);
+    const cwd = text(process.env["HOME"]);
     installProvider(agentDir);
     const services = await createAgentSessionServices({
       cwd,
@@ -465,12 +465,12 @@ export default async function blocked() {
     fs.writeFileSync(hold, "");
     const reply = await execute("delegate", { prompt: "Start", model: astra, persistent: true });
     const receipt = json(textAt(reply.content));
-    const sessionFile = text(record(reply.details).sessionFile);
-    assert.equal(receipt.sessionFile, undefined);
-    const id = text(receipt.id);
+    const sessionFile = text(record(reply.details)["sessionFile"]);
+    assert.equal(receipt["sessionFile"], undefined);
+    const id = text(receipt["id"]);
     assert.equal(sessionFile, launchAt(base, id, owner).sessionFile);
-    assert.equal(receipt.persistent, true);
-    assert.equal(receipt.thinking, undefined);
+    assert.equal(receipt["persistent"], true);
+    assert.equal(receipt["thinking"], undefined);
     const settled = (key: string) => fs.existsSync(path.join(base, key, "result.json"));
     const inspect = (key: string) => call("agent_runs", { action: "inspect", id: key });
     const result = async (key: string) => {
@@ -486,7 +486,7 @@ export default async function blocked() {
     assert.match(await inspect(id), /persistent · \d+s elapsed/);
     assert.match(await call("agent_runs", { action: "list" }), /persistent · \d+s elapsed/);
     await assert.rejects(run(id, { persistent: false }), /Cannot change persistent while steering/);
-    assert.equal(json(await run(id, {})).receipt, "guidance");
+    assert.equal(json(await run(id, {}))["receipt"], "guidance");
     fs.unlinkSync(hold);
     assert.deepEqual(await result(id), { persistent: true, clock: true });
     assert.match(await inspect(id), /persistent · \d+s elapsed/);
@@ -496,8 +496,8 @@ export default async function blocked() {
     await assert.rejects(run(id, { thinking: "high" }), /pass persistent: false/);
     assert.deepEqual(list(base), [id]);
     const continued = json(await run(id, {}));
-    assert.equal(continued.persistent, true);
-    const successor = text(continued.id);
+    assert.equal(continued["persistent"], true);
+    const successor = text(continued["id"]);
     assert.equal(launchAt(base, successor, owner).persistent, true);
     assert.deepEqual(await result(successor), { persistent: true, clock: true });
     const reads = t.mock.method(fs.promises, "readFile");
@@ -512,29 +512,29 @@ export default async function blocked() {
     );
     assert.ok(!reads.mock.calls.some(({ arguments: args }) => args[0] === sessionFile));
     assert.ok(!streams.mock.calls.some(({ arguments: args }) => args[0] === sessionFile));
-    assert.equal(fixed.thinking, "low");
-    assert.deepEqual(await result(text(fixed.id)), {
+    assert.equal(fixed["thinking"], "low");
+    assert.deepEqual(await result(text(fixed["id"])), {
       persistent: false,
       thinking: "low",
       clock: false,
     });
     assert.equal(launchAt(base, id, owner).persistent, true);
     const enabled = json(await run(id, { persistent: true }));
-    assert.deepEqual(await result(text(enabled.id)), { persistent: true, clock: true });
+    assert.deepEqual(await result(text(enabled["id"])), { persistent: true, clock: true });
     // Moving to another project forces a cold worker to restore the same journal.
     const other = path.join(cwd, "reopen");
     fs.mkdirSync(other);
     const cold = json(await run(id, { cwd: other }));
-    assert.equal(cold.sessionId, receipt.sessionId);
-    assert.equal(cold.persistent, true);
-    assert.deepEqual(await result(text(cold.id)), { persistent: true, clock: true });
+    assert.equal(cold["sessionId"], receipt["sessionId"]);
+    assert.equal(cold["persistent"], true);
+    assert.deepEqual(await result(text(cold["id"])), { persistent: true, clock: true });
     const restored = json(await run(id, { persistent: false }));
-    assert.deepEqual(await result(text(restored.id)), {
+    assert.deepEqual(await result(text(restored["id"])), {
       persistent: false,
       thinking: "low",
       clock: false,
     });
-    await failedModeChange(base, launchAt(base, text(restored.id), owner), () =>
+    await failedModeChange(base, launchAt(base, text(restored["id"]), owner), () =>
       run(id, { persistent: true }),
     );
 
@@ -549,8 +549,8 @@ export default async function blocked() {
         persistent: true,
       }),
     );
-    const localId = text(local.id);
-    assert.equal((await result(localId)).persistent, true);
+    const localId = text(local["id"]);
+    assert.equal((await result(localId))["persistent"], true);
     assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
     const launch = launchAt(base, localId, owner);
     const live = inspectActorClaim(base, launch);
@@ -564,17 +564,17 @@ export default async function blocked() {
     await cancelProbe(project, "agent_runs", { action: "continue", id: localId, prompt: "Repeat" });
     await assert.rejects(run(localId, { persistent: false }), /persistent: true.*context: "fresh"/);
     const reopened = json(await run(localId, {}));
-    assert.equal((await result(text(reopened.id))).persistent, true);
+    assert.equal((await result(text(reopened["id"])))["persistent"], true);
     const expire = async () => {
       fs.writeFileSync(path.join(project, "expire"), "");
-      const expired = text(json(await run(localId, {})).id);
+      const expired = text(json(await run(localId, {}))["id"]);
       await until(() => settled(expired), "hosted deadline terminates the run");
       assert.match(await inspect(expired), /: failed;[\s\S]*Persistent deadline reached/);
     };
     // A handled input never owns a provider request. The next, unrelated native
     // wake must not inherit any renewal flag from that delegated prompt.
     await expire();
-    const handled = text(json(await run(localId, { prompt: "Handle locally" })).id);
+    const handled = text(json(await run(localId, { prompt: "Handle locally" }))["id"]);
     await until(() => settled(handled), "input hook handles the delegated prompt");
     assert.ok(fs.existsSync(path.join(project, "handled")));
     const handledStatus = await inspect(handled);
@@ -593,17 +593,17 @@ export default async function blocked() {
           "expired child exits",
         );
       }
-      const renewed = await result(text(json(await run(localId, {})).id));
-      assert.equal(renewed.renewed, true);
+      const renewed = await result(text(json(await run(localId, {}))["id"]));
+      assert.equal(renewed["renewed"], true);
     }
     assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
     // Only the resident child now has this provider. A fresh registry would lose it.
     fs.unlinkSync(path.join(project, ".pi/extensions/responses.js"));
     const resumed = json(await run(localId, {}));
-    const resumedId = text(resumed.id);
+    const resumedId = text(resumed["id"]);
     const resumedResult = await result(resumedId);
-    assert.equal(resumedResult.persistent, true);
-    assert.equal(resumedResult.renewed, undefined);
+    assert.equal(resumedResult["persistent"], true);
+    assert.equal(resumedResult["renewed"], undefined);
     const before = list(base);
     await assert.rejects(
       run(resumedId, { persistent: false }),
@@ -660,7 +660,7 @@ export default async function blocked() {
     session.setThinkingLevel("low");
     Reflect.apply(setPersistent, session, [true]);
     const fork = json(await delegate({ context: "fork" }));
-    assert.deepEqual(await result(text(fork.id)), {
+    assert.deepEqual(await result(text(fork["id"])), {
       persistent: false,
       thinking: "low",
       clock: false,

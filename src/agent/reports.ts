@@ -39,10 +39,10 @@ function resetsReports(entry: SessionEntry): boolean {
   const { details, summary } = entry;
   return !(
     isRecord(details) &&
-    details.posthorse === 1 &&
-    (details.reason === "threshold" ||
-      details.reason === "overflow" ||
-      details.reason === "rollover") &&
+    details["posthorse"] === 1 &&
+    (details["reason"] === "threshold" ||
+      details["reason"] === "overflow" ||
+      details["reason"] === "rollover") &&
     summary.trimStart().startsWith("Automatic context rollover recovery record.")
   );
 }
@@ -64,22 +64,22 @@ function removedMessages(chain: readonly SessionEntry[]): Set<string> {
 function readReport(details: unknown, owner: string): ChildReport | undefined {
   if (
     !ownedCompletion(details, owner) ||
-    details.reportVersion !== REPORT_VERSION ||
+    details["reportVersion"] !== REPORT_VERSION ||
     details.id.length === 0
   ) {
     return;
   }
   const status =
-    details.status === "interrupted"
+    details["status"] === "interrupted"
       ? "interrupted"
-      : completionDisposition(recordAt(details, "result")?.status);
+      : completionDisposition(recordAt(details, "result")?.["status"]);
   if (status === undefined) {
     return;
   }
   return {
     id: details.id,
     status,
-    ...(typeof details.name === "string" ? { name: safePrefix(details.name, 256) } : {}),
+    ...(typeof details["name"] === "string" ? { name: safePrefix(details["name"], 256) } : {}),
   };
 }
 
@@ -92,11 +92,11 @@ function applyDecision(
   owner: string,
   data: unknown,
 ): void {
-  if (!isRecord(data) || data.owner !== owner || !isUnknownArray(data.ids)) {
+  if (!isRecord(data) || data["owner"] !== owner || !isUnknownArray(data["ids"])) {
     return;
   }
-  for (const id of data.ids) {
-    if (typeof id === "string" && (reports.has(id) || data.continued === true)) {
+  for (const id of data["ids"]) {
+    if (typeof id === "string" && (reports.has(id) || data["continued"] === true)) {
       reports.set(id, undefined);
     }
   }

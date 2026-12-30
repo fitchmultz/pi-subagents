@@ -29,20 +29,20 @@ export function lastRequest(msg: UnknownRecord): {
   readonly query: NativeReadQuery;
   readonly parked?: SessionInfo | undefined;
 } {
-  const from = normalizeSessionInfo(msg.from);
-  const parked = msg.parked === undefined ? undefined : normalizeSessionInfo(msg.parked);
+  const from = normalizeSessionInfo(msg["from"]);
+  const parked = msg["parked"] === undefined ? undefined : normalizeSessionInfo(msg["parked"]);
   if (
-    typeof msg.requestId !== "string" ||
+    typeof msg["requestId"] !== "string" ||
     !from ||
     parked === null ||
-    !isNativeReadQuery(msg.query)
+    !isNativeReadQuery(msg["query"])
   ) {
     throw new Error("Invalid last-message request");
   }
   return {
-    requestId: msg.requestId,
+    requestId: msg["requestId"],
     from,
-    query: msg.query,
+    query: msg["query"],
     parked,
   };
 }
@@ -62,14 +62,14 @@ export class LastMessageRequests {
   }
 
   receive(message: UnknownRecord): void {
-    if (typeof message.requestId !== "string" || !isNativeReadResult(message.result)) {
+    if (typeof message["requestId"] !== "string" || !isNativeReadResult(message["result"])) {
       throw new Error("Invalid last-message response");
     }
-    const pending = this.pending.take(message.requestId);
+    const pending = this.pending.take(message["requestId"]);
     if (!pending) {
       return;
     }
-    pending.resolve(message.result);
+    pending.resolve(message["result"]);
   }
 
   async last(

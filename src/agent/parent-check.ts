@@ -49,10 +49,10 @@ type BirthReader = (pid: number) => number | undefined;
 /** Bind the OS process table lazily: the ordinary control pipe never needs it. */
 function darwinBirthReader(): BirthReader | null {
   const ffi = process.getBuiltinModule("node:ffi");
-  if (!isRecord(ffi) || typeof ffi.dlopen !== "function") {
+  if (!isRecord(ffi) || typeof ffi["dlopen"] !== "function") {
     return null;
   }
-  const library: unknown = Reflect.apply(ffi.dlopen, ffi, [
+  const library: unknown = Reflect.apply(ffi["dlopen"], ffi, [
     "/usr/lib/libproc.dylib",
     {
       proc_pidinfo: {
@@ -61,7 +61,7 @@ function darwinBirthReader(): BirthReader | null {
       },
     },
   ]);
-  const info = recordAt(library, "functions")?.proc_pidinfo;
+  const info = recordAt(library, "functions")?.["proc_pidinfo"];
   if (typeof info !== "function") {
     return null;
   }

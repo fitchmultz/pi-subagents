@@ -437,7 +437,7 @@ try {
             PROBE_MODE: mode,
             STOP_BEFORE_WARMUP: stopBeforeWarmup,
             PI_INTERCOM_RUNTIME_DIR: path.join(
-              process.env.PI_SUBAGENTS_TEST_SUITE_HOME ?? os.tmpdir(),
+              process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] ?? os.tmpdir(),
               `ps-ic-${process.pid}`,
             ),
           },
@@ -631,7 +631,7 @@ try {
         env: {
           ...process.env,
           PI_INTERCOM_RUNTIME_DIR: path.join(
-            process.env.PI_SUBAGENTS_TEST_SUITE_HOME ?? os.tmpdir(),
+            process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] ?? os.tmpdir(),
             `ps-ic-reject-${process.pid}`,
           ),
         },

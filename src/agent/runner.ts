@@ -1,27 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ValidatedTarget } from "./preflight.ts";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
-import { hasErrorCode } from "../shared/unknown.ts";
 import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
-import {
-  commandSchema,
-  STOP_ESCALATION_TIMEOUT_MS,
-  type Command,
-  type Launch,
-} from "./contracts.ts";
-import {
-  fileStamp,
-  withRuntime,
-  read,
-  runDirectory,
-  safeId,
-  savedLaunch,
-  write,
-} from "./storage.ts";
+import { STOP_ESCALATION_TIMEOUT_MS, type Command, type Launch } from "./contracts.ts";
+import { withRuntime, runDirectory, safeId, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
@@ -42,129 +26,14 @@ import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure, workingPath } from "./generation.ts";
-import { AdmissionRetries, matchesActorLaunch, runCommandFenced } from "./run-state.ts";
+import { matchesActorLaunch } from "./run-state.ts";
+import { CommandInbox } from "./runner-commands.ts";
+import {
+  observeNativeTurn,
+  type NativeTurnObserver,
+  type PromptDisposition,
+} from "./runner-turn-observer.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
-
-type PromptDisposition = "started" | "handled";
-interface NativeTurnHandlers {
-  readonly onSettled: () => void;
-  readonly refreshUsage: () => void;
-}
-
-function observeNativeTurn(session: AgentSession, wake: () => void, stopping: () => boolean) {
-  let settled: PromiseWithResolvers<undefined> | undefined;
-  let turnWait: PromiseWithResolvers<undefined> | undefined;
-  let activeTurns = 0;
-  let handlers: NativeTurnHandlers | undefined;
-  const agent = session.agent;
-  const agentPrompt = agent.prompt.bind(agent);
-  const guardedAgentPrompt: typeof agent.prompt = async (
-    input: string | AgentMessage | AgentMessage[],
-    images?: ImageContent[],
-  ) => {
-    if (stopping()) {
-      throw new DOMException(
-        "Delegated prompt stopped before the native run started.",
-        "AbortError",
-      );
-    }
-    if (typeof input === "string") {
-      return agentPrompt(input, images);
-    }
-    return agentPrompt(input);
-  };
-  agent.prompt = guardedAgentPrompt;
-  const beginTurn = (): void => {
-    activeTurns++;
-  };
-  const endTurn = (): void => {
-    activeTurns--;
-    if (activeTurns === 0) {
-      turnWait?.resolve(undefined);
-      turnWait = undefined;
-    }
-    wake();
-  };
-  // Both hosts await every deferred settlement action inside the outer run's
-  // finally block, so tracking all three public turn entry points holds
-  // admission through preflight, runs, settlement, and deferred actions.
-  const wrapTurn = async (run: () => Promise<void>): Promise<void> => {
-    beginTurn();
-    try {
-      await run();
-    } finally {
-      endTurn();
-    }
-  };
-  const prompt = session.prompt.bind(session);
-  const sendCustomMessage = session.sendCustomMessage.bind(session);
-  const sendUserMessage = session.sendUserMessage.bind(session);
-  const observedPrompt: typeof session.prompt = (...args) => wrapTurn(() => prompt(...args));
-  const observedSendCustomMessage: typeof session.sendCustomMessage = (message, options) =>
-    wrapTurn(() => sendCustomMessage(message, options));
-  const observedSendUserMessage: typeof session.sendUserMessage = (content, options) =>
-    wrapTurn(() => sendUserMessage(content, options));
-  session.prompt = observedPrompt;
-  session.sendCustomMessage = observedSendCustomMessage;
-  session.sendUserMessage = observedSendUserMessage;
-  const unsubscribe = session.subscribe((event) => {
-    if (event.type === "agent_start") {
-      settled ??= Promise.withResolvers<undefined>();
-    } else if (event.type === "tool_execution_start" || event.type === "turn_end") {
-      // Both hosts persist after message_end. Refresh before a long tool or a background wait.
-      handlers?.refreshUsage();
-    } else if (event.type === "agent_settled") {
-      handlers?.onSettled();
-      settled?.resolve(undefined);
-      settled = undefined;
-      wake();
-    }
-  });
-  return {
-    close() {
-      unsubscribe();
-      if (agent.prompt === guardedAgentPrompt) {
-        Reflect.deleteProperty(agent, "prompt");
-      }
-      for (const [key, value] of [
-        ["prompt", observedPrompt],
-        ["sendCustomMessage", observedSendCustomMessage],
-        ["sendUserMessage", observedSendUserMessage],
-      ] as const) {
-        if (Reflect.get(session, key) === value) {
-          Reflect.deleteProperty(session, key);
-        }
-      }
-    },
-    get busy(): boolean {
-      return !session.isIdle || settled !== undefined || activeTurns > 0;
-    },
-    watch(next: NativeTurnHandlers): () => void {
-      handlers = next;
-      return () => {
-        if (handlers === next) {
-          handlers = undefined;
-        }
-      };
-    },
-    // Join an active native turn via session.waitForIdle() first, then hold
-    // through agent_settled and any deferred turn preflight/settlement work.
-    waiting: (): Promise<void> | undefined => {
-      if (!session.isIdle) {
-        return session.waitForIdle();
-      }
-      if (settled !== undefined) {
-        return settled.promise;
-      }
-      if (activeTurns > 0) {
-        turnWait ??= Promise.withResolvers<undefined>();
-        return turnWait.promise;
-      }
-      return;
-    },
-  };
-}
-type NativeTurnObserver = ReturnType<typeof observeNativeTurn>;
 
 interface LiveActor {
   readonly session: AgentSession;
@@ -208,10 +77,7 @@ class Actor {
   // A deferred run waits for an idle session, which has no command-file event.
   private deferredRun = false;
   private readonly errors: string[] = [];
-  private readonly started = new Set<string>();
-  private readonly admissionRetries = new AdmissionRetries();
-  // Actor-local validation metadata only; never retain command prompts or receipt authority.
-  private readonly validated = new Map<string, { identity: string; id: string }>();
+  private readonly commands: CommandInbox;
   private readonly accounting = new UsageIndex();
   private readonly base: string;
   private readonly initial: Launch;
@@ -222,6 +88,7 @@ class Actor {
     this.initial = initial;
     this.latestLaunch = initial;
     this.token = token;
+    this.commands = new CommandInbox(base, initial, token);
     this.parent = new ParentCheck(path.join(base, "attachment.json"), this.stop, this.errors);
   }
   private activeLaunch(): Launch {
@@ -252,9 +119,6 @@ class Actor {
     } catch (error) {
       this.errors.push(errorText(error));
     }
-  }
-  private admissionPath(id: string): string {
-    return path.join(this.dir, "admissions", `${safeId(id)}.json`);
   }
   private readonly stop = (): void => {
     if (this.stopping) {
@@ -534,27 +398,13 @@ class Actor {
       actor.observation.working(false);
     }
   }
-  private commandLaunch(command: Command): Launch | undefined {
-    const receipt = this.admissionPath(command.id);
-    if (fs.existsSync(receipt) || this.started.has(command.id)) {
-      return undefined;
-    }
-    if (command.action === "run" && runCommandFenced(this.base, command.runId)) {
-      return undefined;
-    }
-    const launch = savedLaunch(this.base, command.runId, this.initial.owner);
-    if (launch.rootId !== this.initial.rootId || launch.sessionFile !== this.initial.sessionFile) {
-      throw new Error("Foreign conversation command.");
-    }
-    return withRuntime(launch, this.initial.sdk);
-  }
   private admitPending(): void {
-    for (const command of this.pending()) {
+    for (const command of this.commands.pending()) {
       this.accept(command);
     }
   }
   private admitGuidance(launch: Launch): void {
-    for (const command of this.pending()) {
+    for (const command of this.commands.pending()) {
       if (command.action === "steer" && command.runId === launch.id) {
         this.accept(command);
       }
@@ -562,8 +412,7 @@ class Actor {
   }
   private accept(command: Command): void {
     const { session, turns } = this.requireActor();
-    const receipt = this.admissionPath(command.id);
-    const launch = this.commandLaunch(command);
+    const launch = this.commands.launch(command);
     if (!launch) {
       return;
     }
@@ -575,68 +424,13 @@ class Actor {
       this.deferredRun = true;
       return;
     }
-    const disposition = this.disposition(command, launch, session);
-    if (disposition === "pending") {
-      return;
-    }
-    // This is queue admission, never a claim of native journal publication.
-    const admitted = this.admissionRetries.tryPublish(
-      command.id,
-      () =>
-        write(
-          receipt,
-          {
-            id: command.id,
-            runId: launch.id,
-            action: command.action,
-            state: disposition,
-            at: Date.now(),
-          },
-          true,
-        ),
-      this.errors,
-    );
-    if (admitted !== "admitted") {
-      this.deferredRun ||= admitted === "deferred";
-      return;
-    }
-    this.started.add(command.id);
-    if (disposition === "accepted") {
+    const work = this.stopping || this.work.kind !== "running" ? undefined : this.work;
+    const admitted = this.commands.admit(command, launch, work, session, this.errors);
+    if (admitted === "deferred") {
+      this.deferredRun = true;
+    } else if (admitted === "accepted") {
       this.applyCommand(command, launch, session);
     }
-  }
-  private disposition(
-    command: Command,
-    launch: Launch,
-    session: AgentSession,
-  ): "accepted" | "pending" | "stale" {
-    switch (command.action) {
-      case "stop":
-        return command.actorToken !== this.token ? "stale" : "accepted";
-      case "steer":
-        return this.guidanceDisposition(launch, session);
-      case "run":
-        return "accepted";
-    }
-  }
-  private guidanceDisposition(
-    launch: Launch,
-    session: AgentSession,
-  ): "accepted" | "pending" | "stale" {
-    const work = this.work;
-    if (
-      this.stopping ||
-      work.kind !== "running" ||
-      work.launch.id !== launch.id ||
-      work.finalizing === true
-    ) {
-      return "stale";
-    }
-    // Keep guidance on disk during preflight.
-    if (work.baseline === undefined) {
-      return "pending";
-    }
-    return session.isIdle && work.wait === undefined ? "stale" : "accepted";
   }
   private applyCommand(command: Command, launch: Launch, session: AgentSession): void {
     switch (command.action) {
@@ -659,47 +453,6 @@ class Actor {
         });
     }
   }
-  private pendingCommand(file: string): Command | undefined {
-    const identity = fileStamp(file);
-    const cached = this.validated.get(file);
-    if (
-      identity !== undefined &&
-      cached?.identity === identity &&
-      fs.existsSync(this.admissionPath(cached.id))
-    ) {
-      return;
-    }
-    this.validated.delete(file);
-    const command = read(file, commandSchema);
-    if (command) {
-      safeId(command.id);
-      // A replacement during validation must not inherit the old body's validated identity.
-      if (identity !== undefined && fileStamp(file) === identity) {
-        this.validated.set(file, { identity, id: command.id });
-      }
-    }
-    return command;
-  }
-  private pending(): Command[] {
-    const dir = path.join(this.dir, "commands");
-    let entries: string[];
-    try {
-      entries = fs.readdirSync(dir);
-    } catch (error) {
-      if (hasErrorCode(error, "ENOENT")) {
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        return [];
-      }
-      throw error;
-    }
-    return entries
-      .filter((file) => file.endsWith(".json"))
-      .flatMap((file) => {
-        const command = this.pendingCommand(path.join(dir, file));
-        return command ? [command] : [];
-      })
-      .sort((a, b) => a.createdAt - b.createdAt);
-  }
   private shouldExit(): boolean {
     const now = performance.now();
     if (!this.stopping && now >= this.nextParentCheck) {
@@ -711,8 +464,8 @@ class Actor {
   }
   /** Durable command readiness, not elapsed time, defines admission. */
   async #admitCommands(runtime: Runtime, parked: Parking): Promise<void> {
-    // Queued commands create this directory; otherwise pending() does and the next pass arms.
-    const directory = path.join(this.dir, "commands");
+    // Queued commands create this directory; otherwise the inbox does and the next pass arms.
+    const directory = this.commands.directory;
     const commands = new DirectoryWatch(directory, () => true, this.wake.raise);
     try {
       while (!this.shouldExit()) {
@@ -762,7 +515,7 @@ class Actor {
         },
         // Raced commands and viewers keep this actor resident; the loop admits after release.
         quiet: () => {
-          const queued = this.pending().some((command) => this.commandLaunch(command));
+          const queued = this.commands.pending().some((command) => this.commands.launch(command));
           if (queued) {
             this.wake.raise();
           }

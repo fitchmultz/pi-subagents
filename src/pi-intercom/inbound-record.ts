@@ -24,16 +24,16 @@ export function publicationMetadata(message: Message): Pick<Message, "guard" | "
   };
 }
 function isLocalJournalMessage(value: unknown): value is Message {
-  if (!isRecord(value) || !isRecord(value.content)) {
+  if (!isRecord(value) || !isRecord(value["content"])) {
     return false;
   }
   // Local result/control messages keep arbitrary output text, unlike broker trust-boundary input.
   // localEntry writes only these required fields; reject malformed optional protocol metadata.
   return (
-    typeof value.id === "string" &&
-    finiteNumber(value.timestamp) &&
-    typeof value.content.text === "string" &&
-    value.content.attachments === undefined &&
+    typeof value["id"] === "string" &&
+    finiteNumber(value["timestamp"]) &&
+    typeof value["content"]["text"] === "string" &&
+    value["content"]["attachments"] === undefined &&
     ["returnAddress", "human", "guard", "replyHint"].every((key) => value[key] === undefined)
   );
 }
@@ -48,14 +48,14 @@ export function replyAddress(from: SessionInfo): string | undefined {
 }
 
 function isInboundEntry(value: unknown): value is InboundMessageEntry {
-  if (!isRecord(value) || !isRecord(value.from) || typeof value.from.id !== "string") {
+  if (!isRecord(value) || !isRecord(value["from"]) || typeof value["from"]["id"] !== "string") {
     return false;
   }
-  const sender = value.from.id;
+  const sender = value["from"]["id"];
   return (
-    isSessionRegistration(value.from) &&
-    isJournalMessage(value.message, sender) &&
-    (value.bodyText === undefined || typeof value.bodyText === "string")
+    isSessionRegistration(value["from"]) &&
+    isJournalMessage(value["message"], sender) &&
+    (value["bodyText"] === undefined || typeof value["bodyText"] === "string")
   );
 }
 
@@ -67,14 +67,14 @@ export function readInboundEntry({
   content: unknown;
   details?: unknown;
 }): InboundMessageEntry | undefined {
-  if (!isRecord(details) || !isRecord(details.message)) {
+  if (!isRecord(details) || !isRecord(details["message"])) {
     return;
   }
   const text = readMessageText(content, details);
   const entry =
     text === undefined
       ? details
-      : { from: details.from, message: { ...details.message, content: { text } } };
+      : { from: details["from"], message: { ...details["message"], content: { text } } };
   return isInboundEntry(entry) ? entry : undefined;
 }
 
@@ -83,25 +83,27 @@ function isPendingInbound(value: unknown): value is PendingInboundMessage {
     return false;
   }
   return (
-    (value.stage === "queued" || value.stage === "native") &&
-    typeof value.receivedAt === "number" &&
+    (value["stage"] === "queued" || value["stage"] === "native") &&
+    typeof value["receivedAt"] === "number" &&
     isInboundEntry(value)
   );
 }
 export function isInboundCheckpoint(
   value: unknown,
 ): value is InboundCheckpoint & { readonly sessionId: string } {
-  if (!isRecord(value) || typeof value.sessionId !== "string") {
+  if (!isRecord(value) || typeof value["sessionId"] !== "string") {
     return false;
   }
   if ("entry" in value) {
-    return isPendingInbound(value.entry);
+    return isPendingInbound(value["entry"]);
   }
   return (
-    typeof value.messageId === "string" &&
-    (value.stage === "queued" || value.stage === "native" || value.stage === "discarded") &&
-    (value.queueOwned === undefined ||
-      (typeof value.queueOwned === "boolean" && value.stage === "native"))
+    typeof value["messageId"] === "string" &&
+    (value["stage"] === "queued" ||
+      value["stage"] === "native" ||
+      value["stage"] === "discarded") &&
+    (value["queueOwned"] === undefined ||
+      (typeof value["queueOwned"] === "boolean" && value["stage"] === "native"))
   );
 }
 /** Unvalidated: lets a receipt skip checkpoints for other messages before full validation. */
@@ -110,9 +112,9 @@ export function checkpointMessageId(value: unknown): unknown {
     return;
   }
   if ("entry" in value) {
-    return isRecord(value.entry) && isRecord(value.entry.message)
-      ? value.entry.message.id
+    return isRecord(value["entry"]) && isRecord(value["entry"]["message"])
+      ? value["entry"]["message"]["id"]
       : undefined;
   }
-  return value.messageId;
+  return value["messageId"];
 }

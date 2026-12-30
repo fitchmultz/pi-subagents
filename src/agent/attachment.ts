@@ -175,14 +175,14 @@ function isFilelessHandoffState(value: unknown): value is FilelessHandoffState {
   if (!isRecord(value)) {
     return false;
   }
-  if (value.kind === "single") {
-    return typeof value.runtime === "string";
+  if (value["kind"] === "single") {
+    return typeof value["runtime"] === "string";
   }
   return (
-    value.kind === "ambiguous" &&
-    typeof value.remaining === "number" &&
-    Number.isInteger(value.remaining) &&
-    value.remaining > 0
+    value["kind"] === "ambiguous" &&
+    typeof value["remaining"] === "number" &&
+    Number.isInteger(value["remaining"]) &&
+    value["remaining"] > 0
   );
 }
 

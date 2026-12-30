@@ -3,7 +3,6 @@
 **/.oxlintrc.* @fitchmultz
 **/oxlint.config.* @fitchmultz
 /.oxfmtrc.json @fitchmultz
-/.gitattributes @fitchmultz
 /tsconfig*.json @fitchmultz
 /package.json @fitchmultz
 /package-lock.json @fitchmultz

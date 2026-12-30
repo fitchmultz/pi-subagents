@@ -68,7 +68,7 @@ export async function startCodexDaemon(
       assert.ok(Buffer.isBuffer(data));
       const call = json(data.toString("utf8"));
       calls.push(call);
-      if (mode === "stopping" && call.method === "thread/read") {
+      if (mode === "stopping" && call["method"] === "thread/read") {
         heldRead = () => reply(socket, call, mode);
         return;
       }

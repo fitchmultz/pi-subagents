@@ -93,7 +93,7 @@ nodeTest(
           recovered
             .prepare("SELECT settledAt FROM wake_attempts ORDER BY sequence")
             .all()
-            .map((row) => row.settledAt),
+            .map((row) => row["settledAt"]),
           Array<number>(20).fill(now + 3600000),
           "every exited helper settles from this recovery observation",
         );
@@ -142,8 +142,12 @@ nodeTest(
         assert.equal(rows.length, 2, "failed completion cannot drop the original slot");
         const [retriedRow, openRow] = rows;
         assert.ok(retriedRow !== undefined && openRow !== undefined, "expected two attempt rows");
-        assert.equal(retriedRow.settledAt, now + 3600000, "retry uses the later durable bound");
-        assert.equal(openRow.settledAt, null, "new attempt is still open before transport settles");
+        assert.equal(retriedRow["settledAt"], now + 3600000, "retry uses the later durable bound");
+        assert.equal(
+          openRow["settledAt"],
+          null,
+          "new attempt is still open before transport settles",
+        );
       } finally {
         db.close();
       }

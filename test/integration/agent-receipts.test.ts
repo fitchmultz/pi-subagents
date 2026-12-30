@@ -276,7 +276,7 @@ for (const kind of ["native", "agy"]) {
       assert.equal(repair.callCount, 2, "repeated write failures back off");
       t.mock.timers.tick(200);
       assert.equal(
-        record(JSON.parse(fs.readFileSync(pending, "utf8"))).terminalEntryId,
+        record(JSON.parse(fs.readFileSync(pending, "utf8")))["terminalEntryId"],
         terminalCandidate,
       );
     } finally {
@@ -285,7 +285,7 @@ for (const kind of ["native", "agy"]) {
       syncBuiltinESMExports();
     }
     if (coordinator instanceof ExternalAgentOwner) {
-      assert.deepEqual(record(JSON.parse(fs.readFileSync(ledger, "utf8"))).completions, [
+      assert.deepEqual(record(JSON.parse(fs.readFileSync(ledger, "utf8")))["completions"], [
         "old",
         "healthy",
         "pending",
@@ -294,7 +294,7 @@ for (const kind of ["native", "agy"]) {
       await h.session.waitForIdle();
       for (const entry of h.manager.getEntries()) {
         if (entry.type === "custom_message" && entry.customType === "agent-completion") {
-          delivered.push(String(record(entry.details).id));
+          delivered.push(String(record(entry.details)["id"]));
         }
       }
     }
@@ -380,7 +380,7 @@ nodeTest("agy retains only previously awaited accounting retries", async (t) => 
   agy.scan();
   assert.ok(fresh.calledOnce);
   assert.equal(
-    record(JSON.parse(fs.readFileSync(accounting, "utf8"))).terminalEntryId,
+    record(JSON.parse(fs.readFileSync(accounting, "utf8")))["terminalEntryId"],
     terminalCandidate,
   );
   assert.equal(
@@ -573,7 +573,7 @@ nodeTest(
             (message) =>
               message.role === "custom" &&
               message.customType === "agent-completion" &&
-              record(message.details).id === doneRunId,
+              record(message.details)["id"] === doneRunId,
           ),
       "the child completion queued during the parent turn",
     );
@@ -597,14 +597,14 @@ nodeTest(
             (message) =>
               message.role === "custom" &&
               message.customType === "agent-completion" &&
-              record(message.details).id === queuedRunId,
+              record(message.details)["id"] === queuedRunId,
           ),
       "the second child completion queued during the parent turn",
     );
     assert.equal(completionDelivery(owner, doneRunId, undefined).kind, "held");
     const queued = steer.mock.calls[0]?.arguments[0];
     assert.ok(queued?.role === "custom" && queued.customType === "agent-completion");
-    assert.equal(record(queued.details).id, queuedRunId);
+    assert.equal(record(queued.details)["id"], queuedRunId);
 
     releaseStream.resolve(undefined);
     await promptPromise;
@@ -616,7 +616,7 @@ nodeTest(
       .getEntries()
       .flatMap((entry) =>
         entry.type === "custom_message" && entry.customType === "agent-completion"
-          ? [record(entry.details).id]
+          ? [record(entry.details)["id"]]
           : [],
       );
     assert.deepEqual(
@@ -740,7 +740,7 @@ nodeTest(
         .readFileSync(h.file, "utf8")
         .split("\n")
         .slice(0, -1)
-        .some((line) => record(JSON.parse(line)).id === receipt.id),
+        .some((line) => record(JSON.parse(line))["id"] === receipt.id),
       "the migrated ID is physically LF-published",
     );
     assert.equal(published(h.context, h.launch), receipt.id, "native memory is still stale");
@@ -825,7 +825,7 @@ nodeTest(
       .getEntries()
       .flatMap((entry) =>
         entry.type === "custom_message" && entry.customType === "agent-completion"
-          ? [record(entry.details).id]
+          ? [record(entry.details)["id"]]
           : [],
       );
     assert.deepEqual(ids, ["z-original", "a-continuation"]);
@@ -895,7 +895,7 @@ nodeTest(
     assert.deepEqual(scan(), []);
     const pendingResult = fs.readFileSync(resultFile, "utf8");
     assert.ok("accountingPending" in record(JSON.parse(pendingResult)));
-    assert.equal(record(JSON.parse(pendingResult)).status, "completed");
+    assert.equal(record(JSON.parse(pendingResult))["status"], "completed");
     assert.equal(
       fs.readFileSync(path.join(base, "a-continuation", "output.txt"), "utf8"),
       "Result a-continuation",
@@ -942,7 +942,7 @@ nodeTest(
         const content = pendingNotice?.message.content;
         assert.ok(typeof content === "string");
         assert.match(content, /completed\. \nResult a-continuation/);
-        const result = record(record(pendingNotice?.message.details).result);
+        const result = record(record(pendingNotice?.message.details)["result"]);
         assert.deepEqual(result, record(JSON.parse(pendingResult)));
       }
       assert.equal(
@@ -1018,10 +1018,10 @@ nodeTest(
     assert.deepEqual(scan(), []);
     const repaired = record(JSON.parse(fs.readFileSync(resultFile, "utf8")));
     assert.equal("accountingPending" in repaired, false, "repair retries after the receipt");
-    assert.equal(repaired.terminalEntryId, terminal);
-    assert.deepEqual(repaired.contributions, []);
-    assert.equal(repaired.status, "completed");
-    assert.equal(repaired.endedAt, 20);
+    assert.equal(repaired["terminalEntryId"], terminal);
+    assert.deepEqual(repaired["contributions"], []);
+    assert.equal(repaired["status"], "completed");
+    assert.equal(repaired["endedAt"], 20);
     assert.equal(
       fs.readFileSync(path.join(base, "a-continuation", "output.txt"), "utf8"),
       "Result a-continuation",
@@ -1149,7 +1149,7 @@ nodeTest(
     assert.equal(followUp.mock.callCount(), 0, "notices must never queue in followUp");
     const steeredIds = steer.mock.calls.flatMap(({ arguments: [message] }) =>
       message.role === "custom" && message.customType === "agent-completion"
-        ? [record(message.details).id]
+        ? [record(message.details)["id"]]
         : [],
     );
     assert.deepEqual(steeredIds, runs);

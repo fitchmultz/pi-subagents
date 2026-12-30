@@ -21,17 +21,17 @@ function preview(
   legacy: boolean,
 ): NativeRecord | undefined {
   const entry = record.value;
-  if (typeof entry.type !== "string") {
+  if (typeof entry["type"] !== "string") {
     return undefined;
   }
-  const id = typeof entry.id === "string" ? entry.id : `legacy-${record.start}`;
-  const parentId = legacy ? parent : entry.parentId;
+  const id = typeof entry["id"] === "string" ? entry["id"] : `legacy-${record.start}`;
+  const parentId = legacy ? parent : entry["parentId"];
   const value: NativePreview = {
     ...entry,
-    type: entry.type,
+    type: entry["type"],
     id,
     parentId: typeof parentId === "string" || parentId === null ? parentId : undefined,
-    timestamp: typeof entry.timestamp === "string" ? entry.timestamp : undefined,
+    timestamp: typeof entry["timestamp"] === "string" ? entry["timestamp"] : undefined,
   };
   return { value, start: record.start, end: record.end };
 }
@@ -83,7 +83,7 @@ export class NativeJournal {
   }
   private stage(raw: JournalRecord): void {
     const header = this.records[0] ?? this.pending[0];
-    const record = preview(raw, this.parent, header?.value.version === 1);
+    const record = preview(raw, this.parent, header?.value["version"] === 1);
     if (!record) {
       if (this.policy !== "inspect") {
         throw new SyntaxError(`Native record at byte ${raw.start} requires a type`);
@@ -290,8 +290,8 @@ function liveJournalContinuous(
   header: UnknownRecord | undefined,
 ): boolean {
   return (
-    header?.type === "session" &&
-    header.version === 3 &&
+    header?.["type"] === "session" &&
+    header["version"] === 3 &&
     before.dev === after.dev &&
     before.ino === after.ino &&
     after.size >= before.size

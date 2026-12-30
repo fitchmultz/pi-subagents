@@ -14,11 +14,11 @@ import {
 import { Type } from "typebox";
 
 export default function fixture(pi: ExtensionAPI): void {
-  const root = process.env.OBSERVE_TEST_ROOT;
+  const root = process.env["OBSERVE_TEST_ROOT"];
   if (root === undefined) {
     throw new Error("OBSERVE_TEST_ROOT required");
   }
-  const child = process.env.PI_INTERCOM_PARENT_SESSION_ID !== undefined;
+  const child = process.env["PI_INTERCOM_PARENT_SESSION_ID"] !== undefined;
   if (!child) {
     pi.on("tool_result", (event) => {
       if (event.toolName === "delegate") {
@@ -113,7 +113,7 @@ export default function fixture(pi: ExtensionAPI): void {
             arguments: {
               prompt: "OBSERVE_CHILD",
               name: "watch-child 雪",
-              context: process.env.OBSERVE_TEST_CONTEXT === "fork" ? "fork" : "fresh",
+              context: process.env["OBSERVE_TEST_CONTEXT"] === "fork" ? "fork" : "fresh",
             },
           },
         ],

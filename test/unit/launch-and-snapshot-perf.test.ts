@@ -29,7 +29,7 @@ import { createNativeSessionFixture } from "../support/native-session.ts";
 import { dead, until } from "../support/single-agent-runtime.ts";
 
 nodeTest("preflight validates the exact joined SDK worker without another fork", async (t) => {
-  const cwd = text(process.env.HOME);
+  const cwd = text(process.env["HOME"]);
   const agentDir = path.join(cwd, "joined-agent");
   const marker = path.join(agentDir, "pid");
   fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
@@ -176,7 +176,7 @@ nodeTest("a waiting delegate keeps the host alive until SDK readiness", () => {
 
 nodeTest("standby subscribes only to tool calls and skips idle assistant content", async (t) => {
   const native = await createNativeSessionFixture({
-    cwd: text(process.env.HOME),
+    cwd: text(process.env["HOME"]),
     agentDir: getPiAgentDir(),
     configure(pi) {
       const on = t.mock.method(pi, "on");
@@ -200,7 +200,7 @@ nodeTest("standby subscribes only to tool calls and skips idle assistant content
 nodeTest(
   "streaming keeps one lookahead worker for a delegate burst; cancellation and shutdown retire only unassigned workers",
   async (t) => {
-    const cwd = text(process.env.HOME);
+    const cwd = text(process.env["HOME"]);
     const agentDir = getPiAgentDir();
     const marker = path.join(cwd, "child-factories");
     const extensions = path.join(agentDir, "extensions");
@@ -316,7 +316,7 @@ export default function fixture(pi) {
           delegate.execute(String(index), { prompt: "Start", readOnly: true }),
         ),
       );
-      const ids = receipts.map((receipt) => text(json(textAt(receipt.content)).id));
+      const ids = receipts.map((receipt) => text(json(textAt(receipt.content))["id"]));
       const pids = ids.map((id) => actor(base, launchAt(base, id, owner))?.pid);
       assert.equal(new Set(pids).size, 3);
       assert.equal(pids[0], warm.pid);
@@ -326,7 +326,7 @@ export default function fixture(pi) {
       );
       for (const id of ids) {
         assert.equal(
-          json(fs.readFileSync(path.join(base, id, "result.json"), "utf8")).status,
+          json(fs.readFileSync(path.join(base, id, "result.json"), "utf8"))["status"],
           "completed",
         );
       }
@@ -335,7 +335,7 @@ export default function fixture(pi) {
         pids.map((pid) => JSON.stringify([pid, fs.realpathSync(cwd), agentDir, owner])).toSorted(),
       );
       const cold = await delegate.execute("0", { prompt: "Cold", readOnly: true });
-      const coldId = text(json(textAt(cold.content)).id);
+      const coldId = text(json(textAt(cold.content))["id"]);
       await until(() => fs.existsSync(path.join(base, coldId, "result.json")), "cold completion");
       assert.ok(!pids.includes(actor(base, launchAt(base, coldId, owner))?.pid));
       assert.equal(workers.length, 1);
@@ -371,7 +371,7 @@ export default function fixture(pi) {
 nodeTest(
   "cross-directory delegation validates and executes the target provider in one runner",
   async (t) => {
-    const cwd = text(process.env.HOME);
+    const cwd = text(process.env["HOME"]);
     const agentDir = getPiAgentDir();
     const project = path.join(cwd, "project");
     const extensions = path.join(project, ".pi/extensions");
@@ -428,7 +428,7 @@ export default function project(pi) {
     const call = async (name: string, args: object) => {
       const tool = native.session.agent.state.tools.find((entry) => entry.name === name);
       assert.ok(tool);
-      return text(json(textAt((await tool.execute("launch", args)).content)).id);
+      return text(json(textAt((await tool.execute("launch", args)).content))["id"]);
     };
     const delegate = (model: string) =>
       call("delegate", { cwd: project, prompt: "Start", model, thinking: "high" });
@@ -487,7 +487,7 @@ export default function project(pi) {
     assert.deepEqual(loads(), [...rejected, first.pid]);
     await t.test("parked continuation reuses the validating runner", async (sub) => {
       const parking = typeof Reflect.get(native.session, "acquireWorkingSession");
-      if (parking !== "function" && process.env.PI_COMPAT_HOST !== "fork") {
+      if (parking !== "function" && process.env["PI_COMPAT_HOST"] !== "fork") {
         sub.skip("requires Fitch Pi working-session parking");
         return;
       }
@@ -554,7 +554,7 @@ export default function old() {}`,
 nodeTest(
   "headless preflight never triggers network catalog discovery during initial model selection",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "preflight-offline-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "preflight-offline-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const cwd = path.join(root, "cwd");
     const agentDir = path.join(root, "agent");
@@ -590,13 +590,13 @@ nodeTest(
         "}",
       ].join("\n"),
     );
-    const previousOffline = process.env.PI_OFFLINE;
-    delete process.env.PI_OFFLINE;
+    const previousOffline = process.env["PI_OFFLINE"];
+    delete process.env["PI_OFFLINE"];
     t.after(() => {
       if (previousOffline === undefined) {
-        delete process.env.PI_OFFLINE;
+        delete process.env["PI_OFFLINE"];
       } else {
-        process.env.PI_OFFLINE = previousOffline;
+        process.env["PI_OFFLINE"] = previousOffline;
       }
     });
     const selection = await preflight(
@@ -952,7 +952,7 @@ nodeTest(
 nodeTest(
   "spawnActor surfaces foreground publication failure without killing the spawned runner",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "spawn-publish-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "spawn-publish-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const base = path.join(root, "runs");
     const dir = path.join(base, "run-1");
@@ -1067,7 +1067,7 @@ nodeTest(
 nodeTest(
   "spawnActor keeps the event loop alive until aborted spawn cleanup runs reaped and releaseDead",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "spawn-keepalive-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "spawn-keepalive-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const base = path.join(root, "runs");
     const dir = path.join(base, "run-1");
@@ -1160,7 +1160,7 @@ spawnActor(${JSON.stringify(base)}, ${JSON.stringify(launch)}, "tok-keepalive", 
 nodeTest(
   "aborted spawn releases actor.lock including orphan publication temps so retries launch cleanly",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "aborted-spawn-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "aborted-spawn-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const base = path.join(root, "runs");
     const dir = path.join(base, "run-1");
@@ -1266,7 +1266,7 @@ nodeTest(
 nodeTest(
   "preflight cleans up listeners and kills non-candidate worker when worker.send throws",
   async (t) => {
-    const cwd = text(process.env.HOME);
+    const cwd = text(process.env["HOME"]);
     const target = {
       cwd,
       agentDir: path.join(cwd, "send-fail-agent"),
@@ -1317,7 +1317,7 @@ nodeTest(
 nodeTest(
   "redirectRunnerLog survives log write EBADF and preserves exit code 1 on uncaught errors",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "runner-log-ebadf-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "runner-log-ebadf-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const base = path.join(root, "runs");
     const rootId = "44444444-4444-4444-8444-444444444444";
@@ -1403,14 +1403,14 @@ nodeTest(
         1,
         "RunnerStandby.warm should read package.json once via packageRoot()",
       );
-      const pruned = path.join(text(process.env.HOME), "pruned-sdk-does-not-exist");
+      const pruned = path.join(text(process.env["HOME"]), "pruned-sdk-does-not-exist");
       const env = childEnvironment({
         sdk: pruned,
-        agentDir: text(process.env.HOME),
+        agentDir: text(process.env["HOME"]),
         owner: "owner-pruned",
       });
-      assert.notEqual(env.PI_PACKAGE_DIR, pruned);
-      assert.equal(fs.realpathSync(env.PI_PACKAGE_DIR ?? ""), sdk);
+      assert.notEqual(env["PI_PACKAGE_DIR"], pruned);
+      assert.equal(fs.realpathSync(env["PI_PACKAGE_DIR"] ?? ""), sdk);
     } finally {
       runners.close();
       for (const { result } of forkMock.mock.calls) {
@@ -1428,7 +1428,9 @@ nodeTest(
 nodeTest(
   "runner disposes prepared modelRuntime if SDK createAgentSessionRuntime throws before invoking childRuntime",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "runner-pre-factory-dispose-"));
+    const root = fs.mkdtempSync(
+      path.join(text(process.env["HOME"]), "runner-pre-factory-dispose-"),
+    );
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const cwd = path.join(root, "work");
     const agentDir = path.join(root, "agent");
@@ -1563,8 +1565,8 @@ export async function createAgentSessionServices(...args) {
     const [exitCode] = await exitPromise;
     assert.equal(exitCode, 1);
     const result = json(fs.readFileSync(path.join(runDir, "result.json"), "utf8"));
-    assert.equal(result.status, "failed");
-    assert.match(String(result.error), /Stored session working directory does not exist/u);
+    assert.equal(result["status"], "failed");
+    assert.match(String(result["error"]), /Stored session working directory does not exist/u);
     assert.equal(
       fs.existsSync(disposeLog) ? fs.readFileSync(disposeLog, "utf8") : "",
       "disposed\n",

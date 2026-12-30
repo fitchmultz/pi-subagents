@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { checkMembership, checkDependencies, inventory } from "../../quality/inventory.ts";
 import { checkEmitConfigs, compilerConfig, readJson } from "../../quality/configuration.ts";
+import { isRecord } from "../../src/shared/unknown.ts";
 
 const repository = join(import.meta.dirname, "../..");
 
@@ -44,8 +45,8 @@ function project(t: TestContext): string {
 function npm(root: string, script: string): ReturnType<typeof spawnSync> {
   const env = { ...process.env };
   // This is an independent CLI invocation, not a worker in the enclosing Node test run.
-  delete env.NODE_TEST_CONTEXT;
-  delete env.NODE_TEST_WORKER_ID;
+  delete env["NODE_TEST_CONTEXT"];
+  delete env["NODE_TEST_WORKER_ID"];
   return spawnSync("npm", ["run", script], { cwd: root, encoding: "utf8", env });
 }
 
@@ -103,7 +104,7 @@ nodeTest("native compiler and lint membership reject omitted maintained files", 
   );
 });
 
-nodeTest("emit projects must include the published entrypoints", (t) => {
+nodeTest("emit projects must typecheck and include the published entrypoints", (t) => {
   const root = project(t);
   mkdirSync(join(root, "src/durable"));
   for (const entry of ["src/index.ts", "src/durable/index.ts", "src/intercom-client.ts"]) {
@@ -116,6 +117,20 @@ nodeTest("emit projects must include the published entrypoints", (t) => {
   writeFileSync(buildPath, JSON.stringify(build));
   writeFileSync(clientPath, JSON.stringify(client));
   checkEmitConfigs(root);
+
+  for (const [path, config] of [
+    [buildPath, build],
+    [clientPath, client],
+  ] as const) {
+    const { compilerOptions } = config;
+    assert.ok(isRecord(compilerOptions));
+    writeFileSync(
+      path,
+      JSON.stringify({ ...config, compilerOptions: { ...compilerOptions, noCheck: true } }),
+    );
+    assert.throws(() => checkEmitConfigs(root), /requires noCheck = false/);
+    writeFileSync(path, JSON.stringify(config));
+  }
 
   writeFileSync(buildPath, JSON.stringify({ ...build, exclude: ["src/durable"] }));
   assert.throws(
@@ -139,13 +154,13 @@ nodeTest(
     writeFileSync(join(root, "test/support/helper.ts"), "export const value = 1;\n");
     const file = join(root, "src/covered.ts");
     const config = readJson(root, "tsconfig.json");
-    assert.ok(typeof config.compilerOptions === "object" && config.compilerOptions !== null);
+    assert.ok(typeof config["compilerOptions"] === "object" && config["compilerOptions"] !== null);
     writeFileSync(
       join(root, "tsconfig.json"),
       JSON.stringify({
         ...config,
         compilerOptions: {
-          ...config.compilerOptions,
+          ...config["compilerOptions"],
           paths: { "@fixture": ["./test/support/helper.ts"] },
         },
       }),

@@ -52,7 +52,7 @@ try {
     home,
     agentDir: join(home, ".pi", "agent"),
     runtimeDir: join(home, "ic"),
-    path: process.env.PATH ?? "",
+    path: process.env["PATH"] ?? "",
   });
   requireSuccess(
     "pi install pi-subagents",

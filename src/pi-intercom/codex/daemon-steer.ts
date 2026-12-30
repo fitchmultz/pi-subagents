@@ -23,19 +23,19 @@ async function nextResponse(messages: AsyncIterator<unknown[]>, id: number): Pro
       continue;
     }
     const rpc: unknown = JSON.parse(data.toString("utf8"));
-    if (!isRecord(rpc) || rpc.id !== id || typeof rpc.method === "string") {
+    if (!isRecord(rpc) || rpc["id"] !== id || typeof rpc["method"] === "string") {
       continue;
     }
-    if (!("result" in rpc) || isRecord(rpc.error)) {
+    if (!("result" in rpc) || isRecord(rpc["error"])) {
       throw new Error("Codex control RPC failed");
     }
-    return rpc.result;
+    return rpc["result"];
   }
 }
 
 function isActiveThread(result: unknown): boolean {
-  const thread = isRecord(result) ? result.thread : undefined;
-  return isRecord(thread) && isRecord(thread.status) && thread.status.type === "active";
+  const thread = isRecord(result) ? result["thread"] : undefined;
+  return isRecord(thread) && isRecord(thread["status"]) && thread["status"]["type"] === "active";
 }
 
 async function steer(
@@ -62,7 +62,7 @@ async function steer(
       return { ok: false, reason: "no_active_turn" };
     }
     const latest = await request(3, "thread/turns/list", latestTurnParams(threadId));
-    const expectedTurnId = activeTurnSummary(latest)?.id;
+    const expectedTurnId = activeTurnSummary(latest)?.["id"];
     if (typeof expectedTurnId !== "string") {
       return { ok: false, reason: "no_active_turn" };
     }

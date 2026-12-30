@@ -5,11 +5,11 @@ import provider from "./agent-observe-provider.ts";
 
 export default function fixture(pi: ExtensionAPI): void {
   provider(pi);
-  const root = process.env.OBSERVE_TEST_ROOT;
+  const root = process.env["OBSERVE_TEST_ROOT"];
   if (root === undefined) {
     throw new Error("OBSERVE_TEST_ROOT required");
   }
-  const child = process.env.PI_INTERCOM_PARENT_SESSION_ID !== undefined;
+  const child = process.env["PI_INTERCOM_PARENT_SESSION_ID"] !== undefined;
   const publish = (kind: string, data: Readonly<Record<string, unknown>> = {}) => {
     fs.appendFileSync(
       path.join(root, "pty-events.jsonl"),
@@ -25,7 +25,7 @@ export default function fixture(pi: ExtensionAPI): void {
       stdinTTY: process.stdin.isTTY,
       stdoutTTY: process.stdout.isTTY,
       execPath: process.execPath,
-      sdk: process.env.PI_PACKAGE_DIR,
+      sdk: process.env["PI_PACKAGE_DIR"],
       sessionId: ctx.sessionManager.getSessionId(),
       sessionFile: ctx.sessionManager.getSessionFile(),
       ...size(),

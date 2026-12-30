@@ -104,7 +104,7 @@ assert.equal(child.status, 0, child.stderr);
     NODE_OPTIONS: "--import=data:text/javascript,globalThis.existingPreload=true",
   };
   // Run the CLI as npm would, outside the parent Node test runner's child mode.
-  delete env.NODE_TEST_CONTEXT;
+  delete env["NODE_TEST_CONTEXT"];
   const result = spawnSync(
     process.execPath,
     [runner, "unit", "--fork", "--fork-dir", checkout, probe],
@@ -232,7 +232,7 @@ nodeIt("rejects explicit unit globs that match no files", () => {
   const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
   const pattern = "test/unit/does-not-exist-*.test.ts";
   const env = { ...process.env };
-  delete env.NODE_TEST_CONTEXT;
+  delete env["NODE_TEST_CONTEXT"];
   const result = spawnSync(process.execPath, [runner, "unit", pattern], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     encoding: "utf8",

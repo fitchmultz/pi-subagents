@@ -114,7 +114,7 @@ export class OwnershipLock {
       this.db.exec("BEGIN EXCLUSIVE");
     } catch (error) {
       this.db.close();
-      if (!isRecord(error) || error.errcode !== 5) {
+      if (!isRecord(error) || error["errcode"] !== 5) {
         throw error;
       }
       throw new Error(

@@ -21,8 +21,8 @@ import { array, record, records } from "../support/assertions.ts";
 // These remaining contracts belong to the broker process, without an SDK session.
 async function brokerFixture(t: TestContext) {
   const directory = mkdtempSync("/tmp/intercom-retirement-");
-  const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
-  process.env.PI_INTERCOM_RUNTIME_DIR = directory;
+  const previous = process.env["PI_INTERCOM_RUNTIME_DIR"];
+  process.env["PI_INTERCOM_RUNTIME_DIR"] = directory;
   const clients: IntercomClient[] = [];
   const broker = spawn(process.execPath, ["src/pi-intercom/broker/broker.ts"], {
     env: { ...process.env },
@@ -36,9 +36,9 @@ async function brokerFixture(t: TestContext) {
     }
     await exited;
     if (previous === undefined) {
-      delete process.env.PI_INTERCOM_RUNTIME_DIR;
+      delete process.env["PI_INTERCOM_RUNTIME_DIR"];
     } else {
-      process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = previous;
     }
     rmSync(directory, { recursive: true, force: true });
   });
@@ -109,12 +109,12 @@ nodeTest(
         message: { id: key, timestamp: 1, content: { text: "test", attachments } },
       });
       const rejection = record(array(await failed)[0]);
-      assert.equal(rejection.type, "delivery_failed");
-      assert.equal(rejection.messageId, key);
+      assert.equal(rejection["type"], "delivery_failed");
+      assert.equal(rejection["messageId"], key);
       await assert.rejects(
         sender.send("recipient", { text: "test", messageId: key, attachments }),
         (error: unknown) => {
-          assert.deepEqual(record(error).outcome, { kind: "not-sent", messageId: key });
+          assert.deepEqual(record(error)["outcome"], { kind: "not-sent", messageId: key });
           assert.match(String(error), new RegExp(`attachments\\[0\\]\\.${key}`));
           return true;
         },
@@ -158,7 +158,7 @@ nodeTest(
       true,
     );
     const delivered = record(array(await healthy)[1]);
-    assert.equal(record(delivered.content).text, "healthy after rejection");
+    assert.equal(record(delivered["content"])["text"], "healthy after rejection");
   },
 );
 
@@ -186,7 +186,7 @@ nodeTest(
       type: "register",
       session: { name: "reader", cwd: "/reader", model: "fixture" },
     });
-    assert.equal((await nextFrame()).type, "registered");
+    assert.equal((await nextFrame())["type"], "registered");
     const cwd = "😀".repeat(100_000);
     await fixture.client("first", { cwd });
     await fixture.client("second", { cwd });
@@ -195,10 +195,10 @@ nodeTest(
     writeMessage(reader, { type: "list", requestId, stream: true });
     const batches = [];
     let frame = await nextFrame();
-    while (frame.more === true) {
-      assert.equal(frame.type, "sessions");
-      assert.equal(frame.requestId, requestId);
-      batches.push(records(frame.sessions));
+    while (frame["more"] === true) {
+      assert.equal(frame["type"], "sessions");
+      assert.equal(frame["requestId"], requestId);
+      batches.push(records(frame["sessions"]));
       frame = await nextFrame();
     }
     assert.deepEqual(frame, { type: "sessions", requestId, more: false, sessions: [] });
@@ -208,10 +208,10 @@ nodeTest(
     );
     const rows = batches.flat();
     assert.deepEqual(
-      rows.map((peer) => peer.name),
+      rows.map((peer) => peer["name"]),
       ["reader", "first", "second", "third"],
     );
-    assert.ok(rows.slice(1).every((peer) => peer.cwd === cwd));
+    assert.ok(rows.slice(1).every((peer) => peer["cwd"] === cwd));
   },
 );
 

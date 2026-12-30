@@ -4,7 +4,7 @@ import { errorMessage, isRecord } from "../validation.ts";
 import { AgyBridgeHub, type AgyToolCallContext } from "./hub.ts";
 
 function parseMetaContext(params: Readonly<Record<string, unknown>>): AgyToolCallContext {
-  const meta = isRecord(params._meta) ? params._meta : undefined;
+  const meta = isRecord(params["_meta"]) ? params["_meta"] : undefined;
   if (!meta) {
     return {};
   }

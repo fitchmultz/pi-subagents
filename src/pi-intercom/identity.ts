@@ -10,8 +10,8 @@ export interface IntercomLineage {
 // Launches set both variables to the parent's exact native session ID. Absence means a main;
 // anything else is refused, never normalized into a different identity.
 export function readIntercomLineage(): IntercomLineage | undefined {
-  const rootSessionId = process.env.PI_INTERCOM_ROOT_SESSION_ID;
-  const parentSessionId = process.env.PI_INTERCOM_PARENT_SESSION_ID;
+  const rootSessionId = process.env["PI_INTERCOM_ROOT_SESSION_ID"];
+  const parentSessionId = process.env["PI_INTERCOM_PARENT_SESSION_ID"];
   if (rootSessionId === undefined && parentSessionId === undefined) {
     return;
   }

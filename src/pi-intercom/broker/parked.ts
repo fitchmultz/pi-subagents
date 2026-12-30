@@ -77,12 +77,15 @@ function requested(id: unknown): string | undefined {
   return typeof id === "string" && /^[a-zA-Z0-9_-]{8,80}$/.test(id) ? id : undefined;
 }
 function wakeResponse(msg: UnknownRecord): { id: string; result: WakeResult } {
-  if (typeof msg.requestId === "string" && isRecord(msg.result)) {
-    if (msg.result.status === "requested") {
-      return { id: msg.requestId, result: { status: "requested" } };
+  if (typeof msg["requestId"] === "string" && isRecord(msg["result"])) {
+    if (msg["result"]["status"] === "requested") {
+      return { id: msg["requestId"], result: { status: "requested" } };
     }
-    if (msg.result.status === "failed" && typeof msg.result.reason === "string") {
-      return { id: msg.requestId, result: { status: "failed", reason: msg.result.reason } };
+    if (msg["result"]["status"] === "failed" && typeof msg["result"]["reason"] === "string") {
+      return {
+        id: msg["requestId"],
+        result: { status: "failed", reason: msg["result"]["reason"] },
+      };
     }
   }
   throw new Error("Invalid wake response");
@@ -97,11 +100,11 @@ export class ParkedSessions<T extends ParkablePeer> {
     this.deliver = deliver;
   }
   handle(socket: net.Socket, id: string, msg: UnknownRecord): boolean {
-    if (msg.type === "park" || msg.type === "unpark") {
-      this.park(socket, id, msg.type === "park");
+    if (msg["type"] === "park" || msg["type"] === "unpark") {
+      this.park(socket, id, msg["type"] === "park");
       return true;
     }
-    if (msg.type === "wake_result") {
+    if (msg["type"] === "wake_result") {
       const owner = this.sessions.get(id);
       if (owner) {
         this.respond(owner, msg);
@@ -181,15 +184,15 @@ export class ParkedSessions<T extends ParkablePeer> {
   }
   capabilities(msg: UnknownRecord): { wakeResults?: 1; wakeNotices?: 1 } {
     return {
-      ...(msg.wakeResults === 1 ? { wakeResults: 1 } : {}),
-      ...(msg.wakeNotices === 1 ? { wakeNotices: 1 } : {}),
+      ...(msg["wakeResults"] === 1 ? { wakeResults: 1 } : {}),
+      ...(msg["wakeNotices"] === 1 ? { wakeNotices: 1 } : {}),
     };
   }
   features(msg: UnknownRecord): Pick<ParkablePeer, "parking" | "wakeResults" | "wakeNotices"> {
     return {
-      parking: msg.parking === true,
-      wakeResults: msg.wakeResults === 1,
-      wakeNotices: msg.wakeNotices === 1,
+      parking: msg["parking"] === true,
+      wakeResults: msg["wakeResults"] === 1,
+      wakeNotices: msg["wakeNotices"] === 1,
     };
   }
   /** A transport handoff, not a departure: no session_left and queued input stays. */

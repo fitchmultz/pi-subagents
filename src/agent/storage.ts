@@ -703,17 +703,17 @@ function isAdoptedLaunchFields(
   sessionFile: string;
   sessionId: string;
 } {
-  if (data.id !== rootId || data.rootId !== rootId || data.owner !== owner) {
+  if (data["id"] !== rootId || data["rootId"] !== rootId || data["owner"] !== owner) {
     return false;
   }
   return (
-    typeof data.predecessor === "string" &&
-    data.predecessor.length > 0 &&
-    typeof data.sessionFile === "string" &&
-    path.isAbsolute(data.sessionFile) &&
-    path.extname(data.sessionFile) === ".jsonl" &&
-    typeof data.sessionId === "string" &&
-    data.sessionId.length > 0
+    typeof data["predecessor"] === "string" &&
+    data["predecessor"].length > 0 &&
+    typeof data["sessionFile"] === "string" &&
+    path.isAbsolute(data["sessionFile"]) &&
+    path.extname(data["sessionFile"]) === ".jsonl" &&
+    typeof data["sessionId"] === "string" &&
+    data["sessionId"].length > 0
   );
 }
 

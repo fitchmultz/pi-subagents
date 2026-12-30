@@ -38,7 +38,7 @@ export function stopRun(
 }
 
 function isLockBusy(error: unknown): boolean {
-  return error instanceof Error && isRecord(error.cause) && error.cause.errcode === 5;
+  return error instanceof Error && isRecord(error.cause) && error.cause["errcode"] === 5;
 }
 
 async function underOwnershipLock<T>(

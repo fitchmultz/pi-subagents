@@ -39,7 +39,7 @@ export function extractCodexToolContext(
   env: NodeJS.ProcessEnv = process.env,
   ownerPid?: number,
 ): CodexToolContext {
-  const meta = isRecord(params._meta) ? params._meta : undefined;
+  const meta = isRecord(params["_meta"]) ? params["_meta"] : undefined;
   const turnMeta = readTurnMetadata(meta);
   return {
     threadId: firstString(recordField(meta, "threadId"), recordField(turnMeta, "thread_id")),
@@ -48,7 +48,7 @@ export function extractCodexToolContext(
     subagentKind: optionalString(recordField(turnMeta, "subagent_kind")),
     model: optionalString(recordField(turnMeta, "model")),
     cwd: process.cwd(),
-    codexHome: optionalString(env.CODEX_HOME),
+    codexHome: optionalString(env["CODEX_HOME"]),
     ...(ownerPid !== undefined ? { ownerPid } : {}),
   };
 }

@@ -4,13 +4,16 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
 import { formatCompactUsd } from "../durable/usage-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
-import { errorMessage } from "../shared/unknown.ts";
 import { activitySummary, readRunActivity } from "./activity.ts";
-import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
-import { localActorAlive } from "./actor-spawn.ts";
+import {
+  inspectProcess,
+  processObserver,
+  processView,
+  type ProcessObserver,
+  type ProcessView,
+} from "./view-process.ts";
 import {
   wakeFailureSchema,
-  type Exit,
   type Launch,
   type Result,
   type RunActivity,
@@ -21,8 +24,6 @@ import type { RunsInput } from "./tool-schemas.ts";
 import { INSPECT_MAX_BYTES } from "./tool-help.ts";
 import {
   conversation,
-  latestSaved,
-  inventoryFiles,
   type InventoryReader,
   missing,
   read,
@@ -30,12 +31,10 @@ import {
   readCommandMetadata,
   runDirectory,
   safeId,
-  savedLaunch,
 } from "./storage.ts";
 import { published } from "./notifications.ts";
 import { completionReceipts } from "./receipts.ts";
 import { safePrefix, type BranchReports } from "./reports.ts";
-import { exitReceipt, stoppingGeneration } from "./generation.ts";
 import {
   accountingState,
   readCanonicalResult,
@@ -90,7 +89,7 @@ interface RunSummary {
   result?: Pick<Result, "status" | "endedAt" | "error"> | undefined;
   waiting?: Waiting | undefined;
   nativeReceipt: string | null;
-  process: ReturnType<typeof processView>;
+  process: ProcessView;
   lastWakeFailure?: { at: number; reason: string } | undefined;
   sessionId: string;
   sessionFile: string;
@@ -155,56 +154,7 @@ const processSummary = {
   "idle (warm-resident)": "idle (warm-resident)",
   stopping: "process stopping",
   exited: "process not observed live",
-};
-
-interface ProcessOptions {
-  readonly observed?: { identity: ActorIdentity | undefined; live?: boolean | undefined };
-  readonly loaded?: ReadonlyMap<string, Launch> | undefined;
-  readonly reader?: InventoryReader | undefined;
-}
-function processState(
-  base: string,
-  launch: Launch,
-  result: Result | undefined,
-  { loaded, reader }: ProcessOptions,
-): keyof typeof processSummary {
-  try {
-    const active = latestSaved(base, launch, loaded, reader?.metadata);
-    const settled =
-      (active.id === launch.id && result !== undefined) ||
-      fs.existsSync(path.join(runDirectory(base, active.id), "result.json"));
-    return settled ? "idle (warm-resident)" : "running";
-  } catch {
-    return "running";
-  }
-}
-
-function observedLive(identity: ActorIdentity, observed?: boolean): boolean {
-  return localActorAlive(identity) ?? observed ?? alive(identity);
-}
-function processView(
-  base: string,
-  launch: Launch,
-  result: Result | undefined,
-  options: ProcessOptions = {},
-) {
-  const identity = options.observed ? options.observed.identity : actor(base, launch);
-  const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
-  const live =
-    identity !== undefined && exit === undefined && observedLive(identity, options.observed?.live);
-  let state: keyof typeof processSummary = "exited";
-  if (live) {
-    state = stoppingGeneration(identity.directory, identity.token)
-      ? "stopping"
-      : processState(base, launch, result, options);
-  }
-  return {
-    live,
-    state,
-    exit: exit ?? null,
-    exitKnown: exit !== undefined,
-  };
-}
+} satisfies Record<ProcessView["state"], string>;
 
 // Keep room for a useful output page even when diagnostics are large.
 // The same exact prefix is used for the byte cursor and the model.
@@ -316,178 +266,6 @@ function guidanceView(
   return runs;
 }
 
-// Retain published identities and exit receipts, never a liveness verdict.
-const actors = inventoryFiles<ActorIdentity>();
-const exits = inventoryFiles<Exit>();
-
-type PreparedProcess =
-  | { readonly kind: "resolved"; readonly view: ReturnType<typeof processView> }
-  | { readonly kind: "pending"; readonly root: Launch; readonly identity: ActorIdentity }
-  | { readonly kind: "error"; readonly error: Error };
-
-interface ProcessObserver {
-  readonly observe: (launch: Launch) => Promise<ReturnType<typeof processView>>;
-  readonly prefetch: (launches: readonly Launch[]) => Promise<void>;
-  readonly token: (launch: Launch) => string | undefined;
-}
-
-function processObserver(
-  base: string,
-  loaded: ReadonlyMap<string, Launch>,
-  reader?: InventoryReader,
-): ProcessObserver {
-  const scope = reader?.scope ?? {};
-  const actorFile = actors(scope);
-  const exitFile = exits(scope);
-  const prepared = new Map<string, PreparedProcess>();
-  const tokens = new Map<string, string | undefined>();
-  const processes = new Map<string, Promise<ReturnType<typeof processView>>>();
-
-  const prepare = (launch: Launch): PreparedProcess => {
-    const existing = prepared.get(launch.rootId);
-    if (existing !== undefined) {
-      return existing;
-    }
-    let next: PreparedProcess;
-    try {
-      const root = conversationRoot(base, launch.rootId, launch, loaded);
-      const file = path.join(conversation(base, root), "actor.lock", "process.json");
-      const identity = actorFile(file, () => actor(base, root));
-      tokens.set(launch.rootId, identity?.token);
-      if (identity) {
-        const exit = exitFile(path.join(identity.directory, `exit-${identity.token}.json`), () =>
-          exitReceipt(identity.directory, identity),
-        );
-        if (exit?.pid === identity.pid) {
-          next = {
-            kind: "resolved",
-            view: { live: false, state: "exited", exit: { ...exit }, exitKnown: true },
-          };
-        } else {
-          const local = localActorAlive(identity);
-          next =
-            local !== undefined
-              ? {
-                  kind: "resolved",
-                  view: processView(base, root, undefined, {
-                    observed: { identity, live: local },
-                    loaded,
-                    reader,
-                  }),
-                }
-              : { kind: "pending", root, identity };
-        }
-      } else {
-        next = {
-          kind: "resolved",
-          view: processView(base, root, undefined, {
-            observed: { identity: undefined, live: false },
-            loaded,
-            reader,
-          }),
-        };
-      }
-    } catch (error) {
-      next = {
-        kind: "error",
-        error: error instanceof Error ? error : new Error(errorMessage(error)),
-      };
-    }
-    prepared.set(launch.rootId, next);
-    return next;
-  };
-
-  const prefetch = async (launches: readonly Launch[]): Promise<void> => {
-    const batch: {
-      readonly rootId: string;
-      readonly root: Launch;
-      readonly identity: ActorIdentity;
-    }[] = [];
-    const seen = new Set<string>();
-    for (const launch of launches) {
-      if (processes.has(launch.rootId) || seen.has(launch.rootId)) {
-        continue;
-      }
-      seen.add(launch.rootId);
-      const item = prepare(launch);
-      if (item.kind === "resolved") {
-        processes.set(launch.rootId, Promise.resolve(item.view));
-      } else if (item.kind === "pending") {
-        batch.push({ rootId: launch.rootId, root: item.root, identity: item.identity });
-      }
-    }
-    if (batch.length === 0) {
-      return;
-    }
-    try {
-      const verdicts = await observeAlive(
-        batch.map(({ identity }) => ({
-          pid: identity.pid,
-          identity: identity.identity,
-          published: identity.published,
-          ...(identity.clock === undefined ? {} : { clock: identity.clock }),
-        })),
-      );
-      batch.forEach((entry, index) => {
-        try {
-          const live = verdicts[index] === true;
-          processes.set(
-            entry.rootId,
-            Promise.resolve(
-              processView(base, entry.root, undefined, {
-                observed: { identity: entry.identity, live },
-                loaded,
-                reader,
-              }),
-            ),
-          );
-        } catch (error) {
-          prepared.set(entry.rootId, {
-            kind: "error",
-            error: error instanceof Error ? error : new Error(errorMessage(error)),
-          });
-        }
-      });
-    } catch (error) {
-      const failure: PreparedProcess = {
-        kind: "error",
-        error: error instanceof Error ? error : new Error(errorMessage(error)),
-      };
-      for (const entry of batch) {
-        prepared.set(entry.rootId, failure);
-      }
-    }
-  };
-
-  const observe = async (launch: Launch): Promise<ReturnType<typeof processView>> => {
-    const cached = processes.get(launch.rootId);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const item = prepare(launch);
-    if (item.kind === "error") {
-      throw item.error;
-    }
-    if (item.kind === "resolved") {
-      const resolved = Promise.resolve(item.view);
-      processes.set(launch.rootId, resolved);
-      return resolved;
-    }
-    const promise = (async () => {
-      const live = (await observeAlive([item.identity]))[0] === true;
-      return processView(base, item.root, undefined, {
-        observed: { identity: item.identity, live },
-        loaded,
-        reader,
-      });
-    })();
-    processes.set(launch.rootId, promise);
-    return promise;
-  };
-
-  return { observe, prefetch, token: (launch) => tokens.get(launch.rootId) };
-}
-
 function runFacts(
   base: string,
   launch: Launch,
@@ -495,7 +273,7 @@ function runFacts(
   options: {
     nativeReceipt?: string | undefined;
     reader?: InventoryReader | undefined;
-    process?: ReturnType<typeof processView> | undefined;
+    process?: ProcessView | undefined;
   },
 ) {
   const process = options.process ?? processView(base, launch, result);
@@ -565,7 +343,7 @@ function metadata(
     nativeReceipt?: string | undefined;
     reader?: InventoryReader | undefined;
     guidance: Guidance[];
-    process?: ReturnType<typeof processView>;
+    process?: ProcessView;
     actorToken?: string | undefined;
   },
 ): Omit<RunView, "output"> {
@@ -582,23 +360,6 @@ function metadata(
     outputFile: path.join(runDirectory(base, launch.id), "output.txt"),
     guidance: options.guidance,
   };
-}
-
-function conversationRoot(
-  base: string,
-  rootId: string,
-  fallback: Launch,
-  byId: ReadonlyMap<string, Launch>,
-): Launch {
-  const listed = byId.get(rootId);
-  if (listed !== undefined) {
-    return listed;
-  }
-  try {
-    return savedLaunch(base, rootId, fallback.owner);
-  } catch {
-    return fallback;
-  }
 }
 
 interface Unavailable {
@@ -634,7 +395,7 @@ async function summaries(
   const conversations = new Map<
     string,
     {
-      process: ReturnType<typeof processView>;
+      process: ProcessView;
       guidance: Map<string, Guidance[]>;
     }
   >();
@@ -1000,8 +761,7 @@ function inspectionMetadata(
   scanCompletions?: () => void,
 ) {
   const result = readResult(base, launch);
-  const identity = actor(base, launch);
-  const process = processView(base, launch, result, { observed: { identity } });
+  const { process, actorToken } = inspectProcess(base, launch, result);
   // A live run with no result cannot have a completion to publish. The native
   // coordinator already watches siblings, so inspecting it needn't rescan them.
   if (!ctx || result !== undefined || !process.live) {
@@ -1009,7 +769,7 @@ function inspectionMetadata(
   }
   return metadata(base, launch, result, {
     process,
-    actorToken: identity?.token,
+    actorToken,
     nativeReceipt: ctx && published(ctx, launch),
     guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
   });

@@ -32,8 +32,12 @@ export function bridgeRelease(script: string): BridgeRelease {
   try {
     release.commit = readCommitMarker(release_dir) ?? null;
     const manifest: unknown = JSON.parse(fs.readFileSync(join(root, "package.json"), "utf8"));
-    if (isRecord(manifest) && manifest.name === PACKAGE_NAME && isBrokerVersion(manifest.version)) {
-      release.version = manifest.version;
+    if (
+      isRecord(manifest) &&
+      manifest["name"] === PACKAGE_NAME &&
+      isBrokerVersion(manifest["version"])
+    ) {
+      release.version = manifest["version"];
     }
   } catch {
     // Preserve whatever provenance is still readable for a repair or audit.
@@ -111,11 +115,11 @@ const copyOptions = { recursive: true, verbatimSymlinks: true };
 function* dependencies(pkg: string) {
   const manifest = join(pkg, "package.json");
   const data: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
-  if (!isRecord(data) || !isRecord(data.dependencies)) {
+  if (!isRecord(data) || !isRecord(data["dependencies"])) {
     return;
   }
   const from = createRequire(manifest);
-  for (const name of Object.keys(data.dependencies)) {
+  for (const name of Object.keys(data["dependencies"])) {
     // Respect Node's lookup order even when exports hides the package.json subpath.
     const modules = from.resolve
       .paths(name)

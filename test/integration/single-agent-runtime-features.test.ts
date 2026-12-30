@@ -9,7 +9,7 @@ const host = await loadSDK(sdk);
 const hasBackgroundWork =
   typeof host.createBackgroundCommandExtension === "function" &&
   typeof Reflect.get(host.AgentSession.prototype, "getBackgroundWork") === "function";
-if (process.env.PI_COMPAT_HOST === "fork") {
+if (process.env["PI_COMPAT_HOST"] === "fork") {
   assert.ok(hasBackgroundWork, "the qualified fork lists a session's background work");
 }
 
@@ -54,7 +54,7 @@ for (const phase of [
       run(root, phase);
       if (fs.existsSync(path.join(root, "tool-exposure-unsupported"))) {
         assert.notEqual(
-          process.env.PI_COMPAT_HOST,
+          process.env["PI_COMPAT_HOST"],
           "fork",
           "the qualified fork has the toolExposure setting",
         );

@@ -62,10 +62,10 @@ async function diagnosis(response: Response): Promise<Record<string, unknown>> {
 }
 
 function disabled(body: Record<string, unknown>, url: string): boolean {
-  if (body.success !== false || typeof body.error !== "string") {
+  if (body["success"] !== false || typeof body["error"] !== "string") {
     return false;
   }
-  const id = /^Automation ([^\s/]+) is disabled$/.exec(body.error)?.[1];
+  const id = /^Automation ([^\s/]+) is disabled$/.exec(body["error"])?.[1];
   const configured = /^\/automations\/webhook\/([^/]+)\/?$/.exec(new URL(url).pathname)?.[1];
   return id !== undefined && (configured === undefined || configured === id);
 }
@@ -74,7 +74,7 @@ function badRequest(body: Record<string, unknown>, url: string): Rejection {
   if (disabled(body, url)) {
     return { scope: "receiver", reason: "automation_disabled" };
   }
-  const code = body.code ?? body.error;
+  const code = body["code"] ?? body["error"];
   return code === "invalid_payload" || code === "invalid_json"
     ? { scope: "message", reason: "payload_rejected" }
     : { scope: "unclassified", reason: "unclassified" };
@@ -86,7 +86,7 @@ function classify(
   url: string,
   temporary: boolean,
 ): Rejection {
-  const code = body.code ?? body.error;
+  const code = body["code"] ?? body["error"];
   switch (status) {
     case 400:
       return badRequest(body, url);

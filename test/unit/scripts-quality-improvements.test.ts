@@ -87,9 +87,9 @@ nodeTest("smoke environment removes host settings and honors explicit overrides"
     runtimeDir: "/test/run",
     extra: { PI_HOST_INDEX: "/explicit/index", XDG_CACHE_HOME: "/explicit/cache" },
   });
-  assert.equal(env.PI_HOST_INDEX, "/explicit/index");
-  assert.equal(env.XDG_CACHE_HOME, "/explicit/cache");
-  assert.equal(env.XDG_CONFIG_HOME, join("/test/home", ".config"));
+  assert.equal(env["PI_HOST_INDEX"], "/explicit/index");
+  assert.equal(env["XDG_CACHE_HOME"], "/explicit/cache");
+  assert.equal(env["XDG_CONFIG_HOME"], join("/test/home", ".config"));
   for (const key of [
     "CODEX_HOME",
     "NODE_OPTIONS",

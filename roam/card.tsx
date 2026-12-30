@@ -75,7 +75,7 @@ function ModelName({ session, model }: { session: SessionId; model: string }) {
       : undefined;
   const name = provider === undefined ? undefined : modelIndex(provider.models).get(id);
   return (
-    <span className={styles.model} title={model}>
+    <span className={styles["model"]} title={model}>
       {name ?? id}
     </span>
   );
@@ -99,7 +99,7 @@ function OpenChild({ label, press }: { label: string; press: () => void }) {
       <Tooltip.Trigger
         render={
           <IconButton
-            className={styles.open}
+            className={styles["open"]}
             aria-label={hint}
             data-subagent-card-open={label}
             hierarchy="tertiary"
@@ -202,9 +202,9 @@ function DelegationCard({ call }: { call: DescribedCall }) {
   const detail = errored ? statusMessage(call, data, t)?.text : undefined;
   const live = call.status === "done" && !errored && conversation !== undefined;
   return (
-    <div className={styles.column}>
+    <div className={styles["column"]}>
       <FileCard.Root
-        className={styles.card}
+        className={styles["card"]}
         data-subagent-card={name}
         data-delegation-status={call.status}
       >
@@ -212,12 +212,16 @@ function DelegationCard({ call }: { call: DescribedCall }) {
           <SmartToyIcon />
         </FileCard.Icon>
         <FileCard.Title
-          className={styles.title}
-          render={press === undefined ? undefined : <button onClick={press} type="button" />}
+          className={styles["title"]}
+          render={
+            press === undefined ? undefined : (
+              <button aria-label={name} onClick={press} type="button" />
+            )
+          }
         >
           {name}
         </FileCard.Title>
-        <FileCard.Description className={styles.description}>
+        <FileCard.Description className={styles["description"]}>
           {live ? (
             <DelegationStatusBadge
               conversation={conversation}
@@ -227,7 +231,7 @@ function DelegationCard({ call }: { call: DescribedCall }) {
           ) : (
             <Badge tone={errored ? "negative" : "neutral"}>{t(status)}</Badge>
           )}
-          {readOnly ? <span className={styles.flag}>{t("readOnly")}</span> : null}
+          {readOnly ? <span className={styles["flag"]}>{t("readOnly")}</span> : null}
           {model === undefined ? null : <ModelName model={model} session={call.session} />}
         </FileCard.Description>
         {press === undefined ? null : (
@@ -236,7 +240,7 @@ function DelegationCard({ call }: { call: DescribedCall }) {
           </FileCard.Actions>
         )}
       </FileCard.Root>
-      {detail === undefined ? null : <div className={styles.failureNotice}>{detail}</div>}
+      {detail === undefined ? null : <div className={styles["failureNotice"]}>{detail}</div>}
     </div>
   );
 }
@@ -359,28 +363,28 @@ function statusMessage(
 ): { className: string | undefined; text: string } | undefined {
   if (call.status === "cancelled") {
     return {
-      className: styles.error,
+      className: styles["error"],
       text: outputPreview(diagnosticMessage(call), true) ?? t("stopped"),
     };
   }
   if (data.action === "send" && data.status === "failed") {
     return {
-      className: styles.error,
+      className: styles["error"],
       text: failureText(call, data.intercom) ?? t("failedMessage", data.label ?? ""),
     };
   }
   if (failed(call)) {
     if (data.status === "uncertain") {
-      return { className: styles.error, text: t("uncertain") };
+      return { className: styles["error"], text: t("uncertain") };
     }
     const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
     return {
-      className: styles.error,
+      className: styles["error"],
       text: failureText(call, data.intercom) ?? t(fallback),
     };
   }
   if (call.status === "running" || call.status === "pending") {
-    return { className: styles.running, text: t("running") };
+    return { className: styles["running"], text: t("running") };
   }
   return;
 }
@@ -410,9 +414,9 @@ function Detail({ call }: { call: ToolCall | NestedCall }) {
     return null;
   }
   return (
-    <div className={styles.copy}>
+    <div className={styles["copy"]}>
       {body}
-      {cue === undefined ? null : <div className={styles.truncation}>{cue}</div>}
+      {cue === undefined ? null : <div className={styles["truncation"]}>{cue}</div>}
     </div>
   );
 }
@@ -426,7 +430,7 @@ export const runsCard: ToolCard = {
     if (args.kind !== "object") {
       return null;
     }
-    const code = args.value.task ?? args.value.prompt;
+    const code = args.value["task"] ?? args.value["prompt"];
     return typeof code === "string" ? { code } : null;
   },
   detail: Detail,
@@ -440,10 +444,10 @@ export const intercomCard: ToolCard = {
     if (args.kind !== "object") {
       return null;
     }
-    if (args.value.action === "send") {
-      return typeof args.value.message === "string" ? { code: args.value.message } : null;
+    if (args.value["action"] === "send") {
+      return typeof args.value["message"] === "string" ? { code: args.value["message"] } : null;
     }
-    if (args.value.action === "claim") {
+    if (args.value["action"] === "claim") {
       const effective = normalizeLine(claimText(args.value));
       return effective === undefined ? null : { code: effective };
     }
@@ -463,7 +467,7 @@ export const delegateCard: ToolCard & { readonly itemAllStatuses: true } = {
 type Tone = "neutral" | "positive" | "negative";
 function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <span className={styles.badge} data-tone={tone}>
+    <span className={styles["badge"]} data-tone={tone}>
       {children}
     </span>
   );
@@ -471,12 +475,12 @@ function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {
 
 function Details({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <details className={styles.evidence}>
-      <summary className={styles.evidenceTitle}>
+    <details className={styles["evidence"]}>
+      <summary className={styles["evidenceTitle"]}>
         <ChevronRightIcon aria-hidden />
         {label}
       </summary>
-      <div className={styles.evidenceBody}>{children}</div>
+      <div className={styles["evidenceBody"]}>{children}</div>
     </details>
   );
 }
@@ -487,8 +491,8 @@ function ChangedFiles({ label, files }: { label: string; files?: readonly string
   }
   return (
     <div>
-      <div className={styles.evidenceLabel}>{label}</div>
-      <ul className={styles.evidenceList}>
+      <div className={styles["evidenceLabel"]}>{label}</div>
+      <ul className={styles["evidenceList"]}>
         {[...new Set(files)].map((file) => (
           <li key={file}>
             <code>{file}</code>
@@ -515,7 +519,7 @@ function Facts({ rows }: { rows: readonly DetailFact[] }) {
     return null;
   }
   return (
-    <dl className={styles.facts}>
+    <dl className={styles["facts"]}>
       {present.map(([label, value]) => (
         <div key={label}>
           <dt>{label}</dt>
@@ -599,13 +603,13 @@ function ReportText({ data }: { data: Report }) {
   if (outcome === "failed") {
     const detail = runFailure?.detail;
     const fallback = body === "" ? (failureWords ?? t("failed")) : body;
-    return <div className={styles.failureNotice}>{hasText(detail) ? detail : fallback}</div>;
+    return <div className={styles["failureNotice"]}>{hasText(detail) ? detail : fallback}</div>;
   }
   if (body === "") {
     return null;
   }
   return (
-    <div className={styles.report}>
+    <div className={styles["report"]}>
       <Markdown
         allowedTags={githubTags}
         breaks
@@ -641,10 +645,10 @@ function ReportSummary({
   return (
     <>
       <Badge tone={tone}>{t(status)}</Badge>
-      <strong className={styles.name}>{label}</strong>
+      <strong className={styles["name"]}>{label}</strong>
       {hasText(model) ? <ModelName model={model} session={session} /> : null}
       {hasText(usage) ? (
-        <span className={styles.usage} title={usage}>
+        <span className={styles["usage"]} title={usage}>
           {usage.replace(/ tokens?$/u, "").replace(", ", " · ")}
         </span>
       ) : null}
@@ -672,12 +676,12 @@ function ReportEntryCard({
     <ReportSummary label={label} model={model} outcome={outcome} session={session} usage={usage} />
   );
   return (
-    <div className={styles.reportEntry} data-subagent-entry="report">
-      <header className={styles.header}>
+    <div className={styles["reportEntry"]} data-subagent-entry="report">
+      <header className={styles["header"]}>
         {expandable ? (
           <button
             aria-expanded={expanded}
-            className={styles.reportToggle}
+            className={styles["reportToggle"]}
             onClick={toggle}
             type="button"
           >
@@ -685,12 +689,12 @@ function ReportEntryCard({
             {summary}
           </button>
         ) : (
-          <div className={styles.reportSummary}>{summary}</div>
+          <div className={styles["reportSummary"]}>{summary}</div>
         )}
         {open === undefined ? null : <OpenChild label={label} press={open} />}
       </header>
       {expandable && expanded ? (
-        <div className={styles.reportBody}>
+        <div className={styles["reportBody"]}>
           <ReportText data={report} />
           <ReportLineage data={report} session={session} />
         </div>

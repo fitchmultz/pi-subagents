@@ -29,11 +29,11 @@ function parseTitle(line: string): Title | undefined {
   } catch {
     return undefined;
   }
-  if (!isRecord(parsed) || (parsed.type !== "custom-title" && parsed.type !== "ai-title")) {
+  if (!isRecord(parsed) || (parsed["type"] !== "custom-title" && parsed["type"] !== "ai-title")) {
     return undefined;
   }
-  const custom = parsed.type === "custom-title";
-  const value = custom ? parsed.customTitle : parsed.aiTitle;
+  const custom = parsed["type"] === "custom-title";
+  const value = custom ? parsed["customTitle"] : parsed["aiTitle"];
   const text = typeof value === "string" ? normalizeLine(value) : undefined;
   return text === undefined ? undefined : { custom, text };
 }

@@ -12,7 +12,7 @@ const [logPath, mode = "takeover", ...args] = process.argv.slice(2);
 assert.ok(logPath !== undefined && logPath !== "", "expected a fake broker log path");
 appendFileSync(
   logPath,
-  `${JSON.stringify({ args, agentDir: process.env.PI_CODING_AGENT_DIR ?? null })}\n`,
+  `${JSON.stringify({ args, agentDir: process.env["PI_CODING_AGENT_DIR"] ?? null })}\n`,
 );
 if (mode !== "takeover") {
   process.exit(1);
@@ -31,12 +31,12 @@ const server = net.createServer((socket) => {
     "data",
     createMessageReader(
       (msg) => {
-        if (isRecord(msg) && msg.type === "broker_status") {
+        if (isRecord(msg) && msg["type"] === "broker_status") {
           writeMessage(socket, {
             type: "broker_status",
             pid: process.pid,
             ...build,
-            agentDir: process.env.PI_CODING_AGENT_DIR,
+            agentDir: process.env["PI_CODING_AGENT_DIR"],
           });
           socket.end();
         }

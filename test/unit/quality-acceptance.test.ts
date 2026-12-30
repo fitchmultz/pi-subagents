@@ -8,19 +8,20 @@ import { test as nodeTest } from "node:test";
 nodeTest("acceptance partitions the full gate and stops at the first failure", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "ps-acceptance-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const gates = [
+  const staticGates = [
     "build",
     "lint",
     "check:shell",
     "format:check",
     "typecheck",
     "typecheck:declarations",
+    "check:size",
+    "check:waivers",
+    "check:workflow-pins",
     "check:quality",
-    "smoke:package",
-    "smoke:install",
-    "test:unit",
-    "test:integration",
   ];
+  const runtimeGates = ["smoke:package", "smoke:install", "test:unit", "test:integration"];
+  const gates = [...staticGates, ...runtimeGates];
   writeFileSync(
     join(directory, "package.json"),
     JSON.stringify({
@@ -41,9 +42,9 @@ process.exitCode = gate === process.env.FAIL_GATE ? 1 : 0;
     [[], "", gates],
     [["all"], "lint", ["build", "lint"]],
     [["static"], "check:shell", ["build", "lint", "check:shell"]],
-    [["static"], "", gates.slice(0, 7)],
-    [["runtime"], "", gates.slice(7)],
-    [["runtime", "--phase", "base"], "", gates.slice(7, -1)],
+    [["static"], "", staticGates],
+    [["runtime"], "", runtimeGates],
+    [["runtime", "--phase", "base"], "", runtimeGates.slice(0, -1)],
     [["runtime", "--phase", "integration", "--shard", "1/3"], "", ["test:integration --shard 1/3"]],
     [["runtime"], "smoke:package", ["smoke:package"]],
   ] as const) {

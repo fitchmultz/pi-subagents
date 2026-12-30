@@ -50,9 +50,9 @@ const chatModelsToken: Registry<ChatModelAccess, ChatModelAccess | undefined> = 
 function isChatModels(value: unknown): value is typeof chatModelsToken {
   return (
     isRecord(value) &&
-    value.kind === chatModelsToken.kind &&
-    value.name === chatModelsToken.name &&
-    value.version === chatModelsToken.version
+    value["kind"] === chatModelsToken.kind &&
+    value["name"] === chatModelsToken.name &&
+    value["version"] === chatModelsToken.version
   );
 }
 const exportedChatModels: unknown = Reflect.get(workerProviders, "ChatModels");
@@ -176,7 +176,7 @@ async function fetchChatModel(
       return;
     } catch (error) {
       const remaining = deadline - performance.now();
-      if (remaining <= 0 || !isRecord(error) || error.code !== "pi.providers.loading") {
+      if (remaining <= 0 || !isRecord(error) || error["code"] !== "pi.providers.loading") {
         throw error;
       }
       await delay(Math.min(50, remaining), undefined, { signal: context.abortSignal });
@@ -296,7 +296,7 @@ async function missingModels(
         // before the reporter can finish the move and update AgentDoc.
         const placement =
           run.status === "pending"
-            ? placementModel(saved.receipts[latestRunId]?.model, context)
+            ? placementModel(saved.receipts[latestRunId]?.["model"], context)
             : undefined;
         if (placement !== undefined) {
           add(placement);

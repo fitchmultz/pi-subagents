@@ -1,0 +1,1049 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
+import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
+import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { IntercomConnection } from "../../src/pi-intercom/connection.ts";
+import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
+import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
+import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
+import intercom from "../../src/pi-intercom/index.ts";
+import { readNativeGitHeadSnapshot } from "../../src/pi-intercom/session-targets.ts";
+import type { SessionInfo } from "../../src/pi-intercom/types.ts";
+import { formatSessionListSections } from "../../src/pi-intercom/ui/session-format.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { waitFor } from "../support/native-readiness.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
+import {
+  REPO_ROOT,
+  makeTempDir,
+  startIsolatedBroker,
+  registerDisconnect,
+  installCountingWrapper,
+  connectionFixture,
+} from "../support/intercom-perf.ts";
+
+function initGitRepo(root: string, name: string, branch = "main"): string {
+  const repo = path.join(root, name);
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, "README.md"), "perf test\n");
+  execFileSync("git", ["init", "-q", "-b", branch, repo], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
+  execFileSync(
+    "git",
+    [
+      "-C",
+      repo,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-qm",
+      "init",
+    ],
+    { stdio: "ignore" },
+  );
+  return repo;
+}
+
+async function connectGitSession(t: TestContext, repo: string) {
+  const { native, lifecycle, connection, generation } = await connectionFixture(t, repo);
+  connection.start(native.context, generation);
+  await waitFor(() => lifecycle.snapshot().connected, "eager registration");
+  const client = connection.active;
+  assert.ok(client);
+  const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
+  assert.ok(row);
+  const refresh = async () => {
+    connection.refreshGitContext({ force: false });
+    const pending = connection["gitRefresh"];
+    assert.ok(pending);
+    await pending.promise;
+  };
+  return { lifecycle, row, refresh };
+}
+
+nodeDescribe("Intercom session and presence performance", () => {
+  nodeIt(
+    "/peers reports live work without sending a message or starting a model turn",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const cwd = makeTempDir(t, "peers-");
+      const peer = new IntercomClient();
+      registerDisconnect(t, peer);
+      await peer.connect(
+        {
+          name: "audit",
+          cwd,
+          model: "fixture",
+          status: "working",
+          workingOn: "Reviewing the cache",
+        },
+        "fixture-peer",
+      );
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: intercom,
+      });
+      try {
+        const before = native.session.sessionManager.getLeafId();
+        const log = t.mock.method(console, "log", () => undefined);
+        await native.session.prompt("/peers");
+        assert.equal(native.faux.state.callCount, 0);
+        assert.equal(log.mock.callCount(), 1);
+        assert.match(
+          String(log.mock.calls[0]?.arguments[0]),
+          /audit · working · Reviewing the cache/u,
+        );
+        assert.equal(native.session.sessionManager.getLeafId(), before);
+      } finally {
+        await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        await native.dispose();
+      }
+    },
+  );
+
+  nodeIt(
+    "preserves parked children during main reload grace window and evicts empty orphans after TTL expiry",
+    async (t) => {
+      // 1. Live broker: immediate main disconnect preserves parked children for sibling mail + returning main.
+      await startIsolatedBroker(t);
+      const sibling = new IntercomClient();
+      const main = new IntercomClient();
+      const child = new IntercomClient();
+      for (const client of [sibling, main, child]) {
+        registerDisconnect(t, client);
+      }
+
+      const rootId = "main-reload-root";
+      const childId = "child-reload-keep";
+      const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
+
+      await main.connect({ ...base, name: "main-parent", rootSessionId: rootId }, rootId);
+      await sibling.connect(
+        { ...base, name: "sibling-peer", rootSessionId: rootId, parentSessionId: rootId },
+        "sibling-peer-id",
+      );
+      await child.connect(
+        { ...base, name: "child-parked", rootSessionId: rootId, parentSessionId: rootId },
+        childId,
+      );
+
+      assert.equal(await child.park(), true);
+      await child.disconnect();
+
+      const mainLeft = once(sibling, "session_left");
+      await main.disconnect();
+      await mainLeft;
+
+      // Sibling queues mail while parent main is briefly disconnected (e.g. /reload).
+      const receipt = await sibling.send(childId, { text: "reload retained wake" });
+      assert.equal(receipt.accepted, true);
+      assert.equal(receipt.queued, true);
+
+      const returningMain = new IntercomClient();
+      registerDisconnect(t, returningMain);
+      const wakeEvent = once(returningMain, "wake");
+      await returningMain.connect({ ...base, name: "main-parent", rootSessionId: rootId }, rootId);
+      assert.deepEqual(await wakeEvent, [childId]);
+
+      // 2. ParkedSessions TTL: empty orphans survive <10m, clear on mail/returning main, evict >=10m.
+      let clock = 1_000_000;
+      t.mock.method(Date, "now", () => clock);
+      const liveSocket = (): net.Socket => {
+        const sock = new net.Socket();
+        sock.write = () => true;
+        t.after(() => sock.destroy());
+        return sock;
+      };
+      const sessions = new Map<string, ParkablePeer>();
+      const parking = new ParkedSessions(sessions, () => null);
+      const makePeer = (
+        id: string,
+        parentSessionId?: string,
+      ): ParkablePeer & { readonly socket: net.Socket } => ({
+        lastMessages: true,
+        receiptReads: true,
+        socket: liveSocket(),
+        info: {
+          id,
+          name: id,
+          cwd: REPO_ROOT,
+          model: "fixture",
+          status: "idle",
+          lastSeen: clock,
+          rootSessionId: "ttl-root",
+          ...(parentSessionId === undefined ? {} : { parentSessionId }),
+        },
+        parking: true,
+        wakeResults: true,
+        wakeNotices: true,
+      });
+
+      const mainA = makePeer("ttl-main-a");
+      const mainB = makePeer("ttl-main-b");
+      const emptyChild = makePeer("ttl-child-empty", "ttl-root");
+      const mailChild = makePeer("ttl-child-mail", "ttl-root");
+      const fencedChild = makePeer("ttl-child-fenced", "ttl-root");
+      for (const peer of [mainA, mainB, emptyChild, mailChild, fencedChild]) {
+        sessions.set(peer.info.id, peer);
+      }
+
+      // Park emptyChild & mailChild while mains are live; fence fencedChild.
+      assert.equal(parking.handle(emptyChild.socket, emptyChild.info.id, { type: "park" }), true);
+      assert.equal(parking.handle(mailChild.socket, mailChild.info.id, { type: "park" }), true);
+      assert.equal(parking.handle(fencedChild.socket, fencedChild.info.id, { type: "park" }), true);
+      assert.equal(parking.closed(emptyChild.info.id), true);
+      assert.equal(parking.closed(mailChild.info.id), true);
+
+      // Disconnecting mainA while mainB is live must NOT start orphan countdown.
+      sessions.delete(mainA.info.id);
+      parking.mainDisconnected(mainA.info, mainA.socket);
+      clock += 20 * 60_000;
+      assert.deepEqual(parking.evictExpiredOrphans(clock), []);
+
+      // Disconnecting last live main (mainB) starts orphan countdown on parked empty children.
+      sessions.delete(mainB.info.id);
+      parking.mainDisconnected(mainB.info, mainB.socket);
+      // Closing fencedChild after last main left also starts its orphan countdown without immediate eviction.
+      assert.equal(parking.closed(fencedChild.info.id), true);
+      assert.equal(parking.nextOrphanExpiryAt(), clock + 10 * 60_000);
+
+      // Retained mail arriving during grace period rescues mailChild from eviction.
+      clock += 5 * 60_000;
+      assert.deepEqual(parking.evictExpiredOrphans(clock), []);
+      assert.equal(
+        parking.retain(
+          mailChild,
+          mainA.info,
+          { id: "msg-1", content: { text: "keep alive" }, timestamp: clock },
+          256,
+        ),
+        null,
+      );
+
+      // Past 10m TTL with no intervening list: evicting before main reconnect prevents revival.
+      clock += 6 * 60_000;
+      const expiredIds = parking
+        .evictExpiredOrphans(clock)
+        .map((peer) => peer.info.id)
+        .sort();
+      assert.deepEqual(expiredIds, ["ttl-child-empty", "ttl-child-fenced"]);
+      for (const id of expiredIds) {
+        sessions.delete(id);
+      }
+      assert.equal(parking.nextOrphanExpiryAt(), undefined);
+      // Returning main reconnects after expiry: evicted children do not reappear; mailChild wakes.
+      const returnedMain = makePeer("ttl-main-returned");
+      sessions.set(returnedMain.info.id, returnedMain);
+      parking.registered(returnedMain.info.id);
+      assert.equal(sessions.has("ttl-child-empty"), false);
+      assert.equal(sessions.has("ttl-child-fenced"), false);
+      assert.equal(sessions.has("ttl-child-mail"), true);
+    },
+  );
+
+  nodeIt("backfills orphan deadlines for imported parked children without a live main", (t) => {
+    const clock = 1_000_000;
+    t.mock.method(Date, "now", () => clock);
+    const sessions = new Map<string, ParkablePeer>();
+    const parking = new ParkedSessions(sessions, () => null);
+    const info = (id: string, parentSessionId?: string, root = "backfill-root"): SessionInfo => ({
+      id,
+      cwd: REPO_ROOT,
+      model: "fixture",
+      lastSeen: clock,
+      rootSessionId: root,
+      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    });
+    const makePeer = (
+      id: string,
+      parentSessionId?: string,
+      parked?: ParkablePeer["parked"],
+      root?: string,
+    ): ParkablePeer => ({
+      socket: undefined,
+      info: info(id, parentSessionId, root),
+      lastMessages: true,
+      receiptReads: true,
+      parking: true,
+      wakeResults: true,
+      wakeNotices: true,
+      ...(parked === undefined ? {} : { parked }),
+    });
+    const main = makePeer("backfill-main", undefined, undefined, "with-main-root");
+    const orphan = makePeer("backfill-orphan", "backfill-root", {
+      kind: "parked",
+      retained: [],
+      wake: { kind: "idle" },
+    });
+    const kept = makePeer("backfill-kept", "backfill-root", {
+      kind: "parked",
+      retained: [],
+      wake: { kind: "idle" },
+      orphanedAt: clock + 5_000,
+    });
+    const withMain = makePeer(
+      "backfill-with-main",
+      "with-main-root",
+      { kind: "parked", retained: [], wake: { kind: "idle" } },
+      "with-main-root",
+    );
+    const parkedMain = makePeer(
+      "backfill-parked-main",
+      undefined,
+      { kind: "parked", retained: [], wake: { kind: "idle" } },
+      "parked-main-root",
+    );
+    const mail = makePeer("backfill-mail", "backfill-root", {
+      kind: "parked",
+      retained: [
+        {
+          from: main.info,
+          sender: undefined,
+          size: 256,
+          message: { id: "mail-1", timestamp: clock, content: { text: "kept" } },
+        },
+      ],
+      wake: { kind: "idle" },
+    });
+    for (const peer of [main, orphan, kept, withMain, mail, parkedMain]) {
+      sessions.set(peer.info.id, peer);
+    }
+    parking.backfillOrphans(clock);
+    assert.equal(orphan.parked?.kind === "parked" ? orphan.parked.orphanedAt : undefined, clock);
+    assert.equal(
+      kept.parked?.kind === "parked" ? kept.parked.orphanedAt : undefined,
+      clock + 5_000,
+    );
+    assert.equal(
+      withMain.parked?.kind === "parked" ? withMain.parked.orphanedAt : undefined,
+      undefined,
+    );
+    assert.equal(mail.parked?.kind === "parked" ? mail.parked.orphanedAt : undefined, undefined);
+    assert.equal(
+      parkedMain.parked?.kind === "parked" ? parkedMain.parked.orphanedAt : undefined,
+      undefined,
+    );
+    assert.equal(parking.nextOrphanExpiryAt(), clock + 10 * 60_000);
+    assert.deepEqual(
+      parking
+        .evictExpiredOrphans(clock + 10 * 60_000)
+        .map((peer) => peer.info.id)
+        .sort(),
+      ["backfill-orphan"],
+    );
+    assert.deepEqual(
+      parking
+        .evictExpiredOrphans(clock + 10 * 60_000 + 5_000)
+        .map((peer) => peer.info.id)
+        .sort(),
+      ["backfill-kept", "backfill-orphan"],
+    );
+  });
+
+  nodeIt(
+    "broker device leads reload intercom config on demand",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "device-leads-");
+      const bin = path.join(root, "bin");
+      fs.mkdirSync(bin);
+      const ref = "a".repeat(64);
+      const response = JSON.stringify({
+        version: 1,
+        now: Date.now(),
+        sessions: [
+          {
+            id: "remote-peer",
+            name: "remote",
+            cwd: ".",
+            model: "pi",
+            leadSignals: { refs: [ref], dependencies: [] },
+          },
+        ],
+      });
+      fs.writeFileSync(
+        path.join(bin, "ssh"),
+        `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(`${response}\n`)});\n`,
+        { mode: 0o755 },
+      );
+      const previousPath = process.env["PATH"];
+      const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+      process.env["PATH"] = `${bin}${path.delimiter}${previousPath ?? ""}`;
+      process.env["PI_CODING_AGENT_DIR"] = root;
+      t.after(() => {
+        if (previousPath === undefined) {
+          delete process.env["PATH"];
+        } else {
+          process.env["PATH"] = previousPath;
+        }
+        if (previousAgentDir === undefined) {
+          delete process.env["PI_CODING_AGENT_DIR"];
+        } else {
+          process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+        }
+      });
+      const configPath = path.join(root, "intercom", "config.json");
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: ["far"] }));
+      const deviceLeads = new DeviceLeads(new Map());
+      t.after(() => deviceLeads.stop());
+      const reader = {
+        lead: { signals: { refs: [ref], dependencies: [] }, devices: ["far"], paths: [] },
+      };
+      await waitFor(() => deviceLeads.matches(reader).length > 0, "remote device lead loaded");
+      assert.equal(deviceLeads.matches(reader)[0]?.id, "remote-peer@far");
+      fs.writeFileSync(configPath, JSON.stringify({ device: "home", otherDevices: [] }));
+      assert.deepEqual(deviceLeads.matches(reader), []);
+    },
+  );
+
+  nodeIt(
+    "formats compact grouped list output, shortens $HOME, and folds stale idle children unless filtered by to",
+    (t) => {
+      const now = 2_000_000_000;
+      t.mock.timers.enable({ apis: ["Date"], now });
+      const home = os.homedir();
+      const repoCwd = path.join(home, "Projects", "pi-subagents");
+      const rootId = "lead-root";
+      const make = (id: string, name: string, extra: Partial<SessionInfo> = {}): SessionInfo => ({
+        id,
+        name,
+        cwd: repoCwd,
+        model: "claude-opus-4-6",
+        projectId: "proj-1",
+        gitRepo: "pi-subagents",
+        gitBranch: "perf/intercom",
+        status: "idle",
+        lastSeen: now - 5_000,
+        lastIntercomActivity: 0,
+        startedAt: now - 3_600_000,
+        ...extra,
+      });
+
+      const sessions: SessionInfo[] = [
+        make("lead0000-1", "lead", { rootSessionId: rootId }),
+        make("peer1000-1", "worker-a", { status: "tool:bash", workingOn: "track 3" }),
+        make("peer2000-1", "worker-b", { lastTurnError: "429 rate limit" }),
+        make("kid10000-1", "kid-active", {
+          rootSessionId: rootId,
+          parentSessionId: rootId,
+          status: "thinking",
+          lastSeen: now - 30 * 60_000,
+        }),
+        make("kid20000-1", "kid-fresh-idle", {
+          rootSessionId: rootId,
+          parentSessionId: rootId,
+          status: "idle",
+          lastSeen: now - 2 * 60_000,
+        }),
+        make("kid30000-1", "kid-stale-1", {
+          rootSessionId: rootId,
+          parentSessionId: rootId,
+          status: "idle",
+          lastSeen: now - 20 * 60_000,
+        }),
+        make("kid40000-1", "kid-stale-2", {
+          rootSessionId: rootId,
+          parentSessionId: rootId,
+          status: "idle",
+          lastSeen: now - 45 * 60_000,
+        }),
+      ];
+
+      const expanded = formatSessionListSections(sessions, "lead0000-1", { children: true });
+      // Shortens $HOME to ~/ and groups same-worktree peers under one header.
+      assert.match(
+        expanded,
+        /▸ git: pi-subagents \(perf\/intercom\) · ~\/Projects\/pi-subagents \[same cwd\]/,
+      );
+      assert.equal(
+        expanded.split("~/Projects/pi-subagents").length - 1,
+        3,
+        "self + main group header + child group header (deduped across peers in each group)",
+      );
+      // Drops static bloat while preserving actionable cues.
+      assert.doesNotMatch(
+        expanded,
+        /Native session cwd:|state:|last_intercom_activity:none|worker_started:|\*\*Delivery:\*\*|self target unavailable/,
+      );
+      assert.match(expanded, /working_on:track 3/);
+      assert.match(expanded, /last_turn_error:429 rate limit/);
+      // Folds stale idle children (>10m) while keeping busy and fresh idle children visible.
+      assert.match(expanded, /• kid-active \(/);
+      assert.match(expanded, /• kid-fresh-idle \(/);
+      assert.doesNotMatch(expanded, /• kid-stale-1 \(/);
+      assert.doesNotMatch(expanded, /• kid-stale-2 \(/);
+      assert.match(expanded, /2 idle children unseen >10m folded/);
+
+      // Passing `to` still finds and prints folded stale children with stale last_seen age.
+      const searched = formatSessionListSections(sessions, "lead0000-1", { query: "kid-stale" });
+      assert.match(searched, /• kid-stale-1 \(kid30000\).*last_seen:20m ago/);
+      assert.match(searched, /• kid-stale-2 \(kid40000\).*last_seen:45m ago/);
+    },
+  );
+
+  nodeIt(
+    "conditional sibling lists invalidate on join, claim, status, rename and departure",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const first = new IntercomClient();
+      const second = new IntercomClient();
+      registerDisconnect(t, first);
+      registerDisconnect(t, second);
+      const info = {
+        name: "one",
+        cwd: REPO_ROOT,
+        model: "test",
+        rootSessionId: "fixture-main",
+        parentSessionId: "fixture-main",
+        status: "working",
+      };
+      await first.connect(info, "child-one");
+      const before = await first.listSiblings();
+      assert.equal(before.length, 1);
+      const main = new IntercomClient();
+      const other = new IntercomClient();
+      registerDisconnect(t, main);
+      registerDisconnect(t, other);
+      await main.connect({ name: "main", cwd: REPO_ROOT, model: "test" }, info.rootSessionId);
+      await other.connect(
+        { ...info, rootSessionId: "other", parentSessionId: "other" },
+        "unrelated",
+      );
+      const unrelated = await other.listSiblings();
+      assert.deepEqual(
+        unrelated.map((row) => row.id),
+        ["unrelated"],
+      );
+      assert.equal(await first.listSiblings(), before);
+      await second.connect({ ...info, name: "two" }, "child-two");
+      let rows = await first.listSiblings();
+      assert.equal(rows.length, 2);
+      for (const update of [{ workingOn: "task" }, { status: "idle" }, { name: "three" }]) {
+        second.updatePresence(update);
+        await second.listSessions();
+        const next = await first.listSiblings();
+        assert.notEqual(next, rows);
+        assert.equal(await first.listSiblings(), next);
+        rows = next;
+      }
+      const left = once(first, "session_left");
+      const mainSawDeparture = once(main, "session_left");
+      await second.disconnect();
+      await left;
+      assert.deepEqual(await mainSawDeparture, ["child-two"]);
+      assert.equal((await first.listSiblings()).length, 1);
+      assert.equal(await other.listSiblings(), unrelated);
+    },
+  );
+
+  nodeIt(
+    "a reused child ID leaves its previous sibling snapshot before joining another root",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const oldPeer = new IntercomClient();
+      const newPeer = new IntercomClient();
+      const child = new IntercomClient();
+      for (const client of [oldPeer, newPeer, child]) {
+        registerDisconnect(t, client);
+      }
+      const info = { name: "child", cwd: REPO_ROOT, model: "test" };
+      const oldRoot = { ...info, rootSessionId: "old-root", parentSessionId: "old-root" };
+      const newRoot = { ...info, rootSessionId: "new-root", parentSessionId: "new-root" };
+      const id = "reused-child";
+      await oldPeer.connect(oldRoot, "old-peer");
+      await child.connect(oldRoot, id);
+      const before = await oldPeer.listSiblings();
+      assert.ok(before.some((row) => row.id === id));
+      await newPeer.connect(newRoot, id);
+      assert.notEqual(newPeer.sessionId, id, "an active ID cannot be claimed across roots");
+      assert.equal(await oldPeer.listSiblings(), before);
+      const left = once(oldPeer, "session_left");
+      await child.disconnect();
+      await left;
+      await child.connect(newRoot, id);
+      assert.equal(child.sessionId, id);
+      const after = await oldPeer.listSiblings();
+      assert.notEqual(after, before);
+      assert.deepEqual(
+        after.map((row) => row.id),
+        ["old-peer"],
+      );
+      assert.ok((await newPeer.listSiblings()).some((row) => row.id === id));
+    },
+  );
+
+  nodeIt(
+    "probes Git once on registration and branch switches, skipping unchanged HEAD refreshes",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-perf-");
+      const repo = initGitRepo(root, "alpha", "main");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const gitCalls = installCountingWrapper(t, root, "git");
+
+      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
+      assert.equal(row.gitBranch, "main");
+      assert.equal(row.gitRepo, "alpha");
+      assert.equal(row.projectId, lifecycle.gitContext?.projectId);
+      assert.equal(gitCalls(), 1, "initial registration");
+      assert.equal(lifecycle.gitContext?.gitBranch, "main");
+
+      await refresh();
+      assert.equal(gitCalls(), 1, "unchanged HEAD");
+
+      execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/switch"]);
+      await refresh();
+      assert.equal(lifecycle.gitContext.gitBranch, "feat/switch");
+      assert.equal(gitCalls(), 2, "branch switch");
+
+      await refresh();
+      assert.equal(gitCalls(), 2, "unchanged HEAD after switch");
+    },
+  );
+
+  nodeIt(
+    "retries a failed registration or branch probe on the next unchanged HEAD refresh",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-retry-");
+      const repo = initGitRepo(root, "alpha");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const failOnce = path.join(root, "fail-next");
+      const calls = installCountingWrapper(t, root, "git", failOnce);
+      fs.writeFileSync(failOnce, "");
+      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
+      assert.equal(row.gitBranch, undefined);
+      assert.equal(calls(), 1);
+      await refresh();
+      assert.equal(calls(), 2);
+      assert.equal(lifecycle.gitContext?.gitBranch, "main");
+      const projectId = lifecycle.gitContext.projectId;
+      assert.notEqual(projectId, row.projectId);
+
+      execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feature"]);
+      fs.writeFileSync(failOnce, "");
+      await refresh();
+      assert.equal(calls(), 3);
+      await refresh();
+      assert.equal(calls(), 4);
+      assert.equal(lifecycle.gitContext.gitBranch, "feature");
+      assert.equal(lifecycle.gitContext.projectId, projectId);
+      await refresh();
+      assert.equal(calls(), 4);
+    },
+  );
+
+  nodeIt(
+    "a linked checkout bypasses the HEAD cache when only the resolved gitdir has a different owner",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "git-owner-");
+      const repo = initGitRepo(root, "repo");
+      const linked = path.join(root, "linked");
+      execFileSync("git", ["-C", repo, "worktree", "add", "-q", "-b", "feature", linked]);
+      const gitDir = execFileSync("git", ["-C", linked, "rev-parse", "--absolute-git-dir"], {
+        encoding: "utf8",
+      }).trim();
+      assert.equal((await readNativeGitHeadSnapshot(linked))?.headPath, path.join(gitDir, "HEAD"));
+      const stat = fs.promises.stat;
+      // Exercise a foreign gitdir without requiring chown privileges in CI.
+      const owner = t.mock.method(fs.promises, "stat", async (file: fs.PathLike) => {
+        const entry = await stat(file);
+        if (file === gitDir) {
+          entry.uid += 1;
+        }
+        return entry;
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.equal(await readNativeGitHeadSnapshot(linked), null);
+      } finally {
+        owner.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt(
+    "forced git refresh detects git init inside a nested directory of an existing repository",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-nested-");
+      const outer = initGitRepo(root, "outer-repo", "main");
+      const nested = path.join(outer, "inner-repo");
+      fs.mkdirSync(nested, { recursive: true });
+
+      let piRef: ExtensionAPI | undefined;
+      const native = await createNativeSessionFixture({
+        cwd: nested,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          piRef = pi;
+        },
+      });
+      t.after(() => native.dispose());
+      assert.ok(piRef);
+
+      const config = loadConfig();
+      const lifecycle = new IntercomLifecycle(piRef, config);
+      const reporter = new BackgroundReporter(() => lifecycle.live());
+      const connection = new IntercomConnection(
+        lifecycle,
+        config,
+        {
+          receipt: () => ({ error: "receipt_not_found" }),
+          incoming: async () => undefined,
+          parkedHistory: async () => undefined,
+          wake: async () => ({ status: "failed", reason: "unused" }),
+        },
+        reporter,
+      );
+      t.after(() => connection.shutdown());
+
+      lifecycle.start(native.context);
+      await connection.ensure();
+      const outerProjectId = lifecycle.gitContext?.projectId;
+      assert.equal(lifecycle.gitContext?.gitRepo, "outer-repo");
+      assert.equal(lifecycle.gitContext.gitBranch, "main");
+      assert.ok(outerProjectId !== undefined);
+
+      // Initialize a new repository directly inside the nested directory.
+      execFileSync("git", ["init", "-q", "-b", "nested-branch", nested], { stdio: "ignore" });
+      connection.refreshGitContext({ force: true });
+
+      await waitFor(
+        () =>
+          lifecycle.gitContext?.gitRepo === "inner-repo" &&
+          lifecycle.gitContext.gitBranch === "nested-branch" &&
+          lifecycle.gitContext.projectId !== outerProjectId,
+        "forced refresh discovers newly initialized nested git repo",
+      );
+      assert.equal(lifecycle.gitContext.gitRepo, "inner-repo");
+      assert.equal(lifecycle.gitContext.gitBranch, "nested-branch");
+      assert.notEqual(lifecycle.gitContext.projectId, outerProjectId);
+    },
+  );
+
+  nodeIt(
+    "readNativeGitHeadSnapshot follows realpath ancestry when cwd enters a repo via a symlink inside another repo",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "git-symlink-");
+      const repoA = initGitRepo(root, "repo-a", "branch-a");
+      const repoB = initGitRepo(root, "repo-b", "branch-b");
+      const repoBSub = path.join(repoB, "sub");
+      fs.mkdirSync(repoBSub, { recursive: true });
+
+      const symlinkInA = path.join(repoA, "link-to-b");
+      fs.symlinkSync(repoBSub, symlinkInA, "dir");
+
+      const snapshot = await readNativeGitHeadSnapshot(symlinkInA);
+      assert.ok(snapshot !== null);
+      assert.equal(snapshot.headPath, path.join(fs.realpathSync(repoB), ".git", "HEAD"));
+      assert.equal(snapshot.headContent.trim(), "ref: refs/heads/branch-b");
+    },
+  );
+
+  nodeIt(
+    "Codex harness refreshes renamed thread titles on UserPromptSubmit/Stop while skipping redundant reads on MCP tool calls",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const { runtimeDir } = await startIsolatedBroker(t);
+      t.after(() => fs.rmSync(`${runtimeDir}-harness`, { recursive: true, force: true }));
+      const tempDir = makeTempDir(t, "codex-title-");
+      const codexHome = path.join(tempDir, "codex-home");
+      fs.mkdirSync(codexHome, { recursive: true });
+      const stateFile = path.join(tempDir, "thread-state.json");
+      const readsLog = path.join(tempDir, "thread-reads.log");
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({ preview: "Initial prompt preview", createdAt: 1_700_000_000 }),
+      );
+
+      const fakeCodex = path.join(tempDir, "fake-codex.mjs");
+      fs.writeFileSync(
+        fakeCodex,
+        `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
+if (process.argv[2] !== "app-server") process.exit(1);
+const stateFile = ${JSON.stringify(stateFile)};
+const readsLog = ${JSON.stringify(readsLog)};
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.id === undefined) return;
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: req.id, result: {} }) + "\\n");
+    return;
+  }
+  if (req.method === "thread/read") {
+    appendFileSync(readsLog, "1\\n");
+    const thread = JSON.parse(readFileSync(stateFile, "utf8"));
+    process.stdout.write(JSON.stringify({ id: req.id, result: { thread } }) + "\\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: req.id, result: {} }) + "\\n");
+});
+`,
+        { mode: 0o755 },
+      );
+
+      const previousCodexExe = process.env["PI_INTERCOM_CODEX_EXE"];
+      process.env["PI_INTERCOM_CODEX_EXE"] = fakeCodex;
+      t.after(() => {
+        if (previousCodexExe === undefined) {
+          delete process.env["PI_INTERCOM_CODEX_EXE"];
+        } else {
+          process.env["PI_INTERCOM_CODEX_EXE"] = previousCodexExe;
+        }
+      });
+
+      const readCount = () =>
+        fs.existsSync(readsLog)
+          ? fs.readFileSync(readsLog, "utf8").trim().split("\n").filter(Boolean).length
+          : 0;
+
+      const hub = new ExternalHarnessHub({ config: loadConfig() });
+      const controlSocket = await hub.start();
+      assert.ok(controlSocket !== null);
+      t.after(async () => {
+        await hub.close();
+      });
+
+      const sendHook = async (payload: Record<string, unknown>) => {
+        await new Promise<void>((resolve, reject) => {
+          const socket = net.connect(controlSocket);
+          socket.resume();
+          socket.once("error", reject);
+          socket.once("close", () => resolve());
+          socket.write(
+            `${JSON.stringify({ type: "hook", harness: "codex", payload, codexHome })}\n`,
+          );
+        });
+      };
+
+      const observer = new IntercomClient();
+      registerDisconnect(t, observer);
+      await observer.connect(
+        { name: "codex-observer", cwd: REPO_ROOT, model: "fixture", status: "idle" },
+        "codex-observer-1",
+      );
+
+      const threadId = "codex-thread-rename-1";
+      await sendHook({
+        hook_event_name: "SessionStart",
+        thread_id: threadId,
+        cwd: REPO_ROOT,
+      });
+
+      await waitFor(async () => {
+        const peers = await observer.listSessions();
+        return peers.some((peer) => peer.name === "Initial prompt preview");
+      }, "initial Codex thread preview published");
+
+      // Rename the thread in Codex app-server and trigger UserPromptSubmit.
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          name: "Renamed Codex Thread",
+          preview: "Initial prompt preview",
+          createdAt: 1_700_000_000,
+        }),
+      );
+      await sendHook({
+        hook_event_name: "UserPromptSubmit",
+        thread_id: threadId,
+        cwd: REPO_ROOT,
+      });
+
+      await waitFor(async () => {
+        const peers = await observer.listSessions();
+        return peers.some((peer) => peer.name === "Renamed Codex Thread");
+      }, "UserPromptSubmit refreshes renamed Codex thread title");
+
+      // Rename again and verify Stop also refreshes the title.
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          name: "Stop Renamed Thread",
+          preview: "Initial prompt preview",
+          createdAt: 1_700_000_000,
+        }),
+      );
+      await sendHook({
+        hook_event_name: "Stop",
+        thread_id: threadId,
+        cwd: REPO_ROOT,
+      });
+
+      await waitFor(async () => {
+        const peers = await observer.listSessions();
+        return peers.some((peer) => peer.name === "Stop Renamed Thread");
+      }, "Stop refreshes renamed Codex thread title");
+
+      // Read-only MCP tool call must skip extra thread/read once a title is already known.
+      const readsBeforeTool = readCount();
+      const toolReply = await readLineFromSocket(
+        controlSocket,
+        JSON.stringify({
+          type: "tool",
+          harness: "codex",
+          tool: "intercom",
+          args: { action: "status" },
+          context: { threadId, cwd: REPO_ROOT, codexHome },
+        }),
+        5000,
+      );
+      assert.match(toolReply.line ?? "", /Intercom Status/);
+      await delay(50);
+      assert.equal(
+        readCount(),
+        readsBeforeTool,
+        "MCP tool call skips redundant thread/read when title is already populated",
+      );
+    },
+  );
+
+  nodeIt(
+    "reassigns an in-flight wake to a surviving same-root main when the original main disconnects",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const main1 = new IntercomClient();
+      const main2 = new IntercomClient();
+      const child = new IntercomClient();
+      for (const client of [main1, main2, child]) {
+        registerDisconnect(t, client);
+      }
+
+      const rootId = "reassign-wake-root";
+      const childId = "reassign-wake-child";
+      const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
+
+      const main1Wakes: string[] = [];
+      const main2Wakes: string[] = [];
+      const main1GotWake = new Promise<void>((resolve) => {
+        main1.on("wake", (sessionId: string) => {
+          main1Wakes.push(sessionId);
+          resolve();
+        });
+      });
+      const main2GotWake = new Promise<void>((resolve) => {
+        main2.on("wake", (sessionId: string) => {
+          main2Wakes.push(sessionId);
+          resolve();
+        });
+      });
+
+      await main1.connect({ ...base, name: "main-1", rootSessionId: rootId }, rootId);
+      await main2.connect({ ...base, name: "main-2", rootSessionId: rootId }, rootId);
+      await child.connect(
+        { ...base, name: "parked-child", rootSessionId: rootId, parentSessionId: rootId },
+        childId,
+      );
+
+      assert.equal(await child.park(), true);
+      await child.disconnect();
+
+      const queued = await main2.send(childId, { text: "wake me after failover" });
+      assert.equal(queued.accepted, true);
+      assert.equal(queued.queued, true);
+      await main1GotWake;
+      assert.deepEqual(main1Wakes, [childId]);
+      assert.deepEqual(main2Wakes, []);
+
+      // Original main disconnects before answering wake_result; surviving main2 must get woken.
+      await main1.disconnect();
+      await main2GotWake;
+      assert.deepEqual(main2Wakes, [childId]);
+    },
+  );
+
+  nodeIt(
+    "reftable repositories bypass native .git/HEAD caching and track branch switches via git",
+    async (t) => {
+      const root = makeTempDir(t, "reftable-repo-");
+      const repo = path.join(root, "reftable-proj");
+      fs.mkdirSync(repo, { recursive: true });
+      try {
+        execFileSync("git", ["init", "-q", "--ref-format=reftable", "-b", "main", repo], {
+          stdio: "ignore",
+        });
+      } catch {
+        t.skip("git on this host does not support --ref-format=reftable");
+        return;
+      }
+
+      assert.equal(await readNativeGitHeadSnapshot(repo), null);
+
+      await startIsolatedBroker(t);
+      let piRef: ExtensionAPI | undefined;
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          piRef = pi;
+        },
+      });
+      assert.ok(piRef);
+
+      const config = loadConfig();
+      const lifecycle = new IntercomLifecycle(piRef, config);
+      const reporter = new BackgroundReporter(() => lifecycle.live());
+      const connection = new IntercomConnection(
+        lifecycle,
+        config,
+        {
+          receipt: () => ({ error: "receipt_not_found" }),
+          incoming: async () => undefined,
+          parkedHistory: async () => undefined,
+          wake: async () => ({ status: "failed", reason: "unused" }),
+        },
+        reporter,
+      );
+      t.after(async () => {
+        try {
+          await connection.shutdown();
+        } finally {
+          await native.dispose();
+        }
+      });
+
+      lifecycle.start(native.context);
+      await connection.ensure();
+      assert.equal(lifecycle.gitContext?.gitRepo, "reftable-proj");
+      assert.equal(lifecycle.gitContext.gitBranch, "main");
+
+      execFileSync("git", ["-C", repo, "checkout", "-q", "-b", "reftable-feature"], {
+        stdio: "ignore",
+      });
+      connection.refreshGitContext();
+      await waitFor(
+        () => lifecycle.gitContext?.gitBranch === "reftable-feature",
+        "reftable branch switch updates via git rev-parse instead of stale .invalid stub",
+      );
+      assert.equal(lifecycle.gitContext.gitBranch, "reftable-feature");
+    },
+  );
+});

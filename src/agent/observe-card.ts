@@ -63,19 +63,23 @@ export function blocks(value: unknown): ViewedBlock[] {
     if (!isRecord(part)) {
       return [];
     }
-    if (part.type === "text" && typeof part.text === "string") {
-      return [{ type: "text", text: part.text }];
+    if (part["type"] === "text" && typeof part["text"] === "string") {
+      return [{ type: "text", text: part["text"] }];
     }
-    if (part.type === "thinking" && typeof part.thinking === "string") {
-      return [{ type: "thinking", text: part.thinking }];
+    if (part["type"] === "thinking" && typeof part["thinking"] === "string") {
+      return [{ type: "thinking", text: part["thinking"] }];
     }
-    if (part.type === "toolCall" && typeof part.id === "string" && typeof part.name === "string") {
-      return [{ type: "toolCall", id: part.id, name: part.name, args: part.arguments }];
+    if (
+      part["type"] === "toolCall" &&
+      typeof part["id"] === "string" &&
+      typeof part["name"] === "string"
+    ) {
+      return [{ type: "toolCall", id: part["id"], name: part["name"], args: part["arguments"] }];
     }
     return [
       {
         type: "text",
-        text: `[${typeof part.type === "string" ? part.type : "non-text"} attachment]`,
+        text: `[${typeof part["type"] === "string" ? part["type"] : "non-text"} attachment]`,
       },
     ];
   });
@@ -84,7 +88,7 @@ export function projected(value: unknown): unknown {
   if (!isRecord(value)) {
     return undefined;
   }
-  return "json" in value ? value.json : undefined;
+  return "json" in value ? value["json"] : undefined;
 }
 export function assistant(content: ViewedBlock[], streaming: boolean): AssistantMessage {
   // Rendering only. Accounting and completion still use native journals and receipts.
@@ -218,21 +222,21 @@ export class Card implements Component {
     this.content.clear();
     this.footer.clear();
     const { message } = page;
-    const content = blocks(message.content);
+    const content = blocks(message["content"]);
     let tool: InstanceType<typeof ToolExecutionComponent> | undefined;
-    if (message.role === "assistant") {
+    if (message["role"] === "assistant") {
       this.content.addChild(
         new AssistantMessageComponent(assistant(content, false), options.hideThinking),
       );
-      if (typeof message.errorMessage === "string") {
-        this.content.addChild(new Text(message.errorMessage, 0, 0));
+      if (typeof message["errorMessage"] === "string") {
+        this.content.addChild(new Text(message["errorMessage"], 0, 0));
       }
-    } else if (message.role === "toolResult") {
+    } else if (message["role"] === "toolResult") {
       tool = this.publishTool(message, args, options, previousTool);
     } else {
       this.content.addChild(
         new Text(
-          `${typeof message.role === "string" ? message.role : "message"}\n${content.map((part) => part.text ?? "").join("\n")}`,
+          `${typeof message["role"] === "string" ? message["role"] : "message"}\n${content.map((part) => part.text ?? "").join("\n")}`,
           0,
           0,
         ),
@@ -250,18 +254,18 @@ export class Card implements Component {
     const tool =
       previous ??
       nativeTool(
-        typeof message.toolName === "string" ? message.toolName : "tool",
-        typeof message.toolCallId === "string" ? message.toolCallId : this.id,
+        typeof message["toolName"] === "string" ? message["toolName"] : "tool",
+        typeof message["toolCallId"] === "string" ? message["toolCallId"] : this.id,
         args ?? {},
         options,
       );
     tool.updateResult({
-      content: blocks(message.content)
+      content: blocks(message["content"])
         .filter((part) => part.type === "text")
         .map((part) =>
           part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
         ),
-      isError: message.isError === true,
+      isError: message["isError"] === true,
     });
     tool.setExpanded(this.expanded);
     this.content.addChild(tool);
@@ -333,7 +337,7 @@ export class Card implements Component {
     if (isRecord(result)) {
       tool.updateResult(
         {
-          content: blocks(result.content)
+          content: blocks(result["content"])
             .filter((part) => part.type === "text")
             .map((part) =>
               part.text === undefined ? { type: "text" } : { type: "text", text: part.text },

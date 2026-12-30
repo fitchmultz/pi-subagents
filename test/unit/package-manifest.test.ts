@@ -37,8 +37,8 @@ function rootPackageName(specifier: string): string {
 
 nodeTest("direct @earendil-works runtime imports are declared for local installs", () => {
   const packageJson = readPackageJson();
-  const dependencies = objectValue(packageJson.dependencies ?? {});
-  const devDependencies = objectValue(packageJson.devDependencies ?? {});
+  const dependencies = objectValue(packageJson["dependencies"] ?? {});
+  const devDependencies = objectValue(packageJson["devDependencies"] ?? {});
   const declared = new Set([...Object.keys(dependencies), ...Object.keys(devDependencies)]);
   const imported = new Set<string>();
 
@@ -61,9 +61,9 @@ nodeTest("direct @earendil-works runtime imports are declared for local installs
 
 nodeTest("Pi development dependencies use one exact baseline with optional wildcard peers", () => {
   const packageJson = readPackageJson();
-  const devDependencies = objectValue(packageJson.devDependencies);
-  const peerDependencies = objectValue(packageJson.peerDependencies);
-  const peerDependenciesMeta = objectValue(packageJson.peerDependenciesMeta);
+  const devDependencies = objectValue(packageJson["devDependencies"]);
+  const peerDependencies = objectValue(packageJson["peerDependencies"]);
+  const peerDependenciesMeta = objectValue(packageJson["peerDependenciesMeta"]);
   for (const name of [
     "@earendil-works/pi-agent-core",
     "@earendil-works/pi-ai",
@@ -75,7 +75,7 @@ nodeTest("Pi development dependencies use one exact baseline with optional wildc
     assert.match(version, /^\d+\.\d+\.\d+$/, name);
     assert.equal(devDependencies[name], devDependencies["@earendil-works/pi-coding-agent"], name);
     assert.equal(peerDependencies[name], "*", name);
-    assert.equal(objectValue(peerDependenciesMeta[name]).optional, true, name);
+    assert.equal(objectValue(peerDependenciesMeta[name])["optional"], true, name);
   }
 });
 
@@ -83,8 +83,8 @@ nodeTest("package lock uses the public npm registry", () => {
   const lockfile = parseJsonObject(
     fs.readFileSync(path.join(projectRoot, "package-lock.json"), "utf-8"),
   );
-  for (const [name, entry] of Object.entries(objectValue(lockfile.packages ?? {}))) {
-    const resolvedUrl = objectValue(entry).resolved;
+  for (const [name, entry] of Object.entries(objectValue(lockfile["packages"] ?? {}))) {
+    const resolvedUrl = objectValue(entry)["resolved"];
     if (typeof resolvedUrl !== "string") {
       continue;
     }

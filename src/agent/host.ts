@@ -23,40 +23,11 @@ import {
 } from "../shared/unknown.ts";
 
 export { errorMessage as errorText } from "../shared/unknown.ts";
+export { turnEvents, type BorrowedMessages } from "../shared/fork-events.ts";
 
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const DISK_SDK_TIMEOUT_MS = 10_000;
 const execFileAsync = promisify(execFile);
-
-// Fitch Pi shares the transcript with read-only listeners. Official Pi supplies a copy.
-type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
-type BorrowedContext = DeepReadonly<SDK.ContextWithSystemEvent>;
-export type BorrowedMessages = BorrowedContext["messages"];
-
-// Official Pi ignores the subscription hints and types the handler result as mutable.
-// Forward the typed arguments without claiming that the two hosts' overloads are identical.
-export function turnEvents(pi: SDK.ExtensionAPI): {
-  readonly on: {
-    (
-      event: "message_update",
-      handler: SDK.ExtensionHandler<SDK.MessageUpdateEvent>,
-      options: {
-        assistantMessageEventTypes: SDK.MessageUpdateEvent["assistantMessageEvent"]["type"][];
-      },
-    ): void;
-    (
-      event: "context_with_system",
-      handler: SDK.ExtensionHandler<BorrowedContext, DeepReadonly<SDK.ContextEventResult>>,
-      options: { readOnly: true },
-    ): void;
-  };
-} {
-  return {
-    on(...args) {
-      Reflect.apply(pi.on.bind(pi), undefined, args);
-    },
-  };
-}
 
 /** Native fork lifetime owner; structural detection keeps official Pi supported. */
 export interface ManagedHost {
@@ -187,7 +158,7 @@ interface ResolvedSDKPackage {
 function packageManifest(root: string): UnknownRecord | undefined {
   try {
     const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    return isRecord(value) && value.name === PACKAGE_NAME ? value : undefined;
+    return isRecord(value) && value["name"] === PACKAGE_NAME ? value : undefined;
   } catch {
     // A release can disappear during discovery, including between stat and read.
     return undefined;
@@ -227,9 +198,9 @@ function launcherPackage(): ResolvedSDKPackage | undefined {
 }
 function candidateLauncherDirs(): string[] {
   const home = os.homedir();
-  const prefix = process.env.PREFIX;
+  const prefix = process.env["PREFIX"];
   return [
-    ...(process.env.PATH ?? "").split(path.delimiter),
+    ...(process.env["PATH"] ?? "").split(path.delimiter),
     ...(prefix !== undefined && prefix !== "" ? [path.join(prefix, "bin")] : []),
     path.join(home, ".local", "bin"),
     path.join(home, ".local", "share", "npm-global", "bin"),
@@ -266,7 +237,7 @@ function bundledPackage(): ResolvedSDKPackage | undefined {
   }
 }
 function rememberedPackage(): ResolvedSDKPackage | undefined {
-  if ((process.env.PI_PACKAGE_DIR ?? "") !== "" || resolvedSDK === undefined) {
+  if ((process.env["PI_PACKAGE_DIR"] ?? "") !== "" || resolvedSDK === undefined) {
     return undefined;
   }
   try {
@@ -281,12 +252,12 @@ function discoveredPackage(): ResolvedSDKPackage | undefined {
 }
 
 // A headless owner may outlive its release before its first delegation.
-const initialOverride = process.env.PI_PACKAGE_DIR ?? "";
+const initialOverride = process.env["PI_PACKAGE_DIR"] ?? "";
 let verifiedOverride =
   initialOverride !== "" && packageManifest(initialOverride) ? initialOverride : undefined;
 
 export function packageRoot(): string {
-  const configured = process.env.PI_PACKAGE_DIR;
+  const configured = process.env["PI_PACKAGE_DIR"];
   if (configured !== undefined && configured.length > 0) {
     if (packageManifest(configured) !== undefined) {
       verifiedOverride = configured;
@@ -408,7 +379,7 @@ function localSDK(root: string, specifier: string, exported: unknown): string | 
 // When every runtime condition points to the same plain file, there's no need
 // to launch a second Node process just to rediscover that file.
 function explicitSDK(root: string, exported: unknown): string | undefined {
-  const target = isRecord(exported) ? exported.default : exported;
+  const target = isRecord(exported) ? exported["default"] : exported;
   if (
     typeof target !== "string" ||
     !/^\.\/(?:[\w-]+\/)*[\w-]+\.[cm]?js$/.test(target) ||
@@ -492,7 +463,7 @@ function tryAvailableSDKPackage(root: string): ResolvedSDKPackage | undefined {
   if (direct !== undefined) {
     return direct;
   }
-  const configured = process.env.PI_PACKAGE_DIR;
+  const configured = process.env["PI_PACKAGE_DIR"];
   if (configured !== undefined && configured !== "" && configured !== root) {
     const override = resolveSDKPackage(configured);
     if (override !== undefined) {
@@ -537,7 +508,7 @@ export function selectWorkerSDK(root: string): {
   return {
     root: selected,
     async load(): Promise<WorkerSDK> {
-      process.env.PI_PACKAGE_DIR = selected;
+      process.env["PI_PACKAGE_DIR"] = selected;
       const sdk = await loadExactSDK(selected, "worker");
       bindCapabilities(sdk);
       workerSDKRoot = selected;
@@ -549,13 +520,13 @@ export function selectWorkerSDK(root: string): {
 export async function loadSDK(root: string): Promise<HostSDK> {
   const selected = canonicalSDKRoot(root);
   let awaitedPending = false;
-  if ((process.env.PI_PACKAGE_DIR ?? "") === "" && pendingSDK !== undefined) {
+  if ((process.env["PI_PACKAGE_DIR"] ?? "") === "" && pendingSDK !== undefined) {
     awaitedPending = true;
     await pendingSDK;
   }
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
   // location, so only an unset override proves that identity.
-  if (resolvedSDK !== undefined && (process.env.PI_PACKAGE_DIR ?? "") === "") {
+  if (resolvedSDK !== undefined && (process.env["PI_PACKAGE_DIR"] ?? "") === "") {
     try {
       if (fs.realpathSync(resolvedSDK.getPackageDir()) === selected.root) {
         return resolvedSDK;

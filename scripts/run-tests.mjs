@@ -55,7 +55,7 @@ function parseCommandLine(argv) {
 }
 
 function initialTimeout() {
-  const env = process.env.PI_TEST_TIMEOUT_MS;
+  const env = process.env["PI_TEST_TIMEOUT_MS"];
   return env !== undefined && env !== ""
     ? parsePositiveInteger(env, "PI_TEST_TIMEOUT_MS")
     : undefined;
@@ -73,7 +73,7 @@ function forkTestEnv(/** @type {string | undefined} */ forkDir) {
       PI_HOST_CLI: cli,
       PI_PACKAGE_DIR: root,
       PI_FORK_DIR: root,
-      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${hook.href}`.trim(),
+      NODE_OPTIONS: `${process.env["NODE_OPTIONS"] ?? ""} --import=${hook.href}`.trim(),
     };
   } catch (error) {
     console.error(
@@ -220,7 +220,7 @@ async function cleanupAbandonedSuite({ childPid, tempRoot }, childClosed) {
  */
 async function runSuite(args, hostEnv, timeoutMs) {
   const env = { ...sanitizedEnv(), ...hostEnv };
-  delete env.PI_CODING_AGENT_DIR;
+  delete env["PI_CODING_AGENT_DIR"];
   /** @type {NodeJS.Signals | undefined} */
   let interrupted;
   const state = {
@@ -266,13 +266,13 @@ async function runSuite(args, hostEnv, timeoutMs) {
       if (!isRecord(message)) {
         return;
       }
-      if (message.action === "started") {
+      if (message["action"] === "started") {
         state.started = suiteStart(message);
-      } else if (message.action === "exited") {
+      } else if (message["action"] === "exited") {
         clearTimeout(timeout);
         state.childClosed = true;
-        state.suiteExited = message.stopped !== true;
-      } else if (message.action === "cleaned") {
+        state.suiteExited = message["stopped"] !== true;
+      } else if (message["action"] === "cleaned") {
         state.cleaned = true;
       }
     };

@@ -86,7 +86,7 @@ nodeTest(
         "a built runtime must carry its own provenance, not reread package.json after loading",
       );
       const initialModule: unknown = await import(stamp);
-      const loaded = record(record(initialModule).EXTENSION_BUILD);
+      const loaded = record(record(initialModule)["EXTENSION_BUILD"]);
       const expectedHash = createHash("sha256")
         .update("index.js\0")
         .update(readFileSync(join(dir, "dist", "index.js")))
@@ -100,7 +100,7 @@ nodeTest(
       assert.equal((await runBuild(dir, { TSC_STUB_MARKER: "changed compiled code" })).code, 0);
       const reimported: unknown = await import(stamp);
       assert.equal(
-        record(reimported).EXTENSION_BUILD,
+        record(reimported)["EXTENSION_BUILD"],
         loaded,
         "a loaded module must not impersonate the rebuilt files on disk",
       );
@@ -115,8 +115,8 @@ nodeTest(
       );
       assert.equal(fresh.status, 0, fresh.stderr);
       const next = json(fresh.stdout);
-      assert.equal(next.version, "2.0.0");
-      assert.notEqual(next.sha256, loaded.sha256);
+      assert.equal(next["version"], "2.0.0");
+      assert.notEqual(next["sha256"], loaded.sha256);
     }),
 );
 
@@ -141,7 +141,7 @@ nodeTest(
           cwd: dir,
           env: {
             ...process.env,
-            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            PATH: `${bin}:${process.env["PATH"] ?? ""}`,
             TSC_STUB_MARKER: "pinned compiler",
           },
           encoding: "utf8",

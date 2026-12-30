@@ -18,7 +18,7 @@ import { createNativeSessionFixture } from "../support/native-session.ts";
 
 async function main(t: TestContext, file?: string) {
   const agentDir = getPiAgentDir();
-  const cwd = text(process.env.HOME);
+  const cwd = text(process.env["HOME"]);
   const manager =
     file !== undefined
       ? SessionManager.open(file)
@@ -51,7 +51,7 @@ async function main(t: TestContext, file?: string) {
     assert.doesNotMatch(textAt(reply.content), /report body/u);
     return record(reply.details);
   };
-  const ids = async () => records((await pending()).runs).map((row) => row.id);
+  const ids = async () => records((await pending())["runs"]).map((row) => row["id"]);
   const owner = manager.getSessionId();
   const report = (id: string, overrides = {}) =>
     manager.appendCustomMessageEntry("agent-completion", "report body", true, {
@@ -136,10 +136,10 @@ nodeTest(
       report(randomUUID(), { result: { status: "stopped" } });
     }
     const page = await pending();
-    assert.equal(page.total, 51);
-    assert.equal(page.nextOffset, 50);
-    assert.deepEqual(records(page.runs)[1], { id: b, name: "Builder", status: "failed" });
-    assert.equal(records((await pending(50)).runs).length, 1);
+    assert.equal(page["total"], 51);
+    assert.equal(page["nextOffset"], 50);
+    assert.deepEqual(records(page["runs"])[1], { id: b, name: "Builder", status: "failed" });
+    assert.equal(records((await pending(50))["runs"]).length, 1);
     for (const missing of ["deadbeef", "deadbee", "Builder", randomUUID()]) {
       await assert.rejects(run({ action: "handled", ids: [a, missing] }), /ambiguous|report/iu);
     }
@@ -147,7 +147,7 @@ nodeTest(
     await run({ action: "handled", ids: ["DEADBEEF-1", a, b] });
     await run({ action: "handled", id: b });
     assert.deepEqual(markers(), [{ owner, ids: [a, b] }]);
-    assert.equal((await pending()).total, 49);
+    assert.equal((await pending())["total"], 49);
   },
 );
 

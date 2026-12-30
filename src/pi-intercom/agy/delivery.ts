@@ -62,9 +62,10 @@ export async function inspectConversationLineage(
       return;
     }
     const parentId =
-      typeof metadata.parentConversationId === "string" ? metadata.parentConversationId : "";
-    const nestingDepth = typeof metadata.nestingDepth === "number" ? metadata.nestingDepth : 0;
-    const spec = metadata.subagentSpec;
+      typeof metadata["parentConversationId"] === "string" ? metadata["parentConversationId"] : "";
+    const nestingDepth =
+      typeof metadata["nestingDepth"] === "number" ? metadata["nestingDepth"] : 0;
+    const spec = metadata["subagentSpec"];
     const hasSubagentSpec = spec !== undefined && spec !== null && spec !== false && spec !== "";
     const isSubagent = parentId !== "" || nestingDepth > 0 || hasSubagentSpec;
     return { isSubagent };
@@ -74,12 +75,12 @@ export async function inspectConversationLineage(
 }
 
 function extractMetadata(parsed: unknown): Readonly<Record<string, unknown>> | undefined {
-  if (!isRecord(parsed) || !isRecord(parsed.response)) {
+  if (!isRecord(parsed) || !isRecord(parsed["response"])) {
     return;
   }
-  const convMeta = parsed.response.conversationMetadata;
-  if (!isRecord(convMeta) || !isRecord(convMeta.metadata)) {
+  const convMeta = parsed["response"]["conversationMetadata"];
+  if (!isRecord(convMeta) || !isRecord(convMeta["metadata"])) {
     return;
   }
-  return convMeta.metadata;
+  return convMeta["metadata"];
 }

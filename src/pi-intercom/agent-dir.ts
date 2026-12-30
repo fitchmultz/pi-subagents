@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { eventAgentDir } from "../shared/tool-host.ts";
 
 export function getPiAgentDir(): string {
-  const configured = process.env.PI_CODING_AGENT_DIR?.trim();
+  const configured = process.env["PI_CODING_AGENT_DIR"]?.trim();
   if (configured === "~") {
     return resolve(homedir());
   }

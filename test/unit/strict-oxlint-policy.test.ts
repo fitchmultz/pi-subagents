@@ -40,6 +40,11 @@ nodeTest("source configuration requires reviewed compiler projects and formatter
     writeFileSync(lintPath, JSON.stringify({ ...lint, options: { ...options, [flag]: value } }));
     assert.throws(() => checkConfiguration(directory, files), new RegExp(`options\\.${flag}`));
   }
+  writeFileSync(
+    lintPath,
+    JSON.stringify({ ...lint, ignorePatterns: ["dist/**", "dist.staging*/**", "src/**"] }),
+  );
+  assert.throws(() => checkConfiguration(directory, files), /Lint ignores/);
   writeFileSync(lintPath, JSON.stringify(lint));
   assert.throws(
     () => checkConfiguration(directory, [...files, "oxlint-suppressions.json"]),
@@ -74,21 +79,26 @@ nodeTest("the compiler checker rejects individual strict-family downgrades", () 
     () => checkCompiler({ compilerOptions: { ...compilerOptions, lib: ["ES2025"] } }),
     /ESNext.Disposable/,
   );
-  for (const flag of [
-    "strict",
-    "noUnusedLocals",
-    "noUnusedParameters",
-    "checkJs",
-    "noUncheckedIndexedAccess",
-    "exactOptionalPropertyTypes",
-    "strictNullChecks",
-  ]) {
+  for (const [flag, value] of Object.entries({
+    strict: false,
+    noUnusedLocals: false,
+    noUnusedParameters: false,
+    checkJs: false,
+    noUncheckedIndexedAccess: false,
+    noPropertyAccessFromIndexSignature: false,
+    exactOptionalPropertyTypes: false,
+    strictNullChecks: false,
+    verbatimModuleSyntax: false,
+    erasableSyntaxOnly: false,
+    allowUnusedLabels: true,
+    allowUnreachableCode: true,
+  })) {
     assert.throws(
       () =>
         checkCompiler({
-          compilerOptions: { ...compilerOptions, [flag]: false },
+          compilerOptions: { ...compilerOptions, [flag]: value },
         }),
-      /Compiler/,
+      new RegExp(`Compiler .*${flag}`),
     );
   }
 });
@@ -154,11 +164,13 @@ nodeTest(
       "// oxlint-disable-next-line no-debugger no-void -- QX-999: more than one rule",
       "/* eslint-disable no-debugger */",
       "// @ts-ignore",
+      "// @TS-IGNORE",
       "// @ts-nocheck",
       "/// @TS-NOCHECK",
       "// @ts-ignore123",
       "/*\n * @ts-ignore */",
       "//// @ts-expect-error: unexpected debugger",
+      "// @TS-EXPECT-ERROR: unexpected debugger",
       "// prettier-ignore",
       "// oxlint-disable-next-line no-debugger -- QX-999: unauthorized",
     ]) {
@@ -173,6 +185,7 @@ nodeTest("negative type tests require explained compiler-checked expectations", 
     '// @ts-expect-error deliberate incompatible primitive assignment\nconst bad: number = "wrong";';
   checkDirectives("test/fixtures/consumer.test-d.ts", source);
   checkDirectives("test/fixtures/consumer.spec-d.mts", source);
+  checkDirectives("test/fixtures/consumer.test-d.tsx", source);
   assert.throws(() => checkDirectives("src/consumer.ts", source), /negative type tests/);
   assert.throws(
     () =>

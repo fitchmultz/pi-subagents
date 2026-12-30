@@ -38,7 +38,7 @@ function jsonRecords(/** @type {string} */ file) {
 }
 
 function containsText(/** @type {unknown} */ content, /** @type {string} */ text) {
-  return isUnknownArray(content) && content.some((part) => isRecord(part) && part.text === text);
+  return isUnknownArray(content) && content.some((part) => isRecord(part) && part["text"] === text);
 }
 
 /**
@@ -52,22 +52,22 @@ function assertChildJournal(sessionFile, terminalEntryId, completionText) {
   assert.ok(
     childEntries.some(
       (entry) =>
-        entry.type === "message" &&
-        isRecord(entry.message) &&
-        entry.message.role === "toolResult" &&
-        entry.message.toolName === "packed_probe" &&
-        containsText(entry.message.content, "PACKED_TOOL_RESULT"),
+        entry["type"] === "message" &&
+        isRecord(entry["message"]) &&
+        entry["message"]["role"] === "toolResult" &&
+        entry["message"]["toolName"] === "packed_probe" &&
+        containsText(entry["message"]["content"], "PACKED_TOOL_RESULT"),
     ),
     "actual child journal contains its native tool result",
   );
   assert.ok(
     childEntries.some(
       (entry) =>
-        entry.id === terminalEntryId &&
-        entry.type === "message" &&
-        isRecord(entry.message) &&
-        entry.message.role === "assistant" &&
-        containsText(entry.message.content, completionText),
+        entry["id"] === terminalEntryId &&
+        entry["type"] === "message" &&
+        isRecord(entry["message"]) &&
+        entry["message"]["role"] === "assistant" &&
+        containsText(entry["message"]["content"], completionText),
     ),
     "completion references an actually published child assistant entry",
   );
@@ -82,28 +82,35 @@ function assertObservations(observations) {
   const matches = (/** @type {(item: Record<string, unknown>) => boolean} */ predicate) =>
     observed.filter(predicate).length;
   assert.equal(
-    matches((item) => item.child === true && item.modelBound === true),
+    matches((item) => item["child"] === true && item["modelBound"] === true),
     1,
   );
   assert.equal(
-    matches((item) => item.child === true && item.toolExecuted === true),
+    matches((item) => item["child"] === true && item["toolExecuted"] === true),
     1,
   );
   assert.equal(
-    matches((item) => item.child === true && item.consumedResult === true && item.calls === 2),
+    matches(
+      (item) => item["child"] === true && item["consumedResult"] === true && item["calls"] === 2,
+    ),
     1,
   );
   assert.equal(
-    matches((item) => item.child !== true && item.consumedResult === true && item.calls === 2),
+    matches(
+      (item) => item["child"] !== true && item["consumedResult"] === true && item["calls"] === 2,
+    ),
     1,
   );
   assert.equal(
-    matches((item) => item.child !== true && item.consumedCompletion === true && item.calls === 3),
+    matches(
+      (item) =>
+        item["child"] !== true && item["consumedCompletion"] === true && item["calls"] === 3,
+    ),
     1,
     "the parent is resumed exactly once by the native completion notification",
   );
   assert.equal(
-    observed.some((item) => item.networkAttempt === true),
+    observed.some((item) => item["networkAttempt"] === true),
     false,
   );
 }
@@ -167,7 +174,7 @@ try {
     home: root,
     agentDir,
     runtimeDir: join(root, "ic"),
-    path: process.env.PATH ?? "",
+    path: process.env["PATH"] ?? "",
     extra: {
       PI_PACKAGE_DIR: hostRoot,
       ...(consumerScript !== undefined ? { PI_SMOKE_EXPECT_STEER: "1" } : {}),
@@ -309,7 +316,7 @@ export default function(pi) {
     }
     return brokerError instanceof Error ? brokerError.message : JSON.stringify(brokerError);
   };
-  const runtimeDir = process.env.PI_INTERCOM_RUNTIME_DIR;
+  const runtimeDir = process.env["PI_INTERCOM_RUNTIME_DIR"];
   if (runtimeDir === undefined) {
     throw new Error("PI_INTERCOM_RUNTIME_DIR is required");
   }
@@ -324,21 +331,21 @@ export default function(pi) {
     );
     assert.ok(receipt?.type === "tool_execution_end" && !receipt.isError, JSON.stringify(receipt));
     /** @type {unknown} */ const launchResult = receipt.result;
-    assert.ok(isRecord(launchResult) && isRecord(launchResult.details));
-    assert.equal(launchResult.details.receipt, "launch");
-    assert.ok(typeof launchResult.details.id === "string");
-    return launchResult.details.id;
+    assert.ok(isRecord(launchResult) && isRecord(launchResult["details"]));
+    assert.equal(launchResult["details"]["receipt"], "launch");
+    assert.ok(typeof launchResult["details"]["id"] === "string");
+    return launchResult["details"]["id"];
   }
 
   /** @param {unknown} run */
   function assertRun(run) {
-    assert.ok(isRecord(run) && isRecord(run.output) && typeof run.sessionFile === "string");
-    assert.equal(run.status, "completed");
-    assert.equal(run.output.text, "PACKED_NATIVE_COMPLETE");
-    assert.ok(run.result === undefined || isRecord(run.result));
-    const terminalEntryId = run.result?.terminalEntryId;
+    assert.ok(isRecord(run) && isRecord(run["output"]) && typeof run["sessionFile"] === "string");
+    assert.equal(run["status"], "completed");
+    assert.equal(run["output"]["text"], "PACKED_NATIVE_COMPLETE");
+    assert.ok(run["result"] === undefined || isRecord(run["result"]));
+    const terminalEntryId = run["result"]?.["terminalEntryId"];
     assert.ok(terminalEntryId === undefined || typeof terminalEntryId === "string");
-    assertChildJournal(run.sessionFile, terminalEntryId, "PACKED_NATIVE_COMPLETE");
+    assertChildJournal(run["sessionFile"], terminalEntryId, "PACKED_NATIVE_COMPLETE");
   }
 
   /** @param {string} runtime */
@@ -414,7 +421,7 @@ export default function(pi) {
     const runs = await execute("agent_runs", { action: "list" });
     /** @type {unknown} */ const listDetails = runs.details;
     assert.ok(isRecord(listDetails));
-    assert.equal(listDetails.total, 0);
+    assert.equal(listDetails["total"], 0);
     assert.equal(session.model?.provider, "packed-probe");
     assert.equal(session.model.id, "native");
     /** @type {import("@earendil-works/pi-coding-agent").AgentSessionEvent[]} */ const events = [];
@@ -475,7 +482,7 @@ export default function(pi) {
           target = snapshot;
         },
       });
-      assert.ok(isRecord(target) && target.connected === true && isContextTarget(target));
+      assert.ok(isRecord(target) && target["connected"] === true && isContextTarget(target));
       const guard = {
         rootSessionId: target.rootSessionId,
         peerId: target.peerId,
@@ -492,7 +499,7 @@ export default function(pi) {
         },
       });
       assert.ok(isRecord(consent), "the consumer answered the guard query");
-      assert.equal(consent.applicationGuard, guard.applicationGuard);
+      assert.equal(consent["applicationGuard"], guard.applicationGuard);
       const consumerHome = join(root, "consumer-home");
       mkdirSync(consumerHome);
       const brokerPid = Number(readFileSync(join(runtime, "broker.pid"), "utf8").split("\n")[0]);
@@ -504,7 +511,7 @@ export default function(pi) {
         cwd: consumerDir,
         env: {
           HOME: consumerHome,
-          PATH: process.env.PATH,
+          PATH: process.env["PATH"],
           PI_CODING_AGENT_DIR: join(consumerHome, "agent"),
           PI_INTERCOM_RUNTIME_DIR: runtime,
           S3_ROOT: guard.rootSessionId,
@@ -587,7 +594,7 @@ export default function(pi) {
     PATH:
       process.platform === "android" ? `${dirname(process.execPath)}:/system/bin` : "/usr/bin:/bin",
   };
-  delete cliEnv.PI_PACKAGE_DIR;
+  delete cliEnv["PI_PACKAGE_DIR"];
   const cliProcesses = new SmokeProcesses({
     cwd: root,
     env: cliEnv,
@@ -622,11 +629,11 @@ export default function(pi) {
     );
     assert.doesNotMatch(output, /Failed to load extension|ERR_INTERNAL_ASSERTION|Extension error/);
     /** @type {unknown} */ const cli = JSON.parse(readFileSync(marker, "utf8"));
-    assert.ok(isRecord(cli) && isUnknownArray(cli.tools));
-    assert.ok(cli.tools.every((tool) => typeof tool === "string"));
-    assert.deepEqual([...cli.tools].sort(), expectedTools);
+    assert.ok(isRecord(cli) && isUnknownArray(cli["tools"]));
+    assert.ok(cli["tools"].every((tool) => typeof tool === "string"));
+    assert.deepEqual([...cli["tools"]].sort(), expectedTools);
     if (!existsSync(join(packageRoot, "node_modules/@earendil-works/pi-coding-agent"))) {
-      assert.equal(cli.sdkReused, true, "production-only installs reuse Pi's loaded SDK");
+      assert.equal(cli["sdkReused"], true, "production-only installs reuse Pi's loaded SDK");
     }
   } finally {
     await cliProcesses.stop();

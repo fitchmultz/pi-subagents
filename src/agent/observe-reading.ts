@@ -2,7 +2,7 @@ import type { TUI } from "@earendil-works/pi-tui";
 import type { ObservationClient, Watch } from "./observe-client.ts";
 import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
-import { breakpointOf } from "./observe-model.ts";
+import { breakpointOf, type ObserverTheme } from "./observe-model.ts";
 
 type ReadPosition =
   | { readonly kind: "following" }
@@ -20,6 +20,7 @@ export class Reading {
     watch: Watch,
     options: {
       tui: TUI;
+      theme: ObserverTheme;
       hideThinking: boolean;
       initiallyPaused?: boolean | undefined;
       width?: number | undefined;
@@ -60,6 +61,8 @@ export class Reading {
       primary: false,
       overscroll: "contain",
       scrollbar: "always",
+      scrollbarTrackStyle: (text) => options.theme.fg("dim", text),
+      scrollbarThumbStyle: (text) => options.theme.fg("muted", text),
     });
   }
   get following(): boolean {

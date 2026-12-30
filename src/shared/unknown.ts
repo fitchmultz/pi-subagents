@@ -66,7 +66,7 @@ export function errorMessage(error: unknown): string {
 }
 
 export function hasErrorCode(error: unknown, code: string): boolean {
-  return isRecord(error) && error.code === code;
+  return isRecord(error) && error["code"] === code;
 }
 
 /** Retain native error names without letting a broken stringifier replace the caught failure. */

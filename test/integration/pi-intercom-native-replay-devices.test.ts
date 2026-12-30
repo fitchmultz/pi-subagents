@@ -1,0 +1,1068 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { hash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import net from "node:net";
+import { test as nodeTest } from "node:test";
+import type { ExtensionAPI, AgentSession } from "@earendil-works/pi-coding-agent";
+import { listDeviceLeads, RemoteDevices } from "../../src/pi-intercom/devices.ts";
+import { SendError } from "../../src/pi-intercom/broker/client-send.ts";
+import { registeredSession, waitFor } from "../support/native-readiness.ts";
+import {
+  assertDefined,
+  readJson,
+  record,
+  records,
+  text,
+  numberValue,
+} from "../support/assertions.ts";
+import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
+import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import {
+  createNativeIntercomReplay,
+  repo,
+  at,
+  executeIntercom,
+  failureOf,
+} from "../support/native-intercom-replay.ts";
+import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
+
+const fixture = await createNativeIntercomReplay();
+const {
+  root,
+  agentDir,
+  fauxAssistantMessage,
+  fauxToolCall,
+  fixtureClient,
+  launchBroker,
+  makeSession,
+} = fixture;
+const { standInDevices, farDevice } = createReplayDevices(fixture);
+
+nodeTest(
+  "native device list runs one ssh per configured device for a main and prints each outcome",
+  async (t) => {
+    const devices = standInDevices(t);
+    const config = {
+      device: "home",
+      otherDevices: ["peer", "quiet", "down", "old", "broken"],
+      passiveDevices: ["peer"],
+    };
+    const main = await makeSession(t, "device-main", { config });
+    const rootSessionId = main.session.sessionManager.getSessionId();
+    const child = await makeSession(t, "device-child", {
+      config,
+      lineage: { rootSessionId, parentSessionId: rootSessionId },
+    });
+    const unset = await makeSession(t, "device-unset");
+    const bridge = new IntercomClient();
+    t.after(() => bridge.disconnect());
+    await bridge.connect(
+      { name: "bridge-bot", cwd: root, model: "remote-bridge" },
+      "remote-fixture-bridge",
+    );
+    for (const nativeSender of [undefined, true] as const) {
+      const transient = new IntercomClient();
+      t.after(() => transient.disconnect());
+      const name = nativeSender === true ? "native-relay" : "one-way-forward";
+      await transient.connect(
+        { name: `${name}@peer`, cwd: root, model: "remote-cli", nativeSender },
+        `test-${name}`,
+      );
+    }
+    const present = await main.sender.listSessions();
+    assert.deepEqual(
+      present
+        .filter(({ model }) => model === "remote-cli")
+        .toSorted((left, right) => left.id.localeCompare(right.id))
+        .map(({ nativeSender }) => nativeSender),
+      [true, undefined],
+    );
+    const list = async (
+      caller: { readonly session: AgentSession },
+      params: Readonly<Record<string, unknown>>,
+    ) => (await executeIntercom(caller, { action: "list", ...params })).content[0]?.text ?? "";
+
+    // Without `device` the list is the local one, and nothing is run.
+    const localList = await list(main, {});
+    assert.match(localList, /\*\*Other main sessions \(\d+\):\*\*\n/);
+    assert.match(localList, /• device-main \([^\n]+\[self, idle\]/);
+    assert.doesNotMatch(localList, /worker_started:/);
+    const refused = async (caller: { readonly session: AgentSession }, device: string) =>
+      (await failureOf(executeIntercom(caller, { action: "list", device }))).message;
+    assert.match(await refused(child, "all"), /Only a main session reaches other devices/);
+    const message = await refused(unset, "all");
+    assert.ok(message.startsWith("No devices are configured."), message);
+    assert.ok(message.includes(path.join(agentDir, "intercom", "config.json")), message);
+    assert.ok(message.includes('"device"') && message.includes('"otherDevices"'), message);
+    assert.match(await refused(main, "home"), /"home" is this device/);
+    assert.match(
+      await refused(main, "elsewhere"),
+      /Unknown device "elsewhere". Use "all" or one of: peer, quiet, down, old, broken\./,
+    );
+    assert.deepEqual(devices.calls(), []);
+
+    const blocks = (await list(main, { device: "all" })).split("\n\n");
+    assert.equal(blocks.length, 6, "five devices and the closing line");
+    const [peer = "", quiet, down, old, broken, footer] = blocks;
+    // The bridge mailbox is addressable; transient command peers and children are not listed.
+    const rows = peer.split("\n").filter((line) => line.startsWith("• "));
+    assert.equal(peer.split("\n")[0], `**Main sessions on peer (${rows.length}):**`);
+    const mainRow = rows.find((row) => row.startsWith("• device-main@peer ("));
+    assertDefined(mainRow);
+    assert.ok(peer.includes(`▸ ${path.join(root, "device-main")}`));
+    assert.match(mainRow, /^• device-main@peer \(pi-[0-9a-f]{5,}@peer\) \(\S+\) \[idle\]$/);
+    assert.ok(rows.some((row) => row.startsWith("• device-unset@peer (")));
+    assert.ok(rows.some((row) => row.startsWith("• fixture-host@peer (")));
+    assert.doesNotMatch(peer, /worker_started:/);
+    assert.ok(rows.some((row) => row.startsWith("• bridge-bot@peer (")));
+    assert.doesNotMatch(peer, /device-child|intercom-list|\(remote-cli\)/);
+    assert.equal(quiet, "**Main sessions on quiet (0):** no Pi session is connected there.");
+    const listedAt = Date.now();
+    const reply = (device: string) =>
+      record(readJson(path.join(devices.fixture, `reply-${device}.json`)));
+    // No broker runs for `quiet`: the command answers with an empty list and starts none.
+    const { now, ...quietReply } = reply("quiet");
+    assert.deepEqual(quietReply, { version: 1, sessions: [] });
+    assert.ok(numberValue(now) <= listedAt && numberValue(now) > listedAt - 60_000);
+    assert.equal(existsSync(devices.quietRuntime), false, "the command starts no broker");
+    assert.ok(!devices.boots().includes(devices.quietRuntime), "an idle device must not boot Node");
+    const sessions = records(reply("peer")["sessions"]);
+    assert.ok(
+      sessions.some(({ model, name }) => model === "remote-bridge" && name === "bridge-bot"),
+    );
+    assert.deepEqual(
+      sessions.filter(({ model }) => model === "remote-cli"),
+      [],
+    );
+    // Only the fields of a row leave the device: no session root, incarnation or guard.
+    const sent = sessions.find((session) => session["name"] === "device-main");
+    assertDefined(sent);
+    assert.ok(numberValue(sent["startedAt"]) <= listedAt && numberValue(sent["startedAt"]) > 0);
+    assert.equal(sent["lastReader"], true);
+    assert.deepEqual(Object.keys(sent).toSorted(), [
+      "cwd",
+      "id",
+      "lastIntercomActivity",
+      "lastReader",
+      "lastSeen",
+      "model",
+      "name",
+      "projectId",
+      "startedAt",
+      "status",
+    ]);
+    assert.equal(down, "**down:** unreachable (connect to host down port 22: Operation timed out)");
+    assert.equal(
+      old,
+      "**old:** not listed: its pi-subagents has no cross-device command; update pi-subagents there",
+    );
+    // An error that the command reports is shown. It is not read as "no sessions".
+    assert.equal(
+      broken,
+      "**broken:** not listed: PI_INTERCOM_RUNTIME_DIR must be an absolute short Unix socket directory.",
+    );
+    assert.equal(
+      footer,
+      "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.",
+    );
+    const installed = (store: string) =>
+      `~/.pi/agent/${store}/pi-subagents/dist/pi-intercom/remote-cli.js`;
+    const fromGit = installed("git/github.com/fitchmultz");
+    const fromNpm = installed("npm/node_modules/@fitchmultz");
+    assert.deepEqual(
+      devices
+        .calls()
+        .map((line) => {
+          assert.ok(line.includes(fromGit) && line.includes(fromNpm));
+          return line.split(" exec sh -c ")[0];
+        })
+        .sort((a, b) => String(a).localeCompare(String(b))),
+      ["broken", "down", "old", "peer", "quiet"].map(
+        (device) => `-o BatchMode=yes -o ConnectTimeout=10 ${device}`,
+      ),
+    );
+    assert.deepEqual(devices.requests("peer"), ['{"version":1,"command":"list","origin":"home"}']);
+
+    const one = await list(main, { device: "peer", to: "FIXTURE-HOST" });
+    assert.match(
+      one,
+      new RegExp(
+        `^\\*\\*Main sessions on peer matching "FIXTURE-HOST" \\(1 of ${rows.length}\\):\\*\\*\\n• fixture-host@peer \\([^\\n]+\\n\\n\\*\\*Other devices:`,
+      ),
+    );
+    assert.equal(devices.calls().length, 6, "one alias runs one ssh");
+    const output = t.mock.method(console, "log", () => undefined);
+    await main.session.prompt("/peers");
+    const roster = String(output.mock.calls[0]?.arguments[0]);
+    assert.match(roster, /home · online/u);
+    assert.match(roster, /peer · online[^]*bridge-bot/u);
+    assert.match(roster, /quiet · online · 0 peers/u);
+    assert.match(roster, /down · unavailable · unreachable/u);
+    assert.equal(devices.calls().length, 11, "the command queries each configured alias once");
+    assert.equal(main.faux.state.callCount, 0);
+    assert.equal(child.session.extensionRunner.getCommand("peers"), undefined);
+    assert.deepEqual([main.errors, child.errors, unset.errors], [[], [], []]);
+  },
+);
+
+nodeTest("lead lookups skip Node only for missing broker sockets", async (t) => {
+  const devices = standInDevices(t);
+  const lookup = () => listDeviceLeads("quiet", "home", AbortSignal.timeout(5000));
+  assert.deepEqual(await lookup(), []);
+  assert.deepEqual(devices.boots(), []);
+  mkdirSync(devices.quietRuntime);
+  const socket = path.join(devices.quietRuntime, "broker.sock");
+  const server = net.createServer().listen(`${socket}.tmp`);
+  await once(server, "listening");
+  renameSync(`${socket}.tmp`, socket);
+  await server[Symbol.asyncDispose]();
+  assert.deepEqual(await lookup(), []);
+  assert.deepEqual(
+    devices.boots(),
+    [devices.quietRuntime],
+    "a stale socket still goes through remote-cli",
+  );
+  rmSync(devices.quietRuntime, { recursive: true });
+});
+
+nodeTest(
+  "the SSH precheck works across login shells with TMPDIR and Termux PREFIX sockets",
+  async (t) => {
+    const devices = standInDevices(t);
+    await listDeviceLeads("quiet", "home");
+    const [call] = devices.calls();
+    assertDefined(call);
+    const temp = mkdtempSync(path.join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    assertDefined(process.getuid);
+    const dir = path.join(temp, `pi-intercom-${process.getuid()}`);
+    mkdirSync(dir, { recursive: true });
+    // Redirect the literal Unix fallback too. Neither this shell nor the
+    // stand-in Node executable can access the workstation broker.
+    const bin = path.join(devices.fixture, "bin");
+    writeFileSync(path.join(bin, "node"), "#!/bin/sh\nprintf 'found\\n'\n");
+    const command = text(call.split(" quiet ")[1]).replace('"/tmp/', `"${temp}/empty/`);
+    assert.ok(command.includes(`"${temp}/empty/`));
+    const prefix = path.join(temp, "other");
+    const probe = (shell: string, extra: NodeJS.ProcessEnv = {}) => {
+      const result = spawnSync(shell, ["-c", command], {
+        env: {
+          HOME: path.join(devices.fixture, "home"),
+          PATH: process.env["PATH"],
+          TMPDIR: temp,
+          PREFIX: prefix,
+          ...extra,
+        },
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, `${shell}: ${result.stderr}`);
+      return result.stdout.trim();
+    };
+    const shells = ["sh", ...["/bin/zsh", "/bin/tcsh"].filter((shell) => existsSync(shell))];
+    for (const shell of shells) {
+      assert.match(probe(shell), /"sessions":\[\]/u);
+      assert.equal(probe(shell, { PI_INTERCOM_RUNTIME_DIR: "relative" }), "found");
+    }
+    await using server = net.createServer().listen(path.join(dir, "broker.sock"));
+    await once(server, "listening");
+    for (const shell of shells) {
+      assert.equal(probe(shell), "found");
+    }
+    const termux = path.join(prefix, "tmp", path.basename(dir));
+    mkdirSync(termux, { recursive: true });
+    await using android = net.createServer().listen(path.join(termux, "broker.sock"));
+    await once(android, "listening");
+    for (const shell of shells) {
+      assert.equal(probe(shell, { TMPDIR: path.join(temp, "empty") }), "found");
+    }
+  },
+);
+
+nodeTest("device list bounds a stalled SSH process even without a caller deadline", async (t) => {
+  const devices = standInDevices(t);
+  const remote = new RemoteDevices({ device: "home", otherDevices: ["deadline"] }, false);
+  const controller = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  const pending = remote.list("deadline");
+  await waitFor(() => devices.calls().length === 1, "stalled SSH started");
+  controller.abort();
+  assert.ok(
+    timeout.mock.calls.some(
+      ({ arguments: [ms] }) => ms !== undefined && ms > 10_000 && ms <= 30_000,
+    ),
+  );
+  const result = await pending;
+  assert.ok("listings" in result && result.listings.some((row) => "failure" in row));
+});
+
+nodeTest(
+  "SSH deadlines bound sends before and after handoff without losing delivery uncertainty",
+  async (t) => {
+    const devices = standInDevices(t);
+    const remote = new RemoteDevices(
+      { device: "home", otherDevices: ["deadline", "handed"] },
+      false,
+    );
+    for (const [device, exact, cancel] of [
+      ["deadline", false, false],
+      ["handed", true, false],
+      ["handed", false, true],
+    ] as const) {
+      const caller = new AbortController();
+      const handed = device === "handed";
+      const timer = new AbortController();
+      const timeout = t.mock.method(AbortSignal, "timeout", () => timer.signal);
+      const messageId = randomUUID();
+      const outcome = assert.rejects(
+        remote.send(
+          fixtureClient,
+          {
+            kind: "remote",
+            origin: "home",
+            device,
+            name: "peer",
+            ...(exact ? { exact } : {}),
+          },
+          { signal: caller.signal, options: { text: "test", messageId } },
+        ),
+        (error: unknown) => {
+          assert.ok(error instanceof SendError);
+          assert.deepEqual(error.outcome, { kind: handed ? "unconfirmed" : "not-sent", messageId });
+          if (cancel) {
+            assert.match(error.message, /Cancelled/u);
+          } else {
+            assert.match(error.message, handed ? /Delivery unknown/u : /Not sent/u);
+          }
+          return true;
+        },
+      );
+      await waitFor(
+        () =>
+          handed
+            ? existsSync(path.join(devices.fixture, "handed")) &&
+              readFileSync(path.join(devices.fixture, "handed"), "utf8").includes(messageId)
+            : devices.calls().length === 1,
+        "SSH reached the intended send phase",
+      );
+      (cancel ? caller : timer).abort();
+      await outcome;
+      assert.equal(timeout.mock.callCount(), 1);
+      timeout.mock.restore();
+    }
+  },
+);
+
+nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", async (t) => {
+  const recipient = await makeSession(t, "review-recipient");
+  const mailbox = "grok-bot-fitch-os";
+  const keys = path.join(root, "review-keys");
+  const { stdout } = await exec(process.execPath, [
+    path.join(repo, "scripts/intercom-bridge-credentials.mjs"),
+    "init",
+    keys,
+    mailbox,
+    "--port",
+    "0",
+    "--cwd",
+    root,
+  ]);
+  const credential = parseCredential(JSON.parse(stdout));
+  const configPath = path.join(keys, "config.json");
+  const config = record(readJson(configPath));
+  config["stateDir"] = path.join(root, "review-mailboxes");
+  mkdirSync(text(config["stateDir"]), { mode: 0o700 });
+  writeFileSync(configPath, JSON.stringify(config));
+  const launchBridge = () =>
+    start("src/pi-intercom/bridge.ts", ["--config", configPath], process.env);
+  const bridge = launchBridge();
+  t.after(() => stop(bridge.child));
+  const { api } = await bridgeApi(bridge, credential);
+  assert.equal((await api("register", {})).status, 200);
+
+  const dispatch = (
+    messageId: string,
+    returnAddress?: string,
+    command: "send" | "ask" = "send",
+  ) => {
+    const result = spawnSync(process.execPath, [path.join(repo, "src/pi-intercom/remote-cli.ts")], {
+      cwd: root,
+      encoding: "utf8",
+      input: JSON.stringify({
+        version: 1,
+        command,
+        origin: "review-box",
+        device: "desk",
+        from: { id: "pr-review", name: "pr-review", cwd: root },
+        to: "review-recipient",
+        message: { text: "PR feedback", messageId, returnAddress },
+      }),
+    });
+    assert.ifError(result.error);
+    return { status: result.status, reply: record(JSON.parse(result.stdout)) };
+  };
+  assert.deepEqual(dispatch("invalid-ask", mailbox, "ask"), {
+    status: 1,
+    reply: { version: 1, error: 'Unsupported command "ask".' },
+  });
+  const unverified = dispatch("unverified-feedback", "review-recipient");
+  assert.equal(unverified.status, 1);
+  assert.match(
+    text(unverified.reply["error"]),
+    /does not resolve to a connected durable bridge mailbox/,
+  );
+
+  recipient.faux.setResponses([
+    fauxAssistantMessage("Read the notification"),
+    (context) => {
+      const modelMessage = JSON.stringify(context.messages.at(-1));
+      const target = /Reply via intercom send to `([^`]+)`/.exec(modelMessage)?.[1];
+      assertDefined(target);
+      return fauxAssistantMessage(
+        fauxToolCall("intercom", {
+          action: "send",
+          to: target,
+          message: "Rebuttal: the existing check covers the reported path.",
+        }),
+        { stopReason: "toolUse" },
+      );
+    },
+    fauxAssistantMessage("Sent the rebuttal"),
+  ]);
+  const notice = dispatch("one-way-feedback");
+  assert.equal(notice.status, 0);
+  assert.equal(at(notice.reply, "receipt", "accepted"), true);
+  await waitFor(
+    () => recipient.visible("one-way-feedback").length === 1 && recipient.session.isIdle,
+    "the native one-way notification",
+  );
+  assert.equal(
+    at(recipient.visible("one-way-feedback")[0], "content"),
+    "**📨 Forwarded by pr-review@review-box** · no Intercom reply address\n\nPR feedback",
+  );
+
+  const forwarded = dispatch("replyable-feedback", mailbox);
+  assert.equal(forwarded.status, 0);
+  assert.equal(at(forwarded.reply, "receipt", "accepted"), true);
+  await waitFor(
+    () => recipient.visible("replyable-feedback").length === 1 && recipient.session.isIdle,
+    "the native replyable notification",
+  );
+  const visible = recipient.visible("replyable-feedback")[0];
+  const header = text(at(visible, "content"));
+  assert.equal(
+    header,
+    "**📨 Forwarded by pr-review@review-box** · Reply via intercom send to `grok-bot-fitch-os` (if needed; no acknowledgements)\n\nPR feedback",
+  );
+  assert.equal(at(visible, "details", "message", "returnAddress"), mailbox);
+  assert.equal(at(visible, "details", "message", "expectsReply"), undefined);
+  assert.equal(at(visible, "details", "message", "replyTo"), undefined);
+
+  const sent = recipient.session.sessionManager
+    .getEntries()
+    .findLast((entry) => entry.type === "custom" && entry.customType === "intercom_sent");
+  assert.equal(at(sent, "data", "to"), mailbox);
+  const inbox = await api("inbox?waitMs=5000");
+  assert.equal(inbox.status, 200);
+  assert.equal(records(inbox.body["messages"]).length, 1);
+  const rebuttal = records(inbox.body["messages"])[0];
+  assert.equal(at(rebuttal, "message", "id"), at(sent, "data", "messageId"));
+  assert.equal(at(rebuttal, "from", "name"), "review-recipient");
+  assert.equal(
+    at(rebuttal, "message", "content", "text"),
+    "Rebuttal: the existing check covers the reported path.",
+  );
+  await stop(bridge.child);
+  const restarted = launchBridge();
+  t.after(() => stop(restarted.child));
+  const restored = await bridgeApi(restarted, credential);
+  const persisted = await restored.api("inbox");
+  assert.equal(persisted.status, 200);
+  assert.deepEqual(persisted.body["messages"], inbox.body["messages"]);
+  assert.deepEqual(recipient.errors, []);
+});
+
+nodeTest(
+  "native project leads share device discovery without waiting for a stalled host",
+  async (t) => {
+    const devices = standInDevices(t);
+    let api: ExtensionAPI | undefined;
+    const far = await farDevice(t, devices, "waiting-remote", {
+      configure(pi) {
+        api = pi;
+      },
+    });
+    assertDefined(api);
+    api.events.emit("pi-subagents:children-active", true);
+    far.faux.setResponses([fauxAssistantMessage("Waiting for my child.")]);
+    await far.session.prompt("Private request: fix task MOB-421. Edit README.md.");
+    await executeIntercom(far, { action: "list" });
+    const config = { device: "home", otherDevices: ["stalled", "far"] };
+    const configPath = path.join(agentDir, "intercom/config.json");
+    writeFileSync(configPath, JSON.stringify(config));
+    const original = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
+    const local = path.join(original, "local");
+    let log = "";
+    const home = launchBroker(local, (chunk) => {
+      log += text(chunk);
+    });
+    const shutdown = async () => {
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = original;
+      try {
+        if (home.exitCode === null) {
+          const exited = once(home, "exit");
+          home.kill("SIGTERM");
+          await exited;
+        }
+      } finally {
+        rmSync(configPath, { force: true });
+      }
+    };
+    const sessions = async () => {
+      try {
+        await waitFor(() => log.includes("Intercom broker started"), "configured local broker");
+        process.env["PI_INTERCOM_RUNTIME_DIR"] = local;
+        const here = await makeSession(t, "device-lead");
+        const other = await makeSession(t, "different-device-lead");
+        return { here, other };
+      } finally {
+        t.after(shutdown);
+      }
+    };
+    const { here, other } = await sessions();
+    const requests: string[] = [];
+    here.faux.setResponses([
+      async ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        await waitFor(() => devices.requests("far").length > 0, "automatic discovery started");
+        // Observe an actual published roster before allowing the next tool turn.
+        const witness = new IntercomClient();
+        await witness.connect({
+          name: "witness",
+          cwd: root,
+          model: "fixture",
+          incarnation: randomUUID(),
+        });
+        try {
+          witness.updatePresence({
+            leadPaths: [],
+            leadDevices: ["far"],
+            leadSignals: { refs: [hash("sha256", "MOB-421", "hex")], dependencies: [] },
+          });
+          await waitFor(
+            async () =>
+              (await witness.projectLeads(true))?.some((row) => row.name === "waiting-remote") ===
+              true,
+            "one device published while the other is stalled",
+          );
+        } finally {
+          await witness.disconnect();
+        }
+        return fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+          stopReason: "toolUse",
+        });
+      },
+      ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        return fauxAssistantMessage("Seen.");
+      },
+    ]);
+    await here.session.prompt("Continue MOB-421.");
+    let unrelated = "";
+    other.faux.setResponses([
+      ({ messages }) => {
+        unrelated = JSON.stringify(messages);
+        return fauxAssistantMessage("Unrelated.");
+      },
+    ]);
+    await other.session.prompt("Continue MOB-422.");
+    assert.equal(requests.length, 2);
+    assert.match(requests[1] ?? "", /waiting-remote/);
+    assert.match(requests[1] ?? "", /@far/);
+    assert.doesNotMatch(unrelated, /waiting-remote/);
+    assert.equal(far.faux.state.callCount, 1);
+    assert.deepEqual(
+      devices
+        .calls()
+        .map((line) => (line.includes(" stalled ") ? "stalled" : "far"))
+        .sort(),
+      ["far", "stalled"],
+    );
+    const reply = readFileSync(path.join(devices.fixture, "reply-far.json"), "utf8");
+    assert.match(reply, /waiting-remote/);
+    assert.doesNotMatch(reply, /Private request|README\.md|MOB-421|leadPaths/);
+  },
+);
+
+nodeTest(
+  "departed harness and custom broker reply IDs never fall back to names or prefixes",
+  async (t) => {
+    const devices = standInDevices(t);
+    const far = await farDevice(t, devices, "harness-replies");
+    const home = new RemoteDevices({ device: "home", otherDevices: ["far"] }, false);
+    const relay = new IntercomClient();
+    const other = new IntercomClient();
+    t.after(async () => {
+      await Promise.all([relay.disconnect(), other.disconnect()]);
+    });
+    const redirected: unknown[] = [];
+    other.on("message", (_from, message: unknown) => redirected.push(message));
+    await other.connect(
+      { name: "claude-workspace", cwd: root, model: "fixture" },
+      "agy-session-longer",
+    );
+    for (const requested of [
+      "agy-session",
+      "claude-01JA93XYZ",
+      "codex-thread_42",
+      "owner_custom_id",
+      undefined,
+    ]) {
+      await relay.connect({ name: "original", cwd: root, model: "fixture" }, requested);
+      const id = text(relay.sessionId);
+      far.faux.setResponses([fauxAssistantMessage("Handled")]);
+      const receipt = await home.send(
+        relay,
+        { kind: "remote", origin: "home", device: "far", name: "harness-replies" },
+        { options: { text: "Review this change." } },
+      );
+      assert.equal(receipt.delivered, true);
+      await waitFor(
+        () => far.visible(receipt.id).length === 1 && far.session.isIdle,
+        "external sender's mail",
+      );
+      const target = text(at(far.visible(receipt.id)[0], "details", "from", "originPeer"));
+      assert.equal(target, `${id}@home`);
+      await relay.disconnect();
+      // The first address becomes a prefix of the surviving peer. The others become names.
+      if (requested !== "agy-session") {
+        other.updatePresence({ name: id });
+      }
+      await waitFor(
+        async () => !(await other.listSessions()).some((row) => row.id === id),
+        "sender departed",
+      );
+      const result = await executeIntercom(far, {
+        action: "send",
+        to: target,
+        message: "Original sender only",
+      });
+      await other.listSessions();
+      assert.deepEqual(redirected, [], target);
+      assert.equal(result.isError, true);
+      assert.equal(at(result, "details", "deliveryUnknown"), false);
+      assert.match(text(result.content[0]?.text), /original peer.*no longer connected/);
+    }
+    other.updatePresence({ name: "claude-workspace" });
+    await other.listSessions();
+    for (const to of ["claude-workspace@home", "agy-sess@home"]) {
+      const result = await executeIntercom(far, {
+        action: "send",
+        to,
+        message: "A regular name or prefix",
+      });
+      assert.equal(at(result, "details", "delivered"), true);
+    }
+    await other.listSessions();
+    assert.equal(redirected.length, 2);
+  },
+);
+
+nodeTest(
+  "native send reaches a main of another device by its name@device target, in both directions",
+  async (t) => {
+    const devices = standInDevices(t);
+    const far = await farDevice(t, devices, "far-main");
+    const main = await makeSession(t, "home-main", {
+      config: { device: "home", otherDevices: ["far"] },
+    });
+    const mainCwd = path.join(root, "home-main");
+    const mainPeer = await registeredSession(
+      main.sender,
+      main.session.sessionManager.getSessionId(),
+    );
+    const duplicate = new IntercomClient();
+    t.after(() => duplicate.disconnect());
+    await duplicate.connect({ name: "home-main", cwd: root, model: "fixture" });
+    const impostor: unknown[] = [];
+    duplicate.on("message", (_from, message: unknown) => impostor.push(message));
+    far.faux.setResponses([fauxAssistantMessage("Noted"), fauxAssistantMessage("Noted uppercase")]);
+
+    const sent = await executeIntercom(main, {
+      action: "send",
+      to: "far-main@far",
+      message: "Deploy finished on home.",
+    });
+    const sentId = text(at(sent, "details", "messageId"));
+    assert.equal(sent.content[0]?.text, `Message sent to far-main@far (${sentId.slice(0, 8)})`);
+    assert.deepEqual(
+      [at(sent, "details", "accepted"), at(sent, "details", "delivered")],
+      [true, true],
+    );
+    await waitFor(
+      () => far.visible(sentId).length === 1 && far.session.isIdle,
+      "the message on far",
+    );
+    // The recipient reads the sender as a target that it can answer.
+    const received = far.visible(sentId)[0];
+    const replyTarget = text(at(received, "details", "from", "originPeer"));
+    assert.equal(replyTarget, `${mainPeer.id}@home`);
+    assert.equal(
+      at(received, "content"),
+      `**📨 From home-main@home** (Native session cwd: ${mainCwd}) · Reply via intercom send to \`${replyTarget}\` (if needed; no acknowledgements)\n\nDeploy finished on home.`,
+    );
+    assert.equal(at(received, "details", "from", "model"), "remote-cli");
+    assert.equal(at(received, "details", "from", "nativeSender"), true);
+    // One ssh carried it: the constant command line, and the request on its stdin.
+    assert.equal(devices.calls().length, 1);
+    assert.match(text(devices.calls()[0]), / far echo; test -f \S+remote-cli\.js && exec node /);
+    assert.deepEqual(
+      devices.requests("far").map((line) => record(JSON.parse(line))),
+      [
+        {
+          version: 1,
+          command: "send",
+          origin: "home",
+          device: "far",
+          from: { id: mainPeer.id, name: "home-main", cwd: mainCwd },
+          nativeSender: true,
+          to: "far-main",
+          message: { text: "Deploy finished on home.", messageId: sentId },
+        },
+      ],
+    );
+
+    // The device part matches in any letter case.
+    const upper = await executeIntercom(main, {
+      action: "send",
+      to: "far-main@FAR",
+      message: "Case-insensitive device target.",
+    });
+    const upperId = text(at(upper, "details", "messageId"));
+    await waitFor(
+      () => far.visible(upperId).length === 1 && far.session.isIdle,
+      "the uppercase device send on far",
+    );
+    const journal = main.session.sessionManager
+      .getEntries()
+      .filter((entry) => entry.type === "custom")
+      // The host writes custom entries of its own, such as the fork's `pi.runtime` record.
+      .filter((entry) => entry.customType.startsWith("intercom_"))
+      .map((entry) => [entry.customType, at(entry, "data", "to") ?? at(entry, "data", "from")]);
+    assert.deepEqual(journal, [
+      ["intercom_sent", "far-main@far"],
+      ["intercom_sent", "far-main@FAR"],
+    ]);
+
+    main.session.setSessionName("renamed-home");
+    await waitFor(
+      async () =>
+        (await duplicate.listSessions()).some(
+          (row) => row.id === mainPeer.id && row.name === "renamed-home",
+        ),
+      "rename before remote reply",
+    );
+    main.faux.setResponses([fauxAssistantMessage("Thanks")]);
+    const back = await executeIntercom(far, {
+      action: "send",
+      to: replyTarget,
+      message: "Rollback is ready.",
+    });
+    const backId = text(at(back, "details", "messageId"));
+    await waitFor(
+      () => main.visible(backId).length === 1 && main.session.isIdle,
+      "the message on home",
+    );
+    await duplicate.listSessions();
+    assert.deepEqual(impostor, []);
+    const farPeer = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
+    assert.equal(
+      at(main.visible(backId)[0], "content"),
+      `**📨 From far-main@far** (Native session cwd: ${path.join(root, "far-main")}) · Reply via intercom send to \`${farPeer.id}@far\` (if needed; no acknowledgements)\n\nRollback is ready.`,
+    );
+    // A departed ID must not fall back to a different session using that ID as a display name.
+    await main.dispose();
+    duplicate.updatePresence({ name: mainPeer.id });
+    await waitFor(async () => {
+      const rows = await duplicate.listSessions();
+      return (
+        !rows.some((row) => row.id === mainPeer.id) && rows.some((row) => row.name === mainPeer.id)
+      );
+    }, "departed ID with a conflicting display name");
+    const departed = await executeIntercom(far, {
+      action: "send",
+      to: replyTarget,
+      message: "Do not redirect.",
+    });
+    await duplicate.listSessions();
+    assert.deepEqual(impostor, []);
+    assert.equal(departed.isError, true);
+    assert.equal(at(departed, "details", "deliveryUnknown"), false);
+    assert.deepEqual([...main.errors, ...far.errors], []);
+  },
+);
+
+nodeTest(
+  "native list and last surface failed peer turns across message_end, session_tree, session_start and remote devices",
+  async (t) => {
+    const devices = standInDevices(t);
+    const config = { device: "home", otherDevices: ["peer"] };
+    const reader = await makeSession(t, "failure-reader", { config });
+    const peer = await makeSession(t, "failure-peer", { config });
+    const listLocal = async () =>
+      (await executeIntercom(reader, { action: "list", to: "failure-peer" })).content[0]?.text ??
+      "";
+    const listRemote = async () =>
+      (await executeIntercom(reader, { action: "list", device: "peer", to: "failure-peer" }))
+        .content[0]?.text ?? "";
+
+    peer.faux.setResponses([
+      fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "  2009\nUnauthorized  ",
+      }),
+      fauxAssistantMessage("Queued pi restart"),
+      fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "401 Unauthorized",
+      }),
+    ]);
+
+    // 1. Only turn failed (no completed assistant turn exists yet).
+    await peer.session.prompt("Attempt without valid credentials");
+    const firstErrorId = text(peer.session.sessionManager.getLeafId());
+    await waitFor(
+      async () => (await listLocal()).includes("last_turn_error:2009 Unauthorized]"),
+      "initial turn error in local list",
+    );
+    const onlyFailed = await executeIntercom(reader, { action: "last", to: "failure-peer" });
+    assert.equal(onlyFailed.content[0]?.text, "");
+    assert.match(
+      text(onlyFailed.content[1]?.text),
+      new RegExp(
+        `Latest turn failed \\(${firstErrorId}\\): 2009 Unauthorized\\nNo completed assistant response\\.`,
+      ),
+    );
+    assert.deepEqual(at(onlyFailed, "details", "latestTurnError"), {
+      entryId: firstErrorId,
+      error: "2009 Unauthorized",
+    });
+
+    // 2. Newer turn succeeds after an earlier error: clears presence and omits stale warning.
+    await peer.session.prompt("Retry with valid credentials");
+    const completedId = text(peer.session.sessionManager.getLeafId());
+    await waitFor(
+      async () => !(await listLocal()).includes("last_turn_error:"),
+      "cleared turn error after normal completion",
+    );
+    const recovered = await executeIntercom(reader, { action: "last", to: "failure-peer" });
+    assert.equal(recovered.content[0]?.text, "Queued pi restart");
+    assert.doesNotMatch(text(recovered.content[1]?.text), /Latest turn failed/);
+    assert.equal(at(recovered, "details", "latestTurnError"), undefined);
+
+    // 3. Woken by intercom send and fails model call after an earlier completed turn.
+    const sent = await executeIntercom(reader, {
+      action: "send",
+      to: "failure-peer",
+      message: "Please handle follow-up work.",
+    });
+    const sentId = text(at(sent, "details", "messageId"));
+    await waitFor(
+      () => peer.visible(sentId).length === 1 && peer.session.isIdle,
+      "woken peer turn settled",
+    );
+    const wakeErrorId = text(peer.session.sessionManager.getLeafId());
+    await waitFor(
+      async () => (await listLocal()).includes("last_turn_error:401 Unauthorized]"),
+      "wake failure in local list",
+    );
+    assert.match(
+      await listRemote(),
+      /• failure-peer@peer \([^\n]+last_turn_error:401 Unauthorized\]/,
+    );
+    const remotePeer = records(
+      record(readJson(path.join(devices.fixture, "reply-peer.json")))["sessions"],
+    ).find((session) => session["name"] === "failure-peer");
+    assertDefined(remotePeer);
+    assert.equal(remotePeer["lastTurnError"], "401 Unauthorized");
+
+    const staleWithFailure = await executeIntercom(reader, { action: "last", to: "failure-peer" });
+    assert.equal(staleWithFailure.content[0]?.text, "Queued pi restart");
+    assert.match(
+      text(staleWithFailure.content[1]?.text),
+      new RegExp(
+        `Latest turn failed \\(${wakeErrorId}\\): 401 Unauthorized\\nEntry: ${completedId}`,
+      ),
+    );
+    assert.deepEqual(at(staleWithFailure, "details", "latestTurnError"), {
+      entryId: wakeErrorId,
+      error: "401 Unauthorized",
+    });
+
+    const pinned = await executeIntercom(reader, {
+      action: "last",
+      to: "failure-peer",
+      entryId: completedId,
+    });
+    assert.equal(pinned.content[0]?.text, "Queued pi restart");
+    assert.equal(at(pinned, "details", "latestTurnError"), undefined);
+
+    // 4. session_tree branch switching updates lastTurnError presence in both directions.
+    await peer.session.navigateTree(completedId, { summarize: false });
+    await waitFor(
+      async () => !(await listLocal()).includes("last_turn_error:"),
+      "healthy branch clears last_turn_error",
+    );
+    await peer.session.navigateTree(wakeErrorId, { summarize: false });
+    await waitFor(
+      async () => (await listLocal()).includes("last_turn_error:401 Unauthorized]"),
+      "failed branch restores last_turn_error",
+    );
+
+    // 5. session_start initializes lastTurnError from saved branch history on reopen.
+    const sessionFile = text(peer.session.sessionManager.getSessionFile());
+    await peer.runtime.switchSession(sessionFile);
+    await registeredSession(peer.sender, peer.runtime.session.sessionManager.getSessionId());
+    await waitFor(
+      async () => (await listLocal()).includes("last_turn_error:401 Unauthorized]"),
+      "reopened session advertises saved branch turn error on startup",
+    );
+
+    // 6. A non-error non-completed assistant turn (aborted) supersedes an older failed turn.
+    peer.faux.setResponses([fauxAssistantMessage("Cancelled", { stopReason: "aborted" })]);
+    await peer.runtime.session.prompt("Start then cancel");
+    await waitFor(
+      async () => !(await listLocal()).includes("last_turn_error:"),
+      "non-error aborted turn clears stale last_turn_error",
+    );
+    const afterAborted = await executeIntercom(reader, { action: "last", to: "failure-peer" });
+    assert.equal(afterAborted.content[0]?.text, "Queued pi restart");
+    assert.equal(at(afterAborted, "details", "latestTurnError"), undefined);
+    assert.deepEqual([...reader.errors, ...peer.errors], []);
+  },
+);
+
+nodeTest(
+  "native send to another device says whether the message was sent, not sent or unknown",
+  async (t) => {
+    const devices = standInDevices(t);
+    const far = await farDevice(t, devices, "far-quiet");
+    const config = {
+      device: "home",
+      otherDevices: ["far", "down", "old", "quiet", "drop"],
+    };
+    const main = await makeSession(t, "home-sender", { config });
+    const rootSessionId = main.session.sessionManager.getSessionId();
+    const child = await makeSession(t, "home-child", {
+      config,
+      lineage: { rootSessionId, parentSessionId: rootSessionId },
+    });
+    far.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Read")));
+    const message = "Are you there?";
+
+    // Refused here, before any ssh.
+    const expectedGuidance = (details: Record<string, unknown>): string =>
+      records(details["nextActions"])
+        .map((entry) =>
+          typeof entry["guidance"] === "string"
+            ? entry["guidance"]
+            : `Run \`intercom\` with \`action: "${text(entry["action"])}"\`.`,
+        )
+        .join(" ");
+    const fromChild = await failureOf(
+      executeIntercom(child, { action: "send", to: "far-quiet@far", message }),
+    );
+    assert.equal(
+      fromChild.message,
+      `Failed to send: Only a main session reaches other devices. Ask your main to do it.\n${expectedGuidance(fromChild.details)}`,
+    );
+    const missing = await failureOf(
+      executeIntercom(main, { action: "send", to: "pr-review@HOME", message }),
+    );
+    assert.equal(
+      missing.message.split("\n")[0],
+      'Message to "pr-review@HOME" was not sent: connected session not found.',
+    );
+    assert.doesNotMatch(missing.message, /Use the target/);
+    assert.equal(missing.details["reasonCode"], "delivery_failed");
+    assert.deepEqual(devices.calls(), []);
+
+    // The device was reached or not, and the message was not sent.
+    for (const [to, reason] of [
+      [
+        "x@down",
+        "Not sent to down: unreachable (connect to host down port 22: Operation timed out)",
+      ],
+      [
+        "x@old",
+        "Not sent to old: its pi-subagents has no cross-device command; update pi-subagents there",
+      ],
+      ["x@quiet", "Not sent to quiet: no Pi session is connected there"],
+    ] as const) {
+      const result = await failureOf(executeIntercom(main, { action: "send", to, message }));
+      assert.equal(
+        result.message,
+        `Failed to send: ${reason}\n${expectedGuidance(result.details)}`,
+      );
+      assert.deepEqual(
+        [
+          result.details["accepted"],
+          result.details["delivered"],
+          result.details["deliveryUnknown"],
+        ],
+        [false, false, false],
+        `send ${to}`,
+      );
+    }
+    assert.equal(existsSync(devices.quietRuntime), false, "the command starts no broker");
+    // far's broker refuses a recipient that it does not have, and names it as the sender did.
+    const nobody = await failureOf(
+      executeIntercom(main, { action: "send", to: "nobody@far", message }),
+    );
+    assert.match(nobody.message, /^Message to "nobody@far" was not delivered: /);
+    assert.equal(nobody.details["reasonCode"], "delivery_failed");
+    // far's refusal spells its targets as this device does, and keeps its recovery code.
+    const farPeer = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
+    const short = await failureOf(
+      executeIntercom(main, { action: "send", to: "pi-@far", message }),
+    );
+    const [firstLine, guidanceLine, ...extraLines] = short.message.split("\n");
+    assert.deepEqual(extraLines, [], short.message);
+    const shown =
+      /^Failed to send: Target "pi-@far" is too short\. Use the displayed target from intercom list, such as far-quiet → (pi-[0-9a-f]{5,})@far\.$/.exec(
+        firstLine ?? "",
+      );
+    assert.ok(shown !== null, short.message);
+    assert.ok(farPeer.id.startsWith(text(shown[1])), short.message);
+    assert.equal(guidanceLine, expectedGuidance(short.details));
+    assert.equal(short.details["reasonCode"], "ambiguous_target");
+    assert.equal(far.faux.state.callCount, 0, "nothing reached far");
+
+    // The connection is lost after far has the request: the answer is unknown, never "not sent".
+    const unknown =
+      "Delivery unknown: drop gave no answer after the request was handed over (Connection to drop closed by remote host.). Check the recipient before retrying; it may still arrive.";
+    const lostSend = await failureOf(
+      executeIntercom(main, { action: "send", to: "far-quiet@drop", message }),
+    );
+    assert.equal(
+      lostSend.message,
+      `Failed to send: ${unknown}\n${expectedGuidance(lostSend.details)}`,
+    );
+    assert.equal(lostSend.details["deliveryUnknown"], true);
+    const lostId = text(lostSend.details["messageId"]);
+    await waitFor(() => far.visible(lostId).length === 1, "the unconfirmed message on far");
+    assert.deepEqual([...main.errors, ...child.errors, ...far.errors], []);
+  },
+);

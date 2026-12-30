@@ -40,12 +40,16 @@ function optionalString(
 }
 
 function errorDetailText(record: Readonly<Record<string, unknown>>): string | undefined {
-  const details = record.error_details;
+  const details = record["error_details"];
   if (typeof details === "string" && details.trim() !== "") {
     return details;
   }
-  if (isRecord(details) && typeof details.message === "string" && details.message.trim() !== "") {
-    return details.message;
+  if (
+    isRecord(details) &&
+    typeof details["message"] === "string" &&
+    details["message"].trim() !== ""
+  ) {
+    return details["message"];
   }
   return optionalString(record, "error");
 }

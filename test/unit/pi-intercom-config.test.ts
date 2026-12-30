@@ -9,15 +9,15 @@ import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { resolveIntercomPresenceName } from "../../src/pi-intercom/identity.ts";
 
 function configFile(t: TestContext, content: Readonly<Record<string, unknown>>): string {
-  const previous = process.env.PI_CODING_AGENT_DIR;
+  const previous = process.env["PI_CODING_AGENT_DIR"];
   const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-config-"));
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env["PI_CODING_AGENT_DIR"] = agentDir;
   t.after(() => {
     rmSync(agentDir, { recursive: true, force: true });
     if (previous === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env["PI_CODING_AGENT_DIR"];
     } else {
-      process.env.PI_CODING_AGENT_DIR = previous;
+      process.env["PI_CODING_AGENT_DIR"] = previous;
     }
   });
   mkdirSync(path.join(agentDir, "intercom"), { recursive: true });

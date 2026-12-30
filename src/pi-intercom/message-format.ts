@@ -59,20 +59,23 @@ export function formatInboundHeader(
 export function inboundIdFromCustomMessage(message: unknown): string | undefined {
   if (
     !isRecord(message) ||
-    (message.customType !== "intercom_message" && message.customType !== "subagent-human-message")
+    (message["customType"] !== "intercom_message" &&
+      message["customType"] !== "subagent-human-message")
   ) {
     return;
   }
-  if (!isRecord(message.details) || !isRecord(message.details.message)) {
+  if (!isRecord(message["details"]) || !isRecord(message["details"]["message"])) {
     return;
   }
-  return typeof message.details.message.id === "string" ? message.details.message.id : undefined;
+  return typeof message["details"]["message"]["id"] === "string"
+    ? message["details"]["message"]["id"]
+    : undefined;
 }
 export function getAssistantErrorMessage(message: unknown): string | null {
-  if (!isRecord(message) || message.role !== "assistant" || message.stopReason !== "error") {
+  if (!isRecord(message) || message["role"] !== "assistant" || message["stopReason"] !== "error") {
     return null;
   }
-  const error = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
+  const error = typeof message["errorMessage"] === "string" ? message["errorMessage"].trim() : "";
   return error === "" ? "assistant turn failed" : error;
 }
 export function getSanitizedAssistantError(message: unknown): string | undefined {

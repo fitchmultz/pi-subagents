@@ -7,10 +7,10 @@ async function runCodexHookCli(): Promise<number> {
   const raw = await readStdinText();
   const payload = parseJsonRecord(raw) ?? {};
   const ownerPid = resolveHarnessOwnerPid("codex");
-  const isEnd = payload.hook_event_name === "SessionEnd";
+  const isEnd = payload["hook_event_name"] === "SessionEnd";
   const codexHome =
-    process.env.CODEX_HOME !== undefined && process.env.CODEX_HOME !== ""
-      ? process.env.CODEX_HOME
+    process.env["CODEX_HOME"] !== undefined && process.env["CODEX_HOME"] !== ""
+      ? process.env["CODEX_HOME"]
       : undefined;
   const response = await sendHubRequest(
     {

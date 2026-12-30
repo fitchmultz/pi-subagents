@@ -297,7 +297,7 @@ nodeIt(
     watchdog.deliver(native.pi, dir, [l1, l2, l3], 200_000);
     const details: unknown = send.mock.calls[0]?.arguments[0]?.details;
     assert.ok(isRecord(details));
-    assert.equal(details.overdueCount, 2);
+    assert.equal(details["overdueCount"], 2);
   },
 );
 
@@ -773,8 +773,8 @@ nodeIt(
     const recorded: unknown = JSON.parse(
       fs.readFileSync(path.join(runDir, "park-failed.json"), "utf8"),
     );
-    assert.ok(isRecord(recorded) && Array.isArray(recorded.errors));
-    assert.ok(recorded.errors.length > 0, "park-failed.json must include parse failure");
+    assert.ok(isRecord(recorded) && Array.isArray(recorded["errors"]));
+    assert.ok(recorded["errors"].length > 0, "park-failed.json must include parse failure");
   },
 );
 
@@ -1209,8 +1209,8 @@ nodeIt(
       t.after(async () => {
         await native.dispose();
       });
-      const start = handlers.session_start?.at(-1);
-      const shutdown = handlers.session_shutdown?.[0];
+      const start = handlers["session_start"]?.at(-1);
+      const shutdown = handlers["session_shutdown"]?.[0];
       assert.ok(start !== undefined && shutdown !== undefined);
       return {
         start: (previousSessionFile?: string) =>

@@ -161,11 +161,11 @@ nodeTest(
     ]) {
       assert.equal(env[key], undefined, `${key} must be stripped from child env`);
     }
-    assert.equal(env.PI_MANAGED_INSTALL_ROOT, "/opt/fitch-pi");
-    assert.equal(env.PI_CODING_AGENT_DIR, agentDir);
-    assert.equal(env.PI_INTERCOM_ROOT_SESSION_ID, "owner-123");
-    assert.equal(env.PI_INTERCOM_PARENT_SESSION_ID, "owner-123");
-    assert.equal(env.PI_PACKAGE_DIR, sdk);
+    assert.equal(env["PI_MANAGED_INSTALL_ROOT"], "/opt/fitch-pi");
+    assert.equal(env["PI_CODING_AGENT_DIR"], agentDir);
+    assert.equal(env["PI_INTERCOM_ROOT_SESSION_ID"], "owner-123");
+    assert.equal(env["PI_INTERCOM_PARENT_SESSION_ID"], "owner-123");
+    assert.equal(env["PI_PACKAGE_DIR"], sdk);
   },
 );
 
@@ -254,7 +254,7 @@ nodeTest(
     });
     t.after(() => native.dispose());
     const attachmentFile = path.join(base, "attachment.json");
-    assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8"))).attached, true);
+    assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8")))["attached"], true);
     const launch = { ...usageLaunch(path.join(base, "child.jsonl")), owner };
     fs.writeFileSync(launch.sessionFile, "");
     write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
@@ -297,7 +297,7 @@ nodeTest(
       syncBuiltinESMExports();
       journal.destroy();
     }
-    assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8"))).attached, false);
+    assert.equal(record(JSON.parse(fs.readFileSync(attachmentFile, "utf8")))["attached"], false);
     assert.equal(fs.existsSync(path.join(conversation(base, launch), "actor.lock")), false);
     await native.session.extensionRunner.emit({ type: "session_start", reason: "new" });
     await runs.execute(randomUUID(), { action: "list" });
@@ -569,23 +569,23 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
           }
           const msg = record(frame);
           received.push(msg);
-          if (msg.type === "register") {
+          if (msg["type"] === "register") {
             writeMessage(socket, {
               type: "registered",
               brokerVersion: "1",
               sessionId: "relay-1",
               lastMessages: true,
             });
-          } else if (msg.type === "list") {
+          } else if (msg["type"] === "list") {
             writeMessage(socket, {
               type: "sessions",
-              requestId: msg.requestId,
+              requestId: msg["requestId"],
               sessions: [{ id: "peer-1", name: "Alpha", cwd: "/repo", model: "fixture" }],
             });
-          } else if (msg.type === "last_request") {
+          } else if (msg["type"] === "last_request") {
             writeMessage(socket, {
               type: "last_response",
-              requestId: msg.requestId,
+              requestId: msg["requestId"],
               result: {
                 session: { id: "peer-1", cwd: "/repo", model: "fixture" },
                 entryId: "entry",
@@ -594,11 +594,11 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
                 text: "ok",
               },
             });
-          } else if (msg.type === "send") {
-            const message = record(msg.message);
+          } else if (msg["type"] === "send") {
+            const message = record(msg["message"]);
             writeMessage(socket, {
               type: "delivered",
-              messageId: message.id,
+              messageId: message["id"],
             });
           }
         },
@@ -657,10 +657,10 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
   }
   const query = { entryId: "entry", offset: 1, limit: 2 };
   const reply = await invoke({ command: "last", query });
-  assert.equal(record(reply.result).text, "ok");
-  assert.deepEqual(received.find((frame) => frame.type === "last_request")?.query, query);
+  assert.equal(record(reply["result"])["text"], "ok");
+  assert.deepEqual(received.find((frame) => frame["type"] === "last_request")?.["query"], query);
   assert.equal(
-    received.some((frame) => frame.type === "send"),
+    received.some((frame) => frame["type"] === "send"),
     false,
   );
   await invoke({
@@ -668,10 +668,10 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
     from: { id: "caller-1", name: "caller", cwd: "/src" },
     message: { messageId: randomUUID(), text: "exact only" },
   });
-  const sendFrame = received.find((frame) => frame.type === "send");
+  const sendFrame = received.find((frame) => frame["type"] === "send");
   assert.ok(sendFrame !== undefined);
-  assert.equal(sendFrame.toId, "peer-1");
-  assert.equal(sendFrame.to, undefined);
+  assert.equal(sendFrame["toId"], "peer-1");
+  assert.equal(sendFrame["to"], undefined);
 });
 
 nodeTest(

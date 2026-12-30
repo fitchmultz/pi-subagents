@@ -357,17 +357,17 @@ assert.equal((await loadSDK(installed)).source, "unbundled-index");
       }),
       { includeBundle: true },
     );
-    const previousDir = process.env.PI_PACKAGE_DIR;
+    const previousDir = process.env["PI_PACKAGE_DIR"];
     t.after(() => {
       if (previousDir !== undefined) {
-        process.env.PI_PACKAGE_DIR = previousDir;
+        process.env["PI_PACKAGE_DIR"] = previousDir;
       } else {
-        delete process.env.PI_PACKAGE_DIR;
+        delete process.env["PI_PACKAGE_DIR"];
       }
     });
-    process.env.PI_PACKAGE_DIR = pkgRoot;
+    process.env["PI_PACKAGE_DIR"] = pkgRoot;
     const baseSdk = await loadSDK(pkgRoot);
-    delete process.env.PI_PACKAGE_DIR;
+    delete process.env["PI_PACKAGE_DIR"];
     const wrapped = { ...baseSdk, getPackageDir: () => pkgRoot };
     const deferred = Promise.withResolvers<typeof baseSdk>();
     rememberSDK(deferred.promise);
@@ -780,14 +780,14 @@ assert.equal(packageRoot(), fallback);
         },
       );
       syncBuiltinESMExports();
-      const prevOverride = process.env.PI_PACKAGE_DIR;
+      const prevOverride = process.env["PI_PACKAGE_DIR"];
       t.after(() => {
         readMock.mock.restore();
         syncBuiltinESMExports();
         if (prevOverride === undefined) {
-          delete process.env.PI_PACKAGE_DIR;
+          delete process.env["PI_PACKAGE_DIR"];
         } else {
-          process.env.PI_PACKAGE_DIR = prevOverride;
+          process.env["PI_PACKAGE_DIR"] = prevOverride;
         }
       });
 
@@ -826,7 +826,7 @@ assert.equal(packageRoot(), fallback);
         JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
         { includeBundle: true },
       );
-      delete process.env.PI_PACKAGE_DIR;
+      delete process.env["PI_PACKAGE_DIR"];
       const deferred = Promise.withResolvers<Awaited<ReturnType<typeof loadSDK>>>();
       rememberSDK(deferred.promise);
       const loadPromise = loadSDK(pendingPkg);
@@ -932,14 +932,14 @@ assert.equal(packageRoot(), fallback);
         },
       );
       syncBuiltinESMExports();
-      const prevOverride = process.env.PI_PACKAGE_DIR;
+      const prevOverride = process.env["PI_PACKAGE_DIR"];
       t.after(() => {
         readMock.mock.restore();
         syncBuiltinESMExports();
         if (prevOverride === undefined) {
-          delete process.env.PI_PACKAGE_DIR;
+          delete process.env["PI_PACKAGE_DIR"];
         } else {
-          process.env.PI_PACKAGE_DIR = prevOverride;
+          process.env["PI_PACKAGE_DIR"] = prevOverride;
         }
       });
 

@@ -304,7 +304,7 @@ export class ObserverTranscript extends Container {
     const id = entry.value.id;
     let card = this.cards.get(id);
     if (!card) {
-      const call = recordAt(entry.value, "message")?.toolCallId;
+      const call = recordAt(entry.value, "message")?.["toolCallId"];
       const live = typeof call === "string" ? `tool:${call}` : "";
       card = this.cards.get(live) ?? new Card(id);
       this.cards.delete(live);
@@ -374,7 +374,7 @@ export class ObserverTranscript extends Container {
     }
     const { entry, card, request, controller } = job;
     const options = { signal: controller.signal, hideThinking: this.display.hideThinking };
-    const toolCallId = recordAt(entry.value, "message")?.toolCallId;
+    const toolCallId = recordAt(entry.value, "message")?.["toolCallId"];
     const [firstPage, call] = await Promise.all([
       this.journal.page(entry, Math.max(0, request.requested), options),
       typeof toolCallId === "string" && !card.tool
@@ -392,7 +392,7 @@ export class ObserverTranscript extends Container {
     if (!this.current(job)) {
       return;
     }
-    this.durable(card.id, page, call?.arguments);
+    this.durable(card.id, page, call?.["arguments"]);
     this.pages.set(card.id, { requested: page.page });
     this.settled(card, request.navigation);
   }

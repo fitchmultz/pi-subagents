@@ -107,7 +107,8 @@ export function readPaneConversationId(paneId: string, home = homedir()): string
   const file = path.join(home, ".cache", "pocketmux", "agy", `pane_${digits}.json`);
   const snapshot = readAgyStateFile(file);
   const parsed = snapshot === undefined ? undefined : parseJsonRecord(snapshot.text);
-  const id = typeof parsed?.conversation_id === "string" ? parsed.conversation_id.trim() : "";
+  const id =
+    typeof parsed?.["conversation_id"] === "string" ? parsed["conversation_id"].trim() : "";
   return isValidConversationId(id) ? id : undefined;
 }
 
@@ -220,11 +221,108 @@ export function resolveAgyObserverTarget(
     }
     return fromPane;
   }
-  const fromPane = resolvePaneTarget((options.env ?? process.env).TMUX_PANE, home);
+  const fromPane = resolvePaneTarget((options.env ?? process.env)["TMUX_PANE"], home);
   if (fromPane !== undefined) {
     return fromPane;
   }
   return findActiveStatusTarget();
+}
+
+const keepAliveTick = (): undefined => undefined;
+
+function setRawModeSafe(stdin: NodeJS.ReadStream, enabled: boolean): void {
+  try {
+    stdin.setRawMode(enabled);
+  } catch {
+    // A disconnected terminal can no longer change its mode.
+  }
+}
+
+interface SuspendControl {
+  readonly suspend: () => void;
+  readonly isSuspended: () => boolean;
+  readonly dispose: () => void;
+}
+
+const neverSuspended = (): boolean => false;
+
+function registerSuspendHandlers(callbacks: {
+  readonly onSuspend: () => void;
+  readonly onResume: () => void;
+}): SuspendControl {
+  if (process.platform === "win32") {
+    return { suspend: keepAliveTick, isSuspended: neverSuspended, dispose: keepAliveTick };
+  }
+  let active = true;
+  let suspended = false;
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
+  const isActive = (): boolean => active;
+
+  const clearResumeState = (): void => {
+    if (keepAlive !== undefined) {
+      clearInterval(keepAlive);
+      keepAlive = undefined;
+    }
+    process.off("SIGCONT", onContinue);
+  };
+
+  const onContinue = (): void => {
+    clearResumeState();
+    if (!active || !suspended) {
+      return;
+    }
+    suspended = false;
+    process.on("SIGTSTP", onSuspend);
+    callbacks.onResume();
+  };
+
+  const onSuspend = (): void => {
+    if (!active || suspended) {
+      return;
+    }
+    suspended = true;
+    keepAlive = setInterval(keepAliveTick, 2 ** 30);
+    process.once("SIGCONT", onContinue);
+    let didSuspend = false;
+    let tstpDetached = false;
+    try {
+      callbacks.onSuspend();
+      didSuspend = true;
+      if (!isActive()) {
+        clearResumeState();
+        return;
+      }
+      process.off("SIGTSTP", onSuspend);
+      tstpDetached = true;
+      process.kill(process.pid, "SIGTSTP");
+    } catch (error) {
+      clearResumeState();
+      suspended = false;
+      if (tstpDetached && isActive()) {
+        process.on("SIGTSTP", onSuspend);
+      }
+      if (didSuspend && isActive()) {
+        try {
+          callbacks.onResume();
+        } catch {
+          // Preserve the original suspend error if terminal resume also fails.
+        }
+      }
+      throw error;
+    }
+  };
+
+  process.on("SIGTSTP", onSuspend);
+  return {
+    suspend: onSuspend,
+    isSuspended: (): boolean => suspended,
+    dispose: (): void => {
+      active = false;
+      suspended = false;
+      process.off("SIGTSTP", onSuspend);
+      clearResumeState();
+    },
+  };
 }
 
 function waitForKeypress(): Promise<void> {
@@ -235,26 +333,46 @@ function waitForKeypress(): Promise<void> {
     const stdin = process.stdin;
     const wasRaw = stdin.isRaw;
     const events = ["data", "end", "close", "error"] as const;
-    const signals = ["SIGINT", "SIGTERM"] as const;
+    const signals = ["SIGTERM", "SIGHUP"] as const;
+    let settled = false;
+    const suspendControl = registerSuspendHandlers({
+      onSuspend: () => {
+        setRawModeSafe(stdin, wasRaw);
+        stdin.pause();
+      },
+      onResume: () => {
+        setRawModeSafe(stdin, true);
+        stdin.resume();
+      },
+    });
+    const onSigint = (): void => {
+      if (suspendControl.isSuspended()) {
+        return;
+      }
+      cleanup();
+    };
     const cleanup = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      suspendControl.dispose();
       for (const event of events) {
         stdin.off(event, cleanup);
       }
+      process.off("SIGINT", onSigint);
       for (const signal of signals) {
         process.off(signal, cleanup);
       }
-      try {
-        stdin.setRawMode(wasRaw);
-      } catch {
-        // A disconnected terminal can no longer restore its mode.
-      }
+      setRawModeSafe(stdin, wasRaw);
       stdin.pause();
       resolve();
     };
-    stdin.setRawMode(true);
+    setRawModeSafe(stdin, true);
     for (const event of events) {
       stdin.once(event, cleanup);
     }
+    process.on("SIGINT", onSigint);
     for (const signal of signals) {
       process.once(signal, cleanup);
     }
@@ -293,7 +411,21 @@ const STANDALONE_BG_ANSI: Readonly<Partial<Record<ThemeBg, readonly [string, str
   searchMatchBg: ["\x1b[48;5;238m", "\x1b[49m"],
 };
 
+function isColorDisabled(): boolean {
+  return process.env["NO_COLOR"] !== undefined && process.env["NO_COLOR"] !== "";
+}
+
 function createStandaloneTheme(heading: (text: string) => string): ObserverTheme {
+  if (isColorDisabled()) {
+    const plain = (text: string): string => text;
+    return {
+      fg: (_color: ThemeColor, text: string): string => text,
+      bg: (_color: ThemeBg, text: string): string => text,
+      bold: plain,
+      italic: plain,
+      inverse: plain,
+    };
+  }
   return {
     fg(color: ThemeColor, text: string): string {
       if (color === "accent") {
@@ -362,11 +494,24 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
     "app.thinking.toggle": { defaultKeys: "ctrl+t" },
   });
   const terminal = new layout.ProcessTerminal();
-  const tui = new layout.TuiAltScreen(terminal, false, undefined, { mouse: true });
+  const plainText = (text: string): string => text;
+  const tui = new layout.TuiAltScreen(
+    terminal,
+    false,
+    undefined,
+    isColorDisabled()
+      ? {
+          mouse: true,
+          searchMatchStyle: plainText,
+          searchCurrentMatchStyle: plainText,
+        }
+      : { mouse: true },
+  );
   const theme = createStandaloneTheme(layout.getMarkdownTheme().heading);
 
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let closed = false;
+    let started = false;
     const schedule = new CompletionSchedule(
       () => store.scan(),
       () => {
@@ -391,64 +536,110 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
         store.needsRefresh || state === "unwatched" ? ACTIVE_PROBE_MS : IDLE_PROBE_MS,
       );
     };
-    refreshProbe();
 
-    const close = (): void => {
-      if (closed) {
+    const closeSignals = ["SIGTERM", "SIGHUP"] as const;
+    const suspendControl = registerSuspendHandlers({
+      onSuspend: () => {
+        tui.stop({ preserveScreen: true });
+      },
+      onResume: () => {
+        tui.start();
+        tui.requestRender(true);
+      },
+    });
+
+    const onSigint = (): void => {
+      if (suspendControl.isSuspended()) {
         return;
+      }
+      close();
+    };
+
+    const teardown = (): boolean => {
+      if (closed) {
+        return false;
       }
       closed = true;
       refreshProbe = undefined;
-      process.off("SIGINT", close);
-      process.off("SIGTERM", close);
+      suspendControl.dispose();
+      process.off("SIGINT", onSigint);
+      for (const signal of closeSignals) {
+        process.off(signal, close);
+      }
       schedule.cancel();
       dirWatch.close();
       screen?.dispose();
       store.dispose();
-      tui.stop();
-      resolve();
+      if (started) {
+        try {
+          tui.stop();
+        } catch {
+          // A disconnected terminal can fail while restoring mode or writing exit sequences.
+        }
+      }
+      return true;
     };
 
-    const mountedScreen = new ObserverScreen({
-      data: {
-        inventory: () => store.inventory(),
-        allRows: () => store.allRows(),
-        totalCount: () => store.totalCount(),
-        checking: () => store.checking(),
-        row: (id) => store.row(id),
-        status: () => store.status(),
-        error: () => store.error(),
-        watch: (id) => store.watch(id),
-        details: (id) => store.details(id),
-      },
-      tui,
-      theme,
-      keys,
-      done: close,
-      selected: selectInitialRun(store, runId),
-      hideThinking: settings.getHideThinkingBlock(),
-    });
-    screen = mountedScreen;
-    const host: Component = {
-      capturesViewportInput: true,
-      render: (width) => mountedScreen.render(width),
-      handleInput: (data) => mountedScreen.handleInput(data),
-      handleMouse: (event) => mountedScreen.handleMouse(event),
-      invalidate: () => mountedScreen.invalidate(),
-    };
-    tui.addChild(host);
-    tui.setFocus(host);
-    tui.addInputListener((data) => {
-      const capturing = screen?.isCapturingText() === true;
-      if (data === "\x03" || (data === "q" && !capturing)) {
-        close();
-        return { consume: true };
+    const close = (): void => {
+      if (teardown()) {
+        resolve();
       }
-      return;
-    });
-    process.on("SIGINT", close);
-    process.on("SIGTERM", close);
-    tui.start();
+    };
+
+    try {
+      refreshProbe();
+      const mountedScreen = new ObserverScreen({
+        data: {
+          inventory: () => store.inventory(),
+          allRows: () => store.allRows(),
+          totalCount: () => store.totalCount(),
+          checking: () => store.checking(),
+          row: (id) => store.row(id),
+          status: () => store.status(),
+          error: () => store.error(),
+          watch: (id) => store.watch(id),
+          details: (id) => store.details(id),
+        },
+        tui,
+        theme,
+        keys,
+        done: close,
+        selected: selectInitialRun(store, runId),
+        hideThinking: settings.getHideThinkingBlock(),
+      });
+      screen = mountedScreen;
+      const host: Component = {
+        capturesViewportInput: true,
+        render: (width) => mountedScreen.render(width),
+        handleInput: (data) => mountedScreen.handleInput(data),
+        handleMouse: (event) => mountedScreen.handleMouse(event),
+        invalidate: () => mountedScreen.invalidate(),
+      };
+      tui.addChild(host);
+      tui.setFocus(host);
+      tui.addInputListener((data) => {
+        const capturing = screen?.isCapturingText() === true;
+        if (data === "\x03" || (data === "q" && !capturing)) {
+          close();
+          return { consume: true };
+        }
+        if (data === "\x1a" && process.platform !== "win32") {
+          suspendControl.suspend();
+          return { consume: true };
+        }
+        return;
+      });
+      process.on("SIGINT", onSigint);
+      for (const signal of closeSignals) {
+        process.on(signal, close);
+      }
+      started = true;
+      tui.start();
+      tui.requestRender(true);
+    } catch (error) {
+      teardown();
+      reject(error instanceof Error ? error : new Error(errorMessage(error)));
+    }
   });
 }
 

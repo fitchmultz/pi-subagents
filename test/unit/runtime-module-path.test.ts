@@ -40,7 +40,7 @@ nodeTest("worker runtime paths follow the selector across a Git checkout swap", 
   fs.unlinkSync(join(state, "stamp"));
   fs.writeFileSync(join(state, "owner"), "pi-subagents");
   t.mock.property(process, "env", { ...process.env });
-  delete process.env.PI_PACKAGE_DIR;
+  delete process.env["PI_PACKAGE_DIR"];
   await selectWorkerSDK(codingAgent.getPackageDir()).load();
   // Fitch Pi can resolve from the owner alone. Official Pi still needs the local stamp.
   const native = typeof Reflect.get(codingAgent, "resolveGitPackagePath") === "function";

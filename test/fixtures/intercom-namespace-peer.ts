@@ -16,14 +16,14 @@ process.on("message", (message) => {
     return;
   }
   void (async () => {
-    switch (message.action) {
+    switch (message["action"]) {
       case "list":
         return await client.listSessions();
       case "send":
-        if (typeof message.to !== "string" || typeof message.text !== "string") {
+        if (typeof message["to"] !== "string" || typeof message["text"] !== "string") {
           throw new Error("Invalid send");
         }
-        return await client.send(message.to, { text: message.text });
+        return await client.send(message["to"], { text: message["text"] });
       case "disconnect":
         await client.disconnect();
         process.disconnect();
@@ -31,8 +31,8 @@ process.on("message", (message) => {
     }
     return null;
   })().then(
-    (result) => process.send?.({ request: message.request, result }),
-    (error: unknown) => process.send?.({ request: message.request, error: errorMessage(error) }),
+    (result) => process.send?.({ request: message["request"], result }),
+    (error: unknown) => process.send?.({ request: message["request"], error: errorMessage(error) }),
   );
 });
 await spawnBrokerIfNeeded(process.execPath, []);

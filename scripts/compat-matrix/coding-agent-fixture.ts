@@ -44,13 +44,15 @@ function parseBuildInfoPayload(stdout: string): {
     const parsed: unknown = JSON.parse(stdout);
     if (
       isRecord(parsed) &&
-      isRecord(parsed.package) &&
-      parsed.package.name === "@earendil-works/pi-coding-agent" &&
+      isRecord(parsed["package"]) &&
+      parsed["package"]["name"] === "@earendil-works/pi-coding-agent" &&
       "fork" in parsed
     ) {
       const commit =
-        isRecord(parsed.fork) && typeof parsed.fork.commit === "string" && parsed.fork.commit !== ""
-          ? parsed.fork.commit
+        isRecord(parsed["fork"]) &&
+        typeof parsed["fork"]["commit"] === "string" &&
+        parsed["fork"]["commit"] !== ""
+          ? parsed["fork"]["commit"]
           : null;
       return { isFitch: true, commit };
     }
@@ -63,8 +65,8 @@ function parseBuildInfoPayload(stdout: string): {
 function resolveHostCli(hostRoot: string): string {
   const raw: unknown = JSON.parse(readFileSync(join(hostRoot, "package.json"), "utf8"));
   const manifest = assertRecord(raw, `${hostRoot}/package.json`);
-  const bin = assertRecord(manifest.bin, `${hostRoot}/package.json#bin`);
-  const piBin = assertString(bin.pi, `${hostRoot}/package.json#bin.pi`);
+  const bin = assertRecord(manifest["bin"], `${hostRoot}/package.json#bin`);
+  const piBin = assertString(bin["pi"], `${hostRoot}/package.json#bin.pi`);
   return realpathSync(join(hostRoot, piBin));
 }
 
@@ -333,11 +335,11 @@ export async function openBaseSession(options: {
   const typeboxUrl = pathToFileURL(hostRequire.resolve("typebox")).href;
 
   const prevEnv = {
-    HOME: process.env.HOME,
-    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
-    PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
-    PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
-    PI_OFFLINE: process.env.PI_OFFLINE,
+    HOME: process.env["HOME"],
+    PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
+    PI_INTERCOM_RUNTIME_DIR: process.env["PI_INTERCOM_RUNTIME_DIR"],
+    PI_PACKAGE_DIR: process.env["PI_PACKAGE_DIR"],
+    PI_OFFLINE: process.env["PI_OFFLINE"],
   };
   let broker: ReturnType<typeof startFixtureBroker> | undefined;
   let session: sdk.AgentSession | undefined;
@@ -391,11 +393,11 @@ export async function openBaseSession(options: {
       }),
     );
 
-    process.env.HOME = root;
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
-    process.env.PI_PACKAGE_DIR = options.hostRoot;
-    process.env.PI_OFFLINE = "1";
+    process.env["HOME"] = root;
+    process.env["PI_CODING_AGENT_DIR"] = agentDir;
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = icDir;
+    process.env["PI_PACKAGE_DIR"] = options.hostRoot;
+    process.env["PI_OFFLINE"] = "1";
 
     const processes = new SmokeProcesses({
       cwd: root,
@@ -525,9 +527,9 @@ export async function waitForRunStatus(
   await pollUntil(
     async () => {
       const inspected = await execTool(session, "agent_runs", { action: "inspect", id }, signal);
-      const details = assertRecord(inspected.details, "agent_runs inspect details");
+      const details = assertRecord(inspected["details"], "agent_runs inspect details");
       latest = details;
-      return typeof details.status === "string" && expectedStatuses.includes(details.status);
+      return typeof details["status"] === "string" && expectedStatuses.includes(details["status"]);
     },
     `run ${id} to reach ${expectedStatuses.join("|")}`,
     30_000,

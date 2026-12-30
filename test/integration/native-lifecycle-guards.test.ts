@@ -34,11 +34,11 @@ const { IntercomClient } = await import("../../src/pi-intercom/broker/client.ts"
 const broker = spawn(process.execPath, [path.join(repo, "src/pi-intercom/broker/broker.ts")], {
   cwd: root,
   env: {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
+    PATH: process.env["PATH"],
+    HOME: process.env["HOME"],
     TMPDIR: tmpdir(),
     PI_CODING_AGENT_DIR: agentDir,
-    PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
+    PI_INTERCOM_RUNTIME_DIR: process.env["PI_INTERCOM_RUNTIME_DIR"],
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -79,7 +79,7 @@ nodeTest(
   async (t) => {
     const { stopUnhealthyBrokerBeforeSpawn } =
       await import("../../src/pi-intercom/broker/spawn.ts");
-    const pidPath = path.join(process.env.PI_INTERCOM_RUNTIME_DIR ?? "", "broker.pid");
+    const pidPath = path.join(process.env["PI_INTERCOM_RUNTIME_DIR"] ?? "", "broker.pid");
     const record = readFileSync(pidPath, "utf8");
     assert.equal(Number.parseInt(record, 10), broker.pid);
     if (process.platform === "linux") {

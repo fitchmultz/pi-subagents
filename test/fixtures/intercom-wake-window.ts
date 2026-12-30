@@ -125,19 +125,19 @@ async function window(): Promise<void> {
     untilSync(() => existsSync(held));
     const [attemptCount] = rows("SELECT count(*) AS attempts FROM wake_attempts");
     assert.ok(attemptCount !== undefined, "expected an attempt count row");
-    assert.equal(attemptCount.attempts, 0, "reader acquired before the first reservation");
+    assert.equal(attemptCount["attempts"], 0, "reader acquired before the first reservation");
     await until(() => arrivals.length === 20);
     assert.deepEqual(await exited, [0, null], "native reader released the contended transaction");
     const [firstAttempt] = rows("SELECT attemptedAt FROM wake_attempts ORDER BY sequence LIMIT 1");
     assert.ok(firstAttempt !== undefined, "expected a first wake attempt");
-    const first = numberValue(firstAttempt.attemptedAt);
+    const first = numberValue(firstAttempt["attemptedAt"]);
     const [firstArrival] = arrivals;
     assert.ok(firstArrival !== undefined, "expected a first arrival timestamp");
     assert.ok(firstArrival - first >= 650, "real COMMIT contention precedes TLS wire arrival");
     for (const [index, box] of boxes.entries()) {
       const id = ids[index];
       assert.ok(id !== undefined, "expected an id per mailbox");
-      assert.deepEqual(record(box.ack([id])).acked, [id]);
+      assert.deepEqual(record(box.ack([id]))["acked"], [id]);
     }
     deliveries.changed("mailbox-commit");
     // Only idle time is jumped; both clocks advance normally during COMMIT, TLS and dispatch.
@@ -191,7 +191,7 @@ if (mode === "reader") {
           assert.equal(byte[0], 1);
           break;
         } catch (error) {
-          if (!isRecord(error) || error.code !== "EAGAIN") {
+          if (!isRecord(error) || error["code"] !== "EAGAIN") {
             throw error;
           }
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);

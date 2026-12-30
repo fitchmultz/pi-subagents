@@ -71,7 +71,7 @@ export function optionalWorkingOn(value: unknown): boolean {
 export function isLatestTurnError(
   value: unknown,
 ): value is { readonly entryId: string; readonly error: string } {
-  return isRecord(value) && safeLabel(value.entryId) && validTurnError(value.error);
+  return isRecord(value) && safeLabel(value["entryId"]) && validTurnError(value["error"]);
 }
 
 export function finiteNumber(value: unknown): value is number {

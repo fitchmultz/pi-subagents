@@ -60,7 +60,7 @@ async function checkDelegationForkAndCompletion(
       let completionNotices = 0;
       const responses = createRoutedResponder((ctx) => {
         const last = lastNonSystemMessage(ctx);
-        const lastRole = last?.role;
+        const lastRole = last?.["role"];
         const lastText = last === undefined ? "" : messageText(last);
         const userText = latestUserText(ctx);
         const allUsers = allUserText(ctx);
@@ -109,8 +109,8 @@ async function checkDelegationForkAndCompletion(
         const delegateResults = findToolResults(entries, "delegate");
         assert.equal(delegateResults.length, 1, "expected 1 delegate tool result");
         const receipt = parseToolResultMessageJson(delegateResults[0] ?? {}, "delegate result");
-        const childConvId = assertNumber(receipt.conversationId, "delegate.conversationId");
-        assertNumber(receipt.runId, "delegate.runId");
+        const childConvId = assertNumber(receipt["conversationId"], "delegate.conversationId");
+        assertNumber(receipt["runId"], "delegate.runId");
 
         const childConv = await callAsyncMethod(
           opened.harness,
@@ -145,7 +145,7 @@ async function checkDelegationForkAndCompletion(
         assert.equal(
           parentAfterFork.some(
             (entry) =>
-              entry.kind === "pi.user" && JSON.stringify(entry).includes("CHILD_FORK_TASK"),
+              entry["kind"] === "pi.user" && JSON.stringify(entry).includes("CHILD_FORK_TASK"),
           ),
           false,
           "child fork prompt must remain isolated from parent transcript",
@@ -154,7 +154,7 @@ async function checkDelegationForkAndCompletion(
           parentAfterFork.some((entry) => JSON.stringify(entry).includes("FORK_ISOLATED_OK")),
           "fork child must have observed parent pre-fork fact and reported back",
         );
-        return `runId=${String(receipt.runId)}, notices=${completionNotices}`;
+        return `runId=${String(receipt["runId"])}, notices=${completionNotices}`;
       } finally {
         await opened.close();
       }
@@ -178,10 +178,10 @@ function findRunInStructuredValue(
   if (!isRecord(value)) {
     return undefined;
   }
-  if (value.name === targetName && typeof value.runId === "number") {
-    return typeof value.conversationId === "number"
-      ? { runId: value.runId, conversationId: value.conversationId }
-      : { runId: value.runId };
+  if (value["name"] === targetName && typeof value["runId"] === "number") {
+    return typeof value["conversationId"] === "number"
+      ? { runId: value["runId"], conversationId: value["conversationId"] }
+      : { runId: value["runId"] };
   }
   for (const nested of Object.values(value)) {
     const found = findRunInStructuredValue(nested, targetName);
@@ -201,19 +201,19 @@ function extractChildConvIdFromWrite(
   parentConversationId: number,
   targetName: string,
 ): number | undefined {
-  if (write.type === "conversation" && isRecord(write.value)) {
-    return nonParentId(write.value.id, parentConversationId);
+  if (write["type"] === "conversation" && isRecord(write["value"])) {
+    return nonParentId(write["value"]["id"], parentConversationId);
   }
   if (
-    write.type === "task" &&
-    isRecord(write.value) &&
-    write.value.kind === "fitchmultz.subagents.reporter" &&
-    isRecord(write.value.input)
+    write["type"] === "task" &&
+    isRecord(write["value"]) &&
+    write["value"]["kind"] === "fitchmultz.subagents.reporter" &&
+    isRecord(write["value"]["input"])
   ) {
-    return nonParentId(write.value.input.conversationId, parentConversationId);
+    return nonParentId(write["value"]["input"]["conversationId"], parentConversationId);
   }
-  if (write.type === "document.create" || write.type === "document.change") {
-    const found = findRunInStructuredValue(write.content, targetName);
+  if (write["type"] === "document.create" || write["type"] === "document.change") {
+    const found = findRunInStructuredValue(write["content"], targetName);
     return nonParentId(found?.conversationId, parentConversationId);
   }
   return undefined;
@@ -236,16 +236,16 @@ function extractCommittedChildConvId(
 function extractCommittedRunId(batches: unknown, targetName: string): number | undefined {
   for (const write of flattenStorageWrites(batches)) {
     if (
-      write.type === "task" &&
-      isRecord(write.value) &&
-      write.value.kind === "fitchmultz.subagents.reporter" &&
-      isRecord(write.value.input) &&
-      typeof write.value.input.runId === "number"
+      write["type"] === "task" &&
+      isRecord(write["value"]) &&
+      write["value"]["kind"] === "fitchmultz.subagents.reporter" &&
+      isRecord(write["value"]["input"]) &&
+      typeof write["value"]["input"]["runId"] === "number"
     ) {
-      return write.value.input.runId;
+      return write["value"]["input"]["runId"];
     }
-    if (write.type === "document.create" || write.type === "document.change") {
-      const found = findRunInStructuredValue(write.content, targetName);
+    if (write["type"] === "document.create" || write["type"] === "document.change") {
+      const found = findRunInStructuredValue(write["content"], targetName);
       if (found !== undefined) {
         return found.runId;
       }
@@ -271,7 +271,7 @@ async function checkCallIdCollisionAndNativeReplay(
         createRoutedResponder((ctx) => {
           const last = lastNonSystemMessage(ctx);
           const userText = latestUserText(ctx);
-          if (last?.role === "toolResult") {
+          if (last?.["role"] === "toolResult") {
             return makeTextMessage(helpers, "PARENT_TOOL_ACK");
           }
           if (userText === "DUP_CALL_CHILD_A") {
@@ -405,11 +405,11 @@ async function checkCallIdCollisionAndNativeReplay(
             `expected parent conversation to contain 2 completed delegate ToolResultEntries (resumed A + B), got ${delegateResults.length}`,
           );
           const delegateA = delegateResults.find((msg) => {
-            if (msg.isError === true) {
+            if (msg["isError"] === true) {
               return false;
             }
             const rec = parseToolResultMessageJson(msg, "resumed dup-a delegate ToolResult");
-            return rec.name === "dup-a";
+            return rec["name"] === "dup-a";
           });
           assert.ok(
             delegateA !== undefined,
@@ -417,25 +417,25 @@ async function checkCallIdCollisionAndNativeReplay(
           );
           const delegateAJson = parseToolResultMessageJson(delegateA, "dup-a delegate JSON");
           assert.equal(
-            delegateAJson.conversationId,
+            delegateAJson["conversationId"],
             expectedDupAConvId,
             "resumed dup-a ToolResult must reuse exact pre-close childConversationId",
           );
           assertSame(
-            delegateAJson.runId,
+            delegateAJson["runId"],
             expectedDupARunId,
             "resumed dup-a ToolResult must reuse exact pre-close runId",
           );
           const listResults = findToolResults(entries, "agent_runs");
           assert.ok(listResults.length >= 1, "expected agent_runs list result");
           const parsed = parseToolResultMessageJson(listResults.at(-1) ?? {}, "agent_runs list");
-          const runs = assertArray(parsed.runs, "agent_runs list runs");
+          const runs = assertArray(parsed["runs"], "agent_runs list runs");
           const runIds = new Set(
-            runs.map((r) => assertNumber(assertRecord(r, "run").runId, "run.runId")),
+            runs.map((r) => assertNumber(assertRecord(r, "run")["runId"], "run.runId")),
           );
           const convIds = new Set(
             runs.map((r) =>
-              assertNumber(assertRecord(r, "run").conversationId, "run.conversationId"),
+              assertNumber(assertRecord(r, "run")["conversationId"], "run.conversationId"),
             ),
           );
           assert.equal(runIds.size, 2, `expected exactly 2 distinct children, got ${runIds.size}`);
@@ -445,43 +445,43 @@ async function checkCallIdCollisionAndNativeReplay(
             `expected exactly 2 distinct conversations, got ${convIds.size}`,
           );
           const runARec = assertRecord(
-            runs.find((r) => isRecord(r) && r.name === "dup-a"),
+            runs.find((r) => isRecord(r) && r["name"] === "dup-a"),
             "dup-a run",
           );
           const runBRec = assertRecord(
-            runs.find((r) => isRecord(r) && r.name === "dup-b"),
+            runs.find((r) => isRecord(r) && r["name"] === "dup-b"),
             "dup-b run",
           );
           assert.equal(
-            runARec.status,
+            runARec["status"],
             "answered",
             "resumed dup-a ToolTask must settle as answered",
           );
           assert.equal(
-            runARec.conversationId,
+            runARec["conversationId"],
             expectedDupAConvId,
-            `resumed dup-a run must keep original childConversationId=${expectedDupAConvId}, got ${String(runARec.conversationId)}`,
+            `resumed dup-a run must keep original childConversationId=${expectedDupAConvId}, got ${String(runARec["conversationId"])}`,
           );
           assert.equal(
-            runARec.runId,
+            runARec["runId"],
             expectedDupARunId,
-            `resumed dup-a run must keep original runId=${expectedDupARunId}, got ${String(runARec.runId)}`,
+            `resumed dup-a run must keep original runId=${expectedDupARunId}, got ${String(runARec["runId"])}`,
           );
           assert.equal(
-            runBRec.status,
+            runBRec["status"],
             "answered",
             "second identical-callId run dup-b must settle as answered",
           );
           const convA = await callAsyncMethod(
             opened2.harness,
             "conversation",
-            assertNumber(runARec.conversationId, "dup-a conversationId"),
+            assertNumber(runARec["conversationId"], "dup-a conversationId"),
             host.backgroundContext,
           );
           const convB = await callAsyncMethod(
             opened2.harness,
             "conversation",
-            assertNumber(runBRec.conversationId, "dup-b conversationId"),
+            assertNumber(runBRec["conversationId"], "dup-b conversationId"),
             host.backgroundContext,
           );
           const entriesA = await allConversationEntries(host, convA);
@@ -562,7 +562,7 @@ async function checkReadOnlyAndContinuationUpgrade(
             }
             return makeTextMessage(helpers, "RO_ATTEMPTS_DONE");
           }
-          if (last?.role === "toolResult") {
+          if (last?.["role"] === "toolResult") {
             return makeTextMessage(helpers, "PARENT_RO_TOOL_ACK");
           }
           if (userText === "START_READONLY_CHILD") {
@@ -602,8 +602,11 @@ async function checkReadOnlyAndContinuationUpgrade(
           const entries = await allConversationEntries(host, opened.root);
           const delResults = findToolResults(entries, "delegate");
           const receipt = parseToolResultMessageJson(delResults[0] ?? {}, "ro delegate");
-          delegatedRunId = assertNumber(receipt.runId, "ro delegate runId");
-          const roChildConvId = assertNumber(receipt.conversationId, "ro delegate conversationId");
+          delegatedRunId = assertNumber(receipt["runId"], "ro delegate runId");
+          const roChildConvId = assertNumber(
+            receipt["conversationId"],
+            "ro delegate conversationId",
+          );
 
           // Verify readOnly child conversation recorded BOTH direct and nested mutation probes AND explicitly blocked both.
           const roChildConv = await callAsyncMethod(
@@ -618,25 +621,25 @@ async function checkReadOnlyAndContinuationUpgrade(
           );
           const directWriteResults = findToolResults(roChildEntries, "write");
           const directProbe = directWriteResults.find(
-            (msg) => msg.toolCallId === "ro-direct-write",
+            (msg) => msg["toolCallId"] === "ro-direct-write",
           );
           assert.equal(
             assertRecord(
               directProbe,
               `readOnly child direct write probe ToolResult (entries=${JSON.stringify(roChildEntries)}, reports=${JSON.stringify(opened.reports)})`,
-            ).isError,
+            )["isError"],
             true,
             `direct write probe must be explicitly blocked under readOnly:true; got ${JSON.stringify(directProbe)}`,
           );
           const nestedWriteResults = findToolResults(roChildEntries, "codemode");
           const nestedProbe = nestedWriteResults.find(
-            (msg) => msg.toolCallId === "ro-nested-write",
+            (msg) => msg["toolCallId"] === "ro-nested-write",
           );
           assert.equal(
             assertRecord(
               nestedProbe,
               `readOnly child nested codemode write probe ToolResult (entries=${JSON.stringify(roChildEntries)})`,
-            ).isError,
+            )["isError"],
             true,
             `nested codemode write probe must be explicitly blocked under readOnly:true; got ${JSON.stringify(nestedProbe)}`,
           );
@@ -692,7 +695,7 @@ async function checkCrashBeforeReporterDispatch(
         createRoutedResponder((ctx) => {
           const last = lastNonSystemMessage(ctx);
           const userText = latestUserText(ctx);
-          if (last?.role === "toolResult") {
+          if (last?.["role"] === "toolResult") {
             return makeTextMessage(helpers, "PARENT_DISPATCH_LAUNCHED");
           }
           if (userText === "REPORTER_CHILD_TASK") {
@@ -768,7 +771,7 @@ async function checkCrashBeforeReporterDispatch(
           const parentEntries = await allConversationEntries(host, opened2.root);
           const matchingNotices = parentEntries.filter(
             (entry) =>
-              entry.kind !== "pi.assistant" &&
+              entry["kind"] !== "pi.assistant" &&
               JSON.stringify(entry).includes("REPORTER_CRASH_ANSWER_77"),
           );
           assert.equal(
@@ -795,21 +798,21 @@ async function checkCrashBeforeReporterDispatch(
 }
 
 async function main(): Promise<void> {
-  const cellNum = Number(process.env.COMPAT_CELL);
+  const cellNum = Number(process.env["COMPAT_CELL"]);
   assert.ok(
     cellNum === 3 || cellNum === 4,
-    `Expected COMPAT_CELL=3 or 4, got ${String(process.env.COMPAT_CELL)}`,
+    `Expected COMPAT_CELL=3 or 4, got ${String(process.env["COMPAT_CELL"])}`,
   );
   const cell: CellId = cellNum;
   const label = cell === 3 ? "Official Durable 1.12.0" : "Fitch Durable 1.12.0";
-  const targetRoot = assertString(process.env.COMPAT_TARGET_ROOT, "COMPAT_TARGET_ROOT");
-  const durableRoot = assertString(process.env.COMPAT_DURABLE_ROOT, "COMPAT_DURABLE_ROOT");
+  const targetRoot = assertString(process.env["COMPAT_TARGET_ROOT"], "COMPAT_TARGET_ROOT");
+  const durableRoot = assertString(process.env["COMPAT_DURABLE_ROOT"], "COMPAT_DURABLE_ROOT");
   const expectedAncestor = assertString(
-    process.env.COMPAT_EXPECTED_ANCESTOR,
+    process.env["COMPAT_EXPECTED_ANCESTOR"],
     "COMPAT_EXPECTED_ANCESTOR",
   );
-  const reportFile = process.env.COMPAT_REPORT_FILE;
-  const keepTemp = process.env.COMPAT_KEEP_TEMP === "1";
+  const reportFile = process.env["COMPAT_REPORT_FILE"];
+  const keepTemp = process.env["COMPAT_KEEP_TEMP"] === "1";
 
   const startedAt = Date.now();
   const checks: CellCheckResult[] = [];

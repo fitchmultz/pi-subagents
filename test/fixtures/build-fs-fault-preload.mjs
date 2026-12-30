@@ -43,7 +43,7 @@ const faults = {
   },
   "stale-rm"() {
     const locked = (/** @type {import("node:fs").PathLike} */ path) =>
-      basename(String(path)) === process.env.LOCKED_STAGING_NAME;
+      basename(String(path)) === process.env["LOCKED_STAGING_NAME"];
     /**
      * @param {import("node:fs").PathLike} path
      * @param {import("node:fs").RmOptions | undefined} options
@@ -122,7 +122,7 @@ const faults = {
   },
 };
 
-const faultName = process.env.BUILD_SWAP_FAULT;
+const faultName = process.env["BUILD_SWAP_FAULT"];
 if (faultName !== undefined && !Object.hasOwn(faults, faultName)) {
   throw new Error(`unknown build-swap fault: ${faultName}`);
 }

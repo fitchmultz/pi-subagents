@@ -53,17 +53,17 @@ function message(child: ChildProcess, match: (value: Record<string, unknown>) =>
 }
 
 async function request(child: ChildProcess, action: string, params = {}) {
-  const reply = message(child, (value) => value.request === action);
+  const reply = message(child, (value) => value["request"] === action);
   child.send({ request: action, action, ...params });
   const result = await reply;
-  assert.equal(result.error, undefined);
-  return result.result;
+  assert.equal(result["error"], undefined);
+  return result["result"];
 }
 
 nodeTest(
   "broker startup ownership survives starter timeout and exit until publication",
   async () => {
-    const runtime = text(process.env.PI_INTERCOM_RUNTIME_DIR);
+    const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
     mkdirSync(runtime, { recursive: true });
     const fixture = path.join(repo, "test/fixtures/intercom-spawn-owner.ts");
     const launcher = fork(fixture, ["claim"], {
@@ -81,9 +81,9 @@ nodeTest(
       await waitFor(() => existsSync(marker), "native candidate's identity publication");
       const raw: unknown = JSON.parse(readFileSync(marker, "utf8"));
       assertRecord(raw);
-      assert.equal(raw.launcher, launcher.pid);
-      assert.ok(typeof raw.candidate === "number");
-      candidate = raw.candidate;
+      assert.equal(raw["launcher"], launcher.pid);
+      assert.ok(typeof raw["candidate"] === "number");
+      candidate = raw["candidate"];
       await waitFor(() => {
         if (!existsSync(claim)) {
           return false;
@@ -183,7 +183,7 @@ function processAlive(pid: number): boolean {
 }
 
 nodeTest("a delayed candidate cannot replace the winner after its starter dies", async () => {
-  const runtime = text(process.env.PI_INTERCOM_RUNTIME_DIR);
+  const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
   mkdirSync(runtime, { recursive: true });
   const fixture = path.join(repo, "test/fixtures/intercom-spawn-owner.ts");
   const launcher = fork(fixture, ["delay"], {
@@ -199,9 +199,9 @@ nodeTest("a delayed candidate cannot replace the winner after its starter dies",
     await waitFor(() => existsSync(marker), "delayed candidate's native suspension marker");
     const raw: unknown = JSON.parse(readFileSync(marker, "utf8"));
     assertRecord(raw);
-    assert.equal(raw.launcher, launcher.pid);
-    assert.ok(typeof raw.candidate === "number");
-    candidate = raw.candidate;
+    assert.equal(raw["launcher"], launcher.pid);
+    assert.ok(typeof raw["candidate"] === "number");
+    candidate = raw["candidate"];
     assert.equal(existsSync(path.join(runtime, "broker.spawn.lock")), false);
     launcher.kill("SIGKILL");
     await launcherExit;
@@ -214,7 +214,10 @@ nodeTest("a delayed candidate cannot replace the winner after its starter dies",
     winner = Number.parseInt(saved, 10);
     const socketIdentity = lstatSync(path.join(runtime, "broker.sock"));
     process.kill(candidate, "SIGCONT");
-    await waitFor(() => !processAlive(Number(raw.candidate)), "delayed candidate refuses takeover");
+    await waitFor(
+      () => !processAlive(Number(raw["candidate"])),
+      "delayed candidate refuses takeover",
+    );
     candidate = undefined;
     assert.equal(readFileSync(pidFile, "utf8"), saved);
     assert.equal(lstatSync(path.join(runtime, "broker.sock")).ino, socketIdentity.ino);
@@ -238,8 +241,8 @@ nodeTest("a delayed candidate cannot replace the winner after its starter dies",
 nodeTest(
   "shared runtime routes across agent directories, working directories and temporary roots",
   async () => {
-    const home = text(process.env.HOME);
-    const runtime = text(process.env.PI_INTERCOM_RUNTIME_DIR);
+    const home = text(process.env["HOME"]);
+    const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
     const agentA = path.join(home, "agent-a");
     const agentB = path.join(home, "agent-b");
     const cwdA = path.join(home, "project-a");
@@ -267,38 +270,41 @@ nodeTest(
         return child;
       };
       const first = start(agentA, cwdA, tmpA, "native-session-a");
-      const firstReady = message(first, (value) => value.event === "ready");
+      const firstReady = message(first, (value) => value["event"] === "ready");
       const second = start(agentB, cwdB, tmpB, "native-session-b");
       const [readyA, readyB] = await Promise.all([
         firstReady,
-        message(second, (value) => value.event === "ready"),
+        message(second, (value) => value["event"] === "ready"),
       ]);
       brokerPid = Number.parseInt(readFileSync(path.join(runtime, "broker.pid"), "utf8"), 10);
       const expectedId = (session: string) =>
         `pi-${createHash("sha256").update(session).digest("hex").slice(0, 32)}`;
-      assert.equal(readyA.id, expectedId("native-session-a"));
-      assert.equal(readyB.id, expectedId("native-session-b"));
+      assert.equal(readyA["id"], expectedId("native-session-a"));
+      assert.equal(readyB["id"], expectedId("native-session-b"));
       const sessions = records(await request(first, "list"));
-      assert.deepEqual(new Set(sessions.map((peer) => peer.id)), new Set([readyA.id, readyB.id]));
       assert.deepEqual(
-        new Set(sessions.map((peer) => peer.cwd)),
+        new Set(sessions.map((peer) => peer["id"])),
+        new Set([readyA["id"], readyB["id"]]),
+      );
+      assert.deepEqual(
+        new Set(sessions.map((peer) => peer["cwd"])),
         new Set([realpathSync(cwdA), realpathSync(cwdB)]),
       );
       const ambiguous = await request(first, "send", { to: "duplicate-worker", text: "ambiguous" });
       assertRecord(ambiguous);
-      assert.equal(ambiguous.accepted, false);
-      assert.match(text(ambiguous.reason), /Multiple sessions named/);
-      const received = message(second, (value) => value.event === "received");
-      const receipt = await request(first, "send", { to: readyB.id, text: "exact native peer" });
+      assert.equal(ambiguous["accepted"], false);
+      assert.match(text(ambiguous["reason"]), /Multiple sessions named/);
+      const received = message(second, (value) => value["event"] === "received");
+      const receipt = await request(first, "send", { to: readyB["id"], text: "exact native peer" });
       assertRecord(receipt);
-      assert.equal(receipt.accepted, true);
-      assert.equal(receipt.delivered, true);
+      assert.equal(receipt["accepted"], true);
+      assert.equal(receipt["delivered"], true);
       const delivery = await received;
-      assertRecord(delivery.from);
-      assert.equal(delivery.from.id, readyA.id);
-      assertRecord(delivery.message);
-      assertRecord(delivery.message.content);
-      assert.equal(delivery.message.content.text, "exact native peer");
+      assertRecord(delivery["from"]);
+      assert.equal(delivery["from"]["id"], readyA["id"]);
+      assertRecord(delivery["message"]);
+      assertRecord(delivery["message"]["content"]);
+      assert.equal(delivery["message"]["content"]["text"], "exact native peer");
       assert.equal(lstatSync(path.join(runtime, "broker.sock")).mode & 0o777, 0o600);
 
       const duplicate = spawn(

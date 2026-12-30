@@ -28,7 +28,7 @@ function transport(t: TestContext) {
 }
 
 nodeTest("oversized spawn claims stay uncertain even with a dead PID prefix", (t) => {
-  const directory = mkdtempSync(join(text(process.env.HOME), "claims-"));
+  const directory = mkdtempSync(join(text(process.env["HOME"]), "claims-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, "broker.spawn.lock");
   const oversized = "2147483647\n1\n".padEnd(4097, "x");
@@ -78,8 +78,8 @@ nodeTest(
       /Invalid last message request/u,
     );
     relay.request(fromInfo.id, { ...input, query: { messageId: undefined } }, reader);
-    const token = text(via.frames[0]?.requestId);
-    assert.deepEqual(via.frames[0]?.parked, child);
+    const token = text(via.frames[0]?.["requestId"]);
+    assert.deepEqual(via.frames[0]?.["parked"], child);
 
     from.socket.end();
     relay.respond(owner.id, { requestId: token, result: { error: "answer" } });
@@ -108,17 +108,17 @@ nodeTest(
 );
 
 nodeTest("device lead snapshots discard ending publishers before ping or acknowledgement", (t) => {
-  const configDir = join(text(process.env.HOME), "broker-sockets");
+  const configDir = join(text(process.env["HOME"]), "broker-sockets");
   mkdirSync(join(configDir, "intercom"), { recursive: true });
   let now = 1_000_000;
   t.mock.method(Date, "now", () => now);
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = configDir;
+  const previous = process.env["PI_CODING_AGENT_DIR"];
+  process.env["PI_CODING_AGENT_DIR"] = configDir;
   t.after(() => {
     if (previous === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env["PI_CODING_AGENT_DIR"];
     } else {
-      process.env.PI_CODING_AGENT_DIR = previous;
+      process.env["PI_CODING_AGENT_DIR"] = previous;
     }
   });
   writeFileSync(
@@ -203,7 +203,7 @@ nodeTest("intentional connection close absorbs late socket errors", async (t) =>
   socket.destroy(new Error("reset during unregister"));
   await closing;
   assert.deepEqual(
-    frames.map((frame) => frame.type),
+    frames.map((frame) => frame["type"]),
     ["register", "unregister"],
   );
   assert.deepEqual(errors, []);

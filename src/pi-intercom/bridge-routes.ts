@@ -133,10 +133,10 @@ export async function operationFor(
       return inboxQuery(req);
     case "POST /v1/ack": {
       const input = object(raw, fields[route]);
-      if (!isUnknownArray(input.ids) || input.ids.length > INBOX_COUNT) {
+      if (!isUnknownArray(input["ids"]) || input["ids"].length > INBOX_COUNT) {
         throw new Fault(400, "invalid_input", "ids must be an array of at most 256 message IDs.");
       }
-      return { route, ids: [...new Set(input.ids.map((id) => label(id, "message ID")))] };
+      return { route, ids: [...new Set(input["ids"].map((id) => label(id, "message ID")))] };
     }
     case "POST /v1/send":
       return send(raw);
@@ -146,8 +146,9 @@ function send(raw: unknown): Extract<Operation, { readonly route: "POST /v1/send
   const input = object(raw, fields["POST /v1/send"]);
   return {
     route: "POST /v1/send",
-    to: label(input.to, "to").trim(),
-    message: text(input.message),
-    messageId: input.messageId === undefined ? undefined : label(input.messageId, "message ID"),
+    to: label(input["to"], "to").trim(),
+    message: text(input["message"]),
+    messageId:
+      input["messageId"] === undefined ? undefined : label(input["messageId"], "message ID"),
   };
 }

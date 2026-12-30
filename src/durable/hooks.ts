@@ -23,7 +23,7 @@ export function hooks(
       if (blocked.has(call.name)) {
         return { block: `${call.name} is for main conversations only` };
       }
-      if (child.readOnly && mutatingTool(call.name, call.arguments.op)) {
+      if (child.readOnly && mutatingTool(call.name, call.arguments["op"])) {
         return { block: `${call.name} cannot edit in a read-only child` };
       }
       return;

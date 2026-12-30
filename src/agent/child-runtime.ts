@@ -63,10 +63,10 @@ type HostTools = Pick<typeof PiAI, "getCurrentTools" | "declarationsEqual"> & {
 function isHostTools(value: unknown): value is HostTools {
   return (
     isRecord(value) &&
-    typeof value.getCurrentTools === "function" &&
-    typeof value.declarationsEqual === "function" &&
-    (value.getMidConvoToolSupport === undefined ||
-      typeof value.getMidConvoToolSupport === "function")
+    typeof value["getCurrentTools"] === "function" &&
+    typeof value["declarationsEqual"] === "function" &&
+    (value["getMidConvoToolSupport"] === undefined ||
+      typeof value["getMidConvoToolSupport"] === "function")
   );
 }
 
@@ -82,13 +82,13 @@ function supportsMidConvoToolChanges(
     return false;
   }
   const compat = recordAt(model, "compat");
-  if (!compat || compat.supportsMidConvoSystemMessages !== true) {
+  if (!compat || compat["supportsMidConvoSystemMessages"] !== true) {
     return false;
   }
   if (RESPONSES_TOOL_APIS.has(model.api)) {
-    return compat.supportsAdditionalTools === true;
+    return compat["supportsAdditionalTools"] === true;
   }
-  return compat.supportsMidConvoToolChanges === true;
+  return compat["supportsMidConvoToolChanges"] === true;
 }
 
 function shouldPreserveParentTools(
@@ -259,13 +259,13 @@ function rewriteLocalBash(
   if (
     process.platform === "win32" ||
     event.toolName !== "bash" ||
-    typeof event.input.command !== "string"
+    typeof event.input["command"] !== "string"
   ) {
     return;
   }
   const owner = pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo;
   if (owner && (owner.source === "builtin" || localCwdOwner(owner))) {
-    event.input.command = shellCommand(event.input.command, directory, token);
+    event.input["command"] = shellCommand(event.input["command"], directory, token);
   }
 }
 
@@ -303,7 +303,12 @@ function blockedChildToolReason(
   if (EDIT_TOOLS.has(toolName)) {
     return READ_ONLY_EDIT_BLOCKED;
   }
-  if (toolName === "notes" && input.op !== "list" && input.op !== "read" && input.op !== "search") {
+  if (
+    toolName === "notes" &&
+    input["op"] !== "list" &&
+    input["op"] !== "read" &&
+    input["op"] !== "search"
+  ) {
     return 'This child is read-only (readOnly: true); only "list", "read", and "search" are allowed on notes.';
   }
   return undefined;
@@ -327,7 +332,7 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
     }
     reconciledInput = false;
     const { sections } = event.systemPromptOptions;
-    sections.delegation_role =
+    sections["delegation_role"] =
       activeLaunch().readOnly === true
         ? `${CHILD_ROLE_SECTION}\n${READ_ONLY_SECTION}`
         : CHILD_ROLE_SECTION;
@@ -446,7 +451,7 @@ export function childServiceOptions(
   });
   if (saved) {
     const current = settingsManager.getGlobalSettings();
-    if (recordAt(current, "subagents")?.refreshPackagesOnWake === true) {
+    if (recordAt(current, "subagents")?.["refreshPackagesOnWake"] === true) {
       setUserPackages(saved, current.packages);
     }
   }

@@ -25,7 +25,7 @@ nodeTest("Darwin never signals a PID whose repeated local birth masks a replacem
     childProcess,
     "execFileSync",
     (_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
-      const birth = options.env.TZ === "UTC0" ? utc : local;
+      const birth = options.env["TZ"] === "UTC0" ? utc : local;
       if (birth === undefined) {
         throw new Error("ps failed");
       }
@@ -60,7 +60,7 @@ nodeTest(
     });
     await once(child, "spawn");
     const exited = once(child, "exit");
-    const previousPath = process.env.PATH;
+    const previousPath = process.env["PATH"];
     try {
       assert.ok(child.pid !== undefined);
       const expected = execFileSync(
@@ -76,7 +76,7 @@ nodeTest(
       assert.match(expected, new RegExp(` ${child.pid}$`));
       const earlier = expected.replace(/\d{4} (\d+)$/, "2000 $1");
       assert.notEqual(earlier, expected);
-      process.env.PATH = "/dev/null";
+      process.env["PATH"] = "/dev/null";
       assert.equal(readChildProcessIdentity(child.pid), expected);
       assert.equal(isChildProcessReplaced(child.pid, earlier, 0), true);
       assert.equal(
@@ -102,9 +102,9 @@ nodeTest(
       );
     } finally {
       if (previousPath === undefined) {
-        delete process.env.PATH;
+        delete process.env["PATH"];
       } else {
-        process.env.PATH = previousPath;
+        process.env["PATH"] = previousPath;
       }
       child.stdin.end();
       await exited;

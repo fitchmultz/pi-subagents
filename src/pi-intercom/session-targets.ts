@@ -56,9 +56,9 @@ async function canonicalPath(target: string): Promise<string> {
 
 function sanitizedGitEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  delete env.GIT_DIR;
-  delete env.GIT_COMMON_DIR;
-  delete env.GIT_WORK_TREE;
+  delete env["GIT_DIR"];
+  delete env["GIT_COMMON_DIR"];
+  delete env["GIT_WORK_TREE"];
   return env;
 }
 
@@ -371,11 +371,11 @@ export async function readNativeGitHeadSnapshot(
   cwd: string,
 ): Promise<NativeGitHeadSnapshot | null> {
   if (
-    process.env.GIT_DIR !== undefined ||
-    process.env.GIT_WORK_TREE !== undefined ||
-    process.env.GIT_COMMON_DIR !== undefined ||
-    process.env.GIT_CEILING_DIRECTORIES !== undefined ||
-    process.env.GIT_DISCOVERY_ACROSS_FILESYSTEM !== undefined
+    process.env["GIT_DIR"] !== undefined ||
+    process.env["GIT_WORK_TREE"] !== undefined ||
+    process.env["GIT_COMMON_DIR"] !== undefined ||
+    process.env["GIT_CEILING_DIRECTORIES"] !== undefined ||
+    process.env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] !== undefined
   ) {
     return null;
   }

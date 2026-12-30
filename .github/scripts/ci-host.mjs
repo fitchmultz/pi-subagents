@@ -52,10 +52,10 @@ const { prepareHost, selectDevelopmentHost } = await import(
  * @param {Record<string, unknown>} expected
  */
 function assertOfficialProvenance(host, expected) {
-  assert.ok(isRecord(expected.provenance));
+  assert.ok(isRecord(expected["provenance"]));
   for (const key of ["version", "integrity", "tarball", "installer"]) {
     assert.ok(
-      isDeepStrictEqual(host.provenance[key], expected.provenance[key]),
+      isDeepStrictEqual(host.provenance[key], expected["provenance"][key]),
       `Official host ${key} differs from the candidate`,
     );
   }
@@ -72,16 +72,16 @@ try {
   if (flavor === "fork") {
     /** @type {unknown} */
     const receipt = JSON.parse(readFileSync(join(forkTarget, "receipt.json"), "utf8"));
-    assert.ok(isRecord(receipt) && typeof receipt.ref === "string");
+    assert.ok(isRecord(receipt) && typeof receipt["ref"] === "string");
     const expectedRef =
-      process.env.PI_FORK_REF === undefined || process.env.PI_FORK_REF === ""
-        ? receipt.ref
-        : process.env.PI_FORK_REF;
-    assert.equal(host.provenance.ref, expectedRef);
+      process.env["PI_FORK_REF"] === undefined || process.env["PI_FORK_REF"] === ""
+        ? receipt["ref"]
+        : process.env["PI_FORK_REF"];
+    assert.equal(host.provenance["ref"], expectedRef);
   }
-  let tarball = process.env.PI_COMPAT_TARBALL;
-  if (process.env.PI_RELEASE_CANDIDATE !== undefined) {
-    const candidate = resolve(process.env.PI_RELEASE_CANDIDATE);
+  let tarball = process.env["PI_COMPAT_TARBALL"];
+  if (process.env["PI_RELEASE_CANDIDATE"] !== undefined) {
+    const candidate = resolve(process.env["PI_RELEASE_CANDIDATE"]);
     /** @type {unknown} */
     const release = JSON.parse(readFileSync(join(candidate, "release.json"), "utf8"));
     assert.ok(isRecord(release));
@@ -94,7 +94,7 @@ try {
     if (flavor === "fork") {
       assert.deepEqual(
         host.provenance,
-        expected.provenance,
+        expected["provenance"],
         "Fork host artifact differs from the candidate",
       );
     } else {
@@ -116,7 +116,7 @@ try {
     if (process.platform === "linux") {
       assert.equal(
         host.runtimeGraphSha256,
-        expected.runtimeGraphSha256,
+        expected["runtimeGraphSha256"],
         "Linux host graph differs from the candidate",
       );
     }
@@ -150,7 +150,7 @@ try {
   if (phase === "sanity") {
     run("npm", ["run", "smoke:package"], { cwd: development, env: testEnv, stdio: "inherit" });
   } else {
-    const editor = process.env.PI_EDITOR_RECEIPT_TEST_ROOT;
+    const editor = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
     assert.ok(editor !== undefined, "CI must supply the frozen native editor receipt source");
     run(
       "npm",

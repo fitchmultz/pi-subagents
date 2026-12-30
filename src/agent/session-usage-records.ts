@@ -139,11 +139,11 @@ function normalizeCost(raw: unknown): Usage["cost"] | undefined {
   if (!isRecord(raw)) {
     return undefined;
   }
-  const input = finiteNonNegative(raw.input);
-  const output = finiteNonNegative(raw.output);
-  const cacheRead = finiteNonNegative(raw.cacheRead);
-  const cacheWrite = finiteNonNegative(raw.cacheWrite);
-  const total = finiteNonNegative(raw.total);
+  const input = finiteNonNegative(raw["input"]);
+  const output = finiteNonNegative(raw["output"]);
+  const cacheRead = finiteNonNegative(raw["cacheRead"]);
+  const cacheWrite = finiteNonNegative(raw["cacheWrite"]);
+  const total = finiteNonNegative(raw["total"]);
   if (
     input === undefined ||
     output === undefined ||
@@ -159,7 +159,7 @@ function normalizeCost(raw: unknown): Usage["cost"] | undefined {
     cacheRead,
     cacheWrite,
     total,
-    ...(raw.totalFromProvider === true ? { totalFromProvider: true } : {}),
+    ...(raw["totalFromProvider"] === true ? { totalFromProvider: true } : {}),
   };
 }
 
@@ -209,12 +209,12 @@ export function normalizeUsage(raw: unknown): SessionUsageTotals | undefined {
   if (!isRecord(raw)) {
     return undefined;
   }
-  const input = finiteNonNegative(raw.input);
-  const output = finiteNonNegative(raw.output);
-  const cacheRead = finiteNonNegative(raw.cacheRead);
-  const cacheWrite = finiteNonNegative(raw.cacheWrite);
-  const totalTokens = finiteNonNegative(raw.totalTokens);
-  const cost = normalizeCost(raw.cost);
+  const input = finiteNonNegative(raw["input"]);
+  const output = finiteNonNegative(raw["output"]);
+  const cacheRead = finiteNonNegative(raw["cacheRead"]);
+  const cacheWrite = finiteNonNegative(raw["cacheWrite"]);
+  const totalTokens = finiteNonNegative(raw["totalTokens"]);
+  const cost = normalizeCost(raw["cost"]);
   if (
     input === undefined ||
     output === undefined ||
@@ -225,11 +225,11 @@ export function normalizeUsage(raw: unknown): SessionUsageTotals | undefined {
   ) {
     return undefined;
   }
-  const inputTokensByModality = normalizeInputTokensByModality(raw.inputTokensByModality);
-  const cacheWrite1h = finiteNonNegative(raw.cacheWrite1h);
-  const cacheWrite12h = finiteNonNegative(raw.cacheWrite12h);
-  const reasoning = finiteNonNegative(raw.reasoning);
-  const imageOutput = finiteNonNegative(raw.imageOutput);
+  const inputTokensByModality = normalizeInputTokensByModality(raw["inputTokensByModality"]);
+  const cacheWrite1h = finiteNonNegative(raw["cacheWrite1h"]);
+  const cacheWrite12h = finiteNonNegative(raw["cacheWrite12h"]);
+  const reasoning = finiteNonNegative(raw["reasoning"]);
+  const imageOutput = finiteNonNegative(raw["imageOutput"]);
   return {
     input,
     ...(inputTokensByModality === undefined ? {} : { inputTokensByModality }),
@@ -314,31 +314,35 @@ export function addRowToMap(map: Map<string, SessionUsageRow>, row: SessionUsage
 }
 
 function extractAttributedUsage(raw: UnknownRecord): SessionUsageRow | undefined {
-  const usage = normalizeUsage(raw.usage);
+  const usage = normalizeUsage(raw["usage"]);
   if (usage === undefined) {
     return undefined;
   }
-  const responseModel = nonEmptyString(raw.responseModel);
+  const responseModel = nonEmptyString(raw["responseModel"]);
   return {
-    provider: nonEmptyString(raw.provider),
-    model: responseModel.length > 0 ? responseModel : nonEmptyString(raw.model),
+    provider: nonEmptyString(raw["provider"]),
+    model: responseModel.length > 0 ? responseModel : nonEmptyString(raw["model"]),
     usage,
   };
 }
 
 export function extractBillingRow(value: UnknownRecord): SessionUsageRow | undefined {
-  if (value.checkpoint === true) {
+  if (value["checkpoint"] === true) {
     return undefined;
   }
-  if (value.type === "message") {
-    if (!isRecord(value.message)) {
+  if (value["type"] === "message") {
+    if (!isRecord(value["message"])) {
       return undefined;
     }
-    return value.message.role === "assistant" || value.message.role === "toolResult"
-      ? extractAttributedUsage(value.message)
+    return value["message"]["role"] === "assistant" || value["message"]["role"] === "toolResult"
+      ? extractAttributedUsage(value["message"])
       : undefined;
   }
-  if (value.type === "usage" || value.type === "compaction" || value.type === "branch_summary") {
+  if (
+    value["type"] === "usage" ||
+    value["type"] === "compaction" ||
+    value["type"] === "branch_summary"
+  ) {
     return extractAttributedUsage(value);
   }
   return undefined;
@@ -402,16 +406,16 @@ export function buildConversationUsageSnapshot(
   launch: Launch,
   prefix: UsagePrefixView | undefined,
 ): { readonly rootId: string; readonly snapshot: ConversationUsageSnapshot } | undefined {
-  if (prefix?.header.type !== "session" || prefix.header.id !== launch.sessionId) {
+  if (prefix?.header["type"] !== "session" || prefix.header["id"] !== launch.sessionId) {
     return undefined;
   }
-  const isFork = launch.context === "fork" || typeof prefix.header.parentSession === "string";
+  const isFork = launch.context === "fork" || typeof prefix.header["parentSession"] === "string";
   const cut = sliceForkPrefix(prefix.entries, launch.forkParentEntryId, isFork);
   if (cut === undefined) {
     return undefined;
   }
   const { rows, entryIds } = collectPrefixRows(prefix.entries, cut.startIndex);
-  const headerVersion = validHeaderVersion(prefix.header.version);
+  const headerVersion = validHeaderVersion(prefix.header["version"]);
   return {
     rootId: launch.rootId,
     snapshot: {
@@ -509,14 +513,14 @@ function parseLegacyContributions(
   }
   const items: { readonly id: string; readonly usage: SessionUsageTotals }[] = [];
   for (const item of raw) {
-    if (!isRecord(item) || typeof item.id !== "string" || item.id.trim().length === 0) {
+    if (!isRecord(item) || typeof item["id"] !== "string" || item["id"].trim().length === 0) {
       return undefined;
     }
-    const usage = normalizeUsage(item.usage);
+    const usage = normalizeUsage(item["usage"]);
     if (usage === undefined) {
       return undefined;
     }
-    items.push({ id: item.id, usage });
+    items.push({ id: item["id"], usage });
   }
   return items;
 }
@@ -561,8 +565,8 @@ function observeLegacyToolResult(
     return;
   }
   const rawContributions =
-    details.agentUsage ??
-    (isRecord(details.parentUsage) ? details.parentUsage.contributions : undefined);
+    details["agentUsage"] ??
+    (isRecord(details["parentUsage"]) ? details["parentUsage"]["contributions"] : undefined);
   const contributions = parseLegacyContributions(rawContributions);
   if (contributions === undefined) {
     return;

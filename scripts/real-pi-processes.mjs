@@ -196,8 +196,8 @@ export class SmokeProcesses {
 
   #readRunPids(/** @type {(error: unknown) => void} */ onError) {
     const { env } = this.#options;
-    const agentDir = env.PI_CODING_AGENT_DIR;
-    const runtimeDir = env.PI_INTERCOM_RUNTIME_DIR;
+    const agentDir = env["PI_CODING_AGENT_DIR"];
+    const runtimeDir = env["PI_INTERCOM_RUNTIME_DIR"];
     if (agentDir === undefined || runtimeDir === undefined) {
       throw new Error(
         "PI_CODING_AGENT_DIR and PI_INTERCOM_RUNTIME_DIR are required for ownership discovery",

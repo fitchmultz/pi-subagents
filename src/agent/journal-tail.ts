@@ -139,13 +139,13 @@ class TextPage {
       this.take(this.carry.index, this.carry.text);
     }
     const message = { ...recordAt(value, "message") };
-    if (typeof message.content === "string") {
-      message.content = this.text.get(-1) ?? "";
+    if (typeof message["content"] === "string") {
+      message["content"] = this.text.get(-1) ?? "";
     }
-    if (Array.isArray(message.content)) {
-      for (const [index, block] of (message.content as unknown[]).entries()) {
-        if (isRecord(block) && typeof block.type === "string" && textFields.has(block.type)) {
-          block[block.type] = this.text.get(index) ?? "";
+    if (Array.isArray(message["content"])) {
+      for (const [index, block] of (message["content"] as unknown[]).entries()) {
+        if (isRecord(block) && typeof block["type"] === "string" && textFields.has(block["type"])) {
+          block[block["type"]] = this.text.get(index) ?? "";
         }
       }
     }
@@ -189,11 +189,11 @@ export class ConversationJournal {
   }
   async call(id: string, result: string, signal?: AbortSignal): Promise<UnknownRecord | undefined> {
     const contains = (entry: NativeRecord) => {
-      const content = recordAt(entry.value, "message")?.content;
+      const content = recordAt(entry.value, "message")?.["content"];
       return (
         Array.isArray(content) &&
         content.some(
-          (part: unknown) => isRecord(part) && part.type === "toolCall" && part.id === id,
+          (part: unknown) => isRecord(part) && part["type"] === "toolCall" && part["id"] === id,
         )
       );
     };
@@ -214,11 +214,11 @@ export class ConversationJournal {
       return undefined;
     }
     const projected = await this.native.project(entry, toolCallProjection, undefined, signal);
-    const content = recordAt(projected, "message")?.content;
+    const content = recordAt(projected, "message")?.["content"];
     return Array.isArray(content)
       ? content.find(
           (part: unknown): part is UnknownRecord =>
-            isRecord(part) && part.type === "toolCall" && part.id === id,
+            isRecord(part) && part["type"] === "toolCall" && part["id"] === id,
         )
       : undefined;
   }

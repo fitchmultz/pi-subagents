@@ -581,10 +581,10 @@ function matchesPeer(runs: OwnedRuns, id: string, peer: string): boolean {
       (keys) => keys.length === 0 || (keys.length === 1 && PEER_LAUNCH_FIELDS.has(String(keys[0]))),
     );
     return (
-      fields.id === id &&
-      fields.owner === runs.owner &&
-      typeof fields.sessionId === "string" &&
-      nativePeerId(fields.sessionId) === peer
+      fields["id"] === id &&
+      fields["owner"] === runs.owner &&
+      typeof fields["sessionId"] === "string" &&
+      nativePeerId(fields["sessionId"]) === peer
     );
   } catch {
     return false;

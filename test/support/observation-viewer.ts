@@ -155,37 +155,41 @@ export class ObservationViewer {
     if (!isRecord(frame)) {
       throw new Error("Frame is not an object");
     }
-    if (frame.t === "snapshot") {
+    if (frame["t"] === "snapshot") {
       this.baseline(frame);
       return;
     }
     if (this.snapshot === undefined) {
       throw new Error("Frame before snapshot");
     }
-    if (frame.t === "activity") {
-      this.activity = frame.activity;
+    if (frame["t"] === "activity") {
+      this.activity = frame["activity"];
       return;
     }
-    if (frame.t !== "delta" || !Array.isArray(frame.settled) || !Array.isArray(frame.tools)) {
+    if (
+      frame["t"] !== "delta" ||
+      !Array.isArray(frame["settled"]) ||
+      !Array.isArray(frame["tools"])
+    ) {
       throw new Error(`Unknown frame ${JSON.stringify(frame).slice(0, 200)}`);
     }
-    for (const item of frame.settled) {
+    for (const item of frame["settled"]) {
       this.settle(settlement(item));
     }
-    for (const item of frame.tools) {
+    for (const item of frame["tools"]) {
       this.tool(item);
     }
-    if (frame.message !== undefined) {
-      this.liveMessage(frame.message);
+    if (frame["message"] !== undefined) {
+      this.liveMessage(frame["message"]);
     }
   }
   private baseline(frame: Record<string, unknown>): void {
     if (
-      frame.v !== 1 ||
-      frame.generation !== this.options.token ||
-      frame.rootId !== this.options.rootId ||
-      frame.sessionId !== this.options.sessionId ||
-      typeof frame.seq !== "number"
+      frame["v"] !== 1 ||
+      frame["generation"] !== this.options.token ||
+      frame["rootId"] !== this.options.rootId ||
+      frame["sessionId"] !== this.options.sessionId ||
+      typeof frame["seq"] !== "number"
     ) {
       throw new Error(`Unexpected snapshot ${JSON.stringify(frame)}`);
     }
@@ -196,9 +200,9 @@ export class ObservationViewer {
       this.tools.clear();
       this.settled.length = 0;
     }
-    this.seq = frame.seq;
+    this.seq = frame["seq"];
     this.snapshot = frame;
-    this.activity = frame.activity;
+    this.activity = frame["activity"];
   }
   private settle(item: Settled): void {
     const { seq, entry, key, tool } = item;
@@ -224,45 +228,45 @@ export class ObservationViewer {
     }
   }
   private tool(item: unknown): void {
-    if (!isRecord(item) || typeof item.id !== "string") {
+    if (!isRecord(item) || typeof item["id"] !== "string") {
       throw new Error("Malformed tool");
     }
-    let tool = this.tools.get(item.id);
+    let tool = this.tools.get(item["id"]);
     if (tool === undefined) {
-      if (typeof item.name !== "string" || !("args" in item)) {
-        throw new Error(`Tool ${item.id} update before its start`);
+      if (typeof item["name"] !== "string" || !("args" in item)) {
+        throw new Error(`Tool ${item["id"]} update before its start`);
       }
-      tool = { id: item.id, name: item.name, args: item.args, rev: 0, partials: 0 };
-      this.tools.set(item.id, tool);
+      tool = { id: item["id"], name: item["name"], args: item["args"], rev: 0, partials: 0 };
+      this.tools.set(item["id"], tool);
     }
-    if (isRecord(item.partial)) {
-      if (typeof item.partial.rev !== "number" || item.partial.rev <= tool.rev) {
-        throw new Error(`Tool ${item.id} progress did not advance`);
+    if (isRecord(item["partial"])) {
+      if (typeof item["partial"]["rev"] !== "number" || item["partial"]["rev"] <= tool.rev) {
+        throw new Error(`Tool ${item["id"]} progress did not advance`);
       }
-      tool.rev = item.partial.rev;
-      tool.partial = item.partial.value;
+      tool.rev = item["partial"]["rev"];
+      tool.partial = item["partial"]["value"];
       tool.partials++;
     }
-    if (isRecord(item.end)) {
-      tool.end = { isError: item.end.isError === true, result: item.end.result };
+    if (isRecord(item["end"])) {
+      tool.end = { isError: item["end"]["isError"] === true, result: item["end"]["result"] };
     }
   }
   private liveMessage(value: unknown): void {
-    if (!isRecord(value) || typeof value.key !== "number" || !Array.isArray(value.blocks)) {
+    if (!isRecord(value) || typeof value["key"] !== "number" || !Array.isArray(value["blocks"])) {
       throw new Error("Malformed message");
     }
-    if (value.reset === true) {
-      this.message = { key: value.key, ended: false, blocks: [] };
+    if (value["reset"] === true) {
+      this.message = { key: value["key"], ended: false, blocks: [] };
     }
     const message = this.message;
-    if (message?.key !== value.key) {
-      throw new Error(`Message ${String(value.key)} changed without reset`);
+    if (message?.key !== value["key"]) {
+      throw new Error(`Message ${String(value["key"])} changed without reset`);
     }
-    message.ended = value.ended === true;
-    if (typeof value.count === "number") {
-      message.blocks.length = Math.min(message.blocks.length, value.count);
+    message.ended = value["ended"] === true;
+    if (typeof value["count"] === "number") {
+      message.blocks.length = Math.min(message.blocks.length, value["count"]);
     }
-    for (const item of value.blocks) {
+    for (const item of value["blocks"]) {
       const [index, block] = parseBlock(item);
       message.blocks[index] = this.applyBlock(message.blocks.at(index), block);
     }

@@ -41,8 +41,8 @@ function messageId(/** @type {string | undefined} */ id) {
   return id;
 }
 function requireSendOptions(/** @type {Record<string, string | boolean | undefined>} */ options) {
-  const to = options.to;
-  const message = options.message;
+  const to = options["to"];
+  const message = options["message"];
   if (
     typeof to !== "string" ||
     typeof message !== "string" ||
@@ -64,7 +64,7 @@ function requestBody(
     return {
       to,
       message,
-      messageId: messageId(typeof options.id === "string" ? options.id : undefined),
+      messageId: messageId(typeof options["id"] === "string" ? options["id"] : undefined),
     };
   }
   if (action === "ack") {
@@ -101,8 +101,8 @@ function privateKey(/** @type {string} */ path) {
 }
 
 function inboxQuery(/** @type {Record<string, string | boolean | undefined>} */ options) {
-  const after = typeof options.after === "string" ? options.after : "0";
-  const limit = typeof options.limit === "string" ? options.limit : "256";
+  const after = typeof options["after"] === "string" ? options["after"] : "0";
+  const limit = typeof options["limit"] === "string" ? options["limit"] : "256";
   const waitMs = typeof options["wait-ms"] === "string" ? options["wait-ms"] : "0";
   if (
     !/^(0|[1-9]\d{0,15})$/.test(after) ||
@@ -169,7 +169,7 @@ try {
   }
   body = requestBody(action, options, parsed.positionals.slice(1));
   query = action === "inbox" ? inboxQuery(options) : "";
-  const bridgeUrl = process.env.INTERCOM_BRIDGE_URL;
+  const bridgeUrl = process.env["INTERCOM_BRIDGE_URL"];
   origin = new URL(
     bridgeUrl !== undefined && bridgeUrl !== "" ? bridgeUrl : "https://127.0.0.1:9443",
   );

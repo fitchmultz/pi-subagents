@@ -19,21 +19,21 @@ function wakePolicy(value: unknown): WakePolicy | undefined {
     return;
   }
   const input = object(value, ["envFile"]);
-  const envFile = label(input.envFile, "wake credential file", 4096);
+  const envFile = label(input["envFile"], "wake credential file", 4096);
   if (!isAbsolute(envFile)) {
     throw new Error("Wake credential file must be absolute.");
   }
   const env = parseEnv(
     new TextDecoder("utf-8", { fatal: true }).decode(readBridgeFile(envFile, true, 16384)),
   );
-  const url = new URL(label(env.GROK_WAKE_WEBHOOK_URL, "wake webhook URL", 8192));
+  const url = new URL(label(env["GROK_WAKE_WEBHOOK_URL"], "wake webhook URL", 8192));
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
     throw new Error("Wake webhook requires HTTPS without URL credentials or a fragment.");
   }
   return {
     envFile,
     url: url.href,
-    key: label(env.GROK_WAKE_WEBHOOK_KEY, "wake webhook key", 4096),
+    key: label(env["GROK_WAKE_WEBHOOK_KEY"], "wake webhook key", 4096),
   };
 }
 
@@ -61,9 +61,9 @@ function identities(value: unknown): Map<string, Identity> {
   const names = new Set<string>();
   for (const raw of value) {
     const entry = object(raw, ["fingerprint256", "name", "cwd", "wake", "launch"]);
-    const fingerprint256 = fingerprint(entry.fingerprint256);
-    const name = label(entry.name, "name", 128).trim();
-    const cwd = label(entry.cwd, "cwd", 4096);
+    const fingerprint256 = fingerprint(entry["fingerprint256"]);
+    const name = label(entry["name"], "name", 128).trim();
+    const cwd = label(entry["cwd"], "cwd", 4096);
     if (!isAbsolute(cwd)) {
       throw new Error("Client cwd must be absolute.");
     }
@@ -75,7 +75,7 @@ function identities(value: unknown): Map<string, Identity> {
       fingerprint256,
       name,
       cwd,
-      wake: wakePolicy(entry.wake),
+      wake: wakePolicy(entry["wake"]),
     });
     names.add(name.toLowerCase());
   }
@@ -91,24 +91,24 @@ function configInput(path: string): Record<string, unknown> {
 
 export function loadConfig(path: string): Config {
   const input = configInput(path);
-  const port = input.port === undefined ? 9443 : input.port;
+  const port = input["port"] === undefined ? 9443 : input["port"];
   if (typeof port !== "number" || !Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error("Invalid HTTPS port.");
   }
-  const ca = label(input.ca, "ca path", 4096);
-  const cert = label(input.cert, "cert path", 4096);
-  const key = label(input.key, "key path", 4096);
+  const ca = label(input["ca"], "ca path", 4096);
+  const cert = label(input["cert"], "cert path", 4096);
+  const key = label(input["key"], "key path", 4096);
   if (![ca, cert, key].every(isAbsolute)) {
     throw new Error("TLS paths must be absolute.");
   }
-  const clients = identities(input.clients);
+  const clients = identities(input["clients"]);
   const tls = {
     ca: readBridgeFile(ca, false, 1024 * 1024),
     cert: readBridgeFile(cert, false, 1024 * 1024),
     key: readBridgeFile(key, true, 1024 * 1024),
   };
   createSecureContext({ ...tls, minVersion: "TLSv1.2" });
-  const stateDir = stateDirectory(input.stateDir);
+  const stateDir = stateDirectory(input["stateDir"]);
   if (stateDir === undefined && [...clients.values()].some((identity) => identity.wake)) {
     throw new Error("Wake delivery requires a durable stateDir.");
   }

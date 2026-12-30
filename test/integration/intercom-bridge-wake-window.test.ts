@@ -26,8 +26,8 @@ nodeTest(
         resolve("test/fixtures/intercom-wake-window.ts"),
         "window",
         root,
-        text(config.cert),
-        text(config.key),
+        text(config["cert"]),
+        text(config["key"]),
       ],
       { env: { ...process.env, NODE_EXTRA_CA_CERTS: join(keys, "ca.crt") } },
     );

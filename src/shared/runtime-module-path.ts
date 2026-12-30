@@ -106,7 +106,7 @@ function selectedRuntime(parent: string): string | undefined {
       const manifest: unknown = JSON.parse(
         fs.readFileSync(path.join(target, "package.json"), "utf8"),
       );
-      if (isRecord(manifest) && manifest.name === "@fitchmultz/pi-subagents") {
+      if (isRecord(manifest) && manifest["name"] === "@fitchmultz/pi-subagents") {
         matches.push(live);
       }
     } catch {

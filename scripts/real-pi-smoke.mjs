@@ -12,7 +12,7 @@ import { isolatedSmokeEnv } from "./smoke-env.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
-const smokeTestRoot = process.env.PI_REAL_SMOKE_TEST_ROOT;
+const smokeTestRoot = process.env["PI_REAL_SMOKE_TEST_ROOT"];
 const DEFAULT_TEMP_PARENT =
   process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
 const TEMP_PARENT =
@@ -143,7 +143,7 @@ function commandResponse(output) {
   for (const line of output.split(/\r?\n/)) {
     try {
       /** @type {unknown} */ const parsed = JSON.parse(line);
-      if (isRecord(parsed) && parsed.type === "response" && parsed.id === "commands") {
+      if (isRecord(parsed) && parsed["type"] === "response" && parsed["id"] === "commands") {
         response = parsed;
       }
     } catch {
@@ -158,12 +158,14 @@ function registeredCommands(
   /** @type {string} */ output,
 ) {
   assert.ok(
-    response?.success === true && isRecord(response.data) && isUnknownArray(response.data.commands),
+    response?.["success"] === true &&
+      isRecord(response["data"]) &&
+      isUnknownArray(response["data"]["commands"]),
     `invalid get_commands response:\n${output}`,
   );
-  return response.data.commands.map((command) => {
+  return response["data"]["commands"].map((command) => {
     assert.ok(isRecord(command));
-    return command.name;
+    return command["name"];
   });
 }
 
@@ -229,7 +231,7 @@ async function main() {
     home: join(root, "home"),
     agentDir,
     runtimeDir: join(root, "ic"),
-    path: process.env.PATH ?? "",
+    path: process.env["PATH"] ?? "",
   });
   const cancellation = new AbortController();
   const cancel = (/** @type {NodeJS.Signals} */ signal) => {

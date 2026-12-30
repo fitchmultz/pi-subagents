@@ -89,7 +89,7 @@ function runtimeEnvironment(sdk: string): NodeJS.ProcessEnv {
       delete env[key];
     }
   }
-  env.PI_PACKAGE_DIR = sdk;
+  env["PI_PACKAGE_DIR"] = sdk;
   return env;
 }
 
@@ -394,10 +394,10 @@ export class RunnerStandby {
 
   private matches(slot: Standby, env: NodeJS.ProcessEnv): boolean {
     try {
-      if (env.PI_PACKAGE_DIR === undefined) {
+      if (env["PI_PACKAGE_DIR"] === undefined) {
         return false;
       }
-      const sdk = fs.realpathSync(env.PI_PACKAGE_DIR);
+      const sdk = fs.realpathSync(env["PI_PACKAGE_DIR"]);
       return (
         runtimeIdentity(sdk) === slot.runtime &&
         isDeepStrictEqual({ ...env, PI_PACKAGE_DIR: sdk }, slot.env)

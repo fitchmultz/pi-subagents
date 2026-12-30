@@ -19,7 +19,7 @@ import {
 import { isRecord, safeLabel } from "./validation.ts";
 
 export function isExplicitCompactionDetails(details: unknown): boolean {
-  return isRecord(details) && details.posthorse === 1 && details.reason === "explicit";
+  return isRecord(details) && details["posthorse"] === 1 && details["reason"] === "explicit";
 }
 
 /** Branch entries still retained in native context after the latest compaction. */
@@ -53,7 +53,7 @@ function appendedExplicitResetIds(
 export function isContextRequest(value: unknown): value is Readonly<Record<string, unknown>> & {
   readonly respond: (response: unknown) => void;
 } {
-  return isRecord(value) && typeof value.respond === "function";
+  return isRecord(value) && typeof value["respond"] === "function";
 }
 
 type ContextSnapshot = Readonly<Record<keyof ContextTarget, string | null>> &
@@ -178,20 +178,20 @@ export class IntercomLifecycle {
     if (!isContextRequest(request)) {
       return;
     }
-    if (request.version !== 1) {
+    if (request["version"] !== 1) {
       request.respond({ error: "unsupported_version" });
       return;
     }
     if (sync) {
       if (
-        !isContextTarget(request.target) ||
-        !this.matches(request.target) ||
-        !(request.revision === null || safeLabel(request.revision))
+        !isContextTarget(request["target"]) ||
+        !this.matches(request["target"]) ||
+        !(request["revision"] === null || safeLabel(request["revision"]))
       ) {
         request.respond({ error: "context_changed" });
         return;
       }
-      this.applicationGuard = request.revision === null ? undefined : request.revision;
+      this.applicationGuard = request["revision"] === null ? undefined : request["revision"];
       sync();
       this.publishContext();
     }
@@ -278,7 +278,7 @@ export class IntercomLifecycle {
       latest?.type === "message" ? getSanitizedAssistantError(latest.message) : undefined;
   }
   recordTurnOutcome(message: unknown): boolean {
-    if (!isRecord(message) || message.role !== "assistant") {
+    if (!isRecord(message) || message["role"] !== "assistant") {
       return false;
     }
     const next = getSanitizedAssistantError(message);

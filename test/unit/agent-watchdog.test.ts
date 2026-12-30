@@ -303,7 +303,7 @@ nodeTest(
     await scan();
     await session.waitForIdle();
     assert.deepEqual(types(), ["agent-completion"]);
-    assert.equal(record(send.mock.calls[0]?.arguments[0].details).status, "interrupted");
+    assert.equal(record(send.mock.calls[0]?.arguments[0].details)["status"], "interrupted");
   },
 );
 
@@ -363,9 +363,9 @@ nodeTest(
     assert.deepEqual(types(), ["agent-watchdog"]);
     const notice = send.mock.calls[0]?.arguments[0];
     const details = record(notice?.details);
-    assert.equal(details.activeCount, 1);
+    assert.equal(details["activeCount"], 1);
     assert.deepEqual(
-      records(details.runs).map((run) => run.id),
+      records(details["runs"]).map((run) => run["id"]),
       ["live"],
     );
     assert.doesNotMatch(text(notice?.content), /dead/u);
@@ -385,8 +385,8 @@ nodeTest("an admitted actor exit without a result delivers only the interruption
   await session.waitForIdle();
   t.mock.timers.tick(540_000);
   assert.deepEqual(types(), ["agent-completion"]);
-  assert.equal(record(send.mock.calls[0]?.arguments[0].details).status, "interrupted");
-  assert.equal(record(send.mock.calls[0]?.arguments[0].details).reportVersion, 1);
+  assert.equal(record(send.mock.calls[0]?.arguments[0].details)["status"], "interrupted");
+  assert.equal(record(send.mock.calls[0]?.arguments[0].details)["reportVersion"], 1);
   assert.match(text(send.mock.calls[0]?.arguments[0].content), /test running/u);
 });
 
@@ -412,7 +412,7 @@ nodeTest(
       });
     }
     const inspection = renderInspection(base, savedLaunch(base, "wait", owner));
-    assert.equal(record(record(inspection.details).activity).phase, "writing");
+    assert.equal(record(record(inspection.details)["activity"])["phase"], "writing");
     assert.doesNotMatch(textAt(inspection.content), /Activity:/u);
     t.mock.timers.tick(179_999);
     assert.deepEqual(types(), []);
@@ -432,10 +432,10 @@ nodeTest(
       ),
     );
     const details = record(notice.details);
-    assert.equal(details.activeCount, 3);
-    assert.equal(details.overdueCount, 3);
+    assert.equal(details["activeCount"], 3);
+    assert.equal(details["overdueCount"], 3);
     assert.deepEqual(
-      new Set(records(details.runs).map((run) => run.id)),
+      new Set(records(details["runs"]).map((run) => run["id"])),
       new Set(["code", "new", "wait"]),
     );
     await session.waitForIdle();
@@ -479,7 +479,7 @@ nodeTest(
     assert.ok(tool);
     await tool.execute("read", { action: "inspect", id: "short" });
     const page = await tool.execute("reports", { action: "unhandled" });
-    assert.deepEqual(record(page.details).runs, [
+    assert.deepEqual(record(page.details)["runs"], [
       { id: "short", name: "test short", status: "completed" },
     ]);
     await tool.execute("reviewed", { action: "handled", id: "short" });
@@ -577,7 +577,7 @@ nodeTest(
     await session.waitForIdle();
     const first = record(send.mock.calls[0]?.arguments[0].details);
     assert.deepEqual(
-      records(first.runs).map((run) => run.id),
+      records(first["runs"]).map((run) => run["id"]),
       ["healthy"],
     );
     fs.rmSync(damaged);
@@ -585,8 +585,8 @@ nodeTest(
     t.mock.timers.tick(1);
     await session.waitForIdle();
     const second = record(send.mock.calls[1]?.arguments[0].details);
-    assert.equal(second.activeCount, 2);
-    assert.equal(second.overdueCount, 1);
+    assert.equal(second["activeCount"], 2);
+    assert.equal(second["overdueCount"], 1);
   },
 );
 
@@ -650,8 +650,8 @@ nodeTest(
     await session.prompt("Inspect.");
     assert.deepEqual(types(), ["agent-watchdog"]);
     const details = record(send.mock.calls[0]?.arguments[0].details);
-    assert.equal(details.overdueCount, 1);
-    assert.equal(details.activeCount, 3);
+    assert.equal(details["overdueCount"], 1);
+    assert.equal(details["activeCount"], 3);
   },
 );
 
@@ -715,15 +715,15 @@ nodeTest("only a main arms a single unref'd deadline; shutdown clears it", async
   assert.equal(armed.result.hasRef(), false);
   await close();
   assert.ok(clear.mock.calls.some((call) => call.arguments[0] === armed.result));
-  process.env.PI_INTERCOM_ROOT_SESSION_ID = "main";
-  process.env.PI_INTERCOM_PARENT_SESSION_ID = "main";
+  process.env["PI_INTERCOM_ROOT_SESSION_ID"] = "main";
+  process.env["PI_INTERCOM_PARENT_SESSION_ID"] = "main";
   try {
     const child = await main(t, ["child"]);
     await child.scan();
     assert.equal(deadlines().length, 1);
   } finally {
-    delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
-    delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+    delete process.env["PI_INTERCOM_ROOT_SESSION_ID"];
+    delete process.env["PI_INTERCOM_PARENT_SESSION_ID"];
   }
 });
 
@@ -763,11 +763,11 @@ nodeTest(
     );
     assert.ok(watchdogCall !== undefined);
     const details = record(watchdogCall.arguments[0].details);
-    assert.equal(details.activeCount, 2);
-    assert.equal(details.overdueCount, 1);
+    assert.equal(details["activeCount"], 2);
+    assert.equal(details["overdueCount"], 1);
     assert.deepEqual(
-      records(details.runs)
-        .map((run) => text(run.id))
+      records(details["runs"])
+        .map((run) => text(run["id"]))
         .toSorted((a, b) => a.localeCompare(b)),
       ["sibling", "unreadable"],
     );

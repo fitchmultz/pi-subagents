@@ -58,7 +58,7 @@ nodeTest(
       const reopened = new ConversationJournal(file, "child-session");
       const current = reopened.entries()[0];
       assert.ok(current !== undefined);
-      assert.equal((await reopened.page(current)).message.content, "legacy user text");
+      assert.equal((await reopened.page(current)).message["content"], "legacy user text");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -74,7 +74,7 @@ nodeTest("live v3 timestamps can advance before appended bytes become visible", 
     assert.ok(first);
     const next = new Date(fs.statSync(file).mtimeMs + 2000);
     fs.utimesSync(file, next, next);
-    assert.equal((await journal.page(first)).message.content, "first");
+    assert.equal((await journal.page(first)).message["content"], "first");
     assert.equal(journal.native.refresh(), false);
     fs.appendFileSync(file, entry("b", "a", { role: "user", content: "second" }));
     assert.equal(journal.native.refresh(), true);
@@ -113,7 +113,7 @@ nodeTest(
       );
       const [firstEntry] = journal.entries();
       assert.ok(firstEntry !== undefined, "expected the first journal entry");
-      assert.deepEqual((await journal.page(firstEntry)).message.content, [
+      assert.deepEqual((await journal.page(firstEntry)).message["content"], [
         { type: "text", text: "first\nsecond 雪😀" },
       ]);
       fs.appendFileSync(file, "\n");
@@ -176,8 +176,8 @@ nodeTest(
       const parts: string[] = [];
       for (let index = 0; index < first.pages; index++) {
         const page = await journal.page(record, index);
-        assert.equal(page.message.isError, true);
-        const content = page.message.content;
+        assert.equal(page.message["isError"], true);
+        const content = page.message["content"];
         assert.ok(Array.isArray(content));
         const block: unknown = content[0];
         assert.ok(
@@ -212,7 +212,7 @@ nodeTest(
       );
       assert.ok(chunks > 0, "cancellation occurs after an actual published-body chunk was read");
       assert.equal(
-        (await journal.page(record)).message.toolCallId,
+        (await journal.page(record)).message["toolCallId"],
         "call",
         "a cancelled body does not poison the next selected read",
       );
@@ -240,7 +240,7 @@ nodeTest("hidden thinking does not consume visible message pages", async () => {
     assert.ok(record !== undefined, "expected the first journal entry");
     const hidden = await journal.page(record, 0, { hideThinking: true });
     assert.equal(hidden.pages, 1);
-    assert.deepEqual(hidden.message.content, [
+    assert.deepEqual(hidden.message["content"], [
       { type: "thinking", thinking: "" },
       { type: "text", text: "VISIBLE_REPLY" },
     ]);
@@ -318,7 +318,7 @@ nodeTest(
       const [callEntry, resultEntry] = journal.entries();
       assert.ok(callEntry !== undefined && resultEntry !== undefined);
       const page = await journal.page(callEntry);
-      const content = page.message.content;
+      const content = page.message["content"];
       assert.ok(Array.isArray(content));
       assert.deepEqual(content[0], {
         type: "toolCall",
@@ -326,12 +326,12 @@ nodeTest(
         name: "edit",
         arguments: { path: "src/example.ts", edits },
       });
-      assert.deepEqual((await journal.call("edit-call", resultEntry.value.id))?.arguments, {
+      assert.deepEqual((await journal.call("edit-call", resultEntry.value.id))?.["arguments"], {
         path: "src/example.ts",
         edits,
       });
       const resultPage = await journal.page(resultEntry);
-      assert.equal(resultPage.message.errorMessage, `full failure ${"y".repeat(5000)}`);
+      assert.equal(resultPage.message["errorMessage"], `full failure ${"y".repeat(5000)}`);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -385,7 +385,7 @@ nodeTest(
       journal.entries();
       assert.equal(await journal.call("tool-1", "missing-id"), undefined);
       assert.equal(await journal.call("tool-1", "call-1"), undefined);
-      assert.deepEqual((await journal.call("tool-1", "res-1"))?.arguments, { path: "a" });
+      assert.deepEqual((await journal.call("tool-1", "res-1"))?.["arguments"], { path: "a" });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -417,16 +417,16 @@ nodeTest(
       for (let pageIndex = 0; pageIndex < expectedPages; pageIndex += 1) {
         const page = await journal.page(record, pageIndex);
         assert.equal(page.pages, expectedPages);
-        const content = page.message.content;
+        const content = page.message["content"];
         assert.ok(Array.isArray(content));
         const block: unknown = content[0];
         assert.ok(isRecord(block));
-        assert.equal(typeof block.text, "string");
+        assert.equal(typeof block["text"], "string");
         assert.equal(
-          block.text,
+          block["text"],
           expectedPoints.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize).join(""),
         );
-        collected.push(block.text);
+        collected.push(block["text"]);
       }
       assert.equal(arrayFrom.mock.callCount(), 0, "TextPage.take must not allocate via Array.from");
       assert.equal(collected.join(""), body);

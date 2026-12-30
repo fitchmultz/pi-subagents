@@ -1,4 +1,3 @@
-import { humanLabel } from "./peer-contract.ts";
 import { syncReplayedContinue } from "./host-sync.ts";
 import {
   active,
@@ -22,12 +21,7 @@ import {
   changesSettings,
   delegate,
   delegatePanel,
-  externalLastReply,
-  formatInspect,
   intercomPanel,
-  inspectSnapshot,
-  isJsonRecord,
-  listRuns,
   parseRunId,
   remember,
   replay,
@@ -45,23 +39,23 @@ import {
   type Resume,
   type RouteRequest,
   type SyncedResult,
-  type ToolOutcome,
 } from "./tool-core.ts";
+import { externalIntercom, externalTransport } from "./tool-external.ts";
+import { formatInspect, inspectSnapshot, listRuns, type InspectSnapshot } from "./tool-inspect.ts";
 import type {
   ConversationHandle,
   Cursor,
   DurableContext,
-  ExternalTransport,
-  Json,
   LiveRun,
   SchemaPrimitives,
   SignalResult,
-  SubagentsDurableOptions,
   Tool,
   ToolExecutionApi,
   ToolExecutionResult,
   Tx,
 } from "./types.ts";
+
+type ToolOutcome = ToolExecutionResult | ClosedSignal | InspectSnapshot | SyncedResult;
 
 function delivered(result: SignalResult) {
   switch (result) {
@@ -553,183 +547,6 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
   } while (cursor !== undefined);
   throw new Error("No assistant reply yet");
 }
-function transport({ hostAdapters, externalTransport }: SubagentsDurableOptions) {
-  return hostAdapters?.()?.externalTransport ?? externalTransport;
-}
-const FAILED_GUIDANCE = "Delivery failed. Check the refusal reason and recipient before retrying.";
-const UNCERTAIN_GUIDANCE =
-  "Delivery uncertain: the message may have been sent. Do not retry automatically; check the recipient or delivery status first.";
-function statusInput({ device, scope }: Intercom) {
-  return {
-    ...(device === undefined ? {} : { device }),
-    ...(scope === undefined ? {} : { scope }),
-  };
-}
-function listInput(args: Intercom) {
-  const { to, children } = args;
-  return {
-    ...statusInput(args),
-    ...(to === undefined ? {} : { resolveTarget: String(to) }),
-    ...(children === undefined ? {} : { children }),
-  };
-}
-function lastInput({ device, to, entryId, offset, limit }: Intercom) {
-  if (typeof to !== "string" || to.trim() === "") {
-    throw new Error("External last requires a recipient");
-  }
-  if (typeof entryId === "number") {
-    throw new Error("External last requires a string entryId");
-  }
-  return {
-    to,
-    ...(device === undefined ? {} : { device }),
-    ...(entryId === undefined ? {} : { entryId }),
-    ...(offset === undefined ? {} : { offset }),
-    ...(limit === undefined ? {} : { limit }),
-  };
-}
-async function external(
-  engine: Engine,
-  args: Intercom,
-  api: ToolExecutionApi,
-  context: DurableContext,
-) {
-  const { action } = args;
-  if (action === "send") {
-    return externalSend(engine, args, api, context);
-  }
-  const adapter = transport(engine.options);
-  const source = { conversationId: api.conversationId };
-  let result: Json | undefined;
-  let claimValue: string | undefined;
-  switch (action) {
-    case "list":
-      result = await adapter?.list?.({ ...listInput(args), ...source }, context);
-      break;
-    case "last":
-      result = await adapter?.last?.({ ...lastInput(args), ...source }, context);
-      break;
-    case "status":
-      result = await adapter?.status?.(context, { ...statusInput(args), ...source });
-      break;
-    case "claim":
-      claimValue = validatedClaim(args);
-      result = await adapter?.claim?.({ workingOn: claimValue, ...source }, context);
-      break;
-  }
-  if (result === undefined) {
-    throw new Error(`External ${action} requires a transport supporting ${action}`);
-  }
-  return externalReply(args, result, claimValue);
-}
-function externalReply(args: Intercom, result: Json, claimValue?: string) {
-  const { action } = args;
-  if (action === "last") {
-    return externalLastReply(result);
-  }
-  if (isJsonRecord(result) && result.ok === false) {
-    return { ...reply(result, { action, status: "failed" }), isError: true };
-  }
-  if (action === "claim") {
-    const claim = claimValue ?? validatedClaim(args);
-    return reply(result, {
-      action,
-      status: claim === "" ? "cleared" : "updated",
-    });
-  }
-  return reply(result, { action });
-}
-function sendOptions({ device, exact, attachments }: Intercom, adapter: ExternalTransport) {
-  if (adapter.sendMessage === undefined) {
-    if (device !== undefined || exact === true || attachments !== undefined) {
-      throw new Error("External device, exact, and attachment sends require sendMessage support");
-    }
-    return {};
-  }
-  return {
-    ...(device === undefined ? {} : { device }),
-    ...(exact === undefined ? {} : { exact }),
-    ...(attachments === undefined ? {} : { attachments }),
-  };
-}
-async function externalSend(
-  engine: Engine,
-  args: Intercom,
-  api: ToolExecutionApi,
-  context: DurableContext,
-) {
-  if (typeof args.to !== "string" || args.to.trim() === "") {
-    throw new Error("External send requires a recipient name (to)");
-  }
-  if (!safeLabel(args.to)) {
-    throw new Error(
-      "External send recipient (to) must be single-line text without control characters",
-    );
-  }
-  if (args.message === undefined || normalizeLine(args.message) === undefined) {
-    throw new Error("External send requires a non-empty message");
-  }
-  const problem = sendContentProblem(args.message, args.attachments);
-  if (problem !== undefined) {
-    throw new Error(problem);
-  }
-  const receipt = await api.memo("external.receipt", context);
-  const targetLabel = humanLabel(args.to);
-  const details = {
-    action: "send",
-    ...(targetLabel === undefined ? {} : { targetLabel }),
-  };
-  const uncertain = (): ToolExecutionResult => ({
-    ...reply(
-      { status: "uncertain", operationId: api.taskId, guidance: UNCERTAIN_GUIDANCE },
-      { ...details, status: "uncertain", guidance: UNCERTAIN_GUIDANCE },
-    ),
-    isError: true,
-  });
-  function received(value: Json) {
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-      if (value.accepted === false || value.ok === false) {
-        const failed: Json = { ...value, guidance: FAILED_GUIDANCE };
-        return {
-          ...reply(failed, { ...details, status: "failed", guidance: FAILED_GUIDANCE }),
-          isError: true,
-        };
-      }
-      if (value.accepted === true && value.delivered === false && value.queued === true) {
-        return reply(value, { ...details, status: "queued" });
-      }
-    }
-    return reply(value, { ...details, status: "sent" });
-  }
-  if (receipt !== undefined) {
-    return received(receipt);
-  }
-  if ((await api.memo("external.intent", context)) !== undefined) {
-    return uncertain();
-  }
-  const adapter = transport(engine.options);
-  if (adapter === undefined) {
-    throw new Error("External transport is not available for this conversation");
-  }
-  const intent = {
-    operationId: api.taskId,
-    conversationId: api.conversationId,
-    to: args.to,
-    message: args.message,
-    ...sendOptions(args, adapter),
-  };
-  await api.memo("external.intent", intent, context);
-  let result: Json;
-  try {
-    result =
-      adapter.sendMessage === undefined
-        ? await adapter.send(intent, context)
-        : await adapter.sendMessage(intent, context);
-  } catch {
-    return uncertain();
-  }
-  return received(await api.memo("external.receipt", result, context));
-}
 function validateActionArgs(args: Intercom) {
   const { action } = args;
   if (action === "claim" && (args.to !== undefined || args.attachments !== undefined)) {
@@ -777,7 +594,7 @@ function localStatus(
   conversationId: number,
   parentId: number,
 ): ToolExecutionResult {
-  const connected = transport(engine.options) !== undefined;
+  const connected = externalTransport(engine.options) !== undefined;
   return reply(
     {
       conversationId,
@@ -810,7 +627,7 @@ async function intercom(
 ) {
   validateRouting(args);
   if (args.external === true) {
-    return external(engine, args, api, context);
+    return externalIntercom(engine, args, api, context);
   }
   const member = (await api.snapshot(engine.docs.member, api.conversationId, context))?.child;
   const parentId = member?.parentId ?? api.conversationId;

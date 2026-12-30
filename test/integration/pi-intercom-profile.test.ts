@@ -47,11 +47,11 @@ nodeTest(
   "cold-started broker preserves the session's bound profile across upgrades",
   { skip: process.platform === "win32" },
   async (t) => {
-    const previousPath = process.env.PATH;
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    const previousRuntime = text(process.env.PI_INTERCOM_RUNTIME_DIR);
+    const previousPath = process.env["PATH"];
+    const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    const previousRuntime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
     const runtime = mkdtempSync(path.join(path.dirname(previousRuntime), "i"));
-    const root = mkdtempSync(path.join(text(process.env.HOME), "profile-"));
+    const root = mkdtempSync(path.join(text(process.env["HOME"]), "profile-"));
     const ambientProfile = writeProfile(root, "ambient", {
       device: "home",
       otherDevices: ["near"],
@@ -125,21 +125,21 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
         )}`,
       ],
     });
-    process.env.PI_CODING_AGENT_DIR = ambientProfile;
-    process.env.PI_INTERCOM_RUNTIME_DIR = runtime;
-    process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ""}`;
+    process.env["PI_CODING_AGENT_DIR"] = ambientProfile;
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = runtime;
+    process.env["PATH"] = `${bin}${path.delimiter}${previousPath ?? ""}`;
     deferCleanup(t, () => {
       if (previousPath === undefined) {
-        delete process.env.PATH;
+        delete process.env["PATH"];
       } else {
-        process.env.PATH = previousPath;
+        process.env["PATH"] = previousPath;
       }
       if (previousAgentDir === undefined) {
-        delete process.env.PI_CODING_AGENT_DIR;
+        delete process.env["PI_CODING_AGENT_DIR"];
       } else {
-        process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
       }
-      process.env.PI_INTERCOM_RUNTIME_DIR = previousRuntime;
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = previousRuntime;
       removeTempDir(runtime);
       removeTempDir(root);
     });
@@ -224,7 +224,7 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
     assertBoundProfile(cold.agentDir);
     assert.equal(cold.version, brokerPackageVersion());
     assert.equal(readFileSync(boundLauncherMarker, "utf8"), String(cold.pid));
-    assert.equal(process.env.PI_CODING_AGENT_DIR, ambientProfile);
+    assert.equal(process.env["PI_CODING_AGENT_DIR"], ambientProfile);
     await assertLiveDeviceLeads("cold start", cold.pid);
 
     const releaseRoot = path.join(root, "release");
@@ -247,9 +247,9 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
     const upgrade = json(
       (await runNode(process.execPath, [releaseBroker, "--upgrade"], { timeout: 15_000 })).stdout,
     );
-    assert.equal(upgrade.status, "upgraded");
+    assert.equal(upgrade["status"], "upgraded");
     const explicit = await readBrokerStatus(2000);
-    assert.equal(explicit.pid, upgrade.pid);
+    assert.equal(explicit.pid, upgrade["pid"]);
     assert.notEqual(explicit.pid, cold.pid);
     assert.equal(explicit.version, explicitVersion);
     assertBoundProfile(explicit.agentDir);

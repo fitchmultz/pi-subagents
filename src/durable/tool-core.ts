@@ -13,17 +13,13 @@ import {
 } from "./host-sync.ts";
 import {
   agentSettings,
-  active,
-  answerText,
   isLatest,
   LAST_MESSAGE_PAGE_LIMIT,
   MAX_WORKING_ON_LENGTH,
   modelRef,
   normalizeLine,
-  pageBytes,
   parseModelReference,
   requireRun,
-  runActivity,
   THINKING_LEVELS,
   utf8,
   type Documents,
@@ -167,21 +163,12 @@ export type ClosedSignal = {
     readonly conversationId: number;
   };
 };
-export type InspectSnapshot = {
-  readonly inspect: {
-    readonly run: Run;
-    readonly value: string;
-    readonly activity: Pick<Run, "turns" | "compactions">;
-    readonly now: number;
-  };
-};
 export type SyncedResult = {
   readonly synced: {
     readonly result: ToolExecutionResult;
     readonly sync: ChildModelSync;
   };
 };
-export type ToolOutcome = ToolExecutionResult | ClosedSignal | InspectSnapshot | SyncedResult;
 export function mainOnly(
   plan: SubagentsCompositionPlan,
   options: SubagentsDurableOptions,
@@ -247,214 +234,19 @@ export function intercomPanel(args: Intercom): Record<string, unknown> {
       : {}),
   };
 }
-function elapsed(run: Run, now: number): { elapsedMs?: number } {
-  const { startedAt, endedAt } = run;
-  const end = endedAt ?? (active(run) ? now : undefined);
-  return startedAt === undefined || end === undefined
-    ? {}
-    : { elapsedMs: Math.max(0, end - startedAt) };
-}
-
-// Project known fields so saved runs cannot leak removed or private metadata.
-const summaryFields = [
-  "runId",
-  "conversationId",
-  "name",
-  "anchorId",
-  "reporterId",
-  "status",
-  "readOnly",
-  "handled",
-  "rootId",
-  "context",
-  "model",
-  "cwd",
-  "thinking",
-  "turns",
-  "compactions",
-  "submissionId",
-  "answerEntryId",
-  "reason",
-  "predecessor",
-  "successor",
-  "drainingBefore",
-  "yieldAborted",
-  "usageEnd",
-  "usageOverlapped",
-] as const satisfies readonly (keyof Run)[];
-
-function runFields(run: Run, fields: readonly (keyof Run)[]) {
-  return Object.fromEntries(
-    fields.flatMap((key) => {
-      const value = run[key];
-      return value === undefined ? [] : [[key, value] as const];
-    }),
-  );
-}
-
-function snapshot(run: Run, now: number) {
-  return {
-    ...runFields(run, [...summaryFields, "changedFiles", "secondary"]),
-    ...elapsed(run, now),
-  };
-}
-
-function listRow(run: Run, now: number) {
-  return {
-    ...runFields(run, summaryFields),
-    ...elapsed(run, now),
-    ...(run.changedFiles === undefined ? {} : { changedFileCount: run.changedFiles.length }),
-  };
-}
-
 export function identity(run: Run): { conversation: string; label?: string } {
   return {
     conversation: String(run.conversationId),
     ...(run.label === undefined ? {} : { label: run.label }),
   };
 }
-export function listRuns(
-  group: Group,
-  action: "list" | "unhandled",
-  args: Control,
-  now: number,
-): ToolExecutionResult {
-  const runs = Object.values(group.runs)
-    .filter((run) => action === "list" || (!active(run) && !run.handled))
-    .sort((left, right) => {
-      const activeDiff = Number(active(right)) - Number(active(left));
-      return activeDiff === 0 ? right.runId - left.runId : activeDiff;
-    });
-  const offset = args.offset ?? 0;
-  const length = Math.min(200, Math.max(1, args.length ?? 50));
-  const end = offset + length;
-  const nextOffset = end < runs.length ? end : undefined;
-  return reply(
-    {
-      runs: runs.slice(offset, end).map((run) => listRow(run, now)),
-      offset,
-      total: runs.length,
-      ...(nextOffset === undefined ? {} : { nextOffset }),
-    },
-    { action, total: runs.length },
-  );
+
+export function inspectByteBudget(requested?: number): number {
+  return Math.min(requested ?? 32_768, INSPECT_MAX_BYTES);
 }
 
-function fitsInspect(result: ToolExecutionResult): boolean {
+export function fitsInspectReply(result: ToolExecutionResult): boolean {
   return utf8.encode(result.output[0]?.text ?? "").length <= INSPECT_MAX_BYTES;
-}
-
-function shortenInspectHeader(
-  metadata: Record<string, Json>,
-  fits: (header: Record<string, Json>) => boolean,
-): Record<string, Json> {
-  const header: Record<string, Json> = { ...metadata, metadataTruncated: true };
-  // Prefer trimming detail before dropping identity fields.
-  const groups = [["changedFiles", "reason"], ["secondary"], ["name", "cwd", "model"]];
-  for (const group of groups) {
-    const fields = group.flatMap((key) => {
-      const value = header[key];
-      return value === undefined ? [] : [{ key, bytes: utf8.encode(JSON.stringify(value)).length }];
-    });
-    for (const { key } of fields.sort((a, b) => b.bytes - a.bytes)) {
-      delete header[key];
-      if (fits(header)) {
-        return header;
-      }
-    }
-  }
-  return header;
-}
-
-function cloneRun(run: Run): Run {
-  return {
-    ...run,
-    ...(run.changedFiles === undefined ? {} : { changedFiles: [...run.changedFiles] }),
-    ...(run.secondary === undefined
-      ? {}
-      : { secondary: run.secondary.map((entry) => ({ ...entry })) }),
-    ...(run.usageEnd === undefined ? {} : { usageEnd: { ...run.usageEnd } }),
-  };
-}
-
-export async function inspectSnapshot(
-  engine: Engine,
-  tx: Tx,
-  run: Run,
-  now: number,
-): Promise<InspectSnapshot> {
-  const value =
-    run.answerEntryId === undefined
-      ? ""
-      : await answerText(engine.p, tx, run.conversationId, run.answerEntryId);
-  const activity = active(run) ? await runActivity(engine.p, tx, run) : {};
-  return { inspect: { run: cloneRun(run), value, activity, now } };
-}
-
-export function formatInspect(
-  engine: Engine,
-  { run, value, activity, now }: InspectSnapshot["inspect"],
-  args: Control,
-): ToolExecutionResult {
-  const bytes = utf8.encode(value);
-  const metadata = { ...snapshot(run, now), ...activity };
-  const renderPage = (page: ReturnType<typeof pageBytes>, header: Record<string, Json>) => {
-    const truncated = page.endOffset < page.length;
-    const endSuffix =
-      args.endOffset !== undefined && page.endOffset < args.endOffset
-        ? ` endOffset=${args.endOffset}`
-        : "";
-    const range = {
-      offset: page.offset,
-      endOffset: page.endOffset,
-      length: page.length,
-      truncated,
-      ...(truncated
-        ? {
-            nextOffset: page.endOffset,
-            guidance: `Text truncated at byte ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.agentRuns} inspect runId=${run.runId} offset=${page.endOffset}${endSuffix}.`,
-          }
-        : {}),
-    };
-    return reply(
-      { ...header, ...range, text: page.text },
-      {
-        action: "inspect",
-        ...identity(run),
-        status: run.status,
-        ...range,
-        ...(page.text === "" ? {} : { text: page.text }),
-      },
-    );
-  };
-  const render = (length: number, details: Record<string, Json>) =>
-    renderPage(pageBytes(bytes, { ...args, length }), details);
-  const length = Math.min(args.length ?? 32_768, INSPECT_MAX_BYTES);
-  let result = render(length, metadata);
-  if (fitsInspect(result)) {
-    return result;
-  }
-  // JSON escaping can make a UTF-8 page larger than its raw byte range.
-  const remaining = Math.min(bytes.length, args.endOffset ?? bytes.length) - (args.offset ?? 0);
-  let low = 1;
-  let high = Math.min(length - 1, remaining);
-  let header: Record<string, Json> = metadata;
-  result = render(low, header);
-  if (!fitsInspect(result)) {
-    header = shortenInspectHeader(metadata, (candidate) => fitsInspect(render(low, candidate)));
-    result = render(low, header);
-  }
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = render(middle, header);
-    if (fitsInspect(candidate)) {
-      result = candidate;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return result;
 }
 
 type Receipt = Group["receipts"][string];
@@ -477,26 +269,26 @@ export function sent(
   return { status, ...(targetLabel === undefined ? {} : { targetLabel }) };
 }
 function operation(group: Group, action: Operation, value: Receipt) {
-  if (action === "handled" && Array.isArray(value.ids)) {
-    return reply(value, { action, status: "handled", count: value.ids.length });
+  if (action === "handled" && Array.isArray(value["ids"])) {
+    return reply(value, { action, status: "handled", count: value["ids"].length });
   }
   if (action === "claim") {
-    return reply(value, { action, status: value.workingOn === "" ? "cleared" : "updated" });
+    return reply(value, { action, status: value["workingOn"] === "" ? "cleared" : "updated" });
   }
   if (action === "send") {
-    const runId = value.runId === undefined ? undefined : Number(value.runId);
+    const runId = value["runId"] === undefined ? undefined : Number(value["runId"]);
     return reply(value, {
       action,
-      ...sent(group, Number(value.conversationId), String(value.status), runId),
+      ...sent(group, Number(value["conversationId"]), String(value["status"]), runId),
     });
   }
-  const run = requireRun(group, Number(value.runId));
-  const status = value.status ?? run.status;
+  const run = requireRun(group, Number(value["runId"]));
+  const status = value["status"] ?? run.status;
   return reply(value, {
     action,
     ...identity(run),
     status,
-    ...(typeof value.model === "string" ? { model: value.model } : {}),
+    ...(typeof value["model"] === "string" ? { model: value["model"] } : {}),
   });
 }
 export function remember(
@@ -871,43 +663,6 @@ export function validatedClaim({
     );
   }
   return normalized;
-}
-
-export function isJsonRecord(value: Json): value is { [key: string]: Json } {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function finiteNumberField(record: { [key: string]: Json }, key: string): number | undefined {
-  const value = record[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-export function externalLastReply(result: Json): ToolExecutionResult {
-  if (!isJsonRecord(result)) {
-    return reply(result, { action: "last" });
-  }
-  if (result.ok === false || typeof result.error === "string") {
-    return { ...reply(result, { action: "last", status: "failed" }), isError: true };
-  }
-  const offset = finiteNumberField(result, "offset");
-  const length = finiteNumberField(result, "length") ?? finiteNumberField(result, "totalLength");
-  const nextOffset = finiteNumberField(result, "nextOffset");
-  let truncated: boolean | undefined;
-  if (typeof result.truncated === "boolean") {
-    truncated = result.truncated;
-  } else if (nextOffset !== undefined) {
-    truncated = true;
-  } else if (offset !== undefined && length !== undefined) {
-    const textLength = typeof result.text === "string" ? result.text.length : undefined;
-    truncated = textLength === undefined ? false : offset + textLength < length;
-  }
-  return reply(result, {
-    action: "last",
-    ...(offset === undefined ? {} : { offset }),
-    ...(length === undefined ? {} : { length }),
-    ...(nextOffset === undefined ? {} : { nextOffset }),
-    ...(truncated === undefined ? {} : { truncated }),
-  });
 }
 
 function buildMember(

@@ -105,15 +105,15 @@ nodeTest(
         assert.ok(Buffer.byteLength(text) <= 50 * 1024);
         assert.ok(text.split("\n").length <= 2000);
         const body = recordAt(page.details, "output");
-        assert.ok(body && typeof body.text === "string" && body.text.length > 0);
-        assert.ok(text.includes(body.text));
-        parts.push(body.text);
-        offset += Buffer.byteLength(body.text);
+        assert.ok(body && typeof body["text"] === "string" && body["text"].length > 0);
+        assert.ok(text.includes(body["text"]));
+        parts.push(body["text"]);
+        offset += Buffer.byteLength(body["text"]);
         if (offset < Buffer.byteLength(output)) {
-          assert.equal(body.nextOffset, offset);
+          assert.equal(body["nextOffset"], offset);
           assert.ok(text.endsWith(`offset=${offset}]`));
         } else {
-          assert.equal(body.nextOffset, undefined);
+          assert.equal(body["nextOffset"], undefined);
         }
       }
       assert.equal(parts.join("") === output, true);
@@ -150,22 +150,26 @@ nodeTest(
     fs.writeFileSync(file, raw);
     const first = renderInspection(base, launch);
     const page = recordAt(first.details, "output");
-    assert.ok(page && typeof page.text === "string" && typeof page.nextOffset === "number");
-    assert.ok(page.nextOffset < raw.length);
-    assert.equal(raw[page.nextOffset - 1], 0x0a, "cursor immediately follows the actual newline");
-    assert.equal(page.text, raw.subarray(0, page.nextOffset).toString("utf8"));
-    const second = renderInspection(base, launch, undefined, { offset: page.nextOffset });
+    assert.ok(page && typeof page["text"] === "string" && typeof page["nextOffset"] === "number");
+    assert.ok(page["nextOffset"] < raw.length);
+    assert.equal(
+      raw[page["nextOffset"] - 1],
+      0x0a,
+      "cursor immediately follows the actual newline",
+    );
+    assert.equal(page["text"], raw.subarray(0, page["nextOffset"]).toString("utf8"));
+    const second = renderInspection(base, launch, undefined, { offset: page["nextOffset"] });
     const last = recordAt(second.details, "output");
-    assert.ok(last && typeof last.text === "string");
-    assert.equal(last.nextOffset, undefined);
-    assert.equal(page.text + last.text, raw.toString("utf8"));
+    assert.ok(last && typeof last["text"] === "string");
+    assert.equal(last["nextOffset"], undefined);
+    assert.equal(page["text"] + last["text"], raw.toString("utf8"));
 
     // One malformed byte can consume three bytes in the model response.
     fs.writeFileSync(file, Buffer.alloc(40_000, 0xff));
     const expanded = renderInspection(base, launch);
     const invalid = recordAt(expanded.details, "output");
-    assert.ok(invalid && typeof invalid.text === "string" && invalid.text.length > 0);
-    assert.equal(invalid.nextOffset, invalid.text.length);
+    assert.ok(invalid && typeof invalid["text"] === "string" && invalid["text"].length > 0);
+    assert.equal(invalid["nextOffset"], invalid["text"].length);
     assert.ok(Buffer.byteLength(expanded.content[0]?.text ?? "") <= 50 * 1024);
   },
 );
@@ -629,8 +633,8 @@ nodeTest(
     const runningReply = renderInspection(base, launch);
     const runningProc = recordAt(runningReply.details, "process");
     assert.ok(runningProc !== undefined);
-    assert.equal(runningProc.live, true);
-    assert.equal(runningProc.state, "running");
+    assert.equal(runningProc["live"], true);
+    assert.equal(runningProc["state"], "running");
     assert.match(runningReply.content[0]?.text ?? "", /running; admission pending; process live\./);
 
     // Settled + live (no active continuation, not stopping) -> "idle (warm-resident)".
@@ -638,8 +642,8 @@ nodeTest(
     const warmReply = renderInspection(base, launch);
     const warmProc = recordAt(warmReply.details, "process");
     assert.ok(warmProc !== undefined);
-    assert.equal(warmProc.live, true);
-    assert.equal(warmProc.state, "idle (warm-resident)");
+    assert.equal(warmProc["live"], true);
+    assert.equal(warmProc["state"], "idle (warm-resident)");
     assert.match(
       warmReply.content[0]?.text ?? "",
       /completed; admission pending; idle \(warm-resident\)\./,
@@ -659,12 +663,12 @@ nodeTest(
     };
     write(path.join(orphanDir, "launch.json"), orphanLaunch, true);
     const inventoryReply = await renderInventory(base, [launch, orphanLaunch], undefined, {});
-    assert.ok(isRecord(inventoryReply.details) && Array.isArray(inventoryReply.details.runs));
-    for (const row of inventoryReply.details.runs) {
+    assert.ok(isRecord(inventoryReply.details) && Array.isArray(inventoryReply.details["runs"]));
+    for (const row of inventoryReply.details["runs"]) {
       const proc = recordAt(row, "process");
       assert.ok(proc !== undefined);
-      assert.equal(proc.live, true);
-      assert.equal(proc.state, "idle (warm-resident)");
+      assert.equal(proc["live"], true);
+      assert.equal(proc["state"], "idle (warm-resident)");
     }
   },
 );
@@ -692,8 +696,8 @@ nodeTest(
     const predWhileBusy = renderInspection(base, launch);
     const predBusyProc = recordAt(predWhileBusy.details, "process");
     assert.ok(predBusyProc !== undefined);
-    assert.equal(predBusyProc.live, true);
-    assert.equal(predBusyProc.state, "running");
+    assert.equal(predBusyProc["live"], true);
+    assert.equal(predBusyProc["state"], "running");
     assert.match(
       predWhileBusy.content[0]?.text ?? "",
       /completed; admission pending; process live\./,
@@ -701,7 +705,7 @@ nodeTest(
     const succWhileBusy = renderInspection(base, next);
     const succBusyProc = recordAt(succWhileBusy.details, "process");
     assert.ok(succBusyProc !== undefined);
-    assert.equal(succBusyProc.state, "running");
+    assert.equal(succBusyProc["state"], "running");
 
     // Continuation fails and worker publishes stopping marker before exiting -> "stopping" / "process stopping".
     write(path.join(dir, `stopping-${token}.json`), { at: Date.now() });
@@ -709,8 +713,8 @@ nodeTest(
     const stoppingReply = renderInspection(base, next);
     const stoppingProc = recordAt(stoppingReply.details, "process");
     assert.ok(stoppingProc !== undefined);
-    assert.equal(stoppingProc.live, true);
-    assert.equal(stoppingProc.state, "stopping");
+    assert.equal(stoppingProc["live"], true);
+    assert.equal(stoppingProc["state"], "stopping");
     assert.match(
       stoppingReply.content[0]?.text ?? "",
       /failed; admission pending; process stopping\./,
@@ -727,8 +731,8 @@ nodeTest(
     const exitedReply = renderInspection(base, next);
     const exitedProc = recordAt(exitedReply.details, "process");
     assert.ok(exitedProc !== undefined);
-    assert.equal(exitedProc.live, false);
-    assert.equal(exitedProc.state, "exited");
+    assert.equal(exitedProc["live"], false);
+    assert.equal(exitedProc["state"], "exited");
     assert.match(
       exitedReply.content[0]?.text ?? "",
       /failed; admission pending; process not observed live\./,
@@ -751,10 +755,10 @@ nodeTest("completion journals store the output once and retain the next byte cur
   assert.ok(entry?.type === "custom_message" && typeof entry.content === "string");
   assert.equal(JSON.stringify(entry).split("only-once").length, 2);
   const page = recordAt(entry.details, "page");
-  assert.equal(page?.offset, 0);
-  assert.equal(page.size, Buffer.byteLength(output));
-  assert.equal(page.nextOffset, Buffer.byteLength(output));
-  assert.equal(page.truncated, false);
+  assert.equal(page?.["offset"], 0);
+  assert.equal(page["size"], Buffer.byteLength(output));
+  assert.equal(page["nextOffset"], Buffer.byteLength(output));
+  assert.equal(page["truncated"], false);
   assert.ok(entry.content.endsWith(output));
   assert.equal(notifications({ sessionManager }, base, launch.owner).notices.length, 0);
 });

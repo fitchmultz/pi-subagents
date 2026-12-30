@@ -149,13 +149,13 @@ function assertId(id: number): asserts id is worker.ConversationId {
 
 function workEnded(error: unknown) {
   return (
-    recordAt(recordAt(error, "details"), "message")?.key === "workEnded" ||
+    recordAt(recordAt(error, "details"), "message")?.["key"] === "workEnded" ||
     (error instanceof Error && error.message.includes("this session's work ended"))
   );
 }
 
 function agentNameTaken(error: unknown): boolean {
-  if (recordAt(recordAt(error, "details"), "message")?.key === "agentNameTaken") {
+  if (recordAt(recordAt(error, "details"), "message")?.["key"] === "agentNameTaken") {
     return true;
   }
   return (
@@ -169,7 +169,7 @@ function alreadyRegistered(error: unknown): boolean {
 }
 
 function missingConversation(error: unknown): boolean {
-  if (recordAt(recordAt(error, "details"), "message")?.key === "noConversation") {
+  if (recordAt(recordAt(error, "details"), "message")?.["key"] === "noConversation") {
     return true;
   }
   return error instanceof Error && /isn't one of this session's/iu.test(error.message);

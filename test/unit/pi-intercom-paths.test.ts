@@ -37,12 +37,12 @@ function restoreEnvironment(t: TestContext): void {
 nodeTest("default socket is pure, UID-scoped and independent of all session directories", (t) => {
   restoreEnvironment(t);
   t.mock.property(process, "platform", "linux");
-  delete process.env.PI_INTERCOM_RUNTIME_DIR;
+  delete process.env["PI_INTERCOM_RUNTIME_DIR"];
   const uid = t.mock.property(process, "getuid", () => 501);
   for (const root of ["/first", "/second"]) {
-    process.env.HOME = root;
-    process.env.PI_CODING_AGENT_DIR = `${root}/agent`;
-    process.env.TMPDIR = `${root}/tmp`;
+    process.env["HOME"] = root;
+    process.env["PI_CODING_AGENT_DIR"] = `${root}/agent`;
+    process.env["TMPDIR"] = `${root}/tmp`;
     assert.equal(getBrokerSocketPath(), "/tmp/pi-intercom-501/broker.sock");
   }
   uid.mock.mockImplementation(() => 502);
@@ -53,19 +53,19 @@ nodeTest("Android defaults to its shared Termux prefix rather than session HOME 
   restoreEnvironment(t);
   t.mock.property(process, "platform", "android");
   t.mock.property(process, "getuid", () => 10442);
-  delete process.env.PI_INTERCOM_RUNTIME_DIR;
-  process.env.PREFIX = "/data/data/com.termux/files/usr";
+  delete process.env["PI_INTERCOM_RUNTIME_DIR"];
+  process.env["PREFIX"] = "/data/data/com.termux/files/usr";
   for (const root of ["/first", "/second"]) {
-    process.env.HOME = root;
-    process.env.PI_CODING_AGENT_DIR = `${root}/agent`;
-    process.env.TMPDIR = `${root}/tmp`;
+    process.env["HOME"] = root;
+    process.env["PI_CODING_AGENT_DIR"] = `${root}/agent`;
+    process.env["TMPDIR"] = `${root}/tmp`;
     assert.equal(
       getBrokerSocketPath(),
       "/data/data/com.termux/files/usr/tmp/pi-intercom-10442/broker.sock",
     );
   }
-  delete process.env.PREFIX;
-  process.env.TMPDIR = "/native-android-tmp";
+  delete process.env["PREFIX"];
+  process.env["TMPDIR"] = "/native-android-tmp";
   assert.equal(getBrokerSocketPath(), "/native-android-tmp/pi-intercom-10442/broker.sock");
 });
 
@@ -77,7 +77,7 @@ nodeTest(
       join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"),
     );
     const runtimeDir = join(root.path, "isolated");
-    process.env.PI_INTERCOM_RUNTIME_DIR = runtimeDir;
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = runtimeDir;
     const socketPath = preparePrivateSocketPath(agentObservationSocketPath("test-namespace"));
     const server = net.createServer();
     try {
@@ -98,7 +98,7 @@ nodeTest(
     assert.equal(getBrokerSocketPath(), join(runtimeDir, "broker.sock"));
     assert.equal(fs.existsSync(runtimeDir), false, "path lookup does not publish a directory");
     for (const invalid of ["relative", "", `/tmp/${"long/".repeat(30)}`]) {
-      process.env.PI_INTERCOM_RUNTIME_DIR = invalid;
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = invalid;
       assert.throws(() => getBrokerSocketPath(), /absolute short Unix socket directory/);
     }
   },
@@ -110,7 +110,7 @@ function observationRuntime(t: TestContext): string {
     join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"),
   );
   t.after(() => root.remove());
-  process.env.PI_INTERCOM_RUNTIME_DIR = join(root.path, "ic");
+  process.env["PI_INTERCOM_RUNTIME_DIR"] = join(root.path, "ic");
   return root.path;
 }
 
@@ -156,7 +156,7 @@ for (const probe of [1, 2]) {
       const controller = new AbortController();
       const processes: ChildProcess[] = [];
       const onChild = (message: unknown) => {
-        const child = record(message).process;
+        const child = record(message)["process"];
         assert.ok(child instanceof ChildProcess);
         child.once("spawn", () => {
           if (child.spawnfile === "/bin/ps" && processes.push(child) === probe) {
@@ -297,8 +297,8 @@ nodeTest(
   "runtime preparation rejects files, symlinks and foreign owners; owned directory is private",
   (t) => {
     restoreEnvironment(t);
-    const runtimeDir = join(process.env.HOME ?? "", "unsafe");
-    process.env.PI_INTERCOM_RUNTIME_DIR = runtimeDir;
+    const runtimeDir = join(process.env["HOME"] ?? "", "unsafe");
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = runtimeDir;
     t.after(() => fs.rmSync(runtimeDir, { recursive: true, force: true }));
     fs.writeFileSync(runtimeDir, "blocked");
     assert.throws(() => prepareBrokerSocketPath());

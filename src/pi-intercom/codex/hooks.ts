@@ -47,16 +47,16 @@ export function parseCodexHookInput(raw: unknown): CodexHookInput {
     turnId: optionalString(raw, "turn_id"),
     agentId: optionalString(raw, "agent_id"),
     toolName: optionalString(raw, "tool_name"),
-    reviewOnly: raw.review_only === true,
+    reviewOnly: raw["review_only"] === true,
     lastAssistantMessage: optionalString(raw, "last_assistant_message"),
     status: optionalString(raw, "status"),
     error: optionalString(raw, "error"),
     kind: optionalString(raw, "kind"),
     attemptNumber:
-      typeof raw.attempt_number === "number" &&
-      Number.isSafeInteger(raw.attempt_number) &&
-      raw.attempt_number > 0
-        ? raw.attempt_number
+      typeof raw["attempt_number"] === "number" &&
+      Number.isSafeInteger(raw["attempt_number"]) &&
+      raw["attempt_number"] > 0
+        ? raw["attempt_number"]
         : undefined,
     source: optionalString(raw, "source"),
   };

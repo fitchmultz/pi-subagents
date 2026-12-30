@@ -20,17 +20,17 @@ if (!isConnected()) {
 }
 const args = process.argv.slice(2);
 const env = { ...process.env };
-delete env.PI_CODING_AGENT_DIR;
-delete env.CODEX_HOME;
+delete env["PI_CODING_AGENT_DIR"];
+delete env["CODEX_HOME"];
 for (const key of Object.keys(env)) {
   if (key.startsWith("XDG_")) {
     delete env[key];
   }
 }
 const tempRoot = mkdtempSync(join(tempRootParent(), "run-"));
-env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
-env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
-env.HOME = tempRoot;
+env["PI_SUBAGENTS_TEST_SUITE_HOME"] = tempRoot;
+env["PI_INTERCOM_RUNTIME_DIR"] = join(tempRoot, "ic");
+env["HOME"] = tempRoot;
 
 const owner = { lost: false };
 const ownerLost = () => owner.lost;

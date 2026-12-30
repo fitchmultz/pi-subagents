@@ -81,13 +81,13 @@ export function isDeliveryGuard(value: unknown): value is DeliveryGuard {
 export function isPublicationReplyHint(value: unknown): value is PublicationReplyHint {
   return (
     isRecord(value) &&
-    typeof value.tool === "string" &&
-    /^[a-zA-Z_][a-zA-Z0-9_]{0,79}$/.test(value.tool) &&
-    typeof value.commandId === "string" &&
-    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.commandId) &&
-    (value.commandFingerprint === undefined ||
-      (typeof value.commandFingerprint === "string" &&
-        /^[a-f0-9]{64}$/.test(value.commandFingerprint)))
+    typeof value["tool"] === "string" &&
+    /^[a-zA-Z_][a-zA-Z0-9_]{0,79}$/.test(value["tool"]) &&
+    typeof value["commandId"] === "string" &&
+    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value["commandId"]) &&
+    (value["commandFingerprint"] === undefined ||
+      (typeof value["commandFingerprint"] === "string" &&
+        /^[a-f0-9]{64}$/.test(value["commandFingerprint"])))
   );
 }
 export interface HumanMessageOrigin {
@@ -100,11 +100,11 @@ export function isHumanMessageOrigin(value: unknown): value is HumanMessageOrigi
     return false;
   }
   return (
-    typeof value.ownerSessionId === "string" &&
-    /^[a-zA-Z0-9_-]+$/.test(value.ownerSessionId) &&
-    typeof value.runId === "string" &&
-    /^[a-zA-Z0-9_-]+$/.test(value.runId) &&
-    nonNegativeInteger(value.index)
+    typeof value["ownerSessionId"] === "string" &&
+    /^[a-zA-Z0-9_-]+$/.test(value["ownerSessionId"]) &&
+    typeof value["runId"] === "string" &&
+    /^[a-zA-Z0-9_-]+$/.test(value["runId"]) &&
+    nonNegativeInteger(value["index"])
   );
 }
 
@@ -136,17 +136,17 @@ function validMessageOrigin(message: Readonly<Record<string, unknown>>): boolean
   if (!validMessageGuard(message) || !validReturnAddress(message)) {
     return false;
   }
-  return message.human === undefined || isHumanMessageOrigin(message.human);
+  return message["human"] === undefined || isHumanMessageOrigin(message["human"]);
 }
 
 function validMessageGuard(message: Readonly<Record<string, unknown>>): boolean {
-  if (message.guard === undefined) {
-    return message.replyHint === undefined;
+  if (message["guard"] === undefined) {
+    return message["replyHint"] === undefined;
   }
   return (
-    isDeliveryGuard(message.guard) &&
-    message.human === undefined &&
-    (message.replyHint === undefined || isPublicationReplyHint(message.replyHint))
+    isDeliveryGuard(message["guard"]) &&
+    message["human"] === undefined &&
+    (message["replyHint"] === undefined || isPublicationReplyHint(message["replyHint"]))
   );
 }
 
@@ -154,24 +154,24 @@ export function contentProblem(value: unknown): string | undefined {
   if (!isRecord(value)) {
     return "message must be plain text; remove ANSI escapes and control characters";
   }
-  return sendContentProblem(value.text, value.attachments);
+  return sendContentProblem(value["text"], value["attachments"]);
 }
 
 export function isMessage(value: unknown): value is Message & { readonly id: SafeLabel } {
-  if (!isRecord(value) || !safeLabel(value.id) || !finiteNumber(value.timestamp)) {
+  if (!isRecord(value) || !safeLabel(value["id"]) || !finiteNumber(value["timestamp"])) {
     return false;
   }
-  return validMessageOrigin(value) && contentProblem(value.content) === undefined;
+  return validMessageOrigin(value) && contentProblem(value["content"]) === undefined;
 }
 
 function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean {
   return (
     [
-      session.startedAt,
-      session.lastSeen,
-      session.lastIntercomActivity,
-      session.workingOnUpdatedAt,
-    ].every(optionalFiniteNumber) && optionalTurnError(session.lastTurnError)
+      session["startedAt"],
+      session["lastSeen"],
+      session["lastIntercomActivity"],
+      session["workingOnUpdatedAt"],
+    ].every(optionalFiniteNumber) && optionalTurnError(session["lastTurnError"])
   );
 }
 
@@ -180,44 +180,44 @@ function validSessionLineage(value: Readonly<Record<string, unknown>>): boolean 
     ["rootSessionId", "parentSessionId", "incarnation", "applicationGuard"].every((key) =>
       optionalLabel(value[key]),
     ) &&
-    (value.guardedDelivery === undefined ||
-      (value.guardedDelivery === 1 &&
-        safeLabel(value.incarnation) &&
-        safeLabel(value.rootSessionId))) &&
-    (value.parentSessionId === undefined || value.rootSessionId === value.parentSessionId)
+    (value["guardedDelivery"] === undefined ||
+      (value["guardedDelivery"] === 1 &&
+        safeLabel(value["incarnation"]) &&
+        safeLabel(value["rootSessionId"]))) &&
+    (value["parentSessionId"] === undefined || value["rootSessionId"] === value["parentSessionId"])
   );
 }
 
 function validCapabilities(value: Readonly<Record<string, unknown>>): boolean {
   return (
     validRemoteSessionMetadata(value) &&
-    (value.originPeer === undefined ||
-      (value.nativeSender === true &&
-        safeLabel(value.originPeer) &&
-        /^[\w-]+@[\w.-]+$/.test(value.originPeer))) &&
-    (value.lastReader === undefined || typeof value.lastReader === "boolean")
+    (value["originPeer"] === undefined ||
+      (value["nativeSender"] === true &&
+        safeLabel(value["originPeer"]) &&
+        /^[\w-]+@[\w.-]+$/.test(value["originPeer"]))) &&
+    (value["lastReader"] === undefined || typeof value["lastReader"] === "boolean")
   );
 }
 
 export function isSessionRegistration(value: unknown): value is Omit<SessionInfo, "id"> {
-  if (!isRecord(value) || !safeLabel(value.cwd) || !safeLabel(value.model)) {
+  if (!isRecord(value) || !safeLabel(value["cwd"]) || !safeLabel(value["model"])) {
     return false;
   }
   return (
-    [value.name, value.status, value.gitRepo, value.gitBranch].every(optionalLabel) &&
-    optionalWorkingOn(value.workingOn) &&
+    [value["name"], value["status"], value["gitRepo"], value["gitBranch"]].every(optionalLabel) &&
+    optionalWorkingOn(value["workingOn"]) &&
     validSessionLineage(value) &&
-    optionalProjectId(value.projectId) &&
+    optionalProjectId(value["projectId"]) &&
     validCapabilities(value) &&
     validSessionHealth(value)
   );
 }
 
 export function normalizeSessionInfo(value: unknown): SessionInfo | null {
-  if (!isRecord(value) || !safeLabel(value.id)) {
+  if (!isRecord(value) || !safeLabel(value["id"])) {
     return null;
   }
-  const id = value.id;
+  const id = value["id"];
   return isSessionRegistration(value) ? { ...value, id } : null;
 }
 
@@ -270,13 +270,13 @@ function optionalEntryId(value: unknown): boolean {
 export function isLastMessageQuery(value: unknown): boolean {
   return (
     isRecord(value) &&
-    value.messageId === undefined &&
-    optionalEntryId(value.entryId) &&
-    (value.offset === undefined || nonNegativeInteger(value.offset)) &&
-    (value.limit === undefined ||
-      (nonNegativeInteger(value.limit) &&
-        value.limit > 0 &&
-        value.limit <= LAST_MESSAGE_PAGE_LIMIT))
+    value["messageId"] === undefined &&
+    optionalEntryId(value["entryId"]) &&
+    (value["offset"] === undefined || nonNegativeInteger(value["offset"])) &&
+    (value["limit"] === undefined ||
+      (nonNegativeInteger(value["limit"]) &&
+        value["limit"] > 0 &&
+        value["limit"] <= LAST_MESSAGE_PAGE_LIMIT))
   );
 }
 
@@ -297,7 +297,7 @@ export interface ReceiptQuery {
   readonly messageId: string;
 }
 export function isReceiptQuery(value: unknown): value is ReceiptQuery {
-  return isRecord(value) && [value.rootSessionId, value.messageId].every(safeLabel);
+  return isRecord(value) && [value["rootSessionId"], value["messageId"]].every(safeLabel);
 }
 export interface NativeReceipt extends ReceiptQuery {
   readonly version: 1;

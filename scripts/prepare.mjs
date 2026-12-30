@@ -2,8 +2,10 @@
 /**
  * Purpose: Build generated dist output for GitHub/source installs even when Pi invokes npm install --omit=dev.
  * Responsibilities: Build with native Android tsgo or the local compiler; otherwise install only the pinned
- * `typescript` into a throwaway prefix, build with it, and delete the prefix. Emit needs no type
- * information (tsconfig.build.json sets noCheck), so the Pi host graph is never installed here.
+ * `typescript` into a throwaway prefix, build with it, and delete the prefix. Strictly scoped to
+ * install-time lifecycles, this invokes scripts/build.mjs with `--no-check` because
+ * `npm install --omit=dev` omits host peer devDependencies and `@types/node`; `npm run build` and
+ * CI type-check fully via tsconfig.build.json and tsconfig.client.json.
  * Scope: Package install lifecycle only; runtime behavior remains owned by scripts/build.mjs.
  * Usage: package.json prepare script.
  */
@@ -23,7 +25,7 @@ const tscBin = (/** @type {string} */ root) =>
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/prepare.mjs\n\nBuild source installs using the local compiler or a temporary pinned TypeScript install.\nTemporary compilers are removed on success or failure; host peers are not installed.\nExample: npm run prepare\nExit codes: 0 build passed; 1 compiler setup or build failed.",
+    "Usage: node scripts/prepare.mjs\n\nBuild source installs using the local compiler or a temporary pinned TypeScript install.\nInvokes scripts/build.mjs --no-check because install lifecycles omit host peer devDependencies;\nnpm run build and CI type-check fully. Temporary compilers are removed on success or failure.\nExample: npm run prepare\nExit codes: 0 build passed; 1 compiler setup or build failed.",
   );
   process.exit(0);
 }
@@ -63,10 +65,10 @@ async function cleanupPrefix(/** @type {string} */ prefix, /** @type {boolean} *
 
 async function main(/** @type {AbortSignal} */ signal) {
   if (process.platform === "android" || existsSync(tscBin(cwd))) {
-    await runNode([buildScript], signal);
+    await runNode([buildScript, "--no-check"], signal);
     return;
   }
-  const npmExecPath = process.env.npm_execpath;
+  const npmExecPath = process.env["npm_execpath"];
   if (npmExecPath === undefined || npmExecPath === "") {
     throw new Error(`npm_execpath is not set; run "npm install" manually in ${cwd} and retry.`);
   }
@@ -98,7 +100,7 @@ async function main(/** @type {AbortSignal} */ signal) {
       ],
       signal,
     );
-    await runNode([buildScript, tscBin(prefix)], signal);
+    await runNode([buildScript, "--no-check", tscBin(prefix)], signal);
   } catch (error) {
     failed = true;
     throw error;

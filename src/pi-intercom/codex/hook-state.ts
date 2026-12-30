@@ -39,21 +39,21 @@ export function intercomHooks(
   if (strictDiagnostics) {
     validateDiagnostics(result);
   }
-  return hookObjects(result.data).flatMap((group) => {
+  return hookObjects(result["data"]).flatMap((group) => {
     if (strictDiagnostics) {
       validateDiagnostics(group);
     }
-    return hookObjects(group.hooks).filter(
+    return hookObjects(group["hooks"]).filter(
       (hook) =>
-        hook.source === "user" &&
-        hook.handlerType === "command" &&
-        isPiIntercomCodexHookCommand(hook.command, command),
+        hook["source"] === "user" &&
+        hook["handlerType"] === "command" &&
+        isPiIntercomCodexHookCommand(hook["command"], command),
     );
   });
 }
 
 export function isTrustedHook(hook: JsonObject): boolean {
-  return hook.enabled === true && hook.trustStatus === "trusted";
+  return hook["enabled"] === true && hook["trustStatus"] === "trusted";
 }
 
 export function hasTrustedSteeringHooks(result: unknown): boolean {
@@ -62,8 +62,8 @@ export function hasTrustedSteeringHooks(result: unknown): boolean {
     return ["pretooluse", "posttooluse", "stop"].every((event) =>
       hooks.some(
         (hook) =>
-          typeof hook.eventName === "string" &&
-          hook.eventName.toLowerCase() === event &&
+          typeof hook["eventName"] === "string" &&
+          hook["eventName"].toLowerCase() === event &&
           isTrustedHook(hook),
       ),
     );

@@ -46,9 +46,9 @@ export function ownedCompletion(
 ): details is UnknownRecord & { id: string } {
   return (
     isRecord(details) &&
-    details.owner === owner &&
-    details.completed === true &&
-    typeof details.id === "string"
+    details["owner"] === owner &&
+    details["completed"] === true &&
+    typeof details["id"] === "string"
   );
 }
 
@@ -57,12 +57,12 @@ function recordCompletionReceipt(
   owner: string,
   entry: UnknownRecord,
 ): void {
-  if (entry.type !== "custom_message" || entry.customType !== "agent-completion") {
+  if (entry["type"] !== "custom_message" || entry["customType"] !== "agent-completion") {
     return;
   }
   const { details } = entry;
   if (ownedCompletion(details, owner) && !completions.has(details.id)) {
-    completions.set(details.id, typeof entry.id === "string" ? entry.id : undefined);
+    completions.set(details.id, typeof entry["id"] === "string" ? entry["id"] : undefined);
   }
 }
 
@@ -137,8 +137,8 @@ function readCachedReceipts(
     const { version, end, receipts } = data;
     if (
       version !== 1 ||
-      data.owner !== owner ||
-      data.stamp !== stamp ||
+      data["owner"] !== owner ||
+      data["stamp"] !== stamp ||
       typeof end !== "number" ||
       !Number.isSafeInteger(end) ||
       end < start ||
@@ -211,12 +211,12 @@ function ownedPrefix(
   cached: ReceiptIndex | undefined,
 ) {
   if (cached !== undefined && nativeAppend(cached.stat, stat, cached.header)) {
-    return cached.header.id === owner
+    return cached.header["id"] === owner
       ? { header: cached.header, start: cached.end, retained: cached.completions }
       : undefined;
   }
   const first = readHeader(fd);
-  return first?.value.type === "session" && first.value.id === owner
+  return first?.value["type"] === "session" && first.value["id"] === owner
     ? { header: first.value, start: first.end, retained: undefined }
     : undefined;
 }
@@ -252,14 +252,14 @@ function readIndex(
 function index(file: string, owner: string, observed: fs.BigIntStats): ReceiptIndex | undefined {
   const cached = indexes.get(file);
   if (cached?.stamp === journalStamp(observed)) {
-    return cached.header.id === owner ? cached : undefined;
+    return cached.header["id"] === owner ? cached : undefined;
   }
   const fd = fs.openSync(file, "r");
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
     const stamp = journalStamp(stat);
     if (cached?.stamp === stamp) {
-      return cached.header.id === owner ? cached : undefined;
+      return cached.header["id"] === owner ? cached : undefined;
     }
     const result = readIndex(fd, file, owner, stat, cached);
     if (result === undefined) {

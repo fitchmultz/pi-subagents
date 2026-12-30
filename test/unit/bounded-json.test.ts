@@ -32,7 +32,7 @@ nodeTest("bounded live previews serialize ordinary values exactly like JSON.stri
 
 nodeTest("bounded live previews classify values they cannot or should not serialize", () => {
   const cyclic: Record<string, unknown> = {};
-  cyclic.self = cyclic;
+  cyclic["self"] = cyclic;
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
   const throwing = Object.defineProperty({}, "boom", {

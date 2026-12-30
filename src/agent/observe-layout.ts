@@ -16,16 +16,22 @@ if (manifest === undefined) {
   throw new Error("Cannot locate the native Pi TUI package.");
 }
 const root = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js"));
-// oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: resolve the selected host TUI, not a second package instance.
-const tuiPromise: Promise<typeof Tui> = import(root.href);
-// oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: layout must share the selected host TUI instance.
-const layoutPromise: Promise<typeof Layout> = import(new URL("./layout.js", root).href);
-// oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: dispatch must share the selected host TUI instance.
-const dispatchPromise: Promise<typeof Dispatch> = import(new URL("./tui.js", root).href);
+interface HostTuiModules {
+  "./index.js": typeof Tui;
+  "./layout.js": typeof Layout;
+  "./tui.js": typeof Dispatch;
+}
+
+function importHostTui<K extends keyof HostTuiModules>(file: K): Promise<HostTuiModules[K]> {
+  // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: resolve each known module from the same selected host TUI.
+  const module: Promise<HostTuiModules[K]> = import(new URL(file, root).href);
+  return module;
+}
+
 const [tui, layout, dispatch, sdk] = await Promise.all([
-  tuiPromise,
-  layoutPromise,
-  dispatchPromise,
+  importHostTui("./index.js"),
+  importHostTui("./layout.js"),
+  importHostTui("./tui.js"),
   loadSDK(sdkRoot),
 ]);
 export const {

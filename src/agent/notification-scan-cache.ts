@@ -153,5 +153,7 @@ const transientIO = new Set([
 export function retryableIO(error: unknown): boolean {
   // JSON projection wraps read errors in a SyntaxError with the original cause.
   const failure = error instanceof SyntaxError ? error.cause : error;
-  return isRecord(failure) && typeof failure.code === "string" && transientIO.has(failure.code);
+  return (
+    isRecord(failure) && typeof failure["code"] === "string" && transientIO.has(failure["code"])
+  );
 }

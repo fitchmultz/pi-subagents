@@ -35,20 +35,20 @@ const repo = resolve(import.meta.dirname, "../..");
 
 async function fixture(t: TestContext, identities = 1, realClock = false) {
   const root = mkdtempSync("/tmp/pib-budget-");
-  const oldAgent = process.env.PI_CODING_AGENT_DIR;
-  const oldTmp = process.env.TMPDIR;
+  const oldAgent = process.env["PI_CODING_AGENT_DIR"];
+  const oldTmp = process.env["TMPDIR"];
   const cleanup = new AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   cleanup.defer(() => {
     if (oldAgent === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env["PI_CODING_AGENT_DIR"];
     } else {
-      process.env.PI_CODING_AGENT_DIR = oldAgent;
+      process.env["PI_CODING_AGENT_DIR"] = oldAgent;
     }
     if (oldTmp === undefined) {
-      delete process.env.TMPDIR;
+      delete process.env["TMPDIR"];
     } else {
-      process.env.TMPDIR = oldTmp;
+      process.env["TMPDIR"] = oldTmp;
     }
     rmSync(root, { recursive: true, force: true });
   });
@@ -85,7 +85,7 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
   const headers: Record<string, string> = {};
   const receiver = { status: 503, body: "", headers };
   const server = createServer(
-    { cert: readFileSync(text(config.cert)), key: readFileSync(text(config.key)) },
+    { cert: readFileSync(text(config["cert"])), key: readFileSync(text(config["key"])) },
     (req, res) => {
       let body = "";
       req.on("data", (chunk: Buffer) => {
@@ -106,17 +106,17 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
   await once(server, "listening", { signal: t.signal });
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
-  for (const [index, client] of records(config.clients).entries()) {
+  for (const [index, client] of records(config["clients"]).entries()) {
     const envFile = join(root, `wake-${index}.env`);
     writeFileSync(
       envFile,
       `GROK_WAKE_WEBHOOK_URL=https://127.0.0.1:${address.port}/${index === 1 ? "other" : "wake"}\nGROK_WAKE_WEBHOOK_KEY=${index === 2 ? "another-secret" : "fixture-secret"}\n`,
       { mode: 0o600 },
     );
-    client.wake = { envFile };
+    client["wake"] = { envFile };
   }
-  config.stateDir = stateDir;
-  config.port = 0;
+  config["stateDir"] = stateDir;
+  config["port"] = 0;
   writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
   const [primaryCredential] = credentials;
   assert.ok(primaryCredential !== undefined, "expected a generated bridge credential");
@@ -129,8 +129,8 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
   cleanup.defer(() => stop(broker.child));
   await broker.wait(/Intercom broker started/);
   // IntercomClient paths are resolved from this process's environment.
-  process.env.PI_CODING_AGENT_DIR = env.PI_CODING_AGENT_DIR;
-  process.env.TMPDIR = root;
+  process.env["PI_CODING_AGENT_DIR"] = env.PI_CODING_AGENT_DIR;
+  process.env["TMPDIR"] = root;
   const peer = new IntercomClient();
   peer.on("error", () => {
     /* Teardown owns broker shutdown. */
@@ -148,7 +148,7 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
   for (const credential of credentials) {
     const api = await bridgeApi(bridge, credential);
     apis.push(api);
-    remoteIds.push(text((await api.api("register", {})).body.sessionId));
+    remoteIds.push(text((await api.api("register", {})).body["sessionId"]));
   }
   const quotaPath = join(stateDir, "wake-quota.sqlite");
   const clock = async (signal: NodeJS.Signals) => {
@@ -163,7 +163,7 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
       ...extra,
     });
     await bridge.wait(/"event":"listening"/);
-    if (extra.PI_FIXTURE_CRASH_BEFORE_FETCH !== "1") {
+    if (extra["PI_FIXTURE_CRASH_BEFORE_FETCH"] !== "1") {
       await clock("SIGALRM");
       // Restored registrations share one serial queue. Wait for real socket I/O
       // before advancing the clock again or the next connection can time out.
@@ -257,7 +257,7 @@ nodeTest(
     } finally {
       lock.close();
     }
-    assert.equal((await f.api(0).api("register", {})).body.sessionId, f.remoteId(0));
+    assert.equal((await f.api(0).api("register", {})).body["sessionId"], f.remoteId(0));
     const first = await queue(f, 0, "Wake the recovered peer");
     const second = await queue(f, 1, "Wake the unaffected peer again");
     for (const id of [first, second]) {
@@ -321,8 +321,9 @@ nodeTest(
       ["/wake", "/other"],
     );
     assert.deepEqual(
-      (await (await bridgeApi(f.current(), f.credential(1))).api("ack", { ids: [other] })).body
-        .acked,
+      (await (await bridgeApi(f.current(), f.credential(1))).api("ack", { ids: [other] })).body[
+        "acked"
+      ],
       [other],
     );
     await rearm(f);
@@ -346,7 +347,7 @@ nodeTest(
     await f.clock("SIGWINCH");
     await f.current().wait(new RegExp(`"messageId":"${valid}".*"result":"accepted"`));
     assert.deepEqual(
-      f.requests.map((req) => record(req.body).message_id),
+      f.requests.map((req) => record(req.body)["message_id"]),
       [denied, valid],
     );
   },
@@ -385,13 +386,13 @@ nodeTest(
     await f.clock("SIGWINCH");
     await f.current().wait(new RegExp(`"messageId":"${next}".*"result":"accepted"`));
     assert.deepEqual(
-      f.requests.map((req) => record(req.body).message_id),
+      f.requests.map((req) => record(req.body)["message_id"]),
       [parked, parked, parked, parked, parked, next],
     );
     const { api } = await bridgeApi(f.current(), f.credential(0));
-    assert.deepEqual((await api("ack", { ids: [next] })).body.acked, [next]);
+    assert.deepEqual((await api("ack", { ids: [next] })).body["acked"], [next]);
     assert.deepEqual(
-      records((await api("inbox")).body.messages).map((row) => record(row.message).id),
+      records((await api("inbox")).body["messages"]).map((row) => record(row["message"])["id"]),
       [parked],
     );
     await rearm(f);
@@ -415,8 +416,8 @@ nodeTest(
     const [attempt] = f.rows("SELECT MAX(attemptedAt) AS at FROM wake_attempts");
     assert.ok(attempt);
     assert.equal(
-      f.rows("SELECT due FROM wake_retry_after")[0]?.due,
-      numberValue(attempt.at) + 720000,
+      f.rows("SELECT due FROM wake_retry_after")[0]?.["due"],
+      numberValue(attempt["at"]) + 720000,
     );
     await f.api(0).api("ack", { ids: [first] });
     await f.restart();
@@ -424,13 +425,13 @@ nodeTest(
     await f.clock("SIGUSR2");
     await f.clock("SIGUSR2");
     assert.equal(f.requests.length, 2);
-    const httpDate = new Date(numberValue(attempt.at) + 5400000).toUTCString();
+    const httpDate = new Date(numberValue(attempt["at"]) + 5400000).toUTCString();
     f.receiver.status = 503;
     f.receiver.body = JSON.stringify({ code: "team_ip_allowlist_unavailable" });
     f.receiver.headers["Retry-After"] = httpDate;
     await f.clock("SIGQUIT");
     await f.current().wait(/"reason":"server_error"/);
-    assert.equal(f.rows("SELECT due FROM wake_retry_after")[0]?.due, Date.parse(httpDate));
+    assert.equal(f.rows("SELECT due FROM wake_retry_after")[0]?.["due"], Date.parse(httpDate));
     f.receiver.status = 204;
     await f.clock("SIGUSR2");
     assert.equal(f.requests.length, 3);
@@ -446,7 +447,9 @@ nodeTest(
     const f = await fixture(t, 1, true);
     const healthy = await f.peer.send(f.remoteId(0), { text: "already received by primary" });
     await f.current().wait(new RegExp(`"messageId":"${healthy.id}"`));
-    assert.deepEqual((await f.api(0).api("ack", { ids: [healthy.id] })).body.acked, [healthy.id]);
+    assert.deepEqual((await f.api(0).api("ack", { ids: [healthy.id] })).body["acked"], [
+      healthy.id,
+    ]);
     const payload = "actionable large payload " + "x".repeat(150000);
     const started = performance.now();
     const cold = await f.peer.send(f.remoteId(0), { text: payload });
@@ -457,7 +460,7 @@ nodeTest(
     assert.equal(f.requests.length, 1, "healthy ACK prevents fallback; cold mail alone wakes");
     const [healthyRequest] = f.requests;
     assert.ok(healthyRequest !== undefined, "expected the cold wake request");
-    assert.equal(record(healthyRequest.body).text, payload);
+    assert.equal(record(healthyRequest.body)["text"], payload);
     t.diagnostic(`real broker commit -> HTTPS result: ${elapsed.toFixed(0)}ms`);
   },
 );
@@ -486,8 +489,8 @@ nodeTest(
       const owner = events()
         .filter(
           (entry) =>
-            typeof entry.event === "string" &&
-            ["received", "request", "wake_delivery"].includes(entry.event),
+            typeof entry["event"] === "string" &&
+            ["received", "request", "wake_delivery"].includes(entry["event"]),
         )
         .map(({ timestamp, event, requestId, messageId, result }) => ({
           timestamp,
@@ -514,7 +517,7 @@ nodeTest(
     locked.exec("PRAGMA busy_timeout=1000; BEGIN EXCLUSIVE");
     const release = delay(900).then(() => {
       locked.exec("COMMIT");
-      timings.lockReleaseMs = performance.now() - started;
+      timings["lockReleaseMs"] = performance.now() - started;
       return;
     });
     const started = performance.now();
@@ -525,35 +528,40 @@ nodeTest(
           text: "healthy fsynced intake after real SQLite contention",
         })
       ).id;
-      receipts.messageId = id;
+      receipts["messageId"] = id;
       await f.current().wait(new RegExp(`"messageId":"${id}".*"result":"stored"`));
-      timings.receivedAt = numberValue(
-        locked.prepare("SELECT receivedAt FROM mailbox WHERE id=?").get(id)?.receivedAt,
+      timings["receivedAt"] = numberValue(
+        locked.prepare("SELECT receivedAt FROM mailbox WHERE id=?").get(id)?.["receivedAt"],
       );
     } finally {
       await release;
       locked.close();
     }
     const committed = performance.now();
-    timings.commitWaitMs = committed - started;
-    const storedAt = Date.parse(text(events().find((entry) => entry.messageId === id)?.timestamp));
-    timings.storedAt = storedAt;
-    timings.fullWriteWaitMs = storedAt - timings.receivedAt;
+    timings["commitWaitMs"] = committed - started;
+    const storedAt = Date.parse(
+      text(events().find((entry) => entry["messageId"] === id)?.["timestamp"]),
+    );
+    timings["storedAt"] = storedAt;
+    timings["fullWriteWaitMs"] = storedAt - timings["receivedAt"];
     assert.ok(committed - started >= 800, "real SQLite writer contention delayed mailbox commit");
-    assert.ok(storedAt - timings.receivedAt >= 800, "owner's FULL write actually waited on SQLite");
-    timings.inboxStartAfterObservedCommitMs = performance.now() - committed;
+    assert.ok(
+      storedAt - timings["receivedAt"] >= 800,
+      "owner's FULL write actually waited on SQLite",
+    );
+    timings["inboxStartAfterObservedCommitMs"] = performance.now() - committed;
     const inbox = await f.api(0).api("inbox");
-    timings.inboxResponseAfterObservedCommitMs = performance.now() - committed;
-    receipts.inbox = { status: inbox.status, requestId: inbox.body.requestId };
+    timings["inboxResponseAfterObservedCommitMs"] = performance.now() - committed;
+    receipts["inbox"] = { status: inbox.status, requestId: inbox.body["requestId"] };
     assert.equal(inbox.status, 200);
     const intake = inbox.body;
     assert.deepEqual(
-      records(intake.messages).map((entry) => record(entry.message).id),
+      records(intake["messages"]).map((entry) => record(entry["message"])["id"]),
       [id],
     );
-    const envelope = record(records(intake.messages)[0]);
-    assert.equal(record(envelope.from).id, f.peer.sessionId);
-    assert.deepEqual(record(record(envelope.message).content), {
+    const envelope = record(records(intake["messages"])[0]);
+    assert.equal(record(envelope["from"])["id"], f.peer.sessionId);
+    assert.deepEqual(record(record(envelope["message"])["content"]), {
       text: "healthy fsynced intake after real SQLite contention",
     });
     const fd = openSync(join(f.root, "primary-intake.json"), "w", 0o600);
@@ -563,36 +571,36 @@ nodeTest(
     } finally {
       closeSync(fd);
     }
-    timings.fsyncCompleteAfterObservedCommitMs = performance.now() - committed;
+    timings["fsyncCompleteAfterObservedCommitMs"] = performance.now() - committed;
     // The inbox response witnesses owner processing after storeReceive/changed. Check the actual
     // durable deadline, not whether 1400ms of deliberate sleep leaves enough CI time for TLS/fsync.
     const batches = f.rows("SELECT due, backoff FROM wake_batches");
     assert.equal(batches.length, 1, "owner published one initial grace for the fresh mailbox");
     const [initialBatch] = batches;
     assert.ok(initialBatch !== undefined, "expected one initial wake batch");
-    assert.equal(initialBatch.backoff, 0, "deadline is initial grace, not a retry");
-    const due = numberValue(initialBatch.due);
-    timings.due = due;
-    timings.graceAfterStoredLogMs = due - storedAt;
+    assert.equal(initialBatch["backoff"], 0, "deadline is initial grace, not a retry");
+    const due = numberValue(initialBatch["due"]);
+    timings["due"] = due;
+    timings["graceAfterStoredLogMs"] = due - storedAt;
     assert.ok(due >= storedAt + 2000, "FULL commit leaves the entire two-second ACK grace");
-    timings.ackStartAfterObservedCommitMs = performance.now() - committed;
+    timings["ackStartAfterObservedCommitMs"] = performance.now() - committed;
     const ack = await f.api(0).api("ack", { ids: [id] });
-    timings.ackResponseAfterObservedCommitMs = performance.now() - committed;
-    receipts.ack = { status: ack.status, requestId: ack.body.requestId };
-    receipts.attemptsAfterAck = f.rows("SELECT attemptedAt FROM wake_attempts").length;
-    receipts.requestsAfterAck = f.requests.length;
+    timings["ackResponseAfterObservedCommitMs"] = performance.now() - committed;
+    receipts["ack"] = { status: ack.status, requestId: ack.body["requestId"] };
+    receipts["attemptsAfterAck"] = f.rows("SELECT attemptedAt FROM wake_attempts").length;
+    receipts["requestsAfterAck"] = f.requests.length;
     assert.equal(ack.status, 200);
-    assert.deepEqual(ack.body.acked, [id]);
-    const requestId = text(ack.body.requestId);
+    assert.deepEqual(ack.body["acked"], [id]);
+    const requestId = text(ack.body["requestId"]);
     await f.current().wait(new RegExp(`"requestId":"${requestId}".*"result":"ok"`));
-    const ackEvents = events().filter((entry) => entry.requestId === requestId);
+    const ackEvents = events().filter((entry) => entry["requestId"] === requestId);
     assert.equal(ackEvents.length, 1);
     const [ackEvent] = ackEvents;
     assert.ok(ackEvent !== undefined, "expected one request event");
-    assert.equal(ackEvent.event, "request");
-    assert.equal(ackEvent.result, "ok");
-    const ackAt = Date.parse(text(ackEvent.timestamp));
-    timings.ackOwnerAfterStoredLogMs = ackAt - storedAt;
+    assert.equal(ackEvent["event"], "request");
+    assert.equal(ackEvent["result"], "ok");
+    const ackAt = Date.parse(text(ackEvent["timestamp"]));
+    timings["ackOwnerAfterStoredLogMs"] = ackAt - storedAt;
     // Response delivery/client scheduling can lag actual ACK processing. Its correlated owner
     // receipt is after durable ACK/reconciliation and before HTTP reply, the relevant boundary.
     assert.ok(ackAt < due, "owner processed successful primary ACK within post-commit grace");
@@ -602,14 +610,15 @@ nodeTest(
       text: "cold wake witnesses processing beyond the prior ACK grace",
     });
     await f.current().wait(new RegExp(`"messageId":"${cold.id}".*"result":"http_rejected"`));
-    timings.coldWitnessAfterObservedCommitMs = performance.now() - committed;
+    timings["coldWitnessAfterObservedCommitMs"] = performance.now() - committed;
     const coldAt = Date.parse(
       text(
-        events().find((entry) => entry.messageId === cold.id && entry.event === "wake_delivery")
-          ?.timestamp,
+        events().find(
+          (entry) => entry["messageId"] === cold.id && entry["event"] === "wake_delivery",
+        )?.["timestamp"],
       ),
     );
-    receipts.cold = { messageId: cold.id, timestamp: coldAt };
+    receipts["cold"] = { messageId: cold.id, timestamp: coldAt };
     assert.ok(coldAt >= due, "owner processed cold wake beyond the healthy mail's saved grace");
     assert.equal(f.rows("SELECT attemptedAt FROM wake_attempts").length, 1);
     assert.equal(
@@ -619,7 +628,7 @@ nodeTest(
     );
     const [coldRequest] = f.requests;
     assert.ok(coldRequest !== undefined, "expected the fallback wake request");
-    assert.equal(record(coldRequest.body).message_id, cold.id);
+    assert.equal(record(coldRequest.body)["message_id"], cold.id);
   },
 );
 
@@ -634,7 +643,7 @@ nodeTest(
     await f.current().wait(/"result":"http_rejected"/);
     const [attemptRow] = f.rows("SELECT attemptedAt FROM wake_attempts");
     assert.ok(attemptRow !== undefined, "expected a wake attempt row");
-    const attemptTime = attemptRow.attemptedAt;
+    const attemptTime = attemptRow["attemptedAt"];
     assert.ok(typeof attemptTime === "number");
     const envFile = join(f.root, "wake-0.env");
     writeFileSync(
@@ -647,16 +656,16 @@ nodeTest(
     await f.current().wait(/"event":"allowlist_reloaded"/, after);
     await f.clock("SIGWINCH");
     assert.deepEqual(
-      f.rows("SELECT due FROM wake_batches").map((row) => row.due),
+      f.rows("SELECT due FROM wake_batches").map((row) => row["due"]),
       [attemptTime + 30000],
       "scheduled reconciliation must retain the original retry deadline without ACK",
     );
     const inbox = await f.api(0).api("inbox");
     assert.equal(inbox.status, 200);
-    assert.equal(records(inbox.body.messages).length, 1);
+    assert.equal(records(inbox.body["messages"]).length, 1);
     await f.clock("SIGWINCH");
     assert.deepEqual(
-      f.rows("SELECT due FROM wake_batches").map((row) => row.due),
+      f.rows("SELECT due FROM wake_batches").map((row) => row["due"]),
       [attemptTime + 30000],
     );
     assert.equal(
@@ -681,7 +690,7 @@ nodeTest(
       await f.current().wait(/"result":"http_rejected"/, after);
       assert.equal(f.requests.length, index + 1);
       // Actual ACK permits a fresh immediate wake, without inheriting the prior batch's backoff.
-      assert.deepEqual((await f.api(identity).api("ack", { ids: [sent.id] })).body.acked, [
+      assert.deepEqual((await f.api(identity).api("ack", { ids: [sent.id] })).body["acked"], [
         sent.id,
       ]);
     }
@@ -722,7 +731,7 @@ nodeTest(
     f.current().child.kill("SIGHUP");
     await f.current().wait(/"event":"allowlist_reloaded"/, beforeRotation);
     const rotatedApi = await bridgeApi(f.current(), rotated);
-    const rotatedId = text((await rotatedApi.api("register", {})).body.sessionId);
+    const rotatedId = text((await rotatedApi.api("register", {})).body["sessionId"]);
     const fresh = await f.peer.send(rotatedId, { text: "rotation does not buy more capacity" });
     await f.current().wait(new RegExp(`"messageId":"${fresh.id}"`));
     await f.clock("SIGWINCH");
@@ -736,8 +745,8 @@ nodeTest(
     await f.clock("SIGWINCH");
     await f.current().wait(/"result":"http_rejected"/, otherAfter);
     assert.equal(f.requests.length, 22, "two URLs recover automatically at the budget deadline");
-    assert.ok(f.requests.some((request) => record(request.body).message_id === final.id));
-    assert.ok(f.requests.some((request) => record(request.body).message_id === fresh.id));
+    assert.ok(f.requests.some((request) => record(request.body)["message_id"] === final.id));
+    assert.ok(f.requests.some((request) => record(request.body)["message_id"] === fresh.id));
   },
 );
 
@@ -777,11 +786,13 @@ nodeTest(
     } finally {
       closeSync(fd);
     }
-    assert.deepEqual((await f.api(0).api("ack", { ids: [healthy.id] })).body.acked, [healthy.id]);
+    assert.deepEqual((await f.api(0).api("ack", { ids: [healthy.id] })).body["acked"], [
+      healthy.id,
+    ]);
     await f.clock("SIGWINCH");
     assert.equal(f.requests.length, 0);
     assert.equal(
-      records((await f.api(0).api("inbox")).body.messages).length,
+      records((await f.api(0).api("inbox")).body["messages"]).length,
       11,
       "suppression preserves every unacknowledged payload",
     );
@@ -801,8 +812,8 @@ nodeTest(
     assert.equal(f.requests.length, 1, "all retained fingerprints on a URL form one cold batch");
     const [wakeRequest] = f.requests;
     assert.ok(wakeRequest !== undefined, "expected one cold wake request");
-    assert.equal(record(wakeRequest.body).message_id, explicit.id);
-    assert.equal(record(wakeRequest.body).ask_id, null);
+    assert.equal(record(wakeRequest.body)["message_id"], explicit.id);
+    assert.equal(record(wakeRequest.body)["ask_id"], null);
     for (let index = 0; index < 32; index++) {
       joined.push((await f.peer.send(f.remoteId(2), { text: `after POST flood ${index}` })).id);
     }
@@ -812,16 +823,16 @@ nodeTest(
     await f.clock("SIGWINCH");
     assert.equal(f.requests.length, 1, "new pending flood does not bypass cold batch backoff");
     assert.deepEqual(
-      (await f.api(0).api("ack", { ids: [explicit.id, bracketedFyi.id] })).body.acked,
+      (await f.api(0).api("ack", { ids: [explicit.id, bracketedFyi.id] })).body["acked"],
       [explicit.id, bracketedFyi.id],
     );
     const [attemptRow] = f.rows("SELECT attemptedAt FROM wake_attempts");
     assert.ok(attemptRow !== undefined, "expected a wake attempt row");
-    const attemptTime = attemptRow.attemptedAt;
+    const attemptTime = attemptRow["attemptedAt"];
     assert.ok(typeof attemptTime === "number");
     await f.restart();
     assert.deepEqual(
-      f.rows("SELECT due FROM wake_batches").map((row) => row.due),
+      f.rows("SELECT due FROM wake_batches").map((row) => row["due"]),
       [attemptTime + 30000],
       "restart retains the exact original uncertainty deadline across all fingerprints",
     );
@@ -832,7 +843,7 @@ nodeTest(
     );
     f.apis[0] = await bridgeApi(f.current(), f.credential(0));
     f.apis[2] = await bridgeApi(f.current(), f.credential(2));
-    assert.deepEqual((await f.api(2).api("ack", { ids: joined })).body.acked, joined);
+    assert.deepEqual((await f.api(2).api("ack", { ids: joined })).body["acked"], joined);
     await f.clock("SIGUSR1");
     assert.equal(f.requests.length, 1, "real ACKs transfer durable intake and retire notification");
     const newMail = await f.peer.send(f.remoteId(0), {
@@ -871,9 +882,9 @@ nodeTest(
     assert.equal(f.requests.length, 1);
     const [unsettledRow] = f.rows("SELECT settledAt FROM wake_attempts");
     assert.ok(unsettledRow !== undefined, "expected a wake attempt row");
-    assert.equal(unsettledRow.settledAt, null);
+    assert.equal(unsettledRow["settledAt"], null);
     chmodSync(f.quotaPath, 0o600);
-    assert.deepEqual((await f.api(0).api("ack", { ids: [sent.id] })).body.acked, [sent.id]);
+    assert.deepEqual((await f.api(0).api("ack", { ids: [sent.id] })).body["acked"], [sent.id]);
     await f.clock("SIGALRM");
     assert.equal(
       f.rows("SELECT due FROM wake_batches").length,
@@ -883,7 +894,7 @@ nodeTest(
     const [settledRow] = f.rows("SELECT settledAt FROM wake_attempts");
     assert.ok(settledRow !== undefined, "expected a wake attempt row");
     assert.equal(
-      typeof settledRow.settledAt,
+      typeof settledRow["settledAt"],
       "number",
       "empty reconciliation still retries the failed durable settlement",
     );
@@ -932,7 +943,7 @@ nodeTest(
     assert.equal(f.requests.length, 1);
     const [retainedRequest] = f.requests;
     assert.ok(retainedRequest !== undefined, "expected the retained wake request");
-    assert.equal(record(retainedRequest.body).message_id, sent.id);
+    assert.equal(record(retainedRequest.body)["message_id"], sent.id);
     await stop(f.current().child);
     writeFileSync(f.quotaPath, "corrupt quota ledger", { mode: 0o600 });
     await assert.rejects(f.restart(), /Exited before/);

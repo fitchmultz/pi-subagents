@@ -11,7 +11,7 @@ function string(value: unknown) {
 }
 
 export function claimText(args: Readonly<Record<string, unknown>>): string {
-  return string(args.workingOn) ?? string(args.message) ?? "";
+  return string(args["workingOn"]) ?? string(args["message"]) ?? "";
 }
 
 const JSON_NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
@@ -200,10 +200,10 @@ function displayName(value: unknown) {
 
 function fallbackName(tool: string, action: string, args: Readonly<Record<string, unknown>>) {
   if (tool === roamTools.delegate) {
-    return displayName(args.name) ?? displayName(humanLabel(undefined, string(args.task)));
+    return displayName(args["name"]) ?? displayName(humanLabel(undefined, string(args["task"])));
   }
   return tool === roamTools.intercom && (action === "send" || action === "last")
-    ? displayName(args.to)
+    ? displayName(args["to"])
     : undefined;
 }
 
@@ -229,11 +229,12 @@ type Presentation = {
 };
 
 function metadata(kept: ReturnType<typeof retained>, args: Readonly<Record<string, unknown>>) {
-  const forked = kept("forked") ?? (args.context === "fork" || args.forkEntryId !== undefined);
+  const forked =
+    kept("forked") ?? (args["context"] === "fork" || args["forkEntryId"] !== undefined);
   return {
     forked: forked === true,
-    readOnly: (kept("readOnly") ?? args.readOnly) === true,
-    model: string(kept("model")) ?? string(args.model),
+    readOnly: (kept("readOnly") ?? args["readOnly"]) === true,
+    model: string(kept("model")) ?? string(args["model"]),
   };
 }
 
@@ -303,8 +304,8 @@ function retainedCount(
     return count;
   }
   // Direct labels can lack a receipt. Complete arguments still show the batch.
-  if (action === "handled" && Array.isArray(args.ids) && args.ids.length > 0) {
-    return new Set(args.ids).size;
+  if (action === "handled" && Array.isArray(args["ids"]) && args["ids"].length > 0) {
+    return new Set(args["ids"]).size;
   }
   return;
 }
@@ -316,7 +317,7 @@ export function presentation(call: ItemCall): Presentation {
   const action =
     call.name === roamTools.delegate
       ? "delegate"
-      : (string(kept("action")) ?? string(args.action) ?? "");
+      : (string(kept("action")) ?? string(args["action"]) ?? "");
   const label =
     string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, action, args);
   const conversation = kept("conversation");
@@ -334,7 +335,8 @@ export function presentation(call: ItemCall): Presentation {
       (status === undefined &&
         (call.args.kind === "object"
           ? normalizeLine(claimText(args)) === undefined
-          : typeof args.workingOn === "string" && normalizeLine(args.workingOn) === undefined)),
+          : typeof args["workingOn"] === "string" &&
+            normalizeLine(args["workingOn"]) === undefined)),
   };
 }
 
