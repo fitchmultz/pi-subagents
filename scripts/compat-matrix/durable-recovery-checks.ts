@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../../src/shared/unknown.ts";
 import {
   assertArray,
@@ -235,9 +236,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
             }
           },
         });
-        parentConvId = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
-        state.parentConvId = parentConvId;
         try {
+          parentConvId = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
+          state.parentConvId = parentConvId;
           await submitAndWait(host, opened1.root, "LAUNCH_STOP_CHILD");
           const entries = await allConversationEntries(host, opened1.root);
           const stopReceipt = parseToolResultMessageJson(
@@ -247,20 +248,19 @@ export async function checkStopNoResurrectionAndIntercomWake(
           state.stopRunId = assertNumber(stopReceipt.runId, "stopRunId");
           stopChildConvId = assertNumber(stopReceipt.conversationId, "stopChildConvId");
 
-          await Promise.race([
-            Promise.all([reporterPendingReady, reporterDispatchGateReady]),
-            new Promise<never>((_resolve, reject) => {
-              setTimeout(
-                () =>
-                  reject(
-                    new Error(
-                      `pre-dispatch stop gates not reached (reporterPending=${String(reporterPendingSeen)}, reporterDispatchGate=${String(reporterDispatchGateSeen)})`,
-                    ),
-                  ),
-                10_000,
-              );
-            }),
-          ]);
+          const gatesTimeout = new AbortController();
+          try {
+            await Promise.race([
+              Promise.all([reporterPendingReady, reporterDispatchGateReady]),
+              delay(10_000, undefined, { signal: gatesTimeout.signal }).then(() => {
+                throw new Error(
+                  `pre-dispatch stop gates not reached (reporterPending=${String(reporterPendingSeen)}, reporterDispatchGate=${String(reporterDispatchGateSeen)})`,
+                );
+              }),
+            ]);
+          } finally {
+            gatesTimeout.abort();
+          }
 
           // Stop via the extension's actual agent_runs { action: "stop" } tool BEFORE reporter dispatches child work.
           await submitAndWait(host, opened1.root, "ISSUE_STOP");

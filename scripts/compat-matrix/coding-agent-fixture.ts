@@ -249,6 +249,31 @@ export default function(pi) {
 `;
 }
 
+export function cleanupCodingAgentFixture(
+  root: string,
+  runtimeDir: string | undefined,
+  prevEnv: Readonly<Record<string, string | undefined>>,
+  keepTemp: boolean,
+): void {
+  try {
+    for (const [key, value] of Object.entries(prevEnv)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  } finally {
+    if (!keepTemp) {
+      try {
+        removeRuntimeTempDir(runtimeDir);
+      } finally {
+        removeTempDir(root);
+      }
+    }
+  }
+}
+
 export async function openBaseSession(options: {
   readonly packageRoot: string;
   readonly hostRoot: string;
@@ -260,20 +285,6 @@ export async function openBaseSession(options: {
   const piAiUrl = import.meta.resolve("@earendil-works/pi-ai");
   const typeboxUrl = pathToFileURL(hostRequire.resolve("typebox")).href;
 
-  const root = createShortTempDir("ps-6cell-base-");
-  const workDir = join(root, "work");
-  const controlDir = join(root, "control");
-  const agentDir = join(root, "agent");
-  // Keep observation socket paths short even under macOS's per-user TMPDIR.
-  const icDir = createShortTempDir("i");
-  const cleanupTempDirs = (): void => {
-    if (options.keepTemp) {
-      return;
-    }
-    removeTempDir(root);
-    removeRuntimeTempDir(icDir);
-  };
-
   const prevEnv = {
     HOME: process.env.HOME,
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
@@ -281,20 +292,37 @@ export async function openBaseSession(options: {
     PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
     PI_OFFLINE: process.env.PI_OFFLINE,
   };
-  const restoreEnv = (): void => {
-    for (const [k, v] of Object.entries(prevEnv)) {
-      if (v === undefined) {
-        delete process.env[k];
-      } else {
-        process.env[k] = v;
-      }
-    }
-  };
-
   let processes: SmokeProcesses | undefined;
   let brokerRun: Promise<unknown> | undefined;
   let session: sdk.AgentSession | undefined;
+  let runtimeDir: string | undefined;
+  const root = createShortTempDir("ps-6cell-base-");
+  const close = async (): Promise<void> => {
+    try {
+      if (session !== undefined) {
+        try {
+          await session.abort();
+          await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        } finally {
+          await Promise.try(session.dispose.bind(session));
+        }
+      }
+    } finally {
+      try {
+        await processes?.stop();
+        await brokerRun;
+      } finally {
+        cleanupCodingAgentFixture(root, runtimeDir, prevEnv, options.keepTemp);
+      }
+    }
+  };
   try {
+    const workDir = join(root, "work");
+    const controlDir = join(root, "control");
+    const agentDir = join(root, "agent");
+    // Keep observation socket paths short even under macOS's per-user TMPDIR.
+    const icDir = createShortTempDir("i");
+    runtimeDir = icDir;
     mkdirSync(workDir, { recursive: true });
     mkdirSync(controlDir, { recursive: true });
     mkdirSync(join(agentDir, "extensions"), { recursive: true });
@@ -400,49 +428,26 @@ export async function openBaseSession(options: {
       },
     });
 
-    const boundSession = session;
-    const boundProcesses = processes;
-    const boundBrokerRun = brokerRun;
-    const close = async (): Promise<void> => {
-      try {
-        await boundSession.abort();
-        await boundSession.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-        await Promise.try(boundSession.dispose.bind(boundSession));
-      } finally {
-        await boundProcesses.stop();
-        await boundBrokerRun;
-        restoreEnv();
-        cleanupTempDirs();
-      }
-    };
-
     return {
       root,
       workDir,
       agentDir,
       icDir,
-      session: boundSession,
-      processes: boundProcesses,
+      session,
+      processes,
       errors,
       events,
       close,
     };
   } catch (error) {
     try {
-      if (session !== undefined) {
-        await session.abort();
-        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-        await Promise.try(session.dispose.bind(session));
-      }
-    } finally {
-      if (processes !== undefined) {
-        await processes.stop();
-      }
-      if (brokerRun !== undefined) {
-        await brokerRun;
-      }
-      restoreEnv();
-      cleanupTempDirs();
+      await close();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        "Coding-agent fixture setup and cleanup failed",
+        { cause: cleanupError },
+      );
     }
     throw error;
   }

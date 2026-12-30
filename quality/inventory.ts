@@ -4,7 +4,6 @@ import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { run } from "./process.ts";
 import { compilerFiles } from "./compiler.ts";
-import { isRecord } from "../src/shared/unknown.ts";
 
 export const sourcePattern = /\.(?:[cm]?[jt]sx?)$/;
 export const declarationPattern = /\.d\.[cm]?ts$/;
@@ -47,14 +46,6 @@ export function checkDependencies(root: string, files: readonly string[]): void 
   for (const file of files.filter(isTest)) {
     assert.ok(!closure.has(resolve(root, file)), `${file}: production depends on test-only source`);
   }
-}
-
-export function compilerConfig(root: string): Record<string, unknown> {
-  const value: unknown = JSON.parse(
-    run(process.execPath, ["scripts/typescript.mjs", "--showConfig"], root),
-  );
-  assert.ok(isRecord(value), "TypeScript must resolve a project");
-  return value;
 }
 
 export function checkMembership(

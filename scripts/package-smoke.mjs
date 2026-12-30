@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   cpSync,
@@ -16,12 +17,12 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { hostRoot } from "./compat-host.mjs";
 import { sanitizedEnv } from "./fork-host.mjs";
 import { compilerInvocation } from "./typescript.mjs";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../src/shared/schema.ts";
+import { trySignalChildTree } from "../src/shared/post-exit-stdio-guard.ts";
 import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
@@ -44,46 +45,19 @@ const tarball = process.argv[2] ?? process.env.PI_COMPAT_TARBALL;
 const candidate = tarball === undefined ? undefined : resolve(tarball);
 const root = mkdtempSync(join(tmpdir(), "ps-package-"));
 const packDir = join(root, "pack");
-mkdirSync(packDir);
 
 const cancellation = new AbortController();
-/** @type {Set<import("node:child_process").ChildProcess>} */
+/** @type {Set<(signal: NodeJS.Signals) => void>} */
 const activeChildren = new Set();
 const cancel = (/** @type {NodeJS.Signals} */ signal) => {
   cancellation.abort(new Error(`Cancelled by ${signal}`));
   process.exitCode = 1;
-  for (const child of activeChildren) {
-    child.kill(signal);
+  for (const terminate of activeChildren) {
+    terminate(signal);
   }
 };
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(signal, cancel);
-}
-
-const execFileAsync = promisify(execFile);
-
-/**
- * @param {string} command
- * @param {readonly string[]} args
- * @param {unknown} error
- * @param {boolean} timedOut
- * @returns {Error}
- */
-function formatExecFailure(command, args, error, timedOut) {
-  const record = isRecord(error) ? error : {};
-  const stdout = typeof record.stdout === "string" ? record.stdout : "";
-  const stderr = typeof record.stderr === "string" ? record.stderr : "";
-  const code =
-    typeof record.code === "string" || typeof record.code === "number"
-      ? String(record.code)
-      : "none";
-  const signal = typeof record.signal === "string" ? record.signal : "none";
-  const killed = record.killed === true ? "true" : "false";
-  const reason = error instanceof Error && error.message !== "" ? `\n${error.message}` : "";
-  return new Error(
-    `${command} ${args.join(" ")}${timedOut ? " timed out" : " failed"} (code=${code}, signal=${signal}, killed=${killed}${timedOut ? ", timedOut=true" : ""})${reason}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
-    error instanceof Error ? { cause: error } : undefined,
-  );
 }
 
 /**
@@ -96,62 +70,73 @@ function formatExecFailure(command, args, error, timedOut) {
  */
 async function run(command, args, cwd = process.cwd(), env = process.env, options = {}) {
   cancellation.signal.throwIfAborted();
-  // execFile abort rejects before the child closes, so forward the signal and await close.
-  const pending = execFileAsync(command, args, {
-    cwd,
-    env,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  const child = pending.child;
-  activeChildren.add(child);
-  /** @type {{ timedOut: boolean }} */
-  const timeout = { timedOut: false };
+  const child = spawn(command, args, { cwd, env, detached: process.platform !== "win32" });
+  const state = { timedOut: false };
+  let terminating = false;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let killTimer;
-  const timer = setTimeout(() => {
-    timeout.timedOut = true;
-    child.kill("SIGTERM");
+  const terminate = (/** @type {NodeJS.Signals} */ signal) => {
+    if (terminating) {
+      return;
+    }
+    terminating = true;
+    trySignalChildTree(child, signal);
+    // Allow native session teardown and escalation for detached actors and their broker.
     killTimer = setTimeout(() => {
-      child.kill("SIGKILL");
-      child.stdout?.destroy();
-      child.stderr?.destroy();
-    }, 5_000);
+      trySignalChildTree(child, "SIGKILL");
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, 15_000);
     killTimer.unref();
+  };
+  const onExit = () => {
+    if (terminating) {
+      trySignalChildTree(child, "SIGKILL");
+    }
+  };
+  child.once("exit", onExit);
+  activeChildren.add(terminate);
+  const timer = setTimeout(() => {
+    state.timedOut = true;
+    terminate("SIGTERM");
   }, 120_000);
-  if (options.input !== undefined) {
-    child.stdin?.on("error", () => {
-      // A command may exit before reading RPC input; execFile reports its exit status.
+  /** @type {unknown} */ let failure;
+  const output = { stdout: "", stderr: "" };
+  for (const name of /** @type {const} */ (["stdout", "stderr"])) {
+    let bytes = 0;
+    child[name].setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > 16 * 1024 * 1024) {
+        failure ??= new Error(`${name} exceeded the output limit`);
+        terminate("SIGTERM");
+        return;
+      }
+      output[name] += chunk;
     });
-    child.stdin?.end(options.input);
   }
-  let result;
+  child.stdin.on("error", () => {
+    // A command may exit before reading RPC input; the exit status is authoritative.
+  });
+  child.stdin.end(options.input);
   try {
-    result = await pending;
+    await once(child, "close");
   } catch (error) {
-    cancellation.signal.throwIfAborted();
-    throw formatExecFailure(command, args, error, timeout.timedOut);
+    failure ??= error;
   } finally {
     clearTimeout(timer);
     clearTimeout(killTimer);
-    activeChildren.delete(child);
+    child.off("exit", onExit);
+    activeChildren.delete(terminate);
   }
   cancellation.signal.throwIfAborted();
-  if (timeout.timedOut) {
-    throw formatExecFailure(
-      command,
-      args,
-      {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        code: child.exitCode,
-        signal: child.signalCode,
-        killed: child.killed,
-      },
-      true,
+  if (state.timedOut || child.exitCode !== 0 || failure !== undefined) {
+    const reason = failure instanceof Error ? `\n${failure.message}` : "";
+    throw new Error(
+      `${command} ${args.join(" ")}${state.timedOut ? " timed out" : " failed"} (code=${child.exitCode ?? "none"}, signal=${child.signalCode ?? "none"})${reason}\nstdout:\n${output.stdout}\nstderr:\n${output.stderr}`,
+      { cause: failure },
     );
   }
-  return result.stdout;
+  return output.stdout;
 }
 
 function verifyManifest(/** @type {unknown} */ manifest) {
@@ -467,6 +452,7 @@ try {
 }
 
 try {
+  mkdirSync(packDir);
   verifyManifest(packageJson);
   process.env.PI_PACKAGE_DIR = hostRoot;
   const packValidator = compile(
@@ -513,6 +499,8 @@ try {
     "LICENSE",
     "README.md",
     "dist/index.js",
+    "dist/durable/index.js",
+    "dist/durable/index.d.ts",
     "dist/intercom-client.js",
     "dist/intercom-client.d.ts",
     "dist/build-info.js",

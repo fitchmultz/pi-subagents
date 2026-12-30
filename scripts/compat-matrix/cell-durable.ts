@@ -343,8 +343,8 @@ async function checkCallIdCollisionAndNativeReplay(
             }
           },
         });
-        parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
         try {
+          parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
           await callAsyncMethod(
             opened1.root,
             "submit",
@@ -739,8 +739,8 @@ async function checkCrashBeforeReporterDispatch(
             }
           },
         });
-        parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
         try {
+          parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
           await callAsyncMethod(
             opened1.root,
             "submit",

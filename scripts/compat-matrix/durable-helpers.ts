@@ -321,94 +321,8 @@ export async function openDurableHarness(
   const registry = createRegistry();
 
   let sandbox: unknown;
-  if (options.withCodingTools === true) {
-    const createCodingTools = assertFunction(
-      host.toolsMod.createCodingTools,
-      "tools.createCodingTools",
-    );
-    const createCodemodeExtension = assertFunction(
-      host.codemodeMod.createCodemodeExtension,
-      "codemode.createCodemodeExtension",
-    );
-    const CodemodeSandboxCtor = assertConstructor(
-      host.piCodemode.CodemodeSandbox,
-      "pi-codemode.CodemodeSandbox",
-    );
-    sandbox = new CodemodeSandboxCtor();
-    callMethod(registry, "install", createCodingTools());
-    callMethod(registry, "install", createCodemodeExtension({ sandbox, models: false }));
-  }
-
-  const rawSubagentsExt = host.createSubagentsDurableExtension(
-    host.durable,
-    options.extensionOptions ?? {},
-  );
-  const subagentsExt =
-    options.beforeReporterPhase === undefined
-      ? rawSubagentsExt
-      : wrapExtensionTaskPhases(
-          rawSubagentsExt,
-          "fitchmultz.subagents.reporter",
-          options.beforeReporterPhase,
-        );
-  callMethod(registry, "install", subagentsExt);
-
   let rawStorage: unknown;
-  if (options.sqliteFile !== undefined) {
-    const openSqlite = assertFunction(
-      host.sqliteNode.openNodeSqliteStorage,
-      "sqlite/node.openNodeSqliteStorage",
-    );
-    rawStorage = await Promise.resolve(openSqlite(options.sqliteFile));
-  } else {
-    const MemoryStorageCtor = assertConstructor(
-      host.durable.MemoryStorage,
-      "durable.MemoryStorage",
-    );
-    rawStorage = new MemoryStorageCtor();
-  }
-  const storage =
-    options.beforeCommit === undefined && options.onCommit === undefined
-      ? rawStorage
-      : wrapStorageWithCommitObserver(rawStorage, {
-          beforeCommit: options.beforeCommit,
-          onCommit: options.onCommit,
-        });
-
-  const reports: unknown[] = [];
-  const envFactory =
-    options.workspaceDir === undefined
-      ? undefined
-      : (target: unknown) => {
-          const NodeEnvCtor = assertConstructor(
-            host.envNode.NodeExecutionEnv,
-            "env/node.NodeExecutionEnv",
-          );
-          const cwdValue =
-            isRecord(target) && typeof target.cwd === "string" ? target.cwd : options.workspaceDir;
-          return new NodeEnvCtor({ cwd: cwdValue });
-        };
-
-  const harnessObj = assertRecord(host.durable.Harness, "durable.Harness");
-  const openFn = assertFunction(harnessObj.open, "durable.Harness.open");
-  const harness = await Promise.resolve(
-    openFn(
-      storage,
-      {
-        models,
-        registry,
-        ...(envFactory === undefined ? {} : { env: envFactory }),
-        onReport: (report: unknown) => {
-          reports.push(report);
-        },
-      },
-      host.backgroundContext,
-    ),
-  );
-  const root = await callAsyncMethod(harness, "root", host.backgroundContext, {
-    agent: { model: { provider: "faux", modelId: "faux-1" } },
-  });
-
+  let harness: unknown;
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) {
@@ -416,22 +330,127 @@ export async function openDurableHarness(
     }
     closed = true;
     try {
-      await callAsyncMethod(harness, "close", host.backgroundContext);
+      if (harness !== undefined) {
+        await callAsyncMethod(harness, "close", host.backgroundContext);
+      }
     } finally {
       try {
-        if (sandbox !== undefined && typeof getProp(sandbox, "close") === "function") {
+        if (typeof getProp(sandbox, "close") === "function") {
           await callAsyncMethod(sandbox, "close");
         }
       } finally {
-        const closeStorage = getProp(rawStorage, "close");
-        if (typeof closeStorage === "function") {
+        if (typeof getProp(rawStorage, "close") === "function") {
           await callAsyncMethod(rawStorage, "close", host.backgroundContext);
         }
       }
     }
   };
 
-  return { storage, harness, root, models, faux, registry, reports, close };
+  try {
+    if (options.withCodingTools === true) {
+      const createCodingTools = assertFunction(
+        host.toolsMod.createCodingTools,
+        "tools.createCodingTools",
+      );
+      const createCodemodeExtension = assertFunction(
+        host.codemodeMod.createCodemodeExtension,
+        "codemode.createCodemodeExtension",
+      );
+      const CodemodeSandboxCtor = assertConstructor(
+        host.piCodemode.CodemodeSandbox,
+        "pi-codemode.CodemodeSandbox",
+      );
+      sandbox = new CodemodeSandboxCtor();
+      callMethod(registry, "install", createCodingTools());
+      callMethod(registry, "install", createCodemodeExtension({ sandbox, models: false }));
+    }
+
+    const rawSubagentsExt = host.createSubagentsDurableExtension(
+      host.durable,
+      options.extensionOptions ?? {},
+    );
+    const subagentsExt =
+      options.beforeReporterPhase === undefined
+        ? rawSubagentsExt
+        : wrapExtensionTaskPhases(
+            rawSubagentsExt,
+            "fitchmultz.subagents.reporter",
+            options.beforeReporterPhase,
+          );
+    callMethod(registry, "install", subagentsExt);
+
+    if (options.sqliteFile !== undefined) {
+      const openSqlite = assertFunction(
+        host.sqliteNode.openNodeSqliteStorage,
+        "sqlite/node.openNodeSqliteStorage",
+      );
+      rawStorage = await Promise.resolve(openSqlite(options.sqliteFile));
+    } else {
+      const MemoryStorageCtor = assertConstructor(
+        host.durable.MemoryStorage,
+        "durable.MemoryStorage",
+      );
+      rawStorage = new MemoryStorageCtor();
+    }
+    const storage =
+      options.beforeCommit === undefined && options.onCommit === undefined
+        ? rawStorage
+        : wrapStorageWithCommitObserver(rawStorage, {
+            beforeCommit: options.beforeCommit,
+            onCommit: options.onCommit,
+          });
+
+    const reports: unknown[] = [];
+    const envFactory =
+      options.workspaceDir === undefined
+        ? undefined
+        : (target: unknown) => {
+            const NodeEnvCtor = assertConstructor(
+              host.envNode.NodeExecutionEnv,
+              "env/node.NodeExecutionEnv",
+            );
+            const cwdValue =
+              isRecord(target) && typeof target.cwd === "string"
+                ? target.cwd
+                : options.workspaceDir;
+            return new NodeEnvCtor({ cwd: cwdValue });
+          };
+
+    const harnessObj = assertRecord(host.durable.Harness, "durable.Harness");
+    const openFn = assertFunction(harnessObj.open, "durable.Harness.open");
+    harness = await Promise.resolve(
+      openFn(
+        storage,
+        {
+          models,
+          registry,
+          ...(envFactory === undefined ? {} : { env: envFactory }),
+          onReport: (report: unknown) => {
+            reports.push(report);
+          },
+        },
+        host.backgroundContext,
+      ),
+    );
+    const root = await callAsyncMethod(harness, "root", host.backgroundContext, {
+      agent: { model: { provider: "faux", modelId: "faux-1" } },
+    });
+
+    return { storage, harness, root, models, faux, registry, reports, close };
+  } catch (error) {
+    try {
+      await close();
+    } catch (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        "Durable harness startup and cleanup failed",
+        {
+          cause: cleanupError,
+        },
+      );
+    }
+    throw error;
+  }
 }
 
 export async function waitForHarnessQuiet(

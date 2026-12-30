@@ -11,6 +11,7 @@ import { providerAuthEnv } from "./fork-host.mjs";
 import { isolatedSmokeEnv } from "./smoke-env.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const TEMP_PARENT =
   process.env.PI_REAL_SMOKE_TEST_ROOT ??
   (process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp");
@@ -26,8 +27,8 @@ function parsePositiveInteger(/** @type {string} */ value, /** @type {string} */
     throw new Error(`${source} must be a positive integer, got ${value}`);
   }
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error(`${source} must be a positive safe integer, got ${value}`);
+  if (parsed <= 0 || parsed > MAX_TIMEOUT_MS) {
+    throw new Error(`${source} must be between 1 and ${MAX_TIMEOUT_MS} milliseconds, got ${value}`);
   }
   return parsed;
 }
