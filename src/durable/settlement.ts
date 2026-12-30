@@ -333,6 +333,14 @@ export function waitOrWatch(args: {
   });
 }
 
+export function hasOwnedParkedYield(live: LiveRun | undefined, run: Run): boolean {
+  if (live?.yield === undefined) {
+    return false;
+  }
+  const owned = withdrawalIds(run, []);
+  return live.inputs.some((id) => owned.has(id));
+}
+
 export function isAbortedYield(
   abortedYield: boolean,
   run: Run,
@@ -342,7 +350,7 @@ export function isAbortedYield(
   if (abortedYield || run.yieldAborted === true) {
     return true;
   }
-  return stopping && live?.yield !== undefined;
+  return stopping && hasOwnedParkedYield(live, run);
 }
 
 export function lateStop(stopping: boolean, run: Run): boolean {

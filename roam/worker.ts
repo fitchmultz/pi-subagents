@@ -225,10 +225,16 @@ function offerTools(
     // Only work that can resume without another user action needs a model here:
     // Durable checks availability before hooks, and Roam resumes after readiness.
     await recoverModels(open, context);
+    if (!current()) {
+      return;
+    }
     const root = await open.durable.root(context);
     // In Roam 1.12, Chord can deliver the change on the next turn, after the holding is already ready.
     while (current()) {
       const { extensions } = await root.agent(context);
+      if (!current()) {
+        return;
+      }
       const given = extensions.find(({ name }) => name === extension.name);
       if (
         given === undefined ||

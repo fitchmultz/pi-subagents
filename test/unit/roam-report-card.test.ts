@@ -859,12 +859,17 @@ nodeTest(
         await modelsTest.test(
           "B7a-20: closing or replaced harness stops recover, restore, resolve, and prepare before provider hold or AgentDoc commit",
           async () => {
-            // 1) Closing during missingModels prevents withListedProviders
+            // 1) Closing during missingModels prevents withListedProviders AND prevents open.durable.root()
             let holdsBefore = acquired;
+            let rootCalls = 0;
             const closingDuringScan = {
               ...open(),
               durable: {
                 ...durable,
+                root: async () => {
+                  rootCalls++;
+                  throw new Error("root() must not be called after harness closed during recovery");
+                },
                 commit: async (change: (tx: unknown) => Promise<unknown>) => {
                   const res = await durable.commit(change);
                   closingDuringScan.closing = true;
@@ -876,6 +881,30 @@ nodeTest(
             workerState.harness = closingDuringScan;
             await ready();
             assert.equal(acquired, holdsBefore);
+            assert.equal(rootCalls, 0);
+
+            // 1b) Closing during root.agent() returns immediately without retrying stale sections
+            let staleAgentReads = 0;
+            const closingDuringAgent = {
+              ...open(),
+              durable: {
+                ...durable,
+                root: async () => ({
+                  agent: async () => {
+                    staleAgentReads++;
+                    closingDuringAgent.closing = true;
+                    return {
+                      extensions: [{ name: "fitchmultz.subagents", sections: [] }],
+                    };
+                  },
+                }),
+              },
+            };
+            loaded.set(`${google}/second`, token);
+            loaded.set(`${rotate}/second`, token);
+            workerState.harness = closingDuringAgent;
+            await ready();
+            assert.equal(staleAgentReads, 1);
 
             // 2) Closing during loadModel prevents AgentDoc commit in restore
             let committedAgents = 0;

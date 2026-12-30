@@ -6592,6 +6592,48 @@ nodeTest(
         /continue.*cwd/,
       );
     }
+
+    // 3) Closed-stop reconciliation during an attempted move sets placement fence before failClosed can hand off
+    {
+      const { h, to, reporterId } = await interruptedContinuation();
+      await h.call("intercom", { action: "send", to, message: "kept before closed stop" }, 11);
+      h.failures.result = "closed";
+      await assert.rejects(h.runs("stop", 2, {}, 12), /marked failed/);
+      delete h.failures.result;
+
+      const failed = await h.runs("inspect", 2);
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.successor, undefined);
+      await assert.rejects(
+        h.call("intercom", { action: "send", to, message: "after closed fence" }, 13),
+        /continue.*cwd/,
+      );
+      // Subsequent reporter.abort completes cleanly without disturbing the fence
+      assert.equal((await h.step(reporterId, true)).status, "terminal");
+      await assert.rejects(
+        h.call("intercom", { action: "send", to, message: "still fenced" }, 14),
+        /continue.*cwd/,
+      );
+    }
+
+    // 4) Closed-stop reconciliation on a fresh unplaced child retires it before failClosed can hand off
+    {
+      const { h } = placementFixture();
+      const first = await h.call("delegate", { task: "fresh", cwd: "/next" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      await h.call("intercom", { action: "send", to: child, message: "kept on fresh" }, 2);
+      h.failures.result = "closed";
+      await assert.rejects(h.runs("stop", 1, {}, 3), /marked failed/);
+      delete h.failures.result;
+
+      const failed = await h.runs("inspect", 1);
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.successor, undefined);
+      const group = h.doc({ definition: groupDefinition }, 1);
+      assert.equal(record(group.children)[String(child)], undefined);
+      assert.equal((await h.step(reporter, true)).status, "terminal");
+    }
   },
 );
 
@@ -6653,6 +6695,36 @@ nodeTest(
     await h.step(reporter1);
     assert.equal(run1.yieldAborted, undefined);
     assert.deepEqual(h.aborted, []);
+
+    // Unrelated host follow-up parked in LiveDoc.yield must not override a completed answer on stopRace or lateStop
+    for (const lateStop of [false, true]) {
+      const h2 = memory();
+      const run = await h2.call("delegate", { task: "work" }, 1);
+      const child2 = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      await h2.step(reporter);
+      const primary = h2.admissions[0];
+      assert.ok(primary);
+      h2.settle(primary.id, "completed answer");
+
+      // Unrelated host follow-up starts and parks in LiveDoc.yield before reporter settles
+      const hostId = await h2.hostAdmit(child2, "host follow-up");
+      parkYield(h2, child2, "host draft");
+      assert.deepEqual(h2.doc(h2.live, child2).run?.inputs, [hostId]);
+
+      assert.equal((await h2.runs("stop", 1, {}, 2)).status, "stopping");
+      if (lateStop) {
+        h2.signals.delete(`${reporter}:stop`);
+      }
+      const step = await h2.step(reporter);
+      assert.equal(step.status, "terminal");
+      const inspected = await h2.runs("inspect", 1);
+      assert.equal(inspected.status, "answered");
+      assert.equal(inspected.text, "completed answer");
+      assert.equal(inspected.yieldAborted, undefined);
+      assert.deepEqual(h2.aborted, []);
+      assert.notEqual(h2.doc(h2.live, child2).run?.yield, undefined);
+    }
   },
 );
 
@@ -6769,9 +6841,37 @@ nodeTest(
     const goodId = h.addEntry({
       conversationId: child,
       kind: "pi.assistant",
-      model: [{ role: "assistant", content: [{ type: "text", text: "visible reply" }] }],
+      model: [
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "visible reply" }],
+        },
+      ],
+    });
+    const lengthId = h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [
+        {
+          role: "assistant",
+          stopReason: "length",
+          content: [{ type: "text", text: "truncated reply" }],
+        },
+      ],
     });
     // Newer entries that must all be skipped by unpinned last:
+    const toolUseId = h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [
+        {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [{ type: "text", text: "running tool..." }],
+        },
+      ],
+    });
     h.addEntry({
       conversationId: child,
       kind: "pi.assistant",
@@ -6808,19 +6908,27 @@ nodeTest(
     });
 
     const res = await h.execution("intercom", { action: "last", to: "peer", limit: 7 });
-    assert.equal(res.output.entryId, goodId);
-    assert.equal(res.output.text, "visible");
+    assert.equal(res.output.entryId, lengthId);
+    assert.equal(res.output.text, "truncat");
     assert.match(text(res.details.guidance), new RegExp(`offset=7 limit=7\\.`));
 
-    // Pinned errored entry is rejected
+    // Pinned stop entry succeeds; pinned errored and toolUse entries are rejected
+    assert.equal(
+      (await h.execution("intercom", { action: "last", to: "peer", entryId: goodId })).output.text,
+      "visible reply",
+    );
     await assert.rejects(
       h.execution("intercom", { action: "last", to: "peer", entryId: erroredId }),
+      /no completed assistant message/,
+    );
+    await assert.rejects(
+      h.execution("intercom", { action: "last", to: "peer", entryId: toolUseId }),
       /no completed assistant message/,
     );
 
     // Offset past length clamps instead of throwing
     const pastEnd = await h.execution("intercom", { action: "last", to: "peer", offset: 999 });
-    assert.equal(pastEnd.output.offset, "visible reply".length);
+    assert.equal(pastEnd.output.offset, "truncated reply".length);
     assert.equal(pastEnd.output.text, "");
     assert.equal(pastEnd.output.truncated, false);
 

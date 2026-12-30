@@ -211,6 +211,7 @@ export type Run = RunLineage & {
   predecessor?: number;
   successor?: number;
   drainingBefore?: true;
+  pendingPlacement?: "fresh" | "move" | "attempted";
   secondary?: Secondary[];
   yieldAborted?: true;
   usageEnd?: UsageTotals;
@@ -394,6 +395,10 @@ export function entryText(entry: Entry | undefined, conversationId: number): str
     : assistantText({ content: message.content });
 }
 
+function isCompletedStopReason(stopReason: string | undefined): boolean {
+  return stopReason === undefined || stopReason === "stop" || stopReason === "length";
+}
+
 export function completedAssistantText(
   entry: Entry | undefined,
   conversationId: number,
@@ -403,10 +408,7 @@ export function completedAssistantText(
   }
   const message = entry.model?.find(
     (item) =>
-      item.role === "assistant" &&
-      item.isError !== true &&
-      item.stopReason !== "error" &&
-      item.stopReason !== "aborted",
+      item.role === "assistant" && item.isError !== true && isCompletedStopReason(item.stopReason),
   );
   if (message === undefined) {
     return undefined;

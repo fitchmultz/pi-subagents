@@ -351,6 +351,7 @@ export function interruptedPlacement(
   placement: Placement,
   status: "placed" | "failed" | "skipped" | "unknown",
 ): void {
+  delete run.pendingPlacement;
   const entry = group.children[run.conversationId];
   if (entry?.latestRunId !== run.runId) {
     return;
@@ -382,6 +383,27 @@ function rootRunId(group: Group, runId: number, predecessor: Run | undefined): n
   return prior.rootId ?? prior.runId;
 }
 
+function pendingPlacementOf(placement: Placement | undefined): Pick<Run, "pendingPlacement"> {
+  return placement === undefined ? {} : { pendingPlacement: placement.fresh ? "fresh" : "move" };
+}
+
+async function withdrawPredecessorPrimary(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  tx: Tx,
+  predecessor: Run | undefined,
+  conversationId: number,
+): Promise<void> {
+  if (predecessor?.submissionId === undefined) {
+    return;
+  }
+  const inbox = await tx.doc(p.InboxDoc, conversationId);
+  const index = inbox.items.findIndex((item) => item.id === predecessor.submissionId);
+  if (index >= 0) {
+    inbox.items.splice(index, 1);
+    tx.settleSubmission(predecessor.submissionId, { status: "unanswered", reason: "aborted" });
+  }
+}
+
 export async function startRun(
   p: Pick<SubagentsDurablePrimitives, "AgentDoc" | "InboxDoc">,
   reporter: Task<Report, ReporterState>,
@@ -409,14 +431,7 @@ export async function startRun(
     predecessor === undefined
       ? undefined
       : await inheritedSecondary(p, tx, predecessor, conversationId);
-  if (predecessor?.submissionId !== undefined) {
-    const inbox = await tx.doc(p.InboxDoc, conversationId);
-    const index = inbox.items.findIndex((item) => item.id === predecessor.submissionId);
-    if (index >= 0) {
-      inbox.items.splice(index, 1);
-      tx.settleSubmission(predecessor.submissionId, { status: "unanswered", reason: "aborted" });
-    }
-  }
+  await withdrawPredecessorPrimary(p, tx, predecessor, conversationId);
   const reporterId = await tx.createTask(
     reporter,
     { runId, ...report },
@@ -438,6 +453,7 @@ export async function startRun(
     ...(context === undefined ? {} : { context }),
     ...(inheritedCwd === undefined ? {} : { cwd: inheritedCwd }),
     ...lineage,
+    ...pendingPlacementOf(report.placement),
     ...(secondary === undefined ? {} : { secondary }),
   };
   if (predecessor !== undefined) {

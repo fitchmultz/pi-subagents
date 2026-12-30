@@ -46,6 +46,7 @@ import {
   prepareAbandonUnkept,
   settleAbandoned,
   hasKeptEntries,
+  hasOwnedParkedYield,
   hasUnsettledKept,
   nextBeforeSubmission,
   notifyAbortedRun,
@@ -309,7 +310,7 @@ export function tasks(
   }
   async function markParkedYield(tx: Tx, run: Run): Promise<boolean> {
     const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
-    if (live?.yield !== undefined) {
+    if (hasOwnedParkedYield(live, run)) {
       run.yieldAborted = true;
       return true;
     }
@@ -359,8 +360,9 @@ export function tasks(
     }
     stopping = true;
     const live = (await runtime.snapshot(p.LiveDoc, input.conversationId, context))?.run;
-    abortedYield = live?.yield !== undefined || groupRun.yieldAborted === true;
-    if (live?.yield !== undefined) {
+    const parkedOwned = hasOwnedParkedYield(live, groupRun);
+    abortedYield = parkedOwned || groupRun.yieldAborted === true;
+    if (parkedOwned) {
       const outcome = { committed: true, marked: false };
       await runtime.commit(async (tx) => {
         const currentGroup = await tx.doc(docs.group, runtime.conversationId);
@@ -411,6 +413,14 @@ export function tasks(
     at: number,
     secondary?: SecondaryRecord[],
   ) {
+    if (run.pendingPlacement !== undefined) {
+      interruptedPlacement(
+        group,
+        run,
+        { target: null, fresh: run.pendingPlacement === "fresh" },
+        run.pendingPlacement === "attempted" ? "unknown" : "skipped",
+      );
+    }
     const adopt = hasUnsettledKept(secondary ?? (await secondaryRecords(tx, run)));
     await parent.admit(tx, notice(at, run, "failed", reason, { reason }));
     await finish(tx, group, run, adopt, true, at);
@@ -442,6 +452,9 @@ export function tasks(
             if (run.status === "stopping") {
               interruptedPlacement(group, run, placement, "skipped");
               return stopMove(tx, group, run, parent, runtime.now());
+            }
+            if (!placement.fresh) {
+              run.pendingPlacement = "attempted";
             }
             intent.attempted = true;
             return { status: "running", checkpoint: intent };
@@ -487,6 +500,7 @@ export function tasks(
           if (result.cwd !== undefined) {
             run.cwd = result.cwd;
           }
+          delete run.pendingPlacement;
           delete entry.placementIncomplete;
           return { status: "running", checkpoint: { phase: "dispatch" } };
         }, context);
