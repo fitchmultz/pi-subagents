@@ -93,3 +93,20 @@ nodeTest("bounded live previews never run accessors, proxy traps or custom seria
   assert.deepEqual(boundedJson(date, budget), { json: '"1970-01-01T00:00:00.000Z"' });
   assert.equal(calls, 0);
 });
+
+nodeTest("bounded live previews skip omitted key bytes while still enforcing node budgets", () => {
+  const tight = { bytes: 20, nodes: 8, depth: 4 };
+  const withOmittedKeys = {
+    ["k".repeat(100)]: undefined,
+    ["f".repeat(100)]: () => 1,
+    ["s".repeat(100)]: Symbol("x"),
+    a: 1,
+  };
+  assert.deepEqual(boundedJson(withOmittedKeys, tight), { json: '{"a":1}' });
+
+  const manyOmitted: Record<string, unknown> = {};
+  for (let i = 0; i <= tight.nodes; i++) {
+    manyOmitted[`u${i}`] = undefined;
+  }
+  assert.deepEqual(boundedJson(manyOmitted, tight), { unavailable: "oversize" });
+});

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -174,6 +175,41 @@ assert.equal(spawn.getBrokerSpawnOptions().cwd, live);
   assert.equal(stableManagedGitPath(entry, true), entry, "two matching selectors are ambiguous");
   const moduleUrl = pathToFileURL(join(old, "dist/agent/actor-spawn.js")).href;
   assert.equal(resolveRuntimeModulePath(moduleUrl, "./runner"), join(old, "dist/agent/runner.js"));
+
+  const missingParentEntry = join(root, "gone-parent", ".pi-git-Ab12Cd", "dist", "index.js");
+  assert.equal(stableManagedGitPath(missingParentEntry, true), missingParentEntry);
+
+  const fileAncestor = join(root, "regular-file");
+  fs.writeFileSync(fileAncestor, "not a directory");
+  const notDirEntry = join(fileAncestor, ".pi-git-Ab12Cd", "dist", "index.js");
+  assert.equal(stableManagedGitPath(notDirEntry, true), notDirEntry);
+
+  const lockedParent = join(root, "locked-parent");
+  fs.mkdirSync(lockedParent);
+  const lockedEntry = join(lockedParent, ".pi-git-Ab12Cd", "dist", "index.js");
+  const realReaddirSync = fs.readdirSync;
+  for (const code of ["EACCES", "EPERM"] as const) {
+    const mocked = t.mock.method(fs, "readdirSync", (target: fs.PathLike) => {
+      if (String(target) === lockedParent) {
+        throw Object.assign(new Error(code), { code });
+      }
+      return realReaddirSync(target);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(stableManagedGitPath(lockedEntry, true), lockedEntry);
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+
+  const loopA = join(root, "loop-a");
+  const loopB = join(root, "loop-b");
+  fs.symlinkSync(loopB, loopA);
+  fs.symlinkSync(loopA, loopB);
+  const loopEntry = join(loopA, ".pi-git-Ab12Cd", "dist", "index.js");
+  assert.equal(stableManagedGitPath(loopEntry, true), loopEntry);
 });
 
 for (const [directory, ext] of [

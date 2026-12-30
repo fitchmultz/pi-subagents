@@ -70,7 +70,12 @@ const runningSelector =
  * old sidecar. Never guess the owner of an arbitrary saved resource. */
 function selectedRuntime(parent: string): string | undefined {
   const matches: string[] = [];
-  const siblings = fs.readdirSync(parent, { withFileTypes: true });
+  let siblings: fs.Dirent[];
+  try {
+    siblings = fs.readdirSync(parent, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
   for (const sibling of siblings) {
     if (!sibling.isSymbolicLink()) {
       continue;
@@ -99,8 +104,7 @@ function retiredSelector(dir: string, filePath: string): string | undefined {
   if (fs.existsSync(filePath) && fs.existsSync(path.join(`${dir}.state`, "stamp"))) {
     return undefined;
   }
-  const parent = path.dirname(dir);
-  return fs.existsSync(parent) ? selectedRuntime(parent) : undefined;
+  return selectedRuntime(path.dirname(dir));
 }
 
 function localManagedGitPath(filePath: string, runtime: boolean): string {

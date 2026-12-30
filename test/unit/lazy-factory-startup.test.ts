@@ -143,6 +143,10 @@ nodeDescribe("lazy extension factory startup", () => {
               "two",
               "last",
             ]);
+            assert.deepEqual(
+              renderReceipt(true, "a\r\nb\rc").render(10).map(stripTerminalSequences),
+              ["a", "b", "c"],
+            );
             const collapsed = renderReceipt(false);
             const narrowPreview = collapsed.render(4);
             assert.ok(narrowPreview.every((line) => visibleWidth(line) <= 4));

@@ -30,6 +30,42 @@ function width(lead: number): number {
 function continuation(byte: number | undefined): boolean {
   return byte !== undefined && (byte & 0xc0) === 0x80;
 }
+function validSecondByte(lead: number, second: number): boolean {
+  if (lead === 0xe0) {
+    return second >= 0xa0 && second <= 0xbf;
+  }
+  if (lead === 0xed) {
+    return second >= 0x80 && second <= 0x9f;
+  }
+  if (lead === 0xf0) {
+    return second >= 0x90 && second <= 0xbf;
+  }
+  if (lead === 0xf4) {
+    return second >= 0x80 && second <= 0x8f;
+  }
+  return continuation(second);
+}
+/** Number of bytes from `start` (up to `end`) forming a valid UTF-8 scalar or prefix of one. */
+function validUtf8Prefix(bytes: Buffer, start: number, end: number): number {
+  const lead = bytes[start];
+  if (lead === undefined) {
+    return 0;
+  }
+  const expected = width(lead);
+  if (expected === 1 || start + 1 >= end) {
+    return 1;
+  }
+  const second = bytes[start + 1];
+  if (second === undefined || !validSecondByte(lead, second)) {
+    return 0;
+  }
+  let length = 2;
+  const max = Math.min(end - start, expected);
+  while (length < max && continuation(bytes[start + length])) {
+    length++;
+  }
+  return length === max ? length : 0;
+}
 function utf8Bounds(bytes: Buffer, count: number, more: boolean): { start: number; end: number } {
   let start = 0;
   let end = count;
@@ -67,6 +103,24 @@ function lineEnd(bytes: Buffer, maxLines: number | undefined): number {
   }
   return offset;
 }
+/** Read one complete valid 2..4-byte UTF-8 scalar when `length` was smaller than its width. */
+function readSingleScalar(
+  fd: number,
+  position: number,
+  limit: number,
+  lead: number | undefined,
+): Buffer | undefined {
+  if (lead === undefined) {
+    return undefined;
+  }
+  const expected = width(lead);
+  if (expected <= 1 || position + expected > limit) {
+    return undefined;
+  }
+  const buffer = Buffer.allocUnsafe(expected);
+  const read = fs.readSync(fd, buffer, 0, expected, position);
+  return read === expected && validUtf8Prefix(buffer, 0, read) === expected ? buffer : undefined;
+}
 /** Keep raw offsets available to callers that need to snap a cut to a newline. */
 export function readOutputBytes(
   file: string,
@@ -83,9 +137,23 @@ export function readOutputBytes(
     const length = pageLength(options);
     const limit = Math.min(size, options.endOffset ?? size);
     const offset = Math.min(size, options.offset ?? Math.max(0, limit - length));
-    const bytes = Buffer.alloc(Math.max(0, Math.min(length, limit - offset)));
+    const bytes = Buffer.allocUnsafe(Math.max(0, Math.min(length, limit - offset)));
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const { start, end: boundary } = utf8Bounds(bytes, count, offset + count < size);
+    const scalar =
+      offset + count < limit && boundary === 0 && count > 0
+        ? readSingleScalar(fd, offset, limit, bytes[0])
+        : undefined;
+    if (scalar !== undefined) {
+      const end = lineEnd(scalar, options.maxLines);
+      const more = offset + end < limit;
+      return {
+        bytes: scalar.subarray(0, end),
+        offset,
+        size,
+        ...(more ? { nextOffset: offset + end } : {}),
+      };
+    }
     const end = start + lineEnd(bytes.subarray(start, boundary), options.maxLines);
     // If the exclusive bound bisects a scalar, it can't be completed by paging.
     const more = offset + count < limit || end < boundary;

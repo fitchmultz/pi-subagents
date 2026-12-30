@@ -111,7 +111,9 @@ export class NativeJournal {
       this.frames.write(buffer.subarray(0, count));
       this.offset += count;
     }
-    this.frames.finish();
+    if (this.offset === this.end) {
+      this.frames.finish();
+    }
   }
   get indexed(): boolean {
     return this.offset === this.end;

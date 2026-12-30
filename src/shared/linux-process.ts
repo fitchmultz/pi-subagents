@@ -1,9 +1,52 @@
 import { closeSync, openSync, readFileSync, readlinkSync } from "node:fs";
 
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const TIME_NS = /^time:\[\d+\]$/;
+const TGID_LINE = /^Tgid:[ \t]+(\d+)$/m;
+const PID_LINE = /^Pid:[ \t]+(\d+)$/m;
+const NS_TGID_LINE = /^NStgid:[ \t]+(\d+)$/m;
+
 // Keep the first numeric line readable by older brokers/spawn guards.
 // starttime is /proc/<pid>/stat field 22, in clock ticks; never round it to Number.
 const IDENTITY =
   /^linux-v1 ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}) (pid:\[\d+\]) (time:\[\d+\]) (\d+)$/;
+
+let cachedBootId: string | undefined;
+let cachedTimeNamespace: string | undefined;
+
+/** Kernel boot UUID is invariant for the boot; cache only verified reads. */
+export function readBootId(): string | undefined {
+  if (cachedBootId !== undefined) {
+    return cachedBootId;
+  }
+  try {
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (UUID.test(bootId)) {
+      cachedBootId = bootId;
+      return bootId;
+    }
+  } catch {
+    // Unavailable procfs proves nothing; never cache failures.
+  }
+  return undefined;
+}
+
+/** A process's own time namespace cannot change after creation; cache only verified reads. */
+export function readTimeNamespace(): string | undefined {
+  if (cachedTimeNamespace !== undefined) {
+    return cachedTimeNamespace;
+  }
+  try {
+    const namespace = readlinkSync("/proc/self/ns/time");
+    if (TIME_NS.test(namespace)) {
+      cachedTimeNamespace = namespace;
+      return namespace;
+    }
+  } catch {
+    // Unavailable procfs proves nothing; never cache failures.
+  }
+  return undefined;
+}
 
 interface LinuxBirth {
   readonly identity: string;
@@ -28,22 +71,24 @@ function processBirth(base: string, pid: number): LinuxBirth | undefined {
   if (startTicks === undefined || !Number.isSafeInteger(pgid)) {
     return;
   }
-  const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  const bootId = readBootId();
+  if (bootId === undefined) {
+    return;
+  }
   const pidNamespace = readlinkSync(`${base}/ns/pid`);
   // Linux applies the reader's time-namespace offset to stat.starttime.
-  const timeNamespace = readlinkSync("/proc/self/ns/time");
+  const timeNamespace = readTimeNamespace();
+  if (timeNamespace === undefined) {
+    return;
+  }
   const identity = `linux-v1 ${bootId} ${pidNamespace} ${timeNamespace} ${startTicks}`;
   const zombie = state === "Z" || state === "X";
   return isLinuxBirth(identity) ? { identity, pgid, zombie } : undefined;
 }
 
 function threadGroupLeader(status: string, pid: number): number | undefined {
-  const tgid = Number(/^Tgid:[ \t]+(\d+)$/m.exec(status)?.[1]);
-  if (
-    !Number.isSafeInteger(tgid) ||
-    tgid <= 0 ||
-    Number(/^Pid:[ \t]+(\d+)$/m.exec(status)?.[1]) !== pid
-  ) {
+  const tgid = Number(TGID_LINE.exec(status)?.[1]);
+  if (!Number.isSafeInteger(tgid) || tgid <= 0 || Number(PID_LINE.exec(status)?.[1]) !== pid) {
     return;
   }
   return tgid;
@@ -60,7 +105,7 @@ export function readLinuxProcess(
     // A procfs mounted from an ancestor PID namespace has different PID numbers
     // from kill(2)/process.pid. Do not use that view to disprove broker identity.
     const self = readFileSync("/proc/self/status", "utf8");
-    if (!new RegExp(`^NStgid:[ \\t]+${process.pid}$`, "m").test(self)) {
+    if (NS_TGID_LINE.exec(self)?.[1] !== String(process.pid)) {
       return undefined;
     }
     // Pin this proc directory so separate metadata reads cannot cross PID reuse.

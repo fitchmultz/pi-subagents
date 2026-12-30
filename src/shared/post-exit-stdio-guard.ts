@@ -1,6 +1,11 @@
 import { execFile, execFileSync, type ChildProcess } from "node:child_process";
-import { readFileSync, readlinkSync } from "node:fs";
-import { isLinuxBirth, isLinuxProcessReplaced, readLinuxProcess } from "./linux-process.ts";
+import {
+  isLinuxBirth,
+  isLinuxProcessReplaced,
+  readBootId,
+  readLinuxProcess,
+  readTimeNamespace,
+} from "./linux-process.ts";
 import { hasErrorCode } from "./unknown.ts";
 
 const BIRTH_FIELDS = ["lstart=", "pgid="];
@@ -38,18 +43,12 @@ export function readProcessClock(): ProcessClock | undefined {
   if (process.platform !== "android") {
     return undefined;
   }
-  try {
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    const namespace = readlinkSync("/proc/self/ns/time");
-    const at = process.hrtime.bigint();
-    return at > 0n &&
-      /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(boot) &&
-      /^time:\[\d+\]$/.test(namespace)
-      ? { boot, namespace, at: at.toString() }
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const boot = readBootId();
+  const namespace = readTimeNamespace();
+  const at = process.hrtime.bigint();
+  return boot !== undefined && namespace !== undefined && at > 0n
+    ? { boot, namespace, at: at.toString() }
+    : undefined;
 }
 
 let selfBirth: { readonly pid: number; readonly identity: string | undefined } | undefined;
@@ -91,11 +90,14 @@ function isZombieState(state: string | undefined): boolean {
   return state?.startsWith("Z") === true;
 }
 
-function psStatus(pid: number, output: string | undefined): ProcessStatus {
-  const separator = output?.indexOf(" ") ?? -1;
+function psStatus(pid: number, output: string | undefined): ProcessStatus | undefined {
+  if (output === undefined || output === "") {
+    return undefined;
+  }
+  const separator = output.indexOf(" ");
   return {
     zombie: isZombieState(output),
-    identity: separator < 0 ? undefined : groupLeader(pid, output?.slice(separator + 1)),
+    identity: separator < 0 ? undefined : groupLeader(pid, output.slice(separator + 1)),
   };
 }
 
@@ -318,8 +320,16 @@ export async function observeProcessExits(
       "UTC0",
     );
     for (const line of output?.split("\n") ?? []) {
-      const [pid, state = "", ...fields] = line.trim().split(/\s+/u);
-      rows.set(Number(pid), { zombie: isZombieState(state), fields: fields.join(" ") });
+      const trimmed = line.trim();
+      if (trimmed === "") {
+        continue;
+      }
+      const [pid, state = "", ...fields] = trimmed.split(/\s+/u);
+      const parsed = Number(pid);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        continue;
+      }
+      rows.set(parsed, { zombie: isZombieState(state), fields: fields.join(" ") });
     }
   }
   return claims.map(({ pid, identity, published }, index) => {
@@ -367,9 +377,14 @@ export async function observeChildProcessReplaced(
   options: ObserveProcessReplacementOptions,
 ): Promise<boolean> {
   if (process.platform === "linux") {
-    return options.mode === "allow-local-birth-match"
-      ? readChildProcessIdentity(pid) !== recorded && isLinuxProcessReplaced(pid, recorded)
-      : isLinuxProcessReplaced(pid, recorded);
+    if (options.mode === "allow-local-birth-match") {
+      const current = readLinuxProcess(pid);
+      if (current === undefined || current.identity === recorded) {
+        return false;
+      }
+      return isLinuxProcessReplaced(pid, recorded, current);
+    }
+    return isLinuxProcessReplaced(pid, recorded);
   }
   if (!PS_IDENTITY.test(recorded)) {
     return false;

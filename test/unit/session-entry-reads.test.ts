@@ -536,3 +536,15 @@ nodeTest(
     assert.equal(journal.size, 1);
   },
 );
+
+nodeTest("BackgroundReporter does not invoke context() during TUI shutdown reports", () => {
+  let contextCalls = 0;
+  const reporter = new BackgroundReporter(() => {
+    contextCalls += 1;
+    return null;
+  });
+  reporter.shutdown();
+  assert.equal(contextCalls, 1);
+  reporter.report("owner-shutdown", "shutdown diagnostic");
+  assert.equal(contextCalls, 1);
+});

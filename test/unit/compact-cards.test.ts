@@ -20,6 +20,7 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { createCompactMessageRenderers } from "../../src/shared/compact-cards.ts";
+import { actionText } from "../../src/shared/tui-action.ts";
 import { textSpan } from "../../src/shared/message-text.ts";
 import { REMOTE_CLI_MODEL } from "../../src/pi-intercom/remote-metadata.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -229,6 +230,59 @@ nodeDescribe("compact message renderers", () => {
       const shortText = plainLines(shortCard).join("\n");
       assert.match(shortText, /\[intercom_message\]/);
       assert.doesNotMatch(shortText, /to expand|to collapse|more lines/);
+    },
+  );
+
+  nodeIt(
+    "caches collapsed header shortness per width, clears on invalidate, and guards actionText coordinates",
+    async (t) => {
+      const { renderer, theme } = await setupRenderer();
+      const card = renderer(
+        makeMessage(makeLines("short", 2)),
+        { expanded: false, outputPad: 1, keyHint, keyText },
+        theme,
+      );
+      assert.ok(card !== undefined);
+      const markdownRender = t.mock.method(Markdown.prototype, "render");
+      card.render(80);
+      const afterFirst = markdownRender.mock.callCount();
+      assert.equal(afterFirst, 2);
+      card.render(80);
+      // Re-rendering at the same width reuses both the cached header check and preview body.
+      assert.equal(markdownRender.mock.callCount(), afterFirst);
+      card.render(40);
+      const afterResize = markdownRender.mock.callCount();
+      assert.equal(afterResize - afterFirst, 2);
+      card.invalidate();
+      card.render(40);
+      const afterInvalidate = markdownRender.mock.callCount();
+      assert.equal(afterInvalidate - afterResize, 2);
+      card.render(40);
+      assert.equal(markdownRender.mock.callCount(), afterInvalidate);
+
+      let clicked = 0;
+      const target = actionText("click me", () => {
+        clicked += 1;
+      });
+      const send = (x: number, y: number) =>
+        target.handleMouse?.({
+          type: "click",
+          button: "left",
+          x,
+          y,
+          screenX: x,
+          screenY: y,
+          width: 20,
+          height: 2,
+          shift: false,
+          alt: false,
+          ctrl: false,
+        });
+      assert.equal(send(1, 1), undefined);
+      assert.equal(send(-1, 0), undefined);
+      assert.equal(clicked, 0);
+      assert.deepEqual(send(1, 0), { handled: true, render: true });
+      assert.equal(clicked, 1);
     },
   );
 

@@ -21,6 +21,16 @@ type RecordState =
   | { readonly kind: "blank" | "reading" }
   | { readonly kind: "invalid"; readonly error: unknown };
 
+function hasNonWhitespace(bytes: Buffer): boolean {
+  for (let index = 0; index < bytes.length; index++) {
+    const byte = bytes[index];
+    if (byte !== 9 && byte !== 10 && byte !== 13 && byte !== 32) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Byte-framed JSONL. Publication framing is independent of malformed-record tolerance. */
 export class JournalFrames {
   private projection: JsonProjection;
@@ -54,7 +64,7 @@ export class JournalFrames {
     if (this.state.kind === "invalid") {
       return;
     }
-    if (this.state.kind === "blank" && bytes.some((byte) => ![9, 10, 13, 32].includes(byte))) {
+    if (this.state.kind === "blank" && hasNonWhitespace(bytes)) {
       this.state = { kind: "reading" };
     }
     try {
@@ -91,7 +101,11 @@ export class JournalFrames {
     }
     this.start = end;
     this.projection = this.newProjection();
-    this.decoder = new TextDecoder("utf8", { fatal: true });
+    if (state.kind === "invalid") {
+      this.decoder = new TextDecoder("utf8", { fatal: true });
+    } else if (state.kind === "blank") {
+      this.decoder.decode();
+    }
     this.state = { kind: "blank" };
     if (record) {
       this.record(record);
@@ -133,10 +147,14 @@ export function scanJournal(
 ): number {
   const fd = typeof file === "number" ? file : fs.openSync(file, "r");
   try {
+    const start = options.start ?? 0;
     const end = Math.min(options.end ?? Infinity, fs.fstatSync(fd).size);
+    if (end <= start) {
+      return start;
+    }
     const frames = new JournalFrames(select, record, options);
     const buffer = Buffer.allocUnsafe(64 * 1024);
-    for (let offset = options.start ?? 0; offset < end;) {
+    for (let offset = start; offset < end;) {
       const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset);
       if (count === 0) {
         throw new Error("Journal truncated while reading");
@@ -177,19 +195,21 @@ export function readJsonProjection(file: string, select?: Projection): UnknownRe
   try {
     const end = fs.fstatSync(fd).size;
     const bytes = Buffer.allocUnsafe(Math.min(64 * 1024, end));
-    const projection = new JsonProjection(select ?? (() => true), undefined, () => Infinity);
+    let projection: JsonProjection | undefined;
     for (let offset = 0; offset < end;) {
       const count = fs.readSync(fd, bytes, 0, Math.min(bytes.length, end - offset), offset);
       if (count === 0) {
         throw new Error("JSON file truncated while reading");
       }
-      if (select === undefined && count === end) {
+      if (select === undefined && offset === 0 && count === end) {
         // A complete single-frame record needs neither projection nor streaming.
-        return fullRecord(decoder.decode(bytes));
+        return fullRecord(decoder.decode(bytes.subarray(0, count)));
       }
+      projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
       projection.write(decoder.decode(bytes.subarray(0, count), { stream: true }));
       offset += count;
     }
+    projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
     projection.write(decoder.decode());
     const value = projection.finish();
     if (!isRecord(value)) {

@@ -191,6 +191,8 @@ export function createTuiActions(tui: TuiActionPrimitives): TuiActionHelpers {
       if (
         (event.type !== "press" && event.type !== "click") ||
         event.button !== "left" ||
+        event.y !== 0 ||
+        event.x < 0 ||
         event.x >= tui.visibleWidth(tui.truncateToWidth(text, event.width))
       ) {
         return;
