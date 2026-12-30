@@ -184,13 +184,21 @@ export class Reading {
     this.scroll.scrollTo(this.scroll.scrollTop + lines, { disableFollow: true });
   }
   page(direction: -1 | 1): void {
-    this.freezeAndClear();
+    if (direction < 0) {
+      this.freezeAndClear();
+    }
     const height = Math.max(1, this.scroll.viewportHeight);
     if (this.transcript.contentPage(this.scroll.scrollTop, height, direction)) {
       return;
     }
     // A history row keeps a full scroll above line zero; use the actual scroll result.
     const remaining = this.scroll.scrollBy(direction * height);
+    if (
+      direction === 1 &&
+      (!this.following || !this.scroll.isFollowingEnd || remaining !== height)
+    ) {
+      this.freezeAndClear();
+    }
     if (remaining === 0) {
       return;
     }

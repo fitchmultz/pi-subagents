@@ -126,8 +126,6 @@ function fallbackWatchedRow(launch: Watch["launch"], connected: boolean): Observ
     status: connected ? "running" : "completed",
     live: connected,
     createdAt: launch.createdAt,
-    rootId: launch.rootId,
-    predecessor: launch.predecessor,
     provider: launch.provider,
     model: launch.model,
     thinking: launch.thinking,
@@ -135,7 +133,6 @@ function fallbackWatchedRow(launch: Watch["launch"], connected: boolean): Observ
     readOnly: launch.readOnly,
     context: launch.context,
     cwd: launch.cwd,
-    sessionFile: launch.sessionFile,
   };
 }
 
@@ -533,17 +530,23 @@ export function renderWorkbenchFrame(options: {
   readonly visibleReading: Reading | undefined;
   readonly anchor: ReturnType<Reading["anchor"]>;
 }): LayoutFrame {
-  const buildFrame = (): LayoutFrame =>
-    renderLayoutFrame(options.root, options.width, options.height, options.requestRender);
+  const buildFrame = (reusableOutput?: LayoutFrame["renderCache"]): LayoutFrame =>
+    renderLayoutFrame(
+      options.root,
+      options.width,
+      options.height,
+      options.requestRender,
+      reusableOutput,
+    );
   const frame = buildFrame();
   const visible = options.visibleReading;
   if (visible === undefined) {
     return frame;
   }
+  const revealed = options.anchor !== undefined && visible.reveal(options.anchor);
   const selected = visible.transcript.select(
     visible.scroll.scrollTop,
     visible.scroll.viewportHeight,
   );
-  const revealed = options.anchor !== undefined && visible.reveal(options.anchor);
-  return selected || revealed ? buildFrame() : frame;
+  return selected || revealed ? buildFrame(selected ? undefined : frame.renderCache) : frame;
 }

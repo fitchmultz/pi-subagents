@@ -94,7 +94,6 @@ const frameSchema = union([
 ]);
 const frameValidator = compile(frameSchema);
 export interface ActivityDetail {
-  readonly text: string;
   readonly running: number;
   readonly provider?: string | undefined;
   readonly model?: string | undefined;
@@ -277,6 +276,7 @@ export class ObservationClient {
     });
     this.socket.on("close", () => {
       this.phase = "closed";
+      this.clearState();
       this.changed();
     });
   }
@@ -314,12 +314,10 @@ export class ObservationClient {
     this.changed();
   }
   private applyActivity(activity: Static<typeof activitySchema>): void {
-    const text = [activity.phase, ...activity.tools].join(" · ");
-    this.activity = text;
+    this.activity = [activity.phase, ...activity.tools].join(" · ");
     this.model = activity.model ?? this.model;
     this.thinking = activity.thinking ?? this.thinking;
     this.activityDetail = {
-      text,
       running: activity.running ?? activity.tools.length,
       ...(activity.provider !== undefined ? { provider: activity.provider } : {}),
       ...(activity.model !== undefined ? { model: activity.model } : {}),
@@ -334,6 +332,11 @@ export class ObservationClient {
     this.leaf = value.leafId;
     this.seq = value.seq;
     this.phase = "ready";
+    this.model = "";
+    this.thinking = "";
+    this.clearState();
+  }
+  private clearState(): void {
     this.message = undefined;
     this.tools.clear();
     this.handovers.length = 0;
@@ -449,6 +452,7 @@ export class ObservationClient {
   close(): void {
     if (!this.closed) {
       this.phase = "closing";
+      this.clearState();
       this.socket.destroy();
     }
   }

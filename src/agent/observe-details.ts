@@ -8,6 +8,7 @@ import {
   effectiveThinking,
   formatCompactDuration,
   formatCost,
+  toPositiveDate,
   type ObserverTheme,
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
@@ -17,10 +18,7 @@ export interface DetailsDrawerOptions {
 }
 
 function isoUtc(timestamp: number | undefined): string | undefined {
-  if (timestamp === undefined || !Number.isFinite(timestamp) || timestamp <= 0) {
-    return undefined;
-  }
-  return new Date(timestamp).toISOString();
+  return toPositiveDate(timestamp)?.toISOString();
 }
 
 function formatBytes(bytes: number): string {
@@ -129,7 +127,12 @@ class KeyValueLine {
 export class DetailsDrawer extends ScrollView {
   private readonly body: InstanceType<typeof Container>;
   private readonly theme: ObserverTheme;
-  private lastRunId: string | undefined;
+  private lastBody?:
+    | {
+        snapshot: RunDetailsSnapshot | undefined;
+        fields: readonly unknown[];
+      }
+    | undefined;
 
   constructor(options: DetailsDrawerOptions) {
     const body = new Container();
@@ -146,26 +149,45 @@ export class DetailsDrawer extends ScrollView {
   }
 
   update(snapshot: RunDetailsSnapshot | undefined, now: number): void {
-    this.body.clear();
+    const previous = this.lastBody;
     if (snapshot === undefined) {
-      this.lastRunId = undefined;
+      if (previous !== undefined && previous.snapshot === undefined) {
+        return;
+      }
+      this.lastBody = { snapshot, fields: [] };
+      this.body.clear();
       this.addLine(this.theme.fg("muted", "Select a child run to inspect details."));
       return;
     }
-
-    const nextRunId = snapshot.launch.id;
-    const switchedRun = this.lastRunId !== undefined && this.lastRunId !== nextRunId;
-    this.lastRunId = nextRunId;
-
+    const { row } = snapshot;
+    const endedAt = snapshot.result?.endedAt ?? row.endedAt;
+    const elapsed = formatElapsed(snapshot, endedAt, now);
+    const fields = [
+      elapsed,
+      effectiveProvider(row),
+      effectiveModel(row),
+      effectiveThinking(row),
+      row.live,
+      row.status,
+    ];
+    if (
+      previous?.snapshot === snapshot &&
+      fields.every((field, i) => previous.fields[i] === field)
+    ) {
+      return;
+    }
+    this.lastBody = { snapshot, fields };
+    this.body.clear();
     this.addContextNotice(snapshot.launch);
     this.addIdentitySection(snapshot);
-    this.addModelSection(snapshot, now);
+    this.addModelSection(snapshot, endedAt, elapsed);
     if (hasWaitingOrError(snapshot)) {
       this.addWaitingAndErrorSection(snapshot);
     }
     this.addAssignmentSection(snapshot.launch);
 
-    if (switchedRun) {
+    const previousId = previous?.snapshot?.launch.id;
+    if (previousId !== undefined && previousId !== snapshot.launch.id) {
       this.scrollToStart();
     }
   }
@@ -221,11 +243,13 @@ export class DetailsDrawer extends ScrollView {
     this.addOptionalKeyValue("Output", output);
   }
 
-  private addModelSection(snapshot: RunDetailsSnapshot, now: number): void {
-    const endedAt = snapshot.result?.endedAt ?? snapshot.row.endedAt;
+  private addModelSection(
+    snapshot: RunDetailsSnapshot,
+    endedAt: number | undefined,
+    elapsed: string,
+  ): void {
     const started = isoUtc(snapshot.launch.createdAt);
     const ended = isoUtc(endedAt);
-    const elapsed = formatElapsed(snapshot, endedAt, now);
     const timeParts: string[] = [];
     if (started !== undefined) {
       timeParts.push(`Started: ${started}`);
@@ -248,8 +272,12 @@ export class DetailsDrawer extends ScrollView {
   }
 
   private addWaiting(waiting: Waiting): void {
-    const descriptions = waiting.work.map((item) => plainText(item.description, 256)).join(" · ");
-    this.addKeyValue(`Waiting (${waiting.work.length})`, descriptions, "warning");
+    const descriptions = waiting.work.slice(0, 8).map((item) => plainText(item.description, 256));
+    const remaining = waiting.work.length - descriptions.length;
+    if (remaining > 0) {
+      descriptions.push(`… +${remaining} more`);
+    }
+    this.addKeyValue(`Waiting (${waiting.work.length})`, descriptions.join(" · "), "warning");
   }
 
   private addWaitingAndErrorSection(snapshot: RunDetailsSnapshot): void {

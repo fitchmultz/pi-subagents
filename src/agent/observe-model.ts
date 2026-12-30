@@ -1,5 +1,4 @@
 import { homedir } from "node:os";
-import * as path from "node:path";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Launch, Result, Waiting } from "./contracts.ts";
 import type { RunStatus } from "./run-state.ts";
@@ -18,8 +17,6 @@ export interface ObserverRow {
   createdAt: number;
   mode?: string | undefined;
   activity?: string | undefined;
-  rootId?: string | undefined;
-  predecessor?: string | undefined;
   successorId?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
@@ -42,7 +39,6 @@ export interface ObserverRow {
   liveProvider?: string | undefined;
   liveThinking?: string | undefined;
   promptPreview?: string | undefined;
-  sessionFile?: string | undefined;
 }
 
 export interface RunDetailsSnapshot {
@@ -288,8 +284,16 @@ function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup
     }));
 }
 
-function localDateKey(timestamp: number): string {
-  const date = new Date(timestamp);
+export function toPositiveDate(timestamp: number | undefined): Date | undefined {
+  return timestamp !== undefined &&
+    Number.isFinite(timestamp) &&
+    timestamp > 0 &&
+    timestamp <= 8_640_000_000_000_000
+    ? new Date(timestamp)
+    : undefined;
+}
+
+function localDateKey(date: Date): string {
   const year = String(date.getFullYear()).padStart(4, "0");
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
@@ -300,7 +304,7 @@ function yesterdayDateKey(now: number): string {
   const date = new Date(now);
   date.setHours(12, 0, 0, 0);
   date.setDate(date.getDate() - 1);
-  return localDateKey(date.getTime());
+  return localDateKey(date);
 }
 
 function compareAllActive(a: ObserverRow, b: ObserverRow): number {
@@ -313,10 +317,11 @@ function dateBucketMeta(
   todayKey: string,
   yesterdayKey: string,
 ): { readonly key: string; readonly label: string } {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+  const date = toPositiveDate(timestamp);
+  if (date === undefined) {
     return { key: "earlier", label: "Earlier" };
   }
-  const dayKey = localDateKey(timestamp);
+  const dayKey = localDateKey(date);
   if (dayKey === todayKey) {
     return { key: "today", label: "Today" };
   }
@@ -339,7 +344,7 @@ function dateBucketOrder(key: string): number {
 function groupAllTab(rows: readonly ObserverRow[], now: number): readonly ObserverGroup[] {
   const active: ObserverRow[] = [];
   const byDate = new Map<string, { readonly label: string; readonly rows: ObserverRow[] }>();
-  const todayKey = localDateKey(now);
+  const todayKey = localDateKey(new Date(now));
   const yesterdayKey = yesterdayDateKey(now);
 
   for (const row of rows) {
@@ -699,8 +704,8 @@ export function statusGlyph(row: ObserverRow): StatusGlyph {
 }
 
 function normalizeHomePrefix(home: string): string | undefined {
-  const trimmed = home.length > 1 && /[\\/]$/.test(home) ? home.slice(0, -1) : home;
-  return trimmed.length === 0 || trimmed === path.sep || trimmed === "/" ? undefined : trimmed;
+  const trimmed = home.replace(/[\\/]+$/u, "");
+  return trimmed.length === 0 || /^[A-Za-z]:$/u.test(trimmed) ? undefined : trimmed;
 }
 
 export function shortenCwd(cwd: string | undefined, home: string = homedir()): string {
