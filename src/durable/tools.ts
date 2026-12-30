@@ -1,4 +1,5 @@
 import { humanLabel } from "./peer-contract.ts";
+import { syncReplayedContinue } from "./host-sync.ts";
 import {
   active,
   completedAssistantText,
@@ -43,6 +44,7 @@ import {
   type Intercom,
   type Resume,
   type RouteRequest,
+  type SyncedResult,
   type ToolOutcome,
 } from "./tool-core.ts";
 import type {
@@ -190,7 +192,7 @@ async function routeChild(
   run: Run,
   request: RouteRequest,
   route?: Awaited<ReturnType<typeof childRoute>>,
-): Promise<ToolExecutionResult | undefined> {
+): Promise<ToolExecutionResult | SyncedResult | undefined> {
   const { taskId, content, args } = request;
   const disposition = route ?? (await childRoute(engine, tx, group, run, request));
   if (disposition === "restart") {
@@ -235,7 +237,8 @@ async function routeIntercomChild(
   ) {
     return { modelFor: { runId: run.runId, conversationId: run.conversationId } };
   }
-  return routeChild(engine, tx, group, run, request, disposition);
+  const routed = await routeChild(engine, tx, group, run, request, disposition);
+  return routed !== undefined && "synced" in routed ? routed.synced.result : routed;
 }
 async function resume(
   engine: Engine,
@@ -394,17 +397,20 @@ async function controls(
       ? await prepareContinue(engine, args, runId, api, context)
       : undefined;
   if (continued !== undefined && "result" in continued) {
+    await syncReplayedContinue(engine, args, api, context);
     return continued.result;
   }
   const child =
     continued === undefined
       ? undefined
       : await handle(api, continued.prior.conversationId, context);
-  const outcome = await api.commit(async (tx): Promise<ToolOutcome> => {
+  const outcome = await api.commit<
+    ToolOutcome | { readonly replayedContinue: ToolExecutionResult }
+  >(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
     const receipt = replay(group, api.taskId, args);
     if (receipt !== undefined) {
-      return receipt;
+      return args.action === "continue" ? { replayedContinue: receipt } : receipt;
     }
     if (args.action === "list" || args.action === "unhandled") {
       return listRuns(group, args.action, args, api.now());
@@ -432,6 +438,14 @@ async function controls(
   }
   if ("inspect" in outcome) {
     return formatInspect(engine, outcome.inspect, args);
+  }
+  if ("replayedContinue" in outcome) {
+    await syncReplayedContinue(engine, args, api, context);
+    return outcome.replayedContinue;
+  }
+  if ("synced" in outcome) {
+    await engine.options.syncChildModel?.(outcome.synced.sync, context);
+    return outcome.synced.result;
   }
   return outcome;
 }

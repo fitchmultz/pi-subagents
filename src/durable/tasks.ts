@@ -1,3 +1,4 @@
+import { buildChildSync, sameModel } from "./host-sync.ts";
 import {
   active,
   agentLineage,
@@ -65,6 +66,7 @@ import {
 import { beginRunUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
+  ChildModelSync,
   ConversationHandle,
   DurableContext,
   Task,
@@ -122,8 +124,11 @@ export function tasks(
   docs: Documents,
   { int, obj }: SchemaPrimitives,
   agentRuns: string,
-  inputDraft: SubagentsDurableOptions["inputDraft"],
-  hostLocation: SubagentsDurableOptions["hostLocation"],
+  {
+    inputDraft,
+    hostLocation,
+    syncChildModel,
+  }: Pick<SubagentsDurableOptions, "inputDraft" | "hostLocation" | "syncChildModel">,
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const anchor = p.defineTask<null, { phase: "done" }>({
@@ -291,7 +296,7 @@ export function tasks(
     run: Run,
     conversationId: number,
     placement: Placement,
-  ) {
+  ): Promise<ChildModelSync | undefined> {
     if (placement.settings === undefined) {
       return;
     }
@@ -299,14 +304,28 @@ export function tasks(
     if (member?.latestRunId !== run.runId) {
       throw new Error("Stale child run");
     }
-    const existing = await tx.doc(p.AgentDoc, conversationId);
-    const change = agentSettings(member, placement.settings, existing);
+    const prior = { ...(await tx.doc(p.AgentDoc, conversationId)) };
+    const change = agentSettings(member, placement.settings, prior);
     if (Object.keys(change).length === 0) {
       return;
     }
     await p.configure(tx, conversationId, change);
     Object.assign(run, agentLineage(await tx.doc(p.AgentDoc, conversationId)));
     run.readOnly = member.readOnly;
+    const switched = change.model !== undefined && !sameModel(change.model, prior.model);
+    return buildChildSync(conversationId, member, {
+      model: change.model ?? prior.model,
+      thinking: change.thinkingLevel ?? prior.thinkingLevel,
+      ...(switched
+        ? {}
+        : {
+            persistence: prior.persistence,
+            renewPersistentDeadline: prior.renewPersistentDeadline,
+          }),
+      ...(change.tools === undefined ? {} : { tools: change.tools.map((tool) => tool.name) }),
+      modelChanged: change.model !== undefined || change.thinkingLevel !== undefined,
+      toolsChanged: change.tools !== undefined,
+    });
   }
   async function markParkedYield(tx: Tx, run: Run): Promise<boolean> {
     const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
@@ -464,7 +483,9 @@ export function tasks(
           }
         }
         const result = await place(input, placement, runtime, context);
-        return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+        let synced: ChildModelSync | undefined;
+        await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+          synced = undefined;
           const { group, run } = await current(tx, runtime, input);
           const entry = group.children[conversationId];
           if (
@@ -496,7 +517,7 @@ export function tasks(
             }
             return completed({ status: run.status });
           }
-          await applyPlacementSettings(tx, run, conversationId, placement);
+          synced = await applyPlacementSettings(tx, run, conversationId, placement);
           if (result.cwd !== undefined) {
             run.cwd = result.cwd;
           }
@@ -504,6 +525,9 @@ export function tasks(
           delete entry.placementIncomplete;
           return { status: "running", checkpoint: { phase: "dispatch" } };
         }, context);
+        if (synced !== undefined) {
+          await syncChildModel?.(synced, context);
+        }
       },
       dispatch: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);

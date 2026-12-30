@@ -944,6 +944,7 @@ function memory(
     wake,
     api,
     doc,
+    agentDoc: agentToken,
     live,
     usageDoc,
     inbox: inboxState,
@@ -1134,7 +1135,7 @@ nodeTest("input adapter separates drawn reports from protocol text", async () =>
     model: "vendor/child",
   });
   assert.equal(report.onAbort, "keep");
-  assert.equal(report.whenBusy, "followUp");
+  assert.equal(report.whenBusy, "steer");
   assert.equal(textAt(report.content), "Subagent Editor (runId 1) answered: **Done**");
   const next = await h.runs("continue", 1, { prompt: "Review the rest" }, 3);
   const secondReporter = numberValue(next.reporterId);
@@ -1251,7 +1252,7 @@ nodeTest(
     const notice = h.admissions.at(-1)?.draft;
     assert.ok(notice);
     assert.equal(notice.requestId, `fitchmultz.subagents:report:${reporter}`);
-    assert.equal(notice.whenBusy, "followUp");
+    assert.equal(notice.whenBusy, "steer");
     assert.equal(notice.onAbort, "keep");
     assert.equal(notice.content, "Subagent main (run 12) answered: a🪴b");
     const page = await h.runs("inspect", 12, { offset: 1, endOffset: 5 });
@@ -2597,7 +2598,7 @@ nodeTest("stop before dispatch, live abort, and answer winning the race", async 
       assert.equal(notice.conversationId, 1);
       assert.match(text(notice.draft.content), /aborted/);
       assert.equal(notice.draft.requestId, `fitchmultz.subagents:report:${reporter}`);
-      assert.equal(notice.draft.whenBusy, "followUp");
+      assert.equal(notice.draft.whenBusy, "steer");
       assert.equal(notice.draft.onAbort, "keep");
     } else if (stage === "running") {
       assert.deepEqual(h.aborted, [run.conversationId]);
@@ -7551,5 +7552,202 @@ nodeTest(
     const fallbackText = text(bigFallback.content);
     assert.ok(fallbackText.endsWith("…"));
     assert.ok(encoder.encode(fallbackText).length <= 32_768 + 64);
+  },
+);
+
+nodeTest(
+  "delegate registers created children and continue synchronizes immediate and deferred model updates",
+  async () => {
+    const registrations: unknown[] = [];
+    const modelSyncs: unknown[] = [];
+    const h = memory(
+      {
+        locationPolicy: "host-adapter",
+        hostLocation: {
+          prepare: async ({ cwd }) => ({ machine: "m1", folder: cwd }),
+          apply: async ({ target }) => {
+            const folder = record(target).folder;
+            return typeof folder === "string" ? folder : undefined;
+          },
+        },
+        registerChild: async (child) => {
+          registrations.push(child);
+        },
+        syncChildModel: async (change) => {
+          modelSyncs.push(change);
+        },
+      },
+      {
+        parent: { model: { provider: "vendor", modelId: "parent" }, thinkingLevel: "medium" },
+      },
+    );
+    h.entries.push({ id: 5, conversationId: 1, kind: "pi.user" });
+    const fresh = await h.call(
+      "delegate",
+      {
+        name: "recon",
+        task: "Inspect codebase",
+        model: "vendor/child:high",
+        cwd: "/work/a",
+        readOnly: true,
+      },
+      10,
+    );
+    const freshId = numberValue(fresh.conversationId);
+    assert.deepEqual(registrations, [
+      {
+        runId: 10,
+        conversationId: freshId,
+        name: "recon",
+        label: "recon",
+        model: { provider: "vendor", modelId: "child" },
+        thinking: "high",
+        tools: ["intercom", "read", "private", "nested", "deferred"],
+        location: { machine: "m1", folder: "/work/a" },
+      },
+    ]);
+    // Replaying the same delegate taskId idempotently re-invokes registerChild
+    // so a crash between commit and host registration self-heals on retry.
+    await h.call(
+      "delegate",
+      {
+        name: "recon",
+        task: "Inspect codebase",
+        model: "vendor/child:high",
+        cwd: "/work/a",
+        readOnly: true,
+      },
+      10,
+    );
+    assert.equal(registrations.length, 2);
+    assert.deepEqual(registrations[1], registrations[0]);
+
+    // Forked child includes forkedAt, writable tools, and inherits parent model/thinking/persistence.
+    Object.assign(h.doc(h.agentDoc, 1), {
+      persistence: "persistent",
+      renewPersistentDeadline: true,
+    });
+    const forked = await h.call(
+      "delegate",
+      { name: "forked-child", task: "Continue analysis", context: "fork", forkEntryId: 5 },
+      11,
+    );
+    assert.deepEqual(registrations[2], {
+      runId: 11,
+      conversationId: numberValue(forked.conversationId),
+      name: "forked-child",
+      label: "forked-child",
+      model: { provider: "vendor", modelId: "parent" },
+      thinking: "medium",
+      persistence: "persistent",
+      renewPersistentDeadline: true,
+      tools: ["intercom", "read", "write", "edit", "private", "apply_patch", "nested", "deferred"],
+      forkedAt: 5,
+    });
+
+    // Settle the fresh child before testing immediate and deferred syncs on continue.
+    const reporter1 = numberValue(fresh.reporterId);
+    await h.step(reporter1); // move -> dispatch
+    await h.step(reporter1); // dispatch -> watch
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done 1");
+    await h.step(reporter1); // watch -> terminal
+    assert.equal(modelSyncs.length, 0);
+
+    // Immediate continue (no cwd): syncs model AND readOnly tool change right after commit.
+    const cont1 = await h.runs(
+      "continue",
+      10,
+      {
+        prompt: "switch model and unlock edits",
+        model: "vendor/other",
+        thinking: "low",
+        readOnly: false,
+      },
+      12,
+    );
+    assert.deepEqual(modelSyncs, [
+      {
+        conversationId: freshId,
+        model: { provider: "vendor", modelId: "other" },
+        thinking: "low",
+        tools: [
+          "intercom",
+          "read",
+          "write",
+          "edit",
+          "private",
+          "apply_patch",
+          "nested",
+          "deferred",
+        ],
+      },
+    ]);
+    // Replaying the same continue taskId idempotently re-invokes syncChildModel.
+    await h.runs(
+      "continue",
+      10,
+      {
+        prompt: "switch model and unlock edits",
+        model: "vendor/other",
+        thinking: "low",
+        readOnly: false,
+      },
+      12,
+    );
+    assert.equal(modelSyncs.length, 2);
+    assert.deepEqual(modelSyncs[1], modelSyncs[0]);
+
+    const reporter2 = numberValue(cont1.reporterId);
+    await h.step(reporter2);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done 2");
+    await h.step(reporter2);
+
+    // Same-model thinking-only continue preserves persistence/renewPersistentDeadline on childDoc.
+    Object.assign(h.doc(h.agentDoc, freshId), {
+      persistence: "persistent",
+      renewPersistentDeadline: false,
+    });
+    const contSameModel = await h.runs(
+      "continue",
+      12,
+      { prompt: "raise effort", thinking: "high" },
+      14,
+    );
+    assert.deepEqual(modelSyncs[2], {
+      conversationId: freshId,
+      model: { provider: "vendor", modelId: "other" },
+      thinking: "high",
+      persistence: "persistent",
+      renewPersistentDeadline: false,
+    });
+    const reporterSame = numberValue(contSameModel.reporterId);
+    await h.step(reporterSame);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done same");
+    await h.step(reporterSame);
+
+    // Deferred continue (cwd + model + readOnly): syncs only once the reporter's move phase commits,
+    // dropping persistence on model switch and including the updated read-only tool allowlist.
+    const cont2 = await h.runs(
+      "continue",
+      14,
+      {
+        prompt: "move and switch",
+        cwd: "/work/b",
+        model: "vendor/child",
+        thinking: "xhigh",
+        readOnly: true,
+      },
+      13,
+    );
+    assert.equal(modelSyncs.length, 3);
+    const reporter3 = numberValue(cont2.reporterId);
+    await h.step(reporter3); // move intent
+    await h.step(reporter3); // place + applyPlacementSettings -> dispatch
+    assert.deepEqual(modelSyncs[3], {
+      conversationId: freshId,
+      model: { provider: "vendor", modelId: "child" },
+      thinking: "xhigh",
+      tools: ["intercom", "read", "private", "nested", "deferred"],
+    });
   },
 );

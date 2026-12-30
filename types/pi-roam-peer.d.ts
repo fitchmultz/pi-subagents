@@ -377,7 +377,9 @@ declare module "@earendil-works/pi-roam/v1/server" {
 declare module "@earendil-works/pi-roam/v1/worker" {
   import type {
     Context,
+    Ctx,
     NativeWatchable,
+    PiRoamPrincipal,
     PlainReference,
     Registry,
     RemoteContract,
@@ -399,6 +401,10 @@ declare module "@earendil-works/pi-roam/v1/worker" {
     };
   };
   export const WorkerRuntime: Registry<never, WorkerRuntime>;
+  export function chord<T>(
+    fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>,
+    context: Context,
+  ): Promise<T>;
   export function hold<F extends StateFields, C extends ThingContract>(
     remote: RemoteContract<F, C>,
     params: StateValues<F>,
@@ -475,6 +481,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     Context,
     FacetSelf,
     IdOf,
+    Method,
     NativeWatchable,
     PlainReference,
     Reference,
@@ -483,9 +490,57 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     ThingInterface,
     WorkspaceId,
   } from "@earendil-works/pi-roam/v1";
-  import type { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
+  import type {
+    ConversationKey,
+    Location,
+    LocationInput,
+  } from "@earendil-works/pi-roam/v1/harness";
   import type { ConversationId } from "@earendil-works/pi-roam/v1/worker";
-  import type { Cursor, Reader, ThinkingLevel, Tx } from "@fitchmultz/pi-subagents/durable";
+  import type { Schema } from "@earendil-works/pi-schema";
+  import type {
+    Cursor,
+    Reader,
+    ReasoningPersistence,
+    ThinkingLevel,
+    Tx,
+  } from "@fitchmultz/pi-subagents/durable";
+  type ModelChoice = {
+    readonly provider: string;
+    readonly model: string;
+    readonly thinking: ThinkingLevel;
+    readonly persistence?: ReasoningPersistence;
+    readonly renewPersistentDeadline?: boolean;
+  };
+  type AddAgentInput = {
+    readonly conversation: ConversationKey;
+    readonly name: string;
+    readonly forkedAt?: number;
+    readonly model?: ModelChoice | null;
+    readonly location?: LocationInput | null;
+    readonly tools?: readonly string[] | null;
+  };
+  type AgentContract = {
+    readonly state: Readonly<Record<string, never>>;
+    readonly methods: {
+      readonly addAgent: Method<Schema<AddAgentInput>, Schema<null>>;
+      readonly setTools: Method<
+        Schema<{
+          readonly conversation: ConversationKey;
+          readonly tools: readonly string[] | null;
+        }>,
+        Schema<null>
+      >;
+      readonly setModel: Method<
+        Schema<{ readonly conversation?: ConversationKey; readonly model: ModelChoice | null }>,
+        Schema
+      >;
+    };
+    readonly ticks: {
+      readonly read: { readonly gives: readonly [] };
+      readonly spawn: { readonly gives: readonly ["read", "addAgent", "setTools"] };
+      readonly configure: { readonly gives: readonly ["read", "setModel"] };
+    };
+  };
   type OpenTx = Tx & {
     scanConversations: (
       query: object,
@@ -498,6 +553,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     readonly objects:
       | {
           readonly here: { readonly info: NativeWatchable<{ readonly workspace: WorkspaceId }> };
+          readonly agent?: Reference<AgentContract> | undefined;
         }
       | undefined;
     readonly durable: {

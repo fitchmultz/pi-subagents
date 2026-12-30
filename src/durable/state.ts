@@ -293,6 +293,16 @@ export type Secondary = {
   keep: boolean;
   inherited?: true;
 };
+export function toolAllowlist(tools: readonly string[], namespaces?: readonly string[]): string[] {
+  const allowed = new Set<string>();
+  for (const name of [...tools, ...(namespaces ?? [])]) {
+    if (name.length > 0 && name.length <= 200) {
+      allowed.add(name);
+    }
+  }
+  return [...allowed];
+}
+
 export function trackSecondary(run: Run, secondary: Secondary): void {
   run.secondary ??= [];
   run.secondary.push(secondary);
@@ -305,6 +315,8 @@ export type Member = {
   readOnly: boolean;
   tools: string[];
   modelTools: string[];
+  toolNamespaces?: string[];
+  forkedAt?: number;
   readOnlyExcluded?: string[];
   readOnlyExcludedModelTools?: string[];
 };

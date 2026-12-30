@@ -1,6 +1,6 @@
 import { githubTags } from "@earendil-works/elanor-markdown/core";
 import { imageLinks, Markdown } from "@earendil-works/elanor-markdown/react";
-import { FileCard, Heading, IconButton, Message, Tooltip } from "@earendil-works/elanor-react";
+import { FileCard, Heading, IconButton, Tooltip } from "@earendil-works/elanor-react";
 import { checkValue, type SessionId, type Translator } from "@earendil-works/pi-roam/v1";
 import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import {
@@ -12,7 +12,11 @@ import {
   useRegistry,
 } from "@earendil-works/pi-roam/v1/web";
 import { useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
-import { useFailureWords } from "@earendil-works/pi-roam/v1/web/sessions";
+import {
+  type SubagentRow,
+  useFailureWords,
+  useSessionAgent,
+} from "@earendil-works/pi-roam/v1/web/sessions";
 import { SubagentPane } from "@earendil-works/pi-roam/v1/web/subagents";
 import {
   type EntryRendererProps,
@@ -23,7 +27,7 @@ import {
   type ToolCall,
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useCallback, type ReactElement, type ReactNode } from "react";
+import { useCallback, useState, type ReactElement, type ReactNode } from "react";
 import { normalizeLine } from "../src/durable/state.ts";
 import {
   claimText,
@@ -127,6 +131,66 @@ function delegationStatus(call: DescribedCall, forked: boolean) {
   return call.status === "running" ? "running" : "pending";
 }
 
+const SUBAGENTS_READ = ["subagents"] as const;
+
+type LiveBadge = {
+  readonly status: "delegated" | "forked" | "running" | "done" | "failedBadge" | "stopped";
+  readonly tone: Tone;
+};
+
+function liveChildStatus(row: SubagentRow | undefined, forked: boolean): LiveBadge {
+  if (row === undefined) {
+    return { status: forked ? "forked" : "delegated", tone: "neutral" };
+  }
+  switch (row.run.kind) {
+    case "busy":
+      return { status: "running", tone: "neutral" };
+    case "failed":
+      return { status: "failedBadge", tone: "negative" };
+    case "stopped":
+      return { status: "stopped", tone: "neutral" };
+    case "idle":
+      return row.lastActivityAt === 0
+        ? { status: forked ? "forked" : "delegated", tone: "neutral" }
+        : { status: "done", tone: "positive" };
+  }
+}
+
+function isTerminalBadge(badge: LiveBadge): boolean {
+  return badge.status === "done" || badge.status === "failedBadge" || badge.status === "stopped";
+}
+
+function DelegationStatusBadge({
+  session,
+  conversation,
+  forked,
+}: {
+  session: SessionId;
+  conversation: ConversationKey;
+  forked: boolean;
+}) {
+  const { t } = useMessages(messages);
+  const hold = useSessionAgent(session, SUBAGENTS_READ);
+  const [remembered, setRemembered] = useState<
+    { readonly conversation: ConversationKey; readonly badge: LiveBadge } | undefined
+  >(undefined);
+  const row =
+    hold.kind === "ready"
+      ? hold.held.data.subagents.rows.find((item) => item.conversation === conversation)
+      : undefined;
+  const live = row === undefined ? undefined : liveChildStatus(row, forked);
+  const saved = remembered?.conversation === conversation ? remembered.badge : undefined;
+  if (
+    live !== undefined &&
+    isTerminalBadge(live) &&
+    (saved?.status !== live.status || saved.tone !== live.tone)
+  ) {
+    setRemembered({ conversation, badge: live });
+  }
+  const display = live ?? saved ?? { status: forked ? "forked" : "delegated", tone: "neutral" };
+  return <Badge tone={display.tone}>{t(display.status)}</Badge>;
+}
+
 function DelegationCard({ call }: { call: DescribedCall }) {
   const { t } = useMessages(messages);
   const data = presentation(call);
@@ -136,6 +200,7 @@ function DelegationCard({ call }: { call: DescribedCall }) {
   const status = delegationStatus(call, forked);
   const errored = status === "failedBadge";
   const detail = errored ? statusMessage(call, data, t)?.text : undefined;
+  const live = call.status === "done" && !errored && conversation !== undefined;
   return (
     <div className={styles.column}>
       <FileCard.Root
@@ -153,7 +218,15 @@ function DelegationCard({ call }: { call: DescribedCall }) {
           {name}
         </FileCard.Title>
         <FileCard.Description className={styles.description}>
-          <Badge tone={errored ? "negative" : "neutral"}>{t(status)}</Badge>
+          {live ? (
+            <DelegationStatusBadge
+              conversation={conversation}
+              forked={forked}
+              session={call.session}
+            />
+          ) : (
+            <Badge tone={errored ? "negative" : "neutral"}>{t(status)}</Badge>
+          )}
           {readOnly ? <span className={styles.flag}>{t("readOnly")}</span> : null}
           {model === undefined ? null : <ModelName model={model} session={call.session} />}
         </FileCard.Description>
@@ -430,10 +503,14 @@ function hasText(value: string | undefined): value is string {
   return value !== undefined && value !== "";
 }
 
-type DetailFact = readonly [label: string, value: string | number | undefined];
+type DetailFact = readonly [label: string, value: ReactNode];
 
-function Facts({ rows, code = false }: { rows: readonly DetailFact[]; code?: boolean }) {
-  const present = rows.filter(([, value]) => value !== undefined && value !== "");
+function hasLineage({ model, cwd, changedFiles }: Report): boolean {
+  return hasText(model) || hasText(cwd) || (changedFiles?.length ?? 0) > 0;
+}
+
+function Facts({ rows }: { rows: readonly DetailFact[] }) {
+  const present = rows.filter(([, value]) => value !== undefined && value !== null && value !== "");
   if (present.length === 0) {
     return null;
   }
@@ -442,26 +519,26 @@ function Facts({ rows, code = false }: { rows: readonly DetailFact[]; code?: boo
       {present.map(([label, value]) => (
         <div key={label}>
           <dt>{label}</dt>
-          <dd>{code ? <code>{value}</code> : value}</dd>
+          <dd>{value}</dd>
         </div>
       ))}
     </dl>
   );
 }
 
-function ReportLineage({ data: { model, cwd, changedFiles } }: { data: Report }) {
+function ReportLineage({ data, session }: { data: Report; session: SessionId }) {
   const { t } = useMessages(messages);
-  if (!hasText(model) && !hasText(cwd) && (changedFiles?.length ?? 0) === 0) {
+  if (!hasLineage(data)) {
     return null;
   }
+  const { model, cwd, changedFiles } = data;
   return (
     <Details label={t("runDetails")}>
       <Facts
         rows={[
-          [t("model"), model],
-          [t("cwd"), cwd],
+          [t("model"), hasText(model) ? <ModelName model={model} session={session} /> : undefined],
+          [t("cwd"), hasText(cwd) ? <code>{cwd}</code> : undefined],
         ]}
-        code
       />
       <ChangedFiles label={t("changedFiles")} files={changedFiles} />
     </Details>
@@ -528,11 +605,7 @@ function ReportText({ data }: { data: Report }) {
     return null;
   }
   return (
-    <Message.Text
-      className={styles.report}
-      showLessLabel={t("showLess")}
-      showMoreLabel={t("showMore")}
-    >
+    <div className={styles.report}>
       <Markdown
         allowedTags={githubTags}
         breaks
@@ -540,7 +613,7 @@ function ReportText({ data }: { data: Report }) {
         text={body}
         urlTransform={urlTransform}
       />
-    </Message.Text>
+    </div>
   );
 }
 
@@ -550,37 +623,92 @@ const REPORT_BADGES = {
   stopped: ["neutral", "cancelled"],
 } as const;
 
+function ReportSummary({
+  label,
+  model,
+  outcome,
+  session,
+  usage,
+}: {
+  label: string;
+  model: string | undefined;
+  outcome: Report["outcome"];
+  session: SessionId;
+  usage: string | undefined;
+}) {
+  const { t } = useMessages(messages);
+  const [tone, status] = REPORT_BADGES[outcome];
+  return (
+    <>
+      <Badge tone={tone}>{t(status)}</Badge>
+      <strong className={styles.name}>{label}</strong>
+      {hasText(model) ? <ModelName model={model} session={session} /> : null}
+      {hasText(usage) ? (
+        <span className={styles.usage} title={usage}>
+          {usage.replace(/ tokens?$/u, "").replace(", ", " · ")}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function ReportEntryCard({
+  report,
+  child,
+  session,
+}: {
+  report: Report;
+  child: { readonly conversation: ConversationKey; readonly name: string } | undefined;
+  session: SessionId;
+}): ReactElement {
+  const { t } = useMessages(messages);
+  const open = useOpenChild(child?.conversation);
+  const [expanded, setExpanded] = useState(report.outcome === "failed");
+  const toggle = useCallback(() => setExpanded((current) => !current), []);
+  const { outcome, usage, model } = report;
+  const label = report.label ?? child?.name ?? t("subagent");
+  const expandable = outcome === "failed" || report.body !== "" || hasLineage(report);
+  const summary = (
+    <ReportSummary label={label} model={model} outcome={outcome} session={session} usage={usage} />
+  );
+  return (
+    <div className={styles.reportEntry} data-subagent-entry="report">
+      <header className={styles.header}>
+        {expandable ? (
+          <button
+            aria-expanded={expanded}
+            className={styles.reportToggle}
+            onClick={toggle}
+            type="button"
+          >
+            <ChevronRightIcon aria-hidden />
+            {summary}
+          </button>
+        ) : (
+          <div className={styles.reportSummary}>{summary}</div>
+        )}
+        {open === undefined ? null : <OpenChild label={label} press={open} />}
+      </header>
+      {expandable && expanded ? (
+        <div className={styles.reportBody}>
+          <ReportText data={report} />
+          <ReportLineage data={report} session={session} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function ReportEntryView({
   entry,
   session,
   committed,
 }: EntryRendererProps<Report>): ReactElement | null {
-  const { t } = useMessages(messages);
   const report = checkValue(Report, entry.data) === undefined ? entry.data : undefined;
-  const author = inputAuthor(committed);
-  const child = author?.kind === "subagent" ? author : undefined;
-  const open = useOpenChild(child?.conversation);
   if (report === undefined) {
     return null;
   }
-  const { outcome, usage, model } = report;
-  const label = report.label ?? child?.name ?? t("subagent");
-  const [tone, status] = REPORT_BADGES[outcome];
-  return (
-    <div className={styles.reportEntry} data-subagent-entry="report">
-      <header className={styles.header}>
-        <Badge tone={tone}>{t(status)}</Badge>
-        <strong className={styles.name}>{label}</strong>
-        {hasText(model) ? <ModelName model={model} session={session} /> : null}
-        {hasText(usage) ? (
-          <span className={styles.usage} title={usage}>
-            {usage.replace(/ tokens?$/u, "").replace(", ", " · ")}
-          </span>
-        ) : null}
-        {open === undefined ? null : <OpenChild label={label} press={open} />}
-      </header>
-      <ReportText data={report} />
-      <ReportLineage data={report} />
-    </div>
-  );
+  const author = inputAuthor(committed);
+  const child = author?.kind === "subagent" ? author : undefined;
+  return <ReportEntryCard child={child} report={report} session={session} />;
 }

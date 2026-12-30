@@ -293,7 +293,7 @@ export function noticeDraft(
     ...(input ?? {
       content: `Subagent ${run.name} (run ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
     }),
-    whenBusy: "followUp",
+    whenBusy: "steer",
     onAbort: "keep",
     requestId: `${NAME}:report:${run.reporterId}`,
   };

@@ -66,8 +66,6 @@ export const messages = subagentsPlugin.messages({
     uncertain: state("uncertain", "en"),
     truncation: (offset: number, total: number) =>
       `More available at offset ${formatNumber(offset)} of ${formatNumber(total)}.`,
-    showMore: "Show more",
-    showLess: "Show less",
     stopped: "Stopped",
     cancelled: "Cancelled",
     cancelledMessage: (name: string) => `Stopped messaging ${name !== "" ? name : "a peer"}`,
@@ -151,8 +149,6 @@ export const messages = subagentsPlugin.messages({
     uncertain: state("uncertain", "de"),
     truncation: (offset, total) =>
       `Weitere Inhalte ab Position ${formatNumber(offset)} von ${formatNumber(total)}.`,
-    showMore: "Mehr anzeigen",
-    showLess: "Weniger anzeigen",
     stopped: "Gestoppt",
     cancelled: "Abgebrochen",
     cancelledMessage: (name) =>
