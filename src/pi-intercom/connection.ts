@@ -75,6 +75,8 @@ export class IntercomConnection {
   private client: IntercomClient | null = null;
   private readonly presence = new PresenceDeduper();
   private parked: IntercomClient | null = null;
+  private parkEpoch = 0;
+  private parkTail = Promise.resolve(false);
   private acquisition: AttemptState = { kind: "idle" };
   private attempt = 0;
   private readonly lifecycle: Lifecycle;
@@ -133,10 +135,30 @@ export class IntercomConnection {
     this.broker ??= importBroker();
     return this.broker;
   }
-  async park(): Promise<boolean> {
+  private requestParking(on: boolean): Promise<boolean> {
+    const epoch = ++this.parkEpoch;
     const client = this.client;
-    this.parked = client !== null && (await client.park().catch(() => false)) ? client : null;
-    return this.parked !== null && this.parked === this.client;
+    const current = () => epoch === this.parkEpoch && this.client === client;
+    // The broker client coalesces park promises. Serialize wire requests, and skip
+    // queued intents superseded before they can change the fence.
+    const task = this.parkTail.then(async () => {
+      if (client === null || !current()) {
+        return false;
+      }
+      const ok = await client.park(on).catch(() => false);
+      if (!ok || !current()) {
+        return false;
+      }
+      if (on) {
+        this.parked = client;
+      }
+      return true;
+    });
+    this.parkTail = task;
+    return task;
+  }
+  park(): Promise<boolean> {
+    return this.requestParking(true);
   }
   get parking(): boolean {
     return this.parked !== null;
@@ -145,12 +167,13 @@ export class IntercomConnection {
     return this.parked !== null && this.client !== null && this.client !== this.parked;
   }
   unpark(): Promise<boolean> {
-    const client = this.parked === this.client ? this.client : null;
     this.parked = null;
-    return client?.park(false).catch(() => false) ?? Promise.resolve(false);
+    return this.requestParking(false);
   }
   start(ctx: ExtensionContext, generation: number): void {
     this.attempt = 0;
+    this.parkEpoch += 1;
+    this.parked = null;
     this.gitHeadCache = null;
     this.gitRefreshPending = false;
     this.clearTimers();
@@ -182,6 +205,7 @@ export class IntercomConnection {
   }
   private scheduleReconnect(immediate = false): void {
     if (
+      this.acquisition.kind === "shutdown" ||
       this.acquisition.kind === "backoff" ||
       this.acquisition.kind === "connecting" ||
       !this.lifecycle.live()
@@ -505,7 +529,7 @@ export class IntercomConnection {
       }
     });
     next.on("disconnected", (_error: Error, planned: boolean) => {
-      if (this.client !== next) {
+      if (this.client !== next || this.acquisition.kind === "shutdown") {
         return;
       }
       this.cancelWakes();
@@ -529,7 +553,10 @@ export class IntercomConnection {
   }
   private async discardClient(client: IntercomClient): Promise<void> {
     if (this.client === client) {
+      this.cancelWakes();
       this.client = null;
+      this.presence.reset();
+      this.lifecycle.transport(null);
     }
     // A failed registration still owns its socket.
     await client.disconnect().catch((cleanupError: unknown) => {
@@ -654,9 +681,13 @@ export class IntercomConnection {
     }
     await Promise.allSettled([task]);
     if (this.client) {
-      await this.client.disconnect();
-      this.client = null;
-      this.presence.reset();
+      try {
+        await this.client.disconnect();
+      } finally {
+        this.client = null;
+        this.presence.reset();
+        this.lifecycle.transport(null);
+      }
     }
   }
   cancelWakes(): void {

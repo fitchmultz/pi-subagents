@@ -18,6 +18,8 @@ import {
 } from "./outbound-results.ts";
 import type { RemoteDevices } from "./devices.ts";
 import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
+import type { BackgroundReporter } from "../shared/background-reporting.ts";
+import { errorMessage } from "./validation.ts";
 
 type Lifecycle = Readonly<
   Pick<IntercomLifecycle, "currentCwd" | "gitContext" | "identity" | "markActivity">
@@ -38,6 +40,7 @@ interface OutboundOwners {
   readonly connection: Connection;
   readonly devices: Devices;
   readonly journal: Pick<InboundJournal, "isReply">;
+  readonly reporter: BackgroundReporter;
 }
 
 export class IntercomOutbound {
@@ -77,17 +80,39 @@ export class IntercomOutbound {
       signal ? { signal } : undefined,
     );
   }
-  private sent(to: string, params: IntercomToolParams, result: SendResult): ToolResultLike {
-    this.owners.lifecycle.markActivity();
-    this.recordSent(to, sendOptions(params), result);
-    this.owners.connection.syncStatus();
-    return toolText(formatSendReceipt(to, result), {
+  private sent(
+    to: string,
+    options: ReturnType<typeof sendOptions>,
+    result: SendResult,
+  ): ToolResultLike {
+    const outcome = toolText(formatSendReceipt(to, result), {
       messageId: result.id,
       accepted: result.accepted,
       delivered: result.delivered,
       queued: result.queued === true,
       reasonCode: result.queued === true ? "message_queued" : "message_accepted",
     });
+    const { lifecycle, connection, reporter } = this.owners;
+    try {
+      this.recordSent(to, options, result);
+    } catch (error) {
+      reporter.report(
+        undefined,
+        `Intercom couldn't record the send: ${errorMessage(error)}`,
+        "warning",
+      );
+    }
+    try {
+      lifecycle.markActivity();
+      connection.syncStatus();
+    } catch (error) {
+      reporter.report(
+        undefined,
+        `Intercom couldn't update send status: ${errorMessage(error)}`,
+        "warning",
+      );
+    }
+    return outcome;
   }
   async send(
     active: IntercomTransport,
@@ -134,27 +159,24 @@ export class IntercomOutbound {
     params: IntercomToolParams,
     { to, target, ctx, signal }: Dispatch,
   ): Promise<ToolResultLike> {
+    const options = sendOptions(params);
     let progress: SendProgress = { kind: "not-sent" };
+    let result: SendResult;
     try {
-      const options = sendOptions(params);
       if (signal?.aborted === true) {
         return sendCancelled();
       }
       progress = { kind: "unconfirmed" };
-      const result = await (target.kind === "local"
+      result = await (target.kind === "local"
         ? active.send(target, options)
         : this.owners.devices.send(active, target, {
             options,
             signal,
             from: this.senderInfo(active, ctx),
           }));
-      progress = { kind: "acknowledged", result };
-      if (!result.accepted) {
-        return deliveryFailure(to, result);
-      }
-      return this.sent(to, params, result);
     } catch (error) {
       return sendFailure(error, progress);
     }
+    return result.accepted ? this.sent(to, options, result) : deliveryFailure(to, result);
   }
 }

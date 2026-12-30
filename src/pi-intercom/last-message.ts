@@ -21,7 +21,13 @@ type LiveHistory = Pick<ExtensionContext["sessionManager"], "getLeafId"> & {
 function* newestFirst(manager: NativeHistory | LiveHistory): Generator<BranchEntry> {
   if (!("getLeafId" in manager)) {
     // The parked child owner supplies only its captured branch.
-    yield* getDeferredBranch(manager).toReversed();
+    const branch = getDeferredBranch(manager);
+    for (let i = branch.length - 1; i >= 0; i -= 1) {
+      const entry = branch[i];
+      if (entry !== undefined) {
+        yield entry;
+      }
+    }
     return;
   }
   let id = manager.getLeafId();

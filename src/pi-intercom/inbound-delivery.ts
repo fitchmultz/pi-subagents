@@ -122,12 +122,15 @@ export class InboundDeliveryOwner {
       this.restore(ctx, generation, reason === "reload", controller.signal),
     );
     this.phase.restoration = { kind: "owned", task, controller };
-    await task;
+    try {
+      await task;
+    } finally {
+      if (this.restoring === task) {
+        this.phase.restoration = { kind: "idle" };
+      }
+    }
     if (controller.signal.aborted || !this.lifecycle.live(ctx, generation)) {
       return;
-    }
-    if (this.restoring === task) {
-      this.phase.restoration = { kind: "idle" };
     }
     if (reason !== "reload" && !ctx.signal && !ctx.hasPendingMessages()) {
       this.journal.freshRuntime();

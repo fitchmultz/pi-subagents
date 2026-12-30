@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { DeviceTarget } from "./devices.ts";
+import { normalizeLine } from "./message-format.ts";
 import { contentProblem } from "./types.ts";
-import { safeLabel } from "./validation.ts";
+import { MAX_WORKING_ON_LENGTH, safeLabel } from "./validation.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 export function toolError(
   text: string,
@@ -48,6 +49,10 @@ function claimError(params: IntercomToolParams): ToolResultLike | undefined {
       "Missing 'message' parameter for action='claim' (pass an empty string to clear)",
     );
   }
+  const normalized = normalizeLine(params.message);
+  if (normalized !== undefined && normalized.length > MAX_WORKING_ON_LENGTH) {
+    return toolError(`Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer.`);
+  }
   return;
 }
 function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
@@ -91,9 +96,15 @@ export function remoteLastError(
   );
 }
 
-function lastPagingError(params: IntercomToolParams): ToolResultLike | undefined {
+function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
   if (params.action === "last") {
-    return;
+    return safeLabel(params.to)
+      ? undefined
+      : toolError(
+          params.to === undefined
+            ? "Missing 'to' parameter"
+            : "'to' must be a nonempty name or ID without control characters",
+        );
   }
   const hasPageParam = params.offset !== undefined || params.limit !== undefined;
   if (params.action === "list" && params.entryId === undefined && hasPageParam) {
@@ -111,7 +122,7 @@ function lastPagingError(params: IntercomToolParams): ToolResultLike | undefined
 
 export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
   return (
-    lastPagingError(params) ??
+    lastArgumentError(params) ??
     listingError(params) ??
     claimError(params) ??
     sendArgumentError(params)

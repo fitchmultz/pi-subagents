@@ -82,7 +82,7 @@ export function normalizeLine(value: unknown): string | undefined {
   return normalized === "" ? undefined : normalized;
 }
 export function previewText(value: unknown, maxLength = 72): string | undefined {
-  const normalized = normalizeLine(value);
+  const normalized = normalizeLine(value)?.toWellFormed();
   if (normalized === undefined) {
     return;
   }

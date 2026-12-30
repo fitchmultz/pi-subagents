@@ -15,9 +15,10 @@ import {
   resolveSessionGitContext,
   resolveSessionProjectId,
   resolveSessionTarget,
-  targetDisplayName,
+  sessionNameConflicts,
   trackedRequestPaths,
 } from "../../src/pi-intercom/session-targets.ts";
+import { shellQuote } from "../../src/pi-intercom/shell-quote.ts";
 import {
   formatDeviceListings,
   formatSessionListSections,
@@ -48,8 +49,19 @@ nodeTest("filtered lists disambiguate both neighboring IDs and names outside the
   assert.doesNotMatch(listing, /left|right/);
 });
 
-nodeTest("targetDisplayName adds a safe target when a name collides with another id prefix", () => {
-  assert.equal(targetDisplayName(sessions[2], sessions), "abcdefgh (xyz00000)");
+nodeTest("the roster detects other IDs' names and prefixes but allows self-overlap", () => {
+  const extra = {
+    duplicate: { id: "duplicate-1111", name: " Worker " },
+    selfOverlap: { id: "self-overlap-1111", name: " Self " },
+    shortOverlap: { id: "short-1111", name: " abc " },
+  };
+  const conflicts = sessionNameConflicts([...sessions, ...Object.values(extra)]);
+  assert.equal(conflicts(sessions[0]), true);
+  assert.equal(conflicts(sessions[1]), false);
+  assert.equal(conflicts(sessions[2]), true);
+  assert.equal(conflicts(extra.duplicate), true);
+  assert.equal(conflicts(extra.selfOverlap), false);
+  assert.equal(conflicts(extra.shortOverlap), true);
 });
 
 nodeTest("resolveSessionTarget rejects too-short id prefixes with a specific status", () => {
@@ -76,6 +88,13 @@ nodeTest("resolveSessionTarget accepts an exact short name that only overlaps it
   const resolution = resolveSessionTarget(selfOverlap, "abc");
   assert.equal(resolution.status, "found");
   assert.equal(resolution.target, selfOverlap[0]);
+});
+
+nodeTest("resolveSessionTarget never routes a blank target to a session", () => {
+  const peers = [{ id: "abc", name: " " }, { id: "def" }];
+  for (const target of ["", " \t "]) {
+    assert.deepEqual(resolveSessionTarget(peers, target), { status: "none", matches: [] });
+  }
 });
 
 function originHash(hostAndPath: string): string {
@@ -282,6 +301,12 @@ nodeTest("lookupRepositoryIdentity resolves linked worktree and submodule origin
   const childKey = await lookupRepositoryIdentity(path.join(repo, "sub"));
   assert.equal(childKey, originHash("github.com/demo/child"));
   assert.notEqual(childKey, repoKey);
+  assert.deepEqual(await trackedRequestPaths(repo, ["sub"]), ["sub"]);
+  execFileSync("git", ["-C", repo, "submodule", "deinit", "-f", "--", "sub"], {
+    stdio: "ignore",
+  });
+  mkdirSync(path.join(repo, "empty"));
+  assert.deepEqual(await trackedRequestPaths(repo, ["sub", "empty"]), ["sub"]);
   setOrigin(repo, "https://example.com/team/two.git");
   assert.equal(await lookupRepositoryIdentity(worktree), originHash("example.com/team/two"));
   assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/two"));
@@ -298,6 +323,8 @@ nodeTest(
       "https://github.com/demo/core",
       "git@github.com:demo/core",
       "ssh://git@github.com/Demo/Core.git",
+      "ssh://git@GITHUB.COM:22/Demo/Core.git",
+      "git://github.com:9418/Demo/Core.git",
     ]) {
       setOrigin(repo, origin);
       assert.equal(
@@ -306,6 +333,8 @@ nodeTest(
         origin,
       );
     }
+    setOrigin(repo, "ssh://git@github.com:2222/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com:2222/Demo/Core"));
     setOrigin(repo, "https://github.com/demo/other.git");
     assert.notEqual(await lookupRepositoryIdentity(repo), originHash("github.com/demo/core"));
 
@@ -537,13 +566,9 @@ nodeTest(
       mkdirSync(dir);
       writeFileSync(
         path.join(dir, "git"),
-        `#!${process.execPath}
-const { spawnSync } = process.getBuiltinModule("node:child_process");
-const result = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), {
-  env: { ...process.env, GIT_CONFIG_SYSTEM: ${JSON.stringify(systemConfig)} },
-  stdio: "inherit",
-});
-process.exit(result.status ?? 1);
+        `#!/bin/sh
+export GIT_CONFIG_SYSTEM=${shellQuote(systemConfig)}
+exec ${shellQuote(realGit)} "$@"
 `,
         { mode: 0o755 },
       );
@@ -654,13 +679,11 @@ nodeTest(
     mkdirSync(shim);
     writeFileSync(
       path.join(shim, "git"),
-      `#!${process.execPath}
-const { spawnSync } = process.getBuiltinModule("node:child_process");
-if (process.argv.includes("ls-files")) {
-  process.exit(1);
-}
-const result = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: "inherit" });
-process.exit(result.status ?? 1);
+      `#!/bin/sh
+for arg do
+  [ "$arg" != ls-files ] || exit 1
+done
+exec ${shellQuote(realGit)} "$@"
 `,
       { mode: 0o755 },
     );
@@ -668,6 +691,7 @@ process.exit(result.status ?? 1);
       PATH: `${shim}${path.delimiter}${process.env.PATH ?? ""}`,
     });
     try {
+      assert.deepEqual(await trackedRequestPaths(repo, ["src"]), []);
       await assert.rejects(
         trackedRequestPaths(repo, files.slice(0, 2)),
         /Failed to verify tracked request paths with git ls-files/u,
@@ -727,6 +751,25 @@ nodeTest("trackedRequestPaths preserves alternate Git index behavior", async (t)
 });
 
 nodeTest(
+  "trackedRequestPaths keeps deleted files and symlinks to directories eligible",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { repo } = gitFixture(t);
+    mkdirSync(path.join(repo, "src"));
+    writeFileSync(path.join(repo, "src", "tracked"), "tracked");
+    writeFileSync(path.join(repo, "deleted"), "tracked");
+    symlinkSync("src", path.join(repo, "link"), "dir");
+    execFileSync("git", ["-C", repo, "add", "src", "deleted", "link"], { stdio: "ignore" });
+    rmSync(path.join(repo, "deleted"));
+    assert.deepEqual(await trackedRequestPaths(repo, ["deleted", "link"]), ["deleted", "link"]);
+
+    rmSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src"), "now a file");
+    assert.deepEqual(await trackedRequestPaths(repo, ["src/tracked"]), ["src/tracked"]);
+  },
+);
+
+nodeTest(
   "resolveSessionProjectId runs Git outside the project checkout",
   { skip: process.platform === "win32" },
   async () => {
@@ -740,7 +783,10 @@ nodeTest(
       mkdirSync(project, { recursive: true });
       writeFileSync(
         path.join(fakeBin, "git"),
-        `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(capturedCwd)}, process.cwd());\nconsole.log(${JSON.stringify(path.join(root, "common.git"))});\n`,
+        `#!/bin/sh
+printf '%s' "$(pwd -P)" > ${shellQuote(capturedCwd)}
+printf '%s\\n' ${shellQuote(path.join(root, "common.git"))}
+`,
         { mode: 0o755 },
       );
       process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
@@ -801,11 +847,11 @@ nodeTest(
     });
     const listing = formatSessionListSections(
       [
-        session("aaaaaaaa-1111", "Worker", "/repo", "project-a"),
-        session("bbbbbbbb-1111", "worker", "/other", "project-b"),
+        session("aaaaaaaa-1111", " Worker ", "/repo", "project-a"),
+        session("bbbbbbbb-1111", "worker\t", "/other", "project-b"),
         session("cccccccc-1111", "solo", "/repo", "project-a"),
         session("dddddddd-1111", "", "/repo", "project-a"),
-        session("eeeeeeee-1111", "", "/repo", "project-a"),
+        session("eeeeeeee-1111", "  ", "/repo", "project-a"),
       ],
       "aaaaaaaa-1111",
       { scope: "project" },
@@ -841,7 +887,7 @@ nodeTest(
       peer("kid20000-1", "kid-busy", "/work/web", { ...child, status: "thinking" }),
       peer("beta0000-1", "Beta", "/worktrees/api-fix", { projectId: project }),
       peer("remote-0001", "bridge-bot", "/work"),
-      peer("kid30000-1", "kid-unknown", "/work/api", child),
+      peer("kid30000-1", " kid-unknown ", "/work/api", child),
       peer("alph0000-1", "alpha", "/work/api", { projectId: project }),
       peer("kid40000-1", "kid-idle-2", "/work/api", { ...child, status: "idle" }),
     ];

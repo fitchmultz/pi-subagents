@@ -1,8 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getPiAgentDir } from "./agent-dir.ts";
 import { isAddressName, isRecord, isUnknownArray, normalizeLabel } from "./validation.ts";
-import { errorMessage } from "../shared/unknown.ts";
+import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 
 export interface IntercomConfig {
   /** Broker command used to spawn the broker process (for example, Node or Bun). */
@@ -125,7 +125,8 @@ function configuredDevices(
     );
   }
   // One list can be shared by every device: a device skips its own alias.
-  return devices.filter((alias) => alias !== self);
+  const localAlias = self?.toLowerCase();
+  return devices.filter((alias) => alias.toLowerCase() !== localAlias);
 }
 export function intercomConfigPath(agentDir: string = getPiAgentDir()): string {
   return join(agentDir, "intercom", "config.json");
@@ -135,9 +136,6 @@ export function loadConfig(
   agentDir: string = getPiAgentDir(),
 ): IntercomConfig {
   const configPath = intercomConfigPath(agentDir);
-  if (!existsSync(configPath)) {
-    return { ...defaults };
-  }
   try {
     const parsed: unknown = JSON.parse(readFileSync(configPath, "utf-8"));
     if (!isRecord(parsed)) {
@@ -157,9 +155,11 @@ export function loadConfig(
       publishLeads: configuredBoolean(parsed, "publishLeads"),
     };
   } catch (error) {
-    report(
-      `Failed to load intercom config at ${configPath}: ${errorMessage(error)}. Using defaults.`,
-    );
+    if (!hasErrorCode(error, "ENOENT") && !hasErrorCode(error, "ENOTDIR")) {
+      report(
+        `Failed to load intercom config at ${configPath}: ${errorMessage(error)}. Using defaults.`,
+      );
+    }
     return { ...defaults };
   }
 }

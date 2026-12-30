@@ -166,6 +166,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
             connection,
             devices,
             journal,
+            reporter,
           },
           config,
         );
