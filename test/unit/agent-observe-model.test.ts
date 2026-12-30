@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import * as tui from "@earendil-works/pi-tui";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { spy } from "sinon";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { LiveState } from "../../src/agent/observation-state.ts";
 import { Viewer } from "../../src/agent/observation-view.ts";
@@ -2488,12 +2490,24 @@ nodeTest(
     }
     assert.equal(typeof settled.promptPreview, "string");
     const launchPath = path.join(dir, "launch.json");
+    const opens = spy(fs, "openSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      opens.restore();
+      syncBuiltinESMExports();
+    });
+    const launchReads = () =>
+      opens.getCalls().filter(({ args: [opened] }) => opened === launchPath).length;
+    assert.equal(store.watch("BILLING RUN").launch.prompt, "");
+    assert.equal(store.watch(id).launch.sessionFile, launch.sessionFile);
+    assert.equal(launchReads(), 0);
     write(launchPath, { ...launch, prompt: "fresh assignment" });
     assert.equal(store.details(id)?.launch.prompt, "fresh assignment");
     write(launchPath, { ...launch, prompt: "reopened assignment" });
-    assert.equal(store.watch("BILLING RUN").launch.prompt, "reopened assignment");
-    write(launchPath, { ...launch, prompt: "third assignment" });
-    assert.equal(store.watch(id).launch.prompt, "third assignment");
+    assert.equal(store.watch(id).launch.prompt, "");
+    assert.equal(launchReads(), 1);
+    assert.equal(store.details(id)?.launch.prompt, "reopened assignment");
+    assert.equal(launchReads(), 2);
   },
 );
 
@@ -3059,6 +3073,9 @@ nodeTest(
     const { base, store } = fixture(t);
     isolateObservationSockets(t, base);
     const id = "retry-row";
+    const clock = performance.now.bind(performance);
+    let offset = 0;
+    t.mock.method(performance, "now", () => clock() + offset);
     const dir = saveActor(base, id, 100);
     writeSessionJournal(dir, id, "SAVED_READING");
     const incoming = await observationSocket(t, id);
@@ -3088,6 +3105,19 @@ nodeTest(
     screen.update();
     renderText();
     assert.deepEqual(watchCalls, [id, id], "an explicit update retries once");
+
+    offset = 10_000;
+    renderText();
+    renderText();
+    assert.deepEqual(watchCalls, [id, id, id], "the same actor can retry after cooldown");
+
+    const live = store.row(id);
+    assert.ok(live);
+    live.runningTools = 0;
+    screen.refreshActivity();
+    await waitUntil(() => watchCalls.length === 4, "activity readiness retries without a render");
+    renderText();
+    assert.deepEqual(watchCalls, [id, id, id, id]);
   },
 );
 

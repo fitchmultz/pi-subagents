@@ -250,7 +250,7 @@ export class ObserverStore {
   private readonly rows = new Map<string, ObserverRow>();
   private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
   private readonly launches = new Map<string, Launch>();
-  private readonly finished = new Map<string, string | undefined>();
+  private readonly finished = new Map<string, Launch>();
   private pending: string[] = [];
   private total = 0;
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
@@ -325,15 +325,17 @@ export class ObserverStore {
   }
 
   private launch(id: string): Launch {
-    const launch = this.launches.get(id) ?? launchAt(this.base, id, this.owner);
-    if (!this.finished.has(id)) {
-      this.launches.set(id, launch);
+    const cached = this.finished.get(id) ?? this.launches.get(id);
+    if (cached !== undefined) {
+      return cached;
     }
+    const launch = launchAt(this.base, id, this.owner);
+    this.launches.set(id, launch);
     return launch;
   }
 
   private launchName(id: string): string | undefined {
-    return this.finished.has(id) ? this.finished.get(id) : this.tryLaunch(id)?.name;
+    return readOptional(() => this.launch(id).name);
   }
 
   private successorId(id: string): string | undefined {
@@ -350,7 +352,7 @@ export class ObserverStore {
     const successorId = result === undefined ? this.successorId(id) : undefined;
     const finished = result !== undefined || successorId !== undefined;
     if (result === undefined ? successorId !== undefined : result.accountingPending === undefined) {
-      this.finished.set(id, launch.name);
+      this.finished.set(id, { ...launch, prompt: "" });
       this.launches.delete(id);
     }
     if (!finished && !roots.has(launch.rootId)) {
@@ -699,14 +701,6 @@ export class ObserverStore {
     });
   }
 
-  private tryLaunch(id: string): Launch | undefined {
-    try {
-      return this.launch(id);
-    } catch {
-      return undefined;
-    }
-  }
-
   private resolveDetailsStatus(
     id: string,
     launch: Launch,
@@ -732,7 +726,9 @@ export class ObserverStore {
     if (this.phase.kind === "disposed") {
       return undefined;
     }
-    const launch = this.tryLaunch(id);
+    const launch = readOptional(() =>
+      this.finished.has(id) ? launchAt(this.base, id, this.owner) : this.launch(id),
+    );
     if (launch === undefined) {
       return undefined;
     }

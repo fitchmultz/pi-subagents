@@ -27,12 +27,14 @@ export type { ObserverData };
 
 const MAX_SAVED_READINGS = 16;
 const SCRUB_DEBOUNCE_MS = 100;
+const CONNECTION_RETRY_MS = 5000;
 
 type ScreenView = "empty" | "visible" | "hidden" | "failed";
 type DetailsCache = { readonly id: string; readonly snapshot: RunDetailsSnapshot | undefined };
 type ModeState = { readonly layoutMode: LayoutMode; readonly paneFocus: PaneFocus };
 type ConnectionAttempt = Pick<Watch["launch"], "id" | "rootId" | "sessionId"> & {
   readonly token: string | undefined;
+  readonly retryAt: number;
 };
 type SimpleGlobalKind = Exclude<
   keymap.GlobalIntent["kind"],
@@ -358,17 +360,18 @@ export class ObserverScreen extends layout.VStack {
     }
     const token = row.actorToken;
     const target = { id, rootId, sessionId, token };
+    const attempt = this.connectionAttemptFor(id, sessionId, token);
     if (this.connection.isActive(target)) {
-      if (this.connection.connecting) {
-        this.connectionAttempt = target;
+      if (this.connection.connecting && attempt === undefined) {
+        this.connectionAttempt = { ...target, retryAt: performance.now() + CONNECTION_RETRY_MS };
       }
       return;
     }
-    const attempt = this.connectionAttempt;
-    if (attempt?.id === id && attempt.sessionId === sessionId && attempt.token === token) {
+    const now = performance.now();
+    if (attempt !== undefined && now < attempt.retryAt) {
       return;
     }
-    this.connectionAttempt = target;
+    this.connectionAttempt = { ...target, retryAt: now + CONNECTION_RETRY_MS };
     try {
       const watch = opened ?? this.options.data.watch(id);
       if (watch.identity !== undefined) {
@@ -378,6 +381,17 @@ export class ObserverScreen extends layout.VStack {
     } catch {
       /* Owner refresh retries; preserve the last confirmed conversation meanwhile. */
     }
+  }
+
+  private connectionAttemptFor(
+    id: string,
+    sessionId: string,
+    token: string | undefined,
+  ): ConnectionAttempt | undefined {
+    const attempt = this.connectionAttempt;
+    return attempt?.id === id && attempt.sessionId === sessionId && attempt.token === token
+      ? attempt
+      : undefined;
   }
 
   private connectionChanged(): void {
@@ -459,6 +473,7 @@ export class ObserverScreen extends layout.VStack {
     if (this.closed) {
       return;
     }
+    this.connect();
     const before = this.observed;
     this.observed = this.snapshot();
     const pendingBefore = this.reading?.pending;
@@ -487,6 +502,14 @@ export class ObserverScreen extends layout.VStack {
   }
 
   refreshActivity(): void {
+    const attempt = this.connectionAttempt;
+    if (
+      attempt !== undefined &&
+      !this.connection.isActive(attempt) &&
+      this.options.data.row(attempt.id)?.runningTools !== undefined
+    ) {
+      this.connectionAttempt = undefined;
+    }
     this.schedule();
   }
 
