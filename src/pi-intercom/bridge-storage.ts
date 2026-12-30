@@ -1,4 +1,13 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  realpathSync,
+  unlinkSync,
+} from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync, type StatementResultingChanges } from "node:sqlite";
 import { isRecord } from "../shared/unknown.ts";
@@ -20,7 +29,7 @@ export function stateDirectory(value: unknown): string | undefined {
 }
 
 export function privateFile(path: string): void {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (
@@ -36,28 +45,55 @@ export function privateFile(path: string): void {
   }
 }
 
-/** Native SQLite FULL commits own durability; never replace an unreadable existing database. */
-export function privateDatabase(
-  stateDir: string,
-  name: string,
-): { readonly db: DatabaseSync; readonly created: boolean } {
-  stateDirectory(stateDir);
-  const path = join(stateDir, name);
-  let created = false;
+interface FileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+function unlinkIfSameFile(path: string, identity: FileIdentity): void {
   try {
-    const fd = openSync(
+    const stat = lstatSync(path);
+    if (stat.dev === identity.dev && stat.ino === identity.ino) {
+      unlinkSync(path);
+    }
+  } catch {
+    // Cleanup of a newly created database file must not mask the primary error.
+  }
+}
+
+function createDatabaseFile(path: string): FileIdentity | undefined {
+  let fd: number;
+  try {
+    fd = openSync(
       path,
       constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
       0o600,
     );
-    closeSync(fd);
-    created = true;
   } catch (error) {
-    if (!isRecord(error) || error.code !== "EEXIST") {
-      throw error;
+    if (isRecord(error) && error.code === "EEXIST") {
+      return undefined;
     }
+    throw error;
   }
-  privateFile(path);
+  let identity: FileIdentity | undefined;
+  try {
+    try {
+      const stat = fstatSync(fd);
+      identity = { dev: stat.dev, ino: stat.ino };
+      fchmodSync(fd, 0o600);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (identity !== undefined) {
+      unlinkIfSameFile(path, identity);
+    }
+    throw error;
+  }
+  return identity;
+}
+
+function validateSidecars(path: string): void {
   for (const suffix of ["-journal", "-wal", "-shm"]) {
     try {
       privateFile(`${path}${suffix}`);
@@ -68,13 +104,36 @@ export function privateDatabase(
       throw error;
     }
   }
-  const db = new DatabaseSync(path, { enableDoubleQuotedStringLiterals: false });
+}
+
+/** Native SQLite FULL commits own durability; never replace an unreadable existing database. */
+export function privateDatabase(
+  stateDir: string,
+  name: string,
+): { readonly db: DatabaseSync; readonly created: boolean } {
+  const dir = stateDirectory(stateDir);
+  if (dir === undefined) {
+    throw new Error("stateDir must be an absolute owned directory with mode 0700, not a symlink.");
+  }
+  const path = join(dir, name);
+  const createdFile = createDatabaseFile(path);
+  let db: DatabaseSync | undefined;
   try {
+    privateFile(path);
+    validateSidecars(path);
+    db = new DatabaseSync(path, { enableDoubleQuotedStringLiterals: false });
     db.exec(`PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
       PRAGMA cache_size=-1024; PRAGMA busy_timeout=1000;`);
-    return { db, created };
+    return { db, created: createdFile !== undefined };
   } catch (error) {
-    db.close();
+    try {
+      db?.close();
+    } catch {
+      // Primary error takes precedence over close cleanup.
+    }
+    if (createdFile !== undefined) {
+      unlinkIfSameFile(path, createdFile);
+    }
     throw error;
   }
 }

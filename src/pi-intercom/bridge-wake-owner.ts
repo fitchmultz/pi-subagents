@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { privateDatabase, privateFile } from "./bridge-storage.ts";
@@ -50,16 +50,22 @@ export function stoppedWakeOwner(stateDir: string, name: string): boolean {
     }
     throw error;
   }
-  const db = new DatabaseSync(path);
+  let db: DatabaseSync | undefined;
   try {
+    db = new DatabaseSync(path, { readOnly: true });
     db.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
     return true;
   } catch (error) {
     if (isRecord(error) && error.errcode === 5) {
       return false;
     }
+    if (isRecord(error) && error.errcode === 14) {
+      if (lstatSync(path, { throwIfNoEntry: false }) === undefined) {
+        return true;
+      }
+    }
     throw error;
   } finally {
-    db.close();
+    db?.close();
   }
 }

@@ -253,13 +253,15 @@ async function replaceAgent(agent: Agent, release: BridgeRelease): Promise<Job> 
     agent.original,
   );
   const bytes = plutil(["-replace", "WorkingDirectory", "-string", cwd], updated);
+  let reloadAttempted = false;
   try {
     writeBridgeFile(plist, bytes, agent.mode);
+    reloadAttempted = true;
     return await reload(release, cwd);
   } catch (error) {
     try {
       writeBridgeFile(plist, agent.original, agent.mode);
-      if (fs.existsSync(agent.release.script)) {
+      if (reloadAttempted && !staleNodePath(agent) && fs.existsSync(agent.release.script)) {
         await reload(agent.release, agent.cwd);
       }
     } catch (rollback) {

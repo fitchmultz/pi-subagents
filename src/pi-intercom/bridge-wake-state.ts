@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, readdirSync, rmSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, SQLTagStore } from "node:sqlite";
 import { privateDatabase, privateFile, runSql, stateDirectory } from "./bridge-storage.ts";
@@ -24,6 +24,26 @@ type AttemptPhase =
   | { readonly kind: "idle" | "posting" | "settlementPending" | "closed" }
   | Extract<WakeReservation, { readonly kind: "reserved" }>;
 
+function cleanupCreatedDatabase(
+  path: string,
+  expected: { readonly dev: number; readonly ino: number } | undefined,
+): void {
+  if (expected === undefined) {
+    return;
+  }
+  try {
+    const current = lstatSync(path, { throwIfNoEntry: false });
+    if (current === undefined || current.dev !== expected.dev || current.ino !== expected.ino) {
+      return;
+    }
+    for (const suffix of ["-journal", "-wal", "-shm", ""]) {
+      rmSync(`${path}${suffix}`, { force: true });
+    }
+  } catch {
+    // Cleanup of a failed first-time ledger must not mask the primary error.
+  }
+}
+
 /** One helper ledger, independent of identity, certificate, URL and credential rotation. */
 export class WakeState {
   private readonly db: DatabaseSync;
@@ -40,18 +60,26 @@ export class WakeState {
     this.path = join(stateDir, FILE);
     const { db, created } = privateDatabase(stateDir, FILE);
     this.db = db;
-    this.sql = db.createTagStore();
-    const stat = lstatSync(this.path);
-    this.inode = stat.ino;
-    this.device = stat.dev;
+    let stat: Stats | undefined;
     try {
+      stat = lstatSync(this.path);
+      this.inode = stat.ino;
+      this.device = stat.dev;
+      this.sql = db.createTagStore();
       if (created) {
         this.initialize();
       }
       this.verify();
       this.owner = this.createOwner();
     } catch (error) {
-      db.close();
+      try {
+        db.close();
+      } catch {
+        // Primary initialization error takes precedence over close cleanup.
+      }
+      if (created) {
+        cleanupCreatedDatabase(this.path, stat);
+      }
       throw error;
     }
   }

@@ -427,8 +427,8 @@ export class WakeDeliveries {
   }
 
   rearm(): void {
-    this.generation++;
     this.state?.rearm();
+    this.generation++;
     for (const delivery of this.deliveries.values()) {
       delivery.rearmPending = true;
     }
