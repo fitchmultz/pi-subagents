@@ -560,12 +560,13 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       clock += 5 * 60_000;
       assert.deepEqual(parking.evictExpiredOrphans(clock), []);
       assert.equal(
-        parking.retain(mailChild, mainA.info, {
-          id: "msg-1",
-          content: { text: "keep alive" },
-          timestamp: clock,
-        }),
-        true,
+        parking.retain(
+          mailChild,
+          mainA.info,
+          { id: "msg-1", content: { text: "keep alive" }, timestamp: clock },
+          256,
+        ),
+        null,
       );
 
       // Past 10m TTL with no intervening list: evicting before main reconnect prevents revival.
@@ -647,6 +648,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         {
           from: main.info,
           sender: undefined,
+          size: 256,
           message: { id: "mail-1", timestamp: clock, content: { text: "kept" } },
         },
       ],
@@ -1534,6 +1536,28 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       result.content[0]?.text,
       'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"previous","offset":12}) on laptop.',
     );
+    const cancelled = AbortSignal.abort();
+    for (const params of [
+      { action: "list" },
+      { action: "status" },
+      { action: "last", to: "worker" },
+      { action: "send", to: "worker", message: "hello" },
+      { action: "claim", message: "done" },
+    ] as const) {
+      const stopped = await tools.execute(params, cancelled, native.context);
+      assert.equal(stopped.isError, true);
+      assert.match(stopped.content[0]?.text ?? "", /cancelled/u);
+    }
+    for (const action of ["send", "last"] as const) {
+      const invalid = await tools.execute(
+        { action, to: "   ", ...(action === "send" ? { message: "hello" } : {}) },
+        undefined,
+        native.context,
+      );
+      assert.equal(invalid.isError, true);
+      assert.match(invalid.content[0]?.text ?? "", /nonempty name or ID/u);
+    }
+    assert.equal(ensure.mock.callCount(), 0);
   });
 
   nodeIt(
@@ -2037,7 +2061,6 @@ rl.on("line", (line) => {
           piRef = pi;
         },
       });
-      t.after(() => native.dispose());
       assert.ok(piRef);
 
       const config = loadConfig();
@@ -2054,7 +2077,13 @@ rl.on("line", (line) => {
         },
         reporter,
       );
-      t.after(() => connection.shutdown());
+      t.after(async () => {
+        try {
+          await connection.shutdown();
+        } finally {
+          await native.dispose();
+        }
+      });
 
       lifecycle.start(native.context);
       await connection.ensure();

@@ -274,7 +274,6 @@ export class DeviceLeads {
       }
       return;
     }
-    const publication = this.publication(origin, socket);
     if (row !== undefined) {
       const normalized = normalizeSessionInfo(row);
       const [item] = normalized ? lead(normalized) : [];
@@ -282,9 +281,12 @@ export class DeviceLeads {
         socket.destroy();
         return;
       }
-      publication.pending.push(item);
+      this.publication(origin, socket).pending.push(item);
+      socket.setTimeout(0);
       return;
     }
+    const publication = this.publication(origin, socket);
+    socket.setTimeout(0);
     heard(publication);
     const previous = publication.rows;
     publication.rows = publication.pending;

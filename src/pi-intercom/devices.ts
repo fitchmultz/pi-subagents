@@ -293,6 +293,12 @@ function noReply({ error, stderr, requested }: Exit): {
 }
 
 function stopped(error: ExecFileException | null): string {
+  if (
+    error?.name === "TimeoutError" ||
+    (isRecord(error?.cause) && error.cause.name === "TimeoutError")
+  ) {
+    return "ssh timed out";
+  }
   if (typeof error?.signal === "string") {
     return `ssh was stopped by ${error.signal}`;
   }
@@ -481,7 +487,8 @@ export class RemoteDevices {
     signal?: AbortSignal,
   ): Promise<{ readonly listings: readonly DeviceListing[] } | { readonly refusal: string }> {
     const self = this.config.device;
-    if (self !== undefined && selector === self) {
+    const wanted = selector.toLowerCase();
+    if (self !== undefined && wanted === self.toLowerCase()) {
       return { refusal: `"${self}" is this device. Omit 'device' to list its sessions.` };
     }
     const resolved = this.access();
@@ -489,19 +496,21 @@ export class RemoteDevices {
       return resolved;
     }
     const { others } = resolved;
-    if (selector !== "all" && !others.includes(selector)) {
-      return {
-        refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
-      };
+    let selected = others;
+    if (selector !== "all") {
+      const device = others.find((alias) => alias.toLowerCase() === wanted);
+      if (device === undefined) {
+        return {
+          refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
+        };
+      }
+      selected = [device];
     }
     const request: RemoteRequest = { version: 1, command: "list", origin: resolved.self };
-    return {
-      listings: await Promise.all(
-        (selector === "all" ? others : [selector]).map(async (device) =>
-          listing(device, await run(device, request, signal)),
-        ),
-      ),
-    };
+    const listings = await Promise.all(
+      selected.map(async (alias) => listing(alias, await run(alias, request, signal))),
+    );
+    return { listings };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
   destination(to: string): Omit<DeviceTarget, "origin"> | LocalDeviceTarget | undefined {
@@ -510,7 +519,7 @@ export class RemoteDevices {
     if (at < 1) {
       return undefined;
     }
-    const name = target.slice(0, at);
+    const name = target.slice(0, at).trim();
     const wanted = target.slice(at + 1).toLowerCase();
     if (wanted === this.config.device?.toLowerCase()) {
       return { kind: "local", name, suffix: target.slice(at) };

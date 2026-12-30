@@ -109,6 +109,7 @@ function packageCommit(root: string): string | undefined {
         cwd: root,
         encoding: "utf8",
         stdio: "pipe",
+        timeout: 5_000,
       }).trim();
       return gitCommit.test(commit) ? commit : undefined;
     }

@@ -7,7 +7,11 @@ import type { DeviceListing } from "../devices.ts";
 import type { IntercomTransport } from "../transport.ts";
 import { normalizeLine } from "../message-format.ts";
 import { shellQuote } from "../shell-quote.ts";
-import { filterProjectSessions, sessionTargetFormatter } from "../session-targets.ts";
+import {
+  filterProjectSessions,
+  sessionNameConflicts,
+  sessionTargetFormatter,
+} from "../session-targets.ts";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const SOURCE_CHECKOUT = import.meta.url.endsWith(".ts");
@@ -40,22 +44,6 @@ function displayCwd(cwd: string, device?: string): string {
 
 function trimmedName(session: SessionInfo): string {
   return session.name?.trim() ?? "";
-}
-
-function duplicateNames(sessions: readonly SessionInfo[]): ReadonlySet<string> {
-  const seen = new Set<string>();
-  const duplicates = new Set<string>();
-  for (const session of sessions) {
-    const name = trimmedName(session).toLowerCase();
-    if (name === "") {
-      continue;
-    }
-    if (seen.has(name)) {
-      duplicates.add(name);
-    }
-    seen.add(name);
-  }
-  return duplicates;
 }
 
 export function formatDuration(seconds: number): string {
@@ -126,7 +114,7 @@ interface RowOptions {
   readonly currentCwd?: string;
   readonly self: boolean;
   readonly grouped?: boolean;
-  readonly duplicates: ReadonlySet<string>;
+  readonly conflicts: (session: SessionInfo) => boolean;
   readonly target: ReturnType<typeof sessionTargetFormatter>;
   readonly now: number;
   readonly device?: string;
@@ -171,12 +159,11 @@ function row(session: SessionInfo, options: RowOptions): string {
   const at = options.device === undefined ? "" : `@${options.device}`;
   const name = trimmedName(session);
   const label = name === "" ? "Unnamed session" : name;
-  const duplicate = options.duplicates.has(name.toLowerCase());
   const target = `${options.target(session)}${at}`;
   const tags = [
     locationTag(session, options),
     session.status,
-    duplicate ? `target:${target}` : undefined,
+    options.conflicts(session) ? `target:${target}` : undefined,
     workingOnTag(session, options.now),
     ...healthTags(session, options.now),
   ].filter((tag): tag is string => tag !== undefined && tag !== "");
@@ -416,7 +403,7 @@ export function formatSessionListSections(
   const now = Date.now();
   const options = {
     currentCwd: current.cwd,
-    duplicates: duplicateNames(allSessions),
+    conflicts: sessionNameConflicts(allSessions),
     target: sessionTargetFormatter(allSessions),
     now,
   };
@@ -458,7 +445,7 @@ function deviceBlock(listing: DeviceListing, query: string): string {
     return `**Main sessions on ${device} (0):** no Pi session is connected there.`;
   }
   const options = {
-    duplicates: duplicateNames(sessions),
+    conflicts: sessionNameConflicts(sessions),
     target: sessionTargetFormatter(sessions),
     now,
     device,

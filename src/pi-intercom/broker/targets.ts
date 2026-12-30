@@ -26,7 +26,7 @@ export function canSeeSession(from: SessionInfo, target: SessionInfo): boolean {
 }
 
 export function assertMainParent(
-  session: Omit<SessionInfo, "id">,
+  session: SessionInfo,
   sessions: ReadonlyMap<string, { readonly info: SessionInfo }>,
 ): void {
   if (session.parentSessionId === undefined) {
@@ -34,8 +34,19 @@ export function assertMainParent(
   }
   const parent =
     sessions.get(nativePeerId(session.parentSessionId)) ?? sessions.get(session.parentSessionId);
-  if (parent?.info.parentSessionId !== undefined) {
+  if (
+    parent !== undefined &&
+    (parent.info.parentSessionId !== undefined ||
+      (parent.info.rootSessionId ?? parent.info.id) !== session.parentSessionId)
+  ) {
     throw new Error("Nested child sessions are not supported.");
+  }
+  for (const { info } of sessions.values()) {
+    const named = info.parentSessionId;
+    // Other children can share this root, but cannot name this child as their main.
+    if (named !== undefined && (named === session.id || nativePeerId(named) === session.id)) {
+      throw new Error("Nested child sessions are not supported.");
+    }
   }
 }
 
@@ -54,13 +65,21 @@ export function findSessions<T extends { readonly info: SessionInfo }>(
   if (byId && canSeeSession(from.info, byId.info)) {
     return [byId];
   }
-  if (exact || from.info.nativeSender) {
-    // A resolved ID must not become another peer's name if the recipient leaves.
+  if (exact) {
     return [];
   }
   const lowerName = nameOrId.toLowerCase();
-  return [...sessions.values()].filter(
-    (session) =>
-      canSeeSession(from.info, session.info) && session.info.name?.toLowerCase() === lowerName,
-  );
+  const ids: T[] = [];
+  const names: T[] = [];
+  for (const session of sessions.values()) {
+    if (!canSeeSession(from.info, session.info)) {
+      continue;
+    }
+    if (session.info.id.toLowerCase() === lowerName) {
+      ids.push(session);
+    } else if (!from.info.nativeSender && session.info.name?.toLowerCase() === lowerName) {
+      names.push(session);
+    }
+  }
+  return ids.length > 0 ? ids : names;
 }

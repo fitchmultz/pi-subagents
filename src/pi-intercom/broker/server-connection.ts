@@ -1,17 +1,12 @@
 import type net from "node:net";
 import { createMessageReader } from "./framing.ts";
-import { assertMainParent } from "./targets.ts";
 import { isSessionRegistration, type SessionInfo } from "../types.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 
-export function registeredSessionInfo(
-  msg: UnknownRecord,
-  sessions: ReadonlyMap<string, { readonly info: SessionInfo }>,
-): Omit<SessionInfo, "id"> {
+export function registeredSessionInfo(msg: UnknownRecord): Omit<SessionInfo, "id"> {
   if (!isSessionRegistration(msg.session)) {
     throw new Error("Invalid register message");
   }
-  assertMainParent(msg.session, sessions);
   return {
     ...msg.session,
     guardedDelivery: msg.guardedDelivery === 1 ? msg.session.guardedDelivery : undefined,
@@ -33,6 +28,8 @@ export function acceptBrokerConnection(
   disconnected: (sessionId: string, socket: net.Socket) => void,
 ): void {
   let sessionId: string | null = null;
+  socket.on("timeout", () => socket.destroy());
+  socket.once("resume", () => socket.setTimeout(5000));
   socket.on(
     "data",
     createMessageReader(

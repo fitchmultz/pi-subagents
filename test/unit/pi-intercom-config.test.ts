@@ -51,8 +51,8 @@ nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t
 nodeTest("device aliases load, and a name that ssh would read as an option is refused", (t) => {
   const file = configFile(t, {
     device: "Desk",
-    otherDevices: ["desk", "laptop", "phone.tailnet.example"],
-    passiveDevices: ["DESK", "phone.tailnet.example"],
+    otherDevices: ["desk", "laptop", "LAPTOP", "phone.tailnet.example"],
+    passiveDevices: ["DESK", "phone.tailnet.example", "PHONE.tailnet.example"],
     publishLeads: true,
   });
   const shared = loadConfig();
@@ -130,10 +130,10 @@ nodeTest("remote devices guard local selectors and name missing config keys", as
     false,
     () => "/profile/intercom/config.json",
   );
-  assert.deepEqual(await valid.list("desk"), {
+  assert.deepEqual(await valid.list("DESK"), {
     refusal: "\"desk\" is this device. Omit 'device' to list its sessions.",
   });
-  assert.deepEqual(valid.destination("worker@desk"), {
+  assert.deepEqual(valid.destination("worker @desk"), {
     kind: "local",
     name: "worker",
     suffix: "@desk",

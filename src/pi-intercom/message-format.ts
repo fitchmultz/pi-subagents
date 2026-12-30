@@ -5,11 +5,18 @@ import { isRecord, MAX_TURN_ERROR_LENGTH } from "./validation.ts";
 
 export function formatAttachments(attachments: readonly Attachment[]): string {
   return attachments
-    .map((att) =>
-      att.language !== undefined && att.language !== ""
-        ? `\n\n---\n📎 ${att.name}\n~~~${att.language}\n${att.content}\n~~~`
-        : `\n\n---\n📎 ${att.name}\n${att.content}`,
-    )
+    .map((att) => {
+      const header = `\n\n---\n📎 ${att.name}\n`;
+      if (att.language === undefined || att.language === "") {
+        return header + att.content;
+      }
+      let length = 3;
+      for (const [run] of att.content.matchAll(/~+/gu)) {
+        length = Math.max(length, run.length + 1);
+      }
+      const fence = "~".repeat(length);
+      return `${header}${fence}${att.language}\n${att.content}\n${fence}`;
+    })
     .join("");
 }
 

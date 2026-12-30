@@ -157,14 +157,7 @@ export async function trackedRequestPaths(
   }
   await Promise.all(
     Array.from(files, async (file) => {
-      const abs = path.join(root, file);
-      const entry = await gitEntry(abs);
-      // An empty directory may still be a deinitialized submodule's tracked gitlink.
-      if (
-        entry?.isDirectory() === true &&
-        (await gitEntry(path.join(abs, ".git"))) === undefined &&
-        (await readdir(abs)).length > 0
-      ) {
+      if (!(await trackedPathCandidate(path.join(root, file)))) {
         files.delete(file);
       }
     }),
@@ -182,6 +175,26 @@ export async function trackedRequestPaths(
     throw new Error("Failed to verify tracked request paths with git ls-files.");
   }
   return result.lines.filter((file) => files.has(file));
+}
+
+async function trackedPathCandidate(file: string): Promise<boolean> {
+  try {
+    const entry = await gitEntry(file);
+    if (entry?.isDirectory() !== true || (await gitEntry(path.join(file, ".git"))) !== undefined) {
+      return true;
+    }
+  } catch (error) {
+    if (hasErrorCode(error, "EACCES") || hasErrorCode(error, "EPERM")) {
+      return false;
+    }
+    throw error;
+  }
+  // An empty directory may still be a deinitialized submodule's tracked gitlink.
+  try {
+    return (await readdir(file)).length === 0;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveGitCommonDirectory(

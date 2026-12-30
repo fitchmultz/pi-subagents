@@ -1580,7 +1580,9 @@ nodeTest(
     const sockets = new Set<net.Socket>();
     const presence: number[] = [];
     let connections = 0;
+    let activePeer: net.Socket | undefined;
     const server = net.createServer((socket) => {
+      activePeer = socket;
       sockets.add(socket);
       socket.on("close", () => sockets.delete(socket));
       socket.on("error", () => undefined);
@@ -1604,6 +1606,7 @@ nodeTest(
                   type: "registered",
                   sessionId: "second-session",
                   projectLeads: 1,
+                  parking: true,
                 });
               }
             } else if (message.type === "presence") {
@@ -1625,7 +1628,7 @@ nodeTest(
     await new Promise<void>((resolve) => {
       server.listen(prepareBrokerSocketPath(), resolve);
     });
-    const client = new IntercomClient();
+    const client = new IntercomClient({ sendTimeoutMs: 75 });
     client.on("error", () => undefined);
     client.on("reconnect", () => client.updatePresence({ status: "must not reach old broker" }));
     deferCleanup(t, async () => {
@@ -1656,6 +1659,23 @@ nodeTest(
     assert.deepEqual(presence, [2]);
     assert.equal(serialized, 1);
     assert.equal(await client.projectLeads(false), undefined);
+    assert.equal(
+      await client.park(),
+      false,
+      "a missing acknowledgement cannot hold the park queue",
+    );
+    assert.doesNotThrow(() => {
+      client.updatePresence({ leadPaths: ["x".repeat(MAX_FRAME_SIZE_BYTES), "README.md"] });
+      client.updatePresence({ cwd: "x".repeat(MAX_FRAME_SIZE_BYTES) });
+    });
+    assert.deepEqual(await client.projectLeads(true), []);
+    assert.deepEqual(presence, [2, 2], "only the bounded lead update reached the broker");
+    const signal = AbortSignal.timeout(1000);
+    const changed = client.waitForProjectChange(signal);
+    assertDefined(activePeer);
+    writeMessage(activePeer, { type: "reconnect" });
+    await changed;
+    assert.equal(signal.aborted, false, "reconnect wakes the roster before its deadline");
     await client.disconnect();
     await client.connect({ cwd: "/coalesced", model: "fixture" });
     assert.deepEqual(await client.projectLeads(false), []);
@@ -2114,6 +2134,14 @@ nodeTest(
       const candidates = async (target: string) =>
         (await child.listSessions(target)).map((peer) => peer.id);
       assert.deepEqual(await candidates("WORKER"), [sibling.sessionId]);
+      const upperId = text(sibling.sessionId).toUpperCase();
+      child.updatePresence({ name: upperId });
+      assert.deepEqual(await candidates(upperId), [sibling.sessionId]);
+      assert.equal((await child.send(upperId, { text: "ID beats a name" })).delivered, true);
+      assert.equal(
+        (await child.send({ to: upperId, exact: true }, { text: "exact case" })).reason,
+        "Session not found",
+      );
       assert.deepEqual(await candidates(text(otherMain.sessionId)), []);
       assert.deepEqual(await candidates(text(sibling.sessionId).slice(0, 16)), [sibling.sessionId]);
       child.updatePresence({ name: "worker" });
@@ -2180,6 +2208,17 @@ nodeTest(
           },
         });
         const registration = record((await registered)[0]);
+        const malformed = { type: "send", to: "x", message: { id: "" } };
+        malformed.message.id = "x".repeat(
+          MAX_FRAME_SIZE_BYTES - Buffer.byteLength(JSON.stringify(malformed)),
+        );
+        const refused = once(events, "frame");
+        writeMessage(raw, malformed);
+        assert.deepEqual(record((await refused)[0]), {
+          type: "delivery_failed",
+          messageId: "unknown",
+          reason: "Invalid message format",
+        });
         assert.deepEqual(await main.last(text(registration.sessionId)), {
           error: "Recipient does not support last-message reads; reload its extension.",
         });
@@ -2204,6 +2243,16 @@ nodeTest(
       }
       await assert.rejects(
         connect("nested", "child-a", "child-a"),
+        /disconnected|protocol|closed/i,
+      );
+      await connect("orphaned-first", "future-parent", "future-parent");
+      await assert.rejects(
+        connect("future-parent", "main-a", "main-a"),
+        /disconnected|protocol|closed/i,
+      );
+      await connect("wrong-main", "different-root");
+      await assert.rejects(
+        connect("wrong-main-child", "wrong-main", "wrong-main"),
         /disconnected|protocol|closed/i,
       );
       await assert.rejects(
@@ -2488,7 +2537,7 @@ nodeTest(
     assert.match(text(third.reason), /last wake failed: saved directory unavailable/);
     assert.match(text(third.reason), /may still arrive/);
     const thirdId = text(array(await thirdWake)[1]);
-    main.respondWake(thirdId, { status: "failed", reason: "saved directory unavailable" });
+    main.respondWake(thirdId, { status: "requested" });
     await main.listSessions();
     await legacy.listSessions();
     assert.deepEqual(unnegotiated, [], "a non-negotiating sender receives no unknown notice");
@@ -2496,6 +2545,7 @@ nodeTest(
     const fourthWake = once(main, "wake_request");
     const fourth = await sender.send(childId, { text: "fourth message" });
     assert.equal(fourth.queued, true);
+    assert.doesNotMatch(text(fourth.reason), /last wake failed/);
     const fourthId = text(array(await fourthWake)[1]);
 
     const restored = new IntercomClient();
@@ -2522,3 +2572,93 @@ nodeTest(
     assert.equal(failures.length, prior, "a late result cannot report failure after registration");
   },
 );
+
+nodeTest(
+  "parked queues reject excess count and bytes without dropping admitted mail",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const sender = new IntercomClient();
+    const child = new IntercomClient();
+    deferCleanup(t, async () => {
+      await Promise.all([sender.disconnect(), child.disconnect()]);
+    });
+    await sender.connect({ cwd: "/sender", model: "fixture", rootSessionId: "root" });
+    await child.connect(
+      { cwd: "/child", model: "fixture", rootSessionId: "root", parentSessionId: "root" },
+      "retained-child",
+    );
+    const target = text(child.sessionId);
+    const received: string[] = [];
+    child.on("message", (_from: SessionInfo, message: Message) => received.push(message.id));
+    for (const [body, count] of [
+      ["small", 64],
+      ["x".repeat(960 * 1024), 8],
+    ] as const) {
+      assert.equal(await child.park(), true);
+      const admitted: string[] = [];
+      for (let index = 0; index < count; index++) {
+        const result = await sender.send(target, { text: body });
+        assert.equal(result.queued, true);
+        admitted.push(result.id);
+      }
+      const excess = await sender.send(target, { text: body });
+      assert.equal(excess.accepted, false);
+      assert.match(text(excess.reason), /queue is full/u);
+      await child.park(false);
+      await child.listSessions();
+      assert.deepEqual(received.splice(0), admitted);
+    }
+  },
+);
+
+nodeTest("a silent unregistered socket expires without affecting registered peers", async (t) => {
+  isolatedAgent(t);
+  await startBroker(
+    t,
+    entry,
+    preloadFlags(`import {Socket} from 'node:net';
+      const timeout = Socket.prototype.setTimeout;
+      Socket.prototype.setTimeout = function(ms, listener) {
+        return timeout.call(this, ms === 5000 ? 50 : ms, listener);
+      };`),
+  );
+  const active = new IntercomClient();
+  deferCleanup(t, () => active.disconnect());
+  await active.connect({ cwd: "/steady", model: "fixture" });
+  const silent = net.connect(prepareBrokerSocketPath());
+  deferCleanup(t, () => {
+    silent.destroy();
+  });
+  await once(silent, "close", { signal: AbortSignal.timeout(1000) });
+  assert.equal((await active.listSessions())[0]?.id, active.sessionId);
+});
+
+nodeTest("a stalled incumbent cannot keep the upgrade candidate's spawn claim", async (t) => {
+  isolatedAgent(t);
+  const old = await startBroker(
+    t,
+    release(t, "0.52.80"),
+    preloadFlags(`import {Socket} from 'node:net';
+      const timeout = Socket.prototype.setTimeout;
+      Socket.prototype.setTimeout = function(ms, listener) {
+        return timeout.call(this, ms === 5000 ? 0 : ms, listener);
+      };`),
+  );
+  const active = new IntercomClient();
+  deferCleanup(t, () => active.disconnect());
+  await active.connect({ cwd: "/incumbent", model: "fixture" });
+  const preload = `${beforeCandidateFrame("ready_to_commit", "return true;")}
+    const timeout = Socket.prototype.setTimeout;
+    Socket.prototype.setTimeout = function(ms, listener) {
+      return timeout.call(this, ms === 5000 ? 200 : ms, listener);
+    };`;
+  await assert.rejects(
+    runNode(process.execPath, [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)], {
+      timeout: 4000,
+    }),
+    /Broker upgrade preparation timed out/u,
+  );
+  assert.equal(existsSync(path.join(path.dirname(pidPath()), "broker.spawn.lock")), false);
+  assert.equal((await active.listSessions())[0]?.id, active.sessionId);
+});

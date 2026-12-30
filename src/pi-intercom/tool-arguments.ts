@@ -60,7 +60,7 @@ function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefin
     return;
   }
   let problem: string | undefined;
-  if (!safeLabel(params.to)) {
+  if (!safeLabel(params.to) || params.to.trim() === "") {
     problem = "to must be a nonempty name or ID without control characters";
   } else if (params.message === undefined || params.message === "") {
     problem = "message must be nonempty";
@@ -98,7 +98,7 @@ export function remoteLastError(
 
 function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
   if (params.action === "last") {
-    return safeLabel(params.to)
+    return safeLabel(params.to) && params.to.trim() !== ""
       ? undefined
       : toolError(
           params.to === undefined

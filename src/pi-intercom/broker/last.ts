@@ -24,7 +24,7 @@ import {
   optionalLabel,
   safeLabel,
 } from "../validation.ts";
-import { frameSizeError, reachable, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
+import { frameSizeError, reachable, serializeFrame, writeFrame } from "./framing.ts";
 import { findSessions } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
@@ -128,7 +128,7 @@ function exitedRefusal(
     return undefined;
   }
   // No loaded journal owner answers receipts, with or without its main.
-  if ("messageId" in query) {
+  if (isReceiptQuery(query)) {
     return "publication_unavailable";
   }
   return via === undefined ? "Parked session history is unavailable." : undefined;
@@ -154,7 +154,7 @@ function unavailable(
     return "Recipient does not support last-message reads; reload its extension.";
   }
   if (
-    "messageId" in query &&
+    isReceiptQuery(query) &&
     (!target.receiptReads || target.info.rootSessionId !== query.rootSessionId)
   ) {
     return "publication_unavailable";
@@ -168,7 +168,7 @@ function matchesPage(result: NativeReadResult, pending: PendingLast, fromId: str
   if ("error" in result) {
     return true;
   }
-  if ("messageId" in pending.query) {
+  if (isReceiptQuery(pending.query)) {
     return (
       "receipt" in result &&
       result.receipt.messageId === pending.query.messageId &&
@@ -209,10 +209,29 @@ function lastRequest(message: UnknownRecord): {
   readonly query: NativeReadQuery;
 } {
   const { requestId, to, query } = message;
-  if (typeof requestId !== "string" || typeof to !== "string" || !isNativeReadQuery(query)) {
+  if (
+    !safeLabel(requestId) ||
+    requestId.length > 256 ||
+    typeof to !== "string" ||
+    !isNativeReadQuery(query)
+  ) {
     throw new Error("Invalid last message request");
   }
   return { requestId, to, query };
+}
+
+function respondLast(socket: net.Socket, requestId: string, result: NativeReadResult): void {
+  const frame = { type: "last_response", requestId, result };
+  let serialized = serializeFrame(frame);
+  const invalid = frameSizeError(serialized.size);
+  if (invalid !== null) {
+    serialized = serializeFrame({ ...frame, result: { error: invalid.message } });
+  }
+  if (frameSizeError(serialized.size) === null) {
+    writeFrame(socket, serialized);
+  } else {
+    socket.destroy();
+  }
 }
 /** Correlation belongs to the broker, not the requester or the recipient's model queue. */
 export class LastMessageRelay {
@@ -227,9 +246,10 @@ export class LastMessageRelay {
     fromId: string,
     input: UnknownRecord,
     reader: (id: string) => LastPeer | undefined,
+    candidates = this.sessions,
   ): void {
     const message = lastRequest(input);
-    const targets = findSessions(this.sessions, message.to, fromId);
+    const targets = findSessions(candidates, message.to, fromId);
     const from = this.sessions.get(fromId);
     if (!reachable(from)) {
       return;
@@ -240,11 +260,7 @@ export class LastMessageRelay {
       unavailable(targets, message.to, this.pending.size, { query: message.query, via }) ??
       (recipient && this.forward(from.info, message, recipient, via));
     if (error !== undefined) {
-      writeMessage(from.socket, {
-        type: "last_response",
-        requestId: message.requestId,
-        result: { error },
-      });
+      respondLast(from.socket, message.requestId, { error });
     }
   }
 
@@ -330,13 +346,6 @@ export class LastMessageRelay {
     if (!reachable(from)) {
       return;
     }
-    const frame = { type: "last_response", requestId: pending.requestId, result };
-    const serialized = serializeFrame(frame);
-    const invalid = frameSizeError(serialized.size);
-    if (invalid) {
-      writeMessage(from.socket, { ...frame, result: { error: invalid.message } });
-    } else {
-      writeFrame(from.socket, serialized);
-    }
+    respondLast(from.socket, pending.requestId, result);
   }
 }

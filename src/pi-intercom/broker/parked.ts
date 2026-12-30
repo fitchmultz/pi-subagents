@@ -20,6 +20,7 @@ type Retained = Array<{
   readonly from: SessionInfo;
   readonly sender: net.Socket | undefined;
   readonly message: Message;
+  readonly size: number;
 }>;
 interface WakeAttempt {
   readonly id: string;
@@ -31,6 +32,8 @@ type WakeState =
   | { readonly kind: "idle" }
   | { readonly kind: "waking"; readonly attempt: WakeAttempt };
 const ORPHAN_PARKED_TTL_MS = 10 * 60_000;
+const MAX_RETAINED_MESSAGES = 64;
+const MAX_RETAINED_BYTES = 8 * 1024 * 1024;
 
 interface LiveMainIndex {
   readonly ids: ReadonlySet<string>;
@@ -327,16 +330,23 @@ export class ParkedSessions<T extends ParkablePeer> {
       ({ parked }) => parked?.kind === "parked" && parked.retained.length === 0,
     );
   }
-  retain(target: T | undefined, from: SessionInfo, message: Message): boolean {
-    const parked = target?.parked;
-    if (parked?.kind === "parked") {
+  retain(target: T, from: SessionInfo, message: Message, size: number): string | null {
+    const parked = target.parked;
+    if (parked === undefined) {
+      return "Recipient is no longer parked";
+    }
+    if (
+      parked.retained.length >= MAX_RETAINED_MESSAGES ||
+      parked.retained.reduce((bytes, delivery) => bytes + delivery.size, size) > MAX_RETAINED_BYTES
+    ) {
+      return "Parked recipient's message queue is full; retry after it returns.";
+    }
+    if (parked.kind === "parked") {
       parked.orphanedAt = undefined;
     }
-    parked?.retained.push({ from, message, sender: this.sessions.get(from.id)?.socket });
-    if (target) {
-      this.wake(target);
-    }
-    return parked !== undefined;
+    parked.retained.push({ from, message, sender: this.sessions.get(from.id)?.socket, size });
+    this.wake(target);
+    return null;
   }
   queueReason(target: T | undefined, messageId: string): string {
     const last = target?.parked?.lastFailure;
@@ -395,6 +405,8 @@ export class ParkedSessions<T extends ParkablePeer> {
       for (const retained of parked.retained.slice(0, attempt.count)) {
         this.notify(child, retained, result.reason);
       }
+    } else {
+      parked.lastFailure = undefined;
     }
     if (attempt.retry) {
       this.wake(child);

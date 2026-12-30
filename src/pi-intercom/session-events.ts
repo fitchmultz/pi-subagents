@@ -7,7 +7,7 @@ import { isExplicitCompactionDetails, type IntercomLifecycle } from "./lifecycle
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
-import { isRecord } from "./validation.ts";
+import { asError, isRecord } from "./validation.ts";
 import { isToolHostEvent } from "../shared/tool-host.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
 
@@ -63,7 +63,8 @@ type Journal = Readonly<
     | "releaseNative"
     | "reset"
   >
-> & { readonly size?: number };
+> &
+  Readonly<Partial<Pick<InboundJournal, "size" | "unconsumed">>>;
 type InboundDeliveryHandle = Readonly<
   Pick<
     InboundDeliveryOwner,
@@ -131,7 +132,14 @@ export class IntercomSessionEvents {
     connection.clearTimers();
     const restoreTask = delivery.start(ctx, reason, generation);
     connection.start(ctx, generation);
-    await restoreTask;
+    try {
+      await restoreTask;
+    } catch (error) {
+      if (lifecycle.live(ctx, generation)) {
+        await this.shutdown();
+      }
+      throw error;
+    }
   }
   private async shutdown(): Promise<void> {
     const { connection, delivery, lifecycle, journal } = this.owners;
@@ -145,10 +153,18 @@ export class IntercomSessionEvents {
     // joining the cancelled scan, the delivery batch, and the broker transport.
     const draining = delivery.drain();
     lifecycle.invalidate();
-    await Promise.all([draining, connection.shutdown()]);
-    delivery.reset();
-    journal.reset();
-    lifecycle.clear();
+    try {
+      const results = await Promise.allSettled([draining, connection.shutdown()]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          throw asError(result.reason);
+        }
+      }
+    } finally {
+      delivery.reset();
+      journal.reset();
+      lifecycle.clear();
+    }
   }
   private consumeMessage(message: unknown): void {
     const id = inboundIdFromCustomMessage(message);
@@ -174,10 +190,13 @@ export class IntercomSessionEvents {
       await this.start(event.reason, ctx, event);
     });
     this.pi.on("session_shutdown", async (event, ctx) => {
-      if (event.reason === "reload") {
-        this.owners.journal.prepareReload(ctx);
+      try {
+        if (event.reason === "reload") {
+          journal.prepareReload(ctx);
+        }
+      } finally {
+        await this.shutdown();
       }
-      await this.shutdown();
     });
     this.pi.on("session_info_changed", (_event, ctx) => {
       const id = lifecycle.currentSessionId;
@@ -280,7 +299,10 @@ export class IntercomSessionEvents {
       this.gitMayHaveChanged = false;
       connection.refreshGitContext({ force: forceGitRefresh });
       await delivery.redeliver(ctx, generation);
-      if (lifecycle.live(ctx, generation) && journal.hasQueued) {
+      if (
+        lifecycle.live(ctx, generation) &&
+        (journal.hasQueued || (journal.unconsumed?.().length ?? 0) > 0)
+      ) {
         delivery.schedule(0);
       }
     });

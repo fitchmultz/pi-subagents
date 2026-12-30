@@ -5,8 +5,15 @@ import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "./transport.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
-import type { Message, SessionInfo, ReceiptQuery, ReceiptResult } from "./types.ts";
-import type { NativeReadQuery } from "./broker/last.ts";
+import {
+  isReceiptQuery,
+  type LastMessageQuery,
+  type Message,
+  type SessionInfo,
+  type ReceiptQuery,
+  type ReceiptResult,
+} from "./types.ts";
+import type { NativeReadQuery, NativeReadResult } from "./broker/last.ts";
 import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
 import {
@@ -258,7 +265,16 @@ export class IntercomConnection {
     }
     const delta = this.presence.delta(patch);
     if (delta !== null) {
-      this.client.updatePresence(delta);
+      try {
+        this.client.updatePresence(delta);
+        this.reporter.recover("presence");
+      } catch (error) {
+        this.presence.reset();
+        this.reporter.report(
+          "presence",
+          `Intercom presence update failed: ${asError(error).message}`,
+        );
+      }
     }
   }
   syncIdentity(sessionId: string): void {
@@ -372,7 +388,7 @@ export class IntercomConnection {
     if (!ctx) {
       return Promise.resolve();
     }
-    if (!this.client) {
+    if (this.client?.isConnected() !== true) {
       this.gitRefreshPending = true;
       return Promise.resolve();
     }
@@ -388,6 +404,13 @@ export class IntercomConnection {
     const promise = this.runGitRefresh(ctx, cwd, controller, force || this.gitRefresh !== null);
     this.gitRefresh = { cwd, controller, promise };
     return promise;
+  }
+  private abortGitRefresh(): void {
+    if (this.gitRefresh !== null) {
+      this.gitRefresh.controller.abort();
+      this.gitRefresh = null;
+      this.gitRefreshPending = true;
+    }
   }
   syncGitContextIfCwdChanged(ctx: ExtensionContext): Promise<void> {
     const cwd = this.lifecycle.currentCwd(ctx);
@@ -421,46 +444,68 @@ export class IntercomConnection {
         : {}),
     };
   }
+  private respondLast(next: IntercomClient, requestId: string, result: NativeReadResult): void {
+    try {
+      next.respondLast(requestId, result);
+    } catch {
+      // A response racing disconnect is reported by the requester's broker.
+    }
+  }
+  private receipt(query: ReceiptQuery): ReceiptResult {
+    try {
+      return this.hooks.receipt(query);
+    } catch (error) {
+      return { error: asError(error).message };
+    }
+  }
+  private async answerParkedLast(
+    client: IntercomClient,
+    requestId: string,
+    parked: SessionInfo,
+    query: LastMessageQuery,
+  ): Promise<void> {
+    let result: NativeReadResult;
+    try {
+      const history = await this.hooks.parkedHistory(parked);
+      result = history
+        ? readLastMessage(history, parked, query)
+        : { error: "Parked session history is unavailable." };
+    } catch (error) {
+      result = { error: asError(error).message };
+    }
+    this.respondLast(client, requestId, result);
+  }
   private answerLast(next: IntercomClient, request: LastRequest): void {
     const ctx = this.lifecycle.live();
     const id = next.sessionId;
     if (this.client !== next || !ctx || id === null) {
-      next.respondLast(request.requestId, { error: "Intercom runtime no longer active" });
+      this.respondLast(next, request.requestId, { error: "Intercom runtime no longer active" });
       return;
     }
     const { parked, query } = request;
-    if ("messageId" in query) {
+    if (isReceiptQuery(query)) {
       // The broker refuses receipt reads of an exited parked child before relaying them.
-      next.respondLast(
+      this.respondLast(
+        next,
         request.requestId,
-        parked ? { error: "publication_unavailable" } : this.hooks.receipt(query),
+        parked ? { error: "publication_unavailable" } : this.receipt(query),
       );
       return;
     }
     if (parked) {
-      this.hooks
-        .parkedHistory(parked)
-        .then((history) =>
-          history
-            ? readLastMessage(history, parked, query)
-            : { error: "Parked session history is unavailable." },
-        )
-        .catch((error: unknown) => ({ error: asError(error).message }))
-        .then((result) => {
-          next.respondLast(request.requestId, result);
-        })
-        .catch(() => {
-          /* The requester's broker timeout reports a lost transport. */
-        });
+      this.answerParkedLast(next, request.requestId, parked, query).catch((error: unknown) => {
+        this.reporter.report("last-read", `Intercom last read failed: ${asError(error).message}`);
+      });
       return;
     }
     try {
-      next.respondLast(
+      this.respondLast(
+        next,
         request.requestId,
         readLastMessage(ctx.sessionManager, this.liveSession(id, ctx), query),
       );
     } catch (error) {
-      next.respondLast(request.requestId, { error: asError(error).message });
+      this.respondLast(next, request.requestId, { error: asError(error).message });
     }
   }
   private receive(next: IntercomClient, from: SessionInfo, message: Message): void {
@@ -533,6 +578,7 @@ export class IntercomConnection {
         return;
       }
       this.cancelWakes();
+      this.abortGitRefresh();
       this.client = null;
       this.presence.reset();
       this.lifecycle.transport(null);
@@ -554,6 +600,7 @@ export class IntercomConnection {
   private async discardClient(client: IntercomClient): Promise<void> {
     if (this.client === client) {
       this.cancelWakes();
+      this.abortGitRefresh();
       this.client = null;
       this.presence.reset();
       this.lifecycle.transport(null);
@@ -599,16 +646,19 @@ export class IntercomConnection {
       if (!this.lifecycle.live(ctx, generation)) {
         throw new Error("Intercom runtime no longer active");
       }
-      this.client = next;
+      if (this.client !== next || !next.isConnected()) {
+        throw new Error("Intercom disconnected during startup");
+      }
       this.presence.seed(registration);
       this.lifecycle.transport(next.sessionId, next.supportsGuardedDelivery);
       this.syncIdentity(ctx.sessionManager.getSessionId());
-      const gitRefreshPending = this.gitRefreshPending;
-      this.gitRefreshPending = false;
-      if (gitRefreshPending) {
-        await this.syncGitContextIfCwdChanged(ctx);
+      if (this.gitRefreshPending) {
+        await this.startGitRefresh(true);
       }
       signal.throwIfAborted();
+      if (this.client !== next || !next.isConnected()) {
+        throw new Error("Intercom disconnected during startup");
+      }
       this.attempt = 0;
       this.reporter.recover("connection");
       this.reporter.recover("connection-cleanup");
@@ -666,8 +716,7 @@ export class IntercomConnection {
   async shutdown(): Promise<void> {
     this.clearTimers();
     this.cancelWakes();
-    this.gitRefresh?.controller.abort();
-    this.gitRefresh = null;
+    this.abortGitRefresh();
     this.gitHeadCache = null;
     this.gitRefreshPending = false;
     const acquisition = this.acquisition;

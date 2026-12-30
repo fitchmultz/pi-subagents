@@ -137,6 +137,8 @@ export class InboundDeliveryOwner {
     }
     if (this.journal.hasQueued) {
       this.schedule();
+    } else if (this.journal.unconsumed().length > 0) {
+      this.scheduleQueueFallback();
     }
   }
   private async restore(
@@ -187,7 +189,7 @@ export class InboundDeliveryOwner {
     this.hooks.syncStatus();
     if (delayMs !== undefined) {
       this.schedule(delayMs);
-    } else {
+    } else if (this.timer === null) {
       this.scheduleQueueFallback();
     }
   }
@@ -198,23 +200,31 @@ export class InboundDeliveryOwner {
     // Native appends emit subscribers synchronously; publish ownership first.
     const task = Promise.resolve().then(deliver);
     this.phase.batch = { kind: "owned", task };
-    const finish = () => {
+    const finish = (failed: boolean) => {
       if (this.batchTask !== task) {
         return;
       }
       this.phase.batch = { kind: "idle" };
       if (this.live(generation)) {
-        if (this.journal.hasQueued) {
+        const hasQueued = this.journal.hasQueued;
+        if (failed && (hasQueued || this.journal.unconsumed().length > 0)) {
+          this.scheduleQueueFallback();
+        } else if (hasQueued) {
           this.schedule(0);
+        } else if (!failed) {
+          this.queueBackoffStep = 0;
         }
       }
       this.hooks.reporter.recover("inbound-cleanup");
     };
     task
-      .then(() => {
-        this.hooks.reporter.recover("inbound-delivery");
-        finish();
-      }, finish)
+      .then(
+        () => {
+          this.hooks.reporter.recover("inbound-delivery");
+          finish(false);
+        },
+        () => finish(true),
+      )
       .catch((error: unknown) => {
         this.hooks.reporter.report(
           "inbound-cleanup",
@@ -292,9 +302,6 @@ export class InboundDeliveryOwner {
       return;
     }
     if (mode === "trigger") {
-      if (queued.length > 0) {
-        this.queueBackoffStep = 0;
-      }
       const entries = queued.length > 0 ? [...handoffs, ...queued] : handoffs;
       if (entries.length === 0) {
         return;
@@ -307,7 +314,6 @@ export class InboundDeliveryOwner {
     if (queued.length === 0) {
       return;
     }
-    this.queueBackoffStep = 0;
     return this.runBatch(() => runCooperatively(this.sendSteers(queued, generation)), generation);
   }
   private messageOptions(delivery: InboundDelivery): {
@@ -336,11 +342,15 @@ export class InboundDeliveryOwner {
       this.queue(entry);
       return;
     }
-    this.trackNative(entry, delivery);
-    this.pi.sendMessage(this.nativeMessage(entry), this.messageOptions(delivery));
-  }
-  private trackNative(entry: InboundMessageEntry, delivery: InboundDelivery): void {
     this.journal.remember(entry, "native");
+    try {
+      this.pi.sendMessage(this.nativeMessage(entry), this.messageOptions(delivery));
+    } catch (error) {
+      if (!this.batchTask && this.timer === null) {
+        this.scheduleQueueFallback();
+      }
+      throw error;
+    }
     if (delivery !== "trigger") {
       this.journal.markNative(entry.message.id);
     }

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
-import { isLinuxProcessReplaced } from "../../shared/linux-process.ts";
+import { isLinuxProcessReplaced, readLinuxProcess } from "../../shared/linux-process.ts";
 import { brokerPackageVersion, isBrokerVersion } from "./version.ts";
 import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 import {
@@ -43,15 +43,26 @@ export function isBrokerPidReused(pid: number, record: string, published?: numbe
 
 /** Publication is the observed file mtime, not an untrusted wall-clock field in the record. */
 export function isBrokerProcessReplaced(pid: number, record: string, published?: number): boolean {
-  const [identity = "", savedClock = "", ...remaining] = record.trim().split("\n");
   if (process.platform === "linux") {
-    // Older or unknown multiline formats do not establish a comparable Linux birth.
-    if (remaining.length !== 0 || (savedClock !== "" && !savedClock.startsWith("version "))) {
-      return false;
-    }
-    return isLinuxProcessReplaced(pid, identity);
+    return linuxRecordReplaced(pid, record, readLinuxProcess(pid));
   }
+  const [identity = "", savedClock = ""] = record.trim().split("\n");
   return isChildProcessReplaced(pid, identity, published, parseClock(savedClock));
+}
+
+function linuxRecordReplaced(
+  pid: number,
+  record: string,
+  current: ReturnType<typeof readLinuxProcess>,
+): boolean {
+  const [identity = "", next = "", ...remaining] = record.trim().split("\n");
+  // Unknown multiline formats do not establish a comparable Linux birth.
+  return (
+    current !== undefined &&
+    remaining.length === 0 &&
+    (next === "" || next.startsWith("version ")) &&
+    isLinuxProcessReplaced(pid, identity, current)
+  );
 }
 
 function parseClock(savedClock: string) {
@@ -70,6 +81,8 @@ type BrokerOwner =
       readonly kind: "live";
       readonly pid: number;
       readonly identity: string;
+      readonly published: number;
+      readonly clock: ReturnType<typeof parseClock>;
       readonly hasNativeIdentity: boolean;
       readonly version: string;
     }
@@ -122,11 +135,25 @@ export function readBrokerOwner(pidPath: string): BrokerOwner {
     return record;
   }
   const { pid, raw, published } = record;
+  if (process.platform === "linux") {
+    return linuxBrokerOwner(pid, raw, published);
+  }
   const status = readChildProcessStatus(pid);
   if (status?.zombie === true || isBrokerPidReused(pid, raw, published)) {
     return { kind: "absent" };
   }
-  return liveOwner(raw, pid, status?.identity);
+  return liveOwner(raw, pid, published, status?.identity);
+}
+
+function linuxBrokerOwner(pid: number, raw: string, published: number): BrokerOwner {
+  const current = readLinuxProcess(pid);
+  if (
+    current?.zombie === true ||
+    linuxRecordReplaced(pid, raw.slice(raw.indexOf("\n") + 1), current)
+  ) {
+    return { kind: "absent" };
+  }
+  return liveOwner(raw, pid, published, current?.identity);
 }
 
 export async function observeBrokerOwner(
@@ -139,6 +166,9 @@ export async function observeBrokerOwner(
     return record;
   }
   const { pid, raw, published } = record;
+  if (process.platform === "linux") {
+    return linuxBrokerOwner(pid, raw, published);
+  }
   const status = await observeChildProcessStatus(pid, signal);
   const [identity = "", savedClock = ""] = raw
     .slice(raw.indexOf("\n") + 1)
@@ -146,22 +176,25 @@ export async function observeBrokerOwner(
     .split("\n");
   if (
     status?.zombie === true ||
-    (process.platform === "linux"
-      ? isBrokerPidReused(pid, raw, published)
-      : await observeChildProcessReplaced(pid, identity, {
-          mode: "require-monotonic-or-utc-proof",
-          signal,
-          published,
-          clock: parseClock(savedClock),
-        }))
+    (await observeChildProcessReplaced(pid, identity, {
+      mode: "require-monotonic-or-utc-proof",
+      signal,
+      published,
+      clock: parseClock(savedClock),
+    }))
   ) {
     return { kind: "absent" };
   }
-  return liveOwner(raw, pid, status?.identity);
+  return liveOwner(raw, pid, published, status?.identity);
 }
 
-function liveOwner(raw: string, pid: number, observed: string | undefined): BrokerOwner {
-  const identity = raw.split("\n")[1] ?? "";
+function liveOwner(
+  raw: string,
+  pid: number,
+  published: number,
+  observed: string | undefined,
+): BrokerOwner {
+  const [, identity = "", savedClock = ""] = raw.split("\n");
   const versions = raw.split("\n").filter((line) => /^version\b/.test(line));
   const version = versions[0]?.match(/^version (.+)$/)?.[1];
   if (versions.length !== 1 || !isBrokerVersion(version)) {
@@ -171,6 +204,8 @@ function liveOwner(raw: string, pid: number, observed: string | undefined): Brok
     kind: "live",
     pid,
     identity,
+    published,
+    clock: parseClock(savedClock),
     hasNativeIdentity: identity !== "" && observed === identity,
     version,
   };

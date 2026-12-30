@@ -1,5 +1,9 @@
 import { spawn } from "node:child_process";
-import { observeChildProcessStatus } from "../../shared/post-exit-stdio-guard.ts";
+import {
+  observeChildProcessReplaced,
+  observeChildProcessStatus,
+} from "../../shared/post-exit-stdio-guard.ts";
+import { isLinuxProcessReplaced, readLinuxProcess } from "../../shared/linux-process.ts";
 import {
   brokerPackageBuild,
   brokerPackageVersion,
@@ -221,12 +225,25 @@ type UpgradeOutcome = UpgradeReceipt | UpgradeBlocked;
 
 async function hasExited(owner: LiveOwner, signal?: AbortSignal): Promise<boolean> {
   try {
+    signal?.throwIfAborted();
     process.kill(owner.pid, 0);
+    if (process.platform === "linux") {
+      const current = readLinuxProcess(owner.pid);
+      return (
+        current !== undefined &&
+        (current.zombie === true || isLinuxProcessReplaced(owner.pid, owner.identity, current))
+      );
+    }
     const status = await observeChildProcessStatus(owner.pid, signal);
     signal?.throwIfAborted();
     return (
       status?.zombie === true ||
-      (status?.identity !== undefined && status.identity !== owner.identity)
+      (await observeChildProcessReplaced(owner.pid, owner.identity, {
+        mode: "require-monotonic-or-utc-proof",
+        signal,
+        published: owner.published,
+        clock: owner.clock,
+      }))
     );
   } catch (error) {
     if (hasErrorCode(error, "ESRCH")) {
