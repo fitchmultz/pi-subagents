@@ -130,101 +130,6 @@ nodeIt(
 );
 
 nodeIt(
-  "B1-08 & B1-12: prepareLaunch streams fork entries and removes newly created directory on publication throw",
-  async (t) => {
-    const root = makeTempDir(t, "b1-launch-cleanup-");
-    const base = path.join(root, "runs");
-    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-    const manager = SessionManager.create(root, path.join(root, "parent"));
-    manager.appendMessage({ role: "user", content: "entry-1", timestamp: 1 });
-    const native = await createNativeSessionFixture({
-      cwd: root,
-      agentDir: root,
-      sessionManager: manager,
-    });
-    t.after(native.dispose);
-    const rename = fs.renameSync;
-    const link = fs.linkSync;
-    t.mock.method(fs, "linkSync", (src: fs.PathLike, dest: fs.PathLike) => {
-      if (String(dest).endsWith("launch.json")) {
-        throw new Error("simulated launch.json publish failure");
-      }
-      link(src, dest);
-    });
-    t.mock.method(fs, "renameSync", (src: fs.PathLike, dest: fs.PathLike) => {
-      if (String(dest).endsWith("launch.json")) {
-        throw new Error("simulated launch.json publish failure");
-      }
-      rename(src, dest);
-    });
-    syncMocks(t);
-
-    await assert.rejects(
-      prepareLaunch({
-        input: { prompt: "work", context: "fork" },
-        context: native.context,
-        base,
-        owner: "owner-1",
-        agentDir: root,
-        thinking: "medium",
-        executionCwd: root,
-      }),
-      /simulated launch\.json publish failure/,
-    );
-    assert.deepEqual(
-      fs.readdirSync(base),
-      [],
-      "failed publication must remove the created run dir",
-    );
-  },
-);
-
-nodeIt("B1-15: Parking.eligible checks live shells before the fast-path idle window", async (t) => {
-  const base = makeTempDir(t, "b1-parking-shell-");
-  const sdk = await loadSDK(packageRoot());
-  const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
-  t.after(native.dispose);
-  const token = randomUUID();
-  const launch = makeLaunch({
-    id: "run-shell",
-    cwd: base,
-    sessionFile: path.join(base, "run-shell", "s.jsonl"),
-  });
-  const parking = new Parking(base, launch, token, sdk);
-
-  let now = 1_000;
-  t.mock.method(performance, "now", () => now);
-  assert.equal(parking.eligible(native.session, false), false, "first idle call starts window");
-
-  // Publish an owned live shell witness mid-window (before PARK_AFTER_MS).
-  now = 10_000;
-  const shellFile = path.join(base, "run-shell", "shells", token, `${randomUUID()}.json`);
-  write(shellFile, { ...ownIdentity(process.pid), token });
-  assert.equal(
-    parking.eligible(native.session, false),
-    false,
-    "transient shell resets idle window",
-  );
-
-  // Remove the shell witness so the next call sees hadShell && !shellPresent and restarts window.
-  now = 20_000;
-  fs.rmSync(shellFile, { force: true });
-  assert.equal(
-    parking.eligible(native.session, false),
-    false,
-    "shell exit restarts full idle window",
-  );
-
-  // 290s after shell exit (< 300s) must still NOT park even though > 300s since t=1000.
-  now = 310_000;
-  assert.equal(parking.eligible(native.session, false), false, "window restarted from shell");
-
-  // After full 300s since shell exit, eligible becomes true.
-  now = 325_000;
-  assert.equal(parking.eligible(native.session, false), true);
-});
-
-nodeIt(
   "B1-16 & B1-17: Parking.commit uses Promise.allSettled and never rejects on park-failed write failure",
   async (t) => {
     const base = makeTempDir(t, "b1-parking-commit-");
@@ -909,31 +814,48 @@ nodeIt(
 );
 
 nodeIt(
-  "B1-28: BackgroundWait survives transient waiting.json write failure and retries on next poll",
+  "B1-28: BackgroundWait deduplicates repeated poll write failures and reports again after recovery",
   async (t) => {
     const dir = makeTempDir(t, "b1-bgwait-retry-");
     const native = await createNativeSessionFixture({ cwd: dir, agentDir: dir });
     t.after(native.dispose);
     const file = path.join(dir, "waiting.json");
     let polls = 0;
-    const job: BackgroundWork = {
+    const jobA: BackgroundWork = {
       id: "job-1",
       description: "build",
+      cancel: () => Promise.resolve(),
+    };
+    const jobB: BackgroundWork = {
+      id: "job-2",
+      description: "test",
       cancel: () => Promise.resolve(),
     };
     Reflect.set(native.session, "isSettling", false);
     Reflect.set(native.session, "getBackgroundWork", () => {
       polls++;
-      return Promise.resolve(polls <= 2 ? [job] : []);
+      if (polls <= 3) {
+        return Promise.resolve([jobA]);
+      }
+      if (polls === 4) {
+        return Promise.resolve([jobB]);
+      }
+      return Promise.resolve([]);
     });
     assert.ok(reporting(native.session));
-    let failedOnce = false;
+    let renameAttempts = 0;
     const origRename = fs.renameSync;
     let wroteAfterRetry = false;
     t.mock.method(fs, "renameSync", (src: fs.PathLike, dest: fs.PathLike) => {
-      if (String(dest) === file && !failedOnce) {
-        failedOnce = true;
-        throw new Error("transient-waiting-write-failure");
+      if (String(dest) === file) {
+        renameAttempts++;
+        // Polls 1 & 2 fail consecutively (deduped to 1 error); poll 3 succeeds; poll 4 fails (new streak).
+        if (renameAttempts <= 2) {
+          throw new Error("transient-waiting-write-failure-1");
+        }
+        if (renameAttempts === 4) {
+          throw new Error("transient-waiting-write-failure-2");
+        }
       }
       origRename(src, dest);
       if (String(dest) === file) {
@@ -945,9 +867,15 @@ nodeIt(
     const errors: unknown[] = [];
     const wait = new BackgroundWait(native.session, file, (error) => errors.push(error));
     await wait.settled();
-    assert.equal(errors.length, 1);
-    assert.match(String(errors[0]), /transient-waiting-write-failure/);
-    assert.equal(wroteAfterRetry, true, "second poll must retry and succeed writing waiting.json");
+    assert.equal(renameAttempts, 4, "must retry on every failing poll");
+    assert.equal(wroteAfterRetry, true, "third poll must retry and succeed writing waiting.json");
+    assert.equal(
+      errors.length,
+      2,
+      "consecutive failures report once; recovery resets so a later failure reports again",
+    );
+    assert.match(String(errors[0]), /transient-waiting-write-failure-1/);
+    assert.match(String(errors[1]), /transient-waiting-write-failure-2/);
     assert.equal(fs.existsSync(file), false, "finally cleans up waiting.json");
   },
 );

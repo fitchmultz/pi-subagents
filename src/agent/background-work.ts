@@ -150,6 +150,7 @@ export class BackgroundWait {
   private phase: WaitPhase = "waiting";
   /** The durable record, or undefined when the run waits on nothing. */
   private recorded?: Waiting | undefined;
+  private reportedFailure = false;
   private readonly session: Reporting;
   private readonly file: string;
   private readonly onError?: ((error: unknown) => void) | undefined;
@@ -221,13 +222,18 @@ export class BackgroundWait {
       if (waiting.length === 0) {
         fs.rmSync(this.file, { force: true });
         this.recorded = undefined;
+        this.reportedFailure = false;
         return;
       }
       const next: Waiting = { since: this.recorded?.since ?? Date.now(), work: waiting };
       write(this.file, next);
       this.recorded = next;
+      this.reportedFailure = false;
     } catch (error) {
-      this.onError?.(error);
+      if (!this.reportedFailure) {
+        this.reportedFailure = true;
+        this.onError?.(error);
+      }
     }
   }
 }

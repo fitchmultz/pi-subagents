@@ -365,8 +365,19 @@ class AgentRuntime {
         binding.agentDir,
       );
   };
-  private attachAborted(signal: AbortSignal, epoch: number): boolean {
-    return this.toolHost || this.stopping || signal.aborted || epoch !== this.releaseEpoch;
+  private attachStale(epoch: number): boolean {
+    return this.toolHost || epoch !== this.releaseEpoch;
+  }
+  private attachEnded(epoch: number): boolean {
+    return this.stopping || this.attachStale(epoch);
+  }
+  private ownsAttachment(
+    attaching: Extract<AttachmentState, { readonly generation: string }>,
+  ): boolean {
+    return (
+      this.attachment === attaching ||
+      (this.attachment.kind === "attached" && this.attachment.generation === attaching.generation)
+    );
   }
   private async attach(
     binding: AttachmentBinding,
@@ -395,7 +406,7 @@ class AgentRuntime {
         agentModules.notifications(),
         agentModules.parking(),
       ]);
-      if (this.attachAborted(signal, epoch)) {
+      if (this.attachStale(epoch)) {
         if (this.attachment === attaching) {
           this.attachment = previous;
         }
@@ -413,7 +424,7 @@ class AgentRuntime {
         binding.host !== undefined,
       );
       inflight.published = true;
-      if (this.attachAborted(signal, epoch)) {
+      if (this.attachEnded(epoch)) {
         return;
       }
       this.settleRun = settle;
@@ -422,10 +433,7 @@ class AgentRuntime {
       this.attachment = attached;
       this.completion.start(binding);
     } catch (error) {
-      if (
-        this.attachment === attaching ||
-        (this.attachment.kind === "attached" && this.attachment.generation === attaching.generation)
-      ) {
+      if (this.ownsAttachment(attaching)) {
         this.completion?.close();
         this.completion = undefined;
         this.attachment = { ...attaching, kind: "failed" };

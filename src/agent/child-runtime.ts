@@ -318,8 +318,8 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
     if (!ctx.isIdle()) {
       return;
     }
-    await reconcileTools(ctx);
     reconciledInput = true;
+    await reconcileTools(ctx);
   });
   pi.on("before_agent_start", async (event, ctx) => {
     if (!reconciledInput || event.messageType !== "user") {

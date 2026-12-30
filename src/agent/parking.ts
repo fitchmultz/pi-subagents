@@ -361,6 +361,20 @@ export class Parking {
       return false;
     }
     const hadShell = this.shell !== undefined;
+    if (this.since !== undefined && !hadShell && now - this.since < PARK_AFTER_MS) {
+      if (!this.displaced(session)) {
+        return false;
+      }
+      // A shell may have appeared after the initial shell-free idle check.
+      if (this.hasShell()) {
+        this.since = now;
+        this.finalIdle = false;
+        this.marked = false;
+        this.yielded = false;
+        return false;
+      }
+      return true;
+    }
     const shellPresent = this.hasShell();
     if (shellPresent || hadShell || this.since === undefined) {
       this.since = now;
@@ -374,9 +388,6 @@ export class Parking {
         this.marked = this.publishLastIdle(session);
       }
       return false;
-    }
-    if (now - this.since < PARK_AFTER_MS) {
-      return this.displaced(session);
     }
     return true;
   }
