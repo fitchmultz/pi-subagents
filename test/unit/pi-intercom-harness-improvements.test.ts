@@ -345,7 +345,7 @@ nodeTest(
 );
 
 nodeTest(
-  "exited but unreaped owner processes are dead even when the PID still exists",
+  "PID checks find unreaped Linux exits without running ps on macOS",
   {
     skip: process.platform !== "darwin" && process.platform !== "linux",
     timeout: 8000,
@@ -368,7 +368,15 @@ nodeTest(
       return state.trim().startsWith("Z") ? true : undefined;
     }, 3500);
     assert.equal(process.kill(pid, 0), true, "the kernel still reports an existing PID");
-    assert.equal(isPidDead(pid), true);
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    const dead = isPidDead(pid);
+    assert.equal(blocking.mock.callCount(), 0);
+    assert.equal(dead, process.platform === "linux");
   },
 );
 

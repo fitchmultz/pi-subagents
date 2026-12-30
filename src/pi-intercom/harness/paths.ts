@@ -254,7 +254,7 @@ export function isPidMissing(pid: number): boolean {
 }
 
 export function isPidDead(pid: number): boolean {
-  return isPidMissing(pid) || isChildProcessZombie(pid);
+  return isPidMissing(pid) || (process.platform === "linux" && isChildProcessZombie(pid));
 }
 
 export function harnessStateDir(harness: HarnessKind): string {
