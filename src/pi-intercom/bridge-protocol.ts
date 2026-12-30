@@ -126,6 +126,10 @@ function formatLogLine(event: string, fields: UnknownRecord): string {
 export function log(event: string, fields: UnknownRecord = {}): void {
   const line = formatLogLine(event, fields);
   if (audit !== undefined) {
+    if (audit.file.suspended) {
+      process.stderr.write(line);
+      return;
+    }
     if (!audit.file.write(line)) {
       audit.lost = Math.min(Number.MAX_SAFE_INTEGER, audit.lost + 1);
     } else if (audit.lost > 0) {

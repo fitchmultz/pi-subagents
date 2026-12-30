@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { AUDIT_GENERATION_BYTES } from "../../src/pi-intercom/bridge-audit.ts";
 import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
 import { json, readJson, record, text } from "../support/assertions.ts";
 
@@ -190,7 +191,8 @@ nodeTest(
     assert.equal(readFileSync(configPath, "utf8"), originalConfig);
     assert.equal(readFileSync(keyPath, "utf8"), originalKey);
 
-    // B5-06: SIGHUP reload rejects newly added wake.envFile aliasing the active audit file without unlinking it.
+    // B5-06: SIGHUP reload suspends audit writes when wake.envFile aliases auditPath (byte-identical)
+    // and resumes writing after a safe reload.
     const stateDir = join(root, "state");
     mkdirSync(stateDir, { mode: 0o700 });
     const auditPath = join(root, "audit.jsonl");
@@ -203,18 +205,18 @@ nodeTest(
     writeFileSync(configPath, JSON.stringify(withState), { mode: 0o600 });
     const bridge = start(startEntry, ["--config", configPath, "--audit", auditPath], env);
     children.push(bridge);
-    const waitForAudit = async (pattern: RegExp) => {
+    const waitForFile = async (path: string, pattern: RegExp) => {
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
-        const content = readFileSync(auditPath, "utf8");
+        const content = readFileSync(path, "utf8");
         if (pattern.test(content)) {
           return content;
         }
         await delay(50);
       }
-      throw new Error(`Timed out waiting for ${pattern.toString()} in ${auditPath}`);
+      throw new Error(`Timed out waiting for ${pattern.toString()} in ${path}`);
     };
-    await waitForAudit(/"event":"listening"/);
+    await waitForFile(auditPath, /"event":"listening"/);
 
     const clients = Array.isArray(config.clients) ? config.clients : [];
     const firstClient = record(clients[0]);
@@ -222,12 +224,66 @@ nodeTest(
       ...withState,
       clients: [{ ...firstClient, wake: { envFile: auditPath } }],
     };
+    const auditBytesBeforeDirectAlias = readFileSync(auditPath);
+    const stderrOffsetBeforeDirect = bridge.output().length;
     writeFileSync(configPath, JSON.stringify(aliasedReloadConfig), { mode: 0o600 });
     bridge.child.kill("SIGHUP");
-    await waitForAudit(
+    await bridge.wait(
       /"event":"allowlist_reloaded","result":"failed_closed","reason":"[^"]*must not alias/,
+      stderrOffsetBeforeDirect,
     );
-    assert.equal(existsSync(auditPath), true, "aliased audit file must never be unlinked");
+    assert.deepEqual(
+      readFileSync(auditPath),
+      auditBytesBeforeDirectAlias,
+      "direct aliased audit file must remain byte-identical across failed reload",
+    );
+
+    // Restoring a safe config resumes audit file writes.
+    writeFileSync(configPath, JSON.stringify(withState), { mode: 0o600 });
+    bridge.child.kill("SIGHUP");
+    await waitForFile(auditPath, /"event":"allowlist_reloaded","result":"accepted"/);
+
+    // B5-06: SIGHUP reload with wake.envFile at `${auditPath}.1` at the 8 MiB rotation threshold
+    // must keep both the audit file and `.1` backup byte-identical (no write and no rotation).
+    const rotAuditPath = join(root, "rot-audit.jsonl");
+    const rotBackupPath = `${rotAuditPath}.1`;
+    // Leave ~300 bytes below 8 MiB so startup `listening` (~180B) fits without rotating,
+    // while a subsequent `failed_closed` (~180B) would cross 8 MiB if audit were not suspended.
+    writeFileSync(rotAuditPath, `${"x".repeat(AUDIT_GENERATION_BYTES - 300)}\n`, { mode: 0o600 });
+    const rotBridge = start(startEntry, ["--config", configPath, "--audit", rotAuditPath], env);
+    children.push(rotBridge);
+    await waitForFile(rotAuditPath, /"event":"listening"/);
+    assert.equal(existsSync(rotBackupPath), false);
+
+    const backupEnvContents =
+      "GROK_WAKE_WEBHOOK_URL=https://example.test/wake\nGROK_WAKE_WEBHOOK_KEY=backup-secret\n";
+    writeFileSync(rotBackupPath, backupEnvContents, { mode: 0o600 });
+    const rotAuditBefore = readFileSync(rotAuditPath);
+    const rotBackupBefore = readFileSync(rotBackupPath);
+    const rotStderrOffset = rotBridge.output().length;
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...withState,
+        clients: [{ ...firstClient, wake: { envFile: rotBackupPath } }],
+      }),
+      { mode: 0o600 },
+    );
+    rotBridge.child.kill("SIGHUP");
+    await rotBridge.wait(
+      /"event":"allowlist_reloaded","result":"failed_closed","reason":"[^"]*must not alias/,
+      rotStderrOffset,
+    );
+    assert.deepEqual(
+      readFileSync(rotAuditPath),
+      rotAuditBefore,
+      "audit file must stay byte-identical when .1 backup alias suspends writes",
+    );
+    assert.deepEqual(
+      readFileSync(rotBackupPath),
+      rotBackupBefore,
+      ".1 protected backup must remain byte-identical across 8 MiB threshold",
+    );
   },
 );
 

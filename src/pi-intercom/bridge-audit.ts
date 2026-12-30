@@ -136,7 +136,7 @@ function openGeneration(path: string, protectedPaths: readonly string[]): Genera
 export class AuditFile {
   private readonly path: string;
   private protectedPaths: readonly string[];
-  private current: Generation;
+  private current: Generation | undefined;
   private needsLineBreak = false;
 
   constructor(path: string, protectedPaths: readonly string[] = []) {
@@ -145,24 +145,63 @@ export class AuditFile {
     this.current = openGeneration(path, this.protectedPaths);
   }
 
+  /** True while writes and rotations are suspended after detecting a protected path alias. */
+  get suspended(): boolean {
+    return this.current === undefined;
+  }
+
+  private suspend(): void {
+    const current = this.current;
+    if (current === undefined) {
+      return;
+    }
+    this.current = undefined;
+    this.needsLineBreak = false;
+    try {
+      closeSync(current.fd);
+    } catch {
+      // Suspension takes precedence over descriptor close cleanup.
+    }
+  }
+
   /** Verifies that the active audit file does not alias any protected configuration path. */
   assertNotAliased(protectedPaths: readonly string[]): void {
-    assertFileNotAliased(fstatSync(this.current.fd), protectedPaths);
-    const currentPath = lstatSync(this.path, { throwIfNoEntry: false });
-    if (currentPath !== undefined) {
-      assertFileNotAliased(currentPath, protectedPaths);
+    if (this.current !== undefined) {
+      try {
+        assertFileNotAliased(fstatSync(this.current.fd), protectedPaths);
+        const currentPath = lstatSync(this.path, { throwIfNoEntry: false });
+        if (currentPath !== undefined) {
+          assertFileNotAliased(currentPath, protectedPaths);
+        }
+        assertRotationTargetNotAliased(this.path, protectedPaths);
+      } catch (error) {
+        this.suspend();
+        throw error;
+      }
+      this.protectedPaths = [...protectedPaths];
+      return;
     }
-    assertRotationTargetNotAliased(this.path, protectedPaths);
+    // Reopen only once a subsequent reload supplies safe non-aliasing protected paths.
+    this.current = openGeneration(this.path, protectedPaths);
     this.protectedPaths = [...protectedPaths];
+    this.needsLineBreak = false;
   }
 
   /** Returns false when the line could not be written. */
   write(line: string): boolean {
+    let current = this.current;
+    if (current === undefined) {
+      return false;
+    }
     let data = Buffer.from(this.needsLineBreak ? `\n${line}` : line);
-    if (this.current.size > 0 && this.current.size + data.byteLength > AUDIT_GENERATION_BYTES) {
-      const previous = this.current;
+    if (current.size > 0 && current.size + data.byteLength > AUDIT_GENERATION_BYTES) {
+      const previous = current;
       this.rotate();
-      if (this.current !== previous && this.needsLineBreak) {
+      current = this.current;
+      if (current === undefined) {
+        return false;
+      }
+      if (current !== previous && this.needsLineBreak) {
         this.needsLineBreak = false;
         data = data.subarray(1);
       }
@@ -170,25 +209,29 @@ export class AuditFile {
     let offset = 0;
     try {
       while (offset < data.byteLength) {
-        const written = writeSync(this.current.fd, data, offset, data.byteLength - offset);
+        const written = writeSync(current.fd, data, offset, data.byteLength - offset);
         if (written <= 0) {
           throw new Error("Short write to audit file.");
         }
         offset += written;
       }
     } catch {
-      this.current.size += offset;
+      current.size += offset;
       if (offset > 0) {
         this.needsLineBreak = data[offset - 1] !== 0x0a;
       }
       return false;
     }
     this.needsLineBreak = false;
-    this.current.size += data.byteLength;
+    current.size += data.byteLength;
     return true;
   }
 
   private rotate(): void {
+    const current = this.current;
+    if (current === undefined) {
+      return;
+    }
     try {
       const existing = lstatSync(this.path, { throwIfNoEntry: false });
       if (existing !== undefined) {
@@ -204,7 +247,7 @@ export class AuditFile {
     }
     try {
       const next = openGeneration(this.path, this.protectedPaths);
-      closeSync(this.current.fd);
+      closeSync(current.fd);
       this.current = next;
     } catch {
       // Keep appending to the current descriptor; the next line retries the rotation.

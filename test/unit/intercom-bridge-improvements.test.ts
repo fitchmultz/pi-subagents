@@ -1380,7 +1380,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
   // B5-06 & B5-10
   nodeIt(
     "AuditFile handles restrictive umask on creation, preserves wrong-mode existing files, unlinks failed new files, and rejects protected aliases without unlinking",
-    (t) => {
+    async (t) => {
       const dir = makePrivateDir(t, "pib-b506-b510-");
 
       // Newly created audit file under restrictive umask gets 0600 via fchmodSync.
@@ -1455,12 +1455,21 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
       assert.throws(() => new AuditFile(aliasedPath, [protectedSecret]), /must not alias/);
       assert.equal(readFileSync(protectedSecret, "utf8"), "PRIVATE-KEY");
 
-      // Rechecking an already-open AuditFile catches newly added protected path aliases without unlinking.
+      // Rechecking an already-open AuditFile suspends writes on alias without modifying the file,
+      // and resumes cleanly once a subsequent reload supplies safe protected paths.
       const liveAuditPath = join(dir, "live.jsonl");
       const liveAudit = new AuditFile(liveAuditPath, [protectedSecret]);
       assert.equal(liveAudit.write('{"event":"ready"}\n'), true);
+      const beforeDirectAlias = readFileSync(liveAuditPath);
       assert.throws(() => liveAudit.assertNotAliased([liveAuditPath]), /must not alias/);
-      assert.equal(existsSync(liveAuditPath), true);
+      assert.equal(liveAudit.suspended, true);
+      assert.equal(liveAudit.write('{"event":"must-not-write"}\n'), false);
+      assert.deepEqual(readFileSync(liveAuditPath), beforeDirectAlias);
+      // Safe revalidation clears suspension and resumes writing to liveAuditPath.
+      liveAudit.assertNotAliased([protectedSecret]);
+      assert.equal(liveAudit.suspended, false);
+      assert.equal(liveAudit.write('{"event":"resumed"}\n'), true);
+      assert.match(readFileSync(liveAuditPath, "utf8"), /"event":"resumed"/);
 
       // Rotation target `${auditPath}.1` aliasing a protected file is rejected at open, reload, and rotation.
       const rotatedAuditPath = join(dir, "rot.jsonl");
@@ -1470,12 +1479,70 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
       assert.equal(readFileSync(backupProtected, "utf8"), "PROTECTED-BACKUP");
       assert.equal(existsSync(rotatedAuditPath), false);
 
-      // Reload check rejects a protected path matching `${liveAuditPath}.1` even before `.1` exists.
-      assert.throws(() => liveAudit.assertNotAliased([`${liveAuditPath}.1`]), /must not alias/);
+      // Reload check rejects a protected path matching `${liveAuditPath}.1` even before `.1` exists,
+      // suspending writes so subsequent writes across the 8 MiB threshold leave both files byte-identical.
+      const thresholdAuditPath = join(dir, "threshold.jsonl");
+      const thresholdBackupPath = `${thresholdAuditPath}.1`;
+      const thresholdAudit = new AuditFile(thresholdAuditPath, [protectedSecret]);
+      assert.equal(thresholdAudit.write(`${"a".repeat(AUDIT_GENERATION_BYTES - 10)}\n`), true);
+      writeFileSync(thresholdBackupPath, "PROTECTED-BACKUP-8MIB", { mode: 0o600 });
+      const beforeThresholdAudit = readFileSync(thresholdAuditPath);
+      const beforeThresholdBackup = readFileSync(thresholdBackupPath);
+      assert.throws(() => thresholdAudit.assertNotAliased([thresholdBackupPath]), /must not alias/);
+      assert.equal(thresholdAudit.suspended, true);
+      assert.equal(thresholdAudit.write("crosses-8mib-rotation-threshold\n"), false);
+      assert.deepEqual(readFileSync(thresholdAuditPath), beforeThresholdAudit);
+      assert.deepEqual(readFileSync(thresholdBackupPath), beforeThresholdBackup);
+
+      // Same-parent symlink alias to `${liveAuditPath}.1` is also rejected before `.1` exists.
       assert.throws(
         () => liveAudit.assertNotAliased([join(linkDir, "live.jsonl.1")]),
         /must not alias/,
       );
+      assert.equal(liveAudit.suspended, true);
+
+      // bridge-protocol.log falls back to process.stderr while AuditFile is suspended on alias.
+      const protocolAuditPath = join(dir, "protocol-suspend.jsonl");
+      const protocolSafePath = join(dir, "protocol-safe.key");
+      writeFileSync(protocolSafePath, "SAFE", { mode: 0o600 });
+      const suspendProc = spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          import { auditTo, checkAuditProtectedPaths, log } from "./src/pi-intercom/bridge-protocol.ts";
+
+          const auditPath = ${JSON.stringify(protocolAuditPath)};
+          const safePath = ${JSON.stringify(protocolSafePath)};
+          auditTo(auditPath, [safePath]);
+          log("before_alias");
+          const before = readFileSync(auditPath);
+          assert.throws(() => checkAuditProtectedPaths([auditPath]), /must not alias/);
+          log("allowlist_reloaded", { result: "failed_closed" });
+          assert.deepEqual(readFileSync(auditPath), before);
+          checkAuditProtectedPaths([safePath]);
+          log("allowlist_reloaded", { result: "accepted" });
+          assert.match(readFileSync(auditPath, "utf8"), /"result":"accepted"/);
+          process.stdout.write("ok\\n");
+          `,
+        ],
+        { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let suspendStdout = "";
+      let suspendStderr = "";
+      suspendProc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        suspendStdout += chunk;
+      });
+      suspendProc.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        suspendStderr += chunk;
+      });
+      const suspendExit: readonly unknown[] = await once(suspendProc, "close");
+      assert.equal(suspendExit[0], 0, suspendStderr);
+      assert.equal(suspendStdout.trim(), "ok");
+      assert.match(suspendStderr, /"event":"allowlist_reloaded","result":"failed_closed"/);
 
       // Rotation refuses to overwrite a protected file placed at `${auditPath}.1`.
       const rotGuardPath = join(dir, "rot-guard.jsonl");
