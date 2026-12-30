@@ -16,6 +16,8 @@ import {
 } from "@earendil-works/pi-schema";
 import { formatCompactTokens, formatCompactUsd } from "../durable/usage-format.ts";
 import { getDeferredEntries } from "../shared/session-entries.ts";
+import type { Projection } from "../shared/json-projection.ts";
+import type { JournalStat } from "../shared/native-journal.ts";
 import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
 import { runDirectory, writeLiveSnapshot } from "./storage.ts";
@@ -656,4 +658,105 @@ export function formatSessionUsageSummary(source: SessionUsageSource | undefined
   }
   const text = parts.join(" · ");
   return source.partial === true ? `~${text}` : text;
+}
+
+const usageEntryFields = new Set([
+  "type",
+  "id",
+  "version",
+  "parentSession",
+  "checkpoint",
+  "provider",
+  "model",
+  "usage",
+]);
+const usageMessageFields = new Set(["role", "provider", "model", "responseModel", "usage"]);
+
+export const sessionUsageProjection: Projection = (keys) => {
+  if (keys.length === 0) {
+    return true;
+  }
+  const first = String(keys[0]);
+  if (first === "usage") {
+    return true;
+  }
+  if (first === "message") {
+    if (keys.length === 1) {
+      return true;
+    }
+    const second = String(keys[1]);
+    if (!usageMessageFields.has(second)) {
+      return false;
+    }
+    return second === "usage" ? true : 4096;
+  }
+  return keys.length === 1 && usageEntryFields.has(first) ? 4096 : false;
+};
+
+export const forkLaunchProjection: Projection = (keys) =>
+  keys.length === 0 ||
+  (keys.length === 1 && (keys[0] === "context" || keys[0] === "forkParentEntryId"));
+
+export const rootIdProjection: Projection = (keys) =>
+  keys.length === 0 || (keys.length === 1 && keys[0] === "rootId");
+
+export function headerStub(version: number | undefined): UnknownRecord {
+  return version === undefined ? { type: "session" } : { type: "session", version };
+}
+
+export function parseSnapshotStat(snap: ConversationUsageSnapshot): JournalStat | undefined {
+  try {
+    return {
+      dev: BigInt(snap.dev),
+      ino: BigInt(snap.ino),
+      size: BigInt(snap.size),
+      mtimeNs: BigInt(snap.mtimeNs),
+      ctimeNs: BigInt(snap.ctimeNs),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildSnapshotRows(
+  rows: ConversationUsageSnapshot["rows"],
+): Map<string, SessionUsageRow> | undefined {
+  const byModel = new Map<string, SessionUsageRow>();
+  for (const row of rows) {
+    const usage = normalizeUsage(row.usage);
+    if (usage === undefined) {
+      return undefined;
+    }
+    addRowToMap(byModel, { provider: row.provider, model: row.model, usage });
+  }
+  return byModel;
+}
+
+export function buildNote(
+  runs: number,
+  activeRuns: number,
+  unreadable: number,
+): string | undefined {
+  const parts: string[] = [];
+  if (runs > 0) {
+    parts.push(`${runs} ${runs === 1 ? "run" : "runs"}`);
+  }
+  if (activeRuns > 0) {
+    parts.push(`${activeRuns} active`);
+  }
+  if (unreadable > 0) {
+    parts.push(`${unreadable} unreadable`);
+  }
+  return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+export function compareUsageRows(a: SessionUsageRow, b: SessionUsageRow): number {
+  if (b.usage.cost.total !== a.usage.cost.total) {
+    return b.usage.cost.total - a.usage.cost.total;
+  }
+  if (b.usage.totalTokens !== a.usage.totalTokens) {
+    return b.usage.totalTokens - a.usage.totalTokens;
+  }
+  const providerCmp = a.provider.localeCompare(b.provider);
+  return providerCmp !== 0 ? providerCmp : a.model.localeCompare(b.model);
 }

@@ -169,17 +169,22 @@ export class LiveState {
     }
   }
   private assistant(type: MessageEvent["type"], message: AssistantMessage): void {
-    let key = this.message?.key;
-    if (type === "message_start" || key === undefined) {
+    if (type === "message_start" || this.message === undefined) {
+      this.resolve();
       // A previous message still here was never found in the session tree.
-      this.evicted += key === undefined ? 0 : 1;
-      key = ++this.nextKey;
+      this.evicted += this.message === undefined ? 0 : 1;
+      this.message = {
+        key: ++this.nextKey,
+        kind: type === "message_end" ? "awaiting-publication" : "streaming",
+        message,
+      };
+    } else {
+      this.message = {
+        key: this.message.key,
+        kind: type === "message_end" ? "awaiting-publication" : "streaming",
+        message,
+      };
     }
-    this.message = {
-      key,
-      kind: type === "message_end" ? "awaiting-publication" : "streaming",
-      message,
-    };
     this.version++;
   }
   tool(event: ToolEvent): void {
@@ -209,10 +214,14 @@ export class LiveState {
       this.unavailable++;
       return;
     }
-    const oldest = this.tools.size >= RETAINED.tools ? this.tools.keys().next() : undefined;
-    if (oldest?.done === false) {
-      this.tools.delete(oldest.value);
+    if (this.tools.delete(id)) {
       this.evicted++;
+    } else if (this.tools.size >= RETAINED.tools) {
+      const oldest = this.tools.keys().next();
+      if (oldest.done === false) {
+        this.tools.delete(oldest.value);
+        this.evicted++;
+      }
     }
     this.tools.set(id, new LiveTool(id, name, args));
     this.activityVersion++;
@@ -234,13 +243,23 @@ export class LiveState {
    */
   resolve(): boolean {
     const { appended, departed } = this.appended();
-    const evicted = departed && this.phase === "observing";
-    this.evicted += evicted ? 1 : 0;
+    if (departed) {
+      const hadLive = this.message !== undefined || this.tools.size > 0;
+      this.message = undefined;
+      this.tools.clear();
+      this.settlements.length = 0;
+      const evicted = this.phase === "observing" || hadLive;
+      this.evicted += evicted ? 1 : 0;
+      const changed = evicted || appended.length > 0;
+      this.version += changed ? 1 : 0;
+      this.activityVersion += changed ? 1 : 0;
+      return changed;
+    }
     for (const entry of appended) {
-      this.publish(entry, !departed && this.phase === "observing");
+      this.publish(entry, this.phase === "observing");
     }
     this.settlements.splice(0, Math.max(0, this.settlements.length - RETAINED.settlements));
-    const changed = evicted || appended.length > 0;
+    const changed = appended.length > 0;
     this.version += changed ? 1 : 0;
     this.activityVersion += changed ? 1 : 0;
     return changed;

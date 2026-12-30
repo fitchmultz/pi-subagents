@@ -9,6 +9,21 @@ import type { RunsInput } from "./tool-schemas.ts";
 export const REPORT_VERSION = 1;
 const HANDLED = "agent-results-handled";
 
+/** Truncate to at most `maxUnits` UTF-16 code units without leaving a trailing lone high surrogate. */
+export function safePrefix(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) {
+    return value;
+  }
+  let end = Math.max(0, maxUnits);
+  if (end > 0) {
+    const last = value.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return value.slice(0, end);
+}
+
 export type BranchReports = ReadonlyMap<string, ChildReport | undefined>;
 interface ChildReport {
   readonly id: string;
@@ -64,7 +79,7 @@ function readReport(details: unknown, owner: string): ChildReport | undefined {
   return {
     id: details.id,
     status,
-    ...(typeof details.name === "string" ? { name: details.name.slice(0, 256) } : {}),
+    ...(typeof details.name === "string" ? { name: safePrefix(details.name, 256) } : {}),
   };
 }
 

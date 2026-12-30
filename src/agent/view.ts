@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
+import { formatCompactUsd } from "../durable/usage-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import { activitySummary, readRunActivity } from "./activity.ts";
@@ -28,11 +29,12 @@ import {
   readAdmission,
   readCommandMetadata,
   runDirectory,
+  safeId,
   savedLaunch,
 } from "./storage.ts";
 import { published } from "./notifications.ts";
 import { completionReceipts } from "./receipts.ts";
-import type { BranchReports } from "./reports.ts";
+import { safePrefix, type BranchReports } from "./reports.ts";
 import { exitReceipt, stoppingGeneration } from "./generation.ts";
 import {
   accountingState,
@@ -156,7 +158,7 @@ const processSummary = {
 };
 
 interface ProcessOptions {
-  readonly observed?: { identity: ActorIdentity | undefined; live: boolean };
+  readonly observed?: { identity: ActorIdentity | undefined; live?: boolean | undefined };
   readonly loaded?: ReadonlyMap<string, Launch> | undefined;
   readonly reader?: InventoryReader | undefined;
 }
@@ -290,12 +292,18 @@ function guidanceView(
     if (command?.action !== "steer" || !guidance) {
       continue;
     }
+    let commandId: string;
+    try {
+      commandId = safeId(command.id);
+    } catch {
+      continue;
+    }
     const admission = readOptionalAdmission(
       reader,
-      path.join(directory, "admissions", `${command.id}.json`),
+      path.join(directory, "admissions", `${commandId}.json`),
     );
     guidance.push({
-      id: command.id,
+      id: commandId,
       runId: command.runId,
       action: command.action,
       state: admission ? (admission.state ?? "accepted") : "pending",
@@ -320,6 +328,7 @@ type PreparedProcess =
 interface ProcessObserver {
   readonly observe: (launch: Launch) => Promise<ReturnType<typeof processView>>;
   readonly prefetch: (launches: readonly Launch[]) => Promise<void>;
+  readonly token: (launch: Launch) => string | undefined;
 }
 
 function processObserver(
@@ -331,6 +340,7 @@ function processObserver(
   const actorFile = actors(scope);
   const exitFile = exits(scope);
   const prepared = new Map<string, PreparedProcess>();
+  const tokens = new Map<string, string | undefined>();
   const processes = new Map<string, Promise<ReturnType<typeof processView>>>();
 
   const prepare = (launch: Launch): PreparedProcess => {
@@ -343,6 +353,7 @@ function processObserver(
       const root = conversationRoot(base, launch.rootId, launch, loaded);
       const file = path.join(conversation(base, root), "actor.lock", "process.json");
       const identity = actorFile(file, () => actor(base, root));
+      tokens.set(launch.rootId, identity?.token);
       if (identity) {
         const exit = exitFile(path.join(identity.directory, `exit-${identity.token}.json`), () =>
           exitReceipt(identity.directory, identity),
@@ -474,7 +485,7 @@ function processObserver(
     return promise;
   };
 
-  return { observe, prefetch };
+  return { observe, prefetch, token: (launch) => tokens.get(launch.rootId) };
 }
 
 function runFacts(
@@ -524,10 +535,23 @@ function runFacts(
 function readOptionalWakeFailure(
   base: string,
   launch: Launch,
+  actorToken: string | undefined,
   load: InventoryReader["metadata"] = read,
 ): { at: number; reason: string } | undefined {
+  const dir = conversation(base, launch);
   try {
-    return load(path.join(conversation(base, launch), "wake-failure.json"), wakeFailureSchema);
+    const direct = load(path.join(dir, "wake-failure.json"), wakeFailureSchema);
+    if (direct !== undefined) {
+      return direct;
+    }
+  } catch {
+    // Fall through to check a token-scoped wake failure.
+  }
+  if (actorToken === undefined) {
+    return undefined;
+  }
+  try {
+    return load(path.join(dir, `wake-failure-${safeId(actorToken)}.json`), wakeFailureSchema);
   } catch {
     return undefined;
   }
@@ -542,13 +566,19 @@ function metadata(
     reader?: InventoryReader | undefined;
     guidance: Guidance[];
     process?: ReturnType<typeof processView>;
+    actorToken?: string | undefined;
   },
 ): Omit<RunView, "output"> {
   const facts = runFacts(base, launch, result, options);
   return {
     ...facts,
     waiting: runWaiting(base, launch, facts.status, options.reader?.metadata),
-    lastWakeFailure: readOptionalWakeFailure(base, launch, options.reader?.metadata),
+    lastWakeFailure: readOptionalWakeFailure(
+      base,
+      launch,
+      options.actorToken,
+      options.reader?.metadata,
+    ),
     outputFile: path.join(runDirectory(base, launch.id), "output.txt"),
     guidance: options.guidance,
   };
@@ -639,17 +669,18 @@ async function summaries(
         reader: options.reader,
         guidance: shared.guidance.get(launch.id) ?? [],
         process: shared.process,
+        actorToken: options.observer.token(launch),
       });
       return {
         ...view,
         telemetry: runTelemetry(base, launch, view.result, loadMetadata),
-        name: view.name?.slice(0, 256),
+        name: view.name === undefined ? undefined : safePrefix(view.name, 256),
         result: view.result
           ? {
               status: view.result.status,
               endedAt: view.result.endedAt,
               ...(view.result.error !== undefined
-                ? { error: view.result.error.slice(0, 2048) }
+                ? { error: safePrefix(view.result.error, 2048) }
                 : {}),
             }
           : undefined,
@@ -760,7 +791,9 @@ function compactUsage(telemetry: RunTelemetry | undefined): string {
   }
   const { turns, compactions, costUsd } = telemetry;
   const compacted = compactions === 0 ? "" : ` ${compactions}c`;
-  return `${turns}t${compacted} $${costUsd.toFixed(2)}`;
+  const formatted = formatCompactUsd(costUsd);
+  const cost = formatted === "" ? "$0.00" : formatted;
+  return `${turns}t${compacted} ${cost}`;
 }
 
 function inventoryRow(
@@ -950,6 +983,9 @@ function outputText(id: string, page: RunView["output"], endOffset?: number): st
     return `\n[Output: ${page.size} bytes; ${range}.]`;
   }
   const bound = endOffset !== undefined && endOffset < page.size ? ` endOffset=${endOffset}` : "";
+  if (page.nextOffset !== undefined && page.nextOffset <= page.offset) {
+    return `\n[Output: 0 bytes at offset ${page.offset} of ${page.size}; continue with agent_runs inspect id=${id} offset=${page.nextOffset}${bound}]`;
+  }
   const more =
     page.nextOffset === undefined
       ? ""
@@ -964,7 +1000,8 @@ function inspectionMetadata(
   scanCompletions?: () => void,
 ) {
   const result = readResult(base, launch);
-  const process = processView(base, launch, result);
+  const identity = actor(base, launch);
+  const process = processView(base, launch, result, { observed: { identity } });
   // A live run with no result cannot have a completion to publish. The native
   // coordinator already watches siblings, so inspecting it needn't rescan them.
   if (!ctx || result !== undefined || !process.live) {
@@ -972,6 +1009,7 @@ function inspectionMetadata(
   }
   return metadata(base, launch, result, {
     process,
+    actorToken: identity?.token,
     nativeReceipt: ctx && published(ctx, launch),
     guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
   });

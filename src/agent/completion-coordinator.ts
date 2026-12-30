@@ -76,14 +76,17 @@ export class CompletionCoordinator {
     if (binding?.context.mode !== "tui") {
       return Promise.resolve(undefined);
     }
-    this.observerLoading ??= this.loadObserver().then((create) => {
-      if (this.binding !== binding) {
-        return;
-      }
-      this.observer = create(binding, this.refreshProbe);
-      this.wake();
-      return this.observer;
-    });
+    if (this.observerLoading === undefined) {
+      const loading = this.loadObserver().then((create) => {
+        if (this.binding !== binding || this.observerLoading !== loading) {
+          return;
+        }
+        this.observer = create(binding, this.refreshProbe);
+        this.wake();
+        return this.observer;
+      });
+      this.observerLoading = loading;
+    }
     return this.observerLoading;
   }
 
@@ -120,13 +123,17 @@ export class CompletionCoordinator {
   };
   readonly scan = (check?: WatchdogCheck): void => {
     this.schedule.cancelPoll();
-    if (this.binding === undefined) {
+    const binding = this.binding;
+    if (binding === undefined) {
       return;
     }
-    const { base } = this.binding;
+    const { base } = binding;
     const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
-    const reconciled = this.reconcile(this.binding, check);
+    const reconciled = this.reconcile(binding, check);
+    if (this.binding !== binding) {
+      return;
+    }
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
     const state = this.watches.update(base, this.inputs);
     this.probeRequired ||= state === "poll" && this.inputs.size > 0;
@@ -142,17 +149,24 @@ export class CompletionCoordinator {
     let failure: string | undefined;
     try {
       const { compactionSettings, unconsumedBytes } = this;
-      const result = this.watches.scan(context, base, owner, {
-        unconsumedBytes,
-        // Pi projects the entire branch to estimate usage. Most scans have no reports.
-        get availableBytes() {
-          return computeWaveBudget(
-            context.getContextUsage(),
-            unconsumedBytes,
-            compactionSettings(context.model),
-          );
+      const deferNotices = this.deliveryDeferred(context);
+      const result = this.watches.scan(
+        context,
+        base,
+        owner,
+        {
+          unconsumedBytes,
+          // Pi projects the entire branch to estimate usage. Most scans have no reports.
+          get availableBytes() {
+            return computeWaveBudget(
+              context.getContextUsage(),
+              unconsumedBytes,
+              compactionSettings(context.model),
+            );
+          },
         },
-      });
+        deferNotices,
+      );
       this.deferred = result.deferredCount > 0;
       const { watchPaths, outcome, active } = result;
       this.probeRequired = result.awaitedRunIds.size > 0 || outcome.kind === "partial";
@@ -162,6 +176,9 @@ export class CompletionCoordinator {
         if (this.childrenActive !== showInventory) {
           this.childrenActive = showInventory;
           this.pi.events.emit("pi-subagents:children-active", this.childrenActive);
+          if (this.binding !== binding) {
+            return true;
+          }
         }
       } else {
         reconciled = outcome.retryRunIds.size === 0;
@@ -174,6 +191,9 @@ export class CompletionCoordinator {
     } catch (error) {
       reconciled = false;
       failure = errorText(error);
+    }
+    if (this.binding !== binding) {
+      return reconciled;
     }
     if (failure === undefined) {
       this.reporter.recover("completion-scan");
@@ -214,9 +234,17 @@ export class CompletionCoordinator {
       this.scheduleTreeRecheck();
       return;
     }
-    deliver(this.pi, context, notices, (bytes) => {
-      this.unconsumedBytes += bytes;
-    });
+    deliver(
+      this.pi,
+      context,
+      notices,
+      (bytes) => {
+        if (this.binding === binding) {
+          this.unconsumedBytes += bytes;
+        }
+      },
+      () => this.binding === binding,
+    );
     if (
       this.binding === binding &&
       this.watchdog.pending &&

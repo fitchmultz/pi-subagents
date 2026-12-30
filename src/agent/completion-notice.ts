@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { textSpan } from "../shared/message-text.ts";
 import { formatCompletionOutput } from "./completion-budget.ts";
 import type { Launch, Result } from "./contracts.ts";
-import { REPORT_VERSION } from "./reports.ts";
+import { REPORT_VERSION, safePrefix } from "./reports.ts";
 import { telemetryText, withoutContributions } from "./usage.ts";
 
 export interface Completion {
@@ -41,15 +41,36 @@ export function interruption(launch: Launch): Completion {
   };
 }
 
+const MAX_NOTICE_ERROR_CHARS = 2048;
+
+function formatNoticeError(runId: string, error: string | undefined): string {
+  if (error === undefined || error.length === 0) {
+    return "";
+  }
+  if (error.length <= MAX_NOTICE_ERROR_CHARS) {
+    return error;
+  }
+  return `${safePrefix(error, MAX_NOTICE_ERROR_CHARS)}... [error truncated; see agent_runs inspect id=${runId}]`;
+}
+
+export function notificationHeader(launch: Launch, result: Result): string {
+  const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
+  const error = formatNoticeError(launch.id, result.error);
+  return `Agent run ${launch.id}: ${result.status}.${reportName(launch)}${telemetry} ${error}\n`;
+}
+
 export function notification(
   launch: Launch,
   result: Result,
-  { file, size, budget }: { file: string; size: number | undefined; budget: number },
+  {
+    file,
+    size,
+    budget,
+    header = notificationHeader(launch, result),
+  }: { file: string; size: number | undefined; budget: number; header?: string },
 ): Completion {
   const output =
     size === undefined ? undefined : formatCompletionOutput(file, launch.id, budget, size);
-  const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
-  const header = `Agent run ${launch.id}: ${result.status}.${reportName(launch)}${telemetry} ${result.error ?? ""}\n`;
   return {
     owner: launch.owner,
     id: launch.id,

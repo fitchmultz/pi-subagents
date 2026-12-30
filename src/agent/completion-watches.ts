@@ -53,6 +53,7 @@ export class CompletionWatches {
     base: string,
     owner: string,
     budget?: WaveBudget,
+    deferNotices = false,
   ): ReturnType<typeof notifications> {
     this.baseDir = base;
     const currentBaseStamp = stamp(base) ?? "";
@@ -63,6 +64,7 @@ export class CompletionWatches {
       observedActors: this.observedActors,
       waveBudget: budget,
       dirtyRunIds: this.revalidateAll ? undefined : this.dirtyRunIds,
+      deferNotices,
     });
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
@@ -143,11 +145,18 @@ export class CompletionWatches {
       directory,
       this.ensure(directory, directory === base),
     ]);
-    if (states.some(([, state]) => state === "unwatched")) {
-      this.revalidateAll = true;
+    const unwatched = states.filter(([, state]) => state === "unwatched");
+    if (unwatched.length > 0) {
+      for (const [directory] of unwatched) {
+        if (path.dirname(directory) === this.baseDir) {
+          this.dirtyRunIds.add(path.basename(directory));
+        }
+      }
       return "poll";
     }
-    return states.some(([, state]) => state === "armed") ? "rescan" : "hints";
+    return states.some(([, state]) => state === "armed" || state === "changed")
+      ? "rescan"
+      : "hints";
   }
 
   private ensure(directory: string, every: boolean): WatchState {

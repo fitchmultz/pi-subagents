@@ -34,11 +34,11 @@ export class CompletionSchedule {
     if (reconciled) {
       this.retryMs = pollMs;
     }
-    if (next === "poll") {
-      this.pollIn();
-    } else if (!reconciled) {
+    if (!reconciled) {
       this.pollIn(this.retryMs);
       this.retryMs = Math.min(15_000, this.retryMs * 2);
+    } else if (next === "poll") {
+      this.pollIn();
     } else if (next === "rescan") {
       this.wake();
     }
