@@ -165,7 +165,7 @@ export class AuditFile {
   }
 
   /** Verifies that the active audit file does not alias any protected configuration path. */
-  assertNotAliased(protectedPaths: readonly string[]): void {
+  assertNotAliased(protectedPaths: readonly string[], commit = true): void {
     if (this.current !== undefined) {
       try {
         assertFileNotAliased(fstatSync(this.current.fd), protectedPaths);
@@ -178,10 +178,15 @@ export class AuditFile {
         this.suspend();
         throw error;
       }
-      this.protectedPaths = [...protectedPaths];
+      if (commit) {
+        this.protectedPaths = [...protectedPaths];
+      }
       return;
     }
-    // Reopen only once a subsequent reload supplies safe non-aliasing protected paths.
+    if (!commit) {
+      return;
+    }
+    // Reopen only once an accepted reload supplies safe non-aliasing protected paths.
     this.current = openGeneration(this.path, protectedPaths);
     this.protectedPaths = [...protectedPaths];
     this.needsLineBreak = false;

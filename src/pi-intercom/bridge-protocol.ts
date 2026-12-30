@@ -115,8 +115,8 @@ export function auditTo(path: string, protectedPaths: readonly string[] = []): v
 }
 
 /** Revalidates the active audit file against protected configuration, TLS, and wake paths. */
-export function checkAuditProtectedPaths(protectedPaths: readonly string[]): void {
-  audit?.file.assertNotAliased(protectedPaths);
+export function checkAuditProtectedPaths(protectedPaths: readonly string[], commit = true): void {
+  audit?.file.assertNotAliased(protectedPaths, commit);
 }
 
 function formatLogLine(event: string, fields: UnknownRecord): string {

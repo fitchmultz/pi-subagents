@@ -284,6 +284,53 @@ nodeTest(
       rotBackupBefore,
       ".1 protected backup must remain byte-identical across 8 MiB threshold",
     );
+
+    // B5-06: changed-port SIGHUP with wake.envFile at `${auditPath}.1` at the 8 MiB rotation threshold
+    // must still detect the alias BEFORE sameListener() throws and keep both files byte-identical.
+    const portChangeAuditPath = join(root, "port-change-audit.jsonl");
+    const portChangeBackupPath = `${portChangeAuditPath}.1`;
+    writeFileSync(configPath, JSON.stringify(withState), { mode: 0o600 });
+    writeFileSync(portChangeAuditPath, `${"x".repeat(AUDIT_GENERATION_BYTES - 300)}\n`, {
+      mode: 0o600,
+    });
+    const portBridge = start(
+      startEntry,
+      ["--config", configPath, "--audit", portChangeAuditPath],
+      env,
+    );
+    children.push(portBridge);
+    await waitForFile(portChangeAuditPath, /"event":"listening"/);
+    assert.equal(existsSync(portChangeBackupPath), false);
+
+    writeFileSync(portChangeBackupPath, backupEnvContents, { mode: 0o600 });
+    const portAuditBefore = readFileSync(portChangeAuditPath);
+    const portBackupBefore = readFileSync(portChangeBackupPath);
+    const portStderrOffset = portBridge.output().length;
+    const currentPort = typeof config.port === "number" ? config.port : 0;
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        ...withState,
+        port: currentPort + 1,
+        clients: [{ ...firstClient, wake: { envFile: portChangeBackupPath } }],
+      }),
+      { mode: 0o600 },
+    );
+    portBridge.child.kill("SIGHUP");
+    await portBridge.wait(
+      /"event":"allowlist_reloaded","result":"failed_closed","reason":"[^"]*must not alias/,
+      portStderrOffset,
+    );
+    assert.deepEqual(
+      readFileSync(portChangeAuditPath),
+      portAuditBefore,
+      "changed-port reload must suspend audit writes when .1 aliases a candidate wake credential",
+    );
+    assert.deepEqual(
+      readFileSync(portChangeBackupPath),
+      portBackupBefore,
+      "changed-port reload must leave .1 backup credential byte-identical across 8 MiB threshold",
+    );
   },
 );
 

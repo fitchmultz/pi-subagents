@@ -1258,18 +1258,19 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
           "-e",
           `
           import assert from "node:assert/strict";
-          import fs, { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+          import fs, { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
           import { syncBuiltinESMExports } from "node:module";
           import { join } from "node:path";
 
           const dir = ${JSON.stringify(dir)};
           const racePath = join(dir, "race.sqlite");
+          const replacementPath = join(dir, "race-replacement.sqlite");
           writeFileSync(join(dir, "race.sqlite-wal"), "", { mode: 0o644 });
           const origOpen = fs.openSync;
           fs.openSync = function (path, flags, mode) {
             if (typeof path === "string" && path.endsWith("race.sqlite-wal")) {
-              rmSync(racePath);
-              writeFileSync(racePath, "replacement", { mode: 0o600 });
+              writeFileSync(replacementPath, "replacement", { mode: 0o600 });
+              renameSync(replacementPath, racePath);
             }
             return origOpen.call(this, path, flags, mode);
           };

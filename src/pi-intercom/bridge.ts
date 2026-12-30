@@ -350,10 +350,15 @@ class Bridge {
     }
     try {
       const next = loadConfig(this.configPath);
+      const nextProtected = protectedPaths(this.configPath, next);
+      checkAuditProtectedPaths(
+        [...protectedPaths(this.configPath, this.config), ...nextProtected],
+        false,
+      );
       if (!sameListener(next, this.config)) {
         throw new Error("TLS/listener rotation requires restarting the helper.");
       }
-      checkAuditProtectedPaths(protectedPaths(this.configPath, next));
+      checkAuditProtectedPaths(nextProtected, true);
       this.config = next;
       this.revokeRemoved();
       try {
