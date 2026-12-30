@@ -2648,17 +2648,23 @@ nodeTest("a stalled incumbent cannot keep the upgrade candidate's spawn claim", 
   const active = new IntercomClient();
   deferCleanup(t, () => active.disconnect());
   await active.connect({ cwd: "/incumbent", model: "fixture" });
-  const preload = `${beforeCandidateFrame("ready_to_commit", "return true;")}
+  const prepared = path.join(text(process.env.PI_CODING_AGENT_DIR), "handoff-prepared");
+  const preload = `import { writeFileSync } from 'node:fs';
+    ${beforeCandidateFrame("ready_to_commit", `writeFileSync(${JSON.stringify(prepared)}, ''); return true;`)}
     const timeout = Socket.prototype.setTimeout;
+    const armed = new WeakSet();
     Socket.prototype.setTimeout = function(ms, listener) {
-      return timeout.call(this, ms === 5000 ? 200 : ms, listener);
+      const renewed = ms === 5000 && armed.has(this);
+      if (ms === 5000) armed.add(this);
+      return timeout.call(this, renewed ? 200 : ms, listener);
     };`;
   await assert.rejects(
     runNode(process.execPath, [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)], {
-      timeout: 4000,
+      timeout: 12_000,
     }),
     /Broker upgrade preparation timed out/u,
   );
+  assert.equal(existsSync(prepared), true, "the incumbent sent upgrade_prepared before stalling");
   assert.equal(existsSync(path.join(path.dirname(pidPath()), "broker.spawn.lock")), false);
   assert.equal((await active.listSessions())[0]?.id, active.sessionId);
 });
