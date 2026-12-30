@@ -1,5 +1,23 @@
-import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { errorMessage, isRecord, isUnknownArray } from "../validation.ts";
 import { type CodexRequest, defaultCodexHome, withCodexAppServer } from "./app-server.ts";
@@ -36,20 +54,154 @@ function defaultHookCommand(): string {
   return `${quote(process.execPath)} ${quote(join(import.meta.dirname, "hook-cli.js"))}`;
 }
 
-function snapshot(path: string): { original: string | undefined; restore: () => void } {
+function writeFileAtomically(filePath: string, data: string | Buffer, mode: number): void {
+  const tmp = join(
+    dirname(filePath),
+    `.${basename(filePath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  let fd: number | undefined;
+  let renamed = false;
   try {
-    const bytes = readFileSync(path);
-    const { atimeMs, mtimeMs } = statSync(path);
+    fd = openSync(
+      tmp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      mode,
+    );
+    writeFileSync(fd, data);
+    fchmodSync(fd, mode);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmp, filePath);
+    renamed = true;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (!renamed) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup errors if temp file was never created or already removed.
+      }
+    }
+  }
+}
+
+function tryLstat(filePath: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(filePath);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function splitLinkTarget(linkTarget: string): {
+  readonly root: string | undefined;
+  readonly segments: readonly string[];
+} {
+  const separator = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+  if (!isAbsolute(linkTarget)) {
+    return { root: undefined, segments: linkTarget.split(separator) };
+  }
+  const { root } = parse(linkTarget);
+  return { root, segments: linkTarget.slice(root.length).split(separator) };
+}
+
+function resolveDanglingTarget(filePath: string): string {
+  let cur = realpathSync(dirname(filePath));
+  const queue: string[] = [basename(filePath)];
+  let hops = 0;
+  let missing = false;
+  while (queue.length > 0) {
+    const part = queue.shift();
+    if (part === undefined || part === "" || part === ".") {
+      continue;
+    }
+    if (part === "..") {
+      if (missing) {
+        const error: NodeJS.ErrnoException = new Error(
+          `ENOENT: no such file or directory, open '${filePath}'`,
+        );
+        error.code = "ENOENT";
+        throw error;
+      }
+      cur = dirname(cur);
+      continue;
+    }
+    const next = join(cur, part);
+    const stat = missing ? undefined : tryLstat(next);
+    if (stat === undefined) {
+      missing = true;
+      cur = next;
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      hops += 1;
+      if (hops > 40) {
+        throw new Error(`Too many levels of symbolic links: ${filePath}`);
+      }
+      const { root, segments } = splitLinkTarget(readlinkSync(next));
+      if (root !== undefined) {
+        cur = root;
+      }
+      queue.unshift(...segments);
+      continue;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+function resolveWriteTarget(filePath: string): string {
+  if (tryLstat(filePath)?.isSymbolicLink() !== true) {
+    return filePath;
+  }
+  try {
+    return realpathSync(filePath);
+  } catch (error) {
+    if (!isRecord(error) || error.code !== "ENOENT") {
+      throw error;
+    }
+  }
+  return resolveDanglingTarget(filePath);
+}
+
+function snapshot(filePath: string): {
+  original: string | undefined;
+  mode: number;
+  targetPath: string;
+  restore: () => void;
+} {
+  const targetPath = resolveWriteTarget(filePath);
+  try {
+    const bytes = readFileSync(targetPath);
+    const { atimeMs, mtimeMs, mode } = statSync(targetPath);
+    const fileMode = mode & 0o777;
     return {
       original: bytes.toString("utf8"),
+      mode: fileMode,
+      targetPath,
       restore: () => {
-        writeFileSync(path, bytes);
-        utimesSync(path, atimeMs / 1000, mtimeMs / 1000);
+        writeFileAtomically(targetPath, bytes, fileMode);
+        utimesSync(targetPath, atimeMs / 1000, mtimeMs / 1000);
       },
     };
   } catch (error) {
     if (isRecord(error) && error.code === "ENOENT") {
-      return { original: undefined, restore: () => rmSync(path, { force: true }) };
+      return {
+        original: undefined,
+        mode: 0o600,
+        targetPath,
+        restore: () => rmSync(targetPath, { force: true }),
+      };
     }
     throw error;
   }
@@ -171,12 +323,18 @@ function hookState(config: unknown): JsonObject | undefined {
   return undefined;
 }
 
-function userHookState(result: JsonObject): JsonObject {
-  const layers = isUnknownArray(result.layers) ? result.layers : [];
-  const user = layers.find(
+function userLayerConfig(result: JsonObject): unknown {
+  if (!isUnknownArray(result.layers)) {
+    return result.config;
+  }
+  const user = result.layers.find(
     (layer) => isRecord(layer) && isRecord(layer.name) && layer.name.type === "user",
   );
-  return hookState(isRecord(user) ? user.config : undefined) ?? hookState(result.config) ?? {};
+  return isRecord(user) ? user.config : undefined;
+}
+
+function userHookState(result: JsonObject): JsonObject {
+  return hookState(userLayerConfig(result)) ?? {};
 }
 
 type PriorHooksFeature =
@@ -184,16 +342,7 @@ type PriorHooksFeature =
   | { readonly present: false };
 
 function priorHooksFeature(result: JsonObject): PriorHooksFeature {
-  const layers = isUnknownArray(result.layers) ? result.layers : undefined;
-  let config: unknown;
-  if (layers === undefined) {
-    config = result.config;
-  } else {
-    const user = layers.find(
-      (layer) => isRecord(layer) && isRecord(layer.name) && layer.name.type === "user",
-    );
-    config = isRecord(user) && isRecord(user.config) ? user.config : undefined;
-  }
+  const config = userLayerConfig(result);
   if (isRecord(config) && isRecord(config.features) && Object.hasOwn(config.features, "hooks")) {
     return { present: true, value: config.features.hooks };
   }
@@ -307,7 +456,7 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
   mkdirSync(home, { recursive: true });
   const path = join(home, "hooks.json");
   const command = options.hookCommand ?? defaultHookCommand();
-  const { original, restore } = snapshot(path);
+  const { original, mode, targetPath, restore } = snapshot(path);
   const updated = mergedHooks(original, command);
   const hooksChanged = original !== updated;
   await withCodexAppServer(home, options.codexExe, async (request) => {
@@ -327,8 +476,8 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
       }
       const previous = (await listHooks(request, home, command)).map(hookKey);
       if (hooksChanged) {
+        writeFileAtomically(targetPath, updated, mode);
         wroteHooks = true;
-        writeFileSync(path, updated, { mode: 0o600 });
       }
       const hooks = await listHooks(request, home, command);
       const hashes = hookHashes(hooks, command);
@@ -341,7 +490,7 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
       await verify(request, home, command);
       if (!hooksChanged && (enable || trust)) {
         const now = new Date();
-        utimesSync(path, now, now);
+        utimesSync(targetPath, now, now);
       }
     } catch (error) {
       await rollback({

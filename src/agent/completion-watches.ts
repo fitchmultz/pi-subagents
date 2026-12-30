@@ -79,6 +79,13 @@ export class CompletionWatches {
     return result;
   }
 
+  private hasPendingRemoteActors(checkedKeys: ReadonlySet<string>): boolean {
+    return this.remoteActors.some((claim) => {
+      const key = actorKey(claim);
+      return !checkedKeys.has(key) && !this.observedActors.has(key);
+    });
+  }
+
   /** A restarted owner has no child handle to publish an exit receipt. Compare births
    * off the scan path; only this attachment and the exact actor generation may use it. */
   checkRemoteActors(): void {
@@ -87,6 +94,7 @@ export class CompletionWatches {
       return;
     }
     this.checking = actors;
+    const checkedKeys = new Set(actors.map((claim) => actorKey(claim)));
     void observeAlive(actors).then(
       (live) => {
         if (this.checking !== actors) {
@@ -96,16 +104,25 @@ export class CompletionWatches {
         actors.forEach((claim, index) => {
           const key = actorKey(claim);
           const alive = live[index];
-          if (alive === false || (alive === true && !this.observedActors.has(key))) {
+          if (
+            (alive === false && typeof this.observedActors.get(key) !== "number") ||
+            (alive === true && !this.observedActors.has(key))
+          ) {
             this.observedActors.set(key, alive ? "live" : Date.now());
             this.wake();
           }
         });
+        if (this.hasPendingRemoteActors(checkedKeys)) {
+          this.checkRemoteActors();
+        }
       },
       () => {
         if (this.checking === actors) {
           this.checking = undefined;
           // The recovery probe retries; a failed birth lookup is not a change.
+          if (this.hasPendingRemoteActors(checkedKeys)) {
+            this.checkRemoteActors();
+          }
         }
       },
     );

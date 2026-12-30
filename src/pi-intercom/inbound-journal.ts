@@ -379,7 +379,7 @@ export class InboundJournal {
     }
     const branch = getDeferredBranch(ctx.sessionManager);
     if (this.reconciledLeaf === null) {
-      return [...branch].reverse();
+      return branch;
     }
     const entries: SessionEntry[] = [];
     for (let i = branch.length - 1; i >= 0; i--) {

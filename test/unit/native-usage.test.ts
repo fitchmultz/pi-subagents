@@ -507,3 +507,131 @@ nodeTest("runTelemetry ignores damaged or schema-invalid telemetry snapshots", (
   fs.writeFileSync(file, JSON.stringify({ turns: -1, compactions: "bad" }));
   assert.equal(runTelemetry(dir, launch, undefined), undefined);
 });
+
+nodeTest(
+  "attribution falls back from blank responseModel to message.model before launch.model while keeping toolResult pinned",
+  (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-attribution-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, "session.jsonl");
+    const launch = { ...usageLaunch(file), provider: "launch-p", model: "launch-m" };
+    const lines = [
+      { type: "session", version: 3, id: "child", cwd: dir },
+      {
+        type: "message",
+        id: "blank-response",
+        message: {
+          role: "assistant",
+          provider: "msg-p",
+          model: " selected-m ",
+          responseModel: "   ",
+          usage,
+        },
+      },
+      {
+        type: "message",
+        id: "empty-both",
+        message: {
+          role: "assistant",
+          provider: "  ",
+          model: "",
+          responseModel: "",
+          usage,
+        },
+      },
+      {
+        type: "message",
+        id: "actual-response",
+        message: {
+          role: "assistant",
+          provider: "msg-p",
+          model: "selected-m",
+          responseModel: " actual-m ",
+          usage,
+        },
+      },
+      {
+        type: "message",
+        id: "tool-entry",
+        message: {
+          role: "toolResult",
+          provider: "ignored-p",
+          model: "ignored-m",
+          usage,
+        },
+      },
+    ];
+    fs.writeFileSync(file, `${lines.map((item) => JSON.stringify(item)).join("\n")}\n`);
+    const { contributions } = new UsageIndex().read(launch, new Set());
+    assert.deepEqual(
+      contributions.map(({ id, provider, model }) => ({ id, provider, model })),
+      [
+        { id: "child:blank-response", provider: "msg-p", model: " selected-m " },
+        { id: "child:empty-both", provider: "launch-p", model: "launch-m" },
+        { id: "child:actual-response", provider: "msg-p", model: " actual-m " },
+        { id: "child:tool-entry", provider: "launch-p", model: "launch-m" },
+      ],
+    );
+  },
+);
+
+nodeTest(
+  "settledReply includes post-terminal branch_summary entries and bills their usage",
+  (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-branch-summary-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const manager = SessionManager.create(dir, dir);
+    const terminal = manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage,
+      stopReason: "stop",
+      timestamp: 1,
+    });
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+    const launch = { ...usageLaunch(file), sessionId: manager.getSessionId() };
+
+    const branch = getDeferredBranch(manager);
+    const summaryWithUsage = {
+      type: "branch_summary" as const,
+      id: "bs-billed",
+      parentId: terminal,
+      timestamp: "2026-01-01T00:00:02.000Z",
+      fromId: terminal,
+      summary: "branch summary",
+      provider: "p",
+      model: "summary-m",
+      usage,
+    };
+    const summaryWithoutUsage = {
+      type: "branch_summary" as const,
+      id: "bs-free",
+      parentId: "bs-billed",
+      timestamp: "2026-01-01T00:00:03.000Z",
+      fromId: "bs-billed",
+      summary: "unbilled branch summary",
+    };
+    const reply = settledReply([...branch, summaryWithUsage, summaryWithoutUsage], new Set());
+    assert.ok(reply !== undefined);
+    assert.equal(reply.id, terminal);
+    assert.deepEqual(reply.trailingUsage, ["bs-billed", "bs-free"]);
+
+    fs.appendFileSync(
+      file,
+      `${JSON.stringify(summaryWithUsage)}\n${JSON.stringify(summaryWithoutUsage)}\n`,
+    );
+    const billed = new UsageIndex().read(launch, new Set(), reply.id, reply.trailingUsage);
+    assert.deepEqual(
+      billed.contributions.map(({ id, model }) => ({ id, model })),
+      [
+        { id: `${launch.sessionId}:${terminal}`, model: "m" },
+        { id: `${launch.sessionId}:bs-billed`, model: "summary-m" },
+      ],
+    );
+    assert.equal(billed.telemetry.costUsd, 20);
+  },
+);

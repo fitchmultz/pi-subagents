@@ -13,6 +13,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./pi-intercom/types.ts";
+import { safeLabel } from "./pi-intercom/validation.ts";
 import { isRecord } from "./shared/unknown.ts";
 
 export type {
@@ -61,7 +62,7 @@ function guardedSend(to: string, input: unknown): boolean {
     isRecord(input) &&
     isDeliveryGuard(input.guard) &&
     to === input.guard.peerId &&
-    typeof input.messageId === "string"
+    safeLabel(input.messageId)
   );
 }
 

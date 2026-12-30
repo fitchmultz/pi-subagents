@@ -2,21 +2,22 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isRecord } from "../src/shared/unknown.ts";
-import { checkConfiguration, checkCompiler, readJson } from "./configuration.ts";
-import { checkDirectiveFiles, checkDirectives } from "./directives.ts";
 import {
-  inventory,
-  sourcePattern,
+  checkConfiguration,
+  checkCompiler,
+  checkEmitConfigs,
   compilerConfig,
-  checkMembership,
-  checkDependencies,
-} from "./inventory.ts";
+  readJson,
+} from "./configuration.ts";
+import { checkDirectiveFiles, checkDirectives } from "./directives.ts";
+import { inventory, sourcePattern, checkMembership, checkDependencies } from "./inventory.ts";
 
 export function checkQuality(root: string): void {
   const files = inventory(root);
   checkConfiguration(root, files);
   const config = compilerConfig(root);
   checkCompiler(config);
+  checkEmitConfigs(root);
   checkMembership(root, files, config);
   checkDependencies(root, files);
   const pkg = readJson(root, "package.json");

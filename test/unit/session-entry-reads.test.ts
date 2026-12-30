@@ -296,6 +296,42 @@ nodeTest("Intercom replays one durable body per checkpoint and visible message",
   );
 });
 
+nodeTest(
+  "Intercom releases restoration ownership after a failed or cancelled journal scan",
+  async (t) => {
+    const sessionManager = SessionManager.inMemory();
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir: getPiAgentDir(),
+      sessionManager,
+    });
+    t.after(native.dispose);
+    const lifecycle = new IntercomLifecycle(native.pi, loadConfig());
+    const generation = lifecycle.start(native.context);
+    const journal = new InboundJournal(native.pi, lifecycle);
+    const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, {
+      reporter: new BackgroundReporter(() => lifecycle.live()),
+      syncStatus: () => undefined,
+    });
+    const reads = t.mock.method(sessionManager, "getEntries", () => {
+      throw new Error("journal read failed");
+    });
+    await assert.rejects(
+      delivery.start(native.context, "reload", generation),
+      /journal read failed/u,
+    );
+    const previous = delivery.restoring;
+    assert.equal(previous, undefined);
+    reads.mock.restore();
+
+    const restoring = delivery.start(native.context, "reload", generation);
+    assert.ok(delivery.restoring);
+    await delivery.drain();
+    await restoring;
+    assert.equal(delivery.restoring, undefined);
+  },
+);
+
 nodeTest("native Intercom last skips invisible replies and preserves the latest failure", () => {
   const manager = SessionManager.inMemory();
   const session = { id: "peer", cwd: process.cwd(), model: "faux" };
@@ -314,6 +350,12 @@ nodeTest("native Intercom last skips invisible replies and preserves the latest 
     ...earlier,
     latestTurnError: { entryId: failure, error: "provider failed" },
   });
+  const branch = manager.getBranch();
+  assert.deepEqual(readLastMessage({ getBranch: () => branch }, session, {}), {
+    ...earlier,
+    latestTurnError: { entryId: failure, error: "provider failed" },
+  });
+  assert.equal(branch.at(-1)?.id, failure);
 });
 
 nodeTest(
@@ -494,3 +536,15 @@ nodeTest(
     assert.equal(journal.size, 1);
   },
 );
+
+nodeTest("BackgroundReporter does not invoke context() during TUI shutdown reports", () => {
+  let contextCalls = 0;
+  const reporter = new BackgroundReporter(() => {
+    contextCalls += 1;
+    return null;
+  });
+  reporter.shutdown();
+  assert.equal(contextCalls, 1);
+  reporter.report("owner-shutdown", "shutdown diagnostic");
+  assert.equal(contextCalls, 1);
+});

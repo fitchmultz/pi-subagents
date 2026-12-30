@@ -28,10 +28,13 @@ function textContent(
     .join("\n");
 }
 
+const RGI_EMOJI = /^\p{RGI_Emoji}$/v;
+const NEWLINE = /\r\n|\r|\n/;
+
 let graphemeSegmenter: Intl.Segmenter | undefined;
 
 function upperBoundColumns(grapheme: string): number {
-  if (/^\p{RGI_Emoji}$/v.test(grapheme)) {
+  if (RGI_EMOJI.test(grapheme)) {
     return 2;
   }
   // Pi can charge for several code points in one cluster (e.g. Indic conjuncts).
@@ -55,7 +58,7 @@ function wrapPlainLines(text: string, width: number): string[] {
   }
   graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
   const lines: string[] = [];
-  for (const rawLine of stripVTControlCharacters(text).replaceAll("\t", "   ").split("\n")) {
+  for (const rawLine of stripVTControlCharacters(text).replaceAll("\t", "   ").split(NEWLINE)) {
     let line = "";
     let columns = 0;
     for (const { segment } of graphemeSegmenter.segment(rawLine)) {

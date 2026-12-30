@@ -39,6 +39,45 @@ function contentIndex(keys: readonly (string | number)[]): number | undefined {
   }
   return typeof keys[2] === "number" && textFields.has(String(keys[3])) ? keys[2] : undefined;
 }
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      }
+    }
+    count += 1;
+  }
+  return count;
+}
+
+function sliceCodePoints(text: string, from: number, to: number): string {
+  let utf16Start = 0;
+  let utf16End = text.length;
+  let cp = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (cp === from) {
+      utf16Start = i;
+    }
+    if (cp === to) {
+      utf16End = i;
+      break;
+    }
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      }
+    }
+    cp += 1;
+  }
+  return text.slice(utf16Start, utf16End);
+}
+
 class TextPage {
   private chars = 0;
   private carry?: { index: number; text: string } | undefined;
@@ -62,13 +101,17 @@ class TextPage {
     }
   }
   private take(index: number, text: string): void {
-    const points = Array.from(text);
-    const from = Math.max(0, this.start - this.chars);
-    const to = Math.min(points.length, this.start + PAGE_CHARS - this.chars);
-    if (to > from) {
-      this.text.set(index, (this.text.get(index) ?? "") + points.slice(from, to).join(""));
+    if (text.length === 0) {
+      return;
     }
-    this.chars += points.length;
+    const length = countCodePoints(text);
+    const from = Math.max(0, this.start - this.chars);
+    const to = Math.min(length, this.start + PAGE_CHARS - this.chars);
+    if (to > from) {
+      const piece = from === 0 && to === length ? text : sliceCodePoints(text, from, to);
+      this.text.set(index, (this.text.get(index) ?? "") + piece);
+    }
+    this.chars += length;
   }
   finish(value: UnknownRecord, page: number): ConversationPage {
     if (this.carry) {
@@ -134,12 +177,18 @@ export class ConversationJournal {
       );
     };
     const entries = this.branch?.entries ?? [];
-    const entry = entries
-      .slice(
-        0,
-        entries.findIndex((item) => item.value.id === result),
-      )
-      .findLast(contains);
+    const resultIndex = entries.findIndex((item) => item.value.id === result);
+    if (resultIndex <= 0) {
+      return undefined;
+    }
+    let entry: NativeRecord | undefined;
+    for (let index = resultIndex - 1; index >= 0; index -= 1) {
+      const candidate = entries[index];
+      if (candidate !== undefined && contains(candidate)) {
+        entry = candidate;
+        break;
+      }
+    }
     const content = entry && (await this.page(entry, 0, { signal })).message.content;
     return Array.isArray(content)
       ? content.find(

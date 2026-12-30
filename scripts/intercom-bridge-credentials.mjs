@@ -128,8 +128,8 @@ function issueCertificate(
   const certPath = join(dir, `${stem}.crt`);
   const csrPath = join(dir, `${stem}.csr`);
   const extPath = join(dir, `${stem}.ext`);
-  key(keyPath);
   try {
+    key(keyPath);
     openssl("req", "-new", "-key", keyPath, "-subj", `/CN=${name}`, "-out", csrPath);
     writeFileSync(
       extPath,
@@ -155,17 +155,21 @@ function issueCertificate(
       "-out",
       certPath,
     );
+    const cert = new X509Certificate(readFileSync(certPath));
+    return {
+      cert: certPath,
+      key: keyPath,
+      fingerprint256: cert.fingerprint256,
+      expires: cert.validTo,
+    };
+  } catch (error) {
+    rmSync(keyPath, { force: true });
+    rmSync(certPath, { force: true });
+    throw error;
   } finally {
     rmSync(csrPath, { force: true });
     rmSync(extPath, { force: true });
   }
-  const cert = new X509Certificate(readFileSync(certPath));
-  return {
-    cert: certPath,
-    key: keyPath,
-    fingerprint256: cert.fingerprint256,
-    expires: cert.validTo,
-  };
 }
 
 function readConfig(/** @type {string} */ path) {
@@ -222,10 +226,17 @@ try {
   }
   const [action = "", dir = "", name] = args.positionals;
   const cwdArg = args.values.cwd;
+  const portArg = args.values.port;
   const daysArg = args.values.days;
-  port = args.values.port === undefined ? 9443 : Number(args.values.port);
+  if (
+    (portArg !== undefined && !/^(0|[1-9]\d{0,4})$/.test(portArg)) ||
+    (daysArg !== undefined && !/^[1-9]\d{0,3}$/.test(daysArg))
+  ) {
+    throw new Error("Invalid arguments; use --help.");
+  }
+  port = portArg === undefined ? 9443 : Number(portArg);
   const defaultDays = action === "renew-server" ? 365 : 7;
-  certificateDays = args.values.days === undefined ? defaultDays : Number(args.values.days);
+  certificateDays = daysArg === undefined ? defaultDays : Number(daysArg);
   if (
     !["init", "issue", "revoke", "renew-server"].includes(action) ||
     dir === "" ||
@@ -234,12 +245,8 @@ try {
     (action === "renew-server" && (hasValue(name) || hasValue(cwdArg))) ||
     (hasValue(name) && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name)) ||
     (action === "revoke" && (hasValue(cwdArg) || hasValue(daysArg))) ||
-    (action !== "init" && args.values.port !== undefined) ||
-    !Number.isInteger(port) ||
-    port < 0 ||
+    (action !== "init" && portArg !== undefined) ||
     port > 65535 ||
-    !Number.isInteger(certificateDays) ||
-    certificateDays < 1 ||
     certificateDays > 3650
   ) {
     throw new Error("Invalid arguments; use --help.");

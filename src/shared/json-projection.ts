@@ -81,7 +81,7 @@ function unexpected(): SyntaxError {
   return new SyntaxError("Unexpected character in JSON");
 }
 function retained(keep: boolean | number): boolean {
-  return keep === true || (typeof keep === "number" && keep !== 0 && !Number.isNaN(keep));
+  return keep === true || (typeof keep === "number" && keep > 0);
 }
 
 /** Validate all JSON text, assembling selected values only. Skipped strings are never decoded. */
@@ -150,7 +150,7 @@ export class JsonProjection {
     const cap = keep === true ? Infinity : Number(keep);
     this.state = state;
     this.key = key;
-    this.textCap = Number.isNaN(cap) ? 0 : cap;
+    this.textCap = Number.isNaN(cap) || cap <= 0 ? 0 : cap;
     this.text = "";
     this.numberState = 0;
   }

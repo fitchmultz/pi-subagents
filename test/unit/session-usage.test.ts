@@ -1392,3 +1392,145 @@ nodeTest(
     assert.equal(store.needsRefresh, false);
   },
 );
+
+nodeTest(
+  "resolveLiveRoots honors exit receipts and rescans EOF lines when a run transitions from live to dead",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-live-to-dead-");
+    const owner = "owner-live-to-dead";
+    const rootDir = runDirectory(base, "run-eof-transition");
+    const journalFile = path.join(rootDir, "child.jsonl");
+    const identity = ownIdentity();
+    fs.mkdirSync(path.join(rootDir, "actor.lock"), { recursive: true });
+    write(path.join(rootDir, "actor.lock", "process.json"), { ...identity, token: "tok-eof" });
+    fs.writeFileSync(
+      journalFile,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "child-eof-transition" }),
+        JSON.stringify(assistantEntry("e1", makeUsage({ cost: { total: 0.4 } }))),
+        JSON.stringify(assistantEntry("e2", makeUsage({ cost: { total: 0.6 } }))),
+      ].join("\n"),
+    );
+
+    // While live (no exit receipt), the unterminated EOF line e2 is deferred and run is active/partial.
+    const live = await collectSubagentSessionUsage({ base, owner });
+    const [liveSource] = live.sources;
+    assert.ok(liveSource !== undefined);
+    assert.equal(liveSource.activeRuns, 1);
+    assert.equal(liveSource.partial, true);
+    assert.ok(Math.abs((liveSource.rows[0]?.usage.cost.total ?? 0) - 0.4) < 1e-9);
+
+    // Publishing exit-<token>.json transitions the run to dead without changing child.jsonl's stat.
+    write(path.join(rootDir, "exit-tok-eof.json"), {
+      pid: identity.pid,
+      code: 0,
+      signal: null,
+      at: Date.now(),
+    });
+    const settled = await collectSubagentSessionUsage({ base, owner });
+    const [settledSource] = settled.sources;
+    assert.ok(settledSource !== undefined);
+    assert.equal(settledSource.activeRuns, 0);
+    assert.equal(settledSource.partial, undefined);
+    assert.ok(Math.abs((settledSource.rows[0]?.usage.cost.total ?? 0) - 1.0) < 1e-9);
+  },
+);
+
+nodeTest(
+  "adoption retries when legacy link appears without successor and unfinished continuations do not double-count activeRuns",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-imp009-");
+    const owner = "owner-imp009";
+    const externalDir = makeTempDir(t, "session-usage-imp009-external-");
+    const externalJournal = path.join(externalDir, "adopted.jsonl");
+    writeJournal(externalJournal, [
+      { type: "session", version: 3, id: "sess-late-adopt" },
+      assistantEntry("la1", makeUsage({ cost: { total: 0.75 } })),
+    ]);
+
+    const adoptDir = runDirectory(base, "run-late-adopt");
+    write(path.join(adoptDir, "launch.json"), {
+      ...usageLaunch(externalJournal),
+      id: "run-late-adopt",
+      rootId: "run-late-adopt",
+      owner,
+      predecessor: "late-pred",
+      sessionId: "sess-late-adopt",
+    });
+
+    // Both root and continuation unfinished under one live actor must count as 1 active conversation.
+    const convRoot = "run-conv-root";
+    const convRootDir = runDirectory(base, convRoot);
+    const convJournal = path.join(convRootDir, "child.jsonl");
+    fs.mkdirSync(path.join(convRootDir, "actor.lock"), { recursive: true });
+    write(path.join(convRootDir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token: "tok-dedup",
+    });
+    writeJournal(convJournal, [
+      { type: "session", version: 3, id: "sess-dedup" },
+      assistantEntry("d1", makeUsage({ cost: { total: 0.25 } })),
+    ]);
+    const convContDir = runDirectory(base, "run-conv-cont");
+    write(path.join(convContDir, "launch.json"), {
+      ...usageLaunch(convJournal),
+      id: "run-conv-cont",
+      rootId: convRoot,
+      predecessor: convRoot,
+      owner,
+      sessionId: "sess-dedup",
+    });
+
+    const before = await collectSubagentSessionUsage({ base, owner });
+    const [beforeSource] = before.sources;
+    assert.ok(beforeSource !== undefined);
+    assert.equal(beforeSource.activeRuns, 1, "root and continuation share one live conversation");
+    assert.ok(Math.abs((beforeSource.rows[0]?.usage.cost.total ?? 0) - 0.25) < 1e-9);
+
+    // Publish ONLY legacy-<pred>.json (no successor.json): adoption must retry and pick up $0.75.
+    write(path.join(base, "legacy-late-pred.json"), { id: "run-late-adopt" });
+    const after = await collectSubagentSessionUsage({ base, owner });
+    const [afterSource] = after.sources;
+    assert.ok(afterSource !== undefined);
+    assert.equal(afterSource.activeRuns, 1);
+    assert.ok(Math.abs((afterSource.rows[0]?.usage.cost.total ?? 0) - 1.0) < 1e-9);
+  },
+);
+
+nodeTest(
+  "malformed exit receipt on one root does not reject usage rollup for healthy sibling journals",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-malformed-exit-");
+    const owner = "owner-malformed-exit";
+
+    const corruptDir = runDirectory(base, "run-malformed-exit");
+    fs.mkdirSync(path.join(corruptDir, "actor.lock"), { recursive: true });
+    write(path.join(corruptDir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token: "tok-bad-exit",
+    });
+    fs.writeFileSync(path.join(corruptDir, "exit-tok-bad-exit.json"), "{corrupt-exit");
+    writeJournal(path.join(corruptDir, "child.jsonl"), [
+      { type: "session", version: 3, id: "sess-bad-exit" },
+      assistantEntry("b1", makeUsage({ cost: { total: 0.3 } })),
+    ]);
+
+    const healthyDir = runDirectory(base, "run-healthy-sibling");
+    writeJournal(path.join(healthyDir, "child.jsonl"), [
+      { type: "session", version: 3, id: "sess-healthy" },
+      assistantEntry("h1", makeUsage({ cost: { total: 0.5 } })),
+    ]);
+    write(path.join(healthyDir, "result.json"), {
+      id: "run-healthy-sibling",
+      owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+
+    const result = await collectSubagentSessionUsage({ base, owner });
+    const [source] = result.sources;
+    assert.ok(source !== undefined);
+    assert.equal(source.runs, 2);
+    assert.ok(Math.abs((source.rows[0]?.usage.cost.total ?? 0) - 0.8) < 1e-9);
+  },
+);

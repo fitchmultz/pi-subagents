@@ -4,13 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import {
-  compilerConfig,
-  checkMembership,
-  checkDependencies,
-  inventory,
-} from "../../quality/inventory.ts";
-import { readJson } from "../../quality/configuration.ts";
+import { checkMembership, checkDependencies, inventory } from "../../quality/inventory.ts";
+import { checkEmitConfigs, compilerConfig, readJson } from "../../quality/configuration.ts";
 
 const repository = join(import.meta.dirname, "../..");
 
@@ -105,6 +100,34 @@ nodeTest("native compiler and lint membership reject omitted maintained files", 
   assert.throws(
     () => checkMembership(root, inventory(root), compilerConfig(root)),
     /coverage|formatting/,
+  );
+});
+
+nodeTest("emit projects must include the published entrypoints", (t) => {
+  const root = project(t);
+  mkdirSync(join(root, "src/durable"));
+  for (const entry of ["src/index.ts", "src/durable/index.ts", "src/intercom-client.ts"]) {
+    writeFileSync(join(root, entry), "export {};\n");
+  }
+  const build = readJson(repository, "tsconfig.build.json");
+  const client = readJson(repository, "tsconfig.client.json");
+  const buildPath = join(root, "tsconfig.build.json");
+  const clientPath = join(root, "tsconfig.client.json");
+  writeFileSync(buildPath, JSON.stringify(build));
+  writeFileSync(clientPath, JSON.stringify(client));
+  checkEmitConfigs(root);
+
+  writeFileSync(buildPath, JSON.stringify({ ...build, exclude: ["src/durable"] }));
+  assert.throws(
+    () => checkEmitConfigs(root),
+    /tsconfig\.build\.json: missing entrypoint src\/durable\/index\.ts/,
+  );
+  writeFileSync(buildPath, JSON.stringify(build));
+
+  writeFileSync(clientPath, JSON.stringify({ ...client, include: ["src/durable/index.ts"] }));
+  assert.throws(
+    () => checkEmitConfigs(root),
+    /tsconfig\.client\.json: missing entrypoint src\/intercom-client\.ts/,
   );
 });
 

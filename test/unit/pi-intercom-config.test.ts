@@ -50,13 +50,13 @@ nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t
 
 nodeTest("device aliases load, and a name that ssh would read as an option is refused", (t) => {
   const file = configFile(t, {
-    device: "desk",
+    device: "Desk",
     otherDevices: ["desk", "laptop", "phone.tailnet.example"],
-    passiveDevices: ["desk", "phone.tailnet.example"],
+    passiveDevices: ["DESK", "phone.tailnet.example"],
     publishLeads: true,
   });
   const shared = loadConfig();
-  assert.equal(shared.device, "desk");
+  assert.equal(shared.device, "Desk");
   assert.deepEqual(shared.passiveDevices, ["phone.tailnet.example"]);
   assert.equal(shared.publishLeads, true);
   assert.deepEqual(
@@ -97,6 +97,22 @@ nodeTest("config status and presence labels sanitize protocol controls", (t) => 
   assert.equal(resolve("bad\nname\u0007"), "bad name");
   assert.equal(resolve("\u0007"), "subagent-chat-12345678");
 });
+
+nodeTest(
+  "loadConfig silently falls back when the config path is absent or cannot be traversed",
+  (t) => {
+    const file = configFile(t, {});
+    rmSync(file);
+    const reports: string[] = [];
+    const report = (message: string) => reports.push(message);
+    assert.equal(loadConfig(report).brokerCommand, process.execPath);
+    const directory = path.dirname(file);
+    rmSync(directory, { recursive: true });
+    writeFileSync(directory, "not a directory");
+    assert.equal(loadConfig(report).brokerCommand, process.execPath);
+    assert.deepEqual(reports, []);
+  },
+);
 
 nodeTest("loadConfig reads the explicitly bound profile instead of ambient env", (t) => {
   configFile(t, { status: "ambient" });

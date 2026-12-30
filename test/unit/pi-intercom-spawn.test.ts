@@ -11,15 +11,22 @@ import fs, {
   type ReadFileSyncOptions,
 } from "node:fs";
 import { once } from "node:events";
-import { fork, spawn } from "node:child_process";
+import childProcess, {
+  fork,
+  spawn,
+  type ChildProcess,
+  type SpawnOptions,
+} from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import {
   BrokerPublication,
   brokerPidRecord,
+  candidatePaths,
   isBrokerPidReused,
   readBrokerOwner,
+  reapCandidates,
 } from "../../src/pi-intercom/broker/pid.ts";
 import {
   brokerPackageVersion,
@@ -951,4 +958,186 @@ nodeTest("spawn guard treats EPERM as a live unhealthy broker PID and fails loud
   } finally {
     rmSync(intercomDir, { recursive: true, force: true });
   }
+});
+nodeTest(
+  "explicit upgrade treats a vanished idle listener as not running but refuses a live unowned one",
+  async (t) => {
+    const fixture = brokerStatusFixture();
+    deferCleanup(t, fixture.close);
+    await fixture.listen((socket) => socket.destroy());
+    await assert.rejects(upgradeRunningBroker(), /Broker PID record is absent/);
+    const connect = net.connect;
+    t.mock.method(net, "connect", (options: net.NetConnectOpts) => {
+      const socket = connect(options);
+      socket.once("connect", () => {
+        rmSync(fixture.socketPath);
+      });
+      return socket;
+    });
+    assert.deepEqual(await upgradeRunningBroker(), {
+      status: "not-running",
+      version: brokerPackageVersion(),
+    });
+  },
+);
+
+nodeTest(
+  "cancelled startup releases its child error listener and handles a late error",
+  { timeout: 5000 },
+  async (t) => {
+    const launched = Promise.withResolvers<ChildProcess>();
+    const nativeSpawn = childProcess.spawn;
+    const observe = t.mock.method(
+      childProcess,
+      "spawn",
+      (command: string, args: readonly string[], options: SpawnOptions) => {
+        const child = nativeSpawn(command, args, options);
+        launched.resolve(child);
+        return child;
+      },
+    );
+    syncBuiltinESMExports();
+    const controller = new AbortController();
+    const waiting = assert.rejects(
+      ensureBrokerReady(
+        process.execPath,
+        ["--eval", "setInterval(() => {}, 1000)"],
+        undefined,
+        undefined,
+        controller.signal,
+      ),
+      /abort/i,
+    );
+    try {
+      const child = await launched.promise;
+      deferCleanup(t, async () => {
+        const exited = once(child, "exit");
+        child.kill("SIGTERM");
+        await exited;
+      });
+      const [original] = child.listeners("error");
+      assert.ok(original);
+      controller.abort();
+      await waiting;
+      assert.ok(!child.listeners("error").includes(original));
+      assert.equal(child.emit("error", new Error("late launch error")), true);
+    } finally {
+      controller.abort();
+      observe.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest(
+  "candidate reaping uses one PID check and survives a concurrently unlinked record",
+  async (t) => {
+    fs.mkdirSync(pidDir, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(pidDir, "reap-"));
+    const incumbent = await startIncumbent();
+    const candidate = candidatePaths(path.join(dir, "broker.pid"), incumbent.pid);
+    const server = net.createServer();
+    deferCleanup(t, async () => {
+      await incumbent.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(candidate.socketPath, resolve);
+    });
+    deferCleanup(
+      t,
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    );
+    writeFileSync(candidate.pidTempPath, incumbent.record);
+    const kill = t.mock.method(process, "kill");
+    reapCandidates(dir);
+    assert.equal(
+      kill.mock.calls.filter(({ arguments: args }) => args[0] === incumbent.pid && args[1] === 0)
+        .length,
+      1,
+    );
+    assert.equal(readFileSync(candidate.pidTempPath, "utf8"), incumbent.record);
+    assert.equal(fs.statSync(candidate.socketPath).isSocket(), true);
+
+    const read = fs.readFileSync;
+    const watchedRead = t.mock.method(
+      fs,
+      "readFileSync",
+      (
+        file: PathOrFileDescriptor,
+        options?: Readonly<ReadFileSyncOptions> | BufferEncoding | null,
+      ) => {
+        const raw = read(
+          file,
+          typeof options === "string" ? { encoding: options } : (options ?? {}),
+        );
+        if (
+          raw === incumbent.record &&
+          (typeof file === "number" || file === candidate.pidTempPath)
+        ) {
+          fs.unlinkSync(candidate.pidTempPath);
+        }
+        return raw;
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      reapCandidates(dir);
+      assert.equal(fs.existsSync(candidate.pidTempPath), false);
+      assert.equal(fs.statSync(candidate.socketPath).isSocket(), true);
+    } finally {
+      watchedRead.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest("PID publication rejects a replaced candidate record at commit", async (t) => {
+  fs.mkdirSync(pidDir, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(pidDir, "commit-"));
+  const incumbent = await startIncumbent();
+  const pidPath = path.join(dir, "broker.pid");
+  const socketPath = path.join(dir, "broker.sock");
+  const bound = candidatePaths(pidPath, process.pid).socketPath;
+  const candidate = candidatePaths(pidPath, incumbent.pid);
+  const server = net.createServer();
+  deferCleanup(t, async () => {
+    await incumbent.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(candidate.socketPath, resolve);
+  });
+  deferCleanup(
+    t,
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  );
+  writeFileSync(bound, "");
+  const publication = new BrokerPublication(pidPath, socketPath, bound);
+  deferCleanup(t, () => publication.remove());
+  publication.publish();
+  const ownRecord = readFileSync(pidPath, "utf8");
+  writeFileSync(candidate.pidTempPath, incumbent.record);
+  publication.switchListener(incumbent.pid, "0.0.1");
+  for (const wrongOwner of [
+    ownRecord.replace(/^version .*$/m, "version 0.0.1"),
+    `${incumbent.pid}\nversion 0.0.1\n`,
+    incumbent.record.replace(/^version .*$/m, "version 0.0.2"),
+  ]) {
+    writeFileSync(candidate.pidTempPath, wrongOwner);
+    assert.throws(() => publication.commit(incumbent.pid, "0.0.1"), /candidate changed/);
+    assert.equal(readFileSync(pidPath, "utf8"), ownRecord);
+  }
+  writeFileSync(candidate.pidTempPath, incumbent.record);
+  publication.commit(incumbent.pid, "0.0.1");
+  assert.equal(readFileSync(pidPath, "utf8"), incumbent.record);
+  publication.rollback();
+  assert.equal(readFileSync(pidPath, "utf8"), ownRecord);
+  assert.equal(publication.isPublished(), true);
 });

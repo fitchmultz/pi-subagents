@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomTransport } from "./transport.ts";
 import { resolveConnectedTarget } from "./connected-target.ts";
 import type { IntercomConnection } from "./connection.ts";
+import type { LocalDeviceTarget } from "./devices.ts";
 import type { IntercomOutbound } from "./outbound.ts";
 import type { IntercomInspection } from "./inspection.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
@@ -13,7 +14,7 @@ import {
   toolText,
 } from "./tool-arguments.ts";
 import { normalizeLine } from "./message-format.ts";
-import { errorMessage, MAX_WORKING_ON_LENGTH } from "./validation.ts";
+import { errorMessage } from "./validation.ts";
 import type { LastMessageResult, SessionInfo } from "./types.ts";
 
 export function withReaderStatus(peer: SessionInfo): SessionInfo {
@@ -94,9 +95,6 @@ export class IntercomTools {
   }
   private claim(params: IntercomToolParams): ToolResultLike {
     const normalized = normalizeLine(params.message);
-    if (normalized !== undefined && normalized.length > MAX_WORKING_ON_LENGTH) {
-      return toolError(`Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer.`);
-    }
     this.owners.connection.setWorkingOn(normalized);
     if (normalized === undefined) {
       return toolText("Cleared workingOn claim.", { workingOn: null });
@@ -120,15 +118,12 @@ export class IntercomTools {
   private async last(
     active: IntercomTransport,
     params: IntercomToolParams,
+    address: LocalDeviceTarget | undefined,
   ): Promise<ToolResultLike> {
     if (params.to === undefined) {
       return toolError("Missing 'to' parameter");
     }
     try {
-      const address = this.owners.outbound.destination(params.to);
-      if (address?.kind === "remote") {
-        return remoteLastError(address, params);
-      }
       const name = address?.name ?? params.to;
       const target = (await resolveConnectedTarget(active, name, address?.suffix)) ?? name;
       const result = await active.last(target, {
@@ -156,6 +151,13 @@ export class IntercomTools {
     if (cancelledSend(params, signal)) {
       return sendCancelled();
     }
+    const lastAddress =
+      params.action === "last" && params.to !== undefined
+        ? this.owners.outbound.destination(params.to)
+        : undefined;
+    if (lastAddress?.kind === "remote") {
+      return remoteLastError(lastAddress, params);
+    }
     let active: IntercomTransport;
     try {
       active = await this.owners.connection.ensure();
@@ -171,7 +173,7 @@ export class IntercomTools {
       case "status":
         return await this.owners.inspection.status(listingView(active), params.scope ?? "all", ctx);
       case "last":
-        return await this.last(active, params);
+        return await this.last(active, params, lastAddress);
       case "send":
         return await this.owners.outbound.send(active, params, { ctx, signal });
       case "claim":

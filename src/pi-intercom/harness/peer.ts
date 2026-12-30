@@ -98,6 +98,7 @@ export class ExternalPeer {
   private readonly config: IntercomConfig;
   private readonly devices: RemoteDevices;
   private readonly inboundQueue = new InboundQueue();
+  private readonly unrecordedNotices = new Set<string>();
   private agents: ExternalAgentOwner | null = null;
   private agentsLoading: Promise<ExternalAgentOwner> | null = null;
   private readonly wakes = new Map<string, AbortController>();
@@ -108,7 +109,9 @@ export class ExternalPeer {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private pendingInbound = 0;
+  private activeOperations = 0;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private cwd: string;
   private transcriptPath?: string | undefined;
   private modelName?: string | undefined;
@@ -148,11 +151,14 @@ export class ExternalPeer {
   }
 
   private ensureAgents(): Promise<ExternalAgentOwner> {
+    if (this.closed) {
+      return Promise.reject(new Error(`${this.label} intercom peer is closed.`));
+    }
     if (this.agents !== null) {
       return Promise.resolve(this.agents);
     }
     this.agentsLoading ??= import("./agent-runs.ts")
-      .then(({ ExternalAgentOwner: Owner }) => {
+      .then(async ({ ExternalAgentOwner: Owner }) => {
         const owner = new Owner({
           harness: this.harness,
           sessionId: this.sessionId,
@@ -160,8 +166,8 @@ export class ExternalPeer {
           cwd: () => this.cwd,
           deliverNotice: (notice, callbacks) => this.deliverAgentNotice(notice, callbacks),
         });
-        if (this.closed) {
-          void owner.close().catch(() => {
+        if (this.isClosed()) {
+          await owner.close().catch(() => {
             // Ignore cleanup errors when peer closed while loading agent-runs.
           });
           throw new Error(`${this.label} intercom peer is closed.`);
@@ -177,6 +183,14 @@ export class ExternalPeer {
 
   get currentStatus(): string {
     return this.status;
+  }
+
+  get currentCwd(): string {
+    return this.cwd;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
   }
 
   get isIdle(): boolean {
@@ -196,13 +210,12 @@ export class ExternalPeer {
       this.isIdle &&
       !this.inboundQueue.hasPending &&
       this.pendingInbound === 0 &&
+      this.unrecordedNotices.size === 0 &&
+      this.activeOperations === 0 &&
+      this.wakes.size === 0 &&
       this.agentsLoading === null &&
       this.agents?.hasActiveWork() !== true
     );
-  }
-
-  private isClosed(): boolean {
-    return this.closed;
   }
 
   start(): void {
@@ -510,11 +523,18 @@ export class ExternalPeer {
   }
 
   private async connectOnce(): Promise<IntercomTransport> {
-    this.gitContext = await resolveSessionGitContext(this.cwd);
+    const cwd = this.cwd;
+    const gitContext = await resolveSessionGitContext(cwd);
+    if (this.isClosed()) {
+      throw new Error(`${this.label} intercom peer is closed.`);
+    }
+    if (this.cwd === cwd) {
+      this.gitContext = gitContext;
+    }
     const registration = this.registration();
     const next = await this.connectOrSpawn(registration);
     try {
-      if (this.closed) {
+      if (this.isClosed()) {
         throw new Error(`${this.label} intercom peer is closed.`);
       }
       if (this.client !== next || !next.isConnected()) {
@@ -542,18 +562,34 @@ export class ExternalPeer {
       this.markActivity();
       const formatted = formatExternalInboundMessage(from, message);
       const title = formatExternalInboundTitle(from);
-      const delivery = await this.adapter.deliverWake(this.sessionId, title, formatted, {
-        isIdle: this.isIdle,
-        isAgentNotice: false,
-      });
+      let delivery: WakeDeliveryResult;
+      try {
+        delivery = await this.adapter.deliverWake(this.sessionId, title, formatted, {
+          isIdle: this.isIdle,
+          isAgentNotice: false,
+        });
+      } catch (error) {
+        this.inboundQueue.forget(message.id);
+        throw error;
+      }
       if (delivery.ok) {
         return;
       }
-      if (!this.isClosed()) {
-        this.inboundQueue.enqueue(message.id, formatted);
+      if (this.isClosed()) {
+        this.inboundQueue.forget(message.id);
+        return;
       }
+      this.inboundQueue.enqueue(message.id, formatted);
     } finally {
       this.pendingInbound -= 1;
+    }
+  }
+
+  private commitAgentNotice(key: string, callbacks: ExternalNoticeCallbacks): void {
+    if (callbacks.commit()) {
+      this.unrecordedNotices.delete(key);
+    } else {
+      this.unrecordedNotices.add(key);
     }
   }
 
@@ -566,6 +602,10 @@ export class ExternalPeer {
       return;
     }
     const key = `agent-notice:${notice.id}`;
+    if (this.unrecordedNotices.has(key)) {
+      this.commitAgentNotice(key, callbacks);
+      return;
+    }
     if (!this.inboundQueue.remember(key)) {
       callbacks.release();
       return;
@@ -573,14 +613,19 @@ export class ExternalPeer {
     this.pendingInbound += 1;
     try {
       const formatted = formatExternalAgentNotice(notice);
-      const delivery = await this.adapter.deliverWake(
-        this.sessionId,
-        formatted.title,
-        formatted.text,
-        { isIdle: this.isIdle, isAgentNotice: true },
-      );
+      let delivery: WakeDeliveryResult;
+      try {
+        delivery = await this.adapter.deliverWake(this.sessionId, formatted.title, formatted.text, {
+          isIdle: this.isIdle,
+          isAgentNotice: true,
+        });
+      } catch (error) {
+        this.inboundQueue.forget(key);
+        callbacks.release();
+        throw error;
+      }
       if (delivery.ok) {
-        callbacks.commit();
+        this.commitAgentNotice(key, callbacks);
         return;
       }
       if (this.isClosed()) {
@@ -589,7 +634,7 @@ export class ExternalPeer {
         return;
       }
       this.inboundQueue.enqueue(key, formatted.text, {
-        onDrain: callbacks.commit,
+        onDrain: () => this.commitAgentNotice(key, callbacks),
         onEvict: callbacks.release,
       });
     } finally {
@@ -607,6 +652,7 @@ export class ExternalPeer {
       active.respondLast(requestId, { error: "Parked session history is unavailable." });
       return;
     }
+    this.activeOperations += 1;
     void this.ensureAgents()
       .then((agents) => agents.parkedHistory(parked))
       .then((history) =>
@@ -620,6 +666,9 @@ export class ExternalPeer {
       })
       .catch(() => {
         // The requester's broker timeout reports a lost transport.
+      })
+      .finally(() => {
+        this.activeOperations -= 1;
       });
   }
 
@@ -673,6 +722,7 @@ export class ExternalPeer {
       this.respondParkedLast(active, request.requestId, request.parked, request.query);
       return;
     }
+    this.activeOperations += 1;
     void this.resolveLastResponse(this.sessionSnapshot(), request.query)
       .then((result) => {
         if (this.client === active) {
@@ -683,15 +733,13 @@ export class ExternalPeer {
         if (this.client === active) {
           active.respondLast(request.requestId, { error: asError(error).message });
         }
+      })
+      .finally(() => {
+        this.activeOperations -= 1;
       });
   }
 
-  updateTitle(title: string | undefined, cwd?: string): void {
-    const nextCwd = nonEmpty(cwd);
-    if (nextCwd !== undefined && nextCwd !== this.cwd) {
-      this.cwd = nextCwd;
-      this.refreshGitContext();
-    }
+  updateTitle(title: string | undefined): void {
     const normalized = normalizeLine(title)?.slice(0, MAX_EXTERNAL_PEER_NAME_LENGTH);
     if (normalized === undefined || normalized === this.title) {
       return;
@@ -811,44 +859,62 @@ export class ExternalPeer {
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
-    const toolPeer: ExternalToolPeer = {
-      ensureConnected: () => this.ensureConnected(),
-      devices: this.devices,
-      wakeStatusNote: () => this.adapter.wakeStatusNote(this.sessionId),
-      queuedInboundCount: () => this.inboundQueue.length,
-      setWorkingOn: (value) => {
-        this.workingOn = value;
-        this.workingOnUpdatedAt = value === undefined ? undefined : Date.now();
-        this.syncPresence();
-      },
-      markActivity: () => this.markActivity(),
-      syncPresence: () => this.syncPresence(),
-      senderInfo: () => this.sessionSnapshot(),
-    };
-    return await executeExternalIntercomTool(toolPeer, params, signal);
+    this.activeOperations += 1;
+    try {
+      const toolPeer: ExternalToolPeer = {
+        ensureConnected: () => this.ensureConnected(),
+        devices: this.devices,
+        wakeStatusNote: () => this.adapter.wakeStatusNote(this.sessionId),
+        queuedInboundCount: () => this.inboundQueue.length,
+        setWorkingOn: (value) => {
+          this.workingOn = value;
+          this.workingOnUpdatedAt = value === undefined ? undefined : Date.now();
+          this.syncPresence();
+        },
+        markActivity: () => this.markActivity(),
+        syncPresence: () => this.syncPresence(),
+        senderInfo: () => this.sessionSnapshot(),
+      };
+      return await executeExternalIntercomTool(toolPeer, params, signal);
+    } finally {
+      this.activeOperations -= 1;
+    }
   }
 
   async executeDelegate(
     params: DelegateInput,
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
-    const agents = await this.ensureAgents();
-    return await agents.delegate(params, signal);
+    this.activeOperations += 1;
+    try {
+      const agents = await this.ensureAgents();
+      return await agents.delegate(params, signal);
+    } finally {
+      this.activeOperations -= 1;
+    }
   }
 
   async executeAgentRuns(params: RunsInput, signal?: AbortSignal): Promise<ToolResultLike> {
-    const agents = await this.ensureAgents();
-    return await agents.runs(params, signal);
+    this.activeOperations += 1;
+    try {
+      const agents = await this.ensureAgents();
+      return await agents.runs(params, signal);
+    } finally {
+      this.activeOperations -= 1;
+    }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+  close(): Promise<void> {
+    this.closePromise ??= this.shutdown();
+    return this.closePromise;
+  }
+
+  private async shutdown(): Promise<void> {
     this.closed = true;
     this.clearReconnectTimer();
     this.cancelWakes();
     this.inboundQueue.clear();
+    this.unrecordedNotices.clear();
     this.gitRefresh?.abort();
     this.gitRefresh = null;
     const connecting = this.connecting;

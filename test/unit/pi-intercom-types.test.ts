@@ -7,10 +7,13 @@ import { assertValid } from "../../src/shared/schema.ts";
 import { sendPacket } from "../../src/pi-intercom/broker/client-send.ts";
 import { isLastMessageResult } from "../../src/pi-intercom/broker/last.ts";
 import { parseBrokerTarget } from "../../src/pi-intercom/broker/targets.ts";
-import { getSanitizedAssistantError } from "../../src/pi-intercom/message-format.ts";
+import { getSanitizedAssistantError, previewText } from "../../src/pi-intercom/message-format.ts";
 import { sendFailure } from "../../src/pi-intercom/outbound-results.ts";
 import { EXTERNAL_TOOL_DEFINITIONS } from "../../src/pi-intercom/harness/mcp-server.ts";
-import { remoteLastError } from "../../src/pi-intercom/tool-arguments.ts";
+import {
+  remoteLastError,
+  validateIntercomArguments,
+} from "../../src/pi-intercom/tool-arguments.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import {
   isAttachment,
@@ -23,6 +26,29 @@ import { MAX_TURN_ERROR_LENGTH, MAX_WORKING_ON_LENGTH } from "../../src/pi-inter
 import { record, text, textAt } from "../support/assertions.ts";
 
 const message = { id: "m1", timestamp: 1, content: { text: "hello" } };
+
+nodeIt("previews repair lone surrogates before preserving or truncating text", () => {
+  assert.equal(previewText(" \ud800 text\udc00 "), "� text�");
+  assert.equal(previewText("\udc00ab😀tail", 5), "�ab…");
+});
+
+nodeIt("invalid claims and invalid history targets fail local argument validation", () => {
+  const maxClaim = "a".repeat(MAX_WORKING_ON_LENGTH);
+  assert.equal(
+    validateIntercomArguments({ action: "claim", message: `  ${maxClaim} ` }),
+    undefined,
+  );
+  assert.match(
+    validateIntercomArguments({ action: "claim", message: `${maxClaim}x` })?.content[0]?.text ?? "",
+    /Shorten the claim/u,
+  );
+  for (const to of [undefined, "", "worker\n"]) {
+    assert.equal(
+      validateIntercomArguments({ action: "last", ...(to === undefined ? {} : { to }) })?.isError,
+      true,
+    );
+  }
+});
 
 nodeDescribe("pi-intercom wire validation", () => {
   nodeIt("keeps resolved IDs out of older brokers' name lookup", () => {

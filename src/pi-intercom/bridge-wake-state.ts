@@ -227,7 +227,9 @@ export class WakeState {
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      if (this.db.isTransaction) {
+        this.db.exec("ROLLBACK");
+      }
       throw error;
     }
   }
@@ -301,8 +303,13 @@ export class WakeState {
   }
 
   close(): void {
+    if (this.phase.kind === "closed") {
+      return;
+    }
     try {
-      this.settle();
+      if (this.phase.kind !== "idle") {
+        this.settle();
+      }
     } finally {
       this.phase = { kind: "closed" };
       this.db.close();

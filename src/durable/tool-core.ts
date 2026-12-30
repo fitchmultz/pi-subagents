@@ -145,7 +145,15 @@ export type ClosedSignal = {
     readonly conversationId: number;
   };
 };
-export type ToolOutcome = ToolExecutionResult | ClosedSignal;
+export type InspectSnapshot = {
+  readonly inspect: {
+    readonly run: Run;
+    readonly value: string;
+    readonly activity: Pick<Run, "turns" | "compactions">;
+    readonly now: number;
+  };
+};
+export type ToolOutcome = ToolExecutionResult | ClosedSignal | InspectSnapshot;
 export function mainOnly(
   plan: SubagentsCompositionPlan,
   options: SubagentsDurableOptions,
@@ -330,19 +338,37 @@ function shortenInspectHeader(
   return header;
 }
 
-export async function inspectRun(
+function cloneRun(run: Run): Run {
+  return {
+    ...run,
+    ...(run.changedFiles === undefined ? {} : { changedFiles: [...run.changedFiles] }),
+    ...(run.secondary === undefined
+      ? {}
+      : { secondary: run.secondary.map((entry) => ({ ...entry })) }),
+    ...(run.usageEnd === undefined ? {} : { usageEnd: { ...run.usageEnd } }),
+  };
+}
+
+export async function inspectSnapshot(
   engine: Engine,
   tx: Tx,
   run: Run,
-  args: Control,
   now: number,
-): Promise<ToolExecutionResult> {
+): Promise<InspectSnapshot> {
   const value =
     run.answerEntryId === undefined
       ? ""
       : await answerText(engine.p, tx, run.conversationId, run.answerEntryId);
-  const bytes = utf8.encode(value);
   const activity = active(run) ? await runActivity(engine.p, tx, run) : {};
+  return { inspect: { run: cloneRun(run), value, activity, now } };
+}
+
+export function formatInspect(
+  engine: Engine,
+  { run, value, activity, now }: InspectSnapshot["inspect"],
+  args: Control,
+): ToolExecutionResult {
+  const bytes = utf8.encode(value);
   const metadata = { ...snapshot(run, now), ...activity };
   const renderPage = (page: ReturnType<typeof pageBytes>, header: Record<string, Json>) => {
     const truncated = page.endOffset < page.length;
@@ -377,8 +403,9 @@ export async function inspectRun(
     return result;
   }
   // JSON escaping can make a UTF-8 page larger than its raw byte range.
+  const remaining = Math.min(bytes.length, args.endOffset ?? bytes.length) - (args.offset ?? 0);
   let low = 1;
-  let high = length - 1;
+  let high = Math.min(length - 1, remaining);
   let header: Record<string, Json> = metadata;
   result = render(low, header);
   if (!fitsInspect(result)) {
@@ -404,9 +431,17 @@ export function sent(
   group: Group,
   conversationId: number,
   status: string,
+  runId?: number,
 ): { status: string; targetLabel?: string } {
   const child = group.children[conversationId];
-  const targetLabel = child === undefined ? "main" : group.runs[child.latestRunId]?.label;
+  let targetLabel: string | undefined;
+  if (child !== undefined) {
+    targetLabel = group.runs[child.latestRunId]?.label;
+  } else if (runId !== undefined) {
+    targetLabel = group.runs[runId]?.label;
+  } else {
+    targetLabel = "main";
+  }
   return { status, ...(targetLabel === undefined ? {} : { targetLabel }) };
 }
 function operation(group: Group, action: Operation, value: Receipt) {
@@ -417,9 +452,10 @@ function operation(group: Group, action: Operation, value: Receipt) {
     return reply(value, { action, status: value.workingOn === "" ? "cleared" : "updated" });
   }
   if (action === "send") {
+    const runId = value.runId === undefined ? undefined : Number(value.runId);
     return reply(value, {
       action,
-      ...sent(group, Number(value.conversationId), String(value.status)),
+      ...sent(group, Number(value.conversationId), String(value.status), runId),
     });
   }
   const run = requireRun(group, Number(value.runId));
@@ -571,6 +607,12 @@ export async function prepareRun(
   if (prior !== undefined) {
     return prior;
   }
+  if (args.cwd !== undefined && engine.plan.locationPolicy === "inherit-only") {
+    throw new Error("This host inherits its location. Omit cwd.");
+  }
+  if (!("action" in args) && args.forkEntryId !== undefined && args.context === "fresh") {
+    throw new Error("forkEntryId needs fork context");
+  }
   const settings = await modelSettings(args, api, engine.options, context);
   await engine.options.prepareModels?.(
     args.model === undefined ? inheritedFrom : undefined,
@@ -603,18 +645,16 @@ export async function configure(
   requestedCwd: string | undefined,
   parent?: Agent,
 ): Promise<void> {
-  const current = await tx.doc(engine.p.AgentDoc, conversationId);
+  const current =
+    parent === undefined
+      ? await tx.doc(engine.p.AgentDoc, conversationId)
+      : { model: parent.model };
   const change: AgentChange = {
     ...(parent === undefined
       ? {}
       : { extensions: parent.extensions, thinkingLevel: parent.thinkingLevel }),
     ...(parent?.model === undefined ? {} : { model: parent.model }),
-    ...agentSettings(
-      member,
-      settings,
-      parent === undefined ? current : { model: parent.model },
-      parent !== undefined,
-    ),
+    ...agentSettings(member, settings, current, parent !== undefined),
   };
   if (engine.plan.locationPolicy === "agent-cwd") {
     const cwd = requestedCwd ?? parent?.cwd;
@@ -636,8 +676,11 @@ async function forkPoint(engine: Engine, tx: Tx, parentId: number, args: Delegat
   if (args.forkEntryId !== undefined && args.context === "fresh") {
     throw new Error("forkEntryId needs fork context");
   }
-  const first = (await tx.doc(engine.p.LiveDoc, parentId)).run?.first;
-  const maxEntryId = args.forkEntryId ?? (first === undefined ? undefined : first - 1);
+  let maxEntryId = args.forkEntryId;
+  if (maxEntryId === undefined) {
+    const first = (await tx.doc(engine.p.LiveDoc, parentId)).run?.first;
+    maxEntryId = first === undefined ? undefined : first - 1;
+  }
   const query = { conversationId: parentId, ...(maxEntryId === undefined ? {} : { maxEntryId }) };
   const at = (await tx.scanEntries(query, 1)).items[0]?.id;
   if (at === undefined || (args.forkEntryId !== undefined && at !== args.forkEntryId)) {

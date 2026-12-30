@@ -157,22 +157,23 @@ export class Reading {
     this.width = width;
     return changed;
   }
-  reveal(anchor: ViewAnchor): void {
-    if ("row" in anchor) {
-      this.scroll.scrollTo(anchor.row, { disableFollow: true });
-    } else {
-      const top =
-        this.transcript.line(anchor) - (anchor.end === true ? this.scroll.viewportHeight : 0);
-      // Keep the overlap as the destination until enough earlier rows exist for a full page.
-      if (anchor.offset < 0 && this.transcript.firstLoading && !this.transcript.anchor(top)) {
-        this.scroll.scrollTo(0, { disableFollow: true });
-        return;
-      }
-      this.scroll.scrollTo(top, { disableFollow: true });
-    }
-    if (this.position.kind === "frozen" && this.transcript.firstLoading === undefined) {
+  reveal(anchor: ViewAnchor): boolean {
+    const { scrollTop, isFollowingEnd } = this.scroll;
+    const top =
+      "row" in anchor
+        ? anchor.row
+        : this.transcript.line(anchor) - (anchor.end === true ? this.scroll.viewportHeight : 0);
+    // Keep the overlap as the destination until enough earlier rows exist for a full page.
+    const waiting =
+      !("row" in anchor) &&
+      anchor.offset < 0 &&
+      this.transcript.firstLoading !== undefined &&
+      !this.transcript.anchor(top);
+    this.scroll.scrollTo(waiting ? 0 : top, { disableFollow: true });
+    if (!waiting && this.position.kind === "frozen" && this.transcript.firstLoading === undefined) {
       this.position.destination = undefined;
     }
+    return this.scroll.scrollTop !== scrollTop || this.scroll.isFollowingEnd !== isFollowingEnd;
   }
   scrollToTop(): void {
     this.freezeAndClear();

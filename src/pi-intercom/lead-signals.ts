@@ -61,9 +61,14 @@ export function originKey(origin: string): string | undefined {
     return repository(scp[1].toLowerCase(), scp[2]);
   }
   const url = URL.parse(origin);
-  return url && ["https:", "http:", "ssh:", "git:"].includes(url.protocol)
-    ? repository(url.host.toLowerCase(), url.pathname)
-    : undefined;
+  if (!url || !["https:", "http:", "ssh:", "git:"].includes(url.protocol)) {
+    return;
+  }
+  // Unlike HTTP(S), the URL parser doesn't remove default ports for SSH or Git.
+  const standardPort =
+    (url.protocol === "ssh:" && url.port === "22") ||
+    (url.protocol === "git:" && url.port === "9418");
+  return repository((standardPort ? url.hostname : url.host).toLowerCase(), url.pathname);
 }
 
 /** A technical term can have the same spelling as a ticket. Require work context. */

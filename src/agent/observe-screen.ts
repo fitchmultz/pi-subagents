@@ -261,7 +261,7 @@ export class ObserverScreen extends layout.VStack {
       this.selected = watch.launch.id;
       this.failure = "";
       this.selectionFailure = "";
-      this.reconcileVisibility();
+      this.reconcileVisibility(watch);
       if (this.drawerOpen) {
         this.refreshDetailsCache();
       }
@@ -309,7 +309,7 @@ export class ObserverScreen extends layout.VStack {
     }
   }
 
-  private reconcileVisibility(): void {
+  private reconcileVisibility(opened?: Watch): void {
     const previous = this.attached;
     const reading = this.reading;
     const view = this.view();
@@ -326,7 +326,7 @@ export class ObserverScreen extends layout.VStack {
     const visible = this.activeReading();
     const resumed = visible !== undefined ? this.resumeVisibleReading(visible) : false;
     if (visible !== undefined && this.failure.length === 0 && this.activeReading() === visible) {
-      this.connect();
+      this.connect(opened);
       this.index();
       if (resumed) {
         this.schedule();
@@ -334,21 +334,22 @@ export class ObserverScreen extends layout.VStack {
     }
   }
 
-  private connect(): void {
+  private connect(opened?: Watch): void {
     const reading = this.activeReading();
     if (reading === undefined) {
       return;
     }
     const { id, rootId, sessionId } = reading.watch.launch;
     const row = this.options.data.row(id);
-    if (
-      row?.live !== true ||
-      this.connection.isActive({ rootId, sessionId, token: row.actorToken })
-    ) {
+    if (row?.live !== true) {
+      this.connection.clear();
+      return;
+    }
+    if (this.connection.isActive({ rootId, sessionId, token: row.actorToken })) {
       return;
     }
     try {
-      const watch = this.options.data.watch(id);
+      const watch = opened ?? this.options.data.watch(id);
       if (watch.identity !== undefined) {
         this.connection.connect(watch.identity);
       }

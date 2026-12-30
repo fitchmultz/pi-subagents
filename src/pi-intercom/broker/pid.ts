@@ -75,6 +75,15 @@ type BrokerOwner =
     }
   | { readonly kind: "uncertain"; readonly reason: string };
 
+function readPidFile(path: string): { raw: string; published: number } {
+  const fd = openSync(path, "r");
+  try {
+    return { raw: readFileSync(fd, "utf8"), published: fstatSync(fd).mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function brokerOwnerRecord(pidPath: string):
   | Exclude<BrokerOwner, { kind: "live" }>
   | {
@@ -86,13 +95,7 @@ function brokerOwnerRecord(pidPath: string):
   let raw: string;
   let published: number;
   try {
-    const fd = openSync(pidPath, "r");
-    try {
-      raw = readFileSync(fd, "utf-8");
-      published = fstatSync(fd).mtimeMs;
-    } finally {
-      closeSync(fd);
-    }
+    ({ raw, published } = readPidFile(pidPath));
   } catch (error) {
     return hasErrorCode(error, "ENOENT")
       ? { kind: "absent" }
@@ -201,7 +204,7 @@ function candidatePid(entry: Dirent): number {
 /** Only the startup claim holder may reap a previous candidate's private files. */
 export function reapCandidates(directory: string): void {
   const files = readdirSync(directory, { withFileTypes: true });
-  const stale = new Set<number>();
+  const stale = new Map<number, boolean>();
   const paths = new Map<string, number>();
   for (const entry of files) {
     const file = join(directory, entry.name);
@@ -209,16 +212,25 @@ export function reapCandidates(directory: string): void {
     if (!Number.isSafeInteger(pid) || pid === process.pid) {
       continue;
     }
-    paths.set(file, pid);
-    if (
-      entry.isFile() &&
-      isBrokerPidReused(pid, readFileSync(file, "utf8"), lstatSync(file).mtimeMs)
-    ) {
-      stale.add(pid);
+    if (entry.isFile()) {
+      try {
+        const { raw, published } = readPidFile(file);
+        if (isBrokerPidReused(pid, raw, published)) {
+          stale.set(pid, true);
+        }
+      } catch (error) {
+        if (hasErrorCode(error, "ENOENT")) {
+          continue;
+        }
+        throw error;
+      }
     }
+    paths.set(file, pid);
   }
   for (const [file, pid] of paths) {
-    if (stale.has(pid) || exitedPid(pid)) {
+    const exited = stale.get(pid) ?? exitedPid(pid);
+    stale.set(pid, exited);
+    if (exited) {
       rmSync(file, { force: true });
     }
   }
@@ -291,6 +303,7 @@ export class BrokerPublication {
   private readonly identity: BigIntStats;
   private readonly temp: string;
   private readonly pidFd: number;
+  private readonly pidIdentity: BigIntStats;
   private readonly refresh?: NodeJS.Timeout;
 
   constructor(pidPath: string, socketPath: string, boundPath: string) {
@@ -299,32 +312,45 @@ export class BrokerPublication {
     this.boundPath = boundPath;
     this.identity = lstatSync(boundPath, { bigint: true });
     this.temp = candidatePaths(pidPath, process.pid).pidTempPath;
-    this.pidFd = this.stagePid();
-    if (process.platform === "darwin") {
-      // tmp_cleaner requires old atime, mtime AND ctime. Refresh access on our own
-      // descriptor (the path can change owners), preserving mtime for PID reuse checks.
-      const published = fstatSync(this.pidFd).mtimeMs / 1000;
-      this.refresh = setInterval(
-        () => {
-          try {
-            futimesSync(this.pidFd, new Date(), published);
-          } catch (error) {
-            console.error(`Could not refresh broker PID file: ${errorMessage(error)}`);
-          }
-        },
-        12 * 60 * 60 * 1000,
-      ).unref();
+    const { fd, identity, published } = this.stagePid();
+    this.pidFd = fd;
+    this.pidIdentity = identity;
+    try {
+      if (process.platform === "darwin") {
+        // tmp_cleaner requires old atime, mtime AND ctime. Refresh access on our own
+        // descriptor (the path can change owners), preserving mtime for PID reuse checks.
+        this.refresh = setInterval(
+          () => {
+            try {
+              futimesSync(fd, new Date(), published / 1000);
+            } catch (error) {
+              console.error(`Could not refresh broker PID file: ${errorMessage(error)}`);
+            }
+          },
+          12 * 60 * 60 * 1000,
+        ).unref();
+      }
+    } catch (error) {
+      this.remove();
+      throw error;
     }
   }
 
-  private stagePid(): number {
+  private stagePid() {
     const fd = openSync(this.temp, "wx", 0o600);
     try {
       writeFileSync(fd, brokerPidRecord());
-      return fd;
+      return {
+        fd,
+        identity: fstatSync(fd, { bigint: true }),
+        published: fstatSync(fd).mtimeMs,
+      };
     } catch (error) {
-      closeSync(fd);
-      unlinkSync(this.temp);
+      try {
+        unlinkSync(this.temp);
+      } finally {
+        closeSync(fd);
+      }
       throw error;
     }
   }
@@ -334,10 +360,7 @@ export class BrokerPublication {
   }
 
   isPublished(): boolean {
-    return (
-      this.isSocketPublished() &&
-      ownsEndpoint(this.pidPath, fstatSync(this.pidFd, { bigint: true }))
-    );
+    return this.isSocketPublished() && ownsEndpoint(this.pidPath, this.pidIdentity);
   }
 
   /** Also finishes an interrupted incumbent commit while this process still owns the claim. */
@@ -347,53 +370,54 @@ export class BrokerPublication {
         ? candidatePaths(this.pidPath, previousPid)
         : undefined;
     publishEndpoint(this.boundPath, this.socketPath, this.identity, staged?.socketPath);
-    publishEndpoint(
-      this.temp,
-      this.pidPath,
-      fstatSync(this.pidFd, { bigint: true }),
-      staged?.pidTempPath,
-    );
+    publishEndpoint(this.temp, this.pidPath, this.pidIdentity, staged?.pidTempPath);
   }
 
   /** Keep the incumbent listener reachable for rollback until the candidate acknowledges. */
   switchListener(pid: number, version: string): void {
+    const { socketPath } = this.upgradeCandidate(pid, version);
+    if (!lstatSync(socketPath).isSocket()) {
+      throw new Error("Broker upgrade candidate changed");
+    }
+    switchEndpoint(socketPath, this.socketPath, this.boundPath);
+  }
+
+  rollback(): void {
+    // Restore the PID file before the socket (LIFO inverse of switchListener -> commit)
+    // so a concurrent starter never observes a dead candidate PID alongside the restored live socket.
+    restoreEndpoint(this.temp, this.pidPath, this.pidIdentity);
+    restoreEndpoint(this.boundPath, this.socketPath, this.identity);
+  }
+
+  commit(pid: number, version: string): void {
+    const { pidTempPath } = this.upgradeCandidate(pid, version);
+    switchEndpoint(pidTempPath, this.pidPath, this.temp);
+  }
+
+  private upgradeCandidate(pid: number, version: string) {
     const candidate = candidatePaths(this.pidPath, pid);
     const owner = readBrokerOwner(candidate.pidTempPath);
     if (
       owner.kind !== "live" ||
       !owner.hasNativeIdentity ||
       owner.pid !== pid ||
-      owner.version !== version ||
-      !lstatSync(candidate.socketPath).isSocket()
+      owner.version !== version
     ) {
       throw new Error("Broker upgrade candidate changed");
     }
-    switchEndpoint(candidate.socketPath, this.socketPath, this.boundPath);
-  }
-
-  rollback(): void {
-    // Restore the PID file before the socket (LIFO inverse of switchListener -> commit)
-    // so a concurrent starter never observes a dead candidate PID alongside the restored live socket.
-    restoreEndpoint(this.temp, this.pidPath, fstatSync(this.pidFd, { bigint: true }));
-    restoreEndpoint(this.boundPath, this.socketPath, this.identity);
-  }
-
-  commit(pid: number): void {
-    const { pidTempPath } = candidatePaths(this.pidPath, pid);
-    if (readBrokerOwner(pidTempPath).kind !== "live") {
-      throw new Error("Broker upgrade candidate exited");
-    }
-    switchEndpoint(pidTempPath, this.pidPath, this.temp);
+    return candidate;
   }
 
   remove(): void {
-    clearInterval(this.refresh);
-    const pid = fstatSync(this.pidFd, { bigint: true });
-    removeEndpoint(this.socketPath, this.identity);
-    removeEndpoint(this.boundPath, this.identity);
-    removeEndpoint(this.pidPath, pid);
-    removeEndpoint(this.temp, pid);
-    closeSync(this.pidFd);
+    try {
+      clearInterval(this.refresh);
+      removeEndpoint(this.socketPath, this.identity);
+      removeEndpoint(this.boundPath, this.identity);
+      removeEndpoint(this.pidPath, this.pidIdentity);
+      removeEndpoint(this.temp, this.pidIdentity);
+    } finally {
+      closeSync(this.pidFd);
+    }
   }
 }
 

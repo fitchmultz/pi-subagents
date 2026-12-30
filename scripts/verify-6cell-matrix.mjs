@@ -180,11 +180,20 @@ function describeChildResult(childResult) {
  * @returns {{ report: Record<string, unknown>, writtenByCell: boolean }}
  */
 function readCellReport(cell, label, reportFile, durationMs, childResult) {
+  const diagnostics = [
+    `Cell ${cell} ${describeChildResult(childResult)}`,
+    childResult.stdout,
+    childResult.stderr,
+  ];
   if (existsSync(reportFile)) {
-    /** @type {unknown} */
-    const parsed = JSON.parse(readFileSync(reportFile, "utf8"));
-    if (isRecord(parsed) && typeof parsed.passed === "boolean") {
-      return { report: parsed, writtenByCell: true };
+    try {
+      /** @type {unknown} */
+      const parsed = JSON.parse(readFileSync(reportFile, "utf8"));
+      if (isRecord(parsed) && typeof parsed.passed === "boolean") {
+        return { report: parsed, writtenByCell: true };
+      }
+    } catch (error) {
+      diagnostics.push(`Could not read cell report ${reportFile}: ${errorMessage(error)}`);
     }
   }
   return {
@@ -195,8 +204,10 @@ function readCellReport(cell, label, reportFile, durationMs, childResult) {
       durationMs,
       graph: {},
       checks: [],
-      error:
-        `Cell ${cell} ${describeChildResult(childResult)}\n${childResult.stdout}\n${childResult.stderr}`.trim(),
+      error: diagnostics
+        .filter((line) => line !== "")
+        .join("\n")
+        .trim(),
     },
     writtenByCell: false,
   };

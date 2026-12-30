@@ -24,6 +24,7 @@ import type {
 export const NAME = "fitchmultz.subagents";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const utf8 = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 function baseName(name: string): string {
   const split = name.lastIndexOf("__");
@@ -72,7 +73,7 @@ export function modelRef(
   return {
     model: { provider, modelId: id },
     suffix,
-    target: exact ?? catalog?.getModel(provider, id),
+    target: suffix === undefined ? exact : catalog?.getModel(provider, id),
   };
 }
 
@@ -422,7 +423,7 @@ export function pageBytes(
     offset: start,
     endOffset: end,
     length: bytes.length,
-    text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(start, end)),
+    text: utf8Decoder.decode(bytes.subarray(start, end)),
   };
 }
 export async function answerText(

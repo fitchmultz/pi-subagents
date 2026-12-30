@@ -74,7 +74,6 @@ export const messages = subagentsPlugin.messages({
     cancelledDelegation: (name: string) =>
       name === "" ? "Cancelled delegation" : `Cancelled delegation to ${name}`,
     failed: "Ended without an answer",
-    answered: "Answered",
     open: (name: string) => `Open ${name}’s transcript`,
     delegation: (forked: boolean, readOnly: boolean, model: string) =>
       [forked ? "Forked" : "Delegated", readOnly ? "Read-only" : "", model]
@@ -161,7 +160,6 @@ export const messages = subagentsPlugin.messages({
     cancelledDelegation: (name) =>
       name === "" ? "Delegation abgebrochen" : `Delegation an ${name} abgebrochen`,
     failed: "Ohne Antwort beendet",
-    answered: "Beantwortet",
     open: (name) => `Unterhaltung von ${name} öffnen`,
     delegation: (forked, readOnly, model) =>
       [forked ? "Abgezweigt" : "Delegiert", readOnly ? "Schreibgeschützt" : "", model]

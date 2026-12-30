@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse, printParseErrorCode, type ParseError } from "jsonc-parser";
-import { isRecord } from "../src/shared/unknown.ts";
+import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
+import { run } from "./process.ts";
 
 export function readJson(root: string, file: string): Record<string, unknown> {
   const errors: ParseError[] = [];
@@ -57,6 +58,34 @@ export function checkCompiler(config: Record<string, unknown>): void {
     "useUnknownInCatchVariables",
   ]) {
     assert.notEqual(options[flag], false, `Compiler cannot disable ${flag}`);
+  }
+}
+
+export function compilerConfig(root: string, project = "tsconfig.json"): Record<string, unknown> {
+  const value: unknown = JSON.parse(
+    run(process.execPath, ["scripts/typescript.mjs", "--showConfig", "--project", project], root),
+  );
+  assert.ok(isRecord(value), `TypeScript must resolve ${project}`);
+  return value;
+}
+
+export function checkEmitConfigs(root: string): void {
+  const declarationEntries = ["src/durable/index.ts", "src/intercom-client.ts"];
+  for (const [project, required] of [
+    ["tsconfig.build.json", ["src/index.ts", ...declarationEntries]],
+    ["tsconfig.client.json", declarationEntries],
+  ] as const) {
+    const { files } = compilerConfig(root, project);
+    assert.ok(isUnknownArray(files), `${project} must report file membership`);
+    const entries = new Set(
+      files.map((file) => {
+        assert.ok(typeof file === "string");
+        return resolve(root, file);
+      }),
+    );
+    for (const entry of required) {
+      assert.ok(entries.has(resolve(root, entry)), `${project}: missing entrypoint ${entry}`);
+    }
   }
 }
 

@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, dirname } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { writeBridgeFile } from "./bridge-files.ts";
@@ -180,41 +180,68 @@ function executable(path: string): boolean {
   }
 }
 
-function staleNodePath(agent: Agent): boolean {
+function joinWithoutCollapse(cwd: string, target: string): string {
+  if (isAbsolute(target)) {
+    return target;
+  }
+  return cwd.endsWith(sep) ? `${cwd}${target}` : `${cwd}${sep}${target}`;
+}
+
+function effectiveCwd(agent: Agent): string {
+  const { cwd } = agent;
+  if (cwd === undefined || cwd.length === 0) {
+    return "/";
+  }
+  return isAbsolute(cwd) ? cwd : joinWithoutCollapse("/", cwd);
+}
+
+function resolveOptionPath(cwd: string, target: string): string {
+  return isAbsolute(target) ? target : resolve(cwd, target);
+}
+
+function resolvedNodePath(agent: Agent): string | undefined {
   const [node] = agent.args;
-  return (
-    node !== undefined && node !== agent.release.script && node.includes("/") && !executable(node)
-  );
+  if (node === undefined || node === agent.release.script || !node.includes("/")) {
+    return undefined;
+  }
+  return joinWithoutCollapse(effectiveCwd(agent), node);
+}
+
+function staleNodePath(agent: Agent): boolean {
+  const node = resolvedNodePath(agent);
+  return node !== undefined && !executable(node);
 }
 
 function nodeForAgent(agent: Agent): string {
-  const [node] = agent.args;
-  return node !== undefined && node !== agent.release.script && executable(node)
-    ? node
-    : process.execPath;
+  const node = resolvedNodePath(agent);
+  return node !== undefined && executable(node) ? node : process.execPath;
 }
 
 function replacementArgs(agent: Agent, script: string): string[] {
   const index = agent.args.indexOf(agent.release.script);
-  const staleNode = staleNodePath(agent);
-  const { cwd } = agent;
+  const cwd = effectiveCwd(agent);
+  const resolvedNode = resolvedNodePath(agent);
+  const staleNode = resolvedNode !== undefined && !executable(resolvedNode);
   return agent.args.map((arg, i) => {
-    if (i === 0 && staleNode) {
-      return process.execPath;
-    }
     if (i === index) {
       return script;
     }
-    if (i < index || cwd === undefined) {
+    if (i === 0) {
+      if (staleNode) {
+        return process.execPath;
+      }
+      return resolvedNode ?? arg;
+    }
+    if (i < index) {
       return arg;
     }
     // The bridge resolves these paths against its launch directory, not its script.
     const previous = agent.args[i - 1];
     if (previous === "--config" || previous === "--audit") {
-      return resolve(cwd, arg);
+      return resolveOptionPath(cwd, arg);
     }
     const prefix = /^--(?:config|audit)=/.exec(arg)?.[0];
-    return prefix === undefined ? arg : prefix + resolve(cwd, arg.slice(prefix.length));
+    return prefix === undefined ? arg : prefix + resolveOptionPath(cwd, arg.slice(prefix.length));
   });
 }
 

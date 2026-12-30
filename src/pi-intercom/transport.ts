@@ -102,8 +102,4 @@ export class PresenceDeduper {
     }
     return changed ? changes : null;
   }
-
-  recordIfChanged(patch: PresencePatch): boolean {
-    return this.delta(patch) !== null;
-  }
 }

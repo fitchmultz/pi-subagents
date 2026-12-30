@@ -88,7 +88,6 @@ export class ObserverTranscript extends Container {
   private syncedRecords = 0;
   private syncedLive = "";
   private selected?: string | undefined;
-  height = 0;
   private mounted: Card[] = [];
   waiting = false;
   private revision = "";
@@ -260,6 +259,7 @@ export class ObserverTranscript extends Container {
   }
   pause(): void {
     this.paused = true;
+    this.client = undefined;
     if (this.hydration.kind === "reading") {
       this.hydration.job.controller.abort();
     }
@@ -607,7 +607,6 @@ export class ObserverTranscript extends Container {
       }
       start += height;
     }
-    this.height = start;
     return super.render(width);
   }
 }

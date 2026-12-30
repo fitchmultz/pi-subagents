@@ -109,20 +109,21 @@ async function expandHomePath(
   const env = await open.env(parent, context);
   const home = await env?.absolutePath("~", context);
   const homeFolder = home?.ok === true ? resolvedPath(home.value, ".") : undefined;
-  const homePath = cwd.startsWith("~\\") ? `~/${cwd.slice(2).replaceAll("\\", "/")}` : cwd;
-  const expanded = cwd === "~" ? home : await env?.absolutePath(homePath, context);
   // A suffix with ".." can make expanded and literal paths agree. Check the bare "~".
-  if (
-    homeFolder === undefined ||
-    homeFolder === resolvedPath(parent.folder, "~") ||
-    expanded?.ok !== true
-  ) {
-    context.abortSignal?.throwIfAborted();
-    throw new Error(
-      "This working machine did not resolve its home folder. Use an absolute path for cwd.",
-    );
+  if (homeFolder !== undefined && homeFolder !== resolvedPath(parent.folder, "~")) {
+    if (cwd === "~") {
+      return homeFolder;
+    }
+    const homePath = cwd.startsWith("~\\") ? `~/${cwd.slice(2).replaceAll("\\", "/")}` : cwd;
+    const expanded = await env?.absolutePath(homePath, context);
+    if (expanded?.ok === true) {
+      return resolvedPath(expanded.value, ".");
+    }
   }
-  return resolvedPath(expanded.value, ".");
+  context.abortSignal?.throwIfAborted();
+  throw new Error(
+    "This working machine did not resolve its home folder. Use an absolute path for cwd.",
+  );
 }
 function assertContext(context: DurableContext): asserts context is Context {
   if (!("telemetry" in context && "value" in context)) {

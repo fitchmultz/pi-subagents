@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest } from "node:test";
-import { ownIdentity, signalProcess } from "../../src/agent/process.ts";
+import { alive, ownIdentity, signalProcess } from "../../src/agent/process.ts";
 import {
   isChildProcessReplaced,
   observeChildProcessReplaced,
+  observeChildProcessStatus,
+  observeProcessExits,
   readChildProcessIdentity,
+  readChildProcessStatus,
+  readProcessClock,
 } from "../../src/shared/post-exit-stdio-guard.ts";
 
 nodeTest("Darwin never signals a PID whose repeated local birth masks a replacement", (t) => {
@@ -142,5 +147,225 @@ nodeTest(
       child.stdin.end();
       await exited;
     }
+  },
+);
+
+nodeTest(
+  "Darwin status returns undefined when ps fails or is empty and unblocks reaped-PID exit detection",
+  async (t) => {
+    t.mock.property(process, "platform", "darwin");
+    const pid = 54321;
+    let psOutput: string | undefined = "";
+    t.mock.method(childProcess, "execFileSync", () => {
+      if (psOutput === undefined) {
+        throw new Error("ps exited 1");
+      }
+      return psOutput;
+    });
+    t.mock.method(
+      childProcess,
+      "execFile",
+      (
+        _cmd: string,
+        _args: readonly string[],
+        _opts: unknown,
+        cb: (err: Error | null, stdout: string) => void,
+      ) => {
+        if (psOutput === undefined) {
+          cb(new Error("ps exited 1"), "");
+        } else {
+          cb(null, psOutput);
+        }
+      },
+    );
+    let probes = 0;
+    t.mock.method(process, "kill", (target: number, signal?: number | string) => {
+      assert.equal(target, pid);
+      assert.equal(signal, 0);
+      probes += 1;
+      if (probes === 1) {
+        return true;
+      }
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    assert.equal(readChildProcessStatus(pid), undefined);
+    assert.equal(await observeChildProcessStatus(pid), undefined);
+    psOutput = undefined;
+    assert.equal(readChildProcessStatus(pid), undefined);
+    assert.equal(await observeChildProcessStatus(pid), undefined);
+    assert.equal(
+      alive({
+        pid,
+        token: "darwin-reaped-between-probes",
+        identity: `Fri Dec 4 12:10:00 2026 ${pid}`,
+        published: undefined,
+      }),
+      false,
+    );
+    assert.equal(probes, 2);
+  },
+);
+
+nodeTest("observeProcessExits ignores trailing blank lines and non-positive PIDs", async (t) => {
+  t.mock.property(process, "platform", "darwin");
+  t.mock.method(
+    childProcess,
+    "execFile",
+    (
+      _cmd: string,
+      _args: readonly string[],
+      _opts: unknown,
+      cb: (err: Error | null, stdout: string) => void,
+    ) => {
+      cb(null, "  123 Z Fri Dec 4 12:10:00 2026 123\n  \nnot-a-pid Z x\n");
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const exits = await observeProcessExits([
+    { pid: 0, identity: "Fri Dec 4 12:10:00 2026 0", published: 0 },
+    { pid: 123, identity: "Fri Dec 4 12:10:00 2026 123", published: 0 },
+  ]);
+  assert.deepEqual(exits, [false, true]);
+});
+
+nodeTest(
+  "Linux allow-local-birth-match reads procfs once and Android clock memoizes only valid invariants",
+  async (t) => {
+    const bootUuid = "11111111-2222-3333-4444-555555555555";
+    const timeNs = "time:[42]";
+    let bootCalls = 0;
+    let timeNsCalls = 0;
+    let bootResponse: string | Error = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    let timeNsResponse: string | Error = "bad-ns";
+    let procOpenCalls = 0;
+    let procPidExists = false;
+
+    const realReadFileSync = fs.readFileSync;
+    const realReadlinkSync = fs.readlinkSync;
+    const realOpenSync = fs.openSync;
+    const realCloseSync = fs.closeSync;
+
+    t.mock.method(
+      fs,
+      "readFileSync",
+      (
+        file: fs.PathOrFileDescriptor,
+        options?: BufferEncoding | fs.ObjectEncodingOptions | null,
+      ) => {
+        const target = String(file);
+        if (target === "/proc/sys/kernel/random/boot_id") {
+          bootCalls += 1;
+          if (bootResponse instanceof Error) {
+            throw bootResponse;
+          }
+          return `${bootResponse}\n`;
+        }
+        if (target === "/proc/self/status") {
+          return `NStgid:\t${process.pid}\n`;
+        }
+        if (target === "/proc/self/fd/77777/status") {
+          return "Tgid:\t555\nPid:\t555\n";
+        }
+        if (target === "/proc/self/fd/77777/stat") {
+          return `555 (node) S 1 555 555 ${Array<string>(15).fill("0").join(" ")} 999\n`;
+        }
+        if (typeof options === "string") {
+          return realReadFileSync(file, options);
+        }
+        if (options === undefined || options === null) {
+          return realReadFileSync(file);
+        }
+        return realReadFileSync(file, options);
+      },
+    );
+    t.mock.method(fs, "readlinkSync", (file: fs.PathLike, options?: fs.EncodingOption) => {
+      const target = String(file);
+      if (target === "/proc/self/ns/time") {
+        timeNsCalls += 1;
+        if (timeNsResponse instanceof Error) {
+          throw timeNsResponse;
+        }
+        return timeNsResponse;
+      }
+      if (target === "/proc/self/fd/77777/ns/pid") {
+        return "pid:[7]";
+      }
+      return realReadlinkSync(file, options);
+    });
+    t.mock.method(
+      fs,
+      "openSync",
+      (file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode | null) => {
+        if (String(file) === "/proc/555") {
+          procOpenCalls += 1;
+          if (!procPidExists) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          return 77777;
+        }
+        return realOpenSync(file, flags, mode);
+      },
+    );
+    t.mock.method(fs, "closeSync", (fd: number) => {
+      if (fd === 77777) {
+        return;
+      }
+      realCloseSync(fd);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    const platform = t.mock.property(process, "platform", "android");
+    // Failures and malformed values must never be cached.
+    assert.equal(readProcessClock(), undefined);
+    bootResponse = "not-a-uuid";
+    assert.equal(readProcessClock(), undefined);
+    bootResponse = bootUuid;
+    assert.equal(readProcessClock(), undefined);
+    assert.equal(bootCalls, 3);
+    assert.equal(timeNsCalls, 3);
+
+    // Once valid, both boot_id and ns/time are memoized across calls.
+    timeNsResponse = timeNs;
+    const firstClock = readProcessClock();
+    const secondClock = readProcessClock();
+    assert.ok(firstClock !== undefined && secondClock !== undefined);
+    assert.equal(firstClock.boot, bootUuid);
+    assert.equal(firstClock.namespace, timeNs);
+    assert.equal(secondClock.boot, bootUuid);
+    assert.equal(secondClock.namespace, timeNs);
+    assert.equal(bootCalls, 3);
+    assert.equal(timeNsCalls, 4);
+
+    // On Linux allow-local-birth-match, readLinuxProcess runs once whether missing or replaced.
+    platform.mock.restore();
+    t.mock.property(process, "platform", "linux");
+    const oldIdentity = `linux-v1 ${bootUuid} pid:[7] ${timeNs} 100`;
+    assert.equal(
+      await observeChildProcessReplaced(555, oldIdentity, { mode: "allow-local-birth-match" }),
+      false,
+    );
+    assert.equal(procOpenCalls, 1);
+
+    procPidExists = true;
+    assert.equal(
+      await observeChildProcessReplaced(555, oldIdentity, { mode: "allow-local-birth-match" }),
+      true,
+    );
+    assert.equal(procOpenCalls, 2);
   },
 );

@@ -48,11 +48,14 @@ async function steer(
     close: ["close"],
     signal,
   })[Symbol.asyncIterator]();
-  const request = (id: number, method: string, params: unknown) => {
-    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-    return nextResponse(messages, id);
-  };
   try {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return { ok: false, reason: "Codex control socket closed" };
+    }
+    const request = (id: number, method: string, params: unknown) => {
+      socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      return nextResponse(messages, id);
+    };
     await request(1, "initialize", CODEX_INITIALIZE);
     socket.send(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }));
     if (!isActiveThread(await request(2, "thread/read", { threadId }))) {

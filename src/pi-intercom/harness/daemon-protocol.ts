@@ -128,13 +128,14 @@ export async function readLineFromSocket(
   }
 }
 
-function spawnDaemonDetached(): void {
+function spawnDaemonDetached(onSpawnError: (error: Error) => void): void {
   const entry = resolveRuntimeModulePath(import.meta.url, "./daemon");
   const child = spawn(process.execPath, [entry], {
     detached: true,
     stdio: "ignore",
     env: process.env,
   });
+  child.once("error", onSpawnError);
   child.unref();
 }
 
@@ -144,18 +145,33 @@ export async function ensureHarnessDaemonRunning(): Promise<string> {
   if (initial.connected && initial.line !== undefined) {
     return socketPath;
   }
-  spawnDaemonDetached();
-  const deadline = AbortSignal.timeout(SPAWN_WAIT_MS);
-  while (!deadline.aborted) {
-    try {
-      await delay(SPAWN_RETRY_MS, undefined, { signal: deadline });
-    } catch {
-      break;
+  const stop = new AbortController();
+  let spawnError: Error | undefined;
+  spawnDaemonDetached((error) => {
+    spawnError = error;
+    stop.abort(error);
+  });
+  const timeout = setTimeout(() => stop.abort(), SPAWN_WAIT_MS);
+  timeout.unref();
+  try {
+    while (!stop.signal.aborted) {
+      try {
+        await delay(SPAWN_RETRY_MS, undefined, { signal: stop.signal });
+      } catch {
+        break;
+      }
+      const probe = await readLineFromSocket(socketPath, '{"type":"ping"}', 300, stop.signal);
+      if (probe.connected && probe.line !== undefined) {
+        return socketPath;
+      }
     }
-    const probe = await readLineFromSocket(socketPath, '{"type":"ping"}', 300, deadline);
-    if (probe.connected && probe.line !== undefined) {
-      return socketPath;
-    }
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (spawnError !== undefined) {
+    throw new Error(`Failed to spawn pi-intercom harness hub daemon: ${spawnError.message}`, {
+      cause: spawnError,
+    });
   }
   throw new Error("Timed out waiting for pi-intercom harness hub daemon.");
 }

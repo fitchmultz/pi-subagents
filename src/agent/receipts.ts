@@ -9,6 +9,7 @@ import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.
 import { writeLiveSnapshotText } from "./storage.ts";
 
 const detailFields = new Set(["owner", "id", "completed"]);
+const topLevelFields = new Set(["type", "id", "customType", "version"]);
 const receiptProjection: Projection = (keys) => {
   if (keys.length === 0) {
     return true;
@@ -19,10 +20,14 @@ const receiptProjection: Projection = (keys) => {
     }
     return keys.length === 2 && detailFields.has(String(keys[1])) ? 4096 : false;
   }
-  return keys.length === 1 && ["type", "id", "customType", "version"].includes(String(keys[0]))
-    ? 4096
-    : false;
+  return keys.length === 1 && topLevelFields.has(String(keys[0])) ? 4096 : false;
 };
+
+class JournalChangedError extends Error {
+  constructor() {
+    super("Native receipt journal changed while reading.");
+  }
+}
 
 interface ReceiptIndex {
   stamp: string;
@@ -230,12 +235,12 @@ function readIndex(
   }
   const { header, start, retained } = prefix;
   const restored =
-    cached === undefined
+    retained === undefined
       ? readCachedReceipts(file, owner, stamp, start, Number(stat.size))
       : undefined;
   const indexed = restored ?? scanCompletions(fd, owner, start, retained);
   if (journalStamp(fs.fstatSync(fd, { bigint: true })) !== stamp) {
-    throw new Error("Native receipt journal changed while reading.");
+    throw new JournalChangedError();
   }
   const result = { header, stamp, stat, ...indexed };
   if (restored === undefined) {
@@ -270,7 +275,9 @@ function index(file: string, owner: string, observed: fs.BigIntStats): ReceiptIn
     }
     return result;
   } catch (error) {
-    indexes.delete(file);
+    if (!(error instanceof JournalChangedError)) {
+      indexes.delete(file);
+    }
     throw error;
   } finally {
     fs.closeSync(fd);
@@ -286,6 +293,45 @@ function owned(file: string | undefined, owner: string): ReceiptIndex | undefine
   return index(file, owner, stat);
 }
 
+interface RememberedReceipts {
+  readonly header: NonNullable<ReturnType<ExtensionContext["sessionManager"]["getHeader"]>>;
+  readonly owner: string;
+  entryCount: number;
+  scanned: number;
+  firstEntry: unknown;
+  tailEntry: unknown;
+  readonly completions: Map<string, string | undefined>;
+}
+const rememberedIndexes = new WeakMap<object, RememberedReceipts>();
+
+function hasEntryCount(manager: object): manager is { readonly getEntryCount: () => number } {
+  return "getEntryCount" in manager && typeof manager.getEntryCount === "function";
+}
+
+function prefixMatches(entries: readonly unknown[], cached: RememberedReceipts): boolean {
+  if (entries.length < cached.scanned) {
+    return false;
+  }
+  return (
+    cached.scanned === 0 ||
+    (entries[0] === cached.firstEntry && entries[cached.scanned - 1] === cached.tailEntry)
+  );
+}
+
+function scanEntries(
+  entries: readonly unknown[],
+  start: number,
+  owner: string,
+  completions: Map<string, string | undefined>,
+): void {
+  for (let i = start; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (isRecord(entry)) {
+      recordCompletionReceipt(completions, owner, entry);
+    }
+  }
+}
+
 function remembered(
   manager: ExtensionContext["sessionManager"],
   owner: string,
@@ -294,12 +340,41 @@ function remembered(
   if (header?.id !== owner) {
     return;
   }
-  const completions = new Map<string, string | undefined>();
-  for (const entry of getDeferredEntries(manager)) {
-    if (isRecord(entry)) {
-      recordCompletionReceipt(completions, owner, entry);
-    }
+  if (!hasEntryCount(manager)) {
+    const completions = new Map<string, string | undefined>();
+    scanEntries(getDeferredEntries(manager), 0, owner, completions);
+    return completions;
   }
+  const count = manager.getEntryCount();
+  const cached = rememberedIndexes.get(manager);
+  const sameHeader = cached !== undefined && cached.owner === owner && cached.header === header;
+  if (sameHeader && count === cached.entryCount) {
+    return cached.completions;
+  }
+  const entries = getDeferredEntries(manager);
+  if (sameHeader && count > cached.entryCount && prefixMatches(entries, cached)) {
+    scanEntries(entries, cached.scanned, owner, cached.completions);
+    if (cached.scanned === 0 && entries.length > 0) {
+      cached.firstEntry = entries[0];
+    }
+    if (entries.length > 0) {
+      cached.tailEntry = entries[entries.length - 1];
+    }
+    cached.entryCount = count;
+    cached.scanned = entries.length;
+    return cached.completions;
+  }
+  const completions = new Map<string, string | undefined>();
+  scanEntries(entries, 0, owner, completions);
+  rememberedIndexes.set(manager, {
+    header,
+    owner,
+    entryCount: count,
+    scanned: entries.length,
+    firstEntry: entries[0],
+    tailEntry: entries.at(-1),
+    completions,
+  });
   return completions;
 }
 

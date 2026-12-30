@@ -11,9 +11,6 @@ declare module "react" {
     callback: T,
     dependencies: readonly unknown[],
   ): T;
-  export function useId(): string;
-  export function useRef<T>(initial: T): { current: T };
-  export function useState<T>(initial: T): [T, (value: T) => void];
 }
 
 declare module "react/jsx-runtime" {
@@ -79,26 +76,6 @@ declare module "@earendil-works/elanor-react" {
   };
   export const Message: { Text: Part<{ showLessLabel: string; showMoreLabel: string }> };
   export const Heading: Part<{ level?: number; size?: number; dir?: string }>;
-  export const Button: Part<{
-    readonly type: "button" | "submit";
-    readonly hierarchy: "primary" | "secondary" | "tertiary";
-    readonly semantic?: "positive" | "negative";
-    readonly density: "compact";
-    readonly pending?: boolean;
-    readonly disabled?: boolean;
-    readonly onClick?: () => void;
-    readonly "aria-expanded"?: boolean;
-    readonly "aria-controls"?: string | undefined;
-    readonly ref?: (element: { focus: () => void } | null) => void;
-  }>;
-  export const TextArea: Part<{
-    readonly "aria-label": string;
-    readonly placeholder: string;
-    readonly value: string;
-    readonly onValueChange: (value: string) => void;
-    readonly rows: number;
-    readonly autoFocus?: boolean;
-  }>;
 }
 
 declare module "@earendil-works/elanor-markdown/core" {
@@ -118,18 +95,8 @@ declare module "@earendil-works/elanor-markdown/react" {
 }
 
 declare module "@earendil-works/pi-roam/v1/web" {
-  import type {
-    Context,
-    Messages,
-    Method,
-    RemoteContract,
-    StateFields,
-    StateValues,
-    ThingContract,
-    Translator,
-  } from "@earendil-works/pi-roam/v1";
+  import type { Messages, Translator } from "@earendil-works/pi-roam/v1";
   import type { SessionParts } from "@earendil-works/pi-roam/v1/web/transcript";
-  import type { Static } from "@earendil-works/pi-schema";
   import type { ComponentType, ReactElement, ReactNode } from "react";
   export const CheckRow: ComponentType<{
     readonly label: ReactNode;
@@ -142,46 +109,11 @@ declare module "@earendil-works/pi-roam/v1/web" {
   export function SmartToyIcon(): ReactElement;
   export function OpenInFullIcon(): ReactElement;
   export const ChevronRightIcon: ComponentType<{ readonly "aria-hidden"?: boolean }>;
-  export const ErrorLine: ComponentType<{ readonly text: string }>;
   export function useMessages<M>(messages: Messages<M>): { t: Translator<M> };
   export function useLinkHref(): (path: string) => string;
   export function useRegistry(
     registry: typeof SessionParts,
   ): readonly { slot: "side" | "header"; part: string }[] | undefined;
-  type RemoteCalls<C extends ThingContract> = {
-    readonly [K in keyof C["methods"]]: C["methods"][K] extends Method<infer I, infer O>
-      ? (input: Static<I>, context: Context) => Promise<Static<O>>
-      : never;
-  };
-  export function useHeld<F extends StateFields, C extends ThingContract>(
-    remote: RemoteContract<F, C>,
-    params: StateValues<F>,
-    read: readonly (keyof C["state"])[],
-  ):
-    | { readonly kind: "loading" | "unavailable" | "failed" }
-    | {
-        readonly kind: "ready";
-        readonly held: {
-          readonly data: StateValues<C["state"]>;
-          readonly can: {
-            readonly [K in keyof C["ticks"]]?: Pick<
-              RemoteCalls<C>,
-              C["ticks"][K]["gives"][number] & keyof C["methods"]
-            >;
-          };
-        };
-      };
-  export function useAction(held?: object): {
-    readonly pending: boolean;
-    readonly error: string | undefined;
-    readonly run: <T>(
-      call: (context: Context) => Promise<T>,
-    ) => Promise<
-      | { readonly kind: "done"; readonly value: T }
-      | { readonly kind: "failed"; readonly error: string }
-      | { readonly kind: "busy" }
-    >;
-  };
 }
 
 declare module "@earendil-works/pi-roam/v1/web/harness" {

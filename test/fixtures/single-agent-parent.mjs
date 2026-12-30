@@ -2084,9 +2084,15 @@ try {
       const base = path.dirname(runDir(currentRunId()));
       let faults = 0;
       fs.writeFileSync = (file, body, options) => {
+        let text;
+        if (typeof body === "string") {
+          text = body;
+        } else if (Buffer.isBuffer(body)) {
+          text = body.toString("utf8");
+        }
         if (
           typeof file === "string" &&
-          typeof body === "string" &&
+          text !== undefined &&
           file.startsWith(base + path.sep) &&
           file.endsWith(".jsonl") &&
           typeof options === "object" &&
@@ -2095,12 +2101,12 @@ try {
           faults === 0
         ) {
           faults++;
-          const header = parseValidated(SessionHeaderSchema, body.split("\n")[0] ?? "");
+          const header = parseValidated(SessionHeaderSchema, text.split("\n")[0] ?? "");
           assert.equal(header.type, "session");
           assert.equal(header.cwd, cwd);
           assert.notEqual(header.id, manager.getSessionId());
           // Fail the real prepared native session write after partial filesystem progress.
-          const retained = phase === "launch-preparation-fork-failure" ? body : body.slice(0, 17);
+          const retained = phase === "launch-preparation-fork-failure" ? text : text.slice(0, 17);
           writeFile(file, retained, options);
           writeFile(faultFile, JSON.stringify({ file, retained }));
           if (phase === "launch-preparation-crash") {

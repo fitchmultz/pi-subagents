@@ -60,20 +60,35 @@ export async function readRunUsage(
   return summarizeUsageState(await tx.doc(p.UsageDoc, conversationId));
 }
 
+async function predecessorHasUnsettled(tx: Tx, predecessor: Run): Promise<boolean> {
+  if (predecessor.submissionId !== undefined) {
+    const record = await tx.submission(predecessor.submissionId);
+    if (record !== undefined && (record.status === "queued" || record.status === "placed")) {
+      return true;
+    }
+  }
+  for (const entry of predecessor.secondary ?? []) {
+    const record = await tx.submission(entry.submissionId);
+    if (record?.status === "placed") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function freezePredecessorUsage(
   p: Pick<SubagentsDurablePrimitives, "UsageDoc">,
   tx: Tx,
   predecessor: Run | undefined,
   options: { readonly usageNow?: UsageTotals | undefined; readonly markOverlapped?: boolean } = {},
 ): Promise<boolean> {
-  if (predecessor === undefined || predecessor.submissionId === undefined) {
+  if (predecessor === undefined) {
     return false;
   }
-  const record = await tx.submission(predecessor.submissionId);
-  if (record === undefined) {
-    return false;
+  if (predecessor.usageOverlapped === true) {
+    return true;
   }
-  if (record.status === "queued" || record.status === "placed") {
+  if (await predecessorHasUnsettled(tx, predecessor)) {
     if (options.markOverlapped === true) {
       predecessor.usageOverlapped = true;
     }

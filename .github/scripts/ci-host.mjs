@@ -62,8 +62,8 @@ function assertOfficialProvenance(host, expected) {
 }
 
 const root = mkdtempSync("/tmp/ps-ci-");
-const env = isolatedEnvironment(root);
 try {
+  const env = isolatedEnvironment(root);
   const development = join(root, "development");
   stageSource(resolve(sourceArg), development);
   run("npm", ["ci", "--ignore-scripts"], { cwd: development, env });

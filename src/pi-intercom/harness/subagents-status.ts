@@ -6,11 +6,9 @@ import { actor, observeAlive } from "../../agent/process.ts";
 import { runWaiting } from "../../agent/run-state.ts";
 import { read, runDirectory } from "../../agent/storage.ts";
 import {
-  captureEndpointIdentity,
-  harnessSubagentsStatusPath,
   isOwnedEndpointCurrent,
   isPidDead,
-  readHarnessSubagentsStatus,
+  readHarnessSubagentsStatusWithIdentity,
   removeOwnedEndpoint,
   writeHarnessSubagentsStatus,
 } from "./paths.ts";
@@ -182,18 +180,16 @@ export class ExternalSubagentsStatusPublisher {
     if (!pruneStale || this.sessionId === undefined) {
       return;
     }
-    const existing = readHarnessSubagentsStatus(this.harness, this.sessionId);
+    const existing = readHarnessSubagentsStatusWithIdentity(this.harness, this.sessionId);
     if (existing === undefined) {
       return;
     }
     if (
-      existing.mcpPid === process.pid ||
-      isPidDead(existing.mcpPid) ||
-      existing.activeCount === 0
+      existing.status.mcpPid === process.pid ||
+      isPidDead(existing.status.mcpPid) ||
+      existing.status.activeCount === 0
     ) {
-      removeOwnedEndpoint(
-        captureEndpointIdentity(harnessSubagentsStatusPath(this.harness, this.sessionId)),
-      );
+      removeOwnedEndpoint(existing.endpoint);
     }
   }
 

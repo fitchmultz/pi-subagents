@@ -246,17 +246,29 @@ interface PrepareLaunchOptions {
   onDiagnostic?: ((message: string) => void) | undefined;
 }
 
+function pinnedForkBranch(
+  input: DelegateInput,
+  context: LaunchContext,
+): ReturnType<LaunchContext["sessionManager"]["getBranch"]> | undefined {
+  if (input.forkEntryId === undefined) {
+    return undefined;
+  }
+  const branch = context.sessionManager.getBranch(input.forkEntryId);
+  if (branch.at(-1)?.id !== input.forkEntryId) {
+    throw new Error(`Unknown forkEntryId "${input.forkEntryId}" in this session.`);
+  }
+  return branch;
+}
+
 async function launchBranch(
   { input, context }: PrepareLaunchOptions,
   sdkRoot: string,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   model: ReasoningModel,
+  pinnedBranch?: ReturnType<LaunchContext["sessionManager"]["getBranch"]>,
 ) {
   const inherited =
-    input.context === "fork" ? context.sessionManager.getBranch(input.forkEntryId) : [];
-  if (input.forkEntryId !== undefined && inherited.at(-1)?.id !== input.forkEntryId) {
-    throw new Error(`Unknown forkEntryId "${input.forkEntryId}" in this session.`);
-  }
+    pinnedBranch ?? (input.context === "fork" ? context.sessionManager.getBranch() : []);
   if (input.persistent === true) {
     assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
   } else if (inherited.length > 0) {
@@ -280,7 +292,9 @@ function validateDelegateInput(input: DelegateInput): void {
 
 export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
+  options.signal?.throwIfAborted();
   validateDelegateInput(input);
+  const pinnedBranch = pinnedForkBranch(input, context);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
@@ -288,7 +302,7 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
   const selection = await selectLaunchModel(options, sdk, target);
   await RunnerPreparation.join(options.signal, target);
-  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model);
+  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model, pinnedBranch);
   reportForkCacheDiagnostics({
     input,
     context,
@@ -309,8 +323,10 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const savedHeader = savedSessionHeader(input, header, context);
   fs.writeFileSync(
     sessionFile,
-    [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    { flag: "wx", mode: 0o600 },
+    Buffer.from(
+      [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    ),
+    { flag: "wx", mode: 0o600, flush: true },
   );
   const launch: Launch = {
     version: 1,
@@ -380,7 +396,11 @@ export async function prepareHeadlessLaunch(options: {
   if (sessionFile === undefined || !header) {
     throw new Error("Native session did not allocate a durable identity.");
   }
-  fs.writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
+  fs.writeFileSync(sessionFile, Buffer.from(`${JSON.stringify(header)}\n`), {
+    flag: "wx",
+    mode: 0o600,
+    flush: true,
+  });
   const launch: Launch = {
     version: 1,
     id,

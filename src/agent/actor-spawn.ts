@@ -89,14 +89,14 @@ function runtimeEnvironment(sdk: string): NodeJS.ProcessEnv {
       delete env[key];
     }
   }
-  env.PI_PACKAGE_DIR = tryAvailableSDKRoot(sdk) ?? sdk;
+  env.PI_PACKAGE_DIR = sdk;
   return env;
 }
 
 export function childEnvironment(
   launch: Pick<Launch, "sdk" | "agentDir" | "owner">,
 ): NodeJS.ProcessEnv {
-  return Object.assign(runtimeEnvironment(launch.sdk), {
+  return Object.assign(runtimeEnvironment(tryAvailableSDKRoot(launch.sdk) ?? launch.sdk), {
     PI_CODING_AGENT_DIR: launch.agentDir,
     PI_INTERCOM_ROOT_SESSION_ID: launch.owner,
     PI_INTERCOM_PARENT_SESSION_ID: launch.owner,

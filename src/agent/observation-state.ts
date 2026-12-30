@@ -184,7 +184,9 @@ export class LiveState {
   }
   tool(event: ToolEvent): void {
     this.toolEvents++;
-    this.version++;
+    if (event.type !== "tool_execution_update") {
+      this.version++;
+    }
     if (event.type === "tool_execution_start") {
       this.resolve();
       this.startTool(event.toolCallId, event.toolName, event.args);
@@ -192,8 +194,11 @@ export class LiveState {
     }
     const tool = this.tools.get(event.toolCallId);
     if (event.type === "tool_execution_update") {
-      tool?.progress(event.partialResult);
-      this.progressUpdates++;
+      if (tool?.kind === "running") {
+        tool.progress(event.partialResult);
+        this.version++;
+        this.progressUpdates++;
+      }
     } else if (tool) {
       tool.finish(event.isError, event.result);
       this.activityVersion++;
@@ -229,12 +234,13 @@ export class LiveState {
    */
   resolve(): boolean {
     const { appended, departed } = this.appended();
-    this.evicted += departed && this.phase === "observing" ? 1 : 0;
+    const evicted = departed && this.phase === "observing";
+    this.evicted += evicted ? 1 : 0;
     for (const entry of appended) {
       this.publish(entry, !departed && this.phase === "observing");
     }
     this.settlements.splice(0, Math.max(0, this.settlements.length - RETAINED.settlements));
-    const changed = appended.length > 0;
+    const changed = evicted || appended.length > 0;
     this.version += changed ? 1 : 0;
     this.activityVersion += changed ? 1 : 0;
     return changed;
@@ -260,10 +266,12 @@ export class LiveState {
     const call = message.role === "toolResult" ? message.toolCallId : "";
     const tool = call.length > 0 && call.length <= NAME_CHARS ? call : null;
     // A published result also retires the calls it made through ctx.executeTool().
-    const retired = (key: string): boolean =>
-      tool !== null && (key === tool || key.startsWith(`${tool}/`));
-    for (const live of [...this.tools.keys()].filter(retired)) {
-      this.tools.delete(live);
+    if (tool !== null) {
+      for (const live of this.tools.keys()) {
+        if (live === tool || live.startsWith(`${tool}/`)) {
+          this.tools.delete(live);
+        }
+      }
     }
     const key = this.message?.message === message ? this.message.key : null;
     this.message = key === null ? this.message : undefined;
@@ -274,6 +282,9 @@ export class LiveState {
   }
   dispose(): void {
     this.phase = "disposed";
+    this.message = undefined;
+    this.tools.clear();
+    this.settlements.length = 0;
   }
   readonly project = (value: unknown): string => {
     this.projections++;

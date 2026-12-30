@@ -5,9 +5,14 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import * as tui from "@earendil-works/pi-tui";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "../../src/agent/contracts.ts";
+import { LiveState } from "../../src/agent/observation-state.ts";
+import { Viewer } from "../../src/agent/observation-view.ts";
+import { ActorObservation } from "../../src/agent/observation.ts";
+import { ObservationChannel } from "../../src/agent/observe-client.ts";
 import { Card } from "../../src/agent/observe-card.ts";
 import {
   activityLabel,
@@ -57,6 +62,7 @@ import {
   preparePrivateSocketPath,
 } from "../../src/pi-intercom/broker/paths.ts";
 import { createTuiActions } from "../../src/shared/tui-action-factory.ts";
+import { isRecord } from "../../src/shared/unknown.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
@@ -422,6 +428,235 @@ function saveActor(base: string, id: string, createdAt: number): string {
   return dir;
 }
 
+function isolateObservationSockets(t: TestContext, base: string): void {
+  const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
+  process.env.PI_INTERCOM_RUNTIME_DIR = path.join(base, "ic");
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.PI_INTERCOM_RUNTIME_DIR;
+    } else {
+      process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+    }
+  });
+}
+
+nodeTest(
+  "opening usage tracking beside an inventory scan collects usage once",
+  { timeout: 5000 },
+  async (t) => {
+    const { base } = fixture(t);
+    const dir = saveSettledRun(base, "usage-run", 100, "usage");
+    fs.appendFileSync(
+      path.join(dir, "session.jsonl"),
+      `${JSON.stringify({
+        type: "message",
+        id: "usage-entry",
+        parentId: "m-usage-run",
+        message: {
+          role: "assistant",
+          provider: "hosted",
+          model: "alpha",
+          content: [],
+          usage: {
+            input: 1000,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 1000,
+            cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+          },
+          timestamp: now,
+        },
+      })}\n`,
+    );
+    const sessionManager = SessionManager.inMemory(base);
+    const getEntries = t.mock.method(sessionManager, "getEntries");
+    const published = Promise.withResolvers<undefined>();
+    const store = new ObserverStore({
+      owner: "parent",
+      base,
+      sessionManager,
+      onUpdate: () => {
+        if (store.usageSummary() !== "") {
+          published.resolve(undefined);
+        }
+      },
+    });
+    t.after(() => store.dispose());
+    store.setUsageTracking(true);
+    await store.scanNow();
+    await published.promise;
+    // A queued follow-up collects via setImmediate after the first publication.
+    await nextTurn();
+    await nextTurn();
+    assert.equal(getEntries.mock.callCount(), 1);
+  },
+);
+
+nodeTest(
+  "activity frames do not revise a detail transcript and rewritten blocks reuse the live budget",
+  { timeout: 5000 },
+  async (t) => {
+    const { base } = fixture(t);
+    isolateObservationSockets(t, base);
+    const identity = { token: "detail", rootId: "detail", sessionId: "session-detail" };
+    const endpoint = preparePrivateSocketPath(agentObservationSocketPath(identity.token));
+    const incoming = Promise.withResolvers<net.Socket>();
+    const server = net.createServer((socket) => {
+      socket.resume();
+      incoming.resolve(socket);
+    });
+    server.listen(endpoint);
+    t.after(() => server.close());
+    await once(server, "listening");
+    fs.chmodSync(endpoint, 0o600);
+    let changed = Promise.withResolvers<undefined>();
+    const channel = new ObservationChannel(() => changed.resolve(undefined));
+    channel.connect(identity);
+    t.after(() => channel.clear());
+    const socket = await incoming.promise;
+    t.after(() => socket.destroy());
+    const send = async (frame: unknown) => {
+      changed = Promise.withResolvers<undefined>();
+      writeMessage(socket, frame);
+      await changed.promise;
+    };
+    await send({
+      t: "snapshot",
+      v: 1,
+      generation: identity.token,
+      rootId: identity.rootId,
+      sessionId: identity.sessionId,
+      seq: 0,
+      leafId: null,
+      activity: { phase: "Working", tools: [] },
+    });
+    const client = channel.current;
+    assert.equal(client?.connected, true);
+    const baseline = client.revision;
+    await send({ t: "activity", activity: { phase: "Thinking", tools: [], provider: "local" } });
+    assert.equal(client.activity, "Thinking");
+    assert.equal(client.activityDetail?.provider, "local");
+    assert.equal(client.revision, baseline);
+
+    const delta = (count: number, blocks: unknown[], reset = false) =>
+      send({
+        t: "delta",
+        settled: [],
+        tools: [],
+        message: { key: 1, ended: false, count, blocks, reset },
+      });
+    const text = "x".repeat(200_000);
+    await delta(2, [[0, "text", 0, text]], true);
+    for (let i = 0; i < 4; i++) {
+      await delta(2, [[0, "thinking", 0, text]]);
+      await delta(2, [[1, "text", 0, text]]);
+      await delta(1, []);
+    }
+    assert.ok(client.connected);
+    assert.ok(client.message !== undefined);
+    assert.equal(client.message.blocks.length, 1);
+    const [block] = client.message.blocks;
+    assert.ok(block !== undefined);
+    assert.equal(block.type, "thinking");
+    assert.equal(block.text?.length, text.length);
+
+    const closed = once(socket, "close");
+    channel.pause();
+    await closed;
+    assert.equal(channel.current, undefined);
+    assert.equal(channel.connecting, false);
+  },
+);
+
+nodeTest(
+  "detail frames keep emoji intact and empty branch departures invalidate live state",
+  async (t) => {
+    const { base } = fixture(t);
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const manager = native.session.sessionManager;
+    manager.appendCustomEntry("only-metadata");
+    const state = new LiveState(
+      native.session,
+      () => undefined,
+      (error) => {
+        throw new Error("Native settlement failed", { cause: error });
+      },
+    );
+    state.observe(true);
+    const version = state.version;
+    manager.resetLeaf();
+    assert.equal(
+      state.resolve(),
+      true,
+      "leaving a branch with no message entries invalidates detail viewers",
+    );
+    assert.equal(state.version, version + 1);
+    assert.equal(state.evicted, 1);
+
+    const model = native.faux.getModel();
+    const expected = `${"x".repeat(261_921)}😀${"y".repeat(100)}`;
+    state.apply({
+      type: "message_start",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: expected }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: now,
+      },
+    });
+    const socket = new net.Socket();
+    t.after(() => socket.destroy());
+    const viewer = new Viewer(socket, "detail");
+    let actual = "";
+    for (let i = 0; i < 2; i++) {
+      const json = viewer.delta(state);
+      assert.ok(json !== undefined);
+      const frame: unknown = JSON.parse(json);
+      assert.ok(isRecord(frame) && isRecord(frame.message) && Array.isArray(frame.message.blocks));
+      const item: unknown = frame.message.blocks[0];
+      assert.ok(Array.isArray(item));
+      const fields: readonly unknown[] = item;
+      const [index, type, offset, text] = fields;
+      assert.deepEqual([index, type, offset], [0, "text", actual.length]);
+      assert.ok(typeof text === "string" && text.length > 0 && text.isWellFormed());
+      actual += text;
+    }
+    assert.equal(actual, expected);
+    assert.equal(viewer.wants(state), false);
+
+    const call = { toolCallId: "x", toolName: "read" };
+    state.tool({ ...call, type: "tool_execution_start", args: {} });
+    const update = {
+      ...call,
+      type: "tool_execution_update" as const,
+      args: {},
+      partialResult: "next",
+    };
+    state.tool(update);
+    state.tool({ ...call, type: "tool_execution_end", result: "done", isError: false });
+    const finished = state.version;
+    state.tool(update);
+    assert.equal(state.version, finished, "late tool progress does not wake a detail viewer");
+    assert.equal(state.progressUpdates, 1);
+    state.dispose();
+    assert.equal(state.message, undefined);
+    assert.equal(state.tools.size, 0);
+  },
+);
+
 nodeTest("observer coalesces strip updates and cancels a pending render on dispose", async (t) => {
   const { base } = fixture(t);
   const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
@@ -778,6 +1013,16 @@ nodeTest("DetailsDrawer fits labels and wide values into one column", () => {
   for (const line of lines) {
     assert.ok(tui.visibleWidth(line) <= 1, line);
   }
+});
+
+nodeTest("a wrapped checking footer reserves the narrow roster scrollbar", () => {
+  const { roster, baseState } = makeRoster([row("live")], "live");
+  const state = { ...baseState, breakpoint: "narrow" as const, zoomed: false, bodyHeight: 2 };
+  roster.update(state);
+  roster.updateLayout(roster.render(20).length, 2, () => undefined);
+  assert.equal(roster.getContentWidth(20), 20);
+  roster.update({ ...state, checking: true, totalCount: 50 });
+  assert.equal(roster.getContentWidth(20), 19);
 });
 
 nodeTest("DetailsDrawer uses singular and plural units for turns and compactions", () => {
@@ -1326,6 +1571,47 @@ function mountScreen(
     requests,
   };
 }
+
+nodeTest(
+  "the workbench releases its detail viewer on settlement and reopens it if the run returns",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    isolateObservationSockets(t, base);
+    const dir = saveActor(base, "watched", 100);
+    writeSessionJournal(dir, "watched", "PUBLISHED");
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const actor = await ActorObservation.open(native.session, {
+      token: "watched",
+      rootId: "watched",
+      sessionId: "session-watched",
+    });
+    t.after(() => actor.close());
+    await store.scanNow();
+
+    const mounted = mountScreen(t, store, { selected: "watched" });
+    await waitUntil(
+      () => actor.watched && mounted.renderText().includes("PUBLISHED"),
+      "live journal opens",
+    );
+    assert.deepEqual(mounted.watchCalls, ["watched"], "opening reuses the fetched actor identity");
+
+    const claim = path.join(dir, "actor.lock", "process.json");
+    fs.unlinkSync(claim);
+    await store.scanNow();
+    assert.equal(store.row("watched")?.live, false);
+    mounted.screen.update();
+    await waitUntil(() => !actor.watched, "the old actor is free to park");
+    assert.match(mounted.renderText(), /PUBLISHED/);
+
+    write(claim, { ...ownIdentity(), token: "watched" });
+    await store.scanNow();
+    mounted.screen.update();
+    await waitUntil(() => actor.watched, "a detail viewer reconnects after the run returns");
+    assert.deepEqual(mounted.watchCalls, ["watched", "watched"]);
+  },
+);
 
 nodeTest(
   "ObserverScreen caches Details drawer snapshots across scrolls and repaints, refreshing only on open, switch, and update",

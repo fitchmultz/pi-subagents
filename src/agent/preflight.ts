@@ -79,6 +79,11 @@ const selectionSchema = obj({
 type Selection = Static<typeof selectionSchema>;
 const replySchema = union([selectionSchema, obj({ error: str() })]);
 
+function ignoreChildError(): void {
+  // Keeps a live child process from emitting an unhandled "error" event between
+  // preflight settlement and RunnerPreparation.claim() or process exit.
+}
+
 /** Factories can read relative files, mutate globals or log to stdout. Only IPC carries the verdict. */
 export async function preflight(
   target: Pick<Launch, "cwd" | "agentDir" | "sdk" | "entry" | "owner" | "trusted">,
@@ -111,14 +116,27 @@ export async function preflight(
       : undefined;
   const reply = await new Promise<unknown>((resolve, reject) => {
     let message: unknown;
-    worker.once("error", reject);
-    worker.once("message", (value: unknown) => {
+    const cleanup = (keepErrorGuard: boolean) => {
+      worker.off("error", onError);
+      worker.off("message", onMessage);
+      worker.off("close", onClose);
+      if (keepErrorGuard && worker.listenerCount("error") === 0) {
+        worker.on("error", ignoreChildError);
+      }
+    };
+    const onError = (error: unknown) => {
+      cleanup(true);
+      reject(error);
+    };
+    const onMessage = (value: unknown) => {
       message = value;
       if (candidate) {
+        cleanup(true);
         resolve(value);
       }
-    });
-    worker.once("close", (code, exitSignal) => {
+    };
+    const onClose = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      cleanup(false);
       if (signal?.aborted === true) {
         reject(new DOMException("Child model preflight aborted.", "AbortError"));
       } else if (code === 0 && message !== undefined) {
@@ -130,8 +148,20 @@ export async function preflight(
           ),
         );
       }
-    });
-    worker.send({ cwd, agentDir, sdk, entry, trusted, choice } satisfies Request);
+    };
+    worker.off("error", ignoreChildError);
+    worker.once("error", onError);
+    worker.once("message", onMessage);
+    worker.once("close", onClose);
+    try {
+      worker.send({ cwd, agentDir, sdk, entry, trusted, choice } satisfies Request);
+    } catch (error) {
+      cleanup(true);
+      if (!candidate) {
+        trySignalChildTree(worker, "SIGKILL");
+      }
+      reject(error);
+    }
   });
   assertValid(replySchema, reply);
   if ("error" in reply) {
@@ -570,13 +600,18 @@ function redirectRunnerLog(log: string): void {
       }
     },
   });
+  output.on("error", () => undefined);
   globalThis.console = new Console(output);
   process.stdout.write = output.write.bind(output);
   process.stderr.write = output.write.bind(output);
   // Node also reports fatal unhandled rejections here. Registering an
   // unhandledRejection listener would prevent the default fatal exit.
   process.on("uncaughtExceptionMonitor", (error, origin) => {
-    fs.appendFileSync(fd, `${origin}: ${format(error)}\n`);
+    try {
+      fs.appendFileSync(fd, `${origin}: ${format(error)}\n`);
+    } catch {
+      // Never obscure the original fatal error or trigger exit code 7 on log failure.
+    }
   });
 }
 

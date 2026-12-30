@@ -211,15 +211,15 @@ export async function checkRoamAdapters(
     process.env.PI_ROAM_FITCH_BRIDGE_DIR ??
     resolve(repoRoot, "../pi-roam-fitch/plugins/fitch-subagents-bridge");
   const hasBridge = existsSync(bridge);
-  const dir = createShortTempDir("ps-ra-");
-  const socket = join(dir, "broker.sock");
-  const sent: string[] = [];
-  const broker = brokerServer(sent);
-  const context = host.backgroundContext;
-  const plugins = hasBridge ? [targetRoot, bridge] : [targetRoot];
   const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
-  process.env.PI_INTERCOM_RUNTIME_DIR = dir;
+  const dir = createShortTempDir("ps-ra-");
   try {
+    const socket = join(dir, "broker.sock");
+    const sent: string[] = [];
+    await using broker = brokerServer(sent);
+    const context = host.backgroundContext;
+    const plugins = hasBridge ? [targetRoot, bridge] : [targetRoot];
+    process.env.PI_INTERCOM_RUNTIME_DIR = dir;
     broker.listen(socket);
     await once(broker, "listening");
     const server = await host.testServer(
@@ -283,12 +283,14 @@ export async function checkRoamAdapters(
       await callAsyncMethod(server, "close", context);
     }
   } finally {
-    if (previous === undefined) {
-      delete process.env.PI_INTERCOM_RUNTIME_DIR;
-    } else {
-      process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+    try {
+      if (previous === undefined) {
+        delete process.env.PI_INTERCOM_RUNTIME_DIR;
+      } else {
+        process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+      }
+    } finally {
+      removeTempDir(dir);
     }
-    await broker[Symbol.asyncDispose]();
-    removeTempDir(dir);
   }
 }

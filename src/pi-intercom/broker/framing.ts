@@ -3,6 +3,17 @@ import type { Writable } from "node:stream";
 import type { SessionInfo } from "../types.ts";
 import { errorMessage } from "../../shared/unknown.ts";
 
+export function writableSocket(socket: Socket): boolean {
+  return !socket.destroyed && socket.writable && !socket.writableEnded;
+}
+
+export function reachable<T extends { readonly socket?: Socket | undefined }>(
+  target?: T,
+): target is T & { readonly socket: Socket } {
+  const socket = target?.socket;
+  return socket !== undefined && writableSocket(socket);
+}
+
 export const MAX_FRAME_SIZE_BYTES = 1024 * 1024;
 
 export function intercomMessageSizeBytes(msg: unknown): number {
@@ -67,8 +78,34 @@ export function writeMessage(socket: Socket, msg: unknown): void {
 }
 
 /** Write serialized JSON; false means Node accepted it but the caller should wait for drain. */
-export function writeFrame(socket: Writable, json: string, limit = MAX_FRAME_SIZE_BYTES): boolean {
-  const size = Buffer.byteLength(json, "utf-8");
+export function writeFrame(
+  socket: Writable,
+  frame: string | SerializedFrame,
+  limit?: number,
+): boolean {
+  return socket.write(encodeFrame(frame, limit));
+}
+
+interface SerializedFrame {
+  readonly json: string;
+  readonly size: number;
+}
+
+function measureFrame(json: string): SerializedFrame {
+  return { json, size: Buffer.byteLength(json, "utf-8") };
+}
+
+/** Keep the sized payload when the caller may need to choose an overflow response. */
+export function serializeFrame(message: unknown): SerializedFrame {
+  return measureFrame(JSON.stringify(message));
+}
+
+export function encodeFrame(
+  serialized: string | SerializedFrame,
+  limit = MAX_FRAME_SIZE_BYTES,
+): Buffer {
+  const json = typeof serialized === "string" ? serialized : serialized.json;
+  const size = typeof serialized === "string" ? Buffer.byteLength(json, "utf-8") : serialized.size;
   const error = frameSizeError(size, limit);
   if (error) {
     throw error;
@@ -76,7 +113,7 @@ export function writeFrame(socket: Writable, json: string, limit = MAX_FRAME_SIZ
   const frame = Buffer.allocUnsafe(4 + size);
   frame.writeUInt32BE(size, 0);
   frame.write(json, 4, size, "utf-8");
-  return socket.write(frame);
+  return frame;
 }
 
 /** Retain fragments until a header or payload is complete; copy each fragmented value once. */

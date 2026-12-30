@@ -412,8 +412,9 @@ export function registerProjectLeads(
     clearStartGuard();
     const startup = connection.prepareProject();
     const cwd = lifecycle.currentCwd(ctx);
+    const git = lifecycle.gitContext;
     let lookup: RepositoryLookup | undefined;
-    if (startup || connection.projectClient) {
+    if ((startup || connection.projectClient) && !(git?.cwd === cwd && git.gitRepo === undefined)) {
       lookup = { cwd, key: lookupRepositoryIdentity(cwd).catch(() => undefined) };
       pendingLookup = lookup;
     }

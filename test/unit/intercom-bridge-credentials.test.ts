@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -17,8 +17,9 @@ nodeTest("credential client names match and consolidate case-insensitively", asy
   const configPath = join(dir, "config.json");
   const run = async (...args: string[]) =>
     json((await exec(process.execPath, [tool, ...args])).stdout);
-  await run("init", dir, "grok-bot", "--cwd", root);
+  await run("init", dir, "grok-bot", "--cwd", root, "--port", "0");
   const config = record(readJson(configPath));
+  assert.equal(config.port, 0);
   const [client] = records(config.clients);
   assert.ok(client !== undefined, "expected the initialized client");
   const wake = { envFile: join(root, "wake.env") };
@@ -53,3 +54,57 @@ nodeTest("credential client names match and consolidate case-insensitively", asy
   assert.equal(single.fingerprint256, "2".repeat(64));
   assert.deepEqual(single.wake, { envFile: "/second" });
 });
+
+nodeTest("credential options require decimal ports and certificate lifetimes", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pib-credentials-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [flag, values] of [
+    ["--port", ["", "00", "1e3", "0x1234", " 9443", "65536"]],
+    ["--days", ["0", "07", "1e2", "0x10", " 7", "3651"]],
+  ] as const) {
+    for (const value of values) {
+      const dir = join(root, "keys");
+      await assert.rejects(
+        exec(process.execPath, [tool, "init", dir, `${flag}=${value}`]),
+        /Invalid arguments/,
+        `${flag}=${JSON.stringify(value)}`,
+      );
+      assert.equal(existsSync(dir), false, "invalid arguments must not generate credentials");
+    }
+  }
+});
+
+nodeTest(
+  "failed signing removes new credentials and leaves installed credentials intact",
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "pib-credentials-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dir = join(root, "keys");
+    await exec(process.execPath, [tool, "init", dir]);
+    const before = readdirSync(dir).sort();
+    const configPath = join(dir, "config.json");
+    const config = readJson(configPath);
+    const shim = join(root, "openssl");
+    writeFileSync(
+      shim,
+      `#!/bin/sh
+if [ "$1" = "x509" ]; then
+  for arg do output="$arg"; done
+  printf 'partial certificate\\n' > "$output"
+  echo 'fixture signing failed' >&2
+  exit 1
+fi
+exec openssl "$@"
+`,
+      { mode: 0o700 },
+    );
+    await assert.rejects(
+      exec(process.execPath, [tool, "issue", dir, "new-client"], {
+        env: { ...process.env, OPENSSL: shim },
+      }),
+      /fixture signing failed/,
+    );
+    assert.deepEqual(readdirSync(dir).sort(), before);
+    assert.deepEqual(readJson(configPath), config);
+  },
+);

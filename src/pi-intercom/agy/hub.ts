@@ -11,7 +11,7 @@ import {
   writeJsonLineAndEnd,
 } from "../harness/daemon-protocol.ts";
 import { closeControlServer, listenControlServer } from "../harness/paths.ts";
-import { isRecord, isUnknownArray } from "../validation.ts";
+import { errorMessage, isRecord, isUnknownArray } from "../validation.ts";
 import { inspectConversationLineage } from "./delivery.ts";
 import {
   agyWakeDir,
@@ -262,10 +262,31 @@ export class AgyBridgeHub {
     this.server = server;
     this.ownedSocket = owned;
     this.socketPath = socketPath;
+    server.on("error", (failure) => this.handleControlServerError(server, failure));
     for (const conversationId of this.peers.keys()) {
       this.publishIndex(conversationId);
     }
     return socketPath;
+  }
+
+  private handleControlServerError(server: net.Server, error: Error): void {
+    if (this.server !== server || this.closed) {
+      return;
+    }
+    const staleOwned = this.ownedSocket;
+    this.server = null;
+    this.ownedSocket = null;
+    this.socketPath = null;
+    process.stderr.write(`pi-intercom agy control server error: ${errorMessage(error)}\n`);
+    void closeControlServer(server, staleOwned, this.activeSockets)
+      .catch(() => {
+        // Ignore cleanup errors after control server failure.
+      })
+      .finally(() => {
+        if (!this.closed) {
+          this.watchForControlReclaim();
+        }
+      });
   }
 
   private handleControlConnection(socket: net.Socket): void {
@@ -278,24 +299,30 @@ export class AgyBridgeHub {
       this.activeSockets.delete(socket);
     });
     let buffer = "";
+    let bufferedBytes = 0;
     let handled = false;
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
       if (handled || this.closed) {
         return;
       }
-      buffer += chunk;
-      if (Buffer.byteLength(buffer) > MAX_CONTROL_LINE_BYTES) {
+      bufferedBytes += Buffer.byteLength(chunk);
+      if (bufferedBytes > MAX_CONTROL_LINE_BYTES) {
         handled = true;
+        buffer = "";
+        bufferedBytes = 0;
         socket.end("{}\n");
         return;
       }
+      buffer += chunk;
       const newline = buffer.indexOf("\n");
       if (newline === -1) {
         return;
       }
       handled = true;
       const line = buffer.slice(0, newline);
+      buffer = "";
+      bufferedBytes = 0;
       void this.dispatchControlLine(socket, line).catch(() => {
         writeJsonLineAndEnd(socket, {});
       });
@@ -533,23 +560,35 @@ export class AgyBridgeHub {
     if (this.closed) {
       return toolError("The Antigravity hub is shutting down.");
     }
-    if (
-      isValidConversationId(context.conversationId) &&
-      isValidConversationId(context.rootConversationId) &&
-      context.conversationId !== context.rootConversationId
-    ) {
-      this.rememberSubagent(context.conversationId);
-      return toolError(
+    const subagentRefusal = () =>
+      toolError(
         `${toolName} is available only to main agy sessions. Ask the main session to coordinate.`,
       );
+    const hasConvId = isValidConversationId(context.conversationId);
+    const hasRootId = isValidConversationId(context.rootConversationId);
+    if (hasRootId) {
+      if (!hasConvId) {
+        return subagentRefusal();
+      }
+      if (context.conversationId !== context.rootConversationId) {
+        this.rememberSubagent(context.conversationId);
+        return subagentRefusal();
+      }
+      this.subagentIds.delete(context.conversationId);
     }
     const conversationId = this.resolveToolConversation(context);
     if (conversationId === undefined) {
       return toolError(`Could not determine Antigravity conversation ID for ${toolName}.`);
     }
-    return this.ensureMainPeer(conversationId, {
-      transcriptPath: inferTranscriptPath(context.artifactsDir),
-    });
+    if (!hasRootId && this.subagentIds.has(conversationId)) {
+      return subagentRefusal();
+    }
+    const transcriptPath = inferTranscriptPath(context.artifactsDir);
+    const peer = this.ensureMainPeer(conversationId, { transcriptPath });
+    if (transcriptPath !== undefined) {
+      peer.updateMetadata({ transcriptPath });
+    }
+    return peer;
   }
 
   async executeTool(

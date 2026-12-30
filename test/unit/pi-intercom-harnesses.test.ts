@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs, {
   appendFileSync,
@@ -15,6 +15,7 @@ import fs, {
 import net from "node:net";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Launch } from "../../src/agent/contracts.ts";
 import type { Completion } from "../../src/agent/notifications.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
@@ -39,12 +40,19 @@ import { resolveCodexLaunch, sendViaCodexQueue } from "../../src/pi-intercom/cod
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
-import { createManagedClaudePeer } from "../../src/pi-intercom/harness/daemon-peers.ts";
+import {
+  createManagedClaudePeer,
+  createManagedCodexPeer,
+} from "../../src/pi-intercom/harness/daemon-peers.ts";
+import { InboundQueue } from "../../src/pi-intercom/harness/inbound-queue.ts";
+import { executeExternalIntercomTool } from "../../src/pi-intercom/harness/peer-tools.ts";
+import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import {
   formatExternalAgentNotice,
   sliceLastPage,
 } from "../../src/pi-intercom/harness/delivery.ts";
 import {
+  ensureHarnessDaemonRunning,
   isSocketLive,
   parseHubToolResult,
   readLineFromSocket,
@@ -57,6 +65,8 @@ import {
 } from "../../src/pi-intercom/harness/mcp-server.ts";
 import {
   harnessSubagentsStatusPath,
+  readHarnessSubagentsStatusWithIdentity,
+  removeOwnedEndpoint,
   writeHarnessSubagentsStatus,
 } from "../../src/pi-intercom/harness/paths.ts";
 import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
@@ -1749,5 +1759,537 @@ nodeTest(
     );
     assert.match(text(last.content[1]?.text), /"offset":4/);
     assert.match(text(last.content[1]?.text), /"limit":4/);
+  },
+);
+
+nodeTest(
+  "InboundQueue clearEpoch prevents cleared rollback resurrection and releases seenIds",
+  () => {
+    const queue = new InboundQueue();
+    const evicted: string[] = [];
+    assert.equal(queue.remember("msg-1"), true);
+    queue.enqueue("msg-1", "hello", { onEvict: () => evicted.push("msg-1") });
+    const batch = queue.take();
+    assert.ok(batch !== undefined);
+    queue.clear();
+    batch.rollback();
+    assert.equal(queue.length, 0);
+    assert.equal(queue.hasPending, false);
+    assert.deepEqual(evicted, ["msg-1"]);
+    assert.equal(
+      queue.remember("msg-1"),
+      true,
+      "evicted ID can be re-accepted after clear+rollback",
+    );
+  },
+);
+
+nodeTest(
+  "ExternalMcpServer keeps numeric and string JSON-RPC IDs distinct for cancellation",
+  async (t) => {
+    const writes: string[] = [];
+    t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    const started = new Map<string, AbortSignal>();
+    const releases = new Map<string, ReturnType<typeof Promise.withResolvers<undefined>>>();
+    const server = new ExternalMcpServer({
+      extractContext: () => ({}),
+      execute: async (call, _ctx, signal) => {
+        const key =
+          call.tool === "intercom" && typeof call.value.message === "string"
+            ? call.value.message
+            : "unknown";
+        started.set(key, signal);
+        const gate = Promise.withResolvers<undefined>();
+        releases.set(key, gate);
+        await gate.promise;
+        return { content: [{ type: "text", text: key }] };
+      },
+    });
+    const numCall = server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "intercom", arguments: { action: "claim", message: "num" } },
+      }),
+    );
+    const strCall = server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "1",
+        method: "tools/call",
+        params: { name: "intercom", arguments: { action: "claim", message: "str" } },
+      }),
+    );
+    await server.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: "1" },
+      }),
+    );
+    assert.equal(started.get("str")?.aborted, true);
+    assert.equal(started.get("num")?.aborted, false);
+    releases.get("num")?.resolve(undefined);
+    releases.get("str")?.resolve(undefined);
+    await Promise.all([numCall, strCall]);
+    assert.equal(writes.length, 1);
+    assert.match(writes[0] ?? "", /"id":1/);
+  },
+);
+
+nodeTest("readHarnessSubagentsStatusWithIdentity binds fd identity against TOCTOU unlink", (t) => {
+  const sessionId = "toctou-status-1234";
+  const statusPath = harnessSubagentsStatusPath("claude", sessionId);
+  t.after(() => rmSync(statusPath, { force: true }));
+  writeHarnessSubagentsStatus("claude", sessionId, {
+    version: 1,
+    harness: "claude",
+    conversationId: sessionId,
+    owner: externalPeerId("claude", sessionId),
+    mcpPid: 99999999,
+    updatedAt: 1000,
+    activeCount: 0,
+    active: [],
+  });
+  const readOld = readHarnessSubagentsStatusWithIdentity("claude", sessionId);
+  assert.ok(readOld !== undefined);
+  // Replace path with a new inode before attempting removal using the old fd identity.
+  writeHarnessSubagentsStatus("claude", sessionId, {
+    version: 1,
+    harness: "claude",
+    conversationId: sessionId,
+    owner: externalPeerId("claude", sessionId),
+    mcpPid: process.pid,
+    updatedAt: 2000,
+    activeCount: 0,
+    active: [],
+  });
+  removeOwnedEndpoint(readOld.endpoint);
+  assert.equal(existsSync(statusPath), true, "replacement inode must survive stale unlink");
+
+  // On POSIX, a FIFO at the status path must be rejected non-blockingly without hanging.
+  if (process.platform !== "win32") {
+    const fifoId = "fifo-status-1234";
+    const fifoPath = harnessSubagentsStatusPath("claude", fifoId);
+    rmSync(fifoPath, { force: true });
+    execFileSync("mkfifo", [fifoPath]);
+    t.after(() => rmSync(fifoPath, { force: true }));
+    assert.equal(readHarnessSubagentsStatusWithIdentity("claude", fifoId), undefined);
+  }
+});
+
+nodeTest(
+  "executeExternalIntercomTool validates remote last, missing to, and long claim before connecting",
+  async () => {
+    let connectCalls = 0;
+    const config = {
+      ...loadConfig(() => undefined),
+      device: "local-box",
+      otherDevices: ["remote-box"],
+    };
+    const peer = {
+      ensureConnected: () => {
+        connectCalls += 1;
+        return Promise.reject(new Error("should not connect"));
+      },
+      devices: new RemoteDevices(config, false),
+      wakeStatusNote: () => "fixture",
+      queuedInboundCount: () => 0,
+      setWorkingOn: () => undefined,
+      markActivity: () => undefined,
+      syncPresence: () => undefined,
+    };
+
+    const remoteLast = await executeExternalIntercomTool(
+      peer,
+      { action: "last", to: "alpha@remote-box" },
+      undefined,
+    );
+    assert.equal(remoteLast.isError, true);
+    assert.match(text(remoteLast.content[0]?.text), /local-only/);
+
+    const missingTo = await executeExternalIntercomTool(peer, { action: "last" }, undefined);
+    assert.equal(missingTo.isError, true);
+    assert.match(text(missingTo.content[0]?.text), /Missing 'to' parameter/);
+
+    const longClaim = await executeExternalIntercomTool(
+      peer,
+      { action: "claim", message: "x".repeat(300) },
+      undefined,
+    );
+    assert.equal(longClaim.isError, true);
+    assert.match(text(longClaim.content[0]?.text), /Shorten the claim/);
+
+    assert.equal(connectCalls, 0);
+  },
+);
+
+nodeTest(
+  "ensureHarnessDaemonRunning aborts early on daemon spawn failure without polling 5s",
+  async (t) => {
+    const prevRuntime = process.env.PI_INTERCOM_RUNTIME_DIR;
+    const isolatedDir = mkdtempSync(path.join(text(process.env.HOME), "spawn-fail-"));
+    process.env.PI_INTERCOM_RUNTIME_DIR = isolatedDir;
+    const origExecPath = process.execPath;
+    Object.defineProperty(process, "execPath", {
+      value: path.join(isolatedDir, "missing-node"),
+      configurable: true,
+    });
+    t.after(() => {
+      Object.defineProperty(process, "execPath", { value: origExecPath, configurable: true });
+      if (prevRuntime === undefined) {
+        delete process.env.PI_INTERCOM_RUNTIME_DIR;
+      } else {
+        process.env.PI_INTERCOM_RUNTIME_DIR = prevRuntime;
+      }
+      rmSync(isolatedDir, { recursive: true, force: true });
+    });
+    const started = performance.now();
+    await assert.rejects(ensureHarnessDaemonRunning(), /Failed to spawn/);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 1500, `Expected early bailout on spawn error, got ${elapsed}ms`);
+  },
+);
+
+nodeTest(
+  "ExternalHarnessHub keeps Stop suppression across Notification/CwdChanged/PostModelSwitch and handles server errors",
+  async (t) => {
+    const hub = new ExternalHarnessHub({ autoShutdownOnIdle: false });
+    const create = t.mock.method(net, "createServer");
+    const setStatusCalls = t.mock.method(ExternalPeer.prototype, "setStatus");
+    const socket = await hub.start();
+    assert.ok(socket !== null);
+    t.after(() => hub.close());
+    const sender = new IntercomClient();
+    t.after(() => sender.disconnect());
+    const cwd = text(process.env.HOME);
+    const sessionId = "claude-suppress-keep-1234";
+    const peerId = externalPeerId("claude", sessionId);
+    const hubRequest = async (body: Readonly<Record<string, unknown>>) => {
+      const reply = await readLineFromSocket(socket, JSON.stringify(body), 5000);
+      return record(json(reply.line ?? "null"));
+    };
+    const hook = (event: string, extra: Readonly<Record<string, unknown>> = {}) =>
+      hubRequest({
+        type: "hook",
+        harness: "claude",
+        payload: { hook_event_name: event, session_id: sessionId, cwd, ...extra },
+      });
+
+    await hook("SessionStart");
+    await sender.connect({ cwd, model: "fixture", status: "idle" }, "suppress-sender");
+    assert.equal((await sender.send(peerId, { text: "First blocked stop" })).accepted, true);
+    await waitFor(async () => {
+      const status = parseHubToolResult(
+        await hubRequest({
+          type: "tool",
+          harness: "claude",
+          tool: "intercom",
+          args: { action: "status" },
+          context: { sessionId },
+        }),
+      );
+      return text(status.content[0]?.text).includes("Queued inbound messages: 1")
+        ? true
+        : undefined;
+    });
+    assert.equal((await hook("Stop")).decision, "block");
+
+    // Unrelated hooks must not clear suppressWaitUntil.
+    await hook("Notification");
+    await hook("CwdChanged", { new_cwd: cwd });
+    await hook("PostModelSwitch", { to_model: "claude-opus" });
+
+    // Force peer idle without going through a clearing hook so suppressWaitUntil is the sole guard.
+    const capturedPeer = setStatusCalls.mock.calls.at(-1)?.this;
+    assert.ok(capturedPeer instanceof ExternalPeer);
+    capturedPeer.setStatus("idle");
+
+    // Arm waiter and send a second message while still suppressed; waiter must not wake.
+    const statusText = async () =>
+      text(
+        parseHubToolResult(
+          await hubRequest({
+            type: "tool",
+            harness: "claude",
+            tool: "intercom",
+            args: { action: "status" },
+            context: { sessionId },
+          }),
+        ).content[0]?.text,
+      );
+    const waiter = net.connect(socket);
+    waiter.setEncoding("utf8");
+    await once(waiter, "connect");
+    t.after(() => waiter.destroy());
+    let wokeEarly = false;
+    waiter.on("data", (chunk: string) => {
+      if (chunk.includes('"wake":true')) {
+        wokeEarly = true;
+      }
+    });
+    waiter.write(`${JSON.stringify({ type: "wait_inbound", harness: "claude", sessionId })}\n`);
+    await waitFor(async () =>
+      (await statusText()).includes("Idle wake: Ready (asyncRewake hook)") ? true : undefined,
+    );
+    assert.equal((await sender.send(peerId, { text: "Second during suppression" })).accepted, true);
+    await waitFor(async () =>
+      (await statusText()).includes("Queued inbound messages: 1") ? true : undefined,
+    );
+    assert.equal(wokeEarly, false, "unrelated hooks must not clear blocked Stop suppression");
+
+    // Post-listen server error closes hub cleanly without crashing.
+    const server = create.mock.calls[0]?.result;
+    assert.ok(server !== undefined);
+    server.emit("error", new Error("synthetic daemon server error"));
+    await waitFor(() => (server.listening ? undefined : true), 2000);
+  },
+);
+
+nodeTest(
+  "ExternalPeer tracks active operations in canRetireWhenIdle, forgets notice IDs on deliverWake throw, and memoizes close()",
+  async (t) => {
+    const cwd = text(process.env.HOME);
+    const agentDir = path.join(cwd, ".pi", "agent");
+    const gate = Promise.withResolvers<undefined>();
+    let noticeAttempts = 0;
+    const peer = new ExternalPeer(
+      "peer-ops-1234",
+      loadConfig(() => undefined),
+      {
+        harness: "claude",
+        wakeStatusNote: () => "fixture",
+        deliverWake: (_id, _title, _text, context) => {
+          if (context.isAgentNotice) {
+            noticeAttempts += 1;
+            if (noticeAttempts === 1) {
+              return Promise.reject(new Error("transient notice wake failure"));
+            }
+          }
+          return Promise.resolve({ ok: false, reason: "queued" });
+        },
+        readLastMessage: async (_id, _path, session) => {
+          await gate.promise;
+          return { session, entryId: "e1", text: "ok", offset: 0, totalLength: 2 };
+        },
+      },
+      { cwd },
+    );
+    const ownerBase = ownerDirectory(agentDir, peer.peerId);
+    t.after(async () => {
+      await peer.close();
+      rmSync(ownerBase, { recursive: true, force: true });
+    });
+    await peer.ensureConnected();
+    const sender = new IntercomClient();
+    t.after(() => sender.disconnect());
+    await sender.connect({ cwd, model: "fixture", status: "idle" }, "ops-sender");
+
+    assert.equal(peer.canRetireWhenIdle, true);
+    const lastCall = sender.last(peer.peerId, {});
+    await waitFor(() => (peer.canRetireWhenIdle ? undefined : true), 2000);
+    assert.equal(peer.canRetireWhenIdle, false, "in-flight last request must block retirement");
+    gate.resolve(undefined);
+    await lastCall;
+    await waitFor(() => (peer.canRetireWhenIdle ? true : undefined), 2000);
+
+    // Seed a completed child run so deliverAgentNotice fires; rejection must forget key & release hold so retry succeeds.
+    const runId = "run-forget-retry-1";
+    const runDir = path.join(ownerBase, runId);
+    mkdirSync(runDir, { recursive: true });
+    const sessionFile = path.join(runDir, "child.jsonl");
+    writeFileSync(sessionFile, "");
+    const launch: Launch = {
+      version: 1,
+      id: runId,
+      rootId: runId,
+      owner: peer.peerId,
+      cwd,
+      agentDir,
+      sdk: cwd,
+      entry: path.join(cwd, "entry.js"),
+      sessionFile,
+      sessionId: "sess-forget-retry-1",
+      prompt: "retry notice",
+      context: "fresh",
+      provider: "test",
+      model: "test",
+      thinking: "off",
+      trusted: true,
+      createdAt: 1000,
+    };
+    write(path.join(runDir, "launch.json"), launch);
+    write(path.join(runDir, "result.json"), {
+      id: runId,
+      owner: peer.peerId,
+      status: "completed",
+      endedAt: 1001,
+    });
+    await peer.executeAgentRuns({ action: "list" });
+    await waitFor(() => (noticeAttempts >= 1 ? true : undefined), 3000);
+    // Re-trigger a scan via runs({ action: "list" }) or waiting for retry poll; once noticeAttempts === 2 the notice is queued.
+    await waitFor(() => (peer.queue.length === 1 ? true : undefined), 5000);
+    assert.ok(noticeAttempts >= 2);
+
+    // Concurrent close() callers share the same shutdown promise.
+    const close1 = peer.close();
+    const close2 = peer.close();
+    assert.equal(close1, close2);
+    await Promise.all([close1, close2]);
+  },
+);
+
+nodeTest("createManagedCodexPeer uses live updated cwd and skips wake after close", async (t) => {
+  const initialCwd = mkdtempSync(path.join(text(process.env.HOME), "codex-cwd-a-"));
+  const updatedCwd = mkdtempSync(path.join(text(process.env.HOME), "codex-cwd-b-"));
+  const codexHome = mkdtempSync(path.join(text(process.env.HOME), "codex-home-"));
+  const binDir = path.join(updatedCwd, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const argsFile = path.join(updatedCwd, "codex-cwd.txt");
+  const fakeCodexBin = path.join(binDir, "codex");
+  writeFileSync(
+    fakeCodexBin,
+    `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(argsFile)}, process.cwd());\n`,
+    { mode: 0o755 },
+  );
+  const prevPath = process.env.PATH;
+  const prevCodexExe = process.env.PI_INTERCOM_CODEX_EXE;
+  process.env.PATH = "bin";
+  delete process.env.PI_INTERCOM_CODEX_EXE;
+  const pool = new CodexAppServerPool();
+  t.after(() => {
+    pool.closeAll();
+    if (prevPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = prevPath;
+    }
+    if (prevCodexExe === undefined) {
+      delete process.env.PI_INTERCOM_CODEX_EXE;
+    } else {
+      process.env.PI_INTERCOM_CODEX_EXE = prevCodexExe;
+    }
+    rmSync(initialCwd, { recursive: true, force: true });
+    rmSync(updatedCwd, { recursive: true, force: true });
+    rmSync(codexHome, { recursive: true, force: true });
+  });
+
+  const entry = createManagedCodexPeer({
+    config: loadConfig(() => undefined),
+    appServers: pool,
+    sessionId: "codex-live-cwd-1234",
+    codexHome,
+    initial: { cwd: initialCwd },
+  });
+  t.after(() => entry.peer.close());
+  entry.peer.updateMetadata({ cwd: updatedCwd });
+  assert.equal(entry.peer.currentCwd, updatedCwd);
+  entry.peer.queue.enqueue("m1", "wake with updated cwd");
+  entry.peer.deliverQueuedWake();
+  await waitFor(() => (existsSync(argsFile) ? true : undefined), 3000);
+  assert.equal(fs.realpathSync(fs.readFileSync(argsFile, "utf8")), fs.realpathSync(updatedCwd));
+});
+
+nodeTest(
+  "ExternalPeer retries failed durable receipt writes without re-delivering an already-delivered wake",
+  async (t) => {
+    if (process.getuid?.() === 0) {
+      return;
+    }
+    const cwd = text(process.env.HOME);
+    const agentDir = path.join(cwd, ".pi", "agent");
+    let wakeCalls = 0;
+    const peer = new ExternalPeer(
+      "peer-receipt-retry-1234",
+      loadConfig(() => undefined),
+      {
+        harness: "claude",
+        wakeStatusNote: () => "fixture",
+        deliverWake: (_id, _title, _text, context) => {
+          if (context.isAgentNotice) {
+            wakeCalls += 1;
+            return Promise.resolve({ ok: true });
+          }
+          return Promise.resolve({ ok: false, reason: "queued" });
+        },
+        readLastMessage: (_id, _path, session) => ({
+          session,
+          entryId: null,
+          text: "",
+          offset: 0,
+          totalLength: 0,
+        }),
+      },
+      { cwd },
+    );
+    const ownerBase = ownerDirectory(agentDir, peer.peerId);
+    t.after(async () => {
+      if (existsSync(ownerBase)) {
+        chmodSync(ownerBase, 0o700);
+      }
+      await peer.close();
+      rmSync(ownerBase, { recursive: true, force: true });
+    });
+
+    mkdirSync(ownerBase, { recursive: true, mode: 0o700 });
+    await peer.executeAgentRuns({ action: "list" });
+
+    const runId = "run-delivered-unrecorded-1";
+    const runDir = path.join(ownerBase, runId);
+    mkdirSync(runDir, { recursive: true });
+    const sessionFile = path.join(runDir, "child.jsonl");
+    writeFileSync(sessionFile, "");
+    const launch: Launch = {
+      version: 1,
+      id: runId,
+      rootId: runId,
+      owner: peer.peerId,
+      cwd,
+      agentDir,
+      sdk: cwd,
+      entry: path.join(cwd, "entry.js"),
+      sessionFile,
+      sessionId: "sess-delivered-unrecorded-1",
+      prompt: "durable receipt retry",
+      context: "fresh",
+      provider: "test",
+      model: "test",
+      thinking: "off",
+      trusted: true,
+      createdAt: 1000,
+    };
+    write(path.join(runDir, "launch.json"), launch);
+    write(path.join(runDir, "result.json"), {
+      id: runId,
+      owner: peer.peerId,
+      status: "completed",
+      endedAt: 1001,
+    });
+
+    const receiptsFile = path.join(ownerBase, "claude-receipts.json");
+    chmodSync(ownerBase, 0o500);
+    try {
+      await peer.executeAgentRuns({ action: "list" });
+      await waitFor(() => (wakeCalls === 1 ? true : undefined), 3000);
+      await delay(50);
+      assert.equal(existsSync(receiptsFile), false, "receipt write fails while dir is read-only");
+      assert.equal(
+        peer.canRetireWhenIdle,
+        false,
+        "peer must not retire while an unrecorded receipt is pending retry",
+      );
+    } finally {
+      chmodSync(ownerBase, 0o700);
+    }
+
+    await waitFor(() => (existsSync(receiptsFile) ? true : undefined), 3000);
+    const saved = record(json(fs.readFileSync(receiptsFile, "utf8")));
+    assert.deepEqual(saved.completions, [runId]);
+    assert.equal(wakeCalls, 1, "receipt retry must not re-deliver the wake");
+    await waitFor(() => (peer.canRetireWhenIdle ? true : undefined), 2000);
   },
 );

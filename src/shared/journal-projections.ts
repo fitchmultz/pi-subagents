@@ -37,6 +37,9 @@ const messageFields = new Set([
   "exitCode",
   "cancelled",
 ]);
+const contentFields = new Set(["type", "id", "name", "text", "thinking", "mimeType"]);
+const detailFields = new Set(["bodyText", "message", "from"]);
+
 function contentProjection(path: readonly (string | number)[]): boolean | number {
   if (path.length <= 3) {
     return 2048;
@@ -44,9 +47,7 @@ function contentProjection(path: readonly (string | number)[]): boolean | number
   if (path[3] === "arguments") {
     return true;
   }
-  return ["type", "id", "name", "text", "thinking", "mimeType"].includes(String(path[3]))
-    ? 2048
-    : false;
+  return contentFields.has(String(path[3])) ? 2048 : false;
 }
 /** Metadata/previews, never unrelated custom data, image bytes or raw tool details. */
 function messageProjection(path: readonly (string | number)[]): boolean | number {
@@ -72,9 +73,7 @@ export const nativeProjection: Projection = (path) => {
     return 2048;
   }
   if (path[0] === "details") {
-    return path.length === 1 || ["bodyText", "message", "from"].includes(String(path[1]))
-      ? 2048
-      : false;
+    return path.length === 1 || detailFields.has(String(path[1])) ? 2048 : false;
   }
   return entryFields.has(String(path[0])) ? 4096 : false;
 };

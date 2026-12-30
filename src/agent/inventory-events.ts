@@ -27,8 +27,7 @@ export function subscribeInventory(base: string, listener: InventoryListener): (
   }
   bucket.add(listener);
   return () => {
-    bucket.delete(listener);
-    if (bucket.size === 0) {
+    if (bucket.delete(listener) && bucket.size === 0 && listeners.get(key) === bucket) {
       listeners.delete(key);
     }
   };

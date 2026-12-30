@@ -210,7 +210,7 @@ class CodexAppServerConnection {
     } catch {
       return;
     }
-    if (!isRecord(parsed) || typeof parsed.id !== "number") {
+    if (!isRecord(parsed) || typeof parsed.id !== "number" || typeof parsed.method === "string") {
       return;
     }
     const entry = this.pending.get(parsed.id);
@@ -222,6 +222,10 @@ class CodexAppServerConnection {
     this.scheduleIdleClose();
     if (isRecord(parsed.error)) {
       entry.reject(new Error(nonEmptyString(parsed.error.message) ?? "codex app-server RPC error"));
+      return;
+    }
+    if (!("result" in parsed)) {
+      entry.reject(new Error("codex app-server RPC response missing result"));
       return;
     }
     entry.resolve(parsed.result);

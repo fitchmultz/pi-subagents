@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { findPackageJSON } from "node:module";
-import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -161,7 +161,7 @@ export function isPathUnder(candidate: string, ancestor: string): boolean {
   const realCandidate = realpathSync(candidate);
   const realAncestor = realpathSync(ancestor);
   const rel = relative(realAncestor, realCandidate);
-  return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 export function assertPathUnder(candidate: string, ancestor: string, label: string): string {

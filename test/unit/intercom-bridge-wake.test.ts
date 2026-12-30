@@ -1,9 +1,9 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { useFakeTimers } from "sinon";
 import type { Identity } from "../../src/pi-intercom/bridge-config.ts";
 import {
@@ -16,6 +16,8 @@ import { WakeDeliveries } from "../../src/pi-intercom/bridge-wake.ts";
 
 class FlakyMailbox extends Mailbox {
   available = true;
+  failRejectUnclassified = false;
+  failRetireNotification = false;
   reads = 0;
   override nextNotification(
     actionable: (entry: PendingNotification) => boolean,
@@ -25,6 +27,18 @@ class FlakyMailbox extends Mailbox {
       throw new Fault(507, "mailbox_storage_failed", "Mailbox storage unavailable.");
     }
     return super.nextNotification(actionable);
+  }
+  override rejectUnclassified(id: string): boolean {
+    if (this.failRejectUnclassified) {
+      throw new Fault(507, "mailbox_storage_failed", "Mailbox write unavailable.");
+    }
+    return super.rejectUnclassified(id);
+  }
+  override retireNotification(id: string): void {
+    if (this.failRetireNotification) {
+      throw new Fault(507, "mailbox_storage_failed", "Mailbox write unavailable.");
+    }
+    super.retireNotification(id);
   }
 }
 
@@ -111,3 +125,236 @@ nodeTest("mailbox-unavailable wake retries back off and ignore healthy commits",
     "a clean scan resets storage backoff to the initial delay",
   );
 });
+
+function captureAuditLogs(t: TestContext, logs: string[]) {
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  return t.mock.method(process.stdout, "write", (chunk: string | Uint8Array): boolean => {
+    const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    if (text.startsWith('{"timestamp":')) {
+      logs.push(text);
+      return true;
+    }
+    return originalWrite(chunk);
+  });
+}
+
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === "string") {
+    return input;
+  }
+  return input instanceof URL ? input.href : input.url;
+}
+
+nodeTest(
+  "stalled 2xx wake body cancel still logs accepted without global storage backoff",
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "pib-wake-cancel-"));
+    const stateDir = join(root, "state");
+    mkdirSync(stateDir, { mode: 0o700 });
+    const clock = useFakeTimers({
+      now: 1_800_000_000_000,
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+    });
+    const boxes = new Map<string, Mailbox>();
+    const deliveries = new WakeDeliveries(
+      stateDir,
+      () => true,
+      (fingerprint, notifications) => {
+        const mailbox = new Mailbox(stateDir, fingerprint, notifications);
+        boxes.set(fingerprint, mailbox);
+        return { mailbox, release: () => mailbox.close() };
+      },
+    );
+    const logs: string[] = [];
+    const stdoutMock = captureAuditLogs(t, logs);
+    const requests: string[] = [];
+    const fetchMock = t.mock.method(globalThis, "fetch", (input: string | URL | Request) => {
+      requests.push(requestUrl(input));
+      const stream = new ReadableStream({
+        cancel() {
+          return Promise.reject(new Error("body reset"));
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 202 }));
+    });
+    try {
+      const started = Date.now();
+      const fpA = "a".repeat(64);
+      const fpB = "b".repeat(64);
+      deliveries.session(
+        {
+          fingerprint256: fpA,
+          name: "bot-a",
+          cwd: root,
+          wake: { envFile: "/unused", url: "https://example.com/wake-a", key: "k" },
+        },
+        started + 3_600_000,
+      );
+      deliveries.session(
+        {
+          fingerprint256: fpB,
+          name: "bot-b",
+          cwd: root,
+          wake: { envFile: "/unused", url: "https://example.com/wake-b", key: "k" },
+        },
+        started + 3_600_000,
+      );
+      const boxA = boxes.get(fpA);
+      const boxB = boxes.get(fpB);
+      assert.ok(boxA !== undefined && boxB !== undefined);
+      const from = { id: "sender", name: "sender", cwd: root, model: "test" };
+      assert.equal(
+        boxA.add({
+          from,
+          message: { id: "m-a", timestamp: started, content: { text: "hello a?" } },
+        }),
+        "stored",
+      );
+      assert.equal(
+        boxB.add({
+          from,
+          message: { id: "m-b", timestamp: started, content: { text: "hello b?" } },
+        }),
+        "stored",
+      );
+      deliveries.changed("mailbox-commit");
+      await clock.tickAsync(2_000);
+      await clock.tickAsync(1);
+      assert.deepEqual(requests, ["https://example.com/wake-a", "https://example.com/wake-b"]);
+      const output = logs.join("");
+      assert.match(output, /"name":"bot-a","messageId":"m-a","result":"accepted","status":202/);
+      assert.match(output, /"name":"bot-b","messageId":"m-b","result":"accepted","status":202/);
+      assert.doesNotMatch(output, /"result":"storage_unavailable"/);
+    } finally {
+      stdoutMock.mock.restore();
+      fetchMock.mock.restore();
+      await deliveries.stop();
+      clock.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+nodeTest(
+  "apply mailbox write failures back off only that delivery while shared WakeState errors stay global",
+  async (t) => {
+    for (const scenario of [
+      {
+        label: "unclassified",
+        status: 400,
+        body: "{}",
+        failFlag: "failRejectUnclassified" as const,
+      },
+      { label: "message", status: 413, body: "{}", failFlag: "failRetireNotification" as const },
+    ]) {
+      const root = mkdtempSync(join(tmpdir(), `pib-wake-apply-${scenario.label}-`));
+      const stateDir = join(root, "state");
+      mkdirSync(stateDir, { mode: 0o700 });
+      const clock = useFakeTimers({
+        now: 1_800_000_000_000,
+        toFake: ["Date", "setTimeout", "clearTimeout"],
+      });
+      const boxes = new Map<string, FlakyMailbox>();
+      const deliveries = new WakeDeliveries(
+        stateDir,
+        () => true,
+        (fingerprint, notifications) => {
+          const mailbox = new FlakyMailbox(stateDir, fingerprint, notifications);
+          boxes.set(fingerprint, mailbox);
+          return { mailbox, release: () => mailbox.close() };
+        },
+      );
+      const logs: string[] = [];
+      const stdoutMock = captureAuditLogs(t, logs);
+      const requests: string[] = [];
+      const fetchMock = t.mock.method(globalThis, "fetch", (input: string | URL | Request) => {
+        const url = requestUrl(input);
+        requests.push(url);
+        if (url.endsWith("/wake-flaky")) {
+          return Promise.resolve(
+            new Response(scenario.body, {
+              status: scenario.status,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 202 }));
+      });
+      try {
+        const started = Date.now();
+        const fpFlaky = "1".repeat(64);
+        const fpHealthy = "2".repeat(64);
+        deliveries.session(
+          {
+            fingerprint256: fpFlaky,
+            name: "flaky",
+            cwd: root,
+            wake: { envFile: "/unused", url: "https://example.com/wake-flaky", key: "k" },
+          },
+          started + 3_600_000,
+        );
+        deliveries.session(
+          {
+            fingerprint256: fpHealthy,
+            name: "healthy",
+            cwd: root,
+            wake: { envFile: "/unused", url: "https://example.com/wake-healthy", key: "k" },
+          },
+          started + 3_600_000,
+        );
+        const flakyBox = boxes.get(fpFlaky);
+        const healthyBox = boxes.get(fpHealthy);
+        assert.ok(flakyBox !== undefined && healthyBox !== undefined);
+        flakyBox[scenario.failFlag] = true;
+        const from = { id: "sender", name: "sender", cwd: root, model: "test" };
+        assert.equal(
+          flakyBox.add({
+            from,
+            message: { id: "m-flaky", timestamp: started, content: { text: "flaky?" } },
+          }),
+          "stored",
+        );
+        assert.equal(
+          healthyBox.add({
+            from,
+            message: { id: "m-healthy", timestamp: started, content: { text: "healthy?" } },
+          }),
+          "stored",
+        );
+        deliveries.changed("mailbox-commit");
+        await clock.tickAsync(2_000);
+        await clock.tickAsync(1);
+        assert.deepEqual(requests, [
+          "https://example.com/wake-flaky",
+          "https://example.com/wake-healthy",
+        ]);
+        const output = logs.join("");
+        assert.match(output, /"name":"flaky","result":"mailbox_unavailable"/);
+        assert.match(output, /"name":"healthy","messageId":"m-healthy","result":"accepted"/);
+        assert.doesNotMatch(output, /"result":"storage_unavailable"/);
+        const readsAfterFailure = flakyBox.reads;
+        deliveries.changed("mailbox-commit");
+        await clock.tickAsync(14_998);
+        assert.equal(
+          flakyBox.reads,
+          readsAfterFailure,
+          `${scenario.label}: flaky delivery must stay backed off until its retryAt`,
+        );
+
+        // Shared WakeState failure must still escalate to global storage_unavailable.
+        const quotaPath = join(stateDir, "wake-quota.sqlite");
+        chmodSync(quotaPath, 0o644);
+        await clock.tickAsync(1);
+        assert.match(logs.join(""), /"result":"storage_unavailable"/);
+        chmodSync(quotaPath, 0o600);
+      } finally {
+        chmodSync(join(stateDir, "wake-quota.sqlite"), 0o600);
+        stdoutMock.mock.restore();
+        fetchMock.mock.restore();
+        await deliveries.stop();
+        clock.restore();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  },
+);

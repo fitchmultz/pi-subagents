@@ -1,7 +1,7 @@
 import { errorMessage } from "../../shared/unknown.ts";
 import { safeLabel } from "../validation.ts";
 import { contentProblem, isMessage, type Message, type SendOptions } from "../types.ts";
-import { validateIntercomMessageSize } from "./framing.ts";
+import { frameSizeError, serializeFrame } from "./framing.ts";
 import type { BrokerTarget } from "./targets.ts";
 
 export class SendError extends Error {
@@ -23,12 +23,19 @@ type SendPacket = {
   | { readonly toId: string; readonly to?: never }
 );
 
-export function sendPacket(
-  input: BrokerTarget & {
-    readonly messageId: string;
-    readonly options: SendOptions;
-  },
-): SendPacket {
+type SendInput = BrokerTarget & {
+  readonly messageId: string;
+  readonly options: SendOptions;
+};
+
+export function sendPacket(input: SendInput): SendPacket {
+  return prepareSend(input).packet;
+}
+
+export function prepareSend(input: SendInput): {
+  readonly packet: SendPacket;
+  readonly frame: ReturnType<typeof serializeFrame>;
+} {
   const { to, messageId, options } = input;
   try {
     const content = { text: options.text, attachments: options.attachments };
@@ -53,11 +60,12 @@ export function sendPacket(
       ...(input.exact ? { toId: to } : { to }),
       message,
     };
-    const invalid = validateIntercomMessageSize(packet);
+    const frame = serializeFrame(packet);
+    const invalid = frameSizeError(frame.size);
     if (invalid !== null) {
       throw invalid;
     }
-    return packet;
+    return { packet, frame };
   } catch (error) {
     throw new SendError(
       { kind: "not-sent", messageId },

@@ -537,11 +537,14 @@ export class RemoteDevices {
     if (explicit !== undefined) {
       return explicit;
     }
+    if (sender.sessionId === null) {
+      throw new SendError(
+        { kind: "not-sent", messageId },
+        new Error("Current session is not connected to intercom."),
+      );
+    }
     try {
-      const listed =
-        sender.sessionId !== null
-          ? await sender.listSessions(sender.sessionId)
-          : await sender.listSessions();
+      const listed = await sender.listSessions(sender.sessionId);
       const from = listed.find((session) => session.id === sender.sessionId);
       if (from === undefined) {
         throw new Error("Current session is missing from intercom session list.");

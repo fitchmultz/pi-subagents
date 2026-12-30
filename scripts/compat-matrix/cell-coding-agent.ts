@@ -9,6 +9,7 @@ import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
 import { SmokeProcesses } from "../real-pi-processes.mjs";
 import {
   buildProviderExtensionSource,
+  cleanupCodingAgentFixture,
   execTool,
   EXPECTED_TOOLS,
   HOST_CAPABILITIES_EVENT,
@@ -28,8 +29,6 @@ import {
   getProp,
   isCallable,
   pollUntil,
-  removeTempDir,
-  removeRuntimeTempDir,
   runCheck,
   runCommandSync,
   writeReportFile,
@@ -277,17 +276,7 @@ async function runInMemoryLifecycle(
   }
 }
 
-function restoreEnvMap(prevEnv: Readonly<Record<string, string | undefined>>): void {
-  for (const [k, v] of Object.entries(prevEnv)) {
-    if (v === undefined) {
-      delete process.env[k];
-    } else {
-      process.env[k] = v;
-    }
-  }
-}
-
-async function teardownToolHostSession(session: sdk.AgentSession | undefined): Promise<void> {
+async function teardownSession(session: sdk.AgentSession | undefined): Promise<void> {
   if (session === undefined) {
     return;
   }
@@ -308,22 +297,6 @@ async function runConnectedMacToolHostCheck(
     checks,
     "connected-mac tool-host handshake (zero broker/spawn/inference)",
     async () => {
-      const root = createShortTempDir("ps-6cell-toolhost-");
-      const workDir = join(root, "work");
-      const agentDir = join(root, "agent");
-      const icDir = join(root, "ic");
-      mkdirSync(workDir, { recursive: true });
-      mkdirSync(agentDir, { recursive: true });
-      mkdirSync(icDir, { recursive: true });
-      writeFileSync(
-        join(agentDir, "settings.json"),
-        JSON.stringify({
-          packages: [packageRoot],
-          compaction: { enabled: false },
-          retry: { enabled: false },
-        }),
-      );
-
       const prevEnv = {
         HOME: process.env.HOME,
         PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
@@ -331,14 +304,30 @@ async function runConnectedMacToolHostCheck(
         PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
         PI_OFFLINE: process.env.PI_OFFLINE,
       };
-      process.env.HOME = root;
-      process.env.PI_CODING_AGENT_DIR = agentDir;
-      process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
-      process.env.PI_PACKAGE_DIR = hostRoot;
-      process.env.PI_OFFLINE = "1";
-
       let session: sdk.AgentSession | undefined;
+      const root = createShortTempDir("ps-6cell-toolhost-");
       try {
+        const workDir = join(root, "work");
+        const agentDir = join(root, "agent");
+        const icDir = join(root, "ic");
+        mkdirSync(workDir, { recursive: true });
+        mkdirSync(agentDir, { recursive: true });
+        mkdirSync(icDir, { recursive: true });
+        writeFileSync(
+          join(agentDir, "settings.json"),
+          JSON.stringify({
+            packages: [packageRoot],
+            compaction: { enabled: false },
+            retry: { enabled: false },
+          }),
+        );
+
+        process.env.HOME = root;
+        process.env.PI_CODING_AGENT_DIR = agentDir;
+        process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
+        process.env.PI_PACKAGE_DIR = hostRoot;
+        process.env.PI_OFFLINE = "1";
+
         const eventBus = sdk.createEventBus();
         let capabilitiesQueried = false;
         eventBus.on(HOST_CAPABILITIES_EVENT, (payload: unknown) => {
@@ -434,15 +423,9 @@ async function runConnectedMacToolHostCheck(
         return "zero tools, zero broker enrollment, zero child spawn, zero local inference";
       } finally {
         try {
-          await teardownToolHostSession(session);
+          await teardownSession(session);
         } finally {
-          try {
-            restoreEnvMap(prevEnv);
-          } finally {
-            if (!keepTemp) {
-              removeTempDir(root);
-            }
-          }
+          cleanupCodingAgentFixture(root, undefined, prevEnv, keepTemp);
         }
       }
     },
@@ -457,35 +440,6 @@ async function runFitchSpecificChecks(
   keepTemp: boolean,
 ): Promise<void> {
   await runCheck(checks, "fitch: ctx.agentDir profile binding end-to-end", async () => {
-    const root = createShortTempDir("ps-6cell-fitch-profile-");
-    const trapEnvDir = join(root, "trap-env-agent-dir");
-    const profileDir = join(root, "profile-agent-dir");
-    const controlDir = join(root, "control");
-    const workDir = join(root, "work");
-    const icDir = createShortTempDir("i");
-    mkdirSync(trapEnvDir, { recursive: true });
-    mkdirSync(join(profileDir, "extensions"), { recursive: true });
-    mkdirSync(controlDir, { recursive: true });
-    mkdirSync(workDir, { recursive: true });
-
-    const hostIndex = join(hostRoot, "dist/index.js");
-    const hostRequire = createRequire(hostIndex);
-    const piAiUrl = import.meta.resolve("@earendil-works/pi-ai");
-    const typeboxUrl = pathToFileURL(hostRequire.resolve("typebox")).href;
-
-    writeFileSync(
-      join(profileDir, "extensions", "provider.js"),
-      buildProviderExtensionSource(piAiUrl, typeboxUrl, controlDir),
-    );
-    writeFileSync(
-      join(profileDir, "settings.json"),
-      JSON.stringify({
-        packages: [packageRoot],
-        compaction: { enabled: false },
-        retry: { enabled: false },
-      }),
-    );
-
     const prevEnv = {
       HOME: process.env.HOME,
       PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
@@ -493,30 +447,63 @@ async function runFitchSpecificChecks(
       PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
       PI_OFFLINE: process.env.PI_OFFLINE,
     };
-    process.env.HOME = root;
-    process.env.PI_CODING_AGENT_DIR = trapEnvDir;
-    process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
-    process.env.PI_PACKAGE_DIR = hostRoot;
-    process.env.PI_OFFLINE = "1";
-
-    const processes = new SmokeProcesses({
-      cwd: root,
-      env: process.env,
-      root,
-      timeoutMs: 60_000,
-      signal: new AbortController().signal,
-    });
-    let brokerErr: unknown;
-    const brokerRun = processes
-      .run("fitch-profile-broker", process.execPath, [
-        join(packageRoot, "dist/pi-intercom/broker/broker.js"),
-      ])
-      .catch((err: unknown) => {
-        brokerErr = err;
-      });
-
+    let runtimeDir: string | undefined;
+    let processes: SmokeProcesses | undefined;
+    let brokerRun: Promise<unknown> | undefined;
     let session: sdk.AgentSession | undefined;
+    const root = createShortTempDir("ps-6cell-fitch-profile-");
     try {
+      const trapEnvDir = join(root, "trap-env-agent-dir");
+      const profileDir = join(root, "profile-agent-dir");
+      const controlDir = join(root, "control");
+      const workDir = join(root, "work");
+      const icDir = createShortTempDir("i");
+      runtimeDir = icDir;
+      mkdirSync(trapEnvDir, { recursive: true });
+      mkdirSync(join(profileDir, "extensions"), { recursive: true });
+      mkdirSync(controlDir, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+
+      const hostIndex = join(hostRoot, "dist/index.js");
+      const hostRequire = createRequire(hostIndex);
+      const piAiUrl = import.meta.resolve("@earendil-works/pi-ai");
+      const typeboxUrl = pathToFileURL(hostRequire.resolve("typebox")).href;
+
+      writeFileSync(
+        join(profileDir, "extensions", "provider.js"),
+        buildProviderExtensionSource(piAiUrl, typeboxUrl, controlDir),
+      );
+      writeFileSync(
+        join(profileDir, "settings.json"),
+        JSON.stringify({
+          packages: [packageRoot],
+          compaction: { enabled: false },
+          retry: { enabled: false },
+        }),
+      );
+
+      process.env.HOME = root;
+      process.env.PI_CODING_AGENT_DIR = trapEnvDir;
+      process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
+      process.env.PI_PACKAGE_DIR = hostRoot;
+      process.env.PI_OFFLINE = "1";
+
+      processes = new SmokeProcesses({
+        cwd: root,
+        env: process.env,
+        root,
+        timeoutMs: 60_000,
+        signal: new AbortController().signal,
+      });
+      let brokerErr: unknown;
+      brokerRun = processes
+        .run("fitch-profile-broker", process.execPath, [
+          join(packageRoot, "dist/pi-intercom/broker/broker.js"),
+        ])
+        .catch((err: unknown) => {
+          brokerErr = err;
+        });
+
       await pollUntil(
         () => {
           if (brokerErr !== undefined) {
@@ -608,24 +595,19 @@ async function runFitchSpecificChecks(
       return `child ${childId} persisted under ${join(profileDir, "sessions", "agent-runs")}; trap env dir empty`;
     } finally {
       try {
-        if (session !== undefined) {
-          await session.abort();
-          await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-          await Promise.try(session.dispose.bind(session));
+        try {
+          await session?.abort();
+        } finally {
+          await teardownSession(session);
         }
       } finally {
-        await processes.stop();
-        await brokerRun;
-        for (const [k, v] of Object.entries(prevEnv)) {
-          if (v === undefined) {
-            delete process.env[k];
-          } else {
-            process.env[k] = v;
-          }
-        }
-        if (!keepTemp) {
-          removeTempDir(root);
-          removeRuntimeTempDir(icDir);
+        let stopped = false;
+        try {
+          await processes?.stop();
+          stopped = true;
+          await brokerRun;
+        } finally {
+          cleanupCodingAgentFixture(root, runtimeDir, prevEnv, keepTemp || !stopped);
         }
       }
     }

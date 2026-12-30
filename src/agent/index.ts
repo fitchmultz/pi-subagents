@@ -323,6 +323,7 @@ class AgentRuntime {
   private async attach(binding: AttachmentBinding): Promise<void> {
     this.clearDeferredInventory();
     this.completion?.close();
+    this.completion = undefined;
     const attaching: AttachmentState = { kind: "attaching", binding, generation: randomUUID() };
     this.attachment = attaching;
     try {
@@ -359,6 +360,8 @@ class AgentRuntime {
       this.attachment = { ...attaching, kind: "attached" };
       this.completion.start(binding);
     } catch (error) {
+      this.completion?.close();
+      this.completion = undefined;
       this.attachment = { ...attaching, kind: "failed" };
       throw error;
     }
@@ -427,6 +430,7 @@ class AgentRuntime {
     this.standby.close();
     this.reporter.shutdown();
     this.completion?.close({ abandon: event.processExiting === true });
+    this.completion = undefined;
     this.shutdown.abort();
     await this.attachmentTail;
     const state = this.attachment;

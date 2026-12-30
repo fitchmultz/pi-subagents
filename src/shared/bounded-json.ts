@@ -28,6 +28,7 @@ function opaque(value: object): boolean {
     "toJSON" in value
   );
 }
+
 /** An own data property's value, without invoking a getter. */
 function data(value: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
@@ -134,18 +135,20 @@ class Writer {
     this.add("{");
     let first = true;
     for (const key of Object.keys(value)) {
-      const mark = { parts: this.parts.length, bytes: this.bytes };
+      const prop = data(value, key);
+      if (prop === undefined || typeof prop === "function" || typeof prop === "symbol") {
+        if (++this.nodes > this.budget.nodes) {
+          throw new Limit("oversize");
+        }
+        continue;
+      }
       if (!first) {
         this.add(",");
       }
       this.string(key);
       this.add(":");
-      if (this.value(data(value, key), depth)) {
-        first = false;
-      } else {
-        this.parts.length = mark.parts;
-        this.bytes = mark.bytes;
-      }
+      this.value(prop, depth);
+      first = false;
     }
     this.add("}");
   }

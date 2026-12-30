@@ -9,8 +9,10 @@ import {
   isChildTreeAlive,
   trySignalChildTree,
 } from "../src/shared/post-exit-stdio-guard.ts";
+import { errorMessage, hasErrorCode } from "../src/shared/unknown.ts";
 
 const execFileAsync = promisify(execFile);
+const STOP_TIMEOUT_MS = 10_000;
 
 /**
  * @param {string} cwd
@@ -40,16 +42,26 @@ function spawnOptions(cwd, env) {
 
 /**
  * @param {string} dir
+ * @param {(error: unknown) => void} [onError]
  * @returns {Generator<string, void, void>}
  */
-export function* filesIn(/** @type {string} */ dir) {
-  if (!existsSync(dir)) {
+export function* filesIn(dir, onError) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (!hasErrorCode(error, "ENOENT")) {
+      if (onError === undefined) {
+        throw error;
+      }
+      onError(error);
+    }
     return;
   }
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of entries) {
     const file = join(dir, entry.name);
     if (entry.isDirectory()) {
-      yield* filesIn(file);
+      yield* filesIn(file, onError);
     } else if (entry.isFile()) {
       yield file;
     }
@@ -181,7 +193,7 @@ export class SmokeProcesses {
     return waitForCompletion();
   }
 
-  #readRunPids() {
+  #readRunPids(/** @type {(error: unknown) => void} */ onError) {
     const { env } = this.#options;
     const agentDir = env.PI_CODING_AGENT_DIR;
     const runtimeDir = env.PI_INTERCOM_RUNTIME_DIR;
@@ -191,13 +203,17 @@ export class SmokeProcesses {
       );
     }
     const runs = join(agentDir, "sessions", "agent-runs");
-    for (const file of filesIn(runs)) {
+    for (const file of filesIn(runs, onError)) {
       if (basename(file) === "process.json" && basename(dirname(file)) === "actor.lock") {
-        /** @type {unknown} */
-        const record = JSON.parse(readFileSync(file, "utf8"));
-        assert.ok(typeof record === "object" && record !== null && "pid" in record);
-        assert.ok(typeof record.pid === "number");
-        this.#remember(record.pid);
+        try {
+          /** @type {unknown} */
+          const record = JSON.parse(readFileSync(file, "utf8"));
+          assert.ok(typeof record === "object" && record !== null && "pid" in record);
+          assert.ok(typeof record.pid === "number");
+          this.#remember(record.pid);
+        } catch (error) {
+          onError(new Error(`${file}: ${errorMessage(error)}`, { cause: error }));
+        }
       }
     }
     const brokerPid = join(runtimeDir, "broker.pid");
@@ -206,12 +222,15 @@ export class SmokeProcesses {
     }
   }
 
-  async #discoverChildren(/** @type {{ pid?: number | undefined }} */ child) {
+  async #discoverChildren(
+    /** @type {{ pid?: number | undefined }} */ child,
+    /** @type {number} */ timeout,
+  ) {
     try {
       const { stdout } = await execFileAsync("pgrep", ["-P", String(child.pid)], {
         env: this.#options.env,
         encoding: "utf8",
-        timeout: 1000,
+        timeout,
       });
       for (const pid of stdout.trim().split(/\s+/).filter(Boolean)) {
         this.#remember(Number(pid));
@@ -224,8 +243,16 @@ export class SmokeProcesses {
     }
   }
 
-  async #collect() {
-    this.#readRunPids();
+  async #collect(/** @type {number} */ deadline = Infinity) {
+    /** @type {Error | undefined} */ let lastError;
+    const onError = (/** @type {unknown} */ error) => {
+      lastError = error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
+    };
+    try {
+      this.#readRunPids(onError);
+    } catch (error) {
+      onError(error);
+    }
     // Visit newly remembered grandchildren too, before signalling parents. Never scan argv globally.
     for (const entry of this.#processes.values()) {
       if (entry.exited !== true) {
@@ -233,8 +260,19 @@ export class SmokeProcesses {
       }
       if (!entry.exited) {
         // The Map expands during discovery; sequential traversal covers newly found grandchildren.
-        await this.#discoverChildren(entry.child);
+        const timeout = Math.min(1000, deadline - Date.now());
+        if (timeout <= 0) {
+          throw lastError ?? new Error("Timed out discovering owned child processes");
+        }
+        try {
+          await this.#discoverChildren(entry.child, timeout);
+        } catch (error) {
+          onError(error);
+        }
       }
+    }
+    if (lastError !== undefined) {
+      throw lastError;
     }
   }
 
@@ -265,26 +303,32 @@ export class SmokeProcesses {
   }
 
   async stop() {
+    const deadline = Date.now() + STOP_TIMEOUT_MS;
     /** @type {string | undefined} */ let lastError;
     while (true) {
-      let collected = false;
       try {
         // Ownership discovery must finish before this iteration signals processes.
-        await this.#collect();
-        collected = true;
+        await this.#collect(deadline);
+        lastError = undefined;
       } catch (error) {
         // Retain the controller and credentials if ownership cannot yet be read.
-        const message = error instanceof Error ? error.message : JSON.stringify(error);
+        const message = errorMessage(error);
         if (message !== lastError) {
           console.error(`[real-pi-smoke] waiting for owned-process cleanup: ${message}`);
         }
         lastError = message;
       }
       const alive = this.#alive();
-      if (collected && alive.length === 0) {
+      if (lastError === undefined && alive.length === 0) {
         return;
       }
       this.#signal(alive);
+      if (Date.now() >= deadline) {
+        const reason = lastError ?? `${alive.length} owned processes still running`;
+        throw new Error(
+          `Could not finish owned-process cleanup for ${this.#options.root}: ${reason}`,
+        );
+      }
       // Recheck liveness after signals; concurrent polling would race tree cleanup.
       await delay(50);
     }

@@ -84,6 +84,135 @@ nodeTest(
 );
 
 nodeTest(
+  "JSON projection ignores negative caps without emitting empty scalars or containers",
+  () => {
+    const project = (
+      json: string,
+      select: (keys: readonly (string | number)[]) => boolean | number,
+    ) => {
+      const p = new JsonProjection(select);
+      for (const ch of json) {
+        p.write(ch);
+      }
+      return p.finish();
+    };
+    const json =
+      '{"text":"abcdef","dropStr":"x","dropNum":99,"dropObj":{"a":1},"dropArr":[1],"dropBool":true}';
+    const result = project(json, (keys) => {
+      if (keys.length === 0) {
+        return true;
+      }
+      const key = String(keys[0]);
+      if (key.startsWith("drop")) {
+        return key === "dropNum" ? Number.NEGATIVE_INFINITY : -3;
+      }
+      return 2;
+    });
+    assert.deepEqual(result, { text: "ab" });
+  },
+);
+
+nodeTest(
+  "NativeJournal budgeted partial reads do not finalize mid-record cuts before refresh",
+  (t) => {
+    const file = path.join(temporary(t), "budgeted.jsonl");
+    const first = '{"type":"session","id":"s1","version":3}\n';
+    const second = '{"type":"model_change","id":"m1","parentId":null,"provider":"p","modelId":"x"}';
+    fs.writeFileSync(file, first + second);
+    const journal = new NativeJournal(file, "inspect", false, {
+      readBytes: Buffer.byteLength(first) + 20,
+    });
+    assert.equal(journal.indexed, false);
+    assert.equal(journal.byId.has("m1"), false);
+    assert.equal(journal.refresh(1024), true);
+    assert.equal(journal.indexed, true);
+    assert.equal(journal.byId.get("m1")?.value.modelId, "x");
+  },
+);
+
+nodeTest(
+  "JournalFrames recovers decoder state after invalid UTF-8 and scanJournal short-circuits empty ranges",
+  (t) => {
+    const records: unknown[] = [];
+    const frames = new JournalFrames(
+      () => true,
+      ({ value }) => records.push(value),
+      { policy: "inspect" },
+    );
+    frames.write(Buffer.from('{"id":"a"}\n\n   \n'));
+    frames.write(
+      Buffer.concat([Buffer.from('{"bad":"'), Buffer.from([0xf0, 0x9f]), Buffer.from("\n")]),
+    );
+    frames.write(Buffer.from('{"id":"🦄"}\n'));
+    frames.finish();
+    assert.deepEqual(records, [{ id: "a" }, { id: "🦄" }]);
+
+    const file = path.join(temporary(t), "scan.jsonl");
+    fs.writeFileSync(file, '{"id":"only"}\n');
+    const size = fs.statSync(file).size;
+    let reads = 0;
+    observeReads(t, () => {
+      reads += 1;
+    });
+    assert.equal(
+      scanJournal(
+        file,
+        () => true,
+        () => assert.fail("empty range must not emit"),
+        {
+          start: size,
+        },
+      ),
+      size,
+    );
+    assert.equal(
+      scanJournal(
+        file,
+        () => true,
+        () => assert.fail("empty range must not emit"),
+        {
+          start: 5,
+          end: 5,
+        },
+      ),
+      5,
+    );
+    assert.equal(reads, 0);
+  },
+);
+
+nodeTest(
+  "readOutputPage advances across a single UTF-8 scalar when length is smaller than its width without crossing endOffset",
+  (t) => {
+    const file = path.join(temporary(t), "small-page");
+    fs.writeFileSync(file, "😀雪a");
+    const chunks: string[] = [];
+    let offset: number | undefined = 0;
+    while (offset !== undefined) {
+      const page = readOutputPage(file, { offset, length: 1 });
+      chunks.push(page.text);
+      offset = page.nextOffset;
+    }
+    assert.deepEqual(chunks, ["😀", "雪", "a"]);
+
+    const bisected = readOutputPage(file, { offset: 0, endOffset: 3 });
+    assert.equal(bisected.text, "");
+    assert.equal(bisected.nextOffset, undefined);
+    assert.equal(bisected.truncated, false);
+
+    // Mid-scalar offset that already advances past continuation bytes keeps main's continuation cursor.
+    const trailingInvalid = path.join(temporary(t), "trailing-invalid");
+    fs.writeFileSync(trailingInvalid, Buffer.from([0xf0, 0x9f, 0xa6, 0x84, 0xf0, 0x61]));
+    const mid = readOutputPage(trailingInvalid, { offset: 1, length: 4 });
+    assert.equal(mid.text, "");
+    assert.equal(mid.nextOffset, 4);
+    const tail = readOutputPage(trailingInvalid, { offset: mid.nextOffset, length: 4 });
+    assert.equal(tail.text, "\uFFFDa");
+    assert.equal(tail.nextOffset, undefined);
+  },
+);
+
+nodeTest(
   "JSON projection matches JSON.parse acceptance, values and observed strings for its grammar corpus at every two-chunk split and one UTF-16 unit at a time",
   () => {
     const valid = [

@@ -129,10 +129,19 @@ export function writeConversationIndex(
   const dir = preparePrivateDir(agyStateDir());
   const target = agyConversationIndexPath(conversationId);
   const tmp = join(dir, `.conv-${conversationId}.${process.pid}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-  const identity = captureEndpointIdentity(tmp);
-  fs.renameSync(tmp, target);
-  return identity ? { path: target, dev: identity.dev, ino: identity.ino } : undefined;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    const identity = captureEndpointIdentity(tmp);
+    fs.renameSync(tmp, target);
+    return identity ? { path: target, dev: identity.dev, ino: identity.ino } : undefined;
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup errors if temp file was not created.
+    }
+    throw error;
+  }
 }
 
 function parseConversationIndex(filePath: string): AgyConversationIndex | undefined {
@@ -195,7 +204,11 @@ function parseWakeFilePid(raw: string): number | undefined {
     }
     const key = line.slice(0, eq).trim();
     if (key === "ANTIGRAVITY_LS_PID" || key === "LS_PID" || key === "PID") {
-      const value = Number(line.slice(eq + 1).trim());
+      const rawValue = line.slice(eq + 1).trim();
+      if (!/^[1-9]\d*$/.test(rawValue)) {
+        continue;
+      }
+      const value = Number(rawValue);
       if (Number.isSafeInteger(value) && value > 0) {
         return value;
       }
@@ -286,8 +299,8 @@ function isStaleWakeFile(
 ): boolean {
   const stat = fs.lstatSync(filePath);
   const pid = parseWakeFilePid(fs.readFileSync(filePath, "utf8"));
-  if (pid !== undefined && isPidDead(pid)) {
-    return true;
+  if (pid !== undefined) {
+    return isPidDead(pid);
   }
   if (owner === "live") {
     return false;
@@ -296,7 +309,7 @@ function isStaleWakeFile(
     return true;
   }
   // A copied file can preserve an old mtime. Only infer expiry without a live PID.
-  return pid === undefined && bootMs !== undefined && Math.max(stat.mtimeMs, stat.ctimeMs) < bootMs;
+  return bootMs !== undefined && Math.max(stat.mtimeMs, stat.ctimeMs) < bootMs;
 }
 
 function maybePruneWakeEnvFile(

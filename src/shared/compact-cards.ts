@@ -402,10 +402,27 @@ export function createCompactMessageRenderers(
       };
       box.addChild(
         new (class extends Container {
+          private shortAt: { readonly width: number; readonly short: boolean } | undefined;
+          override invalidate(): void {
+            this.shortAt = undefined;
+            super.invalidate();
+          }
+          private isShort(width: number): boolean {
+            if (clipped) {
+              return false;
+            }
+            if (this.shortAt?.width !== width) {
+              this.shortAt = {
+                width,
+                short: summary.render(width).length <= COMPACT_PREVIEW_LINES,
+              };
+            }
+            return this.shortAt.short;
+          }
           override render(width: number): readonly string[] {
             this.clear();
             const label = theme.fg("customMessageLabel", theme.bold(`[${type}]`));
-            if (!clipped && summary.render(width).length <= COMPACT_PREVIEW_LINES) {
+            if (this.isShort(width)) {
               this.addChild(new Text(label, 0, 0));
             } else {
               const expanded = isExpanded();

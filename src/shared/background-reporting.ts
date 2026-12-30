@@ -50,19 +50,21 @@ export class BackgroundReporter {
       this.published(owner, message);
       return;
     }
-    try {
-      const ctx = this.context();
-      if (this.phase.kind === "running" && ctx) {
-        if (ctx.hasUI) {
-          ctx.ui.notify(message, severity);
-        } else {
-          console.error(message);
+    if (this.phase.kind === "running") {
+      try {
+        const ctx = this.context();
+        if (ctx) {
+          if (ctx.hasUI) {
+            ctx.ui.notify(message, severity);
+          } else {
+            console.error(message);
+          }
+          this.published(owner, message);
+          return;
         }
-        this.published(owner, message);
-        return;
+      } catch {
+        // A context may be invalidated between its owner's check and notification.
       }
-    } catch {
-      // A context may be invalidated between its owner's check and notification.
     }
     // Pi may have already stopped its renderer during session_shutdown. Never write to the terminal.
     try {

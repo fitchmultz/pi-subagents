@@ -24,7 +24,7 @@ import {
   VStack,
   type LayoutFrame,
 } from "./observe-layout.ts";
-import type { RosterList } from "./observe-list.ts";
+import { checkingRosterText, type RosterList } from "./observe-list.ts";
 import {
   breakpointOf,
   nonEmpty,
@@ -178,6 +178,7 @@ function groupLineCount(
 }
 
 function verticalRosterLines(options: WorkbenchScreenLayout, peek: boolean): number {
+  const width = Math.max(1, options.width);
   if (options.groups.length === 0) {
     const message = emptyRosterMessage({
       checking: options.checking,
@@ -185,7 +186,7 @@ function verticalRosterLines(options: WorkbenchScreenLayout, peek: boolean): num
       query: options.searchQuery,
       tab: options.filterTab,
     });
-    return Math.max(1, new Text(message, 0, 0).render(Math.max(1, options.width)).length);
+    return Math.max(1, new Text(message, 0, 0).render(width).length);
   }
   const singleGroupPeek = peek && options.groups.length === 1;
   let lines = 0;
@@ -193,7 +194,8 @@ function verticalRosterLines(options: WorkbenchScreenLayout, peek: boolean): num
     lines += groupLineCount(group, options.collapsedGroups.has(group.key), singleGroupPeek);
   }
   if (options.checking && options.totalCount > options.rows.length) {
-    lines += 1;
+    const footer = checkingRosterText(options.rows.length, options.totalCount);
+    lines += new Text(footer, 0, 0).render(width).length;
   }
   return Math.max(1, lines);
 }
@@ -542,8 +544,6 @@ export function renderWorkbenchFrame(options: {
     visible.scroll.scrollTop,
     visible.scroll.viewportHeight,
   );
-  if (options.anchor !== undefined) {
-    visible.reveal(options.anchor);
-  }
-  return selected || options.anchor !== undefined ? buildFrame() : frame;
+  const revealed = options.anchor !== undefined && visible.reveal(options.anchor);
+  return selected || revealed ? buildFrame() : frame;
 }

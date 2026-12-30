@@ -11,7 +11,11 @@ interface Generation {
 function openGeneration(path: string): Generation {
   const fd = openSync(
     path,
-    constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+    constants.O_WRONLY |
+      constants.O_APPEND |
+      constants.O_CREAT |
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
     0o600,
   );
   try {
@@ -35,6 +39,7 @@ function openGeneration(path: string): Generation {
 export class AuditFile {
   private readonly path: string;
   private current: Generation;
+  private needsLineBreak = false;
 
   constructor(path: string) {
     this.path = path;
@@ -43,16 +48,33 @@ export class AuditFile {
 
   /** Returns false when the line could not be written. */
   write(line: string): boolean {
-    const bytes = Buffer.byteLength(line);
-    if (this.current.size > 0 && this.current.size + bytes > AUDIT_GENERATION_BYTES) {
+    let data = Buffer.from(this.needsLineBreak ? `\n${line}` : line);
+    if (this.current.size > 0 && this.current.size + data.byteLength > AUDIT_GENERATION_BYTES) {
+      const previous = this.current;
       this.rotate();
+      if (this.current !== previous && this.needsLineBreak) {
+        this.needsLineBreak = false;
+        data = data.subarray(1);
+      }
     }
+    let offset = 0;
     try {
-      writeSync(this.current.fd, line);
+      while (offset < data.byteLength) {
+        const written = writeSync(this.current.fd, data, offset, data.byteLength - offset);
+        if (written <= 0) {
+          throw new Error("Short write to audit file.");
+        }
+        offset += written;
+      }
     } catch {
+      this.current.size += offset;
+      if (offset > 0) {
+        this.needsLineBreak = data[offset - 1] !== 0x0a;
+      }
       return false;
     }
-    this.current.size += bytes;
+    this.needsLineBreak = false;
+    this.current.size += data.byteLength;
     return true;
   }
 

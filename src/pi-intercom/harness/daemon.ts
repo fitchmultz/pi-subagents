@@ -60,6 +60,19 @@ const IDLE_SHUTDOWN_MS = 5000;
 const LIVENESS_SWEEP_MS = 5000;
 const MAX_TOOL_CORRELATIONS = 512;
 
+const CLAUDE_SUPPRESS_CLEAR_EVENTS = new Set([
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PostToolBatch",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "Stop",
+  "StopFailure",
+  "Interrupt",
+  "SessionEnd",
+]);
+
 export class ExternalHarnessHub {
   private readonly config: IntercomConfig;
   private readonly autoShutdownOnIdle: boolean;
@@ -128,10 +141,21 @@ export class ExternalHarnessHub {
     this.server = server;
     this.ownedSocket = owned;
     this.socketPath = socketPath;
+    server.on("error", (failure) => this.handleControlServerError(server, failure));
     this.sweepTimer = setInterval(() => this.sweepDeadOwners(), LIVENESS_SWEEP_MS);
     this.sweepTimer.unref();
     this.scheduleIdleCheck();
     return socketPath;
+  }
+
+  private handleControlServerError(server: net.Server, error: Error): void {
+    if (this.server !== server || this.closed) {
+      return;
+    }
+    process.stderr.write(`pi-intercom harness hub server error: ${errorMessage(error)}\n`);
+    void this.close().catch(() => {
+      // Ignore shutdown errors after control server failure.
+    });
   }
 
   private clearIdleTimer(): void {
@@ -289,6 +313,7 @@ export class ExternalHarnessHub {
     this.clearIdleTimer();
     this.activeSockets.add(socket);
     let buffer = "";
+    let bufferedBytes = 0;
     let handled = false;
     socket.setEncoding("utf8");
 
@@ -303,18 +328,23 @@ export class ExternalHarnessHub {
       if (handled || this.closed) {
         return;
       }
-      buffer += chunk;
-      if (Buffer.byteLength(buffer) > MAX_FRAME_SIZE_BYTES) {
+      bufferedBytes += Buffer.byteLength(chunk);
+      if (bufferedBytes > MAX_FRAME_SIZE_BYTES) {
         handled = true;
+        buffer = "";
+        bufferedBytes = 0;
         writeJsonLineAndEnd(socket, {});
         return;
       }
+      buffer += chunk;
       const newline = buffer.indexOf("\n");
       if (newline === -1) {
         return;
       }
       handled = true;
       const line = buffer.slice(0, newline);
+      buffer = "";
+      bufferedBytes = 0;
       void this.dispatchLine(socket, line).catch(() => {
         writeJsonLineAndEnd(socket, {});
       });
@@ -349,6 +379,9 @@ export class ExternalHarnessHub {
         writeJsonLineAndEnd(socket, {});
         return;
       case "tool": {
+        if (socket.closed || socket.destroyed) {
+          return;
+        }
         const controller = new AbortController();
         const onClose = () => controller.abort();
         socket.once("close", onClose);
@@ -369,10 +402,21 @@ export class ExternalHarnessHub {
     }
   }
 
+  private isEntryLive(entry: ManagedPeer): boolean {
+    return !this.closed && this.peers.get(entry.key) === entry;
+  }
+
+  private canArmWaiter(socket: net.Socket, entry: ManagedPeer): boolean {
+    return !socket.closed && !socket.destroyed && this.isEntryLive(entry);
+  }
+
   private async handleWaitInbound(
     socket: net.Socket,
     request: Readonly<Record<string, unknown>>,
   ): Promise<void> {
+    if (socket.closed || socket.destroyed || this.closed) {
+      return;
+    }
     const sessionId = optionalNonEmptyString(request, "sessionId");
     if (request.harness !== "claude" || !isValidExternalSessionId(sessionId)) {
       writeJsonLineAndEnd(socket, { wake: false });
@@ -392,13 +436,18 @@ export class ExternalHarnessHub {
     if (!suppressed && entry.peer.isIdle) {
       const batch = entry.peer.queue.take();
       if (batch !== undefined) {
-        if (
-          await writeHookResponse(socket, { response: { wake: true, text: batch.text }, batch })
-        ) {
+        const delivered = await writeHookResponse(socket, {
+          response: { wake: true, text: batch.text },
+          batch,
+        });
+        if (delivered && this.isEntryLive(entry)) {
           entry.peer.setStatus("working");
         }
         return;
       }
+    }
+    if (!this.canArmWaiter(socket, entry)) {
+      return;
     }
     this.cancelWaiterByKey(entry.key);
     entry.waiter = socket;
@@ -468,7 +517,14 @@ export class ExternalHarnessHub {
       closePeer: () => this.retirePeerByKey(entry.key),
     });
     const blockedStop = input.hookEventName === "Stop" && outcome.batch !== undefined;
-    entry.suppressWaitUntil = blockedStop ? Date.now() + 2000 : undefined;
+    if (blockedStop) {
+      entry.suppressWaitUntil = Date.now() + 2000;
+    } else if (
+      input.hookEventName !== undefined &&
+      CLAUDE_SUPPRESS_CLEAR_EVENTS.has(input.hookEventName)
+    ) {
+      entry.suppressWaitUntil = undefined;
+    }
     if (input.hookEventName === "SessionStart") {
       await entry.peer.ensureConnected().catch(() => {
         // Reconnect timer retries if broker startup is temporarily unavailable.

@@ -4,13 +4,13 @@ import type { LayoutFrame } from "../agent/observe-layout.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomConnection } from "./connection.ts";
 import { RemoteDevices } from "./devices.ts";
-import { sessionTargetFormatter, targetDisplayName } from "./session-targets.ts";
+import { sessionNameConflicts, sessionTargetFormatter } from "./session-targets.ts";
 import type { SessionInfo } from "./types.ts";
 import { errorMessage } from "./validation.ts";
 
 function peerLabel(
   peer: SessionInfo,
-  sessions: readonly SessionInfo[],
+  hasNameConflict: ReturnType<typeof sessionNameConflicts>,
   target: ReturnType<typeof sessionTargetFormatter>,
   device?: string,
 ): string {
@@ -18,7 +18,7 @@ function peerLabel(
   if (peer.name === undefined || peer.name.trim() === "") {
     return `${target(peer)}${at}`;
   }
-  if (targetDisplayName(peer, sessions) === peer.name) {
+  if (!hasNameConflict(peer)) {
     return `${peer.name}${at}`;
   }
   return `${peer.name}${at} (${target(peer)}${at})`;
@@ -30,11 +30,12 @@ function peerRows(
   device?: string,
 ): string[] {
   const target = sessionTargetFormatter(sessions);
+  const hasNameConflict = sessionNameConflicts(sessions);
   return sessions
     .filter((peer) => peer.id !== self)
     .sort((a, b) => Number(Boolean(b.workingOn)) - Number(Boolean(a.workingOn)))
     .map((peer) => {
-      const name = peerLabel(peer, sessions, target, device);
+      const name = peerLabel(peer, hasNameConflict, target, device);
       return [name, peer.status, peer.workingOn, peer.gitRepo].filter(Boolean).join(" · ");
     });
 }

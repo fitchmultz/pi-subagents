@@ -5,8 +5,10 @@ import { readJsonProjection, scanJournal } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { journalStamp, nativeAppend, type JournalStat } from "../shared/native-journal.ts";
 import type { UnknownRecord } from "../shared/unknown.ts";
+import { localActorAlive } from "./actor-spawn.ts";
 import { processSchema } from "./contracts.ts";
-import { published, type ActorIdentity } from "./process.ts";
+import { exitReceipt } from "./generation.ts";
+import { observeAlive, published, type ActorIdentity } from "./process.ts";
 import {
   addRowToMap,
   CONVERSATION_USAGE_FILE,
@@ -103,6 +105,7 @@ interface CachedChildJournal {
   stamp: string;
   end: number;
   damaged: boolean;
+  requireNewline?: boolean | undefined;
   header: UnknownRecord;
   childSessionId: string;
   firstEntryId: string | undefined;
@@ -115,15 +118,10 @@ interface CachedChildJournal {
   entries?: Map<string, SessionUsageRow> | undefined;
 }
 
-interface CachedAdoption {
-  readonly hasSuccessor: boolean;
-  readonly resolved: string | null;
-}
-
 interface OwnerCache {
   readonly journals: Map<string, CachedChildJournal>;
   readonly rootIds: Map<string, string>;
-  readonly adoptedJournals: Map<string, CachedAdoption>;
+  readonly adoptedJournals: Map<string, string>;
 }
 
 const ownerCaches = new Map<string, OwnerCache>();
@@ -186,16 +184,17 @@ function resolveAdoptedJournal(
   id: string,
   dir: string,
   owner: string,
-  hasSuccessor: boolean,
   ownerCache: OwnerCache,
 ): string | undefined {
   const cached = ownerCache.adoptedJournals.get(dir);
-  if (cached !== undefined && (cached.resolved !== null || cached.hasSuccessor === hasSuccessor)) {
-    return cached.resolved ?? undefined;
+  if (cached !== undefined) {
+    return cached;
   }
-  const resolved = verifiedAdoptedJournal(base, id, owner)?.sessionFile ?? null;
-  ownerCache.adoptedJournals.set(dir, { hasSuccessor, resolved });
-  return resolved ?? undefined;
+  const resolved = verifiedAdoptedJournal(base, id, owner)?.sessionFile;
+  if (resolved !== undefined) {
+    ownerCache.adoptedJournals.set(dir, resolved);
+  }
+  return resolved;
 }
 
 function parseSnapshotStat(snap: ConversationUsageSnapshot): JournalStat | undefined {
@@ -355,6 +354,7 @@ function scanTailIntoCached(
   cached.stamp = journalStamp(before);
   cached.end = scanned.end;
   cached.damaged = scanned.damaged;
+  cached.requireNewline = requireNewline;
   return cached;
 }
 
@@ -453,6 +453,7 @@ function scanJournalFromStart(
     stamp: journalStamp(before),
     end: scanned.end,
     damaged: scanned.damaged,
+    requireNewline,
     header: normalizedHeader,
     childSessionId,
     firstEntryId,
@@ -473,11 +474,22 @@ function scanJournalFromStart(
   return cached;
 }
 
+function needsForkRebuild(cached: CachedChildJournal, parent: ParentContext): boolean {
+  if (cached.hadParentIds || parent.parentEntryIds.size === 0) {
+    return false;
+  }
+  return (
+    (cached.fork && cached.forkParentEntryId === undefined) ||
+    (cached.firstEntryId !== undefined && parent.parentEntryIds.has(cached.firstEntryId))
+  );
+}
+
 function canReuseCached(
   cached: CachedChildJournal,
   stat: fs.BigIntStats,
   parent: ParentContext,
   forceEntries: boolean,
+  requireNewline: boolean,
 ): "exact" | "append" | "rebuild" {
   if (
     (forceEntries || parent.chargedSessions.has(cached.childSessionId)) &&
@@ -485,16 +497,15 @@ function canReuseCached(
   ) {
     return "rebuild";
   }
-  if (!cached.hadParentIds && parent.parentEntryIds.size > 0) {
-    const needsForkRebuild =
-      (cached.fork && cached.forkParentEntryId === undefined) ||
-      (cached.firstEntryId !== undefined && parent.parentEntryIds.has(cached.firstEntryId));
-    if (needsForkRebuild) {
-      return "rebuild";
-    }
+  if (needsForkRebuild(cached, parent)) {
+    return "rebuild";
   }
   if (cached.stamp === journalStamp(stat)) {
-    return cached.end === Number(stat.size) || cached.damaged ? "exact" : "append";
+    return cached.end === Number(stat.size) ||
+      cached.damaged ||
+      cached.requireNewline === requireNewline
+      ? "exact"
+      : "append";
   }
   return nativeAppend(cached.stat, stat, cached.header) && Number(stat.size) >= cached.end
     ? "append"
@@ -525,7 +536,7 @@ function projectChildJournal(
     }
   }
   if (cached !== undefined) {
-    const mode = canReuseCached(cached, stat, parent, forceEntries);
+    const mode = canReuseCached(cached, stat, parent, forceEntries, requireNewline);
     if (mode === "exact") {
       return cached;
     }
@@ -533,7 +544,7 @@ function projectChildJournal(
       const fd = fs.openSync(journalFile, "r");
       try {
         const before = fs.fstatSync(fd, { bigint: true });
-        if (canReuseCached(cached, before, parent, forceEntries) !== "rebuild") {
+        if (canReuseCached(cached, before, parent, forceEntries, requireNewline) !== "rebuild") {
           return scanTailIntoCached(
             fd,
             before,
@@ -667,27 +678,51 @@ function compareUsageRows(a: SessionUsageRow, b: SessionUsageRow): number {
   return providerCmp !== 0 ? providerCmp : a.model.localeCompare(b.model);
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM";
-  }
+function toClaimedProcess(identity: ActorIdentity) {
+  return {
+    pid: identity.pid,
+    identity: identity.identity,
+    published: identity.published,
+    ...(identity.clock === undefined ? {} : { clock: identity.clock }),
+  };
 }
 
-function resolveLiveRoots(
+async function resolveLiveRoots(
   pendingActiveRoots: ReadonlyMap<string, ActorIdentity | undefined>,
-): ReadonlySet<string> {
+): Promise<ReadonlySet<string>> {
   const liveRoots = new Set<string>();
+  const pending: [string, ReturnType<typeof toClaimedProcess>][] = [];
   for (const [rootDir, identity] of pendingActiveRoots) {
-    if (identity !== undefined && isPidAlive(identity.pid)) {
+    if (identity === undefined) {
+      continue;
+    }
+    let exited = false;
+    try {
+      exited = exitReceipt(identity.directory, identity) !== undefined;
+    } catch {
+      // A malformed exit receipt cannot prove death; fall back to process observation.
+    }
+    if (exited) {
+      continue;
+    }
+    const local = localActorAlive(identity);
+    if (local !== undefined) {
+      if (local) {
+        liveRoots.add(rootDir);
+      }
+      continue;
+    }
+    pending.push([rootDir, toClaimedProcess(identity)]);
+  }
+  if (pending.length === 0) {
+    return liveRoots;
+  }
+  const verdicts = await observeAlive(pending.map(([, claim]) => claim));
+  pending.forEach(([rootDir], index) => {
+    if (verdicts[index] === true) {
       liveRoots.add(rootDir);
     }
-  }
+  });
   return liveRoots;
 }
 
@@ -708,7 +743,7 @@ interface ScanAccumulator {
   readonly discoveredJournals: DiscoveredJournal[];
   readonly projectedFiles: ProjectedChildFile[];
   readonly pendingActiveRoots: Map<string, ActorIdentity | undefined>;
-  readonly unfinishedRootDirs: string[];
+  readonly unfinishedRootDirs: Set<string>;
   runs: number;
   unreadable: number;
 }
@@ -735,13 +770,12 @@ function collectRunJournals(
     readonly dir: string;
     readonly owner: string;
     readonly hasLaunch: boolean;
-    readonly hasSuccessor: boolean;
     readonly journalNames: readonly string[];
   },
   ownerCache: OwnerCache,
   acc: ScanAccumulator,
 ): void {
-  const { base, id, dir, owner, hasLaunch, hasSuccessor, journalNames } = options;
+  const { base, id, dir, owner, hasLaunch, journalNames } = options;
   if (journalNames.length > 0) {
     for (const journalName of journalNames) {
       const journalFile = path.join(dir, journalName);
@@ -754,7 +788,7 @@ function collectRunJournals(
     return;
   }
   try {
-    const adopted = resolveAdoptedJournal(base, id, dir, owner, hasSuccessor, ownerCache);
+    const adopted = resolveAdoptedJournal(base, id, dir, owner, ownerCache);
     if (adopted !== undefined && !acc.seenJournals.has(adopted)) {
       acc.seenJournals.add(adopted);
       acc.discoveredJournals.push({ rootDir: dir, journalFile: adopted });
@@ -803,16 +837,12 @@ function discoverRunDirectory(
       hasLaunch,
       ownerCache,
     );
-    acc.unfinishedRootDirs.push(rootDir);
+    acc.unfinishedRootDirs.add(rootDir);
     if (!acc.pendingActiveRoots.has(rootDir)) {
       acc.pendingActiveRoots.set(rootDir, readActorIdentityAtRoot(rootDir));
     }
   }
-  collectRunJournals(
-    { base, id, dir, owner, hasLaunch, hasSuccessor, journalNames },
-    ownerCache,
-    acc,
-  );
+  collectRunJournals({ base, id, dir, owner, hasLaunch, journalNames }, ownerCache, acc);
 }
 
 function pruneOwnerCache(ownerCache: OwnerCache, acc: ScanAccumulator): void {
@@ -868,7 +898,7 @@ async function projectDiscoveredJournals(
 
 /**
  * Pure read-only projector of physical child conversation usage for one owner session.
- * Never mutates files, repairs results, creates directories, or spawns processes.
+ * Never mutates files, repairs results, or creates directories.
  */
 export async function collectSubagentSessionUsage(
   query: SessionUsageQuery,
@@ -909,7 +939,7 @@ export async function collectSubagentSessionUsage(
     discoveredJournals: [],
     projectedFiles: [],
     pendingActiveRoots: new Map(),
-    unfinishedRootDirs: [],
+    unfinishedRootDirs: new Set(),
     runs: 0,
     unreadable: 0,
   };
@@ -922,7 +952,7 @@ export async function collectSubagentSessionUsage(
       lastYield = performance.now();
     }
   }
-  const liveRoots = resolveLiveRoots(acc.pendingActiveRoots);
+  const liveRoots = await resolveLiveRoots(acc.pendingActiveRoots);
   await projectDiscoveredJournals(acc, ownerCache, parent, liveRoots);
   pruneOwnerCache(ownerCache, acc);
 
@@ -933,7 +963,12 @@ export async function collectSubagentSessionUsage(
     liveRoots,
   );
   acc.unreadable += extraUnreadable;
-  const activeRuns = acc.unfinishedRootDirs.filter((rootDir) => liveRoots.has(rootDir)).length;
+  let activeRuns = 0;
+  for (const rootDir of acc.unfinishedRootDirs) {
+    if (liveRoots.has(rootDir)) {
+      activeRuns += 1;
+    }
+  }
   const rows = [...totals.values()]
     .filter((row) => isNonEmptyUsage(row.usage))
     .sort(compareUsageRows);

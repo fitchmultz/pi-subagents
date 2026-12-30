@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { originKey } from "./lead-signals.ts";
@@ -155,6 +155,20 @@ export async function trackedRequestPaths(
       files.add(relative);
     }
   }
+  await Promise.all(
+    Array.from(files, async (file) => {
+      const abs = path.join(root, file);
+      const entry = await gitEntry(abs);
+      // An empty directory may still be a deinitialized submodule's tracked gitlink.
+      if (
+        entry?.isDirectory() === true &&
+        (await gitEntry(path.join(abs, ".git"))) === undefined &&
+        (await readdir(abs)).length > 0
+      ) {
+        files.delete(file);
+      }
+    }),
+  );
   if (files.size === 0) {
     return [];
   }
@@ -473,26 +487,46 @@ export function formatTargetOptions(
     .join(", ");
 }
 
-export function targetDisplayName(
-  session: TargetIdentity,
-  allSessions: readonly TargetIdentity[] = [session],
-): string {
-  if (session.name === undefined || session.name.trim() === "") {
-    return session.id;
+/** Record the sole owning ID, or null when multiple different IDs claim the same target. */
+function addTargetOwner(owners: Map<string, string | null>, target: string, id: string): void {
+  const previous = owners.get(target);
+  if (previous !== id) {
+    owners.set(target, previous === undefined ? id : null);
+  }
+}
+
+export function sessionNameConflicts(sessions: readonly TargetIdentity[]) {
+  const names = new Map<string, string | null>();
+  const prefixes = new Map<string, string | null>();
+  let maxNameLength = 0;
+  for (const { id, name } of sessions) {
+    const key = name?.trim().toLowerCase();
+    if (key !== undefined && key !== "") {
+      addTargetOwner(names, key, id);
+      maxNameLength = Math.max(maxNameLength, key.length);
+    }
+  }
+  for (const { id } of sessions) {
+    const lowerId = id.toLowerCase();
+    for (let length = 1; length <= Math.min(lowerId.length, maxNameLength); length += 1) {
+      const prefix = lowerId.slice(0, length);
+      if (names.has(prefix)) {
+        addTargetOwner(prefixes, prefix, id);
+      }
+    }
   }
 
-  const lowerName = session.name.trim().toLowerCase();
-  const duplicateName = allSessions.some(
-    (candidate) =>
-      candidate.id !== session.id && candidate.name?.trim().toLowerCase() === lowerName,
-  );
-  const nameConflictsWithOtherIdPrefix = allSessions.some(
-    (candidate) => candidate.id !== session.id && candidate.id.toLowerCase().startsWith(lowerName),
-  );
-
-  return duplicateName || nameConflictsWithOtherIdPrefix
-    ? `${session.name} (${formatSessionTarget(session, allSessions)})`
-    : session.name;
+  return ({ id, name }: TargetIdentity): boolean => {
+    const key = name?.trim().toLowerCase();
+    if (key === undefined || key === "") {
+      return false;
+    }
+    const owner = names.get(key);
+    const prefixOwner = prefixes.get(key);
+    return (
+      (owner !== undefined && owner !== id) || (prefixOwner !== undefined && prefixOwner !== id)
+    );
+  };
 }
 
 export function filterProjectSessions<T extends ProjectSessionIdentity>(
@@ -544,6 +578,9 @@ export function resolveSessionTarget<T extends TargetIdentity>(
   rawTarget: string,
 ): TargetResolution<T> {
   const target = rawTarget.trim();
+  if (target === "") {
+    return { status: "none", matches: [] };
+  }
   const lowerTarget = target.toLowerCase();
 
   const exactIdMatches = sessions.filter((session) => session.id.toLowerCase() === lowerTarget);
@@ -558,11 +595,7 @@ export function resolveSessionTarget<T extends TargetIdentity>(
     session.id.toLowerCase().startsWith(lowerTarget),
   );
   const prefixMatches = target.length >= MIN_SESSION_TARGET_PREFIX_LENGTH ? allPrefixMatches : [];
-  if (
-    target.length > 0 &&
-    target.length < MIN_SESSION_TARGET_PREFIX_LENGTH &&
-    allPrefixMatches.length > 0
-  ) {
+  if (target.length < MIN_SESSION_TARGET_PREFIX_LENGTH && allPrefixMatches.length > 0) {
     return shortTargetResolution(nameMatches, allPrefixMatches);
   }
 

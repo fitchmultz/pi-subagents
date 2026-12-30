@@ -1,16 +1,29 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { runNodeChild } from "../../scripts/compat-matrix/common.ts";
+import { openBaseSession } from "../../scripts/compat-matrix/coding-agent-fixture.ts";
+import { isPathUnder, runNodeChild } from "../../scripts/compat-matrix/common.ts";
+import { SmokeProcesses } from "../../scripts/real-pi-processes.mjs";
 import { isPidDead } from "../../src/pi-intercom/harness/paths.ts";
 import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
+import { json, records, text } from "../support/assertions.ts";
 
+const repository = resolve(import.meta.dirname, "../..");
 const COMMON_MODULE_URL = pathToFileURL(
   resolve(import.meta.dirname, "../../scripts/compat-matrix/common.ts"),
 ).href;
@@ -71,6 +84,214 @@ function forceKillTree(leaderPid: number | undefined, grandchildPid: number | un
     }
   }
 }
+
+nodeTest("path containment distinguishes dot-prefixed children from parent traversal", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ps-cell-path-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, "root");
+  const child = join(root, "..child");
+  const sibling = join(dir, "root-other");
+  mkdirSync(child, { recursive: true });
+  mkdirSync(sibling);
+  assert.equal(isPathUnder(root, root), true);
+  assert.equal(isPathUnder(child, root), true);
+  assert.equal(isPathUnder(dir, root), false);
+  assert.equal(isPathUnder(sibling, root), false);
+});
+
+nodeTest(
+  "a terminated matrix cell with truncated JSON does not discard earlier or later reports",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const root = mkdtempSync(join(tmpdir(), "ps-cell-report-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    for (const dir of [
+      "scripts/compat-matrix",
+      "src/shared",
+      "dist",
+      "node_modules/@earendil-works/pi-coding-agent",
+      "official/node_modules/@earendil-works/pi-durable",
+      "official/node_modules/@earendil-works/pi-roam/dist/src/api/v1",
+      "official/node_modules/.bin",
+    ]) {
+      mkdirSync(join(root, dir), { recursive: true });
+    }
+    for (const file of ["scripts/compat-matrix/common.ts", "src/shared/unknown.ts"]) {
+      symlinkSync(join(repository, file), join(root, file));
+    }
+    const entry = "scripts/verify-6cell-matrix.mjs";
+    copyFileSync(join(repository, entry), join(root, entry));
+    for (const file of [
+      "dist/index.js",
+      "official/node_modules/@earendil-works/pi-roam/dist/src/api/v1/testing-register.js",
+      "official/node_modules/.bin/pi-roam",
+    ]) {
+      writeFileSync(join(root, file), "");
+    }
+    writeFileSync(join(root, "package.json"), '{"type":"module","version":"0.0.0"}');
+    const cellSource = `
+      import { writeFileSync, writeSync } from "node:fs";
+      const cell = Number(process.env.COMPAT_CELL);
+      const file = process.env.COMPAT_REPORT_FILE;
+      if (cell === 3) {
+        writeFileSync(file, "{");
+        writeSync(1, "cell stdout diagnostic\\n");
+        writeSync(2, "cell stderr diagnostic\\n");
+        process.kill(process.pid, "SIGTERM");
+      } else {
+        writeFileSync(file, JSON.stringify({ cell, passed: true }));
+      }
+    `;
+    for (const cell of ["coding-agent", "durable", "roam"]) {
+      writeFileSync(join(root, `scripts/compat-matrix/cell-${cell}.ts`), cellSource);
+    }
+    const result = spawnSync(
+      process.execPath,
+      [entry, "--cells", "1,3,5", "--hosts-dir", root, "--json"],
+      { cwd: root, encoding: "utf8", timeout: 10_000 },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    const reports = records(json(result.stdout).cells);
+    assert.deepEqual(
+      reports.map((report) => [report.cell, report.passed]),
+      [
+        [1, true],
+        [3, false],
+        [5, true],
+      ],
+    );
+    const diagnostic = text(reports[1]?.error);
+    assert.match(diagnostic, /terminated by signal SIGTERM/);
+    assert.match(diagnostic, /cell stdout diagnostic/);
+    assert.match(diagnostic, /cell stderr diagnostic/);
+    assert.match(diagnostic, /Could not read cell report .*: .*JSON/);
+  },
+);
+
+nodeTest("real-Pi smoke rejects timeouts larger than Node's timer range", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ps-timer-range-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/real-pi-smoke.mjs", "--timeout-ms", "2147483648"],
+    {
+      cwd: repository,
+      env: { PATH: root, PI_REAL_SMOKE_TEST_ROOT: root },
+      encoding: "utf8",
+      timeout: 5000,
+    },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /--timeout-ms must be between 1 and 2147483647 milliseconds/);
+});
+
+nodeTest(
+  "smoke cleanup drains a known broker before reporting a persistent PID read failure",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "ps-smoke-pids-"));
+    const unreadable = join(root, "agent/sessions/agent-runs/broken/actor.lock/process.json");
+    mkdirSync(resolve(unreadable, ".."), { recursive: true });
+    mkdirSync(join(root, "ic"));
+    writeFileSync(unreadable, "{");
+    const broker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const exited = once(broker, "exit");
+    assert.ok(broker.pid !== undefined);
+    t.after(async () => {
+      broker.kill("SIGKILL");
+      await exited;
+      rmSync(root, { recursive: true, force: true });
+    });
+    writeFileSync(join(root, "ic/broker.pid"), `${broker.pid}\n`);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const processes = new SmokeProcesses({
+      cwd: root,
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: join(root, "agent"),
+        PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
+      },
+      signal: t.signal,
+      timeoutMs: 1000,
+      root,
+    });
+    const stopped = processes.stop();
+    // Observe publication and process death before advancing the collection clock.
+    try {
+      assert.equal(await waitForDead(broker.pid), true, "the broker PID was still discovered");
+      t.mock.timers.tick(10_001);
+      await assert.rejects(
+        Promise.race([stopped, delay(1000, undefined, { ref: false })]),
+        /Could not finish owned-process cleanup.*process\.json: .*JSON/,
+      );
+    } finally {
+      rmSync(unreadable, { force: true });
+      await stopped.catch(() => undefined);
+    }
+  },
+);
+
+nodeTest(
+  "coding-agent cleanup restores the environment but retains files when process ownership is unresolved",
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "ps-cell-retain-"));
+    const originalEnv = process.env;
+    t.after(() => {
+      process.env = originalEnv;
+      rmSync(root, { recursive: true, force: true });
+    });
+    process.env = {
+      ...originalEnv,
+      TMPDIR: root,
+      COMPAT_REPORT_FILE: join(root, "report.json"),
+      PI_INTERCOM_RUNTIME_DIR: join(root, "ambient-ic"),
+    };
+    const environment = () =>
+      [
+        "HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_INTERCOM_RUNTIME_DIR",
+        "PI_PACKAGE_DIR",
+        "PI_OFFLINE",
+      ].map((key) => process.env[key]);
+    const before = environment();
+    const setupError = new Error("fixture broker did not start");
+    const cleanupError = new Error("fixture process ownership unresolved");
+    let fixtureRoot: string | undefined;
+    let runtimeDir: string | undefined;
+    t.mock.method(SmokeProcesses.prototype, "run", () => Promise.reject(setupError));
+    t.mock.method(SmokeProcesses.prototype, "stop", () => {
+      fixtureRoot = process.env.HOME;
+      runtimeDir = process.env.PI_INTERCOM_RUNTIME_DIR;
+      return Promise.reject(cleanupError);
+    });
+
+    await assert.rejects(
+      openBaseSession({
+        packageRoot: repository,
+        hostRoot: join(repository, "node_modules/@earendil-works/pi-coding-agent"),
+        inMemory: false,
+        keepTemp: false,
+      }),
+      { cause: cleanupError },
+    );
+    assert.deepEqual(environment(), before);
+    assert.ok(fixtureRoot !== undefined);
+    assert.ok(runtimeDir !== undefined);
+    assert.equal(dirname(fixtureRoot), root);
+    assert.equal(dirname(runtimeDir), root);
+    assert.ok(existsSync(fixtureRoot), "the fixture root is needed by potentially live processes");
+    assert.ok(
+      existsSync(runtimeDir),
+      "the Intercom runtime is needed by potentially live processes",
+    );
+  },
+);
 
 nodeTest(
   "runNodeChild kills the timed-out process group before resolving",

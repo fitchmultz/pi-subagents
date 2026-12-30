@@ -571,6 +571,10 @@ class RosterRowComponent {
   }
 }
 
+export function checkingRosterText(loaded: number, total: number): string {
+  return `Checking saved child runs… (${loaded}/${total})`;
+}
+
 export class RosterList extends ScrollView {
   private readonly body: InstanceType<typeof Container>;
   private readonly options: RosterListOptions;
@@ -582,7 +586,8 @@ export class RosterList extends ScrollView {
   private lastViewportHeight = 0;
   private layoutStale = true;
   private pendingRevealId: string | undefined;
-  private renderedContentHeight = 0;
+  private rowContentHeight = 0;
+  private checkingFooter?: InstanceType<typeof Text> | undefined;
   private selectedWasVisible = false;
 
   constructor(options: RosterListOptions) {
@@ -666,7 +671,9 @@ export class RosterList extends ScrollView {
     }
     this.lastWidth = width;
     const contentWidth = super.getContentWidth(width);
-    return this.viewportHeight > 0 && this.renderedContentHeight > this.viewportHeight
+    const contentHeight =
+      this.rowContentHeight + (this.checkingFooter?.render(contentWidth).length ?? 0);
+    return this.viewportHeight > 0 && contentHeight > this.viewportHeight
       ? Math.max(1, contentWidth - 1)
       : contentWidth;
   }
@@ -721,11 +728,12 @@ export class RosterList extends ScrollView {
     const previousVisible = this.isRangeVisible(this.rowRanges.get(state.selected));
     this.body.clear();
     this.rowRanges.clear();
+    this.checkingFooter = undefined;
     const { mode, shouldReveal, nextSelected } = this.syncLayoutState(state);
 
     if (state.groups.length === 0) {
       this.pendingRevealId = undefined;
-      this.renderedContentHeight = 0;
+      this.rowContentHeight = 0;
       this.selectedWasVisible = false;
       const message = state.checking ? "Checking saved child runs…" : state.emptyMessage;
       this.body.addChild(new Text(this.options.theme.fg("muted", message), 0, 0));
@@ -745,23 +753,18 @@ export class RosterList extends ScrollView {
     for (const group of state.groups) {
       lineCursor = this.appendGroup(group, state, meta, lineCursor);
     }
-    this.renderedContentHeight =
-      lineCursor + (state.checking && state.totalCount > state.loadedCount ? 1 : 0);
+    this.rowContentHeight = lineCursor;
     this.queuePostUpdateReveal(shouldReveal, nextSelected);
     this.queuePreservedSelectionReveal(nextSelected, previousVisible);
     this.selectedWasVisible = previousVisible;
 
     if (state.checking && state.totalCount > state.loadedCount) {
-      this.body.addChild(
-        new Text(
-          this.options.theme.fg(
-            "dim",
-            `Checking saved child runs… (${state.loadedCount}/${state.totalCount})`,
-          ),
-          0,
-          0,
-        ),
+      this.checkingFooter = new Text(
+        this.options.theme.fg("dim", checkingRosterText(state.loadedCount, state.totalCount)),
+        0,
+        0,
       );
+      this.body.addChild(this.checkingFooter);
     }
   }
 
@@ -772,7 +775,6 @@ export class RosterList extends ScrollView {
   ): void {
     super.updateLayout(contentHeight, viewportHeight, requestRender);
     this.layoutStale = false;
-    this.renderedContentHeight = contentHeight;
     const viewportChanged =
       this.lastViewportHeight > 0 && viewportHeight !== this.lastViewportHeight;
     this.lastViewportHeight = viewportHeight;

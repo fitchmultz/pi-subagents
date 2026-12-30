@@ -38,12 +38,16 @@ function displayCwd(cwd: string, device?: string): string {
   return device === undefined ? shortenHome(cwd) : cwd;
 }
 
+function trimmedName(session: SessionInfo): string {
+  return session.name?.trim() ?? "";
+}
+
 function duplicateNames(sessions: readonly SessionInfo[]): ReadonlySet<string> {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const session of sessions) {
-    const name = session.name?.toLowerCase();
-    if (name === undefined || name === "") {
+    const name = trimmedName(session).toLowerCase();
+    if (name === "") {
       continue;
     }
     if (seen.has(name)) {
@@ -165,11 +169,9 @@ function workingOnTag(session: SessionInfo, now: number): string | undefined {
 
 function row(session: SessionInfo, options: RowOptions): string {
   const at = options.device === undefined ? "" : `@${options.device}`;
-  const name = session.name === undefined || session.name === "" ? "Unnamed session" : session.name;
-  const duplicate =
-    session.name !== undefined &&
-    session.name !== "" &&
-    options.duplicates.has(session.name.toLowerCase());
+  const name = trimmedName(session);
+  const label = name === "" ? "Unnamed session" : name;
+  const duplicate = options.duplicates.has(name.toLowerCase());
   const target = `${options.target(session)}${at}`;
   const tags = [
     locationTag(session, options),
@@ -180,12 +182,12 @@ function row(session: SessionInfo, options: RowOptions): string {
   ].filter((tag): tag is string => tag !== undefined && tag !== "");
   const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
   if (options.grouped === true) {
-    return `• ${name}${at} (${target}) (${session.model})${suffix}`;
+    return `• ${label}${at} (${target}) (${session.model})${suffix}`;
   }
   const cwdText = displayCwd(session.cwd, options.device);
   const git = gitLabel(session);
   const gitText = git === undefined ? "" : ` · git: ${git}`;
-  return `• ${name}${at} (${target}) — ${cwdText} (${session.model})${gitText}${suffix}`;
+  return `• ${label}${at} (${target}) — ${cwdText} (${session.model})${gitText}${suffix}`;
 }
 
 function groupKey(session: SessionInfo): string {
@@ -296,7 +298,7 @@ function byProjectGroupThenName(sessions: readonly SessionInfo[]): readonly Sess
         session.cwd,
         session.gitRepo ?? "",
         session.gitBranch ?? "",
-        (session.name ?? "").toLowerCase(),
+        trimmedName(session).toLowerCase(),
         session.id,
       ].join("\0"),
     }))
@@ -330,26 +332,21 @@ interface BlockView {
   readonly render: (peers: readonly SessionInfo[]) => readonly string[];
 }
 
-interface Block {
-  readonly lines: readonly string[];
-  readonly peers: readonly SessionInfo[];
-}
-
-function mainBlock(mains: readonly SessionInfo[], view: BlockView): Block {
+function mainBlock(mains: readonly SessionInfo[], view: BlockView): readonly string[] {
   const label = view.callerIsChild ? "Main sessions" : "Other main sessions";
   const peers = matching(byProjectGroupThenName(mains), view.query);
   const heading =
     view.query === ""
       ? `**${label} (${mains.length}):**`
       : `**${label} matching ${JSON.stringify(view.query)} (${peers.length} of ${mains.length}; omit \`to\` to list all):**`;
-  return { lines: [heading, ...view.render(peers)], peers };
+  return [heading, ...view.render(peers)];
 }
 
 function renderExpandedChildren(
   heading: string,
   children: readonly SessionInfo[],
   view: BlockView,
-): Block {
+): readonly string[] {
   const active: SessionInfo[] = [];
   let foldedCount = 0;
   for (const child of children) {
@@ -365,21 +362,18 @@ function renderExpandedChildren(
           `… ${foldedCount} idle child${foldedCount === 1 ? "" : "ren"} unseen >10m folded (still addressable by ID/name; pass \`to\` to show)`,
         ]
       : [];
-  return {
-    lines: [heading, ...view.render(byProjectGroupThenName(active)), ...foldedLine],
-    peers: children,
-  };
+  return [heading, ...view.render(byProjectGroupThenName(active)), ...foldedLine];
 }
 
-function childBlock(children: readonly SessionInfo[], view: BlockView): Block {
+function childBlock(children: readonly SessionInfo[], view: BlockView): readonly string[] {
   const label = `${view.callerIsChild ? "Other child" : "Child"} sessions in your group`;
   if (children.length === 0) {
-    return { lines: view.childRows ? [`**${label} (0):**`] : [], peers: [] };
+    return view.childRows ? [`**${label} (0):**`] : [];
   }
   if (view.query !== "") {
     const peers = matching(byProjectGroupThenName(children), view.query);
     const heading = `**${label} matching ${JSON.stringify(view.query)} (${peers.length} of ${children.length}):**`;
-    return { lines: [heading, ...view.render(peers)], peers };
+    return [heading, ...view.render(peers)];
   }
   const heading = `**${label} (${children.length}: ${stateCounts(children)}):**`;
   if (view.childRows) {
@@ -388,20 +382,14 @@ function childBlock(children: readonly SessionInfo[], view: BlockView): Block {
   const call = `intercom({ action: "list", ${view.scope === "project" ? 'scope: "project", ' : ""}children: true })`;
   if (view.callerIsChild) {
     const active = children.filter((peer) => sessionBusyState(peer) === "busy");
-    return {
-      lines: [
-        `${heading} active siblings only. List all with \`${call}\` or filter with \`to\`.`,
-        ...view.render(byProjectGroupThenName(active)),
-      ],
-      peers: children,
-    };
+    return [
+      `${heading} active siblings only. List all with \`${call}\` or filter with \`to\`.`,
+      ...view.render(byProjectGroupThenName(active)),
+    ];
   }
-  return {
-    lines: [
-      `${heading} rows not printed; each is a valid target by name or ID. Print them with \`${call}\`, or only the matching ones with \`to\`.`,
-    ],
-    peers: children,
-  };
+  return [
+    `${heading} rows not printed; each is a valid target by name or ID. Print them with \`${call}\`, or only the matching ones with \`to\`.`,
+  ];
 }
 
 function hiddenHint(hidden: number): readonly string[] {
@@ -447,8 +435,8 @@ export function formatSessionListSections(
   const children = childBlock(others.filter(isChild), blockView);
   return [
     ["**Current session:**", row(current, { ...options, self: true })],
-    [...mains.lines, ...(others.length === 0 ? [noPeers(hidden)] : [])],
-    children.lines,
+    [...mains, ...(others.length === 0 ? [noPeers(hidden)] : [])],
+    children,
     hiddenHint(hidden),
   ]
     .filter((lines) => lines.length > 0)

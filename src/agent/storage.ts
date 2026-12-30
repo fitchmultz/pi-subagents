@@ -75,6 +75,10 @@ export function write(file: string, value: unknown, exclusive = false): void {
   writeAtomic(file, `${JSON.stringify(value)}\n`, { exclusive });
 }
 
+export function writeText(file: string, text: string, exclusive = false): void {
+  writeAtomic(file, text, { exclusive, durable: true });
+}
+
 /** Live display only. Readers tolerate missing snapshots after a crash. */
 export function writeLiveSnapshot(file: string, value: unknown): void {
   writeLiveSnapshotText(file, `${JSON.stringify(value)}\n`);
@@ -208,11 +212,16 @@ export function resolveRunPrefix(id: string, candidates: () => string[]): string
   return matches[0];
 }
 
+const LOWER_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
 export function resolveRunId(base: string, id: string): string {
   try {
     safeId(id);
   } catch {
     throw new Error(`Invalid run ID. ${RUN_ID_HELP}`);
+  }
+  if (LOWER_UUID.test(id) && hasSavedLaunch(base, id)) {
+    return id;
   }
   const match = resolveRunPrefix(id, () => list(base));
   if (match !== undefined) {

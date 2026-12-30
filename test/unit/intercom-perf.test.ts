@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { connectIntercom } from "../../src/intercom-client.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
@@ -31,6 +32,7 @@ import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protoco
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import intercom from "../../src/pi-intercom/index.ts";
+import { IntercomOutbound } from "../../src/pi-intercom/outbound.ts";
 import { formatSendReceipt } from "../../src/pi-intercom/outbound-results.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import {
@@ -39,6 +41,7 @@ import {
   resolveSessionTarget,
 } from "../../src/pi-intercom/session-targets.ts";
 import { validateIntercomArguments } from "../../src/pi-intercom/tool-arguments.ts";
+import { IntercomTools } from "../../src/pi-intercom/tools.ts";
 import { PresenceDeduper } from "../../src/pi-intercom/transport.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { formatSessionListSections } from "../../src/pi-intercom/ui/session-format.ts";
@@ -162,16 +165,22 @@ function installCountingWrapper(
       : 0;
 }
 
-async function connectGitSession(t: TestContext, repo: string) {
+async function connectionFixture(
+  t: TestContext,
+  cwd: string,
+  wake: ConstructorParameters<typeof IntercomConnection>[2]["wake"] = async () => ({
+    status: "failed",
+    reason: "unused",
+  }),
+) {
   let piRef: ExtensionAPI | undefined;
   const native = await createNativeSessionFixture({
-    cwd: repo,
+    cwd,
     agentDir: getPiAgentDir(),
     configure: (pi) => {
       piRef = pi;
     },
   });
-  t.after(() => native.dispose());
   assert.ok(piRef);
 
   const config = loadConfig();
@@ -184,14 +193,25 @@ async function connectGitSession(t: TestContext, repo: string) {
       receipt: () => ({ error: "receipt_not_found" }),
       incoming: async () => undefined,
       parkedHistory: async () => undefined,
-      wake: async () => ({ status: "failed", reason: "unused" }),
+      wake,
     },
     reporter,
   );
-  t.after(() => connection.shutdown());
+  t.after(async () => {
+    try {
+      await connection.shutdown();
+    } finally {
+      await native.dispose();
+    }
+  });
 
   const generation = lifecycle.start(native.context);
   assert.equal(generation, 1);
+  return { native, lifecycle, connection, reporter, config, generation };
+}
+
+async function connectGitSession(t: TestContext, repo: string) {
+  const { native, lifecycle, connection, generation } = await connectionFixture(t, repo);
   connection.start(native.context, generation);
   await waitFor(() => lifecycle.snapshot().connected, "eager registration");
   const client = connection.active;
@@ -208,6 +228,120 @@ async function connectGitSession(t: TestContext, repo: string) {
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
+  nodeIt(
+    "a failed post-registration connection revokes the transport and cancels wakes",
+    async (t) => {
+      await startIsolatedBroker(t);
+      let wakeSignal: AbortSignal | undefined;
+      const { connection, lifecycle } = await connectionFixture(
+        t,
+        makeTempDir(t, "ic-discard-"),
+        async (_peer, signal) => {
+          wakeSignal = signal;
+          return { status: "failed", reason: "fixture wake" };
+        },
+      );
+      t.mock.method(connection, "syncIdentity", () => {
+        assert.equal(lifecycle.snapshot().connected, true);
+        const client = connection.active;
+        assert.ok(client instanceof IntercomClient);
+        client.emit("wake_request", "peer", "request");
+        assert.equal(wakeSignal?.aborted, false);
+        throw new Error("post-registration failure");
+      });
+      await assert.rejects(connection.ensure(), /post-registration failure/u);
+      assert.equal(connection.active, null);
+      assert.equal(lifecycle.snapshot().connected, false);
+      assert.equal(wakeSignal?.aborted, true);
+    },
+  );
+
+  nodeIt(
+    "overlapping parking transitions leave the broker fenced only for the latest request",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const { native, connection, lifecycle } = await connectionFixture(
+        t,
+        makeTempDir(t, "ic-park-"),
+      );
+      const client = await connection.ensure();
+      assert.ok(client instanceof IntercomClient);
+      const peerId = client.sessionId;
+      assert.ok(peerId !== null);
+      const sender = new IntercomClient();
+      registerDisconnect(t, sender);
+      await sender.connect({ cwd: REPO_ROOT, model: "fixture" }, "parking-sender");
+
+      for (const repark of [false, true]) {
+        const acknowledged = Promise.withResolvers<boolean>();
+        const resume = Promise.withResolvers<undefined>();
+        const park = client.park.bind(client);
+        let first = true;
+        const parked = t.mock.method(client, "park", async (on = true) => {
+          const hold = on && first;
+          first = false;
+          const ok = await park(on);
+          if (hold) {
+            acknowledged.resolve(ok);
+            await resume.promise;
+          }
+          return ok;
+        });
+        const pending = connection.park();
+        const ok = await acknowledged.promise;
+        const rollback = connection.unpark();
+        const next = repark ? connection.park() : undefined;
+        resume.resolve(undefined);
+        assert.equal(ok, true, "the broker fenced the client");
+        assert.equal(await pending, false);
+        await rollback;
+        if (next !== undefined) {
+          assert.equal(await next, true);
+        }
+        parked.mock.restore();
+
+        assert.equal(connection.parking, repark);
+        await client.listSessions(); // Socket barrier: the broker processed every park/unpark.
+        const receipt = await sender.send(peerId, { text: "Check the broker fence" });
+        assert.equal(receipt.accepted, true);
+        assert.equal(receipt.delivered, !repark);
+        assert.equal(receipt.queued === true, repark);
+      }
+
+      const disconnect = client.disconnect.bind(client);
+      t.mock.method(client, "disconnect", async () => {
+        await disconnect();
+        client.emit("disconnected", new Error("transport closed during shutdown"), false);
+      });
+      await connection.shutdown();
+      assert.equal(connection.parking, true, "working_session_save runs after shutdown");
+      assert.equal(lifecycle.snapshot().connected, false);
+      await assert.rejects(connection.ensure(), /shutting down/u);
+
+      connection.start(native.context, lifecycle.start(native.context));
+      assert.equal(connection.parking, false);
+    },
+  );
+
+  nodeIt("a rejected disconnect still clears the transport during shutdown", async (t) => {
+    await startIsolatedBroker(t);
+    const { connection, lifecycle } = await connectionFixture(t, makeTempDir(t, "ic-close-"));
+    const client = await connection.ensure();
+    assert.ok(client instanceof IntercomClient);
+    const disconnect = client.disconnect.bind(client);
+    const fault = t.mock.method(client, "disconnect", async () => {
+      await disconnect();
+      throw new Error("disconnect failed");
+    });
+    try {
+      await assert.rejects(connection.shutdown(), /disconnect failed/u);
+      assert.equal(connection.active, null);
+      assert.equal(lifecycle.snapshot().connected, false);
+    } finally {
+      fault.mock.restore();
+    }
+  });
+
   nodeIt(
     "shutdown unregisters an admitted broker peer without waiting for registration acknowledgement",
     { timeout: 3500 },
@@ -1304,6 +1438,127 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         listOffsetError.content[0]?.text ?? "",
         /limit\/offset apply only to action:"last"/,
       );
+    },
+  );
+
+  nodeIt(
+    "accepted sends survive local failures, but replies never cross the case of an exact ID",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const { native, connection, lifecycle, reporter, config } = await connectionFixture(
+        t,
+        makeTempDir(t, "ic-send-"),
+      );
+      const active = await connection.ensure();
+      const recipient = new IntercomClient();
+      registerDisconnect(t, recipient);
+      await recipient.connect({ cwd: REPO_ROOT, model: "fixture" }, "Reply-Peer");
+      const outbound = new IntercomOutbound(
+        {
+          pi: native.pi,
+          lifecycle,
+          connection,
+          devices: new RemoteDevices(config, false),
+          journal: { isReply: () => true },
+          reporter,
+        },
+        config,
+      );
+      const warnings = t.mock.method(reporter, "report", () => undefined);
+      const record = t.mock.method(native.pi, "appendEntry", () => {
+        throw new Error("journal unavailable");
+      });
+      const status = t.mock.method(connection, "syncStatus", () => {
+        throw new Error("presence unavailable");
+      });
+
+      const received: Message[] = [];
+      recipient.on("message", (_from: SessionInfo, message: Message) => received.push(message));
+      const call = { ctx: native.context, signal: undefined };
+      const result = await outbound.send(
+        active,
+        { action: "send", to: "Reply-Peer", message: "exact match" },
+        call,
+      );
+      assert.equal(result.isError, false, JSON.stringify(result));
+      assert.equal(result.details?.delivered, true);
+      const wrongCase = await outbound.send(
+        active,
+        { action: "send", to: "reply-peer", message: "departed peer" },
+        call,
+      );
+      assert.equal(wrongCase.isError, true);
+      assert.equal(wrongCase.details?.accepted, false);
+      await recipient.listSessions();
+      assert.deepEqual(
+        received.map((message) => [message.id, message.content.text]),
+        [[result.details.messageId, "exact match"]],
+      );
+      assert.equal(record.mock.callCount(), 1);
+      assert.equal(status.mock.callCount(), 1);
+      assert.deepEqual(
+        warnings.mock.calls.map(({ arguments: [, detail, level] }) => [detail, level]),
+        [
+          ["Intercom couldn't record the send: journal unavailable", "warning"],
+          ["Intercom couldn't update send status: presence unavailable", "warning"],
+        ],
+      );
+    },
+  );
+
+  nodeIt("remote last provides the exact local-only recovery call before connecting", async (t) => {
+    const { native, connection, config } = await connectionFixture(t, makeTempDir(t, "ic-last-"));
+    const devices = new RemoteDevices(
+      { ...config, device: "desk", otherDevices: ["laptop"] },
+      false,
+    );
+    const ensure = t.mock.method(connection, "ensure", async () => {
+      throw new Error("broker unavailable");
+    });
+    const unused = async () => {
+      throw new Error("unexpected tool operation");
+    };
+    const tools = new IntercomTools({
+      connection,
+      outbound: { destination: devices.destination.bind(devices), send: unused },
+      inspection: { list: unused, listDevices: unused, status: unused },
+    });
+    const result = await tools.execute(
+      { action: "last", to: "worker@LAPTOP", entryId: "previous", offset: 12 },
+      undefined,
+      native.context,
+    );
+    assert.equal(result.isError, true);
+    assert.equal(ensure.mock.callCount(), 0);
+    assert.equal(
+      result.content[0]?.text,
+      'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"previous","offset":12}) on laptop.',
+    );
+  });
+
+  nodeIt(
+    "the supported client rejects invalid message IDs before a guarded broker send",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const client = await connectIntercom({
+        spawn: false,
+        session: { cwd: REPO_ROOT, model: "fixture" },
+      });
+      t.after(() => client.disconnect());
+      const send = t.mock.method(IntercomClient.prototype, "send");
+      const guard = {
+        rootSessionId: "session",
+        peerId: "peer",
+        incarnation: "incarnation",
+        applicationGuard: "application",
+      };
+      for (const messageId of ["", "two\nlines"]) {
+        await assert.rejects(
+          client.send("peer", { text: "hello", guard, messageId }),
+          /An exact guarded nonblocking send with an original message ID is required/u,
+        );
+      }
+      assert.equal(send.mock.callCount(), 0);
     },
   );
 

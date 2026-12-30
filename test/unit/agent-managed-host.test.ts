@@ -23,12 +23,16 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import type { BackgroundWork } from "../../src/agent/background-work.ts";
+import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { CompletionSchedule } from "../../src/agent/completion-schedule.ts";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import {
   attachmentSchema,
   commandSchema,
   type Launch,
   type Result,
 } from "../../src/agent/contracts.ts";
+import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { prepareLaunch, type LaunchContext } from "../../src/agent/launch.ts";
 import { notifications } from "../../src/agent/notifications.ts";
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
@@ -428,6 +432,65 @@ nodeTest(
     assert.equal(attachment("official")?.attached, false);
   },
 );
+
+nodeTest(
+  "a failed completion start releases the coordinator and its inventory subscription",
+  async (t) => {
+    const sessionId = "completion-start-failed";
+    const base = ownerDirectory(getPiAgentDir(), sessionId);
+    fs.mkdirSync(base, { recursive: true });
+    const host = await worker(t, sessionId);
+    const close = t.mock.method(CompletionCoordinator.prototype, "close");
+    const invalidate = t.mock.method(CompletionWatches.prototype, "invalidate");
+    const failure = new Error("completion poll could not start");
+    t.mock.method(CompletionSchedule.prototype, "pollIn", () => {
+      notifyInventory(base, "test-run");
+      throw failure;
+    });
+
+    await assert.rejects(host.start(), (error: unknown) => error === failure);
+    assert.equal(invalidate.mock.callCount(), 1, "start must have installed the subscription");
+    notifyInventory(base, "test-run");
+    assert.equal(invalidate.mock.callCount(), 1, "failed start must remove the subscription");
+    assert.equal(close.mock.callCount(), 1);
+    await host.shutdown();
+    assert.equal(close.mock.callCount(), 1, "shutdown must not see the failed coordinator");
+  },
+);
+
+for (const timing of ["before", "during"] as const) {
+  nodeTest(
+    `shutdown ${timing} re-attachment closes the previous coordinator only once`,
+    async (t) => {
+      const sessionId = `completion-shutdown-${timing}-reattach`;
+      const base = ownerDirectory(getPiAgentDir(), sessionId);
+      fs.mkdirSync(base, { recursive: true });
+      const host = await worker(t, sessionId);
+      await host.start();
+      const close = t.mock.method(CompletionCoordinator.prototype, "close");
+      const entered = Promise.withResolvers<undefined>();
+      const mkdir = fs.promises.mkdir;
+      const mkdirCalls = t.mock.method(
+        fs.promises,
+        "mkdir",
+        (...args: Parameters<typeof mkdir>) => {
+          if (args[0] === base) {
+            entered.resolve(undefined);
+          }
+          return mkdir(...args);
+        },
+      );
+
+      const reattach = host.start(host.sessionFile, "resume");
+      if (timing === "during") {
+        await Promise.race([entered.promise, reattach]);
+      }
+      await Promise.all([reattach, host.shutdown()]);
+      assert.ok(mkdirCalls.mock.calls.some((call) => call.arguments[0] === base));
+      assert.equal(close.mock.callCount(), 1);
+    },
+  );
+}
 
 nodeTest(
   "a managed worker attaches its launcher only after readiness is accepted, and hands children off",

@@ -114,15 +114,23 @@ export function auditTo(path: string): void {
   audit = { file: new AuditFile(path), lost: 0 };
 }
 
+function formatLogLine(event: string, fields: UnknownRecord): string {
+  return `${JSON.stringify({ timestamp: new Date().toISOString(), event, ...fields })}\n`;
+}
+
 export function log(event: string, fields: UnknownRecord = {}): void {
-  const line = `${JSON.stringify({ timestamp: new Date().toISOString(), event, ...fields })}\n`;
+  const line = formatLogLine(event, fields);
   if (audit !== undefined) {
     if (!audit.file.write(line)) {
       audit.lost = Math.min(Number.MAX_SAFE_INTEGER, audit.lost + 1);
     } else if (audit.lost > 0) {
-      const lostEvents = audit.lost;
-      audit.lost = 0;
-      log("log_overflow", { result: "metadata_lost", lostEvents });
+      const overflowLine = formatLogLine("log_overflow", {
+        result: "metadata_lost",
+        lostEvents: audit.lost,
+      });
+      if (audit.file.write(overflowLine)) {
+        audit.lost = 0;
+      }
     }
     return;
   }

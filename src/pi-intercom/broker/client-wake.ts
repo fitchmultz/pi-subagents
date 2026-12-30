@@ -2,7 +2,7 @@ import type net from "node:net";
 import type { EventEmitter } from "node:events";
 import type { WakeResult } from "../types.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
-import { validateIntercomMessageSize, writeMessage } from "./framing.ts";
+import { frameSizeError, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 
 /** Negotiated wake outcomes; old brokers and clients keep the original wake event. */
 export class WakeMessages {
@@ -47,14 +47,14 @@ export class WakeMessages {
       return;
     }
     const frame = { type: "wake_result", requestId, result };
-    writeMessage(
-      this.socket(),
-      validateIntercomMessageSize(frame) === null
-        ? frame
-        : {
-            ...frame,
-            result: { status: "failed", reason: "Wake failed; inspect the agent run for details." },
-          },
-    );
+    const serialized = serializeFrame(frame);
+    if (frameSizeError(serialized.size)) {
+      writeMessage(this.socket(), {
+        ...frame,
+        result: { status: "failed", reason: "Wake failed; inspect the agent run for details." },
+      });
+    } else {
+      writeFrame(this.socket(), serialized);
+    }
   }
 }
