@@ -21,8 +21,9 @@ async function sendControlRequest(
   socketPath: string,
   request: Readonly<Record<string, unknown>>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const { line } = await readLineFromSocket(socketPath, JSON.stringify(request), timeoutMs);
+  const { line } = await readLineFromSocket(socketPath, JSON.stringify(request), timeoutMs, signal);
   return line;
 }
 
@@ -56,6 +57,7 @@ async function sendHookRequest(
       socketPath,
       { type: "hook", payload },
       HOOK_TIMEOUT_MS,
+      deadline,
     );
     if (response !== undefined || !deadline || deadline.aborted) {
       return response;

@@ -102,21 +102,39 @@ async function executeStatus(
   }
 }
 
+function validateExternalRequest(
+  peer: ExternalToolPeer,
+  params: IntercomToolParams,
+): ToolResultLike | undefined {
+  if (params.action === "claim") {
+    const normalized = normalizeLine(params.message);
+    if (normalized !== undefined && normalized.length > MAX_WORKING_ON_LENGTH) {
+      return toolError(`Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer.`);
+    }
+    return;
+  }
+  if (params.action === "last") {
+    if (params.to === undefined || params.to === "") {
+      return toolError("Missing 'to' parameter");
+    }
+    const address = peer.devices.destination(params.to);
+    if (address?.kind === "remote") {
+      return remoteLastError(address, params);
+    }
+  }
+  return;
+}
+
 async function executeLast(
   peer: ExternalToolPeer,
   active: IntercomTransport,
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
-  if (params.to === undefined || params.to === "") {
-    return toolError("Missing 'to' parameter");
-  }
+  const to = params.to ?? "";
   try {
-    const address = peer.devices.destination(params.to);
-    if (address?.kind === "remote") {
-      return remoteLastError(address, params);
-    }
-    const { name, suffix } = address ?? { name: params.to, suffix: "" };
+    const address = peer.devices.destination(to);
+    const { name, suffix } = address?.kind === "local" ? address : { name: to, suffix: "" };
     const target = (await resolveConnectedTarget(active, name, suffix)) ?? name;
     signal?.throwIfAborted();
     const result = await active.last(target, {
@@ -134,9 +152,6 @@ async function executeLast(
 
 function executeClaim(peer: ExternalToolPeer, params: IntercomToolParams): ToolResultLike {
   const normalized = normalizeLine(params.message);
-  if (normalized !== undefined && normalized.length > MAX_WORKING_ON_LENGTH) {
-    return toolError(`Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer.`);
-  }
   peer.setWorkingOn(normalized);
   if (normalized === undefined) {
     return toolText("Cleared workingOn claim.", { workingOn: null });
@@ -232,7 +247,7 @@ export async function executeExternalIntercomTool(
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
-  const invalid = validateIntercomArguments(params);
+  const invalid = validateIntercomArguments(params) ?? validateExternalRequest(peer, params);
   if (invalid) {
     return invalid;
   }

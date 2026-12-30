@@ -138,21 +138,29 @@ export function createManagedCodexPeer(options: {
           if (steered.ok) {
             return steered;
           }
-          // Stop may have marked the peer idle while the daemon request was in flight.
+          // Stop may have marked the peer idle or closed while the daemon request was in flight.
+          if (entry.peer.isClosed()) {
+            return { ok: false, reason: "peer_closed" };
+          }
           const { isIdle } = entry.peer;
           if (!isIdle) {
             return { ok: false, reason: "session_busy" };
           }
           if ((await hasCodexHooks()) && (await appServers.hasActiveTurn(id, entry.codexHome))) {
-            entry.peer.setStatus("working");
+            if (!entry.peer.isClosed()) {
+              entry.peer.setStatus("working");
+            }
           }
-          // A hook may have started a turn while the native probes were in flight.
+          // A hook may have started a turn or closed the peer while the native probes were in flight.
+          if (entry.peer.isClosed()) {
+            return { ok: false, reason: "peer_closed" };
+          }
           if (!entry.peer.isIdle) {
             return { ok: false, reason: "session_busy" };
           }
           return await sendViaCodexQueue(id, text, {
             codexHome: entry.codexHome,
-            cwd: initial.cwd,
+            cwd: entry.peer.currentCwd,
           });
         },
         readLastMessage: (id, _transcriptPath, session, query) =>

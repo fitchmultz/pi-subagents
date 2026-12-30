@@ -26,6 +26,7 @@ import {
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
+import { scanRangeFromTail } from "../../src/pi-intercom/harness/delivery.ts";
 import {
   parseJsonRecord,
   readLineFromSocket,
@@ -1001,6 +1002,181 @@ nodeDescribe("performance and resource-utilization fixes", () => {
         false,
         "earlier retired IDs remain tombstoned for the session replay guard",
       );
+    },
+  );
+
+  nodeIt(
+    "scanRangeFromTail handles multi-chunk lines, CRLF/UTF-8 boundaries, short reads, and empty ranges",
+    (t) => {
+      const dir = makeTempDir(t, "scan-tail-");
+      const file = path.join(dir, "lines.txt");
+      // Build a multi-chunk line (> 192 KiB) with CRLF and 4-byte UTF-8 across 64 KiB boundaries.
+      const padA = "a".repeat(65_534);
+      const padB = "b".repeat(65_535);
+      const longLine = `${padA}🐈${padB}`;
+      const content = `first\r\n${longLine}\r\nthird-tail`;
+      fs.writeFileSync(file, content, "utf8");
+      const raw = Buffer.from(content, "utf8");
+      const fd = fs.openSync(file, "r");
+      t.after(() => fs.closeSync(fd));
+
+      // 1. Empty range (end <= start) must not read from fd.
+      let readCalls = 0;
+      const origReadSync = fs.readSync;
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      t.mock.method(fs, "readSync", (...args: Parameters<typeof fs.readSync>) => {
+        readCalls += 1;
+        return origReadSync(...args);
+      });
+      syncBuiltinESMExports();
+      const prefixOnly = scanRangeFromTail(
+        { fd, start: 10, end: 10, prefix: Buffer.from("pref") },
+        () => false,
+      );
+      assert.equal(readCalls, 0);
+      assert.equal(prefixOnly.toString("utf8"), "pref");
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+
+      // 2. Multi-chunk scan preserves exact lines, offsets, CRLF, UTF-8, and trailing buffer.
+      const rows: Array<{ line: string; offset: number }> = [];
+      const trailing = scanRangeFromTail({ fd, start: 0, end: raw.length }, (line, byteOffset) => {
+        rows.push({ line, offset: byteOffset });
+        return false;
+      });
+      assert.equal(trailing.toString("utf8"), "third-tail");
+      assert.deepEqual(rows, [
+        { line: "third-tail", offset: raw.indexOf("third-tail") },
+        { line: longLine, offset: Buffer.byteLength("first\r\n") },
+        { line: "first", offset: 0 },
+      ]);
+
+      // 3. Short fs.readSync calls (returning at most 19 bytes per call) reconstruct every byte.
+      const shortFile = path.join(dir, "short.txt");
+      const shortContent = "alpha\r\nbeta-🐈-gamma\ndelta";
+      fs.writeFileSync(shortFile, shortContent, "utf8");
+      const shortRaw = Buffer.from(shortContent, "utf8");
+      const shortFd = fs.openSync(shortFile, "r");
+      t.after(() => fs.closeSync(shortFd));
+      let shortReadCalls = 0;
+      const realReadSync = fs.readSync;
+      t.mock.method(
+        fs,
+        "readSync",
+        (
+          targetFd: number,
+          buf: NodeJS.ArrayBufferView,
+          offset: number,
+          length: number,
+          position: fs.ReadPosition | null,
+        ) => {
+          shortReadCalls += 1;
+          return realReadSync(targetFd, buf, offset, Math.min(length, 19), position);
+        },
+      );
+      syncBuiltinESMExports();
+      const shortRows: Array<{ line: string; offset: number }> = [];
+      const shortTrailing = scanRangeFromTail(
+        { fd: shortFd, start: 0, end: shortRaw.length },
+        (line, byteOffset) => {
+          shortRows.push({ line, offset: byteOffset });
+          return false;
+        },
+      );
+      assert.ok(
+        shortReadCalls > 1,
+        `Expected multiple short readSync calls, got ${shortReadCalls}`,
+      );
+      assert.equal(shortTrailing.toString("utf8"), "delta");
+      assert.deepEqual(shortRows, [
+        { line: "delta", offset: shortRaw.indexOf("delta") },
+        { line: "beta-🐈-gamma", offset: Buffer.byteLength("alpha\r\n") },
+        { line: "alpha", offset: 0 },
+      ]);
+    },
+  );
+
+  nodeIt(
+    "pruneStaleAgyFiles rejects non-decimal wake PIDs and keeps live-PID wake files despite dead conv index",
+    async (t) => {
+      const dead = await deadPid();
+      const stateDir = agyStateDir();
+      const wakeDir = agyWakeDir();
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(wakeDir, { recursive: true, mode: 0o700 });
+
+      // Live PID wake file alongside a dead conversation index with newer mtime must survive.
+      const liveConvId = "live-wake-dead-idx";
+      const liveConvPath = agyConversationIndexPath(liveConvId);
+      const liveWakePath = agyWakeFilePath(liveConvId);
+      t.after(() => {
+        fs.rmSync(liveConvPath, { force: true });
+        fs.rmSync(liveWakePath, { force: true });
+      });
+      fs.writeFileSync(
+        liveWakePath,
+        `ANTIGRAVITY_LS_ADDRESS=localhost:54399\nANTIGRAVITY_CSRF_TOKEN=tok\nANTIGRAVITY_LS_PID=${process.pid}\n`,
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        liveConvPath,
+        JSON.stringify({ socketPath: agyControlSocketPath(dead), lsPid: dead, mcpPid: dead }),
+        { mode: 0o600 },
+      );
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(liveConvPath, future, future);
+
+      // Non-decimal PIDs (hex, scientific, signed) must not be treated as live PIDs.
+      const hexConvId = "nondecimal-pid-wake";
+      const hexConvPath = agyConversationIndexPath(hexConvId);
+      const hexWakePath = agyWakeFilePath(hexConvId);
+      t.after(() => {
+        fs.rmSync(hexConvPath, { force: true });
+        fs.rmSync(hexWakePath, { force: true });
+      });
+      fs.writeFileSync(hexWakePath, `ANTIGRAVITY_LS_PID=0x${process.pid.toString(16)}\n`, {
+        mode: 0o600,
+      });
+      fs.writeFileSync(
+        hexConvPath,
+        JSON.stringify({ socketPath: agyControlSocketPath(dead), lsPid: dead, mcpPid: dead }),
+        { mode: 0o600 },
+      );
+      fs.utimesSync(hexConvPath, future, future);
+
+      pruneStaleAgyFiles();
+
+      assert.equal(fs.existsSync(liveConvPath), false, "dead conv index is pruned");
+      assert.equal(
+        fs.existsSync(liveWakePath),
+        true,
+        "live-PID wake file survives dead conv index",
+      );
+      assert.equal(
+        fs.existsSync(hexWakePath),
+        false,
+        "hex PID is ignored so stale wake file is pruned via dead conv index",
+      );
+
+      // writeConversationIndex cleans up its temp file when rename fails.
+      const dirCollisionId = "rename-fail-conv";
+      const targetAsDir = agyConversationIndexPath(dirCollisionId);
+      fs.mkdirSync(targetAsDir, { recursive: true });
+      t.after(() => fs.rmSync(targetAsDir, { recursive: true, force: true }));
+      assert.throws(() =>
+        writeConversationIndex(dirCollisionId, {
+          socketPath: agyControlSocketPath(process.pid),
+          lsPid: process.pid,
+          mcpPid: process.pid,
+        }),
+      );
+      const leftoverTemps = fs
+        .readdirSync(stateDir)
+        .filter((name) => name.startsWith(`.conv-${dirCollisionId}.`));
+      assert.deepEqual(leftoverTemps, []);
     },
   );
 });

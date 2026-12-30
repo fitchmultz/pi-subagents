@@ -20,7 +20,6 @@ export interface ClaudeHookInput {
   readonly lastAssistantMessage?: string | undefined;
   readonly error?: string | undefined;
   readonly source?: string | undefined;
-  readonly reason?: string | undefined;
 }
 
 export interface ClaudeToolCorrelation {
@@ -70,7 +69,6 @@ export function parseClaudeHookInput(raw: unknown): ClaudeHookInput {
     lastAssistantMessage: optionalString(raw, "last_assistant_message"),
     error: errorDetailText(raw),
     source: optionalString(raw, "source"),
-    reason: optionalString(raw, "reason"),
   };
 }
 

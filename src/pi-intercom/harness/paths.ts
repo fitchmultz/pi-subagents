@@ -118,19 +118,28 @@ export async function listenControlServer(server: Server, path: string): Promise
   const candidate = join(directory, `.bind-${randomBytes(3).toString("base64url")}`);
   server.listen(candidate);
   await once(server, "listening");
-  fs.chmodSync(candidate, 0o600);
-  const { dev, ino } = fs.lstatSync(candidate, { bigint: true });
-  // rename alone would replace another publisher. Claim the name exclusively
-  // with a link that already serves connections, including on Termux.
-  fs.symlinkSync(candidate, path);
-  const claim = captureEndpointIdentity(path);
   try {
-    fs.renameSync(candidate, path);
+    fs.chmodSync(candidate, 0o600);
+    const { dev, ino } = fs.lstatSync(candidate, { bigint: true });
+    // rename alone would replace another publisher. Claim the name exclusively
+    // with a link that already serves connections, including on Termux.
+    fs.symlinkSync(candidate, path);
+    const claim = captureEndpointIdentity(path);
+    try {
+      fs.renameSync(candidate, path);
+    } catch (error) {
+      removeOwnedEndpoint(claim);
+      throw error;
+    }
+    return { path, dev, ino };
   } catch (error) {
-    removeOwnedEndpoint(claim);
+    if (server.listenerCount("error") === 0) {
+      server.on("error", () => {
+        // Prevent unhandled async errors while the caller disposes the failed listener.
+      });
+    }
     throw error;
   }
-  return { path, dev, ino };
 }
 
 export async function closeControlServer(
@@ -205,22 +214,50 @@ export function writeHarnessSubagentsStatus(
   }
 }
 
-export function readHarnessSubagentsStatus(
+export function readHarnessSubagentsStatusWithIdentity(
   harness: HarnessKind,
   sessionId: string,
-): ExternalSubagentsStatus | undefined {
+): { readonly status: ExternalSubagentsStatus; readonly endpoint: OwnedEndpoint } | undefined {
   if (!isValidExternalSessionId(sessionId)) {
     return;
   }
   const filePath = harnessSubagentsStatusPath(harness, sessionId);
-  if (!isOwnedRegularFile(filePath)) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  if (!(O_NOFOLLOW > 0 && O_NONBLOCK > 0) && !isOwnedRegularFile(filePath)) {
     return;
   }
+  let fd: number;
   try {
-    return parseExternalSubagentsStatus(JSON.parse(fs.readFileSync(filePath, "utf8")));
+    fd = fs.openSync(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   } catch {
     return;
   }
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const uid = process.getuid?.();
+    if (!stat.isFile() || (uid !== undefined && Number(stat.uid) !== uid)) {
+      return;
+    }
+    const status = parseExternalSubagentsStatus(JSON.parse(fs.readFileSync(fd, "utf8")));
+    if (status === undefined) {
+      return;
+    }
+    return {
+      status,
+      endpoint: { path: filePath, dev: stat.dev, ino: stat.ino },
+    };
+  } catch {
+    return;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function readHarnessSubagentsStatus(
+  harness: HarnessKind,
+  sessionId: string,
+): ExternalSubagentsStatus | undefined {
+  return readHarnessSubagentsStatusWithIdentity(harness, sessionId)?.status;
 }
 
 export function listHarnessSubagentsStatuses(harness: HarnessKind): ExternalSubagentsStatus[] {

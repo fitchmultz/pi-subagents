@@ -72,13 +72,6 @@ class ExternalReceiptLedger implements ReceiptSource {
     this.loaded = true;
   }
 
-  private save(): void {
-    write(this.file, {
-      version: 1,
-      completions: [...this.completionMap.keys()],
-    });
-  }
-
   completions(): ReadonlyMap<string, string | undefined> {
     this.ensureLoaded();
     return this.completionMap;
@@ -86,8 +79,14 @@ class ExternalReceiptLedger implements ReceiptSource {
 
   record(noticeId: string): void {
     this.ensureLoaded();
+    if (this.completionMap.has(noticeId)) {
+      return;
+    }
+    write(this.file, {
+      version: 1,
+      completions: [...this.completionMap.keys(), noticeId],
+    });
     this.completionMap.set(noticeId, this.harness);
-    this.save();
   }
 
   prune(live: CompletionInventory): void {
@@ -108,7 +107,7 @@ class ExternalReceiptLedger implements ReceiptSource {
 }
 
 export interface ExternalNoticeCallbacks {
-  readonly commit: () => void;
+  readonly commit: () => boolean;
   readonly release: () => void;
 }
 
@@ -146,6 +145,7 @@ export class ExternalAgentOwner {
   private observed = new Map<string, string>();
   private generation: string | null = null;
   private attaching: Promise<void> | null = null;
+  private closePromise: Promise<void> | null = null;
   private unsubscribeInventory?: (() => void) | undefined;
   private inflightDeliveries = 0;
 
@@ -253,18 +253,24 @@ export class ExternalAgentOwner {
     const callbacks: ExternalNoticeCallbacks = {
       commit: () => {
         if (settled) {
-          return;
+          return true;
         }
+        let recorded = false;
         try {
           this.receipts.record(notice.id);
+          recorded = true;
         } catch (error) {
           this.reporter.report(
             `${this.harness}-receipt`,
             `${this.label} completion receipt save failed: ${errorText(error)}`,
           );
+          if (!this.isStopping() && this.generation !== null) {
+            this.schedule.pollIn();
+          }
         } finally {
           clearHold();
         }
+        return recorded;
       },
       release: clearHold,
     };
@@ -353,8 +359,9 @@ export class ExternalAgentOwner {
     }
     publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     this.generation = nextGeneration;
-    this.unsubscribeInventory = subscribeInventory(this.base, () => {
+    this.unsubscribeInventory = subscribeInventory(this.base, (runId) => {
       invalidateInventoryMembership(this.shutdown.signal);
+      this.watches.invalidate(runId);
       this.wake();
     });
     this.schedule.pollIn();
@@ -477,10 +484,12 @@ export class ExternalAgentOwner {
     this.heldIds.clear();
   }
 
-  async close(): Promise<void> {
-    if (this.isStopping()) {
-      return;
-    }
+  close(): Promise<void> {
+    this.closePromise ??= this.performClose();
+    return this.closePromise;
+  }
+
+  private async performClose(): Promise<void> {
     this.shutdown.abort();
     const inflightAttach = this.attaching;
     await Promise.allSettled([inflightAttach]);

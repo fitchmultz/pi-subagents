@@ -2,6 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import net from "node:net";
 import {
   chmodSync,
   existsSync,
@@ -23,6 +24,7 @@ import type { Completion } from "../../src/agent/notifications.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerDelegate, releaseOwnerAttachment } from "../../src/agent/run-controls.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
+import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import { AgyInboundQueue, applyHookTransition } from "../../src/pi-intercom/agy/inbound-queue.ts";
 import { inspectConversationLineage } from "../../src/pi-intercom/agy/delivery.ts";
 import { agyPeerId, parseWakeCredentials } from "../../src/pi-intercom/agy/paths.ts";
@@ -1100,5 +1102,140 @@ nodeTest(
     await exited;
 
     assert.equal(resolveAgyObserverTarget({}, { home: fakeHome, env: {} }), undefined);
+  },
+);
+
+nodeTest(
+  "ExternalAgentOwner memoizes concurrent close() and retries receipt writes without pruning",
+  async (t) => {
+    const cwd = text(process.env.HOME);
+    const agentDir = path.join(cwd, ".pi", "agent");
+    const ownerId = agyPeerId("close-receipt-test");
+    const delivered: string[] = [];
+    const owner = new ExternalAgentOwner({
+      owner: ownerId,
+      cwd: () => cwd,
+      deliverNotice: (notice, callbacks) => {
+        delivered.push(notice.id);
+        callbacks.commit();
+        return Promise.resolve();
+      },
+    });
+    t.after(async () => {
+      await owner.close();
+      rmSync(owner.base, { recursive: true, force: true });
+    });
+
+    mkdirSync(owner.base, { recursive: true, mode: 0o700 });
+    await owner.runs({ action: "list" });
+
+    // A receipt write failure must not poison in-memory completionMap when no prune occurs.
+    if (process.getuid?.() !== 0) {
+      const launch = buildTestLaunch({
+        id: "run-durable-first",
+        owner: ownerId,
+        cwd,
+        agentDir,
+        createdAt: 4001,
+      });
+      seedStoredRun(owner.base, launch, 4002);
+      const receiptsFile = path.join(owner.base, "agy-receipts.json");
+      chmodSync(owner.base, 0o500);
+      try {
+        owner.scan();
+        assert.deepEqual(delivered, ["run-durable-first"]);
+        assert.equal(existsSync(receiptsFile), false);
+      } finally {
+        chmodSync(owner.base, 0o700);
+      }
+      owner.scan();
+      assert.deepEqual(strings(record(readJson(receiptsFile)).completions), ["run-durable-first"]);
+    }
+
+    // Concurrent close() callers share the same shutdown promise.
+    const c1 = owner.close();
+    const c2 = owner.close();
+    assert.equal(c1, c2);
+    await Promise.all([c1, c2]);
+    assert.equal(record(readJson(path.join(owner.base, "attachment.json"))).attached, false);
+  },
+);
+
+nodeTest(
+  "AgyBridgeHub guards subagent tool calls, updates existing peer transcriptPath, and survives control server errors",
+  async (t) => {
+    const hub = new AgyBridgeHub(process.pid);
+    const create = t.mock.method(net, "createServer");
+    t.after(() => hub.close());
+    const socketPath = await hub.start();
+    assert.ok(socketPath !== null);
+
+    // 1. Valid rootConversationId without conversationId is refused as subagent.
+    const missingConv = await hub.executeTool(
+      { action: "status" },
+      { rootConversationId: "main-root-1234" },
+      undefined,
+    );
+    assert.equal(missingConv.isError, true);
+    assert.match(text(missingConv.content[0]?.text), /available only to main agy sessions/);
+
+    // 2. Explicit subagent (conversationId !== rootConversationId) is remembered and refused even when rootConversationId is later omitted.
+    const subRefused = await hub.executeTool(
+      { action: "status" },
+      { conversationId: "sub-child-1234", rootConversationId: "main-root-1234" },
+      undefined,
+    );
+    assert.equal(subRefused.isError, true);
+    const subWithoutRoot = await hub.executeTool(
+      { action: "status" },
+      { conversationId: "sub-child-1234" },
+      undefined,
+    );
+    assert.equal(subWithoutRoot.isError, true);
+    assert.match(text(subWithoutRoot.content[0]?.text), /available only to main agy sessions/);
+
+    // 3. Passing rootConversationId === conversationId clears subagentIds; omitting rootConversationId for a main peer succeeds and updates transcriptPath.
+    const artifactsDir = mkdtempSync(path.join(text(process.env.HOME), "agy-art-"));
+    t.after(() => rmSync(artifactsDir, { recursive: true, force: true }));
+    const logsDir = path.join(artifactsDir, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      path.join(logsDir, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "Updated transcript reply",
+      })}\n`,
+    );
+    const clearedResult = await hub.executeTool(
+      { action: "claim", message: "main-work" },
+      { conversationId: "sub-child-1234", rootConversationId: "sub-child-1234" },
+      undefined,
+    );
+    assert.equal(clearedResult.isError, false);
+    const updatedResult = await hub.executeTool(
+      { action: "last", to: agyPeerId("sub-child-1234") },
+      { conversationId: "sub-child-1234", artifactsDir },
+      undefined,
+    );
+    assert.notEqual(updatedResult.isError, true);
+    assert.match(text(updatedResult.content[0]?.text), /Updated transcript reply/);
+
+    // 4. Two main conversations invoking tools in the same batch must not retire the first peer before its tool starts.
+    const [batchA, batchB] = await Promise.all([
+      hub.executeTool({ action: "status" }, { conversationId: "main-batch-aaaa" }, undefined),
+      hub.executeTool({ action: "status" }, { conversationId: "main-batch-bbbb" }, undefined),
+    ]);
+    assert.equal(batchA.isError, false);
+    assert.equal(batchB.isError, false);
+
+    // 5. Post-listen control server error does not throw unhandled 'error'.
+    const server = create.mock.calls[0]?.result;
+    assert.ok(server !== undefined);
+    server.emit("error", new Error("synthetic control server failure"));
+    await delay(20);
+    assert.equal(hub.controlSocketPath, null);
   },
 );

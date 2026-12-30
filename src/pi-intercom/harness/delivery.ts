@@ -94,25 +94,42 @@ export function formatExternalAgentNotice(notice: Completion): {
   };
 }
 
-function emitBufferLinesFromEnd(
-  combined: Buffer,
-  chunkStartOffset: number,
-  onLine: (line: string, byteOffset: number) => boolean,
-): { readonly stopped: boolean; readonly carry: Buffer } {
-  let end = combined.length;
-  let newline = combined.lastIndexOf(0x0a, end - 1);
-  while (newline !== -1) {
-    const lineStart = newline + 1;
-    const lineEnd = end > lineStart && combined[end - 1] === 0x0d ? end - 1 : end;
-    if (
-      onLine(combined.subarray(lineStart, lineEnd).toString("utf8"), chunkStartOffset + lineStart)
-    ) {
-      return { stopped: true, carry: Buffer.alloc(0) };
+function readChunkFully(fd: number, target: Buffer, windowStart: number, readSize: number): number {
+  let offset = 0;
+  while (offset < readSize) {
+    const bytesRead = fs.readSync(fd, target, offset, readSize - offset, windowStart + offset);
+    if (bytesRead <= 0) {
+      break;
     }
-    end = newline;
-    newline = end > 0 ? combined.lastIndexOf(0x0a, end - 1) : -1;
+    offset += bytesRead;
   }
-  return { stopped: false, carry: Buffer.from(combined.subarray(0, end)) };
+  return offset;
+}
+
+function concatCarryParts(
+  head: Buffer | undefined,
+  reversedCarry: Buffer[],
+): { readonly buffer: Buffer; readonly owned: boolean } {
+  if (reversedCarry.length === 0) {
+    return { buffer: head ?? Buffer.alloc(0), owned: head === undefined };
+  }
+  reversedCarry.reverse();
+  const parts = head && head.length > 0 ? [head, ...reversedCarry] : reversedCarry;
+  const buffer = parts.length === 1 && parts[0] !== undefined ? parts[0] : Buffer.concat(parts);
+  reversedCarry.length = 0;
+  return { buffer, owned: true };
+}
+
+function emitLineBuffer(
+  lineBuf: Buffer,
+  byteOffset: number,
+  onLine: (line: string, byteOffset: number) => boolean,
+): boolean {
+  const lineEnd =
+    lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d
+      ? lineBuf.length - 1
+      : lineBuf.length;
+  return onLine(lineBuf.subarray(0, lineEnd).toString("utf8"), byteOffset);
 }
 
 /**
@@ -154,45 +171,60 @@ export function scanRangeFromTail(
   },
   onLine: (line: string, byteOffset: number) => boolean,
 ): Buffer {
-  let position = end;
   let trailing: Buffer | undefined;
-  let carry: Buffer = Buffer.alloc(0);
-  const chunkBuf = Buffer.allocUnsafe(TAIL_CHUNK_BYTES);
-  while (position > start) {
-    const readSize = Math.min(TAIL_CHUNK_BYTES, position - start);
-    position -= readSize;
-    const bytesRead = fs.readSync(fd, chunkBuf, 0, readSize, position);
-    if (bytesRead <= 0) {
-      break;
-    }
-    const slice = chunkBuf.subarray(0, bytesRead);
-    const combined = carry.length > 0 ? Buffer.concat([slice, carry]) : slice;
-    if (trailing === undefined) {
-      const newline = combined.lastIndexOf(0x0a);
-      if (newline >= 0) {
-        trailing = Buffer.from(combined.subarray(newline + 1));
+  const carryParts: Buffer[] = [];
+  if (end > start) {
+    let position = end;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(TAIL_CHUNK_BYTES, end - start));
+    while (position > start) {
+      const readSize = Math.min(TAIL_CHUNK_BYTES, position - start);
+      position -= readSize;
+      const bytesRead = readChunkFully(fd, chunkBuf, position, readSize);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const lastNewline = slice.lastIndexOf(0x0a);
+      if (lastNewline === -1) {
+        carryParts.push(Buffer.from(slice));
+        continue;
+      }
+      const { buffer: tailLine, owned } = concatCarryParts(
+        slice.subarray(lastNewline + 1),
+        carryParts,
+      );
+      trailing ??= owned ? tailLine : Buffer.from(tailLine);
+      if (emitLineBuffer(tailLine, position + lastNewline + 1, onLine)) {
+        return trailing;
+      }
+      let lineLimit = lastNewline;
+      let newline = lineLimit > 0 ? slice.lastIndexOf(0x0a, lineLimit - 1) : -1;
+      while (newline !== -1) {
+        const lineStart = newline + 1;
+        if (emitLineBuffer(slice.subarray(lineStart, lineLimit), position + lineStart, onLine)) {
+          return trailing;
+        }
+        lineLimit = newline;
+        newline = lineLimit > 0 ? slice.lastIndexOf(0x0a, lineLimit - 1) : -1;
+      }
+      if (lineLimit > 0) {
+        carryParts.push(Buffer.from(slice.subarray(0, lineLimit)));
       }
     }
-    const result = emitBufferLinesFromEnd(combined, position, onLine);
-    if (result.stopped) {
-      return trailing ?? Buffer.alloc(0);
-    }
-    carry = result.carry;
   }
-  const first = initialRow(prefix, carry, start, onLine);
+  const first = initialRow(prefix, carryParts, start, onLine);
   return trailing ?? first;
 }
 
 function initialRow(
   prefix: Buffer | undefined,
-  chunk: Buffer,
+  carryParts: Buffer[],
   start: number,
   onLine: (line: string, byteOffset: number) => boolean,
 ): Buffer {
-  const carry = prefix && prefix.length > 0 ? Buffer.concat([prefix, chunk]) : chunk;
+  const { buffer: carry } = concatCarryParts(prefix, carryParts);
   if (carry.length > 0) {
-    const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
-    onLine(carry.subarray(0, lineEnd).toString("utf8"), start - (prefix?.length ?? 0));
+    emitLineBuffer(carry, start - (prefix?.length ?? 0), onLine);
   }
   return carry;
 }

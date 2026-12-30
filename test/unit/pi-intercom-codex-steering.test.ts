@@ -3,17 +3,22 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { CodexAppServerPool } from "../../src/pi-intercom/codex/app-server.ts";
+import { createServer } from "node:http";
+import { WebSocketServer } from "ws";
+import { CodexAppServerPool, withCodexAppServer } from "../../src/pi-intercom/codex/app-server.ts";
 import { trySteerCodexDaemon } from "../../src/pi-intercom/codex/daemon-steer.ts";
 import {
   checkCodexHooks,
@@ -433,5 +438,244 @@ nodeTest(
     assert.equal(await pool.trustedCodexHooksMtimeMs(home), activated);
     writeFileSync(file, '{"hooks":{}}');
     assert.equal(await pool.trustedCodexHooksMtimeMs(home), undefined);
+  },
+);
+
+nodeTest(
+  "Codex userLayerConfig never copies foreign layer hooks.state when user layer omits hooks.state",
+  async (t) => {
+    const home = shortCodexHome(t);
+    const exe = join(home, "fake-codex-empty-user.mjs");
+    const config = join(home, "native-config.json");
+    const file = join(home, "hooks.json");
+    writeFileSync(config, JSON.stringify({ features: { hooks: true } }));
+    writeFileSync(
+      exe,
+      `#!${process.execPath}
+import { createInterface } from 'node:readline';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const home = process.env.CODEX_HOME;
+const file = join(home, 'hooks.json');
+const configFile = join(home, 'native-config.json');
+const user = JSON.parse(readFileSync(configFile, 'utf8'));
+function list() {
+  const hooks = [];
+  const groups = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).hooks : {};
+  for (const [event, entries] of Object.entries(groups)) {
+    entries.forEach((group, i) => group.hooks.forEach((hook, j) => {
+      const eventName = event[0].toLowerCase() + event.slice(1);
+      const key = 'opaque.' + eventName + ':' + i + ':' + j;
+      const currentHash = 'sha256:' + eventName + i + j + (hook.command.includes('/old/') ? ':old' : '');
+      const state = user.hooks?.state?.[key];
+      hooks.push({ key, eventName, source: 'user', handlerType: hook.type, command: hook.command, currentHash,
+        matcher: group.matcher ?? null, additionalContextLimit: hook.additionalContextLimit ?? null,
+        enabled: state?.enabled === true, trustStatus: state?.trusted_hash === currentHash ? 'trusted' : 'untrusted' });
+    }));
+  }
+  return { data: [{ hooks, warnings: [], errors: [] }] };
+}
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) continue;
+  let result = {};
+  if (method === 'hooks/list') result = list();
+  else if (method === 'config/read') {
+    const merged = structuredClone(user);
+    merged.hooks = { state: { ...(user.hooks?.state ?? {}), system_only: { enabled: true } } };
+    result = { config: merged, layers: [{ name: { type: 'user' }, config: user }] };
+  } else if (method === 'config/batchWrite') {
+    for (const { keyPath, mergeStrategy, value } of params.edits) {
+      if (keyPath === 'hooks.state') {
+        user.hooks = { state: mergeStrategy === 'replace' ? value : { ...(user.hooks?.state ?? {}), ...value } };
+      }
+    }
+    writeFileSync(configFile, JSON.stringify(user));
+    result = { status: 'ok' };
+  }
+  console.log(JSON.stringify({ id, result }));
+}
+`,
+      { mode: 0o755 },
+    );
+    // Seed an existing hook with a different command so install replaces stale keys via userHookState().
+    writeFileSync(
+      file,
+      JSON.stringify({
+        hooks: {
+          Stop: [
+            { hooks: [{ type: "command", command: "node /old/pi-intercom/codex/hook-cli.js" }] },
+            { hooks: [{ type: "command", command: "node /old/pi-intercom/codex/hook-cli.js" }] },
+          ],
+        },
+      }),
+    );
+    await installCodexHooks({ codexHome: home, codexExe: exe, hookCommand: command });
+    const saved = record(readJson(config));
+    const savedState = record(record(saved.hooks).state);
+    assert.equal(Object.hasOwn(savedState, "system_only"), false);
+  },
+);
+
+nodeTest(
+  "Codex app-server ignores server-initiated request frames and rejects responses missing result",
+  async (t) => {
+    const home = shortCodexHome(t);
+    const exe = join(home, "fake-codex-rpc.mjs");
+    writeFileSync(
+      exe,
+      `#!${process.execPath}
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) continue;
+  if (method === 'initialize') {
+    console.log(JSON.stringify({ id, result: {} }));
+  } else if (method === 'server/request-collision') {
+    // Emit a server-initiated request with the same numeric id BEFORE the real response.
+    console.log(JSON.stringify({ id, method: 'server/ping', params: {} }));
+    console.log(JSON.stringify({ id, result: { ok: true } }));
+  } else if (method === 'missing/result') {
+    console.log(JSON.stringify({ id }));
+  }
+}
+`,
+      { mode: 0o755 },
+    );
+    await withCodexAppServer(home, exe, async (request) => {
+      const ok = await request("server/request-collision", {});
+      assert.deepEqual(ok, { ok: true });
+      await assert.rejects(request("missing/result", {}), /missing result/);
+    });
+  },
+);
+
+nodeTest(
+  "Codex control steer returns immediately when socket closes right after open",
+  async (t) => {
+    const home = shortCodexHome(t);
+    const directory = join(home, "app-server-control");
+    mkdirSync(directory, { recursive: true });
+    const server = createServer();
+    const wss = new WebSocketServer({ server });
+    wss.on("connection", (socket) => {
+      socket.close();
+    });
+    const sockPath = join(directory, "app-server-control.sock");
+    await new Promise<void>((resolve) => {
+      server.listen(sockPath, resolve);
+    });
+    deferCleanup(t, async () => {
+      wss.close();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    });
+    const started = performance.now();
+    const outcome = await trySteerCodexDaemon("thread", "hello", home);
+    const elapsed = performance.now() - started;
+    assert.equal(outcome.ok, false);
+    assert.ok(elapsed < 1000, `Expected quick close return, got ${elapsed}ms`);
+  },
+);
+
+nodeTest("Codex hooks install and rollback preserve symlinked hooks.json targets", async (t) => {
+  const { home, file, options, calls } = fakeCodex(t);
+  const dotfilesDir = shortCodexHome(t);
+  const realTarget = join(dotfilesDir, "hooks.json");
+  const oldCommand = "node /old/pi-intercom/codex/hook-cli.js";
+  const initialContent = `${JSON.stringify({ hooks: { PreToolUse: [unrelated] } }, null, 2)}\n`;
+  writeFileSync(realTarget, initialContent, { mode: 0o600 });
+  symlinkSync(realTarget, file);
+
+  await installCodexHooks({ ...options, hookCommand: oldCommand });
+  assert.equal(lstatSync(file).isSymbolicLink(), true, "install must preserve hooks.json symlink");
+  assert.match(readFileSync(realTarget, "utf8"), /\/old\/pi-intercom\/codex\/hook-cli\.js/);
+  utimesSync(realTarget, 1700000000, 1700000000);
+  const priorContent = readFileSync(realTarget, "utf8");
+  const batchWritesBefore = calls().filter((call) => call.method === "config/batchWrite").length;
+
+  // Rollback on post-write verification failure must write, fail verify, restore target bytes & mtime, and preserve symlink.
+  writeFileSync(join(home, "reject-trust"), "");
+  await assert.rejects(installCodexHooks(options), /post-write verification failed/);
+  const batchWritesAfter = calls().filter((call) => call.method === "config/batchWrite").length;
+  assert.ok(
+    batchWritesAfter >= batchWritesBefore + 2,
+    "rollback test must execute post-write trust and rollback writes",
+  );
+  assert.equal(lstatSync(file).isSymbolicLink(), true, "rollback must preserve hooks.json symlink");
+  assert.equal(readFileSync(realTarget, "utf8"), priorContent);
+  assert.equal(statSync(realTarget).mtimeMs, 1700000000000);
+});
+
+nodeTest("Codex hooks install and rollback follow multi-hop dangling symlinks", async (t) => {
+  const { home, file, options, calls, setConfig } = fakeCodex(t);
+  const dotfilesDir = shortCodexHome(t);
+  const aliasLink = join(dotfilesDir, "hooks-alias.json");
+  const absentTarget = join(dotfilesDir, "hooks-target.json");
+  symlinkSync(absentTarget, aliasLink);
+  symlinkSync(aliasLink, file);
+
+  // Exercise rollback from an initially absent dangling target (initial hooks/list succeeds, write creates target, verify fails, rollback deletes target).
+  writeFileSync(join(home, "reject-trust"), "");
+  await assert.rejects(installCodexHooks(options), /post-write verification failed/);
+  const rollbackWrites = calls().filter((call) => call.method === "config/batchWrite").length;
+  assert.ok(rollbackWrites >= 2, "dangling rollback test must execute write and rollback");
+  assert.equal(lstatSync(file).isSymbolicLink(), true, "hooks.json symlink preserved on rollback");
+  assert.equal(lstatSync(aliasLink).isSymbolicLink(), true, "alias symlink preserved on rollback");
+  assert.equal(existsSync(absentTarget), false, "dangling target removed on rollback");
+
+  // Clean install creates final target while preserving both symlinks.
+  rmSync(join(home, "reject-trust"), { force: true });
+  setConfig(false, { other });
+  await installCodexHooks(options);
+  assert.equal(lstatSync(file).isSymbolicLink(), true, "hooks.json symlink preserved");
+  assert.equal(lstatSync(aliasLink).isSymbolicLink(), true, "intermediate alias symlink preserved");
+  assert.equal(existsSync(absentTarget), true, "final target created");
+  assert.match(readFileSync(absentTarget, "utf8"), /hook-cli\.js/);
+});
+
+nodeTest(
+  "Codex hooks follow POSIX path resolution for '..' after symlinked directories on dangling targets",
+  async (t) => {
+    const { home, file, options } = fakeCodex(t);
+    const configDir = join(home, "releases", "r1", "config");
+    mkdirSync(configDir, { recursive: true });
+    symlinkSync("releases/r1/config", join(home, "current"));
+    symlinkSync("current/../hooks-target.json", file);
+
+    await installCodexHooks(options);
+
+    const posixTarget = join(home, "releases", "r1", "hooks-target.json");
+    const lexicalWrongTarget = join(home, "hooks-target.json");
+    assert.equal(lstatSync(file).isSymbolicLink(), true, "hooks.json symlink preserved");
+    assert.equal(existsSync(posixTarget), true, "target created in releases/r1/hooks-target.json");
+    assert.equal(
+      existsSync(lexicalWrongTarget),
+      false,
+      "must not collapse '..' before symlink dir",
+    );
+    assert.match(readFileSync(posixTarget, "utf8"), /hook-cli\.js/);
+    assert.equal(readFileSync(file, "utf8"), readFileSync(posixTarget, "utf8"));
+  },
+);
+
+nodeTest(
+  "Codex hooks preserve literal backslashes in POSIX dangling symlink filenames",
+  async (t) => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const { home, file, options } = fakeCodex(t);
+    const targetName = String.raw`hooks\local.json`;
+    symlinkSync(targetName, file);
+
+    await installCodexHooks(options);
+
+    const literalTarget = join(home, targetName);
+    assert.equal(lstatSync(file).isSymbolicLink(), true, "hooks.json symlink preserved");
+    assert.equal(existsSync(literalTarget), true, "target filename with backslash created");
+    assert.equal(existsSync(join(home, "hooks", "local.json")), false, "must not split on '\\'");
+    assert.match(readFileSync(literalTarget, "utf8"), /hook-cli\.js/);
   },
 );

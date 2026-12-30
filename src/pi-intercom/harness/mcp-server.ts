@@ -283,7 +283,7 @@ function parseJsonRpcId(value: unknown): JsonRpcId | undefined {
 export class ExternalMcpServer<TContext> {
   private readonly dispatcher: ExternalMcpDispatcher<TContext>;
   private readonly version = packageVersion();
-  private readonly inflight = new Map<string, AbortController>();
+  private readonly inflight = new Map<string | number, AbortController>();
 
   constructor(dispatcher: ExternalMcpDispatcher<TContext>) {
     this.dispatcher = dispatcher;
@@ -297,7 +297,7 @@ export class ExternalMcpServer<TContext> {
     if (id === undefined || id === null) {
       return;
     }
-    this.inflight.get(String(id))?.abort();
+    this.inflight.get(id)?.abort();
   }
 
   private async handleToolCall(
@@ -317,7 +317,7 @@ export class ExternalMcpServer<TContext> {
       return;
     }
     const controller = new AbortController();
-    const key = id === null ? null : String(id);
+    const key = id === null ? null : id;
     if (key !== null) {
       this.inflight.set(key, controller);
     }
@@ -432,13 +432,18 @@ export async function runExternalStdioMcpServer<TContext>(options: {
   process.on("SIGINT", handleSignal);
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    void server.handleLine(line).catch(() => {
-      // Errors are serialized per JSON-RPC request inside handleLine.
+  try {
+    rl.on("line", (line) => {
+      void server.handleLine(line).catch(() => {
+        // Errors are serialized per JSON-RPC request inside handleLine.
+      });
     });
-  });
-  await new Promise<void>((resolve) => {
-    rl.once("close", resolve);
-  });
-  await shutdown();
+    await new Promise<void>((resolve) => {
+      rl.once("close", resolve);
+    });
+    await shutdown();
+  } finally {
+    process.off("SIGTERM", handleSignal);
+    process.off("SIGINT", handleSignal);
+  }
 }
