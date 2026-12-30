@@ -85,6 +85,16 @@ export { startRun };
 
 const EMPTY_IDS: ReadonlySet<number> = new Set();
 
+function dispatchCheckpoint(
+  hostSync: ChildModelSync | undefined,
+  enabled: boolean,
+): Next<ReporterState> {
+  return {
+    status: "running",
+    checkpoint: { phase: "dispatch", ...(enabled && hostSync !== undefined ? { hostSync } : {}) },
+  };
+}
+
 function isDrainingBefore(checkpoint: ReporterState): boolean {
   return (
     checkpoint.phase === "drainBefore" ||
@@ -483,9 +493,7 @@ export function tasks(
           }
         }
         const result = await place(input, placement, runtime, context);
-        let synced: ChildModelSync | undefined;
-        await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
-          synced = undefined;
+        return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           const entry = group.children[conversationId];
           if (
@@ -517,19 +525,19 @@ export function tasks(
             }
             return completed({ status: run.status });
           }
-          synced = await applyPlacementSettings(tx, run, conversationId, placement);
+          const synced = await applyPlacementSettings(tx, run, conversationId, placement);
           if (result.cwd !== undefined) {
             run.cwd = result.cwd;
           }
           delete run.pendingPlacement;
           delete entry.placementIncomplete;
-          return { status: "running", checkpoint: { phase: "dispatch" } };
+          return dispatchCheckpoint(synced, syncChildModel !== undefined);
         }, context);
-        if (synced !== undefined) {
-          await syncChildModel?.(synced, context);
-        }
       },
       dispatch: async ({ input, state }, runtime, context) => {
+        if (state.checkpoint.hostSync !== undefined) {
+          await syncChildModel?.(state.checkpoint.hostSync, context);
+        }
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
         const storedBefore = state.checkpoint.before;

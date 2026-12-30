@@ -1,8 +1,15 @@
-import { type Member, type Run, toolAllowlist } from "./state.ts";
+import {
+  currentTools,
+  isToolList,
+  type Member,
+  mutatingName,
+  type Run,
+  toolAllowlist,
+} from "./state.ts";
 import type { Control, Delegate, Engine } from "./tool-core.ts";
 import type {
   Agent,
-  AgentToolFilter,
+  AgentDocState,
   ChildModelSync,
   ChildRegistration,
   DurableContext,
@@ -189,46 +196,46 @@ async function replayLocation(
   }
 }
 
-function isToolList(tools: AgentToolFilter | undefined): tools is readonly string[] {
-  return Array.isArray(tools);
+function applyReadOnly(tools: readonly string[], readOnly: boolean): string[] {
+  return readOnly ? tools.filter((name) => !mutatingName(name)) : [...tools];
 }
 
-function replayTools(
-  docTools: AgentToolFilter | undefined,
+function effectiveReplayTools(
+  childDoc: AgentDocState | undefined,
   member: Member | undefined,
-): readonly string[] | undefined {
-  return isToolList(docTools) ? docTools : member?.tools;
+  readOnlyHint: boolean | undefined,
+): string[] | undefined {
+  const filter = childDoc?.tools;
+  const readOnly = member?.readOnly === true || readOnlyHint === true;
+  if (isToolList(filter)) {
+    const names = filter.filter((name): name is string => typeof name === "string");
+    return applyReadOnly(names, readOnly);
+  }
+  if (member === undefined) {
+    return;
+  }
+  return applyReadOnly(currentTools(member, childDoc, "tools"), readOnly);
 }
 
 function replayedDelegateConfig(
   run: ReplayedRun,
-  childDoc:
-    | {
-        readonly model?: ModelReference | undefined;
-        readonly thinkingLevel?: ThinkingLevel | undefined;
-        readonly persistence?: ReasoningPersistence | undefined;
-        readonly renewPersistentDeadline?: boolean | undefined;
-        readonly tools?: AgentToolFilter | undefined;
-      }
-    | undefined,
-  parentDoc:
-    | {
-        readonly persistence?: ReasoningPersistence | undefined;
-        readonly renewPersistentDeadline?: boolean | undefined;
-      }
-    | undefined,
-  member: Member | undefined,
+  childDoc: AgentDocState | undefined,
+  parentDoc: AgentDocState | undefined,
+  parentModel: ModelReference | undefined,
+  tools: readonly string[],
 ): Pick<
   ConfiguredModel,
   "model" | "thinking" | "persistence" | "renewPersistentDeadline" | "tools"
 > {
+  const inherited = sameModel(childDoc?.model, parentModel);
   return {
     model: childDoc?.model,
     thinking: childDoc?.thinkingLevel ?? run.thinking,
-    persistence: childDoc?.persistence ?? parentDoc?.persistence,
+    persistence: childDoc?.persistence ?? (inherited ? parentDoc?.persistence : undefined),
     renewPersistentDeadline:
-      childDoc?.renewPersistentDeadline ?? parentDoc?.renewPersistentDeadline,
-    tools: replayTools(childDoc?.tools, member),
+      childDoc?.renewPersistentDeadline ??
+      (inherited ? parentDoc?.renewPersistentDeadline : undefined),
+    tools,
   };
 }
 
@@ -244,17 +251,19 @@ export async function registerReplayedChild(
     return;
   }
   const childDoc = await api.snapshot(engine.p.AgentDoc, run.conversationId, context);
-  const parentDoc =
-    args.model === undefined
-      ? await api.snapshot(engine.p.AgentDoc, api.conversationId, context)
-      : undefined;
   const member = (await api.snapshot(engine.docs.member, run.conversationId, context))?.child;
+  const tools = effectiveReplayTools(childDoc, member, args.readOnly);
+  if (tools === undefined) {
+    return;
+  }
+  const parentDoc = await api.snapshot(engine.p.AgentDoc, api.conversationId, context);
+  const parentModel = parentDoc?.model ?? (await api.agent(context)).model;
   const location = await replayLocation(engine, args, api, context);
   const registration = buildRegistration(
     run.runId,
     run.conversationId,
     { name: run.name, label: run.label, toolNamespaces: member?.toolNamespaces },
-    replayedDelegateConfig(run, childDoc, parentDoc, member),
+    replayedDelegateConfig(run, childDoc, parentDoc, parentModel, tools),
     member?.forkedAt ?? args.forkEntryId,
     location,
   );
@@ -269,26 +278,21 @@ function wantsContinueSync(args: Control): boolean {
 }
 
 function replayedContinueConfig(
-  childDoc:
-    | {
-        readonly model?: ModelReference | undefined;
-        readonly thinkingLevel?: ThinkingLevel | undefined;
-        readonly persistence?: ReasoningPersistence | undefined;
-        readonly renewPersistentDeadline?: boolean | undefined;
-        readonly tools?: AgentToolFilter | undefined;
-      }
-    | undefined,
+  childDoc: AgentDocState | undefined,
+  member: Member | undefined,
   args: Control,
 ): ConfiguredModel {
   const preservePersistence = args.model === undefined;
+  const tools =
+    args.readOnly === undefined ? undefined : effectiveReplayTools(childDoc, member, args.readOnly);
   return {
     model: childDoc?.model,
     thinking: childDoc?.thinkingLevel,
     persistence: preservePersistence ? childDoc?.persistence : undefined,
     renewPersistentDeadline: preservePersistence ? childDoc?.renewPersistentDeadline : undefined,
-    tools: isToolList(childDoc?.tools) ? childDoc.tools : undefined,
+    tools,
     modelChanged: args.model !== undefined || args.thinking !== undefined,
-    toolsChanged: args.readOnly !== undefined,
+    toolsChanged: tools !== undefined,
   };
 }
 
@@ -307,9 +311,17 @@ export async function syncReplayedContinue(
   if (run === undefined) {
     return;
   }
+  if (run.hostSync !== undefined) {
+    await syncChildModel(run.hostSync, context);
+    return;
+  }
   const childDoc = await api.snapshot(engine.p.AgentDoc, run.conversationId, context);
   const member = (await api.snapshot(engine.docs.member, run.conversationId, context))?.child;
-  const sync = buildChildSync(run.conversationId, member, replayedContinueConfig(childDoc, args));
+  const sync = buildChildSync(
+    run.conversationId,
+    member,
+    replayedContinueConfig(childDoc, member, args),
+  );
   if (sync !== undefined) {
     await syncChildModel(sync, context);
   }

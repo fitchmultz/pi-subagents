@@ -765,16 +765,6 @@ export function changesSettings(args: Control | undefined): boolean {
     args.thinking !== undefined
   );
 }
-function syncedOutcome(
-  result: ToolExecutionResult,
-  conversationId: number,
-  member: Member,
-  configured: ConfiguredModel | undefined,
-): ToolExecutionResult | SyncedResult {
-  const sync = buildChildSync(conversationId, member, configured);
-  return sync === undefined ? result : { synced: { result, sync } };
-}
-
 export async function restart(
   engine: Engine,
   tx: Tx,
@@ -804,27 +794,28 @@ export async function restart(
     args !== undefined && args.placement === undefined && changesSettings(args)
       ? await configure(engine, tx, conversationId, member, args.settings, args.cwd)
       : undefined;
-  const result = creation(
+  const sync = buildChildSync(conversationId, member, configured);
+  const created = await startRun(
+    engine.p,
+    engine.tasks.reporter,
+    tx,
     group,
-    await startRun(
-      engine.p,
-      engine.tasks.reporter,
-      tx,
-      group,
-      member,
-      {
-        conversationId,
-        anchorId,
-        startedAt: at,
-        prompt,
-        message: args === undefined,
-        ...(args?.placement === undefined ? {} : { placement: args.placement }),
-      },
-      run,
-    ),
-    args ?? { action: "send" },
+    member,
+    {
+      conversationId,
+      anchorId,
+      startedAt: at,
+      prompt,
+      message: args === undefined,
+      ...(args?.placement === undefined ? {} : { placement: args.placement }),
+    },
+    run,
   );
-  return syncedOutcome(result, conversationId, member, configured);
+  if (sync !== undefined) {
+    created.hostSync = sync;
+  }
+  const result = creation(group, created, args ?? { action: "send" });
+  return sync === undefined ? result : { synced: { result, sync } };
 }
 const POSITIVE_RUN_ID = /^[1-9][0-9]*$/;
 

@@ -10,6 +10,7 @@ import type {
   AgentChange,
   AgentDocState,
   AgentToolFilter,
+  ChildModelSync,
   Doc,
   ConversationHandle,
   Assistant,
@@ -43,7 +44,7 @@ export function mutatingTool(name: string, op?: unknown): boolean {
   const readsNotes = op === "list" || op === "read" || op === "search";
   return edits.has(base) || (base === "notes" && !readsNotes);
 }
-function mutatingName(name: string): boolean {
+export function mutatingName(name: string): boolean {
   return edits.has(baseName(name));
 }
 export type Settings = {
@@ -84,10 +85,10 @@ export function modelRef(
   };
 }
 
-function isToolList(filter: AgentToolFilter | undefined): filter is readonly string[] {
+export function isToolList(filter: AgentToolFilter | undefined): filter is readonly string[] {
   return Array.isArray(filter);
 }
-function currentTools(
+export function currentTools(
   member: Member,
   current: AgentDocState | undefined,
   field: "tools" | "modelTools",
@@ -219,6 +220,7 @@ export type Run = RunLineage & {
   successor?: number;
   drainingBefore?: true;
   pendingPlacement?: "fresh" | "move" | "attempted";
+  hostSync?: ChildModelSync;
   secondary?: Secondary[];
   yieldAborted?: true;
   usageEnd?: UsageTotals;
