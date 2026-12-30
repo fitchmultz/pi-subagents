@@ -12,7 +12,7 @@ import {
 import { errorMessage, hasErrorCode } from "../src/shared/unknown.ts";
 
 const execFileAsync = promisify(execFile);
-const COLLECTION_TIMEOUT_MS = 20_000;
+const STOP_TIMEOUT_MS = 10_000;
 
 /**
  * @param {string} cwd
@@ -222,12 +222,15 @@ export class SmokeProcesses {
     }
   }
 
-  async #discoverChildren(/** @type {{ pid?: number | undefined }} */ child) {
+  async #discoverChildren(
+    /** @type {{ pid?: number | undefined }} */ child,
+    /** @type {number} */ timeout,
+  ) {
     try {
       const { stdout } = await execFileAsync("pgrep", ["-P", String(child.pid)], {
         env: this.#options.env,
         encoding: "utf8",
-        timeout: 1000,
+        timeout,
       });
       for (const pid of stdout.trim().split(/\s+/).filter(Boolean)) {
         this.#remember(Number(pid));
@@ -240,7 +243,7 @@ export class SmokeProcesses {
     }
   }
 
-  async #collect() {
+  async #collect(/** @type {number} */ deadline = Infinity) {
     /** @type {Error | undefined} */ let lastError;
     const onError = (/** @type {unknown} */ error) => {
       lastError = error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
@@ -257,8 +260,12 @@ export class SmokeProcesses {
       }
       if (!entry.exited) {
         // The Map expands during discovery; sequential traversal covers newly found grandchildren.
+        const timeout = Math.min(1000, deadline - Date.now());
+        if (timeout <= 0) {
+          throw lastError ?? new Error("Timed out discovering owned child processes");
+        }
         try {
-          await this.#discoverChildren(entry.child);
+          await this.#discoverChildren(entry.child, timeout);
         } catch (error) {
           onError(error);
         }
@@ -296,17 +303,15 @@ export class SmokeProcesses {
   }
 
   async stop() {
-    /** @type {number | undefined} */ let retryDeadline;
+    const deadline = Date.now() + STOP_TIMEOUT_MS;
     /** @type {string | undefined} */ let lastError;
     while (true) {
       try {
         // Ownership discovery must finish before this iteration signals processes.
-        await this.#collect();
-        retryDeadline = undefined;
+        await this.#collect(deadline);
         lastError = undefined;
       } catch (error) {
         // Retain the controller and credentials if ownership cannot yet be read.
-        retryDeadline ??= Date.now() + COLLECTION_TIMEOUT_MS;
         const message = errorMessage(error);
         if (message !== lastError) {
           console.error(`[real-pi-smoke] waiting for owned-process cleanup: ${message}`);
@@ -318,9 +323,10 @@ export class SmokeProcesses {
         return;
       }
       this.#signal(alive);
-      if (lastError !== undefined && retryDeadline !== undefined && Date.now() >= retryDeadline) {
+      if (Date.now() >= deadline) {
+        const reason = lastError ?? `${alive.length} owned processes still running`;
         throw new Error(
-          `Could not finish owned-process cleanup for ${this.#options.root}: ${lastError}`,
+          `Could not finish owned-process cleanup for ${this.#options.root}: ${reason}`,
         );
       }
       // Recheck liveness after signals; concurrent polling would race tree cleanup.

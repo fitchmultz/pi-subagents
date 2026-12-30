@@ -308,11 +308,13 @@ export async function openBaseSession(options: {
         }
       }
     } finally {
+      let stopped = false;
       try {
         await processes?.stop();
+        stopped = true;
         await brokerRun;
       } finally {
-        cleanupCodingAgentFixture(root, runtimeDir, prevEnv, options.keepTemp);
+        cleanupCodingAgentFixture(root, runtimeDir, prevEnv, options.keepTemp || !stopped);
       }
     }
   };

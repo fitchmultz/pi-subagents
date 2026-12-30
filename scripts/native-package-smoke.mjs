@@ -147,6 +147,7 @@ const consumerScript = process.argv[4];
 /** @type {SmokeProcesses | undefined} */ let processes;
 /** @type {Promise<unknown> | undefined} */ let brokerRun;
 /** @type {ReturnType<typeof setTimeout> | undefined} */ let watchdog;
+let cliStopped = true;
 const cancellation = new AbortController();
 const cancel = (/** @type {NodeJS.Signals} */ signal) => {
   cancellation.abort(new Error(`Cancelled by ${signal}`));
@@ -585,6 +586,7 @@ export default function(pi) {
     timeoutMs: 30_000,
     signal: cancellation.signal,
   });
+  cliStopped = false;
   try {
     const output = await cliProcesses.run(
       "bundled RPC CLI",
@@ -619,6 +621,7 @@ export default function(pi) {
     }
   } finally {
     await cliProcesses.stop();
+    cliStopped = true;
   }
 
   console.log(
@@ -633,14 +636,18 @@ export default function(pi) {
       await shutdownSession(session);
     }
   } finally {
+    let stopped = false;
     try {
       await processes?.stop();
+      stopped = true;
       await brokerRun;
     } finally {
       for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
         process.off(signal, cancel);
       }
-      rmSync(root, { recursive: true, force: true });
+      if (stopped && cliStopped) {
+        rmSync(root, { recursive: true, force: true });
+      }
     }
   }
 }

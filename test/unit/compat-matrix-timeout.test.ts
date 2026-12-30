@@ -12,10 +12,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { openBaseSession } from "../../scripts/compat-matrix/coding-agent-fixture.ts";
 import { isPathUnder, runNodeChild } from "../../scripts/compat-matrix/common.ts";
 import { SmokeProcesses } from "../../scripts/real-pi-processes.mjs";
 import { isPidDead } from "../../src/pi-intercom/harness/paths.ts";
@@ -223,7 +224,7 @@ nodeTest(
     // Observe publication and process death before advancing the collection clock.
     try {
       assert.equal(await waitForDead(broker.pid), true, "the broker PID was still discovered");
-      t.mock.timers.tick(20_001);
+      t.mock.timers.tick(10_001);
       await assert.rejects(
         Promise.race([stopped, delay(1000, undefined, { ref: false })]),
         /Could not finish owned-process cleanup.*process\.json: .*JSON/,
@@ -232,6 +233,63 @@ nodeTest(
       rmSync(unreadable, { force: true });
       await stopped.catch(() => undefined);
     }
+  },
+);
+
+nodeTest(
+  "coding-agent cleanup restores the environment but retains files when process ownership is unresolved",
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "ps-cell-retain-"));
+    const originalEnv = process.env;
+    t.after(() => {
+      process.env = originalEnv;
+      rmSync(root, { recursive: true, force: true });
+    });
+    process.env = {
+      ...originalEnv,
+      TMPDIR: root,
+      COMPAT_REPORT_FILE: join(root, "report.json"),
+      PI_INTERCOM_RUNTIME_DIR: join(root, "ambient-ic"),
+    };
+    const environment = () =>
+      [
+        "HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_INTERCOM_RUNTIME_DIR",
+        "PI_PACKAGE_DIR",
+        "PI_OFFLINE",
+      ].map((key) => process.env[key]);
+    const before = environment();
+    const setupError = new Error("fixture broker did not start");
+    const cleanupError = new Error("fixture process ownership unresolved");
+    let fixtureRoot: string | undefined;
+    let runtimeDir: string | undefined;
+    t.mock.method(SmokeProcesses.prototype, "run", () => Promise.reject(setupError));
+    t.mock.method(SmokeProcesses.prototype, "stop", () => {
+      fixtureRoot = process.env.HOME;
+      runtimeDir = process.env.PI_INTERCOM_RUNTIME_DIR;
+      return Promise.reject(cleanupError);
+    });
+
+    await assert.rejects(
+      openBaseSession({
+        packageRoot: repository,
+        hostRoot: join(repository, "node_modules/@earendil-works/pi-coding-agent"),
+        inMemory: false,
+        keepTemp: false,
+      }),
+      { cause: cleanupError },
+    );
+    assert.deepEqual(environment(), before);
+    assert.ok(fixtureRoot !== undefined);
+    assert.ok(runtimeDir !== undefined);
+    assert.equal(dirname(fixtureRoot), root);
+    assert.equal(dirname(runtimeDir), root);
+    assert.ok(existsSync(fixtureRoot), "the fixture root is needed by potentially live processes");
+    assert.ok(
+      existsSync(runtimeDir),
+      "the Intercom runtime is needed by potentially live processes",
+    );
   },
 );
 

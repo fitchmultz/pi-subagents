@@ -234,18 +234,21 @@ async function main() {
       );
     }
   } finally {
-    await runOptions.processes.stop();
-    rmSync(env.PI_INTERCOM_RUNTIME_DIR, { recursive: true, force: true });
-    for (const name of ["auth.json", "models.json"]) {
-      rmSync(join(agentDir, name), { force: true });
-    }
-    if (options.keepTemp) {
-      console.log(`[real-pi-smoke] kept temp root ${root}`);
-    } else {
-      rmSync(root, { recursive: true, force: true });
-    }
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-      process.off(signal, cancel);
+    try {
+      await runOptions.processes.stop();
+      rmSync(env.PI_INTERCOM_RUNTIME_DIR, { recursive: true, force: true });
+      for (const name of ["auth.json", "models.json"]) {
+        rmSync(join(agentDir, name), { force: true });
+      }
+      if (options.keepTemp) {
+        console.log(`[real-pi-smoke] kept temp root ${root}`);
+      } else {
+        rmSync(root, { recursive: true, force: true });
+      }
+    } finally {
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+        process.off(signal, cancel);
+      }
     }
   }
 }

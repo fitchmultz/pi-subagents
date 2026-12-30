@@ -81,12 +81,12 @@ async function run(command, args, cwd = process.cwd(), env = process.env, option
     }
     terminating = true;
     trySignalChildTree(child, signal);
-    // Allow native session teardown and escalation for detached actors and their broker.
+    // Budget two owned-process stops (10s each), native session shutdown (5s), and margin.
     killTimer = setTimeout(() => {
       trySignalChildTree(child, "SIGKILL");
       child.stdout.destroy();
       child.stderr.destroy();
-    }, 15_000);
+    }, 30_000);
     killTimer.unref();
   };
   const onExit = () => {

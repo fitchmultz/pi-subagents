@@ -601,11 +601,13 @@ async function runFitchSpecificChecks(
           await teardownSession(session);
         }
       } finally {
+        let stopped = false;
         try {
           await processes?.stop();
+          stopped = true;
           await brokerRun;
         } finally {
-          cleanupCodingAgentFixture(root, runtimeDir, prevEnv, keepTemp);
+          cleanupCodingAgentFixture(root, runtimeDir, prevEnv, keepTemp || !stopped);
         }
       }
     }
