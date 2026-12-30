@@ -244,7 +244,8 @@ class AgentRuntime {
     if (this.toolHost) {
       return this.releaseForToolHost();
     }
-    this.reporter.start();
+    const agentDir = resolveAgentDir(context, event);
+    this.reporter.start(agentDir);
     const { mode } = context;
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
@@ -256,7 +257,6 @@ class AgentRuntime {
       next: context.sessionManager.getSessionFile(),
     });
     claimRetainedHandoff(handoff, this.runtime);
-    const agentDir = resolveAgentDir(context, event);
     const binding = { context, owner, agentDir, base: ownerDirectory(agentDir, owner), host };
     this.deferredAttachment = undefined;
     if (this.child) {

@@ -190,16 +190,6 @@ function fullRecord(source: string): UnknownRecord {
   return value;
 }
 
-function parseOwner<T>(file: string, parse: () => T): T {
-  try {
-    return parse();
-  } catch (error) {
-    throw new SyntaxError(`Invalid JSON file ${file}: ${errorDescription(error)}`, {
-      cause: error,
-    });
-  }
-}
-
 /** Compact owner reads never hydrate transcript arrays or historical output strings. */
 export function readJsonProjection(file: string, select?: Projection): UnknownRecord {
   // ponytail: selected frozen schemas and acceptance values fit their consumer's
@@ -210,31 +200,29 @@ export function readJsonProjection(file: string, select?: Projection): UnknownRe
     const end = fs.fstatSync(fd).size;
     const bytes = Buffer.allocUnsafe(Math.min(64 * 1024, end));
     let projection: JsonProjection | undefined;
-    const parser = () => {
-      projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
-      return projection;
-    };
     for (let offset = 0; offset < end;) {
       const count = fs.readSync(fd, bytes, 0, Math.min(bytes.length, end - offset), offset);
       if (count === 0) {
         throw new Error("JSON file truncated while reading");
       }
-      const chunk = bytes.subarray(0, count);
-      if (select === undefined && count === end) {
-        // A complete single-frame record needs no streaming.
-        return parseOwner(file, () => fullRecord(decoder.decode(chunk)));
+      if (select === undefined && offset === 0 && count === end) {
+        // A complete single-frame record needs neither projection nor streaming.
+        return fullRecord(decoder.decode(bytes.subarray(0, count)));
       }
-      parseOwner(file, () => parser().write(decoder.decode(chunk, { stream: true })));
+      projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
+      projection.write(decoder.decode(bytes.subarray(0, count), { stream: true }));
       offset += count;
     }
-    return parseOwner(file, () => {
-      const stream = parser();
-      stream.write(decoder.decode());
-      const value = stream.finish();
-      if (!isRecord(value)) {
-        throw new SyntaxError("Owner records must be objects");
-      }
-      return value;
+    projection ??= new JsonProjection(select ?? (() => true), undefined, () => Infinity);
+    projection.write(decoder.decode());
+    const value = projection.finish();
+    if (!isRecord(value)) {
+      throw new SyntaxError("Owner records must be objects");
+    }
+    return value;
+  } catch (error) {
+    throw new SyntaxError(`Invalid JSON file ${file}: ${errorDescription(error)}`, {
+      cause: error,
     });
   } finally {
     fs.closeSync(fd);

@@ -159,7 +159,7 @@ nodeTest("scanJournal rejects invalid start offsets before attempting any read",
   }
 });
 
-nodeTest("owner JSON reads distinguish corrupt JSON from I/O failures", (t) => {
+nodeTest("owner JSON reads wrap malformed input and preserve the cause of read faults", (t) => {
   const dir = fixture(t);
   const file = join(dir, "owner");
   fs.writeFileSync(file, Buffer.from([0x7b, 0xff, 0x7d]));
@@ -173,12 +173,12 @@ nodeTest("owner JSON reads distinguish corrupt JSON from I/O failures", (t) => {
   restoreFs(t);
   assert.throws(
     () => readJsonProjection(file),
-    (caught) => caught === error,
+    (caught) => caught instanceof SyntaxError && caught.cause === error,
   );
   read.mock.mockImplementation(() => 0);
   assert.throws(() => readJsonProjection(file), {
-    name: "Error",
-    message: "JSON file truncated while reading",
+    name: "SyntaxError",
+    message: /JSON file truncated while reading/u,
   });
 });
 
@@ -597,29 +597,29 @@ nodeTest("packed hints treat NaN as zero width but retain an unlimited budget", 
   assert.equal(packedHints(items, { width: Infinity }).render(8).join("").trim(), "hint");
 });
 
-nodeTest(
-  "shutdown reports fall back from stderr and use the directory snapshotted at shutdown",
-  async (t) => {
-    const dir = fixture(t);
-    const session = await createNativeSessionFixture({ cwd: dir, agentDir: dir });
-    t.after(session.dispose);
-    const consoleError = t.mock.method(console, "error", () => {
-      throw new Error("closed stderr");
-    });
-    const context = t.mock.fn(() => session.context);
-    const reporter = new BackgroundReporter(context);
-    reporter.setAgentDir(dir);
-    reporter.shutdown();
-    reporter.setAgentDir(join(dir, "other"));
-    reporter.report("owner", "diagnostic");
-    assert.equal(consoleError.mock.callCount(), 1);
-    assert.equal(context.mock.callCount(), 1);
-    assert.match(
-      fs.readFileSync(join(dir, "intercom", "background-errors.log"), "utf8"),
-      /diagnostic/u,
-    );
-  },
-);
+nodeTest("shutdown reports fall back from stderr to the active session profile", async (t) => {
+  const dir = fixture(t);
+  const session = await createNativeSessionFixture({ cwd: dir, agentDir: dir });
+  t.after(session.dispose);
+  const consoleError = t.mock.method(console, "error", () => {
+    throw new Error("closed stderr");
+  });
+  const context = t.mock.fn(() => session.context);
+  const reporter = new BackgroundReporter(context);
+  reporter.start(dir);
+  reporter.shutdown();
+  const dirB = join(dir, "second-profile");
+  reporter.start(dirB);
+  reporter.shutdown();
+  reporter.report("owner", "diagnostic");
+  assert.equal(consoleError.mock.callCount(), 1);
+  assert.equal(context.mock.callCount(), 2);
+  assert.equal(fs.existsSync(join(dir, "intercom", "background-errors.log")), false);
+  assert.match(
+    fs.readFileSync(join(dirB, "intercom", "background-errors.log"), "utf8"),
+    /diagnostic/u,
+  );
+});
 
 nodeTest(
   "background reporting deduplicates the most recent owners and resets on a new session",

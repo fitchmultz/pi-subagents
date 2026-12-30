@@ -156,27 +156,6 @@ nodeTest("a legacy runtime without a sidecar follows only a unique matching inst
   fs.writeFileSync(join(`${old}.state`, "extra"), "");
   // A dirty checkout (even with unknown sidecar contents) is no longer a managed generation once stamp is removed.
   assert.equal(withRuntime({ ...usageLaunch("unused"), entry }).entry, join(live, "dist/index.js"));
-  const readdir = fs.readdirSync;
-  const unknownType = t.mock.method(fs, "readdirSync", () =>
-    readdir(root, { withFileTypes: true }).map((dirent) =>
-      Object.assign(dirent, {
-        isSymbolicLink: () => false,
-        isDirectory: () => false,
-        isFile: () => false,
-        isBlockDevice: () => false,
-        isCharacterDevice: () => false,
-        isFIFO: () => false,
-        isSocket: () => false,
-      }),
-    ),
-  );
-  syncBuiltinESMExports();
-  try {
-    assert.equal(stableManagedGitPath(entry, true), join(live, "dist", "index.js"));
-  } finally {
-    unknownType.mock.restore();
-    syncBuiltinESMExports();
-  }
   fs.rmSync(`${old}.state`, { recursive: true });
   const probe = `
 import assert from "node:assert/strict";

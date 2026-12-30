@@ -83,21 +83,6 @@ function isRunningCheckout(dir: string): boolean {
   );
 }
 
-function possibleSymlink(entry: fs.Dirent): boolean {
-  // Some directory readers cannot determine the type. readlink verifies it.
-  return (
-    entry.isSymbolicLink() ||
-    !(
-      entry.isFile() ||
-      entry.isDirectory() ||
-      entry.isBlockDevice() ||
-      entry.isCharacterDevice() ||
-      entry.isFIFO() ||
-      entry.isSocket()
-    )
-  );
-}
-
 /** Only our own executables have a known package identity after Pi retires the
  * old sidecar. Never guess the owner of an arbitrary saved resource. */
 function selectedRuntime(parent: string): string | undefined {
@@ -109,7 +94,7 @@ function selectedRuntime(parent: string): string | undefined {
     return undefined;
   }
   for (const sibling of siblings) {
-    if (!possibleSymlink(sibling)) {
+    if (!sibling.isSymbolicLink()) {
       continue;
     }
     const live = path.join(parent, sibling.name);
