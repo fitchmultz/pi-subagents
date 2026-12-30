@@ -269,6 +269,87 @@ nodeTest("native refresh atomically rejects malformed appends and latches frame 
   }
 });
 
+for (const failure of ["truncation", "I/O error"] as const) {
+  nodeTest(`native refresh rolls back and latches a second-chunk ${failure}`, (t) => {
+    const file = join(fixture(t), "journal");
+    fs.writeFileSync(file, header);
+    const journal = new NativeJournal(file, "live");
+    const { end, stamp } = journal;
+    const large = JSON.stringify({ type: "custom", id: "large", data: "x".repeat(70 * 1024) });
+    const appended = `${entry}\n${large}\n`;
+    fs.appendFileSync(file, appended);
+    const ioError = Object.assign(new Error("Journal read failed"), { code: "EIO" });
+    const read = fs.readSync;
+    const chunkSize = 64 * 1024;
+    const reads = t.mock.method(
+      fs,
+      "readSync",
+      (fd: number, bytes: Buffer, offset: number, length: number, position: number) => {
+        if (position === end + chunkSize && failure === "I/O error") {
+          throw ioError;
+        }
+        const count = read(fd, bytes, offset, length, position);
+        if (position === end && failure === "truncation") {
+          fs.truncateSync(file, position + count);
+        }
+        return count;
+      },
+    );
+    restoreFs(t);
+    let firstError: unknown;
+    assert.throws(
+      () => journal.refresh(),
+      (caught: unknown) => {
+        firstError = caught;
+        if (failure === "I/O error") {
+          return caught === ioError;
+        }
+        return caught instanceof Error && caught.message === "Journal truncated while reading";
+      },
+    );
+    assert.deepEqual(
+      reads.mock.calls.map((call) => call.arguments[4]),
+      [end, end + chunkSize],
+    );
+    assert.equal(journal.end, end);
+    assert.equal(journal.stamp, stamp);
+    assert.equal(journal.indexed, true);
+    assert.deepEqual(
+      journal.records.map((record) => record.value.id),
+      ["s"],
+    );
+    assert.deepEqual([...journal.byId.keys()], ["s"]);
+
+    fs.writeFileSync(file, header + appended);
+    assert.throws(
+      () => journal.refresh(),
+      (caught) => caught === firstError,
+    );
+    assert.equal(reads.mock.callCount(), 2);
+  });
+}
+
+nodeTest("native refresh can retry a read failure before any frame was consumed", (t) => {
+  const file = join(fixture(t), "journal");
+  fs.writeFileSync(file, header);
+  const journal = new NativeJournal(file, "live");
+  fs.appendFileSync(file, `${entry}\n`);
+  const ioError = Object.assign(new Error("Journal read failed"), { code: "EIO" });
+  const read = t.mock.method(fs, "readSync", () => {
+    throw ioError;
+  });
+  restoreFs(t);
+  assert.throws(
+    () => journal.refresh(),
+    (caught) => caught === ioError,
+  );
+  assert.equal(journal.indexed, true);
+  read.mock.restore();
+  syncBuiltinESMExports();
+  assert.equal(journal.refresh(), true);
+  assert.deepEqual([...journal.byId.keys()], ["s", "m"]);
+});
+
 nodeTest("native projects validate record offsets before opening a stream", async (t) => {
   const file = join(fixture(t), "journal");
   fs.writeFileSync(file, header + entry);

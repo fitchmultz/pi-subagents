@@ -114,38 +114,37 @@ export class NativeJournal {
   }
   private index(fd: number, end: number): void {
     const previousOffset = this.offset;
-    const buffer = Buffer.allocUnsafe(65536);
-    while (this.offset < end) {
-      const count = fs.readSync(
-        fd,
-        buffer,
-        0,
-        Math.min(buffer.length, end - this.offset),
-        this.offset,
-      );
-      if (count === 0) {
-        throw new Error("Journal truncated while reading");
-      }
-      this.advanceFrames(previousOffset, buffer.subarray(0, count));
-      this.offset += count;
-    }
-    if (this.offset === this.end) {
-      this.advanceFrames(previousOffset);
-    }
-  }
-  private advanceFrames(previousOffset: number, bytes?: Buffer): void {
+    let framesTouched = false;
     try {
-      if (bytes === undefined) {
+      const buffer = Buffer.allocUnsafe(65536);
+      while (this.offset < end) {
+        const count = fs.readSync(
+          fd,
+          buffer,
+          0,
+          Math.min(buffer.length, end - this.offset),
+          this.offset,
+        );
+        if (count === 0) {
+          throw new Error("Journal truncated while reading");
+        }
+        framesTouched = true;
+        this.frames.write(buffer.subarray(0, count));
+        this.offset += count;
+      }
+      if (this.offset === this.end) {
+        framesTouched = true;
         this.frames.finish();
-      } else {
-        this.frames.write(bytes);
       }
     } catch (cause) {
-      // The cursor within a failed frame cannot be safely replayed.
-      this.framesError =
-        cause instanceof Error ? cause : new Error("Journal frame failed.", { cause });
       this.offset = previousOffset;
       this.pending.length = 0;
+      if (!framesTouched) {
+        throw cause;
+      }
+      // The frame parser cannot be rolled back once it has consumed any of the batch.
+      this.framesError =
+        cause instanceof Error ? cause : new Error("Journal frame failed.", { cause });
       throw this.framesError;
     }
   }
