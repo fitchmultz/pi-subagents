@@ -2,13 +2,7 @@ import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
-import {
-  frameSizeError,
-  MAX_FRAME_SIZE_BYTES,
-  serializeFrame,
-  writeFrame,
-  writeMessage,
-} from "./framing.ts";
+import { MAX_FRAME_SIZE_BYTES, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 import { SendError, prepareSend } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
 import {
@@ -734,10 +728,7 @@ export class IntercomClient extends EventEmitter {
       return;
     }
 
-    const frame = presenceFrame(updates);
-    if (frameSizeError(frame.size) === null) {
-      writeFrame(socket, frame);
-    }
+    writeFrame(socket, presenceFrame(updates));
   }
 }
 

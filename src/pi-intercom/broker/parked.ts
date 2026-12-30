@@ -339,6 +339,10 @@ export class ParkedSessions<T extends ParkablePeer> {
       parked.retained.length >= MAX_RETAINED_MESSAGES ||
       parked.retained.reduce((bytes, delivery) => bytes + delivery.size, size) > MAX_RETAINED_BYTES
     ) {
+      // Refusing new input must not strand the mail already admitted.
+      if (parked.kind === "parked" && parked.wake.kind === "idle") {
+        this.wake(target);
+      }
       return "Parked recipient's message queue is full; retry after it returns.";
     }
     if (parked.kind === "parked") {

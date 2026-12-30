@@ -1579,6 +1579,7 @@ nodeTest(
     isolatedAgent(t);
     const sockets = new Set<net.Socket>();
     const presence: number[] = [];
+    const leadPaths: unknown[] = [];
     let connections = 0;
     let activePeer: net.Socket | undefined;
     const server = net.createServer((socket) => {
@@ -1611,6 +1612,9 @@ nodeTest(
               }
             } else if (message.type === "presence") {
               presence.push(current);
+              if (message.leadPaths !== undefined) {
+                leadPaths.push(message.leadPaths);
+              }
             } else if (message.type === "list") {
               writeMessage(socket, {
                 type: "sessions",
@@ -1666,10 +1670,14 @@ nodeTest(
     );
     assert.doesNotThrow(() => {
       client.updatePresence({ leadPaths: ["x".repeat(MAX_FRAME_SIZE_BYTES), "README.md"] });
-      client.updatePresence({ cwd: "x".repeat(MAX_FRAME_SIZE_BYTES) });
     });
+    assert.throws(
+      () => client.updatePresence({ name: "x".repeat(MAX_FRAME_SIZE_BYTES) }),
+      /Intercom message too large/u,
+    );
     assert.deepEqual(await client.projectLeads(true), []);
     assert.deepEqual(presence, [2, 2], "only the bounded lead update reached the broker");
+    assert.deepEqual(leadPaths, [["README.md"]]);
     const signal = AbortSignal.timeout(1000);
     const changed = client.waitForProjectChange(signal);
     assertDefined(activePeer);
@@ -2583,11 +2591,18 @@ nodeTest(
     deferCleanup(t, async () => {
       await Promise.all([sender.disconnect(), child.disconnect()]);
     });
+    const wakes: Array<[string, string]> = [];
+    sender.on("wake_request", (recipient: string, requestId: string) => {
+      wakes.push([recipient, requestId]);
+    });
     await sender.connect({ cwd: "/sender", model: "fixture", rootSessionId: "root" });
-    await child.connect(
-      { cwd: "/child", model: "fixture", rootSessionId: "root", parentSessionId: "root" },
-      "retained-child",
-    );
+    const registration = {
+      cwd: "/child",
+      model: "fixture",
+      rootSessionId: "root",
+      parentSessionId: "root",
+    };
+    await child.connect(registration, "retained-child");
     const target = text(child.sessionId);
     const received: string[] = [];
     child.on("message", (_from: SessionInfo, message: Message) => received.push(message.id));
@@ -2602,10 +2617,27 @@ nodeTest(
         assert.equal(result.queued, true);
         admitted.push(result.id);
       }
+      const waking = once(sender, "wake_request");
+      await child.disconnect();
+      const [recipient, requestId] = array(await waking);
+      assert.equal(recipient, target);
+      sender.respondWake(text(requestId), { status: "failed", reason: "Wake launcher failed" });
+      await sender.listSessions(); // The negative result precedes the next send on this socket.
+
       const excess = await sender.send(target, { text: body });
       assert.equal(excess.accepted, false);
       assert.match(text(excess.reason), /queue is full/u);
-      await child.park(false);
+      const [, retry] = wakes;
+      assertDefined(retry);
+      assert.equal(retry[0], target);
+      assert.notEqual(retry[1], requestId);
+
+      assert.equal((await sender.send(target, { text: body })).accepted, false);
+      sender.respondWake(retry[1], { status: "requested" });
+      await sender.listSessions();
+      assert.equal(wakes.length, 2, "rejecting overflow does not queue another in-flight wake");
+      wakes.length = 0;
+      await child.connect(registration, target);
       await child.listSessions();
       assert.deepEqual(received.splice(0), admitted);
     }

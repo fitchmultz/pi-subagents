@@ -228,6 +228,40 @@ async function connectGitSession(t: TestContext, repo: string) {
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
+  nodeIt("oversized presence is reported and identical updates can retry", async (t) => {
+    await startIsolatedBroker(t);
+    const { connection, lifecycle, native, reporter } = await connectionFixture(
+      t,
+      makeTempDir(t, "ic-presence-error-"),
+    );
+    const client = await connection.ensure();
+    assert.ok(client instanceof IntercomClient);
+    const name = "x".repeat(MAX_FRAME_SIZE_BYTES);
+    const identity = t.mock.method(lifecycle, "identity", () => ({ name }));
+    const update = t.mock.method(client, "updatePresence");
+    const report = t.mock.method(reporter, "report");
+    const id = native.context.sessionManager.getSessionId();
+
+    connection.syncIdentity(id);
+    connection.syncIdentity(id);
+    assert.equal(update.mock.callCount(), 2);
+    assert.ok(update.mock.calls.every(({ arguments: [patch] }) => patch.name === name));
+    assert.deepEqual(
+      report.mock.calls.map(({ arguments: [key] }) => key),
+      ["presence", "presence"],
+    );
+    for (const {
+      arguments: [, message],
+    } of report.mock.calls) {
+      assert.match(message, /Intercom presence update failed: Intercom message too large/u);
+    }
+
+    identity.mock.mockImplementation(() => ({ name: "Valid name" }));
+    connection.syncIdentity(id);
+    const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
+    assert.equal(row?.name, "Valid name");
+  });
+
   nodeIt(
     "a failed post-registration connection revokes the transport and cancels wakes",
     async (t) => {
