@@ -269,7 +269,7 @@ export class IntercomClient extends EventEmitter {
     });
     this.connection = connection;
     if (this.phase.kind === "closing") {
-      await connection.disconnect(signal);
+      await connection.disconnect();
       throw new Error("Client disconnecting");
     }
     try {
@@ -292,7 +292,7 @@ export class IntercomClient extends EventEmitter {
         return;
       }
       if (result === "reconnect" || this.reconnectRequested) {
-        await connection.disconnect(signal);
+        await connection.disconnect();
         if (
           remainingRedirects === 0 ||
           Date.now() >= deadline ||
@@ -304,10 +304,10 @@ export class IntercomClient extends EventEmitter {
         await this.establish(session, requestedId, signal, remainingRedirects - 1, deadline);
         return;
       }
-      await connection.disconnect(signal);
+      await connection.disconnect();
       throw new Error("Connection closed before registration");
     } catch (error) {
-      await connection.disconnect(signal);
+      await connection.disconnect();
       throw error;
     }
   }
@@ -499,30 +499,27 @@ export class IntercomClient extends EventEmitter {
     );
   }
 
-  disconnect(signal?: AbortSignal): Promise<void> {
+  disconnect(): Promise<void> {
     const phase = this.phase;
     if (phase.kind === "closing") {
       return phase.task;
     }
     const connecting = phase.kind === "connecting" ? phase.task : undefined;
-    const task = Promise.resolve().then(() => this.close(connecting, signal));
+    const task = Promise.resolve().then(() => this.close(connecting));
     this.phase = { kind: "closing", task };
     return task;
   }
 
-  private async close(
-    connecting: Promise<void> | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<void> {
+  private async close(connecting: Promise<void> | undefined): Promise<void> {
     this.failPending(new Error("Client disconnected"));
     try {
-      await this.connection?.disconnect(signal);
+      await this.connection?.disconnect();
       try {
         await connecting;
       } catch {
         // The connect caller owns acquisition failure; close still joins any acquired socket.
       }
-      await this.connection?.disconnect(signal);
+      await this.connection?.disconnect();
     } finally {
       this.phase = { kind: "idle" };
     }

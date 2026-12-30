@@ -209,22 +209,29 @@ async function connectGitSession(t: TestContext, repo: string) {
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
   nodeIt(
-    "shutdown aborts an in-flight broker registration and destroys its socket",
+    "shutdown unregisters an admitted broker peer without waiting for registration acknowledgement",
     { timeout: 3500 },
     async (t) => {
       isolateRuntimeDir(t);
       const registered = Promise.withResolvers<undefined>();
       const closed = Promise.withResolvers<undefined>();
       let peer: net.Socket | undefined;
-      const server = net.createServer((socket) => {
+      let unregistered = false;
+      const server = net.createServer({ allowHalfOpen: true }, (socket) => {
         peer = socket;
         socket.once("close", () => closed.resolve(undefined));
         socket.on(
           "data",
           createMessageReader((message) => {
-            if (isRecord(message) && message.type === "register") {
+            if (!isRecord(message)) {
+              return;
+            }
+            if (message.type === "register") {
               registered.resolve(undefined);
-              // Leave the registration unanswered; the owner must abort instead of waiting.
+              // Admit the peer but withhold its registration acknowledgement.
+            } else if (message.type === "unregister") {
+              unregistered = true;
+              socket.end();
             }
           }, registered.reject),
         );
@@ -264,6 +271,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       lifecycle.invalidate();
       await connection.shutdown();
       await aborted;
+      assert.ok(unregistered, "shutdown must join the broker's removal of the admitted peer");
       await closed.promise;
       assert.equal(connection.active, null);
     },

@@ -3312,6 +3312,15 @@ for (const boundary of ["reload", "dispose"] as const) {
         }
         return emit(...args);
       });
+      let invalidatedAfterJoin = false;
+      receiver.runtime.setBeforeSessionInvalidate(() => {
+        assert.equal(held.socket.destroyed, true);
+        assert.doesNotThrow(() => receiver.context().sessionManager.getSessionId());
+        invalidatedAfterJoin = true;
+      });
+      // Put the register frame on the wire before shutdown, in the same turn as
+      // disposal so the client hasn't processed the broker's reply yet.
+      flushHeld();
       let reloaded = false;
       const replacing = (async () => {
         if (boundary === "dispose") {
@@ -3328,13 +3337,6 @@ for (const boundary of ["reload", "dispose"] as const) {
         false,
         "outgoing context remains valid until shutdown joins",
       );
-      let invalidatedAfterJoin = false;
-      receiver.runtime.setBeforeSessionInvalidate(() => {
-        assert.equal(held.socket.destroyed, true);
-        assert.doesNotThrow(() => receiver.context().sessionManager.getSessionId());
-        invalidatedAfterJoin = true;
-      });
-      flushHeld();
       await replacing;
       assert.equal(held.socket.destroyed, true);
       if (boundary === "dispose") {

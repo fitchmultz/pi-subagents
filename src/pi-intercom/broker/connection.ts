@@ -117,7 +117,14 @@ export class BrokerConnection {
   constructor(socket: net.Socket, handlers: ConnectionHandlers) {
     this.socket = socket;
     this.handlers = handlers;
-    this.reader = createMessageReader(handlers.message, (error) => this.protocolError(error));
+    this.reader = createMessageReader(
+      (message) => {
+        if (this.phase.kind !== "closing") {
+          handlers.message(message);
+        }
+      },
+      (error) => this.protocolError(error),
+    );
     socket.on("data", this.reader);
     socket.on("error", this.onError);
     socket.on("close", this.onClose);
@@ -131,12 +138,12 @@ export class BrokerConnection {
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
-        () => this.failRegistration(new Error("Connection timeout")),
+        () => this.beginDisconnect(new Error("Connection timeout")),
         timeoutMs,
       );
       timer.unref();
       const abort =
-        signal && addAbortListener(signal, () => this.failRegistration(connectionCancelled()));
+        signal && addAbortListener(signal, () => this.beginDisconnect(connectionCancelled()));
       this.phase = { kind: "registering", resolve, reject, timer, abort };
       try {
         writeMessage(this.socket, registration);
@@ -223,24 +230,22 @@ export class BrokerConnection {
     );
   }
 
-  disconnect(signal?: AbortSignal): Promise<void> {
+  disconnect(): Promise<void> {
+    this.beginDisconnect();
+    return this.phase.kind === "closing" ? this.phase.task : Promise.resolve();
+  }
+
+  private beginDisconnect(registrationError?: Readonly<Error>): void {
     const phase = this.phase;
-    if (phase.kind === "closing") {
-      if (signal?.aborted === true) {
-        this.socket.destroy();
-      }
-      return phase.task;
-    }
-    if (phase.kind === "closed") {
-      return Promise.resolve();
+    if (phase.kind === "closing" || phase.kind === "closed") {
+      return;
     }
     const pending = this.takeRegistration();
-    pending?.reject(new Error("Client disconnected before registration"));
+    pending?.reject(registrationError ?? new Error("Client disconnected before registration"));
     this.failure = null;
     const task = new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timeout);
-        abort?.[Symbol.dispose]();
         this.socket.off("close", finish);
         this.socket.off("error", onError);
         resolve();
@@ -252,13 +257,14 @@ export class BrokerConnection {
         this.socket.destroy();
       }, BROKER_DISCONNECT_TIMEOUT_MS);
       timeout.unref();
-      const abort = signal && addAbortListener(signal, onError);
       this.socket.once("close", finish);
       this.socket.once("error", onError);
     });
     this.phase = { kind: "closing", task, registered: phase.kind === "active" };
     try {
-      if (signal?.aborted !== true && (phase.kind === "active" || phase.kind === "registering")) {
+      if (phase.kind === "active" || phase.kind === "registering") {
+        // A queued register may already be visible. Unregister on the same
+        // stream before EOF, then join the broker's close.
         writeMessage(this.socket, { type: "unregister" });
         this.socket.end();
       } else {
@@ -267,6 +273,5 @@ export class BrokerConnection {
     } catch {
       this.socket.destroy();
     }
-    return task;
   }
 }

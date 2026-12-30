@@ -527,12 +527,12 @@ export class IntercomConnection {
       this.reporter.report("older-broker", message, "warning");
     }
   }
-  private async discardClient(client: IntercomClient, signal: AbortSignal): Promise<void> {
+  private async discardClient(client: IntercomClient): Promise<void> {
     if (this.client === client) {
       this.client = null;
     }
     // A failed registration still owns its socket.
-    await client.disconnect(signal).catch((cleanupError: unknown) => {
+    await client.disconnect().catch((cleanupError: unknown) => {
       this.reporter.report(
         "connection-cleanup",
         `Intercom failed connection cleanup: ${asError(cleanupError).message}`,
@@ -560,7 +560,7 @@ export class IntercomConnection {
       {
         create: () => this.createClient(IntercomClient),
         connect: (client) => client.connect(registration, peerId, signal),
-        discard: (client) => this.discardClient(client, signal),
+        discard: (client) => this.discardClient(client),
         isCurrent: (client) => this.client === client,
         warning: (message) => this.reportOlderBroker(message),
       },
@@ -587,7 +587,7 @@ export class IntercomConnection {
       this.reporter.recover("connection-cleanup");
       return next;
     } catch (error) {
-      await this.discardClient(next, signal);
+      await this.discardClient(next);
       throw asError(error);
     }
   }
