@@ -6,7 +6,10 @@ import {
   active,
   answerText,
   isLatest,
+  LAST_MESSAGE_PAGE_LIMIT,
+  MAX_WORKING_ON_LENGTH,
   modelRef,
+  normalizeLine,
   pageBytes,
   parseModelReference,
   requireRun,
@@ -101,7 +104,13 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     ),
     workingOn: opt(str({ description: "Claim text to set; empty clears the current claim." })),
     offset: opt(int({ minimum: 0, description: "last: UTF-16 code unit offset (default 0)." })),
-    limit: opt(id("last: UTF-16 page size (default 16384).")),
+    limit: opt(
+      int({
+        minimum: 1,
+        maximum: LAST_MESSAGE_PAGE_LIMIT,
+        description: `last: UTF-16 page size (default ${LAST_MESSAGE_PAGE_LIMIT}, max ${LAST_MESSAGE_PAGE_LIMIT}).`,
+      }),
+    ),
     external: opt(bool({ description: "Use the host's external transport for this action." })),
     scope: opt(oneOf(["project", "all"], { description: "External list or status scope." })),
     children: opt(bool({ description: "Include children in an external list." })),
@@ -372,6 +381,10 @@ export function formatInspect(
   const metadata = { ...snapshot(run, now), ...activity };
   const renderPage = (page: ReturnType<typeof pageBytes>, header: Record<string, Json>) => {
     const truncated = page.endOffset < page.length;
+    const endSuffix =
+      args.endOffset !== undefined && page.endOffset < args.endOffset
+        ? ` endOffset=${args.endOffset}`
+        : "";
     const range = {
       offset: page.offset,
       endOffset: page.endOffset,
@@ -380,7 +393,7 @@ export function formatInspect(
       ...(truncated
         ? {
             nextOffset: page.endOffset,
-            guidance: `Text truncated at byte ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.agentRuns} inspect runId=${run.runId} offset=${page.endOffset}.`,
+            guidance: `Text truncated at byte ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.agentRuns} inspect runId=${run.runId} offset=${page.endOffset}${endSuffix}.`,
           }
         : {}),
     };
@@ -756,6 +769,99 @@ export async function restart(
     args ?? { action: "send" },
   );
 }
+const POSITIVE_RUN_ID = /^[1-9][0-9]*$/;
+
+export function parseRunId(value: number | string, label: string): number {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error(`Invalid ${label}: expected a safe positive integer`);
+    }
+    return value;
+  }
+  if (!POSITIVE_RUN_ID.test(value)) {
+    throw new Error(`Invalid ${label} "${value}": expected a positive integer string`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || String(parsed) !== value) {
+    throw new Error(`Invalid ${label} "${value}": exceeds safe integer range`);
+  }
+  return parsed;
+}
+
+export function validateControlArgs(args: Control): void {
+  if (args.ids !== undefined && args.action !== "handled") {
+    throw new Error('ids is only supported with action: "handled"');
+  }
+  if (
+    args.action !== "continue" &&
+    (args.prompt !== undefined ||
+      args.model !== undefined ||
+      args.thinking !== undefined ||
+      args.readOnly !== undefined ||
+      args.cwd !== undefined)
+  ) {
+    throw new Error(
+      'prompt, model, thinking, readOnly, and cwd are only supported with action: "continue"',
+    );
+  }
+}
+
+export function validatedClaim({
+  workingOn,
+  message,
+}: Pick<Intercom, "workingOn" | "message">): string {
+  const raw = workingOn ?? message;
+  if (raw === undefined) {
+    throw new Error(
+      "Claim requires workingOn or message (pass an empty string to clear the current claim)",
+    );
+  }
+  const normalized = normalizeLine(raw) ?? "";
+  if (normalized.length > MAX_WORKING_ON_LENGTH) {
+    throw new Error(
+      `Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer (got ${normalized.length}).`,
+    );
+  }
+  return normalized;
+}
+
+export function isJsonRecord(value: Json): value is { [key: string]: Json } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteNumberField(record: { [key: string]: Json }, key: string): number | undefined {
+  const value = record[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function externalLastReply(result: Json): ToolExecutionResult {
+  if (!isJsonRecord(result)) {
+    return reply(result, { action: "last" });
+  }
+  if (result.ok === false || typeof result.error === "string") {
+    return { ...reply(result, { action: "last", status: "failed" }), isError: true };
+  }
+  const offset = finiteNumberField(result, "offset");
+  const length = finiteNumberField(result, "length") ?? finiteNumberField(result, "totalLength");
+  const nextOffset = finiteNumberField(result, "nextOffset");
+  let truncated: boolean | undefined;
+  if (typeof result.truncated === "boolean") {
+    truncated = result.truncated;
+  } else if (nextOffset !== undefined) {
+    truncated = true;
+  } else if (offset !== undefined && length !== undefined) {
+    const textLength = typeof result.text === "string" ? result.text.length : undefined;
+    truncated = textLength === undefined ? false : offset + textLength < length;
+  }
+  return reply(result, {
+    action: "last",
+    ...(offset === undefined ? {} : { offset }),
+    ...(length === undefined ? {} : { length }),
+    ...(nextOffset === undefined ? {} : { nextOffset }),
+    ...(truncated === undefined ? {} : { truncated }),
+  });
+}
+
 export async function delegate(
   engine: Engine,
   args: Delegate,

@@ -65,7 +65,7 @@ declare module "@earendil-works/pi-roam/v1" {
   export function forbidden(message: string): Error;
   export function reportError(message: string, error: unknown, context?: Context): void;
   export function isChordError(error: unknown, code?: "released"): error is Error;
-  export function int(bounds?: { min?: number }): Schema<number>;
+  export function int(bounds?: { min?: number; max?: number }): Schema<number>;
   export function str<T extends string = string>(options?: {
     min?: number;
     pattern?: string;
@@ -508,6 +508,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
           readonly extensions: readonly {
             readonly name: string;
             readonly tools?: readonly { readonly name: string }[];
+            readonly sections?: readonly unknown[];
           }[];
         }>;
       }>;

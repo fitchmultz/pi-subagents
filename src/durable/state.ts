@@ -1,3 +1,10 @@
+import {
+  hasVisibleText,
+  LAST_MESSAGE_PAGE_LIMIT,
+  MAX_WORKING_ON_LENGTH,
+  safeLabel,
+  sendContentProblem,
+} from "../shared/intercom-text.ts";
 import { sliceUtf16Page } from "../shared/utf16-page.ts";
 import type {
   AgentChange,
@@ -211,6 +218,7 @@ export type Run = RunLineage & {
   predecessor?: number;
   successor?: number;
   drainingBefore?: true;
+  pendingPlacement?: "fresh" | "move" | "attempted";
   secondary?: Secondary[];
   yieldAborted?: true;
   usageEnd?: UsageTotals;
@@ -393,6 +401,38 @@ export function entryText(entry: Entry | undefined, conversationId: number): str
     ? message.content
     : assistantText({ content: message.content });
 }
+
+function isCompletedStopReason(stopReason: string | undefined): boolean {
+  return stopReason === undefined || stopReason === "stop" || stopReason === "length";
+}
+
+export function completedAssistantText(
+  entry: Entry | undefined,
+  conversationId: number,
+): string | undefined {
+  if (entry?.conversationId !== conversationId) {
+    return undefined;
+  }
+  const message = entry.model?.find(
+    (item) =>
+      item.role === "assistant" && item.isError !== true && isCompletedStopReason(item.stopReason),
+  );
+  if (message === undefined) {
+    return undefined;
+  }
+  return typeof message.content === "string"
+    ? message.content
+    : assistantText({ content: message.content });
+}
+
+export {
+  hasVisibleText,
+  LAST_MESSAGE_PAGE_LIMIT,
+  MAX_WORKING_ON_LENGTH,
+  safeLabel,
+  sendContentProblem,
+};
+
 export function pageBytes(
   bytes: Uint8Array,
   args: { offset?: number; endOffset?: number; length?: number },
@@ -456,11 +496,18 @@ export function pageText(
   nextOffset?: number;
 } {
   const length = value.length;
-  const offset = args.offset ?? 0;
-  if (offset > length) {
-    throw new Error(`Offset ${offset} exceeds reply length ${length} (valid offsets 0-${length})`);
+  const requested = args.offset ?? 0;
+  if (!Number.isSafeInteger(requested) || requested < 0) {
+    throw new Error(`Invalid offset ${requested}: offset must be a non-negative integer`);
   }
-  const page = sliceUtf16Page(value, offset, args.limit ?? 16_384);
+  const limit = args.limit ?? LAST_MESSAGE_PAGE_LIMIT;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > LAST_MESSAGE_PAGE_LIMIT) {
+    throw new Error(
+      `Invalid limit ${limit}: limit must be an integer between 1 and ${LAST_MESSAGE_PAGE_LIMIT}`,
+    );
+  }
+  const offset = Math.min(requested, length);
+  const page = sliceUtf16Page(value, offset, limit);
   const truncated = page.endOffset < length;
   return {
     ...page,

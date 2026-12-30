@@ -1,14 +1,17 @@
 import { humanLabel } from "./peer-contract.ts";
 import {
   active,
-  entryText,
+  completedAssistantText,
   handle,
+  hasVisibleText,
   isLatest,
   isRunActive,
   NAME,
   normalizeLine,
   pageText,
   requireRun,
+  safeLabel,
+  sendContentProblem,
   type Group,
   type Run,
 } from "./state.ts";
@@ -18,10 +21,13 @@ import {
   changesSettings,
   delegate,
   delegatePanel,
+  externalLastReply,
   formatInspect,
   intercomPanel,
   inspectSnapshot,
+  isJsonRecord,
   listRuns,
+  parseRunId,
   remember,
   replay,
   reply,
@@ -29,6 +35,8 @@ import {
   sent,
   subject,
   toolSchemas,
+  validateControlArgs,
+  validatedClaim,
   type ClosedSignal,
   type Control,
   type Engine,
@@ -130,9 +138,14 @@ function routeDisposition(
   queue: Group["pendingMessages"][string] | undefined,
   changes: boolean,
   live: LiveRun | undefined,
+  primaryQueued = false,
 ): "restart" | "stopping" | "settings" | "queue" | "steer" {
   // Inbox items take precedence over Durable's onYield continuation.
-  const draining = run.drainingBefore === true || live?.yield !== undefined || queue !== undefined;
+  const draining =
+    run.drainingBefore === true ||
+    live?.yield !== undefined ||
+    queue !== undefined ||
+    primaryQueued;
   if (mustRestart(run, live, draining, changes)) {
     return "restart";
   }
@@ -156,7 +169,19 @@ async function childRoute(
 ) {
   requirePlacement(engine, group, run, args, fromChild);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  return routeDisposition(run, group.pendingMessages[run.runId], changesSettings(args), live);
+  const primaryQueued =
+    run.submissionId !== undefined &&
+    (await tx.doc(engine.p.InboxDoc, run.conversationId)).items.some(
+      (item) => item.id === run.submissionId,
+    ) &&
+    (await tx.submission(run.submissionId))?.status === "queued";
+  return routeDisposition(
+    run,
+    group.pendingMessages[run.runId],
+    changesSettings(args),
+    live,
+    primaryQueued,
+  );
 }
 async function routeChild(
   engine: Engine,
@@ -290,7 +315,10 @@ function controlRunId({ runId, id }: Control): number | undefined {
   if (runId !== undefined && id !== undefined) {
     throw new Error("Pass runId or id, not both");
   }
-  return runId ?? (id === undefined ? undefined : Number(id));
+  if (runId !== undefined) {
+    return parseRunId(runId, "runId");
+  }
+  return id === undefined ? undefined : parseRunId(id, "id");
 }
 
 function markHandled(group: Group, args: Control, runId: number | undefined, taskId: number) {
@@ -305,7 +333,9 @@ function markHandled(group: Group, args: Control, runId: number | undefined, tas
   if (runId !== undefined || args.ids.length === 0) {
     throw new Error("Pass runId, id, or a non-empty ids list");
   }
-  const runs = [...new Set(args.ids.map(Number))].map((id) => requireRun(group, id));
+  const runs = [...new Set(args.ids.map((item) => parseRunId(item, "ids")))].map((id) =>
+    requireRun(group, id),
+  );
   for (const run of runs) {
     if (active(run)) {
       throw new Error(`Run ${run.runId} has not settled`);
@@ -357,9 +387,7 @@ async function controls(
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
-  if (args.ids !== undefined && args.action !== "handled") {
-    throw new Error('ids is only supported with action: "handled"');
-  }
+  validateControlArgs(args);
   const runId = controlRunId(args);
   const continued =
     args.action === "continue"
@@ -452,10 +480,11 @@ function lastReply(
 ): ToolExecutionResult {
   const page = pageText(text, args);
   const nextOffset = page.nextOffset;
+  const limitSuffix = args.limit === undefined ? "" : ` limit=${args.limit}`;
   const guidance =
     nextOffset === undefined
       ? undefined
-      : `Text truncated at UTF-16 offset ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.intercom} last to=${conversationId} entryId=${entry.id} offset=${page.endOffset}.`;
+      : `Text truncated at UTF-16 offset ${page.endOffset} of ${page.length}; continue with ${engine.plan.toolNames.intercom} last to=${conversationId} entryId=${entry.id} offset=${page.endOffset}${limitSuffix}.`;
   return reply(
     {
       conversationId,
@@ -487,7 +516,11 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
     if (entry === undefined || entry.conversationId !== conversationId) {
       throw new Error(`Assistant entry ${args.entryId} was not found in this conversation`);
     }
-    return lastReply(engine, group, conversationId, entry, entryText(entry, conversationId), args);
+    const text = completedAssistantText(entry, conversationId);
+    if (text === undefined) {
+      throw new Error(`Assistant entry ${args.entryId} has no completed assistant message`);
+    }
+    return lastReply(engine, group, conversationId, entry, text, args);
   }
   let cursor: Cursor | undefined;
   do {
@@ -496,8 +529,8 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
       if (entry.conversationId !== conversationId || entry.kind !== engine.p.AssistantEntry.kind) {
         continue;
       }
-      const value = entryText(entry, conversationId);
-      if (value.trim() === "") {
+      const value = completedAssistantText(entry, conversationId);
+      if (value === undefined || !hasVisibleText(value)) {
         continue;
       }
       return lastReply(engine, group, conversationId, entry, value, args);
@@ -541,9 +574,6 @@ function lastInput({ device, to, entryId, offset, limit }: Intercom) {
     ...(limit === undefined ? {} : { limit }),
   };
 }
-function normalizedClaim({ workingOn, message }: Pick<Intercom, "workingOn" | "message">): string {
-  return normalizeLine(workingOn ?? message) ?? "";
-}
 async function external(
   engine: Engine,
   args: Intercom,
@@ -557,6 +587,7 @@ async function external(
   const adapter = transport(engine.options);
   const source = { conversationId: api.conversationId };
   let result: Json | undefined;
+  let claimValue: string | undefined;
   switch (action) {
     case "list":
       result = await adapter?.list?.({ ...listInput(args), ...source }, context);
@@ -568,28 +599,28 @@ async function external(
       result = await adapter?.status?.(context, { ...statusInput(args), ...source });
       break;
     case "claim":
-      result = await adapter?.claim?.({ workingOn: normalizedClaim(args), ...source }, context);
+      claimValue = validatedClaim(args);
+      result = await adapter?.claim?.({ workingOn: claimValue, ...source }, context);
       break;
   }
   if (result === undefined) {
     throw new Error(`External ${action} requires a transport supporting ${action}`);
   }
-  return externalReply(args, result);
+  return externalReply(args, result, claimValue);
 }
-function externalReply(args: Intercom, result: Json) {
+function externalReply(args: Intercom, result: Json, claimValue?: string) {
   const { action } = args;
-  if (
-    typeof result === "object" &&
-    result !== null &&
-    !Array.isArray(result) &&
-    result.ok === false
-  ) {
+  if (action === "last") {
+    return externalLastReply(result);
+  }
+  if (isJsonRecord(result) && result.ok === false) {
     return { ...reply(result, { action, status: "failed" }), isError: true };
   }
   if (action === "claim") {
+    const claim = claimValue ?? validatedClaim(args);
     return reply(result, {
       action,
-      status: normalizedClaim(args) === "" ? "cleared" : "updated",
+      status: claim === "" ? "cleared" : "updated",
     });
   }
   return reply(result, { action });
@@ -616,8 +647,17 @@ async function externalSend(
   if (typeof args.to !== "string" || args.to.trim() === "") {
     throw new Error("External send requires a recipient name (to)");
   }
+  if (!safeLabel(args.to)) {
+    throw new Error(
+      "External send recipient (to) must be single-line text without control characters",
+    );
+  }
   if (args.message === undefined || normalizeLine(args.message) === undefined) {
     throw new Error("External send requires a non-empty message");
+  }
+  const problem = sendContentProblem(args.message, args.attachments);
+  if (problem !== undefined) {
+    throw new Error(problem);
   }
   const receipt = await api.memo("external.receipt", context);
   const targetLabel = humanLabel(args.to);
@@ -676,6 +716,21 @@ async function externalSend(
   }
   return received(await api.memo("external.receipt", result, context));
 }
+function validateActionArgs(args: Intercom) {
+  const { action } = args;
+  if (action === "claim" && (args.to !== undefined || args.attachments !== undefined)) {
+    throw new Error("to and attachments are not valid for claim");
+  }
+  if ((args.exact !== undefined || args.attachments !== undefined) && action !== "send") {
+    throw new Error("exact and attachments are only valid for send");
+  }
+  if (
+    (args.entryId !== undefined || args.offset !== undefined || args.limit !== undefined) &&
+    action !== "last"
+  ) {
+    throw new Error("entryId, offset, and limit are only valid for last");
+  }
+}
 function validateRouting(args: Intercom) {
   const { action, device, scope, children } = args;
   const options = {
@@ -701,6 +756,7 @@ function validateRouting(args: Intercom) {
   if (device !== undefined && action === "claim") {
     throw new Error("Claims apply to this session; omit device");
   }
+  validateActionArgs(args);
 }
 function localStatus(
   engine: Engine,
@@ -721,8 +777,15 @@ function validateLocalSend(args: Intercom) {
   if (args.to === undefined) {
     throw new Error("Send requires a recipient (to)");
   }
+  if (typeof args.to === "string" && !safeLabel(args.to)) {
+    throw new Error("Send recipient (to) must be single-line text without control characters");
+  }
   if (args.message === undefined || normalizeLine(args.message) === undefined) {
     throw new Error("Send requires a non-empty message");
+  }
+  const problem = sendContentProblem(args.message, args.attachments);
+  if (problem !== undefined) {
+    throw new Error(problem);
   }
 }
 async function intercom(
@@ -769,7 +832,7 @@ async function intercom(
         return reply({ peers: members }, { action, count: members.length, status: "listed" });
       }
       case "claim": {
-        const claim = normalizedClaim(args);
+        const claim = validatedClaim(args);
         if (claim === "") {
           delete group.claims[api.conversationId];
         } else {

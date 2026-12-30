@@ -75,8 +75,12 @@ const schema: SchemaPrimitives = {
   opt,
   union,
   int: (bounds) => {
-    const { description, minimum } = bounds ?? {};
-    return annotated(int(minimum === undefined ? undefined : { min: minimum }), description);
+    const { description, minimum, maximum } = bounds ?? {};
+    const range = {
+      ...(minimum === undefined ? {} : { min: minimum }),
+      ...(maximum === undefined ? {} : { max: maximum }),
+    };
+    return annotated(int(Object.keys(range).length === 0 ? undefined : range), description);
   },
   str: (options) => {
     const { description, ...rest } = options ?? {};
@@ -119,6 +123,10 @@ async function expandHomePath(
     if (expanded?.ok === true) {
       return resolvedPath(expanded.value, ".");
     }
+    context.abortSignal?.throwIfAborted();
+    throw new Error(
+      `Could not resolve "${cwd}" on this working machine. Use an absolute path for cwd.`,
+    );
   }
   context.abortSignal?.throwIfAborted();
   throw new Error(
@@ -217,14 +225,21 @@ function offerTools(
     // Only work that can resume without another user action needs a model here:
     // Durable checks availability before hooks, and Roam resumes after readiness.
     await recoverModels(open, context);
+    if (!current()) {
+      return;
+    }
     const root = await open.durable.root(context);
     // In Roam 1.12, Chord can deliver the change on the next turn, after the holding is already ready.
     while (current()) {
       const { extensions } = await root.agent(context);
+      if (!current()) {
+        return;
+      }
       const given = extensions.find(({ name }) => name === extension.name);
       if (
         given === undefined ||
-        ("sections" in given && given.sections === installed.value[0].sections)
+        given.sections === undefined ||
+        given.sections === installed.value[0].sections
       ) {
         return;
       }

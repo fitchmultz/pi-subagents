@@ -6,7 +6,7 @@ type Described = { readonly description?: string };
 export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
   arr: <T>(item: schema.Schema<T>) => schema.Schema<T[]>;
   bool: (options?: Described) => schema.Schema<boolean>;
-  int: (bounds?: { minimum?: number } & Described) => schema.Schema<number>;
+  int: (bounds?: { minimum?: number; maximum?: number } & Described) => schema.Schema<number>;
   str: (options?: { minLength?: number; pattern?: string } & Described) => schema.Schema<string>;
   lit: <const V extends string>(value: V, options?: Described) => schema.Schema<V>;
   oneOf: <const V extends readonly string[]>(

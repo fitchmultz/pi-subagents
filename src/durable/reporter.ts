@@ -60,7 +60,12 @@ export type ReporterCheckpoint = {
 export type SecondaryRecord = { entry: Secondary; record: Submission | undefined };
 export type ReporterState =
   | MoveCheckpoint
-  | { phase: "dispatch"; before?: BeforeSubmission; abortBefore?: true }
+  | {
+      phase: "dispatch";
+      before?: BeforeSubmission;
+      abortBefore?: true;
+      usageStart?: UsageTotals | undefined;
+    }
   | { phase: "drainBefore"; abortedNotified: true; before?: BeforeSubmission }
   | {
       phase: "flush";
@@ -213,6 +218,42 @@ export function pending(group: Group, runId: number): PendingMessage[] {
   }));
 }
 
+function truncateNoticeText(value: string): {
+  text: string;
+  truncated: boolean;
+  page: ReturnType<typeof pageBytes>;
+} {
+  const bytes = utf8.encode(value);
+  if (bytes.length <= MAX_NOTICE_BYTES) {
+    return {
+      text: value,
+      truncated: false,
+      page: { offset: 0, endOffset: bytes.length, length: bytes.length, text: value },
+    };
+  }
+  const page = pageBytes(bytes, { length: MAX_NOTICE_BYTES });
+  return { text: `${page.text}…`, truncated: true, page };
+}
+
+function noticePreview(
+  runId: number,
+  status: Run["status"],
+  text: string | undefined,
+  agentRuns: string,
+): { preview: string | undefined; body: string } {
+  if (text === undefined) {
+    return { preview: undefined, body: "" };
+  }
+  const clipped = truncateNoticeText(text);
+  if (status !== "answered") {
+    return { preview: clipped.text, body: "" };
+  }
+  const preview = clipped.truncated
+    ? `${clipped.page.text}\n[Truncated: bytes 0-${clipped.page.endOffset - 1} of ${clipped.page.length}; continue with ${agentRuns} inspect runId=${runId} offset=${clipped.page.endOffset}]`
+    : text;
+  return { preview, body: clipped.text };
+}
+
 export function noticeDraft(
   run: Run,
   status: Run["status"],
@@ -222,16 +263,9 @@ export function noticeDraft(
   inputDraft: SubagentsDurableOptions["inputDraft"],
   usage?: UsageTotals,
 ): SubmissionDraft {
-  let preview = text;
-  let body = "";
-  if (status === "answered" && text !== undefined) {
-    const page = pageBytes(utf8.encode(text), { length: MAX_NOTICE_BYTES });
-    body = page.text;
-    if (page.endOffset < page.length) {
-      body += "…";
-      preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
-    }
-  }
+  const { preview, body } = noticePreview(run.runId, status, text, agentRuns);
+  const failureDetail =
+    typeof record?.detail === "string" ? truncateNoticeText(record.detail).text : undefined;
   const usageSummary = formatUsageSummary(usage);
   const usageTag = formatUsageTag(usageSummary);
   const unsuccessful = status === "aborted" ? "stopped" : "failed";
@@ -249,7 +283,7 @@ export function noticeDraft(
       ? {
           failure: {
             reason: record.reason,
-            ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
+            ...(failureDetail === undefined ? {} : { detail: failureDetail }),
           },
         }
       : {}),
@@ -317,6 +351,7 @@ export function interruptedPlacement(
   placement: Placement,
   status: "placed" | "failed" | "skipped" | "unknown",
 ): void {
+  delete run.pendingPlacement;
   const entry = group.children[run.conversationId];
   if (entry?.latestRunId !== run.runId) {
     return;
@@ -348,6 +383,27 @@ function rootRunId(group: Group, runId: number, predecessor: Run | undefined): n
   return prior.rootId ?? prior.runId;
 }
 
+function pendingPlacementOf(placement: Placement | undefined): Pick<Run, "pendingPlacement"> {
+  return placement === undefined ? {} : { pendingPlacement: placement.fresh ? "fresh" : "move" };
+}
+
+async function withdrawPredecessorPrimary(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  tx: Tx,
+  predecessor: Run | undefined,
+  conversationId: number,
+): Promise<void> {
+  if (predecessor?.submissionId === undefined) {
+    return;
+  }
+  const inbox = await tx.doc(p.InboxDoc, conversationId);
+  const index = inbox.items.findIndex((item) => item.id === predecessor.submissionId);
+  if (index >= 0) {
+    inbox.items.splice(index, 1);
+    tx.settleSubmission(predecessor.submissionId, { status: "unanswered", reason: "aborted" });
+  }
+}
+
 export async function startRun(
   p: Pick<SubagentsDurablePrimitives, "AgentDoc" | "InboxDoc">,
   reporter: Task<Report, ReporterState>,
@@ -375,14 +431,7 @@ export async function startRun(
     predecessor === undefined
       ? undefined
       : await inheritedSecondary(p, tx, predecessor, conversationId);
-  if (predecessor?.submissionId !== undefined) {
-    const inbox = await tx.doc(p.InboxDoc, conversationId);
-    const index = inbox.items.findIndex((item) => item.id === predecessor.submissionId);
-    if (index >= 0) {
-      inbox.items.splice(index, 1);
-      tx.settleSubmission(predecessor.submissionId, { status: "unanswered", reason: "aborted" });
-    }
-  }
+  await withdrawPredecessorPrimary(p, tx, predecessor, conversationId);
   const reporterId = await tx.createTask(
     reporter,
     { runId, ...report },
@@ -404,6 +453,7 @@ export async function startRun(
     ...(context === undefined ? {} : { context }),
     ...(inheritedCwd === undefined ? {} : { cwd: inheritedCwd }),
     ...lineage,
+    ...pendingPlacementOf(report.placement),
     ...(secondary === undefined ? {} : { secondary }),
   };
   if (predecessor !== undefined) {
@@ -433,8 +483,9 @@ export async function admitBeforeMessage(args: {
   earlier: PendingMessage;
   run: Run;
   taskId: number;
+  usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
-  const { p, stop, tx, child, group, input, queue, index, earlier, run, taskId } = args;
+  const { p, stop, tx, child, group, input, queue, index, earlier, run, taskId, usageStart } = args;
   const key = `before:${earlier.operationId}`;
   const submissionId = await child.admit(tx, {
     type: "input",
@@ -451,6 +502,11 @@ export async function admitBeforeMessage(args: {
   const before: BeforeSubmission = { submissionId, key, keep: earlier.keep };
   const live = (await tx.doc(p.LiveDoc, input.conversationId)).run;
   const inbox = (await tx.doc(p.InboxDoc, input.conversationId)).items;
+  const checkpoint = {
+    phase: "dispatch" as const,
+    before,
+    ...(usageStart === undefined ? {} : { usageStart }),
+  };
   if (
     inbox.some((item) => item.id === submissionId) &&
     live?.inputs.includes(submissionId) !== true
@@ -461,13 +517,15 @@ export async function admitBeforeMessage(args: {
         run,
         live,
         inbox.map((item) => item.id),
+        false,
+        usageStart,
       );
     }
-    return { status: "running", checkpoint: { phase: "dispatch", before } };
+    return { status: "running", checkpoint };
   }
   return {
     status: "sleeping",
-    checkpoint: { phase: "dispatch", before },
+    checkpoint,
     signals: [p.SubmissionSettled.key(key), stop.key("stop")],
   };
 }
@@ -478,6 +536,7 @@ export function watchBeforeNext(
   live: LiveRun,
   inbox: readonly number[],
   draining = false,
+  usageStart?: UsageTotals,
 ): Next<ReporterState> {
   return {
     status: "running",
@@ -485,6 +544,7 @@ export function watchBeforeNext(
       phase: "watch",
       before,
       ...(draining ? { draining: true } : {}),
+      ...(usageStart === undefined ? {} : { usageStart }),
       baseline: reporterWatchBaseline(run, live, inbox),
     },
   };

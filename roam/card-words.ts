@@ -2,6 +2,7 @@ import type { MessageData } from "@earendil-works/pi-roam/v1";
 import type { PaneConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import type { CardArgs, ItemCall, Label } from "@earendil-works/pi-roam/v1/web/transcript";
 import { humanLabel, roamTools } from "../src/durable/peer-contract.ts";
+import { normalizeLine } from "../src/durable/state.ts";
 import { isConversationKey } from "./report-entry.ts";
 import { messages } from "./messages.ts";
 
@@ -13,25 +14,180 @@ export function claimText(args: Readonly<Record<string, unknown>>): string {
   return string(args.workingOn) ?? string(args.message) ?? "";
 }
 
-// A settled script may retain only a prefix. Read complete scalar fields from
-// the start, never text that looks like a field inside a task or message.
-function argumentsOf(args: CardArgs): Readonly<Record<string, unknown>> {
-  if (args.kind === "object") {
-    return args.value;
+const JSON_NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
+function skipSpace(text: string, index: number): number {
+  let pos = index;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      break;
+    }
+    pos++;
   }
-  const fields: Record<string, unknown> = {};
-  const field = /(?:\{|,)\s*"(\w+)"\s*:\s*("(?:[^"\\]|\\.)*"|\d+|true|false)/guy;
-  for (const match of args.text.trimStart().matchAll(field)) {
-    const [, key, raw] = match;
-    if (key !== undefined && raw !== undefined) {
-      try {
-        fields[key] = JSON.parse(raw);
-      } catch {
-        break;
+  return pos;
+}
+
+function isDelimiter(text: string, index: number): boolean {
+  if (index >= text.length) {
+    return false;
+  }
+  const ch = text[index];
+  return ch === "," || ch === "}" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+function scanStringEnd(text: string, start: number): number {
+  let pos = start + 1;
+  while (pos < text.length) {
+    const code = text.charCodeAt(pos);
+    if (code === 0x22) {
+      return pos + 1;
+    }
+    if (code === 0x5c) {
+      pos += 2;
+      continue;
+    }
+    if (code < 0x20) {
+      return -1;
+    }
+    pos++;
+  }
+  return -1;
+}
+
+function scanContainerEnd(text: string, start: number): number {
+  const stack: string[] = [text[start] === "{" ? "}" : "]"];
+  let pos = start + 1;
+  while (pos < text.length && stack.length > 0) {
+    const ch = text[pos];
+    if (ch === '"') {
+      pos = scanStringEnd(text, pos);
+      if (pos === -1) {
+        return -1;
+      }
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch === "{" ? "}" : "]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.pop() !== ch) {
+        return -1;
       }
     }
+    pos++;
+  }
+  if (stack.length !== 0) {
+    return -1;
+  }
+  try {
+    JSON.parse(text.slice(start, pos));
+    return pos;
+  } catch {
+    return -1;
+  }
+}
+
+type ScannedValue = { end: number; store: boolean; value?: unknown };
+
+function scanKeywordOrNumber(text: string, start: number): ScannedValue | undefined {
+  for (const [token, value] of [
+    ["true", true],
+    ["false", false],
+    ["null", null],
+  ] as const) {
+    if (text.startsWith(token, start)) {
+      const end = start + token.length;
+      return end === text.length || isDelimiter(text, end)
+        ? { end, store: true, value }
+        : undefined;
+    }
+  }
+  JSON_NUMBER.lastIndex = start;
+  const match = JSON_NUMBER.exec(text);
+  if (match === null) {
+    return undefined;
+  }
+  const end = start + match[0].length;
+  if (!isDelimiter(text, end)) {
+    return undefined;
+  }
+  const parsed = Number(match[0]);
+  return Number.isFinite(parsed) ? { end, store: true, value: parsed } : undefined;
+}
+
+function scanValue(text: string, start: number): ScannedValue | undefined {
+  const ch = text[start];
+  if (ch === '"') {
+    const end = scanStringEnd(text, start);
+    if (end === -1) {
+      return undefined;
+    }
+    try {
+      return { end, store: true, value: JSON.parse(text.slice(start, end)) };
+    } catch {
+      return undefined;
+    }
+  }
+  if (ch === "{" || ch === "[") {
+    const end = scanContainerEnd(text, start);
+    return end === -1 ? undefined : { end, store: false };
+  }
+  return scanKeywordOrNumber(text, start);
+}
+
+// A settled script may retain only a prefix. Read complete scalar fields from
+// the start, skipping balanced containers, never text inside a task or message.
+function readFields(text: string): Readonly<Record<string, unknown>> {
+  const fields: Record<string, unknown> = {};
+  let pos = skipSpace(text, 0);
+  if (text[pos] !== "{") {
+    return fields;
+  }
+  pos = skipSpace(text, pos + 1);
+  while (pos < text.length && text[pos] !== "}") {
+    if (text[pos] !== '"') {
+      break;
+    }
+    const keyEnd = scanStringEnd(text, pos);
+    if (keyEnd === -1) {
+      break;
+    }
+    let key: unknown;
+    try {
+      key = JSON.parse(text.slice(pos, keyEnd));
+    } catch {
+      break;
+    }
+    if (typeof key !== "string") {
+      break;
+    }
+    pos = skipSpace(text, keyEnd);
+    if (text[pos] !== ":") {
+      break;
+    }
+    pos = skipSpace(text, pos + 1);
+    if (pos >= text.length) {
+      break;
+    }
+    const scanned = scanValue(text, pos);
+    if (scanned === undefined) {
+      break;
+    }
+    if (scanned.store && key !== "__proto__") {
+      fields[key] = scanned.value;
+    }
+    pos = skipSpace(text, scanned.end);
+    if (text[pos] === ",") {
+      pos = skipSpace(text, pos + 1);
+      continue;
+    }
+    break;
   }
   return fields;
+}
+
+function argumentsOf(args: CardArgs): Readonly<Record<string, unknown>> {
+  return args.kind === "object" ? args.value : readFields(args.text);
 }
 
 function displayName(value: unknown) {
@@ -176,7 +332,9 @@ export function presentation(call: ItemCall): Presentation {
     clearing:
       status === "cleared" ||
       (status === undefined &&
-        (call.args.kind === "object" ? claimText(args).trim() === "" : args.workingOn === "")),
+        (call.args.kind === "object"
+          ? normalizeLine(claimText(args)) === undefined
+          : typeof args.workingOn === "string" && normalizeLine(args.workingOn) === undefined)),
   };
 }
 

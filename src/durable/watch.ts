@@ -126,19 +126,20 @@ export async function watchReporterChange(
   try {
     const acquiredLive = await runtime.watchDoc(p.LiveDoc, liveConversationId, context);
     if (acquiredLive === undefined) {
-      return true;
+      await stopWatches();
+      return !hasEnded();
     }
     watchLive = trackWatch(acquiredLive);
     const acquiredGroup = await runtime.watchDoc(groupDoc, groupConversationId, context);
     if (acquiredGroup === undefined) {
       await stopWatches();
-      return true;
+      return !hasEnded();
     }
     watchGroup = trackWatch(acquiredGroup);
     const acquiredInbox = await runtime.watchDoc(p.InboxDoc, liveConversationId, context);
     if (acquiredInbox === undefined) {
       await stopWatches();
-      return true;
+      return !hasEnded();
     }
     watchInbox = trackWatch(acquiredInbox);
   } catch (error) {
