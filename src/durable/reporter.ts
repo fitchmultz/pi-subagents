@@ -271,10 +271,17 @@ async function inheritedSecondary(
   predecessor: Run,
   conversationId: number,
 ): Promise<Secondary[] | undefined> {
+  const entries = predecessor.secondary;
+  if (entries === undefined || entries.length === 0) {
+    if (entries !== undefined) {
+      delete predecessor.secondary;
+    }
+    return undefined;
+  }
   const queued = new Set((await tx.doc(p.InboxDoc, conversationId)).items.map((item) => item.id));
   const secondary: Secondary[] = [];
   const remaining: Secondary[] = [];
-  for (const entry of predecessor.secondary ?? []) {
+  for (const entry of entries) {
     if (queued.has(entry.submissionId)) {
       secondary.push({ ...entry, inherited: true });
     } else {

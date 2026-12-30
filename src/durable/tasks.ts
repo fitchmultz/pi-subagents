@@ -80,6 +80,42 @@ export { background } from "./reporter.ts";
 export { freezePredecessorUsage } from "./usage.ts";
 export { startRun };
 
+const EMPTY_IDS: ReadonlySet<number> = new Set();
+
+function isDrainingBefore(checkpoint: ReporterState): boolean {
+  return (
+    checkpoint.phase === "drainBefore" ||
+    (checkpoint.phase === "watch" && checkpoint.draining === true)
+  );
+}
+
+async function preserveQueuedBefore(
+  p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
+  tx: Tx,
+  run: Run,
+  before: BeforeSubmission | undefined,
+): Promise<void> {
+  if (before === undefined || before.keep === false) {
+    return;
+  }
+  const record = await tx.submission(before.submissionId);
+  if (record?.type !== "input" || record.status !== "queued") {
+    return;
+  }
+  const inbox = await tx.doc(p.InboxDoc, run.conversationId);
+  if (
+    inbox.items.some((item) => item.id === before.submissionId) &&
+    !(run.secondary ?? []).some((entry) => entry.submissionId === before.submissionId)
+  ) {
+    trackSecondary(run, {
+      submissionId: before.submissionId,
+      key: before.key,
+      keep: true,
+      inherited: true,
+    });
+  }
+}
+
 export function tasks(
   p: SubagentsDurablePrimitives,
   docs: Documents,
@@ -229,8 +265,8 @@ export function tasks(
   }
   async function stopMove(tx: Tx, group: Group, run: Run, parent: ConversationHandle, at: number) {
     const kept = pending(group, run.runId).filter((message) => message.keep);
-    const keptEntries = await hasKeptEntries(p, tx, run);
     const fenced = group.children[run.conversationId]?.placementIncomplete === true;
+    const keptEntries = fenced ? false : await hasKeptEntries(p, tx, run);
     if (kept.length > 0) {
       group.pendingMessages[run.runId] = kept;
     } else {
@@ -441,8 +477,6 @@ export function tasks(
           if (run.status === "stopping") {
             return stopBeforeDispatch(tx, group, run, input, parent, storedBefore, runtime.now());
           }
-          const usageNow = await readRunUsage(p, tx, run.conversationId);
-          const pred = group.runs[String(run.predecessor)];
           if (storedBefore !== undefined) {
             const waiting = await nextBeforeSubmission({
               p,
@@ -456,6 +490,8 @@ export function tasks(
               return waiting;
             }
           }
+          const usageNow = await readRunUsage(p, tx, run.conversationId);
+          const pred = run.predecessor === undefined ? undefined : group.runs[run.predecessor];
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
@@ -619,8 +655,10 @@ export function tasks(
             const initialLive = (await tx.doc(p.LiveDoc, run.conversationId)).run;
             const effectiveStopping = stopping || run.status === "stopping";
             const latest = isLatest(group, run);
-            const inbox = await tx.doc(p.InboxDoc, run.conversationId);
-            const initialInbox = inbox.items.map((item) => item.id);
+            const initialInbox = latest
+              ? (await tx.doc(p.InboxDoc, run.conversationId)).items.map((item) => item.id)
+              : [];
+            const initialQueued = latest ? new Set(initialInbox) : EMPTY_IDS;
             const effectiveAbortedYield = isAbortedYield(
               abortedYield,
               run,
@@ -637,7 +675,7 @@ export function tasks(
               secondary,
               live: initialLive,
               inboxIds: initialInbox,
-              queuedIds: new Set(initialInbox),
+              queuedIds: initialQueued,
               latest,
               effectiveStopping,
               effectiveAbortedYield,
@@ -751,8 +789,8 @@ export function tasks(
     },
     abort: async ({ input, state }, runtime, context) => {
       const moving = state.checkpoint.phase === "move" && input.placement !== undefined;
+      const before = "before" in state.checkpoint ? state.checkpoint.before : undefined;
       if (!moving) {
-        const before = "before" in state.checkpoint ? state.checkpoint.before : undefined;
         const extraOwned = before?.keep === false ? [before.submissionId] : [];
         await abortOwnedChild(p, docs, runtime, input, context, false, extraOwned);
       }
@@ -763,6 +801,9 @@ export function tasks(
           return aborted;
         }
         const at = runtime.now();
+        if (!moving) {
+          await preserveQueuedBefore(p, tx, run, before);
+        }
         if (run.status === "stopping" && run.reason !== undefined) {
           await failClosed(tx, group, run, parent, run.reason, at);
           return aborted;
@@ -775,8 +816,11 @@ export function tasks(
             state.checkpoint.attempted === true ? "unknown" : "skipped",
           );
         }
-        if (state.checkpoint.phase === "drainBefore") {
-          await finish(tx, group, run, false, true, at);
+        if (isDrainingBefore(state.checkpoint)) {
+          const adopt =
+            (input.adopt === true && pending(group, input.runId).length > 0) ||
+            (await hasKeptEntries(p, tx, run));
+          await finish(tx, group, run, adopt, true, at);
           return aborted;
         }
         const secondary = moving ? undefined : await secondaryRecords(tx, run);
@@ -793,8 +837,8 @@ export function tasks(
             true,
             at,
           );
+          delete run.secondary;
         }
-        delete run.secondary;
         delete run.drainingBefore;
         return aborted;
       }, context);

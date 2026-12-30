@@ -80,7 +80,13 @@ export async function hasKeptEntries(
   tx: Tx,
   run: Run,
 ): Promise<boolean> {
+  if (!(run.secondary ?? []).some((entry) => entry.keep)) {
+    return false;
+  }
   const records = await secondaryRecords(tx, run);
+  if (!hasUnsettledKept(records)) {
+    return false;
+  }
   const queued = new Set(
     (await tx.doc(p.InboxDoc, run.conversationId)).items.map((item) => item.id),
   );
@@ -152,12 +158,12 @@ export async function prepareAbandonUnkept(
   p: Pick<SubagentsDurablePrimitives, "InboxDoc">,
   tx: Tx,
   run: Run,
-): Promise<AbandonedEntries> {
-  const entries = run.secondary ?? [];
-  const inbox = await tx.doc(p.InboxDoc, run.conversationId);
-  if (entries.length === 0) {
-    return { ids: [], inbox };
+): Promise<AbandonedEntries | undefined> {
+  const entries = run.secondary;
+  if (entries === undefined || !entries.some((entry) => !entry.keep)) {
+    return undefined;
   }
+  const inbox = await tx.doc(p.InboxDoc, run.conversationId);
   const queued = new Set(inbox.items.map((item) => item.id));
   const dropped = new Set<number>();
   for (const entry of entries) {
@@ -166,7 +172,7 @@ export async function prepareAbandonUnkept(
     }
   }
   if (dropped.size === 0) {
-    return { ids: [], inbox };
+    return undefined;
   }
   const remaining = entries.filter((entry) => !dropped.has(entry.submissionId));
   if (remaining.length > 0) {
@@ -198,7 +204,10 @@ export async function abandonUnkeptEntries(
   tx: Tx,
   run: Run,
 ): Promise<void> {
-  settleAbandoned(tx, await prepareAbandonUnkept(p, tx, run));
+  const abandoned = await prepareAbandonUnkept(p, tx, run);
+  if (abandoned !== undefined) {
+    settleAbandoned(tx, abandoned);
+  }
 }
 
 export function waitForSettlement(
@@ -637,7 +646,7 @@ export async function resumeSettledOwned(args: {
   secondary: SecondaryRecord[];
   live: LiveRun | undefined;
   inboxIds: number[];
-  queuedIds: Set<number>;
+  queuedIds: ReadonlySet<number>;
   latest: boolean;
   effectiveStopping: boolean;
   effectiveAbortedYield: boolean;
@@ -646,7 +655,7 @@ export async function resumeSettledOwned(args: {
 }): Promise<{
   live: LiveRun | undefined;
   inboxIds: number[];
-  queuedIds: Set<number>;
+  queuedIds: ReadonlySet<number>;
   record: Submission;
   next?: Next<ReporterState>;
 }> {

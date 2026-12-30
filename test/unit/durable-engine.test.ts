@@ -28,7 +28,9 @@ import {
   type TaskOptions,
   type TaskToken,
 } from "../../src/durable/index.ts";
-import { agentSettings, mutatingTool } from "../../src/durable/state.ts";
+import { agentSettings, modelRef, mutatingTool } from "../../src/durable/state.ts";
+import { watchReporterChange } from "../../src/durable/watch.ts";
+import { INSPECT_MAX_BYTES } from "../../src/shared/inspect-limit.ts";
 import { json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
 
 const protocol = SUBAGENTS_PEER_PROTOCOL;
@@ -5545,5 +5547,989 @@ nodeTest(
     assert.equal(reports.length, 4);
     assert.equal(reports[2]?.usage, "$1.00, 100.0K tokens");
     assert.equal(reports[3]?.usage, "$2.00, 200.0K tokens");
+  },
+);
+
+nodeTest(
+  "IMP-032: reporter abort in drainBefore, watch, and dispatch adopts queued kept before (including legacy) but not placed or settled before",
+  async () => {
+    // 1) drainBefore with queued kept before -> abort adopts it onto a tracked successor
+    {
+      const h = memory();
+      const first = await h.call("delegate", { task: "original" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 2)).status,
+        "queued",
+      );
+      await h.step(reporter);
+      h.settle(numberValue(h.admissions[0]?.id), "finished");
+      const next = await h.runs(
+        "continue",
+        numberValue(first.runId),
+        { prompt: "next", readOnly: true },
+        3,
+      );
+      const nextId = numberValue(next.runId);
+      const nextReporter = numberValue(next.reporterId);
+      await h.hostAdmit(child, "host live");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
+      );
+      assert.ok(before);
+      assert.equal(h.submissions.get(before.id)?.status, "queued");
+      assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "dispatch");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+      h.settleRun(child, { reason: "model_error" });
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "drainBefore");
+      // Make legacy keep: undefined to verify legacy kept handling too.
+      const stored = h.tasks.get(nextReporter);
+      assert.ok(stored);
+      delete record(record(record(stored.state).checkpoint).before).keep;
+
+      assert.equal((await h.step(nextReporter, true)).status, "terminal");
+      const abortedRun = await h.runs("inspect", nextId);
+      assert.equal(abortedRun.status, "aborted");
+      assert.ok(typeof abortedRun.successor === "number", "expected adopted successor");
+      const adopted = await h.runs("inspect", abortedRun.successor);
+      assert.equal(adopted.status, "pending");
+      assert.ok(
+        records(adopted.secondary).some((entry) => entry.submissionId === before.id),
+        "adopted successor should inherit queued before submission",
+      );
+    }
+
+    // 2) drainBefore with already-placed before -> abort does NOT adopt it
+    {
+      const h = memory();
+      const first = await h.call("delegate", { task: "original" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "before placed" }, 2))
+          .status,
+        "queued",
+      );
+      await h.step(reporter);
+      h.settle(numberValue(h.admissions[0]?.id), "finished");
+      const next = await h.runs(
+        "continue",
+        numberValue(first.runId),
+        { prompt: "next", readOnly: true },
+        3,
+      );
+      const nextId = numberValue(next.runId);
+      const nextReporter = numberValue(next.reporterId);
+      await h.step(nextReporter); // before placed directly (child idle)
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child && item.draft.content === "Intercom from 1: before placed",
+      );
+      assert.ok(before);
+      assert.equal(h.submissions.get(before.id)?.status, "placed");
+      assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "drainBefore");
+
+      assert.equal((await h.step(nextReporter, true)).status, "terminal");
+      const abortedRun = await h.runs("inspect", nextId);
+      assert.equal(abortedRun.status, "aborted");
+      assert.equal(abortedRun.successor, undefined);
+    }
+
+    // 3) watch (non-draining) with queued kept before -> abort adopts it without ReadAfterWrite
+    {
+      const h = memory();
+      const first = await h.call("delegate", { task: "original" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "watch before keep" }, 2))
+          .status,
+        "queued",
+      );
+      await h.step(reporter);
+      h.settle(numberValue(h.admissions[0]?.id), "finished");
+      const next = await h.runs(
+        "continue",
+        numberValue(first.runId),
+        { prompt: "next", readOnly: true },
+        3,
+      );
+      const nextId = numberValue(next.runId);
+      const nextReporter = numberValue(next.reporterId);
+      await h.hostAdmit(child, "host live");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child &&
+          item.draft.content === "Intercom from 1: watch before keep",
+      );
+      assert.ok(before);
+      assert.equal(h.submissions.get(before.id)?.status, "queued");
+
+      assert.equal((await h.step(nextReporter, true)).status, "terminal");
+      const failedRun = await h.runs("inspect", nextId);
+      assert.equal(failedRun.status, "failed");
+      assert.ok(typeof failedRun.successor === "number");
+      const adopted = await h.runs("inspect", failedRun.successor);
+      assert.ok(records(adopted.secondary).some((entry) => entry.submissionId === before.id));
+    }
+
+    // 4) dispatch with queued kept before -> abort adopts it; dispatch with placed before -> does not
+    {
+      const h = memory();
+      const first = await h.call("delegate", { task: "original" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "dispatch keep" }, 2))
+          .status,
+        "queued",
+      );
+      await h.step(reporter);
+      h.settle(numberValue(h.admissions[0]?.id), "finished");
+      const next = await h.runs(
+        "continue",
+        numberValue(first.runId),
+        { prompt: "next", readOnly: true },
+        3,
+      );
+      const nextId = numberValue(next.runId);
+      const nextReporter = numberValue(next.reporterId);
+      await h.hostAdmit(child, "host live");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child && item.draft.content === "Intercom from 1: dispatch keep",
+      );
+      assert.ok(before);
+      h.settleRun(child, { reason: "model_error" });
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "dispatch");
+      assert.equal(h.submissions.get(before.id)?.status, "queued");
+
+      assert.equal((await h.step(nextReporter, true)).status, "terminal");
+      const failedRun = await h.runs("inspect", nextId);
+      assert.equal(failedRun.status, "failed");
+      assert.ok(typeof failedRun.successor === "number");
+      const adopted = await h.runs("inspect", failedRun.successor);
+      assert.ok(records(adopted.secondary).some((entry) => entry.submissionId === before.id));
+    }
+
+    // 5) watch with draining: true and queued kept before -> abort adopts without overwriting aborted status
+    {
+      const h = memory();
+      const first = await h.call("delegate", { task: "original" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "draining watch keep" }, 2))
+          .status,
+        "queued",
+      );
+      await h.step(reporter);
+      h.settle(numberValue(h.admissions[0]?.id), "finished");
+      const next = await h.runs(
+        "continue",
+        numberValue(first.runId),
+        { prompt: "next", readOnly: true },
+        3,
+      );
+      const nextId = numberValue(next.runId);
+      const nextReporter = numberValue(next.reporterId);
+      await h.hostAdmit(child, "host live");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "watch");
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child &&
+          item.draft.content === "Intercom from 1: draining watch keep",
+      );
+      assert.ok(before);
+      assert.equal((await h.runs("stop", nextId, {}, 4)).status, "stopping");
+      assert.equal(record((await h.step(nextReporter)).checkpoint).phase, "dispatch");
+      const draining = await h.step(nextReporter);
+      assert.equal(record(draining.checkpoint).phase, "watch");
+      assert.equal(record(draining.checkpoint).draining, true);
+
+      assert.equal((await h.step(nextReporter, true)).status, "terminal");
+      const abortedRun = await h.runs("inspect", nextId);
+      assert.equal(abortedRun.status, "aborted");
+      assert.ok(typeof abortedRun.successor === "number");
+      const adopted = await h.runs("inspect", abortedRun.successor);
+      assert.ok(records(adopted.secondary).some((entry) => entry.submissionId === before.id));
+    }
+  },
+);
+
+nodeTest(
+  "IMP-033: aborting a continuation during move preserves inherited run.secondary for retry",
+  async () => {
+    const { h, placed, started } = placementFixture();
+    const first = await h.call("delegate", { task: "first", name: "worker" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const primary1 = h.admissions[0];
+    assert.ok(primary1);
+    // Admit a kept Intercom send while child is running, then fail primary so keep stays queued in inbox.
+    const sent = await h.call("intercom", { action: "send", to: child, message: "keep me" }, 2);
+    assert.equal(sent.status, "sent");
+    const keepId = numberValue(sent.submissionId);
+    h.settle(primary1.id, undefined, "model_error");
+    assert.equal(h.submissions.get(keepId)?.status, "queued");
+    assert.ok(h.inbox(child).items.some((item) => item.id === keepId));
+
+    // Continue with cwd move: startRun inherits keepId onto run2.secondary.
+    const second = await h.runs("continue", 1, { prompt: "move", cwd: "/next" }, 3);
+    const run2Id = numberValue(second.runId);
+    const reporter2 = numberValue(second.reporterId);
+    assert.ok(
+      records((await h.runs("inspect", run2Id)).secondary).some(
+        (entry) => entry.submissionId === keepId,
+      ),
+    );
+
+    // Abort run2 during its move phase before placement completes.
+    const moving = h.step(reporter2);
+    await started.promise;
+    assert.equal((await h.step(reporter2, true)).status, "terminal");
+    placed.resolve(undefined);
+    await moving.catch(() => {});
+
+    // run2 MUST retain secondary tracking so a subsequent retry inherits it.
+    assert.ok(
+      records((await h.runs("inspect", run2Id)).secondary).some(
+        (entry) => entry.submissionId === keepId,
+      ),
+    );
+    const retry = await h.runs("continue", run2Id, { prompt: "retry", cwd: "/next" }, 4);
+    const retryId = numberValue(retry.runId);
+    assert.ok(
+      records((await h.runs("inspect", retryId)).secondary).some(
+        (entry) => entry.submissionId === keepId,
+      ),
+    );
+  },
+);
+
+nodeTest(
+  "IMP-034: freezePredecessorUsage checks placed secondary (not queued) and preserves usageOverlapped",
+  async () => {
+    // 1) Placed secondary on predecessor (even after primary is done) marks overlap and omits usage
+    {
+      const reports: Record<string, unknown>[] = [];
+      const h = memory(
+        {
+          inputDraft: (notice) => {
+            reports.push(notice);
+            return { content: notice.text };
+          },
+        },
+        { withUsageDoc: true },
+      );
+      const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
+      const child = numberValue(first.conversationId);
+      const reporter1 = numberValue(first.reporterId);
+      await h.step(reporter1);
+      const primary1 = h.admissions[0];
+      assert.ok(primary1);
+
+      const sent = await h.call(
+        "intercom",
+        { action: "send", to: child, message: "secondary work" },
+        11,
+      );
+      const secondaryId = numberValue(sent.submissionId);
+      // Primary settles while secondary is actively placed (running), and LiveDoc clears.
+      h.settle(primary1.id, "primary done");
+      const secondarySub = h.submissions.get(secondaryId);
+      assert.ok(secondarySub);
+      h.submissions.set(secondaryId, { ...secondarySub, status: "placed" });
+      delete h.doc(h.live, child).run;
+
+      const second = await h.runs("continue", 10, { prompt: "run 2" }, 20);
+      const reporter2 = numberValue(second.reporterId);
+      await h.step(reporter2);
+      const primary2 = h.admissions.at(-1);
+      assert.ok(primary2);
+
+      const usageState = h.doc(h.usageDoc, child);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 100_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 100_000,
+          cost: { total: 1.5 },
+        },
+      };
+      h.settle(secondaryId, "secondary done");
+      h.settle(primary2.id, "run 2 done");
+
+      await h.step(reporter1);
+      await h.step(reporter2);
+      assert.equal(reports.length, 2);
+      assert.equal(reports[0]?.usage, undefined);
+      assert.equal(reports[1]?.usage, undefined);
+    }
+
+    // 2) Queued secondary during restart() does NOT mark overlap when primary is settled
+    {
+      const reports: Record<string, unknown>[] = [];
+      const h = memory(
+        {
+          inputDraft: (notice) => {
+            reports.push(notice);
+            return { content: notice.text };
+          },
+        },
+        { withUsageDoc: true },
+      );
+      const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
+      const child = numberValue(first.conversationId);
+      const reporter1 = numberValue(first.reporterId);
+      await h.step(reporter1);
+      const primary1 = h.admissions[0];
+      assert.ok(primary1);
+
+      const sent = await h.call(
+        "intercom",
+        { action: "send", to: child, message: "queued keep" },
+        11,
+      );
+      const keepId = numberValue(sent.submissionId);
+      const usageState = h.doc(h.usageDoc, child);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 80_000,
+          output: 20_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 100_000,
+          cost: { total: 1.0 },
+        },
+      };
+      h.settle(primary1.id, undefined, "model_error");
+      assert.equal(h.submissions.get(keepId)?.status, "queued");
+
+      const second = await h.runs("continue", 10, { prompt: "run 2" }, 20);
+      const reporter2 = numberValue(second.reporterId);
+      await h.step(reporter2);
+      const primary2 = h.admissions.at(-1);
+      assert.ok(primary2);
+
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 240_000,
+          output: 60_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 300_000,
+          cost: { total: 3.0 },
+        },
+      };
+      h.settle(keepId, "keep done");
+      h.settle(primary2.id, "run 2 done");
+
+      await h.step(reporter1);
+      await h.step(reporter2);
+      assert.equal(reports.length, 2);
+      assert.equal(reports[0]?.usage, "$1.00, 100.0K tokens");
+      assert.equal(reports[1]?.usage, "$2.00, 200.0K tokens");
+    }
+
+    // 3) Predecessor already marked usageOverlapped via beforePrimary does not freeze usageEnd or bill successor
+    {
+      const reports: Record<string, unknown>[] = [];
+      const h = memory(
+        {
+          inputDraft: (notice) => {
+            reports.push(notice);
+            return { content: notice.text };
+          },
+        },
+        { withUsageDoc: true },
+      );
+      const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
+      const child = numberValue(first.conversationId);
+      const reporter1 = numberValue(first.reporterId);
+      assert.equal(
+        (await h.call("intercom", { action: "send", to: child, message: "earlier" }, 11)).status,
+        "queued",
+      );
+      await h.step(reporter1); // enters flush, primary1 placed
+      const primary1 = h.admissions[0];
+      assert.ok(primary1);
+
+      // Force LiveDoc cleared while primary1 is still placed, so continue restarts with pending beforePrimary.
+      delete h.doc(h.live, child).run;
+      const second = await h.runs("continue", 10, { prompt: "run 2", readOnly: true }, 20);
+      const reporter2 = numberValue(second.reporterId);
+
+      // Step reporter2: dispatches beforePrimary while primary1 is still placed -> marks run1.usageOverlapped = true!
+      await h.step(reporter2);
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child && item.draft.content === "Intercom from 1: earlier",
+      );
+      assert.ok(before);
+
+      const usageState = h.doc(h.usageDoc, child);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 100_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 100_000,
+          cost: { total: 1.0 },
+        },
+      };
+      // Both primary1 and before settle BEFORE run 2 dispatches its own primary!
+      h.settle(primary1.id, "run 1 done");
+      h.settle(before.id, "before done");
+
+      await h.step(reporter2);
+      const primary2 = h.admissions.at(-1);
+      assert.ok(primary2);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 200_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 200_000,
+          cost: { total: 2.0 },
+        },
+      };
+      h.settle(primary2.id, "run 2 done");
+
+      assert.equal((await h.runs("inspect", 10)).usageEnd, undefined);
+      assert.equal((await h.runs("inspect", 10)).usageOverlapped, true);
+
+      await h.step(reporter1);
+      await h.step(reporter1);
+      await h.step(reporter2);
+      assert.equal(reports.length, 2);
+      assert.equal(reports[0]?.usage, undefined);
+      assert.equal(reports[1]?.usage, undefined);
+    }
+  },
+);
+
+nodeTest(
+  "IMP-035: watchReporterChange honors pre-aborted signals, rejected closed promises, and start() throws",
+  async () => {
+    const liveToken = {
+      definition: {
+        kind: "pi.live",
+        initial: () => ({ run: { taskId: 1, inputs: [10] } }),
+      },
+    };
+    const inboxToken = {
+      definition: { kind: "pi.inbox", initial: () => ({ items: [{ id: 10, mode: "followUp" }] }) },
+    };
+    const groupToken = {
+      definition: {
+        kind: "fitchmultz.subagents.group",
+        initial: () => ({
+          runs: {
+            1: {
+              runId: 1,
+              conversationId: 2,
+              name: "worker",
+              anchorId: 3,
+              reporterId: 4,
+              status: "running" as const,
+              readOnly: false,
+              handled: false,
+            },
+          },
+          children: {},
+          claims: {},
+          pendingMessages: {},
+          receipts: {},
+        }),
+      },
+    };
+    const baseline = {
+      live: { taskId: 1, inputs: [10], yieldTaskCount: 0 },
+      status: "running" as const,
+      inbox: [10],
+    };
+
+    // 1) Pre-aborted runtime.signal and context.abortSignal return false without calling watchDoc
+    let watchDocCalls = 0;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    assert.equal(
+      await watchReporterChange(
+        { LiveDoc: liveToken, InboxDoc: inboxToken },
+        groupToken,
+        {
+          signal: preAborted.signal,
+          watchDoc: async () => {
+            watchDocCalls += 1;
+            return;
+          },
+        },
+        2,
+        1,
+        1,
+        baseline,
+        {},
+      ),
+      false,
+    );
+    assert.equal(
+      await watchReporterChange(
+        { LiveDoc: liveToken, InboxDoc: inboxToken },
+        groupToken,
+        {
+          watchDoc: async () => {
+            watchDocCalls += 1;
+            return;
+          },
+        },
+        2,
+        1,
+        1,
+        baseline,
+        { abortSignal: preAborted.signal },
+      ),
+      false,
+    );
+    assert.equal(watchDocCalls, 0);
+
+    // 2) Rejected watch.closed wakes cleanly, returns false, and leaks no unhandled rejection
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const closedResolvers: PromiseWithResolvers<unknown>[] = [];
+      let stoppedCount = 0;
+      const watchResult = watchReporterChange(
+        { LiveDoc: liveToken, InboxDoc: inboxToken },
+        groupToken,
+        {
+          watchDoc: async <T extends object>(token: Doc<T>) => {
+            const deferred = Promise.withResolvers<unknown>();
+            closedResolvers.push(deferred);
+            return {
+              value: token.definition.initial(),
+              start() {},
+              async stop() {
+                stoppedCount += 1;
+                deferred.resolve(undefined);
+              },
+              closed: deferred.promise,
+            };
+          },
+        },
+        2,
+        1,
+        1,
+        baseline,
+        {},
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      closedResolvers[0]?.reject(new Error("transport closed"));
+      assert.equal(await watchResult, false);
+      assert.equal(stoppedCount, 3);
+      await new Promise<void>((done) => {
+        setTimeout(done, 10);
+      });
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 3) Synchronous throw from watch.start() stops all acquired watches cleanly
+    let startedStops = 0;
+    let startCall = 0;
+    await assert.rejects(
+      watchReporterChange(
+        { LiveDoc: liveToken, InboxDoc: inboxToken },
+        groupToken,
+        {
+          watchDoc: async <T extends object>(token: Doc<T>) => {
+            const deferred = Promise.withResolvers<unknown>();
+            return {
+              value: token.definition.initial(),
+              start() {
+                startCall += 1;
+                if (startCall === 2) {
+                  throw new Error("boom in start");
+                }
+              },
+              async stop() {
+                startedStops += 1;
+                deferred.resolve(undefined);
+              },
+              closed: deferred.promise,
+            };
+          },
+        },
+        2,
+        1,
+        1,
+        baseline,
+        {},
+      ),
+      /boom in start/,
+    );
+    assert.equal(startedStops, 3);
+
+    // 4) Rejection of watchLive.closed while GroupDoc watch acquisition is pending leaks no unhandled rejection
+    const acquisitionUnhandled: unknown[] = [];
+    const onAcquisitionUnhandled = (reason: unknown) => {
+      acquisitionUnhandled.push(reason);
+    };
+    process.on("unhandledRejection", onAcquisitionUnhandled);
+    try {
+      const liveClosed = Promise.withResolvers<unknown>();
+      const groupGate = Promise.withResolvers<undefined>();
+      let stops = 0;
+      let starts = 0;
+      const pendingWatch = watchReporterChange(
+        { LiveDoc: liveToken, InboxDoc: inboxToken },
+        groupToken,
+        {
+          watchDoc: async <T extends object>(token: Doc<T>) => {
+            if (token.definition.kind === "fitchmultz.subagents.group") {
+              await groupGate.promise;
+            }
+            const deferred =
+              token.definition.kind === "pi.live" ? liveClosed : Promise.withResolvers<unknown>();
+            return {
+              value: token.definition.initial(),
+              start() {
+                starts += 1;
+              },
+              async stop() {
+                stops += 1;
+                deferred.resolve(undefined);
+              },
+              closed: deferred.promise,
+            };
+          },
+        },
+        2,
+        1,
+        1,
+        baseline,
+        {},
+      );
+      await Promise.resolve();
+      liveClosed.reject(new Error("live closed during acquisition"));
+      await new Promise<void>((done) => {
+        setTimeout(done, 10);
+      });
+      assert.deepEqual(acquisitionUnhandled, []);
+      groupGate.resolve(undefined);
+      assert.equal(await pendingWatch, false);
+      assert.equal(starts, 0);
+      assert.equal(stops, 3);
+      assert.deepEqual(acquisitionUnhandled, []);
+    } finally {
+      process.off("unhandledRejection", onAcquisitionUnhandled);
+    }
+  },
+);
+
+nodeTest(
+  "IMP-036: replayed queued intercom send to a failed fresh child preserves child label and never labels it main",
+  async () => {
+    const { h, placed, started } = placementFixture();
+    const run = await h.call("delegate", { task: "first", name: "worker", cwd: "/gone" }, 1);
+    const sendArgs = { action: "send", to: run.conversationId, message: "hello" };
+    const firstSend = await h.execution("intercom", sendArgs, 5);
+    assert.equal(firstSend.output.status, "queued");
+    assert.equal(firstSend.details.targetLabel, "worker");
+
+    const moving = h.step(numberValue(run.reporterId));
+    await started.promise;
+    placed.reject(new Error("not found"));
+    assert.equal((await moving).status, "terminal");
+
+    // Replay the queued send after interruptedPlacement deleted group.children[child].
+    const replayed = await h.execution("intercom", sendArgs, 5);
+    assert.equal(replayed.output.status, "queued");
+    assert.equal(replayed.details.targetLabel, "worker");
+
+    // Also verify unlabeled run omits targetLabel rather than falling back to "main".
+    const h2 = placementFixture();
+    const run2 = await h2.h.call("delegate", { task: "   ", cwd: "/gone" }, 1);
+    const sendArgs2 = { action: "send", to: run2.conversationId, message: "hello" };
+    assert.equal((await h2.h.execution("intercom", sendArgs2, 5)).output.status, "queued");
+    const moving2 = h2.h.step(numberValue(run2.reporterId));
+    await h2.started.promise;
+    h2.placed.reject(new Error("not found"));
+    assert.equal((await moving2).status, "terminal");
+    const replayed2 = await h2.h.execution("intercom", sendArgs2, 5);
+    assert.equal(replayed2.output.status, "queued");
+    assert.equal(replayed2.details.targetLabel, undefined);
+  },
+);
+
+nodeTest(
+  "IMP-037: invalid delegate and continue calls reject before side-effectful resolveModel, prepareModels, and hostLocation.prepare",
+  async () => {
+    const calls: string[] = [];
+    const h = memory({
+      locationPolicy: "host-adapter",
+      resolveModel: async (ref) => {
+        calls.push(`resolveModel:${ref.provider}/${ref.modelId}`);
+        return { model: ref };
+      },
+      prepareModels: async () => {
+        calls.push("prepareModels");
+      },
+      hostLocation: {
+        prepare: async ({ cwd }) => {
+          calls.push(`prepare:${cwd}`);
+          return { cwd };
+        },
+        apply: async () => undefined,
+      },
+    });
+
+    const first = await h.call("delegate", { task: "run 1", name: "worker" }, 1);
+    await h.step(numberValue(first.reporterId));
+    h.settle(numberValue(h.admissions[0]?.id), "done");
+    await h.step(numberValue(first.reporterId));
+    const second = await h.runs("continue", 1, { prompt: "run 2" }, 2);
+    calls.length = 0;
+
+    // 1) Continue without runId
+    await assert.rejects(
+      h.call("agent_runs", { action: "continue", prompt: "hi", model: "a/b", cwd: "/tmp" }, 3),
+      /runId is required/,
+    );
+    // 2) Continue without prompt
+    await assert.rejects(
+      h.call("agent_runs", { action: "continue", runId: 2, model: "a/b", cwd: "/tmp" }, 4),
+      /Continue requires a prompt/,
+    );
+    // 3) Continue with unknown runId
+    await assert.rejects(
+      h.call(
+        "agent_runs",
+        { action: "continue", runId: 999, prompt: "hi", model: "a/b", cwd: "/tmp" },
+        5,
+      ),
+      /Unknown runId 999/,
+    );
+    // 4) Continue on superseded runId
+    await assert.rejects(
+      h.call(
+        "agent_runs",
+        { action: "continue", runId: 1, prompt: "hi", model: "a/b", cwd: "/tmp" },
+        6,
+      ),
+      /superseded by run 2/,
+    );
+    // 5) Delegate with forkEntryId + context: "fresh"
+    await assert.rejects(
+      h.call(
+        "delegate",
+        { task: "bad", context: "fresh", forkEntryId: 1, model: "a/b", cwd: "/tmp" },
+        7,
+      ),
+      /forkEntryId needs fork context/,
+    );
+    assert.deepEqual(calls, []);
+
+    // 6) Replay of the already-committed continue (taskId 2, where prior.successor === 2) still succeeds without side effects
+    const replayed = await h.runs("continue", 1, { prompt: "run 2" }, 2);
+    assert.equal(replayed.runId, second.runId);
+    assert.deepEqual(calls, []);
+
+    // 7) inherit-only host rejects cwd before resolveModel/prepareModels
+    const inheritCalls: string[] = [];
+    const inherit = memory({
+      locationPolicy: "inherit-only",
+      resolveModel: async (ref) => {
+        inheritCalls.push(`resolveModel:${ref.provider}/${ref.modelId}`);
+        return { model: ref };
+      },
+      prepareModels: async () => {
+        inheritCalls.push("prepareModels");
+      },
+    });
+    await assert.rejects(
+      inherit.call("delegate", { task: "bad", cwd: "/elsewhere", model: "a/b" }, 1),
+      /inherits its location/,
+    );
+    assert.deepEqual(inheritCalls, []);
+  },
+);
+
+nodeTest(
+  "IMP-038: local and external intercom claim normalize workingOn and message consistently",
+  async () => {
+    const externalClaims: string[] = [];
+    const h = memory({
+      externalTransport: {
+        send: async () => ({ ok: true }),
+        claim: async ({ workingOn }) => {
+          externalClaims.push(workingOn);
+          return { ok: true, workingOn };
+        },
+      },
+    });
+
+    // Local claim normalizes workingOn and clears on whitespace-only workingOn
+    const updated = await h.execution(
+      "intercom",
+      { action: "claim", workingOn: "  reviewing\n\tdocs  " },
+      1,
+    );
+    assert.deepEqual(updated.output, { workingOn: "reviewing docs" });
+    assert.equal(updated.details.status, "updated");
+
+    const clearedWhitespace = await h.execution(
+      "intercom",
+      { action: "claim", workingOn: "   \n\t ", message: "ignored" },
+      2,
+    );
+    assert.deepEqual(clearedWhitespace.output, { workingOn: "" });
+    assert.equal(clearedWhitespace.details.status, "cleared");
+
+    // External claim normalizes workingOn, clears on whitespace-only, and preserves workingOn: "" over message
+    const extUpdated = await h.execution(
+      "intercom",
+      { action: "claim", external: true, workingOn: "  shipping\tfix\nnow " },
+      3,
+    );
+    assert.equal(extUpdated.details.status, "updated");
+    const extClearedEmpty = await h.execution(
+      "intercom",
+      { action: "claim", external: true, workingOn: "", message: "ignored" },
+      4,
+    );
+    assert.equal(extClearedEmpty.details.status, "cleared");
+    const extClearedWhitespace = await h.execution(
+      "intercom",
+      { action: "claim", external: true, workingOn: "  \n\t ", message: "ignored" },
+      5,
+    );
+    assert.equal(extClearedWhitespace.details.status, "cleared");
+    const extMessage = await h.execution(
+      "intercom",
+      { action: "claim", external: true, message: "  from\tmessage  " },
+      6,
+    );
+    assert.equal(extMessage.details.status, "updated");
+    assert.deepEqual(externalClaims, ["shipping fix now", "", "", "from message"]);
+  },
+);
+
+nodeTest(
+  "IMP-039 & IMP-040: inspect formats outside commit with tight upper bound, status skips commit, and modelRef avoids duplicate getModel",
+  async () => {
+    // 1) Inspect preserves exact byte bounds on escaped payload and short remaining tail, including remaining === 0 with huge metadata
+    const h = memory();
+    const run = await h.call("delegate", { task: "heavy", name: "inspector" }, 1);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const bigText = '"'.repeat(40_000);
+    h.settle(numberValue(h.admissions[0]?.id), bigText);
+    await h.step(reporter);
+
+    const firstPage = await h.execution("agent_runs", { action: "inspect", runId: 1 });
+    assert.ok(new TextEncoder().encode(firstPage.rawOutput).length <= INSPECT_MAX_BYTES);
+    assert.equal(firstPage.output.truncated, true);
+    const nextOffset = numberValue(firstPage.output.nextOffset);
+    assert.ok(nextOffset > 0 && nextOffset < bigText.length);
+
+    // Inspect a tiny tail slice where remaining < length
+    const tail = await h.execution("agent_runs", {
+      action: "inspect",
+      runId: 1,
+      offset: bigText.length - 10,
+    });
+    assert.equal(tail.output.text, '"'.repeat(10));
+    assert.equal(tail.output.truncated, false);
+    assert.ok(new TextEncoder().encode(tail.rawOutput).length <= INSPECT_MAX_BYTES);
+
+    // Inspect validates/pages outside api.commit (commit resolves before Invalid byte range throws)
+    const runsTool = h.extension.tools.find((item) => item.name === "agent_runs");
+    assert.ok(runsTool);
+    const baseRunsApi = h.api(90, 1);
+    let inspectCommitCompleted = false;
+    await assert.rejects(
+      async () =>
+        invoke(
+          runsTool.execute,
+          { action: "inspect", runId: 1, offset: bigText.length + 10 },
+          {
+            ...baseRunsApi,
+            commit: async (change: unknown) => {
+              const value = await baseRunsApi.commit(change);
+              inspectCommitCompleted = true;
+              return value;
+            },
+          },
+          {},
+        ),
+      /Invalid byte range/,
+    );
+    assert.equal(inspectCommitCompleted, true);
+
+    // 2) Local intercom status skips api.commit and group snapshot completely
+    const intercomTool = h.extension.tools.find((item) => item.name === "intercom");
+    assert.ok(intercomTool);
+    const baseIntercomApi = h.api(91, 1);
+    const snapshottedKinds: string[] = [];
+    const statusResult = record(
+      await invoke(
+        intercomTool.execute,
+        { action: "status" },
+        {
+          ...baseIntercomApi,
+          snapshot: (token: Doc<object>, id: number) => {
+            snapshottedKinds.push(token.definition.kind);
+            return baseIntercomApi.snapshot(token, id);
+          },
+          commit: async () => {
+            throw new Error("commit should not run for local status");
+          },
+        },
+        {},
+      ),
+    );
+    assert.deepEqual(json(textAt(statusResult.output)), {
+      conversationId: 1,
+      parentId: 1,
+      externalTransport: false,
+    });
+    assert.equal(record(statusResult.details).status, "local");
+    assert.deepEqual(snapshottedKinds, ["fitchmultz.subagents.member"]);
+
+    // 3) modelRef calls catalog.getModel only once when suffix is absent and model is missing
+    let getModelCalls = 0;
+    const resolved = modelRef(
+      { provider: "openai", modelId: "unknown-model" },
+      {
+        getModel: () => {
+          getModelCalls += 1;
+          return;
+        },
+      },
+    );
+    assert.deepEqual(resolved, {
+      model: { provider: "openai", modelId: "unknown-model" },
+      suffix: undefined,
+      target: undefined,
+    });
+    assert.equal(getModelCalls, 1);
   },
 );

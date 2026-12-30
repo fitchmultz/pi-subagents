@@ -17,6 +17,29 @@ type WatchRuntime = {
   ) => Promise<DocumentWatch<T> | undefined>;
 };
 
+function isAborted(runtime: WatchRuntime, context: DurableContext): boolean {
+  return runtime.signal?.aborted === true || context.abortSignal?.aborted === true;
+}
+
+function attachAbortSignals(
+  signals: readonly (AbortSignal | undefined)[],
+  detach: (() => void)[],
+  onAbort: () => void,
+  onAlreadyAborted: () => void,
+): void {
+  for (const candidate of signals) {
+    if (candidate === undefined) {
+      continue;
+    }
+    if (candidate.aborted) {
+      onAlreadyAborted();
+    } else {
+      candidate.addEventListener("abort", onAbort, { once: true });
+      detach.push(() => candidate.removeEventListener("abort", onAbort));
+    }
+  }
+}
+
 export async function watchReporterChange(
   p: Pick<SubagentsDurablePrimitives, "LiveDoc" | "InboxDoc">,
   groupDoc: Doc<Group>,
@@ -30,15 +53,18 @@ export async function watchReporterChange(
   ]
 ): Promise<boolean> {
   const [liveConversationId, groupConversationId, runId, baseline, context] = args;
+  if (isAborted(runtime, context)) {
+    return false;
+  }
   const watches: {
     stop: () => Promise<unknown>;
     readonly closed: Promise<unknown>;
   }[] = [];
-  let ended = false;
-  let ignoreClosed = false;
+  const state = { ended: false, ignoreClosed: false };
+  const hasEnded = () => state.ended || isAborted(runtime, context);
   const wake = Promise.withResolvers<undefined>();
   const signalWake = () => {
-    ignoreClosed = true;
+    state.ignoreClosed = true;
     wake.resolve(undefined);
   };
   const liveChanged = (value: Readonly<{ run?: LiveRun }>): boolean => {
@@ -73,9 +99,26 @@ export async function watchReporterChange(
     }
     return value.items.some((item, index) => item.id !== expected[index]);
   };
-  const stopWatches = async () => {
-    ignoreClosed = true;
+  const closedWatchers: Promise<unknown>[] = [];
+  const onClosed = () => {
+    if (state.ignoreClosed) {
+      return true;
+    }
+    state.ended = true;
+    signalWake();
+    return true;
+  };
+  const trackWatch = <T extends object>(watch: DocumentWatch<T>): DocumentWatch<T> => {
+    watches.push(watch);
+    closedWatchers.push(watch.closed.then(onClosed, onClosed));
+    return watch;
+  };
+  const stopWatches = async (awaitClosed = true) => {
+    state.ignoreClosed = true;
     await Promise.allSettled(watches.map((watch) => watch.stop()));
+    if (awaitClosed) {
+      await Promise.all(closedWatchers);
+    }
   };
   let watchLive!: DocumentWatch<{ run?: LiveRun }>;
   let watchGroup!: DocumentWatch<Group>;
@@ -85,84 +128,66 @@ export async function watchReporterChange(
     if (acquiredLive === undefined) {
       return true;
     }
-    watchLive = acquiredLive;
-    watches.push(watchLive);
+    watchLive = trackWatch(acquiredLive);
     const acquiredGroup = await runtime.watchDoc(groupDoc, groupConversationId, context);
     if (acquiredGroup === undefined) {
       await stopWatches();
       return true;
     }
-    watchGroup = acquiredGroup;
-    watches.push(watchGroup);
+    watchGroup = trackWatch(acquiredGroup);
     const acquiredInbox = await runtime.watchDoc(p.InboxDoc, liveConversationId, context);
     if (acquiredInbox === undefined) {
       await stopWatches();
       return true;
     }
-    watchInbox = acquiredInbox;
-    watches.push(watchInbox);
+    watchInbox = trackWatch(acquiredInbox);
   } catch (error) {
     await stopWatches();
     throw error;
   }
-  if (
+  const changed =
     liveChanged(watchLive.value) ||
     groupChanged(watchGroup.value) ||
-    inboxChanged(watchInbox.value)
-  ) {
+    inboxChanged(watchInbox.value);
+  if (changed) {
     await stopWatches();
     return true;
   }
-  const closedWatchers: Promise<unknown>[] = [];
-  const observeClosed = (watch: { readonly closed: Promise<unknown> }) => {
-    closedWatchers.push(
-      watch.closed.then(() => {
-        if (ignoreClosed) {
-          return true;
-        }
-        ended = true;
-        signalWake();
-        return true;
-      }),
-    );
-  };
-  observeClosed(watchLive);
-  observeClosed(watchGroup);
-  observeClosed(watchInbox);
-  watchLive.start(async (call) => {
-    if (call.kind === "failed" || liveChanged(call.value)) {
-      signalWake();
-    }
-  });
-  watchGroup.start(async (call) => {
-    if (call.kind === "failed" || groupChanged(call.value)) {
-      signalWake();
-    }
-  });
-  watchInbox.start(async (call) => {
-    if (call.kind === "failed" || inboxChanged(call.value)) {
-      signalWake();
-    }
-  });
-  const signal = runtime.signal;
-  const phaseSignal = context.abortSignal;
+  if (hasEnded()) {
+    await stopWatches();
+    return false;
+  }
   const detach: (() => void)[] = [];
-  for (const candidate of [signal, phaseSignal].filter(
-    (value): value is AbortSignal => value !== undefined,
-  )) {
-    if (candidate.aborted) {
-      ended = true;
+  let failed = false;
+  try {
+    watchLive.start(async (call) => {
+      if (call.kind === "failed" || liveChanged(call.value)) {
+        signalWake();
+      }
+    });
+    watchGroup.start(async (call) => {
+      if (call.kind === "failed" || groupChanged(call.value)) {
+        signalWake();
+      }
+    });
+    watchInbox.start(async (call) => {
+      if (call.kind === "failed" || inboxChanged(call.value)) {
+        signalWake();
+      }
+    });
+    attachAbortSignals([runtime.signal, context.abortSignal], detach, signalWake, () => {
+      state.ended = true;
       signalWake();
-    } else {
-      candidate.addEventListener("abort", signalWake, { once: true });
-      detach.push(() => candidate.removeEventListener("abort", signalWake));
+    });
+    await wake.promise;
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    for (const off of detach) {
+      off();
     }
+    await stopWatches(!failed);
   }
-  await wake.promise;
-  for (const off of detach) {
-    off();
-  }
-  await stopWatches();
-  await Promise.all(closedWatchers);
-  return !(ended || signal?.aborted === true || phaseSignal?.aborted === true);
+  return !hasEnded();
 }

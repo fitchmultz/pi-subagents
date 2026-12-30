@@ -18,8 +18,9 @@ import {
   changesSettings,
   delegate,
   delegatePanel,
+  formatInspect,
   intercomPanel,
-  inspectRun,
+  inspectSnapshot,
   listRuns,
   remember,
   replay,
@@ -318,6 +319,38 @@ function markHandled(group: Group, args: Control, runId: number | undefined, tas
     handled: true,
   });
 }
+async function prepareContinue(
+  engine: Engine,
+  args: Control,
+  runId: number | undefined,
+  api: ToolExecutionApi,
+  context: DurableContext,
+) {
+  const saved = await api.snapshot(engine.docs.group, api.conversationId, context);
+  const replayed = saved === undefined ? undefined : replay(saved, api.taskId, args);
+  if (replayed !== undefined) {
+    return { result: replayed } as const;
+  }
+  if (runId === undefined) {
+    throw new Error("runId is required for this action");
+  }
+  if (args.prompt === undefined) {
+    throw new Error("Continue requires a prompt");
+  }
+  const prior = saved?.runs[runId];
+  if (prior === undefined) {
+    throw new Error(`Unknown runId ${runId} in this group`);
+  }
+  if (prior.successor !== undefined) {
+    throw new Error(`Stale child run ${prior.runId}: superseded by run ${prior.successor}`);
+  }
+  const prepared = await prepareRun(engine, args, api, context, saved, prior.conversationId);
+  if ("output" in prepared) {
+    return { result: prepared } as const;
+  }
+  return { prior, prepared } as const;
+}
+
 async function controls(
   engine: Engine,
   args: Control,
@@ -328,19 +361,17 @@ async function controls(
     throw new Error('ids is only supported with action: "handled"');
   }
   const runId = controlRunId(args);
-  const saved =
+  const continued =
     args.action === "continue"
-      ? await api.snapshot(engine.docs.group, api.conversationId, context)
+      ? await prepareContinue(engine, args, runId, api, context)
       : undefined;
-  const prior = runId === undefined ? undefined : saved?.runs[runId];
-  const prepared =
-    args.action === "continue"
-      ? await prepareRun(engine, args, api, context, saved, prior?.conversationId)
-      : undefined;
-  if (prepared !== undefined && "output" in prepared) {
-    return prepared;
+  if (continued !== undefined && "result" in continued) {
+    return continued.result;
   }
-  const child = prior === undefined ? undefined : await handle(api, prior.conversationId, context);
+  const child =
+    continued === undefined
+      ? undefined
+      : await handle(api, continued.prior.conversationId, context);
   const outcome = await api.commit(async (tx): Promise<ToolOutcome> => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
     const receipt = replay(group, api.taskId, args);
@@ -356,19 +387,25 @@ async function controls(
     const run = requireRun(group, runId);
     switch (args.action) {
       case "inspect":
-        return inspectRun(engine, tx, run, args, api.now());
+        return inspectSnapshot(engine, tx, run, api.now());
       case "stop": {
         const stopped = await stop(engine, tx, group, run);
         return "closed" in stopped ? stopped : remember(group, api.taskId, "stop", stopped);
       }
       case "continue":
-        if (prepared === undefined || child?.id !== run.conversationId) {
+        if (continued === undefined || child?.id !== run.conversationId) {
           throw new Error(`Child conversation ${run.conversationId} is unavailable`);
         }
-        return resume(engine, tx, group, run, api, { ...args, ...prepared }, child);
+        return resume(engine, tx, group, run, api, { ...args, ...continued.prepared }, child);
     }
   }, context);
-  return "closed" in outcome ? reconcileClosed(engine, api, context, outcome.closed) : outcome;
+  if ("closed" in outcome) {
+    return reconcileClosed(engine, api, context, outcome.closed);
+  }
+  if ("inspect" in outcome) {
+    return formatInspect(engine, outcome.inspect, args);
+  }
+  return outcome;
 }
 
 type Peer = { conversationId: number; name: string; latestRunId?: number; workingOn?: string };
@@ -504,6 +541,9 @@ function lastInput({ device, to, entryId, offset, limit }: Intercom) {
     ...(limit === undefined ? {} : { limit }),
   };
 }
+function normalizedClaim({ workingOn, message }: Pick<Intercom, "workingOn" | "message">): string {
+  return normalizeLine(workingOn ?? message) ?? "";
+}
 async function external(
   engine: Engine,
   args: Intercom,
@@ -528,10 +568,7 @@ async function external(
       result = await adapter?.status?.(context, { ...statusInput(args), ...source });
       break;
     case "claim":
-      result = await adapter?.claim?.(
-        { workingOn: args.workingOn ?? args.message ?? "", ...source },
-        context,
-      );
+      result = await adapter?.claim?.({ workingOn: normalizedClaim(args), ...source }, context);
       break;
   }
   if (result === undefined) {
@@ -539,7 +576,8 @@ async function external(
   }
   return externalReply(args, result);
 }
-function externalReply({ action, workingOn, message }: Intercom, result: Json) {
+function externalReply(args: Intercom, result: Json) {
+  const { action } = args;
   if (
     typeof result === "object" &&
     result !== null &&
@@ -551,7 +589,7 @@ function externalReply({ action, workingOn, message }: Intercom, result: Json) {
   if (action === "claim") {
     return reply(result, {
       action,
-      status: (workingOn ?? message ?? "") === "" ? "cleared" : "updated",
+      status: normalizedClaim(args) === "" ? "cleared" : "updated",
     });
   }
   return reply(result, { action });
@@ -664,6 +702,29 @@ function validateRouting(args: Intercom) {
     throw new Error("Claims apply to this session; omit device");
   }
 }
+function localStatus(
+  engine: Engine,
+  conversationId: number,
+  parentId: number,
+): ToolExecutionResult {
+  const connected = transport(engine.options) !== undefined;
+  return reply(
+    {
+      conversationId,
+      parentId,
+      externalTransport: connected,
+    },
+    { action: "status", status: connected ? "connected" : "local" },
+  );
+}
+function validateLocalSend(args: Intercom) {
+  if (args.to === undefined) {
+    throw new Error("Send requires a recipient (to)");
+  }
+  if (args.message === undefined || normalizeLine(args.message) === undefined) {
+    throw new Error("Send requires a non-empty message");
+  }
+}
 async function intercom(
   engine: Engine,
   args: Intercom,
@@ -676,6 +737,10 @@ async function intercom(
   }
   const member = (await api.snapshot(engine.docs.member, api.conversationId, context))?.child;
   const parentId = member?.parentId ?? api.conversationId;
+  const action = args.action;
+  if (action === "status") {
+    return localStatus(engine, api.conversationId, parentId);
+  }
   const view =
     (await api.snapshot(engine.docs.group, parentId, context)) ??
     engine.docs.group.definition.initial();
@@ -683,16 +748,11 @@ async function intercom(
   if (saved !== undefined) {
     return saved;
   }
-  if (args.action === "send") {
-    if (args.to === undefined) {
-      throw new Error("Send requires a recipient (to)");
-    }
-    if (args.message === undefined || normalizeLine(args.message) === undefined) {
-      throw new Error("Send requires a non-empty message");
-    }
+  if (action === "send") {
+    validateLocalSend(args);
   }
   const recipient =
-    args.action === "send"
+    action === "send"
       ? await handle(api, resolve(view, parentId, args.to).conversationId, context)
       : undefined;
   const { prepareModels } = engine.options;
@@ -703,33 +763,19 @@ async function intercom(
     if (receipt !== undefined) {
       return receipt;
     }
-    switch (args.action) {
+    switch (action) {
       case "list": {
         const members = peers(group, parentId);
-        return reply(
-          { peers: members },
-          { action: args.action, count: members.length, status: "listed" },
-        );
-      }
-      case "status": {
-        const connected = transport(engine.options) !== undefined;
-        return reply(
-          {
-            conversationId: api.conversationId,
-            parentId,
-            externalTransport: connected,
-          },
-          { action: args.action, status: connected ? "connected" : "local" },
-        );
+        return reply({ peers: members }, { action, count: members.length, status: "listed" });
       }
       case "claim": {
-        const claim = args.workingOn ?? normalizeLine(args.message) ?? "";
+        const claim = normalizedClaim(args);
         if (claim === "") {
           delete group.claims[api.conversationId];
         } else {
           group.claims[api.conversationId] = claim;
         }
-        return remember(group, api.taskId, args.action, { workingOn: claim });
+        return remember(group, api.taskId, action, { workingOn: claim });
       }
       case "last":
         return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
