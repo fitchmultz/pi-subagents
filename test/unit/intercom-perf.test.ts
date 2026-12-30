@@ -1214,6 +1214,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
             flush: () => undefined,
             redeliver: async () => undefined,
             reset: () => undefined,
+            restoring: undefined,
             schedule: () => undefined,
             start: async () => undefined,
           },
@@ -1226,6 +1227,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
             consume: () => undefined,
             hasQueued: false,
             reconcileConsumed: () => undefined,
+            releaseNative: () => undefined,
             reset: () => undefined,
           },
         });

@@ -223,6 +223,7 @@ export class InboundDeliveryOwner {
   private *sendTriggerLast(
     entries: readonly PendingInboundMessage[],
     generation: number,
+    triggerDelivery: "trigger" | "deferred-trigger" = "trigger",
   ): Generator<void, void> {
     if (!this.live(generation) || entries.length === 0) {
       return;
@@ -237,7 +238,7 @@ export class InboundDeliveryOwner {
       yield;
     }
     if (trigger && this.live(generation)) {
-      this.send(trigger, "trigger", generation);
+      this.send(trigger, triggerDelivery, generation);
     }
   }
   private live(generation: number): boolean {
@@ -310,9 +311,9 @@ export class InboundDeliveryOwner {
     readonly triggerTurn?: boolean;
     readonly deliverAs: "steer";
   } {
-    return delivery === "trigger"
-      ? { triggerTurn: true, deliverAs: "steer" }
-      : { deliverAs: "steer" };
+    return delivery === "steer"
+      ? { deliverAs: "steer" }
+      : { triggerTurn: true, deliverAs: "steer" };
   }
   send(
     entry: InboundMessageEntry,
@@ -337,7 +338,7 @@ export class InboundDeliveryOwner {
   }
   private trackNative(entry: InboundMessageEntry, delivery: InboundDelivery): void {
     this.journal.remember(entry, "native");
-    if (delivery === "steer") {
+    if (delivery !== "trigger") {
       this.journal.markNative(entry.message.id);
     }
   }
@@ -373,8 +374,9 @@ export class InboundDeliveryOwner {
     if (entries.length === 0) {
       return;
     }
+    // Pi queues the trigger submitted from agent_settled, even while reporting idle.
     await this.runBatch(
-      () => runCooperatively(this.sendTriggerLast(entries, generation)),
+      () => runCooperatively(this.sendTriggerLast(entries, generation, "deferred-trigger")),
       generation,
     );
   }

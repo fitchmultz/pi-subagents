@@ -240,7 +240,7 @@ export class InboundJournal {
     this.keep(saved);
     this.checkpoint({ entry: saved });
   }
-  private demote(id: string): void {
+  releaseNative(id: string): void {
     const state = this.active.get(id);
     if (state?.kind === "queue-owned") {
       this.active.set(id, { kind: "handoff", entry: state.entry });
@@ -289,7 +289,7 @@ export class InboundJournal {
       this.store({ ...pending, stage: data.stage });
       if (data.stage === "native") {
         if (data.queueOwned === false) {
-          this.demote(data.messageId);
+          this.releaseNative(data.messageId);
         } else if (reload) {
           this.markNative(data.messageId);
         }

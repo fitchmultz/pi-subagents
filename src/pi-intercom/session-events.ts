@@ -55,13 +55,19 @@ type Connection = Readonly<
 type Journal = Readonly<
   Pick<
     InboundJournal,
-    "clearNative" | "consume" | "hasQueued" | "prepareReload" | "reconcileConsumed" | "reset"
+    | "clearNative"
+    | "consume"
+    | "hasQueued"
+    | "prepareReload"
+    | "reconcileConsumed"
+    | "releaseNative"
+    | "reset"
   >
 > & { readonly size?: number };
 type InboundDeliveryHandle = Readonly<
   Pick<
     InboundDeliveryOwner,
-    "clearTimer" | "drain" | "flush" | "redeliver" | "reset" | "schedule" | "start"
+    "clearTimer" | "drain" | "flush" | "redeliver" | "reset" | "restoring" | "schedule" | "start"
   >
 >;
 
@@ -214,6 +220,23 @@ export class IntercomSessionEvents {
   }
   private registerTurns(): void {
     const { lifecycle, connection, journal, delivery } = this.owners;
+    this.pi.on("before_agent_start", async (event, ctx) => {
+      const id =
+        event.messageType === "custom" ? inboundIdFromCustomMessage(event.message) : undefined;
+      if (id === undefined) {
+        return;
+      }
+      const generation = lifecycle.generation;
+      const restoring = delivery.restoring;
+      if (restoring !== undefined) {
+        await restoring;
+      }
+      if (lifecycle.live(ctx, generation)) {
+        // Pi has taken the deferred trigger off its queue. Until it is placed,
+        // keep it retryable if this preparation fails.
+        journal.releaseNative(id);
+      }
+    });
     this.pi.on("turn_start", (_event, ctx) => {
       if (!lifecycle.live(ctx)) {
         return;
