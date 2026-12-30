@@ -36,12 +36,15 @@ assert.ok(
     sourceArg !== undefined,
 );
 const automation = resolve(automationArg);
-/** @type {{ isolatedEnvironment: (root: string) => NodeJS.ProcessEnv, run: (command: string, args: string[], options?: { cwd?: string, env?: NodeJS.ProcessEnv, quiet?: boolean, timeout?: number, stdio?: "inherit" | "pipe" }) => string | null, stageSource: (source: string, destination: string) => void }} */
+/** @type {{ isolatedEnvironment: (root: string) => NodeJS.ProcessEnv, stageSource: (source: string, destination: string) => void }} */
 // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
-const { isolatedEnvironment, run, stageSource } = await import(
-  pathToFileURL(join(automation, "scripts/common.mjs")).href
+const { isolatedEnvironment, stageSource } = await import(
+  pathToFileURL(join(automation, "scripts/workspace.mjs")).href
 );
-/** @type {{ prepareHost: (host: string, flavor: string, target: string, env: NodeJS.ProcessEnv) => Promise<HostRecord>, selectDevelopmentHost: (development: string, host: HostRecord, env: NodeJS.ProcessEnv) => { packageDir: string, index: string, cli: string } }} */
+/** @type {{ run: (command: string, args: string[], options?: { cwd?: string, env?: NodeJS.ProcessEnv, quiet?: boolean, timeout?: number, stdio?: "inherit" | "pipe" }) => string }} */
+// oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
+const { run } = await import(pathToFileURL(join(automation, "scripts/process.mjs")).href);
+/** @type {{ prepareHost: (host: string, flavor: string, target: string, env: NodeJS.ProcessEnv) => Promise<HostRecord>, selectDevelopmentHost: (development: string, host: HostRecord, env: NodeJS.ProcessEnv) => Promise<HostRecord> }} */
 // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
 const { prepareHost, selectDevelopmentHost } = await import(
   pathToFileURL(join(automation, "scripts/hosts.mjs")).href
@@ -122,7 +125,7 @@ try {
     }
   }
   assert.ok(tarball !== undefined, "A pre-built candidate tarball is required");
-  const selected = selectDevelopmentHost(development, host, env);
+  const selected = await selectDevelopmentHost(development, host, env);
   const testEnv = {
     ...env,
     PI_COMPAT_HOST: flavor,
