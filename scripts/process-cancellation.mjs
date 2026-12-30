@@ -20,18 +20,16 @@ export async function raceWithAbort(signal, work) {
 /**
  * @param {string} command
  * @param {string[]} args
- * @param {import("node:child_process").SpawnOptions & { signal: AbortSignal, timeout: number }} options
+ * @param {import("node:child_process").SpawnOptions & { signal: AbortSignal, timeout: number, maxBuffer?: number }} options
  */
-export async function runDetached(command, args, { signal, timeout, ...options }) {
+export async function runDetached(
+  command,
+  args,
+  { signal, timeout, maxBuffer = 10 * 1024 * 1024, ...options },
+) {
   signal.throwIfAborted();
   const child = spawn(command, args, { ...options, detached: process.platform !== "win32" });
-  const output = { stdout: "", stderr: "" };
-  for (const stream of /** @type {const} */ (["stdout", "stderr"])) {
-    child[stream]?.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
-      output[stream] += chunk;
-    });
-  }
-  /** @type {Promise<{ status: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string }>} */
+  /** @type {Promise<{ status: number | null, signal: NodeJS.Signals | null }>} */
   const result = new Promise((resolve, reject) => {
     /** @type {Error | undefined} */
     let spawnError;
@@ -42,7 +40,7 @@ export async function runDetached(command, args, { signal, timeout, ...options }
       if (spawnError !== undefined) {
         reject(spawnError);
       } else {
-        resolve({ status, signal: exitSignal, ...output });
+        resolve({ status, signal: exitSignal });
       }
     });
   });
@@ -54,19 +52,43 @@ export async function runDetached(command, args, { signal, timeout, ...options }
       escalation = setTimeout(() => trySignalChildTree(child, "SIGKILL"), 3000);
     }
   };
-  const state = { timedOut: false };
+  const state = { failure: /** @type {Error | null} */ (null) };
+  /** @type {{ stdout: Buffer[], stderr: Buffer[] }} */
+  const output = { stdout: [], stderr: [] };
+  const bytes = { stdout: 0, stderr: 0 };
+  for (const stream of /** @type {const} */ (["stdout", "stderr"])) {
+    child[stream]?.on("data", (/** @type {Buffer} */ chunk) => {
+      if (state.failure !== null) {
+        return; // Keep draining during shutdown, but do not buffer any more output.
+      }
+      const nextSize = bytes[stream] + chunk.length;
+      if (nextSize > maxBuffer) {
+        state.failure = new Error(
+          `${command}: ${stream} exceeded the output limit (${maxBuffer} bytes)`,
+        );
+        terminate();
+        return;
+      }
+      bytes[stream] = nextSize;
+      output[stream].push(chunk);
+    });
+  }
   const watchdog = setTimeout(() => {
-    state.timedOut = true;
+    state.failure ??= new Error(`${command} timed out after ${timeout}ms`);
     terminate();
   }, timeout);
   using _listener = addAbortListener(signal, terminate);
   try {
     const closed = await result;
     signal.throwIfAborted();
-    if (state.timedOut) {
-      throw new Error(`${command} timed out after ${timeout}ms`);
+    if (state.failure !== null) {
+      throw state.failure;
     }
-    return closed;
+    return {
+      ...closed,
+      stdout: Buffer.concat(output.stdout, bytes.stdout).toString("utf8"),
+      stderr: Buffer.concat(output.stderr, bytes.stderr).toString("utf8"),
+    };
   } finally {
     clearTimeout(watchdog);
     clearTimeout(escalation);

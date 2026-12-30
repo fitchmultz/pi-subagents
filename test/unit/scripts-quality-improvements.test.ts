@@ -1,13 +1,63 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempDisposableSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempDisposableSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runDetached } from "../../scripts/process-cancellation.mjs";
 import { isolatedSmokeEnv } from "../../scripts/smoke-env.mjs";
 
 const scripts = new URL("../../scripts/", import.meta.url);
+
+nodeTest(
+  "detached capture limits each pipe in bytes and waits for overflow shutdown",
+  async (t) => {
+    using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-output-limit-"));
+    const run = (source: string, ...args: string[]) =>
+      runDetached(process.execPath, ["-e", source, ...args], {
+        signal: t.signal,
+        timeout: 8000,
+        maxBuffer: 8,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+    const atLimit = await run("process.stdout.write('éééé'); process.stderr.write('éééé');");
+    assert.equal(atLimit.status, 0);
+    assert.equal(atLimit.stdout, "éééé");
+    assert.equal(atLimit.stderr, "éééé");
+
+    for (const [pipe, fd] of [
+      ["stdout", 1],
+      ["stderr", 2],
+    ] as const) {
+      const stopped = join(fixture.path, pipe);
+      await assert.rejects(
+        run(
+          `const fs = require("node:fs");
+process.on("SIGTERM", () => {
+  fs.writeSync(${fd}, "still writing during shutdown");
+  fs.writeFileSync(process.argv[1], "stopped");
+  process.exit(0);
+});
+fs.writeSync(${fd}, "ééééé");
+setInterval(() => {}, 1000);`,
+          stopped,
+        ),
+        new RegExp(`${pipe} exceeded the output limit \\(8 bytes\\)`),
+      );
+      if (process.platform !== "win32") {
+        assert.equal(readFileSync(stopped, "utf8"), "stopped");
+      }
+    }
+  },
+);
 
 nodeTest("smoke environment removes host settings and honors explicit overrides", (t) => {
   for (const key of [
