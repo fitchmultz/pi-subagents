@@ -237,6 +237,11 @@ function enqueueRecoveredRun(base: string, launch: Launch): void {
         `Run ${launch.id} has already settled. No retry was launched. Inspect with agent_runs inspect id=${launch.id}.`,
       );
     }
+    if (runCommandFenced(base, launch.id)) {
+      throw new Error(
+        `Run ${launch.id} is fenced by an existing result or successor record and cannot be retried. Inspect with agent_runs inspect id=${launch.id}.`,
+      );
+    }
     if (hasQueuedRun(base, launch)) {
       return;
     }
@@ -273,6 +278,11 @@ function assertRetryStillUnadmitted(base: string, launch: Launch): void {
   if (state.kind === "admitted") {
     throw new Error(
       `Run ${launch.id} has already been admitted. No retry was launched. Inspect with agent_runs inspect id=${launch.id}.`,
+    );
+  }
+  if (runCommandFenced(base, launch.id)) {
+    throw new Error(
+      `Run ${launch.id} is fenced by an existing result or successor record and cannot be retried. Inspect with agent_runs inspect id=${launch.id}.`,
     );
   }
 }

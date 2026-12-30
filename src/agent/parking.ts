@@ -40,7 +40,6 @@ import {
   parkedAuthority,
   parkedFile,
   parkedPath,
-  parkedToken,
   parkingMarker,
   wakeFailureReason,
   workingPath,
@@ -487,7 +486,7 @@ export class Parking {
     }
     let parked: string | undefined;
     try {
-      parked = parkedToken(this.dir);
+      parked = parkedAuthority(this.dir)?.token;
     } catch (error) {
       errors.push(errorText(error));
     }
@@ -756,9 +755,13 @@ function wakeFailed(
   return { status: "failed", reason };
 }
 
+type PendingWake =
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "settled"; readonly result: WakeResult };
+
 /** Serialized wake and captured-history reader for an owner's parked children. */
 export class ParkedChildren {
-  private readonly pending = new Map<string, Promise<WakeResult>>();
+  private readonly pending = new Map<string, Promise<PendingWake>>();
   private readonly runs: () => OwnedRuns | undefined;
   private readonly signal: AbortSignal;
 
@@ -767,7 +770,11 @@ export class ParkedChildren {
     this.signal = signal;
   }
 
-  private async attempt(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+  private async attempt(peer: string, registered?: AbortSignal): Promise<PendingWake> {
+    const registeredAborted = (): boolean => registered?.aborted === true;
+    if (registeredAborted()) {
+      return { kind: "cancelled" };
+    }
     let current: OwnedRuns | undefined;
     let launch: Launch | undefined;
     const cancelled = registered ? AbortSignal.any([this.signal, registered]) : this.signal;
@@ -779,32 +786,44 @@ export class ParkedChildren {
       }
       await wakeActor(current.base, withRuntime(launch), cancelled);
       await awaitWake(current.base, launch, cancelled, registered === undefined);
-      return { status: "requested" };
+      return { kind: "settled", result: { status: "requested" } };
     } catch (error) {
-      if (this.signal.aborted || registered?.aborted === true) {
-        return { status: "requested" };
+      if (registeredAborted() && !this.signal.aborted) {
+        return { kind: "cancelled" };
       }
-      return wakeFailed(current, launch, error);
+      if (this.signal.aborted) {
+        return { kind: "settled", result: { status: "requested" } };
+      }
+      return { kind: "settled", result: wakeFailed(current, launch, error) };
     }
   }
 
   wake(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+    if (registered?.aborted === true) {
+      return Promise.resolve({ status: "requested" });
+    }
     const previous = this.pending.get(peer);
-    const startWake = (): Promise<WakeResult> =>
+    const startWake = (): Promise<PendingWake> =>
       registered?.aborted === true
-        ? Promise.resolve({ status: "requested" })
+        ? Promise.resolve({ kind: "cancelled" })
         : this.attempt(peer, registered);
-    const result = previous
-      ? previous.then((outcome) => (outcome.status === "requested" ? outcome : startWake()))
+    const entry = previous
+      ? previous.then((outcome) =>
+          outcome.kind === "settled" && outcome.result.status === "requested"
+            ? outcome
+            : startWake(),
+        )
       : startWake();
-    this.pending.set(peer, result);
+    this.pending.set(peer, entry);
     const clear = () => {
-      if (this.pending.get(peer) === result) {
+      if (this.pending.get(peer) === entry) {
         this.pending.delete(peer);
       }
     };
-    void result.then(clear, clear);
-    return result;
+    void entry.then(clear, clear);
+    return entry.then((outcome) =>
+      outcome.kind === "settled" ? outcome.result : { status: "requested" },
+    );
   }
 
   history(peer: string): Promise<NativeHistory | undefined> {

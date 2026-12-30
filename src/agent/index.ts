@@ -532,7 +532,7 @@ class AgentRuntime {
       await releaseCurrent();
       return;
     }
-    const results = await Promise.allSettled([
+    const tasks = [
       releaseCurrent(),
       agentModules
         .runControls()
@@ -541,22 +541,25 @@ class AgentRuntime {
             this.reporter.report(undefined, message),
           ),
         ),
-    ]);
-    const errors = results.flatMap((result) =>
-      result.status === "rejected"
-        ? [
-            result.reason instanceof Error
-              ? result.reason
-              : new Error(errorText(result.reason), { cause: result.reason }),
-          ]
-        : [],
-    );
-    const [first] = errors;
-    if (first !== undefined && errors.length === 1) {
-      throw first;
+    ];
+    const results = await Promise.allSettled(tasks);
+    const rejected: { readonly index: number; readonly reason: unknown }[] = [];
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") {
+        rejected.push({ index, reason: result.reason });
+      }
     }
-    if (errors.length > 1) {
-      throw new AggregateError(errors, "Could not dispose agent runtime.");
+    if (rejected.length === 1) {
+      const only = rejected[0];
+      if (only !== undefined) {
+        await tasks[only.index];
+      }
+    }
+    if (rejected.length > 1) {
+      throw new AggregateError(
+        rejected.map(({ reason }) => reason),
+        "Could not dispose agent runtime.",
+      );
     }
   }
   private async stop(binding: AttachmentBinding, launch: Launch): Promise<void> {

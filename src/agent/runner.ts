@@ -579,17 +579,26 @@ class Actor {
       return;
     }
     // This is queue admission, never a claim of native journal publication.
-    write(
-      receipt,
-      {
-        id: command.id,
-        runId: launch.id,
-        action: command.action,
-        state: disposition,
-        at: Date.now(),
-      },
-      true,
-    );
+    try {
+      write(
+        receipt,
+        {
+          id: command.id,
+          runId: launch.id,
+          action: command.action,
+          state: disposition,
+          at: Date.now(),
+        },
+        true,
+      );
+    } catch (error) {
+      if (hasErrorCode(error, "EEXIST")) {
+        return;
+      }
+      this.errors.push(errorText(error));
+      this.deferredRun = true;
+      return;
+    }
     this.started.add(command.id);
     if (disposition === "accepted") {
       this.applyCommand(command, launch, session);

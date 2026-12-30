@@ -31,7 +31,13 @@ export class DirectoryWatch {
         readonly retryAt: number;
         readonly backoffMs: number;
       }
-    | { readonly kind: "armed"; readonly watcher: fs.FSWatcher; readonly identity: string } = {
+    | {
+        readonly kind: "armed";
+        readonly watcher: fs.FSWatcher;
+        readonly identity: string;
+        readonly armedAt: number;
+        backoffMs: number;
+      } = {
     kind: "unarmed",
   };
   private checked = "";
@@ -49,6 +55,12 @@ export class DirectoryWatch {
     const checked = this.checked;
     this.checked = stat === undefined ? "" : `${identity}:${stat.mtimeNs}:${stat.ctimeNs}`;
     if (this.state.kind === "armed" && identity === this.state.identity) {
+      if (
+        this.state.backoffMs > INITIAL_WATCH_RETRY_MS &&
+        performance.now() - this.state.armedAt >= this.state.backoffMs
+      ) {
+        this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
+      }
       return checked === this.checked ? "watching" : "changed";
     }
     // A replaced directory leaves an inode watch silent on Linux.
@@ -72,23 +84,27 @@ export class DirectoryWatch {
   private arm(identity: string, backoffMs: number): WatchState {
     try {
       const watcher = fs.watch(this.directory, { persistent: false }, (_event, file) => {
-        if (this.state.kind === "armed" && watcher === this.state.watcher && this.relevant(file)) {
-          this.wake();
+        if (this.state.kind === "armed" && watcher === this.state.watcher) {
+          this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
+          if (this.relevant(file)) {
+            this.wake();
+          }
         }
       });
       watcher.on("error", () => {
         if (this.state.kind === "armed" && watcher === this.state.watcher) {
+          const retryMs = this.state.backoffMs;
           watcher.close();
           this.state = {
             kind: "polling",
             identity,
-            retryAt: performance.now() + INITIAL_WATCH_RETRY_MS,
-            backoffMs: INITIAL_WATCH_RETRY_MS,
+            retryAt: performance.now() + retryMs,
+            backoffMs: retryMs,
           };
           this.wake();
         }
       });
-      this.state = { kind: "armed", watcher, identity };
+      this.state = { kind: "armed", watcher, identity, armedAt: performance.now(), backoffMs };
       return "armed";
     } catch (error) {
       // Unsupported platforms and watch limits keep their owner's polling fallback.

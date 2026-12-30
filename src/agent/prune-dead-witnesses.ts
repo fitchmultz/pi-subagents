@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Launch } from "./contracts.ts";
 import { pruneClosedShells, pruneParkingSnapshots } from "./process.ts";
-import { launchAt } from "./storage.ts";
+import { exclusivePublication, launchAt } from "./storage.ts";
 
 function directories(root: string): string[] {
   return readdirSync(root, { withFileTypes: true })
@@ -45,9 +45,14 @@ function pruneOwner(root: string, owner: string, apply: boolean) {
   const successors = new Map<string, Launch>();
   for (const id of directories(base)) {
     try {
-      if (lstatSync(join(base, id, "launch.json"), { throwIfNoEntry: false })?.isFile() !== true) {
+      const launchFile = join(base, id, "launch.json");
+      const stat = lstatSync(launchFile, { throwIfNoEntry: false });
+      if (stat === undefined) {
         unresolved.add(id);
         continue;
+      }
+      if (!stat.isFile() && exclusivePublication(launchFile) === undefined) {
+        throw new Error("Unsafe or non-file launch.json.");
       }
       const launch = launchAt(base, id, owner);
       if (launch.rootId === id) {

@@ -260,15 +260,13 @@ function pinnedForkBranch(
   return branch;
 }
 
-async function launchBranch(
-  { input, context }: PrepareLaunchOptions,
+async function validateLaunchBranch(
+  input: DelegateInput,
   sdkRoot: string,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   model: ReasoningModel,
-  pinnedBranch?: ReturnType<LaunchContext["sessionManager"]["getBranch"]>,
-) {
-  const inherited =
-    pinnedBranch ?? (input.context === "fork" ? context.sessionManager.getBranch() : []);
+  inherited: ReturnType<LaunchContext["sessionManager"]["getBranch"]>,
+): Promise<void> {
   if (input.persistent === true) {
     assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
   } else if (inherited.length > 0) {
@@ -280,7 +278,6 @@ async function launchBranch(
       ),
     );
   }
-  return inherited;
 }
 
 function validateDelegateInput(input: DelegateInput): void {
@@ -318,18 +315,34 @@ function cleanupFailedRunDirectory(directory: string): void {
   }
 }
 
+function launchSelectionOptions(
+  options: PrepareLaunchOptions,
+  deferStandby: boolean,
+): PrepareLaunchOptions {
+  return deferStandby && options.signal !== undefined
+    ? { ...options, signal: AbortSignal.any([options.signal]) }
+    : options;
+}
+
 export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
   options.signal?.throwIfAborted();
   validateDelegateInput(input);
   const pinnedBranch = pinnedForkBranch(input, context);
+  const inherited =
+    pinnedBranch ?? (input.context === "fork" ? context.sessionManager.getBranch() : []);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
   const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
-  const selection = await selectLaunchModel(options, sdk, target);
-  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model, pinnedBranch);
+  // Keep any warm standby unclaimed while branch or persistent validation can still reject.
+  const selection = await selectLaunchModel(
+    launchSelectionOptions(options, input.persistent === true || inherited.length > 0),
+    sdk,
+    target,
+  );
+  await validateLaunchBranch(input, sdkRoot, sdk, selection.model, inherited);
   reportForkCacheDiagnostics({
     input,
     context,

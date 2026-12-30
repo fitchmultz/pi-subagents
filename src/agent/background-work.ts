@@ -189,11 +189,7 @@ export class BackgroundWait {
       }
     } finally {
       this.phase = "finished";
-      try {
-        this.record([]);
-      } catch (error) {
-        this.onError?.(error);
-      }
+      this.record([]);
     }
   }
   private async done(): Promise<boolean> {
@@ -221,14 +217,18 @@ export class BackgroundWait {
     if (JSON.stringify(waiting) === JSON.stringify(this.recorded?.work ?? [])) {
       return;
     }
-    if (waiting.length === 0) {
-      fs.rmSync(this.file, { force: true });
-      this.recorded = undefined;
-      return;
+    try {
+      if (waiting.length === 0) {
+        fs.rmSync(this.file, { force: true });
+        this.recorded = undefined;
+        return;
+      }
+      const next: Waiting = { since: this.recorded?.since ?? Date.now(), work: waiting };
+      write(this.file, next);
+      this.recorded = next;
+    } catch (error) {
+      this.onError?.(error);
     }
-    const next: Waiting = { since: this.recorded?.since ?? Date.now(), work: waiting };
-    write(this.file, next);
-    this.recorded = next;
   }
 }
 /**

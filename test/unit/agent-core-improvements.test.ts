@@ -8,10 +8,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { it as nodeIt, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { PARK, isParkRequest } from "../../src/shared/parking.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
-import { ignoreChildError } from "../../src/agent/actor-spawn.ts";
+import { ignoreChildError, RunnerPreparation, RunnerStandby } from "../../src/agent/actor-spawn.ts";
+import agents from "../../src/agent/index.ts";
 import { BackgroundWait, reporting, type BackgroundWork } from "../../src/agent/background-work.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import {
@@ -40,6 +42,7 @@ import { shellCommand } from "../../src/agent/shell-command.ts";
 import {
   inventoryLaunch,
   inventoryReader,
+  ownerDirectory,
   runDirectory,
   successor,
   write,
@@ -743,5 +746,422 @@ nodeIt(
     assert.match(result.stderr, /Skipped .*0-bad-owner/);
     assert.match(result.stdout, /Pruned 1 parking snapshots\./);
     assert.equal(fs.existsSync(path.join(rootDir, `working-${orphanToken}.json`)), false);
+  },
+);
+
+nodeIt(
+  "B1-31: retryContinuation rejects an unadmitted run fenced by a dangling result.json symlink",
+  async (t) => {
+    const base = makeTempDir(t, "b1-retry-fenced-");
+    const id = "run-dangling";
+    const dir = runDirectory(base, id);
+    const sessionFile = path.join(dir, "s.jsonl");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(sessionFile, "{}\n");
+    const launch = makeLaunch({ id, cwd: base, sessionFile });
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "commands", `${id}.json`), {
+      id,
+      runId: id,
+      action: "run",
+      createdAt: Date.now(),
+    });
+    fs.symlinkSync("result.json.missing.data", path.join(dir, "result.json"));
+    const ownerCtx: OwnerRunContext = {
+      base,
+      owner: "owner-1",
+      shutdown: new AbortController().signal,
+      scanCompletions: () => undefined,
+      report: () => undefined,
+    };
+    await assert.rejects(executeOwnerRuns(ownerCtx, { action: "continue", id }), /fenced/i);
+    assert.equal(fs.existsSync(path.join(dir, "actor.lock")), false);
+  },
+);
+
+nodeIt(
+  "B1-23: cancelled ParkedChildren.wake does not poison pending for a healthy concurrent wake",
+  async () => {
+    let calls = 0;
+    const parked = new ParkedChildren(() => {
+      calls++;
+      return;
+    }, new AbortController().signal);
+    const aborted = new AbortController();
+    aborted.abort();
+    const healthy = new AbortController();
+    const first = parked.wake("peer-x", aborted.signal);
+    const second = parked.wake("peer-x", healthy.signal);
+    assert.deepEqual(await first, { status: "requested" });
+    const outcome = await second;
+    assert.equal(outcome.status, "failed");
+    assert.equal(calls, 1, "healthy wake must still attempt after cancelled wake");
+  },
+);
+
+nodeIt(
+  "B1-16: Parking.commit records corrupt parked.json parse errors into park-failed.json",
+  async (t) => {
+    const base = makeTempDir(t, "b1-parking-corrupt-");
+    const sdk = await loadSDK(packageRoot());
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const token = randomUUID();
+    const runDir = runDirectory(base, "run-corrupt-park");
+    fs.mkdirSync(path.join(runDir, "actor.lock"), { recursive: true, mode: 0o700 });
+    const launch = makeLaunch({
+      id: "run-corrupt-park",
+      cwd: base,
+      sessionFile: path.join(runDir, "s.jsonl"),
+    });
+    const fakeSdk = {
+      ...sdk,
+      writeWorkingSession: () => undefined,
+    };
+    const parking = new Parking(base, launch, token, fakeSdk);
+    const unsubscribe = native.pi.events.on(PARK, (request) => {
+      if (isParkRequest(request)) {
+        request.reply(Promise.resolve(true));
+      }
+    });
+    t.after(unsubscribe);
+    const services = await sdk.createAgentSessionServices({ cwd: base, agentDir: base });
+    const runtime = await sdk.createAgentSessionRuntime(
+      async ({ sessionManager }) => ({
+        ...(await sdk.createAgentSessionFromServices({ services, sessionManager })),
+        services,
+        diagnostics: [],
+      }),
+      { cwd: base, agentDir: base, sessionManager: native.session.sessionManager },
+    );
+    Reflect.set(runtime.session, "acquireWorkingSession", () =>
+      Promise.resolve({
+        state: { leafId: runtime.session.sessionManager.getLeafId() },
+        sleepReady: true,
+        blockers: [],
+        assertHeld: () => undefined,
+        release: () => Promise.resolve(),
+      }),
+    );
+    Reflect.set(runtime, "setFinalization", () => undefined);
+    t.mock.method(runtime, "dispose", () => {
+      fs.writeFileSync(path.join(runDir, "parked.json"), "{corrupt-json");
+      return Promise.resolve();
+    });
+
+    let now = 1_000;
+    t.mock.method(performance, "now", () => now);
+    assert.equal(parking.eligible(runtime.session, false), false);
+    now = 400_000;
+
+    const errors: string[] = [];
+    const outcome = await parking.park(runtime, {
+      pi: native.pi,
+      busy: false,
+      quiet: () => true,
+      errors,
+      signal: new AbortController().signal,
+    });
+    assert.equal(outcome, "exit-failed");
+    assert.ok(errors.length > 0, "corrupt parked.json error must be recorded");
+    const recorded: unknown = JSON.parse(
+      fs.readFileSync(path.join(runDir, "park-failed.json"), "utf8"),
+    );
+    assert.ok(isRecord(recorded) && Array.isArray(recorded.errors));
+    assert.ok(recorded.errors.length > 0, "park-failed.json must include parse failure");
+  },
+);
+
+nodeIt(
+  "B1-20: prune-dead-witnesses accepts Termux exclusive-publication symlink for successor launch.json",
+  (t) => {
+    const root = makeTempDir(t, "b1-prune-symlink-");
+    const owner = "owner-termux";
+    const rootId = "root-unresolved";
+    const succId = "succ-symlink";
+    const rootDir = path.join(root, owner, rootId);
+    const succDir = path.join(root, owner, succId);
+    fs.mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(succDir, { recursive: true, mode: 0o700 });
+    const orphanToken = randomUUID();
+    fs.writeFileSync(path.join(rootDir, `working-${orphanToken}.json`), "{}");
+    const dataName = `launch.json.${randomUUID()}.data`;
+    const launch = makeLaunch({
+      id: succId,
+      rootId,
+      predecessor: rootId,
+      owner,
+      cwd: root,
+      sessionFile: path.join(rootDir, "s.jsonl"),
+    });
+    fs.writeFileSync(path.join(succDir, dataName), `${JSON.stringify(launch)}\n`, { mode: 0o600 });
+    fs.symlinkSync(dataName, path.join(succDir, "launch.json"));
+
+    const cli = path.resolve("dist/agent/prune-dead-witnesses.js");
+    const result = childProcess.spawnSync(process.execPath, [cli, "--apply", "--root", root], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Pruned 1 parking snapshots\./);
+    assert.equal(fs.existsSync(path.join(rootDir, `working-${orphanToken}.json`)), false);
+  },
+);
+
+nodeIt(
+  "B1-28: BackgroundWait survives transient waiting.json write failure and retries on next poll",
+  async (t) => {
+    const dir = makeTempDir(t, "b1-bgwait-retry-");
+    const native = await createNativeSessionFixture({ cwd: dir, agentDir: dir });
+    t.after(native.dispose);
+    const file = path.join(dir, "waiting.json");
+    let polls = 0;
+    const job: BackgroundWork = {
+      id: "job-1",
+      description: "build",
+      cancel: () => Promise.resolve(),
+    };
+    Reflect.set(native.session, "isSettling", false);
+    Reflect.set(native.session, "getBackgroundWork", () => {
+      polls++;
+      return Promise.resolve(polls <= 2 ? [job] : []);
+    });
+    assert.ok(reporting(native.session));
+    let failedOnce = false;
+    const origRename = fs.renameSync;
+    let wroteAfterRetry = false;
+    t.mock.method(fs, "renameSync", (src: fs.PathLike, dest: fs.PathLike) => {
+      if (String(dest) === file && !failedOnce) {
+        failedOnce = true;
+        throw new Error("transient-waiting-write-failure");
+      }
+      origRename(src, dest);
+      if (String(dest) === file) {
+        wroteAfterRetry = true;
+      }
+    });
+    syncMocks(t);
+
+    const errors: unknown[] = [];
+    const wait = new BackgroundWait(native.session, file, (error) => errors.push(error));
+    await wait.settled();
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0]), /transient-waiting-write-failure/);
+    assert.equal(wroteAfterRetry, true, "second poll must retry and succeed writing waiting.json");
+    assert.equal(fs.existsSync(file), false, "finally cleans up waiting.json");
+  },
+);
+
+nodeIt(
+  "B1-52: DirectoryWatch backs off exponentially across repeated async watcher error events",
+  (t) => {
+    const root = makeTempDir(t, "b1-watch-async-err-");
+    const watched = path.join(root, "commands");
+    fs.mkdirSync(watched, { mode: 0o700 });
+    let now = 1_000;
+    t.mock.method(performance, "now", () => now);
+    const origWatch = fs.watch;
+    const watchers: fs.FSWatcher[] = [];
+    t.mock.method(fs, "watch", (...args: Parameters<typeof fs.watch>) => {
+      const watcher = origWatch(...args);
+      watchers.push(watcher);
+      return watcher;
+    });
+    syncMocks(t);
+
+    const dw = new DirectoryWatch(
+      watched,
+      () => true,
+      () => undefined,
+    );
+    t.after(() => dw.close());
+
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 1);
+    watchers[0]?.emit("error", new Error("async-1"));
+
+    // First retry waits 1000ms.
+    now = 1_900;
+    assert.equal(dw.ensure(), "unwatched");
+    assert.equal(watchers.length, 1);
+    now = 2_000;
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 2);
+    watchers[1]?.emit("error", new Error("async-2"));
+
+    // Second retry backs off to 2000ms (not reset to 1000ms).
+    now = 3_500;
+    assert.equal(dw.ensure(), "unwatched");
+    assert.equal(watchers.length, 2);
+    now = 4_000;
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 3);
+    watchers[2]?.emit("error", new Error("async-3"));
+
+    // Third retry backs off to 4000ms.
+    now = 7_500;
+    assert.equal(dw.ensure(), "unwatched");
+    assert.equal(watchers.length, 3);
+    now = 8_000;
+    assert.equal(dw.ensure(), "armed");
+    assert.equal(watchers.length, 4);
+  },
+);
+
+nodeIt(
+  "B1-14: cross-directory prepareLaunch keeps warm standby unclaimed when fork branch validation rejects",
+  async (t) => {
+    const root = makeTempDir(t, "b1-standby-fork-");
+    const otherDir = path.join(root, "other");
+    fs.mkdirSync(otherDir, { recursive: true, mode: 0o700 });
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    const manager = SessionManager.create(root, path.join(root, "parent"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const builtin = native.context.modelRegistry.getAll().find((m) => m.provider === "openai");
+    assert.ok(builtin !== undefined);
+    // Append an assistant message carrying a hosted persistent deadline on the current branch.
+    const priorMessage: Parameters<typeof manager.appendMessage>[0] = {
+      role: "assistant",
+      content: [{ type: "text", text: "prior" }],
+      api: String(builtin.api),
+      provider: builtin.provider,
+      model: builtin.id,
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: Date.now(),
+    };
+    Reflect.set(priorMessage, "providerThinkingLevel", "persistent");
+    manager.appendMessage(priorMessage);
+
+    const runners = new RunnerStandby();
+    const abort = new AbortController();
+    t.after(() => runners.close());
+    runners.update(0, "fork-call", abort.signal);
+    assert.equal(runners.active, true);
+    const preparation = new RunnerPreparation(abort.signal, { runners, id: "fork-call" });
+    t.after(() => preparation[Symbol.dispose]());
+
+    await assert.rejects(
+      prepareLaunch({
+        signal: preparation.signal,
+        input: {
+          prompt: "work",
+          context: "fork",
+          cwd: otherDir,
+          model: `${builtin.provider}/${builtin.id}`,
+        },
+        context: native.context,
+        base,
+        owner: "owner-1",
+        agentDir: root,
+        thinking: "medium",
+        executionCwd: root,
+      }),
+      /hosted reasoning deadline/,
+    );
+    assert.equal(
+      runners.active,
+      true,
+      "rejected cross-directory fork must not consume the warm standby",
+    );
+  },
+);
+
+nodeIt(
+  "B1-40: dispose aggregates multiple rejections when both current and retained releases fail",
+  async (t) => {
+    const root = makeTempDir(t, "b1-dispose-multi-");
+    const agentDir = getPiAgentDir();
+    const s1 = SessionManager.create(root, path.join(root, "sessions-1"));
+    const s2 = SessionManager.create(root, path.join(root, "sessions-2"));
+    const base1 = ownerDirectory(agentDir, s1.getSessionId());
+    const base2 = ownerDirectory(agentDir, s2.getSessionId());
+    fs.mkdirSync(base1, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(base2, { recursive: true, mode: 0o700 });
+    t.after(() => {
+      fs.rmSync(base1, { recursive: true, force: true });
+      fs.rmSync(base2, { recursive: true, force: true });
+    });
+    const makeHost = async (manager: SessionManager) => {
+      const handlers: Record<string, Array<(...args: unknown[]) => unknown>> = {};
+      const native = await createNativeSessionFixture({
+        cwd: root,
+        agentDir,
+        sessionManager: manager,
+        bindExtensions: false,
+        configure: (pi) => {
+          const origOn = pi.on.bind(pi);
+          t.mock.method(pi, "on", (event: string, handler: (...args: unknown[]) => unknown) => {
+            (handlers[event] ??= []).push(handler);
+            Reflect.apply(origOn, pi, [event, handler]);
+          });
+          agents(pi);
+        },
+      });
+      t.after(async () => {
+        await native.dispose();
+      });
+      const start = handlers.session_start?.at(-1);
+      const shutdown = handlers.session_shutdown?.[0];
+      assert.ok(start !== undefined && shutdown !== undefined);
+      return {
+        start: (previousSessionFile?: string) =>
+          Promise.try(() =>
+            start(
+              {
+                type: "session_start",
+                reason: previousSessionFile === undefined ? "startup" : "new",
+                ...(previousSessionFile === undefined ? {} : { previousSessionFile }),
+              },
+              native.context,
+            ),
+          ),
+        shutdown: (event: {
+          type: "session_shutdown";
+          reason: string;
+          targetSessionFile?: string | undefined;
+        }) => Promise.try(() => shutdown(event)),
+      };
+    };
+
+    const first = await makeHost(s1);
+    const second = await makeHost(s2);
+    await first.start();
+    await first.shutdown({
+      type: "session_shutdown",
+      reason: "new",
+      targetSessionFile: s2.getSessionFile(),
+    });
+    await second.start(s1.getSessionFile());
+
+    // Lock BOTH bases so both releaseCurrent() and releaseRetainedAttachments() reject.
+    const lock1 = new OwnershipLock(base1);
+    const lock2 = new OwnershipLock(base2);
+    try {
+      await assert.rejects(
+        second.shutdown({ type: "session_shutdown", reason: "quit" }),
+        (error: unknown) => {
+          assert.ok(error instanceof AggregateError, "two failures must throw AggregateError");
+          assert.equal(error.errors.length, 2);
+          return true;
+        },
+      );
+    } finally {
+      lock1.close();
+      lock2.close();
+    }
+    await second.shutdown({ type: "session_shutdown", reason: "quit" });
   },
 );

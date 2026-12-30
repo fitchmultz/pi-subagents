@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import { Socket } from "node:net";
+import { assertValid } from "../shared/schema.ts";
 import { isRecord, recordAt } from "../shared/unknown.ts";
 import { attachmentSchema, type Attachment } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { observeAlive } from "./process.ts";
-import { read } from "./storage.ts";
+import { missing, read } from "./storage.ts";
 
 interface ObservedAttachment {
   readonly attachment: Attachment;
@@ -12,32 +13,35 @@ interface ObservedAttachment {
 }
 
 function readAttachment(file: string): ObservedAttachment | undefined {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-    const attachment = read(file, attachmentSchema);
-    if (attachment === undefined) {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch (error) {
+    if (missing(error)) {
       return undefined;
     }
-    const after = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-    if (
-      before !== undefined &&
-      after !== undefined &&
-      before.dev === after.dev &&
-      before.ino === after.ino &&
-      before.mtimeNs === after.mtimeNs &&
-      before.size === after.size
-    ) {
-      return { attachment, publishedAt: Number(after.mtimeNs) / 1_000_000 };
+    throw error;
+  }
+  try {
+    const before = fs.fstatSync(fd, { bigint: true });
+    const raw = fs.readFileSync(fd, "utf8");
+    const after = fs.fstatSync(fd, { bigint: true });
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      throw new SyntaxError("Invalid JSON record");
     }
+    assertValid(attachmentSchema, value);
+    // The open fd pins the inode across atomic renames; omit the timestamp if mutated in place.
+    const publishedAt =
+      before.mtimeNs === after.mtimeNs && before.size === after.size
+        ? Number(after.mtimeNs) / 1_000_000
+        : undefined;
+    return { attachment: value, publishedAt };
+  } finally {
+    fs.closeSync(fd);
   }
-  const attachment = read(file, attachmentSchema);
-  if (attachment === undefined) {
-    return undefined;
-  }
-  return {
-    attachment,
-    publishedAt: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs,
-  };
 }
 
 type BirthReader = (pid: number) => number | undefined;
