@@ -13,6 +13,7 @@ import { errorMessage, hasErrorCode } from "../src/shared/unknown.ts";
 
 const execFileAsync = promisify(execFile);
 const STOP_TIMEOUT_MS = 10_000;
+const PS_COMMAND = process.platform === "darwin" ? "/bin/ps" : "ps";
 
 /**
  * @param {string} cwd
@@ -226,20 +227,27 @@ export class SmokeProcesses {
     /** @type {{ pid?: number | undefined }} */ child,
     /** @type {number} */ timeout,
   ) {
+    /** @type {import("node:child_process").ExecFileOptionsWithStringEncoding} */
+    const options = { env: this.#options.env, encoding: "utf8", timeout };
     try {
-      const { stdout } = await execFileAsync("pgrep", ["-P", String(child.pid)], {
-        env: this.#options.env,
-        encoding: "utf8",
-        timeout,
-      });
+      const { stdout } = await execFileAsync("pgrep", ["-P", String(child.pid)], options);
       for (const pid of stdout.trim().split(/\s+/).filter(Boolean)) {
         this.#remember(Number(pid));
       }
     } catch (error) {
-      if (typeof error !== "object" || error === null || !("code" in error) || error.code !== 1) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === 1) {
+        return; // pgrep exit 1 means there are no matching children.
+      }
+      if (!hasErrorCode(error, "ENOENT")) {
         throw error;
       }
-      // pgrep exit 1 means there are no matching children.
+      const { stdout } = await execFileAsync(PS_COMMAND, ["-eo", "pid=,ppid="], options);
+      for (const line of stdout.trim().split("\n")) {
+        const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+        if (ppid === child.pid && pid !== undefined) {
+          this.#remember(pid);
+        }
+      }
     }
   }
 

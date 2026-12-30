@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { globSync, readdirSync, statSync } from "node:fs";
+import { globSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { isChildTreeAlive, trySignalChildTree } from "../src/shared/post-exit-stdio-guard.ts";
+import { errorMessage, hasErrorCode, isRecord } from "../src/shared/unknown.ts";
 import { resolveFork, sanitizedEnv } from "./fork-host.mjs";
 
 const DEFAULT_TIMEOUT_MS = { unit: 300_000, integration: 1_200_000 };
@@ -158,6 +161,49 @@ function integrationFiles(/** @type {string[]} */ files, /** @type {string | und
   return bins[index - 1]?.files ?? [];
 }
 
+/** @param {Record<string, unknown>} message */
+function suiteStart(message) {
+  const { childPid, tempRoot } = message;
+  if (
+    typeof childPid === "number" &&
+    Number.isSafeInteger(childPid) &&
+    childPid > 1 &&
+    childPid !== process.pid &&
+    typeof tempRoot === "string" &&
+    tempRoot !== ""
+  ) {
+    return { childPid, tempRoot };
+  }
+  return null;
+}
+
+/** @param {NonNullable<ReturnType<typeof suiteStart>>} started */
+async function cleanupAbandonedSuite({ childPid, tempRoot }) {
+  const child = {
+    pid: childPid,
+    kill: (/** @type {NodeJS.Signals | number | undefined} */ signal) => {
+      try {
+        return process.kill(childPid, signal);
+      } catch (error) {
+        if (!hasErrorCode(error, "ESRCH")) {
+          console.error(`Could not signal abandoned suite ${childPid}: ${errorMessage(error)}`);
+        }
+        return false;
+      }
+    },
+  };
+  trySignalChildTree(child, "SIGKILL");
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && isChildTreeAlive(child)) {
+    await delay(10);
+  }
+  try {
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (error) {
+    console.error(`Could not remove ${tempRoot}: ${errorMessage(error)}`);
+  }
+}
+
 /**
  * @param {string[]} args
  * @param {NodeJS.ProcessEnv} hostEnv
@@ -168,15 +214,18 @@ async function runSuite(args, hostEnv, timeoutMs) {
   delete env.PI_CODING_AGENT_DIR;
   /** @type {NodeJS.Signals | undefined} */
   let interrupted;
-  let stopping = false;
-  let suiteExited = false;
+  const state = {
+    stopping: false,
+    suiteExited: false,
+    started: /** @type {ReturnType<typeof suiteStart>} */ (null),
+  };
   /** @type {import("node:child_process").ChildProcess | undefined} */
   let supervisor;
   const terminate = () => {
-    if (suiteExited) {
+    if (state.suiteExited) {
       return;
     }
-    stopping = true;
+    state.stopping = true;
     if (supervisor?.connected === true) {
       supervisor.send({ action: "terminate" }, (error) => {
         if (error !== null) {
@@ -203,23 +252,27 @@ async function runSuite(args, hostEnv, timeoutMs) {
     });
     /** @param {unknown} message */
     const receive = (message) => {
-      if (
-        typeof message === "object" &&
-        message !== null &&
-        "action" in message &&
-        message.action === "exited"
-      ) {
-        suiteExited = true;
+      if (!isRecord(message)) {
+        return;
+      }
+      if (message.action === "started") {
+        state.started = suiteStart(message);
+      } else if (message.action === "exited") {
         clearTimeout(timeout);
+        state.suiteExited = message.stopped !== true;
       }
     };
     supervisor.on("message", receive);
     timeout = setTimeout(terminate, timeoutMs);
     await once(supervisor, "close");
+    clearTimeout(timeout);
+    if (!state.suiteExited && supervisor.signalCode !== null && state.started !== null) {
+      await cleanupAbandonedSuite(state.started);
+    }
     return {
       status: supervisor.exitCode,
       signal: supervisor.signalCode,
-      timedOut: stopping,
+      timedOut: state.stopping && !state.suiteExited,
     };
   } finally {
     clearTimeout(timeout);

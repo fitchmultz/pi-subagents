@@ -194,6 +194,7 @@ function operations(parsed: ParseResult, source: string): Operation[] {
     },
     AssignmentExpression(node) {
       names.set(node.right, text(node.left));
+      add(node, "typescript/no-unsafe-assignment", `${text(node.left)} = ${text(node.right)}`);
     },
   }).visit(parsed.program);
   return found;
@@ -253,6 +254,7 @@ export function checkDirectives(file: string, source: string): void {
       !/[\r\n\u2028\u2029]/u.test(comment.value),
       `${file}: directive must fit on one line`,
     );
+    assert.equal(comment.type, "Line", `${file}: directive must use a line comment`);
     const match = /^oxlint-disable-next-line ([\w/-]+) -- (QX-\d+): .+/.exec(value);
     assert.ok(match !== null, `${file}: use one rule, a decision ID and its contract reason`);
     const nextLine = source.indexOf("\n", comment.end) + 1;

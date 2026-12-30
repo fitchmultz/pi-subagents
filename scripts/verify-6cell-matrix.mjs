@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -271,12 +271,50 @@ function applyChildOutcome(cell, report, childRes, writtenByCell) {
 }
 
 /**
+ * @param {import("./compat-matrix/common.ts").CellId} cell
+ * @param {ReturnType<typeof buildCellInvocation>} invocation
+ * @param {string} reportsDir
+ * @param {Set<string>} retainedCellDirs
+ */
+async function runCellProcess(cell, invocation, reportsDir, retainedCellDirs) {
+  const cellDir = join(reportsDir, String(cell));
+  mkdirSync(cellDir);
+  const result = await runNodeChild(invocation.args, {
+    cwd: REPO_ROOT,
+    env: { ...invocation.env, TMPDIR: cellDir, TEMP: cellDir, TMP: cellDir },
+    timeoutMs: 240_000,
+    killGraceMs: cell <= 2 ? 12_000 : undefined,
+    inheritStderr: false,
+  });
+  if ((result.timedOut || result.signal !== null) && result.status !== 0) {
+    retainedCellDirs.add(cellDir);
+    console.error(`[verify-6cell-matrix] kept interrupted cell ${cell} directory ${cellDir}`);
+  }
+  return result;
+}
+
+/** @param {string | undefined} reportsDir @param {ReadonlySet<string>} retainedCellDirs */
+function removeReports(reportsDir, retainedCellDirs) {
+  if (reportsDir === undefined || retainedCellDirs.size === 0) {
+    removeTempDir(reportsDir);
+    return;
+  }
+  for (const entry of readdirSync(reportsDir)) {
+    const path = join(reportsDir, entry);
+    if (!retainedCellDirs.has(path)) {
+      removeTempDir(path);
+    }
+  }
+}
+
+/**
  * @param {string | undefined} reportsDir
  * @param {string | undefined} cleanupDir
  * @param {boolean | undefined} keepTemp
  * @param {boolean | undefined} jsonOutput
+ * @param {ReadonlySet<string>} retainedCellDirs
  */
-function cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput) {
+function cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput, retainedCellDirs) {
   if (keepTemp === true) {
     const kept = [
       ...(reportsDir === undefined
@@ -296,9 +334,7 @@ function cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput) {
     return;
   }
   try {
-    if (reportsDir !== undefined) {
-      removeTempDir(reportsDir);
-    }
+    removeReports(reportsDir, retainedCellDirs);
   } finally {
     removeTempDir(cleanupDir);
   }
@@ -321,12 +357,14 @@ async function main() {
   /** @type {string | undefined} */
   let cleanupDir;
   let cleanedUp = false;
+  /** @type {Set<string>} */
+  const retainedCellDirs = new Set();
   const cleanupFixtures = () => {
     if (cleanedUp) {
       return;
     }
     cleanedUp = true;
-    cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput);
+    cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput, retainedCellDirs);
   };
   /** @type {Record<string, unknown>[]} */
   const results = [];
@@ -382,14 +420,7 @@ async function main() {
         }
         continue;
       }
-      const cellDir = join(reportsDir, String(cell));
-      mkdirSync(cellDir);
-      const childRes = await runNodeChild(invocation.args, {
-        cwd: REPO_ROOT,
-        env: { ...invocation.env, TMPDIR: cellDir, TEMP: cellDir, TMP: cellDir },
-        timeoutMs: 240_000,
-        inheritStderr: false,
-      });
+      const childRes = await runCellProcess(cell, invocation, reportsDir, retainedCellDirs);
       if (signals.signal() !== undefined) {
         break;
       }
@@ -436,9 +467,12 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
-    cleanupFixtures();
-    signals.dispose();
-    signals.exitIfSignaled();
+    try {
+      cleanupFixtures();
+    } finally {
+      signals.dispose();
+      signals.exitIfSignaled();
+    }
   }
 }
 

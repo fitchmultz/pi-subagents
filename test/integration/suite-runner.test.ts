@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
 import { numberValue, readJson, record, text } from "../support/assertions.ts";
 import { killIfPresent } from "../support/cleanup.ts";
@@ -64,12 +64,23 @@ function running(child: {
   return child.exitCode === null && child.signalCode === null;
 }
 
-type StopReason = "SIGINT" | "SIGTERM" | "timeout" | "SIGKILL";
+type StopReason = "SIGINT" | "SIGTERM" | "timeout" | "SIGKILL" | "supervisor-SIGKILL";
 
 async function checkStop(mode: string, reason: StopReason) {
   using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-stop-"));
   const file = join(fixture.path, "hold.mjs");
   const ready = join(fixture.path, "ready");
+  const supervisorPid = join(fixture.path, "supervisor.pid");
+  const preload = join(fixture.path, "supervisor.mjs");
+  if (reason === "supervisor-SIGKILL") {
+    writeFileSync(
+      preload,
+      `import { writeFileSync } from "node:fs";
+if (process.argv[1] === ${JSON.stringify(supervisor)}) {
+  writeFileSync(${JSON.stringify(supervisorPid)}, JSON.stringify(process.pid));
+}`,
+    );
+  }
   writeFileSync(
     file,
     `import ${JSON.stringify(isolatedHome)};
@@ -84,6 +95,9 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
       HOME: fixture.path,
       TMPDIR: fixture.path,
       PI_INTERCOM_RUNTIME_DIR: join(fixture.path, "ic"),
+      ...(reason === "supervisor-SIGKILL"
+        ? { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }
+        : {}),
     },
   });
   const exit = once(child, "exit");
@@ -102,7 +116,9 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
     const suiteRoot = dirname(text(publishedReady.home));
     root = suiteRoot;
     assert.ok(existsSync(suiteRoot));
-    if (reason !== "timeout") {
+    if (reason === "supervisor-SIGKILL") {
+      process.kill(numberValue(readJson(supervisorPid)), "SIGKILL");
+    } else if (reason !== "timeout") {
       child.kill(reason);
     }
     await exit;
@@ -124,6 +140,9 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
     if (reason === "timeout") {
       assert.equal(child.exitCode, 1);
       assert.match(errors, /tests timed out after 5000ms/);
+    } else if (reason === "supervisor-SIGKILL") {
+      assert.equal(child.exitCode, 1);
+      assert.match(errors, /tests exited due to signal SIGKILL/);
     } else {
       assert.equal(child.signalCode, reason);
     }
@@ -158,6 +177,41 @@ nodeTest("the suite watchdog rejects delays Node would clamp to one millisecond"
   assert.match(result.stderr, /--timeout-ms must be between 1 and 2147483647/);
 });
 
+nodeTest("suite cleanup failure only overrides a successful child", async () => {
+  using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-suite-cleanup-"));
+  const preload = join(fixture.path, "cleanup.mjs");
+  writeFileSync(
+    preload,
+    `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const rm = fs.rmSync;
+fs.rmSync = (path, options) => {
+  if (String(path).startsWith(${JSON.stringify(join(fixture.path, "run-"))})) {
+    throw new Error("fixture suite cleanup failed");
+  }
+  return rm(path, options);
+};
+syncBuiltinESMExports();`,
+  );
+  for (const status of [0, 7]) {
+    const child = spawn(
+      process.execPath,
+      ["--import", preload, supervisor, "-e", `process.exit(${status})`],
+      {
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+        env: { TMPDIR: fixture.path, COMPAT_REPORT_FILE: join(fixture.path, "outer.json") },
+      },
+    );
+    let stderr = "";
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    await once(child, "close");
+    assert.equal(child.exitCode, status === 0 ? 1 : status, stderr);
+    assert.match(stderr, /fixture suite cleanup failed/);
+  }
+});
+
 nodeTest(
   "suite cancellation retires the runner group and its home",
   { concurrency: 2 },
@@ -180,6 +234,14 @@ nodeTest(
       ["unit", "integration"].map((mode) => t.test(mode, () => checkStop(mode, "SIGKILL"))),
     );
   },
+);
+
+nodeTest(
+  "runner retires a suite abandoned by a killed supervisor",
+  {
+    skip: process.platform === "win32",
+  },
+  () => checkStop("integration", "supervisor-SIGKILL"),
 );
 
 nodeTest(

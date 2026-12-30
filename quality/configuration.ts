@@ -103,8 +103,9 @@ export function checkConfiguration(root: string, files: readonly string[]): void
   );
   const compositions = files.filter(
     (file) =>
-      /(?:^|\/)(?:\.oxlint|\.oxfmt|oxlint\.config|tsconfig).*\.(?:jsonc?|[cm]?[jt]s)$/.test(file) ||
-      /(?:^|\/)\.(?:eslint|oxfmt|prettier)ignore$/.test(file),
+      /(?:^|\/)(?:\.oxlint|\.oxfmt|ox(?:lint|fmt)\.config|tsconfig).*\.(?:jsonc?|[cm]?[jt]s)$/.test(
+        file,
+      ) || /(?:^|\/)\.(?:eslint|oxfmt|prettier)ignore$/.test(file),
   );
   assert.ok(
     isDeepStrictEqual(compositions, [
@@ -116,6 +117,18 @@ export function checkConfiguration(root: string, files: readonly string[]): void
     ]),
     `Review nested configuration and compiler coverage explicitly: ${compositions.join(", ")}`,
   );
+  if (files.includes(".oxlintrc.json")) {
+    const { options } = readJson(root, ".oxlintrc.json");
+    assert.ok(isRecord(options), ".oxlintrc.json must contain options");
+    for (const [flag, value] of Object.entries({
+      typeAware: true,
+      denyWarnings: true,
+      reportUnusedDisableDirectives: "error",
+      respectEslintDisableDirectives: false,
+    })) {
+      assert.equal(options[flag], value, `.oxlintrc.json requires options.${flag} = ${value}`);
+    }
+  }
   const fileSet = new Set(files);
   const shadowedClaude = files.filter((file) => {
     if (!(file === "CLAUDE.md" || file.endsWith("/CLAUDE.md"))) {

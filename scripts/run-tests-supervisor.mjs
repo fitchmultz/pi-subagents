@@ -21,6 +21,12 @@ if (!isConnected()) {
 const args = process.argv.slice(2);
 const env = { ...process.env };
 delete env.PI_CODING_AGENT_DIR;
+delete env.CODEX_HOME;
+for (const key of Object.keys(env)) {
+  if (key.startsWith("XDG_")) {
+    delete env[key];
+  }
+}
 const tempRoot = mkdtempSync(join(tempRootParent(), "run-"));
 env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
 env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
@@ -43,7 +49,39 @@ const onOwnerLoss = () => {
   owner.lost = true;
   killTree();
 };
+/** @type {NodeJS.Signals | undefined} */
+let received;
+const onSignal = (/** @type {NodeJS.Signals} */ signal) => {
+  if (received === undefined) {
+    received = signal;
+    lifecycle.terminate();
+  } else {
+    killTree();
+  }
+};
+const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
+for (const signal of signals) {
+  process.on(signal, onSignal);
+}
+
+/** @param {{ action: "started", childPid: number | undefined, tempRoot: string } | { action: "exited", stopped: boolean }} message */
+function send(message) {
+  if (!isConnected()) {
+    onOwnerLoss();
+    return;
+  }
+  try {
+    process.send?.(message, (error) => {
+      if (error !== null) {
+        onOwnerLoss();
+      }
+    });
+  } catch {
+    onOwnerLoss();
+  }
+}
 process.once("disconnect", onOwnerLoss);
+send({ action: "started", childPid: child.pid, tempRoot });
 process.on("message", (message) => {
   if (
     typeof message === "object" &&
@@ -62,17 +100,7 @@ if (!isConnected()) {
 let closeError;
 try {
   await once(child, "close");
-  if (isConnected()) {
-    try {
-      process.send?.({ action: "exited" }, (error) => {
-        if (error !== null) {
-          onOwnerLoss();
-        }
-      });
-    } catch {
-      onOwnerLoss();
-    }
-  }
+  send({ action: "exited", stopped: lifecycle.stopping });
 } catch (error) {
   closeError = error;
 }
@@ -96,9 +124,11 @@ const settleStoppedGroup = async () => {
 };
 killStoppedTree();
 await settleStoppedGroup();
+let cleanupFailed = false;
 try {
   rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 } catch (error) {
+  cleanupFailed = true;
   console.error(
     `Could not remove ${tempRoot}: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
   );
@@ -108,14 +138,19 @@ await new Promise((resolve) => {
   setImmediate(resolve);
 });
 killStoppedTree();
+for (const signal of signals) {
+  process.off(signal, onSignal);
+}
 if (closeError !== undefined) {
   console.error(closeError instanceof Error ? closeError.message : JSON.stringify(closeError));
   process.exit(1);
 }
 if (!ownerLost()) {
-  if (child.signalCode !== null) {
-    process.kill(process.pid, child.signalCode);
+  const signal = received ?? child.signalCode;
+  if (signal !== null) {
+    process.kill(process.pid, signal);
   }
-  process.exit(child.exitCode ?? 1);
+  const code = child.exitCode ?? 1;
+  process.exit(code === 0 && cleanupFailed ? 1 : code);
 }
 process.exit(0);

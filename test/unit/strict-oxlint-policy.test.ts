@@ -25,13 +25,32 @@ nodeTest("source configuration requires reviewed compiler projects and formatter
     join(directory, ".oxfmtrc.json"),
     `// Local formatting settings\n${JSON.stringify({ ...formatter, printWidth: 90 })}`,
   );
+  const lint = readJson(root, ".oxlintrc.json");
+  const { options } = lint;
+  assert.ok(isRecord(options));
+  const lintPath = join(directory, ".oxlintrc.json");
+  writeFileSync(lintPath, JSON.stringify(lint));
   checkConfiguration(directory, files);
+  for (const [flag, value] of Object.entries({
+    typeAware: false,
+    denyWarnings: false,
+    reportUnusedDisableDirectives: "warn",
+    respectEslintDisableDirectives: true,
+  })) {
+    writeFileSync(lintPath, JSON.stringify({ ...lint, options: { ...options, [flag]: value } }));
+    assert.throws(() => checkConfiguration(directory, files), new RegExp(`options\\.${flag}`));
+  }
+  writeFileSync(lintPath, JSON.stringify(lint));
   assert.throws(
     () => checkConfiguration(directory, [...files, "oxlint-suppressions.json"]),
     /Bulk lint suppressions/,
   );
   assert.throws(
     () => checkConfiguration(directory, [...files, "tools/oxlint.config.ts"]),
+    /nested configuration/,
+  );
+  assert.throws(
+    () => checkConfiguration(directory, [...files, "tools/oxfmt.config.ts"]),
     /nested configuration/,
   );
   assert.throws(
@@ -93,6 +112,10 @@ nodeTest(
       () => checkDirectives(file, source.replace(directive, `/*\n${directive.trim().slice(3)} */`)),
       /directive must fit on one line/,
     );
+    assert.throws(
+      () => checkDirectives(file, source.replace(directive, `/* ${directive.trim().slice(3)} */`)),
+      /directive must use a line comment/,
+    );
     const unrelated = `\n${directive}\nexport const unrelated: HostSDK = await import("unrelated:" + process.pid);\n`;
     assert.throws(
       () => checkDirectives(file, source.replace(directive, "") + unrelated),
@@ -106,6 +129,14 @@ nodeTest(
       "const sdk: SDKByMode[Mode] = await import(specifier), extra: HostSDK = await import(root);",
     );
     assert.throws(() => checkDirectives(file, multiple), /exactly one operation/);
+    assert.throws(
+      () =>
+        checkDirectives(
+          file,
+          source.replace(operation, `${operation} extra = await import(root);`),
+        ),
+      /exactly one operation/,
+    );
     const duplicate = source.replace(
       directive,
       `  {\n${directive}\n    ${operation}\n    console.log(sdk);\n  }\n${directive}`,

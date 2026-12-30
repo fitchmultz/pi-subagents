@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
+import { addAbortListener, once } from "node:events";
 import {
   cpSync,
   existsSync,
@@ -345,13 +345,15 @@ export async function pollUntil(
   description: string,
   timeoutMs = 30_000,
   intervalMs = 25,
+  signal?: AbortSignal,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     if (await check()) {
       return;
     }
-    await delay(intervalMs);
+    await delay(intervalMs, undefined, signal === undefined ? undefined : { signal });
   }
   assert.fail(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
 }
@@ -437,6 +439,8 @@ export async function runNodeChild(
     readonly cwd: string;
     readonly env: NodeJS.ProcessEnv;
     readonly timeoutMs?: number | undefined;
+    readonly killGraceMs?: number | undefined;
+    readonly signal?: AbortSignal | undefined;
     readonly inheritStderr?: boolean | undefined;
   },
 ): Promise<{
@@ -446,6 +450,7 @@ export async function runNodeChild(
   readonly stdout: string;
   readonly stderr: string;
 }> {
+  options.signal?.throwIfAborted();
   const child = spawn(options.command ?? process.execPath, args, {
     cwd: options.cwd,
     env: options.env,
@@ -501,7 +506,7 @@ export async function runNodeChild(
     signalChildTree("SIGTERM");
     killTimer = setTimeout(() => {
       signalChildTree("SIGKILL");
-    }, 3000);
+    }, options.killGraceMs ?? 3000);
   };
   const onExit = (): void => {
     if (state.terminated) {
@@ -514,6 +519,8 @@ export async function runNodeChild(
     state.timedOut = true;
     terminate();
   }, timeoutMs);
+  using _abortListener =
+    options.signal === undefined ? undefined : addAbortListener(options.signal, () => terminate());
   try {
     await once(child, "close");
     if (state.timedOut || state.terminated) {

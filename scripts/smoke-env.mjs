@@ -7,8 +7,17 @@ import { sanitizedEnv } from "./fork-host.mjs";
  * @returns {NodeJS.ProcessEnv & { HOME: string, PI_CODING_AGENT_DIR: string, PI_INTERCOM_RUNTIME_DIR: string }}
  */
 export function isolatedSmokeEnv({ home, agentDir, runtimeDir, path, extra = {} }) {
+  const env = { ...sanitizedEnv() };
+  delete env.CODEX_HOME;
+  delete env.NODE_OPTIONS;
+  delete env.PI_FORK_DIR;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("XDG_") || key.startsWith("PI_HOST_")) {
+      delete env[key];
+    }
+  }
   return {
-    ...sanitizedEnv(),
+    ...env,
     HOME: home,
     USERPROFILE: home,
     XDG_CONFIG_HOME: join(home, ".config"),
