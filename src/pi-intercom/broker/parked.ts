@@ -7,11 +7,14 @@ import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 import type { WakeResult } from "../../shared/parking.ts";
 import {
   frameSizeError,
+  reachable,
   serializeFrame,
   validateIntercomMessageSize,
+  writableSocket,
   writeFrame,
   writeMessage,
 } from "./framing.ts";
+export { reachable, writableSocket };
 
 type Retained = Array<{
   readonly from: SessionInfo;
@@ -65,16 +68,6 @@ export interface ParkablePeer {
   readonly wakeResults: boolean;
   readonly wakeNotices: boolean;
   parked?: Parked | undefined;
-}
-export function writableSocket(socket: net.Socket): boolean {
-  return !socket.destroyed && socket.writable && !socket.writableEnded;
-}
-
-export function reachable<T extends Pick<ParkablePeer, "socket">>(
-  target?: T,
-): target is T & { readonly socket: net.Socket } {
-  const socket = target?.socket;
-  return socket !== undefined && writableSocket(socket);
 }
 type Deliver = (id: string, from: SessionInfo, message: Message) => string | null;
 function requested(id: unknown): string | undefined {

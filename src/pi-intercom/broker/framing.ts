@@ -3,6 +3,17 @@ import type { Writable } from "node:stream";
 import type { SessionInfo } from "../types.ts";
 import { errorMessage } from "../../shared/unknown.ts";
 
+export function writableSocket(socket: Socket): boolean {
+  return !socket.destroyed && socket.writable && !socket.writableEnded;
+}
+
+export function reachable<T extends { readonly socket?: Socket | undefined }>(
+  target?: T,
+): target is T & { readonly socket: Socket } {
+  const socket = target?.socket;
+  return socket !== undefined && writableSocket(socket);
+}
+
 export const MAX_FRAME_SIZE_BYTES = 1024 * 1024;
 
 export function intercomMessageSizeBytes(msg: unknown): number {

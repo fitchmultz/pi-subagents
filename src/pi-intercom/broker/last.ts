@@ -24,8 +24,7 @@ import {
   optionalLabel,
   safeLabel,
 } from "../validation.ts";
-import { frameSizeError, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
-import { reachable } from "./parked.ts";
+import { frameSizeError, reachable, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 import { findSessions } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
