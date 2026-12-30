@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -10,6 +10,7 @@ import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
 import { LastMessageRelay } from "../../src/pi-intercom/broker/last.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
+import { acquireSpawnClaim, isSpawnClaimActive } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { PUBLISH_LIVENESS_STALE_MS } from "../../src/pi-intercom/devices.ts";
 import { json, text } from "../support/assertions.ts";
 
@@ -25,6 +26,17 @@ function transport(t: TestContext) {
   });
   return { socket, frames };
 }
+
+nodeTest("oversized spawn claims stay uncertain even with a dead PID prefix", (t) => {
+  const directory = mkdtempSync(join(text(process.env.HOME), "claims-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "broker.spawn.lock");
+  const oversized = "2147483647\n1\n".padEnd(4097, "x");
+  writeFileSync(file, oversized);
+  assert.equal(isSpawnClaimActive(file), true);
+  assert.equal(acquireSpawnClaim(file), undefined);
+  assert.equal(readFileSync(file, "utf8"), oversized);
+});
 
 nodeTest(
   "last-message relay routes legacy parked children through their main and stops at closed writers",

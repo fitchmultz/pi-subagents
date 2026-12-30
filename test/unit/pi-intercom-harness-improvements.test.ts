@@ -930,6 +930,83 @@ nodeTest(
 );
 
 nodeTest(
+  "macOS hub batches owner sweeps and does not retire a peer whose owner changed",
+  { skip: process.platform !== "darwin", timeout: 12_000 },
+  async (t) => {
+    let sweep: (() => void) | undefined;
+    const interval = globalThis.setInterval;
+    t.mock.method(globalThis, "setInterval", (...args: Parameters<typeof interval>) => {
+      if (args[1] === 5000) {
+        sweep = args[0];
+      }
+      return interval(...args);
+    });
+    const { proc } = child(t, ["--eval", "setInterval(() => {}, 1000)"]);
+    await once(proc, "spawn");
+    const pid = proc.pid;
+    assert.ok(pid !== undefined);
+    const hub = new ExternalHarnessHub();
+    let releaseRoster: (() => void) | undefined;
+    t.after(async () => {
+      releaseRoster?.();
+      await hub.close();
+    });
+    const socket = text(await hub.start());
+    const peers = [
+      ["sweep-reaped", 2_147_483_647],
+      ["sweep-exited", pid],
+      ["sweep-refreshed", pid],
+      ["sweep-live", process.pid],
+    ] as const;
+    for (const [id, ownerPid] of peers) {
+      assert.equal((await claudeHook(socket, id, "SessionStart", ownerPid)).line, "{}");
+    }
+
+    const execFile = childProcess.execFile;
+    const rosters: string[] = [];
+    t.mock.method(childProcess, "execFile", (...args: Parameters<typeof execFile>) => {
+      const [command, flags, , reply] = args;
+      if (
+        command === "/bin/ps" &&
+        flags?.includes("pid=") === true &&
+        typeof reply === "function"
+      ) {
+        rosters.push(text(flags[1]));
+        releaseRoster = () => reply(null, `${pid} Z\n${process.pid} S\n`, "");
+        return;
+      }
+      return execFile(...args);
+    });
+    const syncPs = t.mock.method(childProcess, "execFileSync");
+    const closePeer = t.mock.method(ExternalPeer.prototype, "close");
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    assert.ok(sweep);
+    sweep();
+    sweep();
+    assert.equal(syncPs.mock.callCount(), 0);
+    assert.deepEqual(rosters, [`${pid},${process.pid}`]);
+    assert.equal(
+      (await claudeHook(socket, "sweep-refreshed", "CwdChanged", process.pid)).line,
+      "{}",
+    );
+    assert.ok(releaseRoster);
+    releaseRoster();
+    releaseRoster = undefined;
+    await waitForValue(() => (closePeer.mock.callCount() >= 2 ? true : undefined));
+    const closed = closePeer.mock.calls.map((call) => {
+      assert.ok(call.this instanceof ExternalPeer);
+      return call.this.peerId;
+    });
+    assert.deepEqual(closed.toSorted(), ["claude-sweep-exited", "claude-sweep-reaped"]);
+  },
+);
+
+nodeTest(
   "agy Stop rollback preserves partial-idle intent and a newer hook's status",
   { timeout: 7000 },
   async (t) => {
@@ -1342,6 +1419,38 @@ nodeTest("Codex install times out on an empty lock without removing it", async (
     });
   }
 });
+
+nodeTest(
+  "Codex install times out on a FIFO lock with no writer",
+  { skip: process.platform === "win32", timeout: 8000 },
+  async (t) => {
+    const home = fixture(t);
+    const lock = path.join(home, ".pi-intercom-hooks.lock");
+    execFileSync("mkfifo", [lock]);
+    const installer = new URL("../../src/pi-intercom/codex/install-hooks.ts", import.meta.url);
+    const { closed } = child(t, [
+      "--input-type=module",
+      "--eval",
+      `
+import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { installCodexHooks } from ${JSON.stringify(installer.href)};
+let now = 0;
+mock.method(performance, "now", () => now);
+const attempt = installCodexHooks({ codexHome: ${JSON.stringify(home)} });
+now = 20_000;
+await assert.rejects(attempt, (error) =>
+  error.message.includes("Timed out") && error.message.includes(${JSON.stringify(lock)})
+);
+`,
+    ]);
+    assert.deepEqual(await Promise.race([closed, delay(5000, "blocked on FIFO", { ref: false })]), [
+      0,
+      null,
+    ]);
+    assert.ok(fs.lstatSync(lock).isFIFO());
+  },
+);
 
 for (const failure of ["rename", "directory fsync"] as const) {
   nodeTest(

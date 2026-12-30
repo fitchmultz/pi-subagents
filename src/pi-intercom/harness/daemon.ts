@@ -2,6 +2,7 @@ import net from "node:net";
 import { join } from "node:path";
 import {
   isChildProcessReplaced,
+  observeProcessExits,
   readChildProcessIdentity,
   readProcessClock,
 } from "../../shared/post-exit-stdio-guard.ts";
@@ -47,6 +48,7 @@ import {
   closeControlServer,
   listenControlServer,
   isPidDead,
+  isPidMissing,
   removeOwnedEndpoint,
 } from "./paths.ts";
 import type { ExternalPeer } from "./peer.ts";
@@ -86,6 +88,7 @@ function isOwnerDead(entry: ManagedPeer): boolean {
     ownerPid !== undefined &&
     (isPidDead(ownerPid) ||
       (ownerIdentity !== undefined &&
+        ownerIdentity.birth !== "unverified" &&
         isChildProcessReplaced(
           ownerPid,
           ownerIdentity.birth,
@@ -100,10 +103,14 @@ function updateOwner(entry: ManagedPeer, pid: number | undefined): void {
     return;
   }
   entry.ownerPid = pid;
-  const observedAt = Date.now();
-  const clock = pid === undefined ? undefined : readProcessClock();
-  const birth = pid === undefined ? undefined : readChildProcessIdentity(pid);
-  entry.ownerIdentity = birth === undefined ? undefined : { birth, observedAt, clock };
+  entry.ownerIdentity =
+    pid === undefined
+      ? undefined
+      : {
+          observedAt: Date.now(),
+          clock: readProcessClock(),
+          birth: readChildProcessIdentity(pid) ?? "unverified",
+        };
 }
 
 export class ExternalHarnessHub {
@@ -121,6 +128,7 @@ export class ExternalHarnessHub {
   private socketPath: string | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
+  private ownerSweep: Promise<void> | undefined;
   private closed = false;
 
   constructor(
@@ -221,14 +229,48 @@ export class ExternalHarnessHub {
   }
 
   private sweepDeadOwners(): void {
-    const deadKeys: string[] = [];
-    for (const entry of this.peers.values()) {
-      if (isOwnerDead(entry)) {
-        deadKeys.push(entry.key);
-      }
+    if (this.closed || this.ownerSweep !== undefined) {
+      return;
     }
-    for (const key of deadKeys) {
-      this.retirePeerByKey(key);
+    this.ownerSweep = this.retireExitedOwners()
+      .catch((error: unknown) => {
+        process.stderr.write(`pi-intercom harness owner sweep error: ${errorMessage(error)}\n`);
+      })
+      .finally(() => {
+        this.ownerSweep = undefined;
+      });
+  }
+
+  private async retireExitedOwners(): Promise<void> {
+    const owners = [...this.peers.values()].flatMap((entry) => {
+      const { ownerPid: pid, ownerIdentity: claim } = entry;
+      return pid === undefined ? [] : [{ entry, pid, claim }];
+    });
+    const missing = new Set([...new Set(owners.map(({ pid }) => pid))].filter(isPidMissing));
+    const live = owners.filter(({ pid }) => !missing.has(pid));
+    const exits = await observeProcessExits(
+      live.map(({ pid, claim }) => ({
+        pid,
+        identity: claim?.birth ?? "unverified",
+        published: claim?.observedAt,
+        clock: claim?.clock,
+      })),
+    );
+    if (this.closed) {
+      return;
+    }
+    const exited = [
+      ...owners.filter(({ pid }) => missing.has(pid)),
+      ...live.filter((_, index) => exits[index] === true),
+    ];
+    for (const { entry, pid, claim } of exited) {
+      if (
+        this.peers.get(entry.key) === entry &&
+        entry.ownerPid === pid &&
+        entry.ownerIdentity === claim
+      ) {
+        this.retirePeerByKey(entry.key);
+      }
     }
   }
 
@@ -835,7 +877,7 @@ export class ExternalHarnessHub {
     for (const key of this.peers.keys()) {
       this.cancelWaiterByKey(key);
     }
-    await Promise.allSettled([stopped, this.binding]);
+    await Promise.allSettled([stopped, this.binding, this.ownerSweep]);
     for (const key of this.peers.keys()) {
       this.retirePeerByKey(key);
     }

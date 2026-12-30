@@ -241,18 +241,20 @@ export async function closeControlServer(
   }
 }
 
-export function isPidDead(pid: number): boolean {
+export function isPidMissing(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return false;
   }
   try {
     process.kill(pid, 0);
+    return false;
   } catch (error) {
-    if (hasErrorCode(error, "ESRCH")) {
-      return true;
-    }
+    return hasErrorCode(error, "ESRCH");
   }
-  return isChildProcessZombie(pid);
+}
+
+export function isPidDead(pid: number): boolean {
+  return isPidMissing(pid) || isChildProcessZombie(pid);
 }
 
 export function harnessStateDir(harness: HarnessKind): string {
