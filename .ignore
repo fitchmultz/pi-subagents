@@ -3,4 +3,5 @@
 dist/
 dist.staging*/
 node_modules/
+package-lock.json
 .npm-cache/
