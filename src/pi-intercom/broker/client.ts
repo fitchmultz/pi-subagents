@@ -2,6 +2,7 @@ import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
+import { nonNegativeInteger } from "../validation.ts";
 import { MAX_FRAME_SIZE_BYTES, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 import { SendError, prepareSend } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
@@ -231,8 +232,8 @@ export class IntercomClient extends EventEmitter {
     requestedId?: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    assertValidSessionCount("activeSubagents", session.activeSubagents);
-    assertValidSessionCount("activeBackgroundJobs", session.activeBackgroundJobs);
+    assertValidCount("activeSubagents", session.activeSubagents);
+    assertValidCount("activeBackgroundJobs", session.activeBackgroundJobs);
     if (this.connection || this.phase.kind !== "idle") {
       throw new Error("Already connected");
     }
@@ -735,8 +736,12 @@ export class IntercomClient extends EventEmitter {
     readonly activeSubagents?: number | null | undefined;
     readonly activeBackgroundJobs?: number | null | undefined;
   }): void {
-    assertValidPresenceCount("activeSubagents", updates.activeSubagents);
-    assertValidPresenceCount("activeBackgroundJobs", updates.activeBackgroundJobs);
+    if (updates.activeSubagents !== null) {
+      assertValidCount("activeSubagents", updates.activeSubagents);
+    }
+    if (updates.activeBackgroundJobs !== null) {
+      assertValidCount("activeBackgroundJobs", updates.activeBackgroundJobs);
+    }
     if (this.phase.kind === "closing" || this.reconnectRequested) {
       return;
     }
@@ -756,15 +761,9 @@ export class IntercomClient extends EventEmitter {
   }
 }
 
-function assertValidSessionCount(field: string, value: number | undefined): void {
-  if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) {
+function assertValidCount(field: string, value: unknown): void {
+  if (value !== undefined && !nonNegativeInteger(value)) {
     throw new Error(`Invalid ${field}: expected a non-negative safe integer`);
-  }
-}
-
-function assertValidPresenceCount(field: string, value: number | null | undefined): void {
-  if (value !== undefined && value !== null && !(Number.isSafeInteger(value) && value >= 0)) {
-    throw new Error(`Invalid ${field}: expected a non-negative safe integer or null`);
   }
 }
 
