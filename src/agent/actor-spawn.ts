@@ -315,6 +315,11 @@ export class RunnerStandby {
     }
   }
 
+  has(id: string): boolean {
+    const slot = this.find(id);
+    return slot !== undefined && (slot.state === "warming" || slot.state === "ready");
+  }
+
   private find(id: string): Standby | undefined {
     return this.slot?.id === id ? this.slot : undefined;
   }
@@ -448,16 +453,27 @@ export class RunnerPreparation {
     }
   }
 
+  #hasStandby(): boolean {
+    return this.standby?.runners.has(this.standby.id) === true;
+  }
+
   static async validate(
     signal: AbortSignal | undefined,
     cwd: string,
     env: NodeJS.ProcessEnv,
+    options: { readonly deferStandby?: boolean } = {},
   ): Promise<ChildProcess | undefined> {
     const preparation = signal && preparations.get(signal);
     if (!preparation) {
       return undefined;
     }
-    preparation.worker ??= await preparation.#take(cwd, env);
+    if (options.deferStandby === true) {
+      if (preparation.#hasStandby() && !preparation.worker) {
+        return undefined;
+      }
+    } else {
+      preparation.worker ??= await preparation.#take(cwd, env);
+    }
     preparation.signal.throwIfAborted();
     preparation.worker ??= forkRunner(cwd, env);
     return preparation.worker;

@@ -42,7 +42,7 @@ import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure, workingPath } from "./generation.ts";
-import { matchesActorLaunch, runCommandFenced } from "./run-state.ts";
+import { AdmissionRetries, matchesActorLaunch, runCommandFenced } from "./run-state.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
 type PromptDisposition = "started" | "handled";
@@ -209,6 +209,7 @@ class Actor {
   private deferredRun = false;
   private readonly errors: string[] = [];
   private readonly started = new Set<string>();
+  private readonly admissionRetries = new AdmissionRetries();
   // Actor-local validation metadata only; never retain command prompts or receipt authority.
   private readonly validated = new Map<string, { identity: string; id: string }>();
   private readonly accounting = new UsageIndex();
@@ -579,24 +580,24 @@ class Actor {
       return;
     }
     // This is queue admission, never a claim of native journal publication.
-    try {
-      write(
-        receipt,
-        {
-          id: command.id,
-          runId: launch.id,
-          action: command.action,
-          state: disposition,
-          at: Date.now(),
-        },
-        true,
-      );
-    } catch (error) {
-      if (hasErrorCode(error, "EEXIST")) {
-        return;
-      }
-      this.errors.push(errorText(error));
-      this.deferredRun = true;
+    const admitted = this.admissionRetries.tryPublish(
+      command.id,
+      () =>
+        write(
+          receipt,
+          {
+            id: command.id,
+            runId: launch.id,
+            action: command.action,
+            state: disposition,
+            at: Date.now(),
+          },
+          true,
+        ),
+      this.errors,
+    );
+    if (admitted !== "admitted") {
+      this.deferredRun ||= admitted === "deferred";
       return;
     }
     this.started.add(command.id);

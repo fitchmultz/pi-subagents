@@ -428,11 +428,13 @@ interface PartialScan {
   readonly unfinished: readonly Launch[];
   readonly error: Error;
   readonly retryRunIds: ReadonlySet<string>;
+  readonly failedRunIds: ReadonlySet<string>;
 }
 
 interface FailureTracker {
   failure: PartialScan | undefined;
   readonly retryRunIds: Set<string>;
+  readonly failedRunIds: Set<string>;
   readonly unfinished: Launch[];
 }
 
@@ -450,6 +452,7 @@ function recordPartialFailure(
   if (options.includeOutput === true) {
     watchPaths.add(path.join(directory, "output.txt"));
   }
+  tracker.failedRunIds.add(id);
   const retry = options.forceRetry === true || retryableIO(error);
   if (retry) {
     tracker.retryRunIds.add(id);
@@ -460,6 +463,7 @@ function recordPartialFailure(
       unfinished: tracker.unfinished,
       error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
       retryRunIds: tracker.retryRunIds,
+      failedRunIds: tracker.failedRunIds,
     };
   }
 }
@@ -694,7 +698,12 @@ export function notifications(
   const active: Launch[] = [];
   const retainedActors = new Map<string, ActorObservation>();
   const cacheKey = JSON.stringify([base, owner]);
-  const tracker: FailureTracker = { failure: undefined, retryRunIds: new Set(), unfinished };
+  const tracker: FailureTracker = {
+    failure: undefined,
+    retryRunIds: new Set(),
+    failedRunIds: new Set(),
+    unfinished,
+  };
   const { runs, awaitedRunIds, remoteActors } = completed(
     { base, owner, watchPaths, observedActors, retainedActors, active, dirtyRunIds },
     tracker,

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 import {
   commandSchema,
   resultSchema,
@@ -12,6 +13,7 @@ import {
 } from "./contracts.ts";
 import { sameDirectory } from "./cwd.ts";
 import { parkedAuthority } from "./generation.ts";
+import { retryableIO } from "./notification-scan-cache.ts";
 import { deadlineExceeded } from "./persistent.ts";
 import {
   conversation,
@@ -234,4 +236,62 @@ export function runWaiting(
 export function waitingLabel({ work }: Waiting): string {
   const more = work.length > 1 ? ` +${work.length - 1} more` : "";
   return `waiting on ${JSON.stringify(work[0]?.description ?? "")}${more}`;
+}
+
+const MAX_ADMISSION_RETRIES = 5;
+const ADMISSION_RETRY_BASE_MS = 100;
+const ADMISSION_RETRY_MAX_MS = 1_600;
+
+export type AdmissionWriteOutcome = "admitted" | "exists" | "deferred";
+
+/** Bounds transient command-admission retries and deduplicates diagnostics per command ID. */
+export class AdmissionRetries {
+  private readonly pending = new Map<
+    string,
+    { attempts: number; nextAt: number; reported: boolean }
+  >();
+
+  tryPublish(
+    commandId: string,
+    publish: () => void,
+    errors: string[],
+    now: number = performance.now(),
+  ): AdmissionWriteOutcome {
+    const state = this.pending.get(commandId);
+    if (state !== undefined && now < state.nextAt) {
+      return "deferred";
+    }
+    try {
+      publish();
+      this.pending.delete(commandId);
+      return "admitted";
+    } catch (error) {
+      if (hasErrorCode(error, "EEXIST")) {
+        this.pending.delete(commandId);
+        return "exists";
+      }
+      if (!retryableIO(error)) {
+        this.pending.delete(commandId);
+        throw error;
+      }
+      const attempts = (state?.attempts ?? 0) + 1;
+      if (attempts > MAX_ADMISSION_RETRIES) {
+        this.pending.delete(commandId);
+        throw error;
+      }
+      if (state?.reported !== true) {
+        errors.push(errorMessage(error));
+      }
+      const delayMs = Math.min(
+        ADMISSION_RETRY_BASE_MS * 2 ** (attempts - 1),
+        ADMISSION_RETRY_MAX_MS,
+      );
+      this.pending.set(commandId, {
+        attempts,
+        nextAt: now + delayMs,
+        reported: true,
+      });
+      return "deferred";
+    }
+  }
 }

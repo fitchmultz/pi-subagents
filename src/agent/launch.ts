@@ -196,6 +196,7 @@ async function selectLaunchModel(
   options: PrepareLaunchOptions,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   target: Pick<Launch, "sdk" | "cwd" | "entry" | "trusted" | "agentDir" | "owner">,
+  deferStandby: boolean,
 ) {
   const { input, context, thinking, modelThinkingLevel } = options;
   if (sameDirectory(target.cwd, context.cwd) && target.trusted === context.isProjectTrusted()) {
@@ -228,6 +229,7 @@ async function selectLaunchModel(
         : {}),
     },
     options.signal,
+    deferStandby ? { deferStandby: true } : undefined,
   );
 }
 
@@ -315,15 +317,6 @@ function cleanupFailedRunDirectory(directory: string): void {
   }
 }
 
-function launchSelectionOptions(
-  options: PrepareLaunchOptions,
-  deferStandby: boolean,
-): PrepareLaunchOptions {
-  return deferStandby && options.signal !== undefined
-    ? { ...options, signal: AbortSignal.any([options.signal]) }
-    : options;
-}
-
 export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
   options.signal?.throwIfAborted();
@@ -338,9 +331,10 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
   // Keep any warm standby unclaimed while branch or persistent validation can still reject.
   const selection = await selectLaunchModel(
-    launchSelectionOptions(options, input.persistent === true || inherited.length > 0),
+    options,
     sdk,
     target,
+    input.persistent === true || inherited.length > 0,
   );
   await validateLaunchBranch(input, sdkRoot, sdk, selection.model, inherited);
   reportForkCacheDiagnostics({

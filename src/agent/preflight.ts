@@ -85,6 +85,7 @@ export async function preflight(
   target: Pick<Launch, "cwd" | "agentDir" | "sdk" | "entry" | "owner" | "trusted">,
   choice: Request["choice"],
   signal: AbortSignal | undefined,
+  options: { readonly deferStandby?: boolean } = {},
 ): Promise<Selection> {
   signal?.throwIfAborted();
   const { cwd, agentDir, sdk, entry, trusted } = target;
@@ -95,7 +96,9 @@ export async function preflight(
     env.PI_OFFLINE = "1";
   }
   const candidate =
-    choice.kind === "headless" ? undefined : await RunnerPreparation.validate(signal, cwd, env);
+    choice.kind === "headless"
+      ? undefined
+      : await RunnerPreparation.validate(signal, cwd, env, options);
   const worker =
     candidate ??
     fork(resolveRuntimeModulePath(import.meta.url, "./preflight"), {

@@ -11,6 +11,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { PARK, isParkRequest } from "../../src/shared/parking.ts";
+import { trySignalChildTree } from "../../src/shared/post-exit-stdio-guard.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 import { ignoreChildError, RunnerPreparation, RunnerStandby } from "../../src/agent/actor-spawn.ts";
 import agents from "../../src/agent/index.ts";
@@ -37,7 +38,7 @@ import {
   verifyProcess,
 } from "../../src/agent/process.ts";
 import { executeOwnerRuns, type OwnerRunContext } from "../../src/agent/run-controls.ts";
-import { runCommandFenced } from "../../src/agent/run-state.ts";
+import { AdmissionRetries, runCommandFenced } from "../../src/agent/run-state.ts";
 import { shellCommand } from "../../src/agent/shell-command.ts";
 import {
   inventoryLaunch,
@@ -1076,6 +1077,173 @@ nodeIt(
       true,
       "rejected cross-directory fork must not consume the warm standby",
     );
+  },
+);
+
+nodeIt(
+  "B1-14: cold cross-directory fork launch without a standby reuses its validated preflight worker",
+  async (t) => {
+    const root = makeTempDir(t, "b1-cold-reuse-fork-");
+    const otherDir = path.join(root, "other");
+    fs.mkdirSync(otherDir, { recursive: true, mode: 0o700 });
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+    const manager = SessionManager.create(root, path.join(root, "parent"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const builtin = native.context.modelRegistry.getAll().find((m) => m.provider === "openai");
+    assert.ok(builtin !== undefined);
+    manager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "prior" }],
+      api: String(builtin.api),
+      provider: builtin.provider,
+      model: builtin.id,
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: Date.now(),
+    });
+
+    const validateSpy = t.mock.method(RunnerPreparation, "validate");
+    const abort = new AbortController();
+    const preparation = new RunnerPreparation(abort.signal);
+    t.after(() => preparation[Symbol.dispose]());
+
+    const launch = await prepareLaunch({
+      signal: preparation.signal,
+      input: {
+        prompt: "work",
+        context: "fork",
+        cwd: otherDir,
+        model: `${builtin.provider}/${builtin.id}`,
+      },
+      context: native.context,
+      base,
+      owner: "owner-1",
+      agentDir: root,
+      thinking: "medium",
+      executionCwd: root,
+    });
+    assert.equal(validateSpy.mock.callCount(), 1);
+    const validatedWorker = await validateSpy.mock.calls[0]?.result;
+    assert.ok(validatedWorker !== undefined, "cold fork must keep a reusable preflight worker");
+    t.after(() => {
+      trySignalChildTree(validatedWorker, "SIGKILL");
+    });
+
+    preparation.bind(launch);
+    let spawnedNotified = false;
+    const claimed = preparation.claim(
+      {
+        base,
+        rootId: launch.rootId,
+        token: randomUUID(),
+        firstId: launch.id,
+        control: undefined,
+      },
+      runDirectory(base, launch.id),
+      {
+        spawned: () => {
+          spawnedNotified = true;
+        },
+        release: () => undefined,
+        reaped: () => undefined,
+      },
+    );
+    assert.equal(claimed.kind, "spawned");
+    assert.equal(spawnedNotified, true);
+    assert.equal(claimed.child, validatedWorker, "claim must reuse the exact validated worker");
+  },
+);
+
+nodeIt(
+  "B1-05: AdmissionRetries recovers from transient I/O with deduped diagnostics and propagates permanent or exhausted errors",
+  () => {
+    const retries = new AdmissionRetries();
+    const errors: string[] = [];
+    const transient = (code: string) => Object.assign(new Error(`transient ${code}`), { code });
+    const permanent = (code: string) => Object.assign(new Error(`permanent ${code}`), { code });
+
+    // Transient failure defers with backoff, deduplicates diagnostics, and recovers cleanly.
+    let calls = 0;
+    const failTwiceThenSucceed = () => {
+      calls++;
+      if (calls <= 2) {
+        throw transient("EBUSY");
+      }
+    };
+    assert.equal(retries.tryPublish("cmd-1", failTwiceThenSucceed, errors, 1_000), "deferred");
+    assert.equal(calls, 1);
+    assert.equal(errors.length, 1);
+    // Before the 100ms backoff expires, publish is not called again.
+    assert.equal(retries.tryPublish("cmd-1", failTwiceThenSucceed, errors, 1_050), "deferred");
+    assert.equal(calls, 1);
+    assert.equal(retries.tryPublish("cmd-1", failTwiceThenSucceed, errors, 1_100), "deferred");
+    assert.equal(calls, 2);
+    assert.equal(errors.length, 1, "repeated transient errors must not grow diagnostics");
+    // Second backoff is 200ms (nextAt = 1300).
+    assert.equal(retries.tryPublish("cmd-1", failTwiceThenSucceed, errors, 1_250), "deferred");
+    assert.equal(calls, 2);
+    assert.equal(retries.tryPublish("cmd-1", failTwiceThenSucceed, errors, 1_300), "admitted");
+    assert.equal(calls, 3);
+    assert.equal(errors.length, 1);
+
+    // Exhausting transient retries propagates the error with at most one recorded diagnostic.
+    const exhaustErrors: string[] = [];
+    const alwaysEnospc = () => {
+      throw transient("ENOSPC");
+    };
+    const schedule = [0, 100, 300, 700, 1_500];
+    for (const now of schedule) {
+      assert.equal(retries.tryPublish("cmd-exhaust", alwaysEnospc, exhaustErrors, now), "deferred");
+    }
+    assert.equal(exhaustErrors.length, 1);
+    assert.throws(
+      () => retries.tryPublish("cmd-exhaust", alwaysEnospc, exhaustErrors, 3_100),
+      /transient ENOSPC/,
+    );
+    assert.equal(exhaustErrors.length, 1);
+
+    // Permanent errors propagate immediately on the first attempt without deferring.
+    const permErrors: string[] = [];
+    assert.throws(
+      () =>
+        retries.tryPublish(
+          "cmd-perm",
+          () => {
+            throw permanent("EACCES");
+          },
+          permErrors,
+          0,
+        ),
+      /permanent EACCES/,
+    );
+    assert.equal(permErrors.length, 0);
+
+    // EEXIST resolves as "exists" without throwing or recording diagnostics.
+    assert.equal(
+      retries.tryPublish(
+        "cmd-exists",
+        () => {
+          throw permanent("EEXIST");
+        },
+        permErrors,
+        0,
+      ),
+      "exists",
+    );
+    assert.equal(permErrors.length, 0);
   },
 );
 

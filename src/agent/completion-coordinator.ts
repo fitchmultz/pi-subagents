@@ -226,7 +226,12 @@ export class CompletionCoordinator {
   ): void {
     const { base, context } = binding;
     const now = Date.now();
-    this.watchdog.sync(active, now, outcome.kind === "partial");
+    this.watchdog.sync(
+      active,
+      now,
+      outcome.kind === "partial",
+      outcome.kind === "partial" ? outcome.failedRunIds : undefined,
+    );
     if (this.deliveryDeferred(context)) {
       if (notices.length > 0 || this.watchdog.pending) {
         this.deferred = true;
