@@ -139,7 +139,7 @@ try {
     fs.readFileSync(path.join(artifactRoot, "attachment.json"), "utf8"),
   );
   assert.equal(
-    record(attachment).attached,
+    record(attachment)["attached"],
     false,
     "the actual resumed filesystem operation is joined and its owner attachment is retired",
   );

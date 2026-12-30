@@ -421,20 +421,20 @@ function readToolExposureSetting(settingsManager: object, name: string): unknown
 }
 
 function withChildEnv(t: TestContext, owner: string): void {
-  const prevRoot = process.env.PI_INTERCOM_ROOT_SESSION_ID;
-  const prevParent = process.env.PI_INTERCOM_PARENT_SESSION_ID;
-  process.env.PI_INTERCOM_ROOT_SESSION_ID = owner;
-  process.env.PI_INTERCOM_PARENT_SESSION_ID = owner;
+  const prevRoot = process.env["PI_INTERCOM_ROOT_SESSION_ID"];
+  const prevParent = process.env["PI_INTERCOM_PARENT_SESSION_ID"];
+  process.env["PI_INTERCOM_ROOT_SESSION_ID"] = owner;
+  process.env["PI_INTERCOM_PARENT_SESSION_ID"] = owner;
   t.after(() => {
     if (prevRoot === undefined) {
-      delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
+      delete process.env["PI_INTERCOM_ROOT_SESSION_ID"];
     } else {
-      process.env.PI_INTERCOM_ROOT_SESSION_ID = prevRoot;
+      process.env["PI_INTERCOM_ROOT_SESSION_ID"] = prevRoot;
     }
     if (prevParent === undefined) {
-      delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+      delete process.env["PI_INTERCOM_PARENT_SESSION_ID"];
     } else {
-      process.env.PI_INTERCOM_PARENT_SESSION_ID = prevParent;
+      process.env["PI_INTERCOM_PARENT_SESSION_ID"] = prevParent;
     }
   });
 }
@@ -452,10 +452,10 @@ async function runParentTurn(
     readonly truncateBeforeFork?: boolean | undefined;
   },
 ) {
-  const prevRoot = process.env.PI_INTERCOM_ROOT_SESSION_ID;
-  const prevParent = process.env.PI_INTERCOM_PARENT_SESSION_ID;
-  delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
-  delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+  const prevRoot = process.env["PI_INTERCOM_ROOT_SESSION_ID"];
+  const prevParent = process.env["PI_INTERCOM_PARENT_SESSION_ID"];
+  delete process.env["PI_INTERCOM_ROOT_SESSION_ID"];
+  delete process.env["PI_INTERCOM_PARENT_SESSION_ID"];
   try {
     const settingsManager = sdk.SettingsManager.create(options.cwd, options.agentDir, {
       projectTrusted: true,
@@ -543,10 +543,10 @@ async function runParentTurn(
     }
   } finally {
     if (prevRoot !== undefined) {
-      process.env.PI_INTERCOM_ROOT_SESSION_ID = prevRoot;
+      process.env["PI_INTERCOM_ROOT_SESSION_ID"] = prevRoot;
     }
     if (prevParent !== undefined) {
-      process.env.PI_INTERCOM_PARENT_SESSION_ID = prevParent;
+      process.env["PI_INTERCOM_PARENT_SESSION_ID"] = prevParent;
     }
   }
 }
@@ -663,28 +663,28 @@ interface ScenarioOptions {
 }
 
 function fixtureEnvironment(t: TestContext, options: ScenarioOptions): void {
-  const prevAskMode = process.env.PI_TEST_ASK_EXPOSURE_MODE;
-  const prevAskStructured = process.env.PI_TEST_ASK_STRUCTURED;
+  const prevAskMode = process.env["PI_TEST_ASK_EXPOSURE_MODE"];
+  const prevAskStructured = process.env["PI_TEST_ASK_STRUCTURED"];
   if (options.askExposureMode !== undefined) {
-    process.env.PI_TEST_ASK_EXPOSURE_MODE = options.askExposureMode;
+    process.env["PI_TEST_ASK_EXPOSURE_MODE"] = options.askExposureMode;
   } else {
-    delete process.env.PI_TEST_ASK_EXPOSURE_MODE;
+    delete process.env["PI_TEST_ASK_EXPOSURE_MODE"];
   }
   if (options.structuredAsk === true) {
-    process.env.PI_TEST_ASK_STRUCTURED = "1";
+    process.env["PI_TEST_ASK_STRUCTURED"] = "1";
   } else {
-    delete process.env.PI_TEST_ASK_STRUCTURED;
+    delete process.env["PI_TEST_ASK_STRUCTURED"];
   }
   t.after(() => {
     if (prevAskMode === undefined) {
-      delete process.env.PI_TEST_ASK_EXPOSURE_MODE;
+      delete process.env["PI_TEST_ASK_EXPOSURE_MODE"];
     } else {
-      process.env.PI_TEST_ASK_EXPOSURE_MODE = prevAskMode;
+      process.env["PI_TEST_ASK_EXPOSURE_MODE"] = prevAskMode;
     }
     if (prevAskStructured === undefined) {
-      delete process.env.PI_TEST_ASK_STRUCTURED;
+      delete process.env["PI_TEST_ASK_STRUCTURED"];
     } else {
-      process.env.PI_TEST_ASK_STRUCTURED = prevAskStructured;
+      process.env["PI_TEST_ASK_STRUCTURED"] = prevAskStructured;
     }
   });
 }
@@ -874,7 +874,7 @@ async function runChildScenario(t: TestContext, options: ScenarioOptions) {
 
   const hostExposes =
     typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") === "function";
-  if (process.env.PI_COMPAT_HOST === "fork") {
+  if (process.env["PI_COMPAT_HOST"] === "fork") {
     assert.equal(hostExposes, true, "the qualified fork has the toolExposure setting");
   }
   const requests = readCapturedRequests(logFile);

@@ -53,9 +53,9 @@ export function checkMembership(
   files: readonly string[],
   config: Record<string, unknown>,
 ): void {
-  assert.ok(Array.isArray(config.files), "TypeScript must report file membership");
+  assert.ok(Array.isArray(config["files"]), "TypeScript must report file membership");
   const members = new Set(
-    config.files.map((file: unknown) => {
+    config["files"].map((file: unknown) => {
       assert.ok(typeof file === "string");
       return resolve(root, file);
     }),

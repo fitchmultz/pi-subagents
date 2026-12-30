@@ -47,9 +47,9 @@ nodeTest(
       url.search = String(++instance);
       const imported: unknown = await import(url.href);
       assert.ok(isRecord(imported));
-      assert.ok(typeof imported.completionReceipts === "function");
+      assert.ok(typeof imported["completionReceipts"] === "function");
       bytes = 0;
-      const receipts: unknown = Reflect.apply(imported.completionReceipts, undefined, [
+      const receipts: unknown = Reflect.apply(imported["completionReceipts"], undefined, [
         manager,
         requested,
       ]);
@@ -192,9 +192,9 @@ nodeTest(
     const coldUrl = new URL("../../src/agent/receipts.ts", import.meta.url);
     coldUrl.search = "replacement-sidecar";
     const coldModule: unknown = await import(coldUrl.href);
-    assert.ok(isRecord(coldModule) && typeof coldModule.completionReceipts === "function");
+    assert.ok(isRecord(coldModule) && typeof coldModule["completionReceipts"] === "function");
     assert.deepEqual(
-      Reflect.apply(coldModule.completionReceipts, undefined, [manager, owner]),
+      Reflect.apply(coldModule["completionReceipts"], undefined, [manager, owner]),
       new Map([["run-replaced", "rep-1"]]),
     );
 

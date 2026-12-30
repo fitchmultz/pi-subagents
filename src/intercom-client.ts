@@ -60,9 +60,9 @@ function requireNoSpawn(value: unknown): void {
 function guardedSend(to: string, input: unknown): boolean {
   return (
     isRecord(input) &&
-    isDeliveryGuard(input.guard) &&
-    to === input.guard.peerId &&
-    safeLabel(input.messageId)
+    isDeliveryGuard(input["guard"]) &&
+    to === input["guard"].peerId &&
+    safeLabel(input["messageId"])
   );
 }
 

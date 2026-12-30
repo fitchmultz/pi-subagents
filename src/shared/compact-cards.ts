@@ -45,10 +45,10 @@ function messageText({ content, customType, details }: Parameters<MessageRendere
   }
   if (customType === "agent-completion") {
     const page = recordAt(details, "page");
-    return typeof page?.text === "string" ? page.text : text;
+    return typeof page?.["text"] === "string" ? page["text"] : text;
   }
-  return customType === "intercom_message" && typeof details.bodyText === "string"
-    ? details.bodyText
+  return customType === "intercom_message" && typeof details["bodyText"] === "string"
+    ? details["bodyText"]
     : text;
 }
 
@@ -181,10 +181,10 @@ function completionBody(
 function truncatedCue(details: unknown, theme: Theme): string {
   const page = recordAt(details, "page");
   const truncated =
-    page?.truncated === true ||
-    (typeof page?.nextOffset === "number" &&
-      typeof page.size === "number" &&
-      page.nextOffset < page.size);
+    page?.["truncated"] === true ||
+    (typeof page?.["nextOffset"] === "number" &&
+      typeof page["size"] === "number" &&
+      page["nextOffset"] < page["size"]);
   return truncated ? theme.fg("dim", " · truncated") : "";
 }
 
@@ -228,13 +228,14 @@ function completionCompactSummary(
     return undefined;
   }
   const result = recordAt(details, "result");
-  const status = completionDisposition(result === undefined ? details.status : result.status);
-  const actor = normalizeLine(details.name) ?? shortRunId(details.id) ?? shortRunId(result?.id);
+  const status = completionDisposition(result === undefined ? details["status"] : result["status"]);
+  const actor =
+    normalizeLine(details["name"]) ?? shortRunId(details["id"]) ?? shortRunId(result?.["id"]);
   if (status === undefined || actor === undefined) {
     return undefined;
   }
   const title = new CompletionSummaryTitle(theme, actor, status, truncatedCue(details, theme));
-  const body = completionBody(message, status, normalizeLine(result?.error), theme);
+  const body = completionBody(message, status, normalizeLine(result?.["error"]), theme);
   return { title, ...(body === undefined ? {} : { body }) };
 }
 
@@ -242,16 +243,16 @@ function watchdogCompactSummary(
   { details }: Parameters<MessageRenderer>[0],
   theme: Theme,
 ): CompactCardSummary | undefined {
-  if (!isRecord(details) || !isUnknownArray(details.runs)) {
+  if (!isRecord(details) || !isUnknownArray(details["runs"])) {
     return undefined;
   }
   const { activeCount, overdueCount } = details;
   if (typeof activeCount !== "number" || typeof overdueCount !== "number") {
     return undefined;
   }
-  const names = details.runs
+  const names = details["runs"]
     .filter(isRecord)
-    .map((run) => normalizeLine(run.name) ?? shortRunId(run.id))
+    .map((run) => normalizeLine(run["name"]) ?? shortRunId(run["id"]))
     .filter((name): name is string => name !== undefined);
   const title = `${theme.fg("customMessageLabel", theme.bold("Child check-in"))} ${theme.fg("dim", "·")} ${activeCount} active, ${overdueCount} due`;
   return names.length === 0
@@ -297,13 +298,13 @@ function omissionGap(
   span: { readonly start: number; readonly end: number },
 ): { readonly start: number; readonly end: number } | undefined {
   if (
-    page.truncated !== true ||
-    typeof page.nextOffset !== "number" ||
-    typeof page.tailOffset !== "number"
+    page["truncated"] !== true ||
+    typeof page["nextOffset"] !== "number" ||
+    typeof page["tailOffset"] !== "number"
   ) {
     return undefined;
   }
-  const marker = `\n\n[Omitted middle bytes ${page.nextOffset}-${page.tailOffset - 1} (`;
+  const marker = `\n\n[Omitted middle bytes ${page["nextOffset"]}-${page["tailOffset"] - 1} (`;
   const start = text.indexOf(marker, span.start);
   const end = start < 0 ? -1 : text.indexOf("]\n\n", start + marker.length);
   return end >= 0 && end + 3 <= span.end ? { start, end } : undefined;

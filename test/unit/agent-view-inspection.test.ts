@@ -145,24 +145,24 @@ nodeTest(
     }
 
     const listed = await renderInventory(base, [launch], undefined, {});
-    const [row] = records(record(listed.details).runs);
+    const [row] = records(record(listed.details)["runs"]);
     assert.ok(row !== undefined);
-    assert.equal(row.status, "completed");
-    assert.equal(row.lastWakeFailure, undefined);
-    const listGuidance = records(row.guidance);
+    assert.equal(row["status"], "completed");
+    assert.equal(row["lastWakeFailure"], undefined);
+    const listGuidance = records(row["guidance"]);
     assert.equal(listGuidance.length, 20);
     const [degraded, secondGuidance] = listGuidance;
     assert.ok(degraded !== undefined && secondGuidance !== undefined);
-    assert.equal(degraded.id, "steer-25");
-    assert.equal(degraded.state, "pending");
-    assert.equal(degraded.at, 2450);
-    assert.equal(secondGuidance.id, "steer-24");
-    assert.equal(secondGuidance.state, "accepted");
+    assert.equal(degraded["id"], "steer-25");
+    assert.equal(degraded["state"], "pending");
+    assert.equal(degraded["at"], 2450);
+    assert.equal(secondGuidance["id"], "steer-24");
+    assert.equal(secondGuidance["state"], "accepted");
 
     const inspected = renderInspection(base, launch);
     const inspectDetails = record(inspected.details);
-    assert.equal(inspectDetails.status, "completed");
-    assert.equal(inspectDetails.lastWakeFailure, undefined);
-    assert.equal(records(inspectDetails.guidance).length, 20);
+    assert.equal(inspectDetails["status"], "completed");
+    assert.equal(inspectDetails["lastWakeFailure"], undefined);
+    assert.equal(records(inspectDetails["guidance"]).length, 20);
   },
 );

@@ -31,8 +31,8 @@ function verifyRejection(mailboxPath: string, audit: string, rejectedId: string)
   const retained = new DatabaseSync(mailboxPath);
   try {
     const flags = retained.prepare("SELECT acked,notified FROM mailbox WHERE id=?").get(rejectedId);
-    assert.equal(flags?.acked, 0);
-    assert.equal(flags.notified, 1);
+    assert.equal(flags?.["acked"], 0);
+    assert.equal(flags["notified"], 1);
   } finally {
     retained.close();
   }
@@ -118,10 +118,10 @@ nodeTest(
   { timeout: 60000 },
   async (t) => {
     const root = mkdtempSync("/tmp/pib-delivery-");
-    const previousAgent = process.env.PI_CODING_AGENT_DIR;
-    const previousTmp = process.env.TMPDIR;
-    process.env.PI_CODING_AGENT_DIR = join(root, "agent");
-    process.env.TMPDIR = root;
+    const previousAgent = process.env["PI_CODING_AGENT_DIR"];
+    const previousTmp = process.env["TMPDIR"];
+    process.env["PI_CODING_AGENT_DIR"] = join(root, "agent");
+    process.env["TMPDIR"] = root;
     const env = { ...process.env, HOME: root, TMP: root, TEMP: root };
     const peer = new IntercomClient();
     peer.on("error", () => {
@@ -156,7 +156,7 @@ nodeTest(
       const stateDir = join(root, "state");
       mkdirSync(stateDir, { mode: 0o700 });
       server = createServer(
-        { cert: readFileSync(text(config.cert)), key: readFileSync(text(config.key)) },
+        { cert: readFileSync(text(config["cert"])), key: readFileSync(text(config["key"])) },
         (req, res) => {
           let body = "";
           req.on("data", (chunk: Buffer) => {
@@ -171,7 +171,7 @@ nodeTest(
               authorization: req.headers.authorization,
               body: JSON.parse(body) as unknown,
             });
-            if (record(requests.at(-1)?.body).text === "rejected question") {
+            if (record(requests.at(-1)?.body)["text"] === "rejected question") {
               res.writeHead(400);
               // An exact-limit JSON diagnosis is complete; the provider's other fields stay private.
               res.end(
@@ -208,11 +208,11 @@ nodeTest(
         `GROK_WAKE_WEBHOOK_URL=https://127.0.0.1:${relayAddress.port}/wake\nGROK_WAKE_WEBHOOK_KEY=fixture-bearer-secret\n`,
         { mode: 0o600 },
       );
-      config.port = 0;
-      config.stateDir = stateDir;
-      const [client] = records(config.clients);
+      config["port"] = 0;
+      config["stateDir"] = stateDir;
+      const [client] = records(config["clients"]);
       assert.ok(client !== undefined, "expected a configured bridge client");
-      client.wake = { envFile };
+      client["wake"] = { envFile };
       writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
       const helperEnv = {
         ...env,
@@ -224,7 +224,7 @@ nodeTest(
       await peer.connect({ name: "local-sender", cwd: root, model: "fixture" });
       bridge = start("test/fixtures/intercom-bridge-clock.ts", ["--config", configPath], helperEnv);
       let first = await bridgeApi(bridge, credential);
-      const remoteId = text((await first.api("register", {})).body.sessionId);
+      const remoteId = text((await first.api("register", {})).body["sessionId"]);
       const mailboxPath = join(
         stateDir,
         `${credential.fingerprint256.replaceAll(":", "").toUpperCase()}.sqlite`,
@@ -250,7 +250,9 @@ nodeTest(
       const suppressed = new DatabaseSync(mailboxPath);
       try {
         assert.equal(
-          suppressed.prepare("SELECT COUNT(*) AS count FROM mailbox WHERE notified=0").get()?.count,
+          suppressed.prepare("SELECT COUNT(*) AS count FROM mailbox WHERE notified=0").get()?.[
+            "count"
+          ],
           0,
           "the entire passive notification backlog must be retired, not only its first page",
         );
@@ -270,7 +272,7 @@ nodeTest(
         requestedId: "legacy-sender",
         session: { cwd: root, model: "fixture" },
       });
-      assert.equal(record(await registration).sessionId, "legacy-sender");
+      assert.equal(record(await registration)["sessionId"], "legacy-sender");
       const coldId = randomUUID();
       writeMessage(legacy, {
         type: "send",
@@ -301,36 +303,37 @@ nodeTest(
       await advanceClock(bridge, "SIGUSR1");
       assert.ok(!bridge.output().includes('"event":"fixture_fetch"'));
       const pageOne = (await passiveRecovered.api("inbox")).body;
-      const pageTwo = (await passiveRecovered.api(`inbox?after=${text(pageOne.nextCursor)}`)).body;
-      assert.equal(pageOne.hasMore, true);
-      assert.equal(pageTwo.hasMore, false);
-      const recoveredPassive = [...records(pageOne.messages), ...records(pageTwo.messages)];
+      const pageTwo = (await passiveRecovered.api(`inbox?after=${text(pageOne["nextCursor"])}`))
+        .body;
+      assert.equal(pageOne["hasMore"], true);
+      assert.equal(pageTwo["hasMore"], false);
+      const recoveredPassive = [...records(pageOne["messages"]), ...records(pageTwo["messages"])];
       assert.deepEqual(
         recoveredPassive.map((entry) => ({
-          id: record(entry.message).id,
-          text: record(record(entry.message).content).text,
+          id: record(entry["message"])["id"],
+          text: record(record(entry["message"])["content"])["text"],
         })),
         passive,
         "suppressing a notification must not acknowledge, prune or consume passive mail",
       );
       assert.deepEqual(
         (await passiveRecovered.api("ack", { ids: passive.slice(0, 256).map((entry) => entry.id) }))
-          .body.acked,
+          .body["acked"],
         passive.slice(0, 256).map((entry) => entry.id),
       );
       assert.deepEqual(
         (await passiveRecovered.api("ack", { ids: passive.slice(256).map((entry) => entry.id) }))
-          .body.acked,
+          .body["acked"],
         passive.slice(256).map((entry) => entry.id),
       );
-      assert.deepEqual((await passiveRecovered.api("inbox")).body.messages, []);
+      assert.deepEqual((await passiveRecovered.api("inbox")).body["messages"], []);
       await stop(bridge.child);
       bridge = start("test/fixtures/intercom-bridge-clock.ts", ["--config", configPath], helperEnv);
       await bridge.wait(/"event":"listening"/);
       bridge.child.kill("SIGALRM");
       await bridge.wait(/"event":"registered"/);
       first = await bridgeApi(bridge, credential);
-      assert.deepEqual((await first.api("inbox")).body.messages, []);
+      assert.deepEqual((await first.api("inbox")).body["messages"], []);
 
       // An active message behind another full non-waking FYI page still gets prompt event-driven fallback.
       const largePassive: string[] = [];
@@ -345,12 +348,12 @@ nodeTest(
         text: "Can you check this already durably consumed ask?",
       });
       await bridge.wait(new RegExp(`"messageId":"${ask.id}"`));
-      assert.deepEqual((await first.api("ack", { ids: [ask.id] })).body.acked, [ask.id]);
+      assert.deepEqual((await first.api("ack", { ids: [ask.id] })).body["acked"], [ask.id]);
       const db = new DatabaseSync(mailboxPath);
       let receivedAt: number;
       try {
         receivedAt = numberValue(
-          db.prepare("SELECT receivedAt FROM mailbox WHERE id=?").get(notice.id)?.receivedAt,
+          db.prepare("SELECT receivedAt FROM mailbox WHERE id=?").get(notice.id)?.["receivedAt"],
         );
       } finally {
         db.close();
@@ -378,11 +381,11 @@ nodeTest(
         .trim()
         .split("\n")
         .map(json)
-        .filter((entry) => entry.event === "fixture_fetch");
+        .filter((entry) => entry["event"] === "fixture_fetch");
       assert.equal(attempts.length, 1);
       const [firstAttempt] = attempts;
       assert.ok(firstAttempt !== undefined, "expected one fixture fetch attempt");
-      const wakeLatency = numberValue(firstAttempt.timestamp) - receivedAt;
+      const wakeLatency = numberValue(firstAttempt["timestamp"]) - receivedAt;
       assert.ok(wakeLatency >= 2000, "ACK grace precedes fallback");
       assert.ok(wakeLatency < 3000, "mailbox commit promptly wakes after two-second ACK grace");
       assert.ok(!bridge.output().includes("fixture-bearer-secret"));
@@ -416,7 +419,7 @@ nodeTest(
       const stored = new DatabaseSync(mailboxPath);
       try {
         assert.equal(
-          stored.prepare("SELECT COUNT(*) AS count FROM mailbox WHERE acked=0").get()?.count,
+          stored.prepare("SELECT COUNT(*) AS count FROM mailbox WHERE acked=0").get()?.["count"],
           7,
           "webhook acceptance is not consumer acknowledgement or model consumption",
         );
@@ -454,10 +457,12 @@ nodeTest(
       t.diagnostic(JSON.stringify({ relayDelayMs, elapsed }));
       const recovered = await bridgeApi(bridge, credential);
       assert.deepEqual(
-        (await recovered.api("ack", { ids: largePassive })).body.acked,
+        (await recovered.api("ack", { ids: largePassive })).body["acked"],
         largePassive,
       );
-      assert.deepEqual((await recovered.api("ack", { ids: [notice.id] })).body.acked, [notice.id]);
+      assert.deepEqual((await recovered.api("ack", { ids: [notice.id] })).body["acked"], [
+        notice.id,
+      ]);
       const afterAck = bridge.output().length;
       bridge.child.kill("SIGUSR2");
       await bridge.wait(/"event":"fixture_clock"/, afterAck);
@@ -504,26 +509,29 @@ nodeTest(
         { env },
       );
       const renewed = record(readJson(configPath));
-      assert.equal(renewed.ca, beforeRenewal.ca);
-      assert.deepEqual(renewed.clients, beforeRenewal.clients);
-      assert.notEqual(renewed.cert, beforeRenewal.cert);
+      assert.equal(renewed["ca"], beforeRenewal["ca"]);
+      assert.deepEqual(renewed["clients"], beforeRenewal["clients"]);
+      assert.notEqual(renewed["cert"], beforeRenewal["cert"]);
       assert.ok(
-        Date.parse(new X509Certificate(readFileSync(text(renewed.cert))).validTo) - Date.now() >
+        Date.parse(new X509Certificate(readFileSync(text(renewed["cert"]))).validTo) - Date.now() >
           9 * 365 * 24 * 60 * 60 * 1000,
       );
       Object.assign(config, renewed);
       bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], helperEnv);
       const afterRenewal = await bridgeApi(bridge, credential);
       assert.equal(
-        (await afterRenewal.api("register", {})).body.name,
+        (await afterRenewal.api("register", {})).body["name"],
         "fitch-os",
         "same-CA server renewal preserves the existing client key and authorization",
       );
-      const [question, followingMail] = records((await afterRenewal.api("inbox")).body.messages);
-      assert.equal(record(record(question).from).id, peer.sessionId);
-      assert.equal(record(record(question).message).id, rejected.id);
-      assert.equal(record(record(record(question).message).content).text, "rejected question");
-      assert.equal(record(record(followingMail).message).id, following.id);
+      const [question, followingMail] = records((await afterRenewal.api("inbox")).body["messages"]);
+      assert.equal(record(record(question)["from"])["id"], peer.sessionId);
+      assert.equal(record(record(question)["message"])["id"], rejected.id);
+      assert.equal(
+        record(record(record(question)["message"])["content"])["text"],
+        "rejected question",
+      );
+      assert.equal(record(record(followingMail)["message"])["id"], following.id);
       const answer = once(peer, "message", { signal: t.signal });
       assert.equal(
         (
@@ -532,19 +540,19 @@ nodeTest(
             replyTo: rejected.id,
             message: "answer",
           })
-        ).body.accepted,
+        ).body["accepted"],
         true,
       );
       const answerEvent: readonly unknown[] = await answer;
       const reply = answerEvent[1];
-      assert.equal(record(record(reply).content).text, "answer");
+      assert.equal(record(record(reply)["content"])["text"], "answer");
       assert.deepEqual(
-        (await afterRenewal.api("ack", { ids: [rejected.id, following.id] })).body.acked,
+        (await afterRenewal.api("ack", { ids: [rejected.id, following.id] })).body["acked"],
         [rejected.id, following.id],
       );
       await stop(bridge.child);
 
-      config.clients = [];
+      config["clients"] = [];
       writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
       bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], helperEnv);
       await bridge.wait(/"event":"listening"/);
@@ -570,14 +578,14 @@ nodeTest(
         });
       }
       if (previousAgent === undefined) {
-        delete process.env.PI_CODING_AGENT_DIR;
+        delete process.env["PI_CODING_AGENT_DIR"];
       } else {
-        process.env.PI_CODING_AGENT_DIR = previousAgent;
+        process.env["PI_CODING_AGENT_DIR"] = previousAgent;
       }
       if (previousTmp === undefined) {
-        delete process.env.TMPDIR;
+        delete process.env["TMPDIR"];
       } else {
-        process.env.TMPDIR = previousTmp;
+        process.env["TMPDIR"] = previousTmp;
       }
       rmSync(root, { recursive: true, force: true });
     }

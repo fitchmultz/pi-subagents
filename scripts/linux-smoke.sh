@@ -26,7 +26,7 @@ fi
 image=${PI_LINUX_IMAGE:-node:26.15.1-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be}
 child=
 container_name=
-scratch=$(mktemp -d)
+scratch=
 cleanup() {
   local status=$?
   trap '' INT TERM
@@ -40,12 +40,16 @@ cleanup() {
   if [[ -n $child ]]; then
     wait "$child" || :
   fi
-  rm -rf -- "$scratch"
+  if [[ -n $scratch ]]; then
+    rm -rf -- "$scratch"
+  fi
+  trap - EXIT INT TERM
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+scratch=$(mktemp -d)
 
 # Defer cancellation across fork and PID assignment so cleanup always owns the child.
 run() {
@@ -64,31 +68,10 @@ run() {
   return "$status"
 }
 
-run git -C "$(dirname "$0")/.." archive HEAD > "$scratch/source.tar"
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+run git -C "$script_dir/.." archive HEAD > "$scratch/source.tar"
 container_name="pi-subagents-${scratch##*/}"
 run docker run --name "$container_name" --rm --init -i \
   --mount "type=bind,src=$PI_LINUX_PI_ARCHIVE,dst=/native-pi.tar.gz,readonly" \
-  "$image" bash -c '
-set -euo pipefail
-root=$(mktemp -d)
-mkdir "$root/workspace" "$root/native-pi"
-tar -xf - -C "$root/workspace"
-tar -xzf /native-pi.tar.gz -C "$root/native-pi" --strip-components=1
-chown -R node:node "$root"
-cd "$root/workspace"
-exec runuser -u node -- bash -c '\''
-set -euo pipefail
-node --version
-npm --version
-uname -sm
-# The archive omits .git, but source inventory checks use Git ignore rules.
-git init --quiet
-npm ci
-node .github/scripts/install-linux-linters.mjs
-export PI_PACKAGE_DIR="$PWD/../native-pi/packages/coding-agent"
-ln -sf "$PI_PACKAGE_DIR/dist/bundle/cli.js" node_modules/.bin/pi
-export PATH="$PWD/node_modules/.bin:$PATH"
-pi --version
-exec npm run ci
-'\''
-' < "$scratch/source.tar"
+  --mount "type=bind,src=$script_dir/linux-smoke-guest.sh,dst=/linux-smoke-guest.sh,readonly" \
+  "$image" bash /linux-smoke-guest.sh < "$scratch/source.tar"

@@ -482,10 +482,10 @@ export class Session {
       const signal = AbortSignal.any([this.inboxChanged.signal, context.signal]);
       const page = read();
       if (initialLosses === undefined) {
-        initialLosses = page.lostMessages;
+        initialLosses = page["lostMessages"];
       }
       const remaining = deadline - performance.now();
-      if (page.messages.length > 0 || page.lostMessages !== initialLosses) {
+      if (page.messages.length > 0 || page["lostMessages"] !== initialLosses) {
         return page;
       }
       if (remaining <= 0) {

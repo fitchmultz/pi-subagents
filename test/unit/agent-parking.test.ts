@@ -350,8 +350,8 @@ nodeTest(
       const [file] = files;
       assert.ok(file !== undefined);
       const value: unknown = JSON.parse(fs.readFileSync(path.join(markerDir, file), "utf8"));
-      assert.ok(isRecord(value) && typeof value.token === "string");
-      return value.token;
+      assert.ok(isRecord(value) && typeof value["token"] === "string");
+      return value["token"];
     };
     const parkingOlder = new Parking(base, launch, "token-older", sdk);
     const parkingNewer = new Parking(base, launch, "token-newer", sdk);
@@ -849,9 +849,9 @@ nodeTest("runner captures parked authority before launch lookup and SDK rollover
   const parked = parkedFixture(runDir, launch);
   const resolved = launchAt(base, launch.id, launch.owner);
   const inherited = childEnvironment(resolved);
-  assert.equal(inherited.PI_PACKAGE_DIR, launch.sdk);
+  assert.equal(inherited["PI_PACKAGE_DIR"], launch.sdk);
   fs.unlinkSync(launch.sdk);
-  assert.equal(childEnvironment(resolved).PI_PACKAGE_DIR, packageRoot());
+  assert.equal(childEnvironment(resolved)["PI_PACKAGE_DIR"], packageRoot());
 
   const runner = fileURLToPath(new URL("../../dist/agent/runner.js", import.meta.url));
   const failedWake = (token: string) => {

@@ -30,6 +30,7 @@ import { latest as latestRun, ownerDirectory } from "./storage.ts";
 import type { SubagentBackgroundWorkInput } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
+import { registerForkEvent } from "../shared/fork-events.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { isToolHostEvent } from "../shared/tool-host.ts";
 import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
@@ -50,10 +51,12 @@ function inspectedRunIds(input: RunsInput, details: unknown): string[] {
   }
   // Receipts resolve short IDs and can name both a successor and the original run.
   if (input.action === "continue" || input.action === "stop") {
-    return [details.id, details.predecessor].filter((id): id is string => typeof id === "string");
+    return [details["id"], details["predecessor"]].filter(
+      (id): id is string => typeof id === "string",
+    );
   }
-  const rows = isUnknownArray(details.runs) ? details.runs : [details];
-  return rows.flatMap((row) => (isRecord(row) && typeof row.id === "string" ? [row.id] : []));
+  const rows = isUnknownArray(details["runs"]) ? details["runs"] : [details];
+  return rows.flatMap((row) => (isRecord(row) && typeof row["id"] === "string" ? [row["id"]] : []));
 }
 
 // Memoize lazy imports so delayed warmup and concurrent runtime calls share one promise
@@ -833,22 +836,19 @@ class AgentRuntime {
         stop: (launch) => this.stop(binding, launch),
       };
     };
-    Reflect.apply(this.pi.on.bind(this.pi), undefined, [
-      "background_work",
-      async () => {
-        const input = current();
-        if (!input) {
-          return;
-        }
-        const { subagentBackgroundWork } = await agentModules.backgroundWork();
-        return {
-          work: await subagentBackgroundWork({
-            ...input,
-            stop: (launch) => input.stop(latestRun(input.base, launch)),
-          }),
-        };
-      },
-    ]);
+    registerForkEvent(this.pi, "background_work", async () => {
+      const input = current();
+      if (!input) {
+        return;
+      }
+      const { subagentBackgroundWork } = await agentModules.backgroundWork();
+      return {
+        work: await subagentBackgroundWork({
+          ...input,
+          stop: (launch) => input.stop(latestRun(input.base, launch)),
+        }),
+      };
+    });
     const sessionUsageQuery = (ctx?: ExtensionContext) => {
       if (this.child || this.toolHost || this.stopping) {
         return;
@@ -870,17 +870,14 @@ class AgentRuntime {
         sessionManager: ctx.sessionManager,
       };
     };
-    Reflect.apply(this.pi.on.bind(this.pi), undefined, [
-      "session_usage",
-      async (_event: unknown, ctx?: ExtensionContext) => {
-        const query = sessionUsageQuery(ctx);
-        if (query === undefined) {
-          return { sources: [] };
-        }
-        const { collectSubagentSessionUsage } = await agentModules.sessionUsage();
-        return collectSubagentSessionUsage(query);
-      },
-    ]);
+    registerForkEvent(this.pi, "session_usage", async (_event, ctx) => {
+      const query = sessionUsageQuery(ctx);
+      if (query === undefined) {
+        return { sources: [] };
+      }
+      const { collectSubagentSessionUsage } = await agentModules.sessionUsage();
+      return collectSubagentSessionUsage(query);
+    });
     if (this.child) {
       this.pi.on("tool_call", (event) => {
         if (event.toolName === "delegate" || event.toolName === "agent_runs") {

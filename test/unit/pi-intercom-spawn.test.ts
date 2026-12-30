@@ -49,7 +49,7 @@ import {
 } from "../../src/pi-intercom/broker/spawn.ts";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const pidDir = process.env.PI_INTERCOM_RUNTIME_DIR;
+const pidDir = process.env["PI_INTERCOM_RUNTIME_DIR"];
 assert.ok(pidDir !== undefined && pidDir !== "");
 
 function assertLegacyLinuxLayout(record: string): void {
@@ -69,7 +69,7 @@ nodeTest("broker PID records preserve the legacy Linux identity and version layo
   assertRecord(manifest);
   const record = brokerPidRecord();
   assert.equal(record.split("\n")[0], String(process.pid));
-  assert.equal(record.trimEnd().split("\n").at(-1), `version ${String(manifest.version)}`);
+  assert.equal(record.trimEnd().split("\n").at(-1), `version ${String(manifest["version"])}`);
   if (process.platform === "linux" || process.platform === "darwin") {
     assertLegacyLinuxLayout(record);
   }
@@ -156,15 +156,15 @@ nodeTest(
       const payload: readonly unknown[] = await once(worker, "message");
       const identity = payload[0];
       assertRecord(identity);
-      assert.ok(typeof identity.tgid === "number" && typeof identity.tid === "number");
-      assert.equal(identity.tgid, process.pid);
-      assert.notEqual(identity.tid, process.pid);
-      process.kill(identity.tid, 0); // Native signal-0 succeeds for this non-process TID.
-      const record = `${identity.tid}\nversion ${brokerPackageVersion()}\n`;
+      assert.ok(typeof identity["tgid"] === "number" && typeof identity["tid"] === "number");
+      assert.equal(identity["tgid"], process.pid);
+      assert.notEqual(identity["tid"], process.pid);
+      process.kill(identity["tid"], 0); // Native signal-0 succeeds for this non-process TID.
+      const record = `${identity["tid"]}\nversion ${brokerPackageVersion()}\n`;
       writeFileSync(pidPath, record);
       await stopUnhealthyBrokerBeforeSpawn();
       assert.equal(readFileSync(pidPath, "utf8"), record);
-      process.kill(identity.tid, 0); // Guard neither signals nor removes the alias.
+      process.kill(identity["tid"], 0); // Guard neither signals nor removes the alias.
     } finally {
       const exited = once(worker, "exit");
       worker.postMessage("normal exit", []);
@@ -494,7 +494,7 @@ function brokerStatusFixture(claim = false) {
         createMessageReader(
           (value) => {
             assertRecord(value);
-            if (value.type === "broker_status") {
+            if (value["type"] === "broker_status") {
               onStatus(socket, current, close);
             }
           },
@@ -722,9 +722,9 @@ async function stopLiveOwner(pidPath: string): Promise<void> {
 nodeTest(
   "pre-status legacy broker still upgrades with --upgrade and no launch agentDir",
   async (t) => {
-    const home = text(process.env.HOME);
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    delete process.env.PI_CODING_AGENT_DIR;
+    const home = text(process.env["HOME"]);
+    const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+    delete process.env["PI_CODING_AGENT_DIR"];
     const root = fs.mkdtempSync(path.join(home, "spawn-"));
     const logPath = path.join(root, "launch.log");
     const ambient = writeProfileConfig(path.join(home, ".pi"), "agent", {
@@ -741,9 +741,9 @@ nodeTest(
       rmSync(root, { recursive: true, force: true });
       rmSync(ambient, { recursive: true, force: true });
       if (previousAgentDir === undefined) {
-        delete process.env.PI_CODING_AGENT_DIR;
+        delete process.env["PI_CODING_AGENT_DIR"];
       } else {
-        process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
       }
     });
     await fixture.listen((socket) => socket.destroy());
@@ -753,11 +753,11 @@ nodeTest(
     assert.equal(receipt.status, "upgraded");
     assert.notEqual(receipt.pid, incumbent.pid);
     const launch = json(readFileSync(logPath, "utf8").trim());
-    const args = strings(launch.args);
+    const args = strings(launch["args"]);
     assert.equal(args.at(-3), "--upgrade");
     assert.equal(args.at(-2), "--replace-pid");
     assert.equal(args.at(-1), String(incumbent.pid));
-    assert.equal(launch.agentDir, null, "legacy takeover kept launch.agentDir undefined");
+    assert.equal(launch["agentDir"], null, "legacy takeover kept launch.agentDir undefined");
     await incumbent.exited;
   },
 );
@@ -796,7 +796,7 @@ for (const scenario of ["timeout", "mismatch"] as const) {
   nodeTest(
     `upgrade fails closed on broker status ${scenario} even with an explicit agentDir`,
     async (t) => {
-      const root = fs.mkdtempSync(path.join(text(process.env.HOME), "spawn-"));
+      const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "spawn-"));
       const logPath = path.join(root, "launch.log");
       const profile = writeProfileConfig(root, "caller", {
         brokerArgs: [fakeBrokerPath, logPath, "fail"],
@@ -845,7 +845,7 @@ for (const scenario of ["timeout", "mismatch"] as const) {
 }
 
 nodeTest("automatic upgrade does not execute another profile's custom brokerCommand", async (t) => {
-  const root = fs.mkdtempSync(path.join(text(process.env.HOME), "spawn-"));
+  const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "spawn-"));
   const logPath = path.join(root, "launch.log");
   const customBroker = path.join(root, "custom-broker");
   writeFileSync(
@@ -893,30 +893,33 @@ nodeTest("automatic upgrade does not execute another profile's custom brokerComm
   assert.equal(receipt.status, "upgraded");
   assert.notEqual(receipt.pid, incumbent.pid);
   const launch = json(readFileSync(logPath, "utf8").trim());
-  const args = strings(launch.args);
+  const args = strings(launch["args"]);
   assert.ok(args.includes("--upgrade"));
   assert.equal(args.at(-2), "--replace-pid");
   assert.equal(args.at(-1), String(incumbent.pid));
-  assert.equal(launch.agentDir, incumbentProfile);
+  assert.equal(launch["agentDir"], incumbentProfile);
   await incumbent.exited;
 });
 
 nodeTest("getBrokerSpawnOptions detaches the broker with no inherited stdio", (t) => {
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
   t.after(() => {
     if (previousAgentDir === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env["PI_CODING_AGENT_DIR"];
     } else {
-      process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
     }
   });
-  process.env.PI_CODING_AGENT_DIR = "/ambient/profile";
+  process.env["PI_CODING_AGENT_DIR"] = "/ambient/profile";
   const options = getBrokerSpawnOptions();
   assert.equal(options.detached, true);
   assert.equal(options.stdio, "ignore");
   assert.equal(options.cwd, projectRoot);
-  assert.equal(options.env.PI_CODING_AGENT_DIR, "/ambient/profile");
-  assert.equal(getBrokerSpawnOptions("/bound/profile").env.PI_CODING_AGENT_DIR, "/bound/profile");
+  assert.equal(options.env["PI_CODING_AGENT_DIR"], "/ambient/profile");
+  assert.equal(
+    getBrokerSpawnOptions("/bound/profile").env["PI_CODING_AGENT_DIR"],
+    "/bound/profile",
+  );
 });
 
 nodeTest("spawn guard fails loud instead of killing a live unhealthy broker PID", async (t) => {

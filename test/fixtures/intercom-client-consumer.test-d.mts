@@ -27,23 +27,23 @@ await assert.rejects(
     code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
   },
 );
-const home = process.env.HOME;
+const home = process.env["HOME"];
 if (home === undefined) {
   throw new Error("HOME is required");
 }
 const root = mkdtempSync(join(home, "client-"));
-const runtime = process.env.PI_INTERCOM_RUNTIME_DIR;
+const runtime = process.env["PI_INTERCOM_RUNTIME_DIR"];
 function text(value: unknown): string {
   assert.ok(typeof value === "string" && value.length > 0);
   return value;
 }
 const guard = {
-  rootSessionId: text(process.env.S3_ROOT),
-  peerId: text(process.env.S3_PEER),
-  incarnation: text(process.env.S3_INCARNATION),
-  applicationGuard: text(process.env.S3_GUARD),
+  rootSessionId: text(process.env["S3_ROOT"]),
+  peerId: text(process.env["S3_PEER"]),
+  incarnation: text(process.env["S3_INCARNATION"]),
+  applicationGuard: text(process.env["S3_GUARD"]),
 };
-const brokerPid = Number(process.env.S3_BROKER_PID);
+const brokerPid = Number(process.env["S3_BROKER_PID"]);
 assert.ok(Number.isSafeInteger(brokerPid) && brokerPid > 1 && brokerPid !== process.pid);
 const options: IntercomClientOptions = Object.freeze({
   spawn: false,
@@ -58,14 +58,14 @@ const options: IntercomClientOptions = Object.freeze({
 });
 let client: IntercomClient | undefined;
 try {
-  process.env.PI_INTERCOM_RUNTIME_DIR = join(root, "absent");
+  process.env["PI_INTERCOM_RUNTIME_DIR"] = join(root, "absent");
   await assert.rejects(connectIntercom(options), /broker socket is unavailable/);
   assert.equal(
-    existsSync(process.env.PI_INTERCOM_RUNTIME_DIR),
+    existsSync(process.env["PI_INTERCOM_RUNTIME_DIR"]),
     false,
     "no broker or state created",
   );
-  process.env.PI_INTERCOM_RUNTIME_DIR = runtime;
+  process.env["PI_INTERCOM_RUNTIME_DIR"] = runtime;
   await assert.rejects(
     // @ts-expect-error External consumers cannot request broker spawning.
     connectIntercom({ ...options, spawn: true }),
@@ -184,7 +184,7 @@ try {
     "[supported-client] external packed ESM consumer: no SDK/model/spawn; pinned last, original-ID unknown reconciliation, native receipt and disconnect/reconnect passed",
   );
 } finally {
-  process.env.PI_INTERCOM_RUNTIME_DIR = runtime;
+  process.env["PI_INTERCOM_RUNTIME_DIR"] = runtime;
   await client?.disconnect();
   hook.deregister();
   rmSync(root, { recursive: true, force: true });

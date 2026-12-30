@@ -428,11 +428,11 @@ export class ExternalHarnessHub {
       writeJsonLineAndEnd(socket, {});
       return;
     }
-    if (!isRecord(parsed) || typeof parsed.type !== "string") {
+    if (!isRecord(parsed) || typeof parsed["type"] !== "string") {
       writeJsonLineAndEnd(socket, {});
       return;
     }
-    switch (parsed.type) {
+    switch (parsed["type"]) {
       case "ping":
         writeJsonLineAndEnd(socket, { ok: true });
         return;
@@ -487,7 +487,7 @@ export class ExternalHarnessHub {
       return;
     }
     const sessionId = optionalNonEmptyString(request, "sessionId");
-    if (request.harness !== "claude" || !isValidExternalSessionId(sessionId)) {
+    if (request["harness"] !== "claude" || !isValidExternalSessionId(sessionId)) {
       writeJsonLineAndEnd(socket, { wake: false });
       return;
     }
@@ -530,12 +530,15 @@ export class ExternalHarnessHub {
   private async handleHookRequest(
     request: Readonly<Record<string, unknown>>,
   ): Promise<HookDispatchOutcome> {
-    if (request.harness === "claude") {
-      return await this.handleClaudeHook(request.payload, optionalPositivePid(request, "ownerPid"));
+    if (request["harness"] === "claude") {
+      return await this.handleClaudeHook(
+        request["payload"],
+        optionalPositivePid(request, "ownerPid"),
+      );
     }
-    if (request.harness === "codex") {
+    if (request["harness"] === "codex") {
       return await this.handleCodexHook(
-        request.payload,
+        request["payload"],
         optionalPositivePid(request, "ownerPid"),
         optionalNonEmptyString(request, "codexHome"),
       );
@@ -654,7 +657,7 @@ export class ExternalHarnessHub {
   }
 
   private handleTitleRequest(request: Readonly<Record<string, unknown>>): void {
-    const harness = request.harness;
+    const harness = request["harness"];
     const sessionId = optionalNonEmptyString(request, "sessionId");
     if ((harness !== "claude" && harness !== "codex") || !isValidExternalSessionId(sessionId)) {
       return;
@@ -672,7 +675,7 @@ export class ExternalHarnessHub {
   }
 
   private handleMcpDetach(request: Readonly<Record<string, unknown>>): void {
-    const harness = request.harness;
+    const harness = request["harness"];
     if (harness !== "claude" && harness !== "codex") {
       return;
     }
@@ -818,12 +821,12 @@ export class ExternalHarnessHub {
     if (this.closed) {
       return toolError("The harness hub is shutting down.");
     }
-    const tool = request.tool;
+    const tool = request["tool"];
     if (tool !== "intercom" && tool !== "delegate" && tool !== "agent_runs") {
       return toolError(`Unknown tool: ${String(tool)}`);
     }
-    const rawContext = isRecord(request.context) ? request.context : {};
-    if (request.harness === "claude") {
+    const rawContext = isRecord(request["context"]) ? request["context"] : {};
+    if (request["harness"] === "claude") {
       const resolved = this.resolveClaudePeerForTool(tool, {
         sessionId: optionalNonEmptyString(rawContext, "sessionId"),
         toolUseId: optionalNonEmptyString(rawContext, "toolUseId"),
@@ -832,10 +835,10 @@ export class ExternalHarnessHub {
         ownerPid: optionalPositivePid(rawContext, "ownerPid"),
       });
       return "peer" in resolved
-        ? await this.executeOnPeer(resolved.peer, tool, request.args, signal)
+        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal)
         : resolved;
     }
-    if (request.harness === "codex") {
+    if (request["harness"] === "codex") {
       const resolved = this.resolveCodexPeerForTool(tool, {
         threadId: optionalNonEmptyString(rawContext, "threadId"),
         sessionId: optionalNonEmptyString(rawContext, "sessionId"),
@@ -847,10 +850,10 @@ export class ExternalHarnessHub {
         ownerPid: optionalPositivePid(rawContext, "ownerPid"),
       });
       return "peer" in resolved
-        ? await this.executeOnPeer(resolved.peer, tool, request.args, signal)
+        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal)
         : resolved;
     }
-    return toolError(`Unsupported harness: ${String(request.harness)}`);
+    return toolError(`Unsupported harness: ${String(request["harness"])}`);
   }
 
   close(): Promise<void> {

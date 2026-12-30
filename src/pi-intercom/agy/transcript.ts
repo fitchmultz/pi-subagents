@@ -38,20 +38,20 @@ function parseStep(line: string): TranscriptStep | undefined {
     const parsed: unknown = JSON.parse(line);
     if (
       !isRecord(parsed) ||
-      typeof parsed.step_index !== "number" ||
-      !Number.isInteger(parsed.step_index)
+      typeof parsed["step_index"] !== "number" ||
+      !Number.isInteger(parsed["step_index"])
     ) {
       return;
     }
     const truncatedContent =
-      isUnknownArray(parsed.truncated_fields) && parsed.truncated_fields.includes("content");
+      isUnknownArray(parsed["truncated_fields"]) && parsed["truncated_fields"].includes("content");
     return {
-      stepIndex: parsed.step_index,
+      stepIndex: parsed["step_index"],
       source: strField(parsed, "source"),
       type: strField(parsed, "type"),
       status: strField(parsed, "status"),
       content: strField(parsed, "content"),
-      error: typeof parsed.error === "string" ? parsed.error : undefined,
+      error: typeof parsed["error"] === "string" ? parsed["error"] : undefined,
       truncatedContent,
     };
   } catch {

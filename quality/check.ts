@@ -21,7 +21,7 @@ export function checkQuality(root: string): void {
   checkMembership(root, files, config);
   checkDependencies(root, files);
   const pkg = readJson(root, "package.json");
-  assert.ok(isRecord(pkg.scripts));
+  assert.ok(isRecord(pkg["scripts"]));
   const commands = {
     build: "node ./scripts/build.mjs",
     "test:unit": "node scripts/run-tests.mjs unit",
@@ -32,6 +32,9 @@ export function checkQuality(root: string): void {
     "smoke:install": "node scripts/local-install-smoke.mjs",
     "check:quality": "node quality/check.ts",
     "check:shell": "bash scripts/check-shell.sh",
+    "check:size": "sh scripts/check-size.sh --root .",
+    "check:waivers": "node scripts/check-waivers.mjs --probe",
+    "check:workflow-pins": "node scripts/check-workflow-pins.mjs",
     lint: "oxlint --type-aware --deny-warnings .",
     "format:check": "oxfmt --check .",
     ci: "node quality/acceptance.ts",
@@ -40,7 +43,7 @@ export function checkQuality(root: string): void {
   };
   for (const [name, command] of Object.entries(commands)) {
     assert.equal(
-      pkg.scripts[name],
+      pkg["scripts"][name],
       command,
       `Required acceptance command ${name} or its scope changed`,
     );

@@ -124,7 +124,7 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
     assert.ok(existsSync(ready), errors);
     const publishedReady = record(readJson(ready));
     published = publishedReady;
-    const suiteRoot = dirname(text(publishedReady.home));
+    const suiteRoot = dirname(text(publishedReady["home"]));
     root = suiteRoot;
     assert.ok(existsSync(suiteRoot));
     if (reason === "supervisor-SIGKILL") {
@@ -133,7 +133,7 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
       child.kill(reason);
     }
     await exit;
-    const pids = [published.runner, published.test, published.worker].map(numberValue);
+    const pids = [published["runner"], published["test"], published["worker"]].map(numberValue);
     if (reason === "SIGKILL") {
       await waitFor(
         () =>
@@ -163,7 +163,7 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
       await exit;
     }
     if (published !== undefined) {
-      for (const value of [published.runner, published.test, published.worker]) {
+      for (const value of [published["runner"], published["test"], published["worker"]]) {
         const pid = numberValue(value);
         if (alive(pid) && !isChildProcessZombie(pid)) {
           killIfPresent(pid);
@@ -344,10 +344,10 @@ nodeTest(
       assert.ok(existsSync(ready), errors);
       const publishedReady = record(readJson(ready));
       published = publishedReady;
-      const suiteRoot = text(publishedReady.home);
+      const suiteRoot = text(publishedReady["home"]);
       root = suiteRoot;
       assert.ok(existsSync(suiteRoot));
-      const pids = [publishedReady.suite, publishedReady.inner].map(numberValue);
+      const pids = [publishedReady["suite"], publishedReady["inner"]].map(numberValue);
       child.disconnect();
       await waitFor(
         () =>
@@ -376,7 +376,7 @@ nodeTest(
         }
       }
       if (published !== undefined) {
-        for (const value of [published.suite, published.inner]) {
+        for (const value of [published["suite"], published["inner"]]) {
           const pid = numberValue(value);
           if (alive(pid) && !isChildProcessZombie(pid)) {
             killIfPresent(pid);

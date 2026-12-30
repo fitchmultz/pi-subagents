@@ -23,16 +23,20 @@ export interface HistoryRequest {
   readonly reply: (history: Promise<NativeHistory | undefined>) => void;
 }
 export function isParkRequest(value: unknown): value is ParkRequest {
-  return isRecord(value) && typeof value.park === "boolean" && typeof value.reply === "function";
+  return (
+    isRecord(value) && typeof value["park"] === "boolean" && typeof value["reply"] === "function"
+  );
 }
 export function isWakeRequest(value: unknown): value is WakeRequest {
   return (
     isRecord(value) &&
-    typeof value.peer === "string" &&
-    typeof value.reply === "function" &&
-    (value.signal === undefined || value.signal instanceof AbortSignal)
+    typeof value["peer"] === "string" &&
+    typeof value["reply"] === "function" &&
+    (value["signal"] === undefined || value["signal"] instanceof AbortSignal)
   );
 }
 export function isHistoryRequest(value: unknown): value is HistoryRequest {
-  return isRecord(value) && typeof value.peer === "string" && typeof value.reply === "function";
+  return (
+    isRecord(value) && typeof value["peer"] === "string" && typeof value["reply"] === "function"
+  );
 }

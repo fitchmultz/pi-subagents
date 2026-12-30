@@ -189,7 +189,7 @@ function readCellReport(cell, label, reportFile, durationMs, childResult) {
     try {
       /** @type {unknown} */
       const parsed = JSON.parse(readFileSync(reportFile, "utf8"));
-      if (isRecord(parsed) && typeof parsed.passed === "boolean") {
+      if (isRecord(parsed) && typeof parsed["passed"] === "boolean") {
         return { report: parsed, writtenByCell: true };
       }
     } catch (error) {
@@ -217,22 +217,22 @@ function readCellReport(cell, label, reportFile, durationMs, childResult) {
  * @param {Record<string, unknown>} report
  */
 function printHumanReport(report) {
-  const icon = report.passed === true ? "PASS" : "FAIL";
-  const duration = typeof report.durationMs === "number" ? `${report.durationMs}ms` : "";
-  console.log(`[${icon}] Cell ${String(report.cell)}: ${String(report.label)} (${duration})`);
-  if (Array.isArray(report.checks)) {
-    for (const check of report.checks) {
+  const icon = report["passed"] === true ? "PASS" : "FAIL";
+  const duration = typeof report["durationMs"] === "number" ? `${report["durationMs"]}ms` : "";
+  console.log(`[${icon}] Cell ${String(report["cell"])}: ${String(report["label"])} (${duration})`);
+  if (Array.isArray(report["checks"])) {
+    for (const check of report["checks"]) {
       if (!isRecord(check)) {
         continue;
       }
-      const mark = check.passed === true ? "  ok  " : "  FAIL";
+      const mark = check["passed"] === true ? "  ok  " : "  FAIL";
       const detail =
-        typeof check.detail === "string" ? ` — ${check.detail.split("\n")[0] ?? ""}` : "";
-      console.log(`${mark} ${String(check.name)} (${String(check.durationMs)}ms)${detail}`);
+        typeof check["detail"] === "string" ? ` — ${check["detail"].split("\n")[0] ?? ""}` : "";
+      console.log(`${mark} ${String(check["name"])} (${String(check["durationMs"])}ms)${detail}`);
     }
   }
-  if (report.passed !== true && typeof report.error === "string") {
-    console.error(`  error: ${report.error}`);
+  if (report["passed"] !== true && typeof report["error"] === "string") {
+    console.error(`  error: ${report["error"]}`);
   }
 }
 
@@ -256,17 +256,18 @@ function selectCells(values) {
 function applyChildOutcome(cell, report, childRes, writtenByCell) {
   if (writtenByCell && (childRes.timedOut || childRes.signal !== null)) {
     const diagnostic = `Cell ${cell} ${describeChildResult(childRes)}`;
-    if (report.passed === true) {
-      report.passed = false;
-      report.error = `${diagnostic} despite passed report`;
-    } else if (typeof report.error === "string" && report.error !== "") {
-      report.error = `${report.error}\n${diagnostic}`;
+    if (report["passed"] === true) {
+      report["passed"] = false;
+      report["error"] = `${diagnostic} despite passed report`;
+    } else if (typeof report["error"] === "string" && report["error"] !== "") {
+      report["error"] = `${report["error"]}\n${diagnostic}`;
     } else {
-      report.error = diagnostic;
+      report["error"] = diagnostic;
     }
-  } else if (childRes.status !== 0 && report.passed === true) {
-    report.passed = false;
-    report.error = `Cell ${cell} exited with status ${String(childRes.status)} despite passed report`;
+  } else if (childRes.status !== 0 && report["passed"] === true) {
+    report["passed"] = false;
+    report["error"] =
+      `Cell ${cell} exited with status ${String(childRes.status)} despite passed report`;
   }
 }
 
@@ -443,7 +444,7 @@ async function main() {
 
     cleanupFixtures();
 
-    const allPassed = results.every((r) => r.passed === true);
+    const allPassed = results.every((r) => r["passed"] === true);
     if (jsonOutput) {
       emittedJson = true;
       console.log(
@@ -460,7 +461,7 @@ async function main() {
         ),
       );
     } else {
-      const passedCount = results.filter((r) => r.passed === true).length;
+      const passedCount = results.filter((r) => r["passed"] === true).length;
       console.log(`\nSummary: ${passedCount}/${results.length} cells passed.`);
     }
     if (!allPassed) {

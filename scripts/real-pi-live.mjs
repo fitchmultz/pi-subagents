@@ -26,8 +26,8 @@ import { sessionView } from "./real-pi-events.mjs";
  */
 
 const authAgentDir =
-  process.env.PI_REAL_SMOKE_AUTH_AGENT_DIR ??
-  (process.env.HOME !== undefined ? join(process.env.HOME, ".pi", "agent") : undefined);
+  process.env["PI_REAL_SMOKE_AUTH_AGENT_DIR"] ??
+  (process.env["HOME"] !== undefined ? join(process.env["HOME"], ".pi", "agent") : undefined);
 
 function copyLiveAuth(/** @type {string} */ agentDir) {
   if (authAgentDir === undefined || !existsSync(authAgentDir)) {
@@ -48,15 +48,15 @@ function copyLiveAuth(/** @type {string} */ agentDir) {
 
 function modelArgs() {
   const args = [];
-  if (process.env.PI_REAL_SMOKE_PROVIDER !== undefined) {
-    args.push("--provider", process.env.PI_REAL_SMOKE_PROVIDER);
+  if (process.env["PI_REAL_SMOKE_PROVIDER"] !== undefined) {
+    args.push("--provider", process.env["PI_REAL_SMOKE_PROVIDER"]);
   }
-  if (process.env.PI_REAL_SMOKE_MODEL !== undefined) {
+  if (process.env["PI_REAL_SMOKE_MODEL"] !== undefined) {
     args.push(
       "--model",
-      process.env.PI_REAL_SMOKE_MODEL,
+      process.env["PI_REAL_SMOKE_MODEL"],
       "--models",
-      process.env.PI_REAL_SMOKE_MODEL,
+      process.env["PI_REAL_SMOKE_MODEL"],
     );
   }
   return args;
@@ -93,11 +93,11 @@ function rpcSession(
         continue;
       }
       events.push(record);
-      if (record.type === "response" && record.id === "smoke" && record.success !== true) {
-        settle.reject(new Error(`RPC prompt was rejected: ${JSON.stringify(record.error)}`));
+      if (record["type"] === "response" && record["id"] === "smoke" && record["success"] !== true) {
+        settle.reject(new Error(`RPC prompt was rejected: ${JSON.stringify(record["error"])}`));
       }
-      if (record.type === "agent_settled") {
-        if (record.aborted === true) {
+      if (record["type"] === "agent_settled") {
+        if (record["aborted"] === true) {
           settle.reject(new Error("RPC main was aborted before the live smoke completed."));
           continue;
         }
@@ -139,14 +139,16 @@ async function runLiveSession(
       }),
     ]);
     if (
-      !view.events.some((event) => event.type === "tool_execution_start" && event.toolName === tool)
+      !view.events.some(
+        (event) => event["type"] === "tool_execution_start" && event["toolName"] === tool,
+      )
     ) {
       throw new Error(
         `${label} never invoked ${tool}; a matching final sentence is not execution evidence.`,
       );
     }
     const errors = view.events.filter(
-      (event) => event.type === "tool_execution_end" && event.isError === true,
+      (event) => event["type"] === "tool_execution_end" && event["isError"] === true,
     );
     if (errors.length > 0) {
       throw new Error(
@@ -173,8 +175,12 @@ function* savedAssistantModels(/** @type {string} */ file) {
     }
     /** @type {unknown} */ const entry = JSON.parse(line);
     assert.ok(isRecord(entry));
-    if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "assistant") {
-      const { provider = "", model = "" } = entry.message;
+    if (
+      entry["type"] === "message" &&
+      isRecord(entry["message"]) &&
+      entry["message"]["role"] === "assistant"
+    ) {
+      const { provider = "", model = "" } = entry["message"];
       assert.ok(typeof provider === "string" && typeof model === "string");
       yield `${provider}/${model}`;
     }
@@ -231,23 +237,23 @@ function asyncCompletion(/** @type {string} */ dir, /** @type {string} */ runId)
   }
   /** @type {unknown} */ const result = JSON.parse(readFileSync(resultPath, "utf8"));
   assert.ok(isRecord(result));
-  assert.ok(typeof result.status === "string");
-  assert.ok(result.error === undefined || typeof result.error === "string");
-  if (result.id !== runId) {
+  assert.ok(typeof result["status"] === "string");
+  assert.ok(result["error"] === undefined || typeof result["error"] === "string");
+  if (result["id"] !== runId) {
     throw new Error("Async completion belongs to another saved run");
   }
-  if (result.status !== "completed") {
-    throw new Error(`async run ${runId} ended ${result.status}: ${result.error ?? ""}`);
+  if (result["status"] !== "completed") {
+    throw new Error(`async run ${runId} ended ${result["status"]}: ${result["error"] ?? ""}`);
   }
   const processPath = join(dir, "actor.lock", "process.json");
   if (!existsSync(processPath)) {
     return { status: "completed; actor exit unconfirmed" };
   }
   /** @type {unknown} */ const actor = JSON.parse(readFileSync(processPath, "utf8"));
-  assert.ok(isRecord(actor) && typeof actor.pid === "number");
+  assert.ok(isRecord(actor) && typeof actor["pid"] === "number");
   return {
-    status: result.status,
-    output: isChildTreeAlive(processRef(actor.pid))
+    status: result["status"],
+    output: isChildTreeAlive(processRef(actor["pid"]))
       ? undefined
       : readFileSync(join(dir, "output.txt"), "utf8"),
   };
@@ -297,8 +303,8 @@ export async function runLiveSmoke(
     );
   }
   const childModelInstruction =
-    process.env.PI_REAL_SMOKE_MODEL !== undefined
-      ? ` Pass model '${process.env.PI_REAL_SMOKE_MODEL}' to every delegate call.`
+    process.env["PI_REAL_SMOKE_MODEL"] !== undefined
+      ? ` Pass model '${process.env["PI_REAL_SMOKE_MODEL"]}' to every delegate call.`
       : "";
   await runBasicLiveSmoke(runOptions, childModelInstruction);
   if (options.llmFull === true) {
@@ -306,7 +312,7 @@ export async function runLiveSmoke(
   }
   auditSavedModels(
     [join(runOptions.root, "sessions"), join(agentDir, "sessions", "agent-runs")],
-    process.env.PI_REAL_SMOKE_MODEL,
+    process.env["PI_REAL_SMOKE_MODEL"],
   );
 }
 

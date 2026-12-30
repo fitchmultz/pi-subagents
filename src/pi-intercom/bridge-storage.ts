@@ -70,7 +70,7 @@ function createDatabaseFile(path: string): FileIdentity | undefined {
       0o600,
     );
   } catch (error) {
-    if (isRecord(error) && error.code === "EEXIST") {
+    if (isRecord(error) && error["code"] === "EEXIST") {
       return undefined;
     }
     throw error;
@@ -98,7 +98,7 @@ function validateSidecars(path: string): void {
     try {
       privateFile(`${path}${suffix}`);
     } catch (error) {
-      if (isRecord(error) && error.code === "ENOENT") {
+      if (isRecord(error) && error["code"] === "ENOENT") {
         continue;
       }
       throw error;

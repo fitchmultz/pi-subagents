@@ -12,8 +12,8 @@ export function queryHostCapabilities(pi: Pick<ExtensionAPI, "events">): Subagen
   let capabilities: SubagentsHostCapabilities | undefined;
   pi.events.emit(PI_SUBAGENTS_HOST_CAPABILITIES_EVENT, {
     reply(value: unknown) {
-      if (isRecord(value) && typeof value.toolHost === "boolean") {
-        capabilities = { toolHost: capabilities?.toolHost === true || value.toolHost };
+      if (isRecord(value) && typeof value["toolHost"] === "boolean") {
+        capabilities = { toolHost: capabilities?.toolHost === true || value["toolHost"] };
       }
     },
   });

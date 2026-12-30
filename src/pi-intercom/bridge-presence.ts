@@ -58,12 +58,12 @@ export class PersistentPresence {
       );
       if (
         isRecord(value) &&
-        value.fingerprint === identity.fingerprint256 &&
-        typeof value.expires === "number" &&
-        Number.isFinite(value.expires) &&
-        value.expires > Date.now()
+        value["fingerprint"] === identity.fingerprint256 &&
+        typeof value["expires"] === "number" &&
+        Number.isFinite(value["expires"]) &&
+        value["expires"] > Date.now()
       ) {
-        return value.expires;
+        return value["expires"];
       }
     } catch {
       // An absent/invalid saved registration never grants a certificate identity.

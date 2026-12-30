@@ -45,8 +45,8 @@ export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): v
 }
 
 function retainedDelivery(frame: Record<string, unknown>) {
-  const from = normalizeSessionInfo(frame.from);
-  const message = normalizeMessage(frame.message);
+  const from = normalizeSessionInfo(frame["from"]);
+  const message = normalizeMessage(frame["message"]);
   if (!from || !message) {
     throw new Error("Invalid retained delivery");
   }
@@ -58,8 +58,8 @@ function retainedDelivery(frame: Record<string, unknown>) {
 function importer(peers: Map<string, ParkablePeer>) {
   let current: ParkablePeer | undefined;
   return (frame: Record<string, unknown>) => {
-    if (frame.type === "upgrade_parked") {
-      const info = normalizeSessionInfo(frame.info);
+    if (frame["type"] === "upgrade_parked") {
+      const info = normalizeSessionInfo(frame["info"]);
       if (!info || peers.has(info.id)) {
         throw new Error("Invalid parked identity");
       }
@@ -75,7 +75,7 @@ function importer(peers: Map<string, ParkablePeer>) {
           kind: "parked",
           retained: [],
           wake: { kind: "idle" },
-          ...(orphanTimestamp(frame.orphanedAt) ? { orphanedAt: frame.orphanedAt } : {}),
+          ...(orphanTimestamp(frame["orphanedAt"]) ? { orphanedAt: frame["orphanedAt"] } : {}),
         },
       };
       peers.set(info.id, current);
@@ -84,19 +84,19 @@ function importer(peers: Map<string, ParkablePeer>) {
     if (current?.parked === undefined) {
       throw new Error("Expected parked identity");
     }
-    if (frame.type === "features") {
+    if (frame["type"] === "features") {
       current = {
         ...current,
-        parking: frame.parking === true,
-        lastMessages: frame.lastMessages === true,
-        receiptReads: frame.receiptReads === true,
-        wakeNotices: frame.wakeNotices === true,
-        wakeResults: frame.wakeResults === true,
+        parking: frame["parking"] === true,
+        lastMessages: frame["lastMessages"] === true,
+        receiptReads: frame["receiptReads"] === true,
+        wakeNotices: frame["wakeNotices"] === true,
+        wakeResults: frame["wakeResults"] === true,
       };
       peers.set(current.info.id, current);
-    } else if (frame.type === "failure" && typeof frame.reason === "string") {
-      current.parked.lastFailure = frame.reason;
-    } else if (frame.type === "message") {
+    } else if (frame["type"] === "failure" && typeof frame["reason"] === "string") {
+      current.parked.lastFailure = frame["reason"];
+    } else if (frame["type"] === "message") {
       current.parked.retained.push(retainedDelivery(frame));
     } else {
       throw new Error("Unexpected upgrade frame");
@@ -138,18 +138,18 @@ export async function prepareHandoff(
             if (!isRecord(frame)) {
               throw new Error("Invalid broker upgrade response");
             }
-            if (frame.type === "upgrade_prepared") {
+            if (frame["type"] === "upgrade_prepared") {
               prepared = true;
               socket.setTimeout(5000);
               writeMessage(socket, { type: "ready_to_commit" });
-            } else if (frame.type === "upgrade_committed") {
+            } else if (frame["type"] === "upgrade_committed") {
               if (!prepared || !publication.isSocketPublished()) {
                 throw new Error("Broker socket was not published");
               }
               writeMessage(socket, { type: "upgrade_ack" });
-            } else if (frame.type === "upgrade_published" && publication.isPublished()) {
+            } else if (frame["type"] === "upgrade_published" && publication.isPublished()) {
               writeMessage(socket, { type: "publication_ack" });
-            } else if (frame.type === "upgrade_finished" && publication.isPublished()) {
+            } else if (frame["type"] === "upgrade_finished" && publication.isPublished()) {
               resolve("finished");
             } else {
               receive(frame);

@@ -331,7 +331,7 @@ export class IntercomSessionEvents {
     });
     this.pi.events.on("pi-change-working-dir:execution-cwd-changed", (event) => {
       const ctx = lifecycle.live();
-      if (ctx && isRecord(event) && event.sessionManager === ctx.sessionManager) {
+      if (ctx && isRecord(event) && event["sessionManager"] === ctx.sessionManager) {
         this.scheduleGitRefresh(ctx);
       }
     });

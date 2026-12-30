@@ -295,15 +295,17 @@ export class ActorObservation {
   private helloLevel(message: unknown): Level | undefined {
     if (
       !isRecord(message) ||
-      message.t !== "hello" ||
-      message.v !== 1 ||
-      !sameSecret(message.token, this.identity.token) ||
-      message.rootId !== this.identity.rootId ||
-      message.sessionId !== this.identity.sessionId
+      message["t"] !== "hello" ||
+      message["v"] !== 1 ||
+      !sameSecret(message["token"], this.identity.token) ||
+      message["rootId"] !== this.identity.rootId ||
+      message["sessionId"] !== this.identity.sessionId
     ) {
       return undefined;
     }
-    return message.level === "detail" || message.level === "activity" ? message.level : undefined;
+    return message["level"] === "detail" || message["level"] === "activity"
+      ? message["level"]
+      : undefined;
   }
   /** Published entries are found first, so the leaf covers everything no longer live. */
   private snapshot(viewer: Viewer): string {

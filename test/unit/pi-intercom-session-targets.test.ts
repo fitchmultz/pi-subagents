@@ -541,7 +541,7 @@ nodeTest("lookupRepositoryIdentity honors GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYS
       await lookupRepositoryIdentity(repo),
       originHash("example.edu/system-rewrite/one"),
     );
-    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env["GIT_CONFIG_NOSYSTEM"] = "1";
     assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
   } finally {
     restoreEnv();
@@ -583,7 +583,7 @@ exec ${shellQuote(realGit)} "$@"
     });
     try {
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
-      process.env.PATH = shimB;
+      process.env["PATH"] = shimB;
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/second-git/one"));
     } finally {
       restoreEnv();
@@ -605,7 +605,7 @@ nodeTest(
       { mode: 0o755 },
     );
     const restoreEnv = setTestEnv({
-      PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+      PATH: `${fakeBin}${path.delimiter}${process.env["PATH"] ?? ""}`,
     });
     try {
       const started = Date.now();
@@ -688,7 +688,7 @@ exec ${shellQuote(realGit)} "$@"
       { mode: 0o755 },
     );
     const restoreEnv = setTestEnv({
-      PATH: `${shim}${path.delimiter}${process.env.PATH ?? ""}`,
+      PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}`,
     });
     try {
       assert.deepEqual(await trackedRequestPaths(repo, ["src"]), []);
@@ -714,9 +714,9 @@ nodeTest("git lookups ignore inherited Git repository overrides", async () => {
     initGitRepo(second, "https://example.com/team/second.git");
     writeFileSync(path.join(second, "second-only.ts"), "export {};\n");
     execFileSync("git", ["-C", second, "add", "second-only.ts"], { stdio: "ignore" });
-    process.env.GIT_DIR = path.join(first, ".git");
-    process.env.GIT_COMMON_DIR = path.join(first, ".git");
-    process.env.GIT_WORK_TREE = first;
+    process.env["GIT_DIR"] = path.join(first, ".git");
+    process.env["GIT_COMMON_DIR"] = path.join(first, ".git");
+    process.env["GIT_WORK_TREE"] = first;
 
     assert.notEqual(await resolveSessionProjectId(first), await resolveSessionProjectId(second));
     assert.equal((await resolveSessionGitContext(second)).gitRepo, "second");
@@ -774,7 +774,7 @@ nodeTest(
   { skip: process.platform === "win32" },
   async () => {
     const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-cwd-"));
-    const previousPath = process.env.PATH;
+    const previousPath = process.env["PATH"];
     try {
       const fakeBin = path.join(root, "bin");
       const project = path.join(root, "untrusted-project");
@@ -789,15 +789,15 @@ printf '%s\\n' ${shellQuote(path.join(root, "common.git"))}
 `,
         { mode: 0o755 },
       );
-      process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
+      process.env["PATH"] = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
 
       await resolveSessionProjectId(project);
       assert.equal(readFileSync(capturedCwd, "utf8"), path.dirname(process.execPath));
     } finally {
       if (previousPath === undefined) {
-        delete process.env.PATH;
+        delete process.env["PATH"];
       } else {
-        process.env.PATH = previousPath;
+        process.env["PATH"] = previousPath;
       }
       rmSync(root, { recursive: true, force: true });
     }

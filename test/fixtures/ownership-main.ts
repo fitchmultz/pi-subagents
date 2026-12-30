@@ -84,14 +84,14 @@ const readActorPid = () => {
   try {
     const saved: unknown = JSON.parse(readFileSync(actorFile, "utf8"));
     assertRecord(saved);
-    return typeof saved.pid === "number" ? saved.pid : undefined;
+    return typeof saved["pid"] === "number" ? saved["pid"] : undefined;
   } catch {
     return;
   }
 };
 process.on("message", (message: unknown) => {
   assertRecord(message);
-  const action = message.action;
+  const action = message["action"];
   const execute = async () => {
     if (action === "hold") {
       held = new OwnershipLock(base);
@@ -104,10 +104,10 @@ process.on("message", (message: unknown) => {
       // Real runners stop at the preload hold, before SDK/provider effects, until this owner exits.
       const previousPid = action === "ensure" ? readActorPid() : undefined;
       const heldBefore = heldConnectionsSeen;
-      const priorOptions = process.env.NODE_OPTIONS;
-      const priorHold = process.env.PI_OWNERSHIP_HOLD_SOCKET;
-      process.env.NODE_OPTIONS = `--import=${holdUrl}`;
-      process.env.PI_OWNERSHIP_HOLD_SOCKET = holdSocket;
+      const priorOptions = process.env["NODE_OPTIONS"];
+      const priorHold = process.env["PI_OWNERSHIP_HOLD_SOCKET"];
+      process.env["NODE_OPTIONS"] = `--import=${holdUrl}`;
+      process.env["PI_OWNERSHIP_HOLD_SOCKET"] = holdSocket;
       try {
         await ensureActor(
           base,
@@ -115,19 +115,19 @@ process.on("message", (message: unknown) => {
         );
       } finally {
         if (priorOptions === undefined) {
-          delete process.env.NODE_OPTIONS;
+          delete process.env["NODE_OPTIONS"];
         } else {
-          process.env.NODE_OPTIONS = priorOptions;
+          process.env["NODE_OPTIONS"] = priorOptions;
         }
         if (priorHold === undefined) {
-          delete process.env.PI_OWNERSHIP_HOLD_SOCKET;
+          delete process.env["PI_OWNERSHIP_HOLD_SOCKET"];
         } else {
-          process.env.PI_OWNERSHIP_HOLD_SOCKET = priorHold;
+          process.env["PI_OWNERSHIP_HOLD_SOCKET"] = priorHold;
         }
       }
       const record: unknown = JSON.parse(readFileSync(actorFile, "utf8"));
       assertRecord(record);
-      if (action === "ensure" && record.pid !== previousPid) {
+      if (action === "ensure" && record["pid"] !== previousPid) {
         await waitForHeldConnection(heldBefore);
       }
       return { record };

@@ -129,9 +129,9 @@ async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> 
   try {
     const peer = await resolveConnectedTarget(client, to);
     const result = await client.last(peer ?? to, {
-      ...(typeof query.entryId === "string" ? { entryId: query.entryId } : {}),
-      ...(typeof query.offset === "number" ? { offset: query.offset } : {}),
-      ...(typeof query.limit === "number" ? { limit: query.limit } : {}),
+      ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
+      ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
+      ...(typeof query["limit"] === "number" ? { limit: query["limit"] } : {}),
     });
     return "error" in result ? { version: 1, error: result.error } : { version: 1, result };
   } finally {
@@ -150,7 +150,7 @@ async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> 
     if (request.command === "leads") {
       const sessions = await client.projectLeads(
         true,
-        input.subscribe === true ? request.origin : undefined,
+        input["subscribe"] === true ? request.origin : undefined,
       );
       return sessions === undefined
         ? { version: 1, error: "Could not read project leads" }
@@ -171,14 +171,14 @@ function sendOptions(value: unknown, nativeSender: boolean): SendOptions {
   if (!isRecord(value)) {
     throw new Error("Invalid message format");
   }
-  if (nativeSender && value.returnAddress !== undefined) {
+  if (nativeSender && value["returnAddress"] !== undefined) {
     throw new Error("returnAddress is only for forwarded sends.");
   }
   const message = {
-    id: value.messageId,
+    id: value["messageId"],
     timestamp: 0,
-    returnAddress: value.returnAddress,
-    content: { text: value.text, attachments: value.attachments },
+    returnAddress: value["returnAddress"],
+    content: { text: value["text"], attachments: value["attachments"] },
   };
   if (!isMessage(message)) {
     throw new Error("Invalid message format");
@@ -197,7 +197,7 @@ function senderOf(from: unknown): RemoteMessage["from"] | undefined {
 
 function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
   const { device, to, nativeSender } = input;
-  const from = senderOf(input.from);
+  const from = senderOf(input["from"]);
   if (!isAddressName(device) || from === undefined || typeof to !== "string") {
     throw new Error("Expected a device, a sender, a target and a message.");
   }
@@ -207,7 +207,7 @@ function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
     device,
     from,
     to,
-    message: sendOptions(input.message, nativeSender === true),
+    message: sendOptions(input["message"], nativeSender === true),
     ...(nativeSender === true ? { nativeSender } : {}),
   };
 }
@@ -308,13 +308,13 @@ function parseRequest(input: string): { readonly request: RemoteRequest; readonl
   const body: unknown = JSON.parse(input);
   if (
     !isRecord(body) ||
-    body.version !== 1 ||
-    typeof body.command !== "string" ||
-    !isAddressName(body.origin)
+    body["version"] !== 1 ||
+    typeof body["command"] !== "string" ||
+    !isAddressName(body["origin"])
   ) {
     throw new Error("Expected a version 1 request with a command and an origin device.");
   }
-  return { request: { version: 1, command: body.command, origin: body.origin }, body };
+  return { request: { version: 1, command: body["command"], origin: body["origin"] }, body };
 }
 
 async function answer(input: string): Promise<RemoteReply> {

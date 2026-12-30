@@ -63,7 +63,7 @@ import { ExternalPeer, type ExternalPeerAdapter } from "../../src/pi-intercom/ha
 import type { WakeDeliveryResult } from "../../src/pi-intercom/harness/types.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 
-const cwd = text(process.env.HOME);
+const cwd = text(process.env["HOME"]);
 const config = loadConfig(() => undefined);
 const sourceRoot = new URL("../../src/pi-intercom/", import.meta.url);
 
@@ -182,14 +182,14 @@ nodeTest(
     proc.stdin.end(rpc("ping", 7));
     assert.deepEqual(await closed, [0, null]);
     assert.deepEqual(
-      responses.map((response) => response.id),
+      responses.map((response) => response["id"]),
       [null, 2, null, "bad-params", 4, null, 7],
     );
     assert.deepEqual(
-      responses.slice(0, 6).map((response) => record(response.error).code),
+      responses.slice(0, 6).map((response) => record(response["error"])["code"]),
       Array(6).fill(-32600),
     );
-    assert.deepEqual(responses.at(-1)?.result, {});
+    assert.deepEqual(responses.at(-1)?.["result"], {});
   },
 );
 
@@ -201,7 +201,7 @@ nodeTest(
     const detach = Promise.withResolvers<net.Socket>();
     let detachCalls = 0;
     await controlServer(t, harnessControlSocketPath(), (socket, request) => {
-      if (request.type === "mcp_detach") {
+      if (request["type"] === "mcp_detach") {
         detachCalls += 1;
         detach.resolve(socket);
       } else {
@@ -218,7 +218,7 @@ nodeTest(
     assert.equal(proc.kill("SIGINT"), true);
     const response = once(createInterface({ input: proc.stdout }), "line");
     proc.stdout.resume();
-    assert.equal(textAt(record(json(text((await response)[0])).result).content), body);
+    assert.equal(textAt(record(json(text((await response)[0]))["result"])["content"]), body);
     socket.end("{}\n");
     assert.deepEqual(await closed, [0, null]);
     assert.equal(detachCalls, 1);
@@ -231,7 +231,7 @@ nodeTest(
   async (t) => {
     let detached = false;
     await controlServer(t, harnessControlSocketPath(), (socket, request) => {
-      detached ||= request.type === "mcp_detach";
+      detached ||= request["type"] === "mcp_detach";
       socket.end("{}\n");
     });
     const { proc, closed } = child(t, [script("codex", "mcp-server")]);
@@ -271,10 +271,10 @@ nodeTest(
   async (t) => {
     const requests: unknown[] = [];
     await controlServer(t, harnessControlSocketPath(), (socket, request) => {
-      if (request.type === "ping") {
+      if (request["type"] === "ping") {
         socket.end('{"ok":true}\n');
       } else {
-        requests.push(request.type);
+        requests.push(request["type"]);
         socket.write("a".repeat(17 * 1024 * 1024));
       }
     });
@@ -759,7 +759,7 @@ nodeTest(
     });
     await setImmediate();
     assert.equal(stopped, false);
-    assert.equal(record(readJson(path.join(owner.base, "attachment.json"))).attached, true);
+    assert.equal(record(readJson(path.join(owner.base, "attachment.json")))["attached"], true);
     release.resolve(undefined);
     await closing;
     assert.equal(lateCommit, false);
@@ -1210,13 +1210,13 @@ nodeTest(
     });
   `,
     );
-    const previous = process.env.PI_INTERCOM_CODEX_EXE;
-    process.env.PI_INTERCOM_CODEX_EXE = exe;
+    const previous = process.env["PI_INTERCOM_CODEX_EXE"];
+    process.env["PI_INTERCOM_CODEX_EXE"] = exe;
     t.after(() => {
       if (previous === undefined) {
-        delete process.env.PI_INTERCOM_CODEX_EXE;
+        delete process.env["PI_INTERCOM_CODEX_EXE"];
       } else {
-        process.env.PI_INTERCOM_CODEX_EXE = previous;
+        process.env["PI_INTERCOM_CODEX_EXE"] = previous;
       }
     });
     await using pool = new CodexAppServerPool();
@@ -1227,7 +1227,7 @@ nodeTest(
     assert.doesNotMatch(failed.error, /left-outside-tail/);
     assert.ok(Date.now() - start < 3000);
     const replacement = await pool.readLastMessage(history(home));
-    assert.equal(record(replacement).text, "replacement answer");
+    assert.equal(record(replacement)["text"], "replacement answer");
     assert.equal(isPidDead(Number(fs.readFileSync(path.join(home, "old-pid")))), true);
   },
 );
@@ -1269,13 +1269,13 @@ nodeTest(
     });
   `,
     );
-    const previous = process.env.PI_INTERCOM_CODEX_EXE;
-    process.env.PI_INTERCOM_CODEX_EXE = exe;
+    const previous = process.env["PI_INTERCOM_CODEX_EXE"];
+    process.env["PI_INTERCOM_CODEX_EXE"] = exe;
     t.after(() => {
       if (previous === undefined) {
-        delete process.env.PI_INTERCOM_CODEX_EXE;
+        delete process.env["PI_INTERCOM_CODEX_EXE"];
       } else {
-        process.env.PI_INTERCOM_CODEX_EXE = previous;
+        process.env["PI_INTERCOM_CODEX_EXE"] = previous;
       }
     });
     await using pool = new CodexAppServerPool();

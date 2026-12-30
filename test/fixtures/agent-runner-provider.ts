@@ -117,7 +117,7 @@ function preflightResponses(
         : fauxAssistantMessage([fauxToolCall("change_dir", { path: cwd })]);
     }
     if (message.includes("DELEGATED_WRITE")) {
-      const cwdSection = getCurrentSystemMessage(context.messages)?.sections?.cwd ?? "";
+      const cwdSection = getCurrentSystemMessage(context.messages)?.sections?.["cwd"] ?? "";
       fs.writeFileSync(path.join(agentDir, "delegated-cwd"), cwdSection);
       return writeTool("delegated.md", "Delegated edit after wake.\n");
     }
@@ -169,7 +169,7 @@ function runnerResponses(pi: ExtensionAPI, agentDir: string) {
 }
 
 export default function (pi: ExtensionAPI): void {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = process.env["PI_CODING_AGENT_DIR"];
   assert.ok(
     agentDir !== undefined && agentDir !== "",
     "expected the runner's private agent directory",

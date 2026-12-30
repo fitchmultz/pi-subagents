@@ -27,19 +27,7 @@ const sites: readonly Site[] = [
     file: "src/agent/observe-layout.ts",
     id: "QX-004",
     rule: "typescript/no-unsafe-assignment",
-    selector: "<module>/tuiPromise = import(root.href)",
-  },
-  {
-    file: "src/agent/observe-layout.ts",
-    id: "QX-004",
-    rule: "typescript/no-unsafe-assignment",
-    selector: '<module>/layoutPromise = import(new URL("./layout.js", root).href)',
-  },
-  {
-    file: "src/agent/observe-layout.ts",
-    id: "QX-004",
-    rule: "typescript/no-unsafe-assignment",
-    selector: '<module>/dispatchPromise = import(new URL("./tui.js", root).href)',
+    selector: "importHostTui/module = import(new URL(file, root).href)",
   },
   {
     file: ".github/scripts/ci-host.mjs",
@@ -215,20 +203,20 @@ function checkComment(file: string, value: string): void {
     `${file}: unapproved inline configuration: ${value}`,
   );
   // TypeScript recognizes extra leading slashes and the last line of a block
-  // comment. File pragmas are case insensitive; line directives match prefixes.
+  // comment. Check directive prefixes regardless of case.
   const directive =
     value
       .split(/[\r\n\u2028\u2029]/u)
       .at(-1)
       ?.replace(/^\s*[/*]*\s*/, "") ?? "";
   assert.ok(
-    !/^@ts-nocheck/i.test(directive) && !directive.startsWith("@ts-ignore"),
+    !/^@ts-(?:nocheck|ignore)/i.test(directive),
     `${file}: compiler suppression is forbidden`,
   );
-  if (directive.startsWith("@ts-expect-error")) {
+  if (/^@ts-expect-error/i.test(directive)) {
     assert.match(
       file,
-      /\.(?:test|spec)-d\.[cm]?ts$/,
+      /\.(?:test|spec)-d\.(?:ts|tsx|mts|cts)$/,
       "Expected compiler failures belong in negative type tests",
     );
     assert.ok(

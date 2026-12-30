@@ -1,6 +1,6 @@
 # Active-child viewer real-PTY acceptance
 
-Opt-in driver (`test/support/active-child-viewer-pty.ts`) exercising `/agents` across a real `tmux` PTY, real Pi CLI, deterministic observe fixture, and detached child runner (complementing `test/integration/agent-observe.test.ts`).
+Opt-in driver (`test/support/active-child-viewer-pty.ts`) exercising `/agents` across a real `tmux` PTY, real Pi CLI, deterministic observe fixture, and detached child runner (complementing `test/integration/agent-observe-{native,cache,workbench}.test.ts`).
 
 ## Usage
 

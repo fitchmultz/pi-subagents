@@ -255,7 +255,7 @@ export class DeviceLeads {
   receive(socket: Socket, msg: UnknownRecord): void {
     const { origin, row } = msg;
     if (
-      msg.version !== 1 ||
+      msg["version"] !== 1 ||
       !isAddressName(origin) ||
       !this.accepts(socket, origin, row === undefined)
     ) {
@@ -264,11 +264,11 @@ export class DeviceLeads {
       }
       return;
     }
-    if (msg.pong === true || msg.ping === true) {
+    if (msg["pong"] === true || msg["ping"] === true) {
       const current = this.incoming.get(origin);
       if (current?.socket === socket) {
         heard(current);
-        if (msg.ping === true) {
+        if (msg["ping"] === true) {
           writeMessage(socket, { type: "published" });
         }
       }

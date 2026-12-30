@@ -42,7 +42,7 @@ assert.ok(
   version !== null && semver.gte(version, "1.9.0"),
   "Selected host is below the supported 1.9.0 floor",
 );
-const expectedVersion = process.env.PI_COMPAT_EXPECTED_VERSION;
+const expectedVersion = process.env["PI_COMPAT_EXPECTED_VERSION"];
 if (expectedVersion !== undefined) {
   assert.equal(manifest.version, expectedVersion);
 }
@@ -53,7 +53,7 @@ assert.equal(
 const hash = (/** @type {string} */ path) => sha256("sha256", readFileSync(path), "hex");
 console.log(
   JSON.stringify({
-    host: process.env.PI_COMPAT_HOST ?? "local",
+    host: process.env["PI_COMPAT_HOST"] ?? "local",
     version: manifest.version,
     node: process.version,
     hostRoot,

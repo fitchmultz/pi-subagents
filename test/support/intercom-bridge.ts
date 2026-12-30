@@ -33,18 +33,18 @@ export async function bridgeApi(bridge: BridgeProcess, credential: Credential): 
     .split("\n")
     .filter((line) => line !== "")
     .map(json)
-    .find((line) => line.event === "listening");
+    .find((line) => line["event"] === "listening");
   assertDefined(ready);
-  const url = `https://127.0.0.1:${numberValue(ready.port)}`;
-  return { url, api: bridgeRequest(url, credential), host: ready.host };
+  const url = `https://127.0.0.1:${numberValue(ready["port"])}`;
+  return { url, api: bridgeRequest(url, credential), host: ready["host"] };
 }
 export function parseCredential(value: unknown): Credential {
   const input = record(value);
   return {
-    ca: text(input.ca),
-    cert: text(input.cert),
-    key: text(input.key),
-    fingerprint256: text(input.fingerprint256),
+    ca: text(input["ca"]),
+    cert: text(input["cert"]),
+    key: text(input["key"]),
+    fingerprint256: text(input["fingerprint256"]),
   };
 }
 export function bridgeRequest(url: string, credential: Credential): BridgeApi["api"] {

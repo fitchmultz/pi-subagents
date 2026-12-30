@@ -8,12 +8,12 @@ import { hasErrorCode, isRecord } from "../src/shared/unknown.ts";
 /** Known short temp parent, or the supervisor-owned cell temp root inherited by matrix cells. */
 export function tempRootParent() {
   if (
-    process.env.COMPAT_REPORT_FILE !== undefined &&
-    process.env.COMPAT_REPORT_FILE !== "" &&
-    process.env.TMPDIR !== undefined &&
-    process.env.TMPDIR !== ""
+    process.env["COMPAT_REPORT_FILE"] !== undefined &&
+    process.env["COMPAT_REPORT_FILE"] !== "" &&
+    process.env["TMPDIR"] !== undefined &&
+    process.env["TMPDIR"] !== ""
   ) {
-    return process.env.TMPDIR;
+    return process.env["TMPDIR"];
   }
   return process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
 }
@@ -24,16 +24,18 @@ function parseBuildInfo(/** @type {string} */ stdout) {
     const info = JSON.parse(stdout);
     if (
       isRecord(info) &&
-      isRecord(info.package) &&
-      info.package.name === "@earendil-works/pi-coding-agent" &&
-      typeof info.package.path === "string" &&
+      isRecord(info["package"]) &&
+      info["package"]["name"] === "@earendil-works/pi-coding-agent" &&
+      typeof info["package"]["path"] === "string" &&
       "fork" in info
     ) {
       const commit =
-        isRecord(info.fork) && typeof info.fork.commit === "string" && info.fork.commit !== ""
-          ? info.fork.commit
+        isRecord(info["fork"]) &&
+        typeof info["fork"]["commit"] === "string" &&
+        info["fork"]["commit"] !== ""
+          ? info["fork"]["commit"]
           : null;
-      return { root: info.package.path, commit };
+      return { root: info["package"]["path"], commit };
     }
   } catch {
     // Official Pi or non-Pi binaries do not emit Fitch Pi's JSON --build-info payload.
@@ -75,7 +77,8 @@ function probeBuildInfo(
 function installedFork() {
   // npm prepends the project's official Pi binary. Discover Pi on the rest of PATH.
   const localBin = fileURLToPath(new URL("../node_modules/.bin", import.meta.url));
-  const path = process.env.PATH?.split(delimiter)
+  const path = process.env["PATH"]
+    ?.split(delimiter)
     .filter((directory) => resolve(directory) !== localBin)
     .join(delimiter);
   return probeBuildInfo(
@@ -102,15 +105,15 @@ function builtFork(/** @type {string} */ dir) {
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   if (
     !isRecord(manifest) ||
-    manifest.name !== "@earendil-works/pi-coding-agent" ||
-    typeof manifest.version !== "string" ||
-    !isRecord(manifest.bin) ||
-    typeof manifest.bin.pi !== "string" ||
+    manifest["name"] !== "@earendil-works/pi-coding-agent" ||
+    typeof manifest["version"] !== "string" ||
+    !isRecord(manifest["bin"]) ||
+    typeof manifest["bin"]["pi"] !== "string" ||
     !existsSync(index)
   ) {
     throw new Error(`Not a built pi-coding-agent package: ${root}`);
   }
-  const cliPath = join(root, manifest.bin.pi);
+  const cliPath = join(root, manifest["bin"]["pi"]);
   if (!existsSync(cliPath)) {
     throw new Error(
       `Selected Fitch Pi package is missing its CLI at ${cliPath}. Build the package before selecting it.`,
@@ -122,7 +125,7 @@ function builtFork(/** @type {string} */ dir) {
   if (buildInfo === null) {
     throw new Error(`Selected package is not a Fitch Pi build (--build-info failed): ${root}`);
   }
-  return { root, index, cli, version: manifest.version, commit: buildInfo.commit };
+  return { root, index, cli, version: manifest["version"], commit: buildInfo.commit };
 }
 
 function resolveForkTarget(/** @type {string | undefined} */ forkDir) {
@@ -140,7 +143,7 @@ function resolveForkTarget(/** @type {string | undefined} */ forkDir) {
 }
 
 export function resolveFork(/** @type {string | undefined} */ forkDir) {
-  const { dir, installedCommit } = resolveForkTarget(forkDir ?? process.env.PI_FORK_DIR);
+  const { dir, installedCommit } = resolveForkTarget(forkDir ?? process.env["PI_FORK_DIR"]);
   const target = builtFork(dir);
   return { ...target, commit: target.commit ?? installedCommit };
 }

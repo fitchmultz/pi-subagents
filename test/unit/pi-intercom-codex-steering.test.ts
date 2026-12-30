@@ -44,7 +44,7 @@ nodeTest("Codex control WebSocket connects through paths with spaces and non-ASC
   assert.equal(outcome.ok, true, outcome.reason);
   await daemon.closed;
   assert.deepEqual(
-    daemon.calls.map((call) => call.method),
+    daemon.calls.map((call) => call["method"]),
     ["initialize", "initialized", "thread/read", "thread/turns/list", "turn/steer"],
   );
 });
@@ -62,14 +62,14 @@ for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
       const elapsed = performance.now() - started;
       assert.ok(elapsed >= 1400 && elapsed < 3000, `Expected a 1500ms timeout, got ${elapsed}ms`);
       assert.deepEqual(
-        daemon.calls.map((call) => call.method),
+        daemon.calls.map((call) => call["method"]),
         ["initialize"],
       );
       return;
     }
     const steer = mode === "active" || mode === "rejected";
     assert.deepEqual(
-      daemon.calls.map((call) => call.method),
+      daemon.calls.map((call) => call["method"]),
       [
         "initialize",
         "initialized",
@@ -78,10 +78,10 @@ for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
         ...(steer ? ["turn/steer"] : []),
       ],
     );
-    assert.deepEqual(daemon.calls[2]?.params, { threadId: "thread" });
+    assert.deepEqual(daemon.calls[2]?.["params"], { threadId: "thread" });
     assert.deepEqual(daemon.pongs, ["hello"]);
     if (mode !== "idle") {
-      assert.deepEqual(daemon.calls[3]?.params, {
+      assert.deepEqual(daemon.calls[3]?.["params"], {
         threadId: "thread",
         sortDirection: "desc",
         limit: 1,
@@ -89,7 +89,7 @@ for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
       });
     }
     if (steer) {
-      assert.deepEqual(daemon.calls[4]?.params, {
+      assert.deepEqual(daemon.calls[4]?.["params"], {
         threadId: "thread",
         expectedTurnId: "current",
         input: [{ type: "text", text: message }],
@@ -183,9 +183,9 @@ for await (const line of createInterface({input: process.stdin})) {
   const calls = () => readFileSync(log, "utf8").trim().split("\n").map(json);
   const edits = () =>
     calls()
-      .filter((call) => call.method === "config/batchWrite")
-      .flatMap((call) => records(record(call.params).edits));
-  const state = () => record(record(record(readJson(config)).hooks).state);
+      .filter((call) => call["method"] === "config/batchWrite")
+      .flatMap((call) => records(record(call["params"])["edits"]));
+  const state = () => record(record(record(readJson(config))["hooks"])["state"]);
   const options = { codexHome: home, codexExe: exe, hookCommand: command };
   return { home, file, config, log, options, setConfig, state, calls, edits };
 }
@@ -196,9 +196,9 @@ nodeTest(
     const { file, options, calls, edits, state } = fakeCodex(t);
     writeFileSync(file, JSON.stringify({ metadata: "keep", hooks: { Stop: [unrelated] } }));
     await installCodexHooks(options);
-    assert.equal(new Set(calls().map((call) => call.pid)).size, 1);
+    assert.equal(new Set(calls().map((call) => call["pid"])).size, 1);
     assert.deepEqual(
-      calls().map((call) => call.method),
+      calls().map((call) => call["method"]),
       [
         "initialize",
         "config/read",
@@ -210,12 +210,12 @@ nodeTest(
         "hooks/list",
       ],
     );
-    assert.deepEqual(calls()[1]?.params, { includeLayers: true });
-    assert.deepEqual(calls().at(-2)?.params, { includeLayers: false });
-    assert.deepEqual(calls()[3]?.params, { cwds: [options.codexHome] });
+    assert.deepEqual(calls()[1]?.["params"], { includeLayers: true });
+    assert.deepEqual(calls().at(-2)?.["params"], { includeLayers: false });
+    assert.deepEqual(calls()[3]?.["params"], { cwds: [options.codexHome] });
     const document = record(readJson(file));
-    assert.equal(document.metadata, "keep");
-    const hooks = record(document.hooks);
+    assert.equal(document["metadata"], "keep");
+    const hooks = record(document["hooks"]);
     const context = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"];
     const events = [
       ...context,
@@ -239,11 +239,11 @@ nodeTest(
     }
     const [feature, trust] = edits();
     assert.deepEqual(feature, { keyPath: "features.hooks", mergeStrategy: "replace", value: true });
-    assert.equal(trust?.keyPath, "hooks.state");
-    assert.equal(trust.mergeStrategy, "upsert");
-    assert.equal(Object.keys(record(trust.value)).length, 9);
+    assert.equal(trust?.["keyPath"], "hooks.state");
+    assert.equal(trust["mergeStrategy"], "upsert");
+    assert.equal(Object.keys(record(trust["value"])).length, 9);
     assert.deepEqual(state()["opaque.stop:1:0"], { enabled: true, trusted_hash: "sha256:stop10" });
-    assert.deepEqual(state().other, other);
+    assert.deepEqual(state()["other"], other);
     assert.equal(Object.keys(state()).length, 10);
     utimesSync(file, 1700000000, 1700000000);
     await installCodexHooks(options);
@@ -272,15 +272,15 @@ for (const layers of [true, false]) {
       setConfig(true, { other, "opaque.preToolUse:0:1": { enabled: true, trusted_hash: "stale" } });
       await installCodexHooks(options);
       assert.equal(edits().length, 1);
-      assert.equal(edits()[0]?.mergeStrategy, "replace");
+      assert.equal(edits()[0]?.["mergeStrategy"], "replace");
       assert.equal(state()["opaque.preToolUse:0:1"], undefined);
-      assert.equal(state().system, undefined);
-      assert.deepEqual(state().other, other);
+      assert.equal(state()["system"], undefined);
+      assert.deepEqual(state()["other"], other);
       assert.deepEqual(state()["opaque.preToolUse:1:0"], {
         enabled: true,
         trusted_hash: "sha256:preToolUse10",
       });
-      assert.deepEqual(record(record(readJson(file)).hooks).PreToolUse, [
+      assert.deepEqual(record(record(readJson(file))["hooks"])["PreToolUse"], [
         unrelated,
         { hooks: [{ type: "command", command, additionalContextLimit: 0 }] },
       ]);
@@ -306,7 +306,7 @@ for (const existing of [true, false]) {
       await assert.rejects(installCodexHooks(options), /post-write verification failed/);
       assert.equal(existsSync(file), existing);
       assert.deepEqual(state(), priorState);
-      assert.equal(record(record(readJson(config)).features).hooks, existing);
+      assert.equal(record(record(readJson(config))["features"])["hooks"], existing);
       if (existing) {
         assert.equal(readFileSync(file, "utf8"), original);
         assert.equal(statSync(file).mtimeMs, 1700000000000);
@@ -323,7 +323,7 @@ nodeTest(
     writeFileSync(config, JSON.stringify({ features: {}, hooks: { state: { other } } }));
     writeFileSync(join(home, "reject-trust"), "");
     await assert.rejects(installCodexHooks(options), /post-write verification failed/);
-    const features = record(record(readJson(config)).features);
+    const features = record(record(readJson(config))["features"]);
     assert.equal(Object.hasOwn(features, "hooks"), false);
     assert.equal(existsSync(file), false);
   },
@@ -371,7 +371,7 @@ nodeTest(
     assert.throws(check, /untrusted/);
     setConfig(true, trusted);
     const document = record(readJson(file));
-    writeFileSync(file, JSON.stringify({ hooks: { ...record(document.hooks), Stop: [] } }));
+    writeFileSync(file, JSON.stringify({ hooks: { ...record(document["hooks"]), Stop: [] } }));
     assert.throws(check, /Stop/);
     writeFileSync(file, JSON.stringify(document));
     writeFileSync(join(home, "warn"), "");
@@ -412,15 +412,15 @@ nodeTest(
   "The hub consults native hook trust only when hooks.json exists and dates activation by that file",
   async (t) => {
     const { file, options, home, log, setConfig, config } = fakeCodex(t);
-    const previous = process.env.PI_INTERCOM_CODEX_EXE;
-    process.env.PI_INTERCOM_CODEX_EXE = options.codexExe;
+    const previous = process.env["PI_INTERCOM_CODEX_EXE"];
+    process.env["PI_INTERCOM_CODEX_EXE"] = options.codexExe;
     const pool = new CodexAppServerPool();
     deferCleanup(t, () => {
       pool.closeAll();
       if (previous === undefined) {
-        delete process.env.PI_INTERCOM_CODEX_EXE;
+        delete process.env["PI_INTERCOM_CODEX_EXE"];
       } else {
-        process.env.PI_INTERCOM_CODEX_EXE = previous;
+        process.env["PI_INTERCOM_CODEX_EXE"] = previous;
       }
     });
     assert.equal(await pool.trustedCodexHooksMtimeMs(home), undefined);
@@ -512,7 +512,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
     await installCodexHooks({ codexHome: home, codexExe: exe, hookCommand: command });
     const saved = record(readJson(config));
-    const savedState = record(record(saved.hooks).state);
+    const savedState = record(record(saved["hooks"])["state"]);
     assert.equal(Object.hasOwn(savedState, "system_only"), false);
   },
 );
@@ -593,12 +593,12 @@ nodeTest("Codex hooks install and rollback preserve symlinked hooks.json targets
   assert.match(readFileSync(realTarget, "utf8"), /\/old\/pi-intercom\/codex\/hook-cli\.js/);
   utimesSync(realTarget, 1700000000, 1700000000);
   const priorContent = readFileSync(realTarget, "utf8");
-  const batchWritesBefore = calls().filter((call) => call.method === "config/batchWrite").length;
+  const batchWritesBefore = calls().filter((call) => call["method"] === "config/batchWrite").length;
 
   // Rollback on post-write verification failure must write, fail verify, restore target bytes & mtime, and preserve symlink.
   writeFileSync(join(home, "reject-trust"), "");
   await assert.rejects(installCodexHooks(options), /post-write verification failed/);
-  const batchWritesAfter = calls().filter((call) => call.method === "config/batchWrite").length;
+  const batchWritesAfter = calls().filter((call) => call["method"] === "config/batchWrite").length;
   assert.ok(
     batchWritesAfter >= batchWritesBefore + 2,
     "rollback test must execute post-write trust and rollback writes",
@@ -619,7 +619,7 @@ nodeTest("Codex hooks install and rollback follow multi-hop dangling symlinks", 
   // Exercise rollback from an initially absent dangling target (initial hooks/list succeeds, write creates target, verify fails, rollback deletes target).
   writeFileSync(join(home, "reject-trust"), "");
   await assert.rejects(installCodexHooks(options), /post-write verification failed/);
-  const rollbackWrites = calls().filter((call) => call.method === "config/batchWrite").length;
+  const rollbackWrites = calls().filter((call) => call["method"] === "config/batchWrite").length;
   assert.ok(rollbackWrites >= 2, "dangling rollback test must execute write and rollback");
   assert.equal(lstatSync(file).isSymbolicLink(), true, "hooks.json symlink preserved on rollback");
   assert.equal(lstatSync(aliasLink).isSymbolicLink(), true, "alias symlink preserved on rollback");

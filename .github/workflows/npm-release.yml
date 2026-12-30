@@ -135,7 +135,7 @@ jobs:
             --artifact "$PI_RELEASE_CANDIDATE" --source-ref "$SOURCE_REF" \
             --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$PI_FORK_REF"
           PM="$(node -p 'require("./automation/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          npm exec --yes --ignore-scripts --package="$PM" -- npm install --global --ignore-scripts "$PM"
           node extension/.github/scripts/ci-host.mjs official "$OFFICIAL_VERSION" automation extension --phase sanity
           node extension/.github/scripts/ci-host.mjs fork "$RUNNER_TEMP/fork-package" automation extension --phase sanity
       - name: Bind package qualification to the retained candidate
@@ -170,7 +170,6 @@ jobs:
     uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@main
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-      NPM_BOOTSTRAP_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
     with:
       automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}

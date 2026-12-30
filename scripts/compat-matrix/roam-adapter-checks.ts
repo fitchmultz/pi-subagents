@@ -39,21 +39,21 @@ function brokerServer(sent: string[]) {
       createMessageReader(
         (frame) => {
           const msg = assertRecord(frame, "broker request");
-          if (msg.type === "register") {
+          if (msg["type"] === "register") {
             writeMessage(socket, {
               type: "registered",
               sessionId: "roam-test",
               brokerVersion: "2.4.0",
               lastMessages: true,
             });
-          } else if (msg.type === "list") {
+          } else if (msg["type"] === "list") {
             writeMessage(socket, {
               type: "sessions",
-              requestId: msg.requestId,
+              requestId: msg["requestId"],
               sessions: [{ id: "peer", name: "Editor", cwd: "/workspace", model: "faux" }],
             });
-          } else if (msg.type === "send") {
-            const messageId = assertString(getProp(msg.message, "id"), "broker message ID");
+          } else if (msg["type"] === "send") {
+            const messageId = assertString(getProp(msg["message"], "id"), "broker message ID");
             sent.push(messageId);
             writeMessage(
               socket,
@@ -119,8 +119,8 @@ function probes(host: RoamHost, harness: unknown, open: Record<string, unknown>,
       createRoutedResponder((ctx, _options, index) => {
         const user = latestUserText(ctx);
         const last = lastNonSystemMessage(ctx);
-        if (last?.role === "toolResult") {
-          return text(last.toolName === "read" ? messageText(last) : "Acknowledged");
+        if (last?.["role"] === "toolResult") {
+          return text(last["toolName"] === "read" ? messageText(last) : "Acknowledged");
         }
         if (user.includes("CHECK_LOCATION")) {
           return call("read", { path: marker }, `read-${id}`);
@@ -130,23 +130,23 @@ function probes(host: RoamHost, harness: unknown, open: Record<string, unknown>,
     );
     const answer = await callAsyncMethod(harness, "ask", id, host.backgroundContext);
     assert.equal(getProp(answer, "status"), "done", JSON.stringify(answer));
-    await waitForHarnessQuiet(host, open.durable, id);
+    await waitForHarnessQuiet(host, open["durable"], id);
     const entries = (await allConversationEntries(host, root)).slice(before);
     const result = assertRecord(
-      findToolResults(entries, name).find((item) => item.toolCallId === id),
+      findToolResults(entries, name).find((item) => item["toolCallId"] === id),
       id,
     );
-    assert.equal(result.isError, expectedError, messageText(result));
+    assert.equal(result["isError"], expectedError, messageText(result));
     const toolEntry = entries.find(
-      (entry) => Array.isArray(entry.model) && entry.model.includes(result),
+      (entry) => Array.isArray(entry["model"]) && entry["model"].includes(result),
     );
     const reports = entries
-      .filter((entry) => entry.kind === "fitchmultz.subagents.report")
-      .map((entry) => assertRecord(getProp(entry.data, "drawn"), "report"));
+      .filter((entry) => entry["kind"] === "fitchmultz.subagents.report")
+      .map((entry) => assertRecord(getProp(entry["data"], "drawn"), "report"));
     return {
       value: parseToolResultMessageJson(result, id),
-      taskId: assertNumber(toolEntry?.byTaskId, "Durable tool task"),
-      details: assertRecord(result.details, "tool details"),
+      taskId: assertNumber(toolEntry?.["byTaskId"], "Durable tool task"),
+      details: assertRecord(result["details"], "tool details"),
       reports,
     };
   };
@@ -162,39 +162,42 @@ async function checkPlacement(ask: Ask, open: Record<string, unknown>, folder: s
   symlinkSync(join(folder, "first"), join(folder, "linked"), "dir");
   const missing = await ask(roamTools.delegate, { task: "CHECK_LOCATION", cwd: "missing-folder" });
   assert.equal(missing.reports.length, 1);
-  assert.equal(missing.reports[0]?.outcome, "failed", JSON.stringify(missing.reports));
+  assert.equal(missing.reports[0]?.["outcome"], "failed", JSON.stringify(missing.reports));
   const first = await ask(roamTools.delegate, { task: "CHECK_LOCATION", cwd: "./linked" });
   assert.equal(
-    first.reports[0]?.outcome,
+    first.reports[0]?.["outcome"],
     "answered",
     `OpenHarness.moveLocation on task-owned child: ${JSON.stringify(first.reports)}`,
   );
-  const key = String(first.value.conversationId);
-  const location = () => getProp(getProp(getProp(open.locations, "value"), key), "folder");
+  const key = String(first.value["conversationId"]);
+  const location = () => getProp(getProp(getProp(open["locations"], "value"), key), "folder");
   assert.equal(location(), realpathSync(join(folder, "first")));
-  assert.match(assertString(first.reports[0].body, "first marker"), /marker-first/);
+  assert.match(assertString(first.reports[0]["body"], "first marker"), /marker-first/);
   const next = await ask(roamTools.agentRuns, {
     action: "continue",
-    runId: first.value.runId,
+    runId: first.value["runId"],
     prompt: "CHECK_LOCATION",
     cwd: join(folder, "second"),
   });
-  assert.ok(next.value.conversationId === first.value.conversationId, "continuation changed child");
+  assert.ok(
+    next.value["conversationId"] === first.value["conversationId"],
+    "continuation changed child",
+  );
   assert.equal(location(), realpathSync(join(folder, "second")));
-  assert.match(assertString(next.reports[0]?.body, "second marker"), /marker-second/);
+  assert.match(assertString(next.reports[0]?.["body"], "second marker"), /marker-second/);
 }
 
 async function checkBridge(ask: Ask, sent: string[]) {
   const status = await ask(roamTools.intercom, { action: "status" });
-  assert.equal(status.value.externalTransport, true);
+  assert.equal(status.value["externalTransport"], true);
   const send = { action: "send", to: "peer", message: "hello", external: true };
   const delivered = await ask(roamTools.intercom, send);
-  assert.equal(delivered.value.delivered, true, JSON.stringify(delivered.value));
+  assert.equal(delivered.value["delivered"], true, JSON.stringify(delivered.value));
   const refused = await ask(roamTools.intercom, send, true);
-  assert.equal(refused.value.accepted, false);
-  assert.equal(refused.value.reason, "offline");
-  assert.equal(refused.details.status, "failed");
-  const conversation = assertNumber(status.value.conversationId, "conversation");
+  assert.equal(refused.value["accepted"], false);
+  assert.equal(refused.value["reason"], "offline");
+  assert.equal(refused.details["status"], "failed");
+  const conversation = assertNumber(status.value["conversationId"], "conversation");
   assert.equal(sent.length, 2);
   assert.equal(sent[0], `durable-op-${conversation}-${delivered.taskId}`);
   assert.equal(sent[1], `durable-op-${conversation}-${refused.taskId}`);
@@ -206,8 +209,8 @@ export async function checkRoamAdapters(
   targetRoot: string,
   cell: 5 | 6,
 ): Promise<string> {
-  const repoRoot = assertString(process.env.COMPAT_REPO_ROOT, "COMPAT_REPO_ROOT");
-  const configuredBridge = process.env.PI_ROAM_FITCH_BRIDGE_DIR;
+  const repoRoot = assertString(process.env["COMPAT_REPO_ROOT"], "COMPAT_REPO_ROOT");
+  const configuredBridge = process.env["PI_ROAM_FITCH_BRIDGE_DIR"];
   const explicitBridge = configuredBridge !== undefined && configuredBridge !== "";
   const bridge = explicitBridge
     ? configuredBridge
@@ -216,7 +219,7 @@ export async function checkRoamAdapters(
   if (explicitBridge) {
     assert.ok(hasBridge, `PI_ROAM_FITCH_BRIDGE_DIR does not exist: ${bridge}`);
   }
-  const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
+  const previous = process.env["PI_INTERCOM_RUNTIME_DIR"];
   const dir = createShortTempDir("ps-ra-");
   try {
     const socket = join(dir, "broker.sock");
@@ -224,7 +227,7 @@ export async function checkRoamAdapters(
     await using broker = brokerServer(sent);
     const context = host.backgroundContext;
     const plugins = hasBridge ? [targetRoot, bridge] : [targetRoot];
-    process.env.PI_INTERCOM_RUNTIME_DIR = dir;
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = dir;
     broker.listen(socket);
     await once(broker, "listening");
     const server = await host.testServer(
@@ -248,7 +251,7 @@ export async function checkRoamAdapters(
           await callAsyncMethod(harness, "harness", context),
           "open harness",
         );
-        const root = await callAsyncMethod(open.durable, "root", context);
+        const root = await callAsyncMethod(open["durable"], "root", context);
         const location = await callAsyncMethod(
           open,
           "location",
@@ -263,14 +266,14 @@ export async function checkRoamAdapters(
         }
         if (cell === 6) {
           assert.equal(
-            typeof open.moveLocation,
+            typeof open["moveLocation"],
             "function",
             "Fitch Roam must provide OpenHarness.moveLocation",
           );
           await checkPlacement(ask, open, folder);
         } else {
           assert.equal(
-            typeof open.moveLocation,
+            typeof open["moveLocation"],
             "undefined",
             "Official Roam 1.12.0 inherits location",
           );
@@ -290,9 +293,9 @@ export async function checkRoamAdapters(
   } finally {
     try {
       if (previous === undefined) {
-        delete process.env.PI_INTERCOM_RUNTIME_DIR;
+        delete process.env["PI_INTERCOM_RUNTIME_DIR"];
       } else {
-        process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+        process.env["PI_INTERCOM_RUNTIME_DIR"] = previous;
       }
     } finally {
       removeTempDir(dir);

@@ -59,8 +59,8 @@ export function parseBrokerBuild(metadata: unknown): BrokerBuild | undefined {
 
 export function parseBrokerStatus(metadata: unknown): BrokerStatus | undefined {
   const build = parseBrokerBuild(metadata);
-  const pid = isRecord(metadata) ? metadata.pid : undefined;
-  const agentDir = isRecord(metadata) ? metadata.agentDir : undefined;
+  const pid = isRecord(metadata) ? metadata["pid"] : undefined;
+  const agentDir = isRecord(metadata) ? metadata["agentDir"] : undefined;
   if (
     !build ||
     typeof pid !== "number" ||
@@ -139,13 +139,13 @@ function loadPackageVersion(): string {
   } catch {
     return "0.0.0";
   }
-  if (!isRecord(manifest) || manifest.version === undefined) {
+  if (!isRecord(manifest) || manifest["version"] === undefined) {
     return "0.0.0";
   }
-  if (!isBrokerVersion(manifest.version)) {
+  if (!isBrokerVersion(manifest["version"])) {
     throw new Error("Invalid package version");
   }
-  return manifest.version;
+  return manifest["version"];
 }
 
 export function brokerPackageVersion(): string {

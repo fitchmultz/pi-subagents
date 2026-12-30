@@ -246,11 +246,11 @@ nodeTest("Stop queues and reports a cooperative request without confirming exit"
   assert.match(textAt(reply.content), /Stop requested; exit unconfirmed/);
   assert.doesNotMatch(textAt(reply.content), /No matching live actor/);
   assertRecord(reply.details);
-  assert.match(String(reply.details.note), /Cooperative stop requested/);
-  assert.equal(reply.details.stopAcknowledged, false);
-  assertRecord(reply.details.process);
-  assert.equal(reply.details.process.exitKnown, false);
-  const command = reply.details.stopRequest;
+  assert.match(String(reply.details["note"]), /Cooperative stop requested/);
+  assert.equal(reply.details["stopAcknowledged"], false);
+  assertRecord(reply.details["process"]);
+  assert.equal(reply.details["process"]["exitKnown"], false);
+  const command = reply.details["stopRequest"];
   assert.ok(typeof command === "string");
   const queued = read(path.join(directory, "commands", `${command}.json`), commandSchema);
   assert.equal(queued?.action, "stop");
@@ -539,10 +539,10 @@ function canOpenLibproc(): boolean {
     return false;
   }
   assertRecord(ffi);
-  assert.ok(typeof ffi.dlopen === "function");
+  assert.ok(typeof ffi["dlopen"] === "function");
   let handle: unknown;
   try {
-    handle = Reflect.apply(ffi.dlopen, ffi, ["/usr/lib/libproc.dylib"]);
+    handle = Reflect.apply(ffi["dlopen"], ffi, ["/usr/lib/libproc.dylib"]);
   } catch (error) {
     if (hasErrorCode(error, "ERR_ACCESS_DENIED")) {
       return false;
@@ -729,7 +729,7 @@ nodeTest(
       realRename(from, to);
       if (!replaced && to === attachmentFile) {
         const current = record(JSON.parse(fs.readFileSync(attachmentFile, "utf8")));
-        if (current.attached !== true) {
+        if (current["attached"] !== true) {
           replaced = true;
           writeFileSync(
             attachmentFile,

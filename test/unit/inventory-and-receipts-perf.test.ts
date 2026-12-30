@@ -46,22 +46,22 @@ function fixture(t: TestContext, owner = "parent") {
 nodeTest("warm list reuses optional metadata without hiding replacement or deletion", async (t) => {
   const { ctx, dir } = fixture(t);
   const list = async () =>
-    records(record((await executeOwnerRuns(ctx, { action: "list" })).details).runs)[0];
+    records(record((await executeOwnerRuns(ctx, { action: "list" })).details)["runs"])[0];
   const file = path.join(dir, "wake-failure.json");
   write(file, { at: 1, reason: "first" });
-  assert.equal(record((await list())?.lastWakeFailure).reason, "first");
+  assert.equal(record((await list())?.["lastWakeFailure"])["reason"], "first");
   const opens = t.mock.method(fs, "openSync");
   syncBuiltinESMExports();
   t.after(() => {
     opens.mock.restore();
     syncBuiltinESMExports();
   });
-  assert.equal(record((await list())?.lastWakeFailure).reason, "first");
+  assert.equal(record((await list())?.["lastWakeFailure"])["reason"], "first");
   assert.equal(opens.mock.callCount(), 0);
   write(file, { at: 2, reason: "second" });
-  assert.equal(record((await list())?.lastWakeFailure).reason, "second");
+  assert.equal(record((await list())?.["lastWakeFailure"])["reason"], "second");
   fs.rmSync(file);
-  assert.equal((await list())?.lastWakeFailure, undefined);
+  assert.equal((await list())?.["lastWakeFailure"], undefined);
 });
 
 nodeTest(
@@ -109,12 +109,15 @@ nodeTest(
     assert.equal(opened(path.join(dir, "launch.json")), 1);
     assert.equal(probes(), 1);
     assert.equal(journals.mock.callCount(), 1);
-    const rows = records(record(first.details).runs);
+    const rows = records(record(first.details)["runs"]);
     assert.deepEqual(
-      rows.map((row) => row.status),
+      rows.map((row) => row["status"]),
       ["interrupted", "interrupted"],
     );
-    assert.equal(records(rows.find((row) => row.id === "run")?.guidance)[0]?.state, "accepted");
+    assert.equal(
+      records(rows.find((row) => row["id"] === "run")?.["guidance"])[0]?.["state"],
+      "accepted",
+    );
     assert.doesNotMatch(JSON.stringify(first), /secret-/);
     const receiptId = manager.appendCustomMessageEntry("agent-completion", "done", false, {
       owner: ctx.owner,
@@ -133,24 +136,27 @@ nodeTest(
     assert.equal(opened(path.join(dir, "commands", `${command}.json`)), 0);
     assert.equal(opened(path.join(dir, "admissions", `${command}.json`)), 0);
     assert.equal(
-      records(json(text(next.structuredContent)).runs).find((row) => row.id === "run")
-        ?.nativeReceipt,
+      records(json(text(next.structuredContent))["runs"]).find((row) => row["id"] === "run")?.[
+        "nativeReceipt"
+      ],
       receiptId,
     );
     const followUp = enqueue(base, saved, { action: "steer", prompt: "Follow-up" });
-    const changed = records(record((await list()).details).runs).find((row) => row.id === "run");
-    assert.ok(records(changed?.guidance).some((entry) => entry.id === followUp));
+    const changed = records(record((await list()).details)["runs"]).find(
+      (row) => row["id"] === "run",
+    );
+    assert.ok(records(changed?.["guidance"]).some((entry) => entry["id"] === followUp));
     write(actorFile, { pid: process.pid, token: "old", identity: "unverified" });
     const exitFile = path.join(dir, "exit-old.json");
     write(exitFile, { pid: process.pid, code: 0, signal: null, at: 3 });
     const processOfFirst = async () =>
-      record(records(record((await list()).details).runs)[0]?.process);
-    assert.equal((await processOfFirst()).exitKnown, true);
-    assert.equal((await processOfFirst()).exitKnown, true);
+      record(records(record((await list()).details)["runs"])[0]?.["process"]);
+    assert.equal((await processOfFirst())["exitKnown"], true);
+    assert.equal((await processOfFirst())["exitKnown"], true);
     assert.equal(opened(actorFile), 1);
     assert.equal(opened(exitFile), 1);
     write(actorFile, { pid: process.pid, token: "new", identity: "unverified" });
-    assert.equal((await processOfFirst()).live, true);
+    assert.equal((await processOfFirst())["live"], true);
     write(path.join(base, "second", "result.json"), {
       id: "second",
       owner: ctx.owner,
@@ -160,16 +166,16 @@ nodeTest(
     const broken = path.join(base, "broken.jsonl");
     fs.writeFileSync(broken, "invalid JSON\n");
     journals.mock.mockImplementationOnce(() => broken);
-    const partial = records(record((await list()).details).runs);
+    const partial = records(record((await list()).details)["runs"]);
     assert.deepEqual(
-      partial.map((row) => [row.id, row.status, row.nativeReceipt]),
+      partial.map((row) => [row["id"], row["status"], row["nativeReceipt"]]),
       [
         ["run", "running", null],
         ["second", "completed", null],
       ],
       "an unreadable receipt journal does not hide run status",
     );
-    assert.equal(records(record((await list()).details).runs)[0]?.nativeReceipt, receiptId);
+    assert.equal(records(record((await list()).details)["runs"])[0]?.["nativeReceipt"], receiptId);
     await executeOwnerRuns(
       { ...owner, shutdown: new AbortController().signal },
       { action: "list" },
@@ -193,7 +199,7 @@ nodeTest(
       telemetry: { turns: 1, compactions: 0, costUsd: 1 },
     };
     const rows = async () =>
-      records(record((await executeOwnerRuns(ctx, { action: "list" })).details).runs);
+      records(record((await executeOwnerRuns(ctx, { action: "list" })).details)["runs"]);
     const row = async () => record((await rows())[0]);
     const target = process.platform === "win32" ? file : `${file}.data`;
     if (target !== file) {
@@ -210,11 +216,11 @@ nodeTest(
       bytes += count;
     });
     const first = await row();
-    assert.equal(first.admission, "admitted");
+    assert.equal(first["admission"], "admitted");
     assert.ok(bytes > 0);
-    record(first.telemetry).costUsd = 500;
+    record(first["telemetry"])["costUsd"] = 500;
     bytes = 0;
-    assert.equal(record((await row()).telemetry).costUsd, 1);
+    assert.equal(record((await row())["telemetry"])["costUsd"], 1);
     assert.equal(
       bytes,
       0,
@@ -222,23 +228,23 @@ nodeTest(
     );
     fs.writeFileSync(result, `${JSON.stringify(settled).replace('"costUsd":1', '"costUsd":2')}\n`);
     fs.utimesSync(result, stamp, stamp);
-    assert.equal(record((await row()).telemetry).costUsd, 2);
+    assert.equal(record((await row())["telemetry"])["costUsd"], 2);
     fs.unlinkSync(admission);
-    assert.equal((await row()).admission, "pending");
+    assert.equal((await row())["admission"], "pending");
     write(target, { ...launch, name: "writer" });
-    assert.equal((await row()).name, "writer");
+    assert.equal((await row())["name"], "writer");
     write(target, { ...launch, owner: "other" });
-    assert.equal((await row()).status, "unavailable");
+    assert.equal((await row())["status"], "unavailable");
     write(target, launch);
     fs.writeFileSync(result, "invalid");
-    assert.equal((await row()).status, "unavailable");
+    assert.equal((await row())["status"], "unavailable");
     write(result, settled);
-    assert.equal((await row()).status, "completed");
+    assert.equal((await row())["status"], "completed");
     fs.unlinkSync(file);
     fs.mkdirSync(path.join(base, ".unrelated"));
     assert.deepEqual(await rows(), []);
     write(path.join(base, "added", "launch.json"), { ...launch, id: "added", rootId: "added" });
-    assert.equal((await row()).id, "added");
+    assert.equal((await row())["id"], "added");
   },
 );
 
@@ -277,7 +283,7 @@ nodeTest("compact receipts and follow-up inspection pages preserve structured ev
     assert.ok(field in details);
     assert.ok(!(field in model));
   }
-  assert.equal(details.note, "Full launch details.");
+  assert.equal(details["note"], "Full launch details.");
   fs.writeFileSync(path.join(dir, "output.txt"), "firstsecond");
   const first = renderInspection(base, launch, undefined, { length: 5 });
   assert.match(
@@ -289,7 +295,7 @@ nodeTest("compact receipts and follow-up inspection pages preserve structured ev
   const more = renderInspection(base, launch, undefined, { offset: 5 });
   assert.doesNotMatch(textAt(more.content), /Interrupted:|Native journal|Output file|Owner |Cwd:/);
   assert.match(textAt(more.content), /second$/);
-  assert.equal(record(more.details).sessionFile, launch.sessionFile);
+  assert.equal(record(more.details)["sessionFile"], launch.sessionFile);
   enqueue(base, launch, { action: "steer", prompt: "private" });
   assert.match(textAt(renderInspection(base, launch).content), /Guidance states: pending/);
 });
@@ -576,12 +582,12 @@ nodeTest(
       undefined,
       {},
     );
-    const rows = records(record(reply.details).runs);
-    assert.equal(rows.find((row) => row.id === "broken-actor")?.status, "unavailable");
-    assert.equal(rows.find((row) => row.id === "active-1")?.status, "running");
-    assert.equal(rows.find((row) => row.id === "active-2")?.status, "running");
-    assert.equal(rows.find((row) => row.id === "settled-1")?.status, "completed");
-    assert.equal(rows.find((row) => row.id === "settled-2")?.status, "completed");
+    const rows = records(record(reply.details)["runs"]);
+    assert.equal(rows.find((row) => row["id"] === "broken-actor")?.["status"], "unavailable");
+    assert.equal(rows.find((row) => row["id"] === "active-1")?.["status"], "running");
+    assert.equal(rows.find((row) => row["id"] === "active-2")?.["status"], "running");
+    assert.equal(rows.find((row) => row["id"] === "settled-1")?.["status"], "completed");
+    assert.equal(rows.find((row) => row["id"] === "settled-2")?.["status"], "completed");
     if (execSpy !== undefined) {
       // One batched ps call for unfinished runs in inventoryOrder + one for settled runs on page.
       assert.equal(execSpy.mock.callCount(), 2);
@@ -845,9 +851,9 @@ nodeTest(
     }
 
     const reply = await renderInventory(base, [preCorrupt, midCorrupt, healthy], undefined, {});
-    const rows = records(record(reply.details).runs);
-    assert.equal(rows.find((row) => row.id === "pre-corrupt-exit")?.status, "unavailable");
-    assert.equal(rows.find((row) => row.id === "mid-corrupt-exit")?.status, "unavailable");
-    assert.equal(rows.find((row) => row.id === "healthy-sibling")?.status, "running");
+    const rows = records(record(reply.details)["runs"]);
+    assert.equal(rows.find((row) => row["id"] === "pre-corrupt-exit")?.["status"], "unavailable");
+    assert.equal(rows.find((row) => row["id"] === "mid-corrupt-exit")?.["status"], "unavailable");
+    assert.equal(rows.find((row) => row["id"] === "healthy-sibling")?.["status"], "running");
   },
 );

@@ -35,71 +35,74 @@ export function isNativeReadQuery(value: unknown): value is NativeReadQuery {
   return isReceiptQuery(value) || isLastMessageQuery(value);
 }
 function isNativeReceipt(value: unknown): value is NativeReceipt {
-  if (!isReceiptQuery(value) || !isRecord(value) || !isRecord(value.sender)) {
+  if (!isReceiptQuery(value) || !isRecord(value) || !isRecord(value["sender"])) {
     return false;
   }
   return (
-    value.version === 1 &&
-    safeLabel(value.sender.peerId) &&
-    [value.sender.rootSessionId, value.sender.incarnation].every(optionalLabel) &&
-    typeof value.textSha256 === "string" &&
-    /^[a-f0-9]{64}$/.test(value.textSha256) &&
+    value["version"] === 1 &&
+    safeLabel(value["sender"]["peerId"]) &&
+    [value["sender"]["rootSessionId"], value["sender"]["incarnation"]].every(optionalLabel) &&
+    typeof value["textSha256"] === "string" &&
+    /^[a-f0-9]{64}$/.test(value["textSha256"]) &&
     receiptPublication(value) &&
     receiptFacts(value)
   );
 }
 function receiptPublication(value: UnknownRecord): boolean {
   return (
-    (value.guard === undefined || isDeliveryGuard(value.guard)) &&
-    (value.replyHint === undefined || isPublicationReplyHint(value.replyHint))
+    (value["guard"] === undefined || isDeliveryGuard(value["guard"])) &&
+    (value["replyHint"] === undefined || isPublicationReplyHint(value["replyHint"]))
   );
 }
 function receiptFacts(value: UnknownRecord): boolean {
   return (
-    safeLabel(value.checkpointEntryId) &&
-    finiteNumber(value.receivedAt) &&
-    [value.queued, value.nativeHandoff, value.discarded].every(
+    safeLabel(value["checkpointEntryId"]) &&
+    finiteNumber(value["receivedAt"]) &&
+    [value["queued"], value["nativeHandoff"], value["discarded"]].every(
       (field) => typeof field === "boolean",
     ) &&
-    (value.placementEntryId === null || safeLabel(value.placementEntryId))
+    (value["placementEntryId"] === null || safeLabel(value["placementEntryId"]))
   );
 }
 export function isReceiptResult(value: unknown): value is ReceiptResult {
-  return isRecord(value) && (typeof value.error === "string" || isNativeReceipt(value.receipt));
+  return (
+    isRecord(value) && (typeof value["error"] === "string" || isNativeReceipt(value["receipt"]))
+  );
 }
 export function isNativeReadResult(value: unknown): value is NativeReadResult {
   return isReceiptResult(value) || isLastMessageResult(value);
 }
 function pageIdentity(value: UnknownRecord): boolean {
   return (
-    normalizeSessionInfo(value.session) !== null &&
-    (value.entryId === null || (typeof value.entryId === "string" && value.entryId.length > 0)) &&
-    (value.latestTurnError === undefined || isLatestTurnError(value.latestTurnError)) &&
-    typeof value.text === "string" &&
-    value.text.length <= LAST_MESSAGE_PAGE_LIMIT
+    normalizeSessionInfo(value["session"]) !== null &&
+    (value["entryId"] === null ||
+      (typeof value["entryId"] === "string" && value["entryId"].length > 0)) &&
+    (value["latestTurnError"] === undefined || isLatestTurnError(value["latestTurnError"])) &&
+    typeof value["text"] === "string" &&
+    value["text"].length <= LAST_MESSAGE_PAGE_LIMIT
   );
 }
 function pageOffsets(value: UnknownRecord): boolean {
   if (
-    !nonNegativeInteger(value.offset) ||
-    !nonNegativeInteger(value.totalLength) ||
-    typeof value.text !== "string"
+    !nonNegativeInteger(value["offset"]) ||
+    !nonNegativeInteger(value["totalLength"]) ||
+    typeof value["text"] !== "string"
   ) {
     return false;
   }
-  const end = value.offset + value.text.length;
-  if (value.entryId === null) {
-    return end === 0 && value.totalLength === 0 && value.nextOffset === undefined;
+  const end = value["offset"] + value["text"].length;
+  if (value["entryId"] === null) {
+    return end === 0 && value["totalLength"] === 0 && value["nextOffset"] === undefined;
   }
-  if (value.nextOffset === undefined) {
-    return end === value.totalLength;
+  if (value["nextOffset"] === undefined) {
+    return end === value["totalLength"];
   }
-  return value.nextOffset === end && end < value.totalLength && value.text.length > 0;
+  return value["nextOffset"] === end && end < value["totalLength"] && value["text"].length > 0;
 }
 export function isLastMessageResult(value: unknown): value is LastMessageResult {
   return (
     isRecord(value) &&
-    (typeof value.error === "string" || (pageIdentity(value) && pageOffsets(value)))
+    (typeof value["error"] === "string" || (pageIdentity(value) && pageOffsets(value)))
   );
 }
 interface LastPeer {
@@ -311,16 +314,16 @@ export class LastMessageRelay {
   }
 
   respond(fromId: string, message: UnknownRecord): void {
-    if (typeof message.requestId !== "string") {
+    if (typeof message["requestId"] !== "string") {
       throw new Error("Invalid last message response");
     }
-    const pending = this.pending.get(message.requestId);
+    const pending = this.pending.get(message["requestId"]);
     if (!pending || (pending.via ?? pending.toId) !== fromId) {
       return;
     }
-    const result = message.result;
+    const result = message["result"];
     this.finish(
-      message.requestId,
+      message["requestId"],
       isNativeReadResult(result) && matchesPage(result, pending, pending.toId)
         ? result
         : { error: "Recipient returned an invalid last-message page" },

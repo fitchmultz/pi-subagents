@@ -50,16 +50,16 @@ function completionContentText(content: Completion["message"]["content"]): strin
 
 function completionRunId(notice: Completion): string {
   const details = notice.message.details;
-  return isRecord(details) && typeof details.id === "string" ? details.id : notice.id;
+  return isRecord(details) && typeof details["id"] === "string" ? details["id"] : notice.id;
 }
 
 function completionStatusLabel(notice: Completion): string {
   const details = notice.message.details;
-  if (isRecord(details) && typeof details.status === "string") {
-    return details.status;
+  if (isRecord(details) && typeof details["status"] === "string") {
+    return details["status"];
   }
-  const result = isRecord(details) && isRecord(details.result) ? details.result : undefined;
-  return typeof result?.status === "string" ? result.status : "settled";
+  const result = isRecord(details) && isRecord(details["result"]) ? details["result"] : undefined;
+  return typeof result?.["status"] === "string" ? result["status"] : "settled";
 }
 
 export function formatExternalAgentNotice(notice: Completion): {

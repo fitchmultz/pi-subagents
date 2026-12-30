@@ -51,17 +51,17 @@ import { waitForValue } from "../support/native-readiness.ts";
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 // Never inherit a live control socket, even when the caller exports CODEX_HOME.
-process.env.CODEX_HOME = path.join(text(process.env.HOME), ".codex");
+process.env["CODEX_HOME"] = path.join(text(process.env["HOME"]), ".codex");
 
 function isolatedAgent(t: TestContext): string {
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  const directory = mkdtempSync(path.join(text(process.env.HOME), "harness-agent-"));
-  process.env.PI_CODING_AGENT_DIR = directory;
+  const previous = process.env["PI_CODING_AGENT_DIR"];
+  const directory = mkdtempSync(path.join(text(process.env["HOME"]), "harness-agent-"));
+  process.env["PI_CODING_AGENT_DIR"] = directory;
   deferCleanup(t, () => {
     if (previous === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env["PI_CODING_AGENT_DIR"];
     } else {
-      process.env.PI_CODING_AGENT_DIR = previous;
+      process.env["PI_CODING_AGENT_DIR"] = previous;
     }
     removeTempDir(directory);
   });
@@ -100,10 +100,10 @@ async function startStdioMcp(
       return;
     }
     const parsed = record(json(line));
-    if (typeof parsed.id === "number") {
-      const resolve = pending.get(parsed.id);
+    if (typeof parsed["id"] === "number") {
+      const resolve = pending.get(parsed["id"]);
       if (resolve) {
-        pending.delete(parsed.id);
+        pending.delete(parsed["id"]);
         resolve(parsed);
       }
     }
@@ -152,15 +152,15 @@ async function startStdioMcp(
     capabilities: {},
     clientInfo: { name: "test-harness", version: "1.0" },
   });
-  assert.equal(record(initResp.result).protocolVersion, "2025-11-25");
+  assert.equal(record(initResp["result"])["protocolVersion"], "2025-11-25");
   return { proc, call, close };
 }
 
 function mcpText(response: Readonly<Record<string, unknown>>): string {
-  const result = record(response.result);
-  const content = result.content;
+  const result = record(response["result"]);
+  const content = result["content"];
   assert.ok(Array.isArray(content) && content.length > 0);
-  return text(record(content[0]).text);
+  return text(record(content[0])["text"]);
 }
 
 function assertExactReply(message: string, to: string): void {
@@ -273,13 +273,13 @@ function installFakeCodexCli(
     ].join("\n"),
   );
   chmodSync(exe, 0o755);
-  const previous = process.env.PI_INTERCOM_CODEX_EXE;
-  process.env.PI_INTERCOM_CODEX_EXE = exe;
+  const previous = process.env["PI_INTERCOM_CODEX_EXE"];
+  process.env["PI_INTERCOM_CODEX_EXE"] = exe;
   deferCleanup(t, () => {
     if (previous === undefined) {
-      delete process.env.PI_INTERCOM_CODEX_EXE;
+      delete process.env["PI_INTERCOM_CODEX_EXE"];
     } else {
-      process.env.PI_INTERCOM_CODEX_EXE = previous;
+      process.env["PI_INTERCOM_CODEX_EXE"] = previous;
     }
   });
   return { exe, log };
@@ -293,9 +293,9 @@ function trustedCodexHome(home: string): void {
 
 async function assertCodexQueued(log: string, threadId: string, message: string): Promise<void> {
   const queued = await waitFor(() => readJsonLines(log)[0]);
-  assert.ok(Array.isArray(queued.argv));
-  assert.deepEqual(queued.argv.slice(0, 4), ["queue", "--thread", threadId, "--message"]);
-  assert.ok(text(queued.argv[4]).includes(message));
+  assert.ok(Array.isArray(queued["argv"]));
+  assert.deepEqual(queued["argv"].slice(0, 4), ["queue", "--thread", threadId, "--message"]);
+  assert.ok(text(queued["argv"][4]).includes(message));
 }
 
 for (const mode of [
@@ -377,7 +377,7 @@ for (const mode of [
     assert.equal((await sender.send(target, { text: message })).accepted, true);
     if (mode === "daemon-stop") {
       assert.ok(daemon);
-      await waitFor(() => daemon.calls.find((rpc) => rpc.method === "thread/read"));
+      await waitFor(() => daemon.calls.find((rpc) => rpc["method"] === "thread/read"));
       assert.deepEqual(await hook("Stop"), {});
       await presence("idle");
       daemon.releaseRead();
@@ -392,19 +392,19 @@ for (const mode of [
       return;
     }
     if (daemon) {
-      const call = await waitFor(() => daemon.calls.find((rpc) => rpc.method === "turn/steer"));
+      const call = await waitFor(() => daemon.calls.find((rpc) => rpc["method"] === "turn/steer"));
       await daemon.closed;
-      const params = record(call.params);
-      assert.equal(params.threadId, threadId);
-      assert.equal(params.expectedTurnId, "current");
-      assert.match(JSON.stringify(params.input), /Steering for daemon/);
+      const params = record(call["params"]);
+      assert.equal(params["threadId"], threadId);
+      assert.equal(params["expectedTurnId"], "current");
+      assert.match(JSON.stringify(params["input"]), /Steering for daemon/);
       assert.deepEqual(await hook("PostToolUse"), {});
     } else {
       await presence("working");
       const event = mode === "observed" ? "PreToolUse" : "PostToolUse";
-      const context = record((await hook(event)).hookSpecificOutput);
-      assert.equal(context.hookEventName, event);
-      assert.ok(text(context.additionalContext).includes(message));
+      const context = record((await hook(event))["hookSpecificOutput"]);
+      assert.equal(context["hookEventName"], event);
+      assert.ok(text(context["additionalContext"]).includes(message));
       assert.deepEqual(await hook("Stop"), {});
       await presence("idle");
       assert.match(JSON.stringify(await status()), /steering hooks active/);
@@ -446,7 +446,7 @@ appendFileSync(${JSON.stringify(log)},JSON.stringify({argv:process.argv.slice(2)
       { mode: 0o600 },
     );
   } else {
-    process.env.PI_INTERCOM_CODEX_EXE = exe;
+    process.env["PI_INTERCOM_CODEX_EXE"] = exe;
   }
   return { log, release };
 }
@@ -512,7 +512,7 @@ for (const [harness, recovery] of [
                   args: { action: "status" },
                   context: { sessionId },
                 })
-              )?.result;
+              )?.["result"];
         return JSON.stringify(status).includes("Queued inbound messages: 1") ? true : undefined;
       };
       await waitFor(queued);
@@ -557,7 +557,7 @@ for (const [harness, recovery] of [
       );
       if (push) {
         const attempt = await waitFor(() => readJsonLines(push.log)[0], 3000);
-        const argv = attempt.argv;
+        const argv = attempt["argv"];
         assert.ok(Array.isArray(argv));
         assert.equal(argv[0], harness === "agy" ? "agentapi" : "queue");
         assert.ok(argv.includes(sessionId));
@@ -569,11 +569,11 @@ for (const [harness, recovery] of [
         await waitFor(queued);
         assert.equal(existsSync(receipts), false);
         const next = await hook("Stop");
-        assert.equal(next?.decision, harness === "agy" ? "continue" : "block");
-        assert.equal(text(next.reason).split("RETRY_HOOK_BATCH").length, 2);
+        assert.equal(next?.["decision"], harness === "agy" ? "continue" : "block");
+        assert.equal(text(next["reason"]).split("RETRY_HOOK_BATCH").length, 2);
       }
       await waitFor(() => (existsSync(receipts) ? true : undefined));
-      assert.deepEqual(record(readJson(receipts)).completions, [launch.id]);
+      assert.deepEqual(record(readJson(receipts))["completions"], [launch.id]);
       if (push) {
         assert.equal(readJsonLines(push.log).length, 1);
       }
@@ -627,7 +627,7 @@ nodeTest("Claude pins cannot splice replies across a recreated peer", async (t) 
   });
   assert.ok("error" in stale, JSON.stringify(stale));
   assert.match(stale.error, /not cached/);
-  assert.equal(record(await reader.last(second.peerId)).text, "new response");
+  assert.equal(record(await reader.last(second.peerId))["text"], "new response");
 });
 
 nodeTest(
@@ -679,7 +679,7 @@ nodeTest(
     owner.scan();
     assert.equal(owner.hasActiveWork(), true);
     const notice = await waitFor(() => notices[0], 4000);
-    assert.equal(record(notice.message.details).status, "interrupted");
+    assert.equal(record(notice.message.details)["status"], "interrupted");
     assert.equal(notice.id, launch.id);
     assert.equal(owner.hasActiveWork(), false);
     assert.equal(standIn.exitCode, null);
@@ -689,9 +689,10 @@ nodeTest(
     owner.scan();
     assert.equal(owner.hasActiveWork(), false);
     assert.equal(notices.length, 1);
-    assert.deepEqual(record(readJson(path.join(owner.base, "claude-receipts.json"))).completions, [
-      launch.id,
-    ]);
+    assert.deepEqual(
+      record(readJson(path.join(owner.base, "claude-receipts.json")))["completions"],
+      [launch.id],
+    );
   },
 );
 
@@ -724,7 +725,7 @@ nodeTest("external tools refuse remote last and abort local sends during resolut
     { action: "send", to: "someone", message: "cancelled" },
     AbortSignal.abort(),
   );
-  assert.equal(cancelled.details?.accepted, false);
+  assert.equal(cancelled.details?.["accepted"], false);
   const remote = await peer.executeTool(
     { action: "last", to: "worker@there", entryId: "pinned", offset: 42, limit: 17 },
     undefined,
@@ -747,7 +748,7 @@ nodeTest("external tools refuse remote last and abort local sends during resolut
     abort.signal,
   );
   assert.equal(result.isError, true);
-  assert.equal(result.details?.accepted, false);
+  assert.equal(result.details?.["accepted"], false);
   assert.equal(sends.mock.callCount(), 0);
 });
 
@@ -755,7 +756,7 @@ nodeTest(
   "Pi, Antigravity, Claude Code, and Codex interoperate end-to-end on discovery, status, claims, last, wake, and messaging",
   async (t) => {
     isolatedAgent(t);
-    const workspace = mkdtempSync(path.join(text(process.env.HOME), "cross-harness-ws-"));
+    const workspace = mkdtempSync(path.join(text(process.env["HOME"]), "cross-harness-ws-"));
     const codexHome = path.join(workspace, "codex-home");
     mkdirSync(codexHome, { recursive: true });
     deferCleanup(t, () => removeTempDir(workspace));
@@ -939,9 +940,9 @@ nodeTest(
         session_id: claudeSessionId,
         cwd: workspace,
       });
-      return resp.hookSpecificOutput !== undefined ? resp : undefined;
+      return resp["hookSpecificOutput"] !== undefined ? resp : undefined;
     });
-    const claudeContext = text(record(claudeBatchResp.hookSpecificOutput).additionalContext);
+    const claudeContext = text(record(claudeBatchResp["hookSpecificOutput"])["additionalContext"]);
     assert.match(claudeContext, /Check refresh rotation/);
     assert.ok(
       claudeContext.includes(`**Intercom message from pi-coordinator** (cwd: ${workspace})`),
@@ -967,9 +968,9 @@ nodeTest(
         { hook_event_name: "PostToolUse", session_id: codexThreadId, cwd: workspace },
         { env: { CODEX_HOME: codexHome } },
       );
-      return resp.hookSpecificOutput !== undefined ? resp : undefined;
+      return resp["hookSpecificOutput"] !== undefined ? resp : undefined;
     });
-    const codexContext = text(record(codexPostResp.hookSpecificOutput).additionalContext);
+    const codexContext = text(record(codexPostResp["hookSpecificOutput"])["additionalContext"]);
     assert.match(codexContext, /Steer while busy/);
     assertExactReply(codexContext, claudeId);
 
@@ -994,7 +995,7 @@ nodeTest(
       true,
     );
     const queuedCall = await waitFor(() => readJsonLines(fakeCodex.log)[0]);
-    const queuedArgv = queuedCall.argv;
+    const queuedArgv = queuedCall["argv"];
     assert.ok(Array.isArray(queuedArgv));
     assert.equal(queuedArgv[0], "queue");
     assert.equal(queuedArgv[1], "--thread");
@@ -1002,7 +1003,7 @@ nodeTest(
     assert.equal(queuedArgv[3], "--message");
     assert.match(text(queuedArgv[4]), /Wake idle Codex via queue/);
     assertExactReply(text(queuedArgv[4]), "pi-coord-4way-0001");
-    assert.equal(queuedCall.codexHome, codexHome);
+    assert.equal(queuedCall["codexHome"], codexHome);
 
     // An empty newer Stop invalidates only the unpinned fast path.
     await runHookScript(
@@ -1016,8 +1017,8 @@ nodeTest(
       { env: { CODEX_HOME: codexHome } },
     );
     const pinned = await piPeer.last(codexId, { entryId: text(codexCachedLast.entryId) });
-    assert.equal(record(pinned).text, "Codex turn complete.");
-    assert.equal(record(await piPeer.last(codexId)).text, "Codex finalized schema patch.");
+    assert.equal(record(pinned)["text"], "Codex turn complete.");
+    assert.equal(record(await piPeer.last(codexId))["text"], "Codex finalized schema patch.");
 
     // Put Claude idle and arm the real `claude/hook-cli.ts wait` asyncRewake process.
     await runHookScript("src/pi-intercom/claude/hook-cli.ts", {
@@ -1113,7 +1114,7 @@ nodeTest(
       arguments: { action: "status" },
       _meta: {},
     });
-    assert.equal(record(identitylessCodex.result).isError, true);
+    assert.equal(record(identitylessCodex["result"])["isError"], true);
     assert.match(mcpText(identitylessCodex), /Could not determine Codex thread ID/);
 
     const identitylessClaudeReply = await readLineFromSocket(
@@ -1144,9 +1145,9 @@ nodeTest(
         session_id: clearedSessionId,
         cwd: workspace,
       });
-      return resp.decision === "block" ? resp : undefined;
+      return resp["decision"] === "block" ? resp : undefined;
     });
-    assert.match(text(blockedStopResp.reason), /Block first stop/);
+    assert.match(text(blockedStopResp["reason"]), /Block first stop/);
     const cleanSecondStop = await runHookScript("src/pi-intercom/claude/hook-cli.ts", {
       hook_event_name: "Stop",
       session_id: clearedSessionId,
@@ -1197,7 +1198,7 @@ nodeTest(
       arguments: { action: "list" },
       _meta: { "claudecode/toolUseId": "toolu_claude_subagent_1" },
     });
-    assert.equal(record(claudeSubagentResp.result).isError, true);
+    assert.equal(record(claudeSubagentResp["result"])["isError"], true);
     assert.match(mcpText(claudeSubagentResp), /only to main Claude Code sessions/);
 
     const codexSubagentResp = await codexMcp.call("tools/call", {
@@ -1213,7 +1214,7 @@ nodeTest(
         },
       },
     });
-    assert.equal(record(codexSubagentResp.result).isError, true);
+    assert.equal(record(codexSubagentResp["result"])["isError"], true);
     assert.match(mcpText(codexSubagentResp), /only to main Codex sessions/);
 
     // 11. SessionEnd hooks unregister both peers cleanly.
@@ -1237,7 +1238,7 @@ nodeTest(
 
 function delegationFixture(t: TestContext) {
   const agentDir = isolatedAgent(t);
-  const testRoot = mkdtempSync(path.join(text(process.env.HOME), "harness-delegate-"));
+  const testRoot = mkdtempSync(path.join(text(process.env["HOME"]), "harness-delegate-"));
   const workspace = path.join(testRoot, "workspace");
   mkdirSync(workspace, { recursive: true });
   deferCleanup(t, () => removeTempDir(testRoot));
@@ -1255,27 +1256,27 @@ function delegationFixture(t: TestContext) {
     }),
   );
 
-  const prevPkgDir = process.env.PI_PACKAGE_DIR;
-  const prevTestRoot = process.env.SINGLE_AGENT_TEST_ROOT;
-  const prevOffline = process.env.PI_OFFLINE;
-  process.env.PI_PACKAGE_DIR = packageRoot();
-  process.env.SINGLE_AGENT_TEST_ROOT = testRoot;
-  process.env.PI_OFFLINE = "1";
+  const prevPkgDir = process.env["PI_PACKAGE_DIR"];
+  const prevTestRoot = process.env["SINGLE_AGENT_TEST_ROOT"];
+  const prevOffline = process.env["PI_OFFLINE"];
+  process.env["PI_PACKAGE_DIR"] = packageRoot();
+  process.env["SINGLE_AGENT_TEST_ROOT"] = testRoot;
+  process.env["PI_OFFLINE"] = "1";
   deferCleanup(t, () => {
     if (prevPkgDir === undefined) {
-      delete process.env.PI_PACKAGE_DIR;
+      delete process.env["PI_PACKAGE_DIR"];
     } else {
-      process.env.PI_PACKAGE_DIR = prevPkgDir;
+      process.env["PI_PACKAGE_DIR"] = prevPkgDir;
     }
     if (prevTestRoot === undefined) {
-      delete process.env.SINGLE_AGENT_TEST_ROOT;
+      delete process.env["SINGLE_AGENT_TEST_ROOT"];
     } else {
-      process.env.SINGLE_AGENT_TEST_ROOT = prevTestRoot;
+      process.env["SINGLE_AGENT_TEST_ROOT"] = prevTestRoot;
     }
     if (prevOffline === undefined) {
-      delete process.env.PI_OFFLINE;
+      delete process.env["PI_OFFLINE"];
     } else {
-      process.env.PI_OFFLINE = prevOffline;
+      process.env["PI_OFFLINE"] = prevOffline;
     }
   });
 
@@ -1287,13 +1288,13 @@ nodeTest(
   { skip: !("readWorkingSession" in sdk) && "official Pi children remain resident" },
   async (t) => {
     const { workspace, agentDir, testRoot } = delegationFixture(t);
-    const previous = process.env.SINGLE_AGENT_PARK_CLOCK;
-    process.env.SINGLE_AGENT_PARK_CLOCK = "park";
+    const previous = process.env["SINGLE_AGENT_PARK_CLOCK"];
+    process.env["SINGLE_AGENT_PARK_CLOCK"] = "park";
     deferCleanup(t, () => {
       if (previous === undefined) {
-        delete process.env.SINGLE_AGENT_PARK_CLOCK;
+        delete process.env["SINGLE_AGENT_PARK_CLOCK"];
       } else {
-        process.env.SINGLE_AGENT_PARK_CLOCK = previous;
+        process.env["SINGLE_AGENT_PARK_CLOCK"] = previous;
       }
     });
     const makePeer = () =>
@@ -1321,9 +1322,9 @@ nodeTest(
       undefined,
     );
     assert.notEqual(launched.isError, true, JSON.stringify(launched.content));
-    const id = text(launched.details?.id);
+    const id = text(launched.details?.["id"]);
     const dir = path.join(ownerDirectory(agentDir, first.peerId), id);
-    const childSession = text(record(readJson(path.join(dir, "launch.json"))).sessionId);
+    const childSession = text(record(readJson(path.join(dir, "launch.json")))["sessionId"]);
     const childId = nativePeerId(childSession);
     await waitFor(() => (existsSync(path.join(dir, "result.json")) ? true : undefined));
     writeFileSync(path.join(testRoot, "advance-clock"), "");
@@ -1353,11 +1354,11 @@ nodeTest(
         if (bytes.length < second + 4 || bytes.length < second + 4 + bytes.readUInt32BE(second)) {
           return true;
         }
-        assert.equal(record(json(bytes.subarray(4, second).toString())).type, "registered");
+        assert.equal(record(json(bytes.subarray(4, second).toString()))["type"], "registered");
         assert.equal(
           record(
             json(bytes.subarray(second + 4, second + 4 + bytes.readUInt32BE(second)).toString()),
-          ).type,
+          )["type"],
           "wake",
         );
         combined = true;
@@ -1374,7 +1375,7 @@ nodeTest(
     assert.equal(active.sessionId, first.peerId);
     const requests = () =>
       readJsonLines(path.join(testRoot, "requests.jsonl")).filter((r) =>
-        JSON.stringify(r.context).includes("ONE_RETAINED_WAKE"),
+        JSON.stringify(r["context"]).includes("ONE_RETAINED_WAKE"),
       );
     await waitFor(() => requests()[0], 15_000);
     await active.listSessions();
@@ -1386,7 +1387,7 @@ nodeTest(
     assert.equal(requests().length, 1);
     assert.equal(
       readJsonLines(path.join(testRoot, "native-actor-starts.jsonl")).filter(
-        (r) => r.sessionId === childSession,
+        (r) => r["sessionId"] === childSession,
       ).length,
       2,
     );
@@ -1422,7 +1423,7 @@ nodeTest(
       arguments: { prompt: "MUST_NOT_FORK", context: "fork" },
       _meta: { threadId: codexThreadId, sessionId: codexThreadId },
     });
-    assert.equal(record(forkResp.result).isError, true);
+    assert.equal(record(forkResp["result"])["isError"], true);
     assert.match(
       mcpText(forkResp),
       /Codex sessions do not have a native Pi session journal to fork/,
@@ -1439,13 +1440,13 @@ nodeTest(
       },
       _meta: {},
     });
-    assert.notEqual(record(delegateResp.result).isError, true, mcpText(delegateResp));
+    assert.notEqual(record(delegateResp["result"])["isError"], true, mcpText(delegateResp));
     const launchReceipt = record(json(mcpText(delegateResp)));
-    const runId = text(launchReceipt.id);
+    const runId = text(launchReceipt["id"]);
 
     const requestsPath = path.join(testRoot, "requests.jsonl");
     await waitFor(
-      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:claude"),
+      () => readJsonLines(requestsPath).find((entry) => entry["prompt"] === "HOLD:claude"),
       15_000,
     );
     assert.equal(existsSync(harnessSubagentsStatusPath("claude", claudeSessionId)), true);
@@ -1518,10 +1519,14 @@ nodeTest(
       },
       _meta: { threadId: codexThreadId, sessionId: codexThreadId },
     });
-    assert.notEqual(record(codexDelegateResp.result).isError, true, mcpText(codexDelegateResp));
-    const codexRunId = text(record(json(mcpText(codexDelegateResp))).id);
+    assert.notEqual(
+      record(codexDelegateResp["result"])["isError"],
+      true,
+      mcpText(codexDelegateResp),
+    );
+    const codexRunId = text(record(json(mcpText(codexDelegateResp)))["id"]);
     await waitFor(
-      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:codex"),
+      () => readJsonLines(requestsPath).find((entry) => entry["prompt"] === "HOLD:codex"),
       15_000,
     );
     assert.equal(existsSync(harnessSubagentsStatusPath("codex", codexThreadId)), true);
@@ -1548,7 +1553,7 @@ nodeTest(
       cwd: workspace,
     });
     const codexCompletion = await waitFor(() => readJsonLines(fakeCodex.log)[0], 10_000);
-    const codexArgv = codexCompletion.argv;
+    const codexArgv = codexCompletion["argv"];
     assert.ok(Array.isArray(codexArgv));
     assert.equal(codexArgv[0], "queue");
     assert.equal(codexArgv[2], codexThreadId);
@@ -1559,7 +1564,7 @@ nodeTest(
       "codex-receipts.json",
     );
     await waitFor(() => (existsSync(receipts) ? true : undefined));
-    assert.deepEqual(record(readJson(receipts)).completions, [codexRunId]);
+    assert.deepEqual(record(readJson(receipts))["completions"], [codexRunId]);
     assert.deepEqual(
       await runHookScript("src/pi-intercom/codex/hook-cli.ts", {
         hook_event_name: "UserPromptSubmit",

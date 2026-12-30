@@ -775,7 +775,7 @@ nodeTest(
     };
 
     // Empty session returns empty sources without creating owner directory.
-    assert.deepEqual(records((await emitSessionUsage()).sources), []);
+    assert.deepEqual(records((await emitSessionUsage())["sources"]), []);
     assert.equal(fs.existsSync(base), false);
 
     // Add a child journal under this owner and verify session_usage reports it.
@@ -785,15 +785,17 @@ nodeTest(
       assistantEntry("h1", makeUsage({ input: 500, output: 100, cost: { total: 0.75 } })),
     ]);
 
-    const reported = records((await emitSessionUsage()).sources);
+    const reported = records((await emitSessionUsage())["sources"]);
     assert.equal(reported.length, 1);
     const firstSource = reported[0];
     assert.ok(firstSource !== undefined);
-    assert.equal(firstSource.id, "subagents");
-    assert.equal(firstSource.runs, 1);
-    const firstRow = records(firstSource.rows)[0];
+    assert.equal(firstSource["id"], "subagents");
+    assert.equal(firstSource["runs"], 1);
+    const firstRow = records(firstSource["rows"])[0];
     assert.ok(firstRow !== undefined);
-    assert.ok(Math.abs(numberValue(record(record(firstRow.usage).cost).total) - 0.75) < 1e-9);
+    assert.ok(
+      Math.abs(numberValue(record(record(firstRow["usage"])["cost"])["total"]) - 0.75) < 1e-9,
+    );
 
     // In toolHost mode, session_usage returns empty sources.
     await native.session.extensionRunner.emit(
@@ -802,7 +804,7 @@ nodeTest(
         { toolHost: true },
       ),
     );
-    assert.deepEqual(records((await emitSessionUsage()).sources), []);
+    assert.deepEqual(records((await emitSessionUsage())["sources"]), []);
   },
 );
 
@@ -1226,7 +1228,7 @@ nodeTest(
     // Confirm launch.ts truly omitted parentSession in the written header for an in-memory parent.
     const rawFirstLine = fs.readFileSync(launched.sessionFile, "utf8").split("\n")[0] ?? "";
     const parsedHeader = record(JSON.parse(rawFirstLine));
-    assert.equal(parsedHeader.parentSession, undefined);
+    assert.equal(parsedHeader["parentSession"], undefined);
     // Append the child's own $0.50 turn to the real forked journal.
     fs.appendFileSync(
       launched.sessionFile,

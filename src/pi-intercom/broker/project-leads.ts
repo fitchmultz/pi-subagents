@@ -138,13 +138,15 @@ export function projectLeads(
 }
 
 function published(info: SessionInfo, msg: UnknownRecord): ActiveLead | undefined {
-  const paths = msg.leadPaths;
+  const paths = msg["leadPaths"];
   if (paths !== "pending" && !(isUnknownArray(paths) && paths.every(safeLabel))) {
     return;
   }
-  const request = isLeadSignals(msg.leadSignals) ? msg.leadSignals : undefined;
+  const request = isLeadSignals(msg["leadSignals"]) ? msg["leadSignals"] : undefined;
   const devices =
-    isUnknownArray(msg.leadDevices) && msg.leadDevices.every(isAddressName) ? msg.leadDevices : [];
+    isUnknownArray(msg["leadDevices"]) && msg["leadDevices"].every(isAddressName)
+      ? msg["leadDevices"]
+      : [];
   return { paths, request, devices, signals: signals(info, request) };
 }
 
@@ -159,7 +161,7 @@ export function updateProjectLead(
   }
   const previous = peer.info;
   let lead = peer.lead;
-  if (msg.leadPaths !== undefined) {
+  if (msg["leadPaths"] !== undefined) {
     lead = published(next, msg);
   } else if (previous.projectId !== next.projectId) {
     lead = undefined;

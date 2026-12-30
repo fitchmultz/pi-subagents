@@ -29,7 +29,7 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
         }),
         "Delegation label",
       );
-      assert.equal(render(label.verb), expected);
+      assert.equal(render(label["verb"]), expected);
     }
     const line = (action: string, result: object, external = false) => {
       const value =
@@ -43,7 +43,11 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
         ...(external ? { details: { action, ...result } } : { subject: { action, ...result } }),
       };
       const label = assertRecord(callMethod(cards, "words", call), "Intercom label");
-      return [label.object, render(label.verb), render(callMethod(cards, "description", call))];
+      return [
+        label["object"],
+        render(label["verb"]),
+        render(callMethod(cards, "description", call)),
+      ];
     };
     for (const [action, subject, verb, description] of [
       ["list", { count: 2 }, "Listed peers", "2 peers"],
@@ -82,8 +86,8 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     );
     assert.deepEqual(
       [
-        nestedFailedLabel.object,
-        render(nestedFailedLabel.verb),
+        nestedFailedLabel["object"],
+        render(nestedFailedLabel["verb"]),
         callMethod(cards, "description", nestedFailedSend),
       ],
       ["Editor", "Could not message Editor", ""],
@@ -103,15 +107,15 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       callMethod(cards, "presentation", nestedUncertainSend),
       "Nested uncertain send presentation",
     );
-    assert.equal(nestedUncertainState.status, "uncertain");
+    assert.equal(nestedUncertainState["status"], "uncertain");
     const nestedUncertainLabel = assertRecord(
       callMethod(cards, "words", nestedUncertainSend),
       "Nested uncertain send label",
     );
     assert.deepEqual(
       [
-        nestedUncertainLabel.object,
-        render(nestedUncertainLabel.verb),
+        nestedUncertainLabel["object"],
+        render(nestedUncertainLabel["verb"]),
         callMethod(cards, "description", nestedUncertainSend),
       ],
       ["Editor", "Could not confirm message to Editor", ""],
@@ -165,12 +169,16 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       callMethod(cards, "words", continuedCall),
       "Continued run label",
     );
-    assert.equal(continuedLabel.object, "Editor");
-    assert.equal(render(continuedLabel.verb), "Continued Editor");
+    assert.equal(continuedLabel["object"], "Editor");
+    assert.equal(render(continuedLabel["verb"]), "Continued Editor");
     assert.equal(render(callMethod(cards, "description", continuedCall)), "Editor · Continued");
     const cancelled = (call: object) => {
       const label = assertRecord(callMethod(cards, "words", call), "Cancelled call label");
-      return [label.object, render(label.verb), render(callMethod(cards, "description", call))];
+      return [
+        label["object"],
+        render(label["verb"]),
+        render(callMethod(cards, "description", call)),
+      ];
     };
     assert.deepEqual(
       cancelled({
@@ -234,7 +242,7 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
         ),
         "Cut claim label",
       );
-      return render(label.verb);
+      return render(label["verb"]);
     };
     assert.equal(
       cutClaim('{"action":"claim","workingOn":"Reviewing', "running"),

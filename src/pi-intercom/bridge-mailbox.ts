@@ -68,8 +68,8 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
 
 function decode(value: unknown): Envelope {
   const raw: unknown = typeof value === "string" ? JSON.parse(value) : undefined;
-  const from = isRecord(raw) ? normalizeSessionInfo(raw.from) : null;
-  const message = isRecord(raw) ? normalizeMessage(raw.message) : null;
+  const from = isRecord(raw) ? normalizeSessionInfo(raw["from"]) : null;
+  const message = isRecord(raw) ? normalizeMessage(raw["message"]) : null;
   if (!from || !message) {
     throw new Fault(507, "mailbox_storage_failed", "Stored mailbox entry is invalid.");
   }
@@ -82,10 +82,10 @@ type StoredPayload =
 
 function storedPayload(candidate: unknown, acked: number): StoredPayload {
   const value = isRecord(candidate) ? candidate : {};
-  if (acked === 1 && value.notified !== 0) {
+  if (acked === 1 && value["notified"] !== 0) {
     return { kind: "tombstone" };
   }
-  const envelope = decode(value.envelope);
+  const envelope = decode(value["envelope"]);
   return { kind: acked === 1 ? "acked-notification" : "unacked", envelope };
 }
 
@@ -259,7 +259,7 @@ export class Mailbox {
     const sql = this.sql;
     return this.stored(() => {
       const row = sql.get`SELECT envelope FROM mailbox WHERE id=${id} AND acked=0`;
-      return row ? decode(row.envelope) : undefined;
+      return row ? decode(row["envelope"]) : undefined;
     });
   }
   private transaction(action: () => void): void {
@@ -289,7 +289,7 @@ export class Mailbox {
           if (!row) {
             continue;
           }
-          decode(row.envelope);
+          decode(row["envelope"]);
           const updated = sql.run`UPDATE mailbox SET acked=1, notified=1, envelope=NULL, bytes=0 WHERE id=${id} AND acked=0`;
           if (updated.changes > 0) {
             acked.push(id);
@@ -391,7 +391,7 @@ export class Mailbox {
       sql
         ? sql.get`INSERT INTO wake_rejections(id,attempts)
           SELECT id,1 FROM mailbox WHERE id=${id} AND notified=0 AND acked=0
-          ON CONFLICT(id) DO UPDATE SET attempts=attempts+1 RETURNING attempts`?.attempts ===
+          ON CONFLICT(id) DO UPDATE SET attempts=attempts+1 RETURNING attempts`?.["attempts"] ===
           PARK_AFTER
         : false,
     );
@@ -497,7 +497,7 @@ export class Mailbox {
     this.requireOpen();
     const sql = this.sql;
     const lostMessages = sql
-      ? this.stored(() => sql.get`SELECT count FROM losses WHERE singleton=1`?.count)
+      ? this.stored(() => sql.get`SELECT count FROM losses WHERE singleton=1`?.["count"])
       : volatileLosses;
     if (typeof lostMessages !== "number") {
       throw new Fault(507, "mailbox_storage_failed", "Stored loss counter is invalid.");

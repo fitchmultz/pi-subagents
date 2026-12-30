@@ -108,34 +108,35 @@ export function withoutContributions<T extends Pick<Result, "contributions">>(
 
 /** Billing evidence of one native entry. Missing required usage is an error only outside a baseline. */
 function billing(entry: UnknownRecord): UnknownRecord | "missing" | undefined {
-  if (entry.checkpoint === true) {
+  if (entry["checkpoint"] === true) {
     return;
   }
-  const message = isRecord(entry.message) ? entry.message : entry;
+  const message = isRecord(entry["message"]) ? entry["message"] : entry;
   if (
-    !["message", "usage", "compaction", "branch_summary"].some((type) => type === entry.type) ||
-    (entry.type === "message" && !["assistant", "toolResult"].some((role) => role === message.role))
+    !["message", "usage", "compaction", "branch_summary"].some((type) => type === entry["type"]) ||
+    (entry["type"] === "message" &&
+      !["assistant", "toolResult"].some((role) => role === message["role"]))
   ) {
     return;
   }
-  if (message.usage === undefined) {
-    return entry.type === "usage" || message.role === "assistant" ? "missing" : undefined;
+  if (message["usage"] === undefined) {
+    return entry["type"] === "usage" || message["role"] === "assistant" ? "missing" : undefined;
   }
   const { role, provider, model, responseModel, usage } = message;
-  return { type: entry.type, role, provider, model, responseModel, usage };
+  return { type: entry["type"], role, provider, model, responseModel, usage };
 }
 function nonBlankString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
 function attribution(message: UnknownRecord, launch: Launch) {
-  if (message.role === "toolResult") {
+  if (message["role"] === "toolResult") {
     return { provider: launch.provider, model: launch.model };
   }
   const responseModel =
-    message.role === "assistant" ? nonBlankString(message.responseModel) : undefined;
+    message["role"] === "assistant" ? nonBlankString(message["responseModel"]) : undefined;
   return {
-    provider: nonBlankString(message.provider) ?? launch.provider,
-    model: responseModel ?? nonBlankString(message.model) ?? launch.model,
+    provider: nonBlankString(message["provider"]) ?? launch.provider,
+    model: responseModel ?? nonBlankString(message["model"]) ?? launch.model,
   };
 }
 interface Entry {
@@ -152,7 +153,7 @@ interface Prefix {
   readonly entries: Entry[];
 }
 function identify(header: UnknownRecord, launch: Launch): void {
-  if (header.type !== "session" || header.id !== launch.sessionId) {
+  if (header["type"] !== "session" || header["id"] !== launch.sessionId) {
     throw new Error("Foreign native usage journal identity.");
   }
 }
@@ -190,15 +191,17 @@ function scanNewEntries(
         callbacks.onHeader(value, end);
         return;
       }
-      if (typeof value.id !== "string" || typeof value.type !== "string") {
+      if (typeof value["id"] !== "string" || typeof value["type"] !== "string") {
         throw new Error("Missing native usage entry identity.");
       }
       const entry: Entry = {
-        id: value.id,
+        id: value["id"],
         billing: billing(value),
         turn:
-          value.type === "message" && isRecord(value.message) && value.message.role === "assistant",
-        compaction: value.type === "compaction",
+          value["type"] === "message" &&
+          isRecord(value["message"]) &&
+          value["message"]["role"] === "assistant",
+        compaction: value["type"] === "compaction",
       };
       callbacks.onEntry(entry, end);
     },
@@ -228,8 +231,8 @@ function accumulateLive(
       throw new Error("Required native usage is unavailable.");
     }
     if (entry.billing !== undefined) {
-      assertValid(usageValidator, entry.billing.usage);
-      costUsd += entry.billing.usage.cost.total;
+      assertValid(usageValidator, entry.billing["usage"]);
+      costUsd += entry.billing["usage"].cost.total;
     }
     batchSeen.add(entry.id);
     turns += Number(entry.turn);
@@ -304,7 +307,7 @@ export class UsageIndex {
         values.push({
           id: `${launch.sessionId}:${entry.id}`,
           ...attribution(billed, launch),
-          usage: billed.usage,
+          usage: billed["usage"],
         });
       }
       pastAssistant ||= entry.id === terminal;

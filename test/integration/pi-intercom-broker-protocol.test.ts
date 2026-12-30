@@ -1,0 +1,440 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { existsSync, readFileSync } from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test as nodeTest } from "node:test";
+import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import {
+  createMessageReader,
+  MAX_FRAME_SIZE_BYTES,
+  writeMessage,
+} from "../../src/pi-intercom/broker/framing.ts";
+import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { waitFor } from "../support/native-readiness.ts";
+import { assertDefined, record, text } from "../support/assertions.ts";
+import { deferCleanup } from "../support/cleanup.ts";
+import {
+  entry,
+  pidPath,
+  preloadFlags,
+  isolatedAgent,
+  startBroker,
+} from "../support/pi-intercom-broker.ts";
+
+function encodedFrame(...messages: readonly unknown[]): Buffer {
+  return Buffer.concat(
+    messages.map((message) => {
+      const payload = Buffer.from(JSON.stringify(message), "utf8");
+      const frame = Buffer.allocUnsafe(4 + payload.length);
+      frame.writeUInt32BE(payload.length, 0);
+      payload.copy(frame, 4);
+      return frame;
+    }),
+  );
+}
+
+for (const shutdown of ["SIGTERM", "listener error"]) {
+  nodeTest(
+    `broker shuts down cleanly after ${shutdown} with a late socket write error`,
+    async (t) => {
+      isolatedAgent(t);
+      const broker = await startBroker(
+        t,
+        entry,
+        preloadFlags(`
+      import { Server } from 'node:net';
+      const emit = Server.prototype.emit;
+      Server.prototype.emit = function(event, socket, ...args) {
+        if (event === 'connection') {
+          socket.write = function() {
+            this.destroy(Object.assign(new Error('late socket write'), { code: 'EPIPE' }));
+            return false;
+          };
+          if (${JSON.stringify(shutdown)} === 'SIGTERM') {
+            process.emit('SIGTERM');
+          } else {
+            this.emit('error', new Error('listener lost'));
+          }
+        }
+        return emit.call(this, event, socket, ...args);
+      };
+    `),
+      );
+      const exit = once(broker, "exit");
+      const socket = net.connect(prepareBrokerSocketPath());
+      socket.on("error", () => undefined);
+      deferCleanup(t, () => {
+        socket.destroy();
+      });
+      assert.deepEqual(await exit, [0, null]);
+      assert.equal(existsSync(pidPath()), false);
+      assert.equal(existsSync(prepareBrokerSocketPath()), false);
+    },
+  );
+}
+
+nodeTest("broker sizes mail and broadcast frames once regardless of fan-out", async (t) => {
+  isolatedAgent(t);
+  const marker = path.join(text(process.env["HOME"]), "broker-encodings");
+  await startBroker(
+    t,
+    entry,
+    preloadFlags(`
+    import { appendFileSync } from 'node:fs';
+    const stringify = JSON.stringify;
+    JSON.stringify = function(value, ...args) {
+      if (value?.type === 'message' || value?.type === 'session_left') {
+        appendFileSync(${JSON.stringify(marker)}, value.type + '\\n');
+      }
+      return stringify.call(this, value, ...args);
+    };
+  `),
+  );
+  const sender = new IntercomClient();
+  const a = new IntercomClient();
+  const b = new IntercomClient();
+  const session = { cwd: ".", model: "fixture" };
+  deferCleanup(t, async () => {
+    await Promise.all([sender.disconnect(), a.disconnect(), b.disconnect()]);
+  });
+  await Promise.all([sender.connect(session), a.connect(session), b.connect(session)]);
+  const aId = text(a.sessionId);
+  const senderId = text(sender.sessionId);
+  let serialized = 0;
+  const attachments = Object.assign([], {
+    toJSON() {
+      serialized++;
+      return [];
+    },
+  });
+  const mail = once(a, "message");
+  assert.equal(
+    (await sender.send({ to: aId, exact: true }, { text: "hello 🦄", attachments })).delivered,
+    true,
+  );
+  assert.equal(serialized, 1);
+  assert.equal(record(record((await mail)[1])["content"])["text"], "hello 🦄");
+  const first = once(a, "session_left");
+  const second = once(b, "session_left");
+  await sender.disconnect();
+  assert.deepEqual(await Promise.all([first, second]), [[senderId], [senderId]]);
+  assert.equal(readFileSync(marker, "utf8"), "message\nsession_left\n");
+  const last = once(b, "session_left");
+  await a.disconnect();
+  assert.deepEqual(await last, [aId]);
+  await b.disconnect();
+  assert.equal(readFileSync(marker, "utf8"), "message\nsession_left\nsession_left\n");
+});
+
+nodeTest(
+  "disconnect joins an acquiring socket and repeated close leaves no registered peer",
+  { timeout: 15000 },
+  async (t) => {
+    isolatedAgent(t);
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {
+        // Closing acquisition may reset the peer before registration.
+      });
+      socket.on(
+        "data",
+        createMessageReader(
+          (value) => {
+            const message = record(value);
+            if (message["type"] === "register") {
+              writeMessage(socket, { type: "registered", sessionId: "closing-client" });
+            } else if (message["type"] === "unregister") {
+              socket.end();
+            }
+          },
+          () => socket.destroy(),
+        ),
+      );
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(prepareBrokerSocketPath(), resolve);
+    });
+    const client = new IntercomClient();
+    client.on("error", () => {
+      // This case deliberately closes acquisition before registration.
+    });
+    deferCleanup(t, async () => {
+      await client.disconnect();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    });
+    const acquired = once(server, "connection");
+    const connecting = client.connect({ cwd: "/closing", model: "fixture" }).then(
+      () => "connected",
+      () => "cancelled",
+    );
+    const closing = client.disconnect();
+    await acquired;
+    await Promise.all([closing, client.disconnect()]);
+    await connecting;
+    assert.equal(
+      client.isConnected(),
+      false,
+      "late acquisition cannot register after close resolves",
+    );
+    assert.equal(client.sessionId, null);
+    await client.disconnect();
+  },
+);
+
+nodeTest(
+  "registration whose deadline expires during socket acquisition sends no frames",
+  async (t) => {
+    isolatedAgent(t);
+    const server = net.createServer();
+    await new Promise<void>((resolve) => {
+      server.listen(prepareBrokerSocketPath(), resolve);
+    });
+    deferCleanup(
+      t,
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    );
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const connect = net.connect;
+    t.mock.method(net, "connect", (endpoint: string) => {
+      const socket = connect(endpoint);
+      socket.once("connect", () => {
+        now += 60_000;
+      });
+      return socket;
+    });
+    const client = new IntercomClient();
+    const accepted = once(server, "connection");
+    const connecting = assert.rejects(
+      client.connect({ cwd: ".", model: "fixture" }),
+      /Connection timeout/,
+    );
+    const peer: unknown = (await accepted)[0];
+    assert.ok(peer instanceof net.Socket);
+    deferCleanup(t, () => {
+      peer.destroy();
+    });
+    let written = 0;
+    peer.on("data", (chunk: Buffer) => {
+      written += chunk.length;
+    });
+    await Promise.all([connecting, once(peer, "close")]);
+    assert.equal(written, 0);
+    assert.equal(client.isConnected(), false);
+  },
+);
+
+nodeTest(
+  "client connect retries a coalesced registered and reconnect registration",
+  { timeout: 15000 },
+  async (t) => {
+    isolatedAgent(t);
+    const sockets = new Set<net.Socket>();
+    const presence: number[] = [];
+    const leadPaths: unknown[] = [];
+    let connections = 0;
+    let activePeer: net.Socket | undefined;
+    const server = net.createServer((socket) => {
+      activePeer = socket;
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => undefined);
+      connections += 1;
+      const current = connections;
+      socket.on(
+        "data",
+        createMessageReader(
+          (value) => {
+            const message = record(value);
+            if (message["type"] === "register") {
+              if (current === 1) {
+                socket.write(
+                  encodedFrame(
+                    { type: "registered", sessionId: "first-session" },
+                    { type: "reconnect" },
+                  ),
+                );
+              } else {
+                writeMessage(socket, {
+                  type: "registered",
+                  sessionId: "second-session",
+                  projectLeads: 1,
+                  parking: true,
+                });
+              }
+            } else if (message["type"] === "presence") {
+              presence.push(current);
+              if (message["leadPaths"] !== undefined) {
+                leadPaths.push(message["leadPaths"]);
+              }
+            } else if (message["type"] === "list") {
+              writeMessage(socket, {
+                type: "sessions",
+                requestId: message["requestId"],
+                sessions: [],
+              });
+            } else if (message["type"] === "unregister") {
+              socket.end();
+            }
+          },
+          (error) => socket.destroy(error),
+        ),
+      );
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(prepareBrokerSocketPath(), resolve);
+    });
+    const client = new IntercomClient({ sendTimeoutMs: 75 });
+    client.on("error", () => undefined);
+    client.on("reconnect", () => client.updatePresence({ status: "must not reach old broker" }));
+    deferCleanup(t, async () => {
+      await client.disconnect();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    });
+    await client.connect({ cwd: "/coalesced", model: "fixture" });
+    assert.equal(connections, 2);
+    assert.equal(client.sessionId, "second-session");
+    assert.equal(client.isConnected(), true);
+    // The redirected transport has closed before the next registration.
+    assert.deepEqual(presence, []);
+    let serialized = 0;
+    const hashes = ["a".repeat(64)];
+    const refs = Object.assign([...hashes], {
+      toJSON() {
+        serialized++;
+        return hashes;
+      },
+    });
+    client.updatePresence({ leadSignals: { refs, dependencies: [] } });
+    assert.deepEqual(await client.projectLeads(false), []);
+    assert.deepEqual(presence, [2]);
+    assert.equal(serialized, 1);
+    assert.equal(await client.projectLeads(false), undefined);
+    assert.equal(
+      await client.park(),
+      false,
+      "a missing acknowledgement cannot hold the park queue",
+    );
+    assert.doesNotThrow(() => {
+      client.updatePresence({ leadPaths: ["x".repeat(MAX_FRAME_SIZE_BYTES), "README.md"] });
+    });
+    assert.throws(
+      () => client.updatePresence({ name: "x".repeat(MAX_FRAME_SIZE_BYTES) }),
+      /Intercom message too large/u,
+    );
+    assert.deepEqual(await client.projectLeads(true), []);
+    assert.deepEqual(presence, [2, 2], "only the bounded lead update reached the broker");
+    assert.deepEqual(leadPaths, [["README.md"]]);
+    const signal = AbortSignal.timeout(1000);
+    const changed = client.waitForProjectChange(signal);
+    assertDefined(activePeer);
+    writeMessage(activePeer, { type: "reconnect" });
+    await changed;
+    assert.equal(signal.aborted, false, "reconnect wakes the roster before its deadline");
+    await client.disconnect();
+    await client.connect({ cwd: "/coalesced", model: "fixture" });
+    assert.deepEqual(await client.projectLeads(false), []);
+  },
+);
+
+nodeTest(
+  "non-reconnect shutdown flushes queued socket writes before exiting",
+  { timeout: 30000 },
+  async (t) => {
+    isolatedAgent(t);
+    const broker = await startBroker(t);
+    const sender = new IntercomClient({ sendTimeoutMs: 12000 });
+    sender.on("error", () => undefined);
+    deferCleanup(t, () => sender.disconnect());
+    await sender.connect({ name: "flush-sender", cwd: "/send", model: "fixture" });
+    const frames: Array<Record<string, unknown>> = [];
+    const raw = net.connect(prepareBrokerSocketPath());
+    raw.on("error", () => undefined);
+    deferCleanup(t, () => {
+      raw.destroy();
+    });
+    raw.on(
+      "data",
+      createMessageReader(
+        (msg) => frames.push(record(msg)),
+        () => undefined,
+      ),
+    );
+    await once(raw, "connect");
+    writeMessage(raw, {
+      type: "register",
+      requestedId: "flush-receiver",
+      session: { name: "flush-receiver", cwd: "/recv", model: "fixture" },
+    });
+    await waitFor(
+      () => frames.some((frame) => frame["type"] === "registered"),
+      "receiver registration",
+    );
+    raw.pause();
+    const size = MAX_FRAME_SIZE_BYTES - 8192;
+    const texts = Array.from({ length: 3 }, (_, index) => String(index).repeat(size));
+    for (const body of texts) {
+      const receipt = await sender.send("flush-receiver", { text: body });
+      assert.equal(receipt.delivered, true);
+    }
+    const exited = once(broker, "exit");
+    broker.kill("SIGTERM");
+    const settled = await Promise.race([
+      exited.then(() => "exited"),
+      delay(150).then(() => "waiting"),
+    ]);
+    assert.equal(settled, "waiting", "queued socket writes keep shutdown alive");
+    raw.resume();
+    await waitFor(
+      () => frames.filter((frame) => frame["type"] === "message").length === texts.length,
+      "queued message delivery",
+    );
+    assert.deepEqual(
+      frames
+        .filter((frame) => frame["type"] === "message")
+        .map((frame) => record(record(frame["message"])["content"])["text"]),
+      texts,
+    );
+    assert.deepEqual(await exited, [0, null]);
+  },
+);
+
+nodeTest("a silent unregistered socket expires without affecting registered peers", async (t) => {
+  isolatedAgent(t);
+  await startBroker(
+    t,
+    entry,
+    preloadFlags(`import {Socket} from 'node:net';
+      const timeout = Socket.prototype.setTimeout;
+      Socket.prototype.setTimeout = function(ms, listener) {
+        return timeout.call(this, ms === 5000 ? 50 : ms, listener);
+      };`),
+  );
+  const active = new IntercomClient();
+  deferCleanup(t, () => active.disconnect());
+  await active.connect({ cwd: "/steady", model: "fixture" });
+  const silent = net.connect(prepareBrokerSocketPath());
+  deferCleanup(t, () => {
+    silent.destroy();
+  });
+  await once(silent, "close", { signal: AbortSignal.timeout(1000) });
+  assert.equal((await active.listSessions())[0]?.id, active.sessionId);
+});

@@ -342,21 +342,21 @@ export class IntercomClient extends EventEmitter {
   }
 
   private handleBrokerMessage(msg: unknown): void {
-    if (!isRecord(msg) || typeof msg.type !== "string") {
+    if (!isRecord(msg) || typeof msg["type"] !== "string") {
       throw new Error("Invalid broker message");
     }
 
     if (this.registration === undefined) {
-      if (msg.type === "reconnect") {
+      if (msg["type"] === "reconnect") {
         this.connection?.redirectRegistration();
         return;
       }
-      if (msg.type !== "registered") {
-        throw new Error(`Received ${msg.type} before registered`);
+      if (msg["type"] !== "registered") {
+        throw new Error(`Received ${msg["type"]} before registered`);
       }
     }
 
-    switch (msg.type) {
+    switch (msg["type"]) {
       case "reconnect":
         this.reconnectRequested = true;
         this.parking.settle(false);
@@ -394,10 +394,10 @@ export class IntercomClient extends EventEmitter {
         this.parking.settle(true);
         break;
       case "session_left":
-        if (typeof msg.sessionId !== "string") {
-          throw new Error(`Invalid ${msg.type} message`);
+        if (typeof msg["sessionId"] !== "string") {
+          throw new Error(`Invalid ${msg["type"]} message`);
         }
-        this.emit(msg.type, msg.sessionId);
+        this.emit(msg["type"], msg["sessionId"]);
         break;
       case "wake":
       case "wake_failed":
@@ -405,12 +405,12 @@ export class IntercomClient extends EventEmitter {
         this.wakes.receive(msg, this.registration?.wakeResults === true);
         break;
       default:
-        throw new Error(`Unknown broker message type: ${msg.type}`);
+        throw new Error(`Unknown broker message type: ${msg["type"]}`);
     }
   }
 
   private receiveRegistration(msg: UnknownRecord): void {
-    if (typeof msg.sessionId !== "string") {
+    if (typeof msg["sessionId"] !== "string") {
       throw new Error("Invalid registered message");
     }
     if (this.registration !== undefined) {
@@ -419,16 +419,16 @@ export class IntercomClient extends EventEmitter {
     this.siblingSnapshot = undefined;
     this.projectChanged = true;
     this.registration = {
-      projectLeads: msg.projectLeads === 1,
-      brokerVersion: isBrokerVersion(msg.brokerVersion) ? msg.brokerVersion : null,
-      brokerCommit: isBrokerCommit(msg.brokerCommit) ? msg.brokerCommit : undefined,
-      brokerRoot: typeof msg.brokerRoot === "string" ? msg.brokerRoot : undefined,
-      sessionId: msg.sessionId,
-      guardedDelivery: msg.guardedDelivery === 1,
-      lastMessages: msg.lastMessages === true,
-      receiptReads: msg.receiptReads === 1,
-      parking: msg.parking === true,
-      wakeResults: msg.wakeResults === 1,
+      projectLeads: msg["projectLeads"] === 1,
+      brokerVersion: isBrokerVersion(msg["brokerVersion"]) ? msg["brokerVersion"] : null,
+      brokerCommit: isBrokerCommit(msg["brokerCommit"]) ? msg["brokerCommit"] : undefined,
+      brokerRoot: typeof msg["brokerRoot"] === "string" ? msg["brokerRoot"] : undefined,
+      sessionId: msg["sessionId"],
+      guardedDelivery: msg["guardedDelivery"] === 1,
+      lastMessages: msg["lastMessages"] === true,
+      receiptReads: msg["receiptReads"] === 1,
+      parking: msg["parking"] === true,
+      wakeResults: msg["wakeResults"] === 1,
     };
     this.connection?.confirmRegistration();
   }
@@ -441,8 +441,8 @@ export class IntercomClient extends EventEmitter {
   }
 
   private receiveMessage(msg: UnknownRecord): void {
-    const message = normalizeMessage(msg.message);
-    const from = normalizeSessionInfo(msg.from);
+    const message = normalizeMessage(msg["message"]);
+    const from = normalizeSessionInfo(msg["from"]);
     if (!from || !message) {
       throw new Error("Invalid message event");
     }
@@ -491,7 +491,7 @@ export class IntercomClient extends EventEmitter {
     }
     if (!more) {
       const rows = pending.siblings
-        ? this.siblingRows(pending.sessions, brokerMessage.siblingRevision)
+        ? this.siblingRows(pending.sessions, brokerMessage["siblingRevision"])
         : pending.sessions;
       this.pendingLists.take(requestId)?.resolve(rows);
     }

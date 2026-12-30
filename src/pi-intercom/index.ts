@@ -17,6 +17,7 @@ import { isParkRequest, PARK, PARKED_HISTORY, WAKE, type WakeResult } from "../s
 import type { NativeHistory } from "./last-message.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
+import { registerForkEvent } from "../shared/fork-events.ts";
 import { isToolHostEvent } from "../shared/tool-host.ts";
 import { toolError } from "./tool-arguments.ts";
 
@@ -102,21 +103,19 @@ function registerParkingHooks(
     }
   });
   // Native fork sleep readiness; it vetoes only this package's own parking, never other saves.
-  Reflect.apply(pi.on.bind(pi), undefined, [
-    "working_session_save",
-    () =>
-      !connection.parking
-        ? undefined
-        : {
-            blockers: [
-              inbound.receiving > 0 && "intercom is receiving a message",
-              journal.size > 0 && "intercom inbound messages await delivery",
-              (delivery.restoring !== undefined || delivery.batching) &&
-                "intercom delivery is restoring",
-              connection.reconnectedWhileParking && "intercom reconnected while parking",
-            ].filter((blocker) => typeof blocker === "string"),
-          },
-  ]);
+  registerForkEvent(pi, "working_session_save", () =>
+    !connection.parking
+      ? undefined
+      : {
+          blockers: [
+            inbound.receiving > 0 && "intercom is receiving a message",
+            journal.size > 0 && "intercom inbound messages await delivery",
+            (delivery.restoring !== undefined || delivery.batching) &&
+              "intercom delivery is restoring",
+            connection.reconnectedWhileParking && "intercom reconnected while parking",
+          ].filter((blocker) => typeof blocker === "string"),
+        },
+  );
 }
 
 export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: CompactCards): void {

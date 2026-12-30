@@ -81,7 +81,7 @@ function commandIO(/** @type {string} */ root) {
   const original = { open: fs.openSync, close: fs.closeSync };
   const birthReads = mock.method(childProcess, "execFile");
   const parent = String(process.ppid);
-  let freezeParentTick = process.env.SINGLE_AGENT_PARENT_EOF === "1";
+  let freezeParentTick = process.env["SINGLE_AGENT_PARENT_EOF"] === "1";
   /** @type {Map<number, { file: string, opens: number, bytes: number }>} */
   const descriptors = new Map();
   /** @type {{ file: string, opens: number, bytes: number }[]} */ let reads = [];
@@ -209,29 +209,29 @@ function shellIO(/** @type {string} */ root) {
 export default async function fixture(
   /** @type {import("@earendil-works/pi-coding-agent").ExtensionAPI} */ pi,
 ) {
-  const packageDir = process.env.PI_PACKAGE_DIR;
+  const packageDir = process.env["PI_PACKAGE_DIR"];
   if (packageDir === undefined) {
     throw new Error("PI_PACKAGE_DIR is required");
   }
   const { contentText, fauxProvider, fauxAssistantMessage, getCurrentTools } =
     await loadNativeAI(packageDir);
-  const root = process.env.SINGLE_AGENT_TEST_ROOT;
+  const root = process.env["SINGLE_AGENT_TEST_ROOT"];
   if (root === undefined) {
     throw new Error("SINGLE_AGENT_TEST_ROOT is required");
   }
-  if (process.env.SINGLE_AGENT_COMMAND_IO === "1") {
+  if (process.env["SINGLE_AGENT_COMMAND_IO"] === "1") {
     commandIO(root);
   }
-  if (process.env.SINGLE_AGENT_JOURNAL_IO === "1") {
+  if (process.env["SINGLE_AGENT_JOURNAL_IO"] === "1") {
     journalIO(root);
   }
   if (
-    process.env.SINGLE_AGENT_PARK_CLOCK === "park-shells" &&
+    process.env["SINGLE_AGENT_PARK_CLOCK"] === "park-shells" &&
     /runner\.[jt]s$/.test(process.argv[1] ?? "")
   ) {
     shellIO(root);
   }
-  const parkClock = process.env.SINGLE_AGENT_PARK_CLOCK;
+  const parkClock = process.env["SINGLE_AGENT_PARK_CLOCK"];
   if (
     parkClock !== undefined &&
     parkClock.startsWith("park") &&
@@ -301,7 +301,7 @@ export default async function fixture(
       return from === undefined ? now() : from + (now() - from) * 1000;
     };
   }
-  if (process.env.SINGLE_AGENT_DROP_HINTS === "1") {
+  if (process.env["SINGLE_AGENT_DROP_HINTS"] === "1") {
     const watch = fs.watch;
     mock.method(
       fs,
@@ -413,9 +413,9 @@ export default async function fixture(
       {
         pid: process.pid,
         cwd: process.cwd(),
-        sessionId: process.env.PI_SESSION_ID,
-        root: process.env.PI_INTERCOM_ROOT_SESSION_ID,
-        parent: process.env.PI_INTERCOM_PARENT_SESSION_ID,
+        sessionId: process.env["PI_SESSION_ID"],
+        root: process.env["PI_INTERCOM_ROOT_SESSION_ID"],
+        parent: process.env["PI_INTERCOM_PARENT_SESSION_ID"],
         prompt,
         context: context.messages,
         thinking: options?.reasoning,

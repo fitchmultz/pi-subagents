@@ -254,7 +254,7 @@ nodeTest(
     assert.doesNotMatch(inspect(), /Activity:|Output file:/u);
     write(file, { phase: "thinking", since: Date.now(), tools: [], recentTools: [] });
     const running = renderInspection(base, launch);
-    assert.equal(record(running.details).outputFile, output);
+    assert.equal(record(running.details)["outputFile"], output);
     assert.match(textAt(running.content), /Activity: thinking \d+s\./u);
     assert.doesNotMatch(textAt(running.content), /Output file:/u);
     const offsetRunning = textAt(renderInspection(base, launch, undefined, { offset: 10 }).content);
@@ -279,7 +279,7 @@ nodeTest(
   "a live actor exposes its held outer tool to inspection and check-ins until completion",
   async (t) => {
     const child = await ObservedChild.start({
-      sdk: process.env.PI_FORK_DIR ?? nativeSdkRoot(),
+      sdk: process.env["PI_FORK_DIR"] ?? nativeSdkRoot(),
       prompt: "OBS_NESTED",
       gates: ["nested"],
     });

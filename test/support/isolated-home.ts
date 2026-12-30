@@ -5,9 +5,9 @@ import { join } from "node:path";
 // Each test process owns its home/storage. The suite runner removes their common
 // parent after exit; direct runs must not read or write the real ~/.pi.
 const suiteRoot =
-  process.env.PI_SUBAGENTS_TEST_SUITE_HOME !== undefined &&
-  process.env.HOME === process.env.PI_SUBAGENTS_TEST_SUITE_HOME
-    ? process.env.PI_SUBAGENTS_TEST_SUITE_HOME
+  process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] !== undefined &&
+  process.env["HOME"] === process.env["PI_SUBAGENTS_TEST_SUITE_HOME"]
+    ? process.env["PI_SUBAGENTS_TEST_SUITE_HOME"]
     : undefined;
 if (suiteRoot === undefined) {
   for (const key of Object.keys(process.env)) {
@@ -21,19 +21,19 @@ if (suiteRoot === undefined) {
   process.once("exit", () => home.remove());
 }
 const root = home.path;
-process.env.PI_SUBAGENTS_TEST_SUITE_HOME = root;
-process.env.HOME = root;
-process.env.PI_INTERCOM_RUNTIME_DIR =
+process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] = root;
+process.env["HOME"] = root;
+process.env["PI_INTERCOM_RUNTIME_DIR"] =
   suiteRoot === undefined ? join(root, "ic") : join(suiteRoot, `i${root.slice(-6)}`);
-delete process.env.PI_CODING_AGENT_DIR;
-delete process.env.PI_PROVIDER;
-delete process.env.PI_MODEL;
-delete process.env.PI_REASONING_LEVEL;
-delete process.env.PI_SESSION_ID;
-delete process.env.PI_SESSION_FILE;
-delete process.env.PI_RESTART_SOCKET;
-delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
-delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+delete process.env["PI_CODING_AGENT_DIR"];
+delete process.env["PI_PROVIDER"];
+delete process.env["PI_MODEL"];
+delete process.env["PI_REASONING_LEVEL"];
+delete process.env["PI_SESSION_ID"];
+delete process.env["PI_SESSION_FILE"];
+delete process.env["PI_RESTART_SOCKET"];
+delete process.env["PI_INTERCOM_ROOT_SESSION_ID"];
+delete process.env["PI_INTERCOM_PARENT_SESSION_ID"];
 for (const key of Object.keys(process.env)) {
   if (key.endsWith("_API_KEY") || key === "ANTHROPIC_AUTH_TOKEN" || key === "HF_TOKEN") {
     delete process.env[key];

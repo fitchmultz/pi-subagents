@@ -14,10 +14,8 @@ import {
   getProp,
   importDynamicModule,
   isCallable,
-  resolveDurableEntryFromTarget,
-  resolvePackageDir,
-  verifyPackageGraph,
 } from "./common.ts";
+import { resolveDurableEntryFromTarget, resolvePackageDir, verifyPackageGraph } from "./hosts.ts";
 
 export interface DurableHost {
   readonly durable: Record<string, unknown>;
@@ -52,14 +50,14 @@ export interface OpenedDurable {
 
 export function getFauxHelpers(host: DurableHost): FauxHelpers {
   return {
-    createModels: assertFunction(host.piAi.createModels, "pi-ai.createModels"),
-    fauxProvider: assertFunction(host.piAi.fauxProvider, "pi-ai.fauxProvider"),
+    createModels: assertFunction(host.piAi["createModels"], "pi-ai.createModels"),
+    fauxProvider: assertFunction(host.piAi["fauxProvider"], "pi-ai.fauxProvider"),
     fauxAssistantMessage: assertFunction(
-      host.piAi.fauxAssistantMessage,
+      host.piAi["fauxAssistantMessage"],
       "pi-ai.fauxAssistantMessage",
     ),
-    fauxText: assertFunction(host.piAi.fauxText, "pi-ai.fauxText"),
-    fauxToolCall: assertFunction(host.piAi.fauxToolCall, "pi-ai.fauxToolCall"),
+    fauxText: assertFunction(host.piAi["fauxText"], "pi-ai.fauxText"),
+    fauxToolCall: assertFunction(host.piAi["fauxToolCall"], "pi-ai.fauxToolCall"),
   };
 }
 
@@ -67,7 +65,7 @@ export function messageText(message: unknown): string {
   if (!isRecord(message)) {
     return "";
   }
-  const content = message.content;
+  const content = message["content"];
   if (typeof content === "string") {
     return content;
   }
@@ -75,15 +73,15 @@ export function messageText(message: unknown): string {
     return "";
   }
   return content
-    .map((part) => (isRecord(part) && typeof part.text === "string" ? part.text : ""))
+    .map((part) => (isRecord(part) && typeof part["text"] === "string" ? part["text"] : ""))
     .join("\n");
 }
 
 function userMessages(requestContext: Record<string, unknown>): readonly Record<string, unknown>[] {
-  const msgs = assertArray(requestContext.messages, "requestContext.messages");
+  const msgs = assertArray(requestContext["messages"], "requestContext.messages");
   const users: Record<string, unknown>[] = [];
   for (const msg of msgs) {
-    if (isRecord(msg) && msg.role === "user") {
+    if (isRecord(msg) && msg["role"] === "user") {
       users.push(msg);
     }
   }
@@ -103,10 +101,10 @@ export function latestUserText(requestContext: Record<string, unknown>): string 
 export function lastNonSystemMessage(
   requestContext: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
-  const msgs = assertArray(requestContext.messages, "requestContext.messages");
+  const msgs = assertArray(requestContext["messages"], "requestContext.messages");
   for (let i = msgs.length - 1; i >= 0; i -= 1) {
     const msg = msgs[i];
-    if (isRecord(msg) && msg.role !== "system") {
+    if (isRecord(msg) && msg["role"] !== "system") {
       return msg;
     }
   }
@@ -167,24 +165,24 @@ export function hasChildConversationCreate(
 ): boolean {
   return flattenStorageWrites(batches).some(
     (write) =>
-      write.type === "conversation" &&
-      isRecord(write.value) &&
-      typeof write.value.id === "number" &&
-      write.value.id !== parentConversationId,
+      write["type"] === "conversation" &&
+      isRecord(write["value"]) &&
+      typeof write["value"]["id"] === "number" &&
+      write["value"]["id"] !== parentConversationId,
   );
 }
 
 export function findTerminalToolTaskId(batches: unknown): number | undefined {
   for (const write of flattenStorageWrites(batches)) {
     if (
-      write.type === "task" &&
-      isRecord(write.value) &&
-      write.value.kind === "pi.tool" &&
-      isRecord(write.value.state) &&
-      write.value.state.status === "terminal" &&
-      typeof write.value.id === "number"
+      write["type"] === "task" &&
+      isRecord(write["value"]) &&
+      write["value"]["kind"] === "pi.tool" &&
+      isRecord(write["value"]["state"]) &&
+      write["value"]["state"]["status"] === "terminal" &&
+      typeof write["value"]["id"] === "number"
     ) {
-      return write.value.id;
+      return write["value"]["id"];
     }
   }
   return undefined;
@@ -197,20 +195,20 @@ export function hasChildAssistantAnswerWrite(
 ): boolean {
   return flattenStorageWrites(batches).some(
     (write) =>
-      write.type === "entry" &&
-      isRecord(write.value) &&
-      write.value.conversationId !== parentConversationId &&
-      write.value.kind === "pi.assistant" &&
-      JSON.stringify(write.value.model).includes(needle),
+      write["type"] === "entry" &&
+      isRecord(write["value"]) &&
+      write["value"]["conversationId"] !== parentConversationId &&
+      write["value"]["kind"] === "pi.assistant" &&
+      JSON.stringify(write["value"]["model"]).includes(needle),
   );
 }
 
 export function hasParentSubmissionWrite(batches: unknown, parentConversationId: number): boolean {
   return flattenStorageWrites(batches).some(
     (write) =>
-      write.type === "submission" &&
-      isRecord(write.value) &&
-      write.value.conversationId === parentConversationId,
+      write["type"] === "submission" &&
+      isRecord(write["value"]) &&
+      write["value"]["conversationId"] === parentConversationId,
   );
 }
 
@@ -253,18 +251,18 @@ function wrapExtensionTaskPhases(
   taskName: string,
   beforePhase: (task: Record<string, unknown>, runtime: Record<string, unknown>) => Promise<void>,
 ): unknown {
-  if (!isRecord(extension) || !Array.isArray(extension.tasks)) {
+  if (!isRecord(extension) || !Array.isArray(extension["tasks"])) {
     return extension;
   }
-  const wrappedTasks = extension.tasks.map((taskEntry: unknown) => {
-    if (!isRecord(taskEntry) || !isRecord(taskEntry.definition)) {
+  const wrappedTasks = extension["tasks"].map((taskEntry: unknown) => {
+    if (!isRecord(taskEntry) || !isRecord(taskEntry["definition"])) {
       return taskEntry;
     }
-    const definition = taskEntry.definition;
-    if (definition.name !== taskName || !isRecord(definition.phases)) {
+    const definition = taskEntry["definition"];
+    if (definition["name"] !== taskName || !isRecord(definition["phases"])) {
       return taskEntry;
     }
-    const phases = definition.phases;
+    const phases = definition["phases"];
     const wrappedPhases: Record<string, unknown> = {};
     for (const [phaseName, handler] of Object.entries(phases)) {
       if (!isCallable(handler)) {
@@ -279,7 +277,7 @@ function wrapExtensionTaskPhases(
         const taskRec = assertRecord(runningTask, `${taskName}.${phaseName} task`);
         const runtimeRec = assertRecord(runtime, `${taskName}.${phaseName} runtime`);
         await beforePhase(taskRec, runtimeRec);
-        if (runtimeRec.signal instanceof AbortSignal && runtimeRec.signal.aborted) {
+        if (runtimeRec["signal"] instanceof AbortSignal && runtimeRec["signal"].aborted) {
           return undefined;
         }
         return Reflect.apply(handler, phases, [runningTask, runtime, context]);
@@ -317,7 +315,7 @@ export async function openDurableHarness(
   const models = helpers.createModels();
   callMethod(models, "setProvider", getProp(faux, "provider"));
 
-  const createRegistry = assertFunction(host.durable.createRegistry, "durable.createRegistry");
+  const createRegistry = assertFunction(host.durable["createRegistry"], "durable.createRegistry");
   const registry = createRegistry();
 
   let sandbox: unknown;
@@ -349,15 +347,15 @@ export async function openDurableHarness(
   try {
     if (options.withCodingTools === true) {
       const createCodingTools = assertFunction(
-        host.toolsMod.createCodingTools,
+        host.toolsMod["createCodingTools"],
         "tools.createCodingTools",
       );
       const createCodemodeExtension = assertFunction(
-        host.codemodeMod.createCodemodeExtension,
+        host.codemodeMod["createCodemodeExtension"],
         "codemode.createCodemodeExtension",
       );
       const CodemodeSandboxCtor = assertConstructor(
-        host.piCodemode.CodemodeSandbox,
+        host.piCodemode["CodemodeSandbox"],
         "pi-codemode.CodemodeSandbox",
       );
       sandbox = new CodemodeSandboxCtor();
@@ -381,13 +379,13 @@ export async function openDurableHarness(
 
     if (options.sqliteFile !== undefined) {
       const openSqlite = assertFunction(
-        host.sqliteNode.openNodeSqliteStorage,
+        host.sqliteNode["openNodeSqliteStorage"],
         "sqlite/node.openNodeSqliteStorage",
       );
       rawStorage = await Promise.resolve(openSqlite(options.sqliteFile));
     } else {
       const MemoryStorageCtor = assertConstructor(
-        host.durable.MemoryStorage,
+        host.durable["MemoryStorage"],
         "durable.MemoryStorage",
       );
       rawStorage = new MemoryStorageCtor();
@@ -406,18 +404,18 @@ export async function openDurableHarness(
         ? undefined
         : (target: unknown) => {
             const NodeEnvCtor = assertConstructor(
-              host.envNode.NodeExecutionEnv,
+              host.envNode["NodeExecutionEnv"],
               "env/node.NodeExecutionEnv",
             );
             const cwdValue =
-              isRecord(target) && typeof target.cwd === "string"
-                ? target.cwd
+              isRecord(target) && typeof target["cwd"] === "string"
+                ? target["cwd"]
                 : options.workspaceDir;
             return new NodeEnvCtor({ cwd: cwdValue });
           };
 
-    const harnessObj = assertRecord(host.durable.Harness, "durable.Harness");
-    const openFn = assertFunction(harnessObj.open, "durable.Harness.open");
+    const harnessObj = assertRecord(host.durable["Harness"], "durable.Harness");
+    const openFn = assertFunction(harnessObj["open"], "durable.Harness.open");
     harness = await Promise.resolve(
       openFn(
         storage,
@@ -484,7 +482,7 @@ export async function waitForHarnessQuiet(
   await waitForIdle();
   while (true) {
     const wake = assertRecord(callMethod(harness, "wake"), "harness.wake()");
-    if (wake.active === false) {
+    if (wake["active"] === false) {
       break;
     }
     await delay(Math.min(25, remaining()));
@@ -515,7 +513,7 @@ export async function allConversationEntries(
     await callAsyncMethod(conversation, "entries", {}, 500, undefined, host.backgroundContext),
     "conversation.entries page",
   );
-  const items = assertArray(page.items, "entries.items");
+  const items = assertArray(page["items"], "entries.items");
   return [...items].reverse().map((item, idx) => assertRecord(item, `entries.items[${idx}]`));
 }
 
@@ -525,11 +523,11 @@ export function findToolResults(
 ): readonly Record<string, unknown>[] {
   const found: Record<string, unknown>[] = [];
   for (const entry of entries) {
-    if (entry.kind !== "pi.tool-result" || !Array.isArray(entry.model)) {
+    if (entry["kind"] !== "pi.tool-result" || !Array.isArray(entry["model"])) {
       continue;
     }
-    const msg: unknown = entry.model[0];
-    if (isRecord(msg) && msg.toolName === toolName) {
+    const msg: unknown = entry["model"][0];
+    if (isRecord(msg) && msg["toolName"] === toolName) {
       found.push(msg);
     }
   }
@@ -594,12 +592,12 @@ export async function loadDurableHost(
   ]);
 
   const createSubagentsDurableExtension = assertFunction(
-    targetMod.createSubagentsDurableExtension,
+    targetMod["createSubagentsDurableExtension"],
     `${durableEntry}#createSubagentsDurableExtension`,
   );
 
   assert.ok(
-    chordCtx.BACKGROUND_CONTEXT !== undefined,
+    chordCtx["BACKGROUND_CONTEXT"] !== undefined,
     "chord/context must export BACKGROUND_CONTEXT",
   );
 
@@ -613,7 +611,7 @@ export async function loadDurableHost(
       codemodeMod,
       piCodemode,
       piAi,
-      backgroundContext: chordCtx.BACKGROUND_CONTEXT,
+      backgroundContext: chordCtx["BACKGROUND_CONTEXT"],
       createSubagentsDurableExtension,
     },
   };

@@ -63,10 +63,10 @@ export function assertPersistentModel(sdk: WorkerSDK, ai: object, model: Reasoni
 }
 
 function replaysDeadline(message: object): boolean {
-  const timing = recordAt(message, "openaiResponsesReplay")?.timingItems;
+  const timing = recordAt(message, "openaiResponsesReplay")?.["timingItems"];
   return (
     isUnknownArray(timing) &&
-    timing.some((entry) => recordAt(entry, "item")?.type === "reasoning_deadline")
+    timing.some((entry) => recordAt(entry, "item")?.["type"] === "reasoning_deadline")
   );
 }
 
@@ -82,9 +82,9 @@ export function hasHostedDeadline(
   }
   const matches = (item: unknown) =>
     isRecord(item) &&
-    item.provider === model.provider &&
-    item.model === model.id &&
-    item.api === model.api;
+    item["provider"] === model.provider &&
+    item["model"] === model.id &&
+    item["api"] === model.api;
   return messages.some((message) => {
     if (message.role === "system") {
       const windows: unknown = Reflect.get(message, "hostedPersistentModels");

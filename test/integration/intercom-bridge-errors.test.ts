@@ -171,7 +171,7 @@ nodeTest(
     );
     const configPath = join(keys, "config.json");
     const config = record(readJson(configPath));
-    const keyPath = text(config.key);
+    const keyPath = text(config["key"]);
     const originalConfig = readFileSync(configPath, "utf8");
     const originalKey = readFileSync(keyPath, "utf8");
 
@@ -218,7 +218,7 @@ nodeTest(
     };
     await waitForFile(auditPath, /"event":"listening"/);
 
-    const clients = Array.isArray(config.clients) ? config.clients : [];
+    const clients = Array.isArray(config["clients"]) ? config["clients"] : [];
     const firstClient = record(clients[0]);
     const aliasedReloadConfig = {
       ...withState,
@@ -306,7 +306,7 @@ nodeTest(
     const portAuditBefore = readFileSync(portChangeAuditPath);
     const portBackupBefore = readFileSync(portChangeBackupPath);
     const portStderrOffset = portBridge.output().length;
-    const currentPort = typeof config.port === "number" ? config.port : 0;
+    const currentPort = typeof config["port"] === "number" ? config["port"] : 0;
     writeFileSync(
       configPath,
       JSON.stringify({
@@ -389,6 +389,6 @@ nodeTest(
     // Non-wake client stays authorized and healthy after the wake-rearm storage error.
     const after = await api.api("inbox?waitMs=0");
     assert.equal(after.status, 200);
-    assert.equal(after.body.ok, true);
+    assert.equal(after.body["ok"], true);
   },
 );

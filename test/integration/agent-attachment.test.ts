@@ -53,7 +53,7 @@ for (const recover of [true, false]) {
         const runs = native.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
         assert.ok(runs);
         const listed = record((await runs.execute("recovered-list", { action: "list" })).details);
-        assert.equal(listed.total, 0, "the recovered runtime admits normal controls");
+        assert.equal(listed["total"], 0, "the recovered runtime admits normal controls");
         const attachment = read(path.join(base, "attachment.json"), attachmentSchema);
         assert.ok(attachment, "the recovered runtime publishes a new attachment on first use");
         assert.equal(attachment.attached, true);
@@ -185,7 +185,7 @@ nodeTest(
     const runs = native.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
     assert.ok(runs);
     const listed = record((await runs.execute("first-list", { action: "list" })).details);
-    assert.equal(listed.total, 2, "the first needed tool sees the complete attached inventory");
+    assert.equal(listed["total"], 2, "the first needed tool sees the complete attached inventory");
     const receipts = () =>
       manager
         .getEntries()
@@ -195,7 +195,7 @@ nodeTest(
     await until(() => receipts().length === 2, "timer publishes the recovered completions", 5_000);
     await native.session.waitForIdle();
     assert.deepEqual(
-      receipts().map((entry) => record(entry.details).id),
+      receipts().map((entry) => record(entry.details)["id"]),
       ["earlier", "later"],
     );
     assert.deepEqual(
@@ -394,7 +394,7 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
       .getEntries()
       .flatMap((entry) =>
         entry.type === "custom_message" && entry.customType === "agent-completion"
-          ? [record(entry.details).id]
+          ? [record(entry.details)["id"]]
           : [],
       );
   await until(

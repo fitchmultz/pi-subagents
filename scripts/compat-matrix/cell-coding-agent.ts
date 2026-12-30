@@ -66,7 +66,7 @@ async function runFileBackedLifecycle(
     await runCheck(checks, "file-backed: tools & intercom status", async () => {
       assertDeepSame([...fixture.session.getActiveToolNames()].sort(), EXPECTED_TOOLS);
       const status = await execTool(fixture.session, "intercom", { action: "status" });
-      assert.match(JSON.stringify(status.content), /Connected: Yes/);
+      assert.match(JSON.stringify(status["content"]), /Connected: Yes/);
       return "delegate, agent_runs, intercom active & broker connected";
     });
 
@@ -75,13 +75,13 @@ async function runFileBackedLifecycle(
         prompt: "[SCENARIO:DETACHED] run detached probe",
         name: "detached-probe",
       });
-      const details = assertRecord(launched.details, "delegate details");
-      assert.equal(details.receipt, "launch");
-      detachedId = assertString(details.id, "delegate launch id");
+      const details = assertRecord(launched["details"], "delegate details");
+      assert.equal(details["receipt"], "launch");
+      detachedId = assertString(details["id"], "delegate launch id");
       const settled = await waitForRunStatus(fixture.session, detachedId, ["completed"]);
-      const output = assertRecord(settled.output, "detached output");
-      assert.equal(output.text, "DETACHED_CHILD_OK");
-      const sessionFile = assertString(settled.sessionFile, "detached sessionFile");
+      const output = assertRecord(settled["output"], "detached output");
+      assert.equal(output["text"], "DETACHED_CHILD_OK");
+      const sessionFile = assertString(settled["sessionFile"], "detached sessionFile");
       assert.ok(existsSync(sessionFile), "child session journal must exist");
       await pollUntil(
         () => {
@@ -109,12 +109,12 @@ async function runFileBackedLifecycle(
         name: "readonly-probe",
         readOnly: true,
       });
-      const details = assertRecord(launched.details, "readonly delegate details");
-      const id = assertString(details.id, "readonly id");
+      const details = assertRecord(launched["details"], "readonly delegate details");
+      const id = assertString(details["id"], "readonly id");
       const settled = await waitForRunStatus(fixture.session, id, ["completed"]);
       assert.equal(readFileSync(targetFile, "utf8"), "IMMUTABLE", "read-only child mutated file!");
-      const output = assertRecord(settled.output, "readonly output");
-      const text = assertString(output.text, "readonly output text");
+      const output = assertRecord(settled["output"], "readonly output");
+      const text = assertString(output["text"], "readonly output text");
       assert.ok(
         !text.includes("write") && !text.includes("edit"),
         `unexpected write/edit tool in ${text}`,
@@ -150,11 +150,11 @@ async function runFileBackedLifecycle(
         name: "fork-probe",
         context: "fork",
       });
-      const details = assertRecord(launched.details, "fork delegate details");
-      const id = assertString(details.id, "fork id");
+      const details = assertRecord(launched["details"], "fork delegate details");
+      const id = assertString(details["id"], "fork id");
       const settled = await waitForRunStatus(fixture.session, id, ["completed"]);
-      const output = assertRecord(settled.output, "fork output");
-      assert.equal(output.text, "FORK_SAW_PARENT_SECRET");
+      const output = assertRecord(settled["output"], "fork output");
+      assert.equal(output["text"], "FORK_SAW_PARENT_SECRET");
       return `fork child ${id} saw parent secret`;
     });
 
@@ -163,8 +163,8 @@ async function runFileBackedLifecycle(
         prompt: "[SCENARIO:STEER] wait for live steer",
         name: "steer-probe",
       });
-      const details = assertRecord(launched.details, "steer delegate details");
-      const id = assertString(details.id, "steer id");
+      const details = assertRecord(launched["details"], "steer delegate details");
+      const id = assertString(details["id"], "steer id");
       await pollUntil(() => existsSync(join(controlDir, "steer-ready")), "steer child gate ready");
       const inspectedRunning = await execTool(fixture.session, "agent_runs", {
         action: "inspect",
@@ -172,7 +172,7 @@ async function runFileBackedLifecycle(
       });
       const runDir = dirname(
         assertString(
-          assertRecord(inspectedRunning.details, "running inspect details").sessionFile,
+          assertRecord(inspectedRunning["details"], "running inspect details")["sessionFile"],
           "running child sessionFile",
         ),
       );
@@ -182,7 +182,7 @@ async function runFileBackedLifecycle(
         id,
         prompt: "LIVE_STEER_MESSAGE",
       });
-      assert.ok(isRecord(steered.details), "live steer must return receipt details");
+      assert.ok(isRecord(steered["details"]), "live steer must return receipt details");
       await pollUntil(
         () => {
           if (!existsSync(admissionsDir)) {
@@ -193,7 +193,7 @@ async function runFileBackedLifecycle(
             .some((file) => {
               try {
                 const raw: unknown = JSON.parse(readFileSync(join(admissionsDir, file), "utf8"));
-                return isRecord(raw) && raw.action === "steer";
+                return isRecord(raw) && raw["action"] === "steer";
               } catch {
                 return false;
               }
@@ -204,8 +204,8 @@ async function runFileBackedLifecycle(
       );
       writeFileSync(join(controlDir, "steer-release"), "go\n");
       const settled = await waitForRunStatus(fixture.session, id, ["completed"]);
-      const output = assertRecord(settled.output, "steer output");
-      assert.equal(output.text, "STEER_RECEIVED_OK");
+      const output = assertRecord(settled["output"], "steer output");
+      assert.equal(output["text"], "STEER_RECEIVED_OK");
       return `steered running child ${id}`;
     });
 
@@ -215,12 +215,12 @@ async function runFileBackedLifecycle(
         id: detachedId,
         prompt: "[SCENARIO:CONTINUE] verify history",
       });
-      const details = assertRecord(cont.details, "continue details");
-      const successorId = assertString(details.id, "continuation id");
+      const details = assertRecord(cont["details"], "continue details");
+      const successorId = assertString(details["id"], "continuation id");
       assert.notEqual(successorId, detachedId, "settled continuation creates a successor run");
       const settled = await waitForRunStatus(fixture.session, successorId, ["completed"]);
-      const output = assertRecord(settled.output, "continuation output");
-      assert.equal(output.text, "CONTINUED_WITH_HISTORY_OK");
+      const output = assertRecord(settled["output"], "continuation output");
+      assert.equal(output["text"], "CONTINUED_WITH_HISTORY_OK");
       return `successor ${successorId} preserved history`;
     });
 
@@ -229,15 +229,15 @@ async function runFileBackedLifecycle(
         prompt: "[SCENARIO:STOP] hold until stopped",
         name: "stop-probe",
       });
-      const details = assertRecord(launched.details, "stop delegate details");
-      const id = assertString(details.id, "stop id");
+      const details = assertRecord(launched["details"], "stop delegate details");
+      const id = assertString(details["id"], "stop id");
       await pollUntil(() => existsSync(join(controlDir, "stop-ready")), "stop child gate ready");
       await execTool(fixture.session, "agent_runs", { action: "stop", id });
       const stopped = await waitForRunStatus(fixture.session, id, ["stopped", "aborted", "failed"]);
       assert.equal(
-        stopped.status,
+        stopped["status"],
         "stopped",
-        `expected stopped status, got ${String(stopped.status)}`,
+        `expected stopped status, got ${String(stopped["status"])}`,
       );
       return `stopped child ${id}`;
     });
@@ -247,8 +247,8 @@ async function runFileBackedLifecycle(
         prompt: "[SCENARIO:INTERCOM] await intercom message",
         name: "intercom-probe",
       });
-      const details = assertRecord(launched.details, "intercom delegate details");
-      const id = assertString(details.id, "intercom child id");
+      const details = assertRecord(launched["details"], "intercom delegate details");
+      const id = assertString(details["id"], "intercom child id");
       await pollUntil(() => existsSync(join(controlDir, "ic-ready")), "intercom child gate ready");
       await execTool(fixture.session, "intercom", {
         action: "send",
@@ -257,8 +257,8 @@ async function runFileBackedLifecycle(
       });
       writeFileSync(join(controlDir, "ic-release"), "go\n");
       const settled = await waitForRunStatus(fixture.session, id, ["completed"]);
-      const output = assertRecord(settled.output, "intercom output");
-      assert.equal(output.text, "INTERCOM_CHILD_ACK");
+      const output = assertRecord(settled["output"], "intercom output");
+      assert.equal(output["text"], "INTERCOM_CHILD_ACK");
       return `intercom message delivered to child ${id}`;
     });
 
@@ -295,11 +295,11 @@ async function runInMemoryLifecycle(
         prompt: "[SCENARIO:DETACHED] in-memory parent probe",
         name: "inmem-probe",
       });
-      const details = assertRecord(launched.details, "in-memory delegate details");
-      const id = assertString(details.id, "in-memory delegate id");
+      const details = assertRecord(launched["details"], "in-memory delegate details");
+      const id = assertString(details["id"], "in-memory delegate id");
       const settled = await waitForRunStatus(fixture.session, id, ["completed"]);
-      const output = assertRecord(settled.output, "in-memory output");
-      assert.equal(output.text, "DETACHED_CHILD_OK");
+      const output = assertRecord(settled["output"], "in-memory output");
+      assert.equal(output["text"], "DETACHED_CHILD_OK");
       assert.deepEqual(fixture.errors, []);
       return `in-memory run ${id} completed`;
     });
@@ -331,11 +331,11 @@ async function runConnectedMacToolHostCheck(
     async () => {
       signal.throwIfAborted();
       const prevEnv = {
-        HOME: process.env.HOME,
-        PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
-        PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
-        PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
-        PI_OFFLINE: process.env.PI_OFFLINE,
+        HOME: process.env["HOME"],
+        PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
+        PI_INTERCOM_RUNTIME_DIR: process.env["PI_INTERCOM_RUNTIME_DIR"],
+        PI_PACKAGE_DIR: process.env["PI_PACKAGE_DIR"],
+        PI_OFFLINE: process.env["PI_OFFLINE"],
       };
       let session: sdk.AgentSession | undefined;
       const root = createShortTempDir("ps-6cell-toolhost-");
@@ -355,11 +355,11 @@ async function runConnectedMacToolHostCheck(
           }),
         );
 
-        process.env.HOME = root;
-        process.env.PI_CODING_AGENT_DIR = agentDir;
-        process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
-        process.env.PI_PACKAGE_DIR = hostRoot;
-        process.env.PI_OFFLINE = "1";
+        process.env["HOME"] = root;
+        process.env["PI_CODING_AGENT_DIR"] = agentDir;
+        process.env["PI_INTERCOM_RUNTIME_DIR"] = icDir;
+        process.env["PI_PACKAGE_DIR"] = hostRoot;
+        process.env["PI_OFFLINE"] = "1";
 
         const eventBus = sdk.createEventBus();
         let capabilitiesQueried = false;
@@ -477,11 +477,11 @@ async function runFitchSpecificChecks(
   await runCheck(checks, "fitch: ctx.agentDir profile binding end-to-end", async () => {
     signal.throwIfAborted();
     const prevEnv = {
-      HOME: process.env.HOME,
-      PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
-      PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
-      PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
-      PI_OFFLINE: process.env.PI_OFFLINE,
+      HOME: process.env["HOME"],
+      PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
+      PI_INTERCOM_RUNTIME_DIR: process.env["PI_INTERCOM_RUNTIME_DIR"],
+      PI_PACKAGE_DIR: process.env["PI_PACKAGE_DIR"],
+      PI_OFFLINE: process.env["PI_OFFLINE"],
     };
     let runtimeDir: string | undefined;
     let broker: ReturnType<typeof startFixtureBroker> | undefined;
@@ -517,11 +517,11 @@ async function runFitchSpecificChecks(
         }),
       );
 
-      process.env.HOME = root;
-      process.env.PI_CODING_AGENT_DIR = trapEnvDir;
-      process.env.PI_INTERCOM_RUNTIME_DIR = icDir;
-      process.env.PI_PACKAGE_DIR = hostRoot;
-      process.env.PI_OFFLINE = "1";
+      process.env["HOME"] = root;
+      process.env["PI_CODING_AGENT_DIR"] = trapEnvDir;
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = icDir;
+      process.env["PI_PACKAGE_DIR"] = hostRoot;
+      process.env["PI_OFFLINE"] = "1";
 
       const processes = new SmokeProcesses({
         cwd: root,
@@ -607,10 +607,10 @@ async function runFitchSpecificChecks(
         prompt: "[SCENARIO:DETACHED] verify profileDir storage",
         name: "fitch-profile-child",
       });
-      const details = assertRecord(launched.details, "fitch profile delegate details");
-      const childId = assertString(details.id, "fitch profile child id");
+      const details = assertRecord(launched["details"], "fitch profile delegate details");
+      const childId = assertString(details["id"], "fitch profile child id");
       const settled = await waitForRunStatus(session, childId, ["completed"]);
-      const sessionFile = assertString(settled.sessionFile, "fitch profile child sessionFile");
+      const sessionFile = assertString(settled["sessionFile"], "fitch profile child sessionFile");
       assertPathUnder(
         sessionFile,
         join(profileDir, "sessions", "agent-runs"),
@@ -672,18 +672,18 @@ async function runFitchSpecificChecks(
 }
 
 async function main(): Promise<void> {
-  const cellNum = Number(process.env.COMPAT_CELL);
+  const cellNum = Number(process.env["COMPAT_CELL"]);
   assert.ok(
     cellNum === 1 || cellNum === 2,
-    `Expected COMPAT_CELL=1 or 2, got ${String(process.env.COMPAT_CELL)}`,
+    `Expected COMPAT_CELL=1 or 2, got ${String(process.env["COMPAT_CELL"])}`,
   );
   const cell: CellId = cellNum;
   const label = cell === 1 ? "Official Pi 1.12.0 (base)" : "Fitch Pi 1.12.0 (base)";
-  const targetRoot = assertString(process.env.COMPAT_TARGET_ROOT, "COMPAT_TARGET_ROOT");
-  const hostRoot = assertString(process.env.COMPAT_HOST_ROOT, "COMPAT_HOST_ROOT");
-  const repoRoot = assertString(process.env.COMPAT_REPO_ROOT, "COMPAT_REPO_ROOT");
-  const reportFile = process.env.COMPAT_REPORT_FILE;
-  const keepTemp = process.env.COMPAT_KEEP_TEMP === "1";
+  const targetRoot = assertString(process.env["COMPAT_TARGET_ROOT"], "COMPAT_TARGET_ROOT");
+  const hostRoot = assertString(process.env["COMPAT_HOST_ROOT"], "COMPAT_HOST_ROOT");
+  const repoRoot = assertString(process.env["COMPAT_REPO_ROOT"], "COMPAT_REPO_ROOT");
+  const reportFile = process.env["COMPAT_REPORT_FILE"];
+  const keepTemp = process.env["COMPAT_KEEP_TEMP"] === "1";
 
   const startedAt = Date.now();
   const checks: CellCheckResult[] = [];

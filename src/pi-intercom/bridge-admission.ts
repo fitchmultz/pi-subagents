@@ -60,11 +60,11 @@ function wrappedSockets(socket: TLSSocket): Socket[] {
     return [];
   }
   const candidates: Socket[] = [];
-  if (record.socket instanceof Socket) {
-    candidates.push(record.socket);
+  if (record["socket"] instanceof Socket) {
+    candidates.push(record["socket"]);
   }
-  if (record._parent instanceof Socket && record._parent !== record.socket) {
-    candidates.push(record._parent);
+  if (record["_parent"] instanceof Socket && record["_parent"] !== record["socket"]) {
+    candidates.push(record["_parent"]);
   }
   return candidates;
 }
@@ -120,7 +120,7 @@ export class Handshakes {
       log("connection_rejected", {
         remote,
         result: "tls_authentication_failed",
-        reason: isRecord(error) && typeof error.code === "string" ? error.code : "unknown",
+        reason: isRecord(error) && typeof error["code"] === "string" ? error["code"] : "unknown",
       });
     }
   }

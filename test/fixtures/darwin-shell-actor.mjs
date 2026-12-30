@@ -9,7 +9,7 @@ import { write } from "../../src/agent/storage.ts";
 
 const [dir, token] = process.argv.slice(2);
 assert.ok(dir !== undefined && token !== undefined);
-process.env.TZ = "UTC0";
+process.env["TZ"] = "UTC0";
 const actor = { ...ownIdentity(), token, cwd: "a 'quoted' $cwd" };
 const lock = path.join(dir, "actor.lock/process.json");
 const ledger = path.join(dir, "shells", token);

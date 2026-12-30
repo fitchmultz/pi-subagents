@@ -367,18 +367,18 @@ export function parseJsonRecord(raw: string): Readonly<Record<string, unknown>> 
 export function parseHubToolResult(
   response: Readonly<Record<string, unknown>> | undefined,
 ): ToolResultLike {
-  if (!response || !isRecord(response.result) || !Array.isArray(response.result.content)) {
+  if (!response || !isRecord(response["result"]) || !Array.isArray(response["result"]["content"])) {
     return toolError("pi-intercom harness hub daemon did not return a valid tool response.");
   }
-  const content = response.result.content
+  const content = response["result"]["content"]
     .filter(
       (item): item is Readonly<Record<string, unknown>> =>
-        isRecord(item) && item.type === "text" && typeof item.text === "string",
+        isRecord(item) && item["type"] === "text" && typeof item["text"] === "string",
     )
-    .map((item) => ({ type: "text" as const, text: String(item.text) }));
+    .map((item) => ({ type: "text" as const, text: String(item["text"]) }));
   return {
     content: content.length > 0 ? content : [{ type: "text", text: "" }],
-    ...(response.result.isError === true ? { isError: true } : {}),
+    ...(response["result"]["isError"] === true ? { isError: true } : {}),
   };
 }
 
@@ -451,8 +451,8 @@ export async function waitHubInbound(options: {
       }
       const parsed = parseResponseLine(buffer.take());
       finish(
-        parsed?.wake === true && typeof parsed.text === "string"
-          ? { wake: true, text: parsed.text }
+        parsed?.["wake"] === true && typeof parsed["text"] === "string"
+          ? { wake: true, text: parsed["text"] }
           : { wake: false },
       );
     });

@@ -110,15 +110,15 @@ export type RunsInput = Static<typeof runsSchema>;
 export const runsOutputSchema = Type.String();
 
 function stripNullModelFields(args: unknown): unknown {
-  if (!isRecord(args) || (args.model !== "null" && args.thinking !== "null")) {
+  if (!isRecord(args) || (args["model"] !== "null" && args["thinking"] !== "null")) {
     return args;
   }
   const prepared = { ...args };
-  if (prepared.model === "null") {
-    delete prepared.model;
+  if (prepared["model"] === "null") {
+    delete prepared["model"];
   }
-  if (prepared.thinking === "null") {
-    delete prepared.thinking;
+  if (prepared["thinking"] === "null") {
+    delete prepared["thinking"];
   }
   return prepared;
 }

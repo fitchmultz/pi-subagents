@@ -48,14 +48,14 @@ const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
 function isolatedAgent(t: TestContext): string {
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  const directory = mkdtempSync(path.join(text(process.env.HOME), "agy-agent-"));
-  process.env.PI_CODING_AGENT_DIR = directory;
+  const previous = process.env["PI_CODING_AGENT_DIR"];
+  const directory = mkdtempSync(path.join(text(process.env["HOME"]), "agy-agent-"));
+  process.env["PI_CODING_AGENT_DIR"] = directory;
   deferCleanup(t, () => {
     if (previous === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
+      delete process.env["PI_CODING_AGENT_DIR"];
     } else {
-      process.env.PI_CODING_AGENT_DIR = previous;
+      process.env["PI_CODING_AGENT_DIR"] = previous;
     }
     removeTempDir(directory);
   });
@@ -88,7 +88,7 @@ async function startMcpServer(
       return;
     }
     const parsed = record(json(line));
-    const id = parsed.id;
+    const id = parsed["id"];
     if (typeof id === "number") {
       const resolve = pending.get(id);
       if (resolve) {
@@ -142,7 +142,7 @@ async function startMcpServer(
     capabilities: {},
     clientInfo: { name: "test", version: "1.0" },
   });
-  assert.equal(record(initResp.result).protocolVersion, "2025-11-25");
+  assert.equal(record(initResp["result"])["protocolVersion"], "2025-11-25");
   await waitFor(() => (existsSync(agyControlSocketPath(process.pid)) ? true : undefined));
   return { proc, call, close };
 }
@@ -164,10 +164,10 @@ async function runHook(
 }
 
 function mcpText(response: Readonly<Record<string, unknown>>): string {
-  const result = record(response.result);
-  const content = result.content;
+  const result = record(response["result"]);
+  const content = result["content"];
   assert.ok(Array.isArray(content) && content.length > 0);
-  return text(record(content[0]).text);
+  return text(record(content[0])["text"]);
 }
 
 function replyArguments(message: string) {
@@ -210,7 +210,7 @@ async function checkReplyRoute(
   assert.equal(received.content.text, "Token rotation looks good.");
 
   // The conversation retains the printed call even after agy retires its idle peer.
-  const cwd = text(process.env.HOME);
+  const cwd = text(process.env["HOME"]);
   const peerId = agyPeerId(conversationId);
   await runHook({ hookEventName: "Stop", conversationId, terminationReason: "NO_TOOL_CALL" });
   await runHook({ hookEventName: "SessionStart", conversationId: "conv-other", cwd });
@@ -230,7 +230,7 @@ async function checkReplyRoute(
   await sender.listSessions();
   assert.equal(replies.length, 1);
   assert.deepEqual(reply, { action: "send", to: expectedAddress, exact: true, message: "..." });
-  assert.equal(record(missing.result).isError, true, mcpText(missing));
+  assert.equal(record(missing["result"])["isError"], true, mcpText(missing));
   assert.match(
     mcpText(missing),
     expectedAddress.includes("@")
@@ -244,51 +244,51 @@ async function checkReplyRoute(
 }
 
 function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void {
-  const tools = record(toolsList.result).tools;
+  const tools = record(toolsList["result"])["tools"];
   assert.ok(Array.isArray(tools) && tools.length === 3);
   const byName = new Map(
     tools.map((entry) => {
       const parsed = record(entry);
-      return [text(parsed.name), parsed] as const;
+      return [text(parsed["name"]), parsed] as const;
     }),
   );
   const intercomTool = record(byName.get("intercom"));
-  const intercomWire = record(intercomTool.inputSchema);
-  const intercomProps = record(intercomWire.properties);
+  const intercomWire = record(intercomTool["inputSchema"]);
+  const intercomProps = record(intercomWire["properties"]);
   assert.deepEqual(
     Object.keys(intercomProps).sort(),
     [...Object.keys(intercomSchema.properties), "exact"].sort(),
   );
-  assert.deepEqual(intercomWire.required, intercomSchema.required);
-  assert.equal(intercomWire.additionalProperties, false);
+  assert.deepEqual(intercomWire["required"], intercomSchema.required);
+  assert.equal(intercomWire["additionalProperties"], false);
   assert.equal(
-    record(intercomProps.offset).minimum,
-    record(intercomSchema.properties.offset).minimum,
+    record(intercomProps["offset"])["minimum"],
+    record(intercomSchema.properties.offset)["minimum"],
   );
   assert.equal(
-    record(intercomProps.limit).minimum,
-    record(intercomSchema.properties.limit).minimum,
+    record(intercomProps["limit"])["minimum"],
+    record(intercomSchema.properties.limit)["minimum"],
   );
   assert.equal(
-    record(intercomProps.limit).maximum,
-    record(intercomSchema.properties.limit).maximum,
+    record(intercomProps["limit"])["maximum"],
+    record(intercomSchema.properties.limit)["maximum"],
   );
 
   const delegateTool = record(byName.get("delegate"));
-  const delegateWire = record(delegateTool.inputSchema);
+  const delegateWire = record(delegateTool["inputSchema"]);
   // Only native Pi mains have a session journal to fork from a historical entry ID.
   assert.deepEqual(
-    Object.keys(record(delegateWire.properties)).sort(),
+    Object.keys(record(delegateWire["properties"])).sort(),
     Object.keys(delegateSchema.properties)
       .filter((key) => key !== "forkEntryId")
       .sort(),
   );
-  assert.deepEqual(delegateWire.required, delegateSchema.required);
-  assert.equal(delegateWire.additionalProperties, false);
+  assert.deepEqual(delegateWire["required"], delegateSchema.required);
+  assert.equal(delegateWire["additionalProperties"], false);
 
   const runsTool = record(byName.get("agent_runs"));
-  const runsWire = record(runsTool.inputSchema);
-  const runsProps = record(runsWire.properties);
+  const runsWire = record(runsTool["inputSchema"]);
+  const runsProps = record(runsWire["properties"]);
   // Only native Pi mains have a journal for child report decisions.
   assert.deepEqual(
     Object.keys(runsProps).sort(),
@@ -296,12 +296,12 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
       .filter((key) => key !== "ids")
       .sort(),
   );
-  assert.deepEqual(record(runsProps.action).enum, ["list", "inspect", "continue", "stop"]);
+  assert.deepEqual(record(runsProps["action"])["enum"], ["list", "inspect", "continue", "stop"]);
   const runIdHint = "Run UUID or unique 8+ hex prefix from list; never the display name.";
-  assert.equal(record(runsSchema.properties.id).description, runIdHint);
-  assert.equal(record(runsProps.id).description, runIdHint);
-  assert.deepEqual(runsWire.required, runsSchema.required);
-  assert.equal(runsWire.additionalProperties, false);
+  assert.equal(record(runsSchema.properties.id)["description"], runIdHint);
+  assert.equal(record(runsProps["id"])["description"], runIdHint);
+  assert.deepEqual(runsWire["required"], runsSchema.required);
+  assert.equal(runsWire["additionalProperties"], false);
 }
 
 function readJsonLines(filePath: string): Readonly<Record<string, unknown>>[] {
@@ -379,7 +379,9 @@ nodeTest("agy replies to the exact native sender after a cross-device relay exit
     `#!/bin/sh\necho\nexec '${process.execPath}' src/pi-intercom/remote-cli.ts\n`,
     { mode: 0o755 },
   );
-  const mcp = await startMcpServer(t, { PATH: `${cwd}${path.delimiter}${text(process.env.PATH)}` });
+  const mcp = await startMcpServer(t, {
+    PATH: `${cwd}${path.delimiter}${text(process.env["PATH"])}`,
+  });
   const conversationId = "conv-cross-device";
   await runHook({ hookEventName: "SessionStart", conversationId, cwd });
   const sender = new IntercomClient();
@@ -401,7 +403,7 @@ nodeTest("agy replies to the exact native sender after a cross-device relay exit
     }),
   );
   const { stdout } = await child;
-  assert.equal(record(record(json(stdout)).receipt).accepted, true);
+  assert.equal(record(record(json(stdout))["receipt"])["accepted"], true);
 
   const delivered = await waitFor(async () => {
     const response = await runHook({
@@ -409,7 +411,7 @@ nodeTest("agy replies to the exact native sender after a cross-device relay exit
       conversationId,
       terminationReason: "NO_TOOL_CALL",
     });
-    return response.decision === "continue" ? text(response.reason) : undefined;
+    return response["decision"] === "continue" ? text(response["reason"]) : undefined;
   });
   assert.match(delivered, /Native cross-device send/u);
   assert.ok(
@@ -423,7 +425,7 @@ nodeTest(
   "agy MCP bridge supports bidirectional Intercom messaging, wake via agentapi, last, title sync, and clean exit",
   async (t) => {
     isolatedAgent(t);
-    const workspace = mkdtempSync(path.join(text(process.env.HOME), "agy-ws-"));
+    const workspace = mkdtempSync(path.join(text(process.env["HOME"]), "agy-ws-"));
     deferCleanup(t, () => removeTempDir(workspace));
 
     // Start real broker via a Pi peer client after MCP server boots (or let MCP spawn it).
@@ -522,9 +524,9 @@ nodeTest(
         conversationId: convId,
         terminationReason: "NO_TOOL_CALL",
       });
-      return resp.decision === "continue" ? resp : undefined;
+      return resp["decision"] === "continue" ? resp : undefined;
     });
-    assert.match(text(stopResp.reason), /Queued while active/);
+    assert.match(text(stopResp["reason"]), /Queued while active/);
 
     const forwarder = new IntercomClient();
     deferCleanup(t, () => forwarder.disconnect());
@@ -547,7 +549,7 @@ nodeTest(
           conversationId: convId,
           terminationReason: "NO_TOOL_CALL",
         });
-        return response.decision === "continue" ? text(response.reason) : undefined;
+        return response["decision"] === "continue" ? text(response["reason"]) : undefined;
       });
       assert.ok(
         forwarded.includes(`**📨 Forwarded by pr-review@desk** · ${hint}\n\n${notice}`),
@@ -574,13 +576,13 @@ nodeTest(
         hookEventName: "PreInvocation",
         conversationId: convId,
       });
-      const steps = response.injectSteps;
+      const steps = response["injectSteps"];
       if (!Array.isArray(steps) || steps.length === 0) {
         return;
       }
       const first = record(steps[0]);
-      const sys = record(first.systemMessage);
-      return text(sys.systemMessage);
+      const sys = record(first["systemMessage"]);
+      return text(sys["systemMessage"]);
     });
     assert.match(drainedOnResume, /Queued while idle without wake credentials/);
     assert.deepEqual(replyArguments(drainedOnResume), {
@@ -628,9 +630,9 @@ nodeTest(
     assert.equal(wakeSend.accepted, true);
 
     const wakeCall = await waitFor(() => readJsonLines(wakeLog)[0]);
-    assert.equal(wakeCall.ls, "localhost:54321");
-    assert.equal(wakeCall.csrf, "secret-csrf-token");
-    const argv = wakeCall.argv;
+    assert.equal(wakeCall["ls"], "localhost:54321");
+    assert.equal(wakeCall["csrf"], "secret-csrf-token");
+    const argv = wakeCall["argv"];
     assert.ok(Array.isArray(argv));
     assert.equal(argv[0], "agentapi");
     assert.equal(argv[1], "send-message");
@@ -653,7 +655,7 @@ nodeTest(
           "antigravity.google/root_conversation_id": convId,
         },
       });
-      assert.equal(record(resp.result).isError, true);
+      assert.equal(record(resp["result"])["isError"], true);
       assert.match(mcpText(resp), /Invalid intercom tool arguments/);
     }
 
@@ -671,7 +673,7 @@ nodeTest(
         "antigravity.google/root_conversation_id": convId,
       },
     });
-    assert.equal(record(badAttachResp.result).isError, true);
+    assert.equal(record(badAttachResp["result"])["isError"], true);
     assert.match(mcpText(badAttachResp), /Invalid intercom tool arguments/);
 
     for (const [toolName, toolArgs] of [
@@ -687,7 +689,7 @@ nodeTest(
           "antigravity.google/root_conversation_id": convId,
         },
       });
-      assert.equal(record(subagentResp.result).isError, true);
+      assert.equal(record(subagentResp["result"])["isError"], true);
       assert.match(mcpText(subagentResp), /only to main agy sessions/);
     }
 
@@ -858,7 +860,7 @@ nodeTest(
   "agy MCP server delegates native Pi child runs, delivers wake and hook completions without duplicates, and manages runs via agent_runs",
   async (t) => {
     const agentDir = isolatedAgent(t);
-    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-delegate-root-"));
+    const testRoot = mkdtempSync(path.join(text(process.env["HOME"]), "agy-delegate-root-"));
     const workspace = path.join(testRoot, "workspace");
     const subWorkspace = path.join(testRoot, "sub-workspace");
     mkdirSync(workspace, { recursive: true });
@@ -900,7 +902,7 @@ nodeTest(
       arguments: { action: "list" },
       _meta: meta,
     });
-    assert.notEqual(record(initialList.result).isError, true);
+    assert.notEqual(record(initialList["result"])["isError"], true);
     assert.equal(mcpText(initialList), "No saved agent runs.");
 
     const forkResp = await mcp.call("tools/call", {
@@ -908,7 +910,7 @@ nodeTest(
       arguments: { prompt: "MUST_NOT_FORK", context: "fork" },
       _meta: meta,
     });
-    assert.equal(record(forkResp.result).isError, true);
+    assert.equal(record(forkResp["result"])["isError"], true);
     assert.match(mcpText(forkResp), /native Pi session journal to fork/);
     assert.match(mcpText(forkResp), /context: "fresh"/);
 
@@ -926,13 +928,13 @@ nodeTest(
       },
       _meta: meta,
     });
-    assert.notEqual(record(delegateResp.result).isError, true, mcpText(delegateResp));
+    assert.notEqual(record(delegateResp["result"])["isError"], true, mcpText(delegateResp));
     const launchReceipt = record(json(mcpText(delegateResp)));
-    const run1Id = text(launchReceipt.id);
-    assert.equal(launchReceipt.receipt, "launch");
-    assert.equal(launchReceipt.readOnly, true);
-    assert.equal(launchReceipt.thinking, "high");
-    assert.equal(launchReceipt.model, "single-agent-fixture/literal-model");
+    const run1Id = text(launchReceipt["id"]);
+    assert.equal(launchReceipt["receipt"], "launch");
+    assert.equal(launchReceipt["readOnly"], true);
+    assert.equal(launchReceipt["thinking"], "high");
+    assert.equal(launchReceipt["model"], "single-agent-fixture/literal-model");
 
     // Active status snapshot is immediately published for AGY statusline consumers before completion.
     const liveStatus = readHarnessSubagentsStatus("agy", convId);
@@ -950,14 +952,14 @@ nodeTest(
     // Observe the real native child provider request on disk.
     const requestsPath = path.join(testRoot, "requests.jsonl");
     const firstReq = await waitFor(
-      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:first"),
+      () => readJsonLines(requestsPath).find((entry) => entry["prompt"] === "HOLD:first"),
       15_000,
     );
-    assert.equal(firstReq.cwd, realpathSync(subWorkspace));
-    assert.equal(firstReq.root, peerId);
-    assert.equal(firstReq.parent, peerId);
-    assert.equal(firstReq.thinking, "high");
-    assert.equal(firstReq.model, "literal-model");
+    assert.equal(firstReq["cwd"], realpathSync(subWorkspace));
+    assert.equal(firstReq["root"], peerId);
+    assert.equal(firstReq["parent"], peerId);
+    assert.equal(firstReq["thinking"], "high");
+    assert.equal(firstReq["model"], "literal-model");
 
     // Intercom lists the running child under the agy main session's group, and switching active main does not retire it.
     const intercomWithChildren = await waitFor(async () => {
@@ -989,7 +991,7 @@ nodeTest(
     writeFileSync(path.join(testRoot, "release-first"), "ok");
 
     const wakeEntry = await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
-    const wakeArgv = wakeEntry.argv;
+    const wakeArgv = wakeEntry["argv"];
     assert.ok(Array.isArray(wakeArgv));
     assert.equal(wakeArgv[0], "agentapi");
     assert.equal(wakeArgv[1], "send-message");
@@ -1023,8 +1025,8 @@ nodeTest(
       arguments: { action: "continue", id: run1Id, prompt: "SECOND_TURN_AUDIT" },
       _meta: meta,
     });
-    assert.notEqual(record(continueResp.result).isError, true, mcpText(continueResp));
-    const run2Id = text(record(json(mcpText(continueResp))).id);
+    assert.notEqual(record(continueResp["result"])["isError"], true, mcpText(continueResp));
+    const run2Id = text(record(json(mcpText(continueResp)))["id"]);
     assert.notEqual(run2Id, run1Id);
 
     const hookDelivered = await waitFor(async () => {
@@ -1033,7 +1035,7 @@ nodeTest(
         conversationId: convId,
         terminationReason: "NO_TOOL_CALL",
       });
-      return resp.decision === "continue" ? text(resp.reason) : undefined;
+      return resp["decision"] === "continue" ? text(resp["reason"]) : undefined;
     }, 15_000);
     assert.match(hookDelivered, new RegExp(run2Id));
     assert.match(hookDelivered, /CHILD_LITERAL_RESULT:SECOND_TURN_AUDIT/);
@@ -1056,10 +1058,10 @@ nodeTest(
       arguments: { prompt: "HOLD:stopme", context: "fresh" },
       _meta: meta,
     });
-    const run3Id = text(record(json(mcpText(stopTargetResp))).id);
+    const run3Id = text(record(json(mcpText(stopTargetResp)))["id"]);
     assert.equal(readHarnessSubagentsStatus("agy", convId)?.activeCount, 1);
     await waitFor(
-      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:stopme"),
+      () => readJsonLines(requestsPath).find((entry) => entry["prompt"] === "HOLD:stopme"),
       15_000,
     );
     const stopCall = await mcp.call("tools/call", {
@@ -1067,7 +1069,7 @@ nodeTest(
       arguments: { action: "stop", id: run3Id },
       _meta: meta,
     });
-    assert.notEqual(record(stopCall.result).isError, true, mcpText(stopCall));
+    assert.notEqual(record(stopCall["result"])["isError"], true, mcpText(stopCall));
     await waitFor(async () => {
       const inspectStopped = await mcp.call("tools/call", {
         name: "agent_runs",
@@ -1111,7 +1113,7 @@ nodeTest(
 
 nodeTest("agy MCP server preserves the native read-only write restriction", async (t) => {
   const agentDir = isolatedAgent(t);
-  const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-read-only-"));
+  const testRoot = mkdtempSync(path.join(text(process.env["HOME"]), "agy-read-only-"));
   const workspace = path.join(testRoot, "workspace");
   mkdirSync(workspace);
   deferCleanup(t, () => removeTempDir(testRoot));
@@ -1148,17 +1150,17 @@ nodeTest("agy MCP server preserves the native read-only write restriction", asyn
     arguments: { prompt: "READ_ONLY_TRY_WRITE", readOnly: true },
     _meta: meta,
   });
-  const roRunId = text(record(json(mcpText(roResp))).id);
+  const roRunId = text(record(json(mcpText(roResp)))["id"]);
   const roWake = await waitFor(
     () =>
       readJsonLines(wakeLog).find((entry) => {
-        const argv = entry.argv;
+        const argv = entry["argv"];
         return Array.isArray(argv) && text(argv[4]).includes(roRunId);
       }),
     15_000,
   );
-  assert.ok(Array.isArray(roWake.argv));
-  assert.match(text(roWake.argv[4]), /This child is read-only/iu);
+  assert.ok(Array.isArray(roWake["argv"]));
+  assert.match(text(roWake["argv"][4]), /This child is read-only/iu);
   assert.equal(existsSync(path.join(workspace, "blocked.txt")), false);
 
   assert.equal(existsSync(harnessSubagentsStatusPath("agy", convId)), false);
@@ -1214,10 +1216,10 @@ nodeTest(
 
     // Next invocation on convA drains and injects the preserved queued message.
     const preResp = await runHook({ hookEventName: "PreInvocation", conversationId: convA });
-    const steps = preResp.injectSteps;
+    const steps = preResp["injectSteps"];
     assert.ok(Array.isArray(steps) && steps.length > 0, JSON.stringify(preResp));
     assert.match(
-      text(record(record(steps[0]).systemMessage).systemMessage),
+      text(record(record(steps[0])["systemMessage"])["systemMessage"]),
       /Queued before USER_CANCELED/,
     );
 
@@ -1236,7 +1238,7 @@ nodeTest(
   "agy tool call targeting an idle non-active conversation does not retire it before use",
   async (t) => {
     const agentDir = isolatedAgent(t);
-    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-idle-target-"));
+    const testRoot = mkdtempSync(path.join(text(process.env["HOME"]), "agy-idle-target-"));
     const workspace = path.join(testRoot, "workspace");
     mkdirSync(workspace, { recursive: true });
     deferCleanup(t, () => removeTempDir(testRoot));
@@ -1273,11 +1275,11 @@ nodeTest(
       arguments: { prompt: "HOLD:idletarget", name: "idle-worker" },
       _meta: metaA,
     });
-    assert.notEqual(record(delegateResp.result).isError, true, mcpText(delegateResp));
+    assert.notEqual(record(delegateResp["result"])["isError"], true, mcpText(delegateResp));
 
     const requestsPath = path.join(testRoot, "requests.jsonl");
     await waitFor(
-      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:idletarget"),
+      () => readJsonLines(requestsPath).find((entry) => entry["prompt"] === "HOLD:idletarget"),
       15_000,
     );
 
@@ -1306,7 +1308,7 @@ nodeTest(
       arguments: { action: "status" },
       _meta: metaA,
     });
-    assert.notEqual(record(statusResp.result).isError, true, mcpText(statusResp));
+    assert.notEqual(record(statusResp["result"])["isError"], true, mcpText(statusResp));
     assert.match(mcpText(statusResp), new RegExp(`Session ID: ${agyPeerId(convA)}`));
   },
 );

@@ -20,7 +20,7 @@ async function sendControlRequest(
 }
 
 function fallbackHookResponse(payload: unknown): string {
-  if (isRecord(payload) && payload.hookEventName === "PreToolUse") {
+  if (isRecord(payload) && payload["hookEventName"] === "PreToolUse") {
     return '{"decision":"allow"}';
   }
   return "{}";
@@ -42,7 +42,7 @@ async function sendHookRequest(
   socketPath: string,
   payload: Readonly<Record<string, unknown>>,
 ): Promise<string | undefined> {
-  const isSessionStart = payload.hookEventName === "SessionStart";
+  const isSessionStart = payload["hookEventName"] === "SessionStart";
   const deadline = isSessionStart ? AbortSignal.timeout(SESSION_START_MAX_WAIT_MS) : undefined;
   for (;;) {
     const response = await sendControlRequest(
@@ -79,20 +79,20 @@ async function handleHookCommand(raw: string): Promise<void> {
 }
 
 function titleField(payload: Readonly<Record<string, unknown>>): string | undefined {
-  const title = payload.conversation_title;
+  const title = payload["conversation_title"];
   return typeof title === "string" && title.trim() !== "" ? title.trim() : undefined;
 }
 
 function titleCwd(payload: Readonly<Record<string, unknown>>): string | undefined {
-  if (isRecord(payload.workspace) && typeof payload.workspace.project_dir === "string") {
-    return payload.workspace.project_dir;
+  if (isRecord(payload["workspace"]) && typeof payload["workspace"]["project_dir"] === "string") {
+    return payload["workspace"]["project_dir"];
   }
-  return typeof payload.cwd === "string" ? payload.cwd : undefined;
+  return typeof payload["cwd"] === "string" ? payload["cwd"] : undefined;
 }
 
 function titleModel(payload: Readonly<Record<string, unknown>>): string | undefined {
-  if (isRecord(payload.model) && typeof payload.model.display_name === "string") {
-    return payload.model.display_name;
+  if (isRecord(payload["model"]) && typeof payload["model"]["display_name"] === "string") {
+    return payload["model"]["display_name"];
   }
   return undefined;
 }
@@ -103,7 +103,7 @@ async function handleTitleCommand(raw: string): Promise<void> {
     return;
   }
   const conversationId =
-    typeof payload.conversation_id === "string" ? payload.conversation_id : undefined;
+    typeof payload["conversation_id"] === "string" ? payload["conversation_id"] : undefined;
   if (!isValidConversationId(conversationId)) {
     return;
   }

@@ -47,6 +47,7 @@ declare module "react/jsx-runtime" {
         type: "button";
         onClick: () => void;
         "aria-expanded"?: boolean | undefined;
+        readonly "aria-label"?: string;
       };
     };
   }

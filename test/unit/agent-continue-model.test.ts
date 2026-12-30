@@ -92,7 +92,7 @@ export default function models(pi) {
 nodeTest(
   "Parking skips stale parked state on explicit model change, preserves drift checks, and validates deadlines against the journal tip",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "park-model-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "park-model-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const agentDir = path.join(root, "agent");
     const cwd = path.join(root, "cwd");
@@ -259,7 +259,7 @@ nodeTest(
   "settled continue supports model overrides with thinking defaults, suffixes, persistent resets, actor replacement, and drift protection",
   async (t) => {
     const agentDir = getPiAgentDir();
-    const cwd = text(process.env.HOME);
+    const cwd = text(process.env["HOME"]);
     installMultiModelProvider(agentDir);
     write(path.join(agentDir, "settings.json"), {
       modelThinkingLevels: {
@@ -311,7 +311,7 @@ nodeTest(
     const rootReceipt = json(
       await call("delegate", { prompt: "Start", model: carbon, thinking: "low" }),
     );
-    const rootId = text(rootReceipt.id);
+    const rootId = text(rootReceipt["id"]);
     const rootLaunch = launchAt(base, rootId, owner);
     assert.equal(rootLaunch.model, "gemini-4-carbon");
     assert.equal(rootLaunch.thinking, "low");
@@ -334,7 +334,7 @@ nodeTest(
             (entry) =>
               entry.type === "custom_message" &&
               entry.customType === "agent-completion" &&
-              record(entry.details).id === rootId,
+              record(entry.details)["id"] === rootId,
           ),
       "first report published",
     );
@@ -344,21 +344,21 @@ nodeTest(
     // 2. Passing model: "null" and thinking: "null" strips both and stays on the same actor/model.
     const nullReceipt = json(await run(rootId, { model: "null", thinking: "null" }));
     assert.deepEqual(decisions(), [{ owner, ids: [rootId] }]);
-    const nullId = text(nullReceipt.id);
+    const nullId = text(nullReceipt["id"]);
     const nullLaunch = launchAt(base, nullId, owner);
     assert.equal(nullLaunch.provider, "google");
     assert.equal(nullLaunch.model, "gemini-4-carbon");
     assert.equal(nullLaunch.thinking, "low");
-    assert.equal(nullReceipt.diagnostics, undefined);
+    assert.equal(nullReceipt["diagnostics"], undefined);
     await output(nullId);
     assert.equal(actor(base, rootLaunch)?.token, firstActor.token);
 
     // 3. Same explicit model keeps launch.thinking ("low") instead of pulling modelThinkingLevels["max"].
     const sameReceipt = json(await run(nullId, { model: carbon }));
-    const sameId = text(sameReceipt.id);
+    const sameId = text(sameReceipt["id"]);
     const sameLaunch = launchAt(base, sameId, owner);
     assert.equal(sameLaunch.thinking, "low");
-    assert.equal(sameReceipt.diagnostics, undefined);
+    assert.equal(sameReceipt["diagnostics"], undefined);
     await output(sameId);
     assert.equal(actor(base, rootLaunch)?.token, firstActor.token);
 
@@ -369,15 +369,15 @@ nodeTest(
       path.join(base, rootId),
       async () => json(await run(sameId, { model: neon })),
     );
-    const neonId = text(neonReceipt.id);
+    const neonId = text(neonReceipt["id"]);
     const neonLaunch = launchAt(base, neonId, owner);
     assert.equal(neonLaunch.provider, "google");
     assert.equal(neonLaunch.model, "gemini-4-neon");
     assert.equal(neonLaunch.thinking, "xhigh");
     assert.equal(launchAt(base, sameId, owner).model, "gemini-4-carbon");
     assert.ok(
-      Array.isArray(neonReceipt.diagnostics) &&
-        neonReceipt.diagnostics.some(
+      Array.isArray(neonReceipt["diagnostics"]) &&
+        neonReceipt["diagnostics"].some(
           (item) =>
             typeof item === "string" && /Switching model .* may invalidate prompt cache/.test(item),
         ),
@@ -391,7 +391,7 @@ nodeTest(
 
     // 5. Different model without modelThinkingLevels falls back to previous run's thinking ("xhigh").
     const otherReceipt = json(await run(neonId, { model: other }));
-    const otherId = text(otherReceipt.id);
+    const otherId = text(otherReceipt["id"]);
     const otherLaunch = launchAt(base, otherId, owner);
     assert.equal(otherLaunch.model, "gemini-4-other");
     assert.equal(otherLaunch.thinking, "xhigh");
@@ -405,7 +405,7 @@ nodeTest(
         /thinking conflicts with the model's thinking suffix/,
       );
       const suffixReceipt = json(await run(otherId, { model: `${neon}:medium` }));
-      const suffixId = text(suffixReceipt.id);
+      const suffixId = text(suffixReceipt["id"]);
       assert.equal(launchAt(base, suffixId, owner).model, "gemini-4-neon");
       assert.equal(launchAt(base, suffixId, owner).thinking, "medium");
       await output(suffixId);
@@ -420,10 +420,10 @@ nodeTest(
     // on non-Astra, enforces same-model persistent+thinking conflict, and validates hosted deadlines on target model.
     if (supportsPersistent) {
       const astraReceipt = json(await run(otherId, { model: astra, persistent: true }));
-      const astraId = text(astraReceipt.id);
+      const astraId = text(astraReceipt["id"]);
       const astraLaunch = launchAt(base, astraId, owner);
       assert.equal(astraLaunch.persistent, true);
-      assert.equal((await output(astraId)).persistent, true);
+      assert.equal((await output(astraId))["persistent"], true);
 
       await assert.rejects(
         run(astraId, { model: astra, thinking: "high" }),
@@ -435,20 +435,20 @@ nodeTest(
       );
       const beforeReset = list(base);
       const resetReceipt = json(await run(astraId, { model: neon, thinking: "high" }));
-      const resetId = text(resetReceipt.id);
+      const resetId = text(resetReceipt["id"]);
       const resetLaunch = launchAt(base, resetId, owner);
       assert.equal(resetLaunch.model, "gemini-4-neon");
       assert.equal(resetLaunch.thinking, "high");
       assert.equal(resetLaunch.persistent, false);
-      assert.equal((await output(resetId)).persistent, false);
+      assert.equal((await output(resetId))["persistent"], false);
       assert.equal(list(base).length, beforeReset.length + 1);
 
       // Returning to Astra with omitted persistent resets persistent: false, which triggers hosted deadline guard.
       await assert.rejects(run(resetId, { model: astra }), /persistent: true.*context: "fresh"/);
       const backToAstra = json(await run(resetId, { model: astra, persistent: true }));
-      const backId = text(backToAstra.id);
+      const backId = text(backToAstra["id"]);
       assert.equal(launchAt(base, backId, owner).persistent, true);
-      assert.equal((await output(backId)).persistent, true);
+      assert.equal((await output(backId))["persistent"], true);
     } else {
       await assert.rejects(
         run(otherId, { model: astra, persistent: true }),

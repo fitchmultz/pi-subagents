@@ -11,7 +11,7 @@ import { test as nodeTest } from "node:test";
 import { isChildTreeAlive, trySignalChildTree } from "../../src/shared/post-exit-stdio-guard.ts";
 
 const script =
-  process.env.PI_REAL_SMOKE_TEST_SCRIPT ??
+  process.env["PI_REAL_SMOKE_TEST_SCRIPT"] ??
   fileURLToPath(new URL("../../scripts/real-pi-smoke.mjs", import.meta.url));
 const fixture = fileURLToPath(new URL("../fixtures/real-pi-smoke-cli.mjs", import.meta.url));
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -29,13 +29,13 @@ const eventsAt = (root: string) =>
         .map((line) => {
           const event = record(parseJson(line));
           return {
-            event: text(event.event),
-            role: text(event.role),
-            pid: numberValue(event.pid),
-            auth: event.auth,
-            models: event.models,
-            artifacts: event.artifacts,
-            kind: event.kind,
+            event: text(event["event"]),
+            role: text(event["role"]),
+            pid: numberValue(event["pid"]),
+            auth: event["auth"],
+            models: event["models"],
+            artifacts: event["artifacts"],
+            kind: event["kind"],
           };
         })
     : [];
@@ -117,7 +117,7 @@ async function cleanupSmoke(
       rmSync(join(smokeRoot, "pi-agent", fileName), { force: true });
     }
   }
-  if ((process.env.PI_REAL_SMOKE_TEST_ROOT ?? "").length === 0) {
+  if ((process.env["PI_REAL_SMOKE_TEST_ROOT"] ?? "").length === 0) {
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -179,7 +179,7 @@ nodeTest(
         const scenario = name === "success-clean" ? "success" : name;
         return t.test(name, async () => {
           const root = mkdtempSync(
-            join(process.env.PI_REAL_SMOKE_TEST_ROOT ?? tmpdir(), "pi-subagents-smoke-cleanup-"),
+            join(process.env["PI_REAL_SMOKE_TEST_ROOT"] ?? tmpdir(), "pi-subagents-smoke-cleanup-"),
           );
           const auth = join(root, "dummy-auth");
           const bin = join(root, "bin");
@@ -234,7 +234,7 @@ nodeTest(
               `fixture must reach detached launch, not merely fail startup (controller exit ${String(completion.code)}).\nController output:\n${output}`,
             );
             const installedRoot = text(
-              record(parseJson(readFileSync(join(root, "install.json"), "utf8"))).root,
+              record(parseJson(readFileSync(join(root, "install.json"), "utf8")))["root"],
             );
             assert.equal(dirname(installedRoot), root, "the test must own the kept smoke tree");
             smokeRoot = installedRoot;
@@ -242,10 +242,10 @@ nodeTest(
             const copiedModels = join(smokeRoot, "pi-agent", "models.json");
             const ready = record(parseJson(readFileSync(join(root, "parent-ready"), "utf8")));
             assert.ok(
-              ready.auth === true && ready.models === true,
+              ready["auth"] === true && ready["models"] === true,
               "dummy credentials were copied before the failure",
             );
-            assert.equal(ready.artifacts, true, "run artifacts must exist before cleanup");
+            assert.equal(ready["artifacts"], true, "run artifacts must exist before cleanup");
             assert.deepEqual(
               eventsAt(root)
                 .filter((event) => event.event === "started")
@@ -255,7 +255,7 @@ nodeTest(
               "all detached owners must start before the failure",
             );
             assert.equal(
-              ready.brokerPublished,
+              ready["brokerPublished"],
               !scenario.startsWith("startup-"),
               "startup cleanup must discover the detached broker before PID publication",
             );
@@ -281,7 +281,7 @@ nodeTest(
               .filter((event) => isChildTreeAlive(processRef(event.pid)))
               .map((event) => event.role);
             const writeAt = numberValue(
-              record(parseJson(readFileSync(join(root, "child-ready"), "utf8"))).writeAt,
+              record(parseJson(readFileSync(join(root, "child-ready"), "utf8")))["writeAt"],
             );
             if (scenario === "timeout") {
               await delay(Math.max(0, writeAt + 100 - Date.now()));

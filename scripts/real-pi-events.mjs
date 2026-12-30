@@ -43,8 +43,8 @@ function completionNotice(
   assert.ok(id === undefined || typeof id === "string");
   assert.ok(result === undefined || isRecord(result));
   assert.ok(page === undefined || isRecord(page));
-  const status = result?.status;
-  const text = readMessageText(content, page) ?? page?.text;
+  const status = result?.["status"];
+  const text = readMessageText(content, page) ?? page?.["text"];
   assert.ok(status === undefined || typeof status === "string");
   assert.ok(text === undefined || typeof text === "string");
   return { id, index, result: { status }, page: { text } };
@@ -58,21 +58,21 @@ function addMessage(
   if (!isRecord(message)) {
     return;
   }
-  if (message.customType === "agent-completion" && message.details !== undefined) {
+  if (message["customType"] === "agent-completion" && message["details"] !== undefined) {
     const notice = completionNotice(message, index);
     view.notices.set(notice.id, notice);
-  } else if (message.role === "assistant") {
-    const content = message.content ?? [];
+  } else if (message["role"] === "assistant") {
+    const content = message["content"] ?? [];
     assert.ok(isUnknownArray(content));
     const text = content
       .filter(isRecord)
-      .filter((part) => part.type === "text")
+      .filter((part) => part["type"] === "text")
       .map((part) => {
-        assert.ok(part.text === undefined || typeof part.text === "string");
-        return part.text;
+        assert.ok(part["text"] === undefined || typeof part["text"] === "string");
+        return part["text"];
       });
-    assert.ok(message.stopReason === undefined || typeof message.stopReason === "string");
-    view.replies.push({ index, text: text.join("\n"), stopReason: message.stopReason });
+    assert.ok(message["stopReason"] === undefined || typeof message["stopReason"] === "string");
+    view.replies.push({ index, text: text.join("\n"), stopReason: message["stopReason"] });
   }
 }
 
@@ -81,15 +81,15 @@ export function sessionView(events) {
   /** @type {SessionView} */
   const view = { events, receipts: [], notices: new Map(), replies: [] };
   for (const [index, event] of events.entries()) {
-    const details = isRecord(event.result) ? event.result.details : undefined;
-    if (event.type === "message_end") {
-      addMessage(view, event.message, index);
+    const details = isRecord(event["result"]) ? event["result"]["details"] : undefined;
+    if (event["type"] === "message_end") {
+      addMessage(view, event["message"], index);
     } else if (
-      event.type === "tool_execution_end" &&
+      event["type"] === "tool_execution_end" &&
       isRecord(details) &&
-      (details.receipt === "launch" || details.receipt === "continuation")
+      (details["receipt"] === "launch" || details["receipt"] === "continuation")
     ) {
-      view.receipts.push(sessionReceipt(details, event.toolName, index));
+      view.receipts.push(sessionReceipt(details, event["toolName"], index));
     }
   }
   return view;

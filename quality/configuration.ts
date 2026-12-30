@@ -20,11 +20,11 @@ export function readJson(root: string, file: string): Record<string, unknown> {
 }
 
 export function checkCompiler(config: Record<string, unknown>): void {
-  assert.ok(isRecord(config.compilerOptions));
-  const options = config.compilerOptions;
+  assert.ok(isRecord(config["compilerOptions"]));
+  const options = config["compilerOptions"];
   assert.ok(
-    Array.isArray(options.lib) &&
-      options.lib.some(
+    Array.isArray(options["lib"]) &&
+      options["lib"].some(
         (lib: unknown) => typeof lib === "string" && lib.toLowerCase() === "esnext.disposable",
       ),
     "Compiler requires ESNext.Disposable",
@@ -37,15 +37,20 @@ export function checkCompiler(config: Record<string, unknown>): void {
     "noFallthroughCasesInSwitch",
     "noImplicitOverride",
     "noUncheckedIndexedAccess",
+    "noPropertyAccessFromIndexSignature",
     "exactOptionalPropertyTypes",
     "noUncheckedSideEffectImports",
     "forceConsistentCasingInFileNames",
+    "verbatimModuleSyntax",
+    "erasableSyntaxOnly",
     "allowJs",
     "checkJs",
   ]) {
     assert.equal(options[flag], true, `Compiler requires ${flag}`);
   }
-  assert.equal(options.noCheck, false);
+  for (const flag of ["noCheck", "allowUnusedLabels", "allowUnreachableCode"]) {
+    assert.equal(options[flag], false, `Compiler requires ${flag} = false`);
+  }
   for (const flag of [
     "alwaysStrict",
     "noImplicitAny",
@@ -75,7 +80,9 @@ export function checkEmitConfigs(root: string): void {
     ["tsconfig.build.json", ["src/index.ts", ...declarationEntries]],
     ["tsconfig.client.json", declarationEntries],
   ] as const) {
-    const { files } = compilerConfig(root, project);
+    const { compilerOptions, files } = compilerConfig(root, project);
+    assert.ok(isRecord(compilerOptions), `${project} must report compiler options`);
+    assert.equal(compilerOptions["noCheck"], false, `${project} requires noCheck = false`);
     assert.ok(isUnknownArray(files), `${project} must report file membership`);
     const entries = new Set(
       files.map((file) => {
@@ -118,7 +125,12 @@ export function checkConfiguration(root: string, files: readonly string[]): void
     `Review nested configuration and compiler coverage explicitly: ${compositions.join(", ")}`,
   );
   if (files.includes(".oxlintrc.json")) {
-    const { options } = readJson(root, ".oxlintrc.json");
+    const { options, ignorePatterns: lintIgnores } = readJson(root, ".oxlintrc.json");
+    assert.deepEqual(
+      lintIgnores,
+      ["dist/**", "dist.staging*/**"],
+      "Lint ignores must match the build output allowlist",
+    );
     assert.ok(isRecord(options), ".oxlintrc.json must contain options");
     for (const [flag, value] of Object.entries({
       typeAware: true,

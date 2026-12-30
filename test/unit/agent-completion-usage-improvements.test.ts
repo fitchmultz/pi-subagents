@@ -387,7 +387,7 @@ nodeTest(
 
     const closedDuringSend: string[] = [];
     const sendMock = t.mock.method(pi, "sendMessage", (msg: Completion["message"]) => {
-      closedDuringSend.push(text(record(msg.details).id));
+      closedDuringSend.push(text(record(msg.details)["id"]));
       coordinator.close();
     });
     t.after(() => sendMock.mock.restore());
@@ -410,7 +410,7 @@ nodeTest(
     sendMock.mock.restore();
     const sent: string[] = [];
     const send2 = t.mock.method(pi, "sendMessage", (msg: Completion["message"]) => {
-      sent.push(text(record(msg.details).id));
+      sent.push(text(record(msg.details)["id"]));
     });
     t.after(() => send2.mock.restore());
     settle(binding.owner, false);
@@ -886,7 +886,7 @@ nodeTest(
     assert.ok(frame1Json !== undefined);
     assert.ok(Buffer.byteLength(frame1Json, "utf8") <= 256 * 1024 - 4);
     const frame1 = record(JSON.parse(frame1Json));
-    assert.equal(frame1.message, undefined, "message skipped while frame is full");
+    assert.equal(frame1["message"], undefined, "message skipped while frame is full");
     assert.equal(viewer.wants(state), true, "viewer stays dirty to deliver message on next frame");
 
     // Drain remaining tools + message across subsequent frames and confirm message arrives with reset: true.
@@ -897,12 +897,12 @@ nodeTest(
         break;
       }
       const parsed = record(JSON.parse(nextJson));
-      if (isRecord(parsed.message)) {
-        messageFrame = parsed.message;
+      if (isRecord(parsed["message"])) {
+        messageFrame = parsed["message"];
       }
     }
     assert.ok(messageFrame !== undefined);
-    assert.equal(messageFrame.reset, true);
+    assert.equal(messageFrame["reset"], true);
   },
 );
 
@@ -1174,9 +1174,9 @@ nodeTest(
 
     const inspected = renderInspection(base, launch);
     const inspDetails = record(inspected.details);
-    assert.equal(records(inspDetails.guidance).length, 1);
-    assert.equal(records(inspDetails.guidance)[0]?.id, "cmd-good");
-    assert.equal(record(inspDetails.lastWakeFailure).reason, "token wake failed");
+    assert.equal(records(inspDetails["guidance"]).length, 1);
+    assert.equal(records(inspDetails["guidance"])[0]?.["id"], "cmd-good");
+    assert.equal(record(inspDetails["lastWakeFailure"])["reason"], "token wake failed");
     assert.match(inspected.content[0]?.text ?? "", /token wake failed/);
     assert.match(inspected.content[0]?.text ?? "", /\$0\.0040/);
 
@@ -1192,15 +1192,15 @@ nodeTest(
       1,
       "renderInventory must open actor.lock/process.json only once",
     );
-    const row = records(record(listed.details).runs)[0];
+    const row = records(record(listed.details)["runs"])[0];
     assert.ok(row !== undefined);
-    assert.equal(record(row.lastWakeFailure).reason, "token wake failed");
+    assert.equal(record(row["lastWakeFailure"])["reason"], "token wake failed");
     assert.match(listed.content[0]?.text ?? "", /\[wake failed: inspect\]/);
     assert.match(listed.content[0]?.text ?? "", /\$0\.0040/);
 
     // B2-27: surrogate-safe prefixes in view.ts and reports.ts.
-    const listedName = text(row.name);
-    const listedError = text(record(row.result).error);
+    const listedName = text(row["name"]);
+    const listedError = text(record(row["result"])["error"]);
     assert.equal(listedName.isWellFormed(), true);
     assert.equal(listedName.length, 255);
     assert.equal(listedError.isWellFormed(), true);

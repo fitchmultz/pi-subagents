@@ -160,16 +160,16 @@ nodeTest(
     );
     assert.ifError(result.error);
     assert.equal(result.status, 1, result.stderr);
-    const reports = records(json(result.stdout).cells);
+    const reports = records(json(result.stdout)["cells"]);
     assert.deepEqual(
-      reports.map((report) => [report.cell, report.passed]),
+      reports.map((report) => [report["cell"], report["passed"]]),
       [
         [1, true],
         [3, false],
         [5, true],
       ],
     );
-    const diagnostic = text(reports[1]?.error);
+    const diagnostic = text(reports[1]?.["error"]);
     assert.match(diagnostic, /terminated by signal SIGTERM/);
     assert.match(diagnostic, /cell stdout diagnostic/);
     assert.match(diagnostic, /cell stderr diagnostic/);
@@ -257,7 +257,8 @@ nodeTest(
     const bin = join(root, "bin");
     mkdirSync(bin);
     if (process.platform !== "darwin") {
-      const ps = process.env.PATH?.split(delimiter)
+      const ps = process.env["PATH"]
+        ?.split(delimiter)
         .map((dir) => join(dir, "ps"))
         .find((path) => existsSync(path));
       assert.ok(ps !== undefined, "fixture needs the system ps");
@@ -343,8 +344,8 @@ nodeTest(
     let runtimeDir: string | undefined;
     t.mock.method(SmokeProcesses.prototype, "run", () => Promise.reject(setupError));
     t.mock.method(SmokeProcesses.prototype, "stop", () => {
-      fixtureRoot = process.env.HOME;
-      runtimeDir = process.env.PI_INTERCOM_RUNTIME_DIR;
+      fixtureRoot = process.env["HOME"];
+      runtimeDir = process.env["PI_INTERCOM_RUNTIME_DIR"];
       return Promise.reject(cleanupError);
     });
 

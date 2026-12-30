@@ -22,7 +22,7 @@ function optionalString(
 async function handleHook(raw: string): Promise<number> {
   const payload = parseJsonRecord(raw) ?? {};
   const ownerPid = resolveHarnessOwnerPid("claude");
-  const isEnd = payload.hook_event_name === "SessionEnd";
+  const isEnd = payload["hook_event_name"] === "SessionEnd";
   const response = await sendHubRequest(
     {
       type: "hook",
@@ -41,7 +41,7 @@ async function handleWait(raw: string): Promise<number> {
   if (optionalString(payload, "agent_id") !== undefined) {
     return 0;
   }
-  const sessionId = optionalString(payload, "session_id") ?? process.env.CLAUDE_CODE_SESSION_ID;
+  const sessionId = optionalString(payload, "session_id") ?? process.env["CLAUDE_CODE_SESSION_ID"];
   if (!isValidExternalSessionId(sessionId)) {
     return 0;
   }
@@ -58,8 +58,10 @@ async function handleWait(raw: string): Promise<number> {
 }
 
 function titleModel(payload: Readonly<Record<string, unknown>>): string | undefined {
-  if (isRecord(payload.model)) {
-    return optionalString(payload.model, "display_name") ?? optionalString(payload.model, "id");
+  if (isRecord(payload["model"])) {
+    return (
+      optionalString(payload["model"], "display_name") ?? optionalString(payload["model"], "id")
+    );
   }
   return optionalString(payload, "model");
 }
@@ -67,7 +69,7 @@ function titleModel(payload: Readonly<Record<string, unknown>>): string | undefi
 async function handleTitle(raw: string): Promise<number> {
   const payload = parseJsonRecord(raw);
   const sessionId = payload
-    ? (optionalString(payload, "session_id") ?? process.env.CLAUDE_CODE_SESSION_ID)
+    ? (optionalString(payload, "session_id") ?? process.env["CLAUDE_CODE_SESSION_ID"])
     : undefined;
   if (!payload || !isValidExternalSessionId(sessionId)) {
     return 0;

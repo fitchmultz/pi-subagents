@@ -12,9 +12,9 @@ import { mock } from "node:test";
 
 using fixture = fs.mkdtempDisposableSync(join(tmpdir(), "pswarm-"));
 const base = fixture.path;
-process.env.PI_INTERCOM_RUNTIME_DIR = join(base, "ipc");
-process.env.PI_CODING_AGENT_DIR = base;
-process.env.HOME = base;
+process.env["PI_INTERCOM_RUNTIME_DIR"] = join(base, "ipc");
+process.env["PI_CODING_AGENT_DIR"] = base;
+process.env["HOME"] = base;
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("GIT_")) {
     delete process.env[key];

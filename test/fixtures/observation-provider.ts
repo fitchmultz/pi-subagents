@@ -25,7 +25,7 @@ import { observationText, SIZES } from "./observation-content.ts";
 
 const CHUNK = 160;
 // Benchmarks pace native events like a network stream; tests yield one macrotask per event.
-const PACE_MS = Number(process.env.OBSERVATION_PACE_MS ?? 0);
+const PACE_MS = Number(process.env["OBSERVATION_PACE_MS"] ?? 0);
 const yieldTurn = (): Promise<unknown> => (PACE_MS > 0 ? delay(PACE_MS) : setImmediate());
 type Update =
   | ((value: { content: Array<{ type: "text"; text: string }>; details: unknown }) => void)
@@ -76,7 +76,7 @@ function responseFor(context: TranscriptContext): FauxContentBlock[] {
 type Gate = (name: string, detail: object, signal?: AbortSignal) => Promise<void>;
 /** A gate publishes what was already produced, then holds the native producer until released. */
 function gateFor(root: string): Gate {
-  const enabled = (process.env.OBSERVATION_GATES ?? "").split(",");
+  const enabled = (process.env["OBSERVATION_GATES"] ?? "").split(",");
   return async (name, detail, signal) => {
     if (!enabled.includes(name)) {
       return;
@@ -158,7 +158,7 @@ async function epilogue(
 }
 
 export default function observationFixture(pi: ExtensionAPI): void {
-  const root = process.env.OBSERVATION_TEST_ROOT;
+  const root = process.env["OBSERVATION_TEST_ROOT"];
   if (root === undefined) {
     throw new Error("OBSERVATION_TEST_ROOT required");
   }
@@ -167,7 +167,7 @@ export default function observationFixture(pi: ExtensionAPI): void {
   const loop = monitorEventLoopDelay({ resolution: 5 });
   loop.enable();
   let timed = false;
-  const profile = workloadProfiler(process.env.OBSERVATION_PROFILE);
+  const profile = workloadProfiler(process.env["OBSERVATION_PROFILE"]);
   const milestone = (name: string): void => {
     if (!timed) {
       timed = true;
@@ -361,7 +361,7 @@ function registerTools(pi: ExtensionAPI, gate: Gate): void {
   tool("obs_hostile", async (_params, signal, update) => {
     await barrier("D").promise;
     const cyclic: Record<string, unknown> = { name: "cyclic" };
-    cyclic.self = cyclic;
+    cyclic["self"] = cyclic;
     const { proxy, revoke } = Proxy.revocable({}, {});
     revoke();
     const throwing = Object.defineProperty({}, "boom", {

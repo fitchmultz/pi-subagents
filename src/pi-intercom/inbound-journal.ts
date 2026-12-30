@@ -109,7 +109,7 @@ export class InboundJournal {
         return;
       }
       request.respond(
-        request.version === 1 && isReceiptQuery(request)
+        request["version"] === 1 && isReceiptQuery(request)
           ? this.receipt(request)
           : { error: "publication_unavailable" },
       );

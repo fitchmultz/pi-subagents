@@ -131,17 +131,17 @@ nodeTest("a successor preserves known launch fields without copying retired meta
   for (const key of Object.keys(retired)) {
     assert.equal(Object.hasOwn(saved, key), false, `${key} must not be copied`);
   }
-  assert.equal(saved.name, "Historical child");
-  assert.equal(saved.forkParentEntryId, null);
-  assert.equal(saved.persistent, false);
-  assert.equal(saved.predecessor, launch.id);
-  assert.equal(saved.prompt, "Follow up");
+  assert.equal(saved["name"], "Historical child");
+  assert.equal(saved["forkParentEntryId"], null);
+  assert.equal(saved["persistent"], false);
+  assert.equal(saved["predecessor"], launch.id);
+  assert.equal(saved["prompt"], "Follow up");
 });
 
 nodeTest(
   "executeOwnerRuns validates cwd across actions, settled deletion, live guidance, and unadmitted retries before creating successors",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "agent-continue-cwd-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "agent-continue-cwd-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
     const base = path.join(root, "runs");
@@ -450,7 +450,7 @@ nodeTest(
 nodeTest(
   "resolveTargetTrust enforces directory-scoped trust for headless and Pi continuation overrides",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "target-trust-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "target-trust-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
     const agentDir = path.join(root, "agent");
@@ -494,7 +494,7 @@ nodeTest(
 nodeTest(
   "retry guidance resumes a published unadmitted continuation with its saved prompt",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "saved-continuation-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "saved-continuation-"));
     const owner = "parent";
     const base = path.join(root, "runs", owner);
     const dir = path.join(base, "previous");
@@ -561,7 +561,7 @@ export default function fixture(pi) {
     const ctx = ownerCtx(base, owner, root);
     const request = { action: "continue", id: next.id } as const;
     const receipt = await executeOwnerRuns(ctx, request);
-    assert.equal(record(receipt.details).receipt, "continuation");
+    assert.equal(record(receipt.details)["receipt"], "continuation");
     const log = path.join(dir, "runner.log");
     try {
       await waitFor(
@@ -583,7 +583,7 @@ export default function fixture(pi) {
 nodeTest(
   "retry preflight and Parking.open skip a pending move's obsolete parked state until adoption",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "parking-cwd-override-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "parking-cwd-override-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
     const base = path.join(root, "runs");
@@ -711,7 +711,7 @@ nodeTest(
 nodeTest(
   "initializeCwd preserves selection when marker matches and re-initializes when target cwd changes",
   async (t) => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "init-cwd-"));
+    const root = fs.mkdtempSync(path.join(text(process.env["HOME"]), "init-cwd-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
     const oldCwd = path.join(root, "old-wt");

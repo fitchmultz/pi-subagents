@@ -58,7 +58,7 @@ function sampleSession(): SessionInfo {
 nodeTest(
   "readAgyLastMessage reads latest completed PLANNER_RESPONSE and full transcript fallback",
   (t) => {
-    const dir = mkdtempSync(path.join(text(process.env.HOME), "agy-transcript-"));
+    const dir = mkdtempSync(path.join(text(process.env["HOME"]), "agy-transcript-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const transcriptPath = path.join(dir, "transcript.jsonl");
     const fullPath = path.join(dir, "transcript_full.jsonl");
@@ -171,7 +171,7 @@ nodeTest("parseWakeCredentials validates loopback address and required CSRF toke
 nodeTest(
   "inspectConversationLineage only classifies a present subagentSpec as a subagent",
   async (t) => {
-    const dir = mkdtempSync(path.join(text(process.env.HOME), "agy-lineage-"));
+    const dir = mkdtempSync(path.join(text(process.env["HOME"]), "agy-lineage-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const executable = path.join(dir, "fake-agentapi.mjs");
     const inspect = async (metadata: Record<string, unknown>) => {
@@ -334,7 +334,7 @@ nodeTest("formatExternalAgentNotice explains how to inspect or continue a comple
 nodeTest(
   "ExternalAgentOwner rejects context:fork and unconfigured headless models cleanly and lists empty inventory",
   async (t) => {
-    const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-owner-unit-"));
+    const cwd = mkdtempSync(path.join(text(process.env["HOME"]), "agy-owner-unit-"));
     const owner = new ExternalAgentOwner({
       owner: agyPeerId("conv-unit-owner"),
       cwd: () => cwd,
@@ -367,7 +367,7 @@ nodeTest(
 nodeTest(
   "prepareHeadlessLaunch settles healthy extension providers without failing on an unrelated broken provider",
   async (t) => {
-    const root = mkdtempSync(path.join(text(process.env.HOME), "agy-broken-provider-"));
+    const root = mkdtempSync(path.join(text(process.env["HOME"]), "agy-broken-provider-"));
     const agentDir = path.join(root, "agent");
     const workspace = path.join(root, "ws");
     const base = path.join(root, "runs");
@@ -568,9 +568,9 @@ function seedStoredRun(
 nodeTest(
   "ExternalAgentOwner prunes agy-receipts.json entries when completion files are gone while retaining live ones",
   async (t) => {
-    const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-prune-cwd-"));
+    const cwd = mkdtempSync(path.join(text(process.env["HOME"]), "agy-prune-cwd-"));
     const agentDir = text(
-      process.env.PI_CODING_AGENT_DIR ?? path.join(text(process.env.HOME), ".pi", "agent"),
+      process.env["PI_CODING_AGENT_DIR"] ?? path.join(text(process.env["HOME"]), ".pi", "agent"),
     );
     const ownerId = agyPeerId("conv-unit-prune");
     const delivered: string[] = [];
@@ -632,7 +632,7 @@ nodeTest(
     const receiptsFile = path.join(owner.base, "agy-receipts.json");
     assert.deepEqual(delivered, ["run-keep", "run-drop-file", "run-drop-dir"]);
     const initialReceipts = record(readJson(receiptsFile));
-    assert.deepEqual(strings(initialReceipts.completions), [
+    assert.deepEqual(strings(initialReceipts["completions"]), [
       "run-keep",
       "run-drop-file",
       "run-drop-dir",
@@ -641,7 +641,7 @@ nodeTest(
     // Re-scanning while completion files remain keeps them deduplicated and retained.
     owner.scan();
     assert.equal(delivered.length, 3);
-    assert.deepEqual(strings(record(readJson(receiptsFile)).completions), [
+    assert.deepEqual(strings(record(readJson(receiptsFile))["completions"]), [
       "run-keep",
       "run-drop-file",
       "run-drop-dir",
@@ -660,7 +660,7 @@ nodeTest(
 
     assert.deepEqual(delivered, ["run-keep", "run-drop-file", "run-drop-dir", "run-settling"]);
     const prunedReceipts = record(readJson(receiptsFile));
-    assert.deepEqual(strings(prunedReceipts.completions), ["run-keep", "run-settling"]);
+    assert.deepEqual(strings(prunedReceipts["completions"]), ["run-keep", "run-settling"]);
     owner.scan();
     assert.equal(delivered.filter((id) => id === "run-settling").length, 1);
 
@@ -692,7 +692,7 @@ nodeTest(
         chmodSync(owner.base, 0o700);
       }
       owner.scan();
-      assert.deepEqual(strings(record(readJson(receiptsFile)).completions), [
+      assert.deepEqual(strings(record(readJson(receiptsFile))["completions"]), [
         "run-settling",
         "run-late-complete",
       ]);
@@ -701,7 +701,7 @@ nodeTest(
 
     // Reconnecting after all remaining completion files are gone prunes the ledger to empty.
     await owner.close();
-    assert.equal(record(readJson(path.join(owner.base, "attachment.json"))).attached, false);
+    assert.equal(record(readJson(path.join(owner.base, "attachment.json")))["attached"], false);
     rmSync(keepStored.runDir, { recursive: true, force: true });
     rmSync(settlingStored.runDir, { recursive: true, force: true });
     rmSync(dropFileStored.runDir, { recursive: true, force: true });
@@ -711,14 +711,14 @@ nodeTest(
     await owner2.runs({ action: "list" });
     owner2.scan();
     const emptyReceipts = record(readJson(receiptsFile));
-    assert.deepEqual(strings(emptyReceipts.completions), []);
+    assert.deepEqual(strings(emptyReceipts["completions"]), []);
   },
 );
 
 nodeTest(
   "shared owner controls refuse cancelled launches before enqueue and scope attachment release to the generation",
   async (t) => {
-    const dir = mkdtempSync(path.join(text(process.env.HOME), "owner-controls-"));
+    const dir = mkdtempSync(path.join(text(process.env["HOME"]), "owner-controls-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const base = path.join(dir, "owner-base");
     mkdirSync(base, { recursive: true });
@@ -776,7 +776,7 @@ nodeTest(
       matches: (attachment) => attachment.generation === "gen-other",
       report: () => undefined,
     });
-    assert.equal(record(readJson(attachmentFile)).attached, true);
+    assert.equal(record(readJson(attachmentFile))["attached"], true);
 
     await releaseOwnerAttachment({
       base,
@@ -785,17 +785,17 @@ nodeTest(
       report: () => undefined,
     });
     const released = record(readJson(attachmentFile));
-    assert.equal(released.attached, false);
-    assert.equal(released.generation, "gen-active");
+    assert.equal(released["attached"], false);
+    assert.equal(released["generation"], "gen-active");
   },
 );
 
 nodeTest(
   "ExternalAgentOwner publishes active subagent metadata with provider/model/thinking and preserves successor status inodes on close",
   async (t) => {
-    const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-status-cwd-"));
+    const cwd = mkdtempSync(path.join(text(process.env["HOME"]), "agy-status-cwd-"));
     const agentDir = text(
-      process.env.PI_CODING_AGENT_DIR ?? path.join(text(process.env.HOME), ".pi", "agent"),
+      process.env["PI_CODING_AGENT_DIR"] ?? path.join(text(process.env["HOME"]), ".pi", "agent"),
     );
     const convId = "conv-status-unit-1234";
     const ownerId = agyPeerId(convId);
@@ -913,7 +913,7 @@ nodeTest(
 nodeTest(
   "observe-cli parses arguments and resolves target conversation from flag or tmux pane",
   (t) => {
-    const fakeHome = mkdtempSync(path.join(text(process.env.HOME), "agy-obs-cli-"));
+    const fakeHome = mkdtempSync(path.join(text(process.env["HOME"]), "agy-obs-cli-"));
     const convPane = "conv-pane-11112222";
     const convFlag = "conv-flag-33334444";
     t.after(() => {
@@ -966,9 +966,11 @@ nodeTest(
   "observe-cli active-status fallback requires verified live actor identity and rejects reused or unverified PIDs",
   { skip: process.platform === "android" && "Android replacement needs a native clock bound" },
   async (t) => {
-    const fakeHome = mkdtempSync(path.join(text(process.env.HOME), "agy-obs-fallback-"));
+    const fakeHome = mkdtempSync(path.join(text(process.env["HOME"]), "agy-obs-fallback-"));
     const agentDir = path.resolve(
-      text(process.env.PI_CODING_AGENT_DIR ?? path.join(text(process.env.HOME), ".pi", "agent")),
+      text(
+        process.env["PI_CODING_AGENT_DIR"] ?? path.join(text(process.env["HOME"]), ".pi", "agent"),
+      ),
     );
     const convNoActor = "conv-noactor-1111";
     const convUnverified = "conv-unverified-1555";
@@ -1108,7 +1110,7 @@ nodeTest(
 nodeTest(
   "ExternalAgentOwner memoizes concurrent close() and retries receipt writes without pruning",
   async (t) => {
-    const cwd = text(process.env.HOME);
+    const cwd = text(process.env["HOME"]);
     const agentDir = path.join(cwd, ".pi", "agent");
     const ownerId = agyPeerId("close-receipt-test");
     const delivered: string[] = [];
@@ -1149,7 +1151,9 @@ nodeTest(
         chmodSync(owner.base, 0o700);
       }
       owner.scan();
-      assert.deepEqual(strings(record(readJson(receiptsFile)).completions), ["run-durable-first"]);
+      assert.deepEqual(strings(record(readJson(receiptsFile))["completions"]), [
+        "run-durable-first",
+      ]);
     }
 
     // Concurrent close() callers share the same shutdown promise.
@@ -1157,7 +1161,7 @@ nodeTest(
     const c2 = owner.close();
     assert.equal(c1, c2);
     await Promise.all([c1, c2]);
-    assert.equal(record(readJson(path.join(owner.base, "attachment.json"))).attached, false);
+    assert.equal(record(readJson(path.join(owner.base, "attachment.json")))["attached"], false);
   },
 );
 
@@ -1195,7 +1199,7 @@ nodeTest(
     assert.match(text(subWithoutRoot.content[0]?.text), /available only to main agy sessions/);
 
     // 3. Passing rootConversationId === conversationId clears subagentIds; omitting rootConversationId for a main peer succeeds and updates transcriptPath.
-    const artifactsDir = mkdtempSync(path.join(text(process.env.HOME), "agy-art-"));
+    const artifactsDir = mkdtempSync(path.join(text(process.env["HOME"]), "agy-art-"));
     t.after(() => rmSync(artifactsDir, { recursive: true, force: true }));
     const logsDir = path.join(artifactsDir, ".system_generated", "logs");
     mkdirSync(logsDir, { recursive: true });

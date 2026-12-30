@@ -45,7 +45,7 @@ export function stoppedWakeOwner(stateDir: string, name: string): boolean {
   try {
     privateFile(path);
   } catch (error) {
-    if (isRecord(error) && error.code === "ENOENT") {
+    if (isRecord(error) && error["code"] === "ENOENT") {
       return true;
     }
     throw error;
@@ -56,10 +56,10 @@ export function stoppedWakeOwner(stateDir: string, name: string): boolean {
     db.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
     return true;
   } catch (error) {
-    if (isRecord(error) && error.errcode === 5) {
+    if (isRecord(error) && error["errcode"] === 5) {
       return false;
     }
-    if (isRecord(error) && error.errcode === 14) {
+    if (isRecord(error) && error["errcode"] === 14) {
       if (lstatSync(path, { throwIfNoEntry: false }) === undefined) {
         return true;
       }

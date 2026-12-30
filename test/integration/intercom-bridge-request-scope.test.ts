@@ -86,7 +86,7 @@ nodeTest(
     );
     const configPath = join(keys, "config.json");
     const config = record(readJson(configPath));
-    config.port = 0;
+    config["port"] = 0;
     writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
     const bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
     children.push(bridge);
@@ -100,11 +100,11 @@ nodeTest(
     for (;;) {
       const probe = await api("ack", { ids: "invalid" });
       if (probe.status === 429) {
-        assert.equal(record(probe.body.error).code, "too_many_requests");
+        assert.equal(record(probe.body["error"])["code"], "too_many_requests");
         break;
       }
       assert.equal(probe.status, 400);
-      assert.equal(record(probe.body.error).code, "invalid_input");
+      assert.equal(record(probe.body["error"])["code"], "invalid_input");
       assert.ok(performance.now() < deadline, "body reads must hold all eight request slots");
       await delay(5);
     }
@@ -116,7 +116,7 @@ nodeTest(
     for (;;) {
       const probe = await api("ack", { ids: "invalid" });
       if (probe.status === 400) {
-        assert.equal(record(probe.body.error).code, "invalid_input");
+        assert.equal(record(probe.body["error"])["code"], "invalid_input");
         break;
       }
       assert.equal(probe.status, 429);

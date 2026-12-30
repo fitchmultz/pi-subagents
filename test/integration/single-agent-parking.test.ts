@@ -4,7 +4,7 @@ import { loadSDK } from "../../src/agent/host.ts";
 import { runNativePhase, sdk } from "../support/single-agent-runtime.ts";
 
 const canPark = typeof (await loadSDK(sdk)).writeWorkingSession === "function";
-if (process.env.PI_COMPAT_HOST === "fork") {
+if (process.env["PI_COMPAT_HOST"] === "fork") {
   assert.ok(canPark, "the qualified fork saves working sessions");
 }
 

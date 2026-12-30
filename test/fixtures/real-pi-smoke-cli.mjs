@@ -15,15 +15,15 @@ import assert from "node:assert/strict";
 import { readJson, record, text } from "../support/assertions.ts";
 
 const fixture = fileURLToPath(import.meta.url);
-const evidence = process.env.SMOKE_CLEANUP_EVIDENCE;
+const evidence = process.env["SMOKE_CLEANUP_EVIDENCE"];
 if (evidence === undefined) {
   throw new Error("SMOKE_CLEANUP_EVIDENCE is required");
 }
-const scenario = process.env.SMOKE_CLEANUP_SCENARIO;
+const scenario = process.env["SMOKE_CLEANUP_SCENARIO"];
 if (scenario === undefined) {
   throw new Error("SMOKE_CLEANUP_SCENARIO is required");
 }
-const agentDir = process.env.PI_CODING_AGENT_DIR;
+const agentDir = process.env["PI_CODING_AGENT_DIR"];
 if (agentDir === undefined) {
   throw new Error("PI_CODING_AGENT_DIR is required");
 }
@@ -126,7 +126,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
     }
   } else {
     const { brokerPidRecord } = await import("../../src/pi-intercom/broker/pid.ts");
-    const runtimeDir = process.env.PI_INTERCOM_RUNTIME_DIR;
+    const runtimeDir = process.env["PI_INTERCOM_RUNTIME_DIR"];
     if (runtimeDir === undefined) {
       throw new Error("PI_INTERCOM_RUNTIME_DIR is required");
     }
@@ -142,11 +142,15 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
     // Keep the controlled process alive so smoke cleanup must signal and reap it.
   }, 1000);
 } else if (role === "install") {
-  assert.equal(process.env.OPENAI_API_KEY, undefined, "base smoke commands must not receive auth");
+  assert.equal(
+    process.env["OPENAI_API_KEY"],
+    undefined,
+    "base smoke commands must not receive auth",
+  );
   save(join(evidence, "install.json"), { repo: args[1], root });
 } else if (role === "list") {
   const install = record(readJson(join(evidence, "install.json")));
-  console.log(text(install.repo));
+  console.log(text(install["repo"]));
 } else if (role === "--version") {
   console.log("credential-free-fixture");
 } else {
@@ -208,7 +212,9 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
       }
       save(join(evidence, "parent-ready"), {
         ...resourcesPresent(),
-        brokerPublished: existsSync(join(process.env.PI_INTERCOM_RUNTIME_DIR ?? "", "broker.pid")),
+        brokerPublished: existsSync(
+          join(process.env["PI_INTERCOM_RUNTIME_DIR"] ?? "", "broker.pid"),
+        ),
       });
       if (scenario === "startup-failure") {
         await delay(600);
@@ -224,7 +230,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
     }
   };
   const prompted = async (/** @type {{ id: string | number, message: string }} */ command) => {
-    assert.equal(process.env.OPENAI_API_KEY, "fixture-provider-auth", "live prompts need auth");
+    assert.equal(process.env["OPENAI_API_KEY"], "fixture-provider-auth", "live prompts need auth");
     const kind = promptKind(command.message);
     recordEvent("prompt", { kind });
     mkdirSync(sessions, { recursive: true });
@@ -251,7 +257,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
         // The double reports completion only after its detached runner publishes a result.
         await delay(10);
       }
-      const status = text(record(readJson(result)).status);
+      const status = text(record(readJson(result))["status"]);
       emit(notice(runId, status, readFileSync(join(asyncDir, "output.txt"), "utf8")));
       emit(reply("real-pi-smoke delegate ok"));
     } else {
@@ -285,7 +291,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
       const { id } = command;
       assert.ok(typeof id === "string" || typeof id === "number");
       input = input.slice(end + 1);
-      if (command.type === "get_commands") {
+      if (command["type"] === "get_commands") {
         writeFileSync(
           join(root, "resources.json"),
           JSON.stringify(["delegate", "agent_runs", "intercom"]),
@@ -299,10 +305,12 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
           },
         });
       } else {
-        prompted({ id, message: text(command.message) }).catch((/** @type {unknown} */ error) => {
-          console.error(error);
-          process.exit(1);
-        });
+        prompted({ id, message: text(command["message"]) }).catch(
+          (/** @type {unknown} */ error) => {
+            console.error(error);
+            process.exit(1);
+          },
+        );
       }
     }
   });

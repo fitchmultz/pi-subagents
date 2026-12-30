@@ -8,9 +8,9 @@ import { sanitizedEnv } from "./fork-host.mjs";
  */
 export function isolatedSmokeEnv({ home, agentDir, runtimeDir, path, extra = {} }) {
   const env = { ...sanitizedEnv() };
-  delete env.CODEX_HOME;
-  delete env.NODE_OPTIONS;
-  delete env.PI_FORK_DIR;
+  delete env["CODEX_HOME"];
+  delete env["NODE_OPTIONS"];
+  delete env["PI_FORK_DIR"];
   for (const key of Object.keys(env)) {
     if (key.startsWith("XDG_") || key.startsWith("PI_HOST_")) {
       delete env[key];
@@ -25,7 +25,7 @@ export function isolatedSmokeEnv({ home, agentDir, runtimeDir, path, extra = {} 
     PI_CODING_AGENT_DIR: agentDir,
     PI_INTERCOM_RUNTIME_DIR: runtimeDir,
     PI_OFFLINE: "1",
-    PATH: path ?? process.env.PATH ?? "",
+    PATH: path ?? process.env["PATH"] ?? "",
     ...extra,
   };
 }

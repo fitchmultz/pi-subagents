@@ -26,21 +26,21 @@ export class NativeDebugger {
       }
       const value: unknown = JSON.parse(raw);
       assertRecord(value);
-      if (typeof value.id === "number") {
-        const request = this.pending.get(value.id);
-        this.pending.delete(value.id);
-        if (value.error !== undefined) {
-          request?.reject(new Error(JSON.stringify(value.error)));
+      if (typeof value["id"] === "number") {
+        const request = this.pending.get(value["id"]);
+        this.pending.delete(value["id"]);
+        if (value["error"] !== undefined) {
+          request?.reject(new Error(JSON.stringify(value["error"])));
         } else {
-          assertRecord(value.result);
-          request?.resolve(value.result);
+          assertRecord(value["result"]);
+          request?.resolve(value["result"]);
         }
-      } else if (value.method === "Debugger.paused") {
-        assertRecord(value.params);
+      } else if (value["method"] === "Debugger.paused") {
+        assertRecord(value["params"]);
         if (this.waiter === undefined) {
-          this.pauses.push(value.params);
+          this.pauses.push(value["params"]);
         } else {
-          this.waiter(value.params);
+          this.waiter(value["params"]);
           this.waiter = undefined;
         }
       }
@@ -89,10 +89,10 @@ export class NativeDebugger {
       url: pathToFileURL(file).href,
       lineNumber,
     });
-    if (typeof result.breakpointId !== "string") {
+    if (typeof result["breakpointId"] !== "string") {
       throw new Error("Missing native breakpoint");
     }
-    return result.breakpointId;
+    return result["breakpointId"];
   }
 
   async resume(breakpoint: string): Promise<void> {

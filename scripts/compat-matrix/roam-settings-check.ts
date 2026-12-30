@@ -73,7 +73,7 @@ export async function checkRoamSettingsStore(
     const root = await callAsyncMethod(getProp(open, "durable"), "root", ctx);
     const offeredTools = async () => {
       const agent = assertRecord(await callAsyncMethod(root, "agent", ctx), "root agent");
-      return assertArray(agent.tools, "root tools")
+      return assertArray(agent["tools"], "root tools")
         .map((tool) => assertString(getProp(tool, "name"), "tool name"))
         .filter((name) => name.startsWith(PREFIX));
     };

@@ -201,7 +201,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
         if (replyText !== undefined) {
           const reply = parseJsonRecord(replyText);
           assert.ok(reply !== undefined);
-          assert.equal(reply.isError, true);
+          assert.equal(reply["isError"], true);
         }
       }
       assert.equal(start.mock.callCount(), 2);
@@ -252,7 +252,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       db
         .prepare("SELECT id FROM mailbox WHERE notified=0 ORDER BY sequence")
         .all()
-        .map((row) => row.id),
+        .map((row) => row["id"]),
       ["msg-36", "msg-37"],
     );
     assert.equal(mailbox.page(0, 36).messages.length, 36, "retiring wake intent does not ACK mail");
@@ -445,8 +445,8 @@ nodeDescribe("performance and resource-utilization fixes", () => {
         fs.existsSync(gitCalls)
           ? fs.readFileSync(gitCalls, "utf8").trim().split("\n").filter(Boolean).length
           : 0;
-      const previousPath = process.env.PATH;
-      process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
+      const previousPath = process.env["PATH"];
+      process.env["PATH"] = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
       try {
         await checkBranch(path.join(repo, "nested"));
         await checkBranch(worktree);
@@ -497,9 +497,9 @@ nodeDescribe("performance and resource-utilization fixes", () => {
         assert.ok(countCalls() > beforeDetached, "detached HEAD delegates to Git");
       } finally {
         if (previousPath === undefined) {
-          delete process.env.PATH;
+          delete process.env["PATH"];
         } else {
-          process.env.PATH = previousPath;
+          process.env["PATH"] = previousPath;
         }
       }
     },
@@ -724,12 +724,12 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       writeConversationIndex("foreign-dead", { ...deadLs, mcpPid: dead });
       writeConversationIndex("foreign-invalid", { ...live, mcpPid: -1 });
 
-      process.env.PI_INTERCOM_RUNTIME_DIR = path.join(root, "b");
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = path.join(root, "b");
       assert.equal(readConversationIndex("foreign-live"), undefined);
       pruneStaleAgyFiles();
       assert.equal(fs.existsSync(agyConversationIndexPath("foreign-dead")), false);
       assert.equal(fs.existsSync(agyConversationIndexPath("foreign-invalid")), false);
-      process.env.PI_INTERCOM_RUNTIME_DIR = first;
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = first;
       assert.deepEqual(readConversationIndex("foreign-live"), live);
       assert.deepEqual(readConversationIndex("foreign-ls"), deadLs);
       assert.deepEqual(readConversationIndex("foreign-mcp"), { ...live, mcpPid: dead });

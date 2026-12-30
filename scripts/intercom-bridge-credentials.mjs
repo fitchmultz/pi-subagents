@@ -143,7 +143,7 @@ function releaseLock(/** @type {string} */ lock, /** @type {boolean} */ failed) 
 
 /** @param {string[]} args */
 function openssl(...args) {
-  const opensslBin = process.env.OPENSSL;
+  const opensslBin = process.env["OPENSSL"];
   execFileSync(opensslBin !== undefined && opensslBin !== "" ? opensslBin : "openssl", args, {
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 30000,
@@ -212,25 +212,25 @@ function issueCertificate(
 function readConfig(/** @type {string} */ path) {
   /** @type {unknown} */
   const config = JSON.parse(readFileSync(path, "utf8"));
-  if (!isRecord(config) || !Array.isArray(config.clients) || typeof config.ca !== "string") {
+  if (!isRecord(config) || !Array.isArray(config["clients"]) || typeof config["ca"] !== "string") {
     throw new Error("Invalid clients allowlist.");
   }
   /** @type {(Record<string, unknown> & { name: string, cwd: string, fingerprint256: string })[]} */
   const clients = [];
-  for (const client of config.clients) {
+  for (const client of config["clients"]) {
     if (
       !isRecord(client) ||
-      typeof client.name !== "string" ||
-      typeof client.cwd !== "string" ||
-      typeof client.fingerprint256 !== "string"
+      typeof client["name"] !== "string" ||
+      typeof client["cwd"] !== "string" ||
+      typeof client["fingerprint256"] !== "string"
     ) {
       throw new Error("Invalid client identity.");
     }
     const entry = {
       ...client,
-      name: client.name,
-      cwd: client.cwd,
-      fingerprint256: client.fingerprint256,
+      name: client["name"],
+      cwd: client["cwd"],
+      fingerprint256: client["fingerprint256"],
     };
     const existing = clients.findIndex((candidate) => sameName(candidate, entry.name));
     if (existing === -1) {
@@ -240,7 +240,7 @@ function readConfig(/** @type {string} */ path) {
     }
   }
   /** @type {Record<string, unknown> & { ca: string, clients: typeof clients }} */
-  const validated = { ...config, ca: config.ca, clients };
+  const validated = { ...config, ca: config["ca"], clients };
   return validated;
 }
 
@@ -375,8 +375,8 @@ try {
       server: true,
       days: certificateDays,
     });
-    config.cert = server.cert;
-    config.key = server.key;
+    config["cert"] = server.cert;
+    config["key"] = server.key;
     publishIssuedCredential(configPath, config, server);
     console.log(
       JSON.stringify({

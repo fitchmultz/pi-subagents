@@ -52,8 +52,8 @@ export function json(value: string): Record<string, unknown> {
 export function textAt(content: unknown, index = 0): string {
   assertArray(content);
   const part = record(content[index]);
-  assert.equal(part.type, "text", "Expected a text content block");
-  return text(part.text);
+  assert.equal(part["type"], "text", "Expected a text content block");
+  return text(part["text"]);
 }
 
 export function records(value: unknown): readonly Record<string, unknown>[] {

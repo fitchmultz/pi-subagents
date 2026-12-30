@@ -64,7 +64,7 @@ nodeTest(
     parser.write('"skip":[[["ignored"]]],"sibling":["first",12,true,{"text":"last"}]}');
     const result = asRecord(parser.finish());
     assert.equal(Object.hasOwn(result, "skip"), false);
-    assert.deepEqual(result.sibling, ["first", 12, true, { text: "last" }]);
+    assert.deepEqual(result["sibling"], ["first", 12, true, { text: "last" }]);
     assert.deepEqual(observed, [
       [`deep${"/0".repeat(depth)}`, "inside"],
       ["skip/0/0/0", "ignored"],

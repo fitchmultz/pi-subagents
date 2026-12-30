@@ -9,6 +9,9 @@ const STATIC_GATES = [
   "format:check",
   "typecheck",
   "typecheck:declarations",
+  "check:size",
+  "check:waivers",
+  "check:workflow-pins",
   "check:quality",
 ];
 const RUNTIME_GATES = ["smoke:package", "smoke:install", "test:unit", "test:integration"];

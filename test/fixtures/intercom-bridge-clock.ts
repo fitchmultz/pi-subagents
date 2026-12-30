@@ -32,7 +32,7 @@ process.on("beforeExit", () => {
 });
 
 // Control only the helper's presence/startup clocks; native Pi and AbortSignal keep real clocks.
-const clockFile = process.env.PI_FIXTURE_CLOCK_FILE;
+const clockFile = process.env["PI_FIXTURE_CLOCK_FILE"];
 const now =
   clockFile !== undefined && existsSync(clockFile)
     ? Number(readFileSync(clockFile, "utf8"))
@@ -63,7 +63,7 @@ process.on("SIGWINCH", () => advance(2001));
 process.on("SIGQUIT", () => advance(3600001));
 let crashBeforeFetch = false;
 process.on("SIGUSR2", () => {
-  crashBeforeFetch = process.env.PI_FIXTURE_CRASH_BEFORE_FETCH === "1";
+  crashBeforeFetch = process.env["PI_FIXTURE_CRASH_BEFORE_FETCH"] === "1";
   advance(300001);
 });
 process.on("SIGALRM", () => advance(15001));

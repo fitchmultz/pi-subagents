@@ -20,7 +20,7 @@ function configuredCodexExecutable(override?: string): string | undefined {
   if (override !== undefined && override !== "") {
     return override;
   }
-  const configured = process.env.PI_INTERCOM_CODEX_EXE;
+  const configured = process.env["PI_INTERCOM_CODEX_EXE"];
   return configured !== undefined && configured !== "" ? configured : undefined;
 }
 
@@ -30,11 +30,11 @@ export function resolveCodexLaunch(options: CodexWakeOptions = {}): {
 } {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (options.codexHome !== undefined && options.codexHome !== "") {
-    env.CODEX_HOME = options.codexHome;
+    env["CODEX_HOME"] = options.codexHome;
   }
   const configured = configuredCodexExecutable(options.codexExe);
   if (configured === undefined && process.platform === "darwin") {
-    env.PATH = `${env.PATH ?? SYSTEM_PATH}${delimiter}${DESKTOP_CODEX_DIR}`;
+    env["PATH"] = `${env["PATH"] ?? SYSTEM_PATH}${delimiter}${DESKTOP_CODEX_DIR}`;
   }
   return { command: configured ?? "codex", env };
 }

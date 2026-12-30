@@ -190,8 +190,8 @@ class Proof {
   }
   private cli(): string {
     const manifest = json(fs.readFileSync(path.join(this.options.host, "package.json"), "utf8"));
-    assert.equal(manifest.name, "@earendil-works/pi-coding-agent");
-    return path.resolve(this.options.host, text(json(JSON.stringify(manifest.bin)).pi));
+    assert.equal(manifest["name"], "@earendil-works/pi-coding-agent");
+    return path.resolve(this.options.host, text(json(JSON.stringify(manifest["bin"]))["pi"]));
   }
   private async unpack(
     source: string,
@@ -260,7 +260,7 @@ class Proof {
       installed,
       listed: listed.trim(),
       settings: json(
-        fs.readFileSync(path.join(this.env.PI_CODING_AGENT_DIR ?? "", "settings.json"), "utf8"),
+        fs.readFileSync(path.join(this.env["PI_CODING_AGENT_DIR"] ?? "", "settings.json"), "utf8"),
       ),
     });
   }
@@ -313,7 +313,7 @@ class Proof {
       fs.copyFileSync(path.join(root, "dist/agent", file), target);
       adopted[file] = createHash("sha256").update(fs.readFileSync(target)).digest("hex");
     }
-    this.report.metrics.adopted = adopted;
+    this.report.metrics["adopted"] = adopted;
     this.report.checks.push("same session published the candidate's lazy viewer files in place");
   }
   saveAt(file: string, data: unknown): void {
@@ -393,7 +393,7 @@ class Proof {
     return this.command(this.options.tmux, ["-S", this.socket, ...args], required);
   }
   events(kind: string): Record<string, unknown>[] {
-    return rows(this.eventFile).filter((event) => event.kind === kind);
+    return rows(this.eventFile).filter((event) => event["kind"] === kind);
   }
   async until(check: () => boolean, label: string, timeout = 20000): Promise<void> {
     const deadline = Math.min(this.deadline, Date.now() + timeout);
@@ -446,15 +446,15 @@ class Proof {
   }
   discover(): void {
     for (const event of this.events("start")) {
-      this.remember(numberValue(event.pid), event.child === true ? "child" : "parent");
+      this.remember(numberValue(event["pid"]), event["child"] === true ? "child" : "parent");
     }
     if (this.runDir !== undefined) {
       const file = path.join(this.runDir, "actor.lock", "process.json");
       if (fs.existsSync(file)) {
-        this.remember(numberValue(json(fs.readFileSync(file, "utf8")).pid), "child");
+        this.remember(numberValue(json(fs.readFileSync(file, "utf8"))["pid"]), "child");
       }
     }
-    const brokerFile = path.join(this.env.PI_INTERCOM_RUNTIME_DIR ?? "", "broker.pid");
+    const brokerFile = path.join(this.env["PI_INTERCOM_RUNTIME_DIR"] ?? "", "broker.pid");
     if (fs.existsSync(brokerFile)) {
       this.remember(Number(fs.readFileSync(brokerFile, "utf8").split("\n")[0]), "broker");
     }
@@ -521,8 +521,8 @@ class Proof {
       },
       host: {
         path: this.options.host,
-        version: manifest.version,
-        gitHead: manifest.gitHead ?? null,
+        version: manifest["version"],
+        gitHead: manifest["gitHead"] ?? null,
         cli,
         observedVersion: this.command(process.execPath, [cli, "--version"]).trim(),
       },
@@ -615,15 +615,15 @@ class Proof {
   }
   async ready(): Promise<void> {
     await this.until(
-      () => this.events("start").some((event) => event.child === false),
+      () => this.events("start").some((event) => event["child"] === false),
       "native-parent-start",
     );
-    const parent = this.events("start").find((event) => event.child === false);
+    const parent = this.events("start").find((event) => event["child"] === false);
     assert.ok(parent);
-    assert.equal(parent.mode, "tui");
-    assert.equal(parent.stdinTTY, true);
-    assert.equal(parent.stdoutTTY, true);
-    assert.equal(parent.execPath, process.execPath);
+    assert.equal(parent["mode"], "tui");
+    assert.equal(parent["stdinTTY"], true);
+    assert.equal(parent["stdoutTTY"], true);
+    assert.equal(parent["execPath"], process.execPath);
     await this.line("START_OBSERVE");
     await this.until(
       () =>
@@ -632,16 +632,16 @@ class Proof {
         ),
       "both-held-actors-ready",
     );
-    const child = this.events("start").find((event) => event.child === true);
+    const child = this.events("start").find((event) => event["child"] === true);
     assert.ok(child);
-    assert.equal(child.mode, "print");
-    assert.equal(child.execPath, process.execPath);
-    assert.equal(child.sdk, this.options.host);
+    assert.equal(child["mode"], "print");
+    assert.equal(child["execPath"], process.execPath);
+    assert.equal(child["sdk"], this.options.host);
     const base = path.join(
-      this.env.PI_CODING_AGENT_DIR ?? "",
+      this.env["PI_CODING_AGENT_DIR"] ?? "",
       "sessions",
       "agent-runs",
-      text(parent.sessionId),
+      text(parent["sessionId"]),
     );
     const runs = fs
       .readdirSync(base)
@@ -653,8 +653,8 @@ class Proof {
       "native-child-ready-publication",
     );
     const launch = json(fs.readFileSync(path.join(this.runDir, "launch.json"), "utf8"));
-    assert.equal(launch.sessionId, child.sessionId);
-    assert.equal(launch.owner, parent.sessionId);
+    assert.equal(launch["sessionId"], child["sessionId"]);
+    assert.equal(launch["owner"], parent["sessionId"]);
     this.discover();
     this.save("actors-ready.json", [...this.actors.values()]);
     assert.equal(rows(path.join(this.options.output, "requests.jsonl")).length, 3);
@@ -667,14 +667,14 @@ class Proof {
       () => this.events("checkpoint").length === count + 1,
       "native-state-command-processed",
     );
-    assert.equal(this.events("checkpoint").at(-1)?.idle, idle);
+    assert.equal(this.events("checkpoint").at(-1)?.["idle"], idle);
   }
   private parent?: number;
   piPid(): number {
     if (this.parent === undefined) {
-      const parent = this.events("start").find((event) => event.child === false);
+      const parent = this.events("start").find((event) => event["child"] === false);
       assert.ok(parent !== undefined);
-      this.parent = numberValue(parent.pid);
+      this.parent = numberValue(parent["pid"]);
       assert.ok(this.parent > 1);
     }
     return this.parent;
@@ -717,7 +717,7 @@ class Proof {
   async exercise(): Promise<void> {
     await this.line("/agents");
     await this.until(
-      () => this.events("ui_start").some((event) => event.promptKind === "custom"),
+      () => this.events("ui_start").some((event) => event["promptKind"] === "custom"),
       "native-custom-view-opened",
     );
     await this.visible("watch-child", "02-inventory");
@@ -740,7 +740,7 @@ class Proof {
     }
     await this.holds("LIVE_PROGRESS_I", "06-streaming");
     const streamSeconds = Number((this.cpuSeconds() - streamCpu).toFixed(2));
-    this.report.metrics.stream = {
+    this.report.metrics["stream"] = {
       cpuSeconds: streamSeconds,
       terminalBytes: fs.statSync(path.join(this.options.output, "terminal.raw")).size - streamBytes,
       windowMs: Date.now() - streamStarted,
@@ -786,7 +786,9 @@ class Proof {
       this.tmux(["resize-window", "-t", "proof", "-x", String(columns), "-y", String(height)]);
       await this.until(
         () =>
-          this.events("resize").some((event) => event.columns === columns && event.rows === height),
+          this.events("resize").some(
+            (event) => event["columns"] === columns && event["rows"] === height,
+          ),
         `native-resize-${columns}x${height}`,
       );
       await this.holds("LIVE_PROGRESS_J", `14-resize-${columns}x${height}`);
@@ -859,40 +861,41 @@ class Proof {
     assert.equal(rows(path.join(this.options.output, "requests.jsonl")).length, 4);
     assert.ok([...this.actors.values()].every(alive));
     const result = json(fs.readFileSync(path.join(this.runDir ?? "", "result.json"), "utf8"));
-    assert.equal(result.status, "completed");
+    assert.equal(result["status"], "completed");
     const childOutput = fs.readFileSync(path.join(this.runDir ?? "", "output.txt"), "utf8");
     assert.ok(childOutput.startsWith("CHILD_STREAM_START"));
     assert.ok(childOutput.trimEnd().endsWith("CHILD_FINAL_FACT"));
     const starts = this.events("start");
-    const child = starts.find((event) => event.child === true);
+    const child = starts.find((event) => event["child"] === true);
     assert.ok(child);
-    const journal = rows(text(child.sessionFile));
-    const terminal = journal.find((entry) => entry.id === result.terminalEntryId);
+    const journal = rows(text(child["sessionFile"]));
+    const terminal = journal.find((entry) => entry["id"] === result["terminalEntryId"]);
     assert.ok(terminal, "canonical terminal entry exists in the actual native journal");
     assert.ok(JSON.stringify(terminal).includes("CHILD_FINAL_FACT"));
     fs.writeFileSync(path.join(this.options.output, "release-parent"), "release");
     await this.until(() => {
-      const contexts = this.events("provider_context").filter((event) => event.child === false);
+      const contexts = this.events("provider_context").filter((event) => event["child"] === false);
       const completion = contexts.at(2);
       return (
         completion !== undefined &&
         this.events("agent_settled").some(
-          (event) => event.child === false && numberValue(event.at) >= numberValue(completion.at),
+          (event) =>
+            event["child"] === false && numberValue(event["at"]) >= numberValue(completion["at"]),
         )
       );
     }, "native-parent-completion-notice-settled");
     await this.checkpoint(true);
     await this.visible("PARENT_FINAL_FACT", "22-parent-final");
     const requests = rows(path.join(this.options.output, "requests.jsonl"));
-    assert.equal(requests.filter((request) => request.child === true).length, 2);
-    assert.equal(requests.filter((request) => request.child === false).length, 3);
-    const contexts = this.events("provider_context").filter((event) => event.child === false);
+    assert.equal(requests.filter((request) => request["child"] === true).length, 2);
+    assert.equal(requests.filter((request) => request["child"] === false).length, 3);
+    const contexts = this.events("provider_context").filter((event) => event["child"] === false);
     assert.equal(contexts.length, 3);
-    assert.equal(contexts.at(-1)?.lastCustomType, "agent-completion");
-    assert.ok(this.events("agent_settled").every((event) => event.aborted === false));
+    assert.equal(contexts.at(-1)?.["lastCustomType"], "agent-completion");
+    assert.ok(this.events("agent_settled").every((event) => event["aborted"] === false));
     assert.ok(
       this.events("assistant_end").every((event) =>
-        ["toolUse", "stop"].includes(text(event.stopReason)),
+        ["toolUse", "stop"].includes(text(event["stopReason"])),
       ),
     );
     this.save("request-audit.json", {

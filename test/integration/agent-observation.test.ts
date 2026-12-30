@@ -21,10 +21,10 @@ import {
 } from "../support/observation-child.ts";
 import { ObservationViewer } from "../support/observation-viewer.ts";
 
-const sdk = nativeSdkRoot(process.env.PI_OBSERVATION_TEST_SDK);
+const sdk = nativeSdkRoot(process.env["PI_OBSERVATION_TEST_SDK"]);
 // Unix socket paths are short; the suite's nested temporary home is not.
 const runtime = fs.mkdtempSync("/tmp/pao-ic-");
-process.env.PI_INTERCOM_RUNTIME_DIR = path.join(runtime, "ic");
+process.env["PI_INTERCOM_RUNTIME_DIR"] = path.join(runtime, "ic");
 process.on("exit", () => {
   fs.rmSync(runtime, { recursive: true, force: true });
 });
@@ -52,15 +52,15 @@ async function viewer(
 }
 function messages(started: ObservedChild, after: unknown) {
   const journal = started.journal();
-  const start = journal.findIndex((entry) => entry.id === after);
-  return journal.slice(start + 1).filter((entry) => entry.type === "message");
+  const start = journal.findIndex((entry) => entry["id"] === after);
+  return journal.slice(start + 1).filter((entry) => entry["type"] === "message");
 }
 function textOf(entry: Record<string, unknown>, type = "text"): string {
-  const content = record(entry.message).content;
+  const content = record(entry["message"])["content"];
   assert.ok(Array.isArray(content));
   return content
     .map((block) => record(block))
-    .filter((block) => block.type === type)
+    .filter((block) => block["type"] === type)
     .map((block) => block[type === "text" ? "text" : "thinking"])
     .filter((text) => typeof text === "string")
     .join("");
@@ -72,21 +72,21 @@ function handedOver(started: ObservedChild, observed: ObservationViewer): () => 
   return () =>
     observed.message === undefined &&
     observed.tools.size === 0 &&
-    observed.settled.length === messages(started, observed.snapshot?.leafId).length;
+    observed.settled.length === messages(started, observed.snapshot?.["leafId"]).length;
 }
 /** Every native message published after the viewer's snapshot is handed over exactly once. */
 function assertHandover(started: ObservedChild, observed: ObservationViewer, resyncs = 0): void {
   assert.deepEqual(observed.errors, []);
   assert.equal(observed.resyncs, resyncs);
-  const published = messages(started, observed.snapshot?.leafId);
+  const published = messages(started, observed.snapshot?.["leafId"]);
   assert.deepEqual(
     observed.settled.map((item) => item.entry),
-    published.map((entry) => entry.id),
+    published.map((entry) => entry["id"]),
   );
   for (const [index, item] of observed.settled.entries()) {
-    const message = record(published[index]?.message);
-    assert.equal(item.tool, message.role === "toolResult" ? message.toolCallId : null);
-    assert.equal(item.key !== null, message.role === "assistant");
+    const message = record(published[index]?.["message"]);
+    assert.equal(item.tool, message["role"] === "toolResult" ? message["toolCallId"] : null);
+    assert.equal(item.key !== null, message["role"] === "assistant");
   }
   assert.equal(observed.message, undefined);
   assert.equal(observed.tools.size, 0);
@@ -121,7 +121,7 @@ function assertUnobserved(started: ObservedChild, shutdown: Record<string, unkno
   assert.deepEqual(started.listing("commands"), [`${started.launch.id}.json`]);
   assert.deepEqual(started.listing("admissions"), [`${started.launch.id}.json`]);
   assert.equal(fs.existsSync(agentObservationSocketPath(started.identity().token)), false);
-  assert.equal(record(shutdown.observation).error, undefined);
+  assert.equal(record(shutdown["observation"])["error"], undefined);
 }
 
 nodeTest(
@@ -156,19 +156,19 @@ nodeTest(
 
     const [key, shown] = [...reopened.shown].at(0) ?? [];
     const settled = reopened.settled.find((item) => item.key === key);
-    const entry = started.journal().find((item) => item.id === settled?.entry);
+    const entry = started.journal().find((item) => item["id"] === settled?.entry);
     assert.ok(entry !== undefined && shown !== undefined);
     const durable = textOf(entry);
     const shownText = shown.find((block) => block.type === "text")?.text ?? "";
     assert.equal(durable, observationText(SIZES.text));
     assert.ok(shownText.length >= expected.length && durable.startsWith(shownText));
     await reopened.until(
-      () => record(reopened.activity).phase === "idle",
+      () => record(reopened.activity)["phase"] === "idle",
       "idle activity after completion",
     );
     const shutdown = await started.stop();
     assertUnobserved(started, shutdown);
-    assert.ok(Number(record(shutdown.observation).viewers) >= 2);
+    assert.ok(Number(record(shutdown["observation"])["viewers"]) >= 2);
   },
 );
 
@@ -197,7 +197,7 @@ nodeTest(
     for (const [label, value] of Object.entries(ended)) {
       const end = tools.get(`tool-${label.toLowerCase()}`)?.end;
       assert.equal(end?.isError, false);
-      assert.deepEqual(record(record(end.result).json).content, [
+      assert.deepEqual(record(record(end.result)["json"])["content"], [
         { type: "text", text: `${label}=${String(value)}` },
       ]);
     }
@@ -243,9 +243,9 @@ nodeTest(
     assertHandover(started, paused);
     const shutdown = await started.stop();
     assertUnobserved(started, shutdown);
-    const stats = record(shutdown.observation);
-    assert.ok(Number(stats.backpressured) > 0, "the paused viewer exerted real backpressure");
-    assert.ok(Number(stats.largestBuffered) <= 1024 * 1024 + 256 * 1024);
+    const stats = record(shutdown["observation"]);
+    assert.ok(Number(stats["backpressured"]) > 0, "the paused viewer exerted real backpressure");
+    assert.ok(Number(stats["largestBuffered"]) <= 1024 * 1024 + 256 * 1024);
   },
 );
 
@@ -267,7 +267,7 @@ nodeTest(
     started.release("text");
     assert.equal((await started.result()).status, "completed");
     assert.ok(started.output().endsWith(FINAL));
-    assert.ok(messages(started, paused.snapshot?.leafId).length > SIZES.echoes);
+    assert.ok(messages(started, paused.snapshot?.["leafId"]).length > SIZES.echoes);
     paused.resume();
     await paused.until(handedOver(started, paused), "resynchronized convergence");
     assertHandover(started, paused, 1);
@@ -343,8 +343,8 @@ nodeTest(
     // A measurement window, not a readiness wait: the snapshot already proved registration.
     await delay(1500);
     assert.equal(observed.frames, 1);
-    const stats = record((await started.stop()).observation);
-    assert.ok(Number(stats.flushes) <= 1, `idle flushes: ${JSON.stringify(stats.flushes)}`);
+    const stats = record((await started.stop())["observation"]);
+    assert.ok(Number(stats["flushes"]) <= 1, `idle flushes: ${JSON.stringify(stats["flushes"])}`);
   },
 );
 
@@ -375,19 +375,19 @@ nodeTest(
     const elsewhere = fs.mkdtempSync("/tmp/pao-elsewhere-");
     t.after(() => fs.rmSync(elsewhere, { recursive: true, force: true }));
     // The actor copies the runtime directory at spawn; plant a fresh one for this actor only.
-    const shared = process.env.PI_INTERCOM_RUNTIME_DIR;
-    process.env.PI_INTERCOM_RUNTIME_DIR = path.join(runtime, "unsafe");
-    const planted = `${process.env.PI_INTERCOM_RUNTIME_DIR}-agents`;
+    const shared = process.env["PI_INTERCOM_RUNTIME_DIR"];
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = path.join(runtime, "unsafe");
+    const planted = `${process.env["PI_INTERCOM_RUNTIME_DIR"]}-agents`;
     fs.symlinkSync(elsewhere, planted);
     const unsafe = await child(t, { prompt: "OBS_TEXT" }).finally(() => {
-      process.env.PI_INTERCOM_RUNTIME_DIR = shared;
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = shared;
     });
     unsafe.run();
     assert.equal((await unsafe.result()).status, "completed");
     assert.equal(unsafe.output(), observationText(SIZES.text));
     assert.deepEqual(fs.readdirSync(elsewhere), []);
-    const disabled = record((await unsafe.stop()).observation);
-    assert.match(errorText(disabled.error), /Unsafe intercom socket directory/);
+    const disabled = record((await unsafe.stop())["observation"]);
+    assert.match(errorText(disabled["error"]), /Unsafe intercom socket directory/);
     fs.unlinkSync(planted);
 
     const started = await child(t, { prompt: "OBS_TEXT" });
@@ -450,7 +450,7 @@ nodeTest(
     assert.equal(started.output(), expected);
     assert.equal(fs.lstatSync(socketPath).isSocket(), true, "the failed unlink left the endpoint");
     const shutdown = await started.stop();
-    assert.match(errorText(record(shutdown.observation).error), /hostile partial block/);
+    assert.match(errorText(record(shutdown["observation"])["error"]), /hostile partial block/);
     assert.deepEqual(started.listing("commands"), [`${started.launch.id}.json`]);
     fs.rmSync(socketPath);
   },
@@ -483,7 +483,7 @@ nodeTest(
     const shutdown = await started.stop();
     assertUnobserved(started, shutdown);
     // Each viewer subscribed afresh: native message events were unobserved in between.
-    assert.equal(record(shutdown.observation).subscriptions, 2);
+    assert.equal(record(shutdown["observation"])["subscriptions"], 2);
   },
 );
 
@@ -506,12 +506,12 @@ nodeTest(
       ["call", "calling"],
     ] as const) {
       await started.gate(gate);
-      await peer.until(() => record(peer.activity).phase === phase, `${phase} activity`);
+      await peer.until(() => record(peer.activity)["phase"] === phase, `${phase} activity`);
       started.release(gate);
     }
     assert.equal((await started.result()).status, "completed");
     assert.equal(started.output(), `${TOOLS_DONE} ${FINAL}`);
-    await peer.until(() => record(peer.activity).phase === "idle", "idle activity");
+    await peer.until(() => record(peer.activity)["phase"] === "idle", "idle activity");
     assert.deepEqual(peer.errors, []);
     assert.equal(peer.message, undefined, "activity peers receive no content");
     assertUnobserved(started, await started.stop());

@@ -70,9 +70,9 @@ function parseHookInput(raw: unknown): AgyHookInput {
   if (!isRecord(raw)) {
     return {};
   }
-  const toolCall = isRecord(raw.toolCall) ? raw.toolCall : undefined;
-  const workspacePaths = isUnknownArray(raw.workspacePaths)
-    ? raw.workspacePaths.filter((item): item is string => typeof item === "string")
+  const toolCall = isRecord(raw["toolCall"]) ? raw["toolCall"] : undefined;
+  const workspacePaths = isUnknownArray(raw["workspacePaths"])
+    ? raw["workspacePaths"].filter((item): item is string => typeof item === "string")
     : undefined;
   return {
     hookEventName: optionalString(raw, "hookEventName"),
@@ -84,24 +84,24 @@ function parseHookInput(raw: unknown): AgyHookInput {
     modelName: optionalString(raw, "modelName"),
     toolName: toolCall ? optionalString(toolCall, "name") : undefined,
     terminationReason: optionalString(raw, "terminationReason"),
-    fullyIdle: typeof raw.fullyIdle === "boolean" ? raw.fullyIdle : undefined,
+    fullyIdle: typeof raw["fullyIdle"] === "boolean" ? raw["fullyIdle"] : undefined,
   };
 }
 
 function parseControlRequest(raw: unknown): ControlRequest | undefined {
-  if (!isRecord(raw) || typeof raw.type !== "string") {
+  if (!isRecord(raw) || typeof raw["type"] !== "string") {
     return;
   }
-  if (raw.type === "hook") {
-    return { type: "hook", payload: parseHookInput(raw.payload) };
+  if (raw["type"] === "hook") {
+    return { type: "hook", payload: parseHookInput(raw["payload"]) };
   }
-  if (raw.type === "title" && isValidConversationId(raw.conversationId)) {
+  if (raw["type"] === "title" && isValidConversationId(raw["conversationId"])) {
     return {
       type: "title",
-      conversationId: raw.conversationId,
-      title: typeof raw.title === "string" ? raw.title : undefined,
-      cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
-      modelName: typeof raw.modelName === "string" ? raw.modelName : undefined,
+      conversationId: raw["conversationId"],
+      title: typeof raw["title"] === "string" ? raw["title"] : undefined,
+      cwd: typeof raw["cwd"] === "string" ? raw["cwd"] : undefined,
+      modelName: typeof raw["modelName"] === "string" ? raw["modelName"] : undefined,
     };
   }
   return;

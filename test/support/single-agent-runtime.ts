@@ -13,7 +13,7 @@ import { killIfPresent } from "./cleanup.ts";
 export const repo = fileURLToPath(new URL("../../", import.meta.url));
 const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
 assert.notEqual(manifest, undefined);
-export const sdk = process.env.PI_SINGLE_AGENT_TEST_SDK ?? path.dirname(manifest ?? "");
+export const sdk = process.env["PI_SINGLE_AGENT_TEST_SDK"] ?? path.dirname(manifest ?? "");
 const brokers = new Map<
   string,
   { child: ChildProcess; exited: Promise<void>; output: () => string }

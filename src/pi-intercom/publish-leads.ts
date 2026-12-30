@@ -18,7 +18,7 @@ if (isOwnedBrokerSocket(path)) {
   process.stdin.on(
     "data",
     createMessageReader((msg) => {
-      if (!isRecord(msg) || msg.type !== "publish-leads" || msg.version !== 1) {
+      if (!isRecord(msg) || msg["type"] !== "publish-leads" || msg["version"] !== 1) {
         stop();
         return;
       }

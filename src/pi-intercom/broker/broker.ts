@@ -55,13 +55,13 @@ function resolvedWorkingOnUpdatedAt(
   msg: UnknownRecord,
   previous: SessionInfo,
 ): number | null | undefined {
-  if (msg.workingOn === null) {
+  if (msg["workingOn"] === null) {
     return null;
   }
   if (
-    typeof msg.workingOn === "string" &&
-    msg.workingOnUpdatedAt === undefined &&
-    (previous.workingOn !== msg.workingOn || previous.workingOnUpdatedAt === undefined)
+    typeof msg["workingOn"] === "string" &&
+    msg["workingOnUpdatedAt"] === undefined &&
+    (previous.workingOn !== msg["workingOn"] || previous.workingOnUpdatedAt === undefined)
   ) {
     return Date.now();
   }
@@ -74,7 +74,7 @@ function upgradeCandidatePid(msg: UnknownRecord): number {
     throw new Error("Invalid upgrade candidate PID");
   }
   const candidate = candidatePaths(PID_PATH, pid);
-  if (msg.socketPath !== candidate.socketPath || msg.pidTempPath !== candidate.pidTempPath) {
+  if (msg["socketPath"] !== candidate.socketPath || msg["pidTempPath"] !== candidate.pidTempPath) {
     throw new Error("Invalid upgrade candidate paths");
   }
   return pid;
@@ -285,7 +285,7 @@ class IntercomBroker {
 
   private prepareUpgrade(socket: net.Socket, msg: UnknownRecord): void {
     const build = parseBrokerBuild(msg);
-    if (this.control || !build || !shouldUpgrade(this.build, build, msg.upgrade === true)) {
+    if (this.control || !build || !shouldUpgrade(this.build, build, msg["upgrade"] === true)) {
       socket.end();
       return;
     }
@@ -343,20 +343,20 @@ class IntercomBroker {
     if (this.stopping) {
       return;
     }
-    if (!isRecord(msg) || typeof msg.type !== "string") {
+    if (!isRecord(msg) || typeof msg["type"] !== "string") {
       throw new Error("Invalid client message");
     }
     if (currentId === null) {
       this.beforeRegistration(socket, msg, setId);
       return;
     }
-    if (msg.type === "register") {
+    if (msg["type"] === "register") {
       throw new Error("Received duplicate register message");
     }
-    if (msg.type !== "presence") {
+    if (msg["type"] !== "presence") {
       this.touchActivity(currentId, false);
     }
-    switch (msg.type) {
+    switch (msg["type"]) {
       case "unregister":
         this.removeSession(currentId, socket);
         setId(null);
@@ -389,7 +389,7 @@ class IntercomBroker {
         this.parking.handle(socket, currentId, msg);
         break;
       default:
-        throw new Error(`Unknown client message type: ${msg.type}`);
+        throw new Error(`Unknown client message type: ${msg["type"]}`);
     }
   }
 
@@ -398,15 +398,15 @@ class IntercomBroker {
     msg: UnknownRecord,
     setId: (id: string) => void,
   ): void {
-    if (msg.type === "prepare_upgrade") {
+    if (msg["type"] === "prepare_upgrade") {
       this.prepareUpgrade(socket, msg);
       return;
     }
     if (this.control?.socket === socket) {
-      this.advanceUpgrade(this.control, msg.type);
+      this.advanceUpgrade(this.control, msg["type"]);
       return;
     }
-    if (msg.type === "broker_status") {
+    if (msg["type"] === "broker_status") {
       writeMessage(socket, {
         type: "broker_status",
         pid: process.pid,
@@ -416,12 +416,12 @@ class IntercomBroker {
       socket.end();
       return;
     }
-    if (msg.type === "publish-leads") {
+    if (msg["type"] === "publish-leads") {
       this.deviceLeads.receive(socket, msg);
       return;
     }
-    if (msg.type !== "register") {
-      throw new Error(`Received ${String(msg.type)} before register`);
+    if (msg["type"] !== "register") {
+      throw new Error(`Received ${String(msg["type"])} before register`);
     }
     this.register(socket, msg, setId);
   }
@@ -449,7 +449,7 @@ class IntercomBroker {
   private register(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
     this.flushExpiredOrphans();
     const registered = registeredSessionInfo(msg);
-    const { id, resumed } = this.parking.claim(msg.requestedId, registered);
+    const { id, resumed } = this.parking.claim(msg["requestedId"], registered);
     const info: SessionInfo = { ...registered, id };
     assertMainParent(info, this.sessions);
     assertSessionInfoFitsFrame(info);
@@ -458,9 +458,9 @@ class IntercomBroker {
       socket,
       info,
       lead: resumed?.lead ? updateProjectLead(this.sessions, resumed, info, {}) : undefined,
-      lastMessages: msg.lastMessages === true,
+      lastMessages: msg["lastMessages"] === true,
       ...this.parking.features(msg),
-      receiptReads: msg.receiptReads === 1,
+      receiptReads: msg["receiptReads"] === 1,
     });
     setId(id);
     socket.setTimeout(0);
@@ -476,10 +476,10 @@ class IntercomBroker {
       brokerRoot: this.build.root,
       projectLeads: 1,
       lastMessages: true,
-      parking: msg.parking === true,
+      parking: msg["parking"] === true,
       ...this.parking.capabilities(msg),
       receiptReads: 1,
-      ...(msg.guardedDelivery === 1 ? { guardedDelivery: 1 } : {}),
+      ...(msg["guardedDelivery"] === 1 ? { guardedDelivery: 1 } : {}),
     });
     this.parking.registered(id, resumed);
     if (resumed?.lead) {
@@ -600,10 +600,10 @@ class IntercomBroker {
   }
 
   private list(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
-    if (typeof msg.requestId !== "string") {
+    if (typeof msg["requestId"] !== "string") {
       throw new Error("Invalid list message");
     }
-    const requestId = msg.requestId;
+    const requestId = msg["requestId"];
     try {
       this.flushExpiredOrphans();
       const session = this.sessions.get(currentId);
@@ -631,14 +631,14 @@ class IntercomBroker {
 
   private listFrames(session: ParkablePeer, msg: UnknownRecord, requestId: string) {
     if (
-      msg.siblings === true &&
-      msg.stream === true &&
+      msg["siblings"] === true &&
+      msg["stream"] === true &&
       session.info.parentSessionId !== undefined
     ) {
       const group = this.group(session.info);
       const revision = String(group.revision);
       const rows =
-        revision === msg.siblingRevision
+        revision === msg["siblingRevision"]
           ? []
           : [...group.members.values()]
               .filter((peer) => peer.info.parentSessionId === session.info.parentSessionId)
@@ -646,26 +646,29 @@ class IntercomBroker {
       return sessionListFrames(requestId, rows, true, revision);
     }
     const rows =
-      msg.projectLeads === true
+      msg["projectLeads"] === true
         ? projectLeads(
             this.sessions,
             session,
             this.deviceLeads,
             STREAM_SESSION_FRAME_OVERHEAD,
-            msg.publishTo,
+            msg["publishTo"],
           )
-        : this.listedRows(session, msg.resolveTarget);
-    return sessionListFrames(requestId, rows, msg.stream === true);
+        : this.listedRows(session, msg["resolveTarget"]);
+    return sessionListFrames(requestId, rows, msg["stream"] === true);
   }
 
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
     this.flushExpiredOrphans();
-    const message = normalizeMessage(msg.message);
+    const message = normalizeMessage(msg["message"]);
     const address = parseBrokerTarget(msg);
     if (!address || !message) {
       const frame = {
         type: "delivery_failed",
-        messageId: isRecord(msg.message) && safeLabel(msg.message.id) ? msg.message.id : "unknown",
+        messageId:
+          isRecord(msg["message"]) && safeLabel(msg["message"]["id"])
+            ? msg["message"]["id"]
+            : "unknown",
         reason: "Invalid message format",
       };
       const serialized = serializeFrame(frame);
@@ -764,9 +767,9 @@ class IntercomBroker {
     }
     const updatedAt = resolvedWorkingOnUpdatedAt(msg, session.info);
     if (updatedAt === null) {
-      delete update.workingOnUpdatedAt;
+      delete update["workingOnUpdatedAt"];
     } else if (updatedAt !== undefined) {
-      update.workingOnUpdatedAt = updatedAt;
+      update["workingOnUpdatedAt"] = updatedAt;
     }
     const nextInfo = normalizeSessionInfo(update);
     if (!nextInfo) {

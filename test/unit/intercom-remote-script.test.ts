@@ -52,9 +52,9 @@ nodeTest("local TLS validation failures are known-config errors", async (t) => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const missing = await run(["list"], cleanEnv());
   assert.equal(missing.code, 1);
-  const missingError = record(json(missing.stderr).error);
-  assert.equal(missingError.code, "local_error");
-  assert.equal(missingError.deliveryUnknown, false);
+  const missingError = record(json(missing.stderr)["error"]);
+  assert.equal(missingError["code"], "local_error");
+  assert.equal(missingError["deliveryUnknown"], false);
   assert.equal(Object.hasOwn(missingError, "delivery"), false);
 
   const files: Record<string, string> = {};
@@ -65,14 +65,14 @@ nodeTest("local TLS validation failures are known-config errors", async (t) => {
   }
   const malformed = await run(["send", "--to", "peer", "--message", "hello"], {
     ...cleanEnv(),
-    INTERCOM_BRIDGE_CA: files.CA,
-    INTERCOM_BRIDGE_CERT: files.CERT,
-    INTERCOM_BRIDGE_KEY: files.KEY,
+    INTERCOM_BRIDGE_CA: files["CA"],
+    INTERCOM_BRIDGE_CERT: files["CERT"],
+    INTERCOM_BRIDGE_KEY: files["KEY"],
   });
   assert.equal(malformed.code, 1);
-  const malformedError = record(json(malformed.stderr).error);
-  assert.equal(malformedError.code, "local_error");
-  assert.equal(malformedError.deliveryUnknown, false);
+  const malformedError = record(json(malformed.stderr)["error"]);
+  assert.equal(malformedError["code"], "local_error");
+  assert.equal(malformedError["deliveryUnknown"], false);
   assert.equal(Object.hasOwn(malformedError, "delivery"), false);
 });
 
@@ -96,7 +96,7 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
   );
   const config = record(json(readFileSync(join(keys, "config.json"), "utf8")));
   const server = createServer(
-    { cert: readFileSync(text(config.cert)), key: readFileSync(text(config.key)) },
+    { cert: readFileSync(text(config["cert"])), key: readFileSync(text(config["key"])) },
     (_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end("not json");
@@ -115,18 +115,18 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
   const env = {
     ...cleanEnv(),
     INTERCOM_BRIDGE_URL: `https://127.0.0.1:${address.port}`,
-    INTERCOM_BRIDGE_CA: text(config.ca),
-    INTERCOM_BRIDGE_CERT: text(config.cert),
-    INTERCOM_BRIDGE_KEY: text(config.key),
+    INTERCOM_BRIDGE_CA: text(config["ca"]),
+    INTERCOM_BRIDGE_CERT: text(config["cert"]),
+    INTERCOM_BRIDGE_KEY: text(config["key"]),
   };
   for (const field of ["CERT", "KEY"]) {
     const corrupt = join(root, `corrupt-${field.toLowerCase()}.pem`);
     writeFileSync(corrupt, "not valid pem", { mode: 0o600 });
     const result = await run(["list"], { ...env, [`INTERCOM_BRIDGE_${field}`]: corrupt });
     assert.equal(result.code, 1);
-    const error = record(json(result.stderr).error);
-    assert.equal(error.code, "local_error");
-    assert.equal(error.deliveryUnknown, false);
+    const error = record(json(result.stderr)["error"]);
+    assert.equal(error["code"], "local_error");
+    assert.equal(error["deliveryUnknown"], false);
     assert.equal(Object.hasOwn(error, "delivery"), false);
   }
   const unrelatedCa = join(root, "unrelated-ca.pem");
@@ -148,20 +148,20 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
   const bundleCa = join(root, "bundle-ca.pem");
   writeFileSync(
     bundleCa,
-    `${readFileSync(unrelatedCa, "utf8")}${readFileSync(text(config.ca), "utf8")}`,
+    `${readFileSync(unrelatedCa, "utf8")}${readFileSync(text(config["ca"]), "utf8")}`,
     { mode: 0o600 },
   );
   const bundled = await run(["list"], { ...env, INTERCOM_BRIDGE_CA: bundleCa });
   assert.equal(bundled.code, 1);
-  const bundleError = record(json(bundled.stderr).error);
-  assert.equal(bundleError.code, "transport_error");
-  assert.equal(bundleError.message, "Bridge returned invalid JSON.");
+  const bundleError = record(json(bundled.stderr)["error"]);
+  assert.equal(bundleError["code"], "transport_error");
+  assert.equal(bundleError["message"], "Bridge returned invalid JSON.");
 
   const listed = await run(["list"], env);
   assert.equal(listed.code, 1);
-  const listError = record(json(listed.stderr).error);
-  assert.equal(listError.code, "transport_error");
-  assert.equal(listError.deliveryUnknown, false);
+  const listError = record(json(listed.stderr)["error"]);
+  assert.equal(listError["code"], "transport_error");
+  assert.equal(listError["deliveryUnknown"], false);
   assert.equal(Object.hasOwn(listError, "delivery"), false);
 
   for (const args of [
@@ -170,9 +170,9 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
   ]) {
     const result = await run(args, env);
     assert.equal(result.code, 1);
-    const error = record(json(result.stderr).error);
-    assert.equal(error.code, "transport_error");
-    assert.equal(error.deliveryUnknown, true);
-    assert.equal(error.delivery, "unknown; do not blindly retry mutations");
+    const error = record(json(result.stderr)["error"]);
+    assert.equal(error["code"], "transport_error");
+    assert.equal(error["deliveryUnknown"], true);
+    assert.equal(error["delivery"], "unknown; do not blindly retry mutations");
   }
 });

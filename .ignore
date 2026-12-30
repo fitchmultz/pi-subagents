@@ -1,0 +1,6 @@
+.pi/
+.DS_Store
+dist/
+dist.staging*/
+node_modules/
+.npm-cache/

@@ -50,10 +50,10 @@ class Main {
     this.ready = this.reply("ready");
     this.child.on("message", (message: unknown) => {
       assertRecord(message);
-      if (message.record !== undefined) {
-        assertRecord(message.record);
-        if (typeof message.record.pid === "number") {
-          this.actors.add(message.record.pid);
+      if (message["record"] !== undefined) {
+        assertRecord(message["record"]);
+        if (typeof message["record"]["pid"] === "number") {
+          this.actors.add(message["record"]["pid"]);
         }
       }
     });
@@ -73,7 +73,7 @@ class Main {
     return new Promise((resolve, reject) => {
       const receive = (message: unknown) => {
         assertRecord(message);
-        if (action === "ready" ? message.ready === true : message.action === action) {
+        if (action === "ready" ? message["ready"] === true : message["action"] === action) {
           cleanup();
           resolve(message);
         }
@@ -114,7 +114,7 @@ class Main {
 }
 
 async function setup(t: TestContext) {
-  const suiteHome = process.env.PI_SUBAGENTS_TEST_SUITE_HOME;
+  const suiteHome = process.env["PI_SUBAGENTS_TEST_SUITE_HOME"];
   const fallbackBase =
     process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
   const candidate =
@@ -188,23 +188,23 @@ nodeTest("simultaneous main attachment cannot both publish after reading no owne
   );
   const first = a.request("attach");
   const paused = await inspector.pause();
-  assert.equal(records(paused.callFrames)[0]?.functionName, "publishAttachment");
+  assert.equal(records(paused["callFrames"])[0]?.["functionName"], "publishAttachment");
   assert.equal(fs.existsSync(path.join(base, "attachment.json")), false);
   const contender = await b.request("attach");
   assert.equal(
-    contender.ok,
+    contender["ok"],
     false,
     "native lock excludes publication while the first main is paused",
   );
-  assert.match(text(contender.error), /Agent ownership is changing/);
+  assert.match(text(contender["error"]), /Agent ownership is changing/);
   await inspector.resume(breakpoint);
-  assert.equal((await first).ok, true);
+  assert.equal((await first)["ok"], true);
   const late = await b.request("attach");
-  assert.equal(late.ok, false);
-  assert.match(text(late.error), /Another live main is attached/);
+  assert.equal(late["ok"], false);
+  assert.match(text(late["error"]), /Another live main is attached/);
   const saved: unknown = JSON.parse(fs.readFileSync(path.join(base, "attachment.json"), "utf8"));
   assertRecord(saved);
-  assert.equal(saved.pid, a.child.pid);
+  assert.equal(saved["pid"], a.child.pid);
 });
 
 nodeTest(
@@ -218,15 +218,15 @@ nodeTest(
     );
     const first = a.request("ensure");
     const paused = await inspector.pause();
-    assert.equal(records(paused.callFrames)[0]?.functionName, "removeObservedLock");
+    assert.equal(records(paused["callFrames"])[0]?.["functionName"], "removeObservedLock");
     const old = fs.readFileSync(path.join(directory, "actor.lock/process.json"), "utf8");
     const contender = await b.request("ensure");
     assert.equal(
-      contender.ok,
+      contender["ok"],
       false,
       "a matched inode is not permission to race another reclaimer",
     );
-    assert.match(text(contender.error), /Agent ownership is changing/);
+    assert.match(text(contender["error"]), /Agent ownership is changing/);
     assert.equal(fs.readFileSync(path.join(directory, "actor.lock/process.json"), "utf8"), old);
     const publication = await inspector.before(
       path.join(repo, "src/agent/actor-spawn.ts"),
@@ -234,35 +234,35 @@ nodeTest(
     );
     await inspector.resume(breakpoint);
     const publishing = await inspector.pause();
-    const frame = records(publishing.callFrames)[0];
-    assert.equal(frame?.functionName, "publishActorProcess");
+    const frame = records(publishing["callFrames"])[0];
+    assert.equal(frame?.["functionName"], "publishActorProcess");
     const evaluated = await inspector.call("Debugger.evaluateOnCallFrame", {
-      callFrameId: frame.callFrameId,
+      callFrameId: frame["callFrameId"],
       expression: "pid",
       returnByValue: true,
     });
-    assertRecord(evaluated.result);
-    const nativePid = evaluated.result.value;
+    assertRecord(evaluated["result"]);
+    const nativePid = evaluated["result"]["value"];
     assert.ok(typeof nativePid === "number" && alive(nativePid));
     a.actors.add(nativePid);
     assert.equal(
-      (await b.request("ensure")).ok,
+      (await b.request("ensure"))["ok"],
       false,
       "ownership remains exclusive after native spawn and before PID publication",
     );
     await inspector.resume(publication);
     const result = await first;
-    assert.equal(result.ok, true);
-    assertRecord(result.record);
-    assert.equal(result.record.pid, nativePid);
-    assert.ok(typeof result.record.pid === "number" && alive(result.record.pid));
+    assert.equal(result["ok"], true);
+    assertRecord(result["record"]);
+    assert.equal(result["record"]["pid"], nativePid);
+    assert.ok(typeof result["record"]["pid"] === "number" && alive(result["record"]["pid"]));
     const observed = await b.request("ensure");
     assert.equal(
-      observed.ok,
+      observed["ok"],
       true,
       "released ownership permits reinspection of the published actor",
     );
-    assert.deepEqual(observed.record, result.record);
+    assert.deepEqual(observed["record"], result["record"]);
     assert.equal(new Set([...a.actors, ...b.actors]).size, 1, "one real runner process, not two");
   },
 );
@@ -270,35 +270,39 @@ nodeTest(
 nodeTest("native spawn failure releases both the launch claim and ownership lock", async (t) => {
   const { a, b, directory } = await setup(t);
   const failed = await a.request("spawn-failure");
-  assert.equal(failed.ok, false);
-  assert.match(text(failed.error), /working directory does not exist:.*missing/i);
+  assert.equal(failed["ok"], false);
+  assert.match(text(failed["error"]), /working directory does not exist:.*missing/i);
   assert.equal(fs.existsSync(path.join(directory, "actor.lock")), false);
   const result = await b.request("ensure");
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assertRecord(result.record);
-  assert.ok(typeof result.record.pid === "number" && alive(result.record.pid));
+  assert.equal(result["ok"], true, JSON.stringify(result));
+  assertRecord(result["record"]);
+  assert.ok(typeof result["record"]["pid"] === "number" && alive(result["record"]["pid"]));
 });
 
 nodeTest(
   "ownership close and process exit release OS locks without replacing the private inode",
   async (t) => {
     const { a, b, base } = await setup(t);
-    assert.equal((await a.request("hold")).ok, true);
+    assert.equal((await a.request("hold"))["ok"], true);
     const file = path.join(base, "ownership.lock");
     const initial = fs.lstatSync(file);
     assert.equal(initial.mode & 0o777, 0o600);
     assert.equal(
-      (await a.request("attach")).ok,
+      (await a.request("attach"))["ok"],
       false,
       "same-process contention closes only its own connection",
     );
-    assert.equal((await b.request("attach")).ok, false, "the original native lock is still held");
-    assert.equal((await a.request("release")).ok, true);
-    assert.equal((await a.request("hold")).ok, true, "close releases the prior transaction");
-    assert.equal((await b.request("attach")).ok, false);
+    assert.equal(
+      (await b.request("attach"))["ok"],
+      false,
+      "the original native lock is still held",
+    );
+    assert.equal((await a.request("release"))["ok"], true);
+    assert.equal((await a.request("hold"))["ok"], true, "close releases the prior transaction");
+    assert.equal((await b.request("attach"))["ok"], false);
     await a.stop();
     assert.equal(
-      (await b.request("attach")).ok,
+      (await b.request("attach"))["ok"],
       true,
       "process exit releases the held transaction",
     );
@@ -311,9 +315,9 @@ nodeTest(
 nodeTest("held runners follow fixture owner disconnect and exit", async (t) => {
   const { a, b } = await setup(t);
   const ensured = await a.request("ensure");
-  assert.equal(ensured.ok, true, JSON.stringify(ensured));
-  assertRecord(ensured.record);
-  const actor = ensured.record.pid;
+  assert.equal(ensured["ok"], true, JSON.stringify(ensured));
+  assertRecord(ensured["record"]);
+  const actor = ensured["record"]["pid"];
   assert.ok(typeof actor === "number" && alive(actor));
   a.child.disconnect();
   const [code, signal] = await a.exited;
@@ -321,9 +325,9 @@ nodeTest("held runners follow fixture owner disconnect and exit", async (t) => {
   assert.equal(signal, null);
   await waitFor(() => !alive(actor), "held runner exits when its fixture owner disconnects");
   const reclaimed = await b.request("ensure");
-  assert.equal(reclaimed.ok, true, JSON.stringify(reclaimed));
-  assertRecord(reclaimed.record);
-  const nextActor = reclaimed.record.pid;
+  assert.equal(reclaimed["ok"], true, JSON.stringify(reclaimed));
+  assertRecord(reclaimed["record"]);
+  const nextActor = reclaimed["record"]["pid"];
   assert.ok(typeof nextActor === "number" && alive(nextActor));
   await b.stop();
   await waitFor(() => !alive(nextActor), "held runner exits when its fixture owner is killed");

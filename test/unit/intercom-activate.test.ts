@@ -35,7 +35,7 @@ function readPlist(path: string) {
 }
 
 function programArguments(path: string): readonly unknown[] {
-  const args = readPlist(path).ProgramArguments;
+  const args = readPlist(path)["ProgramArguments"];
   assert.ok(Array.isArray(args));
   return args;
 }
@@ -158,8 +158,8 @@ function fixture(t: TestContext) {
     await once(child, "close");
     assert.equal(child.exitCode, status, out + err);
     const result: unknown = JSON.parse(out);
-    assert.ok(isRecord(result) && isRecord(result.bridge) && isRecord(result.broker));
-    return { bridge: result.bridge, broker: result.broker };
+    assert.ok(isRecord(result) && isRecord(result["bridge"]) && isRecord(result["broker"]));
+    return { bridge: result["bridge"], broker: result["broker"] };
   }
   return {
     home,
@@ -183,8 +183,8 @@ nodeTest(
   async (t) => {
     const f = fixture(t);
     const idle = await f.run(0, "--json", "--commit", commit);
-    assert.equal(idle.broker.status, "skipped");
-    assert.equal(idle.bridge.status, "skipped");
+    assert.equal(idle.broker["status"], "skipped");
+    assert.equal(idle.bridge["status"], "skipped");
     assert.equal(fs.existsSync(join(f.runtime, "broker.sock")), false);
     const live = { version, commit, previousVersion: "0.1.1", pid: 512 };
     f.stubBroker(JSON.stringify({ ...live, status: "upgraded" }));
@@ -198,7 +198,7 @@ nodeTest(
       pid: 512,
     });
     f.stubBroker(JSON.stringify({ ...live, status: "up-to-date", previousVersion: version }));
-    assert.equal((await f.run(0, "--json", "--strict")).broker.status, "unchanged");
+    assert.equal((await f.run(0, "--json", "--strict")).broker["status"], "unchanged");
     assert.equal(f.calls(), "broker --upgrade\nbroker --upgrade\n");
   },
 );
@@ -215,10 +215,10 @@ nodeTest("a mismatched live broker or invalid upgrade response fails with JSON",
     }),
   );
   const { broker } = await f.run(1, "--json");
-  assert.equal(broker.status, "failed");
-  assert.equal(broker.commit, previous);
+  assert.equal(broker["status"], "failed");
+  assert.equal(broker["commit"], previous);
   f.stubBroker(`upgraded (${version} @ ${commit})`);
-  assert.equal((await f.run(1, "--json")).broker.status, "failed");
+  assert.equal((await f.run(1, "--json")).broker["status"], "failed");
   f.reset();
   await f.run(1, "--json", "--commit", previous);
   await f.run(1, "--json", "--commit", "../../invalid");
@@ -230,7 +230,7 @@ nodeTest(
   async (t) => {
     const f = fixture(t);
     f.stubBroker("unexpected upgrade");
-    assert.equal((await f.run(0, "--check", "--json")).broker.status, "skipped");
+    assert.equal((await f.run(0, "--check", "--json")).broker["status"], "skipped");
     assert.equal(fs.existsSync(f.runtime), false);
     fs.mkdirSync(f.runtime);
     const socket = join(f.runtime, "broker.sock");
@@ -251,11 +251,11 @@ nodeTest(
     await once(server, "listening");
     t.after(() => server.close());
     const ok = await f.run(0, "--check", "--json", "--strict");
-    assert.equal(ok.broker.status, "ok");
-    assert.equal(ok.broker.pid, process.pid);
+    assert.equal(ok.broker["status"], "ok");
+    assert.equal(ok.broker["pid"], process.pid);
     const drift = await f.run(1, "--check", "--json", "--commit", previous, "--strict");
-    assert.equal(drift.broker.status, "failed");
-    assert.equal(drift.broker.commit, commit);
+    assert.equal(drift.broker["status"], "failed");
+    assert.equal(drift.broker["commit"], commit);
     assert.deepEqual(requests, [{ type: "broker_status" }, { type: "broker_status" }]);
     assert.equal(f.calls(), "");
     assert.deepEqual(fs.readdirSync(f.runtime), ["broker.sock"]);
@@ -267,11 +267,11 @@ nodeTest("check rejects an invalid broker socket and a live PID without a socket
   fs.mkdirSync(f.runtime);
   const sock = join(f.runtime, "broker.sock");
   fs.writeFileSync(sock, "unexpected");
-  assert.equal((await f.run(1, "--check", "--json")).broker.status, "failed");
+  assert.equal((await f.run(1, "--check", "--json")).broker["status"], "failed");
   assert.equal(fs.readFileSync(sock, "utf8"), "unexpected");
   fs.unlinkSync(sock);
   fs.writeFileSync(join(f.runtime, "broker.pid"), `${process.pid}\nversion ${version}\n`);
-  assert.equal((await f.run(1, "--check", "--json")).broker.pid, process.pid);
+  assert.equal((await f.run(1, "--check", "--json")).broker["pid"], process.pid);
 });
 
 nodeTest(
@@ -281,22 +281,22 @@ nodeTest(
     const f = fixture(t);
     const { args } = f.agent();
     const { bridge: pin } = await f.run(0, "--json", "--strict");
-    assert.equal(pin.status, "updated");
-    assert.equal(pin.previous_commit, previous);
-    assert.equal(pin.loaded_commit, commit);
-    assert.equal(pin.loaded_version, version);
-    assert.ok(typeof pin.release_dir === "string");
-    assert.match(pin.release_dir, new RegExp(`/git-0\\.1\\.2-${commit}-\\d{8}$`));
-    const pkg = join(pin.release_dir, packagePath);
+    assert.equal(pin["status"], "updated");
+    assert.equal(pin["previous_commit"], previous);
+    assert.equal(pin["loaded_commit"], commit);
+    assert.equal(pin["loaded_version"], version);
+    assert.ok(typeof pin["release_dir"] === "string");
+    assert.match(pin["release_dir"], new RegExp(`/git-0\\.1\\.2-${commit}-\\d{8}$`));
+    const pkg = join(pin["release_dir"], packagePath);
     const script = join(pkg, bridge);
-    assert.equal(fs.statSync(pin.release_dir).mode & 0o777, 0o500);
+    assert.equal(fs.statSync(pin["release_dir"]).mode & 0o777, 0o500);
     assert.equal(fs.statSync(script).mode & 0o777, 0o400);
-    assert.equal(fs.readFileSync(join(pin.release_dir, ".git-commit"), "utf8"), `${commit}\n`);
+    assert.equal(fs.readFileSync(join(pin["release_dir"], ".git-commit"), "utf8"), `${commit}\n`);
     assert.equal(fs.statSync(f.plist).mode & 0o777, 0o640);
     const updated = readPlist(f.plist);
-    assert.deepEqual(updated.ProgramArguments, [args[0], script, ...args.slice(2)]);
-    assert.equal(updated.WorkingDirectory, pkg);
-    assert.equal(updated.KeepAlive, true);
+    assert.deepEqual(updated["ProgramArguments"], [args[0], script, ...args.slice(2)]);
+    assert.equal(updated["WorkingDirectory"], pkg);
+    assert.equal(updated["KeepAlive"], true);
     assert.match(
       f.calls(),
       /launchctl bootout --wait .*\nlaunchctl bootstrap .*\nlaunchctl print /,
@@ -304,12 +304,12 @@ nodeTest(
     f.reset();
     const stamp = fs.statSync(f.plist).mtimeMs;
     const check = await f.run(0, "--check", "--json", "--commit", commit);
-    assert.equal(check.bridge.status, "ok");
-    assert.equal(check.bridge.loaded_commit, commit);
-    assert.equal(check.bridge.loaded_version, version);
+    assert.equal(check.bridge["status"], "ok");
+    assert.equal(check.bridge["loaded_commit"], commit);
+    assert.equal(check.bridge["loaded_version"], version);
     const same = await f.run(0, "--json");
-    assert.equal(same.bridge.status, "unchanged");
-    assert.equal(same.bridge.loaded_commit, commit);
+    assert.equal(same.bridge["status"], "unchanged");
+    assert.equal(same.bridge["loaded_commit"], commit);
     assert.equal(fs.statSync(f.plist).mtimeMs, stamp);
     assert.doesNotMatch(f.calls(), /bootout|bootstrap/);
   },
@@ -336,13 +336,13 @@ nodeTest(
     fs.cpSync(join(repo, "node_modules/ws"), join(linked, "ws"), { recursive: true });
     fs.mkdirSync(join(modules, "unrelated"));
     const { bridge: pin } = await f.run(0, "--json");
-    assert.ok(typeof pin.release_dir === "string");
-    const staged = join(pin.release_dir, "node_modules");
+    assert.ok(typeof pin["release_dir"] === "string");
+    const staged = join(pin["release_dir"], "node_modules");
     assert.ok(fs.lstatSync(join(staged, "semver")).isDirectory());
     assert.ok(fs.statSync(join(staged, "semver/functions/compare.js")).isFile());
     assert.ok(fs.statSync(join(staged, "ws/package.json")).isFile());
     assert.equal(fs.existsSync(join(staged, "unrelated")), false);
-    assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
+    assert.equal((await f.run(0, "--check", "--json")).bridge["status"], "ok");
   },
 );
 
@@ -360,18 +360,18 @@ nodeTest(
           : ["--config", config, `--audit=${audit}`],
       );
       const { bridge: pin } = await f.run(0, "--json");
-      assert.ok(typeof pin.release_dir === "string");
+      assert.ok(typeof pin["release_dir"] === "string");
       const updated = readPlist(f.plist);
-      const args = [process.execPath, join(pin.release_dir, packagePath, bridge)];
+      const args = [process.execPath, join(pin["release_dir"], packagePath, bridge)];
       const configPath = join(f.oldPackage, config);
       const auditPath = join(f.oldPackage, audit);
       assert.deepEqual(
-        updated.ProgramArguments,
+        updated["ProgramArguments"],
         inlineConfig
           ? [...args, `--config=${configPath}`, "--audit", auditPath]
           : [...args, "--config", configPath, `--audit=${auditPath}`],
       );
-      assert.equal(updated.WorkingDirectory, join(pin.release_dir, packagePath));
+      assert.equal(updated["WorkingDirectory"], join(pin["release_dir"], packagePath));
     }
   },
 );
@@ -382,7 +382,7 @@ nodeTest(
   async (t) => {
     const f = fixture(t);
     f.agent();
-    const first = (await f.run(0, "--json")).bridge.release_dir;
+    const first = (await f.run(0, "--json")).bridge["release_dir"];
     assert.ok(typeof first === "string");
     const imported = join(first, packagePath, "dist/pi-intercom/bridge-admission.js");
     fs.chmodSync(dirname(imported), 0o700);
@@ -390,17 +390,17 @@ nodeTest(
     fs.chmodSync(dirname(imported), 0o500);
     f.reset();
     const drift = await f.run(1, "--check", "--json", "--strict");
-    assert.equal(drift.bridge.status, "failed");
-    assert.equal(drift.bridge.commit, commit);
-    assert.equal(drift.bridge.loaded_commit, commit);
-    assert.match(String(drift.bridge.detail), /bridge-admission\.js/);
+    assert.equal(drift.bridge["status"], "failed");
+    assert.equal(drift.bridge["commit"], commit);
+    assert.equal(drift.bridge["loaded_commit"], commit);
+    assert.match(String(drift.bridge["detail"]), /bridge-admission\.js/);
     assert.equal(fs.existsSync(imported), false);
     assert.match(f.calls(), /^launchctl print [^\n]+\n$/);
     const repaired = await f.run(0, "--json");
-    assert.equal(repaired.bridge.status, "updated");
-    assert.equal(repaired.bridge.release_dir, first);
+    assert.equal(repaired.bridge["status"], "updated");
+    assert.equal(repaired.bridge["release_dir"], first);
     assert.equal(fs.statSync(imported).mode & 0o777, 0o400);
-    assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
+    assert.equal((await f.run(0, "--check", "--json")).bridge["status"], "ok");
   },
 );
 
@@ -415,19 +415,19 @@ nodeTest(
     fs.mkdirSync(join(loaded, packagePath), { recursive: true });
     fs.writeFileSync(join(loaded, ".git-commit"), commit);
     fs.copyFileSync(join(f.root, "package.json"), join(loaded, packagePath, "package.json"));
-    f.env.LOADED = join(loaded, packagePath, bridge);
+    f.env["LOADED"] = join(loaded, packagePath, bridge);
     const { bridge: drift } = await f.run(1, "--check", "--json", "--strict");
-    assert.equal(drift.status, "failed");
-    assert.equal(drift.commit, previous);
-    assert.equal(drift.loaded_commit, commit);
-    assert.equal(drift.loaded_version, version);
-    assert.equal(drift.pid, process.pid);
+    assert.equal(drift["status"], "failed");
+    assert.equal(drift["commit"], previous);
+    assert.equal(drift["loaded_commit"], commit);
+    assert.equal(drift["loaded_version"], version);
+    assert.equal(drift["pid"], process.pid);
     assert.deepEqual(fs.readFileSync(f.plist), bytes);
     assert.deepEqual(fs.readdirSync(f.releases), ["git-old"]);
     assert.match(f.calls(), /^launchctl print [^\n]+\n$/);
     f.reset();
-    assert.equal((await f.run(0, "--check", "--json", "--no-bridge")).bridge.status, "skipped");
-    assert.equal((await f.run(0, "--json", "--no-bridge")).bridge.status, "skipped");
+    assert.equal((await f.run(0, "--check", "--json", "--no-bridge")).bridge["status"], "skipped");
+    assert.equal((await f.run(0, "--json", "--no-bridge")).bridge["status"], "skipped");
     assert.equal(f.calls(), "broker --upgrade\n");
   },
 );
@@ -439,18 +439,18 @@ nodeTest(
     const f = fixture(t);
     const { bytes } = f.agent();
     fs.writeFileSync(join(f.old, ".git-commit"), commit);
-    f.env.PRINT_ERROR = "5";
+    f.env["PRINT_ERROR"] = "5";
     const error = await f.run(1, "--check", "--strict", "--json");
-    assert.match(String(error.bridge.detail), /Cannot inspect/);
-    f.env.PRINT_ERROR = "113";
+    assert.match(String(error.bridge["detail"]), /Cannot inspect/);
+    f.env["PRINT_ERROR"] = "113";
     const missing = await f.run(1, "--check", "--strict", "--json");
-    assert.equal(missing.bridge.commit, commit);
-    assert.equal(missing.bridge.pid, null);
+    assert.equal(missing.bridge["commit"], commit);
+    assert.equal(missing.bridge["pid"], null);
     assert.doesNotMatch(f.calls(), /bootout|bootstrap/);
     const repaired = await f.run(0, "--strict", "--json");
-    assert.equal(repaired.bridge.status, "updated");
-    assert.equal(repaired.bridge.loaded_commit, commit);
-    assert.equal(repaired.bridge.release_dir, f.old);
+    assert.equal(repaired.bridge["status"], "updated");
+    assert.equal(repaired.bridge["loaded_commit"], commit);
+    assert.equal(repaired.bridge["release_dir"], f.old);
     assert.deepEqual(fs.readFileSync(f.plist), bytes);
     assert.match(
       f.calls(),
@@ -463,18 +463,18 @@ nodeTest("activation repairs a missing previous release or unreadable manifest",
   const f = fixture(t);
   const { bytes } = f.agent();
   fs.rmSync(f.old, { recursive: true });
-  assert.equal((await f.run(1, "--check", "--json")).bridge.status, "failed");
+  assert.equal((await f.run(1, "--check", "--json")).bridge["status"], "failed");
   assert.deepEqual(fs.readFileSync(f.plist), bytes);
   const repaired = await f.run(0, "--json");
-  assert.equal(repaired.bridge.status, "updated");
-  assert.equal(repaired.bridge.loaded_commit, commit);
-  assert.equal(repaired.bridge.previous_version, null);
+  assert.equal(repaired.bridge["status"], "updated");
+  assert.equal(repaired.bridge["loaded_commit"], commit);
+  assert.equal(repaired.bridge["previous_version"], null);
   fs.writeFileSync(f.plist, bytes);
   fs.mkdirSync(f.oldPackage, { recursive: true });
   fs.writeFileSync(join(f.oldPackage, "package.json"), "{");
   const broken = await f.run(0, "--json");
-  assert.equal(broken.bridge.status, "updated");
-  assert.equal(broken.bridge.release_dir, repaired.bridge.release_dir);
+  assert.equal(broken.bridge["status"], "updated");
+  assert.equal(broken.bridge["release_dir"], repaired.bridge["release_dir"]);
 });
 
 nodeTest(
@@ -483,7 +483,7 @@ nodeTest(
   async (t) => {
     const f = fixture(t);
     f.agent();
-    const first = (await f.run(0, "--json")).bridge.release_dir;
+    const first = (await f.run(0, "--json")).bridge["release_dir"];
     assert.ok(typeof first === "string");
     const manifest = join(first, packagePath, "package.json");
     fs.chmodSync(manifest, 0o600);
@@ -492,17 +492,17 @@ nodeTest(
     f.reset();
     const script = join(f.root, bridge);
     fs.renameSync(script, `${script}.missing`);
-    assert.equal((await f.run(1, "--json")).bridge.status, "failed");
+    assert.equal((await f.run(1, "--json")).bridge["status"], "failed");
     assert.equal(fs.statSync(first).ino, damaged);
     assert.equal(f.calls(), "");
     fs.renameSync(`${script}.missing`, script);
     const repaired = (await f.run(0, "--json")).bridge;
-    assert.equal(repaired.release_dir, first);
-    assert.equal(repaired.loaded_commit, commit);
-    assert.equal(repaired.loaded_version, version);
+    assert.equal(repaired["release_dir"], first);
+    assert.equal(repaired["loaded_commit"], commit);
+    assert.equal(repaired["loaded_version"], version);
     assert.notEqual(fs.statSync(first).ino, damaged);
     assert.equal(fs.statSync(manifest).mode & 0o777, 0o400);
-    assert.equal((await f.run(0, "--json", "--check")).bridge.status, "ok");
+    assert.equal((await f.run(0, "--json", "--check")).bridge["status"], "ok");
   },
 );
 
@@ -512,18 +512,18 @@ nodeTest(
   async (t) => {
     const f = fixture(t);
     const { bytes } = f.agent();
-    f.env.FAIL_NEW = "yes";
+    f.env["FAIL_NEW"] = "yes";
     const result = await f.run(1, "--json");
-    assert.equal(result.bridge.status, "failed");
-    assert.match(String(result.bridge.detail), /failed to load new job/);
-    assert.doesNotMatch(String(result.bridge.detail), /rollback failed/);
+    assert.equal(result.bridge["status"], "failed");
+    assert.match(String(result.bridge["detail"]), /failed to load new job/);
+    assert.doesNotMatch(String(result.bridge["detail"]), /rollback failed/);
     assert.deepEqual(fs.readFileSync(f.plist), bytes);
     assert.equal(fs.statSync(f.plist).mode & 0o777, 0o640);
     assert.match(
       f.calls(),
       /launchctl bootout --wait .*\nlaunchctl bootstrap .*\nlaunchctl print /,
     );
-    assert.equal(result.broker.status, "skipped");
+    assert.equal(result.broker["status"], "skipped");
   },
 );
 
@@ -534,7 +534,7 @@ nodeTest("staging rejects external symlinks before publication or chmod", mac, a
   fs.mkdirSync(outside, { mode: 0o750 });
   fs.symlinkSync(outside, join(f.root, "node_modules/external"));
   const result = await f.run(1, "--json");
-  assert.match(String(result.bridge.detail), /symlink points outside/);
+  assert.match(String(result.bridge["detail"]), /symlink points outside/);
   assert.deepEqual(fs.readFileSync(f.plist), bytes);
   assert.deepEqual(fs.readdirSync(f.releases), ["git-old"]);
   assert.equal(fs.statSync(outside).mode & 0o777, 0o750);
@@ -549,9 +549,9 @@ nodeTest(
     const f = fixture(t);
     f.agent([], stale);
     const { bridge: initial } = await f.run(0, "--json");
-    assert.equal(initial.status, "updated");
+    assert.equal(initial["status"], "updated");
     assert.equal(programArguments(f.plist)[0], process.execPath);
-    assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
+    assert.equal((await f.run(0, "--check", "--json")).bridge["status"], "ok");
 
     const updated = {
       ...readPlist(f.plist),
@@ -564,18 +564,18 @@ nodeTest(
       }),
     );
     const drift = await f.run(1, "--check", "--json");
-    assert.equal(drift.bridge.status, "failed");
-    assert.match(String(drift.bridge.detail), /Node executable/);
+    assert.equal(drift.bridge["status"], "failed");
+    assert.match(String(drift.bridge["detail"]), /Node executable/);
     const repaired = await f.run(0, "--json");
-    assert.equal(repaired.bridge.status, "updated");
+    assert.equal(repaired.bridge["status"], "updated");
     assert.equal(programArguments(f.plist)[0], process.execPath);
 
     const bare = fixture(t);
     bare.agent([], "node");
     const { bridge: barePin } = await bare.run(0, "--json");
-    assert.equal(barePin.status, "updated");
+    assert.equal(barePin["status"], "updated");
     assert.equal(programArguments(bare.plist)[0], "node");
-    assert.equal((await bare.run(0, "--check", "--json")).bridge.status, "ok");
+    assert.equal((await bare.run(0, "--check", "--json")).bridge["status"], "ok");
   },
 );
 
@@ -586,7 +586,7 @@ nodeTest(
     const f = fixture(t);
     f.agent(["--config", "etc/bridge.json", "--audit=var/log/bridge.log"], "./missing/node");
     const withoutCwd = { ...readPlist(f.plist) };
-    delete withoutCwd.WorkingDirectory;
+    delete withoutCwd["WorkingDirectory"];
     fs.writeFileSync(
       f.plist,
       execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
@@ -594,11 +594,11 @@ nodeTest(
       }),
     );
     const { bridge: pinned } = await f.run(0, "--json");
-    assert.equal(pinned.status, "updated");
-    assert.ok(typeof pinned.release_dir === "string");
+    assert.equal(pinned["status"], "updated");
+    assert.ok(typeof pinned["release_dir"] === "string");
     const args = programArguments(f.plist);
     assert.equal(args[0], process.execPath);
-    assert.equal(args[1], join(pinned.release_dir, packagePath, bridge));
+    assert.equal(args[1], join(pinned["release_dir"], packagePath, bridge));
     assert.deepEqual(args.slice(2), [
       "--config",
       "/etc/bridge.json",
@@ -608,7 +608,7 @@ nodeTest(
     const bare = fixture(t);
     bare.agent(["--config=etc/bridge.json", "--audit", "var/log/bridge.log"], "node");
     const bareWithoutCwd = { ...readPlist(bare.plist) };
-    delete bareWithoutCwd.WorkingDirectory;
+    delete bareWithoutCwd["WorkingDirectory"];
     fs.writeFileSync(
       bare.plist,
       execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
@@ -616,7 +616,7 @@ nodeTest(
       }),
     );
     const { bridge: barePinned } = await bare.run(0, "--json");
-    assert.equal(barePinned.status, "updated");
+    assert.equal(barePinned["status"], "updated");
     const bareArgs = programArguments(bare.plist);
     assert.equal(bareArgs[0], "node");
     assert.deepEqual(bareArgs.slice(2), [
@@ -636,7 +636,7 @@ nodeTest(
     const dottedConfig = `${join(sym.home, "sym-link")}/../config.json`;
     sym.agent(["--config", dottedConfig], dottedNode);
     const { bridge: symPinned } = await sym.run(0, "--json");
-    assert.equal(symPinned.status, "updated");
+    assert.equal(symPinned["status"], "updated");
     const symArgs = programArguments(sym.plist);
     assert.equal(symArgs[0], dottedNode);
     assert.deepEqual(symArgs.slice(2), ["--config", dottedConfig]);
@@ -650,7 +650,7 @@ nodeTest(
     relSym.agent([], "sym-link/../node-bin");
     fs.symlinkSync(relChild, join(relSym.oldPackage, "sym-link"));
     const { bridge: relPinned } = await relSym.run(0, "--json");
-    assert.equal(relPinned.status, "updated");
+    assert.equal(relPinned["status"], "updated");
     assert.equal(programArguments(relSym.plist)[0], `${relSym.oldPackage}/sym-link/../node-bin`);
 
     // Relative WorkingDirectory in plist is rooted against "/" without lexical collapse.
@@ -665,7 +665,7 @@ nodeTest(
       }),
     );
     const { bridge: relCwdPinned } = await relCwd.run(0, "--json");
-    assert.equal(relCwdPinned.status, "updated");
+    assert.equal(relCwdPinned["status"], "updated");
     const relCwdArgs = programArguments(relCwd.plist);
     assert.equal(relCwdArgs[0], `/${relWorkingDir}/sym-link/../node-bin`);
     assert.deepEqual(relCwdArgs.slice(2), ["--config", `/${relWorkingDir}/etc/bridge.json`]);
@@ -687,10 +687,10 @@ nodeTest("pruning removes abandoned stages without touching active publishers", 
       fs.utimesSync(stage, 1, 1);
     }
   }
-  f.env.ARGV_REF = "";
-  f.env.OPEN_REF = join(referenced, "package.json");
-  f.env.CONCURRENT_PRUNE = concurrent;
-  assert.equal((await f.run(0, "--json")).bridge.pruned, 2);
+  f.env["ARGV_REF"] = "";
+  f.env["OPEN_REF"] = join(referenced, "package.json");
+  f.env["CONCURRENT_PRUNE"] = concurrent;
+  assert.equal((await f.run(0, "--json")).bridge["pruned"], 2);
   assert.equal(fs.existsSync(orphan), false);
   assert.equal(fs.existsSync(crashed), false);
   assert.equal(fs.existsSync(concurrent), false);
@@ -716,13 +716,13 @@ nodeTest(
       fs.mkdirSync(dir, { mode: 0o500 });
       fs.utimesSync(dir, i + 1, i + 1);
     }
-    f.env.ARGV_REF = join(f.releases, "published-argv", "script.js");
+    f.env["ARGV_REF"] = join(f.releases, "published-argv", "script.js");
     // No open-file inventory: the fake lsof exits nonzero under set -u.
-    assert.equal((await f.run(0, "--json")).bridge.pruned, 0);
+    assert.equal((await f.run(0, "--json")).bridge["pruned"], 0);
     assert.equal(fs.existsSync(join(f.releases, "git-discard")), true);
-    f.env.OPEN_REF = join(f.releases, "npm-open", "resource");
+    f.env["OPEN_REF"] = join(f.releases, "npm-open", "resource");
     const { bridge: pin } = await f.run(0, "--json");
-    assert.equal(pin.pruned, 1);
+    assert.equal(pin["pruned"], 1);
     assert.deepEqual(
       fs
         .readdirSync(f.releases)
@@ -754,10 +754,10 @@ nodeTest(
       fs.utimesSync(dir, time, time);
     }
     fs.utimesSync(f.old, 40, 40);
-    f.env.ARGV_REF = "";
-    f.env.OPEN_REF = join(f.releases, damagedReferenced, "package.json");
+    f.env["ARGV_REF"] = "";
+    f.env["OPEN_REF"] = join(f.releases, damagedReferenced, "package.json");
     const { bridge: pin } = await f.run(0, "--json");
-    assert.equal(pin.pruned, 2);
+    assert.equal(pin["pruned"], 2);
     assert.equal(fs.existsSync(join(f.releases, "git-discard")), false);
     assert.equal(fs.existsSync(join(f.releases, damagedUnused)), false);
     for (const kept of ["git-old", "git-keep1", "git-keep2", damagedReferenced]) {

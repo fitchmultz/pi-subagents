@@ -117,7 +117,7 @@ function tryLstat(filePath: string): ReturnType<typeof lstatSync> | undefined {
   try {
     return lstatSync(filePath);
   } catch (error) {
-    if (isRecord(error) && error.code === "ENOENT") {
+    if (isRecord(error) && error["code"] === "ENOENT") {
       return undefined;
     }
     throw error;
@@ -188,7 +188,7 @@ function resolveWriteTarget(filePath: string): string {
   try {
     return realpathSync(filePath);
   } catch (error) {
-    if (!isRecord(error) || error.code !== "ENOENT") {
+    if (!isRecord(error) || error["code"] !== "ENOENT") {
       throw error;
     }
   }
@@ -216,7 +216,7 @@ function snapshot(filePath: string): {
       },
     };
   } catch (error) {
-    if (isRecord(error) && error.code === "ENOENT") {
+    if (isRecord(error) && error["code"] === "ENOENT") {
       return {
         original: undefined,
         mode: 0o600,
@@ -229,7 +229,7 @@ function snapshot(filePath: string): {
 }
 
 function isIntercom(hook: JsonObject, command?: string): boolean {
-  return hook.type === "command" && isPiIntercomCodexHookCommand(hook.command, command);
+  return hook["type"] === "command" && isPiIntercomCodexHookCommand(hook["command"], command);
 }
 
 function mergeEvent(groups: readonly JsonObject[], event: string, command: string): JsonObject[] {
@@ -241,7 +241,7 @@ function mergeEvent(groups: readonly JsonObject[], event: string, command: strin
   const merged: JsonObject[] = [];
   let replaced = false;
   for (const group of groups) {
-    const hooks = hookObjects(group.hooks);
+    const hooks = hookObjects(group["hooks"]);
     const keep = hooks.filter((entry) => !isIntercom(entry, command));
     if (keep.length === hooks.length) {
       merged.push(group);
@@ -261,10 +261,10 @@ function mergeEvent(groups: readonly JsonObject[], event: string, command: strin
 
 function mergedHooks(original: string | undefined, command: string): string {
   const document: unknown = JSON.parse(original ?? "{}");
-  if (!isRecord(document) || (document.hooks !== undefined && !isRecord(document.hooks))) {
+  if (!isRecord(document) || (document["hooks"] !== undefined && !isRecord(document["hooks"]))) {
     throw new Error("Invalid Codex hooks.json");
   }
-  const hooks = { ...document.hooks };
+  const hooks = { ...document["hooks"] };
   for (const event of EVENTS) {
     hooks[event] = mergeEvent(hookObjects(hooks[event] ?? []), event, command);
   }
@@ -274,20 +274,21 @@ function mergedHooks(original: string | undefined, command: string): string {
 function checkEvent(hooks: readonly JsonObject[], event: string, command?: string): void {
   const matches = hooks.filter(
     (hook) =>
-      typeof hook.eventName === "string" && hook.eventName.toLowerCase() === event.toLowerCase(),
+      typeof hook["eventName"] === "string" &&
+      hook["eventName"].toLowerCase() === event.toLowerCase(),
   );
   const hook = matches[0];
   if (matches.length !== 1 || !hook) {
     throw new Error(`Expected one pi-intercom Codex hook for ${event}, found ${matches.length}`);
   }
-  if (command !== undefined && hook.command !== command) {
+  if (command !== undefined && hook["command"] !== command) {
     throw new Error(`Unexpected pi-intercom command for ${event}`);
   }
-  if (hook.matcher !== undefined && hook.matcher !== null) {
+  if (hook["matcher"] !== undefined && hook["matcher"] !== null) {
     throw new Error(`The ${event} hook should run without a matcher`);
   }
   const limit = CONTEXT_EVENTS.has(event) ? 0 : null;
-  if ("additionalContextLimit" in hook && hook.additionalContextLimit !== limit) {
+  if ("additionalContextLimit" in hook && hook["additionalContextLimit"] !== limit) {
     throw new Error(`Unexpected additionalContextLimit for ${event}`);
   }
 }
@@ -301,10 +302,10 @@ async function listHooks(
 }
 
 function hookKey(hook: JsonObject): string {
-  if (typeof hook.key !== "string" || hook.key === "") {
+  if (typeof hook["key"] !== "string" || hook["key"] === "") {
     throw new Error("Codex did not report the hook key");
   }
-  return hook.key;
+  return hook["key"];
 }
 
 function hookHashes(hooks: readonly JsonObject[], command: string): Map<string, string> {
@@ -313,17 +314,17 @@ function hookHashes(hooks: readonly JsonObject[], command: string): Map<string, 
   }
   const hashes = new Map<string, string>();
   for (const hook of hooks) {
-    if (typeof hook.currentHash !== "string" || hook.currentHash === "") {
+    if (typeof hook["currentHash"] !== "string" || hook["currentHash"] === "") {
       throw new Error("Codex did not report the current hook hash");
     }
-    hashes.set(hookKey(hook), hook.currentHash);
+    hashes.set(hookKey(hook), hook["currentHash"]);
   }
   return hashes;
 }
 
 async function readConfig(request: CodexRequest, includeLayers: boolean): Promise<JsonObject> {
   const result = await request("config/read", { includeLayers });
-  if (!isRecord(result) || !isRecord(result.config)) {
+  if (!isRecord(result) || !isRecord(result["config"])) {
     throw new Error("Missing config/read response from Codex");
   }
   return result;
@@ -331,27 +332,27 @@ async function readConfig(request: CodexRequest, includeLayers: boolean): Promis
 
 function enabled(result: JsonObject): boolean {
   return (
-    isRecord(result.config) &&
-    isRecord(result.config.features) &&
-    result.config.features.hooks === true
+    isRecord(result["config"]) &&
+    isRecord(result["config"]["features"]) &&
+    result["config"]["features"]["hooks"] === true
   );
 }
 
 function hookState(config: unknown): JsonObject | undefined {
-  if (isRecord(config) && isRecord(config.hooks) && isRecord(config.hooks.state)) {
-    return config.hooks.state;
+  if (isRecord(config) && isRecord(config["hooks"]) && isRecord(config["hooks"]["state"])) {
+    return config["hooks"]["state"];
   }
   return undefined;
 }
 
 function userLayerConfig(result: JsonObject): unknown {
-  if (!isUnknownArray(result.layers)) {
-    return result.config;
+  if (!isUnknownArray(result["layers"])) {
+    return result["config"];
   }
-  const user = result.layers.find(
-    (layer) => isRecord(layer) && isRecord(layer.name) && layer.name.type === "user",
+  const user = result["layers"].find(
+    (layer) => isRecord(layer) && isRecord(layer["name"]) && layer["name"]["type"] === "user",
   );
-  return isRecord(user) ? user.config : undefined;
+  return isRecord(user) ? user["config"] : undefined;
 }
 
 function userHookState(result: JsonObject): JsonObject {
@@ -364,8 +365,12 @@ type PriorHooksFeature =
 
 function priorHooksFeature(result: JsonObject): PriorHooksFeature {
   const config = userLayerConfig(result);
-  if (isRecord(config) && isRecord(config.features) && Object.hasOwn(config.features, "hooks")) {
-    return { present: true, value: config.features.hooks };
+  if (
+    isRecord(config) &&
+    isRecord(config["features"]) &&
+    Object.hasOwn(config["features"], "hooks")
+  ) {
+    return { present: true, value: config["features"]["hooks"] };
   }
   return { present: false };
 }

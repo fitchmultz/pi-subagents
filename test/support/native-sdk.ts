@@ -22,9 +22,9 @@ export function nativeSdkRoot(requested?: string): string {
 export function nativeCli(root = nativeSdkRoot()): string {
   const manifest = readJson(resolve(root, "package.json"));
   assertRecord(manifest);
-  assertRecord(manifest.bin);
-  if (typeof manifest.bin.pi !== "string") {
+  assertRecord(manifest["bin"]);
+  if (typeof manifest["bin"]["pi"] !== "string") {
     throw new Error(`Native SDK ${root} does not declare its Pi CLI.`);
   }
-  return resolve(root, manifest.bin.pi);
+  return resolve(root, manifest["bin"]["pi"]);
 }

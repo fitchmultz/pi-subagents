@@ -304,7 +304,7 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
             }),
           );
           pi.on("tool_call", (event) => {
-            if (event.toolName === "delegate" && event.input.model === undefined) {
+            if (event.toolName === "delegate" && event.input["model"] === undefined) {
               assert.deepEqual(event.input, { prompt: "child" });
               return { block: true, reason: "Recovered arguments reached the tool hook." };
             }

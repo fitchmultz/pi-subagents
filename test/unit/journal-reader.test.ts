@@ -21,9 +21,9 @@ function baseline(file: string): Set<string> {
     file,
     (keys) => keys.length === 0 || keys[0] === "id",
     ({ value }) => {
-      assert.equal(typeof value.id, "string");
-      if (typeof value.id === "string") {
-        ids.add(value.id);
+      assert.equal(typeof value["id"], "string");
+      if (typeof value["id"] === "string") {
+        ids.add(value["id"]);
       }
     },
     { policy: "strict", requireNewline: true },
@@ -126,7 +126,7 @@ nodeTest(
     assert.equal(journal.byId.has("m1"), false);
     assert.equal(journal.refresh(1024), true);
     assert.equal(journal.indexed, true);
-    assert.equal(journal.byId.get("m1")?.value.modelId, "x");
+    assert.equal(journal.byId.get("m1")?.value["modelId"], "x");
   },
 );
 
@@ -339,7 +339,7 @@ nodeTest(
       bytesRead += count;
     });
     const model = new NativeJournal(file).byId.get("m")?.value;
-    assert.deepEqual([model?.provider, model?.modelId], ["p", "m"]);
+    assert.deepEqual([model?.["provider"], model?.["modelId"]], ["p", "m"]);
     assert.equal(
       bytesRead,
       Buffer.byteLength(original),
@@ -387,16 +387,16 @@ nodeTest(
       unpublished = new NativeJournal(file, "inspect", true);
     const sealedTerminal = sealed.byId.get("terminal");
     assert.ok(sealedTerminal);
-    assert.equal(firstText(record(rawBody(file, sealedTerminal).message).content), text);
+    assert.equal(firstText(record(rawBody(file, sealedTerminal)["message"])["content"]), text);
     assert.equal(unpublished.byId.has("terminal"), false);
     assert.equal(fs.readFileSync(file, "utf8"), original);
     fs.appendFileSync(file, "\n");
     const published = new NativeJournal(file, "inspect", true);
     const publishedTerminal = published.byId.get("terminal");
     assert.ok(publishedTerminal);
-    const message = record(publishedTerminal.value.message);
-    assert.deepEqual([message.provider, message.model], ["fixture", "faux"]);
-    assert.equal(firstText(record(rawBody(file, publishedTerminal).message).content), text);
+    const message = record(publishedTerminal.value["message"]);
+    assert.deepEqual([message["provider"], message["model"]], ["fixture", "faux"]);
+    assert.equal(firstText(record(rawBody(file, publishedTerminal)["message"])["content"]), text);
     assert.throws(
       () => new UsageIndex().read(launch(file), new Set()),
       SyntaxError,

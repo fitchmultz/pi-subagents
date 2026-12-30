@@ -93,7 +93,7 @@ export async function preflight(
   if (choice.kind === "headless") {
     // Both upstream Pi (a48e3bd958) and Fitch Pi suppress initial-model catalog
     // network discovery only when PI_OFFLINE is set in the isolated worker env.
-    env.PI_OFFLINE = "1";
+    env["PI_OFFLINE"] = "1";
   }
   const candidate =
     choice.kind === "headless"
@@ -634,7 +634,7 @@ export async function validateRunner(): Promise<
     process.exit(1);
   }
   if (process.argv[2] === "--standby") {
-    const sdk = process.env.PI_PACKAGE_DIR;
+    const sdk = process.env["PI_PACKAGE_DIR"];
     if (sdk === undefined || sdk === "") {
       throw new Error("Missing standby SDK.");
     }
@@ -643,12 +643,12 @@ export async function validateRunner(): Promise<
     const assignment: unknown = (await once(process, "message"))[0];
     assertValid(assignmentSchema, assignment);
     process.chdir(assignment.cwd);
-    process.env.PI_CODING_AGENT_DIR = assignment.agentDir;
-    process.env.PI_INTERCOM_ROOT_SESSION_ID = assignment.root;
-    process.env.PI_INTERCOM_PARENT_SESSION_ID = assignment.owner;
+    process.env["PI_CODING_AGENT_DIR"] = assignment.agentDir;
+    process.env["PI_INTERCOM_ROOT_SESSION_ID"] = assignment.root;
+    process.env["PI_INTERCOM_PARENT_SESSION_ID"] = assignment.owner;
   }
   const input: unknown = (await once(process, "message"))[0];
-  if (isRecord(input) && input.type === "authorize") {
+  if (isRecord(input) && input["type"] === "authorize") {
     assertValid(authorizationSchema, input);
     process.off("disconnect", cancel);
     if (input.control === undefined) {

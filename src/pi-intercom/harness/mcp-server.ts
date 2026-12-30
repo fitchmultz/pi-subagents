@@ -164,14 +164,14 @@ function packageVersion(): string {
   try {
     const raw = readFileSync(new URL("../../../package.json", import.meta.url), "utf8");
     const parsed: unknown = JSON.parse(raw);
-    return isRecord(parsed) && typeof parsed.version === "string" ? parsed.version : "0.0.0";
+    return isRecord(parsed) && typeof parsed["version"] === "string" ? parsed["version"] : "0.0.0";
   } catch {
     return "0.0.0";
   }
 }
 
 function negotiateProtocolVersion(params: Readonly<Record<string, unknown>>): string {
-  const requested = params.protocolVersion;
+  const requested = params["protocolVersion"];
   if (
     typeof requested === "string" &&
     SUPPORTED_MCP_PROTOCOLS.some((version) => version === requested)
@@ -218,13 +218,13 @@ function validateWith<T>(
 export function parseExternalToolCall(
   params: Readonly<Record<string, unknown>>,
 ): ParsedExternalToolCall {
-  const name = typeof params.name === "string" ? params.name : "";
+  const name = typeof params["name"] === "string" ? params["name"] : "";
   switch (name) {
     case "intercom": {
       const checked = validateWith(
         "intercom",
         intercomValidator,
-        stripNullOptionals(params.arguments, INTERCOM_REQUIRED_KEYS),
+        stripNullOptionals(params["arguments"], INTERCOM_REQUIRED_KEYS),
       );
       if (!checked.ok) {
         return { ok: false, kind: "invalid", message: checked.message };
@@ -243,7 +243,7 @@ export function parseExternalToolCall(
       const checked = validateWith(
         "delegate",
         delegateValidator,
-        stripNullOptionals(params.arguments, DELEGATE_REQUIRED_KEYS, DELEGATE_STRING_NULL_KEYS),
+        stripNullOptionals(params["arguments"], DELEGATE_REQUIRED_KEYS, DELEGATE_STRING_NULL_KEYS),
       );
       return checked.ok
         ? { ok: true, tool: "delegate", value: checked.value }
@@ -253,7 +253,11 @@ export function parseExternalToolCall(
       const checked = validateWith(
         "agent_runs",
         agentRunsValidator,
-        stripNullOptionals(params.arguments, AGENT_RUNS_REQUIRED_KEYS, AGENT_RUNS_STRING_NULL_KEYS),
+        stripNullOptionals(
+          params["arguments"],
+          AGENT_RUNS_REQUIRED_KEYS,
+          AGENT_RUNS_STRING_NULL_KEYS,
+        ),
       );
       return checked.ok
         ? { ok: true, tool: "agent_runs", value: checked.value }
@@ -300,7 +304,7 @@ export class ExternalMcpServer<TContext> {
     if (!isRecord(params)) {
       return;
     }
-    const id = parseJsonRpcId(params.requestId);
+    const id = parseJsonRpcId(params["requestId"]);
     if (id === undefined || id === null) {
       return;
     }
@@ -393,22 +397,22 @@ export class ExternalMcpServer<TContext> {
       writeError(null, -32600, "Invalid Request");
       return;
     }
-    const id = parseJsonRpcId(parsed.id);
+    const id = parseJsonRpcId(parsed["id"]);
     if (
-      parsed.jsonrpc !== "2.0" ||
-      typeof parsed.method !== "string" ||
+      parsed["jsonrpc"] !== "2.0" ||
+      typeof parsed["method"] !== "string" ||
       (Object.hasOwn(parsed, "id") && id === undefined) ||
-      (Object.hasOwn(parsed, "params") && !isRecord(parsed.params))
+      (Object.hasOwn(parsed, "params") && !isRecord(parsed["params"]))
     ) {
       writeError(id ?? null, -32600, "Invalid Request");
       return;
     }
-    const params = isRecord(parsed.params) ? parsed.params : {};
-    if (id === undefined && parsed.method === "notifications/cancelled") {
+    const params = isRecord(parsed["params"]) ? parsed["params"] : {};
+    if (id === undefined && parsed["method"] === "notifications/cancelled") {
       this.cancelRequest(params);
     }
     if (id !== undefined) {
-      await this.dispatchRequest(id, parsed.method, params);
+      await this.dispatchRequest(id, parsed["method"], params);
     }
   }
 

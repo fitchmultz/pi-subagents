@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnBrokerIfNeeded } from "../../src/pi-intercom/broker/spawn.ts";
 
-const runtime = process.env.PI_INTERCOM_RUNTIME_DIR;
+const runtime = process.env["PI_INTERCOM_RUNTIME_DIR"];
 assert.ok(runtime !== undefined && runtime !== "");
 
 function publishCandidate(directory: string): void {

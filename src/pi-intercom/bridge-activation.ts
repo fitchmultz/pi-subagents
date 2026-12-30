@@ -57,7 +57,7 @@ function plutil(args: string[], input: Buffer): Buffer {
 function readAgent(): Agent {
   const original = fs.readFileSync(plist);
   const data: unknown = JSON.parse(plutil(["-convert", "json"], original).toString());
-  const args = isRecord(data) ? data.ProgramArguments : undefined;
+  const args = isRecord(data) ? data["ProgramArguments"] : undefined;
   if (!isUnknownArray(args) || !args.every((arg) => typeof arg === "string")) {
     throw new Error(`Missing ProgramArguments in ${plist}.`);
   }
@@ -66,7 +66,9 @@ function readAgent(): Agent {
     throw new Error(`Cannot find the Intercom bridge script in ${plist}.`);
   }
   const cwd =
-    isRecord(data) && typeof data.WorkingDirectory === "string" ? data.WorkingDirectory : undefined;
+    isRecord(data) && typeof data["WorkingDirectory"] === "string"
+      ? data["WorkingDirectory"]
+      : undefined;
   return {
     original,
     mode: fs.statSync(plist).mode & 0o777,

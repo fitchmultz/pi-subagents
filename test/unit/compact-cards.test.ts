@@ -692,7 +692,7 @@ nodeDescribe("compact message renderers", () => {
 
       const hostComponent = new CustomMessageComponent(intercomMsg, intercomRenderer);
       const setCompactView: unknown = Reflect.get(hostComponent, "setCompactView");
-      if (process.env.PI_COMPAT_HOST === "fork") {
+      if (process.env["PI_COMPAT_HOST"] === "fork") {
         assert.equal(
           typeof setCompactView,
           "function",

@@ -151,7 +151,7 @@ jobs:
         run: &reviewed-npm |
           set -euo pipefail
           PM="$(node -p 'require("./automation/package.json").packageManager')"
-          [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --package="$PM" -- npm install --global "$PM"
+          [ "$(npm --version)" = "${PM#npm@}" ] || npm exec --yes --ignore-scripts --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - name: Build the resolved fork once for all lanes
         if: steps.fork-package-cache.outputs.cache-hit != 'true'
         working-directory: fork
