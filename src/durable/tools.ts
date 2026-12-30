@@ -6,11 +6,11 @@ import {
   hasVisibleText,
   isLatest,
   isRunActive,
-  isSafeLabel,
   NAME,
   normalizeLine,
   pageText,
   requireRun,
+  safeLabel,
   sendContentProblem,
   type Group,
   type Run,
@@ -647,7 +647,7 @@ async function externalSend(
   if (typeof args.to !== "string" || args.to.trim() === "") {
     throw new Error("External send requires a recipient name (to)");
   }
-  if (!isSafeLabel(args.to)) {
+  if (!safeLabel(args.to)) {
     throw new Error(
       "External send recipient (to) must be single-line text without control characters",
     );
@@ -777,7 +777,7 @@ function validateLocalSend(args: Intercom) {
   if (args.to === undefined) {
     throw new Error("Send requires a recipient (to)");
   }
-  if (typeof args.to === "string" && !isSafeLabel(args.to)) {
+  if (typeof args.to === "string" && !safeLabel(args.to)) {
     throw new Error("Send recipient (to) must be single-line text without control characters");
   }
   if (args.message === undefined || normalizeLine(args.message) === undefined) {

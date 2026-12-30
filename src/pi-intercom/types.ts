@@ -1,8 +1,12 @@
+import {
+  attachmentProblem,
+  LAST_MESSAGE_PAGE_LIMIT,
+  sendContentProblem,
+} from "../shared/intercom-text.ts";
 import { validRemoteSessionMetadata, validReturnAddress } from "./remote-metadata.ts";
 import {
   finiteNumber,
   isRecord,
-  isUnknownArray,
   nonNegativeInteger,
   optionalFiniteNumber,
   optionalLabel,
@@ -11,8 +15,9 @@ import {
   optionalWorkingOn,
   safeLabel,
   type SafeLabel,
-  safeText,
 } from "./validation.ts";
+
+export { LAST_MESSAGE_PAGE_LIMIT };
 
 export type WakeResult =
   | { readonly status: "requested" }
@@ -123,25 +128,6 @@ export interface Attachment {
   readonly content: string;
   readonly language?: string;
 }
-function attachmentProblem(value: unknown): string | undefined {
-  if (
-    !isRecord(value) ||
-    (value.type !== "file" && value.type !== "snippet" && value.type !== "context")
-  ) {
-    return "type must be file, snippet or context";
-  }
-  if (!safeLabel(value.name)) {
-    return "name must be nonempty single-line text without control characters";
-  }
-  if (!safeText(value.content)) {
-    return "content must be plain text; remove ANSI escapes and control characters";
-  }
-  if (!optionalLabel(value.language)) {
-    return "language must be nonempty single-line text without controls, or omit it";
-  }
-  return;
-}
-
 export function isAttachment(value: unknown): value is Attachment {
   return attachmentProblem(value) === undefined;
 }
@@ -165,22 +151,10 @@ function validMessageGuard(message: Readonly<Record<string, unknown>>): boolean 
 }
 
 export function contentProblem(value: unknown): string | undefined {
-  if (!isRecord(value) || !safeText(value.text)) {
+  if (!isRecord(value)) {
     return "message must be plain text; remove ANSI escapes and control characters";
   }
-  if (value.attachments === undefined) {
-    return;
-  }
-  if (!isUnknownArray(value.attachments)) {
-    return "attachments must be an array";
-  }
-  for (const [index, item] of value.attachments.entries()) {
-    const problem = attachmentProblem(item);
-    if (problem !== undefined) {
-      return `attachments[${index}].${problem}`;
-    }
-  }
-  return;
+  return sendContentProblem(value.text, value.attachments);
 }
 
 export function isMessage(value: unknown): value is Message & { readonly id: SafeLabel } {
@@ -290,7 +264,6 @@ export interface LastMessageQuery {
   readonly limit?: number | undefined;
 }
 
-export const LAST_MESSAGE_PAGE_LIMIT = 16384;
 function optionalEntryId(value: unknown): boolean {
   return value === undefined || (typeof value === "string" && value.length > 0);
 }

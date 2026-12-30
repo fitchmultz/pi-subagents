@@ -1,6 +1,21 @@
+import {
+  MAX_WORKING_ON_LENGTH,
+  optionalLabel,
+  safeLabel,
+  safeText,
+  type SafeLabel,
+} from "../shared/intercom-text.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 
-export { isRecord, isUnknownArray };
+export {
+  isRecord,
+  isUnknownArray,
+  MAX_WORKING_ON_LENGTH,
+  optionalLabel,
+  safeLabel,
+  safeText,
+  type SafeLabel,
+};
 
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) {
@@ -17,24 +32,7 @@ export function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
 }
 
-// Protocol text permits line feeds and tabs, but rejects other C0/C1 controls.
-const UNSAFE_TEXT_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
-// Protocol labels are single-line fields and reject every C0/C1 control.
-const UNSAFE_LABEL_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
 export const MAX_TURN_ERROR_LENGTH = 256;
-export const MAX_WORKING_ON_LENGTH = 256;
-
-export function safeText(value: unknown): value is string {
-  return typeof value === "string" && !UNSAFE_TEXT_CONTROLS.test(value);
-}
-
-// A rejected label can still be a string. Narrow only to validated protocol labels.
-declare const label: unique symbol;
-export type SafeLabel = string & { readonly [label]: true };
-
-export function safeLabel(value: unknown): value is SafeLabel {
-  return typeof value === "string" && value.length > 0 && !UNSAFE_LABEL_CONTROLS.test(value);
-}
 
 /** Replace C0/C1 controls with spaces and trim into a protocol-safe single-line label. */
 export function normalizeLabel(value: unknown): string | undefined {
@@ -52,10 +50,6 @@ export function isAddressName(value: unknown): value is string {
 
 export function optionalProjectId(value: unknown): boolean {
   return value === undefined || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
-}
-
-export function optionalLabel(value: unknown): boolean {
-  return value === undefined || safeLabel(value);
 }
 
 export function validTurnError(value: unknown): value is string {

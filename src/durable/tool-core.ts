@@ -6,8 +6,8 @@ import {
   active,
   answerText,
   isLatest,
-  MAX_CLAIM_LENGTH,
-  MAX_LAST_LIMIT,
+  LAST_MESSAGE_PAGE_LIMIT,
+  MAX_WORKING_ON_LENGTH,
   modelRef,
   normalizeLine,
   pageBytes,
@@ -107,8 +107,8 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     limit: opt(
       int({
         minimum: 1,
-        maximum: MAX_LAST_LIMIT,
-        description: `last: UTF-16 page size (default ${MAX_LAST_LIMIT}, max ${MAX_LAST_LIMIT}).`,
+        maximum: LAST_MESSAGE_PAGE_LIMIT,
+        description: `last: UTF-16 page size (default ${LAST_MESSAGE_PAGE_LIMIT}, max ${LAST_MESSAGE_PAGE_LIMIT}).`,
       }),
     ),
     external: opt(bool({ description: "Use the host's external transport for this action." })),
@@ -817,9 +817,9 @@ export function validatedClaim({
     );
   }
   const normalized = normalizeLine(raw) ?? "";
-  if (normalized.length > MAX_CLAIM_LENGTH) {
+  if (normalized.length > MAX_WORKING_ON_LENGTH) {
     throw new Error(
-      `Shorten the claim to ${MAX_CLAIM_LENGTH} UTF-16 code units or fewer (got ${normalized.length}).`,
+      `Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer (got ${normalized.length}).`,
     );
   }
   return normalized;

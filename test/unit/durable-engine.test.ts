@@ -53,7 +53,11 @@ nodeTest("Durable stays host-injected and separate from the Node Intercom client
   const folder = resolve(dist, "durable");
   const files = readdirSync(folder).filter((name) => name.endsWith(".js"));
   assert.ok(files.includes("index.js"));
-  const shared = new Set(["../shared/utf16-page.js", "../shared/inspect-limit.js"]);
+  const shared = new Set([
+    "../shared/intercom-text.js",
+    "../shared/utf16-page.js",
+    "../shared/inspect-limit.js",
+  ]);
   for (const file of [...files, ...shared]) {
     const source = readFileSync(resolve(folder, file), "utf8");
     assert.doesNotMatch(
@@ -61,8 +65,8 @@ nodeTest("Durable stays host-injected and separate from the Node Intercom client
       /node:|@earendil-works\/(?:pi-coding-agent|pi-roam|chord)|(?:from|import)\s*[("'\s]+@earendil-works\/pi-durable/,
     );
     for (const [, specifier] of source.matchAll(/(?:from|import)\s*["']([^"']+)["']/g)) {
-      assert.equal(shared.has(file), false, "shared paging must stay dependency-free");
-      if (specifier === "../shared/utf16-page.js") {
+      assert.equal(shared.has(file), false, "shared helpers must stay dependency-free");
+      if (specifier === "../shared/utf16-page.js" || specifier === "../shared/intercom-text.js") {
         assert.equal(file, "state.js");
       } else if (specifier === "../shared/inspect-limit.js") {
         assert.equal(file, "tool-core.js");
