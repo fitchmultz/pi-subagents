@@ -295,9 +295,13 @@ function buildMetadataLine(
   );
 }
 
-function buildTabComponents(
-  options: TopBarOptions,
-): readonly { readonly component: Component; readonly width: number }[] {
+type TopBarTab = {
+  readonly id: ObserverFilter;
+  readonly component: Component;
+  readonly width: number;
+};
+
+function buildTabComponents(options: TopBarOptions): readonly TopBarTab[] {
   const compact = options.width < 72;
   const specs: readonly { readonly id: ObserverFilter; readonly label: string }[] = [
     { id: "active", label: `Active ${options.counts.active}` },
@@ -313,6 +317,7 @@ function buildTabComponents(
       ? options.theme.bold(options.theme.fg("accent", `◉ ${spec.label}`))
       : options.theme.fg("muted", spec.label);
     return {
+      id: spec.id,
       component: actionText(display, () => options.onSelectTab(spec.id)),
       width: visibleWidth(display),
     };
@@ -358,17 +363,22 @@ function buildSearchTrigger(options: TopBarOptions): {
   readonly width: number;
 } {
   const query = options.searchQuery.trim();
+  const queryWidth = Math.min(16, Math.floor(options.width * 0.2), options.width - 3);
   const label =
-    query.length > 0
-      ? options.theme.fg(
-          "accent",
-          `[/${truncateToWidth(query, Math.min(16, Math.max(4, Math.floor(options.width * 0.2))), "")}]`,
-        )
-      : options.theme.fg("muted", "[/]");
+    query.length > 0 && queryWidth > 0
+      ? options.theme.fg("accent", `[/${truncateToWidth(query, queryWidth, "")}]`)
+      : options.theme.fg("muted", options.width >= 3 ? "[/]" : "/");
   return {
     component: actionText(label, options.onOpenSearch),
     width: visibleWidth(label),
   };
+}
+
+function topBarTabsWidth(tabs: readonly TopBarTab[], withSeparators: boolean): number {
+  return (
+    tabs.reduce((sum, tab) => sum + tab.width + 1, 0) +
+    (withSeparators ? Math.max(0, tabs.length - 1) * 2 : 0)
+  );
 }
 
 function appendTopBarTabs(
@@ -393,6 +403,9 @@ function appendTopBarTabs(
 export function buildTopBar(options: TopBarOptions): Component {
   const { theme, width } = options;
   if (options.searching) {
+    if (width < 10) {
+      return options.searchInput;
+    }
     const row = new HStack([], { gap: 1 });
     const titleText =
       width >= 108
@@ -403,7 +416,10 @@ export function buildTopBar(options: TopBarOptions): Component {
       shrink: 0,
     });
     if (width >= 72) {
-      appendTopBarTabs(row, buildTabComponents(options), theme, true);
+      const tabs = buildTabComponents(options);
+      if (visibleWidth(titleText) + topBarTabsWidth(tabs, true) + 4 <= width) {
+        appendTopBarTabs(row, tabs, theme, true);
+      }
     }
     row.addChild(options.searchInput, { basis: 0, grow: 1, minSize: 1 });
     return row;
@@ -416,25 +432,61 @@ export function buildTopBar(options: TopBarOptions): Component {
   const titleWidth = visibleWidth(titleText);
   const tabs = buildTabComponents(options);
   const trigger = buildSearchTrigger(options);
-  const separatorCount = showTabSeparators ? Math.max(0, tabs.length - 1) : 0;
-  const fixedWidth =
-    titleWidth +
-    tabs.reduce((sum, tab) => sum + tab.width, 0) +
-    trigger.width +
-    5 +
-    separatorCount * 2;
-  const suffix = buildTopBarSuffix(options, width - fixedWidth);
+  const tabBudget = width - titleWidth - trigger.width - 1;
+  if (tabBudget < 0) {
+    return trigger.component;
+  }
+  const shownTabs =
+    topBarTabsWidth(tabs, showTabSeparators) <= tabBudget
+      ? tabs
+      : tabs.filter((tab) => tab.id === options.tab && tab.width + 1 <= tabBudget);
+  const spare = tabBudget - topBarTabsWidth(shownTabs, showTabSeparators);
+  const suffix = buildTopBarSuffix(options, spare - 1);
 
   const row = new HStack([], { gap: 1 });
   row.addChild(new TruncatedText(titleText, 0, 0), {
     basis: titleWidth,
-    shrink: 1,
-    minSize: Math.min(6, titleWidth),
+    shrink: 0,
   });
-  appendTopBarTabs(row, tabs, theme, showTabSeparators);
-  row.addChild(new TruncatedText(suffix, 0, 0), { basis: 0, grow: 1, minSize: 0 });
+  appendTopBarTabs(row, shownTabs, theme, showTabSeparators);
+  if (spare > 1) {
+    row.addChild(new TruncatedText(suffix, 0, 0), { basis: 0, grow: 1, minSize: 0 });
+  }
   row.addChild(trigger.component, { basis: trigger.width, shrink: 0 });
   return row;
+}
+
+function appendInspectorControls(
+  row: InstanceType<typeof HStack>,
+  options: InspectorHeaderOptions,
+): void {
+  const { theme, width, drawerOpen, zoomed } = options;
+  const details = drawerOpen ? "▾ details" : "▸ details";
+  const zoom = zoomed ? "▾ split" : "▸ full";
+  const full = visibleWidth(details) + visibleWidth(zoom) + 3 <= width;
+  const controls = [
+    {
+      label: full ? details : "[i]",
+      active: drawerOpen,
+      action: options.onToggleDetails,
+    },
+    {
+      label: full ? zoom : "[z]",
+      active: zoomed,
+      action: options.onToggleZoom,
+    },
+  ];
+  let available = width - 1;
+  for (const { label, active, action } of controls) {
+    const basis = visibleWidth(label);
+    if (basis + 1 <= available) {
+      row.addChild(actionText(theme.fg(active ? "accent" : "muted", label), action), {
+        basis,
+        shrink: 0,
+      });
+      available -= basis + 1;
+    }
+  }
 }
 
 /** Sticky 2-row (or 1-row when compactHeight) Inspector header with fixed right-aligned controls. */
@@ -453,15 +505,6 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
       ? baseLeft
       : `${baseLeft}${theme.fg("dim", " · ")}${activity}`;
 
-  const detailsLabel = theme.fg(
-    options.drawerOpen ? "accent" : "muted",
-    options.drawerOpen ? "▾ details" : "▸ details",
-  );
-  const zoomLabel = theme.fg(
-    options.zoomed ? "accent" : "muted",
-    options.zoomed ? "▾ split" : "▸ full",
-  );
-
   const row1 = new HStack([], { gap: 1 });
   row1.addChild(new TruncatedText(leftText, 0, 0), {
     basis: 0,
@@ -469,14 +512,7 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
     shrink: 1,
     minSize: 0,
   });
-  row1.addChild(actionText(detailsLabel, options.onToggleDetails), {
-    basis: visibleWidth(detailsLabel),
-    shrink: 0,
-  });
-  row1.addChild(actionText(zoomLabel, options.onToggleZoom), {
-    basis: visibleWidth(zoomLabel),
-    shrink: 0,
-  });
+  appendInspectorControls(row1, options);
 
   if (options.compactHeight) {
     return row1;
@@ -702,7 +738,7 @@ function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
       action: () => options.onAction("scroll-details-down"),
     },
     { key: "end", label: "live", priority: 1, action: () => options.onAction("follow-live") },
-    { key: "tab", label: "pane", priority: 1, action: () => options.onAction("focus-inspector") },
+    { key: "tab", label: "pane", priority: 1, action: () => options.onAction("focus-roster") },
   ];
 }
 

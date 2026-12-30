@@ -156,7 +156,7 @@ function prefixSelectedTool(contentLines: readonly string[], width: number): rea
   if (width >= 3) {
     const leadingSgr = LEADING_SGR_RE.exec(target)?.[0] ?? "";
     const rest = target.slice(leadingSgr.length);
-    updated = `${leadingSgr}◉ ${truncateToWidth(rest, width - 2, "")}`;
+    updated = `${leadingSgr}◉ ${truncateToWidth(rest, width - 2, "", true)}`;
   } else {
     updated = truncateToWidth(target, width, "");
   }
@@ -172,7 +172,7 @@ export class Card implements Component {
   selected = false;
   expanded = false;
   private state: CardContent = { kind: "loading" };
-  private cache?: { width: number; lines: readonly string[] } | undefined;
+  private cache?: { width: number; lines: readonly string[]; bodyHeight: number } | undefined;
   constructor(id: string) {
     this.id = id;
   }
@@ -387,7 +387,7 @@ export class Card implements Component {
           ? prefixSelectedTool(contentLines, width)
           : contentLines;
       const lines = [...renderedContent, ...this.footer.render(width)];
-      this.cache = { width, lines };
+      this.cache = { width, lines, bodyHeight: contentLines.length };
     }
     return this.cache.lines;
   }
@@ -418,7 +418,10 @@ export class Card implements Component {
     }
   }
   handleMouse(event: TuiMouseEvent): ReturnType<NonNullable<Component["handleMouse"]>> {
-    const body = this.content.render(event.width).length;
+    const body =
+      this.cache?.width === event.width
+        ? this.cache.bodyHeight
+        : this.content.render(event.width).length;
     if (event.y >= body) {
       return this.footer.handleMouse({
         ...event,

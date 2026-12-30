@@ -125,6 +125,14 @@ export function syncLiveSets(
   seenLiveIds: Set<string>,
   pinnedSettledIds: Set<string>,
 ): void {
+  const present = new Set(rows.map((row) => row.id));
+  for (const ids of [seenLiveIds, pinnedSettledIds]) {
+    for (const id of ids) {
+      if (!present.has(id)) {
+        ids.delete(id);
+      }
+    }
+  }
   for (const row of rows) {
     if (row.live) {
       seenLiveIds.add(row.id);
@@ -259,6 +267,7 @@ export function buildObservedSignature(options: {
   readonly storeError: string;
   readonly rows: readonly ObserverRow[];
   readonly client: ObservationClient | undefined;
+  readonly connecting: boolean;
   readonly selected: string;
   readonly watchedId: string;
   readonly failure: string;
@@ -271,6 +280,7 @@ export function buildObservedSignature(options: {
     options.usageSummary ?? "",
     options.checking,
     options.storeError,
+    options.connecting,
     options.rows.map((row) => [
       row.id,
       row.name,
@@ -762,27 +772,27 @@ export function findGroupKeyForRow(
 
 export function runInspectorIntent(
   intent: InspectorIntent,
-  reading: Reading | undefined,
   activeReading: Reading | undefined,
 ): "follow-live" | "paint" | "noop" {
+  if (intent.kind === "follow-live") {
+    return "follow-live";
+  }
+  if (activeReading === undefined) {
+    return "noop";
+  }
   switch (intent.kind) {
     case "scroll-lines":
-      if (activeReading === undefined) {
-        return "noop";
-      }
       activeReading.scrollBy(intent.lines);
       activeReading.observeScroll();
       return "paint";
     case "page-inspector":
-      reading?.page(intent.direction);
+      activeReading.page(intent.direction);
       return "paint";
     case "scroll-top":
-      reading?.scrollToTop();
+      activeReading.scrollToTop();
       return "paint";
-    case "follow-live":
-      return "follow-live";
     case "toggle-tool":
-      reading?.transcript.toggle();
+      activeReading.transcript.toggle();
       return "paint";
   }
 }

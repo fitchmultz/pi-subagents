@@ -39,6 +39,7 @@ import { collectSubagentSessionUsage, formatSessionUsageSummary } from "./sessio
 import { readCanonicalResult, runTelemetry } from "./usage.ts";
 
 const DEFAULT_ACTIVITY_LIMIT = 4;
+const USAGE_COOLDOWN_MS = 250;
 
 function stripPriority(row: ObserverRow): number {
   if (isAttentionRow(row)) {
@@ -141,6 +142,14 @@ function peerFields(
   };
 }
 
+function clearPeerFields(row: ObserverRow): void {
+  row.activity = undefined;
+  row.runningTools = undefined;
+  row.liveProvider = undefined;
+  row.liveModel = undefined;
+  row.liveThinking = undefined;
+}
+
 function buildObserverRow(input: {
   readonly id: string;
   readonly launch: Launch;
@@ -165,8 +174,6 @@ function buildObserverRow(input: {
     ...(input.actorToken === undefined ? {} : { actorToken: input.actorToken }),
     createdAt: launch.createdAt,
     mode,
-    rootId: launch.rootId,
-    predecessor: launch.predecessor,
     successorId: input.successorId,
     provider: launch.provider,
     model: launch.model,
@@ -183,7 +190,6 @@ function buildObserverRow(input: {
     totalTokens: resultTotalTokens(result),
     error: result?.error === undefined ? undefined : plainText(result.error, 240),
     promptPreview: plainText(launch.prompt, 160),
-    sessionFile: launch.sessionFile,
     ...waitingFields(input.waiting),
     ...peerFields(input.peer),
   };
@@ -244,7 +250,7 @@ export class ObserverStore {
   private readonly rows = new Map<string, ObserverRow>();
   private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
   private readonly launches = new Map<string, Launch>();
-  private readonly finished = new Set<string>();
+  private readonly finished = new Map<string, Launch>();
   private pending: string[] = [];
   private total = 0;
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
@@ -253,6 +259,7 @@ export class ObserverStore {
   private usageGeneration = 0;
   private usageInFlight = false;
   private usageRescan = false;
+  private usageTimer: NodeJS.Timeout | undefined;
   private readonly sessionManager: ExtensionContext["sessionManager"] | undefined;
   private readonly onUpdate: () => void;
   private readonly onError: (() => void) | undefined;
@@ -311,15 +318,24 @@ export class ObserverStore {
     this.total = 0;
     this.trackUsage = false;
     this.usageText = "";
+    this.clearUsageTimer();
     this.usageGeneration += 1;
     this.usageInFlight = false;
     this.usageRescan = false;
   }
 
   private launch(id: string): Launch {
-    const launch = this.launches.get(id) ?? launchAt(this.base, id, this.owner);
+    const cached = this.finished.get(id) ?? this.launches.get(id);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const launch = launchAt(this.base, id, this.owner);
     this.launches.set(id, launch);
     return launch;
+  }
+
+  private launchName(id: string): string | undefined {
+    return readOptional(() => this.launch(id).name);
   }
 
   private successorId(id: string): string | undefined {
@@ -335,9 +351,11 @@ export class ObserverStore {
     const result = readCanonicalResult(this.base, launch);
     const successorId = result === undefined ? this.successorId(id) : undefined;
     const finished = result !== undefined || successorId !== undefined;
-    if (finished) {
-      this.finished.add(id);
-    } else if (!roots.has(launch.rootId)) {
+    if (result === undefined ? successorId !== undefined : result.accountingPending === undefined) {
+      this.finished.set(id, { ...launch, prompt: "" });
+      this.launches.delete(id);
+    }
+    if (!finished && !roots.has(launch.rootId)) {
       roots.set(launch.rootId, actor(this.base, launch));
     }
     return {
@@ -426,6 +444,8 @@ export class ObserverStore {
     const changed = this.trackUsage !== enabled;
     this.trackUsage = enabled;
     if (!enabled) {
+      this.clearUsageTimer();
+      this.usageText = "";
       this.usageGeneration += 1;
       this.usageRescan = false;
       if (changed && !this.disposed) {
@@ -448,7 +468,20 @@ export class ObserverStore {
     return this.usageText;
   }
 
+  private clearUsageTimer(): void {
+    clearTimeout(this.usageTimer);
+    this.usageTimer = undefined;
+  }
+
+  private scheduleUsageRefresh(): void {
+    if (!this.trackUsage || this.usageTimer !== undefined) {
+      return;
+    }
+    this.usageTimer = setTimeout(() => this.refreshUsage(), USAGE_COOLDOWN_MS).unref();
+  }
+
   private refreshUsage(): void {
+    this.clearUsageTimer();
     if (!this.trackUsage || this.phase.kind === "disposed") {
       return;
     }
@@ -580,6 +613,10 @@ export class ObserverStore {
       if (peer.token !== tokens.get(id) || peer.client.closed) {
         peer.client.close();
         this.peers.delete(id);
+        const row = this.rows.get(id);
+        if (row !== undefined) {
+          clearPeerFields(row);
+        }
       }
     }
     for (const row of visible) {
@@ -590,7 +627,9 @@ export class ObserverStore {
     }
   }
 
-  private connectActivityPeer({ id: runId, actorToken: token }: ObserverRow): void {
+  private connectActivityPeer(row: ObserverRow): void {
+    const { id: runId, actorToken: token } = row;
+    clearPeerFields(row);
     if (token === undefined) {
       return;
     }
@@ -604,24 +643,11 @@ export class ObserverStore {
             return;
           }
           const current = this.rows.get(runId);
-          if (current) {
-            current.activity = client.connected ? client.activity : "Reconnecting";
-            if (client.connected && client.activityDetail !== undefined) {
-              current.runningTools = client.activityDetail.running;
-              current.liveProvider = client.activityDetail.provider;
-              current.liveModel = client.activityDetail.model;
-              current.liveThinking = client.activityDetail.thinking;
-            } else {
-              current.runningTools = undefined;
-              current.liveProvider = undefined;
-              current.liveModel = undefined;
-              current.liveThinking = undefined;
-            }
+          if (current !== undefined) {
+            Object.assign(current, peerFields(client));
           }
           this.onActivity?.();
-          if (this.trackUsage) {
-            this.refreshUsage();
-          }
+          this.scheduleUsageRefresh();
         },
       );
       this.peers.set(runId, { token, client });
@@ -675,30 +701,24 @@ export class ObserverStore {
     });
   }
 
-  private tryLaunch(id: string): Launch | undefined {
-    try {
-      return this.launch(id);
-    } catch {
-      return undefined;
-    }
-  }
-
   private resolveDetailsStatus(
     id: string,
     launch: Launch,
     result: Result | undefined,
     successorId: string | undefined,
   ): RunStatus {
+    const finished = result !== undefined || successorId !== undefined;
+    if (finished) {
+      return runStatusOf(result, false, true);
+    }
     const existing = this.rows.get(id);
     if (existing !== undefined && existing.status !== "unavailable") {
       return existing.status;
     }
-    const finished = result !== undefined || successorId !== undefined;
     const likelyLive =
-      !finished &&
-      (this.peers.has(id) ||
-        (this.checking() && readOptional(() => actor(this.base, launch)) !== undefined));
-    return runStatusOf(result, likelyLive, finished);
+      this.peers.has(id) ||
+      (this.checking() && readOptional(() => actor(this.base, launch)) !== undefined);
+    return runStatusOf(result, likelyLive, false);
   }
 
   /** On-demand Level 2 details read; never invoked during inventory scans. */
@@ -706,7 +726,9 @@ export class ObserverStore {
     if (this.phase.kind === "disposed") {
       return undefined;
     }
-    const launch = this.tryLaunch(id);
+    const launch = readOptional(() =>
+      this.finished.has(id) ? launchAt(this.base, id, this.owner) : this.launch(id),
+    );
     if (launch === undefined) {
       return undefined;
     }
@@ -714,18 +736,23 @@ export class ObserverStore {
     const successorId = readOptional(() => this.successorId(id));
     const status = this.resolveDetailsStatus(id, launch, result, successorId);
     const waiting = readOptional(() => runWaiting(this.base, launch, status));
+    const existing = this.rows.get(id);
     const row =
-      this.rows.get(id) ??
-      buildObserverRow({
-        id,
-        launch,
-        status,
-        result,
-        successorId,
-        waiting,
-        telemetry: loadTelemetry(this.base, launch, status, result),
-        peer: status === "running" ? this.peers.get(id)?.client : undefined,
-      });
+      existing === undefined ||
+      existing.status !== status ||
+      existing.successorId !== successorId ||
+      (result !== undefined && existing.endedAt !== result.endedAt)
+        ? buildObserverRow({
+            id,
+            launch,
+            status,
+            result,
+            successorId,
+            waiting,
+            telemetry: loadTelemetry(this.base, launch, status, result),
+            peer: status === "running" ? this.peers.get(id)?.client : undefined,
+          })
+        : existing;
     const output = readOptional(() => readOutputInfo(this.base, id)) ?? {};
     return {
       launch,
@@ -755,20 +782,22 @@ export class ObserverStore {
     if (ids.includes(id)) {
       return this.openJournal(id);
     }
-    const matches = id.length >= 8 ? ids.filter((candidate) => candidate.startsWith(id)) : [];
+    const prefix = id.toLowerCase();
+    const matches =
+      prefix.length >= 8
+        ? ids.filter((candidate) => candidate.toLowerCase().startsWith(prefix))
+        : [];
     if (matches.length > 1) {
       throw new Error("Ambiguous child run prefix; use a longer ID from this parent session.");
     }
-    const prefix = id.toLowerCase();
     const candidates =
       matches.length > 0 || prefix === ""
         ? []
         : ids.filter(
-            (candidate) =>
-              this.tryLaunch(candidate)?.name?.toLowerCase().startsWith(prefix) === true,
+            (candidate) => this.launchName(candidate)?.toLowerCase().startsWith(prefix) === true,
           );
     const exact = candidates.filter(
-      (candidate) => this.launch(candidate).name?.toLowerCase() === prefix,
+      (candidate) => this.launchName(candidate)?.toLowerCase() === prefix,
     );
     const names = exact.length > 0 ? exact : candidates;
     if (names.length > 1) {

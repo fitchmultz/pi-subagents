@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import * as tui from "@earendil-works/pi-tui";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { spy } from "sinon";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { LiveState } from "../../src/agent/observation-state.ts";
 import { Viewer } from "../../src/agent/observation-view.ts";
@@ -19,12 +21,22 @@ import {
   buildFooterHints,
   buildInspectorHeader,
   buildStatusBanner,
+  buildTopBar,
   type FooterActionId,
   type FooterHintsOptions,
 } from "../../src/agent/observe-chrome.ts";
 import { DetailsDrawer } from "../../src/agent/observe-details.ts";
-import { nextMovedId, resolveScreenInput } from "../../src/agent/observe-keymap.ts";
-import { initTheme } from "../../src/agent/observe-layout.ts";
+import {
+  nextMovedId,
+  resolveScreenInput,
+  runInspectorIntent,
+  syncLiveSets,
+} from "../../src/agent/observe-keymap.ts";
+import {
+  dispatchLayoutMouse,
+  initTheme,
+  renderLayoutFrame,
+} from "../../src/agent/observe-layout.ts";
 import { RosterList } from "../../src/agent/observe-list.ts";
 import {
   breakpointOf,
@@ -51,8 +63,10 @@ import {
   type RunDetailsSnapshot,
 } from "../../src/agent/observe-model.ts";
 import { ObserverScreen, type ObserverData } from "../../src/agent/observe-screen.ts";
+import { Reading } from "../../src/agent/observe-reading.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
 import { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
+import { renderWorkbenchFrame } from "../../src/agent/observe-workbench-layout.ts";
 import { Observer } from "../../src/agent/observe.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
@@ -490,6 +504,8 @@ nodeTest(
     await nextTurn();
     await nextTurn();
     assert.equal(getEntries.mock.callCount(), 1);
+    store.setUsageTracking(false);
+    assert.equal(store.usageSummary(), "");
   },
 );
 
@@ -521,7 +537,7 @@ nodeTest(
       writeMessage(socket, frame);
       await changed.promise;
     };
-    await send({
+    const snapshot = {
       t: "snapshot",
       v: 1,
       generation: identity.token,
@@ -530,6 +546,10 @@ nodeTest(
       seq: 0,
       leafId: null,
       activity: { phase: "Working", tools: [] },
+    };
+    await send({
+      ...snapshot,
+      activity: { ...snapshot.activity, model: "alpha", thinking: "high" },
     });
     const client = channel.current;
     assert.equal(client?.connected, true);
@@ -538,6 +558,12 @@ nodeTest(
     assert.equal(client.activity, "Thinking");
     assert.equal(client.activityDetail?.provider, "local");
     assert.equal(client.revision, baseline);
+    assert.equal(client.model, "alpha");
+    assert.equal(client.thinking, "high");
+    await send(snapshot);
+    assert.equal(client.model, "");
+    assert.equal(client.thinking, "");
+    assert.equal(Object.hasOwn(client.activityDetail ?? {}, "text"), false);
 
     const delta = (count: number, blocks: unknown[], reset = false) =>
       send({
@@ -563,6 +589,7 @@ nodeTest(
 
     const closed = once(socket, "close");
     channel.pause();
+    assert.equal(client.message, undefined, "local close releases the live preview immediately");
     await closed;
     assert.equal(channel.current, undefined);
     assert.equal(channel.connecting, false);
@@ -1106,15 +1133,22 @@ nodeTest(
     const closed = once(socket, "close");
     store.setActivityLimit(1);
     await closed;
-    await store.scanNow();
-    assert.equal(store.row("second")?.liveThinking, undefined);
+    for (const field of [
+      "activity",
+      "runningTools",
+      "liveProvider",
+      "liveModel",
+      "liveThinking",
+    ] as const) {
+      assert.equal(store.row("second")?.[field], undefined);
+    }
   },
 );
 
 const { actionRow, packedHints } = createTuiActions(tui);
 
 function mouse(
-  component: tui.Component,
+  component: Pick<tui.Component, "handleMouse">,
   type: tui.TuiMouseEventType,
   x: number,
   width: number,
@@ -1520,6 +1554,7 @@ function mountScreen(
     readonly selected?: string | undefined;
     readonly width?: number | undefined;
     readonly height?: number | undefined;
+    readonly done?: () => void;
   } = {},
 ) {
   initTheme("dark", false);
@@ -1557,7 +1592,7 @@ function mountScreen(
     tui: hostTui,
     theme: plainTheme,
     keys,
-    done: () => undefined,
+    done: options.done ?? (() => undefined),
     selected: options.selected,
   });
   t.after(() => screen.dispose());
@@ -2362,5 +2397,763 @@ nodeTest(
       () => mounted.renderText().includes("New activity below"),
       "frozen reading marks appended journal activity pending after resume",
     );
+  },
+);
+
+nodeTest("out-of-range timestamps go to Earlier and never break Details", () => {
+  const invalid = row("bad-time", "completed", { createdAt: 1e20, endedAt: 1e20 });
+  assert.deepEqual(groups([invalid], "all"), [["Earlier", "bad-time"]]);
+  const drawer = new DetailsDrawer({ theme: plainTheme });
+  drawer.update(
+    {
+      launch: { ...usageLaunch("/tmp/session.jsonl"), createdAt: invalid.createdAt },
+      row: invalid,
+    },
+    now,
+  );
+  const text = drawer.render(80).join("\n");
+  assert.match(text, /Identity & Lineage/u);
+  assert.doesNotMatch(text, /Started:|Ended:/u);
+});
+
+nodeTest("home shortening normalizes repeated separators but never abbreviates a root", () => {
+  assert.equal(shortenCwd("/home/dev/code", "/home/dev///"), "~/code");
+  assert.equal(shortenCwd("C:\\Users\\dev\\repo", "C:\\Users\\dev\\\\"), "~\\repo");
+  assert.equal(shortenCwd("C:\\code", "C:\\"), "C:\\code");
+  assert.equal(shortenCwd("/code", "///"), "/code");
+});
+
+nodeTest("live and pinned inventories release disappeared run IDs", () => {
+  const seen = new Set(["still-live", "settled", "removed-live"]);
+  const pinned = new Set(["removed-pinned", "back-live"]);
+  syncLiveSets([row("still-live"), row("settled", "completed"), row("back-live")], seen, pinned);
+  assert.deepEqual(seen, new Set(["still-live", "back-live"]));
+  assert.deepEqual(pinned, new Set(["settled"]));
+});
+
+nodeTest("watch accepts case-insensitive non-hex ID prefixes", (t) => {
+  const { base, store } = fixture(t);
+  saveRun(base, "worker-NEWLINE", 4);
+  assert.equal(store.watch("WORKER-ne").launch.id, "worker-NEWLINE");
+});
+
+nodeTest(
+  "Details picks up fresh terminal, successor, and end-time changes without rescanning",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const done = saveActor(base, "finishing", 100);
+    const continued = saveActor(base, "continuing", 100);
+    await store.scanNow();
+    assert.equal(store.row("finishing")?.status, "running");
+    assert.equal(store.row("continuing")?.status, "running");
+    const result = { id: "finishing", owner: "parent", status: "completed", endedAt: 300 };
+    write(path.join(done, "result.json"), result);
+    write(path.join(continued, "successor.json"), { id: "later" });
+    assert.partialDeepStrictEqual(store.details("finishing")?.row, {
+      status: "completed",
+      live: false,
+      endedAt: 300,
+      elapsedMs: 200,
+    });
+    assert.partialDeepStrictEqual(store.details("continuing")?.row, {
+      status: "interrupted",
+      live: false,
+      successorId: "later",
+    });
+    await store.scanNow();
+    write(path.join(done, "result.json"), { ...result, endedAt: 900 });
+    write(path.join(continued, "successor.json"), { id: "later-again" });
+    assert.equal(store.details("finishing")?.row.elapsedMs, 800);
+    assert.equal(store.details("continuing")?.row.successorId, "later-again");
+  },
+);
+
+nodeTest(
+  "billing repairs update settled rows and settled prompts are loaded only on demand",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const id = "billing";
+    const dir = saveRun(base, id, 100, "Billing run");
+    const launch = store.watch(id).launch;
+    const file = path.join(dir, "result.json");
+    const result = { id, owner: "parent", status: "completed", endedAt: 500 };
+    write(file, { ...result, accountingPending: { terminalCandidate: "m", baseline: [] } });
+    await store.scanNow();
+    assert.equal(store.row(id)?.status, "completed");
+    assert.equal(store.row(id)?.costUsd, undefined);
+    write(file, { ...result, telemetry: { turns: 4, compactions: 0, costUsd: 0.25 } });
+    await store.scanNow();
+    const settled = store.row(id);
+    assert.equal(settled?.costUsd, 0.25);
+    for (const field of ["rootId", "predecessor", "sessionFile"]) {
+      assert.equal(Object.hasOwn(settled, field), false);
+    }
+    assert.equal(typeof settled.promptPreview, "string");
+    const launchPath = path.join(dir, "launch.json");
+    const opens = spy(fs, "openSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      opens.restore();
+      syncBuiltinESMExports();
+    });
+    const launchReads = () =>
+      opens.getCalls().filter(({ args: [opened] }) => opened === launchPath).length;
+    assert.equal(store.watch("BILLING RUN").launch.prompt, "");
+    assert.equal(store.watch(id).launch.sessionFile, launch.sessionFile);
+    assert.equal(launchReads(), 0);
+    write(launchPath, { ...launch, prompt: "fresh assignment" });
+    assert.equal(store.details(id)?.launch.prompt, "fresh assignment");
+    write(launchPath, { ...launch, prompt: "reopened assignment" });
+    assert.equal(store.watch(id).launch.prompt, "");
+    assert.equal(launchReads(), 1);
+    assert.equal(store.details(id)?.launch.prompt, "reopened assignment");
+    assert.equal(launchReads(), 2);
+  },
+);
+
+nodeTest("Details bounds waiting descriptions and rebuilds only for visible body changes", (t) => {
+  const fg = t.mock.fn(plainTheme.fg);
+  const drawer = new DetailsDrawer({ theme: { ...plainTheme, fg } });
+  const launch = { ...usageLaunch("/tmp/session.jsonl"), createdAt: now - 6000 };
+  const snapshot = {
+    launch,
+    row: row("drawer"),
+    waiting: {
+      since: now,
+      work: Array.from({ length: 10 }, (_, i) => ({ id: `${i}`, description: `job-${i + 1}` })),
+    },
+  };
+  drawer.update(snapshot, now);
+  const render = () => drawer.render(100).join("\n");
+  assert.match(render(), /Waiting \(10\):.*job-8 · … \+2 more/u);
+  assert.doesNotMatch(render(), /job-9/u);
+  const initial = fg.mock.callCount();
+  drawer.update(snapshot, now + 1);
+  assert.equal(fg.mock.callCount(), initial, "the same displayed duration keeps the body");
+  snapshot.row.liveModel = "new-model";
+  snapshot.row.liveProvider = "new-provider";
+  snapshot.row.liveThinking = "new-thinking";
+  drawer.update(snapshot, now + 1);
+  assert.match(render(), /new-provider\/new-model · new-thinking/u);
+  drawer.update(snapshot, now + 2000);
+  assert.match(render(), /Elapsed: 8s/u);
+  drawer.updateLayout(drawer.render(100).length, 4, () => undefined);
+  drawer.scrollBy(6);
+  assert.equal(drawer.scrollTop, 6);
+  drawer.update({ ...snapshot, launch: { ...launch, id: "other" } }, now);
+  assert.equal(drawer.scrollTop, 0);
+});
+
+async function observationSocket(
+  t: TestContext,
+  token: string,
+): Promise<PromiseWithResolvers<net.Socket>> {
+  const endpoint = preparePrivateSocketPath(agentObservationSocketPath(token));
+  const incoming = Promise.withResolvers<net.Socket>();
+  const server = net.createServer((socket) => {
+    socket.resume();
+    t.after(() => socket.destroy());
+    incoming.resolve(socket);
+  });
+  t.after(() => server.close());
+  server.listen(endpoint);
+  await once(server, "listening");
+  fs.chmodSync(endpoint, 0o600);
+  return incoming;
+}
+
+function observationSnapshot(id: string, leafId: string | null = null) {
+  return {
+    t: "snapshot",
+    v: 1,
+    generation: id,
+    rootId: id,
+    sessionId: `session-${id}`,
+    seq: 0,
+    leafId,
+    activity: { phase: "Working", tools: [] },
+  };
+}
+
+nodeTest(
+  "activity usage refresh trails a burst and cancels on disable and dispose",
+  { timeout: 5000 },
+  async (t) => {
+    const { base } = fixture(t);
+    isolateObservationSockets(t, base);
+    saveActor(base, "usage-peer", 100);
+    const incoming = await observationSocket(t, "usage-peer");
+    const sessionManager = SessionManager.inMemory(base);
+    const getEntries = sessionManager.getEntries.bind(sessionManager);
+    let collected = Promise.withResolvers<undefined>();
+    const reads = t.mock.method(sessionManager, "getEntries", () => {
+      collected.resolve(undefined);
+      return getEntries();
+    });
+    let activity = Promise.withResolvers<undefined>();
+    const store = new ObserverStore({
+      base,
+      owner: "parent",
+      sessionManager,
+      onUpdate: () => undefined,
+      onActivity: () => activity.resolve(undefined),
+    });
+    t.after(() => store.dispose());
+    store.setUsageTracking(true);
+    await store.scanNow();
+    await collected.promise;
+    await nextTurn();
+    await nextTurn();
+    const socket = await incoming.promise;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const send = async (frame: unknown) => {
+      activity = Promise.withResolvers<undefined>();
+      writeMessage(socket, frame);
+      await activity.promise;
+      await nextTurn();
+      await nextTurn();
+    };
+    const ping = (phase: string) => send({ t: "activity", activity: { phase, tools: [] } });
+    await send(observationSnapshot("usage-peer"));
+    await ping("Reading");
+    await ping("Thinking");
+    assert.equal(reads.mock.callCount(), 1);
+    collected = Promise.withResolvers<undefined>();
+    t.mock.timers.tick(1000);
+    await collected.promise;
+    await nextTurn();
+    await nextTurn();
+    assert.equal(reads.mock.callCount(), 2);
+    await ping("Working again");
+    store.setUsageTracking(false);
+    t.mock.timers.tick(1000);
+    await nextTurn();
+    await nextTurn();
+    assert.equal(reads.mock.callCount(), 2);
+    collected = Promise.withResolvers<undefined>();
+    store.setUsageTracking(true);
+    await collected.promise;
+    await nextTurn();
+    await nextTurn();
+    assert.equal(reads.mock.callCount(), 3);
+    await ping("Finishing");
+    store.dispose();
+    t.mock.timers.tick(1000);
+    await nextTurn();
+    await nextTurn();
+    assert.equal(reads.mock.callCount(), 3);
+  },
+);
+
+nodeTest(
+  "record coverage uses the indexed leaf once and live signatures reuse serialized object values",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    isolateObservationSockets(t, base);
+    const id = "coverage";
+    const dir = saveActor(base, id, 100);
+    writeSessionJournal(dir, id, "saved message");
+    const incoming = await observationSocket(t, id);
+    let changed = Promise.withResolvers<undefined>();
+    const channel = new ObservationChannel(() => changed.resolve(undefined));
+    const { identity } = store.watch(id);
+    assert.ok(identity);
+    channel.connect(identity);
+    t.after(() => channel.clear());
+    const socket = await incoming.promise;
+    const send = async (frame: unknown) => {
+      changed = Promise.withResolvers<undefined>();
+      writeMessage(socket, frame);
+      await changed.promise;
+    };
+    await send(observationSnapshot(id, `m-${id}`));
+    const client = channel.current;
+    assert.ok(client?.connected === true);
+    initTheme("dark", false);
+    const reading = new Reading(store.watch(id), {
+      tui: new tui.TuiAltScreen(new VirtualTerminal(), false),
+      hideThinking: false,
+      changed: () => undefined,
+      loaded: () => undefined,
+    });
+    const transcript = reading.transcript;
+    t.after(() => transcript.pause());
+    const records = transcript.journal.native.records;
+    const forward = t.mock.fn(records.findIndex.bind(records));
+    const backward = t.mock.fn(records.findLastIndex.bind(records));
+    records.findIndex = forward;
+    records.findLastIndex = backward;
+    const scans = () => forward.mock.callCount() + backward.mock.callCount();
+    assert.equal(transcript.sync(client), true);
+    const covered = scans();
+    assert.equal(covered, 1);
+    await send(observationSnapshot(id, `m-${id}`));
+    assert.equal(transcript.sync(client), true);
+    assert.equal(scans(), covered, "unchanged indexed leaf does not rescan journal records");
+    await send(observationSnapshot(id, "unpublished"));
+    assert.equal(transcript.sync(client), true);
+    assert.equal(scans(), covered, "a missing leaf is detected by the native ID index");
+
+    await send(observationSnapshot(id, `m-${id}`));
+    await send({
+      t: "delta",
+      settled: [],
+      tools: [],
+      message: {
+        key: 1,
+        ended: false,
+        count: 1,
+        reset: true,
+        blocks: [[0, "toolCall", "c", "read", { path: "/tmp/a" }]],
+      },
+    });
+    const partial = { content: [{ type: "text", text: "preview" }] };
+    const end = { result: { content: [] }, isError: false };
+    const args = { path: "/tmp/a" };
+    client.tools.set("c", { id: "c", name: "read", args, partial, end });
+    const call = client.message?.blocks[0];
+    assert.ok(call);
+    call.args = args;
+    const stringify = t.mock.method(JSON, "stringify");
+    assert.equal(transcript.sync(client), true);
+    assert.equal(transcript.hasNewerActivity(client), false);
+    assert.equal(transcript.hasNewerActivity(client), false);
+    for (const payload of [args, partial, end]) {
+      assert.equal(
+        stringify.mock.calls.filter(({ arguments: [value] }) => value === payload).length,
+        1,
+      );
+    }
+    const tool = client.tools.get("c");
+    assert.ok(tool);
+    tool.partial = { content: [{ type: "text", text: "new preview" }] };
+    assert.equal(transcript.hasNewerActivity(client), true);
+    changed = Promise.withResolvers<undefined>();
+    socket.end();
+    await changed.promise;
+    assert.equal(client.closed, true);
+    assert.equal(client.message, undefined);
+    assert.equal(client.tools.size, 0);
+  },
+);
+
+function appendObserverEntry(dir: string, id: string, parentId: string, message: unknown): void {
+  fs.appendFileSync(
+    path.join(dir, "session.jsonl"),
+    `${JSON.stringify({ type: "message", id, parentId, message })}\n`,
+  );
+}
+
+function toolResult(id: string, text: string) {
+  return {
+    role: "toolResult",
+    toolName: "read",
+    toolCallId: id,
+    content: [{ type: "text", text }],
+    isError: false,
+  };
+}
+
+function testReading(t: TestContext, store: ObserverStore, id: string): Reading {
+  initTheme("dark", false);
+  const reading = new Reading(store.watch(id), {
+    tui: new tui.TuiAltScreen(new VirtualTerminal(), false),
+    hideThinking: false,
+    initiallyPaused: true,
+    changed: () => undefined,
+    loaded: () => undefined,
+  });
+  t.after(() => reading.transcript.pause());
+  return reading;
+}
+
+nodeTest("PageDown at the end keeps following and PageUp at the top still freezes", (t) => {
+  const { base, store } = fixture(t);
+  saveSettledRun(base, "page-follow", 100, "content");
+  const reading = testReading(t, store, "page-follow");
+  reading.resume();
+  reading.scroll.updateLayout(reading.transcript.render(40).length, 8, () => undefined);
+  assert.equal(reading.scroll.scrollTop, 0);
+  assert.equal(reading.scroll.isFollowingEnd, true);
+  reading.page(1);
+  assert.equal(reading.following, true);
+  reading.page(-1);
+  assert.equal(reading.following, false);
+});
+
+nodeTest("expansion survives rendering a remounted tool before its content hydrates", async (t) => {
+  const { base, store } = fixture(t);
+  const dir = saveSettledRun(base, "expanded", 100, "first");
+  appendObserverEntry(dir, "result", "m-expanded", toolResult("read", "file contents"));
+  const reading = testReading(t, store, "expanded");
+  const transcript = reading.transcript;
+  reading.resume();
+  await waitUntil(() => transcript.firstLoading === undefined, "tools hydrate");
+  transcript.render(70);
+  assert.equal(transcript.select(0, 100), true);
+  transcript.toggle();
+  transcript.render(70);
+  reading.setHideThinking(true);
+  transcript.render(70);
+  const remounted = transcript.children.find(
+    (child) => child instanceof Card && child.id === "result",
+  );
+  assert.ok(remounted instanceof Card && remounted.loading);
+  assert.equal(remounted.expanded, true);
+  await waitUntil(() => remounted.ready, "remounted expanded tool hydrates");
+  assert.equal(remounted.expanded, true);
+});
+
+nodeTest(
+  "identical latest and content page requests share their in-flight journal read",
+  async (t) => {
+    const { base, store } = fixture(t);
+    saveSettledRun(base, "page-reads", 100, "content ".repeat(7000));
+    const reading = testReading(t, store, "page-reads");
+    const transcript = reading.transcript;
+    const page = t.mock.method(transcript.journal, "page");
+    reading.resume();
+    transcript.latest();
+    transcript.latest();
+    await waitUntil(() => transcript.firstLoading === undefined, "latest page hydrates");
+    assert.deepEqual(
+      page.mock.calls.map((call) => call.arguments[1]),
+      [0, 1],
+    );
+    assert.equal(
+      page.mock.calls.some((call) => call.arguments[2]?.signal?.aborted === true),
+      false,
+    );
+    const height = transcript.render(80).length;
+    assert.equal(transcript.contentPage(0, height, -1), true);
+    assert.equal(transcript.contentPage(0, height, -1), true);
+    const card = transcript.children.find((child) => child instanceof Card);
+    assert.ok(card instanceof Card);
+    await waitUntil(() => card.page === 0, "earlier page hydrates");
+    assert.deepEqual(
+      page.mock.calls.map((call) => call.arguments[1]),
+      [0, 1, 0],
+    );
+    assert.equal(
+      page.mock.calls.some((call) => call.arguments[2]?.signal?.aborted === true),
+      false,
+    );
+  },
+);
+
+nodeTest(
+  "loading row moves to the next unresolved card when new activity arrives mid-read",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const dir = saveSettledRun(base, "loading", 100, "FIRST_CONTENT");
+    const reading = testReading(t, store, "loading");
+    const transcript = reading.transcript;
+    const late = Promise.withResolvers<undefined>();
+    t.after(() => late.resolve(undefined));
+    const page = transcript.journal.page.bind(transcript.journal);
+    t.mock.method(transcript.journal, "page", async (...args: Parameters<typeof page>) => {
+      if (args[0].value.id === "late") {
+        await late.promise;
+      }
+      return page(...args);
+    });
+    reading.resume();
+    appendObserverEntry(dir, "late", "m-loading", {
+      role: "assistant",
+      content: [{ type: "text", text: "LATE_CONTENT" }],
+    });
+    assert.equal(transcript.sync(), true);
+    await waitUntil(() => transcript.firstLoading?.id === "late", "first entry hydrates");
+    const lines = transcript.render(70).map(tui.stripTerminalSequences);
+    const first = lines.findIndex((line) => line.includes("FIRST_CONTENT"));
+    const marker = lines.findIndex((line) => line.includes("Loading published content"));
+    assert.ok(first >= 0 && marker > first);
+    assert.equal(marker + 1, transcript.positions[1]?.start);
+  },
+);
+
+nodeTest(
+  "restored scroll anchors select the visible tool in the same frame and reuse unchanged render output",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const dir = saveSettledRun(base, "frame", 100, "opening");
+    appendObserverEntry(dir, "first", "m-frame", toolResult("first-call", "first file"));
+    appendObserverEntry(dir, "gap", "first", {
+      role: "assistant",
+      content: [{ type: "text", text: "gap\n\n".repeat(20) }],
+    });
+    appendObserverEntry(
+      dir,
+      "second",
+      "gap",
+      toolResult("second-call", "second file\n".repeat(20)),
+    );
+    const reading = testReading(t, store, "frame");
+    reading.resume();
+    await waitUntil(() => reading.transcript.firstLoading === undefined, "both tools hydrate");
+    const options = {
+      root: reading.scroll,
+      width: 70,
+      height: 4,
+      requestRender: () => undefined,
+      visibleReading: reading,
+    };
+    renderWorkbenchFrame({ ...options, anchor: { id: "first", offset: 0 } });
+    const first = reading.transcript.children.find(
+      (child) => child instanceof Card && child.id === "first",
+    );
+    const second = reading.transcript.children.find(
+      (child) => child instanceof Card && child.id === "second",
+    );
+    assert.ok(first instanceof Card && second instanceof Card);
+    assert.equal(first.selected, true);
+    assert.equal(second.selected, false);
+    renderWorkbenchFrame({ ...options, anchor: { id: "second", offset: 0 } });
+    assert.equal(first.selected, false);
+    assert.equal(second.selected, true);
+    const render = t.mock.method(reading.transcript, "render");
+    renderWorkbenchFrame({ ...options, anchor: { id: "second", offset: 1 } });
+    assert.equal(
+      render.mock.callCount(),
+      1,
+      "only scrolling reuses the first frame's component output",
+    );
+  },
+);
+
+nodeTest("a selected wide-glyph tool row fills its width and a click reuses body height", (t) => {
+  initTheme("dark", false);
+  const card = new Card("wide-tool");
+  card.selected = true;
+  card.publish(
+    { page: 0, pages: 1, message: toolResult("call", "wide") },
+    {},
+    {
+      tui: new tui.TuiAltScreen(new VirtualTerminal(), false),
+      cwd: process.cwd(),
+      hideThinking: false,
+    },
+  );
+  const tool = card.tool;
+  assert.ok(tool);
+  t.mock.method(tool, "render", () => ["界界界"]);
+  const containerRender = t.mock.method(tui.Container.prototype, "render");
+  const lines = card.render(7);
+  assert.equal(tui.visibleWidth(lines[0] ?? ""), 7);
+  containerRender.mock.resetCalls();
+  assert.equal(mouse(card, "click", 0, 7)?.handled, true);
+  assert.equal(card.expanded, true);
+  assert.equal(containerRender.mock.callCount(), 0);
+});
+
+nodeTest(
+  "narrow chrome keeps search clickable and compacts inspector controls before clipping",
+  () => {
+    const search = new tui.Input({ prompt: "/ ", placeholder: "filter" });
+    search.setValue("find");
+    let opened = 0;
+    const options = {
+      width: 8,
+      theme: plainTheme,
+      tab: "all" as const,
+      counts: { active: 1234, attention: 99, all: 12345 },
+      checking: false,
+      error: "",
+      searching: false,
+      searchQuery: "",
+      searchInput: search,
+      onSelectTab: () => undefined,
+      onOpenSearch: () => {
+        opened++;
+      },
+    };
+    const top = buildTopBar(options);
+    const line = tui.stripTerminalSequences(top.render(8)[0] ?? "");
+    const trigger = line.indexOf("[/]");
+    assert.ok(trigger >= 0);
+    mouse(top, "press", trigger, 8);
+    mouse(top, "release", trigger, 8);
+    mouse(top, "click", trigger, 8);
+    assert.equal(opened, 1);
+    assert.match(buildTopBar({ ...options, searching: true }).render(8)[0] ?? "", /^\/ find/u);
+
+    let details = 0;
+    let zoom = 0;
+    const header = buildInspectorHeader({
+      width: 10,
+      theme: plainTheme,
+      row: row("narrow"),
+      position: undefined,
+      activity: "Working",
+      provider: undefined,
+      model: undefined,
+      thinking: undefined,
+      drawerOpen: false,
+      zoomed: false,
+      compactHeight: true,
+      now,
+      onToggleDetails: () => {
+        details++;
+      },
+      onToggleZoom: () => {
+        zoom++;
+      },
+    });
+    const frame = renderLayoutFrame(header, 10, 1, () => undefined);
+    const controls = tui.stripTerminalSequences(frame.lines[0] ?? "");
+    const hitHeader = {
+      handleMouse: (event: tui.TuiMouseEvent) => dispatchLayoutMouse(header, frame, event),
+    };
+    assert.equal(tui.visibleWidth(controls), 10);
+    assert.match(controls, /\[i\] \[z\]$/u);
+    for (const label of ["[i]", "[z]"]) {
+      const x = controls.indexOf(label);
+      mouse(hitHeader, "press", x, 10);
+      mouse(hitHeader, "release", x, 10);
+      mouse(hitHeader, "click", x, 10);
+    }
+    assert.deepEqual([details, zoom], [1, 1]);
+  },
+);
+
+nodeTest("inspector-only actions are no-ops without an active Reading", () => {
+  for (const intent of [
+    { scope: "inspector", kind: "page-inspector", direction: 1 },
+    { scope: "inspector", kind: "scroll-top" },
+    { scope: "inspector", kind: "toggle-tool" },
+  ] as const) {
+    assert.equal(runInspectorIntent(intent, undefined), "noop");
+  }
+});
+
+nodeTest(
+  "Details pane click preserves a run hidden from the roster and Escape dismisses failed-reading Details",
+  async (t) => {
+    const { base, store } = fixture(t);
+    saveSettledRun(base, "focused", Date.now(), "DETAILS_FOCUSED");
+    saveSettledRun(base, "other", Date.now() - 2 * 86400000, "OTHER_TRANSCRIPT");
+    await store.scanNow();
+    const done = t.mock.fn();
+    const mounted = mountScreen(t, store, { selected: "focused", done });
+    const { screen, renderText, watchCalls } = mounted;
+    await waitUntil(() => renderText().includes("DETAILS_FOCUSED"), "focused run hydrates");
+    screen.handleInput("\t");
+    screen.handleInput("\x1b[D");
+    screen.handleInput("i");
+    const lines = renderText().split("\n");
+    const y = lines.findIndex((line) => line.includes("tab pane"));
+    const x = lines[y]?.indexOf("tab pane") ?? -1;
+    assert.ok(x >= 0 && y >= 0);
+    watchCalls.length = 0;
+    mouse(screen, "press", x, 120, y);
+    mouse(screen, "release", x, 120, y);
+    mouse(screen, "click", x, 120, y);
+    assert.deepEqual(watchCalls, []);
+    assert.match(renderText(), /tab list/u);
+    assert.match(renderText(), /DETAILS_FOCUSED/u);
+
+    t.mock.method(Reading.prototype, "syncClient", () => {
+      throw new Error("broken transcript fixture");
+    });
+    screen.update();
+    const failed = renderText();
+    assert.match(failed, /broken transcript fixture/u);
+    assert.match(failed, /Identity & Lineage/u);
+    screen.handleInput("\x1b");
+    assert.equal(done.mock.callCount(), 0);
+    assert.doesNotMatch(renderText(), /Identity & Lineage/u);
+  },
+);
+
+nodeTest(
+  "a failed detail connection keeps its cooldown across renders and store notifications",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    isolateObservationSockets(t, base);
+    const id = "retry-row";
+    const clock = performance.now.bind(performance);
+    let offset = 0;
+    t.mock.method(performance, "now", () => clock() + offset);
+    const dir = saveActor(base, id, 100);
+    writeSessionJournal(dir, id, "SAVED_READING");
+    const incoming = await observationSocket(t, id);
+    await store.scanNow();
+    const { screen, renderText, watchCalls } = mountScreen(t, store, { selected: id });
+    const socket = await incoming.promise;
+    assert.match(renderText(), /Connecting/u);
+    watchCalls.length = 0;
+    socket.end();
+    await waitUntil(
+      () => !renderText().includes("Connecting"),
+      "failed connect updates chrome without an inventory scan",
+    );
+    for (let i = 0; i < 3; i++) {
+      renderText();
+    }
+    assert.deepEqual(watchCalls, []);
+
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token: "not-listening",
+    });
+    await store.scanNow();
+    renderText();
+    renderText();
+    assert.deepEqual(watchCalls, [id], "a new actor token gets one connection attempt");
+    for (let i = 0; i < 3; i++) {
+      screen.update();
+      renderText();
+    }
+    assert.deepEqual(watchCalls, [id], "inventory and usage notifications do not retry");
+
+    offset = 10_000;
+    renderText();
+    renderText();
+    assert.deepEqual(watchCalls, [id, id], "the same actor can retry after cooldown");
+
+    const live = store.row(id);
+    assert.ok(live);
+    live.runningTools = 0;
+    screen.refreshActivity();
+    await waitUntil(() => watchCalls.length === 3, "activity readiness retries without a render");
+    for (let i = 0; i < 3; i++) {
+      screen.refreshActivity();
+      screen.update();
+      renderText();
+    }
+    assert.deepEqual(watchCalls, [id, id, id], "a peer that stays ready does not retry");
+
+    screen.handleInput("\t");
+    screen.handleInput("\r");
+    assert.deepEqual(watchCalls, [id, id, id, id], "explicitly opening retries immediately");
+  },
+);
+
+nodeTest(
+  "collapsed roster groups survive search but reset when their last unfiltered row disappears",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const removed = saveActor(base, "old-running-row", 100);
+    saveSettledRun(base, "past", 50, "PAST");
+    await store.scanNow();
+    const { screen, renderText } = mountScreen(t, store);
+    screen.handleInput("\x1b[D");
+    assert.doesNotMatch(renderText(), /◉ ▶ old-running-row/u);
+    screen.handleInput("/");
+    for (const key of "no match") {
+      screen.handleInput(key);
+    }
+    screen.update();
+    screen.handleInput("\x1b");
+    assert.doesNotMatch(renderText(), /◉ ▶ old-running-row/u);
+    fs.rmSync(removed, { recursive: true });
+    await store.scanNow();
+    screen.update();
+    saveActor(base, "replacement-running-row", 200);
+    await store.scanNow();
+    screen.update();
+    assert.match(renderText(), /replacement-running-row/u);
   },
 );

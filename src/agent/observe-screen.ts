@@ -9,6 +9,7 @@ import * as keymap from "./observe-keymap.ts";
 import * as layout from "./observe-layout.ts";
 import { RosterList } from "./observe-list.ts";
 import {
+  filterAndGroupRows,
   isActiveRow,
   type ObserverFilter,
   type ObserverRow,
@@ -26,10 +27,18 @@ export type { ObserverData };
 
 const MAX_SAVED_READINGS = 16;
 const SCRUB_DEBOUNCE_MS = 100;
+const CONNECTION_RETRY_MS = 5000;
 
 type ScreenView = "empty" | "visible" | "hidden" | "failed";
 type DetailsCache = { readonly id: string; readonly snapshot: RunDetailsSnapshot | undefined };
 type ModeState = { readonly layoutMode: LayoutMode; readonly paneFocus: PaneFocus };
+type ConnectionTarget = Pick<Watch["launch"], "id" | "rootId" | "sessionId"> & {
+  readonly token: string | undefined;
+};
+type ConnectionAttempt = ConnectionTarget & {
+  readonly retryAt: number;
+  activityReady: boolean;
+};
 type SimpleGlobalKind = Exclude<
   keymap.GlobalIntent["kind"],
   "set-filter" | "feed-search" | "toggle-zoom"
@@ -58,7 +67,8 @@ export class ObserverScreen extends layout.VStack {
   private detailsCache?: DetailsCache | undefined;
   private reading?: Reading | undefined;
   private attached?: { readonly reading: Reading; readonly view: ScreenView } | undefined;
-  private readonly connection = new ObservationChannel(() => this.schedule());
+  private readonly connection = new ObservationChannel(() => this.connectionChanged());
+  private connectionAttempt?: ConnectionAttempt | undefined;
   private observed = "";
   private readonly saved = new Map<string, Reading>();
   private failure = "";
@@ -102,9 +112,12 @@ export class ObserverScreen extends layout.VStack {
     return this.options.data.allRows ? this.options.data.allRows() : this.options.data.inventory();
   }
 
-  private visibleRoster(now: number): keymap.VisibleRoster {
+  private visibleRoster(
+    now: number,
+    rows: readonly ObserverRow[] = this.sourceRows(),
+  ): keymap.VisibleRoster {
     return keymap.buildVisibleRoster({
-      rows: this.sourceRows(),
+      rows,
       tab: this.filterTab,
       query: this.searchQuery,
       now,
@@ -244,6 +257,7 @@ export class ObserverScreen extends layout.VStack {
 
   private openNow(id: string): void {
     this.clearPendingOpen();
+    this.connectionAttempt = undefined;
     if (id.length === 0) {
       return;
     }
@@ -343,19 +357,53 @@ export class ObserverScreen extends layout.VStack {
     const row = this.options.data.row(id);
     if (row?.live !== true) {
       this.connection.clear();
+      this.connectionAttempt = undefined;
       return;
     }
-    if (this.connection.isActive({ rootId, sessionId, token: row.actorToken })) {
+    const target = { id, rootId, sessionId, token: row.actorToken };
+    if (!this.beginConnectionAttempt(target, row.runningTools !== undefined)) {
       return;
     }
     try {
       const watch = opened ?? this.options.data.watch(id);
       if (watch.identity !== undefined) {
         this.connection.connect(watch.identity);
+        this.schedule();
       }
     } catch {
-      /* Owner refresh retries; preserve the last confirmed conversation meanwhile. */
+      /* Keep the last confirmed conversation while this actor is unavailable. */
     }
+  }
+
+  private beginConnectionAttempt(target: ConnectionTarget, activityReady: boolean): boolean {
+    const previous = this.connectionAttempt;
+    const attempt =
+      previous?.id === target.id &&
+      previous.rootId === target.rootId &&
+      previous.sessionId === target.sessionId &&
+      previous.token === target.token
+        ? previous
+        : undefined;
+    const becameReady = activityReady && attempt?.activityReady === false;
+    if (attempt !== undefined) {
+      attempt.activityReady = activityReady;
+    }
+    if (this.connection.isActive(target)) {
+      return false;
+    }
+    const now = performance.now();
+    if (attempt !== undefined && now < attempt.retryAt && !becameReady) {
+      return false;
+    }
+    this.connectionAttempt = { ...target, retryAt: now + CONNECTION_RETRY_MS, activityReady };
+    return true;
+  }
+
+  private connectionChanged(): void {
+    if (!this.connection.connecting && this.connection.isActive(this.connectionAttempt)) {
+      this.connectionAttempt = undefined;
+    }
+    this.schedule();
   }
 
   private index(): void {
@@ -407,6 +455,7 @@ export class ObserverScreen extends layout.VStack {
       storeError: this.options.data.error(),
       rows: this.sourceRows(),
       client: this.connection.current,
+      connecting: this.connection.connecting,
       selected: this.selected,
       watchedId,
       failure: this.failure,
@@ -429,6 +478,7 @@ export class ObserverScreen extends layout.VStack {
     if (this.closed) {
       return;
     }
+    this.connect();
     const before = this.observed;
     this.observed = this.snapshot();
     const pendingBefore = this.reading?.pending;
@@ -460,8 +510,32 @@ export class ObserverScreen extends layout.VStack {
     this.schedule();
   }
 
+  private pruneCollapsedGroups(rows: readonly ObserverRow[], now: number): void {
+    if (this.collapsedGroups.size === 0) {
+      return;
+    }
+    const keys = new Set(
+      keymap.FILTER_CYCLE.flatMap((tab) =>
+        filterAndGroupRows({
+          rows,
+          tab,
+          query: "",
+          now,
+          pinnedSettledIds: this.pinnedSettledIds,
+        }).map((group) => group.key),
+      ),
+    );
+    for (const key of this.collapsedGroups) {
+      if (!keys.has(key)) {
+        this.collapsedGroups.delete(key);
+      }
+    }
+  }
+
   update(): void {
-    const visible = this.visibleRoster(Date.now());
+    const now = Date.now();
+    const visible = this.visibleRoster(now);
+    this.pruneCollapsedGroups(visible.rows, now);
     const autoOpen =
       this.reading === undefined &&
       this.selectionFailure.length === 0 &&
@@ -471,7 +545,7 @@ export class ObserverScreen extends layout.VStack {
       if (!this.userSelectedTab && visible.orderedIds.length === 0) {
         this.filterTab = keymap.chooseInitialTab(visible.rows);
       }
-      const next = this.visibleRoster(Date.now()).orderedIds[0];
+      const next = this.visibleRoster(now, visible.rows).orderedIds[0];
       if (next !== undefined) {
         this.openSelected(next, false);
       }
@@ -557,7 +631,7 @@ export class ObserverScreen extends layout.VStack {
 
   private handleEscape(): void {
     const outcome = keymap.resolveEscapeOutcome({
-      drawerVisible: this.drawerOpen && this.view() === "visible",
+      drawerVisible: this.drawerOpen,
       layoutMode: this.layoutMode,
       hasQuery: this.searchQuery.length > 0,
     });
@@ -746,7 +820,7 @@ export class ObserverScreen extends layout.VStack {
       this.paint();
       return;
     }
-    const effect = keymap.runInspectorIntent(intent, this.reading, this.activeReading());
+    const effect = keymap.runInspectorIntent(intent, this.activeReading());
     if (effect === "follow-live") {
       this.followLive();
     } else if (effect === "paint") {
@@ -764,7 +838,7 @@ export class ObserverScreen extends layout.VStack {
   private structure(): void {
     const now = Date.now();
     const { data, theme, keys, tui } = this.options;
-    const width = Math.max(20, this.lastWidth > 0 ? this.lastWidth : tui.terminal.columns);
+    const width = Math.max(1, this.lastWidth > 0 ? this.lastWidth : tui.terminal.columns);
     const height = Math.max(8, this.lastHeight > 0 ? this.lastHeight : tui.terminal.rows);
     const visible = this.visibleRoster(now);
     const storedRow =

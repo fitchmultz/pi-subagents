@@ -36,13 +36,20 @@ type HydrationPhase =
 /** The mounted page window: following live activity, or frozen above a named entry. */
 type Window = { readonly kind: "live" } | { readonly kind: "history"; readonly before: string };
 
-function jsonField(value: unknown): string {
-  return value === undefined ? "" : JSON.stringify(value);
-}
+const objectSignatures = new WeakMap<object, string>();
 
 function valueSignature(value: unknown): string {
-  const text = jsonField(value);
-  return text.length === 0 ? "" : createHash("sha256").update(text).digest("base64");
+  const object = typeof value === "object" && value !== null ? value : undefined;
+  const cached = object === undefined ? undefined : objectSignatures.get(object);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const signature =
+    value === undefined ? "" : createHash("sha256").update(JSON.stringify(value)).digest("base64");
+  if (object !== undefined) {
+    objectSignatures.set(object, signature);
+  }
+  return signature;
 }
 
 function activeClient(client: ObservationClient | undefined): ObservationClient | undefined {
@@ -66,7 +73,7 @@ function liveSignature(client?: ObservationClient): string {
           .join(",")}`
       : "";
   const toolsPart = [...active.tools.values()]
-    .map((tool) => `${tool.id}:${jsonField(tool.partial)}:${jsonField(tool.end)}`)
+    .map((tool) => `${tool.id}:${valueSignature(tool.partial)}:${valueSignature(tool.end)}`)
     .join(",");
   return msgPart.length > 0 || toolsPart.length > 0 ? `${msgPart}|${toolsPart}` : "";
 }
@@ -86,6 +93,7 @@ export class ObserverTranscript extends Container {
   private stop = 0;
   private entries: NativeRecord[] = [];
   private syncedRecords = 0;
+  private coverage?: { leaf: string; index: number } | undefined;
   private syncedLive = "";
   private selected?: string | undefined;
   private mounted: Card[] = [];
@@ -174,14 +182,22 @@ export class ObserverTranscript extends Container {
     return true;
   }
   private recordCoverage(leaf: string | null | undefined): number {
-    const records = this.journal.native.records;
+    const { records, byId } = this.journal.native;
     if (leaf === undefined) {
       return records.length;
     }
     if (leaf === null) {
       return Math.min(1, records.length);
     }
-    const index = records.findIndex((record) => record.value.id === leaf);
+    if (!byId.has(leaf)) {
+      return records.length;
+    }
+    const cached = this.coverage;
+    if (cached?.leaf === leaf && records[cached.index]?.value.id === leaf) {
+      return cached.index + 1;
+    }
+    const index = records.findLastIndex((record) => record.value.id === leaf);
+    this.coverage = { leaf, index };
     return index < 0 ? records.length : index + 1;
   }
   private mountTail(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
@@ -293,6 +309,7 @@ export class ObserverTranscript extends Container {
       card = this.cards.get(live) ?? new Card(id);
       this.cards.delete(live);
       card.id = id;
+      card.expanded ||= this.expanded.has(id);
       this.cards.set(id, card);
     }
     if (!card.ready) {
@@ -311,7 +328,11 @@ export class ObserverTranscript extends Container {
     );
   }
   private load(entry: NativeRecord, card: Card, request: PageRequest): void {
-    if (this.paused || this.jobs.get(card.id)?.request === request) {
+    const active = this.jobs.get(card.id)?.request;
+    if (
+      this.paused ||
+      (active?.requested === request.requested && active.navigation === request.navigation)
+    ) {
       return;
     }
     this.pages.set(card.id, request);
@@ -377,8 +398,10 @@ export class ObserverTranscript extends Container {
   }
   private settled(card: Card, navigation?: -1 | 1): void {
     this.jobs.delete(card.id);
-    if (!this.firstLoading) {
-      this.removeChild(this.loadingRow);
+    this.removeChild(this.loadingRow);
+    const next = this.firstLoading;
+    if (next !== undefined) {
+      this.children.splice(this.children.indexOf(next), 0, this.loadingRow);
     }
     this.version++;
     if (navigation === undefined) {
@@ -411,7 +434,6 @@ export class ObserverTranscript extends Container {
     if (!card) {
       return;
     }
-    card.expanded ||= this.expanded.has(id);
     card.publish(page, args, this.display);
     if (page.pages > 1) {
       card.footer.addChild(new Text(`Content page ${page.page + 1}/${page.pages}`, 0, 0));
@@ -599,10 +621,12 @@ export class ObserverTranscript extends Container {
       const height = child.render(width).length;
       if (child instanceof Card) {
         this.positions.push({ id: child.id, start, end: start + height });
-        if (child.expanded) {
-          this.expanded.add(child.id);
-        } else {
-          this.expanded.delete(child.id);
+        if (!child.loading) {
+          if (child.expanded) {
+            this.expanded.add(child.id);
+          } else {
+            this.expanded.delete(child.id);
+          }
         }
       }
       start += height;
