@@ -234,11 +234,17 @@ export class CompletionCoordinator {
       this.scheduleTreeRecheck();
       return;
     }
-    deliver(this.pi, context, notices, (bytes) => {
-      if (this.binding === binding) {
-        this.unconsumedBytes += bytes;
-      }
-    });
+    deliver(
+      this.pi,
+      context,
+      notices,
+      (bytes) => {
+        if (this.binding === binding) {
+          this.unconsumedBytes += bytes;
+        }
+      },
+      () => this.binding === binding,
+    );
     if (
       this.binding === binding &&
       this.watchdog.pending &&

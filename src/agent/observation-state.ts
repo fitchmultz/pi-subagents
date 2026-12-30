@@ -169,17 +169,22 @@ export class LiveState {
     }
   }
   private assistant(type: MessageEvent["type"], message: AssistantMessage): void {
-    let key = this.message?.key;
-    if (type === "message_start" || key === undefined) {
+    if (type === "message_start" || this.message === undefined) {
+      this.resolve();
       // A previous message still here was never found in the session tree.
-      this.evicted += key === undefined ? 0 : 1;
-      key = ++this.nextKey;
+      this.evicted += this.message === undefined ? 0 : 1;
+      this.message = {
+        key: ++this.nextKey,
+        kind: type === "message_end" ? "awaiting-publication" : "streaming",
+        message,
+      };
+    } else {
+      this.message = {
+        key: this.message.key,
+        kind: type === "message_end" ? "awaiting-publication" : "streaming",
+        message,
+      };
     }
-    this.message = {
-      key,
-      kind: type === "message_end" ? "awaiting-publication" : "streaming",
-      message,
-    };
     this.version++;
   }
   tool(event: ToolEvent): void {

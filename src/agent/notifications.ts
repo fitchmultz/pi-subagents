@@ -156,9 +156,13 @@ export function deliver(
   ctx: ExtensionContext,
   notices: readonly Completion[],
   dispatched?: (contentBytes: number) => void,
+  active?: () => boolean,
 ): void {
   const idle = ctx.isIdle();
   for (const [index, notice] of notices.entries()) {
+    if (active !== undefined && !active()) {
+      break;
+    }
     hold(notice.owner, notice.id);
     try {
       pi.sendMessage(notice.message, {
@@ -170,7 +174,9 @@ export function deliver(
       release(notice.owner, notice.id);
       throw error;
     }
-    dispatched?.(noticeContentBytes(notice));
+    if (active === undefined || active()) {
+      dispatched?.(noticeContentBytes(notice));
+    }
   }
 }
 
@@ -584,6 +590,34 @@ function preparePendingNotices(
   return prepared;
 }
 
+function tryBuildNotice(
+  item: PreparedNotice,
+  allocated: number,
+  context: {
+    readonly base: string;
+    readonly watchPaths: Set<string>;
+    readonly tracker: FailureTracker;
+  },
+): Completion | undefined {
+  if (item.kind === "interrupted") {
+    return item.notice;
+  }
+  try {
+    const budget = Math.max(0, allocated - item.headerBytes);
+    return notification(item.loaded.launch, item.loaded.result, {
+      file: item.file,
+      size: item.size,
+      budget,
+      header: item.header,
+    });
+  } catch (error) {
+    recordPartialFailure(context.tracker, context.base, context.watchPaths, item.runId, error, {
+      includeOutput: true,
+    });
+    return undefined;
+  }
+}
+
 function buildWaveNotices(
   prepared: readonly PreparedNotice[],
   waveBudget: WaveBudget | undefined,
@@ -593,33 +627,47 @@ function buildWaveNotices(
     readonly tracker: FailureTracker;
   },
 ): { readonly notices: Completion[]; readonly deferredCount: number } {
+  if (prepared.length === 0) {
+    return { notices: [], deferredCount: 0 };
+  }
   const notices: Completion[] = [];
-  const budgets = allocateCompletionBudgets(
-    prepared.map((item) => item.totalBytes),
-    waveBudget,
-  );
-  for (const [index, item] of prepared.slice(0, budgets.length).entries()) {
-    if (item.kind === "interrupted") {
-      notices.push(item.notice);
-      continue;
+  let cursor = 0;
+  let spent = 0;
+  let remainingAvailable = waveBudget?.availableBytes ?? Infinity;
+  while (cursor < prepared.length) {
+    const currentBudget: WaveBudget | undefined =
+      waveBudget === undefined
+        ? undefined
+        : {
+            availableBytes: remainingAvailable,
+            unconsumedBytes: waveBudget.unconsumedBytes + spent,
+          };
+    const slice = prepared.slice(cursor);
+    const budgets = allocateCompletionBudgets(
+      slice.map((item) => item.totalBytes),
+      currentBudget,
+    );
+    if (budgets.length === 0) {
+      break;
     }
-    try {
-      const budget = Math.max(0, (budgets[index] ?? 0) - item.headerBytes);
-      notices.push(
-        notification(item.loaded.launch, item.loaded.result, {
-          file: item.file,
-          size: item.size,
-          budget,
-          header: item.header,
-        }),
-      );
-    } catch (error) {
-      recordPartialFailure(context.tracker, context.base, context.watchPaths, item.runId, error, {
-        includeOutput: true,
-      });
+    let failed = false;
+    for (const [offset, item] of slice.slice(0, budgets.length).entries()) {
+      const allocated = budgets[offset] ?? 0;
+      const built = tryBuildNotice(item, allocated, context);
+      cursor += 1;
+      if (built === undefined) {
+        failed = true;
+        break;
+      }
+      notices.push(built);
+      spent += allocated;
+      remainingAvailable = Math.max(0, remainingAvailable - allocated);
+    }
+    if (!failed) {
+      break;
     }
   }
-  const deferredCount = prepared.length - budgets.length;
+  const deferredCount = prepared.length - cursor;
   appendQueueHint(notices, deferredCount);
   return { notices, deferredCount };
 }

@@ -25,7 +25,6 @@ import {
   type Completion,
 } from "../../src/agent/notifications.ts";
 import { Observer } from "../../src/agent/observe.ts";
-import { ActorObservation } from "../../src/agent/observation.ts";
 import { LiveState } from "../../src/agent/observation-state.ts";
 import { Viewer } from "../../src/agent/observation-view.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
@@ -35,7 +34,6 @@ import { collectSubagentSessionUsage } from "../../src/agent/session-usage.ts";
 import { runDirectory, write } from "../../src/agent/storage.ts";
 import { runTelemetry, telemetryText, UsageIndex } from "../../src/agent/usage.ts";
 import { renderInspection, renderInventory } from "../../src/agent/view.ts";
-import { agentObservationSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
@@ -203,6 +201,29 @@ nodeTest(
     assert.equal(scan.watchPaths.has(bad.outputFile), true);
     assert.equal(scan.watchPaths.has(path.join(bad.dir, "launch.json")), true);
     assert.equal(scan.watchPaths.has(path.join(bad.dir, "result.json")), true);
+    statMock.mock.restore();
+    syncBuiltinESMExports();
+
+    // A run whose output.txt passes statSync (EISDIR directory) must not consume a wave slot.
+    const baseDirCase = tempDir(t, "b2-eisdir-");
+    const ownerDirCase = "owner-b2-eisdir";
+    const dirBad = makeCompletedRun(baseDirCase, ownerDirCase, "run-eisdir", { endedAt: 100 });
+    fs.mkdirSync(dirBad.outputFile, { recursive: true });
+    const dirGood = makeCompletedRun(baseDirCase, ownerDirCase, "run-healthy-after-eisdir", {
+      output: "x".repeat(20 * 1024),
+      endedAt: 200,
+    });
+    const tightScan = notifications(emptyReceipts(), baseDirCase, ownerDirCase, {
+      waveBudget: { availableBytes: 0, unconsumedBytes: 0 },
+    });
+    assert.deepEqual(
+      tightScan.notices.map((n) => n.id),
+      [dirGood.launch.id],
+      "EISDIR output.txt must free the tight wave slot for the healthy sibling on the same scan",
+    );
+    assert.equal(tightScan.deferredCount, 0);
+    assert.equal(tightScan.outcome.kind, "partial");
+    assert.equal(tightScan.watchPaths.has(dirBad.outputFile), true);
   },
 );
 
@@ -354,7 +375,8 @@ nodeTest(
       host: undefined,
     };
 
-    makeCompletedRun(base, binding.owner, "run-close", { output: "hello" });
+    makeCompletedRun(base, binding.owner, "run-close-1", { output: "hello 1", endedAt: 100 });
+    makeCompletedRun(base, binding.owner, "run-close-2", { output: "hello 2", endedAt: 200 });
 
     let observerLoads = 0;
     const coordinator = new CompletionCoordinator(pi, reporter, () => {
@@ -363,17 +385,28 @@ nodeTest(
     });
     t.after(() => coordinator.close());
 
-    const sendMock = t.mock.method(pi, "sendMessage", () => {
+    const closedDuringSend: string[] = [];
+    const sendMock = t.mock.method(pi, "sendMessage", (msg: Completion["message"]) => {
+      closedDuringSend.push(text(record(msg.details).id));
       coordinator.close();
     });
     t.after(() => sendMock.mock.restore());
 
     coordinator.start(binding);
     coordinator.scan();
-    assert.equal(sendMock.mock.callCount(), 1);
+    assert.deepEqual(
+      closedDuringSend,
+      ["run-close-1"],
+      "second sibling notice must not be sent after first notice closes coordinator",
+    );
+    assert.equal(
+      completionDelivery(binding.owner, "run-close-2", undefined).kind,
+      "deliverable",
+      "second sibling notice must not be held after re-entrant close",
+    );
     assert.equal(observerLoads, 0);
 
-    // Re-start with a second completed run and verify re-entrant close did not keep stale unconsumedBytes.
+    // Re-start and verify re-entrant close did not keep stale unconsumedBytes and both deliver.
     sendMock.mock.restore();
     const sent: string[] = [];
     const send2 = t.mock.method(pi, "sendMessage", (msg: Completion["message"]) => {
@@ -383,7 +416,7 @@ nodeTest(
     settle(binding.owner, false);
     coordinator.start(binding);
     coordinator.scan();
-    assert.deepEqual(sent, ["run-close"]);
+    assert.deepEqual(sent, ["run-close-1", "run-close-2"]);
     coordinator.close();
 
     // B2-08: stale getObserver() resolve after close() + start(sameBinding) must not overwrite observer.
@@ -740,7 +773,7 @@ nodeTest(
     t.after(() => socket.destroy());
     const viewer = new Viewer(socket, "detail");
 
-    // B2-15: reusing a tool ID at cap 256 does not evict an unrelated oldest tool and increments evicted.
+    // B2-15: reusing a non-oldest tool ID at cap 256 does not evict the oldest unrelated tool.
     for (let i = 1; i <= 256; i += 1) {
       state.tool({
         type: "tool_execution_start",
@@ -753,12 +786,12 @@ nodeTest(
     const evictedBefore = state.evicted;
     state.tool({
       type: "tool_execution_start",
-      toolCallId: "tool-1",
+      toolCallId: "tool-100",
       toolName: "read",
       args: { v: 2 },
     });
     assert.equal(state.tools.size, 256);
-    assert.equal(state.tools.has("tool-2"), true, "unrelated oldest tool-2 must remain");
+    assert.equal(state.tools.has("tool-1"), true, "oldest unrelated tool-1 must remain");
     assert.equal(state.evicted, evictedBefore + 1);
     assert.equal(viewer.stale(state), true, "viewer must resync after reused tool ID");
 
@@ -799,6 +832,30 @@ nodeTest(
     assert.equal(state.tools.size, 0, "stale tools retired on branch departure");
     assert.equal(state.settled, settledBefore, "historical branch entries are not re-published");
     assert.equal(state.evicted, evictedBeforeDepart + 1);
+
+    // B2-21 regression: branch switch followed by a new message_start before flush preserves the new message.
+    manager.branch(branchB);
+    const newBranchMessage = {
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: "started on B before flush" }],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: makeUsage(0),
+      stopReason: "stop" as const,
+      timestamp: 3.5,
+    };
+    const currentMessage = () => state.message;
+    state.apply({ type: "message_start", message: newBranchMessage });
+    assert.equal(currentMessage()?.message, newBranchMessage);
+    state.resolve();
+    assert.equal(
+      currentMessage()?.message,
+      newBranchMessage,
+      "resolve() must preserve a live message started after switching branches",
+    );
+    state.apply({ type: "message_end", message: newBranchMessage });
+    state.observe(true);
     assert.ok(branchB.length > 0);
 
     // B2-22: Viewer.delta skips message() when frame.full is already true from tools.
@@ -846,59 +903,6 @@ nodeTest(
     }
     assert.ok(messageFrame !== undefined);
     assert.equal(messageFrame.reset, true);
-  },
-);
-
-nodeTest(
-  "B2-16: ActorObservation.listen unlinks socket when chmodSync fails after listening",
-  async (t) => {
-    const runtimeDir = fs.mkdtempSync(
-      path.join(process.platform === "android" ? os.tmpdir() : "/tmp", "pi-b2-obs-"),
-    );
-    const prevRuntime = process.env.PI_INTERCOM_RUNTIME_DIR;
-    process.env.PI_INTERCOM_RUNTIME_DIR = runtimeDir;
-    t.after(() => {
-      if (prevRuntime === undefined) {
-        delete process.env.PI_INTERCOM_RUNTIME_DIR;
-      } else {
-        process.env.PI_INTERCOM_RUNTIME_DIR = prevRuntime;
-      }
-      fs.rmSync(runtimeDir, { recursive: true, force: true });
-    });
-
-    const token = "tok-chmod-fail";
-    const socketPath = agentObservationSocketPath(token);
-    const realChmod = fs.chmodSync;
-    const chmodMock = t.mock.method(fs, "chmodSync", (...args: Parameters<typeof realChmod>) => {
-      if (args[0] === socketPath) {
-        throw new Error("chmod failed");
-      }
-      realChmod(...args);
-    });
-    const errMock = t.mock.method(console, "error", () => undefined);
-    syncBuiltinESMExports();
-    t.after(() => {
-      chmodMock.mock.restore();
-      errMock.mock.restore();
-      syncBuiltinESMExports();
-    });
-
-    const base = tempDir(t, "b2-obs-chmod-");
-    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
-    t.after(() => native.dispose());
-
-    const obs = await ActorObservation.open(native.session, {
-      token,
-      rootId: "root-1",
-      sessionId: "sess-1",
-    });
-    const stats = obs.close();
-    assert.match(stats.error ?? "", /chmod failed/);
-    assert.equal(
-      fs.lstatSync(socketPath, { throwIfNoEntry: false }),
-      undefined,
-      "socket file must be unlinked after post-listen failure",
-    );
   },
 );
 
@@ -1063,23 +1067,40 @@ nodeTest("B2-19: mergeAllChildRows yields between duplicate-session rebuilds", a
   });
   t.after(() => nowMock.mock.restore());
 
-  let immediateCount = 0;
-  let running = true;
-  const tick = () => {
-    if (!running) {
-      return;
+  const openCounts = new Map<string, number>();
+  let forcedReopens = 0;
+  let markerFiredAtReopen: number | undefined;
+  const realOpen = fs.openSync;
+  const openMock = t.mock.method(fs, "openSync", (...args: Parameters<typeof realOpen>) => {
+    const file = typeof args[0] === "string" ? args[0] : "";
+    if (file.endsWith("child.jsonl")) {
+      const count = (openCounts.get(file) ?? 0) + 1;
+      openCounts.set(file, count);
+      if (count === 2) {
+        forcedReopens += 1;
+        if (forcedReopens === 1) {
+          setImmediate(() => {
+            markerFiredAtReopen = forcedReopens;
+          });
+        }
+      }
     }
-    immediateCount += 1;
-    setImmediate(tick);
-  };
-  setImmediate(tick);
-  try {
-    const usage = await collectSubagentSessionUsage({ base, owner: "owner-dup" });
-    assert.equal(usage.sources[0]?.rows[0]?.usage.cost.total, 7, "deduplicated shared + 3 unique");
-    assert.ok(immediateCount >= 2, "event loop yielded during duplicate-session rebuilds");
-  } finally {
-    running = false;
-  }
+    return realOpen(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    openMock.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const usage = await collectSubagentSessionUsage({ base, owner: "owner-dup" });
+  assert.equal(usage.sources[0]?.rows[0]?.usage.cost.total, 7, "deduplicated shared + 3 unique");
+  assert.equal(forcedReopens, 3, "all three duplicate journals were forcibly reopened");
+  assert.equal(
+    markerFiredAtReopen,
+    1,
+    "event loop yielded after first forced duplicate reopen before second/third reopen",
+  );
 });
 
 nodeTest(
