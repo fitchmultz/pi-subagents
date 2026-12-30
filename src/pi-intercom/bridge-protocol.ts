@@ -33,8 +33,8 @@ export function object(value: unknown, fields: readonly string[]): UnknownRecord
 }
 
 export function label(value: unknown, field: string, max = 512): string {
-  // Labels are single-line identifiers and paths; reject C0/C1 controls and DEL.
-  const controls = /[\u0000-\u001f\u007f-\u009f]/;
+  // Labels are single-line identifiers and paths; reject C0/C1 controls, DEL, and Unicode line breaks.
+  const controls = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
   if (
     typeof value !== "string" ||
     value.trim() === "" ||
@@ -110,8 +110,13 @@ let logSink: LogSink = { kind: "writable" };
 let audit: { readonly file: AuditFile; lost: number } | undefined;
 
 /** Sends every later audit event to a private, size-rotated file instead of stdout. */
-export function auditTo(path: string): void {
-  audit = { file: new AuditFile(path), lost: 0 };
+export function auditTo(path: string, protectedPaths: readonly string[] = []): void {
+  audit = { file: new AuditFile(path, protectedPaths), lost: 0 };
+}
+
+/** Revalidates the active audit file against protected configuration, TLS, and wake paths. */
+export function checkAuditProtectedPaths(protectedPaths: readonly string[]): void {
+  audit?.file.assertNotAliased(protectedPaths);
 }
 
 function formatLogLine(event: string, fields: UnknownRecord): string {

@@ -20,13 +20,18 @@ export function readBridgeFile(path: string, privateFile: boolean, limit: number
     if (!stat.isFile() || stat.size > limit) {
       throw new Error("Configuration/TLS file must be a bounded regular file.");
     }
-    if (privateFile && (stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)) {
-      throw new Error("Config and TLS key must be owned by the current user with mode 0600.");
+    if (
+      privateFile &&
+      (stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || stat.nlink !== 1)
+    ) {
+      throw new Error(
+        "Config and TLS key must be owned by the current user with mode 0600 and one link.",
+      );
     }
     const maxRead = limit + 1;
     const chunks: Buffer[] = [];
     let total = 0;
-    const chunkSize = Math.min(Math.max(stat.size + 1, 1), maxRead, 65536);
+    const chunkSize = Math.min(Math.max(stat.size + 1, 4096), maxRead, 65536);
     while (total < maxRead) {
       const remaining = maxRead - total;
       const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
@@ -78,7 +83,11 @@ export function writeBridgeFile(path: string, data: string | Buffer, mode: numbe
     }
   } finally {
     if (!renamed) {
-      rmSync(temporary, { force: true });
+      try {
+        rmSync(temporary, { force: true });
+      } catch {
+        // Best-effort cleanup of the temporary file must not mask the primary write or rename error.
+      }
     }
   }
 }

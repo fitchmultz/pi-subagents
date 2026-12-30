@@ -9,7 +9,7 @@ import { getBrokerSocketPath } from "./broker/paths.ts";
 import { Handshakes, verdict } from "./bridge-admission.ts";
 import { loadConfig, sameListener, type Config, type Identity } from "./bridge-config.ts";
 import { MailboxPool } from "./bridge-mailbox.ts";
-import { Fault, auditTo, log, wait } from "./bridge-protocol.ts";
+import { Fault, auditTo, checkAuditProtectedPaths, log, wait } from "./bridge-protocol.ts";
 import { Session } from "./bridge-session.ts";
 import { cancellationScopeFor, operationFor, routeFor } from "./bridge-routes.ts";
 import { reply, replyFault } from "./bridge-http.ts";
@@ -23,9 +23,19 @@ const MAX_CONNECTIONS = 128;
 
 function errorDetail(error: unknown): string {
   const message = errorMessage(error)
-    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
     .trim();
   return message === "" ? "Unknown failure" : message;
+}
+
+function protectedPaths(configPath: string, config: Config): string[] {
+  const paths = [configPath, config.ca, config.cert, config.key];
+  for (const identity of config.clients.values()) {
+    if (identity.wake !== undefined) {
+      paths.push(identity.wake.envFile);
+    }
+  }
+  return paths;
 }
 
 interface Connection {
@@ -147,6 +157,7 @@ class Bridge {
         // authenticate() rejects and records unauthorized ones; admission() re-checks requests.
         rejectUnauthorized: false,
         handshakeTimeout: 10000,
+        connectionsCheckingInterval: 1000,
       },
       (req, res) => {
         const handler = this.handle(req, res).catch(() => {
@@ -342,9 +353,14 @@ class Bridge {
       if (!sameListener(next, this.config)) {
         throw new Error("TLS/listener rotation requires restarting the helper.");
       }
+      checkAuditProtectedPaths(protectedPaths(this.configPath, next));
       this.config = next;
       this.revokeRemoved();
-      this.deliveries.rearm();
+      try {
+        this.deliveries.rearm();
+      } catch (error) {
+        log("wake_rearm", { result: "storage_failed", reason: errorDetail(error) });
+      }
       log("allowlist_reloaded", { result: "accepted", clients: next.clients.size });
     } catch (error) {
       this.config = { ...this.config, clients: new Map() };
@@ -547,11 +563,12 @@ function main(): void {
     return;
   }
   try {
-    if (args.audit !== undefined) {
-      auditTo(resolve(args.audit));
-    }
     const path = resolve(args.config);
-    new Bridge(loadConfig(path), path).start();
+    const config = loadConfig(path);
+    if (args.audit !== undefined) {
+      auditTo(resolve(args.audit), protectedPaths(path, config));
+    }
+    new Bridge(config, path).start();
   } catch (error) {
     process.stderr.write(`${errorDetail(error)}\n`);
     process.stderr.write(

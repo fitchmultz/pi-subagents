@@ -1,4 +1,4 @@
-import type { Socket } from "node:net";
+import { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import type { Config, Identity } from "./bridge-config.ts";
 import { fingerprint, log } from "./bridge-protocol.ts";
@@ -53,14 +53,46 @@ export function verdict(socket: TLSSocket, clients: Config["clients"], stopping:
   return stopping ? rejected("shutting_down") : { identity, expires };
 }
 
+/** Returns underlying raw transport sockets wrapped by a TLSSocket, if any. */
+function wrappedSockets(socket: TLSSocket): Socket[] {
+  const record: unknown = socket;
+  if (!isRecord(record)) {
+    return [];
+  }
+  const candidates: Socket[] = [];
+  if (record.socket instanceof Socket) {
+    candidates.push(record.socket);
+  }
+  if (record._parent instanceof Socket && record._parent !== record.socket) {
+    candidates.push(record._parent);
+  }
+  return candidates;
+}
+
 /**
  * Records TLS connections that end before authentication decides them. A connection that
  * closes without sending a byte is a TCP health probe, not an authentication attempt.
  */
 export class Handshakes {
-  /** Remote ends of TCP connections that have no authentication decision yet. */
-  private readonly pending = new Set<string>();
+  /** Pending TCP sockets and their captured remote ends before authentication decides them. */
+  private readonly pending = new Map<Socket, string>();
   private generation = 0;
+
+  private takePending(socket: TLSSocket): string | undefined {
+    const direct = this.pending.get(socket);
+    if (direct !== undefined) {
+      this.pending.delete(socket);
+      return direct;
+    }
+    for (const candidate of wrappedSockets(socket)) {
+      const remote = this.pending.get(candidate);
+      if (remote !== undefined) {
+        this.pending.delete(candidate);
+        return remote;
+      }
+    }
+    return undefined;
+  }
 
   /** Follows a new TCP connection until authentication decides it or it closes. */
   opened(socket: Socket): void {
@@ -69,9 +101,9 @@ export class Handshakes {
       return;
     }
     const generation = this.generation;
-    this.pending.add(remote);
+    this.pending.set(socket, remote);
     socket.once("close", () => {
-      if (generation === this.generation && this.pending.delete(remote) && socket.bytesRead > 0) {
+      if (generation === this.generation && this.pending.delete(socket) && socket.bytesRead > 0) {
         log("connection_rejected", {
           remote,
           result: "tls_authentication_failed",
@@ -83,9 +115,8 @@ export class Handshakes {
 
   /** Records a TLS failure on a connection that is still open. */
   failed(error: Error, socket: TLSSocket): void {
-    const remote = remoteOf(socket);
-    // Without a remote end the socket already closed, and opened() recorded it.
-    if (remote !== undefined && this.pending.delete(remote)) {
+    const remote = this.takePending(socket);
+    if (remote !== undefined) {
       log("connection_rejected", {
         remote,
         result: "tls_authentication_failed",
@@ -96,11 +127,8 @@ export class Handshakes {
 
   /** Ends tracking of a completed handshake and returns its remote end for the audit. */
   decided(socket: TLSSocket): string | undefined {
-    const remote = remoteOf(socket);
-    if (remote !== undefined) {
-      this.pending.delete(remote);
-    }
-    return remote;
+    const pendingRemote = this.takePending(socket);
+    return remoteOf(socket) ?? pendingRemote;
   }
 
   /** Forgets connections the bridge is about to cut itself; the caller records why. */

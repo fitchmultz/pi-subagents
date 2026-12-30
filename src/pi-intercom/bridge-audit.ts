@@ -1,4 +1,15 @@
-import { closeSync, constants, fstatSync, openSync, renameSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+  type Stats,
+} from "node:fs";
 import { hasErrorCode } from "../shared/unknown.ts";
 
 export const AUDIT_GENERATION_BYTES = 8 * 1024 * 1024;
@@ -8,18 +19,65 @@ interface Generation {
   size: number;
 }
 
-function openGeneration(path: string): Generation {
-  const fd = openSync(
-    path,
-    constants.O_WRONLY |
-      constants.O_APPEND |
-      constants.O_CREAT |
-      constants.O_NOFOLLOW |
-      constants.O_NONBLOCK,
-    0o600,
-  );
+function assertFileNotAliased(
+  file: { readonly dev: number; readonly ino: number },
+  protectedPaths: readonly string[],
+): void {
+  for (const protectedPath of protectedPaths) {
+    const stat = lstatSync(protectedPath, { throwIfNoEntry: false });
+    if (stat !== undefined && stat.dev === file.dev && stat.ino === file.ino) {
+      throw new Error(
+        "The audit file must not alias a bridge configuration, TLS, or wake credential file.",
+      );
+    }
+  }
+}
+
+function unlinkIfSameFile(
+  path: string,
+  file: { readonly dev: number; readonly ino: number },
+): void {
   try {
-    const stat = fstatSync(fd);
+    const current = lstatSync(path, { throwIfNoEntry: false });
+    if (current !== undefined && current.dev === file.dev && current.ino === file.ino) {
+      unlinkSync(path);
+    }
+  } catch {
+    // Cleanup of a newly created audit file must not mask the primary error.
+  }
+}
+
+function openGeneration(path: string, protectedPaths: readonly string[]): Generation {
+  let fd: number;
+  let created = false;
+  try {
+    fd = openSync(
+      path,
+      constants.O_WRONLY |
+        constants.O_APPEND |
+        constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_NOFOLLOW |
+        constants.O_NONBLOCK,
+      0o600,
+    );
+    created = true;
+  } catch (error) {
+    if (!hasErrorCode(error, "EEXIST")) {
+      throw error;
+    }
+    fd = openSync(
+      path,
+      constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  }
+  let stat: Stats | undefined;
+  try {
+    if (created) {
+      fchmodSync(fd, 0o600);
+    }
+    stat = fstatSync(fd);
+    assertFileNotAliased(stat, protectedPaths);
     if (
       !stat.isFile() ||
       stat.uid !== process.getuid?.() ||
@@ -30,7 +88,17 @@ function openGeneration(path: string): Generation {
     }
     return { fd, size: stat.size };
   } catch (error) {
+    if (created && stat === undefined) {
+      try {
+        stat = fstatSync(fd);
+      } catch {
+        // Proceed to close fd and rethrow the primary error.
+      }
+    }
     closeSync(fd);
+    if (created && stat !== undefined) {
+      unlinkIfSameFile(path, stat);
+    }
     throw error;
   }
 }
@@ -38,12 +106,24 @@ function openGeneration(path: string): Generation {
 /** Appends audit lines to one private file and keeps the previous generation at `PATH.1`. */
 export class AuditFile {
   private readonly path: string;
+  private protectedPaths: readonly string[];
   private current: Generation;
   private needsLineBreak = false;
 
-  constructor(path: string) {
+  constructor(path: string, protectedPaths: readonly string[] = []) {
     this.path = path;
-    this.current = openGeneration(path);
+    this.protectedPaths = [...protectedPaths];
+    this.current = openGeneration(path, this.protectedPaths);
+  }
+
+  /** Verifies that the active audit file does not alias any protected configuration path. */
+  assertNotAliased(protectedPaths: readonly string[]): void {
+    assertFileNotAliased(fstatSync(this.current.fd), protectedPaths);
+    const currentPath = lstatSync(this.path, { throwIfNoEntry: false });
+    if (currentPath !== undefined) {
+      assertFileNotAliased(currentPath, protectedPaths);
+    }
+    this.protectedPaths = [...protectedPaths];
   }
 
   /** Returns false when the line could not be written. */
@@ -80,6 +160,10 @@ export class AuditFile {
 
   private rotate(): void {
     try {
+      const existing = lstatSync(this.path, { throwIfNoEntry: false });
+      if (existing !== undefined) {
+        assertFileNotAliased(existing, this.protectedPaths);
+      }
       renameSync(this.path, `${this.path}.1`);
     } catch (error) {
       // A file someone already moved away needs only a fresh generation.
@@ -88,7 +172,7 @@ export class AuditFile {
       }
     }
     try {
-      const next = openGeneration(this.path);
+      const next = openGeneration(this.path, this.protectedPaths);
       closeSync(this.current.fd);
       this.current = next;
     } catch {

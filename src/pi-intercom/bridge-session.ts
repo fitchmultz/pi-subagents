@@ -262,10 +262,11 @@ export class Session {
       this.client.disconnect(),
       ...this.retiringClients,
     ]);
-    if (disconnected.some((result) => result.status === "rejected")) {
+    const disconnectFailed = disconnected.some((result) => result.status === "rejected");
+    this.owner.lost(this.identity.fingerprint256, this.releaseInbox());
+    if (disconnectFailed) {
       throw new Error("Broker disconnect failed.");
     }
-    this.owner.lost(this.identity.fingerprint256, this.releaseInbox());
     this.owner.retired(this.identity.fingerprint256, this.generation);
     log("session_closed", { ...this.fields(), result: reason.code });
   }

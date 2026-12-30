@@ -173,23 +173,49 @@ function retireDamaged(root: string, damaged: fs.Stats | undefined): string | un
   return prior;
 }
 
+function fsyncPath(path: string, directory: boolean): void {
+  const flags =
+    fs.constants.O_RDONLY |
+    fs.constants.O_NOFOLLOW |
+    (directory ? fs.constants.O_DIRECTORY : fs.constants.O_NONBLOCK);
+  const fd = fs.openSync(path, flags);
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function fsyncTree(root: string): void {
+  for (const entry of entries(root)) {
+    if (entry.isFile() || entry.isDirectory()) {
+      fsyncPath(join(entry.parentPath, entry.name), entry.isDirectory());
+    }
+  }
+  fsyncPath(root, true);
+}
+
 function publishRelease(root: string, pin: Pin, node: string, damaged: fs.Stats | undefined): void {
   const staging = fs.mkdtempSync(join(releases, `.stage-${process.pid}-`));
   try {
     copyPackage(staging, pin.commit);
     verifyRelease(staging, pin, node);
     makeReadOnly(staging);
+    fsyncTree(staging);
     const prior = retireDamaged(root, damaged);
     try {
       fs.renameSync(staging, root);
+      fsyncPath(releases, true);
     } catch (error) {
       // A concurrent activation may have published the same immutable release.
       if (fs.existsSync(root)) {
         verifyRelease(root, pin, node);
+        fsyncPath(releases, true);
         return;
       }
       if (prior !== undefined) {
         fs.renameSync(prior, root);
+        fsyncPath(releases, true);
       }
       throw error;
     }
@@ -280,8 +306,11 @@ export function pruneBridgeReleases(active: string): number {
     .filter(
       (entry) => !entry.name.includes(".damaged-") && /^(git|published|npm)-/.test(entry.name),
     )
-    .map((entry) => join(releases, entry.name))
-    .map((path) => ({ path, time: fs.statSync(path).mtimeMs }))
+    .flatMap((entry) => {
+      const path = join(releases, entry.name);
+      const stat = fs.lstatSync(path, { throwIfNoEntry: false });
+      return stat !== undefined && stat.isDirectory() ? [{ path, time: stat.mtimeMs }] : [];
+    })
     .sort((a, b) => b.time - a.time)
     .slice(3)
     .map(({ path }) => path);
