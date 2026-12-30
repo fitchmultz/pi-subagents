@@ -351,7 +351,7 @@ export class ExternalAgentOwner {
     if (this.isStopping()) {
       throw new Error(`${this.label} session is closing.`);
     }
-    this.reporter.start();
+    this.reporter.start(this.agentDir);
     const nextGeneration = randomUUID();
     await fs.promises.mkdir(this.base, { recursive: true, mode: 0o700 });
     if (this.isStopping()) {

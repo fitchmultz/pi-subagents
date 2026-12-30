@@ -59,13 +59,13 @@ function setupReporting(pi: ExtensionAPI) {
   const reporter = new BackgroundReporter(() => lifecycle.live());
   let pendingConfigError = configError;
   pi.on("session_start", (event, ctx) => {
-    reporter.start();
     if (!isToolHostEvent(event)) {
       activeAgentDir = resolveAgentDir(ctx, event);
       configError = undefined;
       Object.assign(config, loadConfig(reportConfig, activeAgentDir));
       pendingConfigError = configError;
     }
+    reporter.start(activeAgentDir);
     if (pendingConfigError !== undefined) {
       if (ctx.hasUI) {
         ctx.ui.notify(pendingConfigError, "warning");

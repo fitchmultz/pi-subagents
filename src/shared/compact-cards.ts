@@ -28,6 +28,7 @@ import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.
 import { messageTextSpan, readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
 import { isRecord, isUnknownArray, recordAt } from "./unknown.ts";
+import { isSurrogatePairAt } from "./utf16-page.ts";
 
 export * as hostSDK from "@earendil-works/pi-coding-agent";
 
@@ -52,10 +53,8 @@ function messageText({ content, customType, details }: Parameters<MessageRendere
 }
 
 function previewPrefix(text: string): string {
-  const prefix = text.slice(0, 4096);
-  const end = prefix.charCodeAt(prefix.length - 1);
-  const whole = end >= 0xd800 && end <= 0xdbff ? prefix.slice(0, -1) : prefix;
-  return whole.split("\n", 40).join("\n");
+  const end = isSurrogatePairAt(text, 4095) ? 4095 : 4096;
+  return text.slice(0, end).split("\n", 40).join("\n");
 }
 
 function preview(

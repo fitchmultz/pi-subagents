@@ -90,7 +90,7 @@ function packHintSpans(
   items: readonly PackedHintItem[],
   options: PackedHintsOptions,
 ): { readonly rendered: string; readonly width: number; readonly spans: readonly PackedSpan[] } {
-  const budget = Math.max(0, Math.floor(options.width));
+  const budget = Number.isNaN(options.width) ? 0 : Math.max(0, Math.floor(options.width));
   const separator = options.separator ?? " · ";
   const separatorDisplay = options.separatorDisplay ?? separator;
   const sepWidth = tui.visibleWidth(separatorDisplay);
@@ -187,20 +187,40 @@ function createPackedHintsMouseHandler(
 export function createTuiActions(tui: TuiActionPrimitives): TuiActionHelpers {
   const actionText = (text: string, action: (column: number) => void): Tui.Component => {
     const component = new tui.TruncatedText(text, 0, 0);
+    let state: "idle" | "pressed" | "cancelled" = "idle";
+    const hit = (event: Tui.TuiMouseEvent): boolean =>
+      event.y === 0 &&
+      event.x >= 0 &&
+      event.x < tui.visibleWidth(tui.truncateToWidth(text, event.width));
     return new tui.MouseRegion(component, (event) => {
-      if (
-        (event.type !== "press" && event.type !== "click") ||
-        event.button !== "left" ||
-        event.y !== 0 ||
-        event.x < 0 ||
-        event.x >= tui.visibleWidth(tui.truncateToWidth(text, event.width))
-      ) {
-        return;
+      switch (event.type) {
+        case "press":
+          if (event.button === "left" && hit(event)) {
+            state = "pressed";
+            return { handled: true, render: false };
+          }
+          return;
+        case "drag":
+        case "release":
+          if (state === "pressed" && !hit(event)) {
+            state = "cancelled";
+          }
+          return;
+        case "click": {
+          const cancelled = state === "cancelled";
+          state = "idle";
+          if (event.button !== "left" || !hit(event)) {
+            return;
+          }
+          if (!cancelled) {
+            action(event.x);
+          }
+          return { handled: true, render: !cancelled };
+        }
+        case "move":
+        case "wheel":
+          return;
       }
-      if (event.type === "click") {
-        action(event.x);
-      }
-      return { handled: true, render: event.type === "click" };
     });
   };
 

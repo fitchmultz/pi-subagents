@@ -3,19 +3,24 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 
+const MAX_EPISODES = 512;
+
 /** One active failure per owner. Recovery is established by the owner, not by the reporter. */
 export class BackgroundReporter {
   private readonly episodes = new Map<string, string>();
   private readonly context: () => ExtensionContext | null | undefined;
   /** Running uses the live context; shutdown selects the sink that is still safe. */
   private phase:
-    | { readonly kind: "running" }
-    | { readonly kind: "shutdown"; readonly console: boolean } = { kind: "running" };
+    | { readonly kind: "running"; readonly agentDir?: string | undefined }
+    | { readonly kind: "shutdown"; readonly console: boolean; readonly agentDir: string } = {
+    kind: "running",
+  };
   constructor(context: () => ExtensionContext | null | undefined) {
     this.context = context;
   }
-  start(): void {
-    this.phase = { kind: "running" };
+  start(agentDir?: string): void {
+    this.episodes.clear();
+    this.phase = { kind: "running", agentDir };
   }
   shutdown(): void {
     let console: boolean;
@@ -24,18 +29,29 @@ export class BackgroundReporter {
     } catch {
       console = false;
     }
-    this.phase = { kind: "shutdown", console };
+    this.phase = { kind: "shutdown", console, agentDir: this.phase.agentDir ?? getPiAgentDir() };
   }
   recover(owner: string): void {
     this.episodes.delete(owner);
   }
   private published(owner: string | undefined, message: string): void {
     if (owner !== undefined) {
+      this.episodes.delete(owner);
       this.episodes.set(owner, message);
+      if (this.episodes.size > MAX_EPISODES) {
+        const oldest = this.episodes.keys().next();
+        if (oldest.done !== true) {
+          this.episodes.delete(oldest.value);
+        }
+      }
     }
   }
   private repeated(owner: string | undefined, message: string): boolean {
-    return owner !== undefined && this.episodes.get(owner) === message;
+    if (owner === undefined || this.episodes.get(owner) !== message) {
+      return false;
+    }
+    this.published(owner, message);
+    return true;
   }
   report(
     owner: string | undefined,
@@ -45,30 +61,25 @@ export class BackgroundReporter {
     if (this.repeated(owner, message)) {
       return;
     }
-    if (this.phase.kind === "shutdown" && this.phase.console) {
-      console.error(message);
-      this.published(owner, message);
-      return;
-    }
-    if (this.phase.kind === "running") {
-      try {
-        const ctx = this.context();
-        if (ctx) {
-          if (ctx.hasUI) {
-            ctx.ui.notify(message, severity);
-          } else {
-            console.error(message);
-          }
-          this.published(owner, message);
-          return;
-        }
-      } catch {
-        // A context may be invalidated between its owner's check and notification.
+    const phase = this.phase;
+    try {
+      const ctx = phase.kind === "running" ? this.context() : undefined;
+      if (ctx?.hasUI === true) {
+        ctx.ui.notify(message, severity);
+        this.published(owner, message);
+        return;
       }
+      if (ctx?.hasUI === false || (phase.kind === "shutdown" && phase.console)) {
+        console.error(message);
+        this.published(owner, message);
+        return;
+      }
+    } catch {
+      // The context or stderr may already be closed; fall back to the diagnostic file.
     }
     // Pi may have already stopped its renderer during session_shutdown. Never write to the terminal.
     try {
-      const dir = path.join(getPiAgentDir(), "intercom");
+      const dir = path.join(phase.agentDir ?? getPiAgentDir(), "intercom");
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.appendFileSync(
         path.join(dir, "background-errors.log"),

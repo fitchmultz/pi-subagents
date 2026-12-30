@@ -1,4 +1,5 @@
 import { isRecord } from "./unknown.ts";
+import { isSurrogatePairAt } from "./utf16-page.ts";
 
 /** Index the original text in a formatted message without parsing user-controlled delimiters. */
 export function textSpan(header: string, text: string): { textStart: number; textEnd: number } {
@@ -9,7 +10,11 @@ export function messageTextSpan(
   content: string,
   metadata: unknown,
 ): { readonly start: number; readonly end: number } | undefined {
-  if (!isRecord(metadata)) {
+  if (
+    !isRecord(metadata) ||
+    !Object.hasOwn(metadata, "textStart") ||
+    !Object.hasOwn(metadata, "textEnd")
+  ) {
     return undefined;
   }
   const { textStart, textEnd } = metadata;
@@ -20,9 +25,11 @@ export function messageTextSpan(
     typeof textEnd === "number" &&
     Number.isInteger(textEnd) &&
     textEnd >= textStart &&
-    textEnd <= content.length
+    textEnd <= content.length &&
+    !isSurrogatePairAt(content, textStart - 1) &&
+    !isSurrogatePairAt(content, textEnd - 1)
   ) {
-    return { start: textStart, end: textEnd };
+    return { start: textStart + 0, end: textEnd + 0 };
   }
   return undefined;
 }

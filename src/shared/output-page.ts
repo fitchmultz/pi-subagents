@@ -103,7 +103,7 @@ function lineEnd(bytes: Buffer, maxLines: number | undefined): number {
   }
   return offset;
 }
-/** Read one complete valid 2..4-byte UTF-8 scalar when `length` was smaller than its width. */
+/** Complete a scalar wider than the page, or return an empty page at a valid bounded prefix. */
 function readSingleScalar(
   fd: number,
   position: number,
@@ -114,12 +114,16 @@ function readSingleScalar(
     return undefined;
   }
   const expected = width(lead);
-  if (expected <= 1 || position + expected > limit) {
+  if (expected <= 1) {
     return undefined;
   }
-  const buffer = Buffer.allocUnsafe(expected);
-  const read = fs.readSync(fd, buffer, 0, expected, position);
-  return read === expected && validUtf8Prefix(buffer, 0, read) === expected ? buffer : undefined;
+  const length = Math.min(expected, limit - position);
+  const buffer = Buffer.allocUnsafe(length);
+  const read = fs.readSync(fd, buffer, 0, length, position);
+  if (read !== length || validUtf8Prefix(buffer, 0, read) !== length) {
+    return undefined;
+  }
+  return length === expected ? buffer : Buffer.alloc(0);
 }
 /** Keep raw offsets available to callers that need to snap a cut to a newline. */
 export function readOutputBytes(
@@ -139,19 +143,18 @@ export function readOutputBytes(
     const offset = Math.min(size, options.offset ?? Math.max(0, limit - length));
     const bytes = Buffer.allocUnsafe(Math.max(0, Math.min(length, limit - offset)));
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
+    if (bytes.length > 0 && count === 0) {
+      throw new Error("Output truncated while reading");
+    }
     const { start, end: boundary } = utf8Bounds(bytes, count, offset + count < size);
-    const scalar =
-      offset + count < limit && boundary === 0 && count > 0
-        ? readSingleScalar(fd, offset, limit, bytes[0])
-        : undefined;
-    if (scalar !== undefined) {
-      const end = lineEnd(scalar, options.maxLines);
-      const more = offset + end < limit;
+    if (boundary === 0 && count > 0 && offset + count < limit) {
+      const scalar = readSingleScalar(fd, offset, limit, bytes[0]) ?? bytes.subarray(0, 1);
+      const more = scalar.length > 0 && offset + scalar.length < limit;
       return {
-        bytes: scalar.subarray(0, end),
+        bytes: scalar.subarray(0, lineEnd(scalar, options.maxLines)),
         offset,
         size,
-        ...(more ? { nextOffset: offset + end } : {}),
+        ...(more ? { nextOffset: offset + scalar.length } : {}),
       };
     }
     const end = start + lineEnd(bytes.subarray(start, boundary), options.maxLines);

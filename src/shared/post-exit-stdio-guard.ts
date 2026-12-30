@@ -419,9 +419,10 @@ function trySignalChild(child: ChildWithKill, signal: NodeJS.Signals): boolean {
 }
 
 export function isChildTreeAlive(child: ChildWithKill): boolean {
-  if (process.platform !== "win32" && child.pid !== undefined && child.pid !== 0) {
+  const { pid } = child;
+  if (process.platform !== "win32" && pid !== undefined && Number.isSafeInteger(pid) && pid > 0) {
     try {
-      process.kill(-child.pid, 0);
+      process.kill(-pid, 0);
       return true;
     } catch (error) {
       if (hasErrorCode(error, "EPERM")) {
@@ -438,9 +439,10 @@ export function isChildTreeAlive(child: ChildWithKill): boolean {
 
 /** Signal the detached child's POSIX process group, or the child directly. */
 export function trySignalChildTree(child: ChildWithKill, signal: NodeJS.Signals): boolean {
-  if (process.platform !== "win32" && child.pid !== undefined && child.pid !== 0) {
+  const { pid } = child;
+  if (process.platform !== "win32" && pid !== undefined && Number.isSafeInteger(pid) && pid > 0) {
     try {
-      process.kill(-child.pid, signal);
+      process.kill(-pid, signal);
       return true;
     } catch {
       // Fall back when the child is not a process-group leader.
@@ -519,7 +521,7 @@ class OwnedChildLifecycle implements ChildProcessLifecycle {
     // Cancellation overrides pending or already-started successful settlement cleanup.
     this.settlementSignalAccepted = false;
     this.clearDrain();
-    if (this.phase.kind === "monitoring") {
+    if (this.phase.kind === "monitoring" && this.exit === undefined) {
       this.signalTree();
     }
   };
@@ -568,13 +570,17 @@ export function attachChildProcessLifecycle(
   return new OwnedChildLifecycle(child);
 }
 
+function pipeEnded(pipe: ChildProcess["stdout"]): boolean {
+  return pipe === null || pipe.destroyed || pipe.readableEnded;
+}
+
 function attachPostExitStdioGuard(child: ChildWithPipedStdio): () => void {
   let state:
     | { readonly kind: "waiting" }
     | { readonly kind: "draining"; idle: NodeJS.Timeout | undefined; readonly hard: NodeJS.Timeout }
     | { readonly kind: "closed" } = { kind: "waiting" };
-  let stdoutEnded = false;
-  let stderrEnded = false;
+  let stdoutEnded = pipeEnded(child.stdout);
+  let stderrEnded = pipeEnded(child.stderr);
 
   const destroyUnendedStdio = () => {
     if (state.kind !== "draining") {
@@ -621,9 +627,21 @@ function attachPostExitStdioGuard(child: ChildWithPipedStdio): () => void {
     if (state.kind !== "waiting") {
       return;
     }
+    stdoutEnded ||= pipeEnded(child.stdout);
+    stderrEnded ||= pipeEnded(child.stderr);
+    if (stdoutEnded && stderrEnded) {
+      cleanup();
+      return;
+    }
     const hard = setTimeout(destroyUnendedStdio, 8000);
     hard.unref();
     state = { kind: "draining", idle: undefined, hard };
+    if (!stdoutEnded) {
+      child.stdout?.on("data", armIdleTimer);
+    }
+    if (!stderrEnded) {
+      child.stderr?.on("data", armIdleTimer);
+    }
     armIdleTimer();
   };
   function cleanup(): void {
@@ -640,10 +658,12 @@ function attachPostExitStdioGuard(child: ChildWithPipedStdio): () => void {
     child.off("close", cleanup);
     child.off("error", cleanup);
   }
-  child.stdout?.on("data", armIdleTimer);
-  child.stderr?.on("data", armIdleTimer);
-  child.stdout?.on("end", stdoutEnd);
-  child.stderr?.on("end", stderrEnd);
+  if (!stdoutEnded) {
+    child.stdout?.on("end", stdoutEnd);
+  }
+  if (!stderrEnded) {
+    child.stderr?.on("end", stderrEnd);
+  }
   child.on("exit", exited);
   child.on("close", cleanup);
   child.on("error", cleanup);

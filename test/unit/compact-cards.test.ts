@@ -286,6 +286,17 @@ nodeDescribe("compact message renderers", () => {
     },
   );
 
+  nodeIt("does not mark a full preview ending in an unpaired surrogate as clipped", async () => {
+    const { renderer, theme } = await setupRenderer();
+    const card = renderer(
+      makeMessage(`${"a".repeat(4095)}\ud83d`),
+      { expanded: false, outputPad: 1, keyHint, keyText },
+      theme,
+    );
+    assert.ok(card);
+    assert.doesNotMatch(plainLines(card, 4200).join("\n"), /to expand/u);
+  });
+
   nodeIt(
     "renders a non-intercepting Text header when options.compactView is defined so left clicks bubble",
     async () => {

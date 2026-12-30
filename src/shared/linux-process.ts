@@ -64,11 +64,15 @@ function processBirth(base: string, pid: number): LinuxBirth | undefined {
   if (!stat.startsWith(`${pid} (`)) {
     return;
   }
-  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+  const closeParen = stat.lastIndexOf(")");
+  if (closeParen < 0 || stat.slice(closeParen, closeParen + 2) !== ") ") {
+    return;
+  }
+  const fields = stat.slice(closeParen + 2).split(/\s+/u);
   const state = fields[0];
   const pgid = Number(fields[2]); // field 5, from the same pinned read as field 22
   const startTicks = fields[19];
-  if (startTicks === undefined || !Number.isSafeInteger(pgid)) {
+  if (startTicks === undefined || !/^\d+$/u.test(fields[2] ?? "") || !Number.isSafeInteger(pgid)) {
     return;
   }
   const bootId = readBootId();

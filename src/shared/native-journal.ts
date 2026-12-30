@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import * as fs from "node:fs";
 import { JournalFrames, type JournalPolicy, type JournalRecord } from "./journal-frames.ts";
 import type { Projection, StringChunk } from "./json-projection.ts";
@@ -42,7 +43,12 @@ export class NativeJournal {
   readonly file: string;
   private observed: fs.BigIntStats;
   private offset = 0;
+  private readonly policy: JournalPolicy;
+  private readonly requireNewline: boolean;
   private readonly frames: JournalFrames;
+  private framesError?: Error;
+  private readonly pending: NativeRecord[] = [];
+  private parent: string | null = null;
   constructor(
     file: string,
     policy: JournalPolicy = "inspect",
@@ -50,25 +56,12 @@ export class NativeJournal {
     options: { readBytes?: number; select?: Projection } = {},
   ) {
     this.file = file;
-    let parent: string | null = null;
-    this.frames = new JournalFrames(
-      options.select ?? nativeProjection,
-      (raw) => {
-        const record = preview(raw, parent, this.records[0]?.value.version === 1);
-        if (!record) {
-          if (policy !== "inspect") {
-            throw new SyntaxError(`Native record at byte ${raw.start} requires a type`);
-          }
-          return;
-        }
-        if (record.value.type !== "session") {
-          parent = record.value.id;
-        }
-        this.records.push(record);
-        this.byId.set(record.value.id, record);
-      },
-      { policy, requireNewline },
-    );
+    this.policy = policy;
+    this.requireNewline = requireNewline;
+    this.frames = new JournalFrames(options.select ?? nativeProjection, (raw) => this.stage(raw), {
+      policy,
+      requireNewline,
+    });
     const fd = fs.openSync(
       file,
       fs.constants.O_RDONLY | (policy === "live" ? fs.constants.O_NOFOLLOW : 0),
@@ -79,6 +72,7 @@ export class NativeJournal {
       this.stamp = journalStamp(stat);
       this.end = Number(stat.size);
       this.index(fd, Math.min(this.end, options.readBytes ?? Infinity));
+      this.publish();
       this.checkInitial(stat, fs.fstatSync(fd, { bigint: true }), policy);
     } finally {
       fs.closeSync(fd);
@@ -86,6 +80,29 @@ export class NativeJournal {
     if (this.records[0]?.value.type !== "session") {
       throw new Error("Not a readable native Pi session.");
     }
+  }
+  private stage(raw: JournalRecord): void {
+    const header = this.records[0] ?? this.pending[0];
+    const record = preview(raw, this.parent, header?.value.version === 1);
+    if (!record) {
+      if (this.policy !== "inspect") {
+        throw new SyntaxError(`Native record at byte ${raw.start} requires a type`);
+      }
+      return;
+    }
+    if (record.value.type !== "session") {
+      this.parent = record.value.id;
+    }
+    this.pending.push(record);
+  }
+  private publish(): boolean {
+    const changed = this.pending.length > 0;
+    for (const record of this.pending) {
+      this.records.push(record);
+      this.byId.set(record.value.id, record);
+    }
+    this.pending.length = 0;
+    return changed;
   }
   private checkInitial(before: fs.BigIntStats, after: fs.BigIntStats, policy: JournalPolicy): void {
     if (
@@ -96,23 +113,39 @@ export class NativeJournal {
     }
   }
   private index(fd: number, end: number): void {
-    const buffer = Buffer.allocUnsafe(65536);
-    while (this.offset < end) {
-      const count = fs.readSync(
-        fd,
-        buffer,
-        0,
-        Math.min(buffer.length, end - this.offset),
-        this.offset,
-      );
-      if (count === 0) {
-        throw new Error("Journal truncated while reading");
+    const previousOffset = this.offset;
+    let framesTouched = false;
+    try {
+      const buffer = Buffer.allocUnsafe(65536);
+      while (this.offset < end) {
+        const count = fs.readSync(
+          fd,
+          buffer,
+          0,
+          Math.min(buffer.length, end - this.offset),
+          this.offset,
+        );
+        if (count === 0) {
+          throw new Error("Journal truncated while reading");
+        }
+        framesTouched = true;
+        this.frames.write(buffer.subarray(0, count));
+        this.offset += count;
       }
-      this.frames.write(buffer.subarray(0, count));
-      this.offset += count;
-    }
-    if (this.offset === this.end) {
-      this.frames.finish();
+      if (this.offset === this.end) {
+        framesTouched = true;
+        this.frames.finish();
+      }
+    } catch (cause) {
+      this.offset = previousOffset;
+      this.pending.length = 0;
+      if (!framesTouched) {
+        throw cause;
+      }
+      // The frame parser cannot be rolled back once it has consumed any of the batch.
+      this.framesError =
+        cause instanceof Error ? cause : new Error("Journal frame failed.", { cause });
+      throw this.framesError;
     }
   }
   get indexed(): boolean {
@@ -128,7 +161,11 @@ export class NativeJournal {
   }
   /** Incremental, LF-published indexing. Append work is budgeted independently of paint. */
   refresh(bytes = 256 * 1024): boolean {
+    if (this.framesError !== undefined) {
+      throw this.framesError;
+    }
     const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const previousEnd = this.end;
     try {
       const stat = fs.fstatSync(fd, { bigint: true });
       this.checkGeneration(stat);
@@ -137,12 +174,14 @@ export class NativeJournal {
         this.stamp = journalStamp(stat);
         return false;
       }
-      const previous = this.records.length;
       this.end = Number(stat.size);
       this.index(fd, Math.min(this.end, this.offset + bytes));
       this.observed = stat;
       this.stamp = journalStamp(stat);
-      return previous !== this.records.length;
+      return this.publish();
+    } catch (error) {
+      this.end = previousEnd;
+      throw error;
     } finally {
       fs.closeSync(fd);
     }
@@ -154,6 +193,14 @@ export class NativeJournal {
     stringChunk?: StringChunk,
     signal?: AbortSignal,
   ): Promise<UnknownRecord> {
+    if (
+      !Number.isSafeInteger(record.start) ||
+      !Number.isSafeInteger(record.end) ||
+      record.start < 0 ||
+      record.end <= record.start
+    ) {
+      throw new RangeError("Invalid native journal record offsets.");
+    }
     const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     let stream: fs.ReadStream | undefined;
     try {
@@ -168,29 +215,45 @@ export class NativeJournal {
         (entry) => {
           value = entry.value;
         },
-        { policy: "live", start: record.start, stringChunk },
+        {
+          policy: this.policy,
+          requireNewline: this.requireNewline,
+          start: record.start,
+          stringChunk,
+        },
       );
       stream = fs.createReadStream(this.file, {
         fd,
         start: record.start,
         end: record.end - 1,
         highWaterMark: 65536,
+        // Keep the descriptor open for the post-read generation check.
+        autoClose: false,
         signal,
       });
-      for await (const chunk of stream) {
+      for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
         if (!Buffer.isBuffer(chunk)) {
           throw new TypeError("Native journal reads require bytes.");
         }
         frames.write(chunk);
       }
       frames.finish();
+      const after = fs.fstatSync(fd, { bigint: true });
+      if (
+        journalStamp(after) !== journalStamp(stat) &&
+        !nativeAppend(stat, after, this.records[0]?.value)
+      ) {
+        throw new Error("Journal changed while projecting; refresh history.");
+      }
       if (!value) {
         throw new Error("Native entry is not published.");
       }
       return value;
     } finally {
       if (stream) {
-        stream.destroy();
+        if (!stream.closed) {
+          await once(stream.destroy(), "close");
+        }
       } else {
         fs.closeSync(fd);
       }

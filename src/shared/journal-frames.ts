@@ -89,7 +89,7 @@ export class JournalFrames {
       return undefined;
     }
   }
-  private commit(end: number): boolean {
+  private commit(end: number): void {
     const start = this.start;
     const record = this.finishRecord(end);
     const state = this.state;
@@ -110,7 +110,6 @@ export class JournalFrames {
     if (record) {
       this.record(record);
     }
-    return record !== undefined;
   }
   write(bytes: Buffer): boolean {
     const offset = this.offset;
@@ -118,7 +117,9 @@ export class JournalFrames {
     let from = 0;
     for (let newline = bytes.indexOf(10); newline >= 0; newline = bytes.indexOf(10, from)) {
       this.part(bytes.subarray(from, newline));
-      if (this.commit(offset + newline + 1) && this.options.firstRecordOnly === true) {
+      const sawContent = this.state.kind !== "blank";
+      this.commit(offset + newline + 1);
+      if (this.options.firstRecordOnly === true && sawContent) {
         this.offset = this.start;
         return true;
       }
@@ -145,9 +146,12 @@ export function scanJournal(
   record: (record: JournalRecord) => void,
   options: JournalOptions = {},
 ): number {
+  const start = options.start ?? 0;
+  if (!Number.isSafeInteger(start) || start < 0) {
+    throw new RangeError("Journal start offset must be a non-negative safe integer.");
+  }
   const fd = typeof file === "number" ? file : fs.openSync(file, "r");
   try {
-    const start = options.start ?? 0;
     const end = Math.min(options.end ?? Infinity, fs.fstatSync(fd).size);
     if (end <= start) {
       return start;
