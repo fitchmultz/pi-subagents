@@ -14,7 +14,6 @@ import { executionCwd, initializeCwd, resolveDelegatedCwd } from "../../src/agen
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import {
   continuationThinkingDiagnostics,
-  prepareHeadlessLaunch,
   prepareLaunch,
   resolveTargetTrust,
 } from "../../src/agent/launch.ts";
@@ -1031,7 +1030,7 @@ nodeTest(
 );
 
 nodeTest(
-  "prepareLaunch fails fast on aborted signal or unknown forkEntryId before preflight, fsyncs sessionFile before launch.json, and cleans up failed directories",
+  "prepareLaunch fails fast on aborted signal or unknown forkEntryId before preflight and fsyncs sessionFile before launch.json",
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-imp089-"));
     const base = path.join(root, "runs");
@@ -1126,64 +1125,5 @@ nodeTest(
     assert.notEqual(sessionSyncIdx, -1, "sessionFile must be fsynced");
     assert.notEqual(launchSyncIdx, -1, "launch.json must be fsynced");
     assert.ok(sessionSyncIdx < launchSyncIdx, "sessionFile must be fsynced before launch.json");
-
-    // 4) Failure after mkdirSync removes the newly created run directory for both prepareLaunch and prepareHeadlessLaunch.
-    const failBase = path.join(root, "fail-runs");
-    fs.mkdirSync(failBase, { recursive: true });
-    fsyncSpy.mock.restore();
-    const failingFsync = t.mock.method(defaultFs, "fsyncSync", () => {
-      throw Object.assign(new Error("simulated fsync EIO"), { code: "EIO" });
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      failingFsync.mock.restore();
-      syncBuiltinESMExports();
-    });
-
-    await assert.rejects(
-      prepareLaunch({
-        input: { prompt: "Will fail on fsync" },
-        context: native.context,
-        owner: manager.getSessionId(),
-        base: failBase,
-        agentDir: root,
-        executionCwd: root,
-        thinking: "off",
-      }),
-      { code: "EIO" },
-    );
-    assert.deepEqual(
-      fs.readdirSync(failBase),
-      [],
-      "prepareLaunch must remove newly created directory on failure",
-    );
-
-    // Also verify prepareHeadlessLaunch cleans up its newly created directory on failure.
-    const extDir = path.join(root, "headless-agent", "extensions");
-    fs.mkdirSync(extDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(extDir, "faux.js"),
-      `import { fauxProvider } from "@earendil-works/pi-ai";
-export default function (pi) {
-  const model = fauxProvider();
-  pi.registerProvider(model.provider);
-}
-`,
-    );
-    await assert.rejects(
-      prepareHeadlessLaunch({
-        input: { prompt: "Headless will fail on fsync" },
-        owner: "headless-owner",
-        base: failBase,
-        agentDir: path.join(root, "headless-agent"),
-        executionCwd: root,
-      }),
-      { code: "EIO" },
-    );
-    assert.deepEqual(
-      fs.readdirSync(failBase),
-      [],
-      "prepareHeadlessLaunch must remove newly created directory on failure",
-    );
   },
 );

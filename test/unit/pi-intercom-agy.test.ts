@@ -1235,7 +1235,10 @@ nodeTest(
     const server = create.mock.calls[0]?.result;
     assert.ok(server !== undefined);
     server.emit("error", new Error("synthetic control server failure"));
-    await delay(20);
+    const deadline = Date.now() + 5_000;
+    while (hub.controlSocketPath !== null && Date.now() < deadline) {
+      await delay(10);
+    }
     assert.equal(hub.controlSocketPath, null);
   },
 );
