@@ -49,7 +49,7 @@ import { readMessageText } from "../../src/shared/message-text.ts";
 import { readOutputPage } from "../../src/shared/output-page.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { array, numberValue, record, text } from "../support/assertions.ts";
-import { killIfPresent, removeTempDir } from "../support/cleanup.ts";
+import { deferCleanup, killIfPresent, removeTempDir } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const KiB = 1024;
@@ -1241,19 +1241,21 @@ function cleanupCompletionRunner(
   workDir: string,
   runtimeDir: string,
 ): void {
-  t.after(async () => {
-    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await once(child, "exit");
-    }
+  deferCleanup(t, () => removeTempDir(`${runtimeDir}-agents`));
+  deferCleanup(t, () => removeTempDir(runtimeDir));
+  deferCleanup(t, () => removeTempDir(workDir));
+  deferCleanup(t, async () => {
     const broker = readBrokerOwner(path.join(runtimeDir, "broker.pid"));
     if (broker.kind === "live") {
       killIfPresent(broker.pid);
       assert.ok(await waitForOwnerExit(broker, 5000), "fixture broker did not exit");
     }
-    removeTempDir(workDir);
-    removeTempDir(runtimeDir);
-    removeTempDir(`${runtimeDir}-agents`);
+  });
+  deferCleanup(t, async () => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await once(child, "exit");
+    }
   });
 }
 
