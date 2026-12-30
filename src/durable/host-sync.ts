@@ -1,5 +1,6 @@
 import {
   currentTools,
+  isLatest,
   isToolList,
   type Member,
   mutatingName,
@@ -250,6 +251,11 @@ export async function registerReplayedChild(
   if (registerChild === undefined) {
     return;
   }
+  const group = await api.snapshot(engine.docs.group, api.conversationId, context);
+  const current = group?.runs[run.runId];
+  if (group === undefined || current === undefined || !isLatest(group, current)) {
+    return;
+  }
   const childDoc = await api.snapshot(engine.p.AgentDoc, run.conversationId, context);
   const member = (await api.snapshot(engine.docs.member, run.conversationId, context))?.child;
   const tools = effectiveReplayTools(childDoc, member, args.readOnly);
@@ -308,7 +314,7 @@ export async function syncReplayedContinue(
   }
   const group = await api.snapshot(engine.docs.group, api.conversationId, context);
   const run = group?.runs[api.taskId];
-  if (run === undefined) {
+  if (group === undefined || run === undefined || !isLatest(group, run)) {
     return;
   }
   if (run.hostSync !== undefined) {

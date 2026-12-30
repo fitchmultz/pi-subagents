@@ -7901,3 +7901,59 @@ nodeTest(
     assert.equal(h.admissions.length, admissionsBefore + 1);
   },
 );
+
+nodeTest(
+  "replaying a superseded continuation or delegate does not push stale host settings to Roam",
+  async () => {
+    const registrations: Array<{ runId: number; tools?: readonly string[] | undefined }> = [];
+    const syncs: Array<{ conversationId: number; tools?: readonly string[] | undefined }> = [];
+    const h = memory(
+      {
+        registerChild: async (reg) => {
+          registrations.push({ runId: reg.runId, tools: reg.tools });
+        },
+        syncChildModel: async (change) => {
+          syncs.push({ conversationId: change.conversationId, tools: change.tools });
+        },
+      },
+      {
+        parent: { model: { provider: "vendor", modelId: "parent" }, thinkingLevel: "medium" },
+      },
+    );
+    const created = await h.call("delegate", { name: "runner", task: "One", readOnly: true }, 40);
+    const reporter1 = numberValue(created.reporterId);
+    await h.step(reporter1);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done");
+    await h.step(reporter1);
+
+    const cont1 = await h.runs("continue", 40, { prompt: "Writable", readOnly: false }, 41);
+    const reporter2 = numberValue(cont1.reporterId);
+    await h.step(reporter2);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done");
+    await h.step(reporter2);
+
+    const cont2 = await h.runs("continue", 41, { prompt: "Read-only again", readOnly: true }, 42);
+    const reporter3 = numberValue(cont2.reporterId);
+    await h.step(reporter3);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done");
+    await h.step(reporter3);
+
+    const regsBefore = registrations.length;
+    const syncsBefore = syncs.length;
+    // Replaying the superseded delegate (40) or superseded continuation (41) returns historical receipts without pushing stale host settings.
+    const replayedDelegate = await h.call(
+      "delegate",
+      { name: "runner", task: "One", readOnly: true },
+      40,
+    );
+    assert.equal(replayedDelegate.runId, 40);
+    const replayedCont1 = await h.runs("continue", 40, { prompt: "Writable", readOnly: false }, 41);
+    assert.equal(replayedCont1.runId, 41);
+    assert.equal(registrations.length, regsBefore);
+    assert.equal(syncs.length, syncsBefore);
+
+    // Replaying the latest continuation (42) still syncs idempotently.
+    await h.runs("continue", 41, { prompt: "Read-only again", readOnly: true }, 42);
+    assert.equal(syncs.length, syncsBefore + 1);
+  },
+);
