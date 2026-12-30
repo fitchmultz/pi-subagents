@@ -1,11 +1,14 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   CompletionCoordinator,
@@ -14,6 +17,7 @@ import {
 import { notification } from "../../src/agent/completion-notice.ts";
 import { CompletionSchedule } from "../../src/agent/completion-schedule.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
+import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { ConversationJournal } from "../../src/agent/journal-tail.ts";
 import { rememberOwner, settledRuns } from "../../src/agent/notification-scan-cache.ts";
 import {
@@ -1220,5 +1224,184 @@ nodeTest(
     assert.ok(rep?.name !== undefined);
     assert.equal(rep.name.isWellFormed(), true);
     assert.equal(rep.name.length, 255);
+  },
+);
+
+nodeTest(
+  "CompletionCoordinator emits both boolean children-active and exact children-count transitions",
+  async (t) => {
+    const root = tempDir(t, "coord-active-count-");
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true });
+    const sessionManager = SessionManager.inMemory(root);
+    const native = await createNativeSessionFixture({ cwd: root, agentDir: root, sessionManager });
+    const { pi, context } = native;
+    const owner = sessionManager.getSessionId();
+    const binding = { context, base, owner, agentDir: root, host: undefined };
+    const activeFlags: unknown[] = [];
+    const activeCounts: unknown[] = [];
+    pi.events.on("pi-subagents:children-active", (active) => activeFlags.push(active));
+    pi.events.on("pi-subagents:children-count", (event) => activeCounts.push(event));
+
+    const actor = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    const actorExited = once(actor, "exit");
+    await once(actor, "spawn");
+    assert.ok(actor.pid !== undefined);
+    const actorIdentity = ownIdentity(actor.pid);
+
+    const writeActiveRun = (id: string) => {
+      const dir = runDirectory(base, id);
+      write(path.join(dir, "launch.json"), {
+        ...usageLaunch(path.join(dir, "child.jsonl")),
+        id,
+        rootId: id,
+        owner,
+        createdAt: Date.now(),
+      });
+      write(path.join(dir, "actor.lock", "process.json"), {
+        ...actorIdentity,
+        token: `token-${id}`,
+      });
+      notifyInventory(base, id);
+    };
+
+    const waitUntil = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 5000;
+      while (!predicate()) {
+        assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+        await sleep(10);
+      }
+    };
+
+    const coordinator = new CompletionCoordinator(pi, new BackgroundReporter(() => context), () =>
+      Promise.reject(new Error("unused")),
+    );
+    t.after(async () => {
+      coordinator.close();
+      actor.stdin.end();
+      await actorExited;
+      await native.dispose();
+    });
+    coordinator.start(binding);
+
+    // 0 active initially: no transition from initial 0 / false.
+    coordinator.scan();
+    assert.deepEqual(activeFlags, []);
+    assert.deepEqual(activeCounts, []);
+
+    // 0 -> 1 emits both boolean true and count 1.
+    writeActiveRun("run-active-1");
+    coordinator.scan();
+    await waitUntil(() => activeCounts.length === 1, "active count 1");
+    assert.deepEqual(activeFlags, [true]);
+    assert.deepEqual(activeCounts, [{ activeCount: 1 }]);
+
+    // 1 -> 2 emits count 2 without re-emitting boolean true.
+    writeActiveRun("run-active-2");
+    coordinator.scan();
+    await waitUntil(() => activeCounts.length === 2, "active count 2");
+    assert.deepEqual(activeFlags, [true]);
+    assert.deepEqual(activeCounts, [{ activeCount: 1 }, { activeCount: 2 }]);
+
+    // 2 -> 0 emits both boolean false and count 0.
+    fs.rmSync(runDirectory(base, "run-active-1"), { recursive: true, force: true });
+    fs.rmSync(runDirectory(base, "run-active-2"), { recursive: true, force: true });
+    notifyInventory(base);
+    coordinator.scan();
+    await waitUntil(() => activeCounts.length === 3, "active count 0");
+    assert.deepEqual(activeFlags, [true, false]);
+    assert.deepEqual(activeCounts, [{ activeCount: 1 }, { activeCount: 2 }, { activeCount: 0 }]);
+  },
+);
+
+nodeTest(
+  "CompletionCoordinator drops activeCount to 0 even when damaged completion output forces a partial scan",
+  async (t) => {
+    const root = tempDir(t, "coord-partial-count-");
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true });
+    const sessionManager = SessionManager.inMemory(root);
+    const native = await createNativeSessionFixture({ cwd: root, agentDir: root, sessionManager });
+    const { pi, context } = native;
+    const owner = sessionManager.getSessionId();
+    const binding = { context, base, owner, agentDir: root, host: undefined };
+    const activeFlags: unknown[] = [];
+    const activeCounts: unknown[] = [];
+    pi.events.on("pi-subagents:children-active", (active) => activeFlags.push(active));
+    pi.events.on("pi-subagents:children-count", (event) => activeCounts.push(event));
+
+    const actor = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    const actorExited = once(actor, "exit");
+    await once(actor, "spawn");
+    assert.ok(actor.pid !== undefined);
+    const actorIdentity = ownIdentity(actor.pid);
+
+    const reported: string[] = [];
+    const reporter = new BackgroundReporter(() => context);
+    const reportSpy = t.mock.method(reporter, "report", (_owner: unknown, message: string) => {
+      reported.push(message);
+    });
+    const coordinator = new CompletionCoordinator(pi, reporter, () =>
+      Promise.reject(new Error("unused")),
+    );
+    t.after(async () => {
+      reportSpy.mock.restore();
+      coordinator.close();
+      actor.stdin.end();
+      await actorExited;
+      await native.dispose();
+    });
+
+    const id = "run-partial-1";
+    const dir = runDirectory(base, id);
+    write(path.join(dir, "launch.json"), {
+      ...usageLaunch(path.join(dir, "child.jsonl")),
+      id,
+      rootId: id,
+      owner,
+      createdAt: Date.now(),
+    });
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...actorIdentity,
+      token: "token-partial-1",
+    });
+
+    const waitUntil = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 5000;
+      while (!predicate()) {
+        assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+        await sleep(10);
+      }
+    };
+
+    coordinator.start(binding);
+    coordinator.scan();
+    await waitUntil(() => activeCounts.length === 1, "initial active count 1");
+    assert.deepEqual(activeFlags, [true]);
+    assert.deepEqual(activeCounts, [{ activeCount: 1 }]);
+
+    // Finish the run with damaged output.txt (directory -> EISDIR) so reconciliation returns partial.
+    write(path.join(dir, "result.json"), {
+      id,
+      owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+    fs.mkdirSync(path.join(dir, "output.txt"), { recursive: true });
+    notifyInventory(base, id);
+    coordinator.scan();
+    await waitUntil(() => activeCounts.length === 2, "active count drops to 0 on partial scan");
+    assert.deepEqual(activeFlags, [true, false]);
+    assert.deepEqual(activeCounts, [{ activeCount: 1 }, { activeCount: 0 }]);
+    assert.ok(
+      reported.some((msg) => msg.includes("Agent completion reconciliation:")),
+      "expected partial reconciliation failure to be reported",
+    );
   },
 );

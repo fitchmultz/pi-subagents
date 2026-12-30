@@ -328,6 +328,8 @@ nodeDescribe("Intercom transport and inbound delivery performance", () => {
         workingOnUpdatedAt: null,
         lastTurnError: null,
         applicationGuard: null,
+        activeSubagents: null,
+        activeBackgroundJobs: null,
       }),
       null,
       "identical presence produces null delta",
@@ -347,9 +349,37 @@ nodeDescribe("Intercom transport and inbound delivery performance", () => {
       workingOnUpdatedAt: null,
       lastTurnError: null,
       applicationGuard: null,
+      activeSubagents: null,
+      activeBackgroundJobs: null,
     });
     assert.deepEqual(toolDelta, { status: "tool:read" }, "tool boundary emits status-only delta");
     assert.equal(deduper.delta({ status: "tool:read" }), null, "sent delta is remembered");
+
+    assert.deepEqual(
+      deduper.delta({ activeSubagents: 2, activeBackgroundJobs: 1 }),
+      { activeSubagents: 2, activeBackgroundJobs: 1 },
+      "active count changes emit minimal delta",
+    );
+    assert.equal(
+      deduper.delta({ activeSubagents: 2, activeBackgroundJobs: 1 }),
+      null,
+      "unchanged active counts produce null delta",
+    );
+    assert.deepEqual(
+      deduper.delta({ activeSubagents: 3, activeBackgroundJobs: 1 }),
+      { activeSubagents: 3 },
+      "incrementing activeSubagents emits only activeSubagents",
+    );
+    assert.deepEqual(
+      deduper.delta({ activeSubagents: null, activeBackgroundJobs: null }),
+      { activeSubagents: null, activeBackgroundJobs: null },
+      "clearing active counts emits null delta",
+    );
+    assert.equal(
+      deduper.delta({ activeSubagents: null, activeBackgroundJobs: null }),
+      null,
+      "already-cleared active counts produce null delta",
+    );
 
     deduper.reset();
     const afterReset = deduper.delta({ name: "worker", status: "idle" });
@@ -512,6 +542,7 @@ nodeDescribe("Intercom transport and inbound delivery performance", () => {
             live: () => holder.ctx ?? null,
             recordTurnOutcome: () => false,
             selectModel: () => undefined,
+            setActiveSubagents: () => false,
             start: () => 1,
             status: () => "idle",
             syncTurnError: () => undefined,

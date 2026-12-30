@@ -2,6 +2,7 @@ import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
+import { nonNegativeInteger } from "../validation.ts";
 import { MAX_FRAME_SIZE_BYTES, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 import { SendError, prepareSend } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
@@ -231,6 +232,8 @@ export class IntercomClient extends EventEmitter {
     requestedId?: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    assertValidCount("activeSubagents", session.activeSubagents);
+    assertValidCount("activeBackgroundJobs", session.activeBackgroundJobs);
     if (this.connection || this.phase.kind !== "idle") {
       throw new Error("Already connected");
     }
@@ -287,10 +290,15 @@ export class IntercomClient extends EventEmitter {
       if (remaining <= 0) {
         throw new Error("Connection timeout");
       }
+      const {
+        activeSubagents: _activeSubagents,
+        activeBackgroundJobs: _activeBackgroundJobs,
+        ...registerSession
+      } = session;
       const result = await connection.start(
         {
           type: "register",
-          session: { ...session, lastReader: this.listenerCount("last_request") > 0 },
+          session: { ...registerSession, lastReader: this.listenerCount("last_request") > 0 },
           requestedId,
           lastMessages: true,
           parking: true,
@@ -303,6 +311,7 @@ export class IntercomClient extends EventEmitter {
       );
       signal?.throwIfAborted();
       if (this.registrationSettled(result, connection)) {
+        this.syncInitialCounts(session);
         return;
       }
       if (result === "reconnect" || this.reconnectRequested) {
@@ -323,6 +332,18 @@ export class IntercomClient extends EventEmitter {
     } catch (error) {
       await connection.disconnect();
       throw error;
+    }
+  }
+
+  private syncInitialCounts(
+    session: Pick<SessionInfo, "activeSubagents" | "activeBackgroundJobs">,
+  ): void {
+    const { activeSubagents, activeBackgroundJobs } = session;
+    if (activeSubagents !== undefined || activeBackgroundJobs !== undefined) {
+      this.updatePresence({
+        ...(activeSubagents !== undefined ? { activeSubagents } : {}),
+        ...(activeBackgroundJobs !== undefined ? { activeBackgroundJobs } : {}),
+      });
     }
   }
 
@@ -712,7 +733,15 @@ export class IntercomClient extends EventEmitter {
     readonly gitBranch?: string | null | undefined;
     readonly workingOn?: string | null | undefined;
     readonly workingOnUpdatedAt?: number | null | undefined;
+    readonly activeSubagents?: number | null | undefined;
+    readonly activeBackgroundJobs?: number | null | undefined;
   }): void {
+    if (updates.activeSubagents !== null) {
+      assertValidCount("activeSubagents", updates.activeSubagents);
+    }
+    if (updates.activeBackgroundJobs !== null) {
+      assertValidCount("activeBackgroundJobs", updates.activeBackgroundJobs);
+    }
     if (this.phase.kind === "closing" || this.reconnectRequested) {
       return;
     }
@@ -729,6 +758,12 @@ export class IntercomClient extends EventEmitter {
     }
 
     writeFrame(socket, presenceFrame(updates));
+  }
+}
+
+function assertValidCount(field: string, value: unknown): void {
+  if (value !== undefined && !nonNegativeInteger(value)) {
+    throw new Error(`Invalid ${field}: expected a non-negative safe integer`);
   }
 }
 

@@ -535,12 +535,36 @@ nodeDescribe("Intercom session and presence performance", () => {
       await second.connect({ ...info, name: "two" }, "child-two");
       let rows = await first.listSiblings();
       assert.equal(rows.length, 2);
-      for (const update of [{ workingOn: "task" }, { status: "idle" }, { name: "three" }]) {
+      for (const update of [
+        { workingOn: "task" },
+        { status: "idle" },
+        { name: "three" },
+        { activeSubagents: 2 },
+        { activeBackgroundJobs: 1 },
+        { activeSubagents: null },
+        { activeBackgroundJobs: null },
+      ]) {
         second.updatePresence(update);
         await second.listSessions();
         const next = await first.listSiblings();
         assert.notEqual(next, rows);
         assert.equal(await first.listSiblings(), next);
+        const sibling = next.find((row) => row.id === "child-two");
+        assert.ok(sibling !== undefined);
+        if ("activeSubagents" in update) {
+          if (update.activeSubagents === null) {
+            assert.equal(Object.hasOwn(sibling, "activeSubagents"), false);
+          } else {
+            assert.equal(sibling.activeSubagents, update.activeSubagents);
+          }
+        }
+        if ("activeBackgroundJobs" in update) {
+          if (update.activeBackgroundJobs === null) {
+            assert.equal(Object.hasOwn(sibling, "activeBackgroundJobs"), false);
+          } else {
+            assert.equal(sibling.activeBackgroundJobs, update.activeBackgroundJobs);
+          }
+        }
         rows = next;
       }
       const left = once(first, "session_left");
@@ -1044,6 +1068,67 @@ rl.on("line", (line) => {
         "reftable branch switch updates via git rev-parse instead of stale .invalid stub",
       );
       assert.equal(lifecycle.gitContext.gitBranch, "reftable-feature");
+    },
+  );
+
+  nodeIt(
+    "registration omits activeSubagents for older-broker compatibility while post-connect presence publishes and clears it",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const cwd = makeTempDir(t, "active-subagents-register-");
+      let piRef: ExtensionAPI | undefined;
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          piRef = pi;
+        },
+      });
+      assert.ok(piRef);
+
+      const config = loadConfig();
+      const lifecycle = new IntercomLifecycle(piRef, config);
+      const reporter = new BackgroundReporter(() => lifecycle.live());
+      const connection = new IntercomConnection(
+        lifecycle,
+        config,
+        {
+          receipt: () => ({ error: "receipt_not_found" }),
+          incoming: async () => undefined,
+          parkedHistory: async () => undefined,
+          wake: async () => ({ status: "failed", reason: "unused" }),
+        },
+        reporter,
+      );
+      t.after(async () => {
+        try {
+          await connection.shutdown();
+        } finally {
+          await native.dispose();
+        }
+      });
+
+      lifecycle.start(native.context);
+      lifecycle.setActiveSubagents(2);
+      const { registration } = await lifecycle.registration();
+      assert.equal(
+        Object.hasOwn(registration, "activeSubagents"),
+        false,
+        "initial register must omit activeSubagents so older brokers never stick on stale counts",
+      );
+
+      const transport = await connection.ensure();
+      await waitFor(async () => {
+        const self = (await transport.listSessions()).find((row) => row.id === transport.sessionId);
+        return self?.activeSubagents === 2;
+      }, "post-connect presence publishes activeSubagents on current brokers");
+
+      lifecycle.setActiveSubagents(0);
+      connection.syncStatus();
+      await waitFor(async () => {
+        const self = (await transport.listSessions()).find((row) => row.id === transport.sessionId);
+        return self !== undefined && !Object.hasOwn(self, "activeSubagents");
+      }, "clearing activeSubagents removes the key cleanly");
     },
   );
 });

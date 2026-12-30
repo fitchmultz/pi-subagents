@@ -32,6 +32,7 @@ export class CompletionCoordinator {
   private observerLoading?: Promise<Observer | undefined> | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
   private childrenActive = false;
+  private activeChildrenCount = 0;
   private unconsumedBytes = 0;
   private deferred = false;
   private deferredPhase?: "compaction" | "tree" | undefined;
@@ -173,16 +174,12 @@ export class CompletionCoordinator {
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = active.length > 0;
-        if (this.childrenActive !== showInventory) {
-          this.childrenActive = showInventory;
-          this.pi.events.emit("pi-subagents:children-active", this.childrenActive);
-          if (this.binding !== binding) {
-            return true;
-          }
-        }
       } else {
         reconciled = outcome.retryRunIds.size === 0;
         failure = errorText(outcome.error);
+      }
+      if (!this.syncChildrenActivity(binding, active.length)) {
+        return true;
       }
       if (interactive && active.length > 0) {
         this.inputs = new Set([...watchPaths, ...observerInputs(base, active)]);
@@ -207,6 +204,24 @@ export class CompletionCoordinator {
       });
     }
     return reconciled;
+  }
+  private syncChildrenActivity(binding: AttachmentBinding, activeCount: number): boolean {
+    const active = activeCount > 0;
+    if (this.childrenActive !== active) {
+      this.childrenActive = active;
+      this.pi.events.emit("pi-subagents:children-active", this.childrenActive);
+      if (this.binding !== binding) {
+        return false;
+      }
+    }
+    if (this.activeChildrenCount !== activeCount) {
+      this.activeChildrenCount = activeCount;
+      this.pi.events.emit("pi-subagents:children-count", { activeCount });
+      if (this.binding !== binding) {
+        return false;
+      }
+    }
+    return true;
   }
   private deliveryDeferred(context: ExtensionContext): boolean {
     if (this.deferredPhase === undefined) {
@@ -408,6 +423,8 @@ export class CompletionCoordinator {
   };
   close(options?: Parameters<CompletionWatches["close"]>[0]): void {
     this.binding = undefined;
+    this.childrenActive = false;
+    this.activeChildrenCount = 0;
     this.unconsumedBytes = 0;
     this.deferred = false;
     this.clearDeferredPhase();

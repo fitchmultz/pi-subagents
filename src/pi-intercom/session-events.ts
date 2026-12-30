@@ -7,7 +7,7 @@ import { isExplicitCompactionDetails, type IntercomLifecycle } from "./lifecycle
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
-import { asError, isRecord } from "./validation.ts";
+import { asError, isRecord, nonNegativeInteger } from "./validation.ts";
 import { isToolHostEvent } from "../shared/tool-host.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
 
@@ -29,6 +29,7 @@ type Lifecycle = Readonly<
     | "live"
     | "recordTurnOutcome"
     | "selectModel"
+    | "setActiveSubagents"
     | "start"
     | "status"
     | "syncTurnError"
@@ -333,6 +334,14 @@ export class IntercomSessionEvents {
       const ctx = lifecycle.live();
       if (ctx && isRecord(event) && event["sessionManager"] === ctx.sessionManager) {
         this.scheduleGitRefresh(ctx);
+      }
+    });
+    this.pi.events.on("pi-subagents:children-count", (event) => {
+      if (!lifecycle.live() || !isRecord(event) || !nonNegativeInteger(event["activeCount"])) {
+        return;
+      }
+      if (lifecycle.setActiveSubagents(event["activeCount"])) {
+        connection.syncStatus();
       }
     });
     this.pi.on("tool_result", (event, ctx) => {

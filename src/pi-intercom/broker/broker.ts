@@ -92,6 +92,8 @@ function assertSessionInfoFitsFrame(info: SessionInfo): void {
     ...info,
     lastSeen: Number.MAX_SAFE_INTEGER,
     lastIntercomActivity: Number.MAX_SAFE_INTEGER,
+    activeSubagents: Number.MAX_SAFE_INTEGER,
+    activeBackgroundJobs: Number.MAX_SAFE_INTEGER,
     lastReader: false,
   };
   const error = frameSizeError(STREAM_SESSION_FRAME_OVERHEAD + intercomMessageSizeBytes(listed));
@@ -105,7 +107,9 @@ function siblingChanged(previous: SessionInfo, next: SessionInfo): boolean {
     previous.parentSessionId !== undefined &&
     (previous.name !== next.name ||
       previous.status !== next.status ||
-      previous.workingOn !== next.workingOn)
+      previous.workingOn !== next.workingOn ||
+      previous.activeSubagents !== next.activeSubagents ||
+      previous.activeBackgroundJobs !== next.activeBackgroundJobs)
   );
 }
 
@@ -747,6 +751,8 @@ class IntercomBroker {
       "workingOn",
       "workingOnUpdatedAt",
       "applicationGuard",
+      "activeSubagents",
+      "activeBackgroundJobs",
     ]) {
       if (msg[key] !== undefined) {
         update[key] = msg[key];
@@ -760,6 +766,8 @@ class IntercomBroker {
       "gitBranch",
       "workingOn",
       "workingOnUpdatedAt",
+      "activeSubagents",
+      "activeBackgroundJobs",
     ]) {
       if (msg[key] === null) {
         delete update[key];

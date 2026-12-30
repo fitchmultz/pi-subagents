@@ -147,11 +147,13 @@ nodeTest(
       sessions.filter(({ model }) => model === "remote-cli"),
       [],
     );
-    // Only the fields of a row leave the device: no session root, incarnation or guard.
+    // Only the fields of a row leave the device (including rootSessionId for cross-device fleet
+    // correlation; no incarnation or guard, and optional live counts omitted when unset).
     const sent = sessions.find((session) => session["name"] === "device-main");
     assertDefined(sent);
     assert.ok(numberValue(sent["startedAt"]) <= listedAt && numberValue(sent["startedAt"]) > 0);
     assert.equal(sent["lastReader"], true);
+    assert.equal(sent["rootSessionId"], rootSessionId);
     assert.deepEqual(Object.keys(sent).toSorted(), [
       "cwd",
       "id",
@@ -161,6 +163,7 @@ nodeTest(
       "model",
       "name",
       "projectId",
+      "rootSessionId",
       "startedAt",
       "status",
     ]);
@@ -1064,5 +1067,70 @@ nodeTest(
     const lostId = text(lostSend.details["messageId"]);
     await waitFor(() => far.visible(lostId).length === 1, "the unconfirmed message on far");
     assert.deepEqual([...main.errors, ...child.errors, ...far.errors], []);
+  },
+);
+
+nodeTest(
+  "live pi-subagents active count updates propagate through presence and remote-cli without emitting null",
+  async (t) => {
+    const devices = standInDevices(t);
+    const config = { device: "home", otherDevices: ["peer"] };
+    let peerApi: ExtensionAPI | undefined;
+    const reader = await makeSession(t, "fleet-count-reader", { config });
+    const peer = await makeSession(t, "fleet-count-peer", {
+      config,
+      configure(pi) {
+        peerApi = pi;
+      },
+    });
+    assertDefined(peerApi);
+    const peerRootSessionId = peer.session.sessionManager.getSessionId();
+    const readRemotePeer = async () => {
+      await executeIntercom(reader, { action: "list", device: "peer", to: "fleet-count-peer" });
+      const row = records(
+        record(readJson(path.join(devices.fixture, "reply-peer.json")))["sessions"],
+      ).find((session) => session["name"] === "fleet-count-peer");
+      assertDefined(row);
+      return row;
+    };
+
+    const initial = await readRemotePeer();
+    assert.equal(initial["rootSessionId"], peerRootSessionId);
+    assert.equal(Object.hasOwn(initial, "activeSubagents"), false);
+
+    // Incrementing 0 -> 1 -> 2 updates broker presence and remote-cli live.
+    peerApi.events.emit("pi-subagents:children-count", { activeCount: 1 });
+    await waitFor(
+      async () =>
+        (await peer.sender.listSessions()).find((row) => row.name === "fleet-count-peer")
+          ?.activeSubagents === 1,
+      "activeSubagents incremented to 1",
+    );
+    const one = await readRemotePeer();
+    assert.equal(one["rootSessionId"], peerRootSessionId);
+    assert.equal(one["activeSubagents"], 1);
+
+    peerApi.events.emit("pi-subagents:children-count", { activeCount: 2 });
+    await waitFor(
+      async () =>
+        (await peer.sender.listSessions()).find((row) => row.name === "fleet-count-peer")
+          ?.activeSubagents === 2,
+      "activeSubagents incremented to 2",
+    );
+    const two = await readRemotePeer();
+    assert.equal(two["activeSubagents"], 2);
+
+    // Returning to 0 clears activeSubagents completely (omitted, never null).
+    peerApi.events.emit("pi-subagents:children-count", { activeCount: 0 });
+    await waitFor(async () => {
+      const row = (await peer.sender.listSessions()).find(
+        (entry) => entry.name === "fleet-count-peer",
+      );
+      return row !== undefined && !Object.hasOwn(row, "activeSubagents");
+    }, "activeSubagents cleared when count returns to 0");
+    const cleared = await readRemotePeer();
+    assert.equal(cleared["rootSessionId"], peerRootSessionId);
+    assert.equal(Object.hasOwn(cleared, "activeSubagents"), false);
+    assert.deepEqual([...reader.errors, ...peer.errors], []);
   },
 );
