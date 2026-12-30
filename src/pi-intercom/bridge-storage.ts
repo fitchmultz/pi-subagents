@@ -9,13 +9,11 @@ export function stateDirectory(value: unknown): string | undefined {
     return;
   }
   const path = label(value, "stateDir", 4096);
+  if (!isAbsolute(path)) {
+    throw new Error("stateDir must be an absolute owned directory with mode 0700, not a symlink.");
+  }
   const stat = lstatSync(path);
-  if (
-    !isAbsolute(path) ||
-    !stat.isDirectory() ||
-    stat.uid !== process.getuid?.() ||
-    (stat.mode & 0o777) !== 0o700
-  ) {
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) {
     throw new Error("stateDir must be an absolute owned directory with mode 0700, not a symlink.");
   }
   return realpathSync(path);
@@ -62,14 +60,13 @@ export function privateDatabase(
   privateFile(path);
   for (const suffix of ["-journal", "-wal", "-shm"]) {
     try {
-      lstatSync(`${path}${suffix}`);
+      privateFile(`${path}${suffix}`);
     } catch (error) {
       if (isRecord(error) && error.code === "ENOENT") {
         continue;
       }
       throw error;
     }
-    privateFile(`${path}${suffix}`);
   }
   const db = new DatabaseSync(path, { enableDoubleQuotedStringLiterals: false });
   try {

@@ -52,7 +52,9 @@ export class PersistentPresence {
   private proof(identity: Identity): number | undefined {
     try {
       const value: unknown = JSON.parse(
-        readBridgeFile(this.path(identity.fingerprint256), true, 8192).toString("utf8"),
+        new TextDecoder("utf-8", { fatal: true }).decode(
+          readBridgeFile(this.path(identity.fingerprint256), true, 8192),
+        ),
       );
       if (
         isRecord(value) &&

@@ -19,14 +19,21 @@ export class WakeOwner {
     try {
       this.db.exec("BEGIN EXCLUSIVE");
     } catch (error) {
-      this.db.close();
+      try {
+        this.db.close();
+      } finally {
+        rmSync(this.path, { force: true });
+      }
       throw error;
     }
   }
 
   close(): void {
-    this.db.close();
-    rmSync(this.path, { force: true });
+    try {
+      this.db.close();
+    } finally {
+      rmSync(this.path, { force: true });
+    }
   }
 }
 

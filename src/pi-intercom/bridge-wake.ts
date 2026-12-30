@@ -287,9 +287,24 @@ export class WakeDeliveries {
       // requires a neutral quota authority governing every writer, not a URL hash or HTTP 2xx.
       await reservation.post(() => this.post(candidate, state));
       // Re-read ACKs and all groups after transport I/O; a snapshot must not wake already consumed mail.
-      return { next: Date.now(), retry, retryAt };
+      const deliveryRetryAt = candidate.delivery.retryAt;
+      return {
+        next: Date.now(),
+        retry: retry || deliveryRetryAt !== undefined,
+        retryAt:
+          deliveryRetryAt !== undefined
+            ? Math.min(retryAt > 0 ? retryAt : Infinity, deliveryRetryAt)
+            : retryAt,
+      };
     }
     return { next, retry, retryAt };
+  }
+
+  private mailboxUnavailable(delivery: Delivery): "retry" {
+    delivery.retryAt = Date.now() + this.storageBackoff;
+    this.storageBackoff = Math.min(this.storageBackoff * 2, 300000);
+    log("wake_delivery", { name: delivery.identity.name, result: "mailbox_unavailable" });
+    return "retry";
   }
 
   private apply(
@@ -302,14 +317,25 @@ export class WakeDeliveries {
     switch (scope) {
       case "transient":
         return "retry";
-      case "unclassified":
-        if (!delivery.lease.mailbox.rejectUnclassified(entry.message.id)) {
+      case "unclassified": {
+        let parked: boolean;
+        try {
+          parked = delivery.lease.mailbox.rejectUnclassified(entry.message.id);
+        } catch {
+          return this.mailboxUnavailable(delivery);
+        }
+        if (!parked) {
           return "retry";
         }
         state.retire(delivery.bucket);
         return "parked_unclassified";
+      }
       case "message":
-        delivery.lease.mailbox.retireNotification(entry.message.id);
+        try {
+          delivery.lease.mailbox.retireNotification(entry.message.id);
+        } catch {
+          return this.mailboxUnavailable(delivery);
+        }
         state.retire(delivery.bucket);
         return "retired";
       case "receiver":
@@ -360,7 +386,7 @@ export class WakeDeliveries {
       return;
     }
     if (response.ok) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => undefined);
       log("wake_delivery", { ...fields, result: "accepted", status: response.status });
       return;
     }

@@ -17,8 +17,6 @@ export interface Envelope {
 interface Entry extends Envelope {
   readonly sequence: number;
   readonly bytes: number;
-  readonly receivedAt: number;
-  readonly acked: number;
 }
 
 export interface InboxPage {
@@ -36,6 +34,7 @@ export interface NotificationPage extends InboxPage {
 
 const PARK_AFTER = 5;
 const NOTIFICATION_BATCH = 32;
+const SQL_IN_CHUNK = 500;
 
 function database(stateDir: string, fingerprint: string): DatabaseSync {
   const { db } = privateDatabase(stateDir, `${certificateFingerprint(fingerprint)}.sqlite`);
@@ -86,9 +85,7 @@ function storedPayload(candidate: unknown, acked: number): StoredPayload {
   if (acked === 1 && value.notified !== 0) {
     return { kind: "tombstone" };
   }
-  const envelope = decode(
-    typeof value.envelope === "string" ? value.envelope : JSON.stringify(candidate),
-  );
+  const envelope = decode(value.envelope);
   return { kind: acked === 1 ? "acked-notification" : "unacked", envelope };
 }
 
@@ -125,7 +122,8 @@ export class MailboxPool {
         },
       };
     }
-    const existing = this.shared.get(fingerprint);
+    const key = certificateFingerprint(fingerprint);
+    const existing = this.shared.get(key);
     let entry: { readonly mailbox: Mailbox; refs: number };
     if (
       existing !== undefined &&
@@ -135,8 +133,8 @@ export class MailboxPool {
       existing.refs += 1;
       entry = existing;
     } else {
-      entry = { mailbox: new Mailbox(this.stateDir, fingerprint, notifications), refs: 1 };
-      this.shared.set(fingerprint, entry);
+      entry = { mailbox: new Mailbox(this.stateDir, key, notifications), refs: 1 };
+      this.shared.set(key, entry);
     }
     let released = false;
     return {
@@ -148,8 +146,8 @@ export class MailboxPool {
         released = true;
         entry.refs -= 1;
         if (entry.refs <= 0) {
-          if (this.shared.get(fingerprint) === entry) {
-            this.shared.delete(fingerprint);
+          if (this.shared.get(key) === entry) {
+            this.shared.delete(key);
           }
           return entry.mailbox.close();
         }
@@ -249,8 +247,6 @@ export class Mailbox {
       ...envelope,
       bytes,
       sequence: ++this.sequence,
-      receivedAt: Date.now(),
-      acked: 0,
     });
     this.bytes += bytes;
     return "stored";
@@ -266,22 +262,6 @@ export class Mailbox {
       return row ? decode(row.envelope) : undefined;
     });
   }
-  private remove(id: string): void {
-    this.requireOpen();
-    if (this.sql) {
-      const sql = this.sql;
-      this.stored(
-        () =>
-          sql.run`UPDATE mailbox SET acked=1, envelope=CASE WHEN notified=1 THEN NULL ELSE envelope END, bytes=CASE WHEN notified=1 THEN 0 ELSE bytes END WHERE id=${id}`,
-      );
-      return;
-    }
-    const entry = this.entries.get(id);
-    if (entry) {
-      this.bytes -= entry.bytes;
-      this.entries.delete(id);
-    }
-  }
   private transaction(action: () => void): void {
     this.stored(() => {
       this.db?.exec("BEGIN IMMEDIATE");
@@ -289,24 +269,48 @@ export class Mailbox {
         action();
         this.db?.exec("COMMIT");
       } catch (error) {
-        this.db?.exec("ROLLBACK");
+        if (this.db?.isTransaction === true) {
+          this.db.exec("ROLLBACK");
+        }
         throw error;
       }
     });
   }
   ack(ids: readonly string[]): UnknownRecord {
+    this.requireOpen();
     const acked: string[] = [];
-    // One FULL commit per ACK group; a rollback leaves every listed payload and intent pending.
-    this.transaction(() => {
-      for (const id of ids) {
-        const entry = this.get(id);
-        if (entry) {
-          this.retireNotification(id);
-          this.remove(id);
-          acked.push(id);
+    const sql = this.sql;
+    const db = this.db;
+    if (sql && db) {
+      // One FULL commit per ACK group; a rollback leaves every listed payload and intent pending.
+      this.transaction(() => {
+        for (const id of ids) {
+          const row = sql.get`SELECT envelope FROM mailbox WHERE id=${id} AND acked=0`;
+          if (!row) {
+            continue;
+          }
+          decode(row.envelope);
+          const updated = sql.run`UPDATE mailbox SET acked=1, notified=1, envelope=NULL, bytes=0 WHERE id=${id} AND acked=0`;
+          if (updated.changes > 0) {
+            acked.push(id);
+          }
         }
+        for (let offset = 0; offset < acked.length; offset += SQL_IN_CHUNK) {
+          const batch = acked.slice(offset, offset + SQL_IN_CHUNK);
+          const placeholders = batch.map(() => "?").join(",");
+          db.prepare(`DELETE FROM wake_rejections WHERE id IN (${placeholders})`).run(...batch);
+        }
+      });
+      return { acked };
+    }
+    for (const id of ids) {
+      const entry = this.entries.get(id);
+      if (entry) {
+        this.bytes -= entry.bytes;
+        this.entries.delete(id);
+        acked.push(id);
       }
-    });
+    }
     return { acked };
   }
   page(after: number, limit: number): InboxPage {
@@ -355,16 +359,30 @@ export class Mailbox {
     }
   }
   private retireSkipped(ids: readonly string[]): void {
-    const retire = () => {
+    const retireSequential = () => {
       for (const id of ids) {
         this.retireNotification(id);
       }
     };
     try {
-      this.transaction(retire);
+      this.transaction(() => {
+        const db = this.db;
+        if (!db || ids.length <= 1) {
+          retireSequential();
+          return;
+        }
+        for (let offset = 0; offset < ids.length; offset += SQL_IN_CHUNK) {
+          const batch = ids.slice(offset, offset + SQL_IN_CHUNK);
+          const placeholders = batch.map(() => "?").join(",");
+          db.prepare(
+            `UPDATE mailbox SET notified=1, envelope=CASE WHEN acked=1 THEN NULL ELSE envelope END, bytes=CASE WHEN acked=1 THEN 0 ELSE bytes END WHERE id IN (${placeholders})`,
+          ).run(...batch);
+          db.prepare(`DELETE FROM wake_rejections WHERE id IN (${placeholders})`).run(...batch);
+        }
+      });
     } catch {
       // Replay in order after rollback so a failed write preserves the valid prefix.
-      retire();
+      retireSequential();
     }
   }
   rejectUnclassified(id: string): boolean {
@@ -403,6 +421,33 @@ export class Mailbox {
       limit > INBOX_COUNT
     ) {
       throw new Fault(400, "invalid_input", "Invalid mailbox page bounds.");
+    }
+    if (!this.sql) {
+      return this.stored(() => {
+        if (notifications) {
+          return { messages: [], nextCursor: String(after), hasMore: false };
+        }
+        const messages: Envelope[] = [];
+        let bytes = 0;
+        let cursor = after;
+        let hasMore = false;
+        for (const entry of this.entries.values()) {
+          if (entry.sequence <= after) {
+            continue;
+          }
+          if (
+            messages.length === limit ||
+            (messages.length > 0 && bytes + entry.bytes > INBOX_BYTES)
+          ) {
+            hasMore = true;
+            break;
+          }
+          messages.push({ from: entry.from, message: entry.message });
+          bytes += entry.bytes;
+          cursor = entry.sequence;
+        }
+        return { messages, nextCursor: String(cursor), hasMore };
+      });
     }
     return this.stored(() => {
       const candidates = this.candidates(after, limit + 1, notifications);
@@ -443,12 +488,10 @@ export class Mailbox {
     if (this.sql) {
       const sql = this.sql;
       return notifications
-        ? sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE notified=0 AND id NOT IN (SELECT id FROM wake_rejections WHERE attempts>=${PARK_AFTER}) AND sequence>${after} ORDER BY sequence LIMIT ${limit}`
+        ? sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE notified=0 AND NOT EXISTS (SELECT 1 FROM wake_rejections r WHERE r.id = mailbox.id AND r.attempts>=${PARK_AFTER}) AND sequence>${after} ORDER BY sequence LIMIT ${limit}`
         : sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE acked=0 AND sequence>${after} ORDER BY sequence LIMIT ${limit}`;
     }
-    return notifications
-      ? []
-      : [...this.entries.values()].filter((entry) => entry.sequence > after).slice(0, limit);
+    return [];
   }
   status(volatileLosses: number): UnknownRecord {
     this.requireOpen();

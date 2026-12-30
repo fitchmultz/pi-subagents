@@ -23,7 +23,9 @@ function wakePolicy(value: unknown): WakePolicy | undefined {
   if (!isAbsolute(envFile)) {
     throw new Error("Wake credential file must be absolute.");
   }
-  const env = parseEnv(readBridgeFile(envFile, true, 16384).toString("utf8"));
+  const env = parseEnv(
+    new TextDecoder("utf-8", { fatal: true }).decode(readBridgeFile(envFile, true, 16384)),
+  );
   const url = new URL(label(env.GROK_WAKE_WEBHOOK_URL, "wake webhook URL", 8192));
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
     throw new Error("Wake webhook requires HTTPS without URL credentials or a fragment.");

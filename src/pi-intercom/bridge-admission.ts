@@ -60,6 +60,7 @@ export function verdict(socket: TLSSocket, clients: Config["clients"], stopping:
 export class Handshakes {
   /** Remote ends of TCP connections that have no authentication decision yet. */
   private readonly pending = new Set<string>();
+  private generation = 0;
 
   /** Follows a new TCP connection until authentication decides it or it closes. */
   opened(socket: Socket): void {
@@ -67,9 +68,10 @@ export class Handshakes {
     if (remote === undefined) {
       return;
     }
+    const generation = this.generation;
     this.pending.add(remote);
     socket.once("close", () => {
-      if (this.pending.delete(remote) && socket.bytesRead > 0) {
+      if (generation === this.generation && this.pending.delete(remote) && socket.bytesRead > 0) {
         log("connection_rejected", {
           remote,
           result: "tls_authentication_failed",
@@ -103,6 +105,7 @@ export class Handshakes {
 
   /** Forgets connections the bridge is about to cut itself; the caller records why. */
   clear(): void {
+    this.generation++;
     this.pending.clear();
   }
 }

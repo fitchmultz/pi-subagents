@@ -579,6 +579,99 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "activation resolves relative config, audit, and node paths against / when WorkingDirectory is omitted",
+  mac,
+  async (t) => {
+    const f = fixture(t);
+    f.agent(["--config", "etc/bridge.json", "--audit=var/log/bridge.log"], "./missing/node");
+    const withoutCwd = { ...readPlist(f.plist) };
+    delete withoutCwd.WorkingDirectory;
+    fs.writeFileSync(
+      f.plist,
+      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
+        input: JSON.stringify(withoutCwd),
+      }),
+    );
+    const { bridge: pinned } = await f.run(0, "--json");
+    assert.equal(pinned.status, "updated");
+    assert.ok(typeof pinned.release_dir === "string");
+    const args = programArguments(f.plist);
+    assert.equal(args[0], process.execPath);
+    assert.equal(args[1], join(pinned.release_dir, packagePath, bridge));
+    assert.deepEqual(args.slice(2), [
+      "--config",
+      "/etc/bridge.json",
+      "--audit=/var/log/bridge.log",
+    ]);
+
+    const bare = fixture(t);
+    bare.agent(["--config=etc/bridge.json", "--audit", "var/log/bridge.log"], "node");
+    const bareWithoutCwd = { ...readPlist(bare.plist) };
+    delete bareWithoutCwd.WorkingDirectory;
+    fs.writeFileSync(
+      bare.plist,
+      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
+        input: JSON.stringify(bareWithoutCwd),
+      }),
+    );
+    const { bridge: barePinned } = await bare.run(0, "--json");
+    assert.equal(barePinned.status, "updated");
+    const bareArgs = programArguments(bare.plist);
+    assert.equal(bareArgs[0], "node");
+    assert.deepEqual(bareArgs.slice(2), [
+      "--config=/etc/bridge.json",
+      "--audit",
+      "/var/log/bridge.log",
+    ]);
+
+    // Absolute node and config paths containing ".." must not be lexically collapsed across symlinks.
+    const sym = fixture(t);
+    const targetParent = join(sym.home, "real-parent");
+    const targetChild = join(targetParent, "child");
+    fs.mkdirSync(targetChild, { recursive: true });
+    fs.symlinkSync(process.execPath, join(targetParent, "node-bin"));
+    fs.symlinkSync(targetChild, join(sym.home, "sym-link"));
+    const dottedNode = `${join(sym.home, "sym-link")}/../node-bin`;
+    const dottedConfig = `${join(sym.home, "sym-link")}/../config.json`;
+    sym.agent(["--config", dottedConfig], dottedNode);
+    const { bridge: symPinned } = await sym.run(0, "--json");
+    assert.equal(symPinned.status, "updated");
+    const symArgs = programArguments(sym.plist);
+    assert.equal(symArgs[0], dottedNode);
+    assert.deepEqual(symArgs.slice(2), ["--config", dottedConfig]);
+
+    // Relative node path containing "symlink/.." must also preserve kernel path traversal.
+    const relSym = fixture(t);
+    const relParent = join(relSym.home, "rel-parent");
+    const relChild = join(relParent, "child");
+    fs.mkdirSync(relChild, { recursive: true });
+    fs.symlinkSync(process.execPath, join(relParent, "node-bin"));
+    relSym.agent([], "sym-link/../node-bin");
+    fs.symlinkSync(relChild, join(relSym.oldPackage, "sym-link"));
+    const { bridge: relPinned } = await relSym.run(0, "--json");
+    assert.equal(relPinned.status, "updated");
+    assert.equal(programArguments(relSym.plist)[0], `${relSym.oldPackage}/sym-link/../node-bin`);
+
+    // Relative WorkingDirectory in plist is rooted against "/" without lexical collapse.
+    const relCwd = fixture(t);
+    const relWorkingDir = relSym.oldPackage.replace(/^\/+/, "");
+    relCwd.agent(["--config", "etc/bridge.json"], "sym-link/../node-bin");
+    const withRelCwd = { ...readPlist(relCwd.plist), WorkingDirectory: relWorkingDir };
+    fs.writeFileSync(
+      relCwd.plist,
+      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
+        input: JSON.stringify(withRelCwd),
+      }),
+    );
+    const { bridge: relCwdPinned } = await relCwd.run(0, "--json");
+    assert.equal(relCwdPinned.status, "updated");
+    const relCwdArgs = programArguments(relCwd.plist);
+    assert.equal(relCwdArgs[0], `/${relWorkingDir}/sym-link/../node-bin`);
+    assert.deepEqual(relCwdArgs.slice(2), ["--config", `/${relWorkingDir}/etc/bridge.json`]);
+  },
+);
+
 nodeTest("pruning removes abandoned stages without touching active publishers", mac, async (t) => {
   const f = fixture(t);
   f.agent();

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { IntercomClient } from "./broker/client.ts";
+import { IntercomClient, SendError } from "./broker/client.ts";
 import { nativePeerId, resolveSessionGitContext } from "./session-targets.ts";
 import type { Message, SendResult, SessionInfo } from "./types.ts";
 import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
@@ -426,8 +426,20 @@ export class Session {
       result = await this.brokerRequest(signal, (client) =>
         client.send(peer, { text: message, ...options, messageId: id }),
       );
-    } catch {
+    } catch (error) {
       cancelled(signal);
+      if (error instanceof SendError && error.outcome.kind === "not-sent") {
+        const fault = new Fault(
+          503,
+          "broker_unavailable",
+          "Local broker was unavailable; message was not sent.",
+          { id, deliveryUnknown: false, accepted: false, delivered: false },
+        );
+        if (!this.client.isConnected()) {
+          this.close(fault);
+        }
+        throw fault;
+      }
       const fault = new Fault(
         504,
         "send_unconfirmed",

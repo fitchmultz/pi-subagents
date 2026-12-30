@@ -56,7 +56,7 @@ function readBody(req: IncomingMessage, signal: AbortSignal): Promise<Buffer> {
     };
     const onEnd = () => {
       cleanup();
-      resolve(Buffer.concat(chunks));
+      resolve(Buffer.concat(chunks, size));
     };
     const timer = setTimeout(
       () => fail(new Fault(408, "body_timeout", "JSON body deadline exceeded.")),
@@ -92,10 +92,10 @@ export function reply(
   if (res.destroyed || res.writableEnded) {
     return;
   }
-  const payload = JSON.stringify({ ...data, requestId });
+  const payload = Buffer.from(JSON.stringify({ ...data, requestId }));
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(payload),
+    "Content-Length": payload.byteLength,
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     Connection: "close",

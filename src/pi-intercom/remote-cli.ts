@@ -218,7 +218,6 @@ function failed(error: unknown, progress: SendProgress, words: string): RemoteRe
     error: words,
     ...(error instanceof RecoveryError ? { code: error.code } : {}),
     ...(sendErrorFacts(error, progress).deliveryUnknown ? { deliveryUnknown: true } : {}),
-    ...(progress.kind === "acknowledged" ? { receipt: progress.result } : {}),
   };
 }
 
@@ -326,7 +325,11 @@ async function answer(input: string): Promise<RemoteReply> {
       ? { version: 1, error: `Unsupported command ${JSON.stringify(request.command)}.` }
       : await command(request, body);
   } catch (error) {
-    return { version: 1, error: errorMessage(error) };
+    return {
+      version: 1,
+      error: errorMessage(error),
+      ...(error instanceof RecoveryError ? { code: error.code } : {}),
+    };
   }
 }
 
