@@ -282,6 +282,7 @@ export function buildObservedSignature(options: {
       row.error,
       row.turns,
       row.costUsd,
+      row.liveProvider,
       row.liveModel,
       row.liveThinking,
     ]),

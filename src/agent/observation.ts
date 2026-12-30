@@ -259,6 +259,10 @@ export class ActorObservation {
         this.observe(false);
         this.schedule();
       }
+      if (this.viewers.size === 0) {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+      }
     });
   };
   private hello(socket: net.Socket, message: unknown): Viewer | undefined {
@@ -386,8 +390,7 @@ export class ActorObservation {
     }
   }
   private send(viewer: Viewer, json: string): void {
-    const bytes = Buffer.byteLength(json) + 4;
-    const buffered = viewer.write(json);
+    const { bytes, buffered } = viewer.write(json);
     this.stats.frames++;
     this.stats.bytes += bytes;
     this.stats.largestFrame = Math.max(this.stats.largestFrame, bytes);

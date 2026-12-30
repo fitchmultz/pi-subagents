@@ -28,6 +28,7 @@ import {
 } from "./run-state.ts";
 import {
   conversation,
+  hasSavedLaunch,
   launchAt,
   list,
   read,
@@ -44,6 +45,11 @@ function stripPriority(row: ObserverRow): number {
     return 0;
   }
   return (row.waitingCount ?? 0) > 0 ? 1 : 2;
+}
+
+function compareRecentRows(a: ObserverRow, b: ObserverRow): number {
+  const created = b.createdAt - a.createdAt;
+  return created !== 0 ? created : a.id.localeCompare(b.id);
 }
 
 function adoptedJournal(base: string, launch: Launch): boolean {
@@ -340,8 +346,8 @@ export class ObserverStore {
         const status = runStatusOf(result, live.get(launch.rootId) === true, finished);
         const waiting = readOptional(() => runWaiting(this.base, launch, status));
         const telemetry = loadTelemetry(this.base, launch, status, result);
-        const peer = status === "running" ? this.peers.get(id)?.client : undefined;
         const actorToken = status === "running" ? roots.get(launch.rootId)?.token : undefined;
+        const peer = this.peers.get(id);
         this.rows.set(
           id,
           buildObserverRow({
@@ -352,7 +358,7 @@ export class ObserverStore {
             successorId,
             waiting,
             telemetry,
-            peer,
+            peer: peer !== undefined && peer.token === actorToken ? peer.client : undefined,
             actorToken,
           }),
         );
@@ -430,7 +436,12 @@ export class ObserverStore {
     if (changed && !this.disposed) {
       this.onUpdate();
     }
-    this.refreshUsage();
+    // Inventory owns the first refresh if the screen opens and starts a scan in this turn.
+    queueMicrotask(() => {
+      if (this.scanning.kind === "idle") {
+        this.refreshUsage();
+      }
+    });
   }
 
   usageSummary(): string {
@@ -563,12 +574,10 @@ export class ObserverStore {
   }
 
   private refreshActivity(): void {
-    const visible = this.strip()
-      .filter((entry) => entry.live)
-      .slice(0, this.activityLimit);
-    const ids = new Set(visible.map((entry) => entry.id));
+    const visible = this.sortedStripRows((row) => row.live).slice(0, this.activityLimit);
+    const tokens = new Map(visible.map((row) => [row.id, row.actorToken]));
     for (const [id, peer] of this.peers) {
-      if (!ids.has(id) || peer.client.closed) {
+      if (peer.token !== tokens.get(id) || peer.client.closed) {
         peer.client.close();
         this.peers.delete(id);
       }
@@ -577,19 +586,18 @@ export class ObserverStore {
       if (this.peers.has(row.id)) {
         continue;
       }
-      this.connectActivityPeer(row.id);
+      this.connectActivityPeer(row);
     }
   }
 
-  private connectActivityPeer(runId: string): void {
+  private connectActivityPeer({ id: runId, actorToken: token }: ObserverRow): void {
+    if (token === undefined) {
+      return;
+    }
     try {
       const launch = this.launch(runId);
-      const identity = actor(this.base, launch);
-      if (!identity) {
-        return;
-      }
       const client = new ObservationClient(
-        { token: identity.token, rootId: launch.rootId, sessionId: launch.sessionId },
+        { token, rootId: launch.rootId, sessionId: launch.sessionId },
         "activity",
         () => {
           if (this.peers.get(runId)?.client !== client) {
@@ -616,7 +624,7 @@ export class ObserverStore {
           }
         },
       );
-      this.peers.set(runId, { token: identity.token, client });
+      this.peers.set(runId, { token, client });
     } catch {
       // Older or not-yet-ready actors still have a known run status, but no live phase.
     }
@@ -646,14 +654,9 @@ export class ObserverStore {
   }
 
   allRows(): ObserverRow[] {
-    return [...this.rows.values()].sort((a, b) => {
-      const order = Number(b.live) - Number(a.live);
-      if (order !== 0) {
-        return order;
-      }
-      const created = b.createdAt - a.createdAt;
-      return created !== 0 ? created : a.id.localeCompare(b.id);
-    });
+    return [...this.rows.values()].sort((a, b) =>
+      a.live === b.live ? compareRecentRows(a, b) : Number(b.live) - Number(a.live),
+    );
   }
 
   inventory(): ObserverRow[] {
@@ -662,9 +665,14 @@ export class ObserverStore {
 
   /** The always-visible strip shows active work and unreadable runs; /agents keeps history. */
   strip(): ObserverRow[] {
-    return this.allRows()
-      .filter(isActiveRow)
-      .sort((a, b) => stripPriority(a) - stripPriority(b));
+    return this.sortedStripRows(isActiveRow);
+  }
+
+  private sortedStripRows(accept: (row: ObserverRow) => boolean): ObserverRow[] {
+    return [...this.rows.values()].filter(accept).sort((a, b) => {
+      const priority = stripPriority(a) - stripPriority(b);
+      return priority !== 0 ? priority : compareRecentRows(a, b);
+    });
   }
 
   private tryLaunch(id: string): Launch | undefined {
@@ -732,6 +740,17 @@ export class ObserverStore {
   }
 
   watch(id: string): Watch {
+    const exists = readOptional(
+      () =>
+        fs.lstatSync(runDirectory(this.base, id), { throwIfNoEntry: false })?.isDirectory() ===
+          true && hasSavedLaunch(this.base, id),
+    );
+    if (exists === true) {
+      const watch = readOptional(() => this.openJournal(id));
+      if (watch !== undefined) {
+        return watch;
+      }
+    }
     const ids = list(this.base);
     if (ids.includes(id)) {
       return this.openJournal(id);

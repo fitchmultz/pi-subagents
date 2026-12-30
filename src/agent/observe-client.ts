@@ -52,7 +52,7 @@ const messageSchema = obj(
     key: num(),
     reset: bool(),
     ended: bool(),
-    count: num(),
+    count: int({ minimum: 0 }),
     blocks: arr(blockSchema),
   },
   { open: true },
@@ -200,16 +200,17 @@ export class ObservationChannel {
     this.phase = { kind: "connecting", previous, client };
   }
   pause(): void {
-    const current = this.current;
-    current?.close();
+    if (this.phase.kind === "empty") {
+      return;
+    }
+    this.current?.close();
     if (this.phase.kind === "connecting") {
       this.phase.client.close();
     }
-    this.retain(current);
+    this.retain(undefined);
   }
   clear(): void {
     this.pause();
-    this.phase = { kind: "empty" };
   }
 }
 
@@ -307,7 +308,9 @@ export class ObservationClient {
     if (value.t !== "delta") {
       this.applyActivity(value.activity);
     }
-    this.revision++;
+    if (value.t !== "activity") {
+      this.revision++;
+    }
     this.changed();
   }
   private applyActivity(activity: Static<typeof activitySchema>): void {
@@ -380,13 +383,20 @@ export class ObservationClient {
       throw new Error("Assistant changed without reset.");
     }
     message.ended = value.ended;
-    message.blocks.length = Math.min(message.blocks.length, value.count);
+    if (value.count < message.blocks.length) {
+      for (let index = value.count; index < message.blocks.length; index++) {
+        this.chars -= message.blocks[index]?.text?.length ?? 0;
+      }
+      message.blocks.length = value.count;
+    }
     for (const item of value.blocks) {
       const [index, type, first, second] = item;
+      const current = message.blocks[index];
       if (type === "toolCall") {
+        this.chars -= current?.text?.length ?? 0;
         message.blocks[index] = { type, id: first, name: second, args: item[4] };
       } else {
-        message.blocks[index] = this.append(message.blocks[index], type, first, second);
+        message.blocks[index] = this.append(current, type, first, second);
       }
     }
   }
@@ -399,6 +409,9 @@ export class ObservationClient {
     const previous = offset === 0 ? "" : current?.text;
     if (previous === undefined || previous.length !== offset) {
       throw new Error("Assistant append gap.");
+    }
+    if (offset === 0) {
+      this.chars -= current?.text?.length ?? 0;
     }
     this.chars += text.length;
     if (this.chars > 1024 * 1024) {
@@ -422,9 +435,13 @@ export class ObservationClient {
   private retire(key: number | null, tool: string | null): void {
     if (key !== null && this.message?.key === key) {
       this.message = undefined;
+      this.chars = 0;
+    }
+    if (tool === null) {
+      return;
     }
     for (const id of this.tools.keys()) {
-      if (tool !== null && (id === tool || id.startsWith(`${tool}/`))) {
+      if (id === tool || id.startsWith(`${tool}/`)) {
         this.tools.delete(id);
       }
     }

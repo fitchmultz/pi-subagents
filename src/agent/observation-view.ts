@@ -1,9 +1,10 @@
 import type { Socket } from "node:net";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { writeFrame } from "../pi-intercom/broker/framing.ts";
+import { frameSizeError } from "../pi-intercom/broker/framing.ts";
+import { isSurrogatePairAt } from "../shared/utf16-page.ts";
 import { NAME_CHARS, type LiveState, type LiveTool } from "./observation-state.ts";
 
-export const FRAME_BYTES = 256 * 1024 - 4;
+const FRAME_BYTES = 256 * 1024 - 4;
 const MAX_BUFFERED = 1024 * 1024;
 const ENVELOPE_BYTES = 192;
 /** Blocks past this index stay journal-only; `count` still reports the native length. */
@@ -78,9 +79,21 @@ class BlockCursor {
       return undefined;
     }
     const prefix = `${head}${this.sent},`;
+    if (text.length === 0) {
+      // An empty replacement still resets the receiver's previous block.
+      const item = `${prefix}""]`;
+      this.announced = frame.take(item);
+      return this.announced ? item : undefined;
+    }
     const budget = frame.room() - prefix.length - 2;
     let end = Math.min(text.length, this.sent + Math.max(0, budget));
-    while (end >= this.sent) {
+    while (end > this.sent) {
+      if (end < text.length && isSurrogatePairAt(text, end - 1)) {
+        end--;
+        if (end === this.sent) {
+          break;
+        }
+      }
       const json = JSON.stringify(text.slice(this.sent, end));
       const bytes = Buffer.byteLength(json);
       if (bytes <= budget) {
@@ -183,8 +196,11 @@ export class Viewer {
       return;
     }
     const fields = this.toolFields(tool, state);
+    if (fields.length === 0) {
+      return;
+    }
     const item = `{"id":${JSON.stringify(tool.id)},${fields.join(",")}}`;
-    if (fields.length > 0 && frame.take(item)) {
+    if (frame.take(item)) {
       frame.tools.push(item);
       this.tools.set(tool.id, { rev: tool.rev, ended: tool.kind === "awaiting-publication" });
     }
@@ -278,12 +294,20 @@ export class Viewer {
   drained(): void {
     this.isBlocked = false;
   }
-  write(json: string): number {
-    this.isBlocked = !writeFrame(this.socket, json, FRAME_BYTES);
+  write(json: string): { bytes: number; buffered: number } {
+    const size = Buffer.byteLength(json);
+    const error = frameSizeError(size, FRAME_BYTES);
+    if (error !== null) {
+      throw error;
+    }
+    const frame = Buffer.allocUnsafe(size + 4);
+    frame.writeUInt32BE(size, 0);
+    frame.write(json, 4, size, "utf8");
+    this.isBlocked = !this.socket.write(frame);
     const buffered = this.socket.writableLength;
     if (buffered > MAX_BUFFERED) {
       this.socket.destroy();
     }
-    return buffered;
+    return { bytes: frame.length, buffered };
   }
 }
