@@ -128,9 +128,8 @@ export async function releaseRetainedAttachments(
   runtime: string,
   report: (message: string) => void,
 ): Promise<void> {
-  const errors: unknown[] = [];
-  for (const retained of retainedForRuntime(runtime)) {
-    try {
+  const results = await Promise.allSettled(
+    retainedForRuntime(runtime).map(async (retained) => {
       await releaseOwnerAttachment({
         base: retained.base,
         owner: retained.owner,
@@ -140,10 +139,11 @@ export async function releaseRetainedAttachments(
         report,
       });
       forgetRetainedOwner(retained);
-    } catch (error) {
-      errors.push(error);
-    }
-  }
+    }),
+  );
+  const errors: unknown[] = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason as unknown] : [],
+  );
   if (errors.length > 0) {
     throw new AggregateError(errors, "Could not release retained child sessions.");
   }

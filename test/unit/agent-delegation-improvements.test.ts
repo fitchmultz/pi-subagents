@@ -416,6 +416,7 @@ nodeTest(
           hasQueued: false,
           prepareReload: () => undefined,
           reconcileConsumed: () => undefined,
+          releaseNative: () => undefined,
           reset: () => undefined,
         };
         const delivery = {
@@ -424,6 +425,7 @@ nodeTest(
           flush: () => undefined,
           redeliver: async () => undefined,
           reset: () => undefined,
+          restoring: undefined,
           schedule: () => undefined,
           start: async () => undefined,
         };

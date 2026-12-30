@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
+import nativeFS from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -24,7 +26,7 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
-async function main(t: TestContext, ids: string[]) {
+async function main(t: TestContext, ids: string[], mode: "tui" | "rpc" | "print" = "print") {
   // A detached process has a real birth identity but no handle in the owner's actor registry.
   const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
     detached: true,
@@ -70,14 +72,20 @@ async function main(t: TestContext, ids: string[]) {
     agentDir,
     sessionManager,
     configure: agents,
+    mode,
   });
   const { session, pi, faux, context } = native;
   let closed = false;
-  const close = async () => {
+  const close = async (processExiting?: true) => {
     if (!closed) {
       closed = true;
       await reap();
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      const event = {
+        type: "session_shutdown",
+        reason: "quit",
+        ...(processExiting === true ? { processExiting } : {}),
+      } as const;
+      await session.extensionRunner.emit(event);
     }
   };
   t.after(async () => {
@@ -113,6 +121,46 @@ async function main(t: TestContext, ids: string[]) {
     send,
     types,
   };
+}
+
+for (const [mode, processExiting] of [
+  ["tui", undefined],
+  ["rpc", undefined],
+  ["tui", true],
+] as const) {
+  nodeTest(
+    `Darwin quit ${processExiting === true ? "abandons the watch on process exit and ignores a late error" : `closes the embedded ${mode} watch`}`,
+    { skip: process.platform !== "darwin" },
+    async (t) => {
+      const watches = t.mock.method(nativeFS, "watch");
+      syncBuiltinESMExports();
+      t.after(() => {
+        watches.mock.restore();
+        syncBuiltinESMExports();
+      });
+      const fixture = await main(t, ["tracked"], mode);
+      await fixture.scan();
+      const watcher = watches.mock.calls.find((call) => call.arguments[0] === fixture.base)?.result;
+      assert.ok(watcher, "the owner must have an armed native watch before quit");
+      const close = t.mock.method(watcher, "close");
+      const unref = t.mock.method(watcher, "unref");
+      t.after(() => {
+        close.mock.restore();
+        watcher.close();
+      });
+      await fixture.close(processExiting);
+      if (processExiting === true) {
+        assert.equal(close.mock.callCount(), 0);
+        assert.equal(unref.mock.callCount(), 1);
+        assert.equal(watcher.listenerCount("change"), 0);
+        assert.equal(watcher.listenerCount("error"), 1);
+        assert.doesNotThrow(() => watcher.emit("error", new Error("late watch error")));
+      } else {
+        assert.equal(close.mock.callCount(), 1);
+        assert.equal(unref.mock.callCount(), 0);
+      }
+    },
+  );
 }
 
 async function timedMain(t: TestContext, ids: string[]) {

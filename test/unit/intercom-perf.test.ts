@@ -15,8 +15,13 @@ import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
-import { sessionListFrames, MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
+import {
+  createMessageReader,
+  sessionListFrames,
+  MAX_FRAME_SIZE_BYTES,
+} from "../../src/pi-intercom/broker/framing.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
+import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomConnection } from "../../src/pi-intercom/connection.ts";
@@ -38,6 +43,7 @@ import { PresenceDeduper } from "../../src/pi-intercom/transport.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { formatSessionListSections } from "../../src/pi-intercom/ui/session-format.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { isRecord } from "../../src/shared/unknown.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
@@ -202,6 +208,75 @@ async function connectGitSession(t: TestContext, repo: string) {
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
+  nodeIt(
+    "shutdown unregisters an admitted broker peer without waiting for registration acknowledgement",
+    { timeout: 3500 },
+    async (t) => {
+      isolateRuntimeDir(t);
+      const registered = Promise.withResolvers<undefined>();
+      const closed = Promise.withResolvers<undefined>();
+      let peer: net.Socket | undefined;
+      let unregistered = false;
+      const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+        peer = socket;
+        socket.once("close", () => closed.resolve(undefined));
+        socket.on(
+          "data",
+          createMessageReader((message) => {
+            if (!isRecord(message)) {
+              return;
+            }
+            if (message.type === "register") {
+              registered.resolve(undefined);
+              // Admit the peer but withhold its registration acknowledgement.
+            } else if (message.type === "unregister") {
+              unregistered = true;
+              socket.end();
+            }
+          }, registered.reject),
+        );
+      });
+      t.after(async () => {
+        peer?.destroy();
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      });
+      server.listen(getBrokerSocketPath());
+      await once(server, "listening");
+      const native = await createNativeSessionFixture({
+        cwd: makeTempDir(t, "intercom-abort-"),
+        agentDir: getPiAgentDir(),
+      });
+      t.after(native.dispose);
+      const config = {
+        ...loadConfig(),
+        brokerCommand: path.join(native.context.cwd, "no-launcher"),
+      };
+      const lifecycle = new IntercomLifecycle(native.pi, config);
+      const connection = new IntercomConnection(
+        lifecycle,
+        config,
+        {
+          receipt: () => ({ error: "receipt_not_found" }),
+          incoming: async () => undefined,
+          parkedHistory: async () => undefined,
+          wake: async () => ({ status: "failed", reason: "unused" }),
+        },
+        new BackgroundReporter(() => null),
+      );
+      lifecycle.start(native.context);
+      const aborted = assert.rejects(connection.ensure(), /cancelled|aborted/);
+      await registered.promise;
+      lifecycle.invalidate();
+      await connection.shutdown();
+      await aborted;
+      assert.ok(unregistered, "shutdown must join the broker's removal of the admitted peer");
+      await closed.promise;
+      assert.equal(connection.active, null);
+    },
+  );
+
   nodeIt(
     "/peers reports live work without sending a message or starting a model turn",
     async (t) => {
@@ -1139,6 +1214,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
             flush: () => undefined,
             redeliver: async () => undefined,
             reset: () => undefined,
+            restoring: undefined,
             schedule: () => undefined,
             start: async () => undefined,
           },
@@ -1151,6 +1227,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
             consume: () => undefined,
             hasQueued: false,
             reconcileConsumed: () => undefined,
+            releaseNative: () => undefined,
             reset: () => undefined,
           },
         });

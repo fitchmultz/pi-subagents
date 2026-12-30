@@ -1706,9 +1706,24 @@ for (const { count, reload, repeat } of [
   nodeTest(`native clearQueue plus abort recovers ${count} messages once${suffix}`, async (t) => {
     const responseGate = gate(t);
     const secondResponseGate = gate(t);
+    const releaseSettlement = reload === true ? gate(t) : undefined;
+    let recoveryDeferred = false;
     const receiver = await makeSession(
       t,
       `cleared-abort-${count}${reload === true ? "-reload" : ""}`,
+      {
+        configure(pi) {
+          if (releaseSettlement === undefined) {
+            return;
+          }
+          pi.on("agent_settled", async () => {
+            if (!recoveryDeferred) {
+              recoveryDeferred = true;
+              await releaseSettlement.promise;
+            }
+          });
+        },
+      },
     );
     receiver.faux.setResponses([
       async () => {
@@ -1760,24 +1775,6 @@ for (const { count, reload, repeat } of [
       false,
       "a nextTurn aside must not block cleared-message recovery",
     );
-    let reloading: Promise<void> | undefined,
-      reloadScheduled = false;
-    if (reload === true) {
-      t.after(
-        receiver.session.subscribe((event) => {
-          if (
-            !reloadScheduled &&
-            event.type === "message_end" &&
-            inboundId(event.message) === "cleared-1"
-          ) {
-            reloadScheduled = true;
-            setImmediate(() => {
-              reloading = receiver.session.reload();
-            });
-          }
-        }),
-      );
-    }
     receiver.session.agent.abort();
     responseGate.resolve();
     if (repeat === true) {
@@ -1827,14 +1824,21 @@ for (const { count, reload, repeat } of [
     };
     input = setImmediate(serviceInput);
     try {
+      if (releaseSettlement !== undefined) {
+        // Intercom has submitted the batch's trigger, but Pi cannot start its
+        // deferred turn until the outgoing settlement handler returns.
+        await waitFor(() => recoveryDeferred, "native recovery trigger deferred");
+        assert.equal(receiver.context().isIdle(), true);
+        assert.equal(receiver.visible(`cleared-${count - 2}`).length, 1);
+        assert.equal(receiver.visible(`cleared-${count - 1}`).length, 0);
+        await receiver.session.reload();
+        releaseSettlement.resolve();
+      }
       await running;
     } finally {
+      releaseSettlement?.resolve();
       servicingInput = false;
       clearImmediate(input);
-    }
-    if (reload === true) {
-      await waitFor(() => Boolean(reloading), "reload during recovery");
-      await reloading;
     }
     await waitFor(
       () => receiver.settled() >= expectedRequests && receiver.session.isIdle,
@@ -3312,6 +3316,15 @@ for (const boundary of ["reload", "dispose"] as const) {
         }
         return emit(...args);
       });
+      let invalidatedAfterJoin = false;
+      receiver.runtime.setBeforeSessionInvalidate(() => {
+        assert.equal(held.socket.destroyed, true);
+        assert.doesNotThrow(() => receiver.context().sessionManager.getSessionId());
+        invalidatedAfterJoin = true;
+      });
+      // Put the register frame on the wire before shutdown, in the same turn as
+      // disposal so the client hasn't processed the broker's reply yet.
+      flushHeld();
       let reloaded = false;
       const replacing = (async () => {
         if (boundary === "dispose") {
@@ -3328,13 +3341,6 @@ for (const boundary of ["reload", "dispose"] as const) {
         false,
         "outgoing context remains valid until shutdown joins",
       );
-      let invalidatedAfterJoin = false;
-      receiver.runtime.setBeforeSessionInvalidate(() => {
-        assert.equal(held.socket.destroyed, true);
-        assert.doesNotThrow(() => receiver.context().sessionManager.getSessionId());
-        invalidatedAfterJoin = true;
-      });
-      flushHeld();
       await replacing;
       assert.equal(held.socket.destroyed, true);
       if (boundary === "dispose") {

@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -41,12 +41,15 @@ import {
 import { runsSchema } from "../../src/agent/tool-schemas.ts";
 import { renderInspection } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { readBrokerOwner } from "../../src/pi-intercom/broker/pid.ts";
+import { waitForOwnerExit } from "../../src/pi-intercom/broker/spawn.ts";
 import { parseExternalToolCall } from "../../src/pi-intercom/harness/mcp-server.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { readMessageText } from "../../src/shared/message-text.ts";
 import { readOutputPage } from "../../src/shared/output-page.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { array, numberValue, record, text } from "../support/assertions.ts";
+import { deferCleanup, killIfPresent, removeTempDir } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const KiB = 1024;
@@ -1055,15 +1058,7 @@ export default function (pi) {
     child.stderr.on("data", (chunk: string) => {
       stderr += chunk;
     });
-    t.after(async () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-        await once(child, "exit").catch(() => undefined);
-      }
-      fs.rmSync(workDir, { recursive: true, force: true });
-      fs.rmSync(runtimeDir, { recursive: true, force: true });
-      fs.rmSync(`${runtimeDir}-agents`, { recursive: true, force: true });
-    });
+    cleanupCompletionRunner(t, child, workDir, runtimeDir);
     const waitForFile = (file: string, label: string) =>
       t.waitFor(
         () => assert.equal(fs.existsSync(file), true, `${label} not written yet: ${stderr}`),
@@ -1240,6 +1235,30 @@ interface CompletionRunner {
   readonly outputOf: (id: string) => string;
 }
 
+function cleanupCompletionRunner(
+  t: TestContext,
+  child: ChildProcess,
+  workDir: string,
+  runtimeDir: string,
+): void {
+  deferCleanup(t, () => removeTempDir(`${runtimeDir}-agents`));
+  deferCleanup(t, () => removeTempDir(runtimeDir));
+  deferCleanup(t, () => removeTempDir(workDir));
+  deferCleanup(t, async () => {
+    const broker = readBrokerOwner(path.join(runtimeDir, "broker.pid"));
+    if (broker.kind === "live") {
+      killIfPresent(broker.pid);
+      assert.ok(await waitForOwnerExit(broker, 5000), "fixture broker did not exit");
+    }
+  });
+  deferCleanup(t, async () => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await once(child, "exit");
+    }
+  });
+}
+
 function startCompletionRunner(
   t: TestContext,
   options: {
@@ -1330,15 +1349,7 @@ function startCompletionRunner(
   child.stderr.on("data", (chunk: string) => {
     stderr += chunk;
   });
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await once(child, "exit").catch(() => undefined);
-    }
-    fs.rmSync(workDir, { recursive: true, force: true });
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
-    fs.rmSync(`${runtimeDir}-agents`, { recursive: true, force: true });
-  });
+  cleanupCompletionRunner(t, child, workDir, runtimeDir);
   return {
     workDir,
     controlDir,

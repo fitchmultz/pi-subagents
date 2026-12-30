@@ -26,6 +26,7 @@ export interface NativeSessionOptions {
   readonly agentDir: string;
   readonly configure?: ExtensionFactory;
   readonly sessionManager?: SessionManager;
+  readonly mode?: ExtensionContext["mode"];
   readonly bindExtensions?: boolean;
   readonly settings?: Record<string, unknown>;
 }
@@ -85,7 +86,7 @@ export async function createNativeSessionFixture(
   });
   try {
     if (options.bindExtensions !== false) {
-      await session.bindExtensions({ mode: "print" });
+      await session.bindExtensions({ mode: options.mode ?? "print" });
     } else {
       // Cold-registration tests own when session_start is dispatched.
       context = session.extensionRunner.createContext();

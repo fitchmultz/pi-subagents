@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { STOP_ESCALATION_TIMEOUT_MS, type Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
@@ -5,13 +6,14 @@ import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock } from "./ownership-lock.ts";
 import { isRecord } from "../shared/unknown.ts";
 import {
-  alive,
+  hasShutdownWork,
+  observeAlive,
   requestStop,
   signalProcess,
   type ActorIdentity,
   type OwnedProcess,
 } from "./process.ts";
-import { launchAt, list } from "./storage.ts";
+import { hasSavedLaunch, list, runDirectories, savedLaunch } from "./storage.ts";
 
 export function stopRun(
   base: string,
@@ -77,25 +79,62 @@ export async function stopChildren(
       ? Promise.resolve(operation())
       : underOwnershipLock(base, operation, canContinue);
   const phase1 = await runPhase(() => {
-    const roots = new Set<string>();
+    const unresolved = new Set<string>();
+    const failedLaunches = new Map<string, { error: unknown; missing: boolean }>();
     const targets: ReturnType<typeof requestStop>["targets"] = [];
     const cooperativeActors: ActorIdentity[] = [];
-    for (const id of list(base)) {
+    const stopRoot = (launch: Launch) => {
+      const stop = requestStop(base, launch, (error) => {
+        report(`Child shutdown ${launch.id}: ${errorText(error)}`);
+      });
+      targets.push(...stop.targets);
+      if (stop.cooperativeActor !== undefined) {
+        cooperativeActors.push(stop.cooperativeActor);
+      }
+    };
+    for (const id of runDirectories(base)) {
+      let missingLaunch = false;
       try {
-        const launch = launchAt(base, id, owner);
-        if (roots.has(launch.rootId)) {
+        if (!hasShutdownWork(path.join(base, id))) {
           continue;
         }
-        roots.add(launch.rootId);
-        const stop = requestStop(base, launch, (error) => {
-          report(`Child shutdown ${id}: ${errorText(error)}`);
-        });
-        targets.push(...stop.targets);
-        if (stop.cooperativeActor !== undefined) {
-          cooperativeActors.push(stop.cooperativeActor);
+        unresolved.add(id);
+        missingLaunch = !hasSavedLaunch(base, id);
+        const launch = savedLaunch(base, id, owner);
+        if (launch.rootId === id) {
+          unresolved.delete(id);
+          stopRoot(launch);
         }
       } catch (error) {
-        report(`Child shutdown ${id}: ${errorText(error)}`);
+        if (unresolved.has(id)) {
+          failedLaunches.set(id, { error, missing: missingLaunch });
+        } else {
+          report(`Child shutdown ${id}: ${errorText(error)}`);
+        }
+      }
+    }
+    if (unresolved.size > 0) {
+      // A surviving continuation can still prove ownership when its root launch was lost.
+      for (const id of list(base)) {
+        if (unresolved.size === 0) {
+          break;
+        }
+        if (failedLaunches.has(id)) {
+          continue;
+        }
+        try {
+          const launch = savedLaunch(base, id, owner);
+          if (unresolved.delete(launch.rootId)) {
+            stopRoot(launch);
+          }
+        } catch (error) {
+          report(`Child shutdown ${id}: ${errorText(error)}`);
+        }
+      }
+    }
+    for (const [id, failure] of failedLaunches) {
+      if (!failure.missing || unresolved.has(id)) {
+        report(`Child shutdown ${id}: ${errorText(failure.error)}`);
       }
     }
     return { targets, cooperativeActors };
@@ -135,11 +174,15 @@ async function waitForExit(
   canContinue: () => boolean = () => true,
 ): Promise<(OwnedProcess | ActorIdentity)[]> {
   const deadline = Date.now() + timeout;
-  let remaining = targets.filter(alive);
+  const stillOwned = async (claims: typeof targets) => {
+    const observed = await observeAlive(claims);
+    return claims.filter((_, index) => observed[index] !== false);
+  };
+  let remaining = await stillOwned(targets);
   while (remaining.length > 0 && Date.now() < deadline && canContinue()) {
     // Join actual process exit while native abort persists the interrupted turn.
     await delay(25);
-    remaining = remaining.filter(alive);
+    remaining = await stillOwned(remaining);
   }
   return remaining;
 }

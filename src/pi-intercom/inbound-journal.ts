@@ -240,7 +240,7 @@ export class InboundJournal {
     this.keep(saved);
     this.checkpoint({ entry: saved });
   }
-  private demote(id: string): void {
+  releaseNative(id: string): void {
     const state = this.active.get(id);
     if (state?.kind === "queue-owned") {
       this.active.set(id, { kind: "handoff", entry: state.entry });
@@ -289,7 +289,7 @@ export class InboundJournal {
       this.store({ ...pending, stage: data.stage });
       if (data.stage === "native") {
         if (data.queueOwned === false) {
-          this.demote(data.messageId);
+          this.releaseNative(data.messageId);
         } else if (reload) {
           this.markNative(data.messageId);
         }
@@ -306,17 +306,37 @@ export class InboundJournal {
       this.restoreCheckpoint(item.data, reload, explicitHandoffs);
     }
   }
-  *restore(ctx: ExtensionContext, generation: number, reload = false): Generator<void, void> {
+  *restore(
+    ctx: ExtensionContext,
+    generation: number,
+    reload = false,
+    signal?: AbortSignal,
+  ): Generator<undefined | "yield", void> {
+    const live = () => signal?.aborted !== true && this.lifecycle.live(ctx, generation) !== null;
+    if (!live()) {
+      return;
+    }
     this.retired.clear();
     const leaf = ctx.sessionManager.getLeafId();
     const explicitHandoffs = new Set<string>();
+    let skipped = 0;
+    let sliceStarted = performance.now();
     for (const metadata of getDeferredEntries(ctx.sessionManager)) {
-      yield;
-      if (!this.lifecycle.live(ctx, generation)) {
-        return;
-      }
       if (!this.isRelevant(metadata)) {
+        // Cheap metadata filtering doesn't consume a delivery slot. Still let input
+        // run on large scans that spend a full slice without finding a record.
+        if ((++skipped & 1023) === 0 && performance.now() - sliceStarted >= 4) {
+          yield "yield";
+          if (!live()) {
+            return;
+          }
+          sliceStarted = performance.now();
+        }
         continue;
+      }
+      yield;
+      if (!live()) {
+        return;
       }
       this.restoreEntry(
         ctx.sessionManager.getEntry(metadata.id) ?? metadata,
@@ -324,7 +344,7 @@ export class InboundJournal {
         explicitHandoffs,
       );
     }
-    if (!this.lifecycle.live(ctx, generation)) {
+    if (!live()) {
       return;
     }
     if (reload) {

@@ -15,7 +15,7 @@ export type InboundCheckpoint =
       readonly stage: PendingInboundMessage["stage"] | "discarded";
       readonly queueOwned?: boolean;
     };
-export type InboundDelivery = "trigger" | "steer";
+export type InboundDelivery = "trigger" | "deferred-trigger" | "steer";
 export type IntercomSessionScope = "project" | "all";
 export interface ToolResultLike {
   readonly content: readonly { readonly type: "text"; readonly text: string }[];

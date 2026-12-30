@@ -217,12 +217,16 @@ export class IntercomClient extends EventEmitter {
     return connection.socket;
   }
 
-  async connect(session: Omit<SessionInfo, "id">, requestedId?: string): Promise<void> {
+  async connect(
+    session: Omit<SessionInfo, "id">,
+    requestedId?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (this.connection || this.phase.kind !== "idle") {
       throw new Error("Already connected");
     }
     this.reconnectRequested = false;
-    const task = this.establish(session, requestedId);
+    const task = this.establish(session, requestedId, signal);
     this.phase = { kind: "connecting", task };
     try {
       await task;
@@ -235,11 +239,12 @@ export class IntercomClient extends EventEmitter {
 
   private async establish(
     session: Omit<SessionInfo, "id">,
-    requestedId?: string,
+    requestedId: string | undefined,
+    signal: AbortSignal | undefined,
     remainingRedirects = 8,
     deadline = Date.now() + BROKER_REGISTRATION_TIMEOUT_MS,
   ): Promise<void> {
-    const socket = await connectBrokerSocket();
+    const socket = await connectBrokerSocket(signal);
     const connection = new BrokerConnection(socket, {
       message: (message) => this.handleBrokerMessage(message),
       error: (error) => {
@@ -280,7 +285,9 @@ export class IntercomClient extends EventEmitter {
           ...this.wakes.registration(),
         },
         deadline - Date.now(),
+        signal,
       );
+      signal?.throwIfAborted();
       if (this.registrationSettled(result, connection)) {
         return;
       }
@@ -294,7 +301,7 @@ export class IntercomClient extends EventEmitter {
           throw new Error("Broker registration interrupted during upgrade");
         }
         this.reconnectRequested = false;
-        await this.establish(session, requestedId, remainingRedirects - 1, deadline);
+        await this.establish(session, requestedId, signal, remainingRedirects - 1, deadline);
         return;
       }
       await connection.disconnect();

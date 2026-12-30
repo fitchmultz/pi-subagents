@@ -80,7 +80,7 @@ export function published<T extends object>(
   return record && { ...record, published: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs };
 }
 /** Settles liveness without a birth lookup; undefined means compare the recorded birth. */
-function probe(identity: ClaimedProcess): boolean | undefined {
+function probe(identity: Pick<ProcessIdentity, "pid" | "identity">): boolean | undefined {
   try {
     process.kill(identity.pid, 0);
   } catch (error) {
@@ -173,6 +173,25 @@ export function actor(base: string, launch: Launch): ActorIdentity | undefined {
   const identity = published(file, read(file, processSchema));
   return identity && { ...identity, directory };
 }
+
+/** Inactive conversations don't need their saved launch hydrated during owner shutdown. */
+export function hasShutdownWork(directory: string): boolean {
+  const file = path.join(directory, "actor.lock", "process.json");
+  if (fs.lstatSync(file, { throwIfNoEntry: false }) === undefined) {
+    return false;
+  }
+  const identity = read(file, processSchema);
+  // Keep ambiguous claims on the normal stop path so it can report invalid records.
+  if (identity === undefined) {
+    return true;
+  }
+  if (!exitReceipt(directory, identity) && probe(identity) !== false) {
+    return true;
+  }
+  // The actor's exit does not prove that its detached native shells exited.
+  return shellEntries(directory, identity.token).some(alive);
+}
+
 type ActorClaim =
   | { readonly kind: "absent" | "launcher-only"; readonly process: undefined }
   | { readonly kind: "actor-live" | "actor-exited"; readonly process: OwnedProcess }
@@ -589,17 +608,16 @@ export function shells(
   launch: Launch,
   token: string,
 ): (OwnedProcess & { readonly file: string })[] {
-  return [...shellEntries(base, launch, token)];
+  return [...shellEntries(conversation(base, launch), token)];
 }
 export function liveShellFile(base: string, launch: Launch, token: string): string | undefined {
-  return shellEntries(base, launch, token).find(alive)?.file;
+  return shellEntries(conversation(base, launch), token).find(alive)?.file;
 }
 function* shellEntries(
-  base: string,
-  launch: Launch,
+  directory: string,
   token: string,
 ): Generator<OwnedProcess & { readonly file: string }> {
-  const dir = path.join(conversation(base, launch), "shells", token);
+  const dir = path.join(directory, "shells", token);
   for (const { name } of directoryEntries(dir)) {
     if (!name.endsWith(".json")) {
       continue;

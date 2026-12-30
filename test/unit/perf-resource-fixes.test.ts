@@ -598,6 +598,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
             hasQueued: false,
             prepareReload: () => undefined,
             reconcileConsumed: () => undefined,
+            releaseNative: () => undefined,
             reset: () => undefined,
           };
           const delivery = {
@@ -606,6 +607,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
             flush: () => undefined,
             redeliver: () => Promise.resolve(),
             reset: () => undefined,
+            restoring: undefined,
             schedule: () => {
               schedules += 1;
             },

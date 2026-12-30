@@ -418,13 +418,15 @@ class AgentRuntime {
       beginRetainedHandoff(this.runtime, handoff);
     }
   }
-  private async dispose(event: SessionShutdownEvent): Promise<void> {
+  private async dispose(
+    event: SessionShutdownEvent & { readonly processExiting?: boolean },
+  ): Promise<void> {
     this.clearDeferredInventory();
     clearTimeout(this.warmup);
     this.warmup = undefined;
     this.standby.close();
     this.reporter.shutdown();
-    this.completion?.close();
+    this.completion?.close({ abandon: event.processExiting === true });
     this.shutdown.abort();
     await this.attachmentTail;
     const state = this.attachment;
