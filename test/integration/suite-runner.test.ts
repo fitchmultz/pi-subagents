@@ -2,7 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempDisposableSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempDisposableSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -72,6 +72,9 @@ async function checkStop(mode: string, reason: StopReason) {
   const ready = join(fixture.path, "ready");
   const supervisorPid = join(fixture.path, "supervisor.pid");
   const preload = join(fixture.path, "supervisor.mjs");
+  // Cancellation is only exercised once the innermost worker publishes readiness.
+  // Cold Node launches can exceed five seconds on a busy host.
+  const startupBudgetMs = 15_000;
   if (reason === "supervisor-SIGKILL") {
     writeFileSync(
       preload,
@@ -87,19 +90,23 @@ if (process.argv[1] === ${JSON.stringify(supervisor)}) {
 import { spawn } from "node:child_process";
 spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)], { stdio: "ignore" });`,
   );
-  const child = spawn(process.execPath, [runner, mode, "--timeout-ms", "5000", file], {
-    cwd: fixture.path,
-    detached: true,
-    stdio: ["ignore", "ignore", "pipe"],
-    env: {
-      HOME: fixture.path,
-      TMPDIR: fixture.path,
-      PI_INTERCOM_RUNTIME_DIR: join(fixture.path, "ic"),
-      ...(reason === "supervisor-SIGKILL"
-        ? { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }
-        : {}),
+  const child = spawn(
+    process.execPath,
+    [runner, mode, "--timeout-ms", String(startupBudgetMs), file],
+    {
+      cwd: fixture.path,
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      env: {
+        HOME: fixture.path,
+        TMPDIR: fixture.path,
+        PI_INTERCOM_RUNTIME_DIR: join(fixture.path, "ic"),
+        ...(reason === "supervisor-SIGKILL"
+          ? { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }
+          : {}),
+      },
     },
-  });
+  );
   const exit = once(child, "exit");
   const closed = once(child, "close");
   let errors = "";
@@ -109,7 +116,11 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
   let published: Record<string, unknown> | undefined;
   let root: string | undefined;
   try {
-    await waitFor(() => existsSync(ready) || child.exitCode !== null, "suite worker publication");
+    await waitFor(
+      () => existsSync(ready) || !running(child),
+      "suite worker publication",
+      startupBudgetMs,
+    );
     assert.ok(existsSync(ready), errors);
     const publishedReady = record(readJson(ready));
     published = publishedReady;
@@ -139,7 +150,7 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
     await closed;
     if (reason === "timeout") {
       assert.equal(child.exitCode, 1);
-      assert.match(errors, /tests timed out after 5000ms/);
+      assert.ok(errors.includes(`tests timed out after ${startupBudgetMs}ms`), errors);
     } else if (reason === "supervisor-SIGKILL") {
       assert.equal(child.exitCode, 1);
       assert.match(errors, /tests exited due to signal SIGKILL/);
@@ -242,6 +253,62 @@ nodeTest(
     skip: process.platform === "win32",
   },
   () => checkStop("integration", "supervisor-SIGKILL"),
+);
+
+nodeTest(
+  "runner removes an abandoned home without signaling a child the supervisor already reaped",
+  { skip: process.platform === "win32" },
+  () => {
+    using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-suite-reaped-"));
+    const testFile = join(fixture.path, "finished.mjs");
+    const preload = join(fixture.path, "cleanup-crash.mjs");
+    const home = join(fixture.path, "home-path");
+    const signalTrace = join(fixture.path, "runner-signal");
+    writeFileSync(testFile, "export {};");
+    writeFileSync(
+      preload,
+      `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+if (process.argv[1] === ${JSON.stringify(supervisor)}) {
+  const rm = fs.rmSync;
+  fs.rmSync = (path, options) => {
+    if (String(path).startsWith(${JSON.stringify(join(fixture.path, "run-"))})) {
+      fs.writeFileSync(${JSON.stringify(home)}, path);
+      process.kill(process.pid, "SIGKILL");
+    }
+    return rm(path, options);
+  };
+  syncBuiltinESMExports();
+}
+if (process.argv[1] === ${JSON.stringify(runner)}) {
+  const kill = process.kill;
+  process.kill = (pid, signal) => {
+    if (signal === "SIGKILL") fs.writeFileSync(${JSON.stringify(signalTrace)}, String(pid));
+    return kill(pid, signal);
+  };
+}`,
+    );
+    const result = spawnSync(process.execPath, [runner, "unit", testFile], {
+      cwd: fixture.path,
+      env: {
+        TMPDIR: fixture.path,
+        NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+        COMPAT_REPORT_FILE: join(fixture.path, "outer.json"),
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /tests exited due to signal SIGKILL/);
+    const suiteHome = readFileSync(home, "utf8");
+    assert.equal(
+      existsSync(suiteHome),
+      false,
+      "the runner must remove the home left by the supervisor",
+    );
+    assert.equal(existsSync(signalTrace), false, "reaped suite PIDs must not be signaled again");
+  },
 );
 
 nodeTest(

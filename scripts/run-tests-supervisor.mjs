@@ -64,24 +64,29 @@ for (const signal of signals) {
   process.on(signal, onSignal);
 }
 
-/** @param {{ action: "started", childPid: number | undefined, tempRoot: string } | { action: "exited", stopped: boolean }} message */
+/** @param {{ action: "started", childPid: number | undefined, tempRoot: string } | { action: "exited", stopped: boolean } | { action: "cleaned" }} message */
 function send(message) {
-  if (!isConnected()) {
-    onOwnerLoss();
-    return;
-  }
-  try {
-    process.send?.(message, (error) => {
-      if (error !== null) {
-        onOwnerLoss();
-      }
-    });
-  } catch {
-    onOwnerLoss();
-  }
+  return new Promise((resolve) => {
+    if (!isConnected() || process.send === undefined) {
+      onOwnerLoss();
+      resolve(undefined);
+      return;
+    }
+    try {
+      process.send(message, (error) => {
+        if (error !== null) {
+          onOwnerLoss();
+        }
+        resolve(undefined);
+      });
+    } catch {
+      onOwnerLoss();
+      resolve(undefined);
+    }
+  });
 }
 process.once("disconnect", onOwnerLoss);
-send({ action: "started", childPid: child.pid, tempRoot });
+const started = send({ action: "started", childPid: child.pid, tempRoot });
 process.on("message", (message) => {
   if (
     typeof message === "object" &&
@@ -99,8 +104,8 @@ if (!isConnected()) {
 /** @type {unknown} */
 let closeError;
 try {
-  await once(child, "close");
-  send({ action: "exited", stopped: lifecycle.stopping });
+  await Promise.all([started, once(child, "close")]);
+  await send({ action: "exited", stopped: lifecycle.stopping });
 } catch (error) {
   closeError = error;
 }
@@ -138,6 +143,9 @@ await new Promise((resolve) => {
   setImmediate(resolve);
 });
 killStoppedTree();
+if (!ownerLost() && !cleanupFailed) {
+  await send({ action: "cleaned" });
+}
 for (const signal of signals) {
   process.off(signal, onSignal);
 }

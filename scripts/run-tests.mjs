@@ -177,8 +177,7 @@ function suiteStart(message) {
   return null;
 }
 
-/** @param {NonNullable<ReturnType<typeof suiteStart>>} started */
-async function cleanupAbandonedSuite({ childPid, tempRoot }) {
+async function stopAbandonedChild(/** @type {number} */ childPid) {
   const child = {
     pid: childPid,
     kill: (/** @type {NodeJS.Signals | number | undefined} */ signal) => {
@@ -196,6 +195,16 @@ async function cleanupAbandonedSuite({ childPid, tempRoot }) {
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline && isChildTreeAlive(child)) {
     await delay(10);
+  }
+}
+
+/**
+ * @param {NonNullable<ReturnType<typeof suiteStart>>} started
+ * @param {boolean} childClosed
+ */
+async function cleanupAbandonedSuite({ childPid, tempRoot }, childClosed) {
+  if (!childClosed) {
+    await stopAbandonedChild(childPid);
   }
   try {
     rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -217,6 +226,8 @@ async function runSuite(args, hostEnv, timeoutMs) {
   const state = {
     stopping: false,
     suiteExited: false,
+    childClosed: false,
+    cleaned: false,
     started: /** @type {ReturnType<typeof suiteStart>} */ (null),
   };
   /** @type {import("node:child_process").ChildProcess | undefined} */
@@ -259,15 +270,18 @@ async function runSuite(args, hostEnv, timeoutMs) {
         state.started = suiteStart(message);
       } else if (message.action === "exited") {
         clearTimeout(timeout);
+        state.childClosed = true;
         state.suiteExited = message.stopped !== true;
+      } else if (message.action === "cleaned") {
+        state.cleaned = true;
       }
     };
     supervisor.on("message", receive);
     timeout = setTimeout(terminate, timeoutMs);
     await once(supervisor, "close");
     clearTimeout(timeout);
-    if (!state.suiteExited && supervisor.signalCode !== null && state.started !== null) {
-      await cleanupAbandonedSuite(state.started);
+    if (!state.cleaned && supervisor.signalCode !== null && state.started !== null) {
+      await cleanupAbandonedSuite(state.started, state.childClosed);
     }
     return {
       status: supervisor.exitCode,
