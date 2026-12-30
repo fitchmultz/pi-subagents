@@ -86,6 +86,7 @@ export class IntercomLifecycle {
   private transportPeer?: TransportState | undefined;
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
+  private activeSubagentCount: number | undefined;
   private restoreLeads: ((branch: readonly SessionEntry[]) => void) | undefined;
   private workingOnText: string | undefined;
   private workingOnAt: number | undefined;
@@ -110,6 +111,17 @@ export class IntercomLifecycle {
   }
   get lastTurnError(): string | undefined {
     return this.turnError;
+  }
+  get activeSubagents(): number | undefined {
+    return this.activeSubagentCount;
+  }
+  setActiveSubagents(count: number): boolean {
+    const next = Number.isSafeInteger(count) && count > 0 ? count : undefined;
+    if (this.activeSubagentCount === next) {
+      return false;
+    }
+    this.activeSubagentCount = next;
+    return true;
   }
   get model(): string {
     return this.modelId;
@@ -252,6 +264,7 @@ export class IntercomLifecycle {
       incarnation: randomUUID(),
     };
     this.applicationGuard = undefined;
+    this.activeSubagentCount = undefined;
     this.workingOnText = undefined;
     this.workingOnAt = undefined;
     this.workingOnEntryCount = undefined;
@@ -301,6 +314,7 @@ export class IntercomLifecycle {
   clear(): void {
     this.state = { kind: "inactive", epoch: this.state.epoch };
     this.turnError = undefined;
+    this.activeSubagentCount = undefined;
     this.workingOnText = undefined;
     this.workingOnAt = undefined;
     this.workingOnEntryCount = undefined;

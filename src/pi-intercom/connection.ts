@@ -28,6 +28,7 @@ import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
 type Lifecycle = Pick<
   Readonly<IntercomLifecycle>,
+  | "activeSubagents"
   | "currentCwd"
   | "currentSessionId"
   | "generation"
@@ -252,6 +253,7 @@ export class IntercomConnection {
       status: this.lifecycle.status(),
       ...health,
       lastTurnError: health.lastTurnError ?? null,
+      activeSubagents: this.lifecycle.activeSubagents ?? null,
       workingOn: this.lifecycle.workingOn ?? null,
       workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt ?? null,
       ...(git !== undefined ? { cwd: git.cwd, projectId: git.projectId } : {}),
@@ -441,6 +443,9 @@ export class IntercomConnection {
       status: this.lifecycle.status(),
       ...(this.lifecycle.lastTurnError !== undefined
         ? { lastTurnError: this.lifecycle.lastTurnError }
+        : {}),
+      ...(this.lifecycle.activeSubagents !== undefined
+        ? { activeSubagents: this.lifecycle.activeSubagents }
         : {}),
     };
   }

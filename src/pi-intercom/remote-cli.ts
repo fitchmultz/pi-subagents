@@ -42,6 +42,9 @@ export type RemoteSession = Pick<
   | "gitBranch"
   | "workingOn"
   | "workingOnUpdatedAt"
+  | "rootSessionId"
+  | "activeSubagents"
+  | "activeBackgroundJobs"
   | "status"
   | "startedAt"
   | "lastSeen"
@@ -100,6 +103,11 @@ function listed(session: SessionInfo): RemoteSession {
     gitBranch: session.gitBranch,
     workingOn: session.workingOn,
     workingOnUpdatedAt: session.workingOnUpdatedAt,
+    ...(session.rootSessionId !== undefined ? { rootSessionId: session.rootSessionId } : {}),
+    ...(session.activeSubagents !== undefined ? { activeSubagents: session.activeSubagents } : {}),
+    ...(session.activeBackgroundJobs !== undefined
+      ? { activeBackgroundJobs: session.activeBackgroundJobs }
+      : {}),
     status: session.status,
     startedAt: session.startedAt,
     lastSeen: session.lastSeen,

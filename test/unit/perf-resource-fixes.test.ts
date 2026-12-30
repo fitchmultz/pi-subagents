@@ -572,6 +572,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
             live: () => holder.ctx ?? null,
             recordTurnOutcome: () => false,
             selectModel: () => undefined,
+            setActiveSubagents: () => false,
             start: () => 1,
             status: () => "idle",
             syncTurnError: () => undefined,

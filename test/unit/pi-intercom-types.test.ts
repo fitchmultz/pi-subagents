@@ -73,6 +73,8 @@ nodeDescribe("pi-intercom wire validation", () => {
         lastSeen: 1,
         lastIntercomActivity: 2,
         lastTurnError: "401 Unauthorized",
+        activeSubagents: 2,
+        activeBackgroundJobs: 0,
       }),
       true,
     );
@@ -204,6 +206,42 @@ nodeDescribe("pi-intercom wire validation", () => {
       }),
       false,
     );
+    for (const field of ["activeSubagents", "activeBackgroundJobs"] as const) {
+      for (const valid of [0, 1, 42, Number.MAX_SAFE_INTEGER]) {
+        assert.equal(
+          isSessionRegistration({ cwd: "/tmp", model: "test", [field]: valid }),
+          true,
+          `${field}=${valid}`,
+        );
+        assert.equal(
+          normalizeSessionInfo({ id: "s1", cwd: "/tmp", model: "test", [field]: valid })?.[field],
+          valid,
+          `normalize ${field}=${valid}`,
+        );
+      }
+      for (const invalid of [
+        -1,
+        1.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER + 1,
+        null,
+        "1",
+        true,
+      ]) {
+        assert.equal(
+          isSessionRegistration({ cwd: "/tmp", model: "test", [field]: invalid }),
+          false,
+          `${field}=${String(invalid)}`,
+        );
+        assert.equal(
+          normalizeSessionInfo({ id: "s1", cwd: "/tmp", model: "test", [field]: invalid }),
+          null,
+          `normalize ${field}=${String(invalid)}`,
+        );
+      }
+    }
   });
 
   nodeIt(

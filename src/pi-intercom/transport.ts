@@ -34,6 +34,8 @@ const PRESENCE_FIELDS = [
   "workingOn",
   "workingOnUpdatedAt",
   "applicationGuard",
+  "activeSubagents",
+  "activeBackgroundJobs",
 ] as const;
 
 const NULLABLE_PRESENCE_FIELDS: ReadonlySet<(typeof PRESENCE_FIELDS)[number]> = new Set([
@@ -44,6 +46,8 @@ const NULLABLE_PRESENCE_FIELDS: ReadonlySet<(typeof PRESENCE_FIELDS)[number]> = 
   "workingOn",
   "workingOnUpdatedAt",
   "applicationGuard",
+  "activeSubagents",
+  "activeBackgroundJobs",
 ]);
 
 function withPresenceField<K extends (typeof PRESENCE_FIELDS)[number]>(

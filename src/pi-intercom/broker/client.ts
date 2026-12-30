@@ -231,6 +231,8 @@ export class IntercomClient extends EventEmitter {
     requestedId?: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    assertValidSessionCount("activeSubagents", session.activeSubagents);
+    assertValidSessionCount("activeBackgroundJobs", session.activeBackgroundJobs);
     if (this.connection || this.phase.kind !== "idle") {
       throw new Error("Already connected");
     }
@@ -287,10 +289,15 @@ export class IntercomClient extends EventEmitter {
       if (remaining <= 0) {
         throw new Error("Connection timeout");
       }
+      const {
+        activeSubagents: _activeSubagents,
+        activeBackgroundJobs: _activeBackgroundJobs,
+        ...registerSession
+      } = session;
       const result = await connection.start(
         {
           type: "register",
-          session: { ...session, lastReader: this.listenerCount("last_request") > 0 },
+          session: { ...registerSession, lastReader: this.listenerCount("last_request") > 0 },
           requestedId,
           lastMessages: true,
           parking: true,
@@ -303,6 +310,7 @@ export class IntercomClient extends EventEmitter {
       );
       signal?.throwIfAborted();
       if (this.registrationSettled(result, connection)) {
+        this.syncInitialCounts(session);
         return;
       }
       if (result === "reconnect" || this.reconnectRequested) {
@@ -323,6 +331,18 @@ export class IntercomClient extends EventEmitter {
     } catch (error) {
       await connection.disconnect();
       throw error;
+    }
+  }
+
+  private syncInitialCounts(
+    session: Pick<SessionInfo, "activeSubagents" | "activeBackgroundJobs">,
+  ): void {
+    const { activeSubagents, activeBackgroundJobs } = session;
+    if (activeSubagents !== undefined || activeBackgroundJobs !== undefined) {
+      this.updatePresence({
+        ...(activeSubagents !== undefined ? { activeSubagents } : {}),
+        ...(activeBackgroundJobs !== undefined ? { activeBackgroundJobs } : {}),
+      });
     }
   }
 
@@ -712,7 +732,11 @@ export class IntercomClient extends EventEmitter {
     readonly gitBranch?: string | null | undefined;
     readonly workingOn?: string | null | undefined;
     readonly workingOnUpdatedAt?: number | null | undefined;
+    readonly activeSubagents?: number | null | undefined;
+    readonly activeBackgroundJobs?: number | null | undefined;
   }): void {
+    assertValidPresenceCount("activeSubagents", updates.activeSubagents);
+    assertValidPresenceCount("activeBackgroundJobs", updates.activeBackgroundJobs);
     if (this.phase.kind === "closing" || this.reconnectRequested) {
       return;
     }
@@ -729,6 +753,18 @@ export class IntercomClient extends EventEmitter {
     }
 
     writeFrame(socket, presenceFrame(updates));
+  }
+}
+
+function assertValidSessionCount(field: string, value: number | undefined): void {
+  if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) {
+    throw new Error(`Invalid ${field}: expected a non-negative safe integer`);
+  }
+}
+
+function assertValidPresenceCount(field: string, value: number | null | undefined): void {
+  if (value !== undefined && value !== null && !(Number.isSafeInteger(value) && value >= 0)) {
+    throw new Error(`Invalid ${field}: expected a non-negative safe integer or null`);
   }
 }
 

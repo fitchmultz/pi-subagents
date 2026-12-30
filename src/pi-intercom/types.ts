@@ -52,6 +52,8 @@ export interface SessionInfo {
   readonly lastSeen?: number | undefined;
   readonly lastIntercomActivity?: number | undefined;
   readonly lastTurnError?: string | undefined;
+  readonly activeSubagents?: number | undefined;
+  readonly activeBackgroundJobs?: number | undefined;
 }
 
 export interface ContextTarget {
@@ -171,7 +173,11 @@ function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean
       session["lastSeen"],
       session["lastIntercomActivity"],
       session["workingOnUpdatedAt"],
-    ].every(optionalFiniteNumber) && optionalTurnError(session["lastTurnError"])
+    ].every(optionalFiniteNumber) &&
+    optionalTurnError(session["lastTurnError"]) &&
+    [session["activeSubagents"], session["activeBackgroundJobs"]].every(
+      (value) => value === undefined || nonNegativeInteger(value),
+    )
   );
 }
 
