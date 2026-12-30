@@ -1,5 +1,5 @@
 import { addAbortListener } from "node:events";
-import { closeSync, constants, lstatSync, openSync } from "node:fs";
+import { closeSync, constants, fchmodSync, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hasErrorCode, isRecord } from "../shared/unknown.ts";
@@ -32,7 +32,12 @@ function validatePosixLock(file: string): void {
   try {
     // Closing another descriptor for an already locked inode could release
     // this process's POSIX advisory locks, so only open for exclusive creation.
-    closeSync(openSync(file, CREATE_LOCK, 0o600));
+    const fd = openSync(file, CREATE_LOCK, 0o600);
+    try {
+      fchmodSync(fd, 0o600);
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     if (!hasErrorCode(error, "EEXIST")) {
       throw error;

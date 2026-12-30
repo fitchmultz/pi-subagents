@@ -150,12 +150,15 @@ export class BackgroundWait {
   private phase: WaitPhase = "waiting";
   /** The durable record, or undefined when the run waits on nothing. */
   private recorded?: Waiting | undefined;
+  private reportedFailure = false;
   private readonly session: Reporting;
   private readonly file: string;
+  private readonly onError?: ((error: unknown) => void) | undefined;
   /** `file` states what the run waits on while it waits; inventory and inspection read it. */
-  constructor(session: Reporting, file: string) {
+  constructor(session: Reporting, file: string, onError?: (error: unknown) => void) {
     this.session = session;
     this.file = file;
+    this.onError = onError;
   }
   /**
    * Guidance for the waiting session. It enters as a prompt of this run: a message queued on
@@ -215,13 +218,23 @@ export class BackgroundWait {
     if (JSON.stringify(waiting) === JSON.stringify(this.recorded?.work ?? [])) {
       return;
     }
-    if (waiting.length === 0) {
-      this.recorded = undefined;
-      fs.rmSync(this.file, { force: true });
-      return;
+    try {
+      if (waiting.length === 0) {
+        fs.rmSync(this.file, { force: true });
+        this.recorded = undefined;
+        this.reportedFailure = false;
+        return;
+      }
+      const next: Waiting = { since: this.recorded?.since ?? Date.now(), work: waiting };
+      write(this.file, next);
+      this.recorded = next;
+      this.reportedFailure = false;
+    } catch (error) {
+      if (!this.reportedFailure) {
+        this.reportedFailure = true;
+        this.onError?.(error);
+      }
     }
-    this.recorded = { since: this.recorded?.since ?? Date.now(), work: waiting };
-    write(this.file, this.recorded satisfies Waiting);
   }
 }
 /**

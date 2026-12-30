@@ -12,6 +12,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { actorKey } from "../../src/agent/actor-spawn.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import agents from "../../src/agent/index.ts";
+import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import {
   enqueue,
@@ -725,3 +726,50 @@ nodeTest("only a main arms a single unref'd deadline; shutdown clears it", async
     delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
   }
 });
+
+nodeTest(
+  "partial scan through CompletionCoordinator evicts completed siblings while retaining unreadable run deadlines",
+  async (t) => {
+    const { base, session, scan, send, finish, faux } = await timedMain(t, [
+      "sibling",
+      "unreadable",
+    ]);
+    const damaged = path.join(base, "unreadable", "result.json");
+    t.mock.method(console, "error", () => undefined);
+    faux.setResponses([fauxAssistantMessage("Noted."), fauxAssistantMessage("Checked.")]);
+
+    // Move partway through the initial 180s window, then break one run while completing its sibling.
+    t.mock.timers.tick(120_000);
+    fs.writeFileSync(damaged, "{");
+    finish("sibling");
+    await scan();
+    await session.waitForIdle();
+
+    // Reopen the completed sibling; if its old 180s deadline was evicted, it receives a fresh 180s window.
+    fs.rmSync(path.join(base, "sibling", "result.json"));
+    notifyInventory(base, "sibling");
+    await scan();
+
+    // At t=180s, only unreadable's retained deadline expires; sibling's fresh deadline is at t=300s.
+    t.mock.timers.tick(60_000);
+    fs.rmSync(damaged);
+    notifyInventory(base, "unreadable");
+    await scan();
+    t.mock.timers.tick(1);
+    await session.waitForIdle();
+
+    const watchdogCall = send.mock.calls.find(
+      (call) => call.arguments[0].customType === "agent-watchdog",
+    );
+    assert.ok(watchdogCall !== undefined);
+    const details = record(watchdogCall.arguments[0].details);
+    assert.equal(details.activeCount, 2);
+    assert.equal(details.overdueCount, 1);
+    assert.deepEqual(
+      records(details.runs)
+        .map((run) => text(run.id))
+        .toSorted((a, b) => a.localeCompare(b)),
+      ["sibling", "unreadable"],
+    );
+  },
+);

@@ -162,8 +162,8 @@ export async function stopChildren(
   if (killed !== true) {
     return;
   }
-  const unconfirmed = await waitForExit(remaining, 1000);
-  if (unconfirmed.length > 0) {
+  const unconfirmed = await waitForExit(remaining, 1000, canContinue);
+  if (unconfirmed.length > 0 && (canContinue?.() ?? true)) {
     report("Child shutdown could not confirm every owned process exit.");
   }
 }

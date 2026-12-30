@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Launch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
-import { loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
+import { availableSDKRoot, loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import {
   assertFixedMode,
   assertLaunchModel,
@@ -196,6 +196,7 @@ async function selectLaunchModel(
   options: PrepareLaunchOptions,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   target: Pick<Launch, "sdk" | "cwd" | "entry" | "trusted" | "agentDir" | "owner">,
+  deferStandby: boolean,
 ) {
   const { input, context, thinking, modelThinkingLevel } = options;
   if (sameDirectory(target.cwd, context.cwd) && target.trusted === context.isProjectTrusted()) {
@@ -228,6 +229,7 @@ async function selectLaunchModel(
         : {}),
     },
     options.signal,
+    deferStandby ? { deferStandby: true } : undefined,
   );
 }
 
@@ -260,15 +262,13 @@ function pinnedForkBranch(
   return branch;
 }
 
-async function launchBranch(
-  { input, context }: PrepareLaunchOptions,
+async function validateLaunchBranch(
+  input: DelegateInput,
   sdkRoot: string,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   model: ReasoningModel,
-  pinnedBranch?: ReturnType<LaunchContext["sessionManager"]["getBranch"]>,
-) {
-  const inherited =
-    pinnedBranch ?? (input.context === "fork" ? context.sessionManager.getBranch() : []);
+  inherited: ReturnType<LaunchContext["sessionManager"]["getBranch"]>,
+): Promise<void> {
   if (input.persistent === true) {
     assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
   } else if (inherited.length > 0) {
@@ -280,7 +280,6 @@ async function launchBranch(
       ),
     );
   }
-  return inherited;
 }
 
 function validateDelegateInput(input: DelegateInput): void {
@@ -295,14 +294,21 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   options.signal?.throwIfAborted();
   validateDelegateInput(input);
   const pinnedBranch = pinnedForkBranch(input, context);
+  const inherited =
+    pinnedBranch ?? (input.context === "fork" ? context.sessionManager.getBranch() : []);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
   const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
-  const selection = await selectLaunchModel(options, sdk, target);
-  await RunnerPreparation.join(options.signal, target);
-  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model, pinnedBranch);
+  // Keep any warm standby unclaimed while branch or persistent validation can still reject.
+  const selection = await selectLaunchModel(
+    options,
+    sdk,
+    target,
+    input.persistent === true || inherited.length > 0,
+  );
+  await validateLaunchBranch(input, sdkRoot, sdk, selection.model, inherited);
   reportForkCacheDiagnostics({
     input,
     context,
@@ -310,6 +316,8 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
     selection,
     onDiagnostic: options.onDiagnostic,
   });
+  options.signal?.throwIfAborted();
+  await RunnerPreparation.join(options.signal, target);
   options.signal?.throwIfAborted();
   const id = randomUUID();
   const directory = runDirectory(base, id);
@@ -489,7 +497,9 @@ async function validateResident(base: string, launch: Launch): Promise<boolean> 
   }
   assertLaunchModel(launch, model);
   if (launch.persistent === true) {
-    assertPersistentModel(await loadSDK(launch.sdk), await loadHostAI(launch.sdk), model);
+    const sdkRoot = availableSDKRoot(launch.sdk);
+    const [sdk, ai] = await Promise.all([loadSDK(sdkRoot), loadHostAI(sdkRoot)]);
+    assertPersistentModel(sdk, ai, model);
     return true;
   }
   if (hostedDeadline !== undefined) {

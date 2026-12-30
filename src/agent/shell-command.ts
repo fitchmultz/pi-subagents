@@ -15,6 +15,7 @@ function quote(value: string): string {
 // cannot become the parent of this running shell. The helper's own PPID proves
 // that the supplied $$ really belongs to the calling shell.
 const DARWIN_REGISTER = String.raw`set -efuC
+set -o pipefail
 umask 077
 export LC_ALL=C
 dir=$1 token=$2 actor=$3 expected=$4 pid=$7

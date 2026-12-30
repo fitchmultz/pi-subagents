@@ -99,7 +99,11 @@ export function localActorPresence(identity: ClaimedProcess | ActorIdentity): bo
   if (!("directory" in identity)) {
     return undefined;
   }
-  return hasExitReceipt(identity) ? false : localActorAlive(identity);
+  const local = localActorAlive(identity);
+  if (local !== undefined) {
+    return local;
+  }
+  return hasExitReceipt(identity) ? false : undefined;
 }
 function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" | "uncertain" {
   const local = localActorPresence(identity);
@@ -235,7 +239,7 @@ async function awaitStopping(
   signal?: AbortSignal,
 ): Promise<void> {
   if (existing) {
-    const stopping = path.join(dir, `stopping-${existing.token}.json`);
+    const stopping = path.join(dir, `stopping-${safeId(existing.token)}.json`);
     const deadline = Date.now() + (fs.existsSync(stopping) ? 5000 : 30_000);
     // A stopping or preparing generation keeps its claim until it exits or drops its marker.
     for (;;) {
@@ -255,7 +259,12 @@ async function awaitStopping(
     }
   }
 }
-async function launchClaimedActor(base: string, launch: Launch, lock: string): Promise<void> {
+async function launchClaimedActor(
+  base: string,
+  launch: Launch,
+  lock: string,
+  signal?: AbortSignal,
+): Promise<void> {
   let identity: fs.Stats | undefined;
   let token: string | undefined;
   let state: "claimed" | "spawned" | "released" = "claimed";
@@ -288,6 +297,7 @@ async function launchClaimedActor(base: string, launch: Launch, lock: string): P
     identity = fs.lstatSync(lock);
     token = randomUUID();
     await writeActorRecord(path.join(lock, "claim.json"), { ...ownIdentity(), token });
+    signal?.throwIfAborted();
     await spawnActor(base, launch, token, claim);
   } catch (error) {
     claim.release();
@@ -328,6 +338,7 @@ async function ensureActorOnce(
   options: StartActorOptions,
 ): Promise<"done" | "retry-replace"> {
   const { signal, replaceLiveActor = false } = options;
+  signal?.throwIfAborted();
   const dir = conversation(base, launch);
   const current = actor(base, launch);
   if (
@@ -348,9 +359,9 @@ async function ensureActorOnce(
       if (!parkedFile(dir) || pendingActorReset(base, target)) {
         throw new Error("No parked working state for this configuration; the child was not woken.");
       }
-      return await ensureClaimedActor(base, target, false);
+      return await ensureClaimedActor(base, target, false, signal);
     }
-    return await ensureClaimedActor(base, launch, replaceLiveActor);
+    return await ensureClaimedActor(base, launch, replaceLiveActor, signal);
   } finally {
     ownership.close();
   }
@@ -363,17 +374,21 @@ async function startActor(
   options: StartActorOptions = {},
 ): Promise<void> {
   const dir = conversation(base, launch);
-  await serializeLocalOwnership(dir, async () => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if ((await ensureActorOnce(base, launch, requireParked, options)) === "done") {
-        return;
+  await serializeLocalOwnership(
+    dir,
+    async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if ((await ensureActorOnce(base, launch, requireParked, options)) === "done") {
+          return;
+        }
+        // Interleaved wake spawned a stale-cwd actor before OwnershipLock; stop and retry.
       }
-      // Interleaved wake spawned a stale-cwd actor before OwnershipLock; stop and retry.
-    }
-    throw new Error(
-      "Previous actor in another working directory remained live; no replacement was launched.",
-    );
-  });
+      throw new Error(
+        "Previous actor in another working directory remained live; no replacement was launched.",
+      );
+    },
+    options.signal,
+  );
   notifyInventory(base, launch.id);
 }
 
@@ -381,6 +396,7 @@ async function ensureClaimedActor(
   base: string,
   launch: Launch,
   replaceLiveActor: boolean,
+  signal?: AbortSignal,
 ): Promise<"done" | "retry-replace"> {
   const dir = conversation(base, launch);
   const lock = path.join(dir, "actor.lock");
@@ -412,7 +428,7 @@ async function ensureClaimedActor(
     }
     throw error;
   }
-  await launchClaimedActor(base, launch, lock);
+  await launchClaimedActor(base, launch, lock, signal);
   return "done";
 }
 export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): void {
@@ -472,12 +488,11 @@ function verifyDarwinBirth(identity: OwnedProcess, actual: string | undefined): 
   throw new Error("Cannot verify actor process identity; no signal sent.");
 }
 export function verifyProcess(identity: OwnedProcess | ActorIdentity): boolean {
-  // On macOS, skip spawning ps for reaped shell entries during stop preflight.
-  if (
-    "directory" in identity
-      ? hasExitReceipt(identity)
-      : process.platform === "darwin" && probe(identity) === false
-  ) {
+  if ("directory" in identity && hasExitReceipt(identity)) {
+    return false;
+  }
+  // On macOS, skip spawning ps for reaped actors and shell entries during stop preflight.
+  if (process.platform === "darwin" && probe(identity) === false) {
     return false;
   }
   const status = readChildProcessStatus(identity.pid);
@@ -577,7 +592,7 @@ export function requestStop(
       ? undefined
       : enqueue(base, launch, { action: "stop", actorToken: identity.token });
   if (command !== undefined || shellsToSignal.length > 0) {
-    write(path.join(conversation(base, launch), `stopping-${identity.token}.json`), {
+    write(path.join(conversation(base, launch), `stopping-${safeId(identity.token)}.json`), {
       at: Date.now(),
     });
   }
@@ -621,7 +636,7 @@ function* shellEntries(
   directory: string,
   token: string,
 ): Generator<OwnedProcess & { readonly file: string }> {
-  const dir = path.join(directory, "shells", token);
+  const dir = path.join(directory, "shells", safeId(token));
   for (const { name } of directoryEntries(dir)) {
     if (!name.endsWith(".json")) {
       continue;
@@ -686,9 +701,12 @@ function removeEmptyGeneration(ledger: string): void {
 
 /** Caller has fenced this exact, never-reused actor token. No signal is sent here. */
 function pruneGeneration(dir: string, token: string, apply: boolean): number {
+  if (!UUID.test(token)) {
+    return 0;
+  }
   const root = path.join(dir, "shells");
   const ledger = path.join(root, token);
-  if (!UUID.test(token) || !ownedDirectory(root) || !ownedDirectory(ledger)) {
+  if (!ownedDirectory(root) || !ownedDirectory(ledger)) {
     return 0;
   }
   let count = 0;

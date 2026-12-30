@@ -61,7 +61,12 @@ export class ChildWatchdog {
     return this.pendingTurnFlush;
   }
 
-  sync(active: readonly Launch[], now: number, partial: boolean): void {
+  sync(
+    active: readonly Launch[],
+    now: number,
+    partial: boolean,
+    retainedIds?: ReadonlySet<string>,
+  ): void {
     this.active.clear();
     for (const { id } of active) {
       this.active.add(id);
@@ -70,9 +75,15 @@ export class ChildWatchdog {
       }
     }
     // An unreadable row must neither lose its deadline nor be reported from a stale snapshot.
-    if (!partial && this.nextDueAt.size !== this.active.size) {
+    if (!partial) {
       for (const id of this.nextDueAt.keys()) {
         if (!this.active.has(id)) {
+          this.nextDueAt.delete(id);
+        }
+      }
+    } else if (retainedIds !== undefined) {
+      for (const id of this.nextDueAt.keys()) {
+        if (!this.active.has(id) && !retainedIds.has(id)) {
           this.nextDueAt.delete(id);
         }
       }

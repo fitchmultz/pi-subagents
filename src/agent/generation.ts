@@ -39,7 +39,11 @@ export function parkedAuthority(dir: string): Parked | undefined {
 }
 
 export function parkedToken(dir: string): string | undefined {
-  return parkedAuthority(dir)?.token;
+  try {
+    return parkedAuthority(dir)?.token;
+  } catch {
+    return undefined;
+  }
 }
 
 export function parkedFile(dir: string): boolean {
@@ -61,7 +65,7 @@ export function parkingMarker(dir: string): string {
 type GenerationIdentity = Pick<ProcessIdentity, "pid" | "token">;
 
 export function exitReceipt(dir: string, { token, pid }: GenerationIdentity): Exit | undefined {
-  const exit = read(path.join(dir, `exit-${token}.json`), exitSchema);
+  const exit = read(path.join(dir, `exit-${safeId(token)}.json`), exitSchema);
   return exit?.pid === pid ? exit : undefined;
 }
 
@@ -70,7 +74,7 @@ function readyToken(dir: string): string | undefined {
 }
 
 export function stoppingGeneration(dir: string, token: string): boolean {
-  return fs.existsSync(path.join(dir, `stopping-${token}.json`));
+  return fs.existsSync(path.join(dir, `stopping-${safeId(token)}.json`));
 }
 
 export function generation(
@@ -91,7 +95,7 @@ export function generation(
     wakeFailure:
       token === undefined
         ? undefined
-        : read(path.join(dir, `wake-failure-${token}.json`), wakeFailureSchema),
+        : read(path.join(dir, `wake-failure-${safeId(token)}.json`), wakeFailureSchema),
   };
 }
 
@@ -119,6 +123,7 @@ export function recordWakeFailure(
   reason: string,
   cut: { previous: string | undefined; journalOpened: boolean },
 ): void {
+  const safeToken = safeId(actorToken);
   const token = parkedToken(dir);
   if (token === undefined) {
     return;
@@ -126,10 +131,10 @@ export function recordWakeFailure(
   const failure: WakeFailure = { at: Date.now(), reason };
   if (cut.journalOpened) {
     failure.journalOpened = true;
-  } else if (token === cut.previous && readyToken(dir) !== actorToken) {
-    failure.beforeOpen = { actorToken, parkedToken: token };
+  } else if (token === cut.previous && readyToken(dir) !== safeToken) {
+    failure.beforeOpen = { actorToken: safeToken, parkedToken: token };
   }
-  write(path.join(dir, `wake-failure-${actorToken}.json`), failure);
+  write(path.join(dir, `wake-failure-${safeToken}.json`), failure);
 }
 
 /** Only the dead actor's failed wake can hand an unadopted parked cut forward. */
