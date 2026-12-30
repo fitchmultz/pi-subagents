@@ -25,6 +25,7 @@ import {
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
+const DISK_SDK_TIMEOUT_MS = 10_000;
 const execFileAsync = promisify(execFile);
 
 // Fitch Pi shares the transcript with read-only listeners. Official Pi supplies a copy.
@@ -71,7 +72,7 @@ export function managedHost(context: SDK.ExtensionContext): ManagedHost | undefi
   const pid: unknown =
     typeof owner === "object" && owner !== null ? Reflect.get(owner, "pid") : undefined;
   const ready: unknown = Reflect.get(host, "ready");
-  return typeof pid === "number" && Number.isSafeInteger(pid) && ready instanceof Promise
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && ready instanceof Promise
     ? { owner: { pid }, ready: ready.then((accepted) => accepted === true) }
     : undefined;
 }
@@ -438,7 +439,12 @@ async function diskSDK(root: string, specifier: string): Promise<string | undefi
         "--eval",
         `process.stdout.write(import.meta.resolve(${JSON.stringify(specifier)}))`,
       ],
-      { cwd: root, env: { ...process.env, NODE_OPTIONS: "" } },
+      {
+        cwd: root,
+        env: { ...process.env, NODE_OPTIONS: "" },
+        timeout: DISK_SDK_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+      },
     );
     const url = stdout.trim();
     const target = fileURLToPath(url);
@@ -473,6 +479,9 @@ async function sdkSpecifier(
     }
   }
   const fallback = path.join(root, "dist/index.js");
+  if (fs.statSync(fallback, { throwIfNoEntry: false })?.isFile() !== true) {
+    throw new Error(`Not a Pi SDK package: ${root}`);
+  }
   if (!isWithinRoot(root, fallback)) {
     throw new Error(`Pi SDK target is outside its package: ${fallback}`);
   }
@@ -582,9 +591,15 @@ export function runtimeEntry(): string {
 }
 
 function hostAIEntry(sdkRoot: string): string {
+  let canonicalRoot = sdkRoot;
+  try {
+    canonicalRoot = fs.realpathSync(sdkRoot);
+  } catch {
+    // Fall back to the provided path so findPackageJSON reports the exact root.
+  }
   // Once the selected worker SDK has loaded extensions, its bundle already owns pi-ai.
   // Never use a package-local peer or the parent's virtual modules for another release.
-  if (workerSDKRoot === sdkRoot) {
+  if (workerSDKRoot !== undefined && workerSDKRoot === canonicalRoot) {
     try {
       const resolved = import.meta.resolve("@earendil-works/pi-ai");
       if (resolved.startsWith("pi-virtual:")) {
@@ -596,7 +611,7 @@ function hostAIEntry(sdkRoot: string): string {
   }
   const manifest = findPackageJSON(
     "@earendil-works/pi-ai",
-    pathToFileURL(path.join(sdkRoot, "dist/index.js")),
+    pathToFileURL(path.join(canonicalRoot, "dist/index.js")),
   );
   if (manifest === undefined) {
     throw new Error(`Cannot locate @earendil-works/pi-ai for Pi host ${sdkRoot}`);

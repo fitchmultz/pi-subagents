@@ -105,13 +105,23 @@ function writeAtomic(
       if (durable) {
         fs.fsyncSync(fd);
       }
-    } finally {
-      fs.closeSync(fd);
+    } catch (error) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Preserve the primary write or fsync error.
+      }
+      throw error;
     }
+    fs.closeSync(fd);
     retained = publish();
   } finally {
     if (!retained) {
-      fs.rmSync(temp, { force: true });
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch {
+        // Ignore temp cleanup failures once committed or after an earlier error.
+      }
     }
   }
 }
@@ -129,13 +139,23 @@ export async function writeActorRecord(
     try {
       await handle.writeFile(`${JSON.stringify(value)}\n`);
       await handle.sync();
-    } finally {
-      await handle.close();
+    } catch (error) {
+      try {
+        await handle.close();
+      } catch {
+        // Preserve the primary write or sync error.
+      }
+      throw error;
     }
+    await handle.close();
     retained = publish();
   } finally {
     if (!retained) {
-      fs.rmSync(temp, { force: true });
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch {
+        // Ignore temp cleanup failures once committed or after an earlier error.
+      }
     }
   }
 }
@@ -319,12 +339,16 @@ export function successor(
   prompt: string,
   options?: SuccessorOptions,
 ): Launch | undefined {
+  const successorPath = path.join(runDirectory(base, launch.id), "successor.json");
+  if (fs.lstatSync(successorPath, { throwIfNoEntry: false }) !== undefined) {
+    return undefined;
+  }
   const id = randomUUID();
   const next = buildSuccessorLaunch({ launch, id, prompt, options });
   fs.mkdirSync(runDirectory(base, id), { mode: 0o700 });
   try {
     write(path.join(runDirectory(base, id), "launch.json"), next, true);
-    write(path.join(runDirectory(base, launch.id), "successor.json"), { id }, true);
+    write(successorPath, { id }, true);
   } catch (error) {
     fs.rmSync(runDirectory(base, id), { recursive: true });
     if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) {
@@ -465,6 +489,15 @@ function fact<T>(
   return value;
 }
 
+function boundedPrefix(text: string, limit: number): string {
+  if (text.length <= limit) {
+    return text;
+  }
+  const prefix = text.slice(0, limit);
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? prefix.slice(0, -1) : prefix;
+}
+
 /** Inventory readers need no prompt or unknown extension fields. */
 export function inventoryLaunch(launch: Launch): Launch {
   return {
@@ -485,7 +518,7 @@ export function inventoryLaunch(launch: Launch): Launch {
     trusted: launch.trusted,
     createdAt: launch.createdAt,
     prompt: "",
-    ...(launch.name === undefined ? {} : { name: launch.name.slice(0, 256) }),
+    ...(launch.name === undefined ? {} : { name: boundedPrefix(launch.name, 256) }),
     ...(launch.predecessor === undefined ? {} : { predecessor: launch.predecessor }),
     ...(launch.forkParentEntryId === undefined
       ? {}
@@ -505,7 +538,7 @@ function inventoryResult(result: Result | undefined): Result | undefined {
     owner,
     status,
     endedAt,
-    ...(error === undefined ? {} : { error: error.slice(0, 2048) }),
+    ...(error === undefined ? {} : { error: boundedPrefix(error, 2048) }),
     ...(telemetry === undefined ? {} : { telemetry }),
   };
 }
@@ -546,7 +579,17 @@ export function inventoryReader(scope: object, base: string, owner: string): Inv
     // Directory stamps prove membership only. An in-place edit (or a file
     // replaced inside a run) never changes the owner's directory stamp.
     ids: directory(base, () => runDirectories(base)) ?? [],
-    commandNames: (dir) => directory(dir, () => fs.readdirSync(dir)) ?? [],
+    commandNames: (dir) =>
+      directory(dir, () => {
+        try {
+          return fs.readdirSync(dir);
+        } catch (error) {
+          if (missing(error)) {
+            return;
+          }
+          throw error;
+        }
+      }) ?? [],
     metadata<T>(file: string, schema: Schema<T> | Validator<T>) {
       const value = metadataFile(file, () => read(file, schema));
       if (value === undefined) {
@@ -558,7 +601,16 @@ export function inventoryReader(scope: object, base: string, owner: string): Inv
     launch(id: string) {
       // Directory entries can include unrelated folders. Check membership before parsing the ID.
       const file = path.join(base, id, "launch.json");
-      const launch = launchFile(file, () => inventoryLaunch(savedLaunch(base, id, owner)));
+      const launch = launchFile(file, () => {
+        const parsed = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
+        if (!parsed) {
+          return;
+        }
+        if (parsed.id !== id || parsed.owner !== owner) {
+          throw new Error("Missing saved launch or foreign run owner.");
+        }
+        return inventoryLaunch(parsed);
+      });
       if (!launch && !fs.lstatSync(file, { throwIfNoEntry: false })) {
         return;
       }

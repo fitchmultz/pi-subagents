@@ -1,9 +1,44 @@
+import * as fs from "node:fs";
 import { Socket } from "node:net";
 import { isRecord, recordAt } from "../shared/unknown.ts";
 import { attachmentSchema, type Attachment } from "./contracts.ts";
 import { errorText } from "./host.ts";
-import { observeAlive, published } from "./process.ts";
+import { observeAlive } from "./process.ts";
 import { read } from "./storage.ts";
+
+interface ObservedAttachment {
+  readonly attachment: Attachment;
+  readonly publishedAt: number | undefined;
+}
+
+function readAttachment(file: string): ObservedAttachment | undefined {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+    const attachment = read(file, attachmentSchema);
+    if (attachment === undefined) {
+      return undefined;
+    }
+    const after = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (
+      before !== undefined &&
+      after !== undefined &&
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.mtimeNs === after.mtimeNs &&
+      before.size === after.size
+    ) {
+      return { attachment, publishedAt: Number(after.mtimeNs) / 1_000_000 };
+    }
+  }
+  const attachment = read(file, attachmentSchema);
+  if (attachment === undefined) {
+    return undefined;
+  }
+  return {
+    attachment,
+    publishedAt: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs,
+  };
+}
 
 type BirthReader = (pid: number) => number | undefined;
 
@@ -47,9 +82,10 @@ function darwinBirthReader(): BirthReader | null {
 /** A parent liveness verdict acts only while its check and attachment generation are current. */
 export class ParentCheck {
   private birth?: BirthReader | null;
-  private current?: Promise<boolean[]> | undefined;
+  private current?: { readonly generation: string; readonly check: Promise<boolean[]> } | undefined;
   private startup?: NodeJS.Timeout;
   private control?: { readonly owner: string; readonly socket: Socket; ended: boolean } | undefined;
+  private cancelGeneration = 0;
   private readonly file: string;
   private readonly detached: () => void;
   private readonly errors: string[];
@@ -74,7 +110,7 @@ export class ParentCheck {
   /** Join a slow startup tick, then verify the current (possibly adopted) owner. */
   async beforeAdmission(): Promise<void> {
     clearInterval(this.startup);
-    await this.current;
+    await this.current?.check;
     await this.check();
   }
 
@@ -90,11 +126,20 @@ export class ParentCheck {
       // EOF proves only the spawner's death. An adopted attachment still needs a birth check.
       this.check().catch(this.report);
     });
-    socket.on("error", (error) => {
+    socket.on("error", (failure) => {
+      if (this.control !== control) {
+        return;
+      }
       this.control = undefined;
-      this.report(error);
+      socket.destroy();
+      this.report(failure);
+      this.scheduleCheck();
     });
     socket.resume();
+  }
+
+  private scheduleCheck(): void {
+    void this.check().catch(this.report);
   }
 
   private readonly report = (error: unknown): void => {
@@ -102,13 +147,16 @@ export class ParentCheck {
   };
 
   async check(): Promise<void> {
-    const attachment = read(this.file, attachmentSchema);
-    if (attachment === undefined || (!attachment.attached && attachment.retainsChildren !== true)) {
+    const observed = readAttachment(this.file);
+    if (
+      observed === undefined ||
+      (!observed.attachment.attached && observed.attachment.retainsChildren !== true)
+    ) {
       this.detached();
       return;
     }
-    if (!this.checkControl(attachment)) {
-      await this.checkBirth(attachment);
+    if (!this.checkControl(observed.attachment)) {
+      await this.checkBirth(observed);
     }
   }
 
@@ -143,26 +191,52 @@ export class ParentCheck {
     }
   }
 
-  private async checkBirth(attachment: Attachment): Promise<void> {
-    if (this.current !== undefined) {
-      await this.current;
-      return;
-    }
-    const claim = published(this.file, attachment);
-    if (claim.identity !== "unverified" && this.runningAtPublication(claim.pid, claim.published)) {
-      return;
-    }
-    const check = observeAlive([claim]);
-    this.current = check;
-    try {
-      const [live] = await check;
-      if (this.current === check && live !== true && this.isCurrent(attachment.generation)) {
-        this.detached();
+  private async checkBirth(observed: ObservedAttachment): Promise<void> {
+    const cancelGeneration = this.cancelGeneration;
+    let currentObserved = observed;
+    for (;;) {
+      const inflight = this.current;
+      if (inflight !== undefined) {
+        await inflight.check;
+        if (this.cancelGeneration !== cancelGeneration) {
+          return;
+        }
+        const next = readAttachment(this.file);
+        if (
+          next === undefined ||
+          (!next.attachment.attached && next.attachment.retainsChildren !== true)
+        ) {
+          this.detached();
+          return;
+        }
+        if (
+          this.checkControl(next.attachment) ||
+          next.attachment.generation === inflight.generation
+        ) {
+          return;
+        }
+        currentObserved = next;
+        continue;
       }
-    } finally {
-      if (this.current === check) {
-        this.current = undefined;
+      const { attachment, publishedAt } = currentObserved;
+      const claim = { ...attachment, published: publishedAt };
+      if (claim.identity !== "unverified" && this.runningAtPublication(claim.pid, publishedAt)) {
+        return;
       }
+      const check = observeAlive([claim]);
+      const entry = { generation: attachment.generation, check };
+      this.current = entry;
+      try {
+        const [live] = await check;
+        if (this.current === entry && live !== true && this.isCurrent(attachment.generation)) {
+          this.detached();
+        }
+      } finally {
+        if (this.current === entry) {
+          this.current = undefined;
+        }
+      }
+      return;
     }
   }
 
@@ -171,6 +245,7 @@ export class ParentCheck {
   }
 
   cancel(): void {
+    this.cancelGeneration++;
     clearInterval(this.startup);
     this.current = undefined;
     this.control?.socket.destroy();

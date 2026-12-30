@@ -104,7 +104,8 @@ function terminalError(message: AssistantMessage | undefined): string | undefine
 export function runCommandFenced(base: string, id: string): boolean {
   const dir = runDirectory(base, id);
   return (
-    fs.existsSync(path.join(dir, "result.json")) || fs.existsSync(path.join(dir, "successor.json"))
+    fs.lstatSync(path.join(dir, "result.json"), { throwIfNoEntry: false }) !== undefined ||
+    fs.lstatSync(path.join(dir, "successor.json"), { throwIfNoEntry: false }) !== undefined
   );
 }
 

@@ -5,7 +5,7 @@ import { ChildProcess, fork, spawn } from "node:child_process";
 import { Socket } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import {
-  readChildProcessIdentity,
+  observeChildProcessStatus,
   readProcessClock,
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
@@ -20,7 +20,7 @@ import {
   type ProcessIdentity,
 } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
-import { fileStamp, conversation, read, write, writeActorRecord } from "./storage.ts";
+import { fileStamp, conversation, read, safeId, write, writeActorRecord } from "./storage.ts";
 import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
 import { recordPhase } from "./timing.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -103,15 +103,35 @@ export function childEnvironment(
   });
 }
 
+export function ignoreChildError(): void {
+  // Keeps a live child process from emitting an unhandled "error" event across
+  // standby/preflight/claim handoffs until a real error handler owns it.
+}
+
+function installChildErrorGuard(child: ChildProcess): void {
+  if (!child.listeners("error").includes(ignoreChildError)) {
+    child.on("error", ignoreChildError);
+  }
+}
+
+function destroyControlPipe(child: ChildProcess): void {
+  const control = child.stdio[3];
+  if (control instanceof Socket) {
+    control.destroy();
+  }
+}
+
 // fd 3 remains reserved for the owner's lifetime pipe after IPC is detached.
 function forkRunner(cwd: string, env: NodeJS.ProcessEnv, args: string[] = []): ChildProcess {
-  return fork(resolveRuntimeModulePath(import.meta.url, "./runner"), args, {
+  const child = fork(resolveRuntimeModulePath(import.meta.url, "./runner"), args, {
     cwd,
     env,
     detached: true,
     execArgv: [],
     stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
   });
+  installChildErrorGuard(child);
+  return child;
 }
 
 function canAssign(child: ChildProcess): boolean {
@@ -218,6 +238,7 @@ export class RunnerStandby {
         }
         clearStandbyTimer(slot);
         abort?.[Symbol.dispose]();
+        installChildErrorGuard(child);
         child.off("error", expireSlot);
         child.off("exit", expireSlot);
         child.off("disconnect", expireSlot);
@@ -230,6 +251,7 @@ export class RunnerStandby {
         }
         slot.state = "discarded";
         release();
+        destroyControlPipe(child);
         if (child.exitCode === null && child.signalCode === null) {
           trySignalChildTree(child, "SIGKILL");
         }
@@ -469,19 +491,31 @@ export class RunnerPreparation {
       child.on("error", (error) => {
         saveSpawnFailure(dir, error);
       });
+      child.off("error", ignoreChildError);
+      if (authorization.control === undefined) {
+        destroyControlPipe(child);
+      }
       child.send({ type: "authorize", ...authorization });
       child.disconnect();
     } catch (error) {
       return { kind: "aborted", child, error };
     }
-    return { kind: "spawned", child, pid: child.pid };
+    return {
+      kind: "spawned",
+      child,
+      pid: child.pid,
+      hasControl: authorization.control !== undefined,
+    };
   }
 
   discard(): void {
     const child = this.worker;
     this.worker = undefined;
-    if (child && child.exitCode === null && child.signalCode === null) {
-      trySignalChildTree(child, "SIGKILL");
+    if (child) {
+      destroyControlPipe(child);
+      if (child.exitCode === null && child.signalCode === null) {
+        trySignalChildTree(child, "SIGKILL");
+      }
     }
   }
 
@@ -566,6 +600,7 @@ type SpawnOutcome =
       readonly kind: "spawned";
       readonly child: ChildProcess;
       readonly pid: number;
+      readonly hasControl: boolean;
     }
   | { readonly kind: "aborted"; readonly child: ChildProcess; readonly error: unknown }
   | { readonly kind: "failed"; readonly failure: Promise<Error> };
@@ -672,13 +707,14 @@ function startRunner(
   } catch (error) {
     return { kind: "aborted", child, error };
   }
-  return { kind: "spawned", child, pid };
+  return { kind: "spawned", child, pid, hasControl: control !== undefined };
 }
 async function publishActorProcess(dir: string, pid: number, token: string): Promise<void> {
   const clock = readProcessClock();
+  const status = await observeChildProcessStatus(pid);
   const record = {
     pid,
-    identity: readChildProcessIdentity(pid) ?? "unverified",
+    identity: status?.identity ?? "unverified",
     token,
     ...(clock !== undefined ? { clock } : {}),
   };
@@ -714,10 +750,11 @@ export async function spawnActor(
   actors.set(key, child);
   child.on("exit", (code, signal) => {
     try {
-      write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
+      write(path.join(dir, `exit-${safeId(token)}.json`), { pid, code, signal, at: Date.now() });
     } catch {
       // Persistent write errors (e.g. ENOSPC) must not turn runner exit into an uncaught exception.
     } finally {
+      destroyControlPipe(child);
       trySignalChildTree(child, "SIGKILL");
       actors.delete(key);
       notifyInventory(base, launch.id);
@@ -726,7 +763,11 @@ export async function spawnActor(
   });
   const control = child.stdio[3];
   if (control instanceof Socket) {
-    control.unref();
+    if (outcome.hasControl) {
+      control.unref();
+    } else {
+      control.destroy();
+    }
   }
   child.unref();
   // The actor has started and is never killed or released by a foreground record failure.

@@ -17,7 +17,7 @@ import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
 import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { branchReports, markHandled, resolveReportIds } from "./reports.ts";
-import { continuationDecision, hasQueuedRun, readRunState } from "./run-state.ts";
+import { continuationDecision, hasQueuedRun, readRunState, runCommandFenced } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
   conversation,
@@ -181,7 +181,9 @@ function resolveContinuationCwd(
 
 function overrideConflicts(launch: Launch, input: RunsInput, cwd: boolean): string[] {
   const savedModel = `${launch.provider}/${launch.model}`;
-  const acceptedModels = new Set([savedModel, `${savedModel}:${launch.thinking}`]);
+  const acceptedModels = new Set(
+    launch.persistent === true ? [savedModel] : [savedModel, `${savedModel}:${launch.thinking}`],
+  );
   const checks: readonly [string, boolean][] = [
     ["cwd", cwd],
     ["model", input.model !== undefined && !acceptedModels.has(input.model)],
@@ -255,6 +257,26 @@ function enqueueRecoveredRun(base: string, launch: Launch): void {
   }
 }
 
+function assertRetryStillUnadmitted(base: string, launch: Launch): void {
+  const current = latest(base, launch);
+  if (current.id !== launch.id) {
+    throw new Error(
+      `Run ${launch.id} has already been superseded by ${current.id}. No retry was launched. Inspect with agent_runs inspect id=${current.id}.`,
+    );
+  }
+  const state = readRunState(base, launch);
+  if (state.kind === "settled") {
+    throw new Error(
+      `Run ${launch.id} has already settled. No retry was launched. Inspect with agent_runs inspect id=${launch.id}.`,
+    );
+  }
+  if (state.kind === "admitted") {
+    throw new Error(
+      `Run ${launch.id} has already been admitted. No retry was launched. Inspect with agent_runs inspect id=${launch.id}.`,
+    );
+  }
+}
+
 async function retryContinuation(
   ownerCtx: OwnerRunContext,
   launch: Launch,
@@ -262,6 +284,8 @@ async function retryContinuation(
   signal: AbortSignal,
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
+  signal.throwIfAborted();
+  assertRetryStillUnadmitted(base, launch);
   try {
     assertSpawnCwd(launch.cwd, "Saved child", { continueHint: false });
   } catch (error) {
@@ -302,7 +326,8 @@ async function retryContinuation(
   using preparation = new RunnerPreparation(signal);
   await assertContinuationMode(base, launch, preparation.signal);
   signal.throwIfAborted();
-  if (!queued) {
+  assertRetryStillUnadmitted(base, launch);
+  if (!hasQueuedRun(base, launch)) {
     enqueueRecoveredRun(base, launch);
   }
   preparation.bind(launch);
@@ -321,6 +346,16 @@ function queueGuidance(
   const { base, ctx } = ownerCtx;
   if (prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
+  }
+  const state = readRunState(base, launch);
+  const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
+  if (
+    runCommandFenced(base, launch.id) ||
+    continuationDecision(state, possiblyLive(claim)) !== "guidance"
+  ) {
+    throw new Error(
+      `Run ${launch.id} is no longer live for steering. Inspect with agent_runs inspect id=${launch.id} before continuing.`,
+    );
   }
   const command = enqueue(base, launch, { action: "steer", prompt });
   return renderReceipt(base, launch, ctx, {
@@ -486,20 +521,30 @@ async function continueRun(
   }
   const state = readRunState(base, launch);
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
-  if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
+  if (
+    !runCommandFenced(base, launch.id) &&
+    continuationDecision(state, possiblyLive(claim)) === "guidance"
+  ) {
     rejectGuidanceOverrides(launch, input);
     return queueGuidance(ownerCtx, launch, input.prompt);
   }
-  assertReasoningChoice(input, input.model === undefined ? launch.persistent : false);
+  assertReasoningChoice(
+    input,
+    input.model === undefined || state.kind === "saved-unadmitted" ? launch.persistent : false,
+  );
+  const key = path.join(runDirectory(base, launch.id), "successor.json");
   if (state.kind === "saved-unadmitted") {
-    return retryContinuation(ownerCtx, launch, input, signal);
+    return serializeLocalOwnership(
+      key,
+      () => retryContinuation(ownerCtx, launch, input, signal),
+      signal,
+    );
   }
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
   }
   // Async preflights must not reorder parallel prompts for the same predecessor.
   const request = { ...input, prompt: input.prompt };
-  const key = path.join(runDirectory(base, launch.id), "successor.json");
   return serializeLocalOwnership(
     key,
     () => continueSettled(ownerCtx, launch, request, signal),

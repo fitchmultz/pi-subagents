@@ -362,20 +362,6 @@ export class Parking {
       return false;
     }
     const hadShell = this.shell !== undefined;
-    if (this.since !== undefined && !hadShell && now - this.since < PARK_AFTER_MS) {
-      if (!this.displaced(session)) {
-        return false;
-      }
-      // A shell may have appeared after the initial shell-free idle check.
-      if (this.hasShell()) {
-        this.since = now;
-        this.finalIdle = false;
-        this.marked = false;
-        this.yielded = false;
-        return false;
-      }
-      return true;
-    }
     const shellPresent = this.hasShell();
     if (shellPresent || hadShell || this.since === undefined) {
       this.since = now;
@@ -389,6 +375,9 @@ export class Parking {
         this.marked = this.publishLastIdle(session);
       }
       return false;
+    }
+    if (now - this.since < PARK_AFTER_MS) {
+      return this.displaced(session);
     }
     return true;
   }
@@ -490,14 +479,25 @@ export class Parking {
     // No await between release and dispose: native final exit fences new turns in this tick.
     const released = hold.release();
     const disposed = runtime.dispose();
+    const settled = await Promise.allSettled([released, disposed]);
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        errors.push(errorText(outcome.reason));
+      }
+    }
+    let parked: string | undefined;
     try {
-      await Promise.all([released, disposed]);
+      parked = parkedToken(this.dir);
     } catch (error) {
       errors.push(errorText(error));
     }
-    if (parkedToken(this.dir) !== this.token) {
+    if (parked !== this.token) {
       // Truthful boundary: retained input stays queued and nothing restarts implicitly.
-      write(path.join(this.dir, "park-failed.json"), { token: this.token, errors });
+      try {
+        write(path.join(this.dir, "park-failed.json"), { token: this.token, errors });
+      } catch (error) {
+        errors.push(errorText(error));
+      }
       return "exit-failed";
     }
     return "exit-parked";
@@ -790,11 +790,13 @@ export class ParkedChildren {
 
   wake(peer: string, registered?: AbortSignal): Promise<WakeResult> {
     const previous = this.pending.get(peer);
+    const startWake = (): Promise<WakeResult> =>
+      registered?.aborted === true
+        ? Promise.resolve({ status: "requested" })
+        : this.attempt(peer, registered);
     const result = previous
-      ? previous.then((outcome) =>
-          outcome.status === "requested" ? outcome : this.attempt(peer, registered),
-        )
-      : this.attempt(peer, registered);
+      ? previous.then((outcome) => (outcome.status === "requested" ? outcome : startWake()))
+      : startWake();
     this.pending.set(peer, result);
     const clear = () => {
       if (this.pending.get(peer) === result) {

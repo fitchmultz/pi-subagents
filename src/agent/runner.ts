@@ -5,6 +5,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
+import { hasErrorCode } from "../shared/unknown.ts";
 import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
 import {
   commandSchema,
@@ -12,7 +13,15 @@ import {
   type Command,
   type Launch,
 } from "./contracts.ts";
-import { fileStamp, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
+import {
+  fileStamp,
+  withRuntime,
+  read,
+  runDirectory,
+  safeId,
+  savedLaunch,
+  write,
+} from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
@@ -79,35 +88,24 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
   // Both hosts await every deferred settlement action inside the outer run's
   // finally block, so tracking all three public turn entry points holds
   // admission through preflight, runs, settlement, and deferred actions.
+  const wrapTurn = async (run: () => Promise<void>): Promise<void> => {
+    beginTurn();
+    try {
+      await run();
+    } finally {
+      endTurn();
+    }
+  };
   const prompt = session.prompt.bind(session);
-  const observedPrompt: typeof session.prompt = async (...args) => {
-    beginTurn();
-    try {
-      await prompt(...args);
-    } finally {
-      endTurn();
-    }
-  };
-  session.prompt = observedPrompt;
   const sendCustomMessage = session.sendCustomMessage.bind(session);
-  const observedSendCustomMessage: typeof session.sendCustomMessage = async (message, options) => {
-    beginTurn();
-    try {
-      await sendCustomMessage(message, options);
-    } finally {
-      endTurn();
-    }
-  };
-  session.sendCustomMessage = observedSendCustomMessage;
   const sendUserMessage = session.sendUserMessage.bind(session);
-  const observedSendUserMessage: typeof session.sendUserMessage = async (content, options) => {
-    beginTurn();
-    try {
-      await sendUserMessage(content, options);
-    } finally {
-      endTurn();
-    }
-  };
+  const observedPrompt: typeof session.prompt = (...args) => wrapTurn(() => prompt(...args));
+  const observedSendCustomMessage: typeof session.sendCustomMessage = (message, options) =>
+    wrapTurn(() => sendCustomMessage(message, options));
+  const observedSendUserMessage: typeof session.sendUserMessage = (content, options) =>
+    wrapTurn(() => sendUserMessage(content, options));
+  session.prompt = observedPrompt;
+  session.sendCustomMessage = observedSendCustomMessage;
   session.sendUserMessage = observedSendUserMessage;
   const unsubscribe = session.subscribe((event) => {
     if (event.type === "agent_start") {
@@ -128,14 +126,14 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
       if (agent.prompt === guardedAgentPrompt) {
         Reflect.deleteProperty(agent, "prompt");
       }
-      if (session.prompt === observedPrompt) {
-        Reflect.deleteProperty(session, "prompt");
-      }
-      if (session.sendCustomMessage === observedSendCustomMessage) {
-        Reflect.deleteProperty(session, "sendCustomMessage");
-      }
-      if (session.sendUserMessage === observedSendUserMessage) {
-        Reflect.deleteProperty(session, "sendUserMessage");
+      for (const [key, value] of [
+        ["prompt", observedPrompt],
+        ["sendCustomMessage", observedSendCustomMessage],
+        ["sendUserMessage", observedSendUserMessage],
+      ] as const) {
+        if (Reflect.get(session, key) === value) {
+          Reflect.deleteProperty(session, key);
+        }
       }
     },
     get busy(): boolean {
@@ -247,6 +245,16 @@ class Actor {
     }
     return actor;
   }
+  private captureFault(action: () => void): void {
+    try {
+      action();
+    } catch (error) {
+      this.errors.push(errorText(error));
+    }
+  }
+  private admissionPath(id: string): string {
+    return path.join(this.dir, "admissions", `${safeId(id)}.json`);
+  }
   private readonly stop = (): void => {
     if (this.stopping) {
       return;
@@ -257,11 +265,15 @@ class Actor {
     this.stopPhase = ending;
     this.stoppingController.abort();
     this.wake.raise();
-    write(path.join(this.dir, `stopping-${this.token}.json`), { at: Date.now() });
-    write(path.join(this.dir, "stop-acknowledged.json"), {
-      at: Date.now(),
-      id: work.kind === "running" ? work.launch.id : undefined,
-    });
+    this.captureFault(() =>
+      write(path.join(this.dir, `stopping-${safeId(this.token)}.json`), { at: Date.now() }),
+    );
+    this.captureFault(() =>
+      write(path.join(this.dir, "stop-acknowledged.json"), {
+        at: Date.now(),
+        id: work.kind === "running" ? work.launch.id : undefined,
+      }),
+    );
     work.wait?.end();
     ending.ended =
       actor && !this.disposing
@@ -278,17 +290,13 @@ class Actor {
     ending.deadline.unref();
   };
   private stopShells(signal: NodeJS.Signals): void {
-    try {
+    this.captureFault(() => {
       for (const identity of shells(this.base, this.initial, this.token)) {
-        try {
+        this.captureFault(() => {
           signalProcess(identity, signal);
-        } catch (error) {
-          this.errors.push(errorText(error));
-        }
+        });
       }
-    } catch (error) {
-      this.errors.push(errorText(error));
-    }
+    });
   }
   private run(launch: Launch): void {
     const actor = this.requireActor();
@@ -307,7 +315,9 @@ class Actor {
     this.exitWhenIdle = true;
     this.wake.raise();
     if (!this.stopping) {
-      write(path.join(this.dir, `stopping-${this.token}.json`), { at: Date.now() });
+      this.captureFault(() =>
+        write(path.join(this.dir, `stopping-${safeId(this.token)}.json`), { at: Date.now() }),
+      );
     }
   }
   private publishRunResult(settled: ReturnType<typeof captureResult>): void {
@@ -320,12 +330,8 @@ class Actor {
   private observeBrokenRun(launch: Launch, error: unknown): void {
     this.errors.push(errorText(error));
     process.exitCode = 1;
-    try {
-      this.requestExitWhenIdle();
-      saveTerminalResult(this.base, launch, this.stopping, errorText(error));
-    } catch (failure) {
-      this.errors.push(errorText(failure));
-    }
+    this.captureFault(() => this.requestExitWhenIdle());
+    this.captureFault(() => saveTerminalResult(this.base, launch, this.stopping, errorText(error)));
   }
   private preparePrompt(session: AgentSession, launch: Launch): void {
     if (launch.provider !== this.initial.provider || launch.model !== this.initial.model) {
@@ -402,7 +408,7 @@ class Actor {
         void prompt.catch(() => {
           // Stop abandons the unresolved prompt; its later failure stays observed here.
         });
-        await this.waitForPromptUnlessStopped(prompt, admission);
+        await this.waitUnlessStopped(prompt, () => !admission.started);
       } catch (failure) {
         // Pi can still lose the idle slot during async input/auth preflight. This refusal
         // is emitted before any delegated message is admitted.
@@ -417,20 +423,20 @@ class Actor {
       return disposition;
     }
   }
-  /** Stop abandons only an unresolved preflight; a started turn awaits full settlement. */
-  private async waitForPromptUnlessStopped(
-    prompt: Promise<void>,
-    admission: { readonly started: boolean },
+  /** Stop abandons only when `canAbort()` holds; a started turn awaits full settlement. */
+  private async waitUnlessStopped(
+    wait: Promise<void>,
+    canAbort: () => boolean = () => true,
   ): Promise<void> {
     const signal = this.stoppingController.signal;
     signal.throwIfAborted();
     let abort: (() => void) | undefined;
     try {
       await Promise.race([
-        prompt,
+        wait,
         new Promise<void>((resolve) => {
           abort = () => {
-            if (!admission.started) {
+            if (canAbort()) {
               resolve();
             }
           };
@@ -442,27 +448,9 @@ class Actor {
         signal.removeEventListener("abort", abort);
       }
     }
-    if (!admission.started) {
+    if (canAbort()) {
       signal.throwIfAborted();
     }
-  }
-  private async waitUnlessStopped(wait: Promise<void>): Promise<void> {
-    const signal = this.stoppingController.signal;
-    signal.throwIfAborted();
-    let cleanup: (() => void) | undefined;
-    try {
-      await Promise.race([
-        wait,
-        new Promise<void>((resolve) => {
-          const abort = (): void => resolve();
-          signal.addEventListener("abort", abort, { once: true });
-          cleanup = () => signal.removeEventListener("abort", abort);
-        }),
-      ]);
-    } finally {
-      cleanup?.();
-    }
-    signal.throwIfAborted();
   }
   private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {
     const { session, context } = actor;
@@ -516,7 +504,9 @@ class Actor {
         if (disposition === "started" && !this.stopping && reporting(session)) {
           // No await since the prompt: guidance for the now idle session always finds the wait.
           const file = path.join(runDirectory(this.base, launch.id), "waiting.json");
-          work.wait = new BackgroundWait(session, file);
+          work.wait = new BackgroundWait(session, file, (failure) => {
+            this.errors.push(errorText(failure));
+          });
           await work.wait.settled();
         }
       } catch (failure) {
@@ -524,7 +514,7 @@ class Actor {
       }
       work.wait = undefined;
       work.finalizing = true;
-      this.admitGuidance(launch);
+      this.captureFault(() => this.admitGuidance(launch));
       const settled = captureResult(launch, {
         session,
         baseline: work.baseline ?? journalBoundary(),
@@ -544,7 +534,7 @@ class Actor {
     }
   }
   private commandLaunch(command: Command): Launch | undefined {
-    const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
+    const receipt = this.admissionPath(command.id);
     if (fs.existsSync(receipt) || this.started.has(command.id)) {
       return undefined;
     }
@@ -571,7 +561,7 @@ class Actor {
   }
   private accept(command: Command): void {
     const { session, turns } = this.requireActor();
-    const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
+    const receipt = this.admissionPath(command.id);
     const launch = this.commandLaunch(command);
     if (!launch) {
       return;
@@ -588,7 +578,6 @@ class Actor {
     if (disposition === "pending") {
       return;
     }
-    this.started.add(command.id);
     // This is queue admission, never a claim of native journal publication.
     write(
       receipt,
@@ -601,6 +590,7 @@ class Actor {
       },
       true,
     );
+    this.started.add(command.id);
     if (disposition === "accepted") {
       this.applyCommand(command, launch, session);
     }
@@ -665,23 +655,34 @@ class Actor {
     if (
       identity !== undefined &&
       cached?.identity === identity &&
-      fs.existsSync(path.join(this.dir, "admissions", `${cached.id}.json`))
+      fs.existsSync(this.admissionPath(cached.id))
     ) {
       return;
     }
     this.validated.delete(file);
     const command = read(file, commandSchema);
-    // A replacement during validation must not inherit the old body's validated identity.
-    if (command && identity !== undefined && fileStamp(file) === identity) {
-      this.validated.set(file, { identity, id: command.id });
+    if (command) {
+      safeId(command.id);
+      // A replacement during validation must not inherit the old body's validated identity.
+      if (identity !== undefined && fileStamp(file) === identity) {
+        this.validated.set(file, { identity, id: command.id });
+      }
     }
     return command;
   }
   private pending(): Command[] {
     const dir = path.join(this.dir, "commands");
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return fs
-      .readdirSync(dir)
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch (error) {
+      if (hasErrorCode(error, "ENOENT")) {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        return [];
+      }
+      throw error;
+    }
+    return entries
       .filter((file) => file.endsWith(".json"))
       .flatMap((file) => {
         const command = this.pendingCommand(path.join(dir, file));
@@ -879,6 +880,7 @@ class Actor {
         this.errors.push(error.error);
       },
     });
+    this.stoppingController.signal.throwIfAborted();
     const context = started();
     if (!context) {
       throw new Error("Child extension context is unavailable.");
@@ -895,6 +897,12 @@ class Actor {
     const sessionId = session.sessionManager.getSessionId();
     const { token } = this;
     const observation = await ActorObservation.open(session, { token, rootId, sessionId });
+    try {
+      this.stoppingController.signal.throwIfAborted();
+    } catch (error) {
+      observation.close();
+      throw error;
+    }
     this.phase = { kind: "live", actor: { session, context, observation, turns } };
     await this.publishIdentity(session, context.pi);
     write(path.join(this.dir, "ready.json"), {
@@ -947,10 +955,14 @@ class Actor {
     } catch (error) {
       process.exitCode = 1;
       const reason = errorText(error);
-      recordWakeFailure(dir, token, reason, {
-        previous: parkedBeforeOpen,
-        journalOpened: parked !== undefined && !parked.preservesParkedCut,
-      });
+      try {
+        recordWakeFailure(dir, token, reason, {
+          previous: parkedBeforeOpen,
+          journalOpened: parked !== undefined && !parked.preservesParkedCut,
+        });
+      } catch (failure) {
+        actor?.errors.push(errorText(failure));
+      }
       if (loaded) {
         const launch = actor ? actor.activeLaunch() : loaded;
         saveTerminalResult(base, launch, actor?.stopping === true, reason);

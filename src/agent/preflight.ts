@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { fork } from "node:child_process";
 import { Console } from "node:console";
 import { addAbortListener, once } from "node:events";
+import { Socket } from "node:net";
 import { Writable } from "node:stream";
 import { format } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -12,7 +13,7 @@ import { assertValid } from "../shared/schema.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
-import { childEnvironment, RunnerPreparation } from "./actor-spawn.ts";
+import { childEnvironment, ignoreChildError, RunnerPreparation } from "./actor-spawn.ts";
 import { THINKING_LEVELS, reasoningModelSchema, thinkingSchema, type Launch } from "./contracts.ts";
 import {
   errorText,
@@ -79,11 +80,6 @@ const selectionSchema = obj({
 type Selection = Static<typeof selectionSchema>;
 const replySchema = union([selectionSchema, obj({ error: str() })]);
 
-function ignoreChildError(): void {
-  // Keeps a live child process from emitting an unhandled "error" event between
-  // preflight settlement and RunnerPreparation.claim() or process exit.
-}
-
 /** Factories can read relative files, mutate globals or log to stdout. Only IPC carries the verdict. */
 export async function preflight(
   target: Pick<Launch, "cwd" | "agentDir" | "sdk" | "entry" | "owner" | "trusted">,
@@ -117,12 +113,12 @@ export async function preflight(
   const reply = await new Promise<unknown>((resolve, reject) => {
     let message: unknown;
     const cleanup = (keepErrorGuard: boolean) => {
+      if (keepErrorGuard && !worker.listeners("error").includes(ignoreChildError)) {
+        worker.on("error", ignoreChildError);
+      }
       worker.off("error", onError);
       worker.off("message", onMessage);
       worker.off("close", onClose);
-      if (keepErrorGuard && worker.listenerCount("error") === 0) {
-        worker.on("error", ignoreChildError);
-      }
     };
     const onError = (error: unknown) => {
       cleanup(true);
@@ -149,8 +145,8 @@ export async function preflight(
         );
       }
     };
-    worker.off("error", ignoreChildError);
     worker.once("error", onError);
+    worker.off("error", ignoreChildError);
     worker.once("message", onMessage);
     worker.once("close", onClose);
     try {
@@ -615,6 +611,16 @@ function redirectRunnerLog(log: string): void {
   });
 }
 
+function closeUnusedControlPipe(): void {
+  try {
+    const socket = new Socket({ fd: 3, readable: true, writable: false });
+    socket.on("error", ignoreChildError);
+    socket.destroy();
+  } catch {
+    // Direct spawns without fd 3 have no control pipe to release.
+  }
+}
+
 /** No journal or actor ownership until the parent has published both and handed us its claim. */
 export async function validateRunner(): Promise<
   Static<typeof authorizationSchema> & { validated: ValidatedTarget | undefined }
@@ -642,6 +648,9 @@ export async function validateRunner(): Promise<
   if (isRecord(input) && input.type === "authorize") {
     assertValid(authorizationSchema, input);
     process.off("disconnect", cancel);
+    if (input.control === undefined) {
+      closeUnusedControlPipe();
+    }
     redirectRunnerLog(path.join(runDirectory(input.base, input.rootId), "runner.log"));
     return { ...input, validated: undefined };
   }
@@ -660,6 +669,9 @@ export async function validateRunner(): Promise<
   process.send?.(validated.selection);
   const claim = await message;
   assertValid(authorizationSchema, claim);
+  if (claim.control === undefined) {
+    closeUnusedControlPipe();
+  }
   // The detached probe could not open the runner log before publication.
   redirectRunnerLog(path.join(runDirectory(claim.base, claim.rootId), "runner.log"));
   return { ...claim, validated };

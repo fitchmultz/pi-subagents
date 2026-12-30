@@ -18,10 +18,19 @@ export function pathStamp(file: string): string {
  */
 export type WatchState = "unwatched" | "armed" | "changed" | "watching";
 
+const INITIAL_WATCH_RETRY_MS = 1000;
+const MAX_WATCH_RETRY_MS = 60_000;
+
 /** Native change hints for one directory identity; owners still reconcile canonical files. */
 export class DirectoryWatch {
   private state:
-    | { readonly kind: "unarmed" | "polling" }
+    | { readonly kind: "unarmed" }
+    | {
+        readonly kind: "polling";
+        readonly identity: string;
+        readonly retryAt: number;
+        readonly backoffMs: number;
+      }
     | { readonly kind: "armed"; readonly watcher: fs.FSWatcher; readonly identity: string } = {
     kind: "unarmed",
   };
@@ -44,9 +53,23 @@ export class DirectoryWatch {
     }
     // A replaced directory leaves an inode watch silent on Linux.
     this.close();
-    return identity === "" || this.state.kind === "polling" ? "unwatched" : this.arm(identity);
+    if (identity === "") {
+      this.state = { kind: "unarmed" };
+      return "unwatched";
+    }
+    if (this.state.kind === "polling") {
+      if (identity !== this.state.identity) {
+        this.state = { kind: "unarmed" };
+        return this.arm(identity, INITIAL_WATCH_RETRY_MS);
+      }
+      if (performance.now() < this.state.retryAt) {
+        return "unwatched";
+      }
+      return this.arm(identity, Math.min(this.state.backoffMs * 2, MAX_WATCH_RETRY_MS));
+    }
+    return this.arm(identity, INITIAL_WATCH_RETRY_MS);
   }
-  private arm(identity: string): WatchState {
+  private arm(identity: string, backoffMs: number): WatchState {
     try {
       const watcher = fs.watch(this.directory, { persistent: false }, (_event, file) => {
         if (this.state.kind === "armed" && watcher === this.state.watcher && this.relevant(file)) {
@@ -56,7 +79,12 @@ export class DirectoryWatch {
       watcher.on("error", () => {
         if (this.state.kind === "armed" && watcher === this.state.watcher) {
           watcher.close();
-          this.state = { kind: "polling" };
+          this.state = {
+            kind: "polling",
+            identity,
+            retryAt: performance.now() + INITIAL_WATCH_RETRY_MS,
+            backoffMs: INITIAL_WATCH_RETRY_MS,
+          };
           this.wake();
         }
       });
@@ -64,7 +92,14 @@ export class DirectoryWatch {
       return "armed";
     } catch (error) {
       // Unsupported platforms and watch limits keep their owner's polling fallback.
-      this.state = { kind: missing(error) ? "unarmed" : "polling" };
+      this.state = missing(error)
+        ? { kind: "unarmed" }
+        : {
+            kind: "polling",
+            identity,
+            retryAt: performance.now() + backoffMs,
+            backoffMs,
+          };
       return "unwatched";
     }
   }

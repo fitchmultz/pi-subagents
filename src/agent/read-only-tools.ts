@@ -94,6 +94,9 @@ function effectiveExposure(
   name: string,
   definitionExposure: ToolDefinition["exposure"],
 ): ToolDefinition["exposure"] {
+  if (definitionExposure === "hidden") {
+    return "hidden";
+  }
   return configuredToolExposure(settings, name) ?? definitionExposure ?? "direct";
 }
 

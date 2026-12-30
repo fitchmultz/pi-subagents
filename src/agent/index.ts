@@ -14,6 +14,7 @@ import {
   detachAttachment,
   publishAttachment,
   releasesAttachment,
+  retireAttachment,
   withAttachmentOwner,
   type AttachmentBinding,
   type AttachmentState,
@@ -100,9 +101,16 @@ function warmAgentModules(mode: ExtensionContext["mode"], reporter: BackgroundRe
   }
 }
 
+interface InflightAttachment {
+  readonly attaching: AttachmentState;
+  readonly previous: AttachmentState;
+  published: boolean;
+}
+
 class AgentRuntime {
   private readonly runtime = randomUUID();
   private attachment: AttachmentState = { kind: "detached" };
+  private inflightAttachment: InflightAttachment | undefined;
   private readonly reporter = new BackgroundReporter(() => this.ctx);
   private completion: CompletionCoordinator | undefined;
   private settleRun: typeof settle | undefined;
@@ -115,6 +123,8 @@ class AgentRuntime {
   private readonly standby = new RunnerStandby();
   private parked: ParkedChildren | undefined;
   private toolHost = false;
+  private disposed = false;
+  private releaseEpoch = 0;
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
   private readonly uiObserver: typeof Observer | undefined;
@@ -172,6 +182,8 @@ class AgentRuntime {
   }
   private beginManagedAttachment(binding: AttachmentBinding): void {
     const waiting: AttachmentState = { kind: "waiting", binding };
+    const epoch = this.releaseEpoch;
+    const signal = this.shutdown.signal;
     this.attachment = waiting;
     const host = binding.host;
     if (host === undefined) {
@@ -181,7 +193,12 @@ class AgentRuntime {
     // Tool execution instead joins readiness and the publication it starts.
     this.managedAttachment = host.ready
       .then((accepted) =>
-        accepted && !this.stopping && this.attachment === waiting
+        accepted &&
+        !this.stopping &&
+        !this.toolHost &&
+        !signal.aborted &&
+        this.releaseEpoch === epoch &&
+        this.attachment === waiting
           ? this.queueAttachment(binding)
           : Promise.resolve(),
       )
@@ -212,16 +229,25 @@ class AgentRuntime {
     this.unsubscribeDeferredInventory?.();
     this.unsubscribeDeferredInventory = undefined;
   }
-  private async detachForToolHost(): Promise<void> {
-    const previous = this.attachment;
-    this.attachment = { kind: "detached" };
-    if (!this.child && previous.kind !== "detached") {
-      await this.leaveAttachment(previous, { type: "session_shutdown", reason: "quit" });
+  private async detachForToolHost(
+    outgoing: AttachmentState,
+    inflight: InflightAttachment | undefined,
+  ): Promise<void> {
+    let settled = outgoing;
+    if (inflight !== undefined && outgoing === inflight.attaching) {
+      settled = inflight.published ? inflight.attaching : inflight.previous;
+    }
+    if (!this.child && settled.kind !== "detached") {
+      await this.leaveAttachment(settled, { type: "session_shutdown", reason: "quit" });
     }
   }
   private releaseForToolHost(): Promise<void> {
+    this.reporter.shutdown();
     this.shutdown.abort();
-    this.shutdown = new AbortController();
+    this.releaseEpoch++;
+    const inflight = this.inflightAttachment;
+    const outgoing = this.attachment;
+    this.attachment = { kind: "detached" };
     this.parked = undefined;
     clearTimeout(this.warmup);
     this.warmup = undefined;
@@ -229,21 +255,32 @@ class AgentRuntime {
     this.completion = undefined;
     this.standby.close();
     this.deferredAttachment = undefined;
-    const task = this.attachmentTail.then(() => this.detachForToolHost());
+    const task = this.attachmentTail.then(() => this.detachForToolHost(outgoing, inflight));
     this.attachmentTail = task.catch(() => {
       // Later lifecycle work joins settlement while callers receive the release error.
     });
     return task;
   }
   private start(context: ExtensionContext, event: SessionStartEvent): Promise<void> | undefined {
-    if (this.stopping) {
+    if (this.disposed) {
+      return;
+    }
+    const nextToolHost = isToolHostEvent(event);
+    if (nextToolHost) {
+      this.clearDeferredInventory();
+      if (this.toolHost && this.stopping) {
+        return this.attachmentTail;
+      }
+      this.toolHost = true;
+      return this.releaseForToolHost();
+    }
+    if (this.toolHost) {
+      this.toolHost = false;
+      this.shutdown = new AbortController();
+    } else if (this.stopping) {
       return;
     }
     this.clearDeferredInventory();
-    this.toolHost = isToolHostEvent(event);
-    if (this.toolHost) {
-      return this.releaseForToolHost();
-    }
     const agentDir = resolveAgentDir(context, event);
     this.reporter.start(agentDir);
     const { mode } = context;
@@ -265,12 +302,18 @@ class AgentRuntime {
     // Mirror AgyAgentOwner.resumeIfPresent(): defer base creation, SQLite ownership lock,
     // fs.watch, and CompletionCoordinator for fresh sessions with no existing subagent state.
     if (!fs.existsSync(binding.base)) {
+      const epoch = this.releaseEpoch;
       this.completion?.close();
       this.completion = undefined;
       this.attachment = { kind: "deferred", binding };
       this.unsubscribeDeferredInventory = subscribeInventory(binding.base, () => {
         this.clearDeferredInventory();
-        if (this.attachment.kind === "deferred" && !this.stopping) {
+        if (
+          this.attachment.kind === "deferred" &&
+          !this.stopping &&
+          !this.toolHost &&
+          this.releaseEpoch === epoch
+        ) {
           void this.awaitAttachment().catch((error: unknown) => {
             if (binding.host === undefined) {
               this.reporter.report(undefined, `Agent runtime attachment: ${errorText(error)}`);
@@ -303,7 +346,9 @@ class AgentRuntime {
     }, 0).unref();
   }
   private queueAttachment(binding: AttachmentBinding): Promise<void> {
-    const attempt = this.attachmentTail.then(() => this.attach(binding));
+    const signal = this.shutdown.signal;
+    const epoch = this.releaseEpoch;
+    const attempt = this.attachmentTail.then(() => this.attach(binding, signal, epoch));
     this.attachmentTail = attempt.catch(() => {
       // The caller receives this attempt's failure; later lifecycle work only joins settlement.
     });
@@ -320,12 +365,25 @@ class AgentRuntime {
         binding.agentDir,
       );
   };
-  private async attach(binding: AttachmentBinding): Promise<void> {
+  private attachAborted(signal: AbortSignal, epoch: number): boolean {
+    return this.toolHost || this.stopping || signal.aborted || epoch !== this.releaseEpoch;
+  }
+  private async attach(
+    binding: AttachmentBinding,
+    signal: AbortSignal,
+    epoch: number,
+  ): Promise<void> {
+    if (epoch !== this.releaseEpoch) {
+      return;
+    }
     this.clearDeferredInventory();
     this.completion?.close();
     this.completion = undefined;
+    const previous = this.attachment;
     const attaching: AttachmentState = { kind: "attaching", binding, generation: randomUUID() };
+    const inflight: InflightAttachment = { attaching, previous, published: false };
     this.attachment = attaching;
+    this.inflightAttachment = inflight;
     try {
       if (this.child) {
         this.attachment = { ...attaching, kind: "attached" };
@@ -337,14 +395,16 @@ class AgentRuntime {
         agentModules.notifications(),
         agentModules.parking(),
       ]);
-      if (this.toolHost) {
-        this.attachment = { kind: "detached" };
+      if (this.attachAborted(signal, epoch)) {
+        if (this.attachment === attaching) {
+          this.attachment = previous;
+        }
         return;
       }
       this.parked ??= new ParkedChildren(
         () =>
           this.attachment.kind === "attached" ? { base: this.base, owner: this.owner } : undefined,
-        this.shutdown.signal,
+        signal,
       );
       publishAttachment(
         binding.base,
@@ -352,18 +412,29 @@ class AgentRuntime {
         attaching.generation,
         binding.host !== undefined,
       );
-      if (this.stopping) {
+      inflight.published = true;
+      if (this.attachAborted(signal, epoch)) {
         return;
       }
       this.settleRun = settle;
       this.completion = new CompletionCoordinator(this.pi, this.reporter, this.loadObserver);
-      this.attachment = { ...attaching, kind: "attached" };
+      const attached: AttachmentState = { ...attaching, kind: "attached" };
+      this.attachment = attached;
       this.completion.start(binding);
     } catch (error) {
-      this.completion?.close();
-      this.completion = undefined;
-      this.attachment = { ...attaching, kind: "failed" };
+      if (
+        this.attachment === attaching ||
+        (this.attachment.kind === "attached" && this.attachment.generation === attaching.generation)
+      ) {
+        this.completion?.close();
+        this.completion = undefined;
+        this.attachment = { ...attaching, kind: "failed" };
+      }
       throw error;
+    } finally {
+      if (this.inflightAttachment === inflight) {
+        this.inflightAttachment = undefined;
+      }
     }
   }
   private async leaveAttachment(
@@ -399,7 +470,19 @@ class AgentRuntime {
       this.settleRun?.(owner, false, state);
     }
     if (mode === "release") {
-      const { releaseOwnerAttachment } = await agentModules.runControls();
+      let releaseOwnerAttachment: Awaited<
+        ReturnType<typeof agentModules.runControls>
+      >["releaseOwnerAttachment"];
+      try {
+        ({ releaseOwnerAttachment } = await agentModules.runControls());
+      } catch (error) {
+        try {
+          retireAttachment(options);
+        } catch {
+          // Preserve the module load failure after best-effort retirement.
+        }
+        throw error;
+      }
       await releaseOwnerAttachment({
         ...options,
         report: (message) => this.reporter.report(undefined, message),
@@ -424,6 +507,7 @@ class AgentRuntime {
   private async dispose(
     event: SessionShutdownEvent & { readonly processExiting?: boolean },
   ): Promise<void> {
+    this.disposed = true;
     this.clearDeferredInventory();
     clearTimeout(this.warmup);
     this.warmup = undefined;
@@ -448,23 +532,37 @@ class AgentRuntime {
       await releaseCurrent();
       return;
     }
-    const { releaseRetainedAttachments } = await agentModules.runControls();
     const results = await Promise.allSettled([
       releaseCurrent(),
-      releaseRetainedAttachments(this.runtime, (message) =>
-        this.reporter.report(undefined, message),
-      ),
+      agentModules
+        .runControls()
+        .then(({ releaseRetainedAttachments }) =>
+          releaseRetainedAttachments(this.runtime, (message) =>
+            this.reporter.report(undefined, message),
+          ),
+        ),
     ]);
-    for (const result of results) {
-      if (result.status === "rejected") {
-        const error: unknown = result.reason;
-        throw error instanceof Error ? error : new Error(errorText(error), { cause: error });
-      }
+    const errors = results.flatMap((result) =>
+      result.status === "rejected"
+        ? [
+            result.reason instanceof Error
+              ? result.reason
+              : new Error(errorText(result.reason), { cause: result.reason }),
+          ]
+        : [],
+    );
+    const [first] = errors;
+    if (first !== undefined && errors.length === 1) {
+      throw first;
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "Could not dispose agent runtime.");
     }
   }
   private async stop(binding: AttachmentBinding, launch: Launch): Promise<void> {
     const { stopRun } = await agentModules.shutdown();
     if (
+      this.toolHost ||
       this.stopping ||
       this.attachment.kind === "detached" ||
       this.attachment.kind === "failed" ||
@@ -636,9 +734,12 @@ class AgentRuntime {
         this.completion?.flushWatchdog();
       });
       registerAgentsCommand(this.pi, async () => {
-        if (this.attachment.kind === "deferred" && !this.stopping) {
+        if (
+          (this.attachment.kind === "deferred" || this.attachment.kind === "waiting") &&
+          !this.stopping
+        ) {
           await this.awaitAttachment().catch(() => {
-            // Leave observer unavailable if deferred attachment cannot publish.
+            // Leave observer unavailable if deferred or managed attachment cannot publish.
           });
         } else {
           await this.attachmentTail;
@@ -704,6 +805,7 @@ class AgentRuntime {
     const current = (): SubagentBackgroundWorkInput | undefined => {
       if (
         this.child ||
+        this.toolHost ||
         this.stopping ||
         this.attachment.kind === "detached" ||
         this.attachment.kind === "failed"

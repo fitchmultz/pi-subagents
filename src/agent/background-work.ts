@@ -152,10 +152,12 @@ export class BackgroundWait {
   private recorded?: Waiting | undefined;
   private readonly session: Reporting;
   private readonly file: string;
+  private readonly onError?: ((error: unknown) => void) | undefined;
   /** `file` states what the run waits on while it waits; inventory and inspection read it. */
-  constructor(session: Reporting, file: string) {
+  constructor(session: Reporting, file: string, onError?: (error: unknown) => void) {
     this.session = session;
     this.file = file;
+    this.onError = onError;
   }
   /**
    * Guidance for the waiting session. It enters as a prompt of this run: a message queued on
@@ -187,7 +189,11 @@ export class BackgroundWait {
       }
     } finally {
       this.phase = "finished";
-      this.record([]);
+      try {
+        this.record([]);
+      } catch (error) {
+        this.onError?.(error);
+      }
     }
   }
   private async done(): Promise<boolean> {
@@ -216,12 +222,13 @@ export class BackgroundWait {
       return;
     }
     if (waiting.length === 0) {
-      this.recorded = undefined;
       fs.rmSync(this.file, { force: true });
+      this.recorded = undefined;
       return;
     }
-    this.recorded = { since: this.recorded?.since ?? Date.now(), work: waiting };
-    write(this.file, this.recorded satisfies Waiting);
+    const next: Waiting = { since: this.recorded?.since ?? Date.now(), work: waiting };
+    write(this.file, next);
+    this.recorded = next;
   }
 }
 /**
