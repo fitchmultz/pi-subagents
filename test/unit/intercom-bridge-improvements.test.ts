@@ -1225,7 +1225,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
           import { join } from "node:path";
           import { privateDatabase } from "./src/pi-intercom/bridge-storage.ts";
 
-          process.umask(0o177);
+          process.umask(0o277);
           const { db, created } = privateDatabase(${JSON.stringify(dir)}, "umask.sqlite");
           db.close();
           assert.equal(created, true);
@@ -1395,7 +1395,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
           import { statSync } from "node:fs";
           import { AuditFile } from "./src/pi-intercom/bridge-audit.ts";
 
-          process.umask(0o177);
+          process.umask(0o277);
           const audit = new AuditFile(${JSON.stringify(umaskAudit)});
           assert.equal(audit.write('{"event":"ok"}\\n'), true);
           assert.equal(statSync(${JSON.stringify(umaskAudit)}).mode & 0o777, 0o600);
@@ -1461,6 +1461,33 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
       assert.equal(liveAudit.write('{"event":"ready"}\n'), true);
       assert.throws(() => liveAudit.assertNotAliased([liveAuditPath]), /must not alias/);
       assert.equal(existsSync(liveAuditPath), true);
+
+      // Rotation target `${auditPath}.1` aliasing a protected file is rejected at open, reload, and rotation.
+      const rotatedAuditPath = join(dir, "rot.jsonl");
+      const backupProtected = `${rotatedAuditPath}.1`;
+      writeFileSync(backupProtected, "PROTECTED-BACKUP", { mode: 0o600 });
+      assert.throws(() => new AuditFile(rotatedAuditPath, [backupProtected]), /must not alias/);
+      assert.equal(readFileSync(backupProtected, "utf8"), "PROTECTED-BACKUP");
+      assert.equal(existsSync(rotatedAuditPath), false);
+
+      // Reload check rejects a protected path matching `${liveAuditPath}.1` even before `.1` exists.
+      assert.throws(() => liveAudit.assertNotAliased([`${liveAuditPath}.1`]), /must not alias/);
+      assert.throws(
+        () => liveAudit.assertNotAliased([join(linkDir, "live.jsonl.1")]),
+        /must not alias/,
+      );
+
+      // Rotation refuses to overwrite a protected file placed at `${auditPath}.1`.
+      const rotGuardPath = join(dir, "rot-guard.jsonl");
+      const rotGuardBackup = `${rotGuardPath}.1`;
+      const rotGuardSecret = join(dir, "rot-guard-secret.key");
+      writeFileSync(rotGuardSecret, "KEEP-ROT-SECRET", { mode: 0o600 });
+      const rotGuard = new AuditFile(rotGuardPath, [rotGuardSecret]);
+      assert.equal(rotGuard.write(`${"a".repeat(AUDIT_GENERATION_BYTES - 10)}\n`), true);
+      linkSync(rotGuardSecret, rotGuardBackup);
+      assert.equal(rotGuard.write("trigger-rotation-past-limit\n"), true);
+      assert.equal(readFileSync(rotGuardSecret, "utf8"), "KEEP-ROT-SECRET");
+      assert.equal(readFileSync(rotGuardBackup, "utf8"), "KEEP-ROT-SECRET");
     },
   );
 
@@ -1595,6 +1622,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
           import fs, { existsSync, rmSync } from "node:fs";
           import { syncBuiltinESMExports } from "node:module";
 
+          const { stoppedWakeOwner } = await import("./src/pi-intercom/bridge-wake-owner.ts");
           const target = ${JSON.stringify(vanishPath)};
           const origClose = fs.closeSync;
           let removed = false;
@@ -1607,7 +1635,6 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
             return result;
           };
           syncBuiltinESMExports();
-          const { stoppedWakeOwner } = await import("./src/pi-intercom/bridge-wake-owner.ts");
           assert.equal(stoppedWakeOwner(${JSON.stringify(stateDir)}, ${JSON.stringify(vanishName)}), true);
           assert.equal(existsSync(target), false, "readOnly probe must not recreate a vanished lock");
           fs.closeSync = origClose;
@@ -1618,6 +1645,50 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
         { cwd: REPO_ROOT, encoding: "utf8" },
       );
       assert.equal(out.trim(), "ok");
+
+      // SQLITE_CANTOPEN (14) on an existing unreadable lock (chmod 000) must rethrow, not return true.
+      const unreadableName = "wake-owner-00000000-0000-4000-8000-000000000002.lock";
+      const unreadablePath = join(stateDir, unreadableName);
+      writeFileSync(unreadablePath, "", { mode: 0o600 });
+      const eaccesOut = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+          import assert from "node:assert/strict";
+          import fs, { chmodSync } from "node:fs";
+          import { syncBuiltinESMExports } from "node:module";
+
+          const { stoppedWakeOwner } = await import("./src/pi-intercom/bridge-wake-owner.ts");
+          const target = ${JSON.stringify(unreadablePath)};
+          const origClose = fs.closeSync;
+          let lockedOut = false;
+          fs.closeSync = function (fd) {
+            const result = origClose.call(this, fd);
+            if (!lockedOut) {
+              lockedOut = true;
+              chmodSync(target, 0o000);
+            }
+            return result;
+          };
+          syncBuiltinESMExports();
+          try {
+            assert.throws(
+              () => stoppedWakeOwner(${JSON.stringify(stateDir)}, ${JSON.stringify(unreadableName)}),
+              (error) => error instanceof Error && "errcode" in error && error.errcode === 14,
+            );
+          } finally {
+            chmodSync(target, 0o600);
+            fs.closeSync = origClose;
+            syncBuiltinESMExports();
+          }
+          console.log("ok");
+          `,
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(eaccesOut.trim(), "ok");
     },
   );
 

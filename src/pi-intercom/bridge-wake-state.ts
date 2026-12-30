@@ -28,14 +28,15 @@ function cleanupCreatedDatabase(
   path: string,
   expected: { readonly dev: number; readonly ino: number } | undefined,
 ): void {
+  if (expected === undefined) {
+    return;
+  }
   try {
-    if (expected !== undefined) {
-      const current = lstatSync(path, { throwIfNoEntry: false });
-      if (current === undefined || current.dev !== expected.dev || current.ino !== expected.ino) {
-        return;
-      }
+    const current = lstatSync(path, { throwIfNoEntry: false });
+    if (current === undefined || current.dev !== expected.dev || current.ino !== expected.ino) {
+      return;
     }
-    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    for (const suffix of ["-journal", "-wal", "-shm", ""]) {
       rmSync(`${path}${suffix}`, { force: true });
     }
   } catch {
@@ -59,12 +60,12 @@ export class WakeState {
     this.path = join(stateDir, FILE);
     const { db, created } = privateDatabase(stateDir, FILE);
     this.db = db;
-    this.sql = db.createTagStore();
     let stat: Stats | undefined;
     try {
       stat = lstatSync(this.path);
       this.inode = stat.ino;
       this.device = stat.dev;
+      this.sql = db.createTagStore();
       if (created) {
         this.initialize();
       }

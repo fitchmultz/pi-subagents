@@ -6,10 +6,12 @@ import {
   lstatSync,
   openSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
   type Stats,
 } from "node:fs";
+import { basename, dirname } from "node:path";
 import { hasErrorCode } from "../shared/unknown.ts";
 
 export const AUDIT_GENERATION_BYTES = 8 * 1024 * 1024;
@@ -19,6 +21,9 @@ interface Generation {
   size: number;
 }
 
+const ALIAS_ERROR =
+  "The audit file must not alias a bridge configuration, TLS, or wake credential file.";
+
 function assertFileNotAliased(
   file: { readonly dev: number; readonly ino: number },
   protectedPaths: readonly string[],
@@ -26,9 +31,32 @@ function assertFileNotAliased(
   for (const protectedPath of protectedPaths) {
     const stat = lstatSync(protectedPath, { throwIfNoEntry: false });
     if (stat !== undefined && stat.dev === file.dev && stat.ino === file.ino) {
-      throw new Error(
-        "The audit file must not alias a bridge configuration, TLS, or wake credential file.",
-      );
+      throw new Error(ALIAS_ERROR);
+    }
+  }
+}
+
+function sameParentDirectory(leftPath: string, rightPath: string): boolean {
+  const leftDir = statSync(dirname(leftPath), { throwIfNoEntry: false });
+  const rightDir = statSync(dirname(rightPath), { throwIfNoEntry: false });
+  return (
+    leftDir !== undefined &&
+    rightDir !== undefined &&
+    leftDir.dev === rightDir.dev &&
+    leftDir.ino === rightDir.ino
+  );
+}
+
+function assertRotationTargetNotAliased(path: string, protectedPaths: readonly string[]): void {
+  const backupPath = `${path}.1`;
+  const backupStat = lstatSync(backupPath, { throwIfNoEntry: false });
+  if (backupStat !== undefined) {
+    assertFileNotAliased(backupStat, protectedPaths);
+  }
+  const backupBase = basename(backupPath);
+  for (const protectedPath of protectedPaths) {
+    if (basename(protectedPath) === backupBase && sameParentDirectory(backupPath, protectedPath)) {
+      throw new Error(ALIAS_ERROR);
     }
   }
 }
@@ -78,6 +106,7 @@ function openGeneration(path: string, protectedPaths: readonly string[]): Genera
     }
     stat = fstatSync(fd);
     assertFileNotAliased(stat, protectedPaths);
+    assertRotationTargetNotAliased(path, protectedPaths);
     if (
       !stat.isFile() ||
       stat.uid !== process.getuid?.() ||
@@ -123,6 +152,7 @@ export class AuditFile {
     if (currentPath !== undefined) {
       assertFileNotAliased(currentPath, protectedPaths);
     }
+    assertRotationTargetNotAliased(this.path, protectedPaths);
     this.protectedPaths = [...protectedPaths];
   }
 
@@ -164,6 +194,7 @@ export class AuditFile {
       if (existing !== undefined) {
         assertFileNotAliased(existing, this.protectedPaths);
       }
+      assertRotationTargetNotAliased(this.path, this.protectedPaths);
       renameSync(this.path, `${this.path}.1`);
     } catch (error) {
       // A file someone already moved away needs only a fresh generation.

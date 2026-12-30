@@ -126,7 +126,11 @@ export function privateDatabase(
       PRAGMA cache_size=-1024; PRAGMA busy_timeout=1000;`);
     return { db, created: createdFile !== undefined };
   } catch (error) {
-    db?.close();
+    try {
+      db?.close();
+    } catch {
+      // Primary error takes precedence over close cleanup.
+    }
     if (createdFile !== undefined) {
       unlinkIfSameFile(path, createdFile);
     }
