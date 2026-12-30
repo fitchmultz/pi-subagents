@@ -5124,8 +5124,17 @@ async function localDevice(
   const reader = net.connect(endpoint);
   const socket: unknown = (await accepted)[0];
   assert.ok(socket instanceof net.Socket);
-  const peer = {
-    ...f.reader,
+  const peer: {
+    lead: typeof f.reader.lead | undefined;
+    socket: net.Socket;
+    info: { id: string; cwd: string; model: string; name: string };
+    parking: boolean;
+    wakeResults: boolean;
+    wakeNotices: boolean;
+    lastMessages: boolean;
+    receiptReads: boolean;
+  } = {
+    lead: f.reader.lead,
     socket,
     info: { id: "local", cwd: root, model: "fixture", name: "first" },
     parking: false,
@@ -5358,7 +5367,7 @@ nodeTest(
 );
 
 nodeTest(
-  "passive device leads back off failed bootstraps on demand, then reconcile after an empty reply",
+  "passive device leads back off failed bootstraps and park after bounded retries",
   async (t) => {
     const { devices, work } = publicationFixture(t);
     const config = { device: "desk", otherDevices: ["offline"], passiveDevices: ["offline"] };
@@ -5371,9 +5380,9 @@ nodeTest(
     const reader = {
       lead: { signals: work.leadSignals, devices: ["offline"], paths: work.leadPaths },
     };
-    const request = async (elapsed: number, expected: number) => {
+    const request = async (elapsed: number, expected: number, caller = reader) => {
       now += elapsed;
-      discovery.matches(reader);
+      discovery.matches(caller);
       await nextTurn();
       assert.equal(children.length, expected);
       await children.at(-1);
@@ -5382,11 +5391,27 @@ nodeTest(
     await request(0, 1);
     await request(59_999, 1);
     await request(1, 2);
-    await request(119_999, 2);
-    writeFileSync(path.join(devices.fixture, "online"), "");
+    await request(299_999, 2);
     await request(1, 3);
-    await request(299_999, 3);
-    await request(1, 4);
+    await request(3_600_000, 3);
+    await request(3_600_000, 3, { ...reader });
+
+    // A device that answers empty on a retry also parks immediately.
+    const recovering = new DeviceLeads(new Map());
+    t.after(() => recovering.stop());
+    const retry = async (elapsed: number, expected: number, caller = reader) => {
+      now += elapsed;
+      recovering.matches(caller);
+      await nextTurn();
+      assert.equal(children.length, expected);
+      await children.at(-1);
+      await nextTurn();
+    };
+    await retry(0, 4);
+    writeFileSync(path.join(devices.fixture, "online"), "");
+    await retry(60_000, 5);
+    await retry(3_600_000, 5);
+    await retry(3_600_000, 5, { ...reader });
   },
 );
 
@@ -5399,7 +5424,7 @@ function passiveReceiver(t: TestContext) {
 }
 
 nodeTest(
-  "passive device leads stay visible over one-way SSH and a new main can recheck an empty peer",
+  "passive device leads stay visible over one-way SSH at 30s and park once empty",
   async (t) => {
     const f = publicationFixture(t);
     const receiver = passiveReceiver(t);
@@ -5427,53 +5452,54 @@ nodeTest(
     await sender.client.listSessions();
     assert.deepEqual(await turn(30_000, 4), ["main"]);
     assert.deepEqual(await turn(30_000, 4), []);
-    const emptyMain = { ...f.reader };
-    assert.deepEqual(await turn(0, 5, emptyMain), []);
-    assert.deepEqual(await turn(0, 5, emptyMain), []);
-    sender.client.updatePresence(f.work);
-    await sender.client.listSessions();
-    assert.deepEqual(await turn(30_000, 5), []);
-    const newMain = { ...f.reader };
-    assert.deepEqual(await turn(0, 6, newMain), []);
-    assert.deepEqual(await turn(0, 6, newMain), ["main"]);
-    assert.deepEqual(await turn(0, 6), ["main"]);
+    assert.deepEqual(await turn(3_600_000, 4), []);
+    assert.deepEqual(await turn(0, 4, { ...f.reader }), []);
+    assert.deepEqual(await turn(3_600_000, 4, { ...f.reader }), []);
   },
 );
 
 nodeTest(
-  "passive device leads recover a missed publication five minutes after an empty bootstrap",
+  "passive device leads park silently after an empty bootstrap across clock jumps and new mains",
   async (t) => {
     const f = publicationFixture(t);
     const receiver = passiveReceiver(t);
     const children = observeDeviceProcesses(t);
     let now = Date.now();
     t.mock.method(Date, "now", () => now);
-    const matches = () => receiver.matches(f.reader).map((row) => row.name);
+    const matches = (reader = f.reader) => receiver.matches(reader).map((row) => row.name);
     assert.deepEqual(matches(), []);
     await nextTurn();
     assert.equal(children.length, 1);
     await children[0];
     await nextTurn();
     assert.deepEqual(f.devices.boots(), [], "no Node process on the idle phone");
-
-    const sender = await f.sender();
-    sender.client.updatePresence(f.work);
-    await waitFor(
-      () => existsSync(path.join(f.devices.fixture, "ended.log")),
-      "missed initial push",
+    assert.match(
+      text(f.devices.calls()[0]),
+      /-o BatchMode=yes -o ConnectTimeout=10 -S none -o ControlMaster=no -o ServerAliveInterval=0 -o TCPKeepAlive=no mobile /u,
     );
+
+    for (const [elapsed, reader] of [
+      [300_000, f.reader],
+      [3_600_000, { ...f.reader }],
+      [86_400_000, { ...f.reader }],
+    ] as const) {
+      now += elapsed;
+      assert.deepEqual(matches(reader), []);
+      await nextTurn();
+    }
+    assert.equal(
+      f.devices.calls().filter((line) => line.includes(" mobile ")).length,
+      1,
+      "idle passive device stays silent across clock jumps and new mains",
+    );
+
+    // Later active work on the passive device is discovered via reverse push with zero desktop pulls.
     mkdirSync(f.devices.farRuntime, { recursive: true });
     await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
     await once(server, "listening");
-    now += 299_999;
-    assert.deepEqual(matches(), []);
-    await nextTurn();
-    assert.equal(children.length, 2, "only the bootstrap and the sender broker");
-    now++;
+    const sender = await f.sender();
     const connected = once(server, "connection", { signal: AbortSignal.timeout(5000) });
-    assert.deepEqual(matches(), []);
-    await nextTurn();
-    assert.equal(children.length, 3, "the next desktop turn reconciles");
+    sender.client.updatePresence(f.work);
     const socket: unknown = (await connected)[0];
     assert.ok(socket instanceof net.Socket);
     try {
@@ -5484,15 +5510,318 @@ nodeTest(
           () => assert.fail("invalid publication"),
         ),
       );
-      await children[2];
       await waitFor(() => socket.bytesWritten > 0, "the receiver acknowledged the live snapshot");
-      now += 300_000;
+      now += 3_600_000;
       assert.deepEqual(matches(), ["main"]);
       await nextTurn();
-      assert.equal(children.length, 3, "a live stream suppresses further pulls");
+      assert.equal(
+        f.devices.calls().filter((line) => line.includes(" mobile ")).length,
+        1,
+        "push discovery requires no follow-up pull",
+      );
     } finally {
       socket.destroy();
       await sender.client.disconnect();
+    }
+  },
+);
+
+nodeTest(
+  "passive device leads stay silent after clean push withdrawal across turns and clock jumps",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const receiver = passiveReceiver(t);
+    mkdirSync(f.devices.farRuntime, { recursive: true });
+    await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+    await once(server, "listening");
+    const sender = await f.sender();
+    const connected = once(server, "connection", { signal: AbortSignal.timeout(5000) });
+    sender.client.updatePresence(f.work);
+    const socket: unknown = (await connected)[0];
+    assert.ok(socket instanceof net.Socket);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    try {
+      socket.on(
+        "data",
+        createMessageReader(
+          (value) => receiver.receive(socket, record(value)),
+          () => assert.fail("invalid publication"),
+        ),
+      );
+      await waitFor(() => socket.bytesWritten > 0, "the receiver acknowledged the live snapshot");
+      assert.deepEqual(
+        receiver.matches(f.reader).map((row) => row.name),
+        ["main"],
+      );
+      const pulls = observeDeviceProcesses(t);
+      const closed = once(socket, "close", { signal: AbortSignal.timeout(5000) });
+      sender.client.updatePresence({ leadPaths: null });
+      await closed;
+      assert.deepEqual(receiver.matches(f.reader), []);
+      now += 3_600_000;
+      assert.deepEqual(receiver.matches(f.reader), []);
+      assert.deepEqual(receiver.matches({ ...f.reader }), []);
+      // Flush yieldToBroker and any microtask continuation before asserting zero spawns.
+      await nextTurn();
+      await nextTurn();
+      await Promise.allSettled(pulls);
+      assert.equal(pulls.length, 0, "clean withdrawal must not spawn any follow-up SSH process");
+      assert.deepEqual(
+        f.devices.calls().filter((line) => line.includes(" mobile ")),
+        [],
+        "clean withdrawal must not trigger follow-up SSH lookups",
+      );
+      assert.equal(f.devices.calls().length, 1);
+    } finally {
+      socket.destroy();
+      await sender.client.disconnect();
+    }
+  },
+);
+
+nodeTest(
+  "passive device leads restore the publish ACK deadline when a withdrawal is canceled",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const { peer, leads } = await localDevice(t, f, {
+      device: "mobile",
+      otherDevices: ["far"],
+      publishLeads: true,
+    });
+    mkdirSync(f.devices.farRuntime, { recursive: true });
+    await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+    await once(server, "listening");
+    const children = observeDeviceProcesses(t);
+    const connected = once(server, "connection");
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    t.mock.method(performance, "now", () => Date.now());
+    leads.changed();
+    const socket: unknown = (await connected)[0];
+    assert.ok(socket instanceof net.Socket);
+    let commits = 0;
+    const commitArrived: PromiseWithResolvers<void> = Promise.withResolvers();
+    const emptyCommitArrived: PromiseWithResolvers<void> = Promise.withResolvers();
+    const pongArrived: PromiseWithResolvers<void> = Promise.withResolvers();
+    try {
+      socket.on(
+        "data",
+        createMessageReader((value) => {
+          const frame = record(value);
+          if (frame.pong === true) {
+            pongArrived.resolve();
+          } else if (frame.row === undefined) {
+            commits++;
+            if (commits === 1) {
+              commitArrived.resolve();
+            } else if (commits === 2) {
+              emptyCommitArrived.resolve();
+            }
+          }
+        }, pongArrived.reject),
+      );
+      await commitArrived.promise;
+      // Withdraw while the initial ACK is still pending, then resume before 5s.
+      t.mock.timers.tick(1000);
+      peer.lead = undefined;
+      leads.changed();
+      await nextTurn();
+      t.mock.timers.tick(1000);
+      peer.lead = f.reader.lead;
+      leads.changed();
+      await nextTurn();
+      // Passing the canceled withdrawal's 5s window must not kill the live stream.
+      t.mock.timers.tick(6000);
+      assert.equal(socket.destroyed, false);
+      assert.equal(children.length, 1);
+      writeMessage(socket, { type: "published" });
+      writeMessage(socket, { type: "ping" });
+      await pongArrived.promise;
+      assert.equal(children.length, 1);
+
+      // Repeated withdraw/update cycles while an empty flush is unacknowledged
+      // must still enforce the original 30s budget rather than resetting it.
+      peer.lead = undefined;
+      leads.changed();
+      await emptyCommitArrived.promise;
+      t.mock.timers.tick(2000);
+      peer.lead = f.reader.lead;
+      leads.changed();
+      await nextTurn();
+      t.mock.timers.tick(15_000);
+      peer.lead = undefined;
+      leads.changed();
+      await nextTurn();
+      t.mock.timers.tick(1000);
+      peer.lead = f.reader.lead;
+      leads.changed();
+      await nextTurn();
+      t.mock.timers.tick(11_999);
+      assert.equal(socket.destroyed, false);
+      t.mock.timers.tick(1);
+      await children[0];
+      assert.equal(children.length, 1);
+    } finally {
+      leads.stop();
+      socket.destroy();
+      t.mock.timers.reset();
+    }
+  },
+);
+
+nodeTest(
+  "passive device leads preserve a parked cache when an uncommitted push drops",
+  async (t) => {
+    const f = publicationFixture(t);
+    const receiver = passiveReceiver(t);
+    const children = observeDeviceProcesses(t);
+    assert.deepEqual(receiver.matches(f.reader), []);
+    await nextTurn();
+    assert.equal(children.length, 1);
+    await children[0];
+    await nextTurn();
+
+    const sockPath = path.join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "partial-push.sock");
+    await using server = net.createServer().listen(sockPath);
+    await once(server, "listening");
+    const openSocket = async () => {
+      const accepted = once(server, "connection");
+      const client = net.connect(sockPath);
+      const socket: unknown = (await accepted)[0];
+      assert.ok(socket instanceof net.Socket);
+      return { client, socket };
+    };
+    const header = { version: 1, type: "publish-leads", origin: "mobile" };
+    const first = await openSocket();
+    let committed: Awaited<ReturnType<typeof openSocket>> | undefined;
+    let replacement: Awaited<ReturnType<typeof openSocket>> | undefined;
+    try {
+      const closed = once(first.socket, "close", { signal: AbortSignal.timeout(5000) });
+      receiver.receive(first.socket, {
+        ...header,
+        row: { id: "partial", cwd: ".", model: "pi", leadSignals: f.work.leadSignals },
+      });
+      first.client.destroy();
+      await closed;
+      assert.deepEqual(receiver.matches(f.reader), []);
+      assert.deepEqual(receiver.matches({ ...f.reader }), []);
+      await nextTurn();
+      await nextTurn();
+      assert.equal(
+        children.length,
+        1,
+        "an uncommitted push drop must not erase the previously parked cache",
+      );
+
+      // A replacement stream arriving before a committed-empty stream closes must
+      // also keep the device parked if the replacement drops before committing.
+      committed = await openSocket();
+      const firstAck = once(committed.client, "data");
+      receiver.receive(committed.socket, {
+        ...header,
+        row: { id: "active", cwd: ".", model: "pi", leadSignals: f.work.leadSignals },
+      });
+      receiver.receive(committed.socket, header);
+      await firstAck;
+      const emptyAck = once(committed.client, "data");
+      receiver.receive(committed.socket, header);
+      await emptyAck;
+      replacement = await openSocket();
+      const committedClosed = once(committed.socket, "close", {
+        signal: AbortSignal.timeout(5000),
+      });
+      const replacementClosed = once(replacement.socket, "close", {
+        signal: AbortSignal.timeout(5000),
+      });
+      receiver.receive(replacement.socket, {
+        ...header,
+        row: { id: "partial-2", cwd: ".", model: "pi", leadSignals: f.work.leadSignals },
+      });
+      await committedClosed;
+      replacement.client.destroy();
+      await replacementClosed;
+      assert.deepEqual(receiver.matches(f.reader), []);
+      assert.deepEqual(receiver.matches({ ...f.reader }), []);
+      await nextTurn();
+      await nextTurn();
+      assert.equal(
+        children.length,
+        1,
+        "replacing a committed-empty stream with an uncommitted drop must stay parked",
+      );
+    } finally {
+      first.client.destroy();
+      first.socket.destroy();
+      committed?.client.destroy();
+      committed?.socket.destroy();
+      replacement?.client.destroy();
+      replacement?.socket.destroy();
+      rmSync(sockPath, { force: true });
+    }
+  },
+);
+
+nodeTest(
+  "passive device leads keep a committed empty withdrawal parked after a liveness timeout",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const receiver = passiveReceiver(t);
+    const children = observeDeviceProcesses(t);
+    const sockPath = path.join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "blackhole-empty.sock");
+    await using server = net.createServer().listen(sockPath);
+    await once(server, "listening");
+    const accepted = once(server, "connection");
+    const client = net.connect(sockPath);
+    const socket: unknown = (await accepted)[0];
+    assert.ok(socket instanceof net.Socket);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    try {
+      const header = { version: 1, type: "publish-leads", origin: "mobile" };
+      const firstAck = once(client, "data");
+      receiver.receive(socket, {
+        ...header,
+        row: { id: "first", cwd: ".", model: "pi", leadSignals: f.work.leadSignals },
+      });
+      receiver.receive(socket, header);
+      await firstAck;
+      assert.deepEqual(
+        receiver.matches(f.reader).map((row) => row.id),
+        ["first@mobile"],
+      );
+      const emptyAck = once(client, "data");
+      receiver.receive(socket, header);
+      await emptyAck;
+      assert.deepEqual(receiver.matches(f.reader), []);
+
+      // Blackhole the socket before EOF and let the liveness probe time out.
+      client.pause();
+      t.mock.timers.tick(60_000);
+      assert.deepEqual(receiver.matches(f.reader), []);
+      const closed = once(socket, "close", { signal: AbortSignal.timeout(5000) });
+      t.mock.timers.tick(5000);
+      assert.ok(socket.destroyed);
+      await closed;
+
+      for (const elapsed of [60_000, 300_000, 3_600_000]) {
+        t.mock.timers.tick(elapsed);
+        assert.deepEqual(receiver.matches(f.reader), []);
+        assert.deepEqual(receiver.matches({ ...f.reader }), []);
+        await nextTurn();
+        await nextTurn();
+      }
+      assert.equal(
+        children.length,
+        0,
+        "a liveness timeout after a committed empty withdrawal must stay parked",
+      );
+    } finally {
+      t.mock.timers.reset();
+      client.destroy();
+      socket.destroy();
+      rmSync(sockPath, { force: true });
     }
   },
 );
@@ -5601,7 +5930,7 @@ nodeTest(
       assert.equal(f.devices.calls().length, 1, "a probe must not start another SSH client");
       assert.match(
         text(f.devices.calls()[0]),
-        /-S none -o ServerAliveInterval=0 -o TCPKeepAlive=no far /u,
+        /-S none -o ControlMaster=no -o ServerAliveInterval=0 -o TCPKeepAlive=no far /u,
       );
     } finally {
       t.mock.timers.reset();
@@ -5627,9 +5956,10 @@ nodeTest(
     await change(() => sender.client.updatePresence({ leadPaths: null }), []);
     await change(() => sender.client.updatePresence(publish), ["renamed"]);
     await change(() => sender.client.disconnect(), []);
-    assert.ok(
-      devices.calls().filter((line) => line.includes(" mobile ")).length <= 2,
-      "at most one bootstrap after each withdrawal",
+    assert.equal(
+      devices.calls().filter((line) => line.includes(" mobile ")).length,
+      0,
+      "clean withdrawals must not trigger follow-up SSH lookups",
     );
     const replacement = await f.sender("fresh");
     await change(() => replacement.client.updatePresence(publish), ["main"]);

@@ -26,19 +26,29 @@ interface Snapshot {
   readonly refreshed: number;
   readonly pending: boolean;
   readonly retryMs: number;
-  readonly passiveEmpty?: boolean;
 }
 const HANDOFF_BACKOFF_MS = 2500;
 const HANDOFF_DELAYS = [250, 1000, HANDOFF_BACKOFF_MS];
-const PASSIVE_RECONCILE_MS = 300_000;
+const PASSIVE_RETRY_MS = 60_000;
+const MAX_BACKOFF_MS = 300_000;
 function currentRows(snapshot: Snapshot | undefined): readonly RemoteLead[] {
   return snapshot && Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS ? snapshot.rows : [];
+}
+function passiveRetryMs(answered: boolean, previousRetryMs: number): number {
+  if (answered) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (previousRetryMs < PASSIVE_RETRY_MS) {
+    return PASSIVE_RETRY_MS;
+  }
+  return previousRetryMs < MAX_BACKOFF_MS ? MAX_BACKOFF_MS : Number.POSITIVE_INFINITY;
 }
 interface Publication {
   readonly socket: Socket;
   rows: readonly RemoteLead[];
   pending: RemoteLead[];
   lastHeardAt: number;
+  committed: boolean;
   deadline?: NodeJS.Timeout | undefined;
 }
 
@@ -59,7 +69,6 @@ function lead(row: SessionInfo): RemoteLead[] {
 export class DeviceLeads {
   private config = loadConfig();
   private readonly cache = new Map<string, Snapshot>();
-  private readonly readers = new WeakSet<LeadReader>();
   private readonly incoming = new Map<string, Publication>();
   private readonly outgoing = new Map<string, ReturnType<typeof publishDeviceLeads>>();
   private readonly retries = new Map<string, NodeJS.Timeout>();
@@ -183,15 +192,17 @@ export class DeviceLeads {
     const previous = this.backoff.get(device);
     this.backoff.delete(device);
     if (rows.length === 0) {
-      this.outgoing.delete(device);
-      current?.stop();
+      current?.withdraw(JSON.stringify(header));
       return;
     }
     const stream =
       current ??
-      publishDeviceLeads(device, origin, (published) => {
+      publishDeviceLeads(device, origin, (published, withdrawn) => {
         if (this.outgoing.get(device) === stream) {
           this.outgoing.delete(device);
+          if (withdrawn) {
+            return;
+          }
           // Only a previously live connection gets a bounded handoff retry.
           // A longer outage waits for a natural turn, lead change or inbound query.
           const attempt = published ? 0 : retry;
@@ -208,10 +219,7 @@ export class DeviceLeads {
           } else {
             const delay =
               retry === undefined
-                ? Math.min(
-                    PASSIVE_RECONCILE_MS,
-                    Math.max(LEAD_REFRESH_MS, (previous?.delay ?? 0) * 2),
-                  )
+                ? Math.min(MAX_BACKOFF_MS, Math.max(LEAD_REFRESH_MS, (previous?.delay ?? 0) * 2))
                 : HANDOFF_BACKOFF_MS;
             this.backoff.set(device, { at: Date.now() + delay, delay });
           }
@@ -224,15 +232,18 @@ export class DeviceLeads {
     ]);
   }
 
+  private isPassive(origin: string): boolean {
+    return (
+      this.config.otherDevices.includes(origin) &&
+      this.config.passiveDevices?.includes(origin) === true
+    );
+  }
+
   private accepts(socket: Socket, origin: string, commit: boolean): boolean {
     if (commit || this.incoming.get(origin)?.socket !== socket) {
       this.reload();
     }
-    return (
-      !socket.destroyed &&
-      this.config.otherDevices.includes(origin) &&
-      this.config.passiveDevices?.includes(origin) === true
-    );
+    return !socket.destroyed && this.isPassive(origin);
   }
 
   /** A row per frame preserves large inventories. Publish only complete snapshots,
@@ -269,6 +280,8 @@ export class DeviceLeads {
       return;
     }
     heard(publication);
+    this.cache.delete(origin);
+    publication.committed = true;
     const previous = publication.rows;
     publication.rows = publication.pending;
     publication.pending = [];
@@ -278,21 +291,43 @@ export class DeviceLeads {
     writeMessage(socket, { type: "published" });
   }
 
+  private parkEmpty(origin: string): void {
+    if (!this.cache.has(origin) && this.isPassive(origin)) {
+      this.cache.set(origin, {
+        rows: [],
+        refreshed: Date.now(),
+        pending: false,
+        retryMs: Number.POSITIVE_INFINITY,
+      });
+    }
+  }
+
   private publication(origin: string, socket: Socket): Publication {
     const previous = this.incoming.get(origin);
     if (previous?.socket === socket) {
       return previous;
     }
     clearTimeout(previous?.deadline);
+    if (previous?.committed === true && previous.rows.length === 0) {
+      this.parkEmpty(origin);
+    }
     previous?.socket.destroy();
     const rows = previous?.rows ?? currentRows(this.cache.get(origin));
-    const publication: Publication = { socket, rows, pending: [], lastHeardAt: Date.now() };
-    this.cache.delete(origin);
+    const publication: Publication = {
+      socket,
+      rows,
+      pending: [],
+      lastHeardAt: Date.now(),
+      committed: false,
+    };
     this.incoming.set(origin, publication);
     socket.once("close", () => {
       clearTimeout(publication.deadline);
       if (this.incoming.get(origin) === publication) {
         this.incoming.delete(origin);
+        if (publication.committed && publication.rows.length === 0) {
+          this.parkEmpty(origin);
+        }
         this.notify(origin, publication.rows);
       }
     });
@@ -307,15 +342,12 @@ export class DeviceLeads {
     if (self === undefined || !local?.signals || local.devices.length === 0) {
       return matches;
     }
-    // The peer survives lead updates and repeated turns in the same session.
-    const first = !this.readers.has(reader);
-    this.readers.add(reader);
     for (const device of otherDevices) {
       // Only pull aliases configured by both the broker owner and the requesting main.
       if (!local.devices.includes(device)) {
         continue;
       }
-      for (const row of this.snapshot(device, first)) {
+      for (const row of this.snapshot(device)) {
         const leadMatch = overlap(local.signals, row.signals);
         if (leadMatch !== undefined) {
           const peer = {
@@ -333,20 +365,28 @@ export class DeviceLeads {
     return matches;
   }
 
-  private snapshot(device: string, first: boolean): readonly RemoteLead[] {
+  private snapshot(device: string): readonly RemoteLead[] {
     const live = this.incoming.get(device);
     if (live) {
       if (!live.deadline && Date.now() - live.lastHeardAt >= PUBLISH_LIVENESS_STALE_MS) {
         writeMessage(live.socket, { type: "ping" });
         live.deadline = setTimeout(() => {
-          // Back off a failed stream just like an unreachable bootstrap. The
-          // next turn must not immediately open a new connection to probe it.
-          this.cache.set(device, {
-            rows: [],
-            refreshed: Date.now(),
-            pending: false,
-            retryMs: PUBLISH_LIVENESS_STALE_MS,
-          });
+          if (this.incoming.get(device) !== live) {
+            return;
+          }
+          // Back off a failed active stream like an unreachable bootstrap, but
+          // keep a committed empty withdrawal parked if EOF was blackholed,
+          // and preserve any prior cache if the stream never committed.
+          if (live.committed && live.rows.length === 0) {
+            this.parkEmpty(device);
+          } else if (live.committed || live.rows.length > 0 || !this.cache.has(device)) {
+            this.cache.set(device, {
+              rows: [],
+              refreshed: Date.now(),
+              pending: false,
+              retryMs: PUBLISH_LIVENESS_STALE_MS,
+            });
+          }
           live.socket.destroy();
         }, PUBLISH_PROBE_TIMEOUT_MS).unref();
       }
@@ -359,10 +399,7 @@ export class DeviceLeads {
       retryMs: 0,
     };
     const age = Date.now() - snapshot.refreshed;
-    if (
-      !snapshot.pending &&
-      (age >= snapshot.retryMs || (first && snapshot.passiveEmpty === true))
-    ) {
+    if (!snapshot.pending && age >= snapshot.retryMs) {
       const pending = { ...snapshot, pending: true };
       this.cache.set(device, pending);
       void this.refresh(device, pending).catch(() => {
@@ -395,17 +432,14 @@ export class DeviceLeads {
       return;
     }
     const rows = result?.flatMap(lead) ?? [];
-    let retryMs = LEAD_REFRESH_MS;
-    let passiveEmpty = false;
-    if (passive && rows.length === 0) {
-      // A one-way connection still needs the normal refresh cadence while
-      // there are visible leads. Only an empty desktop cache can wait longer.
-      passiveEmpty = result !== undefined;
-      retryMs = passiveEmpty
-        ? PASSIVE_RECONCILE_MS
-        : Math.min(PASSIVE_RECONCILE_MS, Math.max(60_000, snapshot.retryMs * 2));
-    }
-    this.cache.set(device, { rows, refreshed: Date.now(), pending: false, retryMs, passiveEmpty });
+    // A one-way connection still needs the normal refresh cadence while there
+    // are visible leads. Once empty, or after bounded offline retries, stay
+    // silent until the passive device pushes active work.
+    const retryMs =
+      passive && rows.length === 0
+        ? passiveRetryMs(result !== undefined, snapshot.retryMs)
+        : LEAD_REFRESH_MS;
+    this.cache.set(device, { rows, refreshed: Date.now(), pending: false, retryMs });
     if (
       Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS &&
       JSON.stringify(snapshot.rows) === JSON.stringify(rows)

@@ -79,7 +79,7 @@ nodeTest(
       `import fs from "node:fs";
 const args = process.argv.slice(2);
 let index = 0;
-while (args[index] === "-o") index += 2;
+while (args[index] === "-o" || args[index] === "-S") index += 2;
 fs.appendFileSync(${JSON.stringify(sshLog)}, \`\${process.ppid} \${args[index] ?? "probe"}\\n\`);
 process.stdout.write(${JSON.stringify(`${response}\n`)});
 `,

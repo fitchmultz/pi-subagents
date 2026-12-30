@@ -47,12 +47,14 @@ function readCommand(publish: boolean): string {
 }
 // An auto-created ControlMaster retains its creator's keepalives after we exit.
 const SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
-// The two ends probe on demand. A private transport must not inherit the
-// interactive master's periodic keepalives or change them for other clients.
-const PUBLISH_OPTIONS = [
+// Lead probes and streams run on a private transport so they never pin a
+// ControlPersist master or inherit periodic SSH keepalives.
+const PRIVATE_SSH_OPTIONS = [
   ...SSH_OPTIONS,
   "-S",
   "none",
+  "-o",
+  "ControlMaster=no",
   "-o",
   "ServerAliveInterval=0",
   "-o",
@@ -67,29 +69,38 @@ export const PUBLISH_PROBE_TIMEOUT_MS = 5000;
 export function publishDeviceLeads(
   device: string,
   origin: string,
-  closed: (published: boolean) => void,
+  closed: (published: boolean, withdrawn: boolean) => void,
 ): {
   readonly update: (frames: readonly string[]) => void;
+  readonly withdraw: (frame: string) => void;
   readonly probe: () => void;
   readonly stop: () => void;
 } {
-  const ssh = spawn("ssh", [...PUBLISH_OPTIONS, device, readCommand(true)], {
+  const ssh = spawn("ssh", [...PRIVATE_SSH_OPTIONS, device, readCommand(true)], {
     stdio: ["pipe", "pipe", "ignore"],
   });
   let lastHeardAt: number | undefined;
   let deadline: NodeJS.Timeout | undefined;
+  let publishDeadlineAt: number | undefined;
   let pending: readonly string[] | undefined;
   let sent: readonly string[] = [];
+  let withdrawing = false;
   function stop() {
+    pending = undefined;
+    clearTimeout(deadline);
+    deadline = undefined;
+    publishDeadlineAt = undefined;
     ssh.stdin.end();
     ssh.kill();
   }
   function probe() {
     if (
+      !withdrawing &&
       !deadline &&
       lastHeardAt !== undefined &&
       Date.now() - lastHeardAt >= PUBLISH_LIVENESS_STALE_MS
     ) {
+      publishDeadlineAt ??= performance.now() + SSH_TIMEOUT_MS;
       deadline = setTimeout(stop, PUBLISH_PROBE_TIMEOUT_MS).unref();
       writeFrame(
         ssh.stdin,
@@ -103,7 +114,10 @@ export function publishDeviceLeads(
     }
     sent = pending;
     pending = undefined;
-    deadline = setTimeout(stop, SSH_TIMEOUT_MS).unref();
+    publishDeadlineAt ??= performance.now() + SSH_TIMEOUT_MS;
+    const remaining = Math.max(0, publishDeadlineAt - performance.now());
+    const timeoutMs = withdrawing ? Math.min(PUBLISH_PROBE_TIMEOUT_MS, remaining) : remaining;
+    deadline = setTimeout(stop, timeoutMs).unref();
     for (const frame of sent) {
       writeFrame(ssh.stdin, frame);
     }
@@ -128,21 +142,52 @@ export function publishDeviceLeads(
       lastHeardAt = Date.now();
       clearTimeout(deadline);
       deadline = undefined;
-      flush();
+      publishDeadlineAt = undefined;
+      if (pending) {
+        flush();
+      } else if (withdrawing) {
+        stop();
+      }
     }, stop),
   );
   ssh.once("close", () => {
     clearTimeout(deadline);
-    closed(lastHeardAt !== undefined);
+    closed(lastHeardAt !== undefined, withdrawing);
   });
   return {
     update(frames: readonly string[]): void {
+      const wasWithdrawing = withdrawing;
+      withdrawing = false;
+      if (wasWithdrawing && deadline) {
+        clearTimeout(deadline);
+        const remaining =
+          publishDeadlineAt === undefined
+            ? SSH_TIMEOUT_MS
+            : Math.max(0, publishDeadlineAt - performance.now());
+        deadline = setTimeout(stop, remaining).unref();
+      }
       if (frames.length === sent.length && frames.every((frame, index) => frame === sent[index])) {
         pending = undefined;
         probe();
         return;
       }
       pending = frames;
+      flush();
+    },
+    withdraw(frame: string): void {
+      if (withdrawing) {
+        return;
+      }
+      withdrawing = true;
+      if (deadline) {
+        clearTimeout(deadline);
+        const remaining =
+          publishDeadlineAt === undefined
+            ? PUBLISH_PROBE_TIMEOUT_MS
+            : Math.max(0, publishDeadlineAt - performance.now());
+        deadline = setTimeout(stop, Math.min(PUBLISH_PROBE_TIMEOUT_MS, remaining)).unref();
+      }
+      pending = [frame];
       flush();
     },
     stop,
@@ -191,10 +236,11 @@ function run(device: string, request: RemoteRequest, signal?: AbortSignal): Prom
   return new Promise((resolve) => {
     let requested = false;
     const readOnly = request.command === "leads" || request.command === "list";
+    const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
     const timeout = AbortSignal.timeout(SSH_TIMEOUT_MS);
     const child = execFile(
       "ssh",
-      [...SSH_OPTIONS, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
+      [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
       // A reply holds at most one broker frame.
       {
         encoding: "utf8",
