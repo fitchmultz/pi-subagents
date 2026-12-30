@@ -24,7 +24,15 @@ import {
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useCallback, type ReactElement, type ReactNode } from "react";
-import { description, failed, failure, presentation, refusalReason, words } from "./card-words.ts";
+import {
+  claimText,
+  description,
+  failed,
+  failure,
+  presentation,
+  refusalReason,
+  words,
+} from "./card-words.ts";
 import { Report } from "./report-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
@@ -171,14 +179,19 @@ function answerText(value: unknown) {
   return;
 }
 
-function outputPreview(output: string): string | undefined {
-  let text = output.trim();
+function outputPreview(
+  output: string | undefined,
+  plainOnParseFailure = false,
+): string | undefined {
+  let text = output?.trim() ?? "";
   if (text.startsWith("{") || text.startsWith("[")) {
     try {
       text = answerText(JSON.parse(text))?.trim() ?? "";
     } catch {
-      // A cut or still-streaming result is not a human answer.
-      return;
+      // Error text can start with a bracket, but an unfinished JSON receipt is not a message.
+      if (!plainOnParseFailure || /^\{\s*(?:"|$)/u.test(text)) {
+        return;
+      }
     }
   }
   return text === "" ? undefined : text.toWellFormed();
@@ -189,25 +202,28 @@ function answer(call: ItemCall) {
   if (action !== "inspect" && action !== "last") {
     return;
   }
-  return answerText(call.details) ?? outputPreview(call.output ?? "");
+  return answerText(call.details) ?? outputPreview(call.output);
 }
 
 type DescribedCall = ItemCall & { diagnostics?: ToolCall["diagnostics"] };
 
-function failureText(call: DescribedCall, intercom: boolean) {
-  const diagnostic = call.diagnostics?.find((item) => item.severity === "error")?.message;
-  return (
-    (intercom ? refusalReason(call) : undefined) ??
-    outputPreview(call.error ?? "") ??
-    outputPreview(call.output ?? "") ??
-    outputPreview(diagnostic ?? "")
-  );
-}
-
-function diagnosticLine(call: DescribedCall): string | undefined {
+function diagnosticMessage(call: DescribedCall): string | undefined {
   const diagnostic =
     call.diagnostics?.find((item) => item.severity === "error") ?? call.diagnostics?.at(-1);
-  return outputPreview(diagnostic?.message ?? "");
+  return diagnostic?.message;
+}
+
+function failureText(call: DescribedCall, intercom: boolean) {
+  const diagnostic = diagnosticMessage(call);
+  return (
+    (intercom ? refusalReason(call) : undefined) ??
+    outputPreview(call.error) ??
+    outputPreview(call.output) ??
+    outputPreview(diagnostic) ??
+    outputPreview(call.error, true) ??
+    outputPreview(call.output, true) ??
+    outputPreview(diagnostic, true)
+  );
 }
 
 type Copy = Translator<{
@@ -225,7 +241,10 @@ function statusMessage(
   t: Copy,
 ): { className: string | undefined; text: string } | undefined {
   if (call.status === "cancelled") {
-    return { className: styles.error, text: diagnosticLine(call) ?? t("stopped") };
+    return {
+      className: styles.error,
+      text: outputPreview(diagnosticMessage(call), true) ?? t("stopped"),
+    };
   }
   if (data.action === "send" && data.status === "failed") {
     return {
@@ -295,16 +314,6 @@ export const runsCard: ToolCard = {
   detail: Detail,
   callDetail: Detail,
 };
-
-function claimText(value: Record<string, unknown>): string {
-  if (typeof value.workingOn === "string") {
-    return value.workingOn;
-  }
-  if (typeof value.message === "string") {
-    return value.message;
-  }
-  return "";
-}
 
 export const intercomCard: ToolCard = {
   ...runsCard,

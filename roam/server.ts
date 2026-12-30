@@ -51,7 +51,7 @@ export default defineFacet((host) => {
     ) =>
       self.tx(async (tx) => {
         const draft = await tx.draft(stored, thing);
-        const from = [...draft.disabled];
+        const from = inKindOrder(draft.disabled);
         const to = inKindOrder(change(from));
         tx.check(() =>
           checkLocks(

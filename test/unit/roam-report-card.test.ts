@@ -50,8 +50,6 @@ const stubModules: Record<string, string> = {
     export const keyed = (shape) => shape;
     export const method = (_input, output) => output;
     export const oneOf = (...values) => schema.oneOf(values);
-    export const SessionId = schema.str();
-    export const Session = (params) => params;
     export function checkValue(shape, value) {
       const result = schema.compile(shape).validate(value);
       return result.ok ? undefined : (result.errors[0]?.message ?? "invalid");
@@ -84,9 +82,6 @@ const stubModules: Record<string, string> = {
         },
         local(_name, options) {
           return options;
-        },
-        remote(name, options) {
-          return { name, ...options };
         },
         messages(catalogs) {
           return {
@@ -135,7 +130,7 @@ const stubModules: Record<string, string> = {
     }
   `,
   "@earendil-works/pi-roam/v1/server": `
-    export const checkLocks = () => undefined;
+    export const checkLocks = (...args) => globalThis.__roamTestCapture.checkLocks(...args);
     export const policySnapshot = () => undefined;
     export const thingServer = (host, kind, options) => host.captureServer(kind, options);
   `,
@@ -150,7 +145,6 @@ const stubModules: Record<string, string> = {
     export const section = (key, render, options) => ({ key, render, options });
     export const configure = async (tx, id, change) => tx.configure?.(id, change);
     export const hold = (...args) => globalThis.__roamTestCapture.hold(...args);
-    export const withChordHost = (_host, context) => context;
     export const LiveDoc = { definition: { kind: "live", initial: () => ({}) } };
     export const AgentDoc = { definition: { kind: "agent", initial: () => ({}) } };
     export const InboxDoc = { definition: { kind: "inbox", initial: () => ({ items: [] }) } };
@@ -191,8 +185,6 @@ const stubModules: Record<string, string> = {
       Description: element("FileCard.Description"),
       Actions: element("FileCard.Actions"),
     });
-    export const Button = element("button");
-    export const TextArea = element("textarea");
     export const Heading = () => null;
     export const IconButton = element("IconButton");
     export const Tooltip = {
@@ -237,8 +229,6 @@ const stubModules: Record<string, string> = {
   `,
   react: `
     export const useCallback = (fn) => fn;
-    export const useId = () => "steer-id";
-    export const useRef = (value) => ({ current: value });
   `,
   "react/jsx-runtime": `
     export function jsx(type, props, key) {
@@ -343,6 +333,7 @@ nodeTest(
       assert.fail("Unexpected model catalog hold");
     let modelRows: () => readonly unknown[] = () => [];
     const restoreErrors: string[] = [];
+    const lockDiffs: unknown[] = [];
     const capture = {
       options: (options: SubagentsDurableOptions) => {
         capturedOptions = options;
@@ -352,6 +343,9 @@ nodeTest(
       },
       hold: (...args: unknown[]) => holdModelCatalog(...args),
       modelRows: () => modelRows(),
+      checkLocks(_policy: unknown, _kind: unknown, _thing: unknown, diffs: unknown) {
+        lockDiffs.push(diffs);
+      },
       reportError(message: string, error: unknown) {
         restoreErrors.push(`${message}: ${String(error)}`);
       },
@@ -450,11 +444,13 @@ nodeTest(
     const prepare = (cwd: string) => placement.prepare({ parentConversationId: 1, cwd }, context);
     await assert.rejects(prepare("~/work"), /This host inherits its location/u);
     let home = "/remote/home";
+    const pathCalls: string[] = [];
     workerState.harness = {
       moveLocation: () => assert.fail("prepare must not move the conversation"),
       location: () => parent,
       env: () => ({
         absolutePath: (path: string) => {
+          pathCalls.push(path);
           if (path === "~") {
             return { ok: true, value: home };
           }
@@ -472,13 +468,20 @@ nodeTest(
     });
     assert.deepEqual(await prepare("~"), { machine: "remote", folder: "/remote/home" });
     assert.deepEqual(await prepare("../work"), { machine: "remote", folder: "/projects/work" });
-    home = "/projects/parent/~";
-    await assert.rejects(prepare("~/work"), /working machine did not resolve its home folder/u);
+    await t.test("rejects an unresolved remote home before resolving any suffix", async () => {
+      for (const unresolved of ["/projects/parent/~", "~"]) {
+        home = unresolved;
+        pathCalls.length = 0;
+        await assert.rejects(
+          prepare("~\\work"),
+          /working machine did not resolve its home folder/u,
+        );
+        assert.deepEqual(pathCalls, ["~"]);
+      }
+    });
     parent.folder = "/Users";
     home = "/Users/mitch";
     assert.deepEqual(await prepare("~/../Shared"), { machine: "remote", folder: "/Users/Shared" });
-    home = "~";
-    await assert.rejects(prepare("~/work"), /working machine did not resolve its home folder/u);
 
     await t.test(
       "the Roam provider adapter resolves model choices and restores a restarted worker",
@@ -913,6 +916,7 @@ nodeTest(
       assert.ok(en !== undefined && de !== undefined);
       assert.ok(Object.hasOwn(en, noteKey));
       assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
+      assert.equal(Object.hasOwn(en, "answered"), false);
       const callMessage = (
         catalog: Record<string, unknown>,
         key: string,
@@ -932,13 +936,16 @@ nodeTest(
       assert.equal(callMessage(de, "communicated", 3, "later"), "Intercom 3-mal genutzt");
     });
 
-    await t.test("both settings reads normalize switches from an older document", async () => {
+    await t.test("settings reads and lock checks normalize legacy switches", async () => {
       const server: unknown = await import("../../roam/server.ts");
       assert.ok(isRecord(server) && typeof server.default === "function");
       let definitions: unknown;
+      let serveStore: unknown;
       Reflect.apply(server.default, undefined, [
         {
-          serve() {},
+          serve(_store: unknown, setup: unknown) {
+            serveStore = setup;
+          },
           captureServer(_kind: unknown, options: unknown) {
             definitions = options;
           },
@@ -951,7 +958,15 @@ nodeTest(
       );
       const thing = "legacy-switches";
       const doc = { disabled: ["manage", "intercom", "delegate", "intercom"] };
-      const store = { switches: { at: () => ({ value: doc }), get: async () => doc } };
+      assert.ok(typeof serveStore === "function");
+      const store: unknown = Reflect.apply(serveStore, undefined, [
+        {},
+        {
+          document: () => ({ at: () => ({ value: doc }), get: async () => doc }),
+          tx: (change: (tx: unknown) => Promise<unknown>) =>
+            change({ draft: async () => doc, check: (check: () => void) => check() }),
+        },
+      ]);
       const members: unknown = Reflect.apply(definitions.implement, undefined, [
         {
           thing,
@@ -971,6 +986,12 @@ nodeTest(
         await Reflect.apply(policy.value.read, undefined, [thing, { get: async () => store }]),
         { disabled },
       );
+      assert.ok(typeof members.switchTool === "function");
+      assert.deepEqual(
+        await Reflect.apply(members.switchTool, undefined, [{ tool: "intercom", on: false }, {}]),
+        disabled,
+      );
+      assert.deepEqual(lockDiffs, [[{ field: "disabled", from: disabled, to: disabled }]]);
     });
 
     const inputDraft = capturedOptions.inputDraft;
@@ -1136,6 +1157,112 @@ nodeTest(
           assert.ok(card.some((el) => el.props.children === failure));
         }
       }
+    });
+
+    await t.test("Intercom card claims use message only when workingOn is absent", () => {
+      const card = cardMod.intercomCard;
+      assert.ok(isRecord(card) && typeof card.running === "function");
+      for (const [value, key] of [
+        [{ message: "Reviewing parser" }, "update"],
+        [{ workingOn: "", message: "Reviewing parser" }, "clear"],
+        [{ workingOn: " \t " }, "clear"],
+      ] as const) {
+        assert.deepEqual(
+          Reflect.apply(card.running, undefined, [
+            {
+              name: "fitchmultz__subagents__tools__intercom",
+              status: "running",
+              args: { kind: "object", value: { action: "claim", ...value } },
+            },
+          ]),
+          { kind: "agent", verb: { namespace: "fitchmultz.subagents", key, params: [true] } },
+        );
+      }
+    });
+
+    await t.test("nested Intercom sends distinguish a stopped call from failed delivery", () => {
+      const card = cardMod.intercomCard;
+      assert.ok(
+        isRecord(card) &&
+          typeof card.describe === "function" &&
+          typeof card.description === "function",
+      );
+      const send = {
+        name: "fitchmultz__subagents__tools__intercom",
+        args: { kind: "object", value: { action: "send", to: "Editor", message: "Review" } },
+        toolCall: "send-1",
+        depth: 1,
+      };
+      for (const [status, key] of [
+        ["failed", "failedMessage"],
+        ["uncertain", "uncertainMessage"],
+      ] as const) {
+        const call = { ...send, status: "done", error: JSON.stringify({ status }) };
+        assert.deepEqual(Reflect.apply(card.describe, undefined, [call]), {
+          kind: "agent",
+          verb: { namespace: "fitchmultz.subagents", key, params: ["Editor"] },
+          object: "Editor",
+        });
+      }
+      const cancelled = { ...send, status: "cancelled", error: '{"status":"uncertain"}' };
+      assert.deepEqual(Reflect.apply(card.description, undefined, [cancelled]), {
+        namespace: "fitchmultz.subagents",
+        key: "stopped",
+        params: [],
+      });
+    });
+
+    await t.test("card details retain bracketed errors without showing incomplete answers", () => {
+      const card = cardMod.runsCard;
+      assert.ok(isRecord(card) && typeof card.detail === "function");
+      const inspect = {
+        name: "fitchmultz__subagents__tools__agent_runs",
+        args: { kind: "object", value: { action: "inspect", runId: 1 } },
+        diagnostics: [],
+        toolCall: "inspect-1",
+      };
+      const cutReceipt = '{"accepted":false,"reason":"off';
+      for (const [fields, line] of [
+        [
+          {
+            status: "error",
+            error: cutReceipt,
+            diagnostics: [{ severity: "error", message: "Provider is offline" }],
+          },
+          "Provider is offline",
+        ],
+        [{ status: "error", error: cutReceipt }, "callFailed"],
+        [
+          {
+            status: "error",
+            error: "[provider_error] denied",
+            output: '{"text":"Access expired"}',
+          },
+          "Access expired",
+        ],
+        [{ status: "error", error: " [provider_error] denied \n" }, "[provider_error] denied"],
+        [
+          {
+            status: "cancelled",
+            diagnostics: [{ severity: "error", message: " {worker} stopped \n" }],
+          },
+          "{worker} stopped",
+        ],
+      ] as const) {
+        const detail: unknown = Reflect.apply(card.detail, undefined, [
+          { call: { ...inspect, ...fields } },
+        ]);
+        assert.ok(
+          collectElements(detail).some((el) => el.props.children === line),
+          line,
+        );
+      }
+      assert.equal(
+        Reflect.apply(card.detail, undefined, [
+          { call: { ...inspect, status: "done", output: '{"text":"unfinished answer' } },
+        ]),
+        null,
+      );
     });
 
     const runsCard = cardMod.runsCard;

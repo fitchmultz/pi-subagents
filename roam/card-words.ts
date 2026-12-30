@@ -9,6 +9,10 @@ function string(value: unknown) {
   return typeof value === "string" ? value : undefined;
 }
 
+export function claimText(args: Readonly<Record<string, unknown>>): string {
+  return string(args.workingOn) ?? string(args.message) ?? "";
+}
+
 // A settled script may retain only a prefix. Read complete scalar fields from
 // the start, never text that looks like a field inside a task or message.
 function argumentsOf(args: CardArgs): Readonly<Record<string, unknown>> {
@@ -111,7 +115,12 @@ function callStatus(
   if (status !== undefined) {
     return status;
   }
-  if (intercom && action === "send" && call.status === "error") {
+  if (
+    intercom &&
+    action === "send" &&
+    (call.status === "error" ||
+      (call.status !== "cancelled" && call.status !== "interrupted" && call.error !== undefined))
+  ) {
     return receiptStatus(call) === "uncertain" ? "uncertain" : "failed";
   }
   return;
@@ -167,7 +176,7 @@ export function presentation(call: ItemCall): Presentation {
     clearing:
       status === "cleared" ||
       (status === undefined &&
-        (call.args.kind === "object" ? (args.workingOn ?? "") === "" : args.workingOn === "")),
+        (call.args.kind === "object" ? claimText(args).trim() === "" : args.workingOn === "")),
   };
 }
 
@@ -246,7 +255,11 @@ export function words(call: ItemCall, running = false): Label {
 }
 
 export function failed(call: ItemCall): boolean {
-  return call.status === "error" || call.status === "interrupted" || call.error !== undefined;
+  return (
+    call.status === "error" ||
+    call.status === "interrupted" ||
+    (call.status !== "cancelled" && call.error !== undefined)
+  );
 }
 
 export function failure(call: ItemCall): MessageData | undefined {
