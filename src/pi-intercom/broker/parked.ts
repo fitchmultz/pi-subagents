@@ -5,7 +5,13 @@ import type { Message, SessionInfo } from "../types.ts";
 import { nativePeerId } from "../session-targets.ts";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 import type { WakeResult } from "../../shared/parking.ts";
-import { validateIntercomMessageSize, writeMessage } from "./framing.ts";
+import {
+  frameSizeError,
+  serializeFrame,
+  validateIntercomMessageSize,
+  writeFrame,
+  writeMessage,
+} from "./framing.ts";
 
 type Retained = Array<{
   readonly from: SessionInfo;
@@ -52,7 +58,7 @@ export interface ParkablePeer {
   lead?: ActiveLead | undefined;
   readonly lastMessages: boolean;
   readonly receiptReads: boolean;
-  readonly socket: net.Socket | undefined;
+  socket: net.Socket | undefined;
   info: SessionInfo;
   /** This client can park itself, or wake and answer for its parked children. */
   readonly parking: boolean;
@@ -60,11 +66,15 @@ export interface ParkablePeer {
   readonly wakeNotices: boolean;
   parked?: Parked | undefined;
 }
-export function reachable<T extends ParkablePeer>(
+export function writableSocket(socket: net.Socket): boolean {
+  return !socket.destroyed && socket.writable && !socket.writableEnded;
+}
+
+export function reachable<T extends Pick<ParkablePeer, "socket">>(
   target?: T,
 ): target is T & { readonly socket: net.Socket } {
   const socket = target?.socket;
-  return socket !== undefined && !socket.destroyed && socket.writable && !socket.writableEnded;
+  return socket !== undefined && writableSocket(socket);
 }
 type Deliver = (id: string, from: SessionInfo, message: Message) => string | null;
 function requested(id: unknown): string | undefined {
@@ -147,7 +157,6 @@ export class ParkedSessions<T extends ParkablePeer> {
     if (id === undefined || (previous && !resumes)) {
       return { id: randomUUID() };
     }
-    previous?.socket?.destroy();
     return { id, resumed: previous };
   }
   /** Flushes a restored child's input and re-sends wakes owed to a (re)registered main. */
@@ -200,6 +209,7 @@ export class ParkedSessions<T extends ParkablePeer> {
             ? Date.now()
             : undefined;
         session.parked = { ...parked, kind: "parked", wake: { kind: "idle" }, orphanedAt };
+        session.socket = undefined;
       }
       this.wake(session);
     }
@@ -408,12 +418,15 @@ export class ParkedSessions<T extends ParkablePeer> {
       messageId: message.id,
       reason,
     };
-    writeMessage(
-      origin.socket,
-      validateIntercomMessageSize(frame) === null
-        ? frame
-        : { ...frame, reason: "Wake failed; inspect the agent run for details." },
-    );
+    const serialized = serializeFrame(frame);
+    if (frameSizeError(serialized.size)) {
+      writeMessage(origin.socket, {
+        ...frame,
+        reason: "Wake failed; inspect the agent run for details.",
+      });
+    } else {
+      writeFrame(origin.socket, serialized);
+    }
   }
   private matchesMain(candidate: T, child: T): boolean {
     if (candidate.parked !== undefined || candidate.info.parentSessionId !== undefined) {

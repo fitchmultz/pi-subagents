@@ -66,6 +66,9 @@ export class PendingRequests<T extends TimedRequest> {
   }
 
   set(id: string, value: T, timeoutMs: number, timeoutError: () => Error): void {
+    if (this.pending.has(id)) {
+      throw new Error(`Duplicate pending request: ${id}`);
+    }
     const timer = setTimeout(() => this.take(id)?.reject(timeoutError()), timeoutMs);
     timer.unref();
     this.pending.set(id, { value, timer });
@@ -103,7 +106,7 @@ type ConnectionPhase =
       readonly timer: NodeJS.Timeout;
       readonly abort: Disposable | undefined;
     }
-  | { readonly kind: "closing"; readonly task: Promise<void>; readonly registered: boolean };
+  | { readonly kind: "closing"; readonly task: Promise<void> };
 
 /** One socket owns registration, read/error listeners, and graceful shutdown. */
 export class BrokerConnection {
@@ -123,7 +126,8 @@ export class BrokerConnection {
           handlers.message(message);
         }
       },
-      (error) => this.protocolError(error),
+      (error) =>
+        this.onError(new Error(`Intercom protocol error: ${error.message}`, { cause: error })),
     );
     socket.on("data", this.reader);
     socket.on("error", this.onError);
@@ -178,32 +182,24 @@ export class BrokerConnection {
 
   private failRegistration(error: Readonly<Error>): void {
     const pending = this.takeRegistration();
-    if (this.phase.kind !== "closing") {
-      this.phase = { kind: "failed" };
-    }
+    this.phase = { kind: "failed" };
     this.failure = error;
     this.socket.destroy();
     pending?.reject(error);
   }
 
-  private protocolError(error: Readonly<Error>): void {
-    const failure = new Error(`Intercom protocol error: ${error.message}`, { cause: error });
-    if (!this.registered) {
-      this.failRegistration(failure);
+  private readonly onError = (error: Readonly<Error>): void => {
+    if (this.phase.kind === "closing") {
+      this.socket.destroy();
       return;
     }
-    this.failure = failure;
-    this.handlers.error(failure);
-    this.socket.destroy();
-  }
-
-  private readonly onError = (error: Readonly<Error>): void => {
     if (!this.registered) {
       this.failRegistration(error);
       return;
     }
     this.failure = error;
     this.handlers.error(error);
+    this.socket.destroy();
   };
 
   private readonly onClose = (): void => {
@@ -218,7 +214,7 @@ export class BrokerConnection {
   };
 
   private get registered(): boolean {
-    return this.phase.kind === "active" || (this.phase.kind === "closing" && this.phase.registered);
+    return this.phase.kind === "active";
   }
 
   isActive(): boolean {
@@ -246,21 +242,15 @@ export class BrokerConnection {
     const task = new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timeout);
-        this.socket.off("close", finish);
-        this.socket.off("error", onError);
         resolve();
-      };
-      const onError = () => {
-        this.socket.destroy();
       };
       const timeout = setTimeout(() => {
         this.socket.destroy();
       }, BROKER_DISCONNECT_TIMEOUT_MS);
       timeout.unref();
       this.socket.once("close", finish);
-      this.socket.once("error", onError);
     });
-    this.phase = { kind: "closing", task, registered: phase.kind === "active" };
+    this.phase = { kind: "closing", task };
     try {
       if (phase.kind === "active" || phase.kind === "registering") {
         // A queued register may already be visible. Unregister on the same

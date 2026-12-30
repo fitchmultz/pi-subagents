@@ -24,7 +24,8 @@ import {
   optionalLabel,
   safeLabel,
 } from "../validation.ts";
-import { validateIntercomMessageSize, writeMessage } from "./framing.ts";
+import { frameSizeError, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
+import { reachable } from "./parked.ts";
 import { findSessions } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
@@ -150,7 +151,7 @@ function unavailable(
   if (exited !== undefined) {
     return exited;
   }
-  if (!target.lastMessages) {
+  if (!(via ?? target).lastMessages) {
     return "Recipient does not support last-message reads; reload its extension.";
   }
   if (
@@ -231,95 +232,67 @@ export class LastMessageRelay {
     const message = lastRequest(input);
     const targets = findSessions(this.sessions, message.to, fromId);
     const from = this.sessions.get(fromId);
-    if (from?.socket === undefined) {
+    if (!reachable(from)) {
       return;
     }
-    const token = randomUUID();
-    const delegated = this.delegatedReader(targets, reader);
-    const via = delegated?.via;
-    const frame = {
-      type: "last_request" as const,
-      requestId: token,
-      from: from.info,
-      query: message.query,
-      parked: delegated?.target.info,
-    };
+    const [recipient] = targets;
+    const via = targets.length === 1 && recipient ? reader(recipient.info.id) : undefined;
     const error =
       unavailable(targets, message.to, this.pending.size, { query: message.query, via }) ??
-      validateIntercomMessageSize(frame)?.message;
+      (recipient && this.forward(from.info, message, recipient, via));
     if (error !== undefined) {
       writeMessage(from.socket, {
         type: "last_response",
         requestId: message.requestId,
         result: { error },
       });
-      return;
     }
-    const [recipient] = targets;
-    if (recipient === undefined) {
-      return;
-    }
-    this.forward(
-      { token, fromId, requestId: message.requestId, query: message.query },
-      recipient,
-      via,
-      frame,
-    );
   }
 
   /** Register the correlated wait, then forward the read to the reader or the recipient. */
   private forward(
-    wait: {
-      readonly token: string;
-      readonly fromId: string;
-      readonly requestId: string;
-      readonly query: NativeReadQuery;
-    },
+    from: SessionInfo,
+    { requestId, query }: ReturnType<typeof lastRequest>,
     recipient: LastPeer,
     via: LastPeer | undefined,
-    frame: {
-      readonly type: "last_request";
-      readonly requestId: string;
-      readonly from: SessionInfo;
-      readonly query: NativeReadQuery;
-      readonly parked?: SessionInfo | undefined;
-    },
-  ): void {
+  ): string | undefined {
+    const reader = via ?? recipient;
+    if (!reachable(reader)) {
+      return "Recipient disconnected before last-message read";
+    }
+    const token = randomUUID();
+    const frame = serializeFrame({
+      type: "last_request",
+      requestId: token,
+      from,
+      query,
+      parked: via && recipient.info,
+    });
+    const invalid = frameSizeError(frame.size);
+    if (invalid) {
+      return invalid.message;
+    }
     const timer = setTimeout(
-      () => this.finish(wait.token, { error: LAST_MESSAGE_TIMEOUT_ERROR }),
+      () => this.finish(token, { error: LAST_MESSAGE_TIMEOUT_ERROR }),
       loadConfig().listTimeoutMs,
     );
     timer.unref();
-    this.pending.set(wait.token, {
-      fromId: wait.fromId,
+    this.pending.set(token, {
+      fromId: from.id,
       toId: recipient.info.id,
       via: via?.info.id,
-      requestId: wait.requestId,
-      query: wait.query,
+      requestId,
+      query,
       timer,
     });
     try {
-      const socket = (via ?? recipient).socket;
-      if (socket === undefined) {
-        throw new Error("Recipient disconnected");
-      }
-      writeMessage(socket, frame);
+      writeFrame(reader.socket, frame);
     } catch {
-      this.finish(wait.token, { error: "Recipient disconnected before last-message read" });
+      clearTimeout(timer);
+      this.pending.delete(token);
+      return "Recipient disconnected before last-message read";
     }
-  }
-
-  /** A sole matched target may delegate the read to another peer's captured history. */
-  private delegatedReader(
-    targets: readonly LastPeer[],
-    reader: (id: string) => LastPeer | undefined,
-  ): { readonly target: LastPeer; readonly via: LastPeer } | undefined {
-    const [target] = targets;
-    if (targets.length !== 1 || target === undefined) {
-      return undefined;
-    }
-    const via = reader(target.info.id);
-    return via === undefined ? undefined : { target, via };
+    return undefined;
   }
 
   respond(fromId: string, message: UnknownRecord): void {
@@ -355,20 +328,16 @@ export class LastMessageRelay {
     clearTimeout(pending.timer);
     this.pending.delete(token);
     const from = this.sessions.get(pending.fromId);
-    if (from?.socket === undefined) {
+    if (!reachable(from)) {
       return;
     }
-    const frame = { type: "last_response" as const, requestId: pending.requestId, result };
-    const invalid = validateIntercomMessageSize(frame);
-    writeMessage(
-      from.socket,
-      invalid
-        ? {
-            type: "last_response",
-            requestId: pending.requestId,
-            result: { error: invalid.message },
-          }
-        : frame,
-    );
+    const frame = { type: "last_response", requestId: pending.requestId, result };
+    const serialized = serializeFrame(frame);
+    const invalid = frameSizeError(serialized.size);
+    if (invalid) {
+      writeMessage(from.socket, { ...frame, result: { error: invalid.message } });
+    } else {
+      writeFrame(from.socket, serialized);
+    }
   }
 }

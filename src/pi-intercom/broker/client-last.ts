@@ -29,14 +29,20 @@ export function lastRequest(msg: UnknownRecord): {
   readonly parked?: SessionInfo | undefined;
 } {
   const from = normalizeSessionInfo(msg.from);
-  if (typeof msg.requestId !== "string" || !from || !isNativeReadQuery(msg.query)) {
+  const parked = msg.parked === undefined ? undefined : normalizeSessionInfo(msg.parked);
+  if (
+    typeof msg.requestId !== "string" ||
+    !from ||
+    parked === null ||
+    !isNativeReadQuery(msg.query)
+  ) {
     throw new Error("Invalid last-message request");
   }
   return {
     requestId: msg.requestId,
     from,
     query: msg.query,
-    parked: normalizeSessionInfo(msg.parked) ?? undefined,
+    parked,
   };
 }
 
@@ -111,7 +117,9 @@ export class LastMessageRequests {
       try {
         writeMessage(socket, { type: "last_request", requestId, to, query });
       } catch (error) {
-        this.pending.take(requestId)?.reject(new Error(errorMessage(error)));
+        this.pending
+          .take(requestId)
+          ?.reject(error instanceof Error ? error : new Error(errorMessage(error)));
       }
     });
   }

@@ -7,12 +7,13 @@ import { brokerPackageBuild, parseBrokerBuild, shouldUpgrade } from "./version.t
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "node:path";
 import {
+  encodeFrame,
   frameSizeError,
   intercomMessageSizeBytes,
+  serializeFrame,
   sessionListFrames,
   writeFrame,
   writeMessage,
-  validateIntercomMessageSize,
 } from "./framing.ts";
 import { resolveSessionTarget } from "../session-targets.ts";
 import {
@@ -216,11 +217,18 @@ class IntercomBroker {
     const listening = once(this.server, "listening");
     this.server.listen(path);
     await listening;
+    this.server.on("error", (error) => {
+      console.error("Broker listener error:", error);
+      this.shutdown();
+    });
     try {
       chmodSync(path, 0o600);
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
       if (previous !== undefined) {
         await prepareHandoff(this.sessions, { ...candidate, upgrade }, this.publication, previous);
+        if (this.stopping) {
+          return;
+        }
         for (const peer of this.sessions.values()) {
           this.indexSession(peer);
         }
@@ -229,6 +237,9 @@ class IntercomBroker {
         this.publication.publish();
       }
     } catch (error) {
+      if (this.stopping) {
+        return;
+      }
       for (const socket of this.sockets) {
         socket.destroy();
       }
@@ -249,6 +260,7 @@ class IntercomBroker {
 
   private handleConnection(socket: net.Socket): void {
     if (this.stopping) {
+      socket.on("error", () => socket.destroy());
       writeMessage(socket, { type: "reconnect" });
       socket.end();
       return;
@@ -399,7 +411,7 @@ class IntercomBroker {
       this.control = { ...control, phase: "switched" };
       writeMessage(control.socket, { type: "upgrade_committed" });
     } else if (type === "upgrade_ack" && control.phase === "switched") {
-      this.publication.commit(control.pid);
+      this.publication.commit(control.pid, control.version);
       this.control = { ...control, phase: "published" };
       writeMessage(control.socket, { type: "upgrade_published" });
     } else if (type === "publication_ack" && control.phase === "published") {
@@ -416,6 +428,7 @@ class IntercomBroker {
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
     assertSessionInfoFitsFrame(info);
+    resumed?.socket?.destroy();
     this.setSession(id, {
       socket,
       info,
@@ -486,9 +499,6 @@ class IntercomBroker {
     for (const orphan of expired) {
       this.lastMessages.disconnected(orphan.info.id);
       this.deleteSession(orphan.info);
-      if (orphan.lead) {
-        this.deviceLeads.changed();
-      }
       this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
     }
     this.scheduleOrphanSweep();
@@ -751,19 +761,18 @@ class IntercomBroker {
     };
   }
 
-  private validateDeliveryPayload(from: SessionInfo, message: Message): string | null {
-    return validateIntercomMessageSize({ type: "message", from, message })?.message ?? null;
-  }
-
   private deliverMessage(toId: string, from: SessionInfo, message: Message): string | null {
     const target = this.sessions.get(toId);
     // Size the frame we actually send. Parked mail retains the connection for handoff and wakes.
     const sender = target?.parked === undefined ? messageSender(from) : from;
-    const refused =
-      guardedDeliveryError(this.sessions, toId, message) ??
-      this.validateDeliveryPayload(sender, message);
+    const refused = guardedDeliveryError(this.sessions, toId, message);
     if (refused !== null) {
       return refused;
+    }
+    const frame = serializeFrame({ type: "message", from: sender, message });
+    const invalid = frameSizeError(frame.size);
+    if (invalid) {
+      return invalid.message;
     }
     if (this.parking.retain(target, from, message)) {
       if (this.orphanTimer !== null) {
@@ -776,7 +785,7 @@ class IntercomBroker {
     }
     this.touchActivity(toId, true);
     try {
-      writeMessage(target.socket, { type: "message", from: sender, message });
+      writeFrame(target.socket, frame);
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : errorMessage(error);
@@ -788,9 +797,11 @@ class IntercomBroker {
       from.parentSessionId === undefined
         ? this.sessions
         : (this.groups.get(from.parentSessionId)?.members ?? []);
+    let frame: Buffer | undefined;
     for (const [id, session] of recipients) {
       if (id !== from.id && reachable(session) && canSeeSession(session.info, from)) {
-        writeMessage(session.socket, msg);
+        frame ??= encodeFrame(JSON.stringify(msg));
+        session.socket.write(frame);
       }
     }
   }
@@ -801,6 +812,10 @@ class IntercomBroker {
     }
     this.stopping = true;
     this.deviceLeads.stop();
+    if (this.shutdownTimer) {
+      clearTimeout(this.shutdownTimer);
+      this.shutdownTimer = null;
+    }
     this.clearOrphanTimer();
     console.log("Broker shutting down");
     const flushed: Promise<void>[] = [];

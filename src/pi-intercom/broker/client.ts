@@ -2,8 +2,8 @@ import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
-import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
-import { SendError, sendPacket } from "./client-send.ts";
+import { serializeFrame, writeFrame, writeMessage } from "./framing.ts";
+import { SendError, prepareSend } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
 import {
   BROKER_CONNECT_TIMEOUT_MS,
@@ -273,6 +273,10 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Client disconnecting");
     }
     try {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("Connection timeout");
+      }
       const result = await connection.start(
         {
           type: "register",
@@ -284,7 +288,7 @@ export class IntercomClient extends EventEmitter {
           guardedDelivery: 1,
           ...this.wakes.registration(),
         },
-        deadline - Date.now(),
+        remaining,
         signal,
       );
       signal?.throwIfAborted();
@@ -401,6 +405,7 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Received duplicate registered message");
     }
     this.siblingSnapshot = undefined;
+    this.projectChanged = true;
     this.registration = {
       projectLeads: msg.projectLeads === 1,
       brokerVersion: isBrokerVersion(msg.brokerVersion) ? msg.brokerVersion : null,
@@ -414,7 +419,6 @@ export class IntercomClient extends EventEmitter {
       wakeResults: msg.wakeResults === 1,
     };
     this.connection?.confirmRegistration();
-    this.emit("_registered", { type: "registered", sessionId: msg.sessionId });
   }
 
   private receiveLastRequest(msg: UnknownRecord): void {
@@ -650,7 +654,7 @@ export class IntercomClient extends EventEmitter {
       );
     }
     const address = typeof target === "string" ? { to: target } : target;
-    const packet = sendPacket({ ...address, messageId, options });
+    const { packet, frame } = prepareSend({ ...address, messageId, options });
     const result = await new Promise<SendResult>((resolve, reject) => {
       this.pendingSends.set(
         messageId,
@@ -663,7 +667,7 @@ export class IntercomClient extends EventEmitter {
       );
 
       try {
-        writeMessage(socket, packet);
+        writeFrame(socket, frame);
       } catch (error) {
         this.pendingSends.take(messageId)?.reject(toError(error));
       }
@@ -696,7 +700,7 @@ export class IntercomClient extends EventEmitter {
     readonly workingOn?: string | null | undefined;
     readonly workingOnUpdatedAt?: number | null | undefined;
   }): void {
-    if (this.phase.kind === "closing") {
+    if (this.phase.kind === "closing" || this.reconnectRequested) {
       return;
     }
 
@@ -711,7 +715,7 @@ export class IntercomClient extends EventEmitter {
       return;
     }
 
-    writeMessage(socket, presenceFrame(updates));
+    writeFrame(socket, presenceFrame(updates));
   }
 }
 
@@ -719,14 +723,19 @@ export class IntercomClient extends EventEmitter {
 // including the one that replaces pending paths with verified Git paths.
 function presenceFrame(updates: Parameters<IntercomClient["updatePresence"]>[0]) {
   const frame = { type: "presence", ...updates };
-  if (frame.leadSignals) {
-    const fitted = fitLeadSignals(frame.leadSignals, intercomMessageSizeBytes(frame));
-    if (fitted) {
-      frame.leadSignals = fitted;
-    } else {
-      delete frame.leadSignals;
-      delete frame.leadDevices;
-    }
+  const serialized = serializeFrame(frame);
+  if (!frame.leadSignals) {
+    return serialized;
   }
-  return frame;
+  const fitted = fitLeadSignals(frame.leadSignals, serialized.size);
+  if (fitted === frame.leadSignals) {
+    return serialized;
+  }
+  if (fitted) {
+    frame.leadSignals = fitted;
+  } else {
+    delete frame.leadSignals;
+    delete frame.leadDevices;
+  }
+  return serializeFrame(frame);
 }

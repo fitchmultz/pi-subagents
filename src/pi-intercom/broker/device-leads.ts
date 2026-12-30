@@ -12,7 +12,7 @@ import { normalizeSessionInfo, type SessionInfo } from "../types.ts";
 import { isAddressName } from "../validation.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
-import { reachable, type ParkablePeer } from "./parked.ts";
+import { reachable, writableSocket, type ParkablePeer } from "./parked.ts";
 import { exportLeads } from "./project-leads.ts";
 
 interface RemoteLead {
@@ -172,26 +172,37 @@ export class DeviceLeads {
       this.scheduled = undefined;
       this.reload();
       const origin = this.config.device;
-      if (origin === undefined) {
+      if (origin === undefined || this.targets.size === 0) {
         return;
       }
+      const frames = this.publicationFrames(origin);
       for (const target of this.targets) {
-        this.publish(target, origin);
+        this.publish(target, origin, frames);
       }
       this.targets.clear();
     });
   }
 
-  private publish(device: string, origin: string, retry?: number): void {
+  private publicationFrames(origin: string) {
     const header = { type: "publish-leads", version: 1, origin };
     const rows = exportLeads(this.peers, intercomMessageSizeBytes({ ...header, row: null }));
+    const commit = JSON.stringify(header);
+    return { commit, frames: [...rows.map((row) => JSON.stringify({ ...header, row })), commit] };
+  }
+
+  private publish(
+    device: string,
+    origin: string,
+    { commit, frames }: ReturnType<DeviceLeads["publicationFrames"]>,
+    retry?: number,
+  ): void {
     const current = this.outgoing.get(device);
     clearTimeout(this.retries.get(device));
     this.retries.delete(device);
     const previous = this.backoff.get(device);
     this.backoff.delete(device);
-    if (rows.length === 0) {
-      current?.withdraw(JSON.stringify(header));
+    if (frames.length === 1) {
+      current?.withdraw(commit);
       return;
     }
     const stream =
@@ -211,7 +222,7 @@ export class DeviceLeads {
               setTimeout(() => {
                 this.reload();
                 if (this.retries.has(device)) {
-                  this.publish(device, origin, attempt + 1);
+                  this.publish(device, origin, this.publicationFrames(origin), attempt + 1);
                 }
               }, HANDOFF_DELAYS[attempt]).unref(),
             );
@@ -225,10 +236,7 @@ export class DeviceLeads {
         }
       });
     this.outgoing.set(device, stream);
-    stream.update([
-      ...rows.map((row) => JSON.stringify({ ...header, row })),
-      JSON.stringify(header),
-    ]);
+    stream.update(frames);
   }
 
   private accepts(socket: Socket, origin: string, commit: boolean): boolean {
@@ -236,7 +244,7 @@ export class DeviceLeads {
       this.reload();
     }
     return (
-      !socket.destroyed &&
+      writableSocket(socket) &&
       this.config.otherDevices.includes(origin) &&
       this.config.passiveDevices?.includes(origin) === true
     );
@@ -251,7 +259,9 @@ export class DeviceLeads {
       !isAddressName(origin) ||
       !this.accepts(socket, origin, row === undefined)
     ) {
-      socket.end();
+      if (writableSocket(socket)) {
+        socket.end();
+      }
       return;
     }
     if (msg.pong === true || msg.ping === true) {
@@ -349,6 +359,9 @@ export class DeviceLeads {
   private snapshot(device: string): readonly RemoteLead[] {
     const live = this.incoming.get(device);
     if (live) {
+      if (!reachable(live)) {
+        return [];
+      }
       if (!live.deadline && Date.now() - live.lastHeardAt >= PUBLISH_LIVENESS_STALE_MS) {
         writeMessage(live.socket, { type: "ping" });
         live.deadline = setTimeout(() => {

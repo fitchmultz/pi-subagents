@@ -307,6 +307,18 @@ async function readMatchingStatus(owner: LiveOwner, signal?: AbortSignal): Promi
   return status;
 }
 
+const ignoreLateSpawnError = () => undefined;
+
+function releaseSpawnErrorHandler(
+  child: ReturnType<typeof spawn>,
+  handler: (error: Error) => void,
+): void {
+  child.off("error", handler);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.on("error", ignoreLateSpawnError);
+  }
+}
+
 type UpgradeLaunchSpec = {
   readonly agentDir: string | undefined;
   readonly command: string;
@@ -416,25 +428,30 @@ async function replaceOwner(
   );
   replacement.unref();
   let failed: Error | undefined;
-  replacement.once("error", (error) => {
+  const onError = (error: Error) => {
     failed = error;
-  });
-  while (Date.now() < deadline) {
-    await sleep(25, undefined, { signal });
-    if (failed !== undefined) {
-      throw failed;
+  };
+  replacement.once("error", onError);
+  try {
+    while (Date.now() < deadline) {
+      await sleep(25, undefined, { signal });
+      if (failed !== undefined) {
+        throw failed;
+      }
+      const next = await runningOwner(signal);
+      signal?.throwIfAborted();
+      if (next.kind === "live" && next.pid !== owner.pid) {
+        return "progressed";
+      }
+      const exited = await replacementExitOutcome(replacement, owner, launch);
+      if (exited !== undefined) {
+        return exited;
+      }
     }
-    const next = await runningOwner(signal);
-    signal?.throwIfAborted();
-    if (next.kind === "live" && next.pid !== owner.pid) {
-      return "progressed";
-    }
-    const exited = await replacementExitOutcome(replacement, owner, launch);
-    if (exited !== undefined) {
-      return exited;
-    }
+    return "progressed";
+  } finally {
+    releaseSpawnErrorHandler(replacement, onError);
   }
-  return "progressed";
 }
 
 function receipt(initial: LiveOwner, owner: LiveOwner): UpgradeReceipt {
@@ -484,16 +501,20 @@ async function upgradeHealthyBroker(
   const deadline = Date.now() + 8000;
   const read = firstRead ?? (await readClaimOrderedOwner(launch.signal));
   // An older incumbent can still be upgraded while another launcher contends for its claim.
-  const initial =
+  const settled =
     read.owner.kind === "live" && brokerNeedsUpgrade(read.owner)
       ? read.owner
       : await waitForSettledOwner(deadline, read, launch.signal);
   launch.signal?.throwIfAborted();
-  if (initial.kind !== "live") {
-    return {
-      status: "blocked",
-      reason: initial.kind === "uncertain" ? initial.reason : "Broker PID record is absent",
-    };
+  const initial =
+    settled.kind === "absent"
+      ? await nextUpgradeOwner(deadline, { claiming: false, owner: settled }, launch.signal)
+      : settled;
+  if (initial === "not-running") {
+    return notRunningReceipt();
+  }
+  if (initial.kind === "uncertain") {
+    return { status: "blocked", reason: initial.reason };
   }
   const target = await upgradeTarget(initial, launch.upgrade);
   if (!brokerNeedsUpgrade(target, launch.upgrade)) {
@@ -504,32 +525,31 @@ async function upgradeHealthyBroker(
 
 async function nextUpgradeOwner(
   deadline: number,
-  initialPid: number,
+  initialRead: ClaimOrderedOwner,
   signal?: AbortSignal,
-): Promise<LiveOwner | "not-running"> {
-  let read = await readClaimOrderedOwner(signal);
+  initialPid?: number,
+): Promise<Exclude<Owner, { kind: "absent" }> | "not-running"> {
+  let read = initialRead;
   while (Date.now() < deadline) {
     const owner = await waitForSettledOwner(deadline, read, signal);
-    if (owner.kind === "live") {
+    if (owner.kind !== "absent") {
       return owner;
     }
-    if (owner.kind === "absent") {
-      const connectable = await checkSocketConnectable(signal);
-      // A cold starter can claim and publish while the async socket probe is in flight.
-      read = await readClaimOrderedOwner(signal);
-      if (read.claiming) {
-        continue;
-      }
-      if (read.owner.kind === "live") {
-        return read.owner;
-      }
-      if (read.owner.kind === "absent" && !connectable) {
-        return "not-running";
-      }
+    const connectable = await checkSocketConnectable(signal);
+    // A cold starter can claim and publish while the async socket probe is in flight.
+    read = await readClaimOrderedOwner(signal);
+    if (read.claiming) {
+      continue;
     }
-    throw new Error("Broker ownership changed during upgrade");
+    if (read.owner.kind !== "absent") {
+      return read.owner;
+    }
+    return connectable
+      ? { kind: "uncertain", reason: "Broker PID record is absent" }
+      : "not-running";
   }
-  throw new Error(`Broker upgrade did not complete for PID ${initialPid} within timeout.`);
+  const target = initialPid === undefined ? "" : ` for PID ${initialPid}`;
+  throw new Error(`Broker upgrade did not complete${target} within timeout.`);
 }
 
 async function recordFailure(
@@ -598,9 +618,17 @@ async function upgradeFrom(
       }
       failures = await recordFailure(outcome, failures, signal);
     }
-    const next = await nextUpgradeOwner(deadline, initial.pid, signal);
+    const next = await nextUpgradeOwner(
+      deadline,
+      await readClaimOrderedOwner(signal),
+      signal,
+      initial.pid,
+    );
     if (next === "not-running") {
       return notRunningReceipt();
+    }
+    if (next.kind === "uncertain") {
+      throw new Error("Broker ownership changed during upgrade");
     }
     owner = await upgradeTarget(next, launch.upgrade);
   }
@@ -736,7 +764,11 @@ export async function ensureBrokerReady(
     const controller = new AbortController();
     const waiting = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     const cleanup = () => {
+      if (controller.signal.aborted) {
+        return;
+      }
       child.off("exit", onExit);
+      releaseSpawnErrorHandler(child, onError);
       controller.abort();
     };
     const onError = (error: Readonly<Error>) => {
