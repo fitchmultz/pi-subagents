@@ -72,17 +72,21 @@ function publication(file: string, exclusive: boolean) {
 }
 
 export function write(file: string, value: unknown, exclusive = false): void {
-  writeAtomic(file, value, { exclusive });
+  writeAtomic(file, `${JSON.stringify(value)}\n`, { exclusive });
 }
 
 /** Live display only. Readers tolerate missing snapshots after a crash. */
 export function writeLiveSnapshot(file: string, value: unknown): void {
-  writeAtomic(file, value, { durable: false });
+  writeLiveSnapshotText(file, `${JSON.stringify(value)}\n`);
+}
+
+export function writeLiveSnapshotText(file: string, text: string): void {
+  writeAtomic(file, text, { durable: false });
 }
 
 function writeAtomic(
   file: string,
-  value: unknown,
+  text: string,
   {
     exclusive = false,
     durable = true,
@@ -93,7 +97,7 @@ function writeAtomic(
   let retained = false;
   try {
     try {
-      fs.writeFileSync(fd, `${JSON.stringify(value)}\n`);
+      fs.writeFileSync(fd, text);
       if (durable) {
         fs.fsyncSync(fd);
       }

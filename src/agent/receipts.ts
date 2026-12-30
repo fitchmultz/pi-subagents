@@ -6,7 +6,7 @@ import { journalStamp, nativeAppend } from "../shared/native-journal.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.ts";
-import { writeLiveSnapshot } from "./storage.ts";
+import { writeLiveSnapshotText } from "./storage.ts";
 
 const detailFields = new Set(["owner", "id", "completed"]);
 const receiptProjection: Projection = (keys) => {
@@ -151,12 +151,20 @@ function readCachedReceipts(
 }
 
 function cacheReceipts(file: string, owner: string, { stamp, end, completions }: ReceiptIndex) {
-  const data = { version: 1, owner, stamp, end, receipts: [...completions] };
   try {
-    writeLiveSnapshot(sidecar(file), {
-      ...data,
-      checksum: hash("sha256", JSON.stringify(data)),
-    });
+    const payload = JSON.stringify({ version: 1, owner, stamp, end, receipts: [...completions] });
+    const checksumField = ',"checksum":"';
+    const suffix = '"}\n';
+    // Replace the final brace with the checksum field, 64 hex digits, and the suffix.
+    const size = Buffer.byteLength(payload) - 1 + checksumField.length + 64 + suffix.length;
+    if (size > MAX_RECEIPT_CACHE_BYTES) {
+      return;
+    }
+    const checksum = hash("sha256", payload);
+    writeLiveSnapshotText(
+      sidecar(file),
+      `${payload.slice(0, -1)}${checksumField}${checksum}${suffix}`,
+    );
   } catch {
     // A failed write doesn't change the receipts computed from the native journal.
   }

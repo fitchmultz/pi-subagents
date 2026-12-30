@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { completionReceipts } from "../../src/agent/receipts.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 import { observeReads } from "../support/runtime-fs.ts";
 
@@ -104,3 +105,30 @@ nodeTest(
     assert.ok(bytes >= source.length, "a cache write failure does not suppress journal evidence");
   },
 );
+
+nodeTest("oversized receipt indexes are not written to disk", (t) => {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), "agent-receipts-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "owner.jsonl");
+  const owner = "owner";
+  const prefix = "é".repeat(4000);
+  const count = 530; // Two 8,000-byte IDs per receipt exceed 8 MiB, but only in UTF-8.
+  const id = (index: number) => `${prefix}${index}`;
+  const rows = Array.from({ length: count }, (_, index) =>
+    JSON.stringify({
+      type: "custom_message",
+      customType: "agent-completion",
+      id: id(index),
+      details: { id: id(index), owner, completed: true },
+    }),
+  );
+  const header = JSON.stringify({ type: "session", version: 3, id: owner, cwd: directory });
+  fs.writeFileSync(file, `${header}\n${rows.join("\n")}\n`);
+  const manager = SessionManager.inMemory();
+  t.mock.method(manager, "getSessionFile", () => file);
+
+  const receipts = completionReceipts(manager, owner);
+  assert.equal(receipts.size, count);
+  assert.equal(receipts.get(id(count - 1)), id(count - 1));
+  assert.deepEqual(fs.readdirSync(directory), ["owner.jsonl"]);
+});
