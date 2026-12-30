@@ -2,6 +2,16 @@ import type { Static } from "@earendil-works/pi-schema";
 import { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 import { humanLabel, type SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
+  buildChildSync,
+  buildRegistration,
+  type ConfiguredModel,
+  registerReplayedChild,
+  type ReplayedRun,
+  sameModel,
+  scriptOnlyNamespaces,
+  snapshotReplayedRun,
+} from "./host-sync.ts";
+import {
   agentSettings,
   active,
   answerText,
@@ -27,6 +37,9 @@ import { background, freezePredecessorUsage, startRun, type Tasks } from "./task
 import type {
   Agent,
   AgentChange,
+  AgentDocState,
+  ChildModelSync,
+  ChildRegistration,
   DurableContext,
   Json,
   SchemaPrimitives,
@@ -162,7 +175,13 @@ export type InspectSnapshot = {
     readonly now: number;
   };
 };
-export type ToolOutcome = ToolExecutionResult | ClosedSignal | InspectSnapshot;
+export type SyncedResult = {
+  readonly synced: {
+    readonly result: ToolExecutionResult;
+    readonly sync: ChildModelSync;
+  };
+};
+export type ToolOutcome = ToolExecutionResult | ClosedSignal | InspectSnapshot | SyncedResult;
 export function mainOnly(
   plan: SubagentsCompositionPlan,
   options: SubagentsDurableOptions,
@@ -649,6 +668,29 @@ export async function prepareRun(
   const fresh = !("action" in args);
   return { settings, placement: { target, fresh, ...(fresh ? {} : { settings }) } };
 }
+function configuredOutcome(
+  childDoc: Pick<AgentDocState, "persistence" | "renewPersistentDeadline">,
+  current: Pick<AgentDocState, "model" | "thinkingLevel">,
+  agentDelta: AgentChange,
+  change: AgentChange,
+): ConfiguredModel {
+  const switched = agentDelta.model !== undefined && !sameModel(agentDelta.model, current.model);
+  const configuredTools = change.tools?.map((tool) => tool.name);
+  return {
+    model: change.model ?? current.model,
+    thinking: change.thinkingLevel ?? current.thinkingLevel,
+    ...(switched
+      ? {}
+      : {
+          persistence: childDoc.persistence,
+          renewPersistentDeadline: childDoc.renewPersistentDeadline,
+        }),
+    ...(configuredTools === undefined ? {} : { tools: configuredTools }),
+    modelChanged: agentDelta.model !== undefined || agentDelta.thinkingLevel !== undefined,
+    toolsChanged: change.tools !== undefined,
+  };
+}
+
 export async function configure(
   engine: Engine,
   tx: Tx,
@@ -657,17 +699,19 @@ export async function configure(
   settings: Settings,
   requestedCwd: string | undefined,
   parent?: Agent,
-): Promise<void> {
+): Promise<ConfiguredModel> {
+  const sourceDoc = {
+    ...(await tx.doc(engine.p.AgentDoc, parent === undefined ? conversationId : member.parentId)),
+  };
   const current =
-    parent === undefined
-      ? await tx.doc(engine.p.AgentDoc, conversationId)
-      : { model: parent.model };
+    parent === undefined ? sourceDoc : { model: parent.model, thinkingLevel: parent.thinkingLevel };
+  const agentDelta = agentSettings(member, settings, current, parent !== undefined);
   const change: AgentChange = {
     ...(parent === undefined
       ? {}
       : { extensions: parent.extensions, thinkingLevel: parent.thinkingLevel }),
     ...(parent?.model === undefined ? {} : { model: parent.model }),
-    ...agentSettings(member, settings, current, parent !== undefined),
+    ...agentDelta,
   };
   if (engine.plan.locationPolicy === "agent-cwd") {
     const cwd = requestedCwd ?? parent?.cwd;
@@ -681,6 +725,7 @@ export async function configure(
     await engine.options.moveLocation?.(tx, conversationId, requestedCwd);
   }
   await engine.p.configure(tx, conversationId, change);
+  return configuredOutcome(sourceDoc, current, agentDelta, change);
 }
 async function forkPoint(engine: Engine, tx: Tx, parentId: number, args: Delegate) {
   if (args.context !== "fork" && args.forkEntryId === undefined) {
@@ -726,7 +771,7 @@ export async function restart(
   group: Group,
   run: Run,
   { taskId, at, content: prompt, args }: RouteRequest,
-): Promise<ToolExecutionResult> {
+): Promise<ToolExecutionResult | SyncedResult> {
   const { conversationId, anchorId } = run;
   const member = (await tx.doc(engine.docs.member, conversationId)).child;
   if (member?.latestRunId !== run.runId) {
@@ -745,29 +790,32 @@ export async function restart(
   }
   await freezePredecessorUsage(engine.p, tx, run);
   member.latestRunId = taskId;
-  if (args !== undefined && args.placement === undefined && changesSettings(args)) {
-    await configure(engine, tx, conversationId, member, args.settings, args.cwd);
-  }
-  return creation(
+  const configured =
+    args !== undefined && args.placement === undefined && changesSettings(args)
+      ? await configure(engine, tx, conversationId, member, args.settings, args.cwd)
+      : undefined;
+  const sync = buildChildSync(conversationId, member, configured);
+  const created = await startRun(
+    engine.p,
+    engine.tasks.reporter,
+    tx,
     group,
-    await startRun(
-      engine.p,
-      engine.tasks.reporter,
-      tx,
-      group,
-      member,
-      {
-        conversationId,
-        anchorId,
-        startedAt: at,
-        prompt,
-        message: args === undefined,
-        ...(args?.placement === undefined ? {} : { placement: args.placement }),
-      },
-      run,
-    ),
-    args ?? { action: "send" },
+    member,
+    {
+      conversationId,
+      anchorId,
+      startedAt: at,
+      prompt,
+      message: args === undefined,
+      ...(args?.placement === undefined ? {} : { placement: args.placement }),
+    },
+    run,
   );
+  if (sync !== undefined) {
+    created.hostSync = sync;
+  }
+  const result = creation(group, created, args ?? { action: "send" });
+  return sync === undefined ? result : { synced: { result, sync } };
 }
 const POSITIVE_RUN_ID = /^[1-9][0-9]*$/;
 
@@ -862,6 +910,30 @@ export function externalLastReply(result: Json): ToolExecutionResult {
   });
 }
 
+function buildMember(
+  engine: Engine,
+  agent: Agent,
+  args: Delegate,
+  parentId: number,
+  runId: number,
+  childId: number,
+  forkedAt: number | undefined,
+): Member {
+  const label = humanLabel(args.name, args.task);
+  const base = baseline(agent, engine);
+  const namespaces = scriptOnlyNamespaces(agent, base.tools, engine.plan.namespace?.name);
+  return {
+    parentId,
+    latestRunId: runId,
+    name: args.name ?? `agent-${childId}`,
+    ...(label === undefined ? {} : { label }),
+    readOnly: args.readOnly ?? false,
+    ...base,
+    ...(namespaces.length === 0 ? {} : { toolNamespaces: namespaces }),
+    ...(forkedAt === undefined ? {} : { forkedAt }),
+  };
+}
+
 export async function delegate(
   engine: Engine,
   args: Delegate,
@@ -871,14 +943,22 @@ export async function delegate(
   const saved = await api.snapshot(engine.docs.group, api.conversationId, context);
   const prepared = await prepareRun(engine, args, api, context, saved, api.conversationId);
   if ("output" in prepared) {
+    const existing = saved?.runs[api.taskId];
+    if (existing !== undefined) {
+      await registerReplayedChild(engine, existing, args, api, context);
+    }
     return prepared;
   }
   const agent = await api.agent(context);
-  return api.commit(async (tx) => {
+  const committed = await api.commit<{
+    readonly result: ToolExecutionResult;
+    readonly registered?: ChildRegistration | undefined;
+    readonly replayedRun?: ReplayedRun | undefined;
+  }>(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
     const prior = replay(group, api.taskId, args);
     if (prior !== undefined) {
-      return prior;
+      return { result: prior, replayedRun: snapshotReplayedRun(group.runs[api.taskId]) };
     }
     const at = await forkPoint(engine, tx, api.conversationId, args);
     const anchorId = await tx.createTask(engine.tasks.anchor, null, background(api.conversationId));
@@ -887,19 +967,19 @@ export async function delegate(
       at === undefined
         ? await tx.createConversation(options)
         : await tx.forkConversation(api.conversationId, at, options);
-    const label = humanLabel(args.name, args.task);
-    const member: Member = {
-      parentId: api.conversationId,
-      latestRunId: api.taskId,
-      name: args.name ?? `agent-${child.id}`,
-      ...(label === undefined ? {} : { label }),
-      readOnly: args.readOnly ?? false,
-      ...baseline(agent, engine),
-    };
-    await configure(engine, tx, child.id, member, prepared.settings, args.cwd, agent);
+    const member = buildMember(engine, agent, args, api.conversationId, api.taskId, child.id, at);
+    const configured = await configure(
+      engine,
+      tx,
+      child.id,
+      member,
+      prepared.settings,
+      args.cwd,
+      agent,
+    );
     const doc = await tx.doc(engine.docs.member, child.id);
     doc.child = member;
-    return creation(
+    const result = creation(
       group,
       await startRun(engine.p, engine.tasks.reporter, tx, group, member, {
         conversationId: child.id,
@@ -913,5 +993,22 @@ export async function delegate(
       }),
       args,
     );
+    return {
+      result,
+      registered: buildRegistration(
+        api.taskId,
+        child.id,
+        member,
+        configured,
+        at,
+        prepared.placement?.target,
+      ),
+    };
   }, context);
+  if (committed.registered !== undefined) {
+    await engine.options.registerChild?.(committed.registered, context);
+  } else if (committed.replayedRun !== undefined) {
+    await registerReplayedChild(engine, committed.replayedRun, args, api, context);
+  }
+  return committed.result;
 }

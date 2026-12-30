@@ -1,3 +1,4 @@
+import { buildChildSync, sameModel } from "./host-sync.ts";
 import {
   active,
   agentLineage,
@@ -65,6 +66,7 @@ import {
 import { beginRunUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
+  ChildModelSync,
   ConversationHandle,
   DurableContext,
   Task,
@@ -82,6 +84,16 @@ export { freezePredecessorUsage } from "./usage.ts";
 export { startRun };
 
 const EMPTY_IDS: ReadonlySet<number> = new Set();
+
+function dispatchCheckpoint(
+  hostSync: ChildModelSync | undefined,
+  enabled: boolean,
+): Next<ReporterState> {
+  return {
+    status: "running",
+    checkpoint: { phase: "dispatch", ...(enabled && hostSync !== undefined ? { hostSync } : {}) },
+  };
+}
 
 function isDrainingBefore(checkpoint: ReporterState): boolean {
   return (
@@ -122,8 +134,11 @@ export function tasks(
   docs: Documents,
   { int, obj }: SchemaPrimitives,
   agentRuns: string,
-  inputDraft: SubagentsDurableOptions["inputDraft"],
-  hostLocation: SubagentsDurableOptions["hostLocation"],
+  {
+    inputDraft,
+    hostLocation,
+    syncChildModel,
+  }: Pick<SubagentsDurableOptions, "inputDraft" | "hostLocation" | "syncChildModel">,
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const anchor = p.defineTask<null, { phase: "done" }>({
@@ -291,7 +306,7 @@ export function tasks(
     run: Run,
     conversationId: number,
     placement: Placement,
-  ) {
+  ): Promise<ChildModelSync | undefined> {
     if (placement.settings === undefined) {
       return;
     }
@@ -299,14 +314,28 @@ export function tasks(
     if (member?.latestRunId !== run.runId) {
       throw new Error("Stale child run");
     }
-    const existing = await tx.doc(p.AgentDoc, conversationId);
-    const change = agentSettings(member, placement.settings, existing);
+    const prior = { ...(await tx.doc(p.AgentDoc, conversationId)) };
+    const change = agentSettings(member, placement.settings, prior);
     if (Object.keys(change).length === 0) {
       return;
     }
     await p.configure(tx, conversationId, change);
     Object.assign(run, agentLineage(await tx.doc(p.AgentDoc, conversationId)));
     run.readOnly = member.readOnly;
+    const switched = change.model !== undefined && !sameModel(change.model, prior.model);
+    return buildChildSync(conversationId, member, {
+      model: change.model ?? prior.model,
+      thinking: change.thinkingLevel ?? prior.thinkingLevel,
+      ...(switched
+        ? {}
+        : {
+            persistence: prior.persistence,
+            renewPersistentDeadline: prior.renewPersistentDeadline,
+          }),
+      ...(change.tools === undefined ? {} : { tools: change.tools.map((tool) => tool.name) }),
+      modelChanged: change.model !== undefined || change.thinkingLevel !== undefined,
+      toolsChanged: change.tools !== undefined,
+    });
   }
   async function markParkedYield(tx: Tx, run: Run): Promise<boolean> {
     const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
@@ -496,16 +525,19 @@ export function tasks(
             }
             return completed({ status: run.status });
           }
-          await applyPlacementSettings(tx, run, conversationId, placement);
+          const synced = await applyPlacementSettings(tx, run, conversationId, placement);
           if (result.cwd !== undefined) {
             run.cwd = result.cwd;
           }
           delete run.pendingPlacement;
           delete entry.placementIncomplete;
-          return { status: "running", checkpoint: { phase: "dispatch" } };
+          return dispatchCheckpoint(synced, syncChildModel !== undefined);
         }, context);
       },
       dispatch: async ({ input, state }, runtime, context) => {
+        if (state.checkpoint.hostSync !== undefined) {
+          await syncChildModel?.(state.checkpoint.hostSync, context);
+        }
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
         const storedBefore = state.checkpoint.before;

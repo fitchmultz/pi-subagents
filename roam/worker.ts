@@ -16,6 +16,7 @@ import {
   oneOf,
   opt,
   plugin,
+  reportError,
   resolvedPath,
   type StoreSelf,
   str,
@@ -50,6 +51,8 @@ import { roamNamespace, roamStringOptions } from "../src/durable/peer-contract.t
 import { groupDefinition } from "../src/durable/state.ts";
 import { recordAt } from "../src/shared/unknown.ts";
 import type {
+  ChildModelSync,
+  ChildRegistration,
   DurableContext,
   DurableExtension,
   Json,
@@ -149,6 +152,222 @@ function workEnded(error: unknown) {
     recordAt(recordAt(error, "details"), "message")?.key === "workEnded" ||
     (error instanceof Error && error.message.includes("this session's work ended"))
   );
+}
+
+function agentNameTaken(error: unknown): boolean {
+  if (recordAt(recordAt(error, "details"), "message")?.key === "agentNameTaken") {
+    return true;
+  }
+  return (
+    error instanceof Error &&
+    (/exists already/iu.test(error.message) || /can't be named/iu.test(error.message))
+  );
+}
+
+function alreadyRegistered(error: unknown): boolean {
+  return error instanceof Error && /is a subagent already/iu.test(error.message);
+}
+
+function missingConversation(error: unknown): boolean {
+  if (recordAt(recordAt(error, "details"), "message")?.key === "noConversation") {
+    return true;
+  }
+  return error instanceof Error && /isn't one of this session's/iu.test(error.message);
+}
+
+function clampAgentName(name: string, suffix = ""): string {
+  const normalized = name.trim().replace(/\s+/gu, " ");
+  const base = normalized === "" ? "subagent" : normalized;
+  const maxBase = Math.max(1, 200 - suffix.length);
+  const clipped = base.length > maxBase ? base.slice(0, maxBase).toWellFormed().trimEnd() : base;
+  return `${clipped === "" ? "subagent" : clipped}${suffix}`;
+}
+
+function candidateAgentNames(
+  preferred: string,
+  runId: number,
+  conversationId: number,
+): readonly string[] {
+  const candidates: string[] = [];
+  const add = (candidate: string, force = false) => {
+    if ((force || candidate !== "main") && !candidates.includes(candidate)) {
+      candidates.push(candidate);
+    }
+  };
+  add(clampAgentName(preferred));
+  add(clampAgentName(preferred, `-${runId}`));
+  add(clampAgentName(preferred, `-${runId}-${conversationId}`), true);
+  return candidates;
+}
+
+function modelChoiceOf({
+  model,
+  thinking,
+  persistence,
+  renewPersistentDeadline,
+}: Pick<ChildRegistration, "model" | "thinking" | "persistence" | "renewPersistentDeadline">) {
+  if (model === undefined) {
+    return;
+  }
+  return {
+    provider: model.provider,
+    model: model.modelId,
+    thinking: thinking ?? "off",
+    ...(persistence === undefined ? {} : { persistence }),
+    ...(renewPersistentDeadline === undefined ? {} : { renewPersistentDeadline }),
+  };
+}
+
+function baseRegistrationPayload(conversation: ConversationKey, child: ChildRegistration) {
+  return {
+    conversation,
+    ...(child.forkedAt === undefined ? {} : { forkedAt: child.forkedAt }),
+    ...(child.tools === undefined ? {} : { tools: [...child.tools] }),
+  };
+}
+
+function fullRegistrationPayload(conversation: ConversationKey, child: ChildRegistration) {
+  const location =
+    child.location !== undefined && isLocation(child.location) ? child.location : undefined;
+  const model = modelChoiceOf(child);
+  return {
+    ...baseRegistrationPayload(conversation, child),
+    ...(model === undefined ? {} : { model }),
+    ...(location === undefined ? {} : { location }),
+  };
+}
+
+function ignoreRegistrationError(error: unknown, context: Context): boolean {
+  return alreadyRegistered(error) || workEnded(error) || context.abortSignal?.aborted === true;
+}
+
+type RegistrationInput =
+  | (ReturnType<typeof baseRegistrationPayload> & { readonly name: string })
+  | (ReturnType<typeof fullRegistrationPayload> & { readonly name: string });
+
+async function addAgentWithFallback(
+  addAgent: (input: RegistrationInput) => Promise<null>,
+  base: ReturnType<typeof baseRegistrationPayload>,
+  full: ReturnType<typeof fullRegistrationPayload>,
+  name: string,
+  useFallback: boolean,
+  context: Context,
+): Promise<"done" | "taken" | "fallback-taken" | "failed"> {
+  try {
+    await addAgent({ ...(useFallback ? base : full), name });
+    return "done";
+  } catch (error) {
+    if (ignoreRegistrationError(error, context)) {
+      return "done";
+    }
+    if (agentNameTaken(error)) {
+      return useFallback ? "fallback-taken" : "taken";
+    }
+    if (useFallback || (full.model === undefined && full.location === undefined)) {
+      reportError("Cannot register Pi Subagents child with Roam", error, context);
+      return "failed";
+    }
+    try {
+      await addAgent({ ...base, name });
+      return "done";
+    } catch (fallbackError) {
+      if (ignoreRegistrationError(fallbackError, context)) {
+        return "done";
+      }
+      if (agentNameTaken(fallbackError)) {
+        return "fallback-taken";
+      }
+      reportError("Cannot register Pi Subagents child with Roam", fallbackError, context);
+      return "failed";
+    }
+  }
+}
+
+async function registerChildWithRoam(
+  open: OpenHarness | undefined,
+  child: ChildRegistration,
+  context: Context,
+): Promise<void> {
+  const agent = open?.closing === false ? open.objects?.agent : undefined;
+  const spawn = agent === undefined ? undefined : withTicks(agent, "spawn");
+  if (spawn === undefined) {
+    return;
+  }
+  assertId(child.conversationId);
+  const conversation = conversationKey(child.conversationId);
+  const base = baseRegistrationPayload(conversation, child);
+  const full = fullRegistrationPayload(conversation, child);
+  const names = candidateAgentNames(child.label ?? child.name, child.runId, child.conversationId);
+  const addAgent = (input: RegistrationInput) =>
+    worker.chord((ctx) => spawn.addAgent(input, ctx), context);
+  let useFallback = false;
+  for (const name of names) {
+    const status = await addAgentWithFallback(addAgent, base, full, name, useFallback, context);
+    if (status === "done" || status === "failed") {
+      return;
+    }
+    if (status === "fallback-taken") {
+      useFallback = true;
+    }
+  }
+}
+
+function ignoreSyncError(error: unknown, context: Context): boolean {
+  return missingConversation(error) || workEnded(error) || context.abortSignal?.aborted === true;
+}
+
+async function syncModelWithRoam(
+  agent: NonNullable<NonNullable<OpenHarness["objects"]>["agent"]>,
+  conversation: ConversationKey,
+  change: ChildModelSync,
+  context: Context,
+): Promise<void> {
+  const model = modelChoiceOf(change);
+  const configureAgent = model === undefined ? undefined : withTicks(agent, "configure");
+  if (configureAgent === undefined || model === undefined) {
+    return;
+  }
+  try {
+    await worker.chord((ctx) => configureAgent.setModel({ conversation, model }, ctx), context);
+  } catch (error) {
+    if (!ignoreSyncError(error, context)) {
+      reportError("Cannot sync Pi Subagents child model with Roam", error, context);
+    }
+  }
+}
+
+async function syncToolsWithRoam(
+  agent: NonNullable<NonNullable<OpenHarness["objects"]>["agent"]>,
+  conversation: ConversationKey,
+  tools: readonly string[] | undefined,
+  context: Context,
+): Promise<void> {
+  const spawn = tools === undefined ? undefined : withTicks(agent, "spawn");
+  if (spawn === undefined || tools === undefined) {
+    return;
+  }
+  try {
+    await worker.chord((ctx) => spawn.setTools({ conversation, tools: [...tools] }, ctx), context);
+  } catch (error) {
+    if (!ignoreSyncError(error, context)) {
+      reportError("Cannot sync Pi Subagents child tools with Roam", error, context);
+    }
+  }
+}
+
+async function syncChildModelWithRoam(
+  open: OpenHarness | undefined,
+  change: ChildModelSync,
+  context: Context,
+): Promise<void> {
+  const agent = open?.closing === false ? open.objects?.agent : undefined;
+  if (agent === undefined) {
+    return;
+  }
+  assertId(change.conversationId);
+  const conversation = conversationKey(change.conversationId);
+  await syncModelWithRoam(agent, conversation, change, context);
+  await syncToolsWithRoam(agent, conversation, change.tools, context);
 }
 
 // Roam can start closing before Durable seals its scheduler. An earlier throw
@@ -297,6 +516,14 @@ export default defineFacet((host) => {
       host: "roam",
       // Optional registries must not park our contribution when the bridge is absent.
       hostAdapters: adapters,
+      registerChild(child, context) {
+        assertContext(context);
+        return registerChildWithRoam(harness.value, child, context);
+      },
+      syncChildModel(change, context) {
+        assertContext(context);
+        return syncChildModelWithRoam(harness.value, change, context);
+      },
       resolveModel(requested, context, catalog) {
         assertContext(context);
         return models.resolve(requested, context, catalog);

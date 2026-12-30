@@ -100,12 +100,10 @@
 
 .reportEntry {
   display: grid;
-  gap: var(--semantic-dimension-space-gap-small);
   box-sizing: border-box;
   inline-size: 100%;
   min-inline-size: 0;
   max-inline-size: none;
-  padding: var(--semantic-dimension-space-padding-medium);
   border: 1px solid var(--semantic-color-border-secondary);
   border-radius: var(--semantic-dimension-radius-small);
   overflow-wrap: anywhere;
@@ -113,16 +111,86 @@
 
 .header {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--semantic-dimension-space-gap-x-small);
+  min-inline-size: 0;
+  min-block-size: var(--semantic-dimension-size-medium);
+  border-radius: calc(var(--semantic-dimension-radius-small) - 1px);
+}
+
+.header .open {
+  flex: none;
+  margin-inline-end: var(--semantic-dimension-space-gap-x-small);
+}
+
+.reportToggle,
+.reportSummary {
+  display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: var(--semantic-dimension-space-gap-small);
   min-inline-size: 0;
+  min-block-size: var(--semantic-dimension-size-medium);
+  padding-block: var(--semantic-dimension-space-padding-small);
+  padding-inline: var(--semantic-dimension-space-padding-small);
+  text-align: start;
+}
+
+.reportToggle {
+  margin: 0;
+  border: 0;
+  border-radius: inherit;
+  background: var(--semantic-color-background-fill-ghost-neutral);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.reportToggle[aria-expanded="true"] {
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+
+@media (hover: hover) {
+  .reportToggle:hover {
+    background: var(--semantic-color-background-fill-ghost-neutral-hover);
+  }
+}
+
+.reportToggle:focus-visible {
+  outline: var(--semantic-dimension-border-width-focus-halo) solid var(--semantic-color-focus-halo);
+  outline-offset: -1px;
+}
+
+.reportToggle > svg {
+  flex: none;
+  inline-size: var(--semantic-dimension-size-icon-small);
+  block-size: var(--semantic-dimension-size-icon-small);
+  color: var(--semantic-color-icon-secondary);
+  transition: transform var(--semantic-transition-movement-disclosure);
+}
+
+.reportToggle[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+
+.reportBody {
+  display: grid;
+  gap: var(--semantic-dimension-space-gap-small);
+  min-inline-size: 0;
+  padding: var(--semantic-dimension-space-padding-small)
+    var(--semantic-dimension-space-padding-medium) var(--semantic-dimension-space-padding-medium);
+  border-block-start: 1px solid var(--semantic-color-border-secondary);
 }
 
 .name {
+  flex: 0 1 auto;
   color: var(--semantic-color-text-primary);
   font: var(--semantic-typography-ui-label);
   min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .badge {
@@ -288,15 +356,6 @@
 .report :not(pre) > code {
   font: var(--semantic-typography-code-primary);
   overflow-wrap: anywhere;
-}
-
-/* Match the native Message.Text disclosure's measurement and visual clamp. */
-.report > span[aria-hidden]:first-child {
-  block-size: 4lh;
-}
-
-.report[data-truncated]:not([data-expanded]) {
-  max-block-size: 4lh;
 }
 
 @media (pointer: coarse) {

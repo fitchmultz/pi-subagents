@@ -14,6 +14,7 @@ import {
 } from "./state.ts";
 import { formatUsageSummary, formatUsageTag } from "./usage.ts";
 import type {
+  ChildModelSync,
   ConversationHandle,
   Doc,
   Json,
@@ -65,6 +66,7 @@ export type ReporterState =
       before?: BeforeSubmission;
       abortBefore?: true;
       usageStart?: UsageTotals | undefined;
+      hostSync?: ChildModelSync | undefined;
     }
   | { phase: "drainBefore"; abortedNotified: true; before?: BeforeSubmission }
   | {
@@ -293,7 +295,7 @@ export function noticeDraft(
     ...(input ?? {
       content: `Subagent ${run.name} (run ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
     }),
-    whenBusy: "followUp",
+    whenBusy: "steer",
     onAbort: "keep",
     requestId: `${NAME}:report:${run.reporterId}`,
   };

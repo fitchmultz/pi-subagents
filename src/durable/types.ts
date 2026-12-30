@@ -18,9 +18,12 @@ export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
 export type AgentToolFilter =
   | readonly string[]
   | { readonly remove?: readonly string[]; readonly add?: readonly string[] };
+export type ReasoningPersistence = "standard" | "persistent";
 export type AgentDocState = {
   model?: AgentChange["model"];
   thinkingLevel?: ThinkingLevel;
+  persistence?: ReasoningPersistence;
+  renewPersistentDeadline?: boolean;
   cwd?: string;
   tools?: AgentToolFilter;
   modelTools?: AgentToolFilter;
@@ -32,13 +35,22 @@ export type DurableContext = { readonly abortSignal?: AbortSignal | undefined };
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ToolNamespace = { name: string; description: string; instructions?: string };
-export type AgentTool = { readonly name: string; readonly scope?: "main" };
+export type AgentTool = {
+  readonly name: string;
+  readonly scope?: "main";
+  readonly namespace?: { readonly name: string } | undefined;
+};
+export type AgentExtension = {
+  readonly name: string;
+  readonly namespace?: { readonly name: string } | undefined;
+  readonly tools?: readonly AgentTool[] | undefined;
+};
 export type ModelReference = { readonly provider: string; readonly modelId: string };
 export type AgentChange = {
   model?: ModelReference;
   thinkingLevel?: ThinkingLevel;
   cwd?: string;
-  extensions?: readonly { name: string }[];
+  extensions?: readonly AgentExtension[];
   tools?: readonly AgentTool[];
   modelTools?: readonly AgentTool[];
 };
@@ -429,6 +441,27 @@ export type SubagentsHostAdapters = {
   /** The configured effort to use when switching to this model without a suffix or override. */
   modelThinkingLevel?: (provider: string, modelId: string) => ThinkingLevel | undefined;
 };
+export type ChildRegistration = {
+  readonly runId: number;
+  readonly conversationId: number;
+  readonly name: string;
+  readonly label?: string | undefined;
+  readonly model?: ModelReference | undefined;
+  readonly thinking?: ThinkingLevel | undefined;
+  readonly persistence?: ReasoningPersistence | undefined;
+  readonly renewPersistentDeadline?: boolean | undefined;
+  readonly tools?: readonly string[] | undefined;
+  readonly forkedAt?: number | undefined;
+  readonly location?: Json | undefined;
+};
+export type ChildModelSync = {
+  readonly conversationId: number;
+  readonly model?: ModelReference | undefined;
+  readonly thinking?: ThinkingLevel | undefined;
+  readonly persistence?: ReasoningPersistence | undefined;
+  readonly renewPersistentDeadline?: boolean | undefined;
+  readonly tools?: readonly string[] | undefined;
+};
 export type SubagentsDurableOptions = Partial<
   Pick<
     SubagentsPeerCapabilities,
@@ -441,6 +474,10 @@ export type SubagentsDurableOptions = Partial<
     mainOnlyTools?: readonly string[];
     moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
     hostLocation?: HostLocationAdapter;
+    /** Register a newly created child conversation with the host (best-effort after creation). */
+    registerChild?: (child: ChildRegistration, context: DurableContext) => Promise<void>;
+    /** Synchronize a child conversation's model/thinking with the host after continuation changes. */
+    syncChildModel?: (change: ChildModelSync, context: DurableContext) => Promise<void>;
     /** Resolve an explicit tool choice and make it available to Durable before configuring the child. */
     resolveModel?: (
       requested: ModelReference,

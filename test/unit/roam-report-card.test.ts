@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
 import type { Run } from "../../src/durable/state.ts";
 import type {
+  DurableContext,
   InputNotice,
   ModelReference,
   SubagentsDurableOptions,
@@ -31,6 +32,9 @@ function collectElements(node: unknown, out: ElementNode[] = []): ElementNode[] 
   }
   if (isRecord(node) && "type" in node && isRecord(node.props)) {
     out.push({ type: node.type, props: node.props, key: node.key });
+    if (node.props.render !== undefined) {
+      collectElements(node.props.render, out);
+    }
     const children: unknown =
       typeof node.type === "function"
         ? Reflect.apply(node.type, undefined, [node.props])
@@ -57,7 +61,7 @@ const stubModules: Record<string, string> = {
     export const forbidden = (message) => new Error(message);
     export const reportError = (message, error) => globalThis.__roamTestCapture.reportError(message, error);
     export const isChordError = (error, code) => error?.code === code;
-    export const withTicks = (ref, ...ticks) => ticks.every((tick) => ref.granted.has(tick)) ? ref : undefined;
+    export const withTicks = (ref, ...ticks) => ref !== undefined && ticks.every((tick) => ref.granted.has(tick)) ? ref : undefined;
     export const Translations = { name: "translations" };
     export function described(value, _description) {
       return value;
@@ -109,7 +113,10 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/harness": `
     import * as schema from "@earendil-works/pi-schema";
     export const ConversationKey = schema.str({ minLength: 1 });
-    export const LocationInput = schema.obj({});
+    export const LocationInput = schema.obj({
+      machine: schema.str({ minLength: 1 }),
+      folder: schema.str({ pattern: "^/" }),
+    });
     export const MANAGE = "manage";
     export function switchSchemas(verbs) {
       const Tool = schema.oneOf([...verbs, MANAGE]);
@@ -144,6 +151,7 @@ const stubModules: Record<string, string> = {
     export const hook = (task, handlers) => ({ task, handlers });
     export const section = (key, render, options) => ({ key, render, options });
     export const configure = async (tx, id, change) => tx.configure?.(id, change);
+    export const chord = (fn, context) => fn(context);
     export const hold = (...args) => globalThis.__roamTestCapture.hold(...args);
     export const LiveDoc = { definition: { kind: "live", initial: () => ({}) } };
     export const AgentDoc = { definition: { kind: "agent", initial: () => ({}) } };
@@ -207,7 +215,7 @@ const stubModules: Record<string, string> = {
     export const SmartToyIcon = () => null;
     export const useLinkHref = () => (path) => path;
     export const useMessages = () => ({ t: (key) => key });
-    export const useRegistry = () => [];
+    export const useRegistry = () => globalThis.__roamTestCapture.registryParts();
   `,
   "@earendil-works/pi-roam/v1/web/harness": `
     export const switchesPage = (self, kind, page) => self.capturePage(kind, page);
@@ -217,18 +225,20 @@ const stubModules: Record<string, string> = {
   `,
   "@earendil-works/pi-roam/v1/web/sessions": `
     export const useFailureWords = () => undefined;
+    export const useSessionAgent = () => globalThis.__roamTestCapture.sessionAgent();
   `,
   "@earendil-works/pi-roam/v1/web/subagents": `
-    export const SubagentPane = () => null;
+    export const SubagentPane = Object.assign(() => null, { part: "subagent-pane" });
   `,
   "@earendil-works/pi-roam/v1/web/transcript": `
     export const SessionParts = { name: "session-parts" };
-    export const useOpenConversation = () => () => undefined;
+    export const useOpenConversation = () => (conversation) => globalThis.__roamTestCapture.openConversation(conversation);
     export const entryRenderer = () => undefined;
     export const toolCard = () => undefined;
   `,
   react: `
     export const useCallback = (fn) => fn;
+    export const useState = (initial) => globalThis.__roamTestCapture.useState(initial);
   `,
   "react/jsx-runtime": `
     export function jsx(type, props, key) {
@@ -332,6 +342,19 @@ nodeTest(
     let holdModelCatalog: (...args: unknown[]) => unknown = () =>
       assert.fail("Unexpected model catalog hold");
     let modelRows: () => readonly unknown[] = () => [];
+    let sessionAgent: () => unknown = () => ({ kind: "unavailable" });
+    let registryParts: () => readonly unknown[] = () => [];
+    const openedConversations: string[] = [];
+    let stateValues: unknown[] = [];
+    let stateCursor = 0;
+    const renderStateful = (render: () => unknown) => {
+      stateCursor = 0;
+      return collectElements(render());
+    };
+    const resetState = () => {
+      stateValues = [];
+      stateCursor = 0;
+    };
     const restoreErrors: string[] = [];
     const lockDiffs: unknown[] = [];
     const capture = {
@@ -343,6 +366,23 @@ nodeTest(
       },
       hold: (...args: unknown[]) => holdModelCatalog(...args),
       modelRows: () => modelRows(),
+      sessionAgent: () => sessionAgent(),
+      registryParts: () => registryParts(),
+      openConversation: (conversation: string) => {
+        openedConversations.push(conversation);
+      },
+      useState: (initial: unknown) => {
+        const slot = stateCursor++;
+        if (slot >= stateValues.length) {
+          stateValues[slot] =
+            typeof initial === "function" ? Reflect.apply(initial, undefined, []) : initial;
+        }
+        const setState = (next: unknown) => {
+          stateValues[slot] =
+            typeof next === "function" ? Reflect.apply(next, undefined, [stateValues[slot]]) : next;
+        };
+        return [stateValues[slot], setState] as const;
+      },
       checkLocks(_policy: unknown, _kind: unknown, _thing: unknown, diffs: unknown) {
         lockDiffs.push(diffs);
       },
@@ -1224,29 +1264,113 @@ nodeTest(
     if (typeof ReportEntryView !== "function") {
       throw new Error("Expected ReportEntryView function export");
     }
-    const rendered: unknown = Reflect.apply(ReportEntryView, undefined, [
-      { entry: { data: draftWithUsage.entry.data } },
-    ]);
-    const elements = collectElements(rendered);
-    const usage = elements.find((el) => el.props.title === "$1.25, 150.0K tokens");
-    assert.equal(usage?.props.children, "$1.25 · 150.0K");
-    assert.ok(elements.some((el) => el.props.children === "Researcher"));
-    assert.ok(elements.some((el) => el.props.children === "done"));
-    const preview = elements.find((el) => el.type === "Message.Text");
-    assert.equal(preview?.props.showMoreLabel, "showMore");
-    assert.equal(preview.props.showLessLabel, "showLess");
-    assert.ok(
-      elements.some((el) => el.type === "Markdown" && el.props.text === reportWithUsage.body),
+    const renderReport = (props: Record<string, unknown>) =>
+      renderStateful(() => Reflect.apply(ReportEntryView, undefined, [props]));
+    await t.test(
+      "report cards render compact single-line rows that expand inline and resolve Run details model",
+      () => {
+        resetState();
+        registryParts = () => [{ slot: "side", part: "subagent-pane" }];
+        modelRows = () => [
+          {
+            provider: "vendor",
+            models: [{ model: "child", name: "Display Child Model" }],
+          },
+        ];
+        try {
+          const reportProps = {
+            entry: { data: draftWithUsage.entry?.data },
+            committed: {
+              data: { author: { kind: "subagent", conversation: "conv-123", name: "Researcher" } },
+            },
+          };
+          // Collapsed by default: single-line row with badge, name, resolved model, usage, chevron, and OpenChild.
+          const collapsed = renderReport(reportProps);
+          const usage = collapsed.find((el) => el.props.title === "$1.25, 150.0K tokens");
+          assert.equal(usage?.props.children, "$1.25 · 150.0K");
+          assert.ok(collapsed.some((el) => el.props.children === "Researcher"));
+          assert.ok(collapsed.some((el) => el.props.children === "done"));
+          assert.ok(
+            collapsed.some(
+              (el) =>
+                el.props.title === "vendor/child" && el.props.children === "Display Child Model",
+            ),
+          );
+          const toggle = collapsed.find(
+            (el) => el.type === "button" && el.props.className === "reportToggle",
+          );
+          assert.equal(toggle?.props["aria-expanded"], false);
+          assert.equal(
+            collapsed.some((el) => el.type === "Markdown" || el.type === "details"),
+            false,
+            "collapsed report card omits full markdown report and run details",
+          );
+
+          // Clicking OpenChild opens the child pane directly without toggling expansion.
+          const openButton = collapsed.find(
+            (el) =>
+              el.type === "IconButton" && el.props["data-subagent-card-open"] === "Researcher",
+          );
+          assert.ok(openButton !== undefined && typeof openButton.props.onClick === "function");
+          Reflect.apply(openButton.props.onClick, undefined, []);
+          assert.deepEqual(openedConversations, ["conv-123"]);
+          assert.equal(
+            renderReport(reportProps).find((el) => el.props.className === "reportToggle")?.props[
+              "aria-expanded"
+            ],
+            false,
+          );
+
+          // Clicking the compact row expands inline to show full markdown and Run details with resolved model name.
+          assert.ok(typeof toggle.props.onClick === "function");
+          Reflect.apply(toggle.props.onClick, undefined, []);
+          const expanded = renderReport(reportProps);
+          const expandedToggle = expanded.find((el) => el.props.className === "reportToggle");
+          assert.equal(expandedToggle?.props["aria-expanded"], true);
+          assert.equal(
+            expanded.some((el) => el.type === "Message.Text"),
+            false,
+            "expanded report renders full markdown without double-disclosure clamp",
+          );
+          assert.ok(
+            expanded.some((el) => el.type === "Markdown" && el.props.text === reportWithUsage.body),
+          );
+          assert.ok(expanded.some((el) => el.type === "details"));
+          const summary = expanded.find((el) => el.type === "summary");
+          assert.ok(
+            isUnknownArray(summary?.props.children) &&
+              summary.props.children.includes("runDetails"),
+          );
+          // Run details resolves model via ModelName (human name, never raw provider UUID in <code>).
+          assert.deepEqual(
+            expanded.filter((el) => el.type === "code").map((el) => el.props.children),
+            ["/work", "parser.ts"],
+          );
+          const resolvedModels = expanded.filter(
+            (el) =>
+              el.props.title === "vendor/child" && el.props.children === "Display Child Model",
+          );
+          assert.equal(
+            resolvedModels.length,
+            2,
+            "header and Run details both resolve model name via ModelName",
+          );
+
+          // Clicking again collapses back to a single line.
+          assert.ok(typeof expandedToggle.props.onClick === "function");
+          Reflect.apply(expandedToggle.props.onClick, undefined, []);
+          assert.equal(
+            renderReport(reportProps).some((el) => el.type === "Markdown"),
+            false,
+          );
+        } finally {
+          modelRows = () => [];
+          registryParts = () => [];
+          openedConversations.length = 0;
+        }
+      },
     );
-    assert.deepEqual(
-      elements.filter((el) => el.type === "code").map((el) => el.props.children),
-      ["vendor/child", "/work", "parser.ts"],
-    );
-    assert.ok(elements.some((el) => el.type === "details"));
-    const summary = elements.find((el) => el.type === "summary");
-    assert.ok(
-      isUnknownArray(summary?.props.children) && summary.props.children.includes("runDetails"),
-    );
+
     await t.test("report cards reuse the shared provider model index", () => {
       let indexed = 0;
       const models = [
@@ -1261,11 +1385,8 @@ nodeTest(
       modelRows = () => [{ provider: "vendor", models }];
       try {
         for (let index = 0; index < 2; index++) {
-          const card = collectElements(
-            Reflect.apply(ReportEntryView, undefined, [
-              { entry: { data: draftWithUsage.entry?.data } },
-            ]),
-          );
+          resetState();
+          const card = renderReport({ entry: { data: draftWithUsage.entry?.data } });
           assert.ok(
             card.some(
               (element) =>
@@ -1294,33 +1415,54 @@ nodeTest(
       body: "Plain",
       outcome: "answered",
     });
-    const renderedWithout: unknown = Reflect.apply(ReportEntryView, undefined, [
-      { entry: { data: draftWithoutUsage.entry.data } },
-    ]);
-    const withoutDetails = collectElements(renderedWithout);
+    resetState();
+    const renderedWithout = renderReport({ entry: { data: draftWithoutUsage.entry.data } });
     assert.ok(
-      !withoutDetails.some((el) => el.props.className === "usage" || el.type === "details"),
+      !renderedWithout.some((el) => el.props.className === "usage" || el.type === "details"),
     );
+
+    // Stopped report with empty body and no lineage renders a non-expandable single-line summary.
+    resetState();
+    const emptyStopped = renderReport({
+      entry: { data: { label: "Idle", body: "", outcome: "stopped" } },
+    });
+    assert.equal(
+      emptyStopped.some((el) => el.props.className === "reportToggle"),
+      false,
+    );
+    assert.ok(emptyStopped.some((el) => el.props.className === "reportSummary"));
+
+    // Failed report defaults to expanded so errors are immediately visible and collapses on click.
     const failure = "Provider rejected this request: account not signed in.";
-    const failedReport = collectElements(
-      Reflect.apply(ReportEntryView, undefined, [
-        {
-          entry: {
-            data: {
-              outcome: "failed",
-              body: "",
-              failure: { reason: "provider_error", detail: failure },
-            },
-          },
-          committed: {
-            data: { author: { kind: "subagent", conversation: "123", name: "Legacy name" } },
-          },
+    const failedProps = {
+      entry: {
+        data: {
+          outcome: "failed",
+          body: "",
+          failure: { reason: "provider_error", detail: failure },
         },
-      ]),
+      },
+      committed: {
+        data: { author: { kind: "subagent", conversation: "123", name: "Legacy name" } },
+      },
+    };
+    resetState();
+    const failedExpanded = renderReport(failedProps);
+    assert.ok(failedExpanded.some((el) => el.props.children === "Legacy name"));
+    assert.ok(failedExpanded.some((el) => el.props.children === "failedBadge"));
+    assert.ok(
+      failedExpanded.some((el) => el.props.children === failure),
+      "failed report defaults to expanded so error detail is visible immediately",
     );
-    assert.ok(failedReport.some((el) => el.props.children === "Legacy name"));
-    assert.ok(failedReport.some((el) => el.props.children === failure));
-    assert.ok(failedReport.some((el) => el.props.children === "failedBadge"));
+    const failedToggle = failedExpanded.find((el) => el.props.className === "reportToggle");
+    assert.ok(failedToggle !== undefined && typeof failedToggle.props.onClick === "function");
+    assert.equal(failedToggle.props["aria-expanded"], true);
+    Reflect.apply(failedToggle.props.onClick, undefined, []);
+    const failedCollapsed = renderReport(failedProps);
+    assert.equal(
+      failedCollapsed.some((el) => el.props.children === failure),
+      false,
+    );
 
     await t.test("delegation renders the same row throughout its lifecycle", () => {
       const delegateCard = cardMod.delegateCard;
@@ -1711,6 +1853,489 @@ nodeTest(
         }
         assert.ok(renderedTexts.has("hello"));
         assert.ok(renderedTexts.has("truncation"));
+      },
+    );
+
+    await t.test("delegation card follows live subagent status and opens on row click", () => {
+      const delegateCard = cardMod.delegateCard;
+      assert.ok(isRecord(delegateCard) && typeof delegateCard.item === "function");
+      const doneCall = {
+        name: "fitchmultz__subagents__tools__delegate",
+        status: "done",
+        session: "session-1",
+        args: { kind: "object", value: { name: "recon-roam" } },
+        subject: { action: "delegate", label: "recon-roam", conversation: "42" },
+      };
+      registryParts = () => [{ slot: "side", part: "subagent-pane" }];
+      try {
+        const cases: readonly (readonly [unknown, string, string])[] = [
+          [{ kind: "unavailable" }, "delegated", "neutral"],
+          [
+            {
+              kind: "ready",
+              held: {
+                data: {
+                  subagents: {
+                    rows: [
+                      {
+                        conversation: "42",
+                        name: "recon-roam",
+                        run: { kind: "idle" },
+                        lastActivityAt: 0,
+                        forked: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "delegated",
+            "neutral",
+          ],
+          [
+            {
+              kind: "ready",
+              held: {
+                data: {
+                  subagents: {
+                    rows: [
+                      {
+                        conversation: "42",
+                        name: "recon-roam",
+                        run: { kind: "busy" },
+                        lastActivityAt: 10,
+                        forked: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "running",
+            "neutral",
+          ],
+          [
+            {
+              kind: "ready",
+              held: {
+                data: {
+                  subagents: {
+                    rows: [
+                      {
+                        conversation: "42",
+                        name: "recon-roam",
+                        run: { kind: "idle" },
+                        lastActivityAt: 20,
+                        forked: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "done",
+            "positive",
+          ],
+          [
+            {
+              kind: "ready",
+              held: {
+                data: {
+                  subagents: {
+                    rows: [
+                      {
+                        conversation: "42",
+                        name: "recon-roam",
+                        run: { kind: "failed", reason: "provider_error" },
+                        lastActivityAt: 30,
+                        forked: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "failedBadge",
+            "negative",
+          ],
+          [
+            {
+              kind: "ready",
+              held: {
+                data: {
+                  subagents: {
+                    rows: [
+                      {
+                        conversation: "42",
+                        name: "recon-roam",
+                        run: { kind: "stopped" },
+                        lastActivityAt: 40,
+                        forked: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            "stopped",
+            "neutral",
+          ],
+        ];
+        const renderItem = delegateCard.item;
+        for (const [agentHold, expectedStatus, expectedTone] of cases) {
+          resetState();
+          sessionAgent = () => agentHold;
+          const card = renderStateful(() =>
+            Reflect.apply(renderItem, undefined, [{ call: doneCall }]),
+          );
+          const badge = card.find((el) => el.props.className === "badge");
+          assert.equal(badge?.props.children, expectedStatus);
+          assert.equal(badge.props["data-tone"], expectedTone);
+        }
+        // Archiving a finished subagent (row disappears from subagents.rows) preserves its last terminal badge.
+        resetState();
+        sessionAgent = () => ({
+          kind: "ready",
+          held: {
+            data: {
+              subagents: {
+                rows: [
+                  {
+                    conversation: "42",
+                    name: "recon-roam",
+                    run: { kind: "idle" },
+                    lastActivityAt: 99,
+                    forked: false,
+                  },
+                ],
+              },
+            },
+          },
+        });
+        const beforeArchive = renderStateful(() =>
+          Reflect.apply(renderItem, undefined, [{ call: doneCall }]),
+        );
+        assert.equal(
+          beforeArchive.find((el) => el.props.className === "badge")?.props.children,
+          "done",
+        );
+        sessionAgent = () => ({
+          kind: "ready",
+          held: { data: { subagents: { rows: [] } } },
+        });
+        const afterArchive = renderStateful(() =>
+          Reflect.apply(renderItem, undefined, [{ call: doneCall }]),
+        );
+        const archivedBadge = afterArchive.find((el) => el.props.className === "badge");
+        assert.equal(archivedBadge?.props.children, "done");
+        assert.equal(archivedBadge.props["data-tone"], "positive");
+        // Clicking the card title button opens the subagent pane.
+        resetState();
+        const card = renderStateful(() =>
+          Reflect.apply(renderItem, undefined, [{ call: doneCall }]),
+        );
+        const title = card.find((el) => el.type === "FileCard.Title");
+        assert.ok(isRecord(title?.props.render) && isRecord(title.props.render.props));
+        const onClick = title.props.render.props.onClick;
+        assert.ok(typeof onClick === "function");
+        Reflect.apply(onClick, undefined, []);
+        assert.deepEqual(openedConversations, ["42"]);
+      } finally {
+        sessionAgent = () => ({ kind: "unavailable" });
+        registryParts = () => [];
+        openedConversations.length = 0;
+      }
+    });
+
+    await t.test(
+      "worker registers delegated children without reading unfollowed subagents.value, passes explicit tools, retries fallback, and syncs model/tools",
+      async () => {
+        const registerChild = capturedOptions?.registerChild;
+        const syncChildModel = capturedOptions?.syncChildModel;
+        assert.ok(registerChild !== undefined && syncChildModel !== undefined);
+        const ctx: DurableContext & { readonly telemetry: object; readonly value: unknown } = {
+          abortSignal: undefined,
+          telemetry: {},
+          value: () => undefined,
+        };
+        const addCalls: Record<string, unknown>[] = [];
+        const setModelCalls: Record<string, unknown>[] = [];
+        const setToolsCalls: Record<string, unknown>[] = [];
+        const existingSubagents: { conversation: string; name: string }[] = [];
+        let failFirstTaken = false;
+        let failAlreadyRegistered = false;
+        let failModelValidation = false;
+        let failUnexpected = false;
+        let failMissingConversation = false;
+        const makeAgent = (ticks: readonly string[]) => ({
+          granted: new Set(ticks),
+          subagents: {
+            get value() {
+              // Matches real Chord Followed member behavior when AgentKind is held without follow.
+              throw Object.assign(
+                new Error(
+                  "subagents: a followed member has a value only while something follows it",
+                ),
+                { code: "not_ready" },
+              );
+            },
+          },
+          addAgent: async (input: Record<string, unknown>) => {
+            if (failUnexpected) {
+              throw new Error("boom");
+            }
+            if (failAlreadyRegistered) {
+              throw new Error("sessions: conversation 55 is a subagent already");
+            }
+            if (failModelValidation && ("model" in input || "location" in input)) {
+              throw new Error("sessions: model is not available in this session");
+            }
+            if (
+              existingSubagents.some((row) => row.name === input.name) ||
+              (failFirstTaken && input.name === "race-name")
+            ) {
+              if (input.name === "race-name") {
+                failFirstTaken = false;
+              }
+              throw Object.assign(
+                new Error(`sessions: a subagent named ${String(input.name)} exists already`),
+                {
+                  details: { message: { key: "agentNameTaken" } },
+                },
+              );
+            }
+            addCalls.push(input);
+            existingSubagents.push({
+              conversation: String(input.conversation),
+              name: String(input.name),
+            });
+            return null;
+          },
+          setModel: async (input: Record<string, unknown>) => {
+            if (failMissingConversation) {
+              throw Object.assign(new Error("This conversation isn't one of this session's."), {
+                details: { message: { key: "noConversation" } },
+              });
+            }
+            if (failUnexpected) {
+              throw new Error("sync boom");
+            }
+            setModelCalls.push(input);
+            return null;
+          },
+          setTools: async (input: Record<string, unknown>) => {
+            if (failMissingConversation) {
+              throw Object.assign(new Error("This conversation isn't one of this session's."), {
+                details: { message: { key: "noConversation" } },
+              });
+            }
+            if (failUnexpected) {
+              throw new Error("tools sync boom");
+            }
+            setToolsCalls.push(input);
+            return null;
+          },
+        });
+        const prevHarness = workerState.harness;
+        const errorsBefore = restoreErrors.length;
+        try {
+          // 1) Registers child with name, resolved model, persistence, location, forkedAt, and explicit tools
+          //    without touching unfollowed agent.subagents.value.
+          workerState.harness = {
+            closing: false,
+            objects: {
+              here: { info: { value: { workspace: "ws-1" } } },
+              agent: makeAgent(["read", "spawn", "configure"]),
+            },
+          };
+          await registerChild(
+            {
+              runId: 10,
+              conversationId: 42,
+              name: "agent-42",
+              label: "recon-roam",
+              model: { provider: "prov-uuid", modelId: "deepseek-v4" },
+              thinking: "max",
+              persistence: "persistent",
+              renewPersistentDeadline: true,
+              tools: ["read", "grep", "intercom"],
+              forkedAt: 7,
+              location: { machine: "m1", folder: "/work" },
+            },
+            ctx,
+          );
+          assert.deepEqual(addCalls, [
+            {
+              conversation: "42",
+              name: "recon-roam",
+              forkedAt: 7,
+              tools: ["read", "grep", "intercom"],
+              model: {
+                provider: "prov-uuid",
+                model: "deepseek-v4",
+                thinking: "max",
+                persistence: "persistent",
+                renewPersistentDeadline: true,
+              },
+              location: { machine: "m1", folder: "/work" },
+            },
+          ]);
+
+          // 2) Duplicate name triggers server agentNameTaken and retries with -runId; "main" avoided; race retried.
+          await registerChild(
+            { runId: 11, conversationId: 43, name: "recon-roam", label: "recon-roam" },
+            ctx,
+          );
+          assert.equal(addCalls.at(-1)?.name, "recon-roam-11");
+
+          await registerChild({ runId: 12, conversationId: 44, name: "main", label: "main" }, ctx);
+          assert.equal(addCalls.at(-1)?.name, "main-12");
+
+          failFirstTaken = true;
+          await registerChild(
+            { runId: 13, conversationId: 45, name: "race-name", label: "race-name" },
+            ctx,
+          );
+          assert.equal(addCalls.at(-1)?.name, "race-name-13");
+
+          // 3) Model/location validation failure retries once without model/location so child still registers.
+          failModelValidation = true;
+          await registerChild(
+            {
+              runId: 19,
+              conversationId: 59,
+              name: "hidden-model-child",
+              model: { provider: "prov-hidden", modelId: "pinned-model" },
+              thinking: "high",
+              tools: ["read", "intercom"],
+              forkedAt: 3,
+              location: { machine: "m1", folder: "/pending" },
+            },
+            ctx,
+          );
+          failModelValidation = false;
+          assert.deepEqual(addCalls.at(-1), {
+            conversation: "59",
+            name: "hidden-model-child",
+            forkedAt: 3,
+            tools: ["read", "intercom"],
+          });
+          assert.equal(restoreErrors.length, errorsBefore);
+
+          // 4) >200-char names clamped cleanly to <=200 chars.
+          await registerChild(
+            { runId: 14, conversationId: 46, name: "x".repeat(250), label: "x".repeat(250) },
+            ctx,
+          );
+          assert.equal(String(addCalls.at(-1)?.name).length, 200);
+
+          // 5) Already registered conversation is idempotent without error report.
+          failAlreadyRegistered = true;
+          await registerChild({ runId: 15, conversationId: 55, name: "dup-conv" }, ctx);
+          failAlreadyRegistered = false;
+          assert.equal(restoreErrors.length, errorsBefore);
+
+          // 6) Missing spawn tick or missing agent falls back gracefully without throwing.
+          workerState.harness = {
+            closing: false,
+            objects: {
+              here: { info: { value: { workspace: "ws-1" } } },
+              agent: makeAgent(["read"]),
+            },
+          };
+          const countBefore = addCalls.length;
+          await registerChild({ runId: 16, conversationId: 56, name: "no-spawn" }, ctx);
+          assert.equal(addCalls.length, countBefore);
+
+          workerState.harness = {
+            closing: false,
+            objects: { here: { info: { value: { workspace: "ws-1" } } } },
+          };
+          await registerChild({ runId: 17, conversationId: 57, name: "no-agent" }, ctx);
+          assert.equal(addCalls.length, countBefore);
+
+          // 7) syncChildModel updates AgentKind.setModel (preserving persistence only when defined)
+          //    and AgentKind.setTools, ignoring unregistered conversations.
+          workerState.harness = {
+            closing: false,
+            objects: {
+              here: { info: { value: { workspace: "ws-1" } } },
+              agent: makeAgent(["read", "spawn", "configure"]),
+            },
+          };
+          await syncChildModel(
+            {
+              conversationId: 42,
+              model: { provider: "prov-2", modelId: "gemini-4-neon" },
+              thinking: "high",
+              persistence: "standard",
+              renewPersistentDeadline: false,
+              tools: ["read", "edit", "intercom"],
+            },
+            ctx,
+          );
+          assert.deepEqual(setModelCalls, [
+            {
+              conversation: "42",
+              model: {
+                provider: "prov-2",
+                model: "gemini-4-neon",
+                thinking: "high",
+                persistence: "standard",
+                renewPersistentDeadline: false,
+              },
+            },
+          ]);
+          assert.deepEqual(setToolsCalls, [
+            {
+              conversation: "42",
+              tools: ["read", "edit", "intercom"],
+            },
+          ]);
+
+          // When persistence fields are omitted, ModelChoice does not include those keys.
+          await syncChildModel(
+            {
+              conversationId: 42,
+              model: { provider: "prov-2", modelId: "gemini-4-neon" },
+              thinking: "low",
+            },
+            ctx,
+          );
+          const secondModel = setModelCalls[1]?.model;
+          assert.ok(isRecord(secondModel));
+          assert.equal(Object.hasOwn(secondModel, "persistence"), false);
+          assert.equal(Object.hasOwn(secondModel, "renewPersistentDeadline"), false);
+
+          failMissingConversation = true;
+          await syncChildModel(
+            {
+              conversationId: 99,
+              model: { provider: "prov-2", modelId: "gemini-4-neon" },
+              tools: ["read"],
+            },
+            ctx,
+          );
+          failMissingConversation = false;
+          assert.equal(restoreErrors.length, errorsBefore);
+
+          // 8) Unexpected server errors are reported via reportError without breaking delegation/continue.
+          failUnexpected = true;
+          await registerChild({ runId: 18, conversationId: 58, name: "err-child" }, ctx);
+          await syncChildModel(
+            {
+              conversationId: 42,
+              model: { provider: "prov-2", modelId: "gemini-4-neon" },
+              tools: ["read"],
+            },
+            ctx,
+          );
+          failUnexpected = false;
+          assert.equal(restoreErrors.length, errorsBefore + 3);
+        } finally {
+          workerState.harness = prevHarness;
+          restoreErrors.length = errorsBefore;
+        }
       },
     );
   },

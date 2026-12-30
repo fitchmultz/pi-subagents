@@ -59,11 +59,13 @@ export function createSubagentsDurableExtensionWithPrimitives(
     modelThinkingLevel: _thinking,
     moveLocation,
     hostLocation,
+    registerChild: _registerChild,
+    syncChildModel: _syncChildModel,
     resolveModel: _resolveModel,
     prepareModels: _prepareModels,
     hostAdapters: _adapters,
     externalTransport,
-    inputDraft,
+    inputDraft: _inputDraft,
     host = "durable",
     ...peer
   } = options;
@@ -84,7 +86,7 @@ export function createSubagentsDurableExtensionWithPrimitives(
     throw new TypeError("host-adapter requires moveLocation or hostLocation");
   }
   const docs = documents(p);
-  const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, inputDraft, hostLocation);
+  const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, options);
   const engine = { p, docs, tasks: definitions, plan, options };
   return p.defineExtension({
     name: NAME,

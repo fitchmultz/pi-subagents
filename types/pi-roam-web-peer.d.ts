@@ -11,6 +11,9 @@ declare module "react" {
     callback: T,
     dependencies: readonly unknown[],
   ): T;
+  export function useState<S>(
+    initialState: S | (() => S),
+  ): readonly [S, (next: S | ((previous: S) => S)) => void];
 }
 
 declare module "react/jsx-runtime" {
@@ -40,7 +43,11 @@ declare module "react/jsx-runtime" {
       li: TextProps;
       code: TextProps;
       pre: TextProps;
-      button: TextProps & { type: "button"; onClick: () => void };
+      button: TextProps & {
+        type: "button";
+        onClick: () => void;
+        "aria-expanded"?: boolean | undefined;
+      };
     };
   }
 }
@@ -74,7 +81,6 @@ declare module "@earendil-works/elanor-react" {
     Positioner: Part;
     Popup: Part;
   };
-  export const Message: { Text: Part<{ showLessLabel: string; showMoreLabel: string }> };
   export const Heading: Part<{ level?: number; size?: number; dir?: string }>;
 }
 
@@ -152,9 +158,35 @@ declare module "@earendil-works/pi-roam/v1/web/providers" {
 }
 
 declare module "@earendil-works/pi-roam/v1/web/sessions" {
+  import type { SessionId } from "@earendil-works/pi-roam/v1";
   import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
   export type RunFailed = { readonly reason: string; readonly detail?: string | undefined };
   export function useFailureWords(failure: RunFailed | undefined): string | undefined;
+  export type SubagentRunState =
+    | { readonly kind: "busy" }
+    | { readonly kind: "failed"; readonly reason: string; readonly detail?: string | undefined }
+    | { readonly kind: "stopped"; readonly reason?: string | undefined }
+    | { readonly kind: "idle" };
+  export type SubagentRow = {
+    readonly conversation: ConversationKey;
+    readonly name: string;
+    readonly run: SubagentRunState;
+    readonly lastActivityAt: number;
+    readonly forked: boolean;
+  };
+  export function useSessionAgent(
+    session: SessionId,
+    read: readonly ["subagents"],
+  ):
+    | { readonly kind: "loading" | "unavailable" | "failed" }
+    | {
+        readonly kind: "ready";
+        readonly held: {
+          readonly data: {
+            readonly subagents: { readonly rows: readonly SubagentRow[] };
+          };
+        };
+      };
   export type PaneConversation =
     | { readonly kind: "main"; readonly conversation: ConversationKey }
     | { readonly kind: "subagent"; readonly conversation: ConversationKey; readonly name: string };
