@@ -13,6 +13,7 @@ import { renderWorkbenchFrame } from "../../src/agent/observe-workbench-layout.t
 import {
   fixture,
   mouse,
+  plainTheme,
   saveSettledRun,
   VirtualTerminal,
   waitUntil,
@@ -39,6 +40,7 @@ function testReading(t: TestContext, store: ObserverStore, id: string): Reading 
   initTheme("dark", false);
   const reading = new Reading(store.watch(id), {
     tui: new tui.TuiAltScreen(new VirtualTerminal(), false),
+    theme: plainTheme,
     hideThinking: false,
     initiallyPaused: true,
     changed: () => undefined,

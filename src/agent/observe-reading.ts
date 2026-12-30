@@ -4,10 +4,6 @@ import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
 import { breakpointOf, type ObserverTheme } from "./observe-model.ts";
 
-function isColorDisabled(): boolean {
-  return process.env["NO_COLOR"] !== undefined && process.env["NO_COLOR"] !== "";
-}
-
 type ReadPosition =
   | { readonly kind: "following" }
   | { readonly kind: "frozen"; pending: boolean; destination: EntryAnchor | undefined };
@@ -24,7 +20,7 @@ export class Reading {
     watch: Watch,
     options: {
       tui: TUI;
-      theme?: ObserverTheme | undefined;
+      theme: ObserverTheme;
       hideThinking: boolean;
       initiallyPaused?: boolean | undefined;
       width?: number | undefined;
@@ -60,25 +56,13 @@ export class Reading {
     } else {
       this.transcript.sync();
     }
-    const scrollbarTrackStyle = (text: string): string => {
-      if (options.theme !== undefined) {
-        return options.theme.fg("dim", text);
-      }
-      return isColorDisabled() ? text : `\x1b[90m${text}\x1b[39m`;
-    };
-    const scrollbarThumbStyle = (text: string): string => {
-      if (options.theme !== undefined) {
-        return options.theme.fg("muted", text);
-      }
-      return isColorDisabled() ? text : `\x1b[37m${text}\x1b[39m`;
-    };
     this.scroll = new ScrollView(this.transcript, {
       follow: "end",
       primary: false,
       overscroll: "contain",
       scrollbar: "always",
-      scrollbarTrackStyle,
-      scrollbarThumbStyle,
+      scrollbarTrackStyle: (text) => options.theme.fg("dim", text),
+      scrollbarThumbStyle: (text) => options.theme.fg("muted", text),
     });
   }
   get following(): boolean {

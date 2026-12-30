@@ -28,6 +28,7 @@ import {
   fixture,
   isolateObservationSockets,
   now,
+  plainTheme,
   observationSocket,
   saveActor,
   saveRun,
@@ -754,6 +755,7 @@ nodeTest(
     initTheme("dark", false);
     const reading = new Reading(store.watch(id), {
       tui: new tui.TuiAltScreen(new VirtualTerminal(), false),
+      theme: plainTheme,
       hideThinking: false,
       changed: () => undefined,
       loaded: () => undefined,
