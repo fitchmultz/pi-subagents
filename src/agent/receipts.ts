@@ -65,6 +65,35 @@ function sidecar(file: string): string {
   return `${file}.agent-completions.json`;
 }
 
+const MAX_RECEIPT_CACHE_BYTES = 8 * 1024 * 1024;
+
+function readSidecar(file: string): unknown {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  // Windows lacks these POSIX flags; don't open a link or special file there either.
+  if (!(O_NOFOLLOW > 0 && O_NONBLOCK > 0) && !fs.lstatSync(file).isFile()) {
+    return;
+  }
+  // Open non-blocking so a FIFO without a writer can't stall before fstat.
+  const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_RECEIPT_CACHE_BYTES) {
+      return;
+    }
+    const bytes = Buffer.allocUnsafe(stat.size);
+    for (let offset = 0; offset < bytes.length;) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) {
+        return;
+      }
+      offset += count;
+    }
+    return JSON.parse(bytes.toString("utf8")) as unknown;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function cachedCompletions(receipts: unknown): Prefix["completions"] | undefined {
   if (!isUnknownArray(receipts)) {
     return;
@@ -95,7 +124,7 @@ function readCachedReceipts(
   size: number,
 ): Prefix | undefined {
   try {
-    const cache: unknown = JSON.parse(fs.readFileSync(sidecar(file), "utf8"));
+    const cache = readSidecar(sidecar(file));
     if (!isRecord(cache)) {
       return;
     }

@@ -67,6 +67,17 @@ nodeTest(
     assert.deepEqual(await cold(), expected);
     assert.ok(bytes < source.length / 2, "an unchanged journal only needs a header read");
 
+    if (process.platform !== "win32") {
+      const target = path.join(directory, "elsewhere.json");
+      const snapshot = fs.readFileSync(cache, "utf8");
+      fs.renameSync(cache, target);
+      fs.symlinkSync(target, cache);
+      assert.deepEqual(await cold(), expected);
+      assert.ok(bytes >= source.length, "even a valid receipt cache behind a symlink is ignored");
+      assert.equal(fs.lstatSync(cache).isFile(), true, "the native scan rebuilds a regular cache");
+      assert.equal(fs.readFileSync(target, "utf8"), snapshot);
+    }
+
     fs.writeFileSync(
       cache,
       fs.readFileSync(cache, "utf8").replace("receipt-first", "receipt-bogus"),

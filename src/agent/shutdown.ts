@@ -13,7 +13,7 @@ import {
   type ActorIdentity,
   type OwnedProcess,
 } from "./process.ts";
-import { list, runDirectories, savedLaunch } from "./storage.ts";
+import { hasSavedLaunch, list, runDirectories, savedLaunch } from "./storage.ts";
 
 export function stopRun(
   base: string,
@@ -80,6 +80,7 @@ export async function stopChildren(
       : underOwnershipLock(base, operation, canContinue);
   const phase1 = await runPhase(() => {
     const unresolved = new Set<string>();
+    const failedLaunches = new Map<string, { error: unknown; missing: boolean }>();
     const targets: ReturnType<typeof requestStop>["targets"] = [];
     const cooperativeActors: ActorIdentity[] = [];
     const stopRoot = (launch: Launch) => {
@@ -92,18 +93,24 @@ export async function stopChildren(
       }
     };
     for (const id of runDirectories(base)) {
+      let missingLaunch = false;
       try {
         if (!hasShutdownWork(path.join(base, id))) {
           continue;
         }
         unresolved.add(id);
+        missingLaunch = !hasSavedLaunch(base, id);
         const launch = savedLaunch(base, id, owner);
         if (launch.rootId === id) {
           unresolved.delete(id);
           stopRoot(launch);
         }
       } catch (error) {
-        report(`Child shutdown ${id}: ${errorText(error)}`);
+        if (unresolved.has(id)) {
+          failedLaunches.set(id, { error, missing: missingLaunch });
+        } else {
+          report(`Child shutdown ${id}: ${errorText(error)}`);
+        }
       }
     }
     if (unresolved.size > 0) {
@@ -111,6 +118,9 @@ export async function stopChildren(
       for (const id of list(base)) {
         if (unresolved.size === 0) {
           break;
+        }
+        if (failedLaunches.has(id)) {
+          continue;
         }
         try {
           const launch = savedLaunch(base, id, owner);
@@ -120,6 +130,11 @@ export async function stopChildren(
         } catch (error) {
           report(`Child shutdown ${id}: ${errorText(error)}`);
         }
+      }
+    }
+    for (const [id, failure] of failedLaunches) {
+      if (!failure.missing || unresolved.has(id)) {
+        report(`Child shutdown ${id}: ${errorText(failure.error)}`);
       }
     }
     return { targets, cooperativeActors };

@@ -26,7 +26,7 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
-async function main(t: TestContext, ids: string[], mode: "tui" | "print" = "print") {
+async function main(t: TestContext, ids: string[], mode: "tui" | "rpc" | "print" = "print") {
   // A detached process has a real birth identity but no handle in the owner's actor registry.
   const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
     detached: true,
@@ -76,11 +76,16 @@ async function main(t: TestContext, ids: string[], mode: "tui" | "print" = "prin
   });
   const { session, pi, faux, context } = native;
   let closed = false;
-  const close = async () => {
+  const close = async (processExiting?: true) => {
     if (!closed) {
       closed = true;
       await reap();
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      const event = {
+        type: "session_shutdown",
+        reason: "quit",
+        ...(processExiting === true ? { processExiting } : {}),
+      } as const;
+      await session.extensionRunner.emit(event);
     }
   };
   t.after(async () => {
@@ -118,9 +123,13 @@ async function main(t: TestContext, ids: string[], mode: "tui" | "print" = "prin
   };
 }
 
-for (const mode of ["tui", "print"] as const) {
+for (const [mode, processExiting] of [
+  ["tui", undefined],
+  ["rpc", undefined],
+  ["tui", true],
+] as const) {
   nodeTest(
-    `Darwin quit ${mode === "tui" ? "abandons the TUI watch and ignores a late error" : "closes the SDK watch"}`,
+    `Darwin quit ${processExiting === true ? "abandons the watch on process exit and ignores a late error" : `closes the embedded ${mode} watch`}`,
     { skip: process.platform !== "darwin" },
     async (t) => {
       const watches = t.mock.method(nativeFS, "watch");
@@ -139,8 +148,8 @@ for (const mode of ["tui", "print"] as const) {
         close.mock.restore();
         watcher.close();
       });
-      await fixture.close();
-      if (mode === "tui") {
+      await fixture.close(processExiting);
+      if (processExiting === true) {
         assert.equal(close.mock.callCount(), 0);
         assert.equal(unref.mock.callCount(), 1);
         assert.equal(watcher.listenerCount("change"), 0);

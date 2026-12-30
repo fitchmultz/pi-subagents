@@ -937,6 +937,64 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "shutdown recovers lost root launches quietly and reports invalid roots only once",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-shutdown-root-recovery-"));
+    const roots = ["lost", "corrupt", "foreign"] as const;
+    const children = roots.map(() =>
+      spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        detached: true,
+        stdio: "ignore",
+      }),
+    );
+    const exits = children.map((child) => once(child, "exit"));
+    t.after(async () => {
+      for (const child of children) {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+      await Promise.all(exits);
+      fs.rmSync(base, { recursive: true, force: true });
+    });
+    await Promise.all(children.map((child) => once(child, "spawn")));
+    const owner = "owner";
+    for (const [index, rootId] of roots.entries()) {
+      const child = children[index];
+      assert.ok(child?.pid !== undefined);
+      const directory = path.join(base, rootId);
+      write(path.join(directory, "actor.lock", "process.json"), {
+        ...ownIdentity(child.pid),
+        token: rootId,
+      });
+      const root = {
+        ...usageLaunch(path.join(directory, "child.jsonl")),
+        id: rootId,
+        rootId,
+        owner,
+      };
+      const id = `z-${rootId}`;
+      write(path.join(base, id, "launch.json"), { ...root, id, predecessor: rootId });
+      if (rootId === "corrupt") {
+        fs.writeFileSync(path.join(directory, "launch.json"), "{");
+      } else if (rootId === "foreign") {
+        write(path.join(directory, "launch.json"), { ...root, owner: "another-owner" });
+      }
+    }
+    const reports: string[] = [];
+    await stopChildren(base, owner, (message) => reports.push(message));
+    assert.deepEqual(
+      reports.map((message) => message.split(":")[0]),
+      ["Child shutdown corrupt", "Child shutdown foreign"],
+    );
+    assert.deepEqual(
+      await Promise.all(exits),
+      roots.map(() => [null, "SIGTERM"]),
+    );
+  },
+);
+
 nodeTest("retired attachments request all owned stops before joining any actor", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-retained-parallel-"));
   const children = ["first", "second"].map(() =>
