@@ -4,19 +4,21 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { obj, str } from "@earendil-works/pi-schema";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readJsonProjection } from "../shared/journal-frames.ts";
 import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { RUNNER_IDLE_PARK_MS, type Launch, type Parked } from "./contracts.ts";
 import { errorText, loadSDK, runtimeEntry, type WorkerSDK, type WorkingState } from "./host.ts";
 import {
   conversation,
-  latest,
-  launchAt,
-  list,
+  latestSaved,
   missing,
   read,
+  runDirectories,
   runDirectory,
   savedEntries,
+  savedLaunch,
+  withRuntime,
   write,
   writeLiveSnapshot,
 } from "./storage.ts";
@@ -25,7 +27,6 @@ import {
   alive,
   liveShellFile,
   observeAlive,
-  parkFailure,
   pruneParkingOrphans,
   shell,
   wakeActor,
@@ -34,6 +35,7 @@ import {
 import { pendingActorReset } from "./run-state.ts";
 import {
   generation,
+  handoffToken,
   inspectPark,
   parkedAuthority,
   parkedFile,
@@ -528,7 +530,6 @@ export class Parking {
     } finally {
       await hold.release();
     }
-    this.pruneOrphans();
   }
 }
 /** Release uncommitted preparation; only a resident actor may clear its launcher marker. */
@@ -561,15 +562,36 @@ export interface OwnedRuns {
   readonly owner: string;
 }
 
+const PEER_LAUNCH_FIELDS = new Set(["id", "owner", "sessionId"]);
+
+function matchesPeer(runs: OwnedRuns, id: string, peer: string): boolean {
+  try {
+    const fields = readJsonProjection(
+      path.join(runDirectory(runs.base, id), "launch.json"),
+      (keys) => keys.length === 0 || (keys.length === 1 && PEER_LAUNCH_FIELDS.has(String(keys[0]))),
+    );
+    return (
+      fields.id === id &&
+      fields.owner === runs.owner &&
+      typeof fields.sessionId === "string" &&
+      nativePeerId(fields.sessionId) === peer
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The broker names a parked child by native peer ID; only this owner's conversations match. */
 function ownedRun(runs: OwnedRuns | undefined, peer: unknown): Launch | undefined {
-  const launch =
-    runs && typeof peer === "string"
-      ? list(runs.base)
-          .map((id) => launchAt(runs.base, id, runs.owner))
-          .find((candidate) => nativePeerId(candidate.sessionId) === peer)
-      : undefined;
-  return launch && runs && latest(runs.base, launch);
+  if (!runs || typeof peer !== "string") {
+    return undefined;
+  }
+  for (const id of runDirectories(runs.base)) {
+    if (matchesPeer(runs, id, peer)) {
+      return latestSaved(runs.base, savedLaunch(runs.base, id, runs.owner));
+    }
+  }
+  return undefined;
 }
 
 /** The captured leaf's root-to-leaf path, as a live session manager reports it. */
@@ -581,18 +603,24 @@ function branchOf(state: WorkingState): ReturnType<NativeHistory["getBranch"]> {
     entry !== undefined;
     entry = entries.get(entry.parentId ?? "")
   ) {
-    branch.unshift(entry);
+    branch.push(entry);
   }
-  return branch;
+  return branch.reverse();
 }
 async function history(
   runs: OwnedRuns | undefined,
   peer: string,
 ): Promise<NativeHistory | undefined> {
   const launch = ownedRun(runs, peer);
-  const restore = launch && (await loadSDK(launch.sdk)).readWorkingSession;
-  const state =
-    runs && launch && parkedState(conversation(runs.base, launch), launch, restore)?.saved;
+  if (!launch || !runs) {
+    return undefined;
+  }
+  const dir = conversation(runs.base, launch);
+  if (!parkedFile(dir)) {
+    return undefined;
+  }
+  const restore = (await loadSDK(launch.sdk)).readWorkingSession;
+  const state = parkedState(dir, launch, restore)?.saved;
   return state && { getBranch: () => branchOf(state) };
 }
 
@@ -659,7 +687,12 @@ export async function awaitParkRestore(
         break;
       }
       if (!live || state.evidence.exit !== undefined) {
-        parkFailure(base, launch, restoring);
+        // The ownership lock is not held; re-reading could mix two wake generations.
+        if (handoffToken(state.evidence, false, restoring.token) !== originalToken) {
+          throw new Error(
+            "Parked working state belongs to another actor generation; nothing was reopened.",
+          );
+        }
         return originalToken;
       }
       // Preflight may outlast the budget. Only a still-live owner of this cut needs more time.
@@ -744,7 +777,7 @@ export class ParkedChildren {
       if (!current || !launch) {
         throw new Error("No active agent runtime owns this parked child.");
       }
-      await wakeActor(current.base, launch, cancelled);
+      await wakeActor(current.base, withRuntime(launch), cancelled);
       await awaitWake(current.base, launch, cancelled, registered === undefined);
       return { status: "requested" };
     } catch (error) {

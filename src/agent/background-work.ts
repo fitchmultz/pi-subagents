@@ -6,10 +6,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Waiting } from "./contracts.ts";
 import type { WorkerSDK } from "./host.ts";
-import { actor, observeAlive } from "./process.ts";
+import { actor, localActorPresence, observeAlive, type OwnedProcess } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
-import { launchAt, list, write } from "./storage.ts";
+import { list, savedLaunch, write } from "./storage.ts";
 import { Wake } from "./wake.ts";
 
 /** Unfinished work that will message its session when it ends, as the session lists it. */
@@ -42,22 +42,39 @@ function toBackgroundWorkItem(
     cancel: () => Promise.try(() => stop(launch)),
   };
 }
-async function pendingNotice(
+interface PendingNotice {
+  readonly launch: Launch;
+  readonly state: RunState.RunState;
+  readonly probeIndex?: number | undefined;
+}
+function pendingNotice(
   base: string,
   launch: Launch,
   stateModule: typeof RunState,
-): Promise<boolean> {
+  claims: OwnedProcess[],
+): PendingNotice | undefined {
   const state = stateModule.readRunState(base, launch);
   if (state.kind === "settled") {
-    return state.result.owner === launch.owner && state.result.id === launch.id;
+    return state.result.owner === launch.owner && state.result.id === launch.id
+      ? { launch, state }
+      : undefined;
   }
   const claim = actor(base, launch);
   if (!claim) {
-    return false;
+    return undefined;
   }
   // After admission the actor owes a notice even if it exits without a result.
-  const pending = state.kind === "admitted" || (await observeAlive([claim]))[0] === true;
-  return stateModule.runStatus(base, launch, state, { live: pending }) === "running";
+  if (state.kind === "admitted") {
+    return { launch, state };
+  }
+  // Read durable evidence inside this run's error boundary, not in the shared probe.
+  const local = localActorPresence(claim);
+  if (local !== undefined) {
+    return local ? { launch, state } : undefined;
+  }
+  const { directory: _, ...identity } = claim;
+  const probeIndex = claims.push(identity) - 1;
+  return { launch, state, probeIndex };
 }
 /** Reports active or undelivered subagent runs for the fork's `background_work` event. */
 export async function subagentBackgroundWork(
@@ -70,22 +87,35 @@ export async function subagentBackgroundWork(
   }
   const stateModule = await import("./run-state.ts");
   const receipts = completionReceipts(sessionManager, owner);
-  const work: BackgroundWork[] = [];
+  const pending: PendingNotice[] = [];
+  const claims: OwnedProcess[] = [];
   for (const id of ids) {
     if (receipts.has(id)) {
       continue;
     }
     try {
-      const launch = launchAt(base, id, owner);
-      if (await pendingNotice(base, launch, stateModule)) {
-        work.push(toBackgroundWorkItem(launch, input.survivesRestart, input.stop));
+      const notice = pendingNotice(base, savedLaunch(base, id, owner), stateModule, claims);
+      if (notice) {
+        pending.push(notice);
       }
     } catch {
       // Reconciliation reports the damaged run and watches for repair.
       continue;
     }
   }
-  return work;
+  const verdicts = claims.length > 0 ? await observeAlive(claims) : [];
+  return pending.flatMap(({ launch, state, probeIndex }) => {
+    try {
+      const live = probeIndex === undefined || verdicts[probeIndex] === true;
+      return state.kind === "settled" ||
+        stateModule.runStatus(base, launch, state, { live }) === "running"
+        ? [toBackgroundWorkItem(launch, input.survivesRestart, input.stop)]
+        : [];
+    } catch {
+      // Reconciliation reports the damaged run and watches for repair.
+      return [];
+    }
+  });
 }
 /**
  * Fork-only: the session lists the work that can still wake it. Official Pi cannot, so its

@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -12,8 +13,8 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { generation, handoffToken, recordWakeFailure } from "../../src/agent/generation.ts";
-import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
-import { awaitParkRestore, Parking } from "../../src/agent/parking.ts";
+import { loadSDK, packageRoot, runtimeEntry, type WorkingState } from "../../src/agent/host.ts";
+import { awaitParkRestore, ParkedChildren, Parking } from "../../src/agent/parking.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { pendingActorReset, readRunState } from "../../src/agent/run-state.ts";
 import {
@@ -33,6 +34,7 @@ import {
   successor,
   write,
 } from "../../src/agent/storage.ts";
+import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -97,6 +99,142 @@ function parkedFixture(
   }
   return { authority, state, token };
 }
+
+nodeTest(
+  "parked lookup skips damaged and foreign siblings and stops at the matching run",
+  async (t) => {
+    const { base, launch, runDir } = fixture(t);
+    const file = path.join(runDir, "launch.json");
+    const peer = nativePeerId(launch.sessionId);
+    const children = new ParkedChildren(() => ({ base, owner: launch.owner }), t.signal);
+    const sibling = (id: string) => path.join(base, id, "launch.json");
+    const unusedSDK = path.join(base, "unused-sdk");
+    const last = sibling("z-later");
+    fs.mkdirSync(path.dirname(sibling("a-broken")));
+    fs.writeFileSync(sibling("a-broken"), "{broken");
+    write(sibling("b-foreign"), { ...launch, id: "b-foreign", owner: "another-owner" });
+    write(sibling("c-mismatch"), launch);
+    write(sibling("d-unrelated"), {
+      ...launch,
+      id: "d-unrelated",
+      sessionId: "other-session",
+      sdk: unusedSDK,
+    });
+    write(last, { ...launch, id: "z-later" });
+    write(file, launch);
+    const open = t.mock.method(fs, "openSync");
+    const readFile = t.mock.method(fs, "readFileSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    assert.equal(await children.history(peer), undefined);
+    const wake = await children.wake(peer);
+    assert.equal(wake.status, "failed");
+    assert.match(wake.reason, /No parked working state for this configuration/);
+    assert.ok(open.mock.calls.some(({ arguments: [name] }) => name === file));
+    assert.ok(!open.mock.calls.some(({ arguments: [name] }) => name === last));
+    assert.ok(
+      !readFile.mock.calls.some(
+        ({ arguments: [name] }) => name === path.join(unusedSDK, "package.json"),
+      ),
+    );
+
+    write(file, { ...launch, prompt: 1 });
+    await assert.rejects(children.history(peer), /prompt/);
+  },
+);
+
+nodeTest("parked history only loads the SDK when the parked authority exists", async (t) => {
+  const { base, launch, runDir } = fixture(t);
+  const sdk = packageRoot();
+  write(path.join(runDir, "launch.json"), { ...launch, sdk });
+  const children = new ParkedChildren(() => ({ base, owner: launch.owner }), t.signal);
+  const peer = nativePeerId(launch.sessionId);
+  const readFile = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  assert.equal(await children.history(peer), undefined);
+  assert.ok(
+    !readFile.mock.calls.some(({ arguments: [name] }) => name === path.join(sdk, "package.json")),
+  );
+
+  fs.writeFileSync(path.join(runDir, "parked.json"), "{broken");
+  await assert.rejects(children.history(peer), /Invalid JSON file .*parked\.json/);
+});
+
+nodeTest("parked history follows the saved leaf's branch in root-to-leaf order", async (t) => {
+  const sdkRoot = packageRoot();
+  const sdk = await loadSDK(sdkRoot);
+  if (!sdk.writeWorkingSession) {
+    t.skip("native working-session parking requires Fitch Pi");
+    return;
+  }
+  const { agentDir, base, cwd, runDir } = fixture(t);
+  const manager = sdk.SessionManager.create(cwd, runDir);
+  const native = await createNativeSessionFixture({ cwd, agentDir, sessionManager: manager });
+  t.after(() => native.dispose());
+  const initialBranch = manager.getBranch().map(({ id }) => id);
+  const root = manager.appendMessage({ role: "user", content: "Root", timestamp: 1 });
+  manager.appendMessage(fauxAssistantMessage("Discarded branch"));
+  manager.branch(root);
+  const middle = manager.appendMessage(fauxAssistantMessage("Retained branch"));
+  const leaf = manager.appendMessage({ role: "user", content: "Leaf", timestamp: 2 });
+  const sessionFile = manager.getSessionFile();
+  assert.ok(sessionFile !== undefined);
+  const launch = {
+    ...usageLaunch(sessionFile),
+    agentDir,
+    cwd,
+    sdk: sdkRoot,
+    sessionId: manager.getSessionId(),
+  };
+  const token = "captured-branch";
+  const state = path.join(runDir, `working-${token}.json`);
+  const canCapture = (
+    session: object,
+  ): session is {
+    readonly acquireWorkingSession: (options: {
+      boundary: "settled";
+      entries: "journal";
+    }) => Promise<{
+      readonly state: WorkingState;
+      readonly release: () => Promise<void>;
+    }>;
+  } => "acquireWorkingSession" in session && typeof session.acquireWorkingSession === "function";
+  assert.ok(canCapture(native.session));
+  const hold = await native.session.acquireWorkingSession({
+    boundary: "settled",
+    entries: "journal",
+  });
+  try {
+    sdk.writeWorkingSession(state, hold.state);
+  } finally {
+    await hold.release();
+  }
+  write(path.join(runDir, "launch.json"), launch);
+  write(path.join(runDir, "parked.json"), {
+    token,
+    cwd,
+    state,
+    sessionId: launch.sessionId,
+    leafId: leaf,
+    digest: createHash("sha256").update(fs.readFileSync(state)).digest("hex"),
+  });
+  const children = new ParkedChildren(() => ({ base, owner: launch.owner }), t.signal);
+  const history = await children.history(nativePeerId(launch.sessionId));
+  assert.ok(history);
+  assert.deepEqual(
+    history.getBranch().map(({ id }) => id),
+    [...initialBranch, root, middle, leaf],
+  );
+});
 
 nodeTest("pruning retires a stale parking marker with no working files", (t) => {
   const { base, launch, runDir } = fixture(t);
@@ -484,6 +622,35 @@ nodeTest("an exit receipt during the final live probe wins over an expired budge
   assert.equal(await pending, parked.token);
 });
 
+nodeTest("a new wake cannot invalidate the dead wake's already observed handoff", async (t) => {
+  const { base, launch, runDir, parked, current, claim, publishExit } = restoringFixture(t);
+  recordWakeFailure(runDir, current.token, "startup failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  publishExit();
+  const receipt = path.join(runDir, `wake-failure-${current.token}.json`);
+  const replacement = { ...current, token: "replacement-wake" };
+  const open = fs.openSync;
+  let reads = 0;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    const fd = open(...args);
+    // Publish the new claim after the post-probe snapshot has opened the old handoff.
+    if (args[0] === receipt && ++reads === 2) {
+      write(claim, replacement);
+    }
+    return fd;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await awaitParkRestore(base, launch, t.signal, AbortSignal.abort()), parked.token);
+    assert.equal(actor(base, launch)?.token, replacement.token);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 nodeTest("slow preflight cannot time out a dead wake's valid handoff", async (t) => {
   const { base, launch, runDir, parked, current, publishExit } = restoringFixture(t);
   const saved = generation(runDir, current).parked;
@@ -774,6 +941,36 @@ nodeTest("maintenance CLI reclaims a fresh oversized snapshot left by a closed a
   const candidates = [authority, state, marker, orphan];
   assert.match(run("--dry-run"), /Would prune 2 parking snapshots\.$/);
   assert.ok(candidates.every(fs.existsSync));
-  assert.match(run("--apply"), /Pruned 2 parking snapshots\.$/);
+  const inaccessible = path.join(base, "disappearing-run");
+  fs.mkdirSync(inaccessible);
+  // Replace the directory after enumeration so probing its launch really raises ENOTDIR.
+  const preload = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const read = fs.readdirSync;
+    fs.readdirSync = (dir, options) => {
+      const entries = read(dir, options);
+      if (dir === ${JSON.stringify(base)}) {
+        fs.rmdirSync(${JSON.stringify(inaccessible)});
+        fs.writeFileSync(${JSON.stringify(inaccessible)}, "");
+      }
+      return entries;
+    };
+    syncBuiltinESMExports();
+  `;
+  const applied = spawnSync(
+    process.execPath,
+    [
+      `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+      cli,
+      "--root",
+      path.dirname(base),
+      "--apply",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(applied.status, 1);
+  assert.match(applied.stderr, /Skipped .*disappearing-run: ENOTDIR/);
+  assert.match(applied.stdout.trim(), /Pruned 2 parking snapshots\.$/);
   assert.ok(candidates.every((file) => !fs.existsSync(file)));
 });

@@ -177,6 +177,46 @@ nodeTest("Windows actor liveness never uses ps or signals an unverified PID", as
   assert.equal(exec.mock.callCount(), 0);
 });
 
+nodeTest(
+  "waiting for a stopping Darwin actor uses asynchronous ps",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stopping-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const directory = path.join(base, "run");
+    const launch = usageLaunch(path.join(directory, "child.jsonl"));
+    const token = "stopping-actor";
+    write(path.join(directory, "actor.lock", "process.json"), {
+      pid: process.pid,
+      token,
+      identity: "unverified",
+    });
+    write(path.join(directory, `stopping-${token}.json`), {});
+    const signal = new AbortController();
+    const cancelled = new Error("observed the stopping actor");
+    const kill = process.kill.bind(process);
+    t.mock.method(process, "kill", (pid: number, command: NodeJS.Signals | number) => {
+      if (pid === process.pid && command === 0) {
+        signal.abort(cancelled);
+      }
+      return kill(pid, command);
+    });
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    const batched = t.mock.method(childProcess, "execFile");
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    await assert.rejects(ensureActor(base, launch, signal.signal), (error) => error === cancelled);
+    assert.equal(
+      batched.mock.calls.filter(({ arguments: [file] }) => file === "/bin/ps").length,
+      1,
+    );
+    assert.equal(blocking.mock.callCount(), 0);
+  },
+);
+
 nodeTest("Stop queues and reports a cooperative request without confirming exit", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-stop-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));

@@ -15,10 +15,10 @@ function pruneOwner(root: string, owner: string, apply: boolean) {
   let shells = 0;
   let snapshots = 0;
   for (const id of directories(base)) {
-    if (lstatSync(join(base, id, "launch.json"), { throwIfNoEntry: false })?.isFile() !== true) {
-      continue;
-    }
     try {
+      if (lstatSync(join(base, id, "launch.json"), { throwIfNoEntry: false })?.isFile() !== true) {
+        continue;
+      }
       const launch = launchAt(base, id, owner);
       if (launch.rootId === id) {
         shells += pruneClosedShells(base, launch, apply);

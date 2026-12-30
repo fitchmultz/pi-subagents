@@ -94,7 +94,8 @@ function probe(identity: Pick<ProcessIdentity, "pid" | "identity">): boolean | u
 function hasExitReceipt(identity: ActorIdentity): boolean {
   return exitReceipt(identity.directory, identity) !== undefined;
 }
-function localActorPresence(identity: ClaimedProcess | ActorIdentity): boolean | undefined {
+/** Local tracking or a durable exit can answer without a process-table lookup. */
+export function localActorPresence(identity: ClaimedProcess | ActorIdentity): boolean | undefined {
   if (!("directory" in identity)) {
     return undefined;
   }
@@ -239,7 +240,10 @@ async function awaitStopping(
     // A stopping or preparing generation keeps its claim until it exits or drops its marker.
     for (;;) {
       const evidence = generation(dir, existing);
-      if ((!evidence.stopping && !evidence.parking) || !alive(existing)) {
+      if (
+        (!evidence.stopping && !evidence.parking) ||
+        (await observeAlive([existing]))[0] === false
+      ) {
         break;
       }
       signal?.throwIfAborted();
