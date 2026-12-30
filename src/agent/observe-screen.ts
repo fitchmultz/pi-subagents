@@ -32,9 +32,12 @@ const CONNECTION_RETRY_MS = 5000;
 type ScreenView = "empty" | "visible" | "hidden" | "failed";
 type DetailsCache = { readonly id: string; readonly snapshot: RunDetailsSnapshot | undefined };
 type ModeState = { readonly layoutMode: LayoutMode; readonly paneFocus: PaneFocus };
-type ConnectionAttempt = Pick<Watch["launch"], "id" | "rootId" | "sessionId"> & {
+type ConnectionTarget = Pick<Watch["launch"], "id" | "rootId" | "sessionId"> & {
   readonly token: string | undefined;
+};
+type ConnectionAttempt = ConnectionTarget & {
   readonly retryAt: number;
+  activityReady: boolean;
 };
 type SimpleGlobalKind = Exclude<
   keymap.GlobalIntent["kind"],
@@ -329,7 +332,6 @@ export class ObserverScreen extends layout.VStack {
       previous.reading.transcript.pause();
       this.clearActiveTimers();
       this.connection.pause();
-      this.connectionAttempt = undefined;
     }
     if (replaced) {
       this.connection.clear();
@@ -358,20 +360,10 @@ export class ObserverScreen extends layout.VStack {
       this.connectionAttempt = undefined;
       return;
     }
-    const token = row.actorToken;
-    const target = { id, rootId, sessionId, token };
-    const attempt = this.connectionAttemptFor(id, sessionId, token);
-    if (this.connection.isActive(target)) {
-      if (this.connection.connecting && attempt === undefined) {
-        this.connectionAttempt = { ...target, retryAt: performance.now() + CONNECTION_RETRY_MS };
-      }
+    const target = { id, rootId, sessionId, token: row.actorToken };
+    if (!this.beginConnectionAttempt(target, row.runningTools !== undefined)) {
       return;
     }
-    const now = performance.now();
-    if (attempt !== undefined && now < attempt.retryAt) {
-      return;
-    }
-    this.connectionAttempt = { ...target, retryAt: now + CONNECTION_RETRY_MS };
     try {
       const watch = opened ?? this.options.data.watch(id);
       if (watch.identity !== undefined) {
@@ -379,19 +371,32 @@ export class ObserverScreen extends layout.VStack {
         this.schedule();
       }
     } catch {
-      /* Owner refresh retries; preserve the last confirmed conversation meanwhile. */
+      /* Keep the last confirmed conversation while this actor is unavailable. */
     }
   }
 
-  private connectionAttemptFor(
-    id: string,
-    sessionId: string,
-    token: string | undefined,
-  ): ConnectionAttempt | undefined {
-    const attempt = this.connectionAttempt;
-    return attempt?.id === id && attempt.sessionId === sessionId && attempt.token === token
-      ? attempt
-      : undefined;
+  private beginConnectionAttempt(target: ConnectionTarget, activityReady: boolean): boolean {
+    const previous = this.connectionAttempt;
+    const attempt =
+      previous?.id === target.id &&
+      previous.rootId === target.rootId &&
+      previous.sessionId === target.sessionId &&
+      previous.token === target.token
+        ? previous
+        : undefined;
+    const becameReady = activityReady && attempt?.activityReady === false;
+    if (attempt !== undefined) {
+      attempt.activityReady = activityReady;
+    }
+    if (this.connection.isActive(target)) {
+      return false;
+    }
+    const now = performance.now();
+    if (attempt !== undefined && now < attempt.retryAt && !becameReady) {
+      return false;
+    }
+    this.connectionAttempt = { ...target, retryAt: now + CONNECTION_RETRY_MS, activityReady };
+    return true;
   }
 
   private connectionChanged(): void {
@@ -502,14 +507,6 @@ export class ObserverScreen extends layout.VStack {
   }
 
   refreshActivity(): void {
-    const attempt = this.connectionAttempt;
-    if (
-      attempt !== undefined &&
-      !this.connection.isActive(attempt) &&
-      this.options.data.row(attempt.id)?.runningTools !== undefined
-    ) {
-      this.connectionAttempt = undefined;
-    }
     this.schedule();
   }
 
@@ -536,7 +533,6 @@ export class ObserverScreen extends layout.VStack {
   }
 
   update(): void {
-    this.connectionAttempt = undefined;
     const now = Date.now();
     const visible = this.visibleRoster(now);
     this.pruneCollapsedGroups(visible.rows, now);

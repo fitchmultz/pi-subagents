@@ -3067,7 +3067,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a failed connection stops retrying on render and clears the Connecting indicator",
+  "a failed detail connection keeps its cooldown across renders and store notifications",
   { timeout: 5000 },
   async (t) => {
     const { base, store } = fixture(t);
@@ -3102,22 +3102,32 @@ nodeTest(
     renderText();
     renderText();
     assert.deepEqual(watchCalls, [id], "a new actor token gets one connection attempt");
-    screen.update();
-    renderText();
-    assert.deepEqual(watchCalls, [id, id], "an explicit update retries once");
+    for (let i = 0; i < 3; i++) {
+      screen.update();
+      renderText();
+    }
+    assert.deepEqual(watchCalls, [id], "inventory and usage notifications do not retry");
 
     offset = 10_000;
     renderText();
     renderText();
-    assert.deepEqual(watchCalls, [id, id, id], "the same actor can retry after cooldown");
+    assert.deepEqual(watchCalls, [id, id], "the same actor can retry after cooldown");
 
     const live = store.row(id);
     assert.ok(live);
     live.runningTools = 0;
     screen.refreshActivity();
-    await waitUntil(() => watchCalls.length === 4, "activity readiness retries without a render");
-    renderText();
-    assert.deepEqual(watchCalls, [id, id, id, id]);
+    await waitUntil(() => watchCalls.length === 3, "activity readiness retries without a render");
+    for (let i = 0; i < 3; i++) {
+      screen.refreshActivity();
+      screen.update();
+      renderText();
+    }
+    assert.deepEqual(watchCalls, [id, id, id], "a peer that stays ready does not retry");
+
+    screen.handleInput("\t");
+    screen.handleInput("\r");
+    assert.deepEqual(watchCalls, [id, id, id, id], "explicitly opening retries immediately");
   },
 );
 
