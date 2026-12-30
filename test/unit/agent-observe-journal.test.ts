@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { ConversationJournal, plainText } from "../../src/agent/journal-tail.ts";
+import { isRecord } from "../../src/shared/unknown.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 function fixture() {
@@ -351,3 +352,87 @@ nodeTest("plainText truncates by code point without leaving lone surrogates", ()
   assert.equal(many.isWellFormed(), true);
   assert.equal(Array.from(many).length, 512);
 });
+
+nodeTest(
+  "ConversationJournal.call returns undefined for missing or first result ids without scanning prior calls",
+  async () => {
+    const { root, file } = fixture();
+    try {
+      fs.appendFileSync(
+        file,
+        entry("call-1", null, {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "tool-1", name: "read", arguments: { path: "a" } }],
+        }),
+      );
+      fs.appendFileSync(
+        file,
+        entry("res-1", "call-1", {
+          role: "toolResult",
+          toolName: "read",
+          toolCallId: "tool-1",
+          content: [{ type: "text", text: "ok" }],
+        }),
+      );
+      fs.appendFileSync(
+        file,
+        entry("tail", "res-1", {
+          role: "assistant",
+          content: [{ type: "text", text: "done" }],
+        }),
+      );
+      const journal = new ConversationJournal(file, "child-session");
+      journal.entries();
+      assert.equal(await journal.call("tool-1", "missing-id"), undefined);
+      assert.equal(await journal.call("tool-1", "call-1"), undefined);
+      assert.deepEqual((await journal.call("tool-1", "res-1"))?.arguments, { path: "a" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+nodeTest(
+  "TextPage slices multi-page surrogate pairs and unpaired surrogates accurately without Array.from",
+  async (t) => {
+    const { root, file } = fixture();
+    try {
+      const pageSize = 32 * 1024;
+      const body = `${"a".repeat(pageSize - 2)}😀雪${"b".repeat(pageSize - 3)}\uD800x😀tail`;
+      fs.appendFileSync(
+        file,
+        entry("big", null, {
+          role: "assistant",
+          content: [{ type: "text", text: body }],
+        }),
+      );
+      const expectedPoints = Array.from(body);
+      const expectedPages = Math.ceil(expectedPoints.length / pageSize);
+      const journal = new ConversationJournal(file, "child-session");
+      const [record] = journal.entries();
+      assert.ok(record !== undefined);
+
+      const arrayFrom = t.mock.method(Array, "from");
+      const collected: string[] = [];
+      for (let pageIndex = 0; pageIndex < expectedPages; pageIndex += 1) {
+        const page = await journal.page(record, pageIndex);
+        assert.equal(page.pages, expectedPages);
+        const content = page.message.content;
+        assert.ok(Array.isArray(content));
+        const block: unknown = content[0];
+        assert.ok(isRecord(block));
+        assert.equal(typeof block.text, "string");
+        assert.equal(
+          block.text,
+          expectedPoints.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize).join(""),
+        );
+        collected.push(block.text);
+      }
+      assert.equal(arrayFrom.mock.callCount(), 0, "TextPage.take must not allocate via Array.from");
+      assert.equal(collected.join(""), body);
+      assert.equal((collected[0] ?? "").isWellFormed(), true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

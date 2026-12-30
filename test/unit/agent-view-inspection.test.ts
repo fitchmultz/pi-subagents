@@ -7,8 +7,9 @@ import { test as nodeTest, type TestContext } from "node:test";
 import type { Launch } from "../../src/agent/contracts.ts";
 import type { BranchReports } from "../../src/agent/reports.ts";
 import { runDirectory, write } from "../../src/agent/storage.ts";
-import { renderInspection, renderUnhandled } from "../../src/agent/view.ts";
+import { renderInspection, renderInventory, renderUnhandled } from "../../src/agent/view.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { record, records } from "../support/assertions.ts";
 
 function tempBase(t: TestContext): string {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "view-bounds-"));
@@ -103,5 +104,65 @@ nodeTest(
       header.includes(insideHeader),
       "whole-header overflow bounds content, not field caps",
     );
+  },
+);
+
+nodeTest(
+  "malformed optional command, admission and wake-failure files stay isolated while guidance caps to latest 20",
+  async (t) => {
+    const base = tempBase(t);
+    const id = "healthy-run";
+    const launch = savedLaunch(base, id);
+    const dir = runDirectory(base, id);
+    fs.mkdirSync(path.join(dir, "commands"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "admissions"), { recursive: true });
+    write(path.join(dir, "result.json"), {
+      id,
+      owner: "parent",
+      status: "completed",
+      endedAt: 5000,
+    });
+    fs.writeFileSync(path.join(dir, "commands", "000-broken.json"), "{not-json");
+    fs.writeFileSync(path.join(dir, "wake-failure.json"), "{not-json");
+    for (let i = 1; i <= 25; i += 1) {
+      const cmdId = `steer-${String(i).padStart(2, "0")}`;
+      write(path.join(dir, "commands", `${cmdId}.json`), {
+        id: cmdId,
+        runId: id,
+        action: "steer",
+        prompt: `note ${i}`,
+        createdAt: i * 100 - 50,
+      });
+      if (i === 25) {
+        fs.writeFileSync(path.join(dir, "admissions", `${cmdId}.json`), "{broken-admission");
+      } else {
+        write(path.join(dir, "admissions", `${cmdId}.json`), {
+          id: cmdId,
+          action: "steer",
+          at: i * 100,
+        });
+      }
+    }
+
+    const listed = await renderInventory(base, [launch], undefined, {});
+    const [row] = records(record(listed.details).runs);
+    assert.ok(row !== undefined);
+    assert.equal(row.status, "completed");
+    assert.equal(row.lastWakeFailure, undefined);
+    const listGuidance = records(row.guidance);
+    assert.equal(listGuidance.length, 20);
+    const [degraded, secondGuidance] = listGuidance;
+    assert.ok(degraded !== undefined && secondGuidance !== undefined);
+    assert.equal(degraded.id, "steer-25");
+    assert.equal(degraded.state, "pending");
+    assert.equal(degraded.at, 2450);
+    assert.equal(secondGuidance.id, "steer-24");
+    assert.equal(secondGuidance.state, "accepted");
+
+    const inspected = renderInspection(base, launch);
+    const inspectDetails = record(inspected.details);
+    assert.equal(inspectDetails.status, "completed");
+    assert.equal(inspectDetails.lastWakeFailure, undefined);
+    assert.equal(records(inspectDetails.guidance).length, 20);
   },
 );

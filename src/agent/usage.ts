@@ -39,10 +39,14 @@ export function settledReply(
   if (terminal?.type !== "message" || terminal.message.role !== "assistant") {
     return;
   }
-  // Pi can compact after a successful reply without starting another turn.
+  // Pi can compact or summarize a branch after a successful reply without starting another turn.
   const trailingUsage = branch
     .slice(index + 1)
-    .flatMap((entry) => (entry.type === "usage" || entry.type === "compaction" ? [entry.id] : []));
+    .flatMap((entry) =>
+      entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary"
+        ? [entry.id]
+        : [],
+    );
   return { id: terminal.id, message: terminal.message, trailingUsage };
 }
 
@@ -119,20 +123,18 @@ function billing(entry: UnknownRecord): UnknownRecord | "missing" | undefined {
   const { role, provider, model, responseModel, usage } = message;
   return { type: entry.type, role, provider, model, responseModel, usage };
 }
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
 function attribution(message: UnknownRecord, launch: Launch) {
   if (message.role === "toolResult") {
     return { provider: launch.provider, model: launch.model };
   }
-  const model =
-    message.role === "assistant" && typeof message.responseModel === "string"
-      ? message.responseModel
-      : message.model;
+  const responseModel =
+    message.role === "assistant" ? nonBlankString(message.responseModel) : undefined;
   return {
-    provider:
-      typeof message.provider === "string" && message.provider.trim().length > 0
-        ? message.provider
-        : launch.provider,
-    model: typeof model === "string" && model.trim().length > 0 ? model : launch.model,
+    provider: nonBlankString(message.provider) ?? launch.provider,
+    model: responseModel ?? nonBlankString(message.model) ?? launch.model,
   };
 }
 interface Entry {
@@ -485,8 +487,12 @@ export function readCanonicalResult(base: string, launch: Launch): Result | unde
   }
   return result;
 }
-export function readResult(base: string, launch: Launch): Result | undefined {
-  const result = readCanonicalResult(base, launch);
+export function readResult(
+  base: string,
+  launch: Launch,
+  canonical: Result | undefined = readCanonicalResult(base, launch),
+): Result | undefined {
+  const result = canonical;
   if (!result) {
     return;
   }

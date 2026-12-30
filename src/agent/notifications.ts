@@ -172,7 +172,7 @@ function load(
     return { launch, result };
   }
   const journal = pendingJournal(launch.sessionFile);
-  return { launch, result: readResult(base, launch), journal };
+  return { launch, result: readResult(base, launch, result), journal };
 }
 function cacheableResult(loaded: Loaded): boolean {
   return accountingState(loaded.result).kind !== "pending" || loaded.journal !== undefined;
@@ -240,13 +240,20 @@ function watchClaim(watchPaths: Set<string>, root: string, claim: ActorIdentity 
   }
 }
 
+function watchDirFile(watchPaths: Set<string>, dir: string, file: string): void {
+  watchPaths.add(dir);
+  if (stamp(dir) !== undefined) {
+    watchPaths.add(path.join(dir, file));
+  }
+}
+
 /** The first launch owns its booting actor. A continuation may instead find
  * an idle predecessor, so it must have queued work for this exact run. */
 function starting(scan: Scan, launch: Launch, root: string): boolean {
   if (launch.id === launch.rootId) {
     return true;
   }
-  scan.watchPaths.add(path.join(root, "commands"));
+  watchDirFile(scan.watchPaths, path.join(root, "commands"), `${launch.id}.json`);
   return hasQueuedRun(scan.base, launch);
 }
 
@@ -265,7 +272,7 @@ function missingResult(
   const root = conversation(base, launch);
   const admitted = runAdmission(base, launch) === "admitted";
   if (!admitted) {
-    watchPaths.add(path.join(root, "admissions"));
+    watchDirFile(watchPaths, path.join(root, "admissions"), `${launch.id}.json`);
   }
   if (claim && (admitted || starting(scan, launch, root))) {
     const state = observedActor(scan, claim);

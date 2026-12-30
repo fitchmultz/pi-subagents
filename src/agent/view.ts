@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
+import { errorMessage } from "../shared/unknown.ts";
 import { activitySummary, readRunActivity } from "./activity.ts";
 import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
 import { localActorAlive } from "./actor-spawn.ts";
@@ -22,6 +23,7 @@ import {
   latestSaved,
   inventoryFiles,
   type InventoryReader,
+  missing,
   read,
   readAdmission,
   readCommandMetadata,
@@ -233,6 +235,39 @@ function outputView(file: string, input: InspectRange, header: string) {
     : readOutputPage(file, { ...limits, length: Math.floor(budget / 3) });
 }
 
+function readCommandNames(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir);
+  } catch (error) {
+    if (missing(error)) {
+      return [];
+    }
+    throw error;
+  }
+}
+
+function readOptionalCommand(
+  reader: Pick<InventoryReader, "command">,
+  file: string,
+): ReturnType<InventoryReader["command"]> {
+  try {
+    return reader.command(file);
+  } catch {
+    return undefined;
+  }
+}
+
+function readOptionalAdmission(
+  reader: Pick<InventoryReader, "admission">,
+  file: string,
+): ReturnType<InventoryReader["admission"]> {
+  try {
+    return reader.admission(file);
+  } catch {
+    return undefined;
+  }
+}
+
 function guidanceView(
   base: string,
   rootId: string,
@@ -240,71 +275,206 @@ function guidanceView(
   reader: Pick<InventoryReader, "command" | "admission" | "commandNames"> = {
     command: readCommandMetadata,
     admission: readAdmission,
-    commandNames: (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []),
+    commandNames: readCommandNames,
   },
 ): Map<string, Guidance[]> {
   const runs = new Map<string, Guidance[]>(launches.map((launch) => [launch.id, []]));
   const directory = runDirectory(base, rootId);
   const dir = path.join(directory, "commands");
-  reader
-    .commandNames(dir)
-    .filter((file) => file.endsWith(".json"))
-    .forEach((file) => {
-      const command = reader.command(path.join(dir, file));
-      const guidance = command && runs.get(command.runId);
-      if (command?.action !== "steer" || !guidance) {
-        return;
-      }
-      const admission = reader.admission(path.join(directory, "admissions", `${command.id}.json`));
-      guidance.push({
-        id: command.id,
-        runId: command.runId,
-        action: command.action,
-        state: admission ? (admission.state ?? "accepted") : "pending",
-        at: admission?.at ?? command.createdAt,
-      });
-      guidance.sort((a, b) => b.at - a.at).splice(20);
+  for (const file of reader.commandNames(dir)) {
+    if (!file.endsWith(".json")) {
+      continue;
+    }
+    const command = readOptionalCommand(reader, path.join(dir, file));
+    const guidance = command && runs.get(command.runId);
+    if (command?.action !== "steer" || !guidance) {
+      continue;
+    }
+    const admission = readOptionalAdmission(
+      reader,
+      path.join(directory, "admissions", `${command.id}.json`),
+    );
+    guidance.push({
+      id: command.id,
+      runId: command.runId,
+      action: command.action,
+      state: admission ? (admission.state ?? "accepted") : "pending",
+      at: admission?.at ?? command.createdAt,
     });
+  }
+  for (const guidance of runs.values()) {
+    guidance.sort((a, b) => b.at - a.at).splice(20);
+  }
   return runs;
 }
 
 // Retain published identities and exit receipts, never a liveness verdict.
 const actors = inventoryFiles<ActorIdentity>();
 const exits = inventoryFiles<Exit>();
+
+type PreparedProcess =
+  | { readonly kind: "resolved"; readonly view: ReturnType<typeof processView> }
+  | { readonly kind: "pending"; readonly root: Launch; readonly identity: ActorIdentity }
+  | { readonly kind: "error"; readonly error: Error };
+
+interface ProcessObserver {
+  readonly observe: (launch: Launch) => Promise<ReturnType<typeof processView>>;
+  readonly prefetch: (launches: readonly Launch[]) => Promise<void>;
+}
+
 function processObserver(
   base: string,
   loaded: ReadonlyMap<string, Launch>,
   reader?: InventoryReader,
-) {
+): ProcessObserver {
   const scope = reader?.scope ?? {};
   const actorFile = actors(scope);
   const exitFile = exits(scope);
+  const prepared = new Map<string, PreparedProcess>();
   const processes = new Map<string, Promise<ReturnType<typeof processView>>>();
-  const observe = async (launch: Launch) => {
-    const root = conversationRoot(base, launch.rootId, launch, loaded);
-    const file = path.join(conversation(base, root), "actor.lock", "process.json");
-    const identity = actorFile(file, () => actor(base, root));
-    if (identity) {
-      const exit = exitFile(path.join(identity.directory, `exit-${identity.token}.json`), () =>
-        exitReceipt(identity.directory, identity),
-      );
-      if (exit?.pid === identity.pid) {
-        return { live: false, state: "exited" as const, exit: { ...exit }, exitKnown: true };
+
+  const prepare = (launch: Launch): PreparedProcess => {
+    const existing = prepared.get(launch.rootId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    let next: PreparedProcess;
+    try {
+      const root = conversationRoot(base, launch.rootId, launch, loaded);
+      const file = path.join(conversation(base, root), "actor.lock", "process.json");
+      const identity = actorFile(file, () => actor(base, root));
+      if (identity) {
+        const exit = exitFile(path.join(identity.directory, `exit-${identity.token}.json`), () =>
+          exitReceipt(identity.directory, identity),
+        );
+        if (exit?.pid === identity.pid) {
+          next = {
+            kind: "resolved",
+            view: { live: false, state: "exited", exit: { ...exit }, exitKnown: true },
+          };
+        } else {
+          const local = localActorAlive(identity);
+          next =
+            local !== undefined
+              ? {
+                  kind: "resolved",
+                  view: processView(base, root, undefined, {
+                    observed: { identity, live: local },
+                    loaded,
+                    reader,
+                  }),
+                }
+              : { kind: "pending", root, identity };
+        }
+      } else {
+        next = {
+          kind: "resolved",
+          view: processView(base, root, undefined, {
+            observed: { identity: undefined, live: false },
+            loaded,
+            reader,
+          }),
+        };
+      }
+    } catch (error) {
+      next = {
+        kind: "error",
+        error: error instanceof Error ? error : new Error(errorMessage(error)),
+      };
+    }
+    prepared.set(launch.rootId, next);
+    return next;
+  };
+
+  const prefetch = async (launches: readonly Launch[]): Promise<void> => {
+    const batch: {
+      readonly rootId: string;
+      readonly root: Launch;
+      readonly identity: ActorIdentity;
+    }[] = [];
+    const seen = new Set<string>();
+    for (const launch of launches) {
+      if (processes.has(launch.rootId) || seen.has(launch.rootId)) {
+        continue;
+      }
+      seen.add(launch.rootId);
+      const item = prepare(launch);
+      if (item.kind === "resolved") {
+        processes.set(launch.rootId, Promise.resolve(item.view));
+      } else if (item.kind === "pending") {
+        batch.push({ rootId: launch.rootId, root: item.root, identity: item.identity });
       }
     }
-    const live =
-      identity !== undefined &&
-      (localActorAlive(identity) ?? (await observeAlive([identity]))[0] === true);
-    return processView(base, root, undefined, { observed: { identity, live }, loaded, reader });
-  };
-  return (launch: Launch) => {
-    let process = processes.get(launch.rootId);
-    if (!process) {
-      process = observe(launch);
-      processes.set(launch.rootId, process);
+    if (batch.length === 0) {
+      return;
     }
-    return process;
+    try {
+      const verdicts = await observeAlive(
+        batch.map(({ identity }) => ({
+          pid: identity.pid,
+          identity: identity.identity,
+          published: identity.published,
+          ...(identity.clock === undefined ? {} : { clock: identity.clock }),
+        })),
+      );
+      batch.forEach((entry, index) => {
+        try {
+          const live = verdicts[index] === true;
+          processes.set(
+            entry.rootId,
+            Promise.resolve(
+              processView(base, entry.root, undefined, {
+                observed: { identity: entry.identity, live },
+                loaded,
+                reader,
+              }),
+            ),
+          );
+        } catch (error) {
+          prepared.set(entry.rootId, {
+            kind: "error",
+            error: error instanceof Error ? error : new Error(errorMessage(error)),
+          });
+        }
+      });
+    } catch (error) {
+      const failure: PreparedProcess = {
+        kind: "error",
+        error: error instanceof Error ? error : new Error(errorMessage(error)),
+      };
+      for (const entry of batch) {
+        prepared.set(entry.rootId, failure);
+      }
+    }
   };
+
+  const observe = async (launch: Launch): Promise<ReturnType<typeof processView>> => {
+    const cached = processes.get(launch.rootId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const item = prepare(launch);
+    if (item.kind === "error") {
+      throw item.error;
+    }
+    if (item.kind === "resolved") {
+      const resolved = Promise.resolve(item.view);
+      processes.set(launch.rootId, resolved);
+      return resolved;
+    }
+    const promise = (async () => {
+      const live = (await observeAlive([item.identity]))[0] === true;
+      return processView(base, item.root, undefined, {
+        observed: { identity: item.identity, live },
+        loaded,
+        reader,
+      });
+    })();
+    processes.set(launch.rootId, promise);
+    return promise;
+  };
+
+  return { observe, prefetch };
 }
 
 function runFacts(
@@ -351,6 +521,18 @@ function runFacts(
   };
 }
 
+function readOptionalWakeFailure(
+  base: string,
+  launch: Launch,
+  load: InventoryReader["metadata"] = read,
+): { at: number; reason: string } | undefined {
+  try {
+    return load(path.join(conversation(base, launch), "wake-failure.json"), wakeFailureSchema);
+  } catch {
+    return undefined;
+  }
+}
+
 function metadata(
   base: string,
   launch: Launch,
@@ -366,10 +548,7 @@ function metadata(
   return {
     ...facts,
     waiting: runWaiting(base, launch, facts.status, options.reader?.metadata),
-    lastWakeFailure: (options.reader?.metadata ?? read)(
-      path.join(conversation(base, launch), "wake-failure.json"),
-      wakeFailureSchema,
-    ),
+    lastWakeFailure: readOptionalWakeFailure(base, launch, options.reader?.metadata),
     outputFile: path.join(runDirectory(base, launch.id), "output.txt"),
     guidance: options.guidance,
   };
@@ -408,10 +587,11 @@ async function summaries(
   base: string,
   page: readonly InventoryEntry[],
   ctx: ExtensionContext | undefined,
-  options: { observe: ReturnType<typeof processObserver>; reader?: InventoryReader | undefined },
+  options: { observer: ProcessObserver; reader?: InventoryReader | undefined },
 ): Promise<InventoryRow[]> {
   // Share the command scan and actor observation within each conversation, never across failures.
   const launches = page.filter((entry): entry is Launch => !("status" in entry));
+  await options.observer.prefetch(launches);
   const firstLaunch = launches[0];
   let receipts: ReadonlyMap<string, string | undefined> | undefined;
   if (ctx && firstLaunch) {
@@ -435,7 +615,7 @@ async function summaries(
     }
     try {
       conversations.set(rootId, {
-        process: await options.observe(first),
+        process: await options.observer.observe(first),
         guidance: guidanceView(base, rootId, group, options.reader),
       });
     } catch {
@@ -528,7 +708,7 @@ function receiptNote(receipt: Receipt): string | undefined {
 async function inventoryOrder(
   base: string,
   entries: readonly InventoryEntry[],
-  observe: ReturnType<typeof processObserver>,
+  observer: ProcessObserver,
   reader?: InventoryReader,
 ): Promise<InventoryEntry[]> {
   const running: Launch[] = [];
@@ -536,16 +716,26 @@ async function inventoryOrder(
   const ordered = entries.toSorted(
     (a, b) => ("createdAt" in b ? b.createdAt : 0) - ("createdAt" in a ? a.createdAt : 0),
   );
+  const withoutResult: Launch[] = [];
+  const hasResult = new Set<string>();
   for (const launch of ordered) {
-    if (
-      "status" in launch ||
-      fs.existsSync(path.join(runDirectory(base, launch.id), "result.json"))
-    ) {
+    if ("status" in launch) {
+      continue;
+    }
+    if (fs.existsSync(path.join(runDirectory(base, launch.id), "result.json"))) {
+      hasResult.add(launch.id);
+    } else {
+      withoutResult.push(launch);
+    }
+  }
+  await observer.prefetch(withoutResult);
+  for (const launch of ordered) {
+    if ("status" in launch || hasResult.has(launch.id)) {
       history.push(launch);
       continue;
     }
     try {
-      const { live } = await observe(launch);
+      const { live } = await observer.observe(launch);
       const status = runStatus(base, launch, { kind: "saved-unadmitted" }, { live, reader });
       (status === "running" ? running : history).push(launch);
     } catch {
@@ -664,10 +854,10 @@ export async function renderInventory(
       .filter((entry): entry is Launch => !("status" in entry))
       .map((launch) => [launch.id, launch]),
   );
-  const observe = processObserver(base, loaded, input.reader);
-  const ordered = await inventoryOrder(base, launches, observe, input.reader);
+  const observer = processObserver(base, loaded, input.reader);
+  const ordered = await inventoryOrder(base, launches, observer, input.reader);
   const runs = await summaries(base, ordered.slice(offset, offset + PAGE_ROWS), ctx, {
-    observe,
+    observer,
     reader: input.reader,
   });
   const details: Inventory = {
