@@ -94,13 +94,6 @@ export function shutdownMode(event: { readonly reason: string }): ShutdownMode {
   return "release";
 }
 
-/** Fitch Pi can return a provider-local startup snapshot while other credentials load. */
-export function hasStartupWait(runtime: SDK.ModelRuntime): runtime is SDK.ModelRuntime & {
-  readonly waitForStartup: (provider?: string, signal?: AbortSignal) => Promise<void>;
-} {
-  return "waitForStartup" in runtime && typeof runtime.waitForStartup === "function";
-}
-
 type Settings = ReturnType<SDK.SettingsManager["getGlobalSettings"]>;
 
 /** Fork-only exact native working state; official Pi lacks it, so its children stay resident. */
@@ -184,6 +177,12 @@ export type WorkerSDK = Pick<
   | "writeWorkingSession"
 >;
 
+interface ResolvedSDKPackage {
+  readonly root: string;
+  readonly canonical: string;
+  readonly manifest: UnknownRecord;
+}
+
 function packageManifest(root: string): UnknownRecord | undefined {
   try {
     const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -193,7 +192,19 @@ function packageManifest(root: string): UnknownRecord | undefined {
     return undefined;
   }
 }
-function packageEntryRoot(entry: string): string | undefined {
+function resolveSDKPackage(root: string): ResolvedSDKPackage | undefined {
+  let canonical: string;
+  try {
+    // Resolve symlinks before reading package.json so the manifest and module files
+    // always come from the exact same release even if a selector symlink switches.
+    canonical = fs.realpathSync(root);
+  } catch {
+    return undefined;
+  }
+  const manifest = packageManifest(canonical);
+  return manifest === undefined ? undefined : { root, canonical, manifest };
+}
+function packageEntryRoot(entry: string): ResolvedSDKPackage | undefined {
   let directory: string;
   try {
     directory = path.dirname(fs.realpathSync(entry));
@@ -201,14 +212,15 @@ function packageEntryRoot(entry: string): string | undefined {
     return undefined;
   }
   while (directory !== path.dirname(directory)) {
-    if (packageManifest(directory) !== undefined) {
-      return directory;
+    const manifest = packageManifest(directory);
+    if (manifest !== undefined) {
+      return { root: directory, canonical: directory, manifest };
     }
     directory = path.dirname(directory);
   }
   return undefined;
 }
-function launcherPackage(): string | undefined {
+function launcherPackage(): ResolvedSDKPackage | undefined {
   const entry = process.argv.at(1);
   return entry === undefined ? undefined : packageEntryRoot(entry);
 }
@@ -222,7 +234,7 @@ function candidateLauncherDirs(): string[] {
     path.join(home, ".local", "share", "npm-global", "bin"),
   ];
 }
-function pathLauncherPackage(): string | undefined {
+function pathLauncherPackage(): ResolvedSDKPackage | undefined {
   for (const dir of candidateLauncherDirs()) {
     if (dir === "") {
       continue;
@@ -233,9 +245,9 @@ function pathLauncherPackage(): string | undefined {
         continue;
       }
       fs.accessSync(candidate, fs.constants.X_OK);
-      const root = packageEntryRoot(candidate);
-      if (root !== undefined) {
-        return root;
+      const pkg = packageEntryRoot(candidate);
+      if (pkg !== undefined) {
+        return pkg;
       }
     } catch {
       // Unreadable or non-executable candidates cannot supply the host SDK.
@@ -243,27 +255,27 @@ function pathLauncherPackage(): string | undefined {
   }
   return undefined;
 }
-function bundledPackage(): string | undefined {
+function bundledPackage(): ResolvedSDKPackage | undefined {
   try {
-    const manifest = findPackageJSON(PACKAGE_NAME, import.meta.url);
-    const root = manifest === undefined ? undefined : path.dirname(manifest);
-    return root !== undefined && packageManifest(root) !== undefined ? root : undefined;
+    const manifestPath = findPackageJSON(PACKAGE_NAME, import.meta.url);
+    const root = manifestPath === undefined ? undefined : path.dirname(manifestPath);
+    return root === undefined ? undefined : resolveSDKPackage(root);
   } catch {
     return undefined;
   }
 }
-function rememberedPackage(): string | undefined {
+function rememberedPackage(): ResolvedSDKPackage | undefined {
   if ((process.env.PI_PACKAGE_DIR ?? "") !== "" || resolvedSDK === undefined) {
     return undefined;
   }
   try {
     const root = resolvedSDK.getPackageDir();
-    return root !== "" && packageManifest(root) !== undefined ? root : undefined;
+    return root === "" ? undefined : resolveSDKPackage(root);
   } catch {
     return undefined;
   }
 }
-function discoveredPackage(): string | undefined {
+function discoveredPackage(): ResolvedSDKPackage | undefined {
   return launcherPackage() ?? rememberedPackage() ?? bundledPackage() ?? pathLauncherPackage();
 }
 
@@ -285,7 +297,7 @@ export function packageRoot(): string {
   }
   const discovered = discoveredPackage();
   if (discovered !== undefined) {
-    return discovered;
+    return discovered.root;
   }
   throw new Error("Cannot locate the native Pi SDK.");
 }
@@ -380,7 +392,7 @@ function localSDK(root: string, specifier: string, exported: unknown): string | 
   try {
     const resolved = createRequire(path.join(root, "package.json")).resolve(specifier);
     if (resolved.startsWith("pi-virtual:")) {
-      return launcherPackage() === root ? resolved : explicitSDK(root, exported);
+      return launcherPackage()?.root === root ? resolved : explicitSDK(root, exported);
     }
     if (path.isAbsolute(resolved) && isWithinRoot(root, resolved)) {
       return pathToFileURL(resolved).href;
@@ -439,8 +451,12 @@ async function diskSDK(root: string, specifier: string): Promise<string | undefi
   return undefined;
 }
 
-async function sdkSpecifier(root: string, entries: readonly string[]): Promise<string> {
-  const manifest = packageManifest(root);
+async function sdkSpecifier(
+  root: string,
+  entries: readonly string[],
+  resolvedManifest?: UnknownRecord,
+): Promise<string> {
+  const manifest = resolvedManifest ?? packageManifest(root);
   if (manifest === undefined) {
     throw new Error(`Not a Pi SDK package: ${root}`);
   }
@@ -462,32 +478,43 @@ async function sdkSpecifier(root: string, entries: readonly string[]): Promise<s
   }
   return pathToFileURL(fallback).href;
 }
-/** Saved launches and their inherited override can both name the same pruned release. */
-export function tryAvailableSDKRoot(root: string): string | undefined {
-  if (packageManifest(root) !== undefined) {
-    return root;
+function tryAvailableSDKPackage(root: string): ResolvedSDKPackage | undefined {
+  const direct = resolveSDKPackage(root);
+  if (direct !== undefined) {
+    return direct;
   }
   const configured = process.env.PI_PACKAGE_DIR;
-  if (
-    configured !== undefined &&
-    configured !== "" &&
-    configured !== root &&
-    packageManifest(configured) !== undefined
-  ) {
-    return configured;
+  if (configured !== undefined && configured !== "" && configured !== root) {
+    const override = resolveSDKPackage(configured);
+    if (override !== undefined) {
+      return override;
+    }
   }
   return discoveredPackage();
 }
 
-export function availableSDKRoot(root: string): string {
-  const selected = tryAvailableSDKRoot(root);
+/** Saved launches and their inherited override can both name the same pruned release. */
+export function tryAvailableSDKRoot(root: string): string | undefined {
+  return tryAvailableSDKPackage(root)?.root;
+}
+
+function availableSDKPackage(root: string): ResolvedSDKPackage {
+  const selected = tryAvailableSDKPackage(root);
   if (selected === undefined) {
     throw new Error(`Cannot locate the native Pi SDK for saved release: ${root}`);
   }
   return selected;
 }
-function canonicalSDKRoot(root: string): string {
-  return fs.realpathSync(availableSDKRoot(root));
+
+export function availableSDKRoot(root: string): string {
+  return availableSDKPackage(root).root;
+}
+function canonicalSDKRoot(root: string): {
+  readonly root: string;
+  readonly manifest: UnknownRecord;
+} {
+  const resolved = availableSDKPackage(root);
+  return { root: resolved.canonical, manifest: resolved.manifest };
 }
 
 let workerSDKRoot: string | undefined;
@@ -497,7 +524,7 @@ export function selectWorkerSDK(root: string): {
   readonly root: string;
   readonly load: () => Promise<WorkerSDK>;
 } {
-  const selected = canonicalSDKRoot(root);
+  const selected = canonicalSDKRoot(root).root;
   return {
     root: selected,
     async load(): Promise<WorkerSDK> {
@@ -512,14 +539,16 @@ export function selectWorkerSDK(root: string): {
 
 export async function loadSDK(root: string): Promise<HostSDK> {
   const selected = canonicalSDKRoot(root);
+  let awaitedPending = false;
   if ((process.env.PI_PACKAGE_DIR ?? "") === "" && pendingSDK !== undefined) {
+    awaitedPending = true;
     await pendingSDK;
   }
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
   // location, so only an unset override proves that identity.
   if (resolvedSDK !== undefined && (process.env.PI_PACKAGE_DIR ?? "") === "") {
     try {
-      if (fs.realpathSync(resolvedSDK.getPackageDir()) === selected) {
+      if (fs.realpathSync(resolvedSDK.getPackageDir()) === selected.root) {
         return resolvedSDK;
       }
     } catch (error) {
@@ -528,16 +557,21 @@ export async function loadSDK(root: string): Promise<HostSDK> {
       }
     }
   }
-  return loadExactSDK(selected, "full");
+  return loadExactSDK(selected.root, "full", awaitedPending ? undefined : selected.manifest);
 }
 
 type SDKByMode = { worker: WorkerSDK; full: HostSDK };
 async function loadExactSDK<Mode extends keyof SDKByMode>(
   selected: string,
   mode: Mode,
+  manifest?: UnknownRecord,
 ): Promise<SDKByMode[Mode]> {
   // The parent's viewer needs the interactive components omitted by ./headless.
-  const specifier = await sdkSpecifier(selected, mode === "worker" ? ["headless", "sdk"] : ["sdk"]);
+  const specifier = await sdkSpecifier(
+    selected,
+    mode === "worker" ? ["headless", "sdk"] : ["sdk"],
+    manifest,
+  );
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
   const sdk: SDKByMode[Mode] = await import(specifier);

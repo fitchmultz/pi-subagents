@@ -3,11 +3,12 @@ import * as path from "node:path";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getDeferredBranch } from "../shared/session-entries.ts";
+import { hasErrorCode } from "../shared/unknown.ts";
 import type { AccountingState, Launch, Result } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { deadlineExceeded } from "./persistent.ts";
 import { runOutcome } from "./run-state.ts";
-import { runDirectory, write } from "./storage.ts";
+import { runDirectory, write, writeText } from "./storage.ts";
 import {
   buildConversationUsageSnapshot,
   writeConversationUsageSnapshot,
@@ -71,6 +72,13 @@ export function saveTerminalResult(
   if (fs.existsSync(path.join(directory, "result.json"))) {
     return;
   }
+  try {
+    writeText(path.join(directory, "output.txt"), "", true);
+  } catch (writeError) {
+    if (!hasErrorCode(writeError, "EEXIST")) {
+      throw writeError;
+    }
+  }
   write(path.join(directory, "result.json"), {
     id: launch.id,
     owner: launch.owner,
@@ -78,9 +86,6 @@ export function saveTerminalResult(
     endedAt: Date.now(),
     error,
   });
-  if (!fs.existsSync(path.join(directory, "output.txt"))) {
-    fs.writeFileSync(path.join(directory, "output.txt"), "", { mode: 0o600 });
-  }
 }
 
 export function captureResult(
@@ -117,9 +122,7 @@ export function captureResult(
 
 export function saveResult(base: string, settled: ReturnType<typeof captureResult>): void {
   const directory = runDirectory(base, settled.result.id);
-  fs.writeFileSync(path.join(directory, "output.txt"), settled.output, {
-    mode: 0o600,
-  });
+  writeText(path.join(directory, "output.txt"), settled.output);
   write(path.join(directory, "result.json"), settled.result);
   if (settled.conversationUsage !== undefined) {
     writeConversationUsageSnapshot(

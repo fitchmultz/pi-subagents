@@ -246,17 +246,47 @@ interface PrepareLaunchOptions {
   onDiagnostic?: ((message: string) => void) | undefined;
 }
 
+function writeExclusiveDurableFile(file: string, content: string): void {
+  const fd = fs.openSync(file, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function removeDirectoryQuietly(directory: string): void {
+  try {
+    fs.rmSync(directory, { recursive: true, force: true });
+  } catch {
+    // Preserve the original launch failure if cleanup also fails.
+  }
+}
+
+function pinnedForkBranch(
+  input: DelegateInput,
+  context: LaunchContext,
+): ReturnType<LaunchContext["sessionManager"]["getBranch"]> | undefined {
+  if (input.forkEntryId === undefined) {
+    return undefined;
+  }
+  const branch = context.sessionManager.getBranch(input.forkEntryId);
+  if (branch.at(-1)?.id !== input.forkEntryId) {
+    throw new Error(`Unknown forkEntryId "${input.forkEntryId}" in this session.`);
+  }
+  return branch;
+}
+
 async function launchBranch(
   { input, context }: PrepareLaunchOptions,
   sdkRoot: string,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   model: ReasoningModel,
+  pinnedBranch?: ReturnType<LaunchContext["sessionManager"]["getBranch"]>,
 ) {
   const inherited =
-    input.context === "fork" ? context.sessionManager.getBranch(input.forkEntryId) : [];
-  if (input.forkEntryId !== undefined && inherited.at(-1)?.id !== input.forkEntryId) {
-    throw new Error(`Unknown forkEntryId "${input.forkEntryId}" in this session.`);
-  }
+    pinnedBranch ?? (input.context === "fork" ? context.sessionManager.getBranch() : []);
   if (input.persistent === true) {
     assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
   } else if (inherited.length > 0) {
@@ -280,7 +310,9 @@ function validateDelegateInput(input: DelegateInput): void {
 
 export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
+  options.signal?.throwIfAborted();
   validateDelegateInput(input);
+  const pinnedBranch = pinnedForkBranch(input, context);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
@@ -288,7 +320,7 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
   const selection = await selectLaunchModel(options, sdk, target);
   await RunnerPreparation.join(options.signal, target);
-  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model);
+  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model, pinnedBranch);
   reportForkCacheDiagnostics({
     input,
     context,
@@ -300,41 +332,45 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
-  const manager = sdk.SessionManager.create(cwd, directory);
-  const sessionFile = manager.getSessionFile();
-  const header = manager.getHeader();
-  if (sessionFile === undefined || !header) {
-    throw new Error("Native session did not allocate a durable identity.");
+  try {
+    const manager = sdk.SessionManager.create(cwd, directory);
+    const sessionFile = manager.getSessionFile();
+    const header = manager.getHeader();
+    if (sessionFile === undefined || !header) {
+      throw new Error("Native session did not allocate a durable identity.");
+    }
+    const savedHeader = savedSessionHeader(input, header, context);
+    writeExclusiveDurableFile(
+      sessionFile,
+      [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    );
+    const launch: Launch = {
+      version: 1,
+      id,
+      rootId: id,
+      ...target,
+      explicitCwd: input.cwd !== undefined,
+      sessionFile,
+      sessionId: manager.getSessionId(),
+      prompt: input.prompt,
+      context: input.context ?? "fresh",
+      ...(input.context === "fork" ? { forkParentEntryId: inherited.at(-1)?.id ?? null } : {}),
+      provider: selection.model.provider,
+      model: selection.model.id,
+      thinking: selection.thinking,
+      ...optionalLaunchFields({
+        name: input.name,
+        readOnly: input.readOnly,
+        persistent: input.persistent,
+      }),
+      createdAt: Date.now(),
+    };
+    write(path.join(directory, "launch.json"), launch, true);
+    return launch;
+  } catch (error) {
+    removeDirectoryQuietly(directory);
+    throw error;
   }
-  const savedHeader = savedSessionHeader(input, header, context);
-  fs.writeFileSync(
-    sessionFile,
-    [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
-    { flag: "wx", mode: 0o600 },
-  );
-  const launch: Launch = {
-    version: 1,
-    id,
-    rootId: id,
-    ...target,
-    explicitCwd: input.cwd !== undefined,
-    sessionFile,
-    sessionId: manager.getSessionId(),
-    prompt: input.prompt,
-    context: input.context ?? "fresh",
-    ...(input.context === "fork" ? { forkParentEntryId: inherited.at(-1)?.id ?? null } : {}),
-    provider: selection.model.provider,
-    model: selection.model.id,
-    thinking: selection.thinking,
-    ...optionalLaunchFields({
-      name: input.name,
-      readOnly: input.readOnly,
-      persistent: input.persistent,
-    }),
-    createdAt: Date.now(),
-  };
-  write(path.join(directory, "launch.json"), launch, true);
-  return launch;
 }
 
 export async function prepareHeadlessLaunch(options: {
@@ -374,35 +410,40 @@ export async function prepareHeadlessLaunch(options: {
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
-  const manager = sdk.SessionManager.create(cwd, directory);
-  const sessionFile = manager.getSessionFile();
-  const header = manager.getHeader();
-  if (sessionFile === undefined || !header) {
-    throw new Error("Native session did not allocate a durable identity.");
+  try {
+    const manager = sdk.SessionManager.create(cwd, directory);
+    const sessionFile = manager.getSessionFile();
+    const header = manager.getHeader();
+    if (sessionFile === undefined || !header) {
+      throw new Error("Native session did not allocate a durable identity.");
+    }
+    writeExclusiveDurableFile(sessionFile, `${JSON.stringify(header)}\n`);
+    const launch: Launch = {
+      version: 1,
+      id,
+      rootId: id,
+      ...target,
+      explicitCwd: input.cwd !== undefined,
+      sessionFile,
+      sessionId: manager.getSessionId(),
+      prompt: input.prompt,
+      context: "fresh",
+      provider: selection.model.provider,
+      model: selection.model.id,
+      thinking: selection.thinking,
+      ...optionalLaunchFields({
+        name: input.name,
+        readOnly: input.readOnly,
+        persistent: input.persistent,
+      }),
+      createdAt: Date.now(),
+    };
+    write(path.join(directory, "launch.json"), launch, true);
+    return launch;
+  } catch (error) {
+    removeDirectoryQuietly(directory);
+    throw error;
   }
-  fs.writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
-  const launch: Launch = {
-    version: 1,
-    id,
-    rootId: id,
-    ...target,
-    explicitCwd: input.cwd !== undefined,
-    sessionFile,
-    sessionId: manager.getSessionId(),
-    prompt: input.prompt,
-    context: "fresh",
-    provider: selection.model.provider,
-    model: selection.model.id,
-    thinking: selection.thinking,
-    ...optionalLaunchFields({
-      name: input.name,
-      readOnly: input.readOnly,
-      persistent: input.persistent,
-    }),
-    createdAt: Date.now(),
-  };
-  write(path.join(directory, "launch.json"), launch, true);
-  return launch;
 }
 
 function residentWorker(base: string, launch: Launch) {

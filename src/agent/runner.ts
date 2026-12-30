@@ -766,28 +766,51 @@ class Actor {
     return this.parkOutcome !== "resident";
   }
   async #start(sdk: WorkerSDK, parked: Parking, validated?: ValidatedTarget): Promise<Runtime> {
-    const sessionManager = parked.open();
+    let sessionManager: ReturnType<Parking["open"]>;
+    let prepared: PreparedChild | undefined;
+    try {
+      sessionManager = parked.open();
+      prepared = preparedFor(this.initial, this.dir, parked, validated);
+    } catch (error) {
+      await validated?.prepared?.services.modelRuntime.dispose().catch(() => undefined);
+      throw error;
+    }
+    if (prepared === undefined) {
+      await validated?.prepared?.services.modelRuntime.dispose().catch(() => undefined);
+    }
     let started: LiveActor["context"] | undefined;
-    const runtime = await sdk.createAgentSessionRuntime(
-      childRuntime(
-        sdk,
-        this.initial,
-        {
-          directory: this.dir,
-          token: this.token,
-          activeLaunch: () => this.activeLaunch(),
-          saved: parked.saved,
-          beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
-          started: (pi, ctx) => {
-            started = { pi, ctx };
-          },
-          tool: (event) => this.actor?.observation.tool(event),
-          stopping: () => this.stopping,
+    let preparedOwned = prepared;
+    const factory = childRuntime(
+      sdk,
+      this.initial,
+      {
+        directory: this.dir,
+        token: this.token,
+        activeLaunch: () => this.activeLaunch(),
+        saved: parked.saved,
+        beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
+        started: (pi, ctx) => {
+          started = { pi, ctx };
         },
-        preparedFor(this.initial, this.dir, parked, validated),
-      ),
-      { cwd: this.initial.cwd, agentDir: this.initial.agentDir, sessionManager },
+        tool: (event) => this.actor?.observation.tool(event),
+        stopping: () => this.stopping,
+      },
+      prepared,
     );
+    let runtime: Runtime;
+    try {
+      runtime = await sdk.createAgentSessionRuntime(
+        (options) => {
+          // Once the factory begins, childRuntime owns disposal of prepared.services.modelRuntime.
+          preparedOwned = undefined;
+          return factory(options);
+        },
+        { cwd: this.initial.cwd, agentDir: this.initial.agentDir, sessionManager },
+      );
+    } catch (error) {
+      await preparedOwned?.services.modelRuntime.dispose().catch(() => undefined);
+      throw error;
+    }
     const turns = observeNativeTurn(runtime.session, this.wake.raise, () => this.stopping);
     try {
       // `session_start` fires during bindExtensions, after this call starts.
@@ -885,7 +908,10 @@ class Actor {
     applyPersistentMode(session, this.initial.persistent === true);
   }
   static async serve(): Promise<void> {
-    const { base, rootId, token, firstId, control, validated } = await actorClaim();
+    const claim = await actorClaim();
+    const { base, rootId, token, firstId, control } = claim;
+    let validated = claim.validated;
+    claim.validated = undefined;
     const dir = runDirectory(base, rootId);
     let loaded: Launch | undefined;
     let actor: Actor | undefined;
@@ -895,7 +921,8 @@ class Actor {
     try {
       parkedBeforeOpen = parkedToken(dir);
       loaded = claimedLaunch(base, firstId, rootId);
-      const worker = validated ?? selectWorkerSDK(loaded.sdk);
+      let worker: Pick<ValidatedTarget, "root" | "load"> | undefined =
+        validated ?? selectWorkerSDK(loaded.sdk);
       const initial = withRuntime(loaded, worker.root);
       actor = new Actor(base, initial, token);
       process.on("SIGTERM", actor.stop);
@@ -903,9 +930,14 @@ class Actor {
       await actor.parent.watch(control);
       actor.stoppingController.signal.throwIfAborted();
       const sdk = await worker.load();
+      worker = undefined;
       actor.stoppingController.signal.throwIfAborted();
       parked = new Parking(base, initial, token, sdk);
-      runtime = await actor.#start(sdk, parked, validated);
+      {
+        const candidate = validated;
+        validated = undefined;
+        runtime = await actor.#start(sdk, parked, candidate);
+      }
       await actor.parent.beforeAdmission();
       actor.nextParentCheck = performance.now() + 1000;
       await actor.#admitCommands(runtime, parked);
@@ -924,6 +956,9 @@ class Actor {
         saveTerminalResult(base, launch, actor?.stopping === true, reason);
       }
     } finally {
+      if (validated?.prepared !== undefined) {
+        await validated.prepared.services.modelRuntime.dispose().catch(() => undefined);
+      }
       if (actor) {
         await actor.#finish(runtime);
       }

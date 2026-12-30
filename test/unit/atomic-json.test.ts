@@ -13,7 +13,8 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { readRunActivity, trackRunActivity } from "../../src/agent/activity.ts";
-import { read, runDirectory, write } from "../../src/agent/storage.ts";
+import { saveResult, saveTerminalResult } from "../../src/agent/runner-result.ts";
+import { read, runDirectory, write, writeText } from "../../src/agent/storage.ts";
 import { runTelemetry, UsageIndex } from "../../src/agent/usage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -277,4 +278,101 @@ nodeIt("saved owner reads preserve values with snapshot-sized reads and a 64 KiB
   fs.writeFileSync(file, '{"sessionId":"owner"}'.padEnd(70_000));
   assert.deepEqual(read(file, schema), { sessionId: "owner" });
   assert.deepEqual(lengths, [65_536, 4_464]);
+});
+
+nodeIt(
+  "writeText publishes raw text durably, atomically, and with Termux exclusive fallback",
+  (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-atomic-text-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const fsync = fs.fsyncSync;
+    const synced: number[] = [];
+    t.mock.method(fs, "fsyncSync", (fd: number) => {
+      fsync(fd);
+      synced.push(fs.fstatSync(fd).ino);
+    });
+    syncMocks(t);
+
+    const plain = path.join(dir, "plain.txt");
+    writeText(plain, "raw body\nline 2");
+    assert.equal(fs.readFileSync(plain, "utf8"), "raw body\nline 2");
+    assert.equal(fs.statSync(plain).mode & 0o777, 0o600);
+    assert.ok(synced.includes(fs.statSync(plain).ino));
+
+    const empty = path.join(dir, "empty.txt");
+    writeText(empty, "", true);
+    assert.equal(fs.readFileSync(empty, "utf8"), "");
+    assert.throws(() => writeText(empty, "overwrite", true), { code: "EEXIST" });
+    assert.equal(fs.readFileSync(empty, "utf8"), "");
+
+    t.mock.method(fs, "linkSync", () => {
+      throw Object.assign(new Error("Hard links denied"), { code: "EACCES" });
+    });
+    syncBuiltinESMExports();
+    const symlinked = path.join(dir, "termux.txt");
+    writeText(symlinked, "fallback text", true);
+    assert.equal(fs.readFileSync(symlinked, "utf8"), "fallback text");
+    assert.throws(() => writeText(symlinked, "loser", true), { code: "EEXIST" });
+    assert.equal(fs.readFileSync(symlinked, "utf8"), "fallback text");
+  },
+);
+
+nodeIt("saveResult and saveTerminalResult publish output.txt durably before result.json", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-result-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const launchA = usageLaunch(path.join(base, "a.jsonl"));
+  const dirA = runDirectory(base, launchA.id);
+  fs.mkdirSync(dirA, { recursive: true });
+
+  const order: string[] = [];
+  const rename = fs.renameSync;
+  const link = fs.linkSync;
+  const fsync = fs.fsyncSync;
+  const synced: number[] = [];
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    fsync(fd);
+    synced.push(fs.fstatSync(fd).ino);
+  });
+  t.mock.method(fs, "renameSync", (src: fs.PathLike, dst: fs.PathLike) => {
+    rename(src, dst);
+    order.push(`rename:${path.basename(String(dst))}`);
+  });
+  t.mock.method(fs, "linkSync", (src: fs.PathLike, dst: fs.PathLike) => {
+    link(src, dst);
+    order.push(`link:${path.basename(String(dst))}`);
+  });
+  syncMocks(t);
+
+  saveResult(base, {
+    result: {
+      id: launchA.id,
+      owner: launchA.owner,
+      status: "completed",
+      endedAt: 1,
+    },
+    output: "final reply",
+    terminalFailure: false,
+  });
+  assert.deepEqual(order, ["rename:output.txt", "rename:result.json"]);
+  assert.equal(fs.readFileSync(path.join(dirA, "output.txt"), "utf8"), "final reply");
+  assert.ok(synced.includes(fs.statSync(path.join(dirA, "output.txt")).ino));
+
+  order.length = 0;
+  const launchB = { ...launchA, id: "22222222-2222-4222-8222-222222222222" };
+  const dirB = runDirectory(base, launchB.id);
+  fs.mkdirSync(dirB, { recursive: true });
+  saveTerminalResult(base, launchB, false, "boom");
+  assert.deepEqual(order, ["link:output.txt", "rename:result.json"]);
+  assert.equal(fs.readFileSync(path.join(dirB, "output.txt"), "utf8"), "");
+  assert.ok(synced.includes(fs.statSync(path.join(dirB, "output.txt")).ino));
+
+  order.length = 0;
+  const launchC = { ...launchA, id: "33333333-3333-4333-8333-333333333333" };
+  const dirC = runDirectory(base, launchC.id);
+  fs.mkdirSync(dirC, { recursive: true });
+  writeText(path.join(dirC, "output.txt"), "preserved partial output");
+  order.length = 0;
+  saveTerminalResult(base, launchC, true, "stopped");
+  assert.deepEqual(order, ["rename:result.json"]);
+  assert.equal(fs.readFileSync(path.join(dirC, "output.txt"), "utf8"), "preserved partial output");
 });

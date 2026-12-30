@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import defaultFs from "node:fs";
 import * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
@@ -547,9 +549,25 @@ nodeTest(
     assert.equal(isHexRunPrefix("not-a-hex"), false);
 
     // Unique 8-char and uppercase/hyphenated prefixes resolve cleanly.
+    const readdir = t.mock.method(defaultFs, "readdirSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      readdir.mock.restore();
+      syncBuiltinESMExports();
+    });
+    assert.equal(resolveRunId(base, idC), idC);
+    assert.equal(
+      readdir.mock.callCount(),
+      0,
+      "full lowercase UUID resolves directly without scanning the owner directory",
+    );
+    assert.equal(resolveRunId(base, idC.toUpperCase()), idC);
+    assert.ok(
+      readdir.mock.callCount() > 0,
+      "uppercase UUID falls through to directory scan to return canonical lowercase on-disk ID",
+    );
     assert.equal(resolveRunId(base, "deadbeef"), idC);
     assert.equal(resolveRunId(base, "DEADBEEF"), idC);
-    assert.equal(resolveRunId(base, idC.toUpperCase()), idC);
     assert.equal(resolveRunId(base, "a1b2c3d4-1111"), idA);
 
     // Ambiguous 8-char prefix fails fast listing both full IDs.

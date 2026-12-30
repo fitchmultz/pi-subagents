@@ -20,7 +20,7 @@ import {
 } from "../../src/agent/actor-spawn.ts";
 import { preflight } from "../../src/agent/preflight.ts";
 import { prepareLaunch } from "../../src/agent/launch.ts";
-import { ensureActor, actor } from "../../src/agent/process.ts";
+import { ensureActor, actor, ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerDelegate } from "../../src/agent/run-controls.ts";
 import { launchAt, ownerDirectory } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -72,6 +72,18 @@ nodeTest("preflight validates the exact joined SDK worker without another fork",
       );
       assert.equal(fs.readFileSync(marker, "utf8"), String(worker.pid));
       assert.equal(fork.mock.calls.length, 1);
+      assert.equal(
+        worker.listenerCount("message"),
+        0,
+        "preflight removes message listener on settle",
+      );
+      assert.equal(worker.listenerCount("close"), 0, "preflight removes close listener on settle");
+      assert.equal(
+        worker.listenerCount("error"),
+        1,
+        "preflight leaves a stateless error guard on a live candidate",
+      );
+      assert.doesNotThrow(() => worker.emit("error", new Error("late candidate error")));
     }
     await until(
       () => worker.exitCode !== null || worker.signalCode !== null,
@@ -1248,5 +1260,315 @@ nodeTest(
         }
       }
     }
+  },
+);
+
+nodeTest(
+  "preflight cleans up listeners and kills non-candidate worker when worker.send throws",
+  async (t) => {
+    const cwd = text(process.env.HOME);
+    const target = {
+      cwd,
+      agentDir: path.join(cwd, "send-fail-agent"),
+      sdk: packageRoot(),
+      owner: "send-fail",
+      trusted: true,
+      entry: runtimeEntry(),
+    };
+    const realFork = childProcess.fork;
+    let spawnedWorker: ChildProcess | undefined;
+    const forkMock = t.mock.method(
+      childProcess,
+      "fork",
+      (...args: Parameters<typeof childProcess.fork>) => {
+        const child = realFork.apply(childProcess, args);
+        spawnedWorker = child;
+        child.send = () => {
+          throw Object.assign(new Error("simulated IPC send failure"), {
+            code: "ERR_IPC_CHANNEL_CLOSED",
+          });
+        };
+        return child;
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(preflight(target, { kind: "headless", input: {} }, undefined), {
+        code: "ERR_IPC_CHANNEL_CLOSED",
+      });
+      assert.ok(spawnedWorker !== undefined);
+      const worker = spawnedWorker;
+      assert.equal(worker.listenerCount("message"), 0);
+      assert.equal(worker.listenerCount("close"), 0);
+      await until(
+        () => worker.exitCode !== null || worker.signalCode !== null,
+        "non-candidate worker killed after send failure",
+      );
+    } finally {
+      forkMock.mock.restore();
+      syncBuiltinESMExports();
+      if (spawnedWorker && spawnedWorker.exitCode === null && spawnedWorker.signalCode === null) {
+        spawnedWorker.kill("SIGKILL");
+      }
+    }
+  },
+);
+
+nodeTest(
+  "redirectRunnerLog survives log write EBADF and preserves exit code 1 on uncaught errors",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "runner-log-ebadf-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const base = path.join(root, "runs");
+    const rootId = "44444444-4444-4444-8444-444444444444";
+    fs.mkdirSync(path.join(base, rootId), { recursive: true });
+    const marker = path.join(root, "survived");
+    const preflightUrl = new URL("../../src/agent/preflight.ts", import.meta.url).href;
+    const script = path.join(root, "probe.mjs");
+    fs.writeFileSync(
+      script,
+      `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+let logFd;
+const realOpen = fs.openSync;
+fs.openSync = function (...args) {
+  const fd = realOpen.apply(fs, args);
+  if (String(args[0]).endsWith("runner.log")) {
+    logFd = fd;
+  }
+  return fd;
+};
+syncBuiltinESMExports();
+const { validateRunner } = await import(${JSON.stringify(preflightUrl)});
+await validateRunner();
+fs.closeSync(logFd);
+console.log("log after close");
+process.stdout.write("stdout after close\\n");
+process.stderr.write("stderr after close\\n");
+fs.writeFileSync(${JSON.stringify(marker)}, "ok");
+setImmediate(() => {
+  throw new Error("fatal after EBADF");
+});
+`,
+    );
+    const child = childProcess.fork(script, [], {
+      cwd: root,
+      execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    child.send({
+      type: "authorize",
+      base,
+      rootId,
+      token: "tok-ebadf",
+      firstId: rootId,
+    });
+    const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+      child.once("exit", (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
+    });
+    assert.equal(fs.existsSync(marker), true, "runner must survive Writable log write errors");
+    assert.equal(code, 1, "uncaughtExceptionMonitor write failure must not exit with code 7");
+  },
+);
+
+nodeTest(
+  "RunnerStandby.warm sets PI_PACKAGE_DIR without redundant tryAvailableSDKRoot reads while childEnvironment preserves pruned fallback",
+  (t) => {
+    const sdk = fs.realpathSync(packageRoot());
+    const manifestPath = path.join(sdk, "package.json");
+    const originalRead = defaultFs.readFileSync;
+    let manifestReads = 0;
+    const readMock = t.mock.method(
+      defaultFs,
+      "readFileSync",
+      (...args: Parameters<typeof defaultFs.readFileSync>) => {
+        if (
+          String(args[0]).endsWith("package.json") &&
+          path.resolve(String(args[0])) === manifestPath
+        ) {
+          manifestReads += 1;
+        }
+        return originalRead.apply(defaultFs, args);
+      },
+    );
+    const forkMock = t.mock.method(childProcess, "fork");
+    syncBuiltinESMExports();
+    const runners = new RunnerStandby();
+    const signal = new AbortController().signal;
+    try {
+      runners.update(0, "warm-once", signal);
+      assert.equal(
+        manifestReads,
+        1,
+        "RunnerStandby.warm should read package.json once via packageRoot()",
+      );
+      const pruned = path.join(text(process.env.HOME), "pruned-sdk-does-not-exist");
+      const env = childEnvironment({
+        sdk: pruned,
+        agentDir: text(process.env.HOME),
+        owner: "owner-pruned",
+      });
+      assert.notEqual(env.PI_PACKAGE_DIR, pruned);
+      assert.equal(fs.realpathSync(env.PI_PACKAGE_DIR ?? ""), sdk);
+    } finally {
+      runners.close();
+      for (const { result } of forkMock.mock.calls) {
+        if (result?.exitCode === null && result.signalCode === null) {
+          result.kill("SIGKILL");
+        }
+      }
+      forkMock.mock.restore();
+      readMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest(
+  "runner disposes prepared modelRuntime if SDK createAgentSessionRuntime throws before invoking childRuntime",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "runner-pre-factory-dispose-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const cwd = path.join(root, "work");
+    const agentDir = path.join(root, "agent");
+    const base = path.join(root, "runs", "owner-pre-factory");
+    const rootId = "55555555-5555-4555-8555-555555555555";
+    const runDir = path.join(base, rootId);
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+    fs.mkdirSync(runDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "extensions", "provider.js"),
+      `import { fauxProvider } from "@earendil-works/pi-ai";
+export default function (pi) {
+  const model = fauxProvider({ provider: "pre-factory", models: [{ id: "m1", reasoning: false }] });
+  pi.registerProvider(model.provider);
+}
+`,
+    );
+
+    const realSdkRoot = fs.realpathSync(packageRoot());
+    const realSdkEntry = new URL(
+      "dist/index.js",
+      `file://${realSdkRoot.endsWith(path.sep) ? realSdkRoot : `${realSdkRoot}/`}`,
+    ).href;
+    const disposeLog = path.join(root, "dispose.log");
+    const fakeSdk = path.join(root, "fake-sdk");
+    fs.mkdirSync(path.join(fakeSdk, "dist"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeSdk, "package.json"),
+      JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+    );
+    fs.writeFileSync(
+      path.join(fakeSdk, "dist", "index.js"),
+      `import * as fs from "node:fs";
+import * as real from ${JSON.stringify(realSdkEntry)};
+export * from ${JSON.stringify(realSdkEntry)};
+export async function createAgentSessionServices(...args) {
+  const services = await real.createAgentSessionServices(...args);
+  const originalDispose = services.modelRuntime.dispose.bind(services.modelRuntime);
+  services.modelRuntime.dispose = async () => {
+    fs.appendFileSync(${JSON.stringify(disposeLog)}, "disposed\\n");
+    await originalDispose();
+    throw new Error("disposal error must not mask MissingSessionCwdError");
+  };
+  return services;
+}
+`,
+    );
+
+    const sessionManager = SessionManager.create(cwd, runDir);
+    const sessionFile = sessionManager.getSessionFile();
+    const header = sessionManager.getHeader();
+    assert.ok(sessionFile !== undefined && header !== null);
+    fs.writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(base, "attachment.json"),
+      JSON.stringify({ ...ownIdentity(), generation: "pre-factory", attached: true }),
+    );
+    fs.writeFileSync(
+      path.join(runDir, "launch.json"),
+      JSON.stringify({
+        version: 1,
+        id: rootId,
+        rootId,
+        owner: "owner-pre-factory",
+        cwd,
+        agentDir,
+        sdk: fakeSdk,
+        entry: runtimeEntry(),
+        sessionFile,
+        sessionId: sessionManager.getSessionId(),
+        prompt: "hello",
+        context: "fresh",
+        provider: "pre-factory",
+        model: "m1",
+        thinking: "off",
+        trusted: true,
+        createdAt: Date.now(),
+      }),
+    );
+
+    const runnerScript = fileURLToPath(new URL("../../src/agent/runner.ts", import.meta.url));
+    const child = childProcess.fork(runnerScript, [], {
+      cwd: root,
+      env: childEnvironment({ sdk: fakeSdk, agentDir, owner: "owner-pre-factory" }),
+      execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
+    });
+    const exitPromise = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+      child.once("exit", (code, signal) => resolve([code, signal]));
+    });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    });
+
+    const preflightReply = new Promise<unknown>((resolve, reject) => {
+      child.once("message", resolve);
+      child.once("error", reject);
+      child.once("exit", (code, signal) =>
+        reject(new Error(`runner exited before preflight verdict (${signal ?? String(code)})`)),
+      );
+    });
+    child.send({
+      cwd,
+      agentDir,
+      sdk: fakeSdk,
+      entry: runtimeEntry(),
+      trusted: true,
+      choice: {
+        kind: "native",
+        input: { model: "pre-factory/m1" },
+        thinking: "off",
+      },
+    });
+    const verdict = await preflightReply;
+    assert.ok(typeof verdict === "object" && verdict !== null && "model" in verdict);
+
+    // Delete cwd after preflight so SDK createAgentSessionRuntime throws MissingSessionCwdError before calling childRuntime.
+    fs.rmSync(cwd, { recursive: true, force: true });
+    child.send({
+      type: "authorize",
+      base,
+      rootId,
+      token: "tok-pre-factory",
+      firstId: rootId,
+    });
+    child.disconnect();
+
+    const [exitCode] = await exitPromise;
+    assert.equal(exitCode, 1);
+    const result = json(fs.readFileSync(path.join(runDir, "result.json"), "utf8"));
+    assert.equal(result.status, "failed");
+    assert.match(String(result.error), /Stored session working directory does not exist/u);
+    assert.equal(
+      fs.existsSync(disposeLog) ? fs.readFileSync(disposeLog, "utf8") : "",
+      "disposed\n",
+      "runner must dispose prepared.services.modelRuntime even if SDK rejects before invoking childRuntime",
+    );
   },
 );

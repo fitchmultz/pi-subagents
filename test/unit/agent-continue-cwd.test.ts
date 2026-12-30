@@ -2,6 +2,9 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import defaultFs from "node:fs";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
@@ -11,6 +14,7 @@ import { executionCwd, initializeCwd, resolveDelegatedCwd } from "../../src/agen
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import {
   continuationThinkingDiagnostics,
+  prepareHeadlessLaunch,
   prepareLaunch,
   resolveTargetTrust,
 } from "../../src/agent/launch.ts";
@@ -1023,5 +1027,163 @@ nodeTest(
       });
       assert.equal(diagnostics.length, model === claude ? 1 : 0);
     }
+  },
+);
+
+nodeTest(
+  "prepareLaunch fails fast on aborted signal or unknown forkEntryId before preflight, fsyncs sessionFile before launch.json, and cleans up failed directories",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-imp089-"));
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true });
+    const manager = SessionManager.create(root, path.join(root, "parent"));
+    const native = await createNativeSessionFixture({
+      agentDir: root,
+      cwd: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const forkSpy = t.mock.method(childProcess, "fork");
+    syncBuiltinESMExports();
+    t.after(() => {
+      forkSpy.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // 1) Aborted signal rejects immediately at entry without forking or creating run dirs.
+    const aborted = new AbortController();
+    aborted.abort(new DOMException("already aborted", "AbortError"));
+    await assert.rejects(
+      prepareLaunch({
+        signal: aborted.signal,
+        input: { prompt: "Aborted" },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: root,
+        thinking: "off",
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(forkSpy.mock.callCount(), 0);
+    assert.deepEqual(fs.readdirSync(base), []);
+
+    // 2) Unknown forkEntryId fails before selectLaunchModel() / preflight even when cwd differs.
+    const otherCwd = path.join(root, "other-cwd");
+    fs.mkdirSync(otherCwd, { recursive: true });
+    await assert.rejects(
+      prepareLaunch({
+        input: {
+          prompt: "Fork bad entry",
+          cwd: otherCwd,
+          context: "fork",
+          forkEntryId: "does-not-exist",
+          model: "some-provider/some-model",
+        },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: root,
+        thinking: "off",
+      }),
+      /Unknown forkEntryId "does-not-exist"/u,
+    );
+    assert.equal(forkSpy.mock.callCount(), 0, "unknown forkEntryId must not spawn preflight");
+    assert.deepEqual(fs.readdirSync(base), []);
+
+    // 3) Successful prepareLaunch fsyncs sessionFile before launch.json is published.
+    const originalFsync = defaultFs.fsyncSync;
+    const syncedInodes: number[] = [];
+    const fsyncSpy = t.mock.method(defaultFs, "fsyncSync", (fd: number) => {
+      originalFsync.call(defaultFs, fd);
+      syncedInodes.push(fs.fstatSync(fd).ino);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      fsyncSpy.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const launch = await prepareLaunch({
+      input: { prompt: "Durable session" },
+      context: native.context,
+      owner: manager.getSessionId(),
+      base,
+      agentDir: root,
+      executionCwd: root,
+      thinking: "off",
+    });
+    const sessionIno = fs.statSync(launch.sessionFile).ino;
+    const launchJsonIno = fs.statSync(path.join(runDirectory(base, launch.id), "launch.json")).ino;
+    const sessionSyncIdx = syncedInodes.indexOf(sessionIno);
+    const launchSyncIdx = syncedInodes.indexOf(launchJsonIno);
+    assert.notEqual(sessionSyncIdx, -1, "sessionFile must be fsynced");
+    assert.notEqual(launchSyncIdx, -1, "launch.json must be fsynced");
+    assert.ok(sessionSyncIdx < launchSyncIdx, "sessionFile must be fsynced before launch.json");
+
+    // 4) Failure after mkdirSync removes the newly created run directory for both prepareLaunch and prepareHeadlessLaunch.
+    const failBase = path.join(root, "fail-runs");
+    fs.mkdirSync(failBase, { recursive: true });
+    fsyncSpy.mock.restore();
+    const failingFsync = t.mock.method(defaultFs, "fsyncSync", () => {
+      throw Object.assign(new Error("simulated fsync EIO"), { code: "EIO" });
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      failingFsync.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    await assert.rejects(
+      prepareLaunch({
+        input: { prompt: "Will fail on fsync" },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base: failBase,
+        agentDir: root,
+        executionCwd: root,
+        thinking: "off",
+      }),
+      { code: "EIO" },
+    );
+    assert.deepEqual(
+      fs.readdirSync(failBase),
+      [],
+      "prepareLaunch must remove newly created directory on failure",
+    );
+
+    // Also verify prepareHeadlessLaunch cleans up its newly created directory on failure.
+    const extDir = path.join(root, "headless-agent", "extensions");
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(extDir, "faux.js"),
+      `import { fauxProvider } from "@earendil-works/pi-ai";
+export default function (pi) {
+  const model = fauxProvider();
+  pi.registerProvider(model.provider);
+}
+`,
+    );
+    await assert.rejects(
+      prepareHeadlessLaunch({
+        input: { prompt: "Headless will fail on fsync" },
+        owner: "headless-owner",
+        base: failBase,
+        agentDir: path.join(root, "headless-agent"),
+        executionCwd: root,
+      }),
+      { code: "EIO" },
+    );
+    assert.deepEqual(
+      fs.readdirSync(failBase),
+      [],
+      "prepareHeadlessLaunch must remove newly created directory on failure",
+    );
   },
 );

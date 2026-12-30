@@ -612,105 +612,90 @@ export function childRuntime(
   return async ({ sessionManager }) => {
     const restore = hooks.saved ? { workingSession: hooks.saved } : {};
     if (!fs.existsSync(launch.sessionFile)) {
+      const unused = prepared;
+      prepared = undefined;
+      await unused?.services.modelRuntime.dispose().catch(() => undefined);
       throw new Error("Missing saved native session; refusing to create another.");
     }
     const child = prepared ?? (await prepareChildServices(sdk, launch, hooks.saved));
     prepared = undefined;
-    const { services } = child;
-    const guardedTools = child.bind(launch, hooks);
-    const loadedExtensions = services.resourceLoader.getExtensions();
-    const diagnostics = loadedExtensions.errors;
-    if (diagnostics.length > 0) {
-      throw new Error(`Child extension load failed: ${JSON.stringify(diagnostics)}`);
-    }
-    const model = services.modelRuntime.getModel(launch.provider, launch.model);
-    if (!model) {
-      throw new Error(
-        `Saved model ${launch.provider}/${launch.model} is unavailable; no fallback was used.`,
-      );
-    }
-    exposeChildTools(services.settingsManager);
-    const tools = await loadHostAI(launch.sdk);
-    if (!isHostTools(tools)) {
-      throw new Error(`Missing native tool declaration helpers for ${launch.sdk}`);
-    }
-    if (launch.persistent === true) {
-      assertPersistentModel(sdk, tools, model);
-    }
-    const parent = parentToolDeclarations(sdk, sessionManager, tools, launch);
-    const parentTools = new Map(
-      parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
-    );
-    const empty = new Map<string, Tool>();
-    const readOnlyState = createReadOnlyState();
-    let orderGenerateContentTools = false;
-    guardedTools.project = (messages) =>
-      orderGenerateContentTools && parent.length > 0
-        ? orderedGenerateContentDeclarations(messages, parent, tools)
-        : undefined;
-    const effectiveReadOnlyActive = (
-      refresh: (() => void) | undefined,
-      hideReadOnly: boolean,
-    ): {
-      readonly activeNames: ReadonlySet<string> | undefined;
-      readonly persisted: ReturnType<typeof readReadOnlyMetadata> | undefined;
-    } => {
-      if (!hideReadOnly) {
-        return { activeNames: undefined, persisted: undefined };
+    try {
+      const { services } = child;
+      const guardedTools = child.bind(launch, hooks);
+      const loadedExtensions = services.resourceLoader.getExtensions();
+      const diagnostics = loadedExtensions.errors;
+      if (diagnostics.length > 0) {
+        throw new Error(`Child extension load failed: ${JSON.stringify(diagnostics)}`);
       }
-      const persisted = readReadOnlyMetadata(hooks.directory);
-      if (refresh === undefined && persisted.exists) {
-        // Reopening an already-read-only session must never treat its suppressed journal as manual deactivations.
-        return { activeNames: undefined, persisted };
-      }
-      const live =
-        refresh !== undefined && guardedTools.api !== undefined
-          ? new Set(guardedTools.api.getActiveTools())
-          : savedActiveToolNames(
-              sdk,
-              hooks.saved ?? {
-                entries: getDeferredEntries(sessionManager),
-                leafId: sessionManager.getLeafId(),
-              },
-              tools,
-            );
-      return { activeNames: live, persisted };
-    };
-    const applyReadOnly = (hide: boolean, refresh: (() => void) | undefined) => {
-      if (hide) {
-        readOnlyState.restorePending = true;
-      }
-      const { activeNames, persisted } = effectiveReadOnlyActive(refresh, hide);
-      const readOnlyResult = reconcileReadOnlyTools(
-        loadedExtensions.extensions,
-        hide,
-        readOnlyState,
-        {
-          settings: services.settingsManager,
-          activeNames,
-          persisted,
-        },
-      );
-      if (hide && (readOnlyResult.changed || refresh === undefined)) {
-        saveReadOnlyMetadata(
-          hooks.directory,
-          readOnlyResult.suppressed,
-          readOnlyResult.inactive,
-          readOnlyResult.inactiveOverrides,
+      const model = services.modelRuntime.getModel(launch.provider, launch.model);
+      if (!model) {
+        throw new Error(
+          `Saved model ${launch.provider}/${launch.model} is unavailable; no fallback was used.`,
         );
       }
-      return readOnlyResult;
-    };
-    const applyReadOnlyPostRefresh = (
-      active: Launch,
-      hideReadOnly: boolean,
-      readOnlyResult: ReturnType<typeof reconcileReadOnlyTools>,
-    ) => {
-      if (guardedTools.api === undefined) {
-        return;
+      exposeChildTools(services.settingsManager);
+      const tools = await loadHostAI(launch.sdk);
+      if (!isHostTools(tools)) {
+        throw new Error(`Missing native tool declaration helpers for ${launch.sdk}`);
       }
-      if (hideReadOnly) {
-        if (hideActiveReadOnlyTools(guardedTools.api) && !readOnlyResult.changed) {
+      if (launch.persistent === true) {
+        assertPersistentModel(sdk, tools, model);
+      }
+      const parent = parentToolDeclarations(sdk, sessionManager, tools, launch);
+      const parentTools = new Map(
+        parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
+      );
+      const empty = new Map<string, Tool>();
+      const readOnlyState = createReadOnlyState();
+      let orderGenerateContentTools = false;
+      guardedTools.project = (messages) =>
+        orderGenerateContentTools && parent.length > 0
+          ? orderedGenerateContentDeclarations(messages, parent, tools)
+          : undefined;
+      const effectiveReadOnlyActive = (
+        refresh: (() => void) | undefined,
+        hideReadOnly: boolean,
+      ): {
+        readonly activeNames: ReadonlySet<string> | undefined;
+        readonly persisted: ReturnType<typeof readReadOnlyMetadata> | undefined;
+      } => {
+        if (!hideReadOnly) {
+          return { activeNames: undefined, persisted: undefined };
+        }
+        const persisted = readReadOnlyMetadata(hooks.directory);
+        if (refresh === undefined && persisted.exists) {
+          // Reopening an already-read-only session must never treat its suppressed journal as manual deactivations.
+          return { activeNames: undefined, persisted };
+        }
+        const live =
+          refresh !== undefined && guardedTools.api !== undefined
+            ? new Set(guardedTools.api.getActiveTools())
+            : savedActiveToolNames(
+                sdk,
+                hooks.saved ?? {
+                  entries: getDeferredEntries(sessionManager),
+                  leafId: sessionManager.getLeafId(),
+                },
+                tools,
+              );
+        return { activeNames: live, persisted };
+      };
+      const applyReadOnly = (hide: boolean, refresh: (() => void) | undefined) => {
+        if (hide) {
+          readOnlyState.restorePending = true;
+        }
+        const { activeNames, persisted } = effectiveReadOnlyActive(refresh, hide);
+        const readOnlyResult = reconcileReadOnlyTools(
+          loadedExtensions.extensions,
+          hide,
+          readOnlyState,
+          {
+            settings: services.settingsManager,
+            activeNames,
+            persisted,
+          },
+        );
+        if (hide && (readOnlyResult.changed || refresh === undefined)) {
           saveReadOnlyMetadata(
             hooks.directory,
             readOnlyResult.suppressed,
@@ -718,72 +703,103 @@ export function childRuntime(
             readOnlyResult.inactiveOverrides,
           );
         }
-        return;
-      }
-      if (active.context !== "fork" && readOnlyState.restorePending) {
-        finishReadOnlyRestore(
+        return readOnlyResult;
+      };
+      const applyReadOnlyPostRefresh = (
+        active: Launch,
+        hideReadOnly: boolean,
+        readOnlyResult: ReturnType<typeof reconcileReadOnlyTools>,
+      ) => {
+        if (guardedTools.api === undefined) {
+          return;
+        }
+        if (hideReadOnly) {
+          if (hideActiveReadOnlyTools(guardedTools.api) && !readOnlyResult.changed) {
+            saveReadOnlyMetadata(
+              hooks.directory,
+              readOnlyResult.suppressed,
+              readOnlyResult.inactive,
+              readOnlyResult.inactiveOverrides,
+            );
+          }
+          return;
+        }
+        if (active.context !== "fork" && readOnlyState.restorePending) {
+          finishReadOnlyRestore(
+            guardedTools.api,
+            loadedExtensions.extensions,
+            {
+              directory: hooks.directory,
+              settings: services.settingsManager,
+              state: readOnlyState,
+            },
+            readOnlyResult,
+          );
+        }
+      };
+      const syncTools = (
+        active: Launch,
+        preserved: ReadonlyMap<string, Tool | undefined>,
+        refresh?: () => void,
+      ) => {
+        const hideReadOnly = active.context !== "fork" && active.readOnly === true;
+        registerMissingAskQuestion(
           guardedTools.api,
           loadedExtensions.extensions,
-          { directory: hooks.directory, settings: services.settingsManager, state: readOnlyState },
-          readOnlyResult,
+          preserved.get("ask_question"),
         );
-      }
-    };
-    const syncTools = (
-      active: Launch,
-      preserved: ReadonlyMap<string, Tool | undefined>,
-      refresh?: () => void,
-    ) => {
-      const hideReadOnly = active.context !== "fork" && active.readOnly === true;
-      registerMissingAskQuestion(
-        guardedTools.api,
-        loadedExtensions.extensions,
-        preserved.get("ask_question"),
-      );
-      const readOnlyResult = applyReadOnly(hideReadOnly, refresh);
-      const forkChanged = reconcileForkTools(loadedExtensions.extensions, preserved, tools);
-      if (readOnlyResult.changed || forkChanged) {
-        refresh?.();
-      }
-      if (refresh === undefined || guardedTools.api === undefined) {
-        return;
-      }
-      if (preserved.size > 0) {
-        activatePreservedTools(guardedTools.api, preserved);
-      }
-      applyReadOnlyPostRefresh(active, hideReadOnly, readOnlyResult);
-    };
-    const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
-      const active = hooks.activeLaunch?.() ?? launch;
-      const effective =
-        active.context === "fork"
-          ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
-          : selected;
-      orderGenerateContentTools =
-        effective.api === "google-generative-ai" || effective.api === "google-vertex";
-      const preserved = shouldPreserveParentTools(active, effective, tools.getMidConvoToolSupport)
-        ? parentTools
-        : empty;
-      syncTools(active, preserved, refresh);
-    };
-    await reconcile(model);
-    guardedTools.reconcile = (ctx) => {
-      // ExtensionContext erases the API parameter; the runner still supplies a provider model.
-      const selected = (ctx.model as Model<Api> | undefined) ?? model;
-      return reconcile(selected, ctx.signal, () => loadedExtensions.runtime.refreshTools());
-    };
-    return {
-      ...(await sdk.createAgentSessionFromServices({
-        ...restore,
+        const readOnlyResult = applyReadOnly(hideReadOnly, refresh);
+        const forkChanged = reconcileForkTools(loadedExtensions.extensions, preserved, tools);
+        if (readOnlyResult.changed || forkChanged) {
+          refresh?.();
+        }
+        if (refresh === undefined || guardedTools.api === undefined) {
+          return;
+        }
+        if (preserved.size > 0) {
+          activatePreservedTools(guardedTools.api, preserved);
+        }
+        applyReadOnlyPostRefresh(active, hideReadOnly, readOnlyResult);
+      };
+      const reconcile = async (
+        selected: Model<Api>,
+        signal?: AbortSignal,
+        refresh?: () => void,
+      ) => {
+        const active = hooks.activeLaunch?.() ?? launch;
+        const effective =
+          active.context === "fork"
+            ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
+            : selected;
+        orderGenerateContentTools =
+          effective.api === "google-generative-ai" || effective.api === "google-vertex";
+        const preserved = shouldPreserveParentTools(active, effective, tools.getMidConvoToolSupport)
+          ? parentTools
+          : empty;
+        syncTools(active, preserved, refresh);
+      };
+      await reconcile(model);
+      guardedTools.reconcile = (ctx) => {
+        // ExtensionContext erases the API parameter; the runner still supplies a provider model.
+        const selected = (ctx.model as Model<Api> | undefined) ?? model;
+        return reconcile(selected, ctx.signal, () => loadedExtensions.runtime.refreshTools());
+      };
+      return {
+        ...(await sdk.createAgentSessionFromServices({
+          ...restore,
+          services,
+          sessionManager,
+          model,
+          ...(launch.persistent === true
+            ? { persistent: true }
+            : { persistent: false, thinkingLevel: launch.thinking }),
+        })),
         services,
-        sessionManager,
-        model,
-        ...(launch.persistent === true
-          ? { persistent: true }
-          : { persistent: false, thinkingLevel: launch.thinking }),
-      })),
-      services,
-      diagnostics: services.diagnostics,
-    };
+        diagnostics: services.diagnostics,
+      };
+    } catch (error) {
+      await child.services.modelRuntime.dispose().catch(() => undefined);
+      throw error;
+    }
   };
 }

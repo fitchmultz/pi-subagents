@@ -2,12 +2,15 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import defaultFs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { compilerInvocation } from "../../scripts/typescript.mjs";
-import { loadSDK, rememberSDK } from "../../src/agent/host.ts";
+import * as hostModule from "../../src/agent/host.ts";
+import { loadSDK, rememberSDK, selectWorkerSDK } from "../../src/agent/host.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -750,6 +753,209 @@ assert.equal(packageRoot(), fallback);
         timeout: 30_000,
       });
       assert.equal(result.status, 0, result.stdout + result.stderr);
+    },
+  );
+
+  nodeIt(
+    "does not export dead hasStartupWait, reads package.json once per synchronous loadSDK step, and never reuses stale manifests across async/lazy boundaries",
+    async (t) => {
+      assert.equal("hasStartupWait" in hostModule, false);
+      const pkgRoot = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      const manifestFile = path.join(fs.realpathSync(pkgRoot), "package.json");
+      const rawManifestFile = path.join(pkgRoot, "package.json");
+      const originalReadFileSync = defaultFs.readFileSync;
+      let manifestReads = 0;
+      const readMock = t.mock.method(
+        defaultFs,
+        "readFileSync",
+        (...args: Parameters<typeof defaultFs.readFileSync>) => {
+          const target = String(args[0]);
+          if (target === manifestFile || target === rawManifestFile) {
+            manifestReads += 1;
+          }
+          return originalReadFileSync.apply(defaultFs, args);
+        },
+      );
+      syncBuiltinESMExports();
+      const prevOverride = process.env.PI_PACKAGE_DIR;
+      t.after(() => {
+        readMock.mock.restore();
+        syncBuiltinESMExports();
+        if (prevOverride === undefined) {
+          delete process.env.PI_PACKAGE_DIR;
+        } else {
+          process.env.PI_PACKAGE_DIR = prevOverride;
+        }
+      });
+
+      const sdk = await loadSDK(pkgRoot);
+      assert.equal(Reflect.get(sdk, "source"), "unbundled-index");
+      assert.equal(manifestReads, 1, "loadSDK should read package.json once");
+
+      // 1) An in-place upgrade between selectWorkerSDK() and load() must read the fresh manifest.
+      const workerPkg = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      fs.writeFileSync(
+        path.join(workerPkg, "dist", "bundle", "headless.js"),
+        'export const source = "upgraded-headless";\n',
+      );
+      const worker = selectWorkerSDK(workerPkg);
+      fs.writeFileSync(
+        path.join(workerPkg, "package.json"),
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: { "./headless": "./dist/bundle/headless.js" },
+        }),
+      );
+      const workerSdk = await worker.load();
+      assert.equal(
+        Reflect.get(workerSdk, "source"),
+        "upgraded-headless",
+        "selectWorkerSDK().load() must not reuse a stale manifest across the lazy boundary",
+      );
+
+      // 2) An in-place upgrade while loadSDK() awaits pendingSDK must read the fresh manifest.
+      const pendingPkg = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+        { includeBundle: true },
+      );
+      delete process.env.PI_PACKAGE_DIR;
+      const deferred = Promise.withResolvers<Awaited<ReturnType<typeof loadSDK>>>();
+      rememberSDK(deferred.promise);
+      const loadPromise = loadSDK(pendingPkg);
+      fs.writeFileSync(
+        path.join(pendingPkg, "package.json"),
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: { "./sdk": "./dist/bundle/index.js" },
+        }),
+      );
+      deferred.reject(new Error("preload unavailable"));
+      const loadedAfterPending = await loadPromise;
+      assert.equal(
+        Reflect.get(loadedAfterPending, "source"),
+        "bundled-sdk",
+        "loadSDK() must read package.json after awaiting pendingSDK",
+      );
+
+      // 3) Retargeting a selector symlink while loadSDK() awaits pendingSDK must stay pinned to the initial release.
+      const initialRelease = createFakePackage(
+        t,
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: { "./sdk": "./dist/bundle/index.js" },
+        }),
+        { includeBundle: true },
+      );
+      fs.writeFileSync(
+        path.join(initialRelease, "dist", "bundle", "index.js"),
+        'export const source = "initial-pinned-release";\n',
+      );
+      const switchedRelease = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      fs.writeFileSync(
+        path.join(switchedRelease, "dist", "index.js"),
+        'export const source = "switched-release";\n',
+      );
+      const preloadSelector = path.join(path.dirname(initialRelease), "preload-selector");
+      fs.symlinkSync(initialRelease, preloadSelector, "dir");
+      const deferredPin = Promise.withResolvers<Awaited<ReturnType<typeof loadSDK>>>();
+      rememberSDK(deferredPin.promise);
+      const pinnedLoadPromise = loadSDK(preloadSelector);
+      fs.unlinkSync(preloadSelector);
+      fs.symlinkSync(switchedRelease, preloadSelector, "dir");
+      deferredPin.reject(new Error("preload unavailable"));
+      const loadedPinned = await pinnedLoadPromise;
+      assert.equal(
+        Reflect.get(loadedPinned, "source"),
+        "initial-pinned-release",
+        "loadSDK() must pin canonical release root before awaiting pendingSDK",
+      );
+    },
+  );
+
+  nodeIt(
+    "resolves realpath before reading package.json so a racing symlink switch never mixes release manifest and files",
+    async (t) => {
+      const official = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      fs.writeFileSync(
+        path.join(official, "dist", "index.js"),
+        'export const source = "official-index";\n',
+      );
+      const fork = createFakePackage(
+        t,
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: { "./headless": "./dist/bundle/headless.js" },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(fork, "dist", "index.js"),
+        'export const source = "fork-index";\n',
+      );
+      fs.writeFileSync(
+        path.join(fork, "dist", "bundle", "headless.js"),
+        'export const source = "fork-headless";\n',
+      );
+      const selector = path.join(path.dirname(official), "active-sdk");
+      fs.symlinkSync(official, selector, "dir");
+
+      const originalReadFileSync = defaultFs.readFileSync;
+      let switched = false;
+      const readMock = t.mock.method(
+        defaultFs,
+        "readFileSync",
+        (...args: Parameters<typeof defaultFs.readFileSync>) => {
+          const target = String(args[0]);
+          const content = originalReadFileSync.apply(defaultFs, args);
+          if (!switched && target.endsWith("package.json")) {
+            switched = true;
+            fs.unlinkSync(selector);
+            fs.symlinkSync(fork, selector, "dir");
+          }
+          return content;
+        },
+      );
+      syncBuiltinESMExports();
+      const prevOverride = process.env.PI_PACKAGE_DIR;
+      t.after(() => {
+        readMock.mock.restore();
+        syncBuiltinESMExports();
+        if (prevOverride === undefined) {
+          delete process.env.PI_PACKAGE_DIR;
+        } else {
+          process.env.PI_PACKAGE_DIR = prevOverride;
+        }
+      });
+
+      const worker = selectWorkerSDK(selector);
+      assert.equal(switched, true);
+      assert.equal(
+        worker.root,
+        fs.realpathSync(official),
+        "realpathSync must bind to the release before package.json is read",
+      );
+      const sdk = await worker.load();
+      assert.equal(
+        Reflect.get(sdk, "source"),
+        "official-index",
+        "manifest and loaded module must belong to the exact same release",
+      );
     },
   );
 });
