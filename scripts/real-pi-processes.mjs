@@ -223,35 +223,63 @@ export class SmokeProcesses {
     }
   }
 
+  async #processTable(/** @type {number} */ deadline) {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) {
+      throw new Error("Timed out discovering owned child processes");
+    }
+    const { stdout } = await execFileAsync(PS_COMMAND, ["-eo", "pid=,ppid="], {
+      env: this.#options.env,
+      encoding: "utf8",
+      timeout,
+    });
+    /** @type {Map<number, number[]>} */
+    const table = new Map();
+    for (const line of stdout.trim().split("\n")) {
+      const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+      if (pid !== undefined && ppid !== undefined) {
+        const children = table.get(ppid) ?? [];
+        children.push(pid);
+        table.set(ppid, children);
+      }
+    }
+    return table;
+  }
+
   async #discoverChildren(
-    /** @type {{ pid?: number | undefined }} */ child,
+    /** @type {number} */ parent,
     /** @type {number} */ timeout,
+    /** @type {{ deadline: number, table?: Promise<Map<number, number[]>> }} */ fallback,
   ) {
-    /** @type {import("node:child_process").ExecFileOptionsWithStringEncoding} */
-    const options = { env: this.#options.env, encoding: "utf8", timeout };
-    try {
-      const { stdout } = await execFileAsync("pgrep", ["-P", String(child.pid)], options);
-      for (const pid of stdout.trim().split(/\s+/).filter(Boolean)) {
-        this.#remember(Number(pid));
-      }
-    } catch (error) {
-      if (typeof error === "object" && error !== null && "code" in error && error.code === 1) {
-        return; // pgrep exit 1 means there are no matching children.
-      }
-      if (!hasErrorCode(error, "ENOENT")) {
-        throw error;
-      }
-      const { stdout } = await execFileAsync(PS_COMMAND, ["-eo", "pid=,ppid="], options);
-      for (const line of stdout.trim().split("\n")) {
-        const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-        if (ppid === child.pid && pid !== undefined) {
-          this.#remember(pid);
+    if (fallback.table === undefined) {
+      try {
+        const { stdout } = await execFileAsync("pgrep", ["-P", String(parent)], {
+          env: this.#options.env,
+          encoding: "utf8",
+          timeout,
+        });
+        for (const pid of stdout.trim().split(/\s+/).filter(Boolean)) {
+          this.#remember(Number(pid));
         }
+        return;
+      } catch (error) {
+        if (typeof error === "object" && error !== null && "code" in error && error.code === 1) {
+          return; // pgrep exit 1 means there are no matching children.
+        }
+        if (!hasErrorCode(error, "ENOENT")) {
+          throw error;
+        }
+        // The full process-table scan can take longer than a single pgrep probe.
+        // Spend the remaining discovery budget once and reuse the snapshot for descendants.
+        fallback.table = this.#processTable(fallback.deadline);
       }
+    }
+    for (const pid of (await fallback.table).get(parent) ?? []) {
+      this.#remember(pid);
     }
   }
 
-  async #collect(/** @type {number} */ deadline = Infinity) {
+  async #collect(/** @type {number} */ deadline = Date.now() + STOP_TIMEOUT_MS) {
     /** @type {Error | undefined} */ let lastError;
     const onError = (/** @type {unknown} */ error) => {
       lastError = error instanceof Error ? error : new Error(errorMessage(error), { cause: error });
@@ -262,7 +290,8 @@ export class SmokeProcesses {
       onError(error);
     }
     // Visit newly remembered grandchildren too, before signalling parents. Never scan argv globally.
-    for (const entry of this.#processes.values()) {
+    const fallback = { deadline };
+    for (const [pid, entry] of this.#processes) {
       if (entry.exited !== true) {
         entry.exited = !isChildTreeAlive(entry.child);
       }
@@ -273,7 +302,7 @@ export class SmokeProcesses {
           throw lastError ?? new Error("Timed out discovering owned child processes");
         }
         try {
-          await this.#discoverChildren(entry.child, timeout);
+          await this.#discoverChildren(pid, timeout, fallback);
         } catch (error) {
           onError(error);
         }
