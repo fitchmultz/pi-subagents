@@ -35,7 +35,7 @@ export function isHost(value: unknown): value is SubagentsDurablePrimitives {
   ];
   return (
     methods.every((key) => typeof Reflect.get(value, key) === "function") &&
-    ["LiveDoc", "InboxDoc", "AssistantEntry", "ToolTask", "SubmissionSettled"].every(
+    ["AgentDoc", "LiveDoc", "InboxDoc", "AssistantEntry", "ToolTask", "SubmissionSettled"].every(
       (key) => key in value,
     )
   );

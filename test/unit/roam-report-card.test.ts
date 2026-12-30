@@ -361,9 +361,14 @@ nodeTest(
     });
 
     const workerMod: unknown = await import("../../roam/worker.ts");
+    const cardWordsMod: unknown = await import(
+      pathToFileURL(join(outDir, "roam/card-words.js")).href
+    );
     const cardMod: unknown = await import(pathToFileURL(join(outDir, "roam/card.js")).href);
     const webMod: unknown = await import(pathToFileURL(join(outDir, "roam/web.js")).href);
-    assert.ok(isRecord(workerMod) && isRecord(cardMod) && isRecord(webMod));
+    assert.ok(
+      isRecord(workerMod) && isRecord(cardWordsMod) && isRecord(cardMod) && isRecord(webMod),
+    );
 
     const facet = workerMod.default;
     assert.ok(typeof facet === "function");
@@ -445,6 +450,7 @@ nodeTest(
     await assert.rejects(prepare("~/work"), /This host inherits its location/u);
     let home = "/remote/home";
     const pathCalls: string[] = [];
+    let suffixError = false;
     workerState.harness = {
       moveLocation: () => assert.fail("prepare must not move the conversation"),
       location: () => parent,
@@ -453,6 +459,9 @@ nodeTest(
           pathCalls.push(path);
           if (path === "~") {
             return { ok: true, value: home };
+          }
+          if (suffixError) {
+            return { ok: false, error: new Error("missing path") };
           }
           const value = path.startsWith("~/")
             ? posix.resolve(home, path.slice(2))
@@ -479,6 +488,21 @@ nodeTest(
         assert.deepEqual(pathCalls, ["~"]);
       }
     });
+    await t.test(
+      "B7a-23: throws suffix-specific error when bare ~ resolves but ~/suffix fails",
+      async () => {
+        home = "/remote/home";
+        suffixError = true;
+        try {
+          await assert.rejects(
+            prepare("~/missing-dir"),
+            /Could not resolve "~\/missing-dir" on this working machine\. Use an absolute path for cwd\./u,
+          );
+        } finally {
+          suffixError = false;
+        }
+      },
+    );
     parent.folder = "/Users";
     home = "/Users/mitch";
     assert.deepEqual(await prepare("~/../Shared"), { machine: "remote", folder: "/Users/Shared" });
@@ -777,6 +801,153 @@ nodeTest(
           assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
           assert.deepEqual(catalog.getModel(rotate, "second"), token);
         });
+
+        await modelsTest.test(
+          "B7a-17: offerTools.ready returns immediately when host omits sections on extensions",
+          async () => {
+            let agentReads = 0;
+            const noSectionsHarness = {
+              ...open(),
+              durable: {
+                ...durable,
+                root: () => ({
+                  agent: () => {
+                    agentReads++;
+                    return {
+                      extensions: [{ name: "fitchmultz.subagents", tools: [] }],
+                    };
+                  },
+                }),
+              },
+            };
+            workerState.harness = noSectionsHarness;
+            loaded.set(`${google}/second`, token);
+            loaded.set(`${rotate}/second`, token);
+            await ready();
+            assert.equal(agentReads, 1);
+          },
+        );
+
+        await modelsTest.test(
+          "B7a-19: overlapping recover calls share one in-flight pass without duplicate scans or fetches",
+          async () => {
+            let scans = 0;
+            const scanGate = Promise.withResolvers<undefined>();
+            const dedupHarness = {
+              ...open(),
+              durable: {
+                ...durable,
+                commit: async (change: (tx: unknown) => Promise<unknown>) => {
+                  scans++;
+                  await scanGate.promise;
+                  return durable.commit(change);
+                },
+              },
+            };
+            loaded.delete(`${rotate}/second`);
+            workerState.harness = dedupHarness;
+            const before = fetches.length;
+            const firstReady = ready();
+            const secondReady = ready();
+            scanGate.resolve(undefined);
+            await Promise.all([firstReady, secondReady]);
+            assert.equal(scans, 1);
+            assert.deepEqual(fetches.slice(before), [`${rotate}/second`]);
+          },
+        );
+
+        await modelsTest.test(
+          "B7a-20: closing or replaced harness stops recover, restore, resolve, and prepare before provider hold or AgentDoc commit",
+          async () => {
+            // 1) Closing during missingModels prevents withListedProviders
+            let holdsBefore = acquired;
+            const closingDuringScan = {
+              ...open(),
+              durable: {
+                ...durable,
+                commit: async (change: (tx: unknown) => Promise<unknown>) => {
+                  const res = await durable.commit(change);
+                  closingDuringScan.closing = true;
+                  return res;
+                },
+              },
+            };
+            loaded.delete(`${rotate}/second`);
+            workerState.harness = closingDuringScan;
+            await ready();
+            assert.equal(acquired, holdsBefore);
+
+            // 2) Closing during loadModel prevents AgentDoc commit in restore
+            let committedAgents = 0;
+            const closingDuringLoad = {
+              ...open(),
+              durable: {
+                ...durable,
+                commit: async (change: (tx: unknown) => Promise<unknown>) =>
+                  change({
+                    scanConversations: () => ({ items: [{ id: 1 }, { id: 3, owner: 1 }] }),
+                    doc: (_doc: unknown, id: number) => ({ model: agents.get(id) }),
+                    configure: () => {
+                      committedAgents++;
+                    },
+                  }),
+              },
+            };
+            agents.set(3, { provider: "google", modelId: "second" });
+            loaded.delete(`${google}/second`);
+            workerState.harness = closingDuringLoad;
+            const prevChatModels = workerState.chatModels;
+            workerState.chatModels = {
+              model: async (provider: string, model: string) => {
+                chatModels.model(provider, model);
+                closingDuringLoad.closing = true;
+              },
+            };
+            try {
+              await ready();
+              assert.equal(committedAgents, 0);
+            } finally {
+              workerState.chatModels = prevChatModels;
+            }
+
+            // 3) Closing during prepare snapshot throws without holding providers
+            holdsBefore = acquired;
+            const closingDuringPrepare = {
+              ...open(),
+              durable: {
+                ...durable,
+                snapshot: (doc: { definition: { kind: string } }, id: number) => {
+                  closingDuringPrepare.closing = true;
+                  return durable.snapshot(doc, id);
+                },
+              },
+            };
+            loaded.delete(`${google}/second`);
+            workerState.harness = closingDuringPrepare;
+            await assert.rejects(
+              prepareModels(2, context, catalog),
+              /The Roam harness is not open\./u,
+            );
+            assert.equal(acquired, holdsBefore);
+
+            // 4) Replacing harness during resolve throws
+            const replacedDuringResolve = open();
+            workerState.harness = replacedDuringResolve;
+            const origHold = holdModelCatalog;
+            holdModelCatalog = (definition, params) => {
+              workerState.harness = open();
+              return origHold(definition, params);
+            };
+            try {
+              await assert.rejects(
+                resolveChoice("google", "second"),
+                /The Roam harness is not open\./u,
+              );
+            } finally {
+              holdModelCatalog = origHold;
+            }
+          },
+        );
       },
     );
 
@@ -1325,5 +1496,193 @@ nodeTest(
       });
       assert.equal(Reflect.apply(runsCard.description, undefined, [call]), "");
     }
+
+    await t.test(
+      "B7a-18: linear JSON prefix scanner skips leading containers/null and stops on incomplete tokens",
+      () => {
+        const presentationFn = cardWordsMod.presentation;
+        assert.ok(typeof presentationFn === "function");
+        const sendWithAttachments: unknown = Reflect.apply(presentationFn, undefined, [
+          {
+            name: "fitchmultz__subagents__tools__intercom",
+            status: "running",
+            args: {
+              kind: "cut",
+              text: '{"attachments":[{"type":"snippet","name":"a","content":"{fake:\\"stop\\"}"}],"action":"send","to":"Editor","message":"trun',
+            },
+          },
+        ]);
+        assert.ok(isRecord(sendWithAttachments));
+        assert.equal(sendWithAttachments.action, "send");
+        assert.equal(sendWithAttachments.label, "Editor");
+
+        const handledWithIds: unknown = Reflect.apply(presentationFn, undefined, [
+          {
+            name: "fitchmultz__subagents__tools__agent_runs",
+            status: "running",
+            args: { kind: "cut", text: '{"ids":["1","2"],"action":"handled"}' },
+          },
+        ]);
+        assert.ok(isRecord(handledWithIds));
+        assert.equal(handledWithIds.action, "handled");
+
+        const continueWithNull: unknown = Reflect.apply(presentationFn, undefined, [
+          {
+            name: "fitchmultz__subagents__tools__agent_runs",
+            status: "running",
+            args: {
+              kind: "cut",
+              text: '{"model":null,"action":"continue","readOnly":true,"prompt":"next',
+            },
+          },
+        ]);
+        assert.ok(isRecord(continueWithNull));
+        assert.equal(continueWithNull.action, "continue");
+        assert.equal(continueWithNull.readOnly, true);
+
+        const incompleteContainer: unknown = Reflect.apply(presentationFn, undefined, [
+          {
+            name: "fitchmultz__subagents__tools__intercom",
+            status: "running",
+            args: { kind: "cut", text: '{"attachments":[{"content":"\\"action\\":\\"send\\"' },
+          },
+        ]);
+        assert.ok(isRecord(incompleteContainer));
+        assert.equal(incompleteContainer.action, "");
+      },
+    );
+
+    await t.test(
+      "B7a-21: control-only claims render as clearing in card-words and card input",
+      () => {
+        const card = cardMod.intercomCard;
+        assert.ok(
+          isRecord(card) && typeof card.running === "function" && typeof card.input === "function",
+        );
+        for (const args of [
+          { kind: "object", value: { action: "claim", workingOn: "\u0000\u0007\u001b" } },
+          { kind: "object", value: { action: "claim", message: "\u0085 \t" } },
+          { kind: "cut", text: '{"action":"claim","workingOn":"\\u0000\\t "' },
+        ]) {
+          assert.deepEqual(
+            Reflect.apply(card.running, undefined, [
+              { name: "fitchmultz__subagents__tools__intercom", status: "running", args },
+            ]),
+            {
+              kind: "agent",
+              verb: { namespace: "fitchmultz.subagents", key: "clear", params: [true] },
+            },
+          );
+        }
+        // Cut args without workingOn must not assume clearing
+        assert.deepEqual(
+          Reflect.apply(card.running, undefined, [
+            {
+              name: "fitchmultz__subagents__tools__intercom",
+              status: "running",
+              args: { kind: "cut", text: '{"action":"claim","message":"Review' },
+            },
+          ]),
+          {
+            kind: "agent",
+            verb: { namespace: "fitchmultz.subagents", key: "update", params: [true] },
+          },
+        );
+        // card.tsx intercomCard.input returns null for control-only claims
+        assert.equal(
+          Reflect.apply(card.input, undefined, [
+            { args: { kind: "object", value: { action: "claim", workingOn: "\u0000\u001b " } } },
+          ]),
+          null,
+        );
+        assert.deepEqual(
+          Reflect.apply(card.input, undefined, [
+            { args: { kind: "object", value: { action: "claim", workingOn: "  ship\nfix " } } },
+          ]),
+          { code: "ship fix" },
+        );
+      },
+    );
+
+    await t.test(
+      "B7a-22 & B7a-24: refusalReason stays strict while failureText extracts reason/error/guidance and Detail renders last/inspect answers",
+      () => {
+        const refusalReasonFn = cardWordsMod.refusalReason;
+        assert.ok(typeof refusalReasonFn === "function");
+        const intercom = cardMod.intercomCard;
+        assert.ok(isRecord(intercom) && typeof intercom.detail === "function");
+
+        // refusalReason strictly checks reason only (ignores error and guidance)
+        const errorOnlyCall = {
+          name: "fitchmultz__subagents__tools__intercom",
+          status: "error",
+          args: { kind: "object", value: { action: "last", to: "away" } },
+          details: { action: "last", status: "failed" },
+          output: JSON.stringify({ error: "Peer offline" }),
+          diagnostics: [],
+          toolCall: "last-err-1",
+        };
+        assert.equal(Reflect.apply(refusalReasonFn, undefined, [errorOnlyCall]), undefined);
+
+        // Detail failureText extracts error from parsed output
+        const errDetail: unknown = Reflect.apply(intercom.detail, undefined, [
+          { call: errorOnlyCall },
+        ]);
+        assert.ok(collectElements(errDetail).some((el) => el.props.children === "Peer offline"));
+
+        // Guidance fallback when reason and error are absent/blank
+        const guidanceCall = {
+          name: "fitchmultz__subagents__tools__intercom",
+          status: "error",
+          args: { kind: "object", value: { action: "send", to: "away", message: "hi" } },
+          details: { action: "send", status: "failed", reason: "  ", guidance: "Check recipient" },
+          output: JSON.stringify({ ok: false }),
+          diagnostics: [],
+          toolCall: "send-err-2",
+        };
+        assert.equal(Reflect.apply(refusalReasonFn, undefined, [guidanceCall]), undefined);
+        const guidanceDetail: unknown = Reflect.apply(intercom.detail, undefined, [
+          { call: guidanceCall },
+        ]);
+        assert.ok(
+          collectElements(guidanceDetail).some((el) => el.props.children === "Check recipient"),
+        );
+
+        // Incomplete JSON error still rejected
+        const cutErrCall = {
+          ...errorOnlyCall,
+          output: '{"error":"trun',
+          error: '{"guidance":"cut',
+        };
+        const cutDetail: unknown = Reflect.apply(intercom.detail, undefined, [
+          { call: cutErrCall },
+        ]);
+        assert.ok(collectElements(cutDetail).some((el) => el.props.children === "callFailed"));
+
+        // B7a-24: Detail renders done last answer + truncation cue using single presentation()
+        const doneLast = {
+          name: "fitchmultz__subagents__tools__intercom",
+          status: "done",
+          args: { kind: "object", value: { action: "last", to: "away" } },
+          details: { action: "last", truncated: true, nextOffset: 5, length: 20 },
+          output: JSON.stringify({ text: "hello" }),
+          diagnostics: [],
+          toolCall: "last-ok-1",
+        };
+        const doneDetail: unknown = Reflect.apply(intercom.detail, undefined, [{ call: doneLast }]);
+        const renderedTexts = new Set<unknown>();
+        for (const el of collectElements(doneDetail)) {
+          if (isUnknownArray(el.props.children)) {
+            for (const child of el.props.children) {
+              renderedTexts.add(child);
+            }
+          } else {
+            renderedTexts.add(el.props.children);
+          }
+        }
+        assert.ok(renderedTexts.has("hello"));
+        assert.ok(renderedTexts.has("truncation"));
+      },
+    );
   },
 );

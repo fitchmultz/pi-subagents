@@ -327,6 +327,8 @@ export function childModels(
   });
   const chat = () => runtime.value.host.usableRegistry(ChatModels)?.value;
   const recovered = new WeakSet<OpenHarness>();
+  const recovering = new WeakMap<OpenHarness, Promise<boolean>>();
+  const isOpen = (open: OpenHarness): boolean => harness.value === open && !open.closing;
   async function restore(
     open: OpenHarness,
     models: ModelCatalog,
@@ -335,9 +337,15 @@ export function childModels(
     listed: readonly ProviderRow[],
     access: ChatModelAccess | undefined,
     context: Context,
-  ) {
+  ): Promise<boolean> {
+    if (!isOpen(open)) {
+      return false;
+    }
     const provider = selectProvider(model.provider, held, listed);
     const resolved = await loadModel(models, model, provider, access, context, false);
+    if (!isOpen(open)) {
+      return false;
+    }
     if (resolved.model.provider !== model.provider) {
       // Repair model references written with a coding-agent slug by older workers.
       await open.durable.commit(async (tx) => {
@@ -349,34 +357,66 @@ export function childModels(
         }
       }, context);
     }
+    return isOpen(open);
   }
-  // Fitch exposes the catalog before the resumed scheduler starts. Official Roam
-  // exposes it to tools, but does not support on-demand recovery.
-  async function recover(open: CatalogHarness, context: Context): Promise<void> {
-    const access = chat();
-    const { models } = open;
-    if (access === undefined || models === undefined || recovered.has(open)) {
-      return;
-    }
+  async function recoverPass(
+    open: CatalogHarness,
+    models: ModelCatalog,
+    access: ChatModelAccess,
+    context: Context,
+  ): Promise<boolean> {
     const missing = await missingModels(open, group, models, context);
+    if (!isOpen(open)) {
+      return false;
+    }
     const complete =
       missing.size === 0 ||
       (await withListedProviders(open, context, async (listed) => {
         let restored = true;
         for (const { model, children } of missing.values()) {
+          if (!isOpen(open)) {
+            return false;
+          }
           try {
-            await restore(open, models, model, children, listed, access, context);
+            if (!(await restore(open, models, model, children, listed, access, context))) {
+              restored = false;
+            }
           } catch (error) {
             context.abortSignal?.throwIfAborted();
             restored = false;
             reportError("Cannot restore a Pi Subagents model", error, context);
           }
         }
-        return restored;
+        return restored && isOpen(open);
       }));
-    if (complete) {
+    if (complete && isOpen(open)) {
       recovered.add(open);
     }
+    return complete;
+  }
+  // Fitch exposes the catalog before the resumed scheduler starts. Official Roam
+  // exposes it to tools, but does not support on-demand recovery.
+  async function recover(open: CatalogHarness, context: Context): Promise<void> {
+    if (!isOpen(open) || recovered.has(open)) {
+      return;
+    }
+    const existing = recovering.get(open);
+    if (existing !== undefined) {
+      await existing;
+      return;
+    }
+    const access = chat();
+    const { models } = open;
+    if (access === undefined || models === undefined) {
+      return;
+    }
+    const pass = recoverPass(open, models, access, context).finally(() => {
+      if (recovering.get(open) === pass) {
+        recovering.delete(open);
+      }
+    });
+    recovering.set(open, pass);
+    await pass;
   }
   return {
     recover,
@@ -386,22 +426,29 @@ export function childModels(
       models: ModelCatalog | undefined,
     ): Promise<ResolvedModel> {
       const open = harness.value;
-      if (open === undefined || open.closing) {
+      if (open === undefined || !isOpen(open)) {
         throw new Error("The Roam harness is not open.");
       }
       if (models === undefined) {
         throw new Error("The session's model catalog is not ready. Reopen the session and retry.");
       }
-      return withListedProviders(open, context, (listed) =>
-        loadModel(
+      const resolved = await withListedProviders(open, context, (listed) => {
+        if (!isOpen(open)) {
+          throw new Error("The Roam harness is not open.");
+        }
+        return loadModel(
           models,
           requested,
           selectProvider(requested.provider, held, listed),
           chat(),
           context,
           true,
-        ),
-      );
+        );
+      });
+      if (!isOpen(open)) {
+        throw new Error("The Roam harness is not open.");
+      }
+      return resolved;
     },
     async prepare(
       inheritedFrom: ConversationId | undefined,
@@ -409,7 +456,7 @@ export function childModels(
       toolModels: ModelCatalog | undefined,
     ): Promise<void> {
       const open: CatalogHarness | undefined = harness.value;
-      if (open === undefined || open.closing) {
+      if (open === undefined || !isOpen(open)) {
         throw new Error("The Roam harness is not open.");
       }
       // Retry a transient startup refusal for this child, without reaching
@@ -419,10 +466,19 @@ export function childModels(
         return;
       }
       const model = (await open.durable.snapshot(AgentDoc, inheritedFrom, context))?.model;
+      if (!isOpen(open)) {
+        throw new Error("The Roam harness is not open.");
+      }
       if (model !== undefined && models.getModel(model.provider, model.modelId) === undefined) {
-        await withListedProviders(open, context, (listed) =>
-          restore(open, models, model, [inheritedFrom], listed, chat(), context),
-        );
+        await withListedProviders(open, context, async (listed) => {
+          if (!isOpen(open)) {
+            throw new Error("The Roam harness is not open.");
+          }
+          await restore(open, models, model, [inheritedFrom], listed, chat(), context);
+        });
+        if (!isOpen(open)) {
+          throw new Error("The Roam harness is not open.");
+        }
       }
     },
   };

@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import * as builders from "@earendil-works/pi-schema";
 import { compile, type Schema } from "@earendil-works/pi-schema";
-import { createSubagentsDurableExtensionWithPrimitives } from "../../src/durable/core.ts";
+import { createSubagentsDurableExtensionWithPrimitives, isHost } from "../../src/durable/core.ts";
 import {
   loadSubagentsDurableExtension,
   negotiateSubagentsComposition,
@@ -28,7 +28,16 @@ import {
   type TaskOptions,
   type TaskToken,
 } from "../../src/durable/index.ts";
-import { agentSettings, modelRef, mutatingTool } from "../../src/durable/state.ts";
+import { noticeDraft } from "../../src/durable/reporter.ts";
+import {
+  agentSettings,
+  groupDefinition,
+  hasVisibleText,
+  modelRef,
+  mutatingTool,
+  pageText,
+  type Run,
+} from "../../src/durable/state.ts";
 import { watchReporterChange } from "../../src/durable/watch.ts";
 import { INSPECT_MAX_BYTES } from "../../src/shared/inspect-limit.ts";
 import { json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
@@ -6531,5 +6540,904 @@ nodeTest(
       target: undefined,
     });
     assert.equal(getModelCalls, 1);
+  },
+);
+
+nodeTest(
+  "B7a-01: reporter.abort runs interruptedPlacement before failClosed for fresh and fenced moves",
+  async () => {
+    // 1) Fresh unplaced child with stopping + reason retires before failClosed can hand off
+    {
+      const { h, started, placed } = placementFixture();
+      const first = await h.call("delegate", { task: "fresh", cwd: "/next" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter = numberValue(first.reporterId);
+      const abort = new AbortController();
+      const moving = h.step(reporter, false, { abortSignal: abort.signal });
+      await started.promise;
+      // Queue a kept Intercom message while moving
+      await h.call("intercom", { action: "send", to: child, message: "kept" }, 2);
+      abort.abort(new Error("worker restart"));
+      placed.resolve(undefined);
+      await assert.rejects(moving, /worker restart/);
+
+      // Force stopping + reason (e.g. closed signal) before reporter.abort runs
+      const group = h.doc({ definition: groupDefinition }, 1);
+      const run = record(record(group.runs)["1"]);
+      run.status = "stopping";
+      run.reason = "Reporter closed unexpectedly";
+
+      await h.step(reporter, true);
+      const failed = await h.runs("inspect", 1);
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.successor, undefined);
+      assert.equal(record(group.children)[String(child)], undefined);
+    }
+
+    // 2) Existing child with attempted move + stopping + reason sets placement fence before failClosed
+    {
+      const { h, to, reporterId } = await interruptedContinuation();
+      await h.call("intercom", { action: "send", to, message: "kept during move" }, 9);
+      const group = h.doc({ definition: groupDefinition }, 1);
+      const run = record(record(group.runs)["2"]);
+      run.status = "stopping";
+      run.reason = "Reporter closed unexpectedly";
+
+      await h.step(reporterId, true);
+      const failed = await h.runs("inspect", 2);
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.successor, undefined);
+      await assert.rejects(
+        h.call("intercom", { action: "send", to, message: "after fence" }, 10),
+        /continue.*cwd/,
+      );
+    }
+  },
+);
+
+nodeTest(
+  "B7a-02: stopBeforeDispatch only aborts placed unkept before when present in LiveDoc.run.inputs",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const primary1 = h.admissions[0];
+    assert.ok(primary1);
+    parkYield(h, child, "draft");
+    // Queue an unkept steer (continue without settings change)
+    assert.equal((await h.runs("continue", 1, { prompt: "unkept steer" }, 2)).status, "queued");
+    h.settle(primary1.id, undefined, "model_error");
+    const second = await h.runs("continue", 1, { prompt: "replacement", readOnly: true }, 3);
+    const reporter2 = numberValue(second.reporterId);
+    // Dispatches beforePrimary (unkept steer) as placed
+    const sleeping = await h.step(reporter2);
+    assert.equal(sleeping.status, "sleeping");
+    const beforeSub = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "unkept steer",
+    );
+    assert.ok(beforeSub);
+    assert.equal(h.submissions.get(beforeSub.id)?.status, "placed");
+
+    // Clear LiveDoc so beforeSub is no longer in live.inputs while still "placed"
+    delete h.doc(h.live, child).run;
+    await h.runs("stop", 3, {}, 4);
+
+    // Must NOT spin on { phase: "dispatch", abortBefore: true }; falls through to drainBefore
+    const next = await h.step(reporter2);
+    assert.equal(next.status, "sleeping");
+    assert.equal(record(next.checkpoint).phase, "drainBefore");
+  },
+);
+
+nodeTest(
+  "B7a-03: stopRace requires stopping + isLatest + reporter identity before marking yieldAborted",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const primary1 = h.admissions[0];
+    assert.ok(primary1);
+    parkYield(h, child, "yielded draft");
+
+    // Plant a stop signal while run 1 is superseded so isLatest is false even with status "stopping"
+    h.signals.set(`${reporter1}:stop`, { runId: 1 });
+    const group = h.doc({ definition: groupDefinition }, 1);
+    const run1 = record(record(group.runs)["1"]);
+    run1.status = "stopping";
+    run1.successor = 99;
+    // Step reporter1: stopRace must ignore the stale/superseded run (no yieldAborted, no child.abort)
+    await h.step(reporter1);
+    assert.equal(run1.yieldAborted, undefined);
+    assert.deepEqual(h.aborted, []);
+  },
+);
+
+nodeTest(
+  "B7a-04: stopped continuation after placement records result.cwd while skipping applyPlacementSettings",
+  async () => {
+    const started = Promise.withResolvers<undefined>();
+    const placed = Promise.withResolvers<undefined>();
+    const notices: Record<string, unknown>[] = [];
+    const h = memory({
+      locationPolicy: "host-adapter",
+      inputDraft(notice) {
+        notices.push(notice);
+        return { content: notice.text };
+      },
+      hostLocation: {
+        async prepare({ cwd }) {
+          return { machine: "local", folder: cwd };
+        },
+        async apply({ target }, context) {
+          started.resolve(undefined);
+          await placed.promise;
+          context.abortSignal?.throwIfAborted();
+          return text(record(target).folder);
+        },
+      },
+    });
+    const first = await h.call("delegate", { task: "initial" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    h.settle(numberValue(h.admissions[0]?.id), "done");
+    await h.step(reporter1);
+
+    const cont = await h.runs(
+      "continue",
+      1,
+      { prompt: "move and lock", cwd: "/moved-dir", readOnly: true },
+      2,
+    );
+    const reporter2 = numberValue(cont.reporterId);
+    const moving = h.step(reporter2);
+    await started.promise;
+    await h.runs("stop", 2, {}, 3);
+    placed.resolve(undefined);
+    const terminal = await moving;
+    assert.equal(terminal.status, "terminal");
+
+    const inspected = await h.runs("inspect", 2);
+    assert.equal(inspected.status, "aborted");
+    assert.equal(inspected.cwd, "/moved-dir");
+    // applyPlacementSettings was skipped, so readOnly remained false on run & member
+    assert.equal(inspected.readOnly, false);
+    assert.equal(h.member(child).readOnly, false);
+    assert.equal(notices.at(-1)?.cwd, "/moved-dir");
+  },
+);
+
+nodeTest(
+  "B7a-05: Intercom message queues behind a queued primary instead of restarting and aborting it",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "primary" }, 1);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const primary1 = h.admissions[0];
+    assert.ok(primary1);
+    h.settle(primary1.id, undefined, "model_error");
+
+    const second = await h.runs("continue", 1, { prompt: "replacement" }, 10);
+    const reporter2 = numberValue(second.reporterId);
+    await h.hostAdmit(child, "host live");
+    const watching = await h.step(reporter2);
+    assert.equal(record(watching.checkpoint).phase, "watch");
+    const queuedPrimary = h.admissions.findLast(
+      (item) => item.conversationId === child && item.draft.content === "replacement",
+    );
+    assert.ok(queuedPrimary);
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+
+    // Host run finishes so LiveDoc.run is now undefined, while queuedPrimary is still in InboxDoc
+    h.settleRun(child, { reason: "model_error" });
+    assert.equal(h.doc(h.live, child).run, undefined);
+
+    const sent = await h.call("intercom", { action: "send", to: child, message: "follow-up" }, 11);
+    assert.deepEqual(sent, { conversationId: child, runId: 10, status: "queued" });
+    assert.equal(h.submissions.get(queuedPrimary.id)?.status, "queued");
+    assert.ok(h.inbox(child).items.some((item) => item.id === queuedPrimary.id));
+  },
+);
+
+nodeTest(
+  "B7a-06: intercom last skips non-assistant/errored/invisible entries, clamps pageText, caps limit, and includes limit in guidance",
+  async () => {
+    // Pure helpers: hasVisibleText & pageText
+    assert.equal(hasVisibleText("\x1b[32m\u200b\u200d\ufeff  \x1b[0m"), false);
+    assert.equal(hasVisibleText("\x1b[32mhello\x1b[0m"), true);
+    assert.throws(() => pageText("abc", { offset: -1 }), /non-negative/);
+    assert.throws(() => pageText("abc", { limit: 16_385 }), /16384/);
+    assert.deepEqual(pageText("abc", { offset: 99 }), {
+      offset: 3,
+      endOffset: 3,
+      length: 3,
+      text: "",
+      truncated: false,
+    });
+
+    const h = memory();
+    const run = await h.call("delegate", { task: "work", name: "peer" }, 1);
+    const child = numberValue(run.conversationId);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    const goodId = h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [{ role: "assistant", content: [{ type: "text", text: "visible reply" }] }],
+    });
+    // Newer entries that must all be skipped by unpinned last:
+    h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [{ role: "user", content: "not assistant" }],
+    });
+    const erroredId = h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [{ role: "assistant", isError: true, content: [{ type: "text", text: "err" }] }],
+    });
+    h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [
+        { role: "assistant", stopReason: "error", content: [{ type: "text", text: "err2" }] },
+      ],
+    });
+    h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [
+        { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "aborted" }] },
+      ],
+    });
+    h.addEntry({
+      conversationId: child,
+      kind: "pi.assistant",
+      model: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "\x1b[31m\u200b\u200d\ufeff\x1b[0m" }],
+        },
+      ],
+    });
+
+    const res = await h.execution("intercom", { action: "last", to: "peer", limit: 7 });
+    assert.equal(res.output.entryId, goodId);
+    assert.equal(res.output.text, "visible");
+    assert.match(text(res.details.guidance), new RegExp(`offset=7 limit=7\\.`));
+
+    // Pinned errored entry is rejected
+    await assert.rejects(
+      h.execution("intercom", { action: "last", to: "peer", entryId: erroredId }),
+      /no completed assistant message/,
+    );
+
+    // Offset past length clamps instead of throwing
+    const pastEnd = await h.execution("intercom", { action: "last", to: "peer", offset: 999 });
+    assert.equal(pastEnd.output.offset, "visible reply".length);
+    assert.equal(pastEnd.output.text, "");
+    assert.equal(pastEnd.output.truncated, false);
+
+    // Schema enforces maximum 16384 on intercom.limit
+    const intercomTool = h.extension.tools.find((item) => item.name === "intercom");
+    assert.ok(intercomTool);
+    const check = compile(intercomTool.parameters);
+    assert.equal(check.check({ action: "last", to: "peer", limit: 16_384 }), true);
+    assert.equal(check.check({ action: "last", to: "peer", limit: 16_385 }), false);
+  },
+);
+
+nodeTest(
+  "B7a-07: local and external claims reject missing value or >256 UTF-16 code units before mutating",
+  async () => {
+    const extClaims: string[] = [];
+    const h = memory({
+      externalTransport: {
+        send: async () => ({ ok: true }),
+        claim: async ({ workingOn }) => {
+          extClaims.push(workingOn);
+          return { workingOn };
+        },
+      },
+    });
+    await h.call("intercom", { action: "claim", workingOn: "initial" }, 1);
+    const tooLong = "x".repeat(257);
+    const exactMax = `  ${"y".repeat(256)}  `;
+
+    await assert.rejects(
+      h.call("intercom", { action: "claim" }, 2),
+      /requires workingOn or message/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "claim", workingOn: tooLong }, 3),
+      /256 UTF-16/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "claim", external: true }, 4),
+      /requires workingOn or message/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "claim", external: true, message: tooLong }, 5),
+      /256 UTF-16/,
+    );
+    // Neither local group.claims nor external adapter mutated
+    assert.equal(
+      records((await h.call("intercom", { action: "list" }, 6)).peers)[0]?.workingOn,
+      "initial",
+    );
+    assert.deepEqual(extClaims, []);
+
+    // Exact 256 normalized succeeds, and empty string clears
+    assert.equal(
+      (await h.call("intercom", { action: "claim", workingOn: exactMax }, 7)).workingOn,
+      "y".repeat(256),
+    );
+    assert.equal(
+      (await h.call("intercom", { action: "claim", external: true, workingOn: "" }, 8)).workingOn,
+      "",
+    );
+    assert.deepEqual(extClaims, [""]);
+  },
+);
+
+nodeTest("B7a-08: controls and intercom reject misplaced action-specific arguments", async () => {
+  const h = memory({
+    externalTransport: {
+      send: async () => ({ ok: true }),
+      list: async () => ({ peers: [] }),
+      claim: async () => ({ ok: true }),
+    },
+  });
+  for (const extra of [
+    { prompt: "hi" },
+    { model: "a/b" },
+    { thinking: "high" },
+    { readOnly: true },
+    { cwd: "/tmp" },
+  ]) {
+    await assert.rejects(
+      h.call("agent_runs", { action: "list", ...extra }),
+      /only supported with action: "continue"/,
+    );
+  }
+
+  await assert.rejects(
+    h.call("intercom", { action: "claim", to: "main", workingOn: "x" }),
+    /not valid for claim/,
+  );
+  await assert.rejects(
+    h.call("intercom", {
+      action: "claim",
+      external: true,
+      attachments: [],
+      workingOn: "x",
+    }),
+    /not valid for claim/,
+  );
+  await assert.rejects(
+    h.call("intercom", { action: "list", external: true, exact: true }),
+    /only valid for send/,
+  );
+  await assert.rejects(
+    h.call("intercom", { action: "list", external: true, attachments: [] }),
+    /only valid for send/,
+  );
+  await assert.rejects(h.call("intercom", { action: "list", offset: 0 }), /only valid for last/);
+  await assert.rejects(
+    h.call("intercom", { action: "send", to: "main", message: "hi", limit: 10 }),
+    /only valid for last/,
+  );
+  await assert.rejects(
+    h.call("intercom", { action: "send", to: "main", message: "hi", entryId: 1 }),
+    /only valid for last/,
+  );
+});
+
+nodeTest(
+  "B7a-09: controlRunId and markHandled reject unsafe integers above MAX_SAFE_INTEGER",
+  async () => {
+    const h = memory();
+    const unsafeStr = "9007199254740993";
+    await assert.rejects(
+      h.call("agent_runs", { action: "inspect", id: unsafeStr }),
+      /exceeds safe integer range/,
+    );
+    await assert.rejects(
+      h.call("agent_runs", { action: "handled", ids: [unsafeStr] }),
+      /exceeds safe integer range/,
+    );
+    const runsTool = h.extension.tools.find((item) => item.name === "agent_runs");
+    assert.ok(runsTool);
+    await assert.rejects(
+      async () =>
+        invoke(
+          runsTool.execute,
+          { action: "inspect", runId: Number.MAX_SAFE_INTEGER + 1 },
+          h.api(50, 1),
+          {},
+        ),
+      /safe positive integer/,
+    );
+  },
+);
+
+nodeTest(
+  "B7a-10: watchReporterChange returns false and stops acquired watches on abort during watchDoc",
+  async () => {
+    const liveToken = { definition: { kind: "pi.live", initial: () => ({}) } };
+    const inboxToken = { definition: { kind: "pi.inbox", initial: () => ({ items: [] }) } };
+    const groupToken = {
+      definition: {
+        kind: "fitchmultz.subagents.group",
+        initial: () => ({
+          runs: {
+            1: {
+              runId: 1,
+              conversationId: 2,
+              name: "worker",
+              anchorId: 3,
+              reporterId: 4,
+              status: "running" as const,
+              readOnly: false,
+              handled: false,
+            },
+          },
+          children: {},
+          claims: {},
+          pendingMessages: {},
+          receipts: {},
+        }),
+      },
+    };
+    const abort = new AbortController();
+    let stopped = 0;
+    let calls = 0;
+    const result = await watchReporterChange(
+      { LiveDoc: liveToken, InboxDoc: inboxToken },
+      groupToken,
+      {
+        watchDoc: async <T extends object>(token: Doc<T>) => {
+          calls++;
+          if (calls === 1) {
+            return {
+              value: token.definition.initial(),
+              start: () => undefined,
+              stop: async () => {
+                stopped++;
+              },
+              closed: Promise.resolve(),
+            };
+          }
+          abort.abort();
+          return;
+        },
+      },
+      2,
+      1,
+      1,
+      { live: { taskId: 1, inputs: [10], yieldTaskCount: 0 }, status: "running", inbox: [10] },
+      { abortSignal: abort.signal },
+    );
+    assert.equal(result, false);
+    assert.equal(stopped, 1);
+  },
+);
+
+nodeTest("B7a-11: isHost requires AgentDoc", () => {
+  const noop = () => undefined;
+  const host = {
+    defineDoc: noop,
+    defineExtension: noop,
+    defineSignal: noop,
+    defineTask: noop,
+    defineTool: noop,
+    configure: noop,
+    section: noop,
+    hook: noop,
+    LiveDoc: {},
+    InboxDoc: {},
+    AssistantEntry: {},
+    ToolTask: {},
+    SubmissionSettled: {},
+  };
+  assert.equal(isHost(host), false);
+  assert.equal(isHost({ ...host, AgentDoc: {} }), true);
+});
+
+nodeTest(
+  "B7a-12: inspect truncation guidance preserves caller endOffset when not reached",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "emit" }, 1);
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    h.settle(numberValue(h.admissions[0]?.id), "abcdefghij");
+    await h.step(reporter);
+
+    const partial = await h.execution("agent_runs", {
+      action: "inspect",
+      runId: 1,
+      offset: 0,
+      endOffset: 8,
+      length: 3,
+    });
+    assert.equal(partial.output.endOffset, 3);
+    assert.match(text(partial.details.guidance), /offset=3 endOffset=8\./);
+
+    const atEnd = await h.execution("agent_runs", {
+      action: "inspect",
+      runId: 1,
+      offset: 0,
+      endOffset: 3,
+      length: 5,
+    });
+    assert.equal(atEnd.output.endOffset, 3);
+    assert.doesNotMatch(text(atEnd.details.guidance), /endOffset=/);
+  },
+);
+
+nodeTest(
+  "B7a-13: usageStart persists across beforePrimary and watchAdoptNext checkpoints",
+  async () => {
+    // 1) beforePrimary spend is included in the continuation run's usage
+    {
+      const reports: Record<string, unknown>[] = [];
+      const h = memory(
+        {
+          inputDraft: (notice) => {
+            reports.push(notice);
+            return { content: notice.text };
+          },
+        },
+        { withUsageDoc: true },
+      );
+      const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
+      const child = numberValue(first.conversationId);
+      const reporter1 = numberValue(first.reporterId);
+      await h.step(reporter1);
+      const primary1 = h.admissions[0];
+      assert.ok(primary1);
+
+      parkYield(h, child, "draft");
+      await h.call("intercom", { action: "send", to: child, message: "earlier keep" }, 11);
+      const usageState = h.doc(h.usageDoc, child);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 100_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 100_000,
+          cost: { total: 1.0 },
+        },
+      };
+      h.settle(primary1.id, undefined, "model_error");
+
+      const second = await h.runs("continue", 10, { prompt: "run 2", readOnly: true }, 20);
+      const reporter2 = numberValue(second.reporterId);
+      // Dispatches beforePrimary and captures usageStart = $1.00 / 100K
+      await h.step(reporter2);
+      const before = h.admissions.findLast(
+        (item) =>
+          item.conversationId === child && item.draft.content === "Intercom from 1: earlier keep",
+      );
+      assert.ok(before);
+      // beforePrimary spends $0.50 / 50K
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 150_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 150_000,
+          cost: { total: 1.5 },
+        },
+      };
+      h.settle(before.id, "before done");
+
+      // Dispatches primary2 (must reuse persisted usageStart = $1.00 / 100K)
+      await h.step(reporter2);
+      const primary2 = h.admissions.at(-1);
+      assert.ok(primary2);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 300_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 300_000,
+          cost: { total: 3.0 },
+        },
+      };
+      h.settle(primary2.id, "run 2 done");
+      await h.step(reporter2);
+      assert.equal(reports.at(-1)?.usage, "$2.00, 200.0K tokens");
+    }
+
+    // 2) watchAdoptNext -> watch -> dispatch preserves persisted usageStart across watch spend
+    {
+      const reports: Record<string, unknown>[] = [];
+      const h = memory(
+        {
+          inputDraft: (notice) => {
+            reports.push(notice);
+            return { content: notice.text };
+          },
+        },
+        { withUsageDoc: true },
+      );
+      const first = await h.call("delegate", { task: "run 1", name: "worker" }, 1);
+      const child = numberValue(first.conversationId);
+      const reporter1 = numberValue(first.reporterId);
+      await h.step(reporter1);
+      const primary1 = h.admissions[0];
+      assert.ok(primary1);
+      const sent = await h.call("intercom", { action: "send", to: child, message: "kept" }, 2);
+      const keepId = numberValue(sent.submissionId);
+      const usageState = h.doc(h.usageDoc, child);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 100_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 100_000,
+          cost: { total: 1.0 },
+        },
+      };
+      // Stop run 1 so it hands off an adopted run 2 for keepId
+      await h.runs("stop", 1, {}, 3);
+      h.settle(primary1.id, undefined, "aborted");
+      await h.step(reporter1);
+      const run1 = await h.runs("inspect", 1);
+      const adoptId = numberValue(run1.successor);
+      const adoptReporter = numberValue((await h.runs("inspect", adoptId)).reporterId);
+
+      // An unrelated live host run is active when adoptReporter first dispatches -> watchAdoptNext
+      const hostId = await h.hostAdmit(child, "host live");
+      const watching = await h.step(adoptReporter);
+      assert.equal(record(watching.checkpoint).phase, "watch");
+      assert.equal(record(watching.checkpoint).adopt, true);
+      // Host run spends $0.50 / 50K before ending
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 150_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 150_000,
+          cost: { total: 1.5 },
+        },
+      };
+      h.settle(hostId, "host done");
+      // Watch returns to dispatch carrying usageStart = $1.00 / 100K
+      const backToDispatch = await h.step(adoptReporter);
+      assert.equal(record(backToDispatch.checkpoint).phase, "dispatch");
+      assert.deepEqual(record(backToDispatch.checkpoint).usageStart, {
+        costUsd: 1.0,
+        totalTokens: 100_000,
+      });
+      h.failures.continuePlacesInbox = true;
+      await h.step(adoptReporter);
+      usageState.models = {
+        "openai/gpt-6.3-astra": {
+          input: 250_000,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 250_000,
+          cost: { total: 2.5 },
+        },
+      };
+      h.settleRun(child, { answer: "adopted answer" });
+      await h.step(adoptReporter);
+      assert.equal(reports.at(-1)?.usage, "$1.50, 150.0K tokens");
+      assert.equal(h.submissions.get(keepId)?.status, "done");
+    }
+  },
+);
+
+nodeTest(
+  "B7a-14: external and local send reject control characters in recipient, message, and attachments before intent/admit",
+  async () => {
+    let externalCalls = 0;
+    const h = memory({
+      externalTransport: {
+        send: async () => {
+          externalCalls++;
+          return { ok: true };
+        },
+        sendMessage: async () => {
+          externalCalls++;
+          return { ok: true };
+        },
+      },
+    });
+    await assert.rejects(
+      h.call("intercom", { action: "send", external: true, to: "peer\n1", message: "ok" }, 1),
+      /control characters/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "send", external: true, to: "peer", message: "\x1b[31mred" }, 2),
+      /plain text/,
+    );
+    await assert.rejects(
+      h.call(
+        "intercom",
+        {
+          action: "send",
+          external: true,
+          to: "peer",
+          message: "ok",
+          attachments: [{ type: "snippet", name: "a\nb", content: "ok" }],
+        },
+        3,
+      ),
+      /attachments\[0\]\.name/,
+    );
+    await assert.rejects(
+      h.call(
+        "intercom",
+        {
+          action: "send",
+          external: true,
+          to: "peer",
+          message: "ok",
+          attachments: [{ type: "file", name: "a.ts", content: "bad\x00byte" }],
+        },
+        4,
+      ),
+      /attachments\[0\]\.content/,
+    );
+    await assert.rejects(
+      h.call(
+        "intercom",
+        {
+          action: "send",
+          external: true,
+          to: "peer",
+          message: "ok",
+          attachments: [{ type: "snippet", name: "a.ts", content: "ok", language: "ts\x1b" }],
+        },
+        5,
+      ),
+      /attachments\[0\]\.language/,
+    );
+    assert.equal(externalCalls, 0);
+    assert.equal(h.memos.size, 0);
+
+    // Local send mirrors recipient and message validation
+    await assert.rejects(
+      h.call("intercom", { action: "send", to: "main\n", message: "ok" }, 6),
+      /control characters/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "send", to: "main", message: "hi\x1b[0m" }, 7),
+      /plain text/,
+    );
+    assert.equal(h.admissions.length, 0);
+  },
+);
+
+nodeTest(
+  "B7a-15: external last maps error responses to isError/failed and maps pagination fields into details",
+  async () => {
+    let response: Json = { error: "Peer offline" };
+    const h = memory({
+      externalTransport: {
+        send: async () => ({ ok: true }),
+        last: async () => response,
+      },
+    });
+    const failed = await h.execution("intercom", { action: "last", external: true, to: "away" }, 1);
+    assert.equal(failed.isError, true);
+    assert.equal(failed.details.status, "failed");
+
+    response = { text: "hello", offset: 0, totalLength: 20, nextOffset: 5 };
+    const truncated = await h.execution(
+      "intercom",
+      { action: "last", external: true, to: "away" },
+      2,
+    );
+    assert.equal(truncated.isError, undefined);
+    assert.deepEqual(truncated.details, {
+      action: "last",
+      offset: 0,
+      length: 20,
+      nextOffset: 5,
+      truncated: true,
+    });
+
+    response = { text: "world", offset: 5, totalLength: 10 };
+    const complete = await h.execution(
+      "intercom",
+      { action: "last", external: true, to: "away" },
+      3,
+    );
+    assert.deepEqual(complete.details, {
+      action: "last",
+      offset: 5,
+      length: 10,
+      truncated: false,
+    });
+  },
+);
+
+nodeTest(
+  "B7a-16: noticeDraft truncates oversized non-answered previews and failure.detail at UTF-8 boundaries",
+  () => {
+    const run: Run = {
+      runId: 7,
+      conversationId: 2,
+      name: "worker",
+      anchorId: 1,
+      reporterId: 9,
+      status: "failed",
+      readOnly: false,
+      handled: false,
+    };
+    const encoder = new TextEncoder();
+    // Small detail preserved byte-identically
+    const smallNotices: Record<string, unknown>[] = [];
+    const smallDetail = "brief failure detail";
+    const smallFallback = noticeDraft(
+      run,
+      "failed",
+      smallDetail,
+      { reason: "model_error", detail: smallDetail },
+      "agent_runs",
+      undefined,
+    );
+    noticeDraft(
+      run,
+      "failed",
+      smallDetail,
+      { reason: "model_error", detail: smallDetail },
+      "agent_runs",
+      (notice) => {
+        smallNotices.push(notice);
+        return { content: notice.text };
+      },
+    );
+    assert.equal(record(smallNotices[0]?.failure).detail, smallDetail);
+    assert.equal(smallFallback.type, "input");
+    assert.equal(smallFallback.content, `Subagent worker (run 7) failed: ${smallDetail}`);
+
+    // Oversized multi-byte UTF-8 preview & failure.detail truncated cleanly on UTF-8 boundary
+    const huge = "🔥".repeat(10_000); // 40,000 UTF-8 bytes
+    const bigNotices: Record<string, unknown>[] = [];
+    const bigFallback = noticeDraft(
+      run,
+      "failed",
+      huge,
+      { reason: "model_error", detail: huge },
+      "agent_runs",
+      undefined,
+    );
+    noticeDraft(
+      run,
+      "failed",
+      huge,
+      { reason: "model_error", detail: huge },
+      "agent_runs",
+      (notice) => {
+        bigNotices.push(notice);
+        return { content: notice.text };
+      },
+    );
+    const clippedDetail = text(record(bigNotices[0]?.failure).detail);
+    assert.ok(clippedDetail.endsWith("…"));
+    assert.ok(clippedDetail.isWellFormed());
+    assert.ok(encoder.encode(clippedDetail).length <= 32_768 + 3);
+    assert.equal(bigFallback.type, "input");
+    const fallbackText = text(bigFallback.content);
+    assert.ok(fallbackText.endsWith("…"));
+    assert.ok(encoder.encode(fallbackText).length <= 32_768 + 64);
   },
 );

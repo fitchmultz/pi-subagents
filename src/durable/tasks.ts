@@ -61,7 +61,7 @@ import {
   waitOrWatch,
   watchQueuedPrimary,
 } from "./settlement.ts";
-import { beginRunUsage, freezePredecessorUsage, readRunUsage } from "./usage.ts";
+import { beginRunUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
   ConversationHandle,
@@ -187,7 +187,11 @@ export function tasks(
   ): Promise<Next<ReporterState>> {
     const messages = pending(group, input.runId);
     const prior = before === undefined ? undefined : await tx.submission(before.submissionId);
-    const raced = abortedBeforeStop(before, prior);
+    const live =
+      before !== undefined && before.keep === false && prior?.status === "placed"
+        ? (await tx.doc(p.LiveDoc, run.conversationId)).run
+        : undefined;
+    const raced = abortedBeforeStop(before, prior, live);
     if (raced !== undefined) {
       return raced;
     }
@@ -303,11 +307,30 @@ export function tasks(
     Object.assign(run, agentLineage(await tx.doc(p.AgentDoc, conversationId)));
     run.readOnly = member.readOnly;
   }
-  async function markParkedYield(tx: Tx, run: Run) {
+  async function markParkedYield(tx: Tx, run: Run): Promise<boolean> {
     const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
     if (live?.yield !== undefined) {
       run.yieldAborted = true;
+      return true;
     }
+    return false;
+  }
+  function stoppingReporter(
+    group: Readonly<Group> | undefined,
+    input: Report,
+    taskId: number,
+  ): Run | undefined {
+    const run = group?.runs[input.runId];
+    if (
+      group === undefined ||
+      run?.status !== "stopping" ||
+      !isLatest(group, run) ||
+      run.reporterId !== taskId ||
+      run.conversationId !== input.conversationId
+    ) {
+      return undefined;
+    }
+    return run;
   }
   async function stopRace(
     checkpoint: {
@@ -326,30 +349,36 @@ export function tasks(
       return { stopping, abortedYield };
     }
     const stopped = await runtime.readSignal(stop, "stop", context);
-    stopping = stopped?.kind === "value" && stopped.value.runId === input.runId;
-    if (!stopping) {
+    if (stopped?.kind !== "value" || stopped.value.runId !== input.runId) {
       return { stopping, abortedYield };
     }
-    const groupRun = (await runtime.snapshot(docs.group, runtime.conversationId, context))?.runs[
-      input.runId
-    ];
-    const live = (await runtime.snapshot(p.LiveDoc, input.conversationId, context))?.run;
-    if (groupRun?.status === "stopping") {
-      abortedYield = live?.yield !== undefined || groupRun.yieldAborted === true;
+    const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+    const groupRun = stoppingReporter(group, input, runtime.taskId);
+    if (groupRun === undefined) {
+      return { stopping, abortedYield };
     }
+    stopping = true;
+    const live = (await runtime.snapshot(p.LiveDoc, input.conversationId, context))?.run;
+    abortedYield = live?.yield !== undefined || groupRun.yieldAborted === true;
     if (live?.yield !== undefined) {
-      abortedYield = true;
+      const outcome = { committed: true, marked: false };
       await runtime.commit(async (tx) => {
-        const group = await tx.doc(docs.group, runtime.conversationId);
-        const run = group.runs[input.runId];
-        if (run !== undefined) {
-          await markParkedYield(tx, run);
+        const currentGroup = await tx.doc(docs.group, runtime.conversationId);
+        const run = stoppingReporter(currentGroup, input, runtime.taskId);
+        if (run === undefined) {
+          outcome.committed = false;
+          return;
         }
+        outcome.marked = await markParkedYield(tx, run);
         return settledNext(checkpoint.submissionId, {
-          abortedYield: true,
+          abortedYield: outcome.marked || run.yieldAborted === true,
           usageStart: checkpoint.usageStart,
         });
       }, context);
+      if (!outcome.committed) {
+        return { stopping: false, abortedYield: checkpoint.abortedYield === true };
+      }
+      abortedYield = outcome.marked || groupRun.yieldAborted === true;
     }
     await abortOwnedChild(p, docs, runtime, input, context, true);
     return { stopping, abortedYield };
@@ -357,13 +386,18 @@ export function tasks(
   const finish: FinishRun = async (tx, group, run, adopt, stopping, at) => {
     const remaining = pending(group, run.runId);
     const messages = stopping ? remaining.filter((message) => message.keep) : remaining;
-    if (isLatest(group, run)) {
+    const fenced = group.children[run.conversationId]?.placementIncomplete === true;
+    if (isLatest(group, run) && !fenced) {
       await handOff(tx, group, run, adopt, messages, stopping, at);
     } else {
       if (stopping) {
         await abandonUnkeptEntries(p, tx, run);
       }
-      delete group.pendingMessages[run.runId];
+      if (fenced && messages.length > 0) {
+        group.pendingMessages[run.runId] = messages;
+      } else {
+        delete group.pendingMessages[run.runId];
+      }
     }
     delete run.drainingBefore;
     delete run.secondary;
@@ -427,6 +461,9 @@ export function tasks(
           ) {
             return aborted;
           }
+          if (result.status === "placed" && result.cwd !== undefined) {
+            run.cwd = result.cwd;
+          }
           if (result.status !== "placed" || run.status === "stopping") {
             const status = priorAttempt && result.status !== "placed" ? "unknown" : result.status;
             interruptedPlacement(group, run, placement, status);
@@ -485,18 +522,20 @@ export function tasks(
               child,
               run,
               before: storedBefore,
+              usageStart: state.checkpoint.usageStart,
             });
             if (waiting !== undefined) {
               return waiting;
             }
           }
-          const usageNow = await readRunUsage(p, tx, run.conversationId);
           const pred = run.predecessor === undefined ? undefined : group.runs[run.predecessor];
+          const usageStart =
+            state.checkpoint.usageStart ??
+            (await beginRunUsage(p, tx, pred, await readRunUsage(p, tx, run.conversationId)));
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
-            await freezePredecessorUsage(p, tx, pred, { usageNow, markOverlapped: true });
             return admitBeforeMessage({
               p,
               stop,
@@ -509,9 +548,9 @@ export function tasks(
               earlier,
               run,
               taskId: runtime.taskId,
+              usageStart,
             });
           }
-          const usageStart = await beginRunUsage(p, tx, pred, usageNow);
           const adopt = await adoptDispatch({
             p,
             tx,
@@ -645,7 +684,7 @@ export function tasks(
           const progress = { stopDetected: false };
           await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
             const { group, run } = await current(tx, runtime, input);
-            if (lateStop(stopping, run)) {
+            if (lateStop(stopping, run) && isLatest(group, run)) {
               await markParkedYield(tx, run);
               progress.stopDetected = true;
               return settledNext(submissionId, { abortedYield, usageStart });
@@ -746,16 +785,28 @@ export function tasks(
         const checkpoint = state.checkpoint;
         const next = (): Next<ReporterState> => {
           if (checkpoint.adopt === true) {
-            return { status: "running", checkpoint: { phase: "dispatch" } };
+            return {
+              status: "running",
+              checkpoint: {
+                phase: "dispatch",
+                ...(checkpoint.usageStart === undefined
+                  ? {}
+                  : { usageStart: checkpoint.usageStart }),
+              },
+            };
           }
           if (checkpoint.before !== undefined) {
-            const { before, draining } = checkpoint;
+            const { before, draining, usageStart } = checkpoint;
             return {
               status: "running",
               checkpoint:
                 draining === true
                   ? { phase: "drainBefore", abortedNotified: true, before }
-                  : { phase: "dispatch", before },
+                  : {
+                      phase: "dispatch",
+                      before,
+                      ...(usageStart === undefined ? {} : { usageStart }),
+                    },
             };
           }
           if (checkpoint.submissionId === undefined) {
@@ -801,13 +852,6 @@ export function tasks(
           return aborted;
         }
         const at = runtime.now();
-        if (!moving) {
-          await preserveQueuedBefore(p, tx, run, before);
-        }
-        if (run.status === "stopping" && run.reason !== undefined) {
-          await failClosed(tx, group, run, parent, run.reason, at);
-          return aborted;
-        }
         if (state.checkpoint.phase === "move" && input.placement !== undefined) {
           interruptedPlacement(
             group,
@@ -815,6 +859,12 @@ export function tasks(
             input.placement,
             state.checkpoint.attempted === true ? "unknown" : "skipped",
           );
+        } else {
+          await preserveQueuedBefore(p, tx, run, before);
+        }
+        if (run.status === "stopping" && run.reason !== undefined) {
+          await failClosed(tx, group, run, parent, run.reason, at);
+          return aborted;
         }
         if (isDrainingBefore(state.checkpoint)) {
           const adopt =

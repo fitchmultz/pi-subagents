@@ -393,6 +393,104 @@ export function entryText(entry: Entry | undefined, conversationId: number): str
     ? message.content
     : assistantText({ content: message.content });
 }
+
+export function completedAssistantText(
+  entry: Entry | undefined,
+  conversationId: number,
+): string | undefined {
+  if (entry?.conversationId !== conversationId) {
+    return undefined;
+  }
+  const message = entry.model?.find(
+    (item) =>
+      item.role === "assistant" &&
+      item.isError !== true &&
+      item.stopReason !== "error" &&
+      item.stopReason !== "aborted",
+  );
+  if (message === undefined) {
+    return undefined;
+  }
+  return typeof message.content === "string"
+    ? message.content
+    : assistantText({ content: message.content });
+}
+
+// Match CSI, OSC, APC, and DCS terminal escape sequences without Node imports.
+const terminalSequences =
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]_][^\x07\x1b]*(?:\x07|\x1b\\)|P[^\x1b]*\x1b\\)/gu;
+// A cluster occupies cells if it has a printing base or only terminal spacing marks.
+const printingBase =
+  /[^\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]/v;
+const spacingMarks =
+  /^(?:[\p{Spacing_Mark}--[\u1734\u302e\u302f]]|[\u065f\u0f7f\u102b\u102c\u1031\u1033-\u1035\u1038\u103a-\u103e])+$/v;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export function hasVisibleText(text: string): boolean {
+  for (const { segment } of graphemes.segment(text.replaceAll(terminalSequences, ""))) {
+    const trimmed = segment.trim();
+    if (printingBase.test(trimmed) || spacingMarks.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Protocol text permits line feeds, carriage returns, and tabs, but rejects other C0/C1 controls.
+const UNSAFE_TEXT_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+// Protocol labels are single-line fields and reject every C0/C1 control.
+const UNSAFE_LABEL_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
+
+export const MAX_CLAIM_LENGTH = 256;
+export const MAX_LAST_LIMIT = 16_384;
+
+export function isSafeText(value: unknown): boolean {
+  return typeof value === "string" && !UNSAFE_TEXT_CONTROLS.test(value);
+}
+
+export function isSafeLabel(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && !UNSAFE_LABEL_CONTROLS.test(value);
+}
+
+function attachmentProblem(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return "must be an attachment object";
+  }
+  const type: unknown = Reflect.get(value, "type");
+  if (type !== "file" && type !== "snippet" && type !== "context") {
+    return "type must be file, snippet or context";
+  }
+  if (!isSafeLabel(Reflect.get(value, "name"))) {
+    return "name must be nonempty single-line text without control characters";
+  }
+  if (!isSafeText(Reflect.get(value, "content"))) {
+    return "content must be plain text; remove ANSI escapes and control characters";
+  }
+  const language: unknown = Reflect.get(value, "language");
+  if (language !== undefined && !isSafeLabel(language)) {
+    return "language must be nonempty single-line text without controls, or omit it";
+  }
+  return undefined;
+}
+
+export function sendContentProblem(message: unknown, attachments?: unknown): string | undefined {
+  if (!isSafeText(message)) {
+    return "message must be plain text; remove ANSI escapes and control characters";
+  }
+  if (attachments === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(attachments)) {
+    return "attachments must be an array";
+  }
+  for (const [index, item] of attachments.entries()) {
+    const problem = attachmentProblem(item);
+    if (problem !== undefined) {
+      return `attachments[${index}].${problem}`;
+    }
+  }
+  return undefined;
+}
 export function pageBytes(
   bytes: Uint8Array,
   args: { offset?: number; endOffset?: number; length?: number },
@@ -456,11 +554,18 @@ export function pageText(
   nextOffset?: number;
 } {
   const length = value.length;
-  const offset = args.offset ?? 0;
-  if (offset > length) {
-    throw new Error(`Offset ${offset} exceeds reply length ${length} (valid offsets 0-${length})`);
+  const requested = args.offset ?? 0;
+  if (!Number.isSafeInteger(requested) || requested < 0) {
+    throw new Error(`Invalid offset ${requested}: offset must be a non-negative integer`);
   }
-  const page = sliceUtf16Page(value, offset, args.limit ?? 16_384);
+  const limit = args.limit ?? MAX_LAST_LIMIT;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LAST_LIMIT) {
+    throw new Error(
+      `Invalid limit ${limit}: limit must be an integer between 1 and ${MAX_LAST_LIMIT}`,
+    );
+  }
+  const offset = Math.min(requested, length);
+  const page = sliceUtf16Page(value, offset, limit);
   const truncated = page.endOffset < length;
   return {
     ...page,

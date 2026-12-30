@@ -509,8 +509,9 @@ export async function nextBeforeSubmission(args: {
   run: Run;
   before: BeforeSubmission;
   draining?: boolean;
+  usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState> | undefined> {
-  const { p, stop, tx, child, run, before, draining = false } = args;
+  const { p, stop, tx, child, run, before, draining = false, usageStart } = args;
   let record = await tx.submission(before.submissionId);
   if (record === undefined || !unsettledRecord(record)) {
     return undefined;
@@ -532,7 +533,7 @@ export async function nextBeforeSubmission(args: {
     inboxIds = (await tx.doc(p.InboxDoc, run.conversationId)).items.map((item) => item.id);
   }
   if (record.status === "queued" && live !== undefined) {
-    return watchBeforeNext(before, run, live, inboxIds, draining);
+    return watchBeforeNext(before, run, live, inboxIds, draining, usageStart);
   }
   if (draining) {
     return {
@@ -543,7 +544,11 @@ export async function nextBeforeSubmission(args: {
   }
   return {
     status: "sleeping",
-    checkpoint: { phase: "dispatch", before },
+    checkpoint: {
+      phase: "dispatch",
+      before,
+      ...(usageStart === undefined ? {} : { usageStart }),
+    },
     signals: [p.SubmissionSettled.key(before.key), stop.key("stop")],
   };
 }
@@ -551,8 +556,14 @@ export async function nextBeforeSubmission(args: {
 export function abortedBeforeStop(
   before: BeforeSubmission | undefined,
   prior: Submission | undefined,
+  live?: LiveRun,
 ): Next<ReporterState> | undefined {
-  if (before !== undefined && before.keep === false && prior?.status === "placed") {
+  if (
+    before !== undefined &&
+    before.keep === false &&
+    prior?.status === "placed" &&
+    live?.inputs.includes(before.submissionId) === true
+  ) {
     return {
       status: "running",
       checkpoint: { phase: "dispatch", before, abortBefore: true },

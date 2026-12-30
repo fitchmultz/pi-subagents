@@ -24,6 +24,7 @@ import {
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useCallback, type ReactElement, type ReactNode } from "react";
+import { normalizeLine } from "../src/durable/state.ts";
 import {
   claimText,
   description,
@@ -197,8 +198,7 @@ function outputPreview(
   return text === "" ? undefined : text.toWellFormed();
 }
 
-function answer(call: ItemCall) {
-  const { action } = presentation(call);
+function answer(call: ItemCall, action: string) {
   if (action !== "inspect" && action !== "last") {
     return;
   }
@@ -213,10 +213,54 @@ function diagnosticMessage(call: DescribedCall): string | undefined {
   return diagnostic?.message;
 }
 
+function parsedJsonObject(raw: string | undefined): object | undefined {
+  if (raw?.trimStart().startsWith("{") !== true) {
+    return;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? parsed
+      : undefined;
+  } catch {
+    return;
+  }
+}
+
+function structuredField(value: unknown, key: "reason" | "error" | "guidance"): string | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value) || !(key in value)) {
+    return;
+  }
+  const raw: unknown = Reflect.get(value, key);
+  if (typeof raw !== "string") {
+    return;
+  }
+  const trimmed = raw.trim();
+  return trimmed === "" ? undefined : trimmed.toWellFormed();
+}
+
+function structuredFailure(call: DescribedCall): string | undefined {
+  const sources: readonly unknown[] = [
+    call.details,
+    parsedJsonObject(call.error),
+    parsedJsonObject(call.output),
+  ];
+  for (const key of ["reason", "error", "guidance"] as const) {
+    for (const source of sources) {
+      const value = structuredField(source, key);
+      if (value !== undefined) {
+        return value;
+      }
+    }
+  }
+  return;
+}
+
 function failureText(call: DescribedCall, intercom: boolean) {
   const diagnostic = diagnosticMessage(call);
   return (
     (intercom ? refusalReason(call) : undefined) ??
+    structuredFailure(call) ??
     outputPreview(call.error) ??
     outputPreview(call.output) ??
     outputPreview(diagnostic) ??
@@ -282,11 +326,12 @@ function truncationCue(details: unknown, t: Copy): string | undefined {
 }
 function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
-  const status = statusMessage(call, presentation(call), t);
+  const data = presentation(call);
+  const status = statusMessage(call, data, t);
   if (status !== undefined) {
     return <div className={status.className}>{status.text}</div>;
   }
-  const body = call.status === "done" ? answer(call) : undefined;
+  const body = call.status === "done" ? answer(call, data.action) : undefined;
   const cue = call.status === "done" ? truncationCue(call.details, t) : undefined;
   if ((body === undefined || body === "") && cue === undefined) {
     return null;
@@ -326,8 +371,8 @@ export const intercomCard: ToolCard = {
       return typeof args.value.message === "string" ? { code: args.value.message } : null;
     }
     if (args.value.action === "claim") {
-      const effective = claimText(args.value);
-      return effective.trim().length > 0 ? { code: effective } : null;
+      const effective = normalizeLine(claimText(args.value));
+      return effective === undefined ? null : { code: effective };
     }
     return null;
   },
