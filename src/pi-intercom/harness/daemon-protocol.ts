@@ -3,11 +3,13 @@ import { once } from "node:events";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
+import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import { harnessControlSocketPath } from "../broker/paths.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import { isRecord } from "../validation.ts";
 import type { PendingInboundBatch } from "./inbound-queue.ts";
+import { BoundedLineBuffer } from "./line-buffer.ts";
 
 export type DaemonHarness = "claude" | "codex";
 
@@ -82,6 +84,8 @@ export interface WaitInboundResponse {
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const SPAWN_WAIT_MS = 5000;
 const SPAWN_RETRY_MS = 50;
+const MAX_HUB_REPLY_BYTES = 16 * 1024 * 1024;
+const HOOK_STDIN_TIMEOUT_MS = 2000;
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
@@ -106,21 +110,26 @@ export async function readLineFromSocket(
   socket.on("error", () => {
     // Errors surface through once()/async iteration; ignore late errors during destroy.
   });
-  socket.setEncoding("utf8");
   let connected = false;
-  let buffer = "";
+  const buffer = new BoundedLineBuffer(MAX_HUB_REPLY_BYTES);
   try {
     await once(socket, "connect", { signal: combined });
     connected = true;
     socket.write(`${payload}\n`);
     for await (const chunk of socket) {
-      buffer += String(chunk);
-      const newline = buffer.indexOf("\n");
+      if (!Buffer.isBuffer(chunk)) {
+        return { connected };
+      }
+      const newline = chunk.indexOf(10);
+      if (!buffer.append(newline === -1 ? chunk : chunk.subarray(0, newline))) {
+        return { connected };
+      }
       if (newline !== -1) {
-        return { connected: true, line: buffer.slice(0, newline) };
+        return { connected: true, line: buffer.take() };
       }
     }
-    return { connected: true, line: buffer.trim() === "" ? undefined : buffer.trim() };
+    const line = buffer.take()?.trim();
+    return { connected: true, line: line === "" ? undefined : line };
   } catch {
     return { connected };
   } finally {
@@ -128,7 +137,10 @@ export async function readLineFromSocket(
   }
 }
 
-function spawnDaemonDetached(onSpawnError: (error: Error) => void): void {
+function spawnDaemonDetached(
+  onSpawnError: (error: Error) => void,
+  onFailedExit: (error: Error) => void,
+): void {
   const entry = resolveRuntimeModulePath(import.meta.url, "./daemon");
   const child = spawn(process.execPath, [entry], {
     detached: true,
@@ -136,6 +148,11 @@ function spawnDaemonDetached(onSpawnError: (error: Error) => void): void {
     env: process.env,
   });
   child.once("error", onSpawnError);
+  child.once("exit", (code, signal) => {
+    if (code !== 0 || signal !== null) {
+      onFailedExit(new Error(`daemon exited with ${signal ?? `status ${String(code)}`}`));
+    }
+  });
   child.unref();
 }
 
@@ -147,10 +164,17 @@ export async function ensureHarnessDaemonRunning(): Promise<string> {
   }
   const stop = new AbortController();
   let spawnError: Error | undefined;
-  spawnDaemonDetached((error) => {
-    spawnError = error;
-    stop.abort(error);
-  });
+  let exitError: Error | undefined;
+  spawnDaemonDetached(
+    (error) => {
+      spawnError = error;
+      stop.abort(error);
+    },
+    (error) => {
+      exitError = error;
+      stop.abort(error);
+    },
+  );
   const timeout = setTimeout(() => stop.abort(), SPAWN_WAIT_MS);
   timeout.unref();
   try {
@@ -171,6 +195,15 @@ export async function ensureHarnessDaemonRunning(): Promise<string> {
   if (spawnError !== undefined) {
     throw new Error(`Failed to spawn pi-intercom harness hub daemon: ${spawnError.message}`, {
       cause: spawnError,
+    });
+  }
+  if (exitError !== undefined) {
+    const probe = await readLineFromSocket(socketPath, '{"type":"ping"}', 300);
+    if (probe.connected && probe.line !== undefined) {
+      return socketPath;
+    }
+    throw new Error(`Failed to start pi-intercom harness hub: ${exitError.message}`, {
+      cause: exitError,
     });
   }
   throw new Error("Timed out waiting for pi-intercom harness hub daemon.");
@@ -304,11 +337,27 @@ function parseResponseLine(
 }
 
 export async function readStdinText(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  const input = process.stdin;
+  const buffer = new BoundedLineBuffer(MAX_FRAME_SIZE_BYTES);
+  const timer = setTimeout(
+    () => input.destroy(new Error("Timed out reading hook stdin.")),
+    HOOK_STDIN_TIMEOUT_MS,
+  );
+  try {
+    for await (const chunk of input) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (!buffer.append(bytes)) {
+        throw new Error(`Hook stdin exceeds the ${MAX_FRAME_SIZE_BYTES}-byte limit.`);
+      }
+    }
+    return buffer.take() ?? "";
+  } finally {
+    clearTimeout(timer);
+    input.destroy();
+    if (input instanceof net.Socket) {
+      input.unref();
+    }
   }
-  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function parseJsonRecord(raw: string): Readonly<Record<string, unknown>> | undefined {
@@ -343,6 +392,13 @@ export async function sendHubRequest(
 ): Promise<Readonly<Record<string, unknown>> | undefined> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const serialized = JSON.stringify(request);
+  if (Buffer.byteLength(serialized) > MAX_FRAME_SIZE_BYTES) {
+    const message = `Harness hub request exceeds the ${MAX_FRAME_SIZE_BYTES}-byte limit.`;
+    if (request.type === "tool") {
+      return { result: toolError(message) };
+    }
+    throw new Error(message);
+  }
   let attempt = await readLineFromSocket(
     harnessControlSocketPath(),
     serialized,
@@ -363,9 +419,8 @@ export async function waitHubInbound(options: {
   const socketPath = await ensureHarnessDaemonRunning();
   return await new Promise<WaitInboundResponse>((resolve) => {
     let settled = false;
-    let buffer = "";
+    const buffer = new BoundedLineBuffer(MAX_HUB_REPLY_BYTES);
     const socket = net.createConnection(socketPath);
-    socket.setEncoding("utf8");
 
     const finish = (response: WaitInboundResponse) => {
       if (settled) {
@@ -385,22 +440,21 @@ export async function waitHubInbound(options: {
       };
       socket.write(`${JSON.stringify(request)}\n`);
     });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      const newline = buffer.indexOf("\n");
+    socket.on("data", (chunk: Buffer) => {
+      const newline = chunk.indexOf(10);
+      if (!buffer.append(newline === -1 ? chunk : chunk.subarray(0, newline))) {
+        finish({ wake: false });
+        return;
+      }
       if (newline === -1) {
         return;
       }
-      try {
-        const parsed: unknown = JSON.parse(buffer.slice(0, newline));
-        if (isRecord(parsed) && parsed.wake === true && typeof parsed.text === "string") {
-          finish({ wake: true, text: parsed.text });
-          return;
-        }
-      } catch {
-        // Malformed wake response fails quietly without waking.
-      }
-      finish({ wake: false });
+      const parsed = parseResponseLine(buffer.take());
+      finish(
+        parsed?.wake === true && typeof parsed.text === "string"
+          ? { wake: true, text: parsed.text }
+          : { wake: false },
+      );
     });
     socket.on("error", () => finish({ wake: false }));
     socket.on("close", () => finish({ wake: false }));

@@ -26,7 +26,7 @@ import {
   formatSessionListSections,
   sessionsForScope,
 } from "../ui/session-format.ts";
-import { errorMessage, MAX_WORKING_ON_LENGTH } from "../validation.ts";
+import { errorMessage } from "../validation.ts";
 
 export interface ExternalToolPeer {
   readonly ensureConnected: () => Promise<IntercomTransport>;
@@ -106,13 +106,6 @@ function validateExternalRequest(
   peer: ExternalToolPeer,
   params: IntercomToolParams,
 ): ToolResultLike | undefined {
-  if (params.action === "claim") {
-    const normalized = normalizeLine(params.message);
-    if (normalized !== undefined && normalized.length > MAX_WORKING_ON_LENGTH) {
-      return toolError(`Shorten the claim to ${MAX_WORKING_ON_LENGTH} UTF-16 code units or fewer.`);
-    }
-    return;
-  }
   if (params.action === "last") {
     if (params.to === undefined || params.to === "") {
       return toolError("Missing 'to' parameter");

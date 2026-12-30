@@ -3,10 +3,14 @@ import { once } from "node:events";
 import * as fs from "node:fs";
 import type { Server, Socket } from "node:net";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { arr, compile, int, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { isChildProcessZombie } from "../../shared/post-exit-stdio-guard.ts";
 import { hasErrorCode } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import { reapRefusedSocket } from "../broker/paths.ts";
+import { BoundedLineBuffer } from "./line-buffer.ts";
 import {
   EXTERNAL_HARNESS_KINDS,
   harnessDisplayLabel,
@@ -48,16 +52,37 @@ const externalSubagentsStatusSchema = obj(
 );
 
 const externalSubagentsStatusValidator = compile(externalSubagentsStatusSchema);
+const MAX_SUBAGENTS_STATUS_BYTES = MAX_FRAME_SIZE_BYTES;
 
 export function preparePrivateDir(directory: string): string {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const stat = fs.lstatSync(directory);
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fs.constants;
+  if (O_DIRECTORY > 0 && O_NOFOLLOW > 0) {
+    const fd = fs.openSync(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    try {
+      const stat = fs.fstatSync(fd);
+      verifyPrivateDir(directory, stat);
+      if ((stat.mode & 0o777) !== 0o700) {
+        fs.fchmodSync(fd, 0o700);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else {
+    const stat = fs.lstatSync(directory);
+    verifyPrivateDir(directory, stat);
+    if ((stat.mode & 0o777) !== 0o700) {
+      fs.chmodSync(directory, 0o700);
+    }
+  }
+  return directory;
+}
+
+function verifyPrivateDir(directory: string, stat: fs.Stats): void {
   const uid = process.getuid?.();
   if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) {
     throw new Error(`Unsafe intercom directory: ${directory}`);
   }
-  fs.chmodSync(directory, 0o700);
-  return directory;
 }
 
 export function isOwnedRegularFile(filePath: string): boolean {
@@ -67,6 +92,58 @@ export function isOwnedRegularFile(filePath: string): boolean {
     return stat.isFile() && !stat.isSymbolicLink() && (uid === undefined || stat.uid === uid);
   } catch {
     return false;
+  }
+}
+
+function readBoundedFile(fd: number, limit: number, size: number): string | undefined {
+  const output = new BoundedLineBuffer(limit);
+  let remaining = limit + 1;
+  let request = Math.min(size + 1, 64 * 1024, remaining);
+  while (remaining > 0) {
+    const chunk = Buffer.allocUnsafe(request);
+    const count = fs.readSync(fd, chunk, 0, chunk.length, null);
+    if (count === 0) {
+      return output.take();
+    }
+    if (!output.append(chunk.subarray(0, count))) {
+      return undefined;
+    }
+    remaining -= count;
+    request = Math.min(64 * 1024, remaining);
+  }
+  return undefined;
+}
+
+export function readOwnedRegularText(
+  filePath: string,
+  limit: number,
+):
+  | { readonly text: string; readonly stat: fs.BigIntStats; readonly endpoint: OwnedEndpoint }
+  | undefined {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  if (!(O_NOFOLLOW > 0 && O_NONBLOCK > 0) && !isOwnedRegularFile(filePath)) {
+    return;
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch {
+    return;
+  }
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const uid = process.getuid?.();
+    if (!stat.isFile() || (uid !== undefined && Number(stat.uid) !== uid) || stat.size > limit) {
+      return;
+    }
+    const text = readBoundedFile(fd, limit, Number(stat.size));
+    return text === undefined
+      ? undefined
+      : { text, stat, endpoint: { path: filePath, dev: stat.dev, ino: stat.ino } };
+  } catch {
+    return;
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -146,18 +223,25 @@ export async function closeControlServer(
   server: Server | null,
   endpoint: OwnedEndpoint | null,
   sockets: ReadonlySet<Socket>,
+  drainMs = 0,
 ): Promise<void> {
-  for (const socket of sockets) {
-    socket.destroy();
-  }
+  const closed = server?.[Symbol.asyncDispose]();
+  removeOwnedEndpoint(endpoint ?? undefined);
+  const timer = new AbortController();
   try {
-    removeOwnedEndpoint(endpoint ?? undefined);
+    if (closed !== undefined && drainMs > 0 && sockets.size > 0) {
+      await Promise.race([closed, delay(drainMs, undefined, { signal: timer.signal })]);
+    }
   } finally {
-    await server?.[Symbol.asyncDispose]();
+    timer.abort();
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    await closed;
   }
 }
 
-export function isPidDead(pid: number): boolean {
+export function isPidMissing(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return false;
   }
@@ -167,6 +251,10 @@ export function isPidDead(pid: number): boolean {
   } catch (error) {
     return hasErrorCode(error, "ESRCH");
   }
+}
+
+export function isPidDead(pid: number): boolean {
+  return isPidMissing(pid) || (process.platform === "linux" && isChildProcessZombie(pid));
 }
 
 export function harnessStateDir(harness: HarnessKind): string {
@@ -222,34 +310,15 @@ export function readHarnessSubagentsStatusWithIdentity(
     return;
   }
   const filePath = harnessSubagentsStatusPath(harness, sessionId);
-  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-  if (!(O_NOFOLLOW > 0 && O_NONBLOCK > 0) && !isOwnedRegularFile(filePath)) {
-    return;
-  }
-  let fd: number;
-  try {
-    fd = fs.openSync(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-  } catch {
+  const file = readOwnedRegularText(filePath, MAX_SUBAGENTS_STATUS_BYTES);
+  if (file === undefined) {
     return;
   }
   try {
-    const stat = fs.fstatSync(fd, { bigint: true });
-    const uid = process.getuid?.();
-    if (!stat.isFile() || (uid !== undefined && Number(stat.uid) !== uid)) {
-      return;
-    }
-    const status = parseExternalSubagentsStatus(JSON.parse(fs.readFileSync(fd, "utf8")));
-    if (status === undefined) {
-      return;
-    }
-    return {
-      status,
-      endpoint: { path: filePath, dev: stat.dev, ino: stat.ino },
-    };
+    const status = parseExternalSubagentsStatus(JSON.parse(file.text));
+    return status === undefined ? undefined : { status, endpoint: file.endpoint };
   } catch {
     return;
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
@@ -274,9 +343,14 @@ export function listHarnessSubagentsStatuses(harness: HarnessKind): ExternalSuba
       continue;
     }
     const sessionId = entry.name.slice("subagents-".length, -".json".length);
-    const parsed = readHarnessSubagentsStatus(harness, sessionId);
-    if (parsed !== undefined) {
-      statuses.push(parsed);
+    const existing = readHarnessSubagentsStatusWithIdentity(harness, sessionId);
+    if (existing === undefined) {
+      continue;
+    }
+    if (isPidDead(existing.status.mcpPid)) {
+      removeOwnedEndpoint(existing.endpoint);
+    } else {
+      statuses.push(existing.status);
     }
   }
   return statuses.sort((a, b) => b.updatedAt - a.updatedAt);

@@ -1,4 +1,5 @@
 import type net from "node:net";
+import type { readProcessClock } from "../../shared/post-exit-stdio-guard.ts";
 import { defaultCodexHome, type CodexAppServerPool } from "../codex/app-server.ts";
 import { trySteerCodexDaemon } from "../codex/daemon-steer.ts";
 import { sendViaCodexQueue } from "../codex/wake.ts";
@@ -20,6 +21,13 @@ export interface ManagedPeer {
   readonly sessionId: string;
   readonly peer: ExternalPeer;
   ownerPid?: number | undefined;
+  ownerIdentity?:
+    | {
+        readonly birth: string;
+        readonly observedAt: number;
+        readonly clock: ReturnType<typeof readProcessClock>;
+      }
+    | undefined;
   codexHome?: string | undefined;
   codexHooksObserved?: boolean | undefined;
   codexThreadCreatedAtMs?: number | undefined;

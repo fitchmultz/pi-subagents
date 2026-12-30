@@ -120,6 +120,7 @@ export class AgyBridgeHub {
   private readonly peers = new Map<string, AgyPeer>();
   private readonly activeSockets = new Set<net.Socket>();
   private readonly closingPeers = new Set<Promise<void>>();
+  private failedServerClose: Promise<void> | undefined;
   private closePromise?: Promise<void>;
   private readonly subagentIds = new Set<string>();
   private readonly ownedIndexFiles = new Map<string, OwnedEndpoint>();
@@ -278,11 +279,12 @@ export class AgyBridgeHub {
     this.ownedSocket = null;
     this.socketPath = null;
     process.stderr.write(`pi-intercom agy control server error: ${errorMessage(error)}\n`);
-    void closeControlServer(server, staleOwned, this.activeSockets)
+    this.failedServerClose = closeControlServer(server, staleOwned, this.activeSockets)
       .catch(() => {
         // Ignore cleanup errors after control server failure.
       })
       .finally(() => {
+        this.failedServerClose = undefined;
         if (!this.closed) {
           this.watchForControlReclaim();
         }
@@ -498,6 +500,7 @@ export class AgyBridgeHub {
     if (isValidConversationId(rootId)) {
       if (rootId !== convId) {
         this.rememberSubagent(convId);
+        this.retirePeer(convId);
         writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
         return;
       }
@@ -572,6 +575,7 @@ export class AgyBridgeHub {
       }
       if (context.conversationId !== context.rootConversationId) {
         this.rememberSubagent(context.conversationId);
+        this.retirePeer(context.conversationId);
         return subagentRefusal();
       }
       this.subagentIds.delete(context.conversationId);
@@ -642,6 +646,6 @@ export class AgyBridgeHub {
     for (const conversationId of this.peers.keys()) {
       this.retirePeer(conversationId);
     }
-    await Promise.allSettled([stopped, this.binding, ...this.closingPeers]);
+    await Promise.allSettled([stopped, this.binding, this.failedServerClose, ...this.closingPeers]);
   }
 }

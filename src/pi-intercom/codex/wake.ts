@@ -55,6 +55,7 @@ export async function sendViaCodexQueue(
       cwd: options.cwd,
       env,
       timeout: CODEX_QUEUE_TIMEOUT_MS,
+      killSignal: "SIGKILL",
       maxBuffer: 1024 * 1024,
     });
     return { ok: true };

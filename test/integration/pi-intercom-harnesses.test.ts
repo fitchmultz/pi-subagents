@@ -356,7 +356,7 @@ for (const mode of [
       assert.match(JSON.stringify(await status()), /install-hooks\.js/);
     }
     await sender.connect({ cwd, model: "fixture" }, `sender-${mode}`);
-    const presence = (expected: string, waitForTitle = true) =>
+    const presence = (expected: string, waitForTitle = daemon === undefined) =>
       waitFor(async () =>
         (await sender.listSessions()).find(
           (row) =>
@@ -365,7 +365,7 @@ for (const mode of [
             row.status === expected,
         ),
       );
-    const initial = await presence("idle", mode !== "recent");
+    const initial = await presence("idle", daemon === undefined && mode !== "recent");
     if (mode === "recent") {
       assert.notEqual(initial.name, "Codex Builder", "deliver before the background title arrives");
     }
@@ -422,14 +422,15 @@ function holdIdlePush(dir: string, harness: "agy" | "codex", sessionId: string) 
   writeFileSync(
     exe,
     `#!${process.execPath}
-import {appendFileSync,existsSync,readFileSync,watch} from "node:fs";
+import {appendFileSync,existsSync,readFileSync} from "node:fs";
 const release=${JSON.stringify(release)};
-const watcher=watch(${JSON.stringify(dir)},()=>{
+// Wait for the release file itself, not a possibly coalesced rename notification.
+const timer=setInterval(()=>{
   if (existsSync(release)) {
-    watcher.close();
+    clearInterval(timer);
     process.exitCode=Number(readFileSync(release,"utf8"));
   }
-});
+},20);
 appendFileSync(${JSON.stringify(log)},JSON.stringify({argv:process.argv.slice(2)})+"\\n");
 `,
     { mode: 0o755 },

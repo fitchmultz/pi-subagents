@@ -4,7 +4,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readFileSync,
+  readSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -14,9 +14,40 @@ import { brokerPidRecord, isBrokerProcessReplaced } from "./pid.ts";
 
 type OwnerState = "live" | "exited" | "uncertain";
 
+const MAX_CLAIM_BYTES = 4096;
+const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
+
+function openClaim(file: string): number | undefined {
+  if (!(O_NOFOLLOW > 0 && O_NONBLOCK > 0) && !lstatSync(file).isFile()) {
+    return;
+  }
+  return openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+}
+
+function readClaim(fd: number): string | undefined {
+  const stat = fstatSync(fd);
+  if (!stat.isFile() || stat.size > MAX_CLAIM_BYTES) {
+    return;
+  }
+  const buffer = Buffer.allocUnsafe(MAX_CLAIM_BYTES + 1);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const count = readSync(fd, buffer, offset, buffer.length - offset, null);
+    if (count === 0) {
+      return buffer.toString("utf8", 0, offset);
+    }
+    offset += count;
+  }
+  return;
+}
+
 function ownerState(fd: number): OwnerState {
   try {
-    const lines = readFileSync(fd, "utf8").split("\n");
+    const raw = readClaim(fd);
+    if (raw === undefined) {
+      return "uncertain";
+    }
+    const lines = raw.split("\n");
     const first = lines[0] ?? "";
     const pid = Number(first);
     if (!/^[1-9]\d*$/.test(first) || !Number.isSafeInteger(pid)) {
@@ -36,11 +67,14 @@ function ownerState(fd: number): OwnerState {
 
 /** True when a live or uncertain process currently owns the startup claim file. */
 export function isSpawnClaimActive(file: string): boolean {
-  let fd: number;
+  let fd: number | undefined;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openClaim(file);
   } catch (error) {
     return !hasErrorCode(error, "ENOENT");
+  }
+  if (fd === undefined) {
+    return true;
   }
   try {
     return ownerState(fd) !== "exited";
@@ -65,11 +99,14 @@ function removeOwned(file: string, fd: number): boolean {
 }
 
 function reclaimExited(file: string): boolean {
-  let fd: number;
+  let fd: number | undefined;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openClaim(file);
   } catch (error) {
     return hasErrorCode(error, "ENOENT");
+  }
+  if (fd === undefined) {
+    return false;
   }
   try {
     return ownerState(fd) === "exited" && removeOwned(file, fd);

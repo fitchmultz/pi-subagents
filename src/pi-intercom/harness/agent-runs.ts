@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { arr, lit, obj, str } from "@earendil-works/pi-schema";
 import { publishAttachment } from "../../agent/attachment.ts";
 import { CompletionSchedule } from "../../agent/completion-schedule.ts";
@@ -46,6 +47,9 @@ const receiptsSchema = obj(
   },
   { open: true },
 );
+
+const DELIVERY_DRAIN_MS = 400;
+const receiptsUnavailable: ReceiptSource = { where: "file", completions: () => new Map() };
 
 class ExternalReceiptLedger implements ReceiptSource {
   readonly where = "file";
@@ -147,7 +151,7 @@ export class ExternalAgentOwner {
   private attaching: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
   private unsubscribeInventory?: (() => void) | undefined;
-  private inflightDeliveries = 0;
+  private readonly inflightDeliveries = new Set<Promise<void>>();
 
   constructor(options: {
     readonly harness?: HarnessKind | undefined;
@@ -193,7 +197,7 @@ export class ExternalAgentOwner {
     return (
       !this.isStopping() &&
       this.generation !== null &&
-      (this.awaitedRunIds.size > 0 || this.inflightDeliveries > 0)
+      (this.awaitedRunIds.size > 0 || this.inflightDeliveries.size > 0)
     );
   }
 
@@ -238,9 +242,9 @@ export class ExternalAgentOwner {
   }
 
   private dispatchNotice(notice: Completion): void {
+    const currentGen = this.generation;
     hold(notice.owner, notice.id);
     this.heldIds.add(notice.id);
-    this.inflightDeliveries += 1;
     let settled = false;
     const clearHold = () => {
       if (settled) {
@@ -252,6 +256,10 @@ export class ExternalAgentOwner {
     };
     const callbacks: ExternalNoticeCallbacks = {
       commit: () => {
+        if (this.isStopping() || this.generation !== currentGen) {
+          clearHold();
+          return false;
+        }
         if (settled) {
           return true;
         }
@@ -274,17 +282,23 @@ export class ExternalAgentOwner {
       },
       release: clearHold,
     };
-    void this.deliverNotice(notice, callbacks)
+    // Invoke the deliverer in this scan, while still catching a synchronous throw.
+    const attempt = async () => this.deliverNotice(notice, callbacks);
+    const delivery = attempt()
       .catch((error: unknown) => {
         clearHold();
         this.reporter.report(
           `${this.harness}-delivery`,
           `${this.label} completion delivery failed: ${errorText(error)}`,
         );
+        if (!this.isStopping() && this.generation !== null) {
+          this.schedule.pollIn();
+        }
       })
       .finally(() => {
-        this.inflightDeliveries = Math.max(0, this.inflightDeliveries - 1);
+        this.inflightDeliveries.delete(delivery);
       });
+    this.inflightDeliveries.add(delivery);
   }
 
   readonly scan = (): void => {
@@ -292,18 +306,20 @@ export class ExternalAgentOwner {
     if (this.isStopping() || this.generation === null) {
       return;
     }
-    const tracked = () => [this.base, ...this.inputs, ...this.statusPublisher.extraObservedPaths()];
-    const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
+    const inputs = () => [...this.inputs, ...this.statusPublisher.extraObservedPaths()];
+    const before = new Map([this.base, ...inputs()].map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile();
-    this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
-    this.schedule.afterScan(reconciled, this.watches.update(this.base, this.inputs));
+    const after = new Set(inputs());
+    this.observed = new Map([this.base, ...after].map((file) => [file, before.get(file) ?? ""]));
+    this.schedule.afterScan(reconciled, this.watches.update(this.base, after));
     this.refreshProbe();
   };
 
   private reconcile(): boolean {
     try {
+      const receipts = this.readReceipts();
       const { notices, awaitedRunIds, watchPaths, outcome } = this.watches.scan(
-        this.receipts,
+        receipts ?? receiptsUnavailable,
         this.base,
         this.owner,
       );
@@ -314,18 +330,23 @@ export class ExternalAgentOwner {
           ? awaitedRunIds.union(this.awaitedRunIds.intersection(outcome.retryRunIds))
           : awaitedRunIds;
       if (outcome.kind === "complete") {
-        this.statusPublisher.sync(outcome.unfinished);
+        this.syncStatus(outcome.unfinished);
       }
-      for (const notice of notices) {
-        this.dispatchNotice(notice);
+      if (receipts !== undefined) {
+        for (const notice of notices) {
+          this.dispatchNotice(notice);
+        }
       }
       if (outcome.kind === "partial") {
         this.reportScanError(outcome.error);
         return outcome.retryRunIds.size === 0;
       }
       this.reporter.recover(`${this.harness}-completion-scan`);
+      if (receipts === undefined) {
+        return false;
+      }
       try {
-        this.receipts.prune(outcome);
+        receipts.prune(outcome);
         this.reporter.recover(`${this.harness}-receipt`);
       } catch (error) {
         this.reporter.report(
@@ -337,6 +358,30 @@ export class ExternalAgentOwner {
     } catch (error) {
       this.reportScanError(error);
       return false;
+    }
+  }
+
+  private readReceipts(): ExternalReceiptLedger | undefined {
+    try {
+      this.receipts.completions();
+      return this.receipts;
+    } catch (error) {
+      this.reporter.report(
+        `${this.harness}-receipt`,
+        `${this.label} completion receipt load failed: ${errorText(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  private syncStatus(unfinished: Parameters<ExternalSubagentsStatusPublisher["sync"]>[0]): void {
+    try {
+      this.statusPublisher.sync(unfinished);
+    } catch (error) {
+      this.reporter.report(
+        `${this.harness}-status`,
+        `${this.label} subagent status failed: ${errorText(error)}`,
+      );
     }
   }
 
@@ -391,6 +436,7 @@ export class ExternalAgentOwner {
 
   async delegate(input: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {
     try {
+      signal?.throwIfAborted();
       assertReasoningChoice(input);
       if (input.context === "fork" || input.forkEntryId !== undefined) {
         return toolError(
@@ -432,6 +478,7 @@ export class ExternalAgentOwner {
 
   async runs(input: RunsInput, signal?: AbortSignal): Promise<ToolResultLike> {
     try {
+      signal?.throwIfAborted();
       assertContinueOnlyOverrides(input);
       if (input.action === "list" && this.generation === null && !fs.existsSync(this.base)) {
         return toToolResult(await renderInventory(this.base, [], undefined, input));
@@ -493,6 +540,17 @@ export class ExternalAgentOwner {
     this.shutdown.abort();
     const inflightAttach = this.attaching;
     await Promise.allSettled([inflightAttach]);
+    if (this.inflightDeliveries.size > 0) {
+      const timeout = new AbortController();
+      try {
+        await Promise.race([
+          Promise.allSettled(this.inflightDeliveries),
+          delay(DELIVERY_DRAIN_MS, undefined, { signal: timeout.signal }),
+        ]);
+      } finally {
+        timeout.abort();
+      }
+    }
     const currentGen = this.generation;
     this.generation = null;
     this.stopTracking();

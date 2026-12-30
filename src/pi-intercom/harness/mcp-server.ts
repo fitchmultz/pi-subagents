@@ -1,16 +1,19 @@
 import { readFileSync } from "node:fs";
-import { createInterface } from "node:readline";
 import { arr, bool, compile, int, obj, opt, str, type Validator } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
 import { childToolHelp, INSPECT_MAX_BYTES, intercomToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
+import { hasErrorCode } from "../../shared/unknown.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
+import { BoundedLineBuffer } from "./line-buffer.ts";
 
 const SUPPORTED_MCP_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_MCP_PROTOCOL = SUPPORTED_MCP_PROTOCOLS[0];
 const SERVER_NAME = "pi-intercom";
+const MAX_MCP_LINE_BYTES = 16 * 1024 * 1024;
+const STDOUT_FLUSH_TIMEOUT_MS = 500;
 const INTERCOM_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
 const DELEGATE_REQUIRED_KEYS: ReadonlySet<string> = new Set(["prompt"]);
 const DELEGATE_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
@@ -26,7 +29,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   ),
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all; omit scope and children" })),
-  to: opt(str({ description: "send/last: target; list: filter" })),
+  to: opt(str({ minLength: 1, description: "send/last: target; list: filter" })),
   exact: opt(bool({ description: "send: match only the supplied peer ID" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
@@ -39,7 +42,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
       }),
     ),
   ),
-  entryId: opt(str({ description: "last: response ID" })),
+  entryId: opt(str({ minLength: 1, description: "last: response ID" })),
   offset: opt(int({ minimum: 0, description: "last: UTF-16 offset" })),
   limit: opt(
     int({ minimum: 1, maximum: 16384, description: "last: UTF-16 page size (max 16384)" }),
@@ -274,7 +277,11 @@ function writeError(id: JsonRpcId, code: number, message: string): void {
 }
 
 function parseJsonRpcId(value: unknown): JsonRpcId | undefined {
-  if (typeof value === "string" || typeof value === "number" || value === null) {
+  if (
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value)) ||
+    value === null
+  ) {
     return value;
   }
   return;
@@ -382,15 +389,24 @@ export class ExternalMcpServer<TContext> {
       writeError(null, -32700, "Parse error");
       return;
     }
-    if (!isRecord(parsed) || typeof parsed.method !== "string") {
-      return;
-    }
-    const params = isRecord(parsed.params) ? parsed.params : {};
-    if (parsed.method === "notifications/cancelled") {
-      this.cancelRequest(params);
+    if (!isRecord(parsed)) {
+      writeError(null, -32600, "Invalid Request");
       return;
     }
     const id = parseJsonRpcId(parsed.id);
+    if (
+      parsed.jsonrpc !== "2.0" ||
+      typeof parsed.method !== "string" ||
+      (Object.hasOwn(parsed, "id") && id === undefined) ||
+      (Object.hasOwn(parsed, "params") && !isRecord(parsed.params))
+    ) {
+      writeError(id ?? null, -32600, "Invalid Request");
+      return;
+    }
+    const params = isRecord(parsed.params) ? parsed.params : {};
+    if (id === undefined && parsed.method === "notifications/cancelled") {
+      this.cancelRequest(params);
+    }
     if (id !== undefined) {
       await this.dispatchRequest(id, parsed.method, params);
     }
@@ -404,46 +420,110 @@ export class ExternalMcpServer<TContext> {
   }
 }
 
+function createStdioLineReader(onLine: (line: string | undefined) => void) {
+  const buffer = new BoundedLineBuffer(MAX_MCP_LINE_BYTES);
+  return {
+    push(chunk: Buffer) {
+      let start = 0;
+      while (start < chunk.length) {
+        const end = chunk.indexOf(10, start);
+        buffer.append(chunk.subarray(start, end === -1 ? chunk.length : end));
+        if (end === -1) {
+          return;
+        }
+        onLine(buffer.take());
+        start = end + 1;
+      }
+    },
+    end() {
+      onLine(buffer.take());
+    },
+  };
+}
+
+function flushStdout(): Promise<void> {
+  const output = process.stdout;
+  if (!output.writable || output.writableLength === 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, STDOUT_FLUSH_TIMEOUT_MS);
+    output.write("", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 export async function runExternalStdioMcpServer<TContext>(options: {
   readonly dispatcher: ExternalMcpDispatcher<TContext>;
   readonly onShutdown: () => Promise<void>;
 }): Promise<void> {
   const server = new ExternalMcpServer(options.dispatcher);
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) {
+  const stopped = Promise.withResolvers<undefined>();
+  let shutdownPromise: Promise<void> | undefined;
+  const finishShutdown = async () => {
+    server.abortAll();
+    try {
+      await options.onShutdown();
+    } finally {
+      await flushStdout();
+    }
+  };
+  const shutdown = () => {
+    shutdownPromise ??= Promise.resolve().then(finishShutdown);
+    return shutdownPromise;
+  };
+  const stop = () => {
+    shutdownPromise ??= shutdown();
+    stopped.resolve(undefined);
+  };
+  const onOutputError = (error: Error) => {
+    if (!hasErrorCode(error, "EPIPE") && !hasErrorCode(error, "ERR_STREAM_DESTROYED")) {
+      process.exitCode = 1;
+    }
+    stop();
+  };
+
+  const reader = createStdioLineReader((line) => {
+    if (line === undefined) {
+      writeError(null, -32600, `Request exceeds the ${MAX_MCP_LINE_BYTES}-byte line limit`);
       return;
     }
-    shuttingDown = true;
-    server.abortAll();
-    await options.onShutdown();
+    void server.handleLine(line).catch(() => {
+      // Tool execution failures are serialized by the dispatcher.
+    });
+  });
+  const onEnd = () => {
+    if (shutdownPromise === undefined) {
+      reader.end();
+    }
+    stop();
   };
-
-  const handleSignal = () => {
-    void shutdown()
-      .catch(() => {
-        // Ignore shutdown errors when exiting on signal.
-      })
-      .finally(() => {
-        process.exit(0);
-      });
+  const onData = (chunk: Buffer) => {
+    if (shutdownPromise === undefined) {
+      reader.push(chunk);
+    }
   };
-  process.on("SIGTERM", handleSignal);
-  process.on("SIGINT", handleSignal);
-
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.stdout.on("error", onOutputError);
+  const input = process.stdin;
+  input.once("end", onEnd);
+  input.once("close", stop);
+  input.on("error", stop);
+  input.on("data", onData);
   try {
-    rl.on("line", (line) => {
-      void server.handleLine(line).catch(() => {
-        // Errors are serialized per JSON-RPC request inside handleLine.
-      });
-    });
-    await new Promise<void>((resolve) => {
-      rl.once("close", resolve);
-    });
+    await stopped.promise;
     await shutdown();
   } finally {
-    process.off("SIGTERM", handleSignal);
-    process.off("SIGINT", handleSignal);
+    input.off("data", onData);
+    input.off("end", onEnd);
+    input.off("close", stop);
+    input.off("error", stop);
+    input.pause();
+    process.stdout.off("error", onOutputError);
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
   }
 }

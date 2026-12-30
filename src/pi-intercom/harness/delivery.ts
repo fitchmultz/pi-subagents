@@ -88,20 +88,6 @@ function readChunkFully(fd: number, target: Buffer, windowStart: number, readSiz
   return offset;
 }
 
-function concatCarryParts(
-  head: Buffer | undefined,
-  reversedCarry: Buffer[],
-): { readonly buffer: Buffer; readonly owned: boolean } {
-  if (reversedCarry.length === 0) {
-    return { buffer: head ?? Buffer.alloc(0), owned: head === undefined };
-  }
-  reversedCarry.reverse();
-  const parts = head && head.length > 0 ? [head, ...reversedCarry] : reversedCarry;
-  const buffer = parts.length === 1 && parts[0] !== undefined ? parts[0] : Buffer.concat(parts);
-  reversedCarry.length = 0;
-  return { buffer, owned: true };
-}
-
 function emitLineBuffer(
   lineBuf: Buffer,
   byteOffset: number,
@@ -126,19 +112,69 @@ export function scanLinesFromTail(
 ): void {
   let fd: number;
   try {
-    fd = fs.openSync(filePath, "r");
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch {
     return;
   }
   try {
-    scanRangeFromTail({ fd, start: 0, end: fs.fstatSync(fd).size }, onLine);
+    const stat = fs.fstatSync(fd);
+    if (stat.isFile()) {
+      scanRangeFromTail({ fd, start: 0, end: stat.size }, onLine);
+    }
+  } catch {
+    // The transcript may have disappeared or changed while being read.
   } finally {
     fs.closeSync(fd);
   }
 }
 
-/** Scan a snapshot backwards. Carry only the unterminated final row between appends,
- * including incomplete UTF-8 bytes. Never re-read a byte from the previous snapshot. */
+const MAX_TRANSCRIPT_LINE_BYTES = 16 * 1024 * 1024;
+const DISCARDED_ROW = Buffer.alloc(0);
+
+class TailLineCarry {
+  private readonly parts: Buffer[] = [];
+  private bytes = 0;
+  private oversized = false;
+
+  append(part: Buffer): void {
+    if (this.oversized) {
+      return;
+    }
+    if (this.bytes + part.length > MAX_TRANSCRIPT_LINE_BYTES) {
+      this.parts.length = 0;
+      this.oversized = true;
+      return;
+    }
+    if (part.length > 0) {
+      this.parts.push(Buffer.from(part));
+      this.bytes += part.length;
+    }
+  }
+
+  take(head: Buffer | undefined): Buffer {
+    const result =
+      this.oversized ||
+      head === DISCARDED_ROW ||
+      this.bytes + (head?.length ?? 0) > MAX_TRANSCRIPT_LINE_BYTES
+        ? DISCARDED_ROW
+        : this.join(head);
+    this.parts.length = 0;
+    this.bytes = 0;
+    this.oversized = false;
+    return result;
+  }
+
+  private join(head: Buffer | undefined): Buffer {
+    if (this.parts.length === 0) {
+      return head === undefined ? Buffer.alloc(0) : Buffer.from(head);
+    }
+    this.parts.reverse();
+    return Buffer.concat(head === undefined ? this.parts : [head, ...this.parts]);
+  }
+}
+
+/** Scan a snapshot backwards. Carry only the last row between appends, including partial UTF-8.
+ * An internal sentinel tells the next scan to skip the remainder of an oversized or interrupted row. */
 export function scanRangeFromTail(
   {
     fd,
@@ -154,61 +190,63 @@ export function scanRangeFromTail(
   onLine: (line: string, byteOffset: number) => boolean,
 ): Buffer {
   let trailing: Buffer | undefined;
-  const carryParts: Buffer[] = [];
-  if (end > start) {
-    let position = end;
-    const chunkBuf = Buffer.allocUnsafe(Math.min(TAIL_CHUNK_BYTES, end - start));
-    while (position > start) {
-      const readSize = Math.min(TAIL_CHUNK_BYTES, position - start);
-      position -= readSize;
-      const bytesRead = readChunkFully(fd, chunkBuf, position, readSize);
-      if (bytesRead <= 0) {
-        break;
-      }
-      const slice = chunkBuf.subarray(0, bytesRead);
-      const lastNewline = slice.lastIndexOf(0x0a);
-      if (lastNewline === -1) {
-        carryParts.push(Buffer.from(slice));
-        continue;
-      }
-      const { buffer: tailLine, owned } = concatCarryParts(
-        slice.subarray(lastNewline + 1),
-        carryParts,
-      );
-      trailing ??= owned ? tailLine : Buffer.from(tailLine);
-      if (emitLineBuffer(tailLine, position + lastNewline + 1, onLine)) {
-        return trailing;
-      }
-      let lineLimit = lastNewline;
-      let newline = lineLimit > 0 ? slice.lastIndexOf(0x0a, lineLimit - 1) : -1;
-      while (newline !== -1) {
-        const lineStart = newline + 1;
-        if (emitLineBuffer(slice.subarray(lineStart, lineLimit), position + lineStart, onLine)) {
-          return trailing;
-        }
-        lineLimit = newline;
-        newline = lineLimit > 0 ? slice.lastIndexOf(0x0a, lineLimit - 1) : -1;
-      }
-      if (lineLimit > 0) {
-        carryParts.push(Buffer.from(slice.subarray(0, lineLimit)));
-      }
+  const carry = new TailLineCarry();
+  let position = end;
+  const chunkBuf = Buffer.allocUnsafe(Math.min(TAIL_CHUNK_BYTES, Math.max(0, end - start)));
+  while (position > start) {
+    const readSize = Math.min(TAIL_CHUNK_BYTES, position - start);
+    position -= readSize;
+    if (readChunkFully(fd, chunkBuf, position, readSize) !== readSize) {
+      return DISCARDED_ROW;
     }
+    const slice = chunkBuf.subarray(0, readSize);
+    const lastNewline = slice.lastIndexOf(0x0a);
+    if (lastNewline === -1) {
+      carry.append(slice);
+      continue;
+    }
+    const tailLine = carry.take(slice.subarray(lastNewline + 1));
+    if (trailing === undefined) {
+      trailing = tailLine;
+    }
+    if (
+      tailLine !== DISCARDED_ROW &&
+      emitLineBuffer(tailLine, position + lastNewline + 1, onLine)
+    ) {
+      return trailing;
+    }
+    const boundary = scanChunkRows(slice, lastNewline, position, onLine);
+    if (boundary === undefined) {
+      return trailing;
+    }
+    carry.append(slice.subarray(0, boundary));
   }
-  const first = initialRow(prefix, carryParts, start, onLine);
-  return trailing ?? first;
+  const first = carry.take(prefix);
+  if (first.length > 0) {
+    emitLineBuffer(first, start - (prefix?.length ?? 0), onLine);
+  }
+  return trailing === undefined ? first : trailing;
 }
 
-function initialRow(
-  prefix: Buffer | undefined,
-  carryParts: Buffer[],
-  start: number,
+function scanChunkRows(
+  slice: Buffer,
+  end: number,
+  position: number,
   onLine: (line: string, byteOffset: number) => boolean,
-): Buffer {
-  const { buffer: carry } = concatCarryParts(prefix, carryParts);
-  if (carry.length > 0) {
-    emitLineBuffer(carry, start - (prefix?.length ?? 0), onLine);
+): number | undefined {
+  let lineLimit = end;
+  while (lineLimit > 0) {
+    const newline = slice.lastIndexOf(0x0a, lineLimit - 1);
+    if (newline === -1) {
+      break;
+    }
+    const lineStart = newline + 1;
+    if (emitLineBuffer(slice.subarray(lineStart, lineLimit), position + lineStart, onLine)) {
+      return undefined;
+    }
+    lineLimit = newline;
   }
-  return carry;
+  return lineLimit;
 }
 
 export function emptyExternalLastResult(options: {

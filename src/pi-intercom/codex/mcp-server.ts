@@ -71,7 +71,7 @@ async function dispatchCodexTool(
   return parseHubToolResult(response);
 }
 
-export async function runCodexMcpServer(): Promise<void> {
+async function runCodexMcpServer(): Promise<void> {
   const ownerPid = resolveHarnessOwnerPid("codex");
   await runExternalStdioMcpServer<CodexToolContext>({
     dispatcher: {
@@ -94,6 +94,9 @@ export async function runCodexMcpServer(): Promise<void> {
 }
 
 if (import.meta.main) {
+  process.stderr.on("error", () => {
+    // The MCP client may close its diagnostic pipe first.
+  });
   try {
     await runCodexMcpServer();
   } catch (error: unknown) {

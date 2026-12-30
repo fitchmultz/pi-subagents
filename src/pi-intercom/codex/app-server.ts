@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { wait } from "../bridge-protocol.ts";
@@ -26,6 +26,10 @@ export const CODEX_INITIALIZE = {
 // Leave time for the response to cross the broker's five-second last relay.
 const HISTORY_TIMEOUT_MS = 4_000;
 const IDLE_CLOSE_MS = 5_000;
+const STDOUT_EXIT_GRACE_MS = 75;
+const TERMINATE_GRACE_MS = 1250;
+const STDERR_TAIL_BYTES = 4096;
+const METADATA_TIMEOUT_MS = 1500;
 const MISSING_CODEX_ENTRY_ERROR =
   "Requested completed assistant response is not in the Codex thread history.";
 
@@ -144,28 +148,78 @@ interface PendingRpc {
 }
 
 class CodexAppServerConnection {
-  private readonly proc: ChildProcessByStdio<Writable, Readable, null>;
+  private readonly proc: ChildProcessByStdio<Writable, Readable, Readable>;
   private readonly rl: ReadlineInterface;
   private readonly pending = new Map<number, PendingRpc>();
+  private readonly stop = Promise.withResolvers<undefined>();
+  readonly stopped = this.stop.promise;
   private nextId = 1;
-  private closed = false;
+  private closing = false;
+  private stdoutClosed = false;
+  private readonly idleClose: boolean;
   private idleTimer: NodeJS.Timeout | null = null;
-  private readonly onClose: () => void;
+  private killTimer: NodeJS.Timeout | undefined;
+  private stdoutCloseTimer: NodeJS.Timeout | undefined;
+  private stderrTail = Buffer.alloc(0);
 
-  constructor(codexHome: string, onClose: () => void, executable?: string) {
-    this.onClose = onClose;
+  constructor(
+    codexHome: string,
+    options: {
+      readonly executable?: string | undefined;
+      readonly idleClose: boolean;
+      readonly onClosed?: () => void;
+    },
+  ) {
+    const { executable, idleClose } = options;
+    this.idleClose = idleClose;
     const launch = resolveCodexLaunch({ codexHome, codexExe: executable });
     this.proc = spawn(launch.command, ["app-server"], {
-      stdio: ["pipe", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "pipe"],
       env: launch.env,
     });
     this.proc.stdin.on("error", (error) => this.close(error));
     this.proc.stdout.on("error", (error) => this.close(error));
+    this.proc.stderr.on("error", () => {
+      // The diagnostic pipe is independent of the RPC transport.
+    });
+    this.proc.stderr.on("data", (chunk: Buffer) => {
+      const tail = chunk.subarray(Math.max(0, chunk.length - STDERR_TAIL_BYTES));
+      const keep = Math.max(0, this.stderrTail.length + tail.length - STDERR_TAIL_BYTES);
+      this.stderrTail = Buffer.concat([this.stderrTail.subarray(keep), tail]);
+    });
     this.rl = createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => this.handleLine(line));
-    this.proc.once("error", (error) => this.close(error));
-    // close follows spawn errors (including ENOENT) and the final stdout read.
-    this.proc.once("close", () => this.failAll(new Error("codex app-server exited")));
+    this.rl.once("close", () => {
+      this.stdoutClosed = true;
+      if (!this.closing) {
+        // Pipe EOF can precede the exit event even when the child is already terminating.
+        this.stdoutCloseTimer = setTimeout(() => {
+          this.close(this.diagnosticError("codex app-server stdout closed"));
+        }, STDOUT_EXIT_GRACE_MS);
+        this.stdoutCloseTimer.unref();
+      }
+    });
+    this.proc.once("error", (error) => this.close(this.diagnosticError(error.message)));
+    this.proc.once("exit", () => clearTimeout(this.killTimer));
+    this.proc.once("close", () => {
+      clearTimeout(this.killTimer);
+      this.failAll(this.diagnosticError("codex app-server exited"));
+      options.onClosed?.();
+      this.stop.resolve(undefined);
+    });
+  }
+
+  get isClosing(): boolean {
+    return this.closing || this.stdoutClosed;
+  }
+
+  private diagnosticError(message: string): Error {
+    const { exitCode, signalCode } = this.proc;
+    const status = signalCode ?? (exitCode === null ? "" : `exit code ${exitCode}`);
+    const stderr = this.stderrTail.toString("utf8").trim();
+    return new Error(
+      `${message}${status === "" ? "" : ` (${status})`}${stderr === "" ? "" : `: ${stderr}`}`,
+    );
   }
 
   async initialize(): Promise<this> {
@@ -188,7 +242,7 @@ class CodexAppServerConnection {
 
   private scheduleIdleClose(): void {
     this.clearIdleTimer();
-    if (this.closed || this.pending.size > 0) {
+    if (!this.idleClose || this.isClosing || this.pending.size > 0) {
       return;
     }
     this.idleTimer = setTimeout(() => {
@@ -232,10 +286,11 @@ class CodexAppServerConnection {
   }
 
   private failAll(error: Error): void {
-    if (this.closed) {
+    if (this.closing) {
       return;
     }
-    this.closed = true;
+    this.closing = true;
+    clearTimeout(this.stdoutCloseTimer);
     this.clearIdleTimer();
     this.rl.close();
     for (const entry of this.pending.values()) {
@@ -243,7 +298,6 @@ class CodexAppServerConnection {
       entry.reject(error);
     }
     this.pending.clear();
-    this.onClose();
   }
 
   request(
@@ -252,7 +306,7 @@ class CodexAppServerConnection {
     signal = AbortSignal.timeout(RPC_TIMEOUT_MS),
   ): Promise<unknown> {
     signal.throwIfAborted();
-    if (this.closed) {
+    if (this.isClosing) {
       return Promise.reject(new Error("codex app-server connection is closed"));
     }
     this.clearIdleTimer();
@@ -284,7 +338,7 @@ class CodexAppServerConnection {
   }
 
   notify(method: string, params?: Readonly<Record<string, unknown>>): void {
-    if (this.closed) {
+    if (this.isClosing) {
       return;
     }
     try {
@@ -297,9 +351,20 @@ class CodexAppServerConnection {
   }
 
   close(error?: Error): void {
+    if (this.closing) {
+      return;
+    }
     this.failAll(error ?? new Error("codex app-server connection closed"));
     this.proc.stdin.destroy();
-    if (this.proc.exitCode === null && this.proc.signalCode === null) {
+    this.proc.stdout.destroy();
+    this.proc.stderr.destroy();
+    if (
+      this.proc.pid !== undefined &&
+      this.proc.exitCode === null &&
+      this.proc.signalCode === null
+    ) {
+      this.killTimer = setTimeout(() => this.proc.kill("SIGKILL"), TERMINATE_GRACE_MS);
+      this.killTimer.unref();
       this.proc.kill("SIGTERM");
     }
   }
@@ -315,15 +380,13 @@ export async function withCodexAppServer<T>(
   executable: string | undefined,
   fn: (request: CodexRequest) => Promise<T>,
 ): Promise<T> {
-  const conn = await new CodexAppServerConnection(
-    codexHome,
-    () => undefined,
-    executable,
-  ).initialize();
+  const conn = new CodexAppServerConnection(codexHome, { executable, idleClose: false });
   try {
+    await conn.initialize();
     return await fn((method, params) => conn.request(method, params));
   } finally {
     conn.close();
+    await conn.stopped;
   }
 }
 
@@ -354,24 +417,37 @@ function timestampMs(value: unknown): number | undefined {
  * Codex's private SQLite or rollout files.
  */
 export class CodexAppServerPool {
-  private readonly connections = new Map<string, Promise<CodexAppServerConnection>>();
-  private readonly active = new Map<string, CodexAppServerConnection>();
-
-  private getConnection(codexHome: string): Promise<CodexAppServerConnection> {
-    const existing = this.connections.get(codexHome);
-    if (existing !== undefined) {
-      return existing;
+  private readonly connections = new Map<
+    string,
+    {
+      readonly conn: CodexAppServerConnection;
+      readonly ready: Promise<CodexAppServerConnection>;
     }
-    const conn = new CodexAppServerConnection(codexHome, () => {
-      if (this.active.get(codexHome) === conn) {
-        this.active.delete(codexHome);
-        this.connections.delete(codexHome);
+  >();
+  private closed = false;
+
+  private async getConnection(codexHome: string): Promise<CodexAppServerConnection> {
+    if (this.closed) {
+      throw new Error("codex app-server pool is closed");
+    }
+    const home = resolvePath(codexHome);
+    const existing = this.connections.get(home);
+    if (existing !== undefined) {
+      if (existing.conn.isClosing) {
+        await existing.conn.stopped;
+        return await this.getConnection(home);
       }
+      return await existing.ready;
+    }
+    const conn = new CodexAppServerConnection(home, {
+      idleClose: true,
+      onClosed: () => {
+        this.connections.delete(home);
+      },
     });
-    this.active.set(codexHome, conn);
     const ready = conn.initialize();
-    this.connections.set(codexHome, ready);
-    return ready;
+    this.connections.set(home, { conn, ready });
+    return await ready;
   }
 
   async readThreadInfo(
@@ -379,8 +455,9 @@ export class CodexAppServerPool {
     codexHome: string = defaultCodexHome(),
   ): Promise<CodexThreadInfo> {
     try {
-      const conn = await this.getConnection(codexHome);
-      const result = await conn.request("thread/read", { threadId });
+      const deadline = AbortSignal.timeout(METADATA_TIMEOUT_MS);
+      const conn = await wait(this.getConnection(codexHome), deadline);
+      const result = await conn.request("thread/read", { threadId }, deadline);
       if (!isRecord(result) || !isRecord(result.thread)) {
         return {};
       }
@@ -397,7 +474,7 @@ export class CodexAppServerPool {
       return undefined;
     }
     try {
-      const deadline = AbortSignal.timeout(1500);
+      const deadline = AbortSignal.timeout(METADATA_TIMEOUT_MS);
       const conn = await wait(this.getConnection(codexHome), deadline);
       const result = await conn.request("hooks/list", { cwds: [codexHome] }, deadline);
       return hasTrustedSteeringHooks(result) ? statSync(path).mtimeMs : undefined;
@@ -408,7 +485,7 @@ export class CodexAppServerPool {
 
   async hasActiveTurn(threadId: string, codexHome = defaultCodexHome()): Promise<boolean> {
     try {
-      const deadline = AbortSignal.timeout(1500);
+      const deadline = AbortSignal.timeout(METADATA_TIMEOUT_MS);
       const conn = await wait(this.getConnection(codexHome), deadline);
       const result = await conn.request("thread/turns/list", latestTurnParams(threadId), deadline);
       return activeTurnSummary(result) !== undefined;
@@ -505,11 +582,14 @@ export class CodexAppServerPool {
   }
 
   closeAll(): void {
-    const active = Array.from(this.active.values());
-    this.active.clear();
-    this.connections.clear();
-    for (const conn of active) {
+    this.closed = true;
+    for (const { conn } of this.connections.values()) {
       conn.close();
     }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.closeAll();
+    await Promise.all(Array.from(this.connections.values(), ({ conn }) => conn.stopped));
   }
 }

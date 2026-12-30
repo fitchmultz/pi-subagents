@@ -19,6 +19,7 @@ export class AgyPeer {
   readonly conversationId: string;
   readonly peerId: string;
   private readonly peer: ExternalPeer;
+  private hookGeneration = 0;
 
   constructor(
     conversationId: string,
@@ -93,12 +94,16 @@ export class AgyPeer {
     const outcome = applyHookTransition(input, this.peer.queue);
     if (outcome.status !== undefined) {
       this.peer.setStatus(outcome.status);
+      this.hookGeneration += 1;
     }
     if (input.hookEventName === "Stop" && outcome.batch) {
+      const generation = this.hookGeneration;
       return {
         ...outcome,
         onRollback: () => {
-          this.peer.setStatus("idle");
+          if (this.hookGeneration === generation && input.fullyIdle !== false) {
+            this.peer.setStatus("idle");
+          }
           this.peer.deliverQueuedWake();
         },
       };
