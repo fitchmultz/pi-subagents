@@ -11,7 +11,6 @@ import {
   isMessage,
   LAST_MESSAGE_PAGE_LIMIT,
   type LastMessageResult,
-  type SendOptions,
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
@@ -156,10 +155,9 @@ async function last(
     return { version: 1, error: "No Pi session is connected there" };
   }
   try {
-    const target =
-      selected !== undefined || exact === true
-        ? ({ to: selected ?? to, exact: true } as const)
-        : ((await resolveConnectedTarget(client, to, suffix)) ?? to);
+    const resolved =
+      selected ?? (exact === true ? to : await resolveConnectedTarget(client, to, suffix));
+    const target = resolved === null ? to : ({ to: resolved, exact: true } as const);
     const result = await client.last(target, query);
     return "error" in result ? { version: 1, error: result.error } : { version: 1, result };
   } finally {
@@ -199,7 +197,7 @@ async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> 
   }
 }
 
-function sendOptions(value: unknown, nativeSender: boolean): SendOptions {
+function sendOptions(value: unknown, nativeSender: boolean): RemoteMessage["message"] {
   if (!isRecord(value)) {
     throw new Error("Invalid message format");
   }
@@ -310,14 +308,22 @@ async function deliver(
   try {
     peer = selected ?? (await recipient(client, request));
     await validateReturnAddress(client, request.message.returnAddress);
+    if (peer === null) {
+      return {
+        version: 1,
+        receipt: {
+          id: request.message.messageId,
+          accepted: false,
+          delivered: false,
+          reason: "Session not found",
+        },
+      };
+    }
     progress = { kind: "unconfirmed" };
     return {
       version: 1,
-      ...(peer === null ? {} : { recipient: peer }),
-      receipt: await client.send(
-        peer === null ? { to: request.to } : { to: peer, exact: true },
-        request.message,
-      ),
+      recipient: peer,
+      receipt: await client.send({ to: peer, exact: true }, request.message),
     };
   } catch (error) {
     const words = errorMessage(error);

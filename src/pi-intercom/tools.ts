@@ -102,10 +102,10 @@ export async function executeLastTool(
     try {
       signal?.throwIfAborted();
       const targetName = address?.name ?? name;
-      const target =
-        (await resolveConnectedTarget(lookup, targetName, address?.suffix)) ?? targetName;
+      const resolved = await resolveConnectedTarget(lookup, targetName, address?.suffix);
+      const target = resolved === null ? targetName : ({ to: resolved, exact: true } as const);
       return {
-        local: target,
+        local: resolved ?? targetName,
         run: async () => {
           try {
             signal?.throwIfAborted();

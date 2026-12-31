@@ -453,6 +453,71 @@ nodeTest(
   },
 );
 
+for (const batch of [false, true]) {
+  nodeTest(
+    `native ${batch ? "batch" : "scalar"} last cannot follow a departed ID as a name`,
+    async (t) => {
+      const reader = await makeSession(t, `last-${batch ? "batch" : "scalar"}-race`);
+      const original = new IntercomClient();
+      const replacement = new IntercomClient();
+      for (const client of [original, replacement]) {
+        t.after(() => client.disconnect());
+      }
+      const id = "last-original-peer";
+      const alias = "last-original-name";
+      const otherId = "last-replacement-peer";
+      await original.connect({ name: alias, cwd: root, model: "fixture" }, id);
+      await replacement.connect({ name: id, cwd: root, model: "fixture" }, otherId);
+      let reads = 0;
+      replacement.on("last_request", ({ requestId }: { readonly requestId: string }) => {
+        reads += 1;
+        replacement.respondLast(requestId, {
+          session: { id: otherId, name: id, cwd: root, model: "fixture" },
+          entryId: "replacement",
+          text: "Someone else's history",
+          offset: 0,
+          totalLength: "Someone else's history".length,
+        });
+      });
+      let release: (() => void) | undefined;
+      const write: unknown = Reflect.get(net.Socket.prototype, "write");
+      assert.ok(typeof write === "function");
+      t.mock.method(
+        net.Socket.prototype,
+        "write",
+        function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+          const chunk = args[0];
+          if (Buffer.isBuffer(chunk)) {
+            const json = chunk.subarray(4).toString();
+            if (json.includes('"type":"last_request"') && json.includes(`:"${id}"`)) {
+              release = () => {
+                Reflect.apply(write, this, args);
+              };
+              return true;
+            }
+          }
+          return Reflect.apply(write, this, args) === true;
+        },
+      );
+      const pending = executeIntercom(reader, { action: "last", to: batch ? [alias] : alias });
+      try {
+        await waitFor(() => release !== undefined, "last read at the broker socket");
+        await original.disconnect();
+        await waitFor(
+          async () => !(await replacement.listSessions()).some((row) => row.id === id),
+          "last target departed after the lookup",
+        );
+      } finally {
+        release?.();
+      }
+      const result = await pending;
+      assert.equal(reads, 0);
+      assert.equal(result.isError, true);
+      assert.match(text(result.content[0]?.text), /Session not found/);
+    },
+  );
+}
+
 nodeTest("last reports the end and valid range past empty and non-empty histories", async (t) => {
   const reader = await makeSession(t, "last-eof");
   const peer = await makeSession(t, "last-owner");

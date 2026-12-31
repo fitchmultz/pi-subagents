@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { fork, spawnSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { text as readStream } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { test as nodeTest } from "node:test";
 import type { ExtensionAPI, AgentSession } from "@earendil-works/pi-coding-agent";
@@ -59,6 +60,116 @@ const {
   makeSession,
 } = fixture;
 const { standInDevices, farDevice } = createReplayDevices(fixture);
+
+for (const action of ["last", "batch", "send"]) {
+  nodeTest(`remote CLI ${action} does not retarget after reading the broker roster`, async (t) => {
+    const lookup = `race-${action}`;
+    const originalId = `original-${lookup}`;
+    const original = new IntercomClient();
+    const replacement = new IntercomClient();
+    for (const client of [original, replacement]) {
+      t.after(() => client.disconnect());
+    }
+    if (action !== "send") {
+      await original.connect({ name: lookup, cwd: root, model: "fixture" }, originalId);
+    }
+    const name = action === "send" ? lookup : originalId;
+    const replacementId = `replacement-${lookup}`;
+    const reads: string[] = [];
+    const received: unknown[] = [];
+    replacement.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+      reads.push(requestId);
+      replacement.respondLast(requestId, {
+        session: { id: replacementId, name, cwd: root, model: "fixture" },
+        entryId: "other-history",
+        text: "Replacement history",
+        offset: 0,
+        totalLength: "Replacement history".length,
+      });
+    });
+    replacement.on("message", (_from, message: unknown) => received.push(message));
+
+    // Pause the real CLI after its real list response, before it issues the read or send.
+    const preload = path.join(root, `${lookup}.mjs`);
+    const clientUrl = pathToFileURL(path.join(repo, "src/pi-intercom/broker/client.ts")).href;
+    writeFileSync(
+      preload,
+      `
+      import { IntercomClient } from ${JSON.stringify(clientUrl)};
+      const list = IntercomClient.prototype.listSessions;
+      IntercomClient.prototype.listSessions = async function (target) {
+        const rows = await list.call(this, target);
+        if (target === ${JSON.stringify(lookup)}) {
+          await new Promise((release) => {
+            process.once("message", release);
+            process.send("listed");
+          });
+          process.disconnect();
+        }
+        return rows;
+      };
+    `,
+    );
+    const child = fork(path.join(repo, "src/pi-intercom/remote-cli.ts"), {
+      execArgv: ["--import", preload],
+      stdio: ["pipe", "pipe", "inherit", "ipc"],
+    });
+    const closed = once(child, "close");
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        await closed;
+      }
+    });
+    assertDefined(child.stdin);
+    assertDefined(child.stdout);
+    const replyText = readStream(child.stdout);
+    const id = randomUUID();
+    const read = { command: "last", to: lookup, device: "peer", query: {} };
+    const item =
+      action === "send"
+        ? {
+            command: "send",
+            to: lookup,
+            device: "peer",
+            from: { id: "source", name: "Source", cwd: root },
+            message: { text: "Do not send to a late registrant.", messageId: id },
+          }
+        : read;
+    const request = action === "batch" ? { command: "batch", requests: [item] } : item;
+    const listed = once(child, "message", { signal: AbortSignal.timeout(5000) });
+    child.stdin.end(JSON.stringify({ version: 1, origin: "home", ...request }));
+    const notices: readonly unknown[] = await listed;
+    assert.equal(notices[0], "listed");
+    if (action !== "send") {
+      await original.disconnect();
+    }
+    await replacement.connect({ name, cwd: root, model: "fixture" }, replacementId);
+    await waitFor(
+      async () => !(await replacement.listSessions()).some((row) => row.id === originalId),
+      "only the replacement registered before dispatch",
+    );
+    child.send("continue");
+    await closed;
+    const reply: unknown = JSON.parse(await replyText);
+    await replacement.listSessions();
+    assert.deepEqual(reads, []);
+    assert.deepEqual(received, []);
+    if (action === "send") {
+      assert.deepEqual(at(reply, "receipt"), {
+        id,
+        accepted: false,
+        delivered: false,
+        reason: "Session not found",
+      });
+    } else {
+      assert.equal(
+        at(action === "batch" ? records(at(reply, "results"))[0] : reply, "error"),
+        "Session not found",
+      );
+    }
+  });
+}
 
 nodeTest(
   "native device list runs one ssh per configured device for a main and prints each outcome",
@@ -1287,16 +1398,28 @@ nodeTest(
         async () => !(await other.listSessions()).some((row) => row.id === id),
         "sender departed",
       );
+      const literal = `${id} @HOME`;
       const result = await executeIntercom(far, {
         action: "send",
-        to: target,
+        to: literal,
         message: "Original sender only",
+      });
+      const batch = await executeIntercom(far, {
+        action: "send",
+        to: [literal, target],
+        message: "Prefer the exact route only once.",
       });
       await other.listSessions();
       assert.deepEqual(redirected, [], target);
       assert.equal(result.isError, true);
       assert.equal(at(result, "details", "deliveryUnknown"), false);
       assert.match(text(result.content[0]?.text), /original peer.*no longer connected/);
+      const outcomes = records(at(batch, "details", "results"));
+      assert.deepEqual(
+        outcomes.map(({ to, isError }) => [to, isError]),
+        [[literal, true]],
+      );
+      assert.match(text(batch.content[0]?.text), /original peer.*no longer connected/);
     }
     other.updatePresence({ name: "claude-workspace" });
     await other.listSessions();
