@@ -1,4 +1,10 @@
 import { equal } from "@earendil-works/pi-schema";
+import {
+  appendNestedSend,
+  nestedSendBoundary,
+  nestedSendReference,
+  type AcceptedRequest,
+} from "./intercom-sent.ts";
 import { humanLabel } from "./peer-contract.ts";
 import { normalizeLine, safeLabel, sendContentProblem } from "./state.ts";
 import { reply, validatedClaim, type Engine, type Intercom } from "./tool-core.ts";
@@ -149,23 +155,33 @@ function sendStatus(value: Json) {
 async function journaledSend(
   api: ToolExecutionApi,
   context: DurableContext,
-  prepare: () => { intent: Json; dispatch: () => Promise<Json> },
-): Promise<Json | undefined> {
+  prepare: () => { intent: Record<string, Json>; dispatch: () => Promise<Json> },
+  nested: boolean,
+) {
   const receipt = await api.memo("external.receipt", context);
-  if (receipt !== undefined || (await api.memo("external.intent", context)) !== undefined) {
-    return receipt;
+  if (receipt !== undefined && !nested) {
+    return { receipt };
+  }
+  const saved = await api.memo("external.intent", context);
+  if (saved !== undefined || receipt !== undefined) {
+    const after =
+      saved !== undefined && isJsonRecord(saved) ? finiteNumberField(saved, "after") : undefined;
+    return { receipt, after, replayed: true };
   }
   const { intent, dispatch } = prepare();
-  await api.memo("external.intent", intent, context);
+  const after = nested
+    ? await api.commit((tx) => nestedSendBoundary(tx, api.conversationId), context)
+    : undefined;
+  await api.memo("external.intent", after === undefined ? intent : { ...intent, after }, context);
   context.abortSignal?.throwIfAborted();
   let result: Json;
   try {
     result = await dispatch();
   } catch {
     context.abortSignal?.throwIfAborted();
-    return;
+    return { receipt: undefined };
   }
-  return api.memo("external.receipt", result, context);
+  return { receipt: await api.memo("external.receipt", result, context), after };
 }
 
 function validateTarget(to: string) {
@@ -269,8 +285,7 @@ function batchRows(action: "send" | "last", to: string[], value: Json | undefine
   return to.map((target) => normalize(target, found.get(target)));
 }
 
-function batchReply(action: "send" | "last", to: string[], value: Json | undefined) {
-  const results = batchRows(action, to, value);
+function batchReply(action: "send" | "last", results: Record<string, Json>[]) {
   const detailed =
     action === "send"
       ? results.map((row) => ({ ...row, status: batchSendStatus(row) }))
@@ -297,7 +312,7 @@ function batchReply(action: "send" | "last", to: string[], value: Json | undefin
       {
         action,
         status,
-        count: to.length,
+        count: results.length,
         results: detailed,
         ...(states.has("uncertain") ? { guidance: UNCERTAIN_GUIDANCE } : {}),
       },
@@ -355,6 +370,49 @@ function scalarSendReply(to: string, op: number, receipt: Json | undefined): Too
   return reply(value, details);
 }
 
+function acceptedRequest(to: string, args: Intercom, row?: Record<string, Json>): AcceptedRequest {
+  const recipient = row?.["recipient"];
+  const reportedDevice = row?.["device"];
+  const transport = row?.["transport"];
+  const resolved = typeof recipient === "string" && recipient !== "";
+  const device = resolved && typeof reportedDevice === "string" ? reportedDevice : args.device;
+  return {
+    to,
+    ...(resolved ? { recipient } : {}),
+    ...(device === undefined ? {} : { device }),
+    ...(typeof transport === "string" ? { transport } : {}),
+    ...(args.exact === true ? { exact: true } : {}),
+  };
+}
+
+function acceptedRequests(
+  args: Intercom,
+  to: string | string[],
+  receipt: Json | undefined,
+  rows: Record<string, Json>[] | undefined,
+): AcceptedRequest[] {
+  if (rows !== undefined) {
+    return rows.flatMap((row) =>
+      row["accepted"] === true && typeof row["to"] === "string"
+        ? [acceptedRequest(row["to"], args, row)]
+        : [],
+    );
+  }
+  if (typeof to !== "string" || receipt === undefined || receipt === null) {
+    return [];
+  }
+  // Preserve legacy scalar acknowledgements that never returned an accepted flag.
+  const status = sendStatus(receipt);
+  const row = isJsonRecord(receipt) ? receipt : undefined;
+  const reported = row?.["status"];
+  return (status === "sent" || status === "queued") &&
+    reported !== "failed" &&
+    reported !== "uncertain" &&
+    typeof row?.["error"] !== "string"
+    ? [acceptedRequest(to, args, row)]
+    : [];
+}
+
 async function externalSend(
   engine: Engine,
   args: Intercom,
@@ -377,12 +435,32 @@ async function externalSend(
     validateTarget(to);
   }
   const base = { operationId: api.taskId, conversationId: api.conversationId, message };
-  const receipt = await journaledSend(api, context, () =>
-    prepareSend(engine.options, args, base, to, context),
+  const reference = nestedSendReference(api, message);
+  const { receipt, after, replayed } = await journaledSend(
+    api,
+    context,
+    () => prepareSend(engine.options, args, base, to, context),
+    reference !== undefined,
   );
-  return Array.isArray(to)
-    ? batchReply("send", to, receipt)
-    : scalarSendReply(to, api.taskId, receipt);
+  const rows = Array.isArray(to) ? batchRows("send", to, receipt) : undefined;
+  if (reference !== undefined && after !== undefined) {
+    const requests = acceptedRequests(args, to, receipt, rows);
+    if (requests.length > 0) {
+      await api.commit(
+        (tx) =>
+          appendNestedSend(
+            tx,
+            api.conversationId,
+            { reference, after, requests },
+            replayed === true ? api.taskId : undefined,
+          ),
+        context,
+      );
+    }
+  }
+  return rows === undefined
+    ? scalarSendReply(String(to), api.taskId, receipt)
+    : batchReply("send", rows);
 }
 
 export async function externalIntercom(
@@ -415,7 +493,7 @@ export async function externalIntercom(
           { ...source, operationId: api.taskId, to, ...lastOptions(args) },
           context,
         );
-        return batchReply("last", to, value);
+        return batchReply("last", batchRows("last", to, value));
       }
       result = await adapter?.last?.({ ...lastInput(args), ...source }, context);
       break;

@@ -132,6 +132,7 @@ export type Entry = {
   id: number;
   conversationId: number;
   kind: string;
+  byTaskId?: number;
   model?: readonly {
     role: string;
     content: string | readonly { type: string; text?: string }[];
@@ -140,7 +141,12 @@ export type Entry = {
   }[];
 };
 export type EntryToken = { readonly kind: string };
-export type EntryQuery = { conversationId: number; maxEntryId?: number; minEntryId?: number };
+export type EntryQuery = {
+  conversationId: number;
+  maxEntryId?: number;
+  minEntryId?: number;
+  order?: "ascending" | "descending";
+};
 export type Cursor = Readonly<Record<string, Json>>;
 export type Page = { items: readonly Entry[]; next?: Cursor };
 export type TaskOptions = {
@@ -185,6 +191,7 @@ export interface Tx {
   ) => Promise<SignalResult>;
   entry: (token: EntryToken, id: number) => Promise<Entry | undefined>;
   scanEntries: (query: EntryQuery, limit: number, cursor?: Cursor) => Promise<Page>;
+  appendEntry?: (conversationId: number, entry: { kind: string; data: Json }) => Promise<Entry>;
 }
 export interface Reader {
   snapshot: <T extends object>(
@@ -208,6 +215,7 @@ export interface ModelCatalog {
 
 export interface ToolExecutionApi extends Invocation {
   readonly callId: string;
+  readonly caller?: "model" | "tools";
   readonly models?: ModelCatalog;
   readonly env?: { readonly cwd: string } | undefined;
   agent: (context: DurableContext) => Promise<Agent>;

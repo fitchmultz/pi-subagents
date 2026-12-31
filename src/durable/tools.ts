@@ -1,4 +1,5 @@
 import { syncReplayedContinue } from "./host-sync.ts";
+import { appendNestedSend, nestedSendBoundary, nestedSendReference } from "./intercom-sent.ts";
 import {
   active,
   completedAssistantText,
@@ -637,6 +638,30 @@ function validateLocalSend(args: Intercom) {
     throw new Error(problem);
   }
 }
+
+async function recordLocalSend(
+  tx: Tx,
+  api: ToolExecutionApi,
+  { to, message }: Intercom,
+  dispatch: () => Promise<ToolExecutionResult | PrepareChild>,
+): Promise<ToolExecutionResult | PrepareChild> {
+  const reference = nestedSendReference(api, message);
+  if (reference === undefined || (typeof to !== "string" && typeof to !== "number")) {
+    return dispatch();
+  }
+  const after = await nestedSendBoundary(tx, api.conversationId);
+  const result = await dispatch();
+  if (after !== undefined && !("modelFor" in result) && result.isError !== true) {
+    // The local admission (or queue/restart receipt) and marker commit together.
+    await appendNestedSend(tx, api.conversationId, {
+      reference,
+      after,
+      requests: [{ to: String(to) }],
+    });
+  }
+  return result;
+}
+
 async function intercom(
   engine: Engine,
   args: Intercom,
@@ -691,59 +716,60 @@ async function intercom(
       }
       case "last":
         return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
-      case "send": {
-        const target = resolve(group, parentId, args.to);
-        if (recipient?.id !== target.conversationId) {
-          throw new Error(`Unknown child conversation ${target.conversationId}`);
-        }
-        if (args.message === undefined) {
-          throw new Error("Send requires a message");
-        }
-        const content = `Intercom from ${api.conversationId}: ${args.message}`;
-        if (target.latestRunId !== undefined) {
-          const run = requireRun(group, target.latestRunId);
-          const routed = await routeIntercomChild(
-            engine,
-            tx,
-            group,
-            run,
-            { taskId: api.taskId, at: api.now(), content, fromChild: member !== undefined },
-            preparedRunId,
-          );
-          if (routed !== undefined) {
-            return routed;
+      case "send":
+        return recordLocalSend(tx, api, args, async () => {
+          const target = resolve(group, parentId, args.to);
+          if (recipient?.id !== target.conversationId) {
+            throw new Error(`Unknown child conversation ${target.conversationId}`);
           }
-          const key = `secondary:${api.taskId}`;
+          if (args.message === undefined) {
+            throw new Error("Send requires a message");
+          }
+          const content = `Intercom from ${api.conversationId}: ${args.message}`;
+          if (target.latestRunId !== undefined) {
+            const run = requireRun(group, target.latestRunId);
+            const routed = await routeIntercomChild(
+              engine,
+              tx,
+              group,
+              run,
+              { taskId: api.taskId, at: api.now(), content, fromChild: member !== undefined },
+              preparedRunId,
+            );
+            if (routed !== undefined) {
+              return routed;
+            }
+            const key = `secondary:${api.taskId}`;
+            const submissionId = await recipient.admit(tx, {
+              type: "input",
+              content,
+              whenBusy: "steer",
+              whenIdle: "reject",
+              onAbort: "keep",
+              requestId: `${NAME}:send:${api.taskId}`,
+              notify: { taskId: run.reporterId, key },
+            });
+            run.secondary ??= [];
+            run.secondary.push({ submissionId, key, keep: true });
+            return remember(group, api.taskId, args.action, {
+              conversationId: target.conversationId,
+              submissionId,
+              status: "sent",
+            });
+          }
           const submissionId = await recipient.admit(tx, {
             type: "input",
             content,
             whenBusy: "steer",
-            whenIdle: "reject",
             onAbort: "keep",
             requestId: `${NAME}:send:${api.taskId}`,
-            notify: { taskId: run.reporterId, key },
           });
-          run.secondary ??= [];
-          run.secondary.push({ submissionId, key, keep: true });
           return remember(group, api.taskId, args.action, {
             conversationId: target.conversationId,
             submissionId,
             status: "sent",
           });
-        }
-        const submissionId = await recipient.admit(tx, {
-          type: "input",
-          content,
-          whenBusy: "steer",
-          onAbort: "keep",
-          requestId: `${NAME}:send:${api.taskId}`,
         });
-        return remember(group, api.taskId, args.action, {
-          conversationId: target.conversationId,
-          submissionId,
-          status: "sent",
-        });
-      }
     }
   };
   for (;;) {
