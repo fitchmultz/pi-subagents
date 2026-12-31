@@ -237,7 +237,7 @@ nodeTest(
 );
 
 nodeTest(
-  "Claude and Codex MCP retain healthy rows after the old all-device deadline",
+  "Claude and Codex MCP stop on a match and keep exhaustive list deadlines",
   { timeout: 18_000 },
   async (t) => {
     isolatedAgent(t);
@@ -256,16 +256,20 @@ nodeTest(
     fs.writeFileSync(
       path.join(directory, "ssh"),
       `#!${process.execPath}
-const { readFileSync, writeFileSync } = require("node:fs");
+const { existsSync, readFileSync, writeFileSync } = require("node:fs");
 const device = process.argv.at(-2);
 console.log("");
 if (JSON.parse(readFileSync(0, "utf8")).command !== "list") process.exit(1);
-if (device === "fast") {
-  console.log(JSON.stringify({ version: 1, now: Date.now(), sessions: [
-    { id: "healthy-fixture", name: "Healthy", cwd: "/fixture", model: "fixture" },
-  ] }));
-}
 writeFileSync(device === "fast" ? ${JSON.stringify(fast)} : ${JSON.stringify(slow)}, String(process.pid));
+if (device === "fast") {
+  const check = setInterval(() => {
+    if (!existsSync(${JSON.stringify(slow)})) return;
+    clearInterval(check);
+    console.log(JSON.stringify({ version: 1, now: Date.now(), sessions: [
+      { id: "healthy-fixture", name: "Healthy", cwd: "/fixture", model: "fixture" },
+    ] }));
+  }, 15);
+}
 if (device === "slow") setInterval(() => {}, 1000);
 `,
       { mode: 0o700 },
@@ -312,20 +316,27 @@ if (device === "slow") setInterval(() => {}, 1000);
           const response = json(line);
           responses.set(response["id"], response);
         });
-        const list = (id: number, device: string) =>
+        const list = (id: number, device: string, firstMatch?: boolean) =>
           proc.stdin.write(
             rpc("tools/call", id, {
               name: "intercom",
-              arguments: { action: "list", device },
+              arguments: { action: "list", device, firstMatch },
               _meta: { "claudecode/sessionId": "roster-claude", threadId: "roster-codex" },
             }),
           );
         const result = async (id: number) =>
           textAt(record((await waitForValue(() => responses.get(id)))["result"])["content"]);
 
-        list(1, "fast");
-        assert.match(await result(1), /Healthy@fast/u);
+        list(1, "all", true);
+        const early = record((await waitForValue(() => responses.get(1)))["result"]);
+        assert.match(
+          textAt(early["content"]),
+          /\(healthy-fixture@fast\)[\s\S]*Skipped devices.*slow/u,
+        );
+        assert.deepEqual(record(early["structuredContent"])["skippedDevices"], ["slow"]);
+        assert.ok(isPidDead(await observedPid(slow)));
         fs.rmSync(fast);
+        fs.rmSync(slow);
 
         list(2, "all");
         await observedPid(slow);

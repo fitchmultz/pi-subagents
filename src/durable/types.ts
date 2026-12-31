@@ -426,6 +426,7 @@ export type ExternalTransport = {
       resolveTarget?: string;
       scope?: "project" | "all";
       children?: boolean;
+      firstMatch?: boolean;
       conversationId?: number;
     },
     context: DurableContext,

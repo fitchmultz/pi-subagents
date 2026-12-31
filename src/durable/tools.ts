@@ -619,8 +619,11 @@ function validateRecipientShape({ to, action, external, entryId }: Intercom) {
   }
 }
 
-function validateRouting(args: Intercom) {
-  const { action, device, scope, children } = args;
+function validateBridgeOptions(args: Intercom) {
+  const { action, external, device, scope, children, firstMatch } = args;
+  if (firstMatch === true && (external !== true || action !== "list" || device !== "all")) {
+    throw new Error(`'firstMatch: true' requires external: true, action:"list", and device:"all".`);
+  }
   const options = {
     scope,
     children,
@@ -629,9 +632,13 @@ function validateRouting(args: Intercom) {
     entryId: typeof args.entryId === "string" ? args.entryId : undefined,
     attachments: args.attachments,
   };
-  if (args.external !== true && Object.values(options).some((value) => value !== undefined)) {
+  if (external !== true && Object.values(options).some((value) => value !== undefined)) {
     throw new Error("Bridge options require external: true");
   }
+}
+function validateRouting(args: Intercom) {
+  const { action, device, scope, children } = args;
+  validateBridgeOptions(args);
   if (scope !== undefined && action !== "list" && action !== "status") {
     throw new Error("Scope is only valid for list and status");
   }

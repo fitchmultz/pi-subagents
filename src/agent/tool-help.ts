@@ -1,6 +1,9 @@
 // Shared by Pi and the MCP adapters without loading either host's runtime.
 export { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 
+export const intercomFirstMatchHelp =
+  'With list and device:"all", stop once a device has matching peers. Omit or set false to list every device.';
+
 export const intercomToolHelp =
   'Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. `scope: "project"` also works across devices using the Git origin. ' +
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +

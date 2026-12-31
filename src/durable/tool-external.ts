@@ -79,11 +79,12 @@ function statusInput({ device, scope }: Intercom) {
 }
 
 function listInput(args: Intercom) {
-  const { to, children } = args;
+  const { to, children, firstMatch } = args;
   return {
     ...statusInput(args),
     ...(to === undefined ? {} : { resolveTarget: String(to) }),
     ...(children === undefined ? {} : { children }),
+    ...(firstMatch === undefined ? {} : { firstMatch }),
   };
 }
 

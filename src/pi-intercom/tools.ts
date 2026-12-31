@@ -7,7 +7,12 @@ import type { IntercomOutbound } from "./outbound.ts";
 import type { IntercomInspection } from "./inspection.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 import { sendCancelled } from "./outbound-results.ts";
-import { validateIntercomArguments, toolError, toolText } from "./tool-arguments.ts";
+import {
+  intercomCancelled,
+  validateIntercomArguments,
+  toolError,
+  toolText,
+} from "./tool-arguments.ts";
 import { dispatchToolBatch, type TargetPlan } from "./tool-batch.ts";
 import { RecoveryError } from "./tool-results.ts";
 import { normalizeLine } from "./message-format.ts";
@@ -143,7 +148,8 @@ export async function executeLastTool(
   return await dispatchToolBatch(to, plan, {
     active,
     devices,
-    resolve: (group) => devices.resolveBatch(group, signal),
+    // The remote batch validates exact IDs against its broker before reading.
+    resolve: exact === true ? undefined : (group) => devices.resolveBatch(group, signal),
     failed: (error) => lastFailure(error, true),
     async dispatch(group) {
       try {
@@ -178,9 +184,7 @@ interface ToolOwners {
 }
 
 function actionCancelled(action: IntercomToolParams["action"]): ToolResultLike {
-  return action === "send"
-    ? sendCancelled()
-    : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
+  return action === "send" ? sendCancelled() : intercomCancelled();
 }
 
 export class IntercomTools {
@@ -206,7 +210,7 @@ export class IntercomTools {
     if (params.device !== undefined) {
       return await this.owners.inspection.listDevices(
         params.device,
-        { scope: params.scope, query },
+        { scope: params.scope, query, firstMatch: params.firstMatch },
         signal,
         onUpdate,
       );

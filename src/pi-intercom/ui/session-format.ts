@@ -428,6 +428,7 @@ function withoutDevice(query: string, device: string): string {
 }
 
 export interface DeviceListView extends Pick<SessionListView, "scope" | "query"> {
+  readonly firstMatch?: boolean | undefined;
   readonly repoKey?: string | undefined;
 }
 
@@ -444,6 +445,15 @@ export function deviceSessionsForScope(
     : sessions.filter((session) => session.repoKey === key);
 }
 
+export function deviceRoster(
+  listing: Extract<DeviceListing, { sessions: readonly SessionInfo[] }>,
+  view?: DeviceListView,
+  query = view?.query ?? "",
+): { readonly scoped: readonly SessionInfo[]; readonly peers: readonly SessionInfo[] } {
+  const scoped = deviceSessionsForScope(listing.sessions, view);
+  return { scoped, peers: matching(scoped, withoutDevice(query.trim(), listing.device)) };
+}
+
 function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListView): string {
   if ("failure" in listing) {
     return `**${listing.device}:** ${listing.failure}`;
@@ -452,7 +462,7 @@ function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListVie
   if (sessions.length === 0) {
     return `**Main sessions on ${device} (0):** no Pi session is connected there.`;
   }
-  const scoped = deviceSessionsForScope(sessions, view);
+  const { scoped, peers } = deviceRoster(listing, view, query);
   if (scoped.length === 0) {
     const reason =
       view?.repoKey === undefined || view.repoKey === ""
@@ -460,20 +470,20 @@ function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListVie
         : "none match the current Git repository.";
     return `**Main sessions on ${device} (0 of ${sessions.length}):** ${reason}`;
   }
-  const options = {
+  const options: Omit<RowOptions, "self" | "grouped"> = {
     conflicts: sessionNameConflicts(sessions),
-    target: sessionTargetFormatter(sessions),
+    target: view?.firstMatch === true ? (session) => session.id : sessionTargetFormatter(sessions),
     now,
     device,
   };
-  const peers = matching(byProjectGroupThenName(scoped), withoutDevice(query, device));
   const count =
     query === ""
       ? `(${scoped.length})`
       : `matching ${JSON.stringify(query)} (${peers.length} of ${scoped.length})`;
-  return [`**Main sessions on ${device} ${count}:**`, ...renderGroupedPeers(peers, options)].join(
-    "\n",
-  );
+  return [
+    `**Main sessions on ${device} ${count}:**`,
+    ...renderGroupedPeers(byProjectGroupThenName(peers), options),
+  ].join("\n");
 }
 
 export function formatDeviceListings(

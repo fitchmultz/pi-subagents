@@ -28,7 +28,7 @@ const { root, fauxAssistantMessage, fauxToolCall, makeSession } = fixture;
 const { standInDevices } = createReplayDevices(fixture);
 
 nodeTest("generated last pages never follow the original peer's ID as a name", async (t) => {
-  standInDevices(t);
+  const devices = standInDevices(t);
   const reader = await makeSession(t, "page-reader", {
     config: { device: "home", otherDevices: ["peer"] },
   });
@@ -113,20 +113,82 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
     "Session not found",
     `Failed to read last response: ${writer.id}@peer: Session not found`,
   ]);
+  const beforeBatch = devices.requests("peer").length;
+  const wrongCase = replacement.id.toUpperCase();
+  assert.notEqual(wrongCase, replacement.id);
+  const targets = [
+    writer.id,
+    `${writer.id}@peer`,
+    replacement.id,
+    `${replacement.id}@peer`,
+    `${replacement.id}@PEER`,
+    `${wrongCase}@peer`,
+  ];
   const batch = await executeIntercom(reader, {
     action: "last",
-    to: [writer.id, `${writer.id}@peer`, replacement.id, `${replacement.id}@peer`],
+    to: targets,
     exact: true,
     limit: 1,
   });
   const results = records(at(batch, "details", "results"));
+  assert.notEqual(batch.isError, true);
   assert.deepEqual(
-    results.map((result) => result["isError"]),
-    [true, true, false, false],
+    results.map(({ to, isError }) => [to, isError]),
+    [
+      [writer.id, true],
+      [`${writer.id}@peer`, true],
+      [replacement.id, false],
+      [`${replacement.id}@peer`, false],
+      [`${wrongCase}@peer`, true],
+    ],
   );
-  for (const result of results.slice(2)) {
+  for (const result of results.slice(2, 4)) {
     assert.equal(at(result, "details", "session", "id"), replacement.id);
   }
+  const requests = devices
+    .requests("peer")
+    .slice(beforeBatch)
+    .map((request) => record(JSON.parse(request)));
+  assert.deepEqual(
+    requests.map(({ command }) => command),
+    ["batch"],
+  );
+  assert.deepEqual(
+    at(requests[0], "requests"),
+    [writer.id, replacement.id, wrongCase].map((to) => ({
+      command: "last",
+      device: "peer",
+      to,
+      exact: true,
+      query: { limit: 1 },
+    })),
+  );
+
+  const remoteTargets = targets.filter((target) => target.endsWith("@peer"));
+  const beforeRefusals = devices.calls().length;
+  for (const [to, pagination, error] of [
+    [remoteTargets, { entryId }, /entryId.*belongs to one session/u],
+    [[`${replacement.id}@peer`, "bad\nid@peer"], {}, /without control characters/u],
+  ] as const) {
+    const refused = await executeIntercom(reader, {
+      action: "last",
+      to: [...to],
+      exact: true,
+      ...pagination,
+    });
+    assert.equal(refused.isError, true);
+    assert.match(text(refused.content[0]?.text), error);
+  }
+  const rootSessionId = reader.session.sessionManager.getSessionId();
+  const child = await makeSession(t, "page-child", {
+    config: { device: "home", otherDevices: ["peer"] },
+    lineage: { rootSessionId, parentSessionId: rootSessionId },
+  });
+  const denied = await failureOf(
+    executeIntercom(child, { action: "last", to: remoteTargets, exact: true }),
+  );
+  assert.match(denied.message, /Only a main session reaches other devices/u);
+  assert.equal(devices.calls().length, beforeRefusals);
 });
 
 nodeTest(

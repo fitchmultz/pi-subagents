@@ -256,6 +256,7 @@ hard-coded, and a hint does not prove a reply exists.
 ```js
 intercom({ action: "list", device: "all" });
 intercom({ action: "list", device: "all", scope: "project" });
+intercom({ action: "list", device: "all", scope: "project", to: "review", firstMatch: true });
 intercom({ action: "list", device: "laptop" });
 intercom({ action: "list", device: "laptop", to: "review" });
 intercom({ action: "send", to: "api-fix@laptop", message: "The schema change is merged." });
@@ -300,6 +301,14 @@ one block per device and no session of this device:
   without streaming intermediate updates. Each device gets up to `listTimeoutMs`
   (default 5000 ms); an explicit device keeps the 30-second SSH deadline.
   See [MCP results and timeouts](#mcp-results-and-timeouts) for host limits.
+- If any matching peer will do, set `firstMatch: true` with `device: "all"`.
+  The first completed device with peers matching `scope` and `to` ends the
+  search. The result keeps answers and failures already received and labels
+  any unfinished devices as skipped (`skippedDevices` in native `details` and
+  structured MCP results). Skipped devices were not checked for absence or
+  uniqueness. Use the full `ID@device` shown with `exact: true` to pin a peer.
+  If nothing matches, or `firstMatch` is omitted or false, the search runs to
+  completion as usual.
 - The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
@@ -412,10 +421,10 @@ A list, an unconfirmed single-target `send`, or a single-target `last` uses
 one `ssh` command. When UI confirmation is enabled, `send` resolves and pins
 every recipient (including a single target on a remote device) through an
 on-demand SSH list preflight before prompting so dispatch never silently
-retargets another session. An array of targets is grouped by device: remote
-hosts with multiple targets (and any remote target before UI send confirmation)
-resolve through one on-demand SSH list preflight, and distinct resolved targets
-are dispatched in one batch command per host.
+retargets another session. Intercom dispatches array targets in one batch per
+remote device. A batch with multiple targets uses one SSH list preflight.
+For `last` with `exact: true`, the remote device validates the IDs in the
+batch itself.
 With `device: "all"`, list commands run concurrently, publish progress as
 devices respond, and return bounded final results in configured order within
 each device's `listTimeoutMs` deadline.
@@ -692,12 +701,10 @@ the valid offset range, including for empty history.
 
 Both `send` and `last` accept an array of targets. Intercom removes duplicate
 recipients by session ID and preserves the order of the first occurrence.
-Remote groups resolve through one on-demand SSH list preflight (for devices
-with multiple targets, and for any remote target before UI send confirmation)
-and dispatch in one batch per host. Read `details.results` for each
-recipient's result. When reading multiple targets, `offset` and `limit` apply
-to each; pass `entryId` only for one target. If a send batch loses its reply
-after handoff, check each uncertain recipient before retrying.
+Read `details.results` for each recipient's result. When reading multiple
+targets, `offset` and `limit` apply to each; pass `entryId` only for one target.
+If a send batch loses its reply after handoff, check each uncertain recipient
+before retrying.
 
 The native owner reads the last completed assistant response with visible text
 on its active branch. An explicit `entryId` reads the exact completed response,

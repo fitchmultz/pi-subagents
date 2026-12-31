@@ -11,7 +11,12 @@ import {
   type Validator,
 } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
-import { childToolHelp, INSPECT_MAX_BYTES, intercomToolHelp } from "../../agent/tool-help.ts";
+import {
+  childToolHelp,
+  INSPECT_MAX_BYTES,
+  intercomFirstMatchHelp,
+  intercomToolHelp,
+} from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
 import { hasErrorCode } from "../../shared/unknown.ts";
@@ -40,6 +45,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   ),
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all; omit children" })),
+  firstMatch: opt(bool({ description: intercomFirstMatchHelp })),
   to: opt(
     union([str({ minLength: 1 }), arr(str({ minLength: 1 }), { minItems: 1 })], {
       description: "send/last: target or targets; list: a single filter",
@@ -336,10 +342,16 @@ function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike)
     return;
   }
   const { action } = call.value;
+  const { details } = result;
+  if (action === "list" && isUnknownArray(details["skippedDevices"])) {
+    return {
+      skippedDevices: details["skippedDevices"],
+      summary: result.content.map(({ text }) => text).join("\n"),
+    };
+  }
   if (action !== "send" && action !== "last") {
     return;
   }
-  const { details } = result;
   const rows =
     typeof call.value.to !== "string" && isUnknownArray(details["results"])
       ? details["results"].filter(isRecord)

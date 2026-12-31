@@ -8,6 +8,11 @@ import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import { resolveListedTarget } from "./connected-target.ts";
+import {
+  listDevicesConcurrently,
+  type DeviceListResult,
+  type DeviceListUpdate,
+} from "./device-list.ts";
 import { BoundedLineBuffer } from "./harness/line-buffer.ts";
 import type {
   RemoteBatch,
@@ -26,7 +31,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import { errorMessage, finiteNumber, isRecord, isUnknownArray, safeLabel } from "./validation.ts";
+import { finiteNumber, isRecord, isUnknownArray, safeLabel } from "./validation.ts";
 
 const NOT_INSTALLED = 44;
 const CLI_PATHS = ["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map(
@@ -718,8 +723,9 @@ export class RemoteDevices {
   async list(
     selector: string,
     signal?: AbortSignal,
-    onUpdate?: (listings: readonly DeviceListing[], pending: readonly string[]) => void,
-  ): Promise<{ readonly listings: readonly DeviceListing[] } | { readonly refusal: string }> {
+    onUpdate?: DeviceListUpdate,
+    matches?: (listing: DeviceListing) => boolean,
+  ): Promise<DeviceListResult | { readonly refusal: string }> {
     const self = this.config.device;
     const wanted = selector.toLowerCase();
     if (self !== undefined && wanted === self.toLowerCase()) {
@@ -741,32 +747,13 @@ export class RemoteDevices {
       return { listings: [await listPeer(device, request, undefined, signal)] };
     }
     const perPeerMs = this.config.listTimeoutMs ?? 5000;
-    const completed = new Map<number, DeviceListing>();
-    const listings = await Promise.all(
-      others.map(async (device, index) => {
-        const result = await listPeer(device, request, perPeerMs, signal).catch(
-          (error: unknown) => ({ device, failure: `not listed: ${errorMessage(error)}` }),
-        );
-        if (onUpdate !== undefined && signal?.aborted !== true) {
-          completed.set(index, result);
-          if (completed.size < others.length) {
-            const rows: DeviceListing[] = [];
-            const pending: string[] = [];
-            for (const [position, alias] of others.entries()) {
-              const row = completed.get(position);
-              if (row === undefined) {
-                pending.push(alias);
-              } else {
-                rows.push(row);
-              }
-            }
-            onUpdate(rows, pending);
-          }
-        }
-        return result;
-      }),
+    return await listDevicesConcurrently(
+      others,
+      (device, searchSignal) => listPeer(device, request, perPeerMs, searchSignal),
+      signal,
+      onUpdate,
+      matches,
     );
-    return { listings };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
   destination(to: string): Omit<DeviceTarget, "origin"> | LocalDeviceTarget | undefined {

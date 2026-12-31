@@ -1,5 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { intercomFirstMatchHelp } from "../agent/tool-help.ts";
 import { LAST_MESSAGE_PAGE_LIMIT } from "./types.ts";
 
 export const intercomSchema = Type.Object(
@@ -12,6 +13,7 @@ export const intercomSchema = Type.Object(
     ),
     children: Type.Optional(Type.Boolean({ description: "list: print child rows" })),
     device: Type.Optional(Type.String({ description: "list: remote alias or all; omit children" })),
+    firstMatch: Type.Optional(Type.Boolean({ description: intercomFirstMatchHelp })),
     to: Type.Optional(
       Type.Union(
         [Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })],
