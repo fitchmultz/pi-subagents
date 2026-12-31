@@ -278,11 +278,13 @@ one block per device and no session of this device:
   (`repoKey`) are included. Checkout paths and repository names on another
   device are not used to infer a match. Use `scope: "all"` (the default)
   to see other projects and sessions without a Git origin.
-- A list of all devices (including `scope: "project"`) publishes progress as
-  devices respond while slower peers are still pending (reporting them in
-  `details.pendingDevices`) and returns bounded final results in configured
-  order, giving each device up to `listTimeoutMs` (default 5000 ms); an explicit
-  device keeps the 30-second SSH deadline.
+- In native Pi SDK and UI sessions, a list of all devices (including
+  `scope: "project"`) streams live progress via `onUpdate` as devices respond
+  while slower peers are still pending (listing them in
+  `details.pendingDevices`). Only the bounded final result in configured order
+  is returned to the model journal, and MCP adapters return that final result
+  without streaming intermediate updates. Each device gets up to `listTimeoutMs`
+  (default 5000 ms); an explicit device keeps the 30-second SSH deadline.
 - The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
