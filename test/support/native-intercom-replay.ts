@@ -122,6 +122,18 @@ interface HeldRegistration {
   readonly args: Parameters<net.Socket["write"]>;
 }
 
+function isRegistrationFrame(frame: unknown, name: string): boolean {
+  if (!Buffer.isBuffer(frame) || frame.length <= 4 || frame.readUInt32BE(0) !== frame.length - 4) {
+    return false;
+  }
+  try {
+    const message: unknown = JSON.parse(frame.toString("utf8", 4));
+    return property(message, "type") === "register" && at(message, "session", "name") === name;
+  } catch {
+    return false;
+  }
+}
+
 export function holdRegistration(
   t: TestContext,
   name: string,
@@ -141,13 +153,7 @@ export function holdRegistration(
     net.Socket.prototype,
     "write",
     function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
-      const chunk = args[0];
-      if (
-        !captured &&
-        Buffer.isBuffer(chunk) &&
-        chunk.subarray(4).toString().includes(`"name":"${name}"`) &&
-        chunk.subarray(4).toString().includes('"type":"register"')
-      ) {
+      if (!captured && isRegistrationFrame(args[0], name)) {
         held = { socket: this, args };
         captured = true;
         return true;
@@ -290,7 +296,7 @@ export async function createNativeIntercomReplay(): Promise<NativeIntercomReplay
       return broker;
     },
     restartBroker,
-    makeSession: createReplaySessions({ root, agentDir, evidenceDir, sdk, nativeAI }),
+    ...createReplaySessions({ root, agentDir, evidenceDir, sdk, nativeAI }),
     fauxAssistantMessage: nativeAI.fauxAssistantMessage,
     fauxToolCall: nativeAI.fauxToolCall,
     fauxProvider: nativeAI.fauxProvider,
@@ -301,7 +307,7 @@ export async function createNativeIntercomReplay(): Promise<NativeIntercomReplay
 type NativeSDK = Awaited<ReturnType<typeof loadSDK>>;
 type NativeAI = Awaited<ReturnType<typeof loadNativeAI>>;
 
-export interface NativeIntercomReplay {
+export interface NativeIntercomReplay extends ReturnType<typeof createReplaySessions> {
   readonly root: string;
   readonly agentDir: string;
   readonly sdkRoot: string;
@@ -314,7 +320,6 @@ export interface NativeIntercomReplay {
     profile?: string,
   ) => ChildProcess;
   readonly restartBroker: (description: string) => Promise<void>;
-  readonly makeSession: ReturnType<typeof createReplaySessions>;
   readonly fauxAssistantMessage: NativeAI["fauxAssistantMessage"];
   readonly fauxToolCall: NativeAI["fauxToolCall"];
   readonly fauxProvider: NativeAI["fauxProvider"];
@@ -343,7 +348,7 @@ function createReplaySessions({
     SettingsManager,
   } = sdk;
   const { fauxProvider, InMemoryCredentialStore } = nativeAI;
-  return async function makeSession(
+  async function makeSession(
     t: TestContext,
     name: string,
     options: {
@@ -605,5 +610,28 @@ function createReplaySessions({
         );
       },
     };
-  };
+  }
+
+  async function makeJoiningSession(
+    t: TestContext,
+    name: string,
+    options: Pick<NonNullable<Parameters<typeof makeSession>[2]>, "cwd" | "lineage">,
+  ) {
+    const { waitForHeld, flushHeld } = holdRegistration(t, name);
+    const joining = await makeSession(t, name, {
+      ...options,
+      fixtureFirst: true,
+      waitForRegistration: false,
+      configure(pi) {
+        pi.on("before_agent_start", () => {
+          setImmediate(flushHeld);
+        });
+      },
+    });
+    // Finish Git discovery and socket setup without registering before the prompt.
+    await waitForHeld();
+    return joining;
+  }
+
+  return { makeSession, makeJoiningSession } as const;
 }
