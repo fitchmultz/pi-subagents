@@ -90,6 +90,13 @@ function responses(host: DurableHost, localTarget?: () => number) {
     UNIX: () => ({ action: "send", external: true, to: "pi-fixtureaa", message: "Unix-2 Check" }),
     LEGACY: () => ({ action: "send", external: true, to: "legacy", message: "Legacy-2 Check" }),
     EMPTY: () => ({ action: "send", external: true, to: "empty", message: "Empty-2 Check" }),
+    OFFLINE: () => ({ action: "send", external: true, to: "offline", message: "Offline-2 Check" }),
+    UNCONFIRMED: () => ({
+      action: "send",
+      external: true,
+      to: "unconfirmed",
+      message: "Unconfirmed-2 Check",
+    }),
   };
   return createRoutedResponder((ctx) => {
     const action = latestUserText(ctx);
@@ -229,6 +236,10 @@ async function checkReplay(host: DurableHost, sqliteFile: string, cutAtMarker: b
               return { receipt: "ok" };
             case "empty":
               return { accepted: true, delivered: true, transport: "" };
+            case "offline":
+              return { error: "offline" };
+            case "unconfirmed":
+              return { status: "uncertain" };
             default:
               throw new Error(`Unexpected scalar recipient ${to}`);
           }
@@ -282,8 +293,24 @@ async function checkReplay(host: DurableHost, sqliteFile: string, cutAtMarker: b
       scalarMarkers.push(sent["data"]);
       expectedMarkers.push({ reference, after: anchor["id"], requests: [request] });
     }
-    assertSame(newSends, 5);
     assertDeepSame(scalarMarkers, expectedMarkers);
+    for (const [action, guidance] of [
+      ["OFFLINE", /Delivery failed/u],
+      ["UNCONFIRMED", /Do not retry automatically/u],
+    ] as const) {
+      const start = entries.length;
+      await submitAndWait(host, second.root, action);
+      entries = await allConversationEntries(host, second.root);
+      const next = entries.slice(start);
+      assert.equal(
+        next.some((entry) => entry["kind"] === kind),
+        false,
+      );
+      const result = assertRecord(findToolResults(next, "codemode")[0], "scalar outer result");
+      assert.equal(result["isError"], true);
+      assert.match(messageText(result), guidance);
+    }
+    assertSame(newSends, 7);
   } finally {
     await second.close();
   }

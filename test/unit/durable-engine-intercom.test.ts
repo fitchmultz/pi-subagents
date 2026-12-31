@@ -282,6 +282,37 @@ nodeTest(
     assert.equal(sends, 2);
   },
 );
+
+nodeTest("scalar failure receipts replay as errors after the adapter unloads", async () => {
+  const args = { action: "send", external: true, to: "Editor", message: "Hi" };
+  const failures = [
+    [{ error: "offline" }, "failed"],
+    [{ status: "failed" }, "failed"],
+    [{ status: "uncertain" }, "uncertain"],
+    [{ status: "uncertain", error: "connection lost" }, "uncertain"],
+    [null, "uncertain"],
+  ] as const;
+  for (const [receipt, status] of failures) {
+    let live: SubagentsHostAdapters | undefined = {
+      externalTransport: {
+        send: async () => assert.fail("Unexpected legacy send"),
+        sendMessage: async () => receipt,
+      },
+    };
+    const h = memory({ hostAdapters: () => live });
+    const send = () => h.execution("intercom", args, 1);
+    const first = await send();
+    live = undefined;
+    const replay = await send();
+    for (const result of [first, replay]) {
+      assert.deepEqual(result.subject(), { action: "send", status, targetLabel: "Editor" });
+      assert.equal(result.isError, true);
+    }
+    assert.deepEqual(replay.output, first.output);
+    assert.deepEqual(h.memos.get("1:external.receipt"), receipt);
+  }
+});
+
 nodeTest(
   "live bridge receipts and uncertain intents survive unload without resending",
   async () => {

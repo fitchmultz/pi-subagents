@@ -27,7 +27,7 @@ export function externalTransport({
   return hostAdapters?.()?.externalTransport ?? directTransport;
 }
 
-function isJsonRecord(value: Json): value is { [key: string]: Json } {
+function isJsonRecord(value: Json | undefined): value is { [key: string]: Json } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -136,18 +136,27 @@ function sendOptions({ device, exact, attachments }: Intercom) {
   };
 }
 
-function sendStatus(value: Json) {
+function sendStatus(value: Json | undefined) {
+  if (value === undefined || value === null) {
+    return "uncertain";
+  }
   if (isJsonRecord(value)) {
-    if (value["deliveryUnknown"] === true) {
+    if (value["deliveryUnknown"] === true || value["status"] === "uncertain") {
       return "uncertain";
     }
-    if (value["accepted"] === false || value["ok"] === false) {
+    if (
+      value["accepted"] === false ||
+      value["ok"] === false ||
+      value["status"] === "failed" ||
+      typeof value["error"] === "string"
+    ) {
       return "failed";
     }
     if (value["accepted"] === true && value["delivered"] === false && value["queued"] === true) {
       return "queued";
     }
   }
+  // Legacy adapters can acknowledge a send without structured status flags.
   return "sent";
 }
 
@@ -358,8 +367,8 @@ function prepareSend(
 
 function scalarSendReply(to: string, op: number, receipt: Json | undefined): ToolExecutionResult {
   const targetLabel = humanLabel(to);
-  const value = receipt === undefined ? { operationId: op, deliveryUnknown: true } : receipt;
-  const status = sendStatus(value);
+  const value = receipt ?? { operationId: op, deliveryUnknown: true };
+  const status = sendStatus(receipt);
   const details = { action: "send", status, ...(targetLabel === undefined ? {} : { targetLabel }) };
   if (isJsonRecord(value) && (status === "uncertain" || status === "failed")) {
     const guidance = status === "uncertain" ? UNCERTAIN_GUIDANCE : FAILED_GUIDANCE;
@@ -403,18 +412,12 @@ function acceptedRequests(
         : [],
     );
   }
-  if (typeof to !== "string" || receipt === undefined || receipt === null) {
+  if (typeof to !== "string") {
     return [];
   }
-  // Preserve legacy scalar acknowledgements that never returned an accepted flag.
   const status = sendStatus(receipt);
-  const row = isJsonRecord(receipt) ? receipt : undefined;
-  const reported = row?.["status"];
-  return (status === "sent" || status === "queued") &&
-    reported !== "failed" &&
-    reported !== "uncertain" &&
-    typeof row?.["error"] !== "string"
-    ? [acceptedRequest(to, args, row)]
+  return status === "sent" || status === "queued"
+    ? [acceptedRequest(to, args, isJsonRecord(receipt) ? receipt : undefined)]
     : [];
 }
 
