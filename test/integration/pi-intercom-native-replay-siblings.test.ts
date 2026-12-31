@@ -248,6 +248,8 @@ nodeTest(
     };
     const prompt = async () => {
       const { session } = runtime;
+      // A writer's acknowledgement doesn't mean the reader has consumed its roster change.
+      assert.notEqual((await executeIntercom(runtime, { action: "list" })).isError, true);
       const before = session.sessionManager.getBranch().length;
       faux.setResponses([fauxAssistantMessage("Done.")]);
       await session.prompt("Continue");
