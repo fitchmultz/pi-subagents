@@ -140,7 +140,7 @@ export async function verifyReceipt(fixture) {
     await session.waitForIdle();
     assert.match(
       noticeContent(),
-      /: completed\. \[\d+ turns?, \d+ compactions?, \$\d+\.\d{2}\] \nCHILD_LITERAL_RESULT:HOLD:first/,
+      /: completed\. \[\d+ turns?, \d+ compactions?, \$\d+\.\d{2}\] For review\.\nCHILD_LITERAL_RESULT:HOLD:first/,
     );
     assert.equal(resultEntries("launch-original").length, 1);
     assert.equal(session.getSessionStats().cost, 0);

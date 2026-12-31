@@ -941,7 +941,7 @@ nodeTest(
         const pendingNotice = notices.find((notice) => notice.id === "a-continuation");
         const content = pendingNotice?.message.content;
         assert.ok(typeof content === "string");
-        assert.match(content, /completed\. \nResult a-continuation/);
+        assert.match(content, /completed\. For review\.\nResult a-continuation/);
         const result = record(record(pendingNotice?.message.details)["result"]);
         assert.deepEqual(result, record(JSON.parse(pendingResult)));
       }

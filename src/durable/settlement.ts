@@ -1,5 +1,6 @@
 import {
-  answerText,
+  assistantText,
+  hasVisibleText,
   NAME,
   runActivity,
   type BeforeSubmission,
@@ -28,6 +29,7 @@ import { settledRunUsage } from "./usage.ts";
 import type {
   ConversationHandle,
   InboxItem,
+  Json,
   LiveRun,
   Next,
   SignalToken,
@@ -123,12 +125,12 @@ function supersedesPrimary(
   return false;
 }
 
-export function effectiveOutcome(
+function effectiveSubmission(
   primary: Submission,
   secondary: readonly SecondaryRecord[],
-  stopping = false,
-): { outcomeRecord: Submission; result: ReturnType<typeof settlement> } {
-  let outcomeRecord = primary;
+  stopping: boolean,
+): Submission {
+  let selected = primary;
   for (const { entry, record } of secondary) {
     if (
       record === undefined ||
@@ -139,9 +141,9 @@ export function effectiveOutcome(
     ) {
       continue;
     }
-    outcomeRecord = record;
+    selected = record;
   }
-  return { outcomeRecord, result: settlement(outcomeRecord) };
+  return selected;
 }
 
 export type AbandonedEntries = {
@@ -606,8 +608,7 @@ export async function resumeSettledOwned(args: {
   const primaryPending = args.record.status === "queued" || args.record.status === "placed";
   const shouldResume =
     primaryPending ||
-    effectiveOutcome(args.record, args.secondary, args.effectiveStopping).result.status ===
-      "answered";
+    effectiveSubmission(args.record, args.secondary, args.effectiveStopping).status === "done";
   if (!shouldResume) {
     return unchanged;
   }
@@ -650,6 +651,38 @@ export async function resumeSettledOwned(args: {
   };
 }
 
+const NO_FINAL_REPLY = "No final reply.";
+
+async function reportAnswer(
+  p: Pick<SubagentsDurablePrimitives, "AssistantEntry">,
+  tx: Tx,
+  conversationId: number,
+  entryId: number,
+): Promise<{ text: string; problem?: string } | undefined> {
+  const entry = await tx.entry(p.AssistantEntry, entryId);
+  const message =
+    entry?.conversationId === conversationId
+      ? entry.model?.find((item) => item.role === "assistant")
+      : undefined;
+  if (message === undefined) {
+    return;
+  }
+  const text = assistantText(message);
+  if (message.stopReason === "length") {
+    return { text, problem: "The model reached its output limit." };
+  }
+  if (
+    message.isError === true ||
+    (message.stopReason !== undefined && message.stopReason !== "stop") ||
+    (typeof message.content !== "string" &&
+      message.content.some((block) => block.type === "toolCall")) ||
+    !hasVisibleText(text)
+  ) {
+    return { text, problem: NO_FINAL_REPLY };
+  }
+  return { text };
+}
+
 export async function publishSettlement(args: {
   p: SubagentsDurablePrimitives;
   tx: Tx;
@@ -667,32 +700,35 @@ export async function publishSettlement(args: {
   finish: FinishRun;
   usageStart?: UsageTotals | undefined;
 }): Promise<Next<ReporterState>> {
-  const outcome = effectiveOutcome(args.record, args.secondary, args.stopping);
-  let outcomeRecord: Submission;
-  let result: ReturnType<typeof settlement>;
-  if (args.abortedYield) {
-    outcomeRecord = args.record;
-    result = { status: "aborted" };
-  } else {
-    outcomeRecord = outcome.outcomeRecord;
-    result = outcome.result;
+  const record = args.abortedYield
+    ? args.record
+    : effectiveSubmission(args.record, args.secondary, args.stopping);
+  const result: ReturnType<typeof settlement> = args.abortedYield
+    ? { status: "aborted" }
+    : settlement(record);
+  const { answerEntryId } = result;
+  let text = result.reason;
+  let failure: { reason: string; detail?: Json } | undefined =
+    record.status === "unanswered" ? record : undefined;
+  if (answerEntryId !== undefined) {
+    const reply = await reportAnswer(args.p, args.tx, args.run.conversationId, answerEntryId);
+    const problem = reply === undefined ? NO_FINAL_REPLY : reply.problem;
+    text = problem ?? reply?.text;
+    if (problem !== undefined) {
+      result.status = "unanswered";
+      result.reason = problem;
+      failure = { reason: "nothing_to_answer", detail: problem };
+      // Inspect can still read partial text from a present native answer entry.
+      if (reply === undefined) {
+        delete result.answerEntryId;
+      }
+    }
   }
-  const text =
-    result.answerEntryId !== undefined
-      ? await answerText(args.p, args.tx, args.run.conversationId, result.answerEntryId)
-      : result.reason;
   const runUsage = await settledRunUsage(args.p, args.tx, args.run, args.usageStart);
-  Object.assign(args.run, await runActivity(args.p, args.tx, args.run, result.answerEntryId));
+  Object.assign(args.run, await runActivity(args.p, args.tx, args.run, answerEntryId));
   await args.parent.admit(
     args.tx,
-    args.notice(
-      args.at,
-      args.run,
-      result.status,
-      text,
-      outcomeRecord.status === "unanswered" ? outcomeRecord : undefined,
-      runUsage,
-    ),
+    args.notice(args.at, args.run, result.status, text, failure, runUsage),
   );
   const adopt =
     args.latest &&

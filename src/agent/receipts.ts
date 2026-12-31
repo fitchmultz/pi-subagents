@@ -369,17 +369,24 @@ function remembered(
   return completions;
 }
 
+export function readCompletionReceipts(
+  manager: ExtensionContext["sessionManager"],
+  owner: string,
+): ReadonlyMap<string, string | undefined> | undefined {
+  const file = manager.getSessionFile();
+  if (file === undefined) {
+    return remembered(manager, owner);
+  }
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) {
+    return remembered(manager, owner);
+  }
+  return index(file, owner, stat)?.completions;
+}
+
 export function completionReceipts(
   manager: ExtensionContext["sessionManager"],
   owner: string,
 ): ReadonlyMap<string, string | undefined> {
-  const file = manager.getSessionFile();
-  if (file === undefined) {
-    return remembered(manager, owner) ?? new Map<string, string>();
-  }
-  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  if (stat === undefined) {
-    return remembered(manager, owner) ?? new Map<string, string>();
-  }
-  return index(file, owner, stat)?.completions ?? new Map<string, string>();
+  return readCompletionReceipts(manager, owner) ?? new Map<string, string>();
 }

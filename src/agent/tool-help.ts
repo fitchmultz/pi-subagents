@@ -38,4 +38,4 @@ export const childToolHelp = {
   runs: "List or inspect without interrupting. Continue steers live children or resumes settled ones (only then change cwd, model, readOnly, thinking or persistent). Stop requests termination.",
 } as const;
 
-export const nativeRunsToolHelp = `${childToolHelp.runs} Unhandled lists outstanding reports. After acting, use handled with id or ids. Resuming handles the prior report.`;
+export const nativeRunsToolHelp = `${childToolHelp.runs} Unhandled lists reports awaiting review on this branch, even after the child run completes. After acting, use handled with id or ids. Resuming handles the prior report.`;

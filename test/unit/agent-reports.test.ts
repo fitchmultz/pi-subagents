@@ -6,12 +6,15 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-coding-agent";
+import { obj } from "@earendil-works/pi-schema";
 import agents from "../../src/agent/index.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { branchReports } from "../../src/agent/reports.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { captureResult } from "../../src/agent/runner-result.ts";
+import { UsageIndex } from "../../src/agent/usage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -72,6 +75,71 @@ async function main(t: TestContext, file?: string) {
   return { owner, manager, report, run, pending, ids, markers, session, faux, close };
 }
 
+nodeTest("a settled native child without a final reply has no completed report", async (t) => {
+  const agentDir = getPiAgentDir();
+  const cwd = text(process.env["HOME"]);
+  const manager = SessionManager.create(cwd, path.join(agentDir, "sessions"));
+  let toolRuns = 0;
+  const { session, faux, dispose } = await createNativeSessionFixture({
+    cwd,
+    agentDir,
+    sessionManager: manager,
+    configure(pi) {
+      pi.registerTool({
+        name: "finish",
+        label: "Finish",
+        description: "Terminate after working.",
+        parameters: obj({}),
+        execute: async () => {
+          toolRuns += 1;
+          return { content: [{ type: "text", text: "worked" }], details: {}, terminate: true };
+        },
+      });
+    },
+  });
+  t.after(dispose);
+  session.setActiveToolsByName(["finish"]);
+  const launch = {
+    ...usageLaunch(text(manager.getSessionFile())),
+    sessionId: manager.getSessionId(),
+  };
+  const accounting = new UsageIndex();
+  const outcomes: unknown[] = [];
+  const nonempty = "I couldn't finish the assignment.";
+  const preamble = { type: "text", text: "I'll finish by saving the result." } as const;
+  for (const reply of [
+    fauxAssistantMessage([]),
+    fauxAssistantMessage(" \n\t\u00a0"),
+    fauxAssistantMessage("\u200b\x1b[31m\x1b[0m"),
+    fauxAssistantMessage(fauxToolCall("finish", {}), { stopReason: "toolUse" }),
+    fauxAssistantMessage([preamble, fauxToolCall("finish", {})], { stopReason: "toolUse" }),
+    fauxAssistantMessage([preamble, fauxToolCall("finish", {})], { stopReason: "stop" }),
+    fauxAssistantMessage(nonempty),
+  ]) {
+    const baseline = new Set(manager.getBranch().map(({ id }) => id));
+    faux.setResponses([reply]);
+    await session.prompt("Perform the assignment.");
+    const { result, terminalFailure, output } = captureResult(launch, {
+      session,
+      baseline,
+      accounting,
+      stopping: false,
+    });
+    assert.notEqual(result.terminalEntryId, undefined, "the assistant turn was journaled");
+    outcomes.push([result.status, result.error, terminalFailure, output]);
+  }
+  assert.equal(toolRuns, 3, "the real tool turns settled without requesting a final reply");
+  assert.deepEqual(outcomes, [
+    ["failed", "No final reply.", false, ""],
+    ["failed", "No final reply.", false, " \n\t\u00a0"],
+    ["failed", "No final reply.", false, "\u200b\x1b[31m\x1b[0m"],
+    ["failed", "No final reply.", false, ""],
+    ["failed", "No final reply.", false, preamble.text],
+    ["failed", "No final reply.", false, preamble.text],
+    ["completed", undefined, false, nonempty],
+  ]);
+});
+
 nodeTest(
   "native report decisions follow the active branch through codemode, restart and rollovers",
   async (t) => {
@@ -106,6 +174,7 @@ nodeTest(
     await session.prompt("Act on the first report.");
     assert.deepEqual(markers().at(-1), { owner, ids: [a] });
     assert.deepEqual(await ids(), [b]);
+    manager.appendCompaction(recovery, null, 100, { posthorse: 1, reason: "rollover" });
     await close();
     const reopened = await main(t, text(manager.getSessionFile()));
     assert.deepEqual(await reopened.ids(), [b]);
@@ -172,18 +241,22 @@ nodeTest(
     });
     t.after(() => native.dispose());
     const before = manager.appendCustomEntry("before-continuation", {});
-    await executeOwnerRuns(
-      {
-        base,
-        owner,
-        pi: native.pi,
-        ctx: native.context,
-        shutdown: new AbortController().signal,
-        scanCompletions: () => undefined,
-        report: (message) => assert.fail(message),
-      },
-      { action: "continue", id: launch.id, prompt: "Follow up" },
-    );
+    const ownerContext = {
+      base,
+      owner,
+      pi: native.pi,
+      ctx: native.context,
+      shutdown: new AbortController().signal,
+      scanCompletions: () => undefined,
+      report: (message: string) => assert.fail(message),
+    };
+    const inspect = () => executeOwnerRuns(ownerContext, { action: "inspect", id: launch.id });
+    assert.equal(record((await inspect()).details)["handled"], undefined);
+    await executeOwnerRuns(ownerContext, {
+      action: "continue",
+      id: launch.id,
+      prompt: "Follow up",
+    });
     assert.ok(fs.existsSync(path.join(dir, "successor.json")));
     const report = (status: string) =>
       manager.appendCustomMessageEntry("agent-completion", "report body", true, {
@@ -196,9 +269,15 @@ nodeTest(
     report("completed");
     assert.equal(branchReports(manager).has(launch.id), true);
     assert.equal(branchReports(manager).get(launch.id), undefined);
+    const continued = await inspect();
+    assert.equal(record(continued.details)["handled"], true);
+    assert.doesNotMatch(textAt(continued.content), /\[unhandled\]/u);
     manager.branch(before);
     report("completed");
     assert.equal(branchReports(manager).get(launch.id)?.status, "completed");
+    const outstanding = await inspect();
+    assert.equal(record(outstanding.details)["handled"], false);
+    assert.match(textAt(outstanding.content), /\[unhandled\]/u);
     report("failed");
     assert.equal(branchReports(manager).get(launch.id)?.status, "failed");
   },

@@ -143,8 +143,10 @@ actions reset only the affected child or the runs on the returned `list` page.
 The timer stops when no children remain or the main detaches. Reattaching starts
 fresh deadlines for unfinished children. No polling or separate timer is needed.
 
-For running children, check-ins and `agent_runs inspect` show the current activity
-and its duration when available, such as `thinking 1m 12s` or `tool: bash 45s`.
+For running children, check-ins, `agent_runs inspect`, and `/agents` show the
+current activity and its duration when available, such as `thinking 1m 12s`,
+`tool: bash 45s`, or `retrying 18s` (including during preflight credential-command
+recovery and extended provider retries).
 Inspection also shows the last turn's age and up to three recent tool outcomes.
 The `Output file:` line appears once the file exists or the run has a result.
 
@@ -181,7 +183,11 @@ Live guidance keeps the child's active `model`, `readOnly`, `thinking`, `persist
 infer them from display names. `list` returns at most 50 runs per page: running
 runs first, then newest first. The model reads one line per run (ID, status, end
 time, model, name) and the `offset` of the next page. A run with a recorded wake
-failure is marked on its line. A run stays `running` while its child waits on its
+failure is marked on its line. On the active branch, a run whose published report
+still awaits review is marked `[unhandled]` on its `list` line and in `inspect`
+headers (including continuation pages), and tool details and codemode summaries
+include `handled` (`false` until reviewed or continued, `true` afterward). A run
+stays `running` while its child waits on its
 own background work, and its line states what it waits on; see
 [Background work of a child](#background-work-of-a-child). The order can change between pages when a run
 starts or settles. The tool details keep the complete metadata summaries with
@@ -204,8 +210,10 @@ Repeating a decision is harmless. Starting a new successor handles its predecess
 report. Listing, inspecting, or steering leaves the report unhandled.
 Decisions never block work or replay a result.
 
-`agent_runs({ action: "unhandled" })` returns up to 50 IDs, names and statuses in
-publication order. Use `offset` like `list`, and `inspect` for the output.
+`agent_runs({ action: "unhandled" })` returns up to 50 IDs, names, and statuses in
+publication order, including completed runs whose reports still await review. Use
+`offset` like `list`, and `inspect` for the output.
+Pi's `list` shows `[delivery pending]` when it can verify that a saved result's completion notice is not yet in the parent session journal.
 Only new reports on this main's active branch count. Notices from older versions
 don't populate the list.
 The journal retains decisions through restart, reload, automatic Posthorse rollovers
@@ -340,6 +348,38 @@ Resume the same parent and use `continue` with a new prompt to resume a saved
 child conversation. This does not replay interrupted tool calls or reconstruct
 an execution checkpoint: the child inspects the current work state. Saved
 journals and results are retained whether the child was active, stopped or done.
+
+### Assignment recovery
+
+Child runs recover transient startup and provider failures within the same run
+and conversation, with no silent model or provider reassignment, hidden successor,
+or replay of completed work.
+
+- **Preflight stored key command:** Before submitting the assignment, if the
+  selected provider uses a stored API-key command (`!command` in `auth.json`)
+  and that command fails to return a credential, the child retries the command
+  on Pi's native retry backoff while reporting `retrying` activity. Once the
+  command succeeds, the child runs the original assignment once and admits any
+  guidance sent while waiting. This applies only to a transient lookup failure
+  on the selected stored command; missing credentials, non-command credentials,
+  providers that ignore stored credentials, and terminal provider authentication
+  errors still fail immediately.
+- **Extended provider retries:** When a child hits a retryable provider error
+  after exhausting Pi's ordinary `maxRetries` budget, it keeps retrying on Pi's
+  native retry backoff while reporting `retrying` activity. Subsequent requests
+  omit only the failed error entry from model context, keeping the original
+  assignment, raw journal, and completed tool results intact.
+- **Opt-out, Stop, and terminal errors:** Disabling retries (`retry.enabled: false`
+  or `maxRetries: 0`) opts out of both preflight and extended retries. Terminal
+  provider errors (such as authentication failures), context overflows, and
+  exhausted persistent deadlines fail without retrying. Queued steering or
+  guidance preempts extended retry so Pi handles the new input directly.
+  Stopping the run aborts preflight or retry backoff cleanly and settles the run
+  as `stopped`.
+- **Missing final replies:** If a child exits without a visible final assistant
+  text reply (for example, ending on a tool call, empty or invisible text, or
+  thinking only), the run settles as `failed` with `No final reply.` instead of
+  `completed`, while preserving any saved output and journaled work.
 
 ### Background work of a child
 
@@ -684,6 +724,10 @@ Without a watch, actors poll every 100 ms as before.
 Child completion notices arrive as steering messages. A busy parent receives them at its next tool boundary.
 Each batch wakes an idle main once. When more reports are
 queued, the last notice in the batch says how many will follow automatically.
+Result notice headers end with `For review.` (and include `Reply unavailable.` if
+the saved output file cannot be read), and published reports remain marked
+`[unhandled]` in `list`, `inspect`, and `unhandled` until reviewed or continued,
+even when the child exited cleanly.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.
 
@@ -860,7 +904,10 @@ Roam connects Stop to the current session automatically. In standalone Durable, 
   - Conversation-scoped documents: `fitchmultz.subagents.group` (runs, children, Intercom claims, pending messages, and idempotent receipts) and `fitchmultz.subagents.member` (child metadata and tool allowlists).
   - Background tasks: `fitchmultz.subagents.anchor` and `fitchmultz.subagents.reporter`. Guidance arriving during review starts `fitchmultz.subagents.review-guidance` to wait for the decision and deliver messages in order.
   - Signal: `fitchmultz.subagents.stop`.
-  - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes), `GenerationTask` (`afterResponse` waits for any remaining guidance from the completed review before the next steering opportunity), and the `fitchmultz_subagents` prompt section.
+  - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes), `GenerationTask` (`afterResponse` waits for any remaining guidance from the completed review before the next steering opportunity, and `onRetryExhausted` extends retries for active assignment-owned child generations on Fitch Pi), and the `fitchmultz_subagents` prompt section.
+- **Assignment recovery and missing replies (Durable and Roam):**
+  - **Extended provider retries:** Both standalone Durable and the Roam plugin register `GenerationTask.onRetryExhausted`. On Fitch Pi Durable and Fitch Pi Roam, when a retryable model error or interruption exhausts the ordinary retry budget, the hook continues retrying only for an active assignment-owned child generation (a registered child whose latest run is `running` on that conversation, matching the active native task and opened by the run's primary or secondary submission). Root conversations, stopped or settled runs, stale tasks, and host-opened generations that only include a placed child steer keep normal retry limits. Fitch Pi still honors disabled or zero retries, Stop, and terminal errors, and recovery retains the original submission and committed tool work without silent reassignment or replay. Official Pi Durable and Official Pi Roam 1.12.0 accept and ignore `onRetryExhausted`, leaving their existing retry policy unchanged.
+  - **Missing or truncated final replies:** Across both Official and Fitch Durable and Roam, a child run that finishes without a complete visible final reply settles as `unanswered` (with `No final reply.` for empty, whitespace-only, invisible, thinking-only, tool-call, or missing/error/aborted entries, and `The model reached its output limit.` for `length`-truncated replies; reported with failure reason `nothing_to_answer` and Roam `outcome: "failed"`). `inspect` can still read partial text when a native answer entry exists, and the run stays in `agent_runs({ action: "unhandled" })` until marked `handled` or continued. `intercom last` behavior is unchanged.
 - **`locationPolicy`:** `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` rejects explicit `cwd` arguments. `"host-adapter"` requires either `options.moveLocation(tx, conversationId, cwd)` or `options.hostLocation`. The transactional callback takes precedence. Otherwise `prepare` resolves the target before the transaction, and the reporter calls `apply` before admitting any input or applying continuation settings. A worker restart can repeat `apply` with the same target.
 - **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport` and `modelThinkingLevel`. Omitted values fall back to the corresponding static options. `modelThinkingLevel(provider, modelId)` supplies the default effort when switching models without an explicit effort or suffix. Confirmed external send refusals report as failed, unconfirmed deliveries (`deliveryUnknown: true` or lost responses) report as uncertain without automatic server-side retry, and accepted queued messages report as queued.
 - **External Intercom:** set `external: true` to use the host transport instead of this conversation group; group-local messaging, scalar `send`, and legacy receipts stay intact. Hosts can provide optional `list`, `last`, `lastBatch`, `status`, `claim`, `sendMessage`, and `sendBatch` alongside the required `send`. `list` can combine `scope` with `device` and cannot combine `children` with `device` (local lists can still include child rows); `status` accepts `scope` or `device`. `send` and `last` accept a single target string or an array of target strings, with `entryId` allowed only for a single `last` target. Rich scalar sends with `device`, `exact`, or `attachments` require `sendMessage`. Multi-target external `send` and `last` require the host's optional `sendBatch(input, context)` and `lastBatch(input, context)` methods (older hosts without them continue working for scalar calls without faking batches via repeated scalar writes): batched inputs match scalar `sendMessage`/`last` with `to: string[]` instead of `string`, omit `messageId` and `entryId`, and receive `operationId` and `conversationId` from Durable. Both batch methods return JSON `{ results: [{ to, ... }] }` in request order after deduplication, with no raw `Error` objects: each row keeps its original `to` target (and optional canonical `recipient`). In the `sendBatch` contract, each successful row requires `accepted: true` (alongside `id`, `delivered`, and optional `queued`), confirmed refusals report `accepted: false` with `reason` (or `ok: false`), and unconfirmed sends report `deliveryUnknown: true` (also accepted on scalar sends); legacy scalar `send`/`sendMessage` receipts that omit `accepted` keep their existing behavior. Each `lastBatch` row carries `ok` and the scalar page or `error` fields. The tool retains that JSON shape, keeps partial or mixed batch results per recipient instead of failing the whole call, and distinguishes uncertain deliveries from confirmed failures.
@@ -874,6 +921,7 @@ The package ships a Chord plugin under `roam/` (`package.json` declares `"chord"
 - **Tools:** registered under the `fitchmultz__subagents__tools` namespace as `fitchmultz__subagents__tools__delegate` (main-scoped), `fitchmultz__subagents__tools__agent_runs` (main-scoped), and `fitchmultz__subagents__tools__intercom`.
 - **Coexistence:** the distinct plugin name, non-reserved namespace, and prefixed tool names avoid collisions with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins so both can stay enabled.
 - **Location policy:** omit `cwd` to inherit the session location for a new child or keep a child's current location on continuation. Hosts with worker `moveLocation` accept absolute paths and paths relative to the parent's folder on the same machine. They also expand `~`, `~/…`, and `~\…` when the working machine's execution environment can resolve its home folder. Official Roam 1.12.0 requires omitting `cwd`.
+- **Assignment recovery:** shares the Durable `GenerationTask.onRetryExhausted` hook and `No final reply.` settlement. On Fitch Pi Roam, active assignment-owned child generations keep retrying transient provider failures beyond the ordinary retry limit (honoring disabled or zero retries, Stop, and terminal errors); Official Roam 1.12.0 keeps its existing retry policy.
 - **Optional bridge:** `fitchmultz.subagents.bridge` supplies external Intercom transport and configured model thinking levels when available. Local messaging works without the bridge, and `intercom({ action: "status" })` reports current transport availability. Bridges implementing `sendBatch` and `lastBatch` enable multi-target `external: true` `send` and `last` alongside `scope` with `device` on `list` (without `children`), while older bridges keep scalar sends and legacy receipts working.
 
 ### Tool-only host capability handshake

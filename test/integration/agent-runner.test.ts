@@ -1,131 +1,53 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { findPackageJSON } from "node:module";
-import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { publishAttachment } from "../../src/agent/attachment.ts";
-import {
-  admissionSchema,
-  resultSchema,
-  type Launch,
-  type Result,
-} from "../../src/agent/contracts.ts";
-import { runtimeEntry } from "../../src/agent/host.ts";
-import { actor, alive, ensureActor, ownIdentity } from "../../src/agent/process.ts";
+import { admissionSchema } from "../../src/agent/contracts.ts";
+import { actor, alive, ensureActor } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { stopChildren } from "../../src/agent/shutdown.ts";
 import {
   enqueue,
-  ownerDirectory,
   read,
   runDirectory,
   savedLaunch,
   successor,
   write,
 } from "../../src/agent/storage.ts";
+import { resultPath, startRunnerChild, waitForCompleted } from "../support/agent-runner.ts";
 import { readJson, record, text } from "../support/assertions.ts";
-import { deferCleanup } from "../support/cleanup.ts";
 import { waitFor } from "../support/native-readiness.ts";
 
-const sdk = path.dirname(
-  text(findPackageJSON(import.meta.resolve("@earendil-works/pi-coding-agent"))),
-);
 const directoryOwner = fileURLToPath(
   new URL("../fixtures/native-execution-cwd-owner.ts", import.meta.url),
 );
 const provider = fileURLToPath(new URL("../fixtures/agent-runner-provider.ts", import.meta.url));
 const modes = ["streaming", "settled", "user", "queued"] as const;
 
-async function startChild(
+function startChild(
   t: TestContext,
   options: { readonly mode?: (typeof modes)[number]; readonly readOnly?: boolean } = {},
 ) {
-  const fixture = fs.mkdtempDisposableSync(path.join(tmpdir(), "agent-runner-"));
-  deferCleanup(t, () => fixture.remove());
-  const root = fs.realpathSync(fixture.path);
-  const cwd = path.join(root, "original");
-  const target = path.join(root, "target");
-  const agentDir = path.join(root, "agent");
-  for (const dir of [cwd, target, agentDir]) {
-    fs.mkdirSync(dir);
-  }
-  if (options.mode !== undefined) {
-    write(path.join(agentDir, "preflight.json"), { mode: options.mode, cwd: target });
-  }
-  write(path.join(agentDir, "settings.json"), {
-    extensions: [provider, directoryOwner],
-    defaultProjectTrust: "always",
-    retry: { enabled: false },
-    compaction: { enabled: false },
-  });
-
-  const owner = "runner-owner";
-  const base = ownerDirectory(agentDir, owner);
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
-  publishAttachment(base, ownIdentity(), randomUUID(), false);
-  deferCleanup(t, () => stopChildren(base, owner, (message) => assert.fail(message)));
-  const id = randomUUID();
-  const dir = runDirectory(base, id);
-  fs.mkdirSync(dir, { mode: 0o700 });
-  const manager = SessionManager.create(cwd, dir);
-  const sessionFile = manager.getSessionFile();
-  assert.ok(sessionFile !== undefined);
-  write(sessionFile, manager.getHeader());
-  const launch: Launch = {
-    version: 1,
-    id,
-    rootId: id,
-    owner,
-    cwd,
-    agentDir,
-    sdk,
-    entry: runtimeEntry(),
-    sessionFile,
-    sessionId: manager.getSessionId(),
-    prompt: options.mode === undefined ? "INITIAL_WRITE" : "Start child",
-    context: "fresh",
+  return startRunnerChild(t, {
     provider: "runner-fixture",
     model: "native-runner",
-    thinking: "low",
-    trusted: true,
+    prompt: options.mode === undefined ? "INITIAL_WRITE" : "Start child",
     ...(options.readOnly === true ? { readOnly: true } : {}),
-    createdAt: Date.now(),
-  };
-  write(path.join(dir, "launch.json"), launch, true);
-  enqueue(base, launch, { action: "run" });
-  await ensureActor(base, launch);
-  await completed(base, id);
-  const ownerCtx = {
-    base,
-    owner,
-    shutdown: new AbortController().signal,
-    executionCwd: () => cwd,
-    scanCompletions: () => undefined,
-    report: (message: string) => assert.fail(message),
-  };
-  return { base, cwd, target, agentDir, launch, ownerCtx };
-}
-
-function resultPath(base: string, id: string): string {
-  return path.join(runDirectory(base, id), "result.json");
+    settings: { extensions: [provider, directoryOwner] },
+    ...(options.mode === undefined
+      ? {}
+      : {
+          prepare: ({ agentDir, target }) => {
+            write(path.join(agentDir, "preflight.json"), { mode: options.mode, cwd: target });
+          },
+        }),
+    waitForCompletion: true,
+  });
 }
 
 async function completed(base: string, id: string): Promise<void> {
-  let result: Result | undefined;
-  await waitFor(
-    () => {
-      result = read(resultPath(base, id), resultSchema);
-      return result !== undefined;
-    },
-    `result for ${id}`,
-    15_000,
-  );
-  assert.equal(result?.status, "completed", result?.error);
+  await waitForCompleted(base, id);
 }
 
 for (const mode of modes) {

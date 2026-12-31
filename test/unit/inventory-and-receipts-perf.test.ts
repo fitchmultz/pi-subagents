@@ -66,6 +66,78 @@ nodeTest("warm list reuses optional metadata without hiding replacement or delet
 });
 
 nodeTest(
+  "list marks saved results pending delivery only when publication is known absent",
+  async (t) => {
+    const cwd = text(process.env["HOME"]);
+    const manager = SessionManager.create(cwd, path.join(cwd, "delivery-sessions"));
+    manager.appendMessage({ role: "user", content: "Delegate the work.", timestamp: 1 });
+    const { base, dir, launch, ctx } = fixture(t, manager.getSessionId());
+    const native = await createNativeSessionFixture({
+      cwd: base,
+      agentDir: base,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const owner = { ...ctx, ctx: native.context };
+    const list = () => executeOwnerRuns(owner, { action: "list" });
+    const pending = /\[delivery pending\]/u;
+    const listText = async () => textAt((await list()).content);
+    assert.doesNotMatch(await listText(), pending, "interruption without a result is not delivery");
+    write(path.join(dir, "result.json"), {
+      id: launch.id,
+      owner: ctx.owner,
+      status: "completed",
+      endedAt: 2,
+    });
+    fs.writeFileSync(path.join(dir, "output.txt"), "Work completed.");
+    const unpublished = await list();
+    assert.match(textAt(unpublished.content), /^run completed \[delivery pending\]/mu);
+    const [row] = records(record(unpublished.details)["runs"]);
+    assert.ok(row);
+    assert.equal(row["nativeReceipt"], null);
+    assert.equal(row["handled"], undefined);
+    const withoutNativeOwner = await executeOwnerRuns(ctx, { action: "list" });
+    assert.doesNotMatch(textAt(withoutNativeOwner.content), pending);
+
+    const file = path.join(base, "invalid-owner.jsonl");
+    fs.writeFileSync(file, "invalid JSON\n");
+    const journals = t.mock.method(manager, "getSessionFile");
+    journals.mock.mockImplementationOnce(() => file);
+    const unknownText = await listText();
+    assert.match(unknownText, /^run completed/mu);
+    assert.doesNotMatch(
+      unknownText,
+      pending,
+      "an invalid receipt index is not evidence of absence",
+    );
+    assert.equal(journals.mock.callCount(), 1, "no extra receipt scan");
+    journals.mock.mockImplementationOnce(() => base);
+    assert.doesNotMatch(
+      await listText(),
+      pending,
+      "a journal read error is not evidence of absence",
+    );
+
+    const parent = manager.appendCustomEntry("before-publication", {});
+    const receipt = manager.appendCustomMessageEntry("agent-completion", "Work completed.", true, {
+      owner: ctx.owner,
+      id: launch.id,
+      completed: true,
+      reportVersion: 1,
+      result: { status: "completed" },
+    });
+    assert.match(await listText(), /^run completed \[unhandled\]/mu);
+    manager.branch(parent);
+    const offBranch = await list();
+    assert.doesNotMatch(textAt(offBranch.content), /\[(?:delivery pending|unhandled)\]/u);
+    const [offBranchRow] = records(record(offBranch.details)["runs"]);
+    assert.ok(offBranchRow);
+    assert.equal(offBranchRow["nativeReceipt"], receipt);
+    assert.equal(offBranchRow["handled"], undefined);
+  },
+);
+
+nodeTest(
   "list reuses validated facts but observes the journal and each actor once per call",
   async (t) => {
     const manager = SessionManager.inMemory();
@@ -95,6 +167,7 @@ nodeTest(
     const opens = t.mock.method(fs, "openSync");
     const listings = t.mock.method(fs, "readdirSync");
     const journals = t.mock.method(native.context.sessionManager, "getSessionFile");
+    const branches = t.mock.method(native.context.sessionManager, "getBranch");
     syncBuiltinESMExports();
     t.after(() => {
       stats.mock.restore();
@@ -110,6 +183,7 @@ nodeTest(
     assert.equal(opened(path.join(dir, "launch.json")), 1);
     assert.equal(probes(), 1);
     assert.equal(journals.mock.callCount(), 1);
+    assert.equal(branches.mock.callCount(), 0, "no report was published");
     const rows = records(record(first.details)["runs"]);
     assert.deepEqual(
       rows.map((row) => row["status"]),
@@ -125,22 +199,40 @@ nodeTest(
       id: "run",
       completed: true,
     });
+    manager.appendCustomMessageEntry("agent-completion", "stopped", true, {
+      owner: ctx.owner,
+      id: "second",
+      completed: true,
+      reportVersion: 1,
+      result: { status: "stopped" },
+    });
     opens.mock.resetCalls();
     stats.mock.resetCalls();
     listings.mock.resetCalls();
     journals.mock.resetCalls();
+    branches.mock.resetCalls();
     const next = await list();
     assert.equal(journals.mock.callCount(), 1);
+    assert.equal(branches.mock.callCount(), 1, "read the branch once for both published runs");
     assert.equal(probes(), 1);
     assert.equal(opened(path.join(dir, "launch.json")), 0);
     assert.equal(listings.mock.callCount(), 0, "unchanged owner and command directories");
     assert.equal(opened(path.join(dir, "commands", `${command}.json`)), 0);
     assert.equal(opened(path.join(dir, "admissions", `${command}.json`)), 0);
-    assert.equal(
-      records(json(text(next.structuredContent))["runs"]).find((row) => row["id"] === "run")?.[
-        "nativeReceipt"
+    const nextRows = records(json(text(next.structuredContent))["runs"]);
+    assert.equal(nextRows.find((row) => row["id"] === "run")?.["nativeReceipt"], receiptId);
+    assert.equal(nextRows.find((row) => row["id"] === "run")?.["handled"], undefined);
+    assert.equal(nextRows.find((row) => row["id"] === "second")?.["handled"], false);
+    branches.mock.mockImplementationOnce(() => {
+      throw new Error("Branch read unavailable.");
+    });
+    const unknown = records(record((await list()).details)["runs"]);
+    assert.deepEqual(
+      unknown.map((row) => [row["status"], row["handled"]]),
+      [
+        ["interrupted", undefined],
+        ["interrupted", undefined],
       ],
-      receiptId,
     );
     const followUp = enqueue(base, saved, { action: "steer", prompt: "Follow-up" });
     const changed = records(record((await list()).details)["runs"]).find(

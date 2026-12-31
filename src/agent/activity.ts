@@ -132,17 +132,37 @@ export function classifyActivityPhase(input: ActivityPhaseInput): RunActivity["p
   return input.busy ? "working" : "idle";
 }
 
+export function writeRetryingActivity(base: string, launch: Launch, retrying: boolean): void {
+  const file = activityFile(base, launch);
+  try {
+    if (retrying) {
+      writeLiveSnapshot(file, {
+        phase: "retrying",
+        since: Date.now(),
+        tools: [],
+        running: 0,
+        recentTools: [],
+      });
+    } else {
+      fs.rmSync(file, { force: true });
+    }
+  } catch {
+    // Activity is best effort and must never interrupt the child.
+  }
+}
+
 export function trackRunActivity(
   base: string,
   launch: Launch,
   session: AgentSession,
-): { close: () => void } {
+): { setRetrying: (retrying: boolean) => void; close: () => void } {
   const file = activityFile(base, launch);
   const marker = path.join(path.dirname(file), stalledMarker);
   const runningTools = new Map<string, string>();
   let streaming = session.state.streamingMessage;
   let compacting = session.isCompacting;
   let retrying = session.isRetrying;
+  let recoveryRetrying = false;
   let stalled: boolean | undefined;
   const setStalled = (value: boolean): void => {
     if (stalled === value) {
@@ -165,7 +185,7 @@ export function trackRunActivity(
       runningTools: runningTools.size,
       streaming,
       compacting,
-      retrying,
+      retrying: retrying || recoveryRetrying,
       busy: true,
     });
     return phase === "idle" ? "working" : phase;
@@ -256,6 +276,13 @@ export function trackRunActivity(
   sync(true);
   const unsubscribe = session.subscribe(onEvent);
   return {
+    setRetrying(value: boolean) {
+      if (recoveryRetrying === value) {
+        return;
+      }
+      recoveryRetrying = value;
+      sync();
+    },
     close() {
       unsubscribe();
       setStalled(false);

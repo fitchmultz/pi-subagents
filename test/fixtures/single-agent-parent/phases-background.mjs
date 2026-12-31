@@ -197,7 +197,7 @@ export async function background(fixture) {
     assert.match(
       completionNotice(id),
       new RegExp(
-        `^Agent run ${id}: completed\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] \\n`,
+        `^Agent run ${id}: completed\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] For review\\.\\n`,
       ),
     );
     assert.ok(completionNotice(id).includes(`\n${output}`));
