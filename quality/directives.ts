@@ -41,13 +41,6 @@ const sites: readonly Site[] = [
     id: "QX-004",
     rule: "typescript/no-unsafe-assignment",
     selector:
-      '<module>/{ run } = await import(pathToFileURL(join(automation, "scripts/process.mjs")).href)',
-  },
-  {
-    file: ".github/scripts/ci-host.mjs",
-    id: "QX-004",
-    rule: "typescript/no-unsafe-assignment",
-    selector:
       '<module>/{ prepareHost, selectDevelopmentHost } = await import( pathToFileURL(join(automation, "scripts/hosts.mjs")).href )',
   },
   {

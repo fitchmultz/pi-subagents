@@ -106,21 +106,32 @@ nodeTest("native compiler and lint membership reject omitted maintained files", 
 
 nodeTest("emit projects must typecheck and include the published entrypoints", (t) => {
   const root = project(t);
-  mkdirSync(join(root, "src/durable"));
-  for (const entry of ["src/index.ts", "src/durable/index.ts", "src/intercom-client.ts"]) {
+  for (const entry of [
+    "src/index.ts",
+    "src/durable/index.ts",
+    "src/intercom-client.ts",
+    "roam/web.tsx",
+    "types/pi-roam-peer.d.ts",
+    "types/pi-roam-web-peer.d.ts",
+  ]) {
+    mkdirSync(dirname(join(root, entry)), { recursive: true });
     writeFileSync(join(root, entry), "export {};\n");
   }
   const build = readJson(repository, "tsconfig.build.json");
   const client = readJson(repository, "tsconfig.client.json");
+  const roam = readJson(repository, "tsconfig.roam.json");
   const buildPath = join(root, "tsconfig.build.json");
   const clientPath = join(root, "tsconfig.client.json");
+  const roamPath = join(root, "tsconfig.roam.json");
   writeFileSync(buildPath, JSON.stringify(build));
   writeFileSync(clientPath, JSON.stringify(client));
+  writeFileSync(roamPath, JSON.stringify(roam));
   checkEmitConfigs(root);
 
   for (const [path, config] of [
     [buildPath, build],
     [clientPath, client],
+    [roamPath, roam],
   ] as const) {
     const { compilerOptions } = config;
     assert.ok(isRecord(compilerOptions));
@@ -138,6 +149,13 @@ nodeTest("emit projects must typecheck and include the published entrypoints", (
     /tsconfig\.build\.json: missing entrypoint src\/durable\/index\.ts/,
   );
   writeFileSync(buildPath, JSON.stringify(build));
+
+  writeFileSync(roamPath, JSON.stringify({ ...roam, include: ["roam/web.tsx"] }));
+  assert.throws(
+    () => checkEmitConfigs(root),
+    /tsconfig\.roam\.json: missing entrypoint types\/pi-roam-peer\.d\.ts/,
+  );
+  writeFileSync(roamPath, JSON.stringify(roam));
 
   writeFileSync(clientPath, JSON.stringify({ ...client, include: ["src/durable/index.ts"] }));
   assert.throws(
