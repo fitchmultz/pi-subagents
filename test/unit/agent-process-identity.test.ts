@@ -379,8 +379,10 @@ nodeTest(
         }
         return args.includes("state=") ? `S ${identity}` : identity;
       };
-      sub.mock.method(childProcess, "execFileSync", (_command: string, args: readonly string[]) =>
-        psOutput(args),
+      const ps = sub.mock.method(
+        childProcess,
+        "execFileSync",
+        (_command: string, args: readonly string[]) => psOutput(args),
       );
       sub.mock.method(
         childProcess,
@@ -428,7 +430,9 @@ nodeTest(
         const live = exits.map((exited) => !exited);
         assert.deepEqual(claims.map(alive), live, context);
         assert.deepEqual(await observeAlive(claims), live, context);
+        const psCalls = ps.mock.callCount();
         assert.equal(signalProcess(previous, "SIGTERM"), false, context);
+        assert.equal(ps.mock.callCount(), psCalls, context);
       }
       assert.ok(kill.mock.calls.every(({ arguments: [, signal] }) => signal === 0));
     });
