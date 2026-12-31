@@ -4,6 +4,7 @@ import type {
   Doc,
   DocumentWatch,
   DurableContext,
+  InboxItem,
   LiveRun,
   SubagentsDurablePrimitives,
 } from "./types.ts";
@@ -87,9 +88,7 @@ export async function watchReporterChange(
     }
     return run.status !== baseline.status || run.successor !== baseline.successor;
   };
-  const inboxChanged = (
-    value: Readonly<{ items: readonly { readonly id: number }[] }>,
-  ): boolean => {
+  const inboxChanged = (value: Readonly<{ items: readonly InboxItem[] }>): boolean => {
     const expected = baseline.inbox;
     if (expected === undefined) {
       return true;
@@ -97,7 +96,12 @@ export async function watchReporterChange(
     if (value.items.length !== expected.length) {
       return true;
     }
-    return value.items.some((item, index) => item.id !== expected[index]);
+    return (
+      value.items.some((item, index) => item.id !== expected[index]) ||
+      baseline.reservations?.some(
+        (id) => !value.items.some((item) => item.id === id && item.reserved !== undefined),
+      ) === true
+    );
   };
   const closedWatchers: Promise<unknown>[] = [];
   const onClosed = () => {
@@ -122,7 +126,7 @@ export async function watchReporterChange(
   };
   let watchLive!: DocumentWatch<{ run?: LiveRun }>;
   let watchGroup!: DocumentWatch<Group>;
-  let watchInbox!: DocumentWatch<{ items: readonly { readonly id: number }[] }>;
+  let watchInbox!: DocumentWatch<{ items: readonly InboxItem[] }>;
   try {
     const acquiredLive = await runtime.watchDoc(p.LiveDoc, liveConversationId, context);
     if (acquiredLive === undefined) {

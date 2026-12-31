@@ -58,9 +58,12 @@ nodeTest(
       assert.deepEqual(queued, { conversationId: child, runId: 8, status: "queued" });
       assert.deepEqual(await h.call("intercom", pending, 12), queued);
       await h.step(numberValue(wake["reporterId"]));
-      assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: again");
-      assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
-      assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
+      const primary = h.admissions.at(-1);
+      assert.ok(primary);
+      assert.equal(primary.draft.content, "Intercom from 1: again");
+      assert.equal(primary.draft.onAbort, "withdraw");
+      assert.equal(primary.draft.whenBusy, "steer");
+      assert.equal(h.submissions.get(primary.id)?.status, "placed");
       await h.step(numberValue(wake["reporterId"]));
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: queued before dispatch");
       assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
