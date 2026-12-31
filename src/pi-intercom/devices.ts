@@ -654,7 +654,7 @@ export class RemoteDevices {
         const result = await listPeer(device, request, perPeerMs, signal).catch(
           (error: unknown) => ({ device, failure: `not listed: ${errorMessage(error)}` }),
         );
-        if (onUpdate !== undefined) {
+        if (onUpdate !== undefined && signal?.aborted !== true) {
           completed.set(index, result);
           if (completed.size < others.length) {
             const rows: DeviceListing[] = [];

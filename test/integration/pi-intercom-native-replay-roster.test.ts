@@ -19,8 +19,8 @@ const fixture = await createNativeIntercomReplay();
 const { root, fauxAssistantMessage, fauxToolCall, makeSession } = fixture;
 const { standInDevices } = createReplayDevices(fixture);
 
-function gatedPid(dir: string): number | undefined {
-  const marker = path.join(dir, "gated.pid");
+function gatedPid(dir: string, device = "gated"): number | undefined {
+  const marker = path.join(dir, `${device}.pid`);
   if (!existsSync(marker)) {
     return undefined;
   }
@@ -235,25 +235,37 @@ nodeTest("recipient preflight retains the SSH deadline with a native caller sign
   }
 });
 
-nodeTest("caller cancellation terminates a stalled list SSH that ignores SIGTERM", async (t) => {
+nodeTest("caller cancellation stops list progress and reaps every stalled SSH", async (t) => {
   const devices = standInDevices(t);
-  const remote = new RemoteDevices({ device: "home", otherDevices: ["gated"] }, false);
+  const gated = ["gated-a", "gated-b", "gated-c", "gated-d"];
+  const remote = new RemoteDevices({ device: "home", otherDevices: [...gated, "quiet"] }, false);
   const controller = new AbortController();
-  const result = remote.list("all", controller.signal);
+  const updates: { readonly finished: readonly string[]; readonly pending: readonly string[] }[] =
+    [];
+  const result = remote.list("all", controller.signal, (rows, pending) => {
+    updates.push({ finished: rows.map((row) => row.device), pending });
+  });
+  const pids = () => gated.map((device) => gatedPid(devices.fixture, device));
   try {
-    await waitFor(() => gatedPid(devices.fixture) !== undefined, "gated SSH ready");
-    const pid = gatedPid(devices.fixture);
-    assert.ok(pid !== undefined);
-    assert.equal(process.kill(pid, 0), true);
+    await waitFor(
+      () => pids().every((pid) => pid !== undefined) && updates.length > 0,
+      "four stalled SSH processes and one published result",
+    );
+    assert.deepEqual(updates, [{ finished: ["quiet"], pending: gated }]);
+    const running = pids();
+    assert.ok(running.every((pid) => !gone(pid)));
     controller.abort();
     const roster = await result;
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-    assert.deepEqual(roster, {
-      listings: [{ device: "gated", failure: "not listed: cancelled" }],
-    });
+    assert.ok(running.every(gone), "all four stalled SSH processes were reaped");
+    assert.ok("listings" in roster);
+    assert.deepEqual(
+      roster.listings.map((row) => [row.device, "failure" in row ? row.failure : row.sessions]),
+      [...gated.map((device) => [device, "not listed: cancelled"]), ["quiet", []]],
+    );
+    assert.deepEqual(updates, [{ finished: ["quiet"], pending: gated }]);
   } finally {
     controller.abort();
-    stopGate(gatedPid(devices.fixture));
-    await waitFor(() => gone(gatedPid(devices.fixture)), "gated SSH cleanup");
+    pids().forEach(stopGate);
+    await result;
   }
 });

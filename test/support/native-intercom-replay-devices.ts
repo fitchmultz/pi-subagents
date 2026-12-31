@@ -67,10 +67,10 @@ device="\${@: -2:1}"
 command="\${@: -1}"
 export HOME='${fixture}/home'
 case "$device" in
-  gated)
+  gated | gated-*)
     trap '' TERM
-    printf '%s\\n' "$$" > '${fixture}/gated.pid'
-    while [[ ! -f '${fixture}/gated.release' ]]; do read -r -t 1 unused || :; done
+    printf '%s\\n' "$$" > '${fixture}/'"\${device}.pid"
+    while [[ ! -f '${fixture}/'"\${device}.release" ]]; do read -r -t 1 unused || :; done
     ;;
   stalled) read -r unused; exit 255 ;;
   down) echo "ssh: connect to host down port 22: Operation timed out" >&2; exit 255 ;;
