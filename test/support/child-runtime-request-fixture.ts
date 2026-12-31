@@ -15,6 +15,7 @@ import { runDirectory } from "../../src/agent/storage.ts";
 import { isParkRequest, PARK } from "../../src/shared/parking.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { writeFixtureExtension } from "./child-runtime-request-provider.ts";
+import { deferCleanup, setTestEnv } from "./cleanup.ts";
 
 const capturedRequestValidator = compile(
   obj(
@@ -306,19 +307,6 @@ interface ScenarioOptions {
   readonly differentProject?: boolean | undefined;
 }
 
-function fixtureEnvironment(t: TestContext, options: ScenarioOptions): void {
-  const env = { ...process.env };
-  delete env["PI_TEST_ASK_EXPOSURE_MODE"];
-  delete env["PI_TEST_ASK_STRUCTURED"];
-  if (options.askExposureMode !== undefined) {
-    env["PI_TEST_ASK_EXPOSURE_MODE"] = options.askExposureMode;
-  }
-  if (options.structuredAsk === true) {
-    env["PI_TEST_ASK_STRUCTURED"] = "1";
-  }
-  t.mock.property(process, "env", env);
-}
-
 async function runChildPrompts(
   t: TestContext,
   sdk: FixtureSDK,
@@ -340,7 +328,7 @@ async function runChildPrompts(
   }
   let child = await openChildFixture(sdk, launch, paths.base);
   const initial = child;
-  t.after(() => initial.runtime.dispose());
+  deferCleanup(t, () => initial.runtime.dispose());
   await child.runtime.session.prompt(options.prompt, { expandPromptTemplates: false });
   await child.runtime.session.waitForIdle();
   if (options.switchGoogleApi === "parked") {
@@ -355,7 +343,7 @@ async function runChildPrompts(
     fs.writeFileSync(paths.googleApi, '{"api":"generate-content"}\n');
     child = await openChildFixture(sdk, launch, paths.base, true);
     const woke = child;
-    t.after(() => woke.runtime.dispose());
+    deferCleanup(t, () => woke.runtime.dispose());
   }
   if (options.switchGoogleApi === "between-runs") {
     fs.writeFileSync(paths.googleApi, '{"api":"interactions"}\n');
@@ -480,9 +468,14 @@ export async function runChildScenario(
   t: TestContext,
   options: ScenarioOptions,
 ): Promise<ScenarioResult> {
-  fixtureEnvironment(t, options);
+  setTestEnv(t, {
+    PI_INTERCOM_ROOT_SESSION_ID: undefined,
+    PI_INTERCOM_PARENT_SESSION_ID: undefined,
+    PI_TEST_ASK_EXPOSURE_MODE: options.askExposureMode,
+    PI_TEST_ASK_STRUCTURED: options.structuredAsk === true ? "1" : undefined,
+  });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-cache-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  deferCleanup(t, () => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "project");
   const parentCwd = options.differentProject === true ? path.join(root, "parent-project") : cwd;
   const agentDir = path.join(root, "agent");
