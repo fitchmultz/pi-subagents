@@ -9,6 +9,8 @@ import { readOutputBytes } from "../shared/output-page.ts";
 const CHILD_INLINE_MAX_BYTES = 96 * 1024;
 const MIN_SINGLE_REPORT_BYTES = 32 * 1024;
 const MIN_OMISSION_BYTES = 256;
+// Estimate four bytes per token and leave half the room for the parent's reply and tools.
+export const WAVE_BYTES_PER_TOKEN = 2;
 
 type CompactionBudgetSettings = Readonly<ReturnType<SettingsManager["getCompactionSettings"]>>;
 
@@ -47,8 +49,7 @@ export function computeWaveBudget(
       0,
       usableTokens - (usage.tokens ?? compaction.keepRecentTokens),
     );
-    // Estimate four bytes per token and leave half the room for the parent's reply and tools.
-    budget = Math.floor((remainingTokens * 4) / 2);
+    budget = Math.floor(remainingTokens * WAVE_BYTES_PER_TOKEN);
   }
   return Math.max(0, budget - unconsumedBytes);
 }

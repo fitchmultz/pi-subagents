@@ -15,7 +15,11 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
-import { computeWaveBudget, createCompactionBudgetReader } from "./completion-budget.ts";
+import {
+  computeWaveBudget,
+  createCompactionBudgetReader,
+  WAVE_BYTES_PER_TOKEN,
+} from "./completion-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { invalidateInventoryMembership, runDirectory } from "./storage.ts";
@@ -135,7 +139,7 @@ export class CompletionCoordinator {
       this.syncChildrenActivity(this.binding);
     }
   };
-  readonly scan = (check?: WatchdogCheck): void => {
+  readonly scan = (check?: WatchdogCheck, remainingTokens?: number): void => {
     this.schedule.cancelPoll();
     const binding = this.binding;
     if (binding === undefined) {
@@ -144,7 +148,7 @@ export class CompletionCoordinator {
     const { base } = binding;
     const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
-    const reconciled = this.reconcile(binding, check);
+    const reconciled = this.reconcile(binding, check, remainingTokens);
     if (this.binding !== binding) {
       return;
     }
@@ -155,7 +159,11 @@ export class CompletionCoordinator {
     this.observer?.scan();
     this.refreshProbe();
   };
-  private reconcile(binding: AttachmentBinding, check?: WatchdogCheck): boolean {
+  private reconcile(
+    binding: AttachmentBinding,
+    check: WatchdogCheck | undefined,
+    remainingTokens: number | undefined,
+  ): boolean {
     const { base, context, owner } = binding;
     const interactive = context.mode === "tui";
     let reconciled = true;
@@ -172,6 +180,10 @@ export class CompletionCoordinator {
           unconsumedBytes,
           // Pi projects the entire branch to estimate usage. Most scans have no reports.
           get availableBytes() {
+            // Posthorse has already counted pending input against its new projection.
+            if (remainingTokens !== undefined) {
+              return remainingTokens * WAVE_BYTES_PER_TOKEN;
+            }
             return computeWaveBudget(
               context.getContextUsage(),
               unconsumedBytes,
@@ -379,7 +391,10 @@ export class CompletionCoordinator {
       this.endTreeDeferredPhase();
     }
   }
-  endCompactionIfComplete(at: "agent_start" | "turn_end" = "agent_start"): void {
+  endCompactionIfComplete(
+    at: "agent_start" | "turn_end" = "agent_start",
+    remainingTokens?: number,
+  ): void {
     if (this.deferredPhase !== "compacted" && this.deferredPhase !== "failed") {
       return;
     }
@@ -393,7 +408,7 @@ export class CompletionCoordinator {
         this.unconsumedBytes = 0;
       }
       this.schedule.cancelWake();
-      this.scan();
+      this.scan(undefined, remainingTokens);
       return;
     }
     if (compacted) {
