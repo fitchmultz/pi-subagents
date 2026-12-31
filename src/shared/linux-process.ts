@@ -31,6 +31,15 @@ export function readBootId(): string | undefined {
   return undefined;
 }
 
+/** A saved Android boot UUID can rule out ownership without inspecting the PID. */
+export function isPreviousAndroidBoot(boot: string | undefined): boolean {
+  if (process.platform !== "android" || boot === undefined || !UUID.test(boot)) {
+    return false;
+  }
+  const current = readBootId();
+  return current !== undefined && boot !== current;
+}
+
 /** A process's own time namespace cannot change after creation; cache only verified reads. */
 export function readTimeNamespace(): string | undefined {
   if (cachedTimeNamespace !== undefined) {

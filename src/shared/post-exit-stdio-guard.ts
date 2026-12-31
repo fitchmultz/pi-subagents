@@ -2,6 +2,7 @@ import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import {
   isLinuxBirth,
   isLinuxProcessReplaced,
+  isPreviousAndroidBoot,
   readBootId,
   readLinuxProcess,
   readTimeNamespace,
@@ -264,10 +265,10 @@ function bornAfter(
 }
 
 /**
- * True only when a live PID provably names a different process than an owner-published record.
+ * True only when an owner-published record cannot name the current process at the PID.
  * Darwin identities are unzoned local times, so they are never compared across zones; only a
  * UTC-observed birth strictly after the record's publication proves replacement. Android uses
- * a conservative elapsed-age bound against its recorded boot-qualified monotonic clock.
+ * a different boot UUID or a conservative elapsed-age bound in the same monotonic clock.
  */
 export function isChildProcessReplaced(
   pid: number,
@@ -277,6 +278,9 @@ export function isChildProcessReplaced(
 ): boolean {
   if (process.platform === "linux") {
     return isLinuxProcessReplaced(pid, recorded);
+  }
+  if (isPreviousAndroidBoot(clock?.boot)) {
+    return true;
   }
   if (!PS_IDENTITY.test(recorded)) {
     return false;
@@ -309,12 +313,18 @@ export async function observeProcessExits(
     });
   }
   const android = process.platform === "android";
-  const bounds = claims.map(({ clock }) => (android ? clockBound(clock) : undefined));
-  const pids = [...new Set(claims.map(({ pid }) => pid))];
+  const pids = new Set<number>();
+  const bounds = claims.map(({ pid, clock }) => {
+    if (isPreviousAndroidBoot(clock?.boot)) {
+      return "previous-boot" as const;
+    }
+    pids.add(pid);
+    return android ? clockBound(clock) : undefined;
+  });
   const rows = new Map<number, { readonly zombie: boolean; readonly fields: string }>();
-  if (pids.length > 0) {
+  if (pids.size > 0) {
     const output = await observePsRows(
-      pids.join(","),
+      [...pids].join(","),
       ["pid=", "state=", ...(android ? ["etimes="] : BIRTH_FIELDS)],
       undefined,
       "UTC0",
@@ -333,6 +343,10 @@ export async function observeProcessExits(
     }
   }
   return claims.map(({ pid, identity, published }, index) => {
+    const bound = bounds[index];
+    if (bound === "previous-boot") {
+      return true;
+    }
     const row = rows.get(pid);
     if (row === undefined) {
       return false;
@@ -343,7 +357,6 @@ export async function observeProcessExits(
     if (!PS_IDENTITY.test(identity)) {
       return false;
     }
-    const bound = bounds[index];
     return android
       ? bound !== undefined && bornAfter(bound, row.fields)
       : published !== undefined && utcBirth(row.fields) > published;
@@ -356,8 +369,8 @@ export type ProcessReplacementProofMode =
 
 export interface ObserveProcessReplacementOptions {
   /**
-   * - `"allow-local-birth-match"`: fast path for routine actor liveness; skips UTC/Android checks
-   *   when the local `lstart` birth string matches `recorded`.
+   * - `"allow-local-birth-match"`: after excluding a prior boot, skips birth-time checks when
+   *   the local `lstart` birth string matches `recorded`.
    * - `"require-monotonic-or-utc-proof"`: required when local `lstart` equality cannot rule out
    *   PID reuse (for example, broker PID files across a DST fallback repeated hour).
    */
@@ -385,6 +398,10 @@ export async function observeChildProcessReplaced(
       return isLinuxProcessReplaced(pid, recorded, current);
     }
     return isLinuxProcessReplaced(pid, recorded);
+  }
+  if (isPreviousAndroidBoot(options.clock?.boot)) {
+    options.signal?.throwIfAborted();
+    return true;
   }
   if (!PS_IDENTITY.test(recorded)) {
     return false;

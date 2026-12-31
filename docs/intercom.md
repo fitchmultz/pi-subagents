@@ -892,8 +892,10 @@ An unresponsive or missing socket is not permission to kill a possibly live
 owner. PID checks are conservative, including permission-denied cases. Linux
 records include native boot/namespace/start identity to reject proven PID reuse.
 macOS records use the shared process-group birth identity and a UTC birth strictly
-after the observed record publication time; Android uses the shared boot-qualified
-monotonic clock and conservative elapsed-age bound, never wall time.
+after the observed record publication time. Android's shared replacement checks
+use a valid saved boot ID that differs from the current kernel boot ID, or a
+conservative elapsed-age bound in the same boot and time namespace. Neither
+Android check uses wall time.
 A process is never killed merely to recover broker startup.
 
 Startup distinguishes absent, live and uncertain ownership. An unreadable or

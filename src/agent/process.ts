@@ -12,6 +12,7 @@ import {
   readProcessClock,
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
+import { isPreviousAndroidBoot } from "../shared/linux-process.ts";
 import { agentObservationSocketPath } from "../pi-intercom/broker/paths.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import {
@@ -80,7 +81,10 @@ export function published<T extends object>(
   return record && { ...record, published: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs };
 }
 /** Settles liveness without a birth lookup; undefined means compare the recorded birth. */
-function probe(identity: Pick<ProcessIdentity, "pid" | "identity">): boolean | undefined {
+function probe(identity: Pick<ProcessIdentity, "pid" | "identity" | "clock">): boolean | undefined {
+  if (isPreviousAndroidBoot(identity.clock?.boot)) {
+    return false;
+  }
   try {
     process.kill(identity.pid, 0);
   } catch (error) {
@@ -91,8 +95,11 @@ function probe(identity: Pick<ProcessIdentity, "pid" | "identity">): boolean | u
   }
   return identity.identity === "unverified" ? true : undefined;
 }
-function hasExitReceipt(identity: ActorIdentity): boolean {
-  return exitReceipt(identity.directory, identity) !== undefined;
+function hasExitProof(identity: OwnedProcess | ActorIdentity): boolean {
+  return (
+    ("directory" in identity && exitReceipt(identity.directory, identity) !== undefined) ||
+    isPreviousAndroidBoot(identity.clock?.boot)
+  );
 }
 /** Local tracking or a durable exit can answer without a process-table lookup. */
 export function localActorPresence(identity: ClaimedProcess | ActorIdentity): boolean | undefined {
@@ -103,7 +110,7 @@ export function localActorPresence(identity: ClaimedProcess | ActorIdentity): bo
   if (local !== undefined) {
     return local;
   }
-  return hasExitReceipt(identity) ? false : undefined;
+  return hasExitProof(identity) ? false : undefined;
 }
 function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" | "uncertain" {
   const local = localActorPresence(identity);
@@ -488,7 +495,7 @@ function verifyDarwinBirth(identity: OwnedProcess, actual: string | undefined): 
   throw new Error("Cannot verify actor process identity; no signal sent.");
 }
 export function verifyProcess(identity: OwnedProcess | ActorIdentity): boolean {
-  if ("directory" in identity && hasExitReceipt(identity)) {
+  if (hasExitProof(identity)) {
     return false;
   }
   // On macOS, skip spawning ps for reaped actors and shell entries during stop preflight.
@@ -544,7 +551,7 @@ function stopDisposition(
   identity: ActorIdentity,
   verify: () => boolean,
 ): "local" | "signalable" | "cooperative" | "exited" {
-  if (hasExitReceipt(identity)) {
+  if (hasExitProof(identity)) {
     return "exited";
   }
   const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
