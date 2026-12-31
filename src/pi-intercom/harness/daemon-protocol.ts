@@ -3,6 +3,7 @@ import { addAbortListener, once } from "node:events";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
+import { BROKER_REGISTRATION_TIMEOUT_MS } from "../broker/connection.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import { harnessControlSocketPath } from "../broker/paths.ts";
 import { MAX_TIMER_MS } from "../config.ts";
@@ -125,11 +126,11 @@ async function readHubReply(
   return line === "" ? undefined : line;
 }
 
-function readToolBudget(line: string, timeoutMs: number): number | undefined {
+function readToolBudget(line: string): number | undefined {
   const budget = line.startsWith('{"toolTimeoutMs":')
     ? parseResponseLine(line)?.["toolTimeoutMs"]
     : undefined;
-  return typeof budget === "number" && Number.isInteger(budget) && budget > timeoutMs
+  return typeof budget === "number" && Number.isInteger(budget) && budget > 0
     ? Math.min(budget, MAX_TIMER_MS)
     : undefined;
 }
@@ -153,13 +154,15 @@ export async function readLineFromSocket(
   const acceptBudget =
     timeout &&
     ((line: string) => {
-      const budget = readToolBudget(line, timeoutMs);
+      const budget = readToolBudget(line);
       if (budget === undefined) {
         return false;
       }
-      deadline?.[Symbol.dispose]();
-      const remaining = Math.max(1, budget - Math.floor(performance.now() - startedAt));
-      deadline = addAbortListener(AbortSignal.timeout(remaining), () => timeout.abort());
+      if (budget > timeoutMs) {
+        deadline?.[Symbol.dispose]();
+        const remaining = Math.max(1, budget - Math.floor(performance.now() - startedAt));
+        deadline = addAbortListener(AbortSignal.timeout(remaining), () => timeout.abort());
+      }
       return true;
     });
   const socket = net.createConnection({ path: socketPath, signal: combined });
@@ -490,23 +493,35 @@ export async function sendHubRequest(
   return (await exchangeHubRequest(request, options)).response;
 }
 
+async function allDeviceListTimeout(signal: AbortSignal): Promise<number> {
+  // A retained hub uses its configured per-device budget but may predate budget frames.
+  const hub = await sendHubRequest({ type: "ping" }, { spawn: true, signal });
+  const listTimeoutMs = hub?.["listTimeoutMs"];
+  if (typeof listTimeoutMs !== "number" || !Number.isInteger(listTimeoutMs) || listTimeoutMs < 1) {
+    return MCP_TOOL_TIMEOUT_MS;
+  }
+  return Math.min(
+    MAX_TIMER_MS,
+    Math.max(MCP_TOOL_TIMEOUT_MS, listTimeoutMs + SPAWN_WAIT_MS + BROKER_REGISTRATION_TIMEOUT_MS),
+  );
+}
+
 export async function sendHubToolRequest(
   request: Extract<HubRequest, { type: "tool" }>,
   signal: AbortSignal,
 ): Promise<ToolResultLike> {
+  const args = request.tool === "intercom" && isRecord(request.args) ? request.args : undefined;
+  const timeoutMs =
+    !signal.aborted && args?.["action"] === "list" && args["device"] === "all"
+      ? await allDeviceListTimeout(signal)
+      : MCP_TOOL_TIMEOUT_MS;
   const { connected, response } = await exchangeHubRequest(
     request,
-    { spawn: true, timeoutMs: MCP_TOOL_TIMEOUT_MS, signal },
+    { spawn: true, timeoutMs, signal },
     request.tool === "intercom",
   );
   const result = hubToolResult(response);
-  if (
-    result === undefined &&
-    connected &&
-    request.tool === "intercom" &&
-    isRecord(request.args) &&
-    request.args["action"] === "send"
-  ) {
+  if (result === undefined && connected && args?.["action"] === "send") {
     return sendFailure(new Error(INVALID_TOOL_RESPONSE), { kind: "unconfirmed" });
   }
   return result ?? toolError(INVALID_TOOL_RESPONSE);

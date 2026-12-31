@@ -356,6 +356,60 @@ if (device === "slow") setInterval(() => {}, 1000);
 );
 
 nodeTest(
+  "stdio MCP keeps the all-device list budget across a hub update",
+  { timeout: 12_000 },
+  async (t) => {
+    const cases = [
+      { announcement: undefined, elapsed: 162_000 },
+      { announcement: 160_000, elapsed: 162_000 },
+      { announcement: 165_000, elapsed: 162_000 },
+      { announcement: 185_000, elapsed: 172_000 },
+    ];
+    for (const harness of ["claude", "codex"]) {
+      for (const { announcement, elapsed } of cases) {
+        await t.test(`${harness}: ${announcement ?? "retained hub"}`, async (test) => {
+          isolatedAgent(test);
+          const ready = Promise.withResolvers<net.Socket>();
+          const requests: unknown[] = [];
+          await controlServer(test, harnessControlSocketPath(), (socket, request) => {
+            requests.push(request["type"]);
+            if (request["type"] === "ping") {
+              socket.end('{"ok":true,"listTimeoutMs":150000}\n');
+            } else if (request["type"] === "tool") {
+              if (announcement !== undefined) {
+                socket.write(`${JSON.stringify({ toolTimeoutMs: announcement })}\n`);
+              }
+              ready.resolve(socket);
+            } else {
+              socket.end("{}\n");
+            }
+          });
+          const { proc, closed, tick } = clockedMcp(test, fixture(test), harness);
+          const lines = createInterface({ input: proc.stdout });
+          const response = once(lines, "line");
+          proc.stdin.write(
+            rpc("tools/call", 1, {
+              name: "intercom",
+              arguments: { action: "list", device: "all" },
+            }),
+          );
+
+          const socket = await ready.promise;
+          // Past the timer that would apply if the adapter used the wrong budget.
+          await tick(elapsed);
+          const content = [{ type: "text", text: "Available peer: Fixture@remote" }];
+          socket.end(`${JSON.stringify({ result: { content } })}\n`);
+          assert.deepEqual(json(text((await response)[0]))["result"], { content });
+          proc.stdin.end();
+          assert.deepEqual(await closed, [0, null]);
+          assert.deepEqual(requests, ["ping", "tool", "mcp_detach"]);
+        });
+      }
+    }
+  },
+);
+
+nodeTest(
   "Claude and Codex MCP retain local batch acknowledgements and pages beyond 120 seconds",
   { timeout: 18_000 },
   async (t) => {
