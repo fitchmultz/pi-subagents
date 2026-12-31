@@ -4,9 +4,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { admissionSchema } from "../../src/agent/contracts.ts";
+import { readRunActivity } from "../../src/agent/activity.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { read, runDirectory, write } from "../../src/agent/storage.ts";
+import { readAdmission, runDirectory, write } from "../../src/agent/storage.ts";
 import {
   appendCallId,
   recoveryModel,
@@ -15,7 +15,7 @@ import {
   startRecoveryProvider,
   unauthorizedMessage,
 } from "../fixtures/agent-runner-recovery-provider.ts";
-import { startRunnerChild, waitForResult } from "../support/agent-runner.ts";
+import { startRunnerChild, waitForResult, type RunnerChild } from "../support/agent-runner.ts";
 import { record, text, textAt } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 
@@ -23,6 +23,70 @@ const brief = "Append one saved change and report when the assignment is complet
 // The outage drops the initial post-tool request and Pi's one native retry.
 const disconnects = 2;
 const transitAttempts = ["tool", "disconnect", "disconnect"];
+// The second backoff is 8 seconds, beyond the normal 5-second readiness deadline.
+const extendedBaseDelayMs = 4_000;
+
+function admission(directory: string, id: string) {
+  return readAdmission(path.join(directory, "admissions", `${id}.json`));
+}
+
+async function guideDuringRecovery(
+  { base, launch, ownerCtx }: RunnerChild,
+  provider: Awaited<ReturnType<typeof startRecoveryProvider>>,
+  guidance: string,
+  extendedRecovery: boolean,
+): Promise<string> {
+  await waitFor(
+    () => provider.requests.at(transitAttempts.length - 1)?.reply === "disconnect",
+    "provider to hold the request from Pi's last native retry",
+    extendedRecovery ? extendedBaseDelayMs + 5_000 : 5_000,
+  );
+  if (extendedRecovery) {
+    const activity = () => readRunActivity(base, launch, "running");
+    const nativeRetry = activity();
+    assert.ok(nativeRetry?.phase === "retrying");
+    provider.releaseOutage();
+    await waitFor(() => {
+      const current = activity();
+      return (
+        current?.phase === "retrying" &&
+        current.since > nativeRetry.since &&
+        SessionManager.open(launch.sessionFile)
+          .getEntries()
+          .filter(
+            (entry) =>
+              entry.type === "message" &&
+              entry.message.role === "assistant" &&
+              entry.message.stopReason === "error",
+          ).length === disconnects
+      );
+    }, "extended recovery after Pi logs the final connection error");
+    assert.equal(provider.requests.length, transitAttempts.length);
+  }
+  const receipt = record(
+    (await executeOwnerRuns(ownerCtx, { action: "continue", id: launch.id, prompt: guidance }))
+      .details,
+  );
+  assert.equal(receipt["receipt"], "guidance");
+  assert.equal(receipt["id"], launch.id);
+  const id = text(receipt["command"]);
+  if (extendedRecovery) {
+    await waitFor(
+      () => provider.requests[transitAttempts.length]?.reply === "complete",
+      "the guidance to trigger a model request before the extended backoff expires",
+    );
+  }
+  const directory = runDirectory(base, launch.id);
+  await waitFor(
+    () => admission(directory, id) !== undefined,
+    "admission of the concurrent guidance",
+  );
+  assert.equal(admission(directory, id)?.state, "accepted");
+  if (!extendedRecovery) {
+    provider.releaseOutage();
+  }
+  return id;
+}
 
 for (const scenario of [
   {
@@ -38,6 +102,15 @@ for (const scenario of [
     outage: disconnects,
     attempts: transitAttempts,
     guidance: "Mention that the saved change passed verification.",
+    status: "completed",
+  },
+  {
+    name: "guidance interrupts extended recovery backoff without restarting the assignment",
+    retry: true,
+    outage: disconnects,
+    attempts: transitAttempts,
+    guidance: "Mention that the saved change passed verification.",
+    extendedRecovery: true,
     status: "completed",
   },
   {
@@ -59,45 +132,38 @@ for (const scenario of [
 ] as const) {
   await test(scenario.name, async (t) => {
     const guidance = "guidance" in scenario ? scenario.guidance : undefined;
+    const extendedRecovery = "extendedRecovery" in scenario;
     const provider = await startRecoveryProvider(t, scenario.outage, {
       holdLastDisconnect: guidance !== undefined,
     });
-    const { base, cwd, launch, ownerCtx } = await startRunnerChild(t, {
+    const child = await startRunnerChild(t, {
       prompt: brief,
       provider: recoveryProvider,
       model: recoveryModel,
-      settings: { retry: { enabled: scenario.retry, maxRetries: 1, baseDelayMs: 1 } },
+      settings: {
+        retry: {
+          enabled: scenario.retry,
+          maxRetries: 1,
+          baseDelayMs: extendedRecovery ? extendedBaseDelayMs : 1,
+        },
+      },
       prepare: ({ agentDir }) => write(path.join(agentDir, "models.json"), provider.models),
     });
+    const { base, cwd, launch } = child;
     const directory = runDirectory(base, launch.id);
     const admissions = path.join(directory, "admissions");
-    const admission = (id: string) => read(path.join(admissions, `${id}.json`), admissionSchema);
-    let guidanceCommand: string | undefined;
-    if (guidance !== undefined) {
-      await waitFor(
-        () => provider.requests.at(transitAttempts.length - 1)?.reply === "disconnect",
-        "provider to hold the request from Pi's last native retry",
-      );
-      const receipt = record(
-        (await executeOwnerRuns(ownerCtx, { action: "continue", id: launch.id, prompt: guidance }))
-          .details,
-      );
-      assert.equal(receipt["receipt"], "guidance");
-      assert.equal(receipt["id"], launch.id);
-      const id = text(receipt["command"]);
-      guidanceCommand = id;
-      await waitFor(() => admission(id) !== undefined, "admission of the concurrent guidance");
-      assert.equal(admission(id)?.state, "accepted");
-      provider.releaseOutage();
-    }
+    const guidanceCommand =
+      guidance === undefined
+        ? undefined
+        : await guideDuringRecovery(child, provider, guidance, extendedRecovery);
     const result = await waitForResult(base, launch.id);
     assert.equal(result.id, launch.id);
     assert.deepEqual(provider.errors, []);
     const replies = provider.requests.map((request) => request.reply);
     assert.deepEqual(replies.slice(0, scenario.attempts.length), scenario.attempts);
     assert.equal(fs.readFileSync(path.join(cwd, "changes.txt"), "utf8"), "saved change\n");
-    assert.equal(admission(launch.id)?.action, "run");
-    assert.equal(admission(launch.id)?.state, "accepted");
+    assert.equal(admission(directory, launch.id)?.action, "run");
+    assert.equal(admission(directory, launch.id)?.state, "accepted");
     assert.deepEqual(
       fs.readdirSync(admissions).sort(),
       [launch.id, ...(guidanceCommand === undefined ? [] : [guidanceCommand])]
@@ -105,8 +171,8 @@ for (const scenario of [
         .sort(),
     );
     if (guidanceCommand !== undefined) {
-      assert.equal(admission(guidanceCommand)?.action, "steer");
-      assert.equal(admission(guidanceCommand)?.runId, launch.id);
+      assert.equal(admission(directory, guidanceCommand)?.action, "steer");
+      assert.equal(admission(directory, guidanceCommand)?.runId, launch.id);
     }
 
     const journal = SessionManager.open(launch.sessionFile);

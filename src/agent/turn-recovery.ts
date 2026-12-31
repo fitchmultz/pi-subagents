@@ -59,12 +59,12 @@ export function createTurnRecovery({
   launch,
   session,
   signal: stopping,
-  onRetrying,
+  onBackoff,
 }: {
   readonly launch: Pick<Launch, "sdk">;
   readonly session: AgentSession;
   readonly signal: AbortSignal;
-  readonly onRetrying: (retrying: boolean) => void;
+  readonly onBackoff: (backoff: AbortController | undefined) => void;
 }): (
   event: AgentBeforeSettleEvent,
   ctx: ExtensionContext,
@@ -76,9 +76,9 @@ export function createTurnRecovery({
   return async (event, ctx) => {
     const activity = ctx.signal;
     const signal = activity === undefined ? stopping : AbortSignal.any([stopping, activity]);
-    const preempted = () => signal.aborted || session.agent.hasQueuedMessages();
+    const preempted = (abort: AbortSignal) => abort.aborted || session.agent.hasQueuedMessages();
     const settings = session.settingsManager.getRetrySettings();
-    if (preempted() || !settings.enabled || settings.maxRetries <= 0) {
+    if (preempted(signal) || !settings.enabled || settings.maxRetries <= 0) {
       return;
     }
     const request = interruptedRequest(event, session);
@@ -90,7 +90,7 @@ export function createTurnRecovery({
     const { retryDelayMs } = hostAI;
     if (
       typeof retryDelayMs !== "function" ||
-      preempted() ||
+      preempted(signal) ||
       !isRetryable(hostAI, session, failed)
     ) {
       return;
@@ -109,17 +109,19 @@ export function createTurnRecovery({
     if (typeof ms !== "number") {
       return;
     }
-    onRetrying(true);
+    const backoff = new AbortController();
+    const waiting = AbortSignal.any([signal, backoff.signal]);
     try {
-      await delay(ms, undefined, { signal });
+      onBackoff(backoff);
+      await delay(ms, undefined, { signal: waiting });
     } catch (error) {
-      if (!signal.aborted) {
+      if (!waiting.aborted) {
         throw error;
       }
     } finally {
-      onRetrying(false);
+      onBackoff(undefined);
     }
-    if (preempted()) {
+    if (preempted(waiting)) {
       return;
     }
 
