@@ -43,7 +43,7 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1": `
     import * as schema from "@earendil-works/pi-schema";
     import { posix } from "node:path";
-    export const { arr, bool, int, lit, nul, obj, opt, str, union } = schema;
+    export const { arr, bool, equal, int, lit, nul, obj, opt, str, union } = schema;
     export const keyed = (shape) => shape;
     export const method = (_input, output) => output;
     export const oneOf = (...values) => schema.oneOf(values);

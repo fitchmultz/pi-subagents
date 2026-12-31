@@ -113,6 +113,12 @@ export class LastMessageRequests {
       return Promise.reject(new Error("publication_unavailable"));
     }
     const { to, exact } = typeof target === "string" ? { to: target } : target;
+    // The cancellation capability shipped with exact-ID read frames.
+    if (exact === true && supported.lastCancel !== true) {
+      throw new Error(
+        "This broker does not support exact-ID last-message reads; reload after it exits.",
+      );
+    }
     let abort: Disposable | undefined;
     return await new Promise<NativeReadResult>((resolve, reject) => {
       const requestId = randomUUID();

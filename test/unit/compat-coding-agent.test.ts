@@ -575,6 +575,7 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
               brokerVersion: "1",
               sessionId: "relay-1",
               lastMessages: true,
+              lastCancel: 1,
             });
           } else if (msg["type"] === "list") {
             writeMessage(socket, {
@@ -658,7 +659,11 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
   const query = { entryId: "entry", offset: 1, limit: 2 };
   const reply = await invoke({ command: "last", query });
   assert.equal(record(reply["result"])["text"], "ok");
-  assert.deepEqual(received.find((frame) => frame["type"] === "last_request")?.["query"], query);
+  const lastFrame = received.find((frame) => frame["type"] === "last_request");
+  assert.ok(lastFrame !== undefined);
+  assert.equal(lastFrame["toId"], "peer-1");
+  assert.equal(lastFrame["to"], undefined);
+  assert.deepEqual(lastFrame["query"], query);
   assert.equal(
     received.some((frame) => frame["type"] === "send"),
     false,

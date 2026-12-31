@@ -39,8 +39,7 @@ import {
 import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
 import { executeExternalIntercomTool } from "../../src/pi-intercom/harness/peer-tools.ts";
 import { externalPeerId, parseExternalPeerId } from "../../src/pi-intercom/harness/types.ts";
-import type { SessionInfo } from "../../src/pi-intercom/types.ts";
-import { sessionBusyState } from "../../src/pi-intercom/ui/session-format.ts";
+import { sessionBusyState, type SessionInfo } from "../../src/pi-intercom/types.ts";
 import { record, text } from "../support/assertions.ts";
 import { sampleCodexSession } from "../support/pi-intercom-harnesses.ts";
 import { observeReads } from "../support/runtime-fs.ts";

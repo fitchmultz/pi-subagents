@@ -1,10 +1,20 @@
 import "../support/isolated-home.ts";
 import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import fs, {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
+import { createIntercomConfigReader, loadConfig } from "../../src/pi-intercom/config.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { resolveIntercomPresenceName } from "../../src/pi-intercom/identity.ts";
 
@@ -199,3 +209,171 @@ nodeTest("remote devices guard local selectors and name missing config keys", as
     refusal: "Only a main session reaches other devices. Ask your main to do it.",
   });
 });
+
+nodeTest("30 unchanged device lead notices read and parse settled config once", (t) => {
+  const file = configFile(t, { device: "far", otherDevices: ["mobile"] });
+  fs.utimesSync(file, 0, 0);
+  const { ctimeMs } = fs.statSync(file, { bigint: true });
+  t.mock.timers.enable({ apis: ["Date"], now: Number(ctimeMs) + 1_000 });
+  const read = t.mock.method(fs, "readFileSync");
+  const parse = t.mock.method(JSON, "parse");
+  const warnings = t.mock.method(console, "error", () => undefined);
+  syncBuiltinESMExports();
+  const leads = new DeviceLeads(new Map());
+  try {
+    for (let index = 0; index < 30; index++) {
+      leads.changed();
+    }
+    assert.deepEqual([read.mock.callCount(), parse.mock.callCount()], [1, 1]);
+
+    for (const malformed of ['{"device":', '{"publishLeads":"yes"}']) {
+      writeFileSync(file, malformed);
+      for (let index = 0; index < 30; index++) {
+        leads.changed();
+      }
+    }
+    assert.equal(parse.mock.callCount(), 3, "parse only the two new config revisions");
+    assert.equal(warnings.mock.callCount(), 2, "report each changed malformed config once");
+    assert.match(String(warnings.mock.calls[1]?.arguments[0]), /"publishLeads" must be/u);
+
+    rmSync(file);
+    const reads = read.mock.callCount();
+    leads.changed();
+    leads.changed();
+    assert.equal(read.mock.callCount(), reads, "an absent file needs no read");
+    assert.equal(warnings.mock.callCount(), 2, "missing config is silent");
+  } finally {
+    leads.stop();
+    read.mock.restore();
+    parse.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest("fresh config is reread before settling and on the first settled notice", (t) => {
+  const file = configFile(t, { device: "one" });
+  const { ctimeMs } = fs.statSync(file, { bigint: true });
+  t.mock.timers.enable({ apis: ["Date"], now: Number(ctimeMs) });
+  const bytes = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  const read = createIntercomConfigReader();
+  try {
+    assert.equal(read().device, "one");
+    t.mock.timers.tick(999);
+    assert.equal(read().device, "one");
+    assert.equal(bytes.mock.callCount(), 2);
+    t.mock.timers.tick(1);
+    assert.equal(read().device, "one");
+    assert.equal(bytes.mock.callCount(), 3, "verify the bytes before trusting the old stamp");
+    assert.equal(read().device, "one");
+    assert.equal(bytes.mock.callCount(), 3, "reuse the verified settled generation");
+  } finally {
+    bytes.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest(
+  "cached config follows rapid rewrites, replacement, missing files, and profile changes",
+  (t) => {
+    const file = configFile(t, { device: "one" });
+    const read = createIntercomConfigReader();
+    const { ctimeMs } = fs.statSync(file, { bigint: true });
+    t.mock.timers.enable({ apis: ["Date"], now: Number(ctimeMs) });
+    assert.equal(read().device, "one");
+    for (const device of ["two", "one", "two"]) {
+      writeFileSync(file, JSON.stringify({ device }));
+      assert.equal(read().device, device, "observe each same-size rewrite without yielding");
+    }
+
+    const replacement = `${file}.new`;
+    writeFileSync(replacement, '{"device":"new"}');
+    renameSync(replacement, file);
+    assert.equal(read().device, "new");
+    renameSync(file, replacement);
+    assert.equal(read().device, undefined);
+    renameSync(replacement, file);
+    assert.equal(read().device, "new");
+    rmSync(file);
+    assert.equal(read().device, undefined);
+    writeFileSync(file, '{"device":"one"}');
+    assert.equal(read().device, "one");
+
+    const profile = path.join(path.dirname(file), "other-profile");
+    mkdirSync(path.join(profile, "intercom"), { recursive: true });
+    writeFileSync(path.join(profile, "intercom", "config.json"), '{"device":"two"}');
+    process.env["PI_CODING_AGENT_DIR"] = profile;
+    assert.equal(read().device, "two", "switch to the newly bound profile immediately");
+  },
+);
+
+nodeTest(
+  "cached config tracks symlink targets and discards a superseded read",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const file = configFile(t, { device: "old" });
+    const target = `${file}.target`;
+    renameSync(file, target);
+    symlinkSync(target, file);
+    const replacement = `${file}.new`;
+    writeFileSync(replacement, '{"device":"new"}');
+    const nativeRead = fs.readFileSync;
+    const readSpy = t.mock.method(fs, "readFileSync");
+    readSpy.mock.mockImplementationOnce(
+      new Proxy(nativeRead, {
+        apply(read, _receiver, args: Parameters<typeof fs.readFileSync>) {
+          const raw = read(...args);
+          renameSync(replacement, file);
+          return raw;
+        },
+      }),
+    );
+    syncBuiltinESMExports();
+    const read = createIntercomConfigReader();
+    try {
+      assert.equal(read().device, undefined, "discard bytes from the superseded descriptor");
+      assert.equal(read().device, "new");
+    } finally {
+      readSpy.mock.restore();
+      syncBuiltinESMExports();
+    }
+    rmSync(file);
+    symlinkSync(target, file);
+    assert.equal(read().device, "old");
+    rmSync(target);
+    assert.equal(read().device, undefined, "a dangling symlink revokes the old config");
+  },
+);
+
+nodeTest(
+  "cached config clears unreadable paths, deduplicates warnings, and recovers",
+  {
+    skip: process.platform === "win32" || process.getuid?.() === 0,
+  },
+  (t) => {
+    const file = configFile(t, { device: "far" });
+    const read = createIntercomConfigReader();
+    const warnings = t.mock.method(console, "error", () => undefined);
+    for (const [index, inaccessible] of [file, path.dirname(file)].entries()) {
+      assert.equal(read().device, "far");
+      const mode = fs.statSync(inaccessible).mode;
+      chmodSync(inaccessible, 0);
+      try {
+        assert.equal(read().device, undefined);
+        assert.equal(read().device, undefined);
+        assert.equal(warnings.mock.callCount(), index + 1);
+      } finally {
+        chmodSync(inaccessible, mode);
+      }
+    }
+    assert.equal(read().device, "far");
+    rmSync(file);
+    mkdirSync(file);
+    assert.equal(read().device, undefined);
+    assert.equal(read().device, undefined);
+    assert.equal(warnings.mock.callCount(), 3);
+    rmSync(file, { recursive: true });
+    writeFileSync(file, '{"device":"far"}');
+    assert.equal(read().device, "far");
+  },
+);

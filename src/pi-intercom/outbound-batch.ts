@@ -21,8 +21,11 @@ interface SendBatch {
   readonly signal: AbortSignal | undefined;
   readonly from: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
   readonly isReply: (to: string) => boolean;
-  readonly accepted: (to: string, result: SendResult) => ToolResultLike;
-  readonly confirm?: (targets: readonly string[]) => Promise<ToolResultLike | undefined>;
+  readonly accepted: (to: string, result: SendResult, recipient: string) => ToolResultLike;
+  readonly confirm?:
+    | ((targets: readonly string[]) => Promise<ToolResultLike | undefined>)
+    | undefined;
+  readonly begin?: () => void;
 }
 
 export async function executeSendBatch(
@@ -30,12 +33,12 @@ export async function executeSendBatch(
   batch: SendBatch,
 ): Promise<ToolResultLike> {
   const { active, devices, options, signal, from, isReply, accepted } = batch;
-  const receipt = (to: string, result: SendResult) => {
+  const receipt = (to: string, recipient: string, result: SendResult) => {
     if (!result.accepted) {
       return deliveryFailure(to, result);
     }
     try {
-      return accepted(to, result);
+      return accepted(to, result, recipient);
     } catch (error) {
       return sendFailure(error, { kind: "acknowledged", result });
     }
@@ -69,7 +72,7 @@ export async function executeSendBatch(
             return sendCancelled();
           }
           try {
-            return receipt(to, await active.send(target, options));
+            return receipt(to, target.to, await active.send(target, options));
           } catch (error) {
             return sendFailure(error, { kind: "unconfirmed" });
           }
@@ -94,7 +97,7 @@ export async function executeSendBatch(
         return group.map(({ to }, index) => {
           const item = result[index];
           return item?.ok === true
-            ? receipt(to, item.value)
+            ? receipt(to, item.value.recipient, item.value)
             : sendFailure(item?.error, { kind: "unconfirmed" });
         });
       } catch (error) {
@@ -102,5 +105,6 @@ export async function executeSendBatch(
       }
     },
     confirm: batch.confirm,
+    begin: batch.begin,
   });
 }

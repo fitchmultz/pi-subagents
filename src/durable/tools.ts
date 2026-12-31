@@ -1,4 +1,5 @@
 import { syncReplayedContinue } from "./host-sync.ts";
+import { appendNestedSend, nestedSendBoundary, nestedSendReference } from "./intercom-sent.ts";
 import {
   active,
   completedAssistantText,
@@ -548,7 +549,15 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
   throw new Error("No assistant reply yet");
 }
 function validateActionArgs(args: Intercom) {
-  const { action } = args;
+  const { action, device, scope, children } = args;
+  if (device !== undefined) {
+    if (children !== undefined) {
+      throw new Error("Omit children with device");
+    }
+    if (scope !== undefined && action === "status") {
+      throw new Error("Omit scope with device for status");
+    }
+  }
   if (action === "claim" && (args.to !== undefined || args.attachments !== undefined)) {
     throw new Error("to and attachments are not valid for claim");
   }
@@ -562,6 +571,18 @@ function validateActionArgs(args: Intercom) {
     throw new Error("entryId, offset, and limit are only valid for last");
   }
 }
+function validateRecipientShape({ to, action, external, entryId }: Intercom) {
+  if (!Array.isArray(to)) {
+    return;
+  }
+  if (external !== true || (action !== "send" && action !== "last")) {
+    throw new Error("Recipient arrays require external: true and action send or last");
+  }
+  if (entryId !== undefined) {
+    throw new Error("entryId belongs to one recipient; pass to as a string");
+  }
+}
+
 function validateRouting(args: Intercom) {
   const { action, device, scope, children } = args;
   const options = {
@@ -575,9 +596,6 @@ function validateRouting(args: Intercom) {
   if (args.external !== true && Object.values(options).some((value) => value !== undefined)) {
     throw new Error("Bridge options require external: true");
   }
-  if (device !== undefined && (scope !== undefined || children !== undefined)) {
-    throw new Error("Omit scope and children with device");
-  }
   if (scope !== undefined && action !== "list" && action !== "status") {
     throw new Error("Scope is only valid for list and status");
   }
@@ -587,6 +605,7 @@ function validateRouting(args: Intercom) {
   if (device !== undefined && action === "claim") {
     throw new Error("Claims apply to this session; omit device");
   }
+  validateRecipientShape(args);
   validateActionArgs(args);
 }
 function localStatus(
@@ -619,6 +638,30 @@ function validateLocalSend(args: Intercom) {
     throw new Error(problem);
   }
 }
+
+async function recordLocalSend(
+  tx: Tx,
+  api: ToolExecutionApi,
+  { to, message }: Intercom,
+  dispatch: () => Promise<ToolExecutionResult | PrepareChild>,
+): Promise<ToolExecutionResult | PrepareChild> {
+  const reference = nestedSendReference(api, message);
+  if (reference === undefined || (typeof to !== "string" && typeof to !== "number")) {
+    return dispatch();
+  }
+  const after = await nestedSendBoundary(tx, api.conversationId);
+  const result = await dispatch();
+  if (after !== undefined && !("modelFor" in result) && result.isError !== true) {
+    // The local admission (or queue/restart receipt) and marker commit together.
+    await appendNestedSend(tx, api.conversationId, {
+      reference,
+      after,
+      requests: [{ to: String(to) }],
+    });
+  }
+  return result;
+}
+
 async function intercom(
   engine: Engine,
   args: Intercom,
@@ -673,59 +716,60 @@ async function intercom(
       }
       case "last":
         return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
-      case "send": {
-        const target = resolve(group, parentId, args.to);
-        if (recipient?.id !== target.conversationId) {
-          throw new Error(`Unknown child conversation ${target.conversationId}`);
-        }
-        if (args.message === undefined) {
-          throw new Error("Send requires a message");
-        }
-        const content = `Intercom from ${api.conversationId}: ${args.message}`;
-        if (target.latestRunId !== undefined) {
-          const run = requireRun(group, target.latestRunId);
-          const routed = await routeIntercomChild(
-            engine,
-            tx,
-            group,
-            run,
-            { taskId: api.taskId, at: api.now(), content, fromChild: member !== undefined },
-            preparedRunId,
-          );
-          if (routed !== undefined) {
-            return routed;
+      case "send":
+        return recordLocalSend(tx, api, args, async () => {
+          const target = resolve(group, parentId, args.to);
+          if (recipient?.id !== target.conversationId) {
+            throw new Error(`Unknown child conversation ${target.conversationId}`);
           }
-          const key = `secondary:${api.taskId}`;
+          if (args.message === undefined) {
+            throw new Error("Send requires a message");
+          }
+          const content = `Intercom from ${api.conversationId}: ${args.message}`;
+          if (target.latestRunId !== undefined) {
+            const run = requireRun(group, target.latestRunId);
+            const routed = await routeIntercomChild(
+              engine,
+              tx,
+              group,
+              run,
+              { taskId: api.taskId, at: api.now(), content, fromChild: member !== undefined },
+              preparedRunId,
+            );
+            if (routed !== undefined) {
+              return routed;
+            }
+            const key = `secondary:${api.taskId}`;
+            const submissionId = await recipient.admit(tx, {
+              type: "input",
+              content,
+              whenBusy: "steer",
+              whenIdle: "reject",
+              onAbort: "keep",
+              requestId: `${NAME}:send:${api.taskId}`,
+              notify: { taskId: run.reporterId, key },
+            });
+            run.secondary ??= [];
+            run.secondary.push({ submissionId, key, keep: true });
+            return remember(group, api.taskId, args.action, {
+              conversationId: target.conversationId,
+              submissionId,
+              status: "sent",
+            });
+          }
           const submissionId = await recipient.admit(tx, {
             type: "input",
             content,
             whenBusy: "steer",
-            whenIdle: "reject",
             onAbort: "keep",
             requestId: `${NAME}:send:${api.taskId}`,
-            notify: { taskId: run.reporterId, key },
           });
-          run.secondary ??= [];
-          run.secondary.push({ submissionId, key, keep: true });
           return remember(group, api.taskId, args.action, {
             conversationId: target.conversationId,
             submissionId,
             status: "sent",
           });
-        }
-        const submissionId = await recipient.admit(tx, {
-          type: "input",
-          content,
-          whenBusy: "steer",
-          onAbort: "keep",
-          requestId: `${NAME}:send:${api.taskId}`,
         });
-        return remember(group, api.taskId, args.action, {
-          conversationId: target.conversationId,
-          submissionId,
-          status: "sent",
-        });
-      }
     }
   };
   for (;;) {
@@ -769,7 +813,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
     p.defineTool({
       ...common,
       name: plan.toolNames.intercom,
-      description: `List group peers. Send or read last by numeric conversation ID or unique name; pin entryId and page last in UTF-16 units. Acceptance is not delivery: check uncertain delivery before retrying. Claim sets or clears workingOn; message stands in for workingOn when omitted. status reports connection and external transport availability; use external:true for bridge peers, device (alias or all for list), scope, children, exact sends, attachments, and last by string entryId.`,
+      description: `List group peers. Send or read last by numeric conversation ID or unique name. Claim sets or clears workingOn; message stands in for workingOn when omitted. Status reports connection and external transport availability. Use external:true for bridge peers, list with scope and device (alias or all), or send and last with name@device, ID@device, or an array of targets. Omit children with device. Last pages in UTF-16 units; pin entryId on a single target string. External sends support exact IDs and attachments. Check each batch receipt; never automatically retry when delivery is uncertain.`,
       parameters: intercomSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details ?? intercomPanel(args)),
       execute: (args, api, context) => intercom(engine, args, api, context),

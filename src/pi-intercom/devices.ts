@@ -4,7 +4,7 @@ import { SendError, sendPacket } from "./broker/client-send.ts";
 import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
 import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
-import { intercomConfigPath, MAX_TIMER_MS, type IntercomConfig } from "./config.ts";
+import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import { resolveListedTarget } from "./connected-target.ts";
 import type {
   RemoteBatch,
@@ -23,7 +23,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import { errorMessage, finiteNumber, isRecord, isUnknownArray } from "./validation.ts";
+import { errorMessage, finiteNumber, isRecord, isUnknownArray, safeLabel } from "./validation.ts";
 
 const NOT_INSTALLED = 44;
 const CLI_PATHS = ["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map(
@@ -237,6 +237,7 @@ export interface LocalDeviceTarget {
 }
 type Sender = Readonly<Pick<IntercomTransport, "listSessions" | "sessionId">>;
 type Options = Parameters<IntercomTransport["send"]>[1];
+type RemoteSendResult = SendResult & { readonly recipient: string };
 export type DeviceAddress = Pick<DeviceTarget, "device" | "name" | "exact">;
 interface DeviceMessage {
   readonly options: Options;
@@ -252,6 +253,7 @@ interface Exit {
   readonly stdout: string;
   readonly stderr: string;
   readonly requested: boolean;
+  readonly interruption: "timeout" | "cancelled" | undefined;
 }
 type Reply = Readonly<Record<string, unknown>>;
 
@@ -259,36 +261,53 @@ function run(
   device: string,
   request: RemoteRequest | RemoteBatch,
   signal?: AbortSignal,
+  timeoutMs = SSH_TIMEOUT_MS,
 ): Promise<Exit> {
   return new Promise((resolve) => {
     let requested = false;
-    const readOnly = request.command === "leads" || request.command === "list";
+    const isList = request.command === "list";
+    const readOnly = request.command === "leads" || isList;
     const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
-    const timeout = AbortSignal.timeout(SSH_TIMEOUT_MS);
-    const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const abort = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
     const replyFrames = "requests" in request ? request.requests.length : 1;
     const child = execFile(
       "ssh",
       [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
       {
         encoding: "utf8",
-        signal: abort,
+        ...(isList ? { killSignal: "SIGKILL" } : { signal: abort }),
         // Each result can occupy a broker frame; leave room for the SSH reply envelope.
         maxBuffer: (replyFrames + 1) * MAX_FRAME_SIZE_BYTES,
       },
       (error, stdout, stderr) => {
-        abort.removeEventListener("abort", endInput);
-        resolve({ error, stdout, stderr, requested });
+        abort.removeEventListener("abort", onAbort);
+        let interruption: Exit["interruption"];
+        if (abort.aborted) {
+          interruption = abort.reason === timeout.reason ? "timeout" : "cancelled";
+        }
+        resolve({ error, stdout, stderr, requested, interruption });
       },
     );
     const endInput = () => child.stdin?.end();
+    const onAbort = () => {
+      if (isList) {
+        // execFile's AbortSignal sends SIGTERM and calls back before the SSH process exits.
+        child.kill("SIGKILL");
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } else {
+        endInput();
+      }
+    };
     child.stdin?.on("error", () => {
       // ssh can exit before it reads the request; its exit status says why.
     });
     if (abort.aborted) {
-      endInput();
+      onAbort();
     } else {
-      abort.addEventListener("abort", endInput, { once: true });
+      abort.addEventListener("abort", onAbort, { once: true });
     }
     child.stdout?.once("data", () => {
       if (abort.aborted) {
@@ -465,11 +484,14 @@ function refusal(words: string, code: unknown): Error {
 }
 
 function lastReply(target: DeviceAddress, reply: Reply | undefined, exit: Exit): LastMessageResult {
+  const address = `${target.name}@${target.device}`;
   const result = reply?.["result"];
   if (isLastMessageResult(result)) {
+    if (target.exact === true && !("error" in result) && result.session.id !== target.name) {
+      throw new Error(`${address}: remote returned history for a different session`);
+    }
     return result;
   }
-  const address = `${target.name}@${target.device}`;
   const reason = reply?.["error"];
   if (typeof reason !== "string") {
     throw new Error(`${address}: ${noReply(exit).reason}`);
@@ -489,18 +511,22 @@ type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices"> & {
 async function listPeer(
   device: string,
   request: RemoteRequest,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
   signal?: AbortSignal,
-) {
-  const timeout = AbortSignal.timeout(Math.min(Math.trunc(timeoutMs), MAX_TIMER_MS));
-  const exit = await run(
-    device,
-    request,
-    signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
-  );
-  return timeout.aborted
-    ? { device, failure: `not listed: timed out after ${timeoutMs} ms` }
-    : listing(device, exit);
+): Promise<DeviceListing> {
+  if (signal?.aborted === true) {
+    return { device, failure: "not listed: cancelled" };
+  }
+  const exit = await run(device, request, signal, timeoutMs);
+  const result = listing(device, exit);
+  if ("sessions" in result || exit.interruption === undefined) {
+    return result;
+  }
+  if (exit.interruption === "cancelled") {
+    return { device, failure: "not listed: cancelled" };
+  }
+  const reason = timeoutMs === undefined ? "ssh timed out" : `timed out after ${timeoutMs} ms`;
+  return { device, failure: `not listed: ${reason}` };
 }
 
 function batchDevice(targets: readonly DeviceAddress[]): string {
@@ -523,25 +549,27 @@ function batchResult<T>(read: () => T): DeviceBatchResult<T> {
 }
 
 function sendReply(
-  device: string,
+  target: DeviceTarget,
   id: string,
   reply: Reply | undefined,
   exit: Exit,
   signal?: AbortSignal,
-  batch = false,
-): SendResult {
+): RemoteSendResult {
+  const { device } = target;
   const result =
     reply === undefined ? unanswered(device, id, exit, signal) : exchange(device, id, reply);
   if (result.kind === "not-sent" || result.kind === "unknown") {
     throw result.error;
   }
-  if (batch && result.receipt.id !== id) {
+  if (result.receipt.id !== id) {
     throw unknown(
       id,
       `Delivery unknown: ${device} returned a receipt for another message. ${CHECK_FIRST}`,
     );
   }
-  return result.receipt;
+  const resolved = reply?.["recipient"];
+  const name = target.exact !== true && safeLabel(resolved) ? resolved : target.name;
+  return { ...result.receipt, recipient: `${name}@${device}` };
 }
 
 /** Read local leads on one remote broker. Never forward a device's own discoveries. */
@@ -600,6 +628,7 @@ export class RemoteDevices {
   async list(
     selector: string,
     signal?: AbortSignal,
+    onUpdate?: (listings: readonly DeviceListing[], pending: readonly string[]) => void,
   ): Promise<{ readonly listings: readonly DeviceListing[] } | { readonly refusal: string }> {
     const self = this.config.device;
     const wanted = selector.toLowerCase();
@@ -619,20 +648,35 @@ export class RemoteDevices {
           refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
         };
       }
-      return { listings: [listing(device, await run(device, request, signal))] };
+      return { listings: [await listPeer(device, request, undefined, signal)] };
     }
     const perPeerMs = this.config.listTimeoutMs ?? 5000;
-    const results = await Promise.allSettled(
-      others.map((device) => listPeer(device, request, perPeerMs, signal)),
-    );
-    return {
-      listings: others.map((device, index) => {
-        const result = results[index];
-        return result?.status === "fulfilled"
-          ? result.value
-          : { device, failure: `not listed: ${errorMessage(result?.reason)}` };
+    const completed = new Map<number, DeviceListing>();
+    const listings = await Promise.all(
+      others.map(async (device, index) => {
+        const result = await listPeer(device, request, perPeerMs, signal).catch(
+          (error: unknown) => ({ device, failure: `not listed: ${errorMessage(error)}` }),
+        );
+        if (onUpdate !== undefined && signal?.aborted !== true) {
+          completed.set(index, result);
+          if (completed.size < others.length) {
+            const rows: DeviceListing[] = [];
+            const pending: string[] = [];
+            for (const [position, alias] of others.entries()) {
+              const row = completed.get(position);
+              if (row === undefined) {
+                pending.push(alias);
+              } else {
+                rows.push(row);
+              }
+            }
+            onUpdate(rows, pending);
+          }
+        }
+        return result;
       }),
-    };
+    );
+    return { listings };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
   destination(to: string): Omit<DeviceTarget, "origin"> | LocalDeviceTarget | undefined {
@@ -671,7 +715,7 @@ export class RemoteDevices {
     signal?.throwIfAborted();
     const device = batchDevice(targets);
     const request = { version: 1, command: "list", origin: authorization.self } as const;
-    const snapshot = listing(device, await run(device, request, signal));
+    const snapshot = await listPeer(device, request, undefined, signal);
     signal?.throwIfAborted();
     if ("failure" in snapshot) {
       throw new Error(`${device}: ${snapshot.failure}`);
@@ -718,7 +762,11 @@ export class RemoteDevices {
       );
     }
   }
-  async send(sender: Sender, target: DeviceTarget, message: DeviceMessage): Promise<SendResult> {
+  async send(
+    sender: Sender,
+    target: DeviceTarget,
+    message: DeviceMessage,
+  ): Promise<RemoteSendResult> {
     const { options, signal } = message;
     const messageId = options.messageId ?? randomUUID();
     sendPacket({ to: target.name, messageId, options });
@@ -734,7 +782,7 @@ export class RemoteDevices {
       message: { ...options, messageId },
     };
     const exit = await run(target.device, request, signal);
-    return sendReply(target.device, messageId, replyOf(exit), exit, signal);
+    return sendReply(target, messageId, replyOf(exit), exit, signal);
   }
   async last(
     target: DeviceAddress,
@@ -785,7 +833,7 @@ export class RemoteDevices {
     sender: Sender,
     targets: readonly DeviceTarget[],
     message: DeviceMessage,
-  ): Promise<readonly DeviceBatchResult<SendResult>[]> {
+  ): Promise<readonly DeviceBatchResult<RemoteSendResult>[]> {
     const authorization = this.access();
     if ("refusal" in authorization) {
       throw new Error(authorization.refusal);
@@ -816,7 +864,7 @@ export class RemoteDevices {
             to: target.name,
             message: { ...options, messageId },
           }) - 1;
-        return { index, messageId };
+        return { index, messageId, target };
       }),
     );
     if (items.length === 0) {
@@ -827,8 +875,8 @@ export class RemoteDevices {
       if (!item.ok) {
         return item;
       }
-      const { index, messageId } = item.value;
-      return batchResult(() => sendReply(device, messageId, forItem(index), exit, signal, true));
+      const { index, messageId, target } = item.value;
+      return batchResult(() => sendReply(target, messageId, forItem(index), exit, signal));
     });
   }
   async lastBatch(

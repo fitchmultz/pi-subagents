@@ -87,7 +87,7 @@ export function createSubagentsDurableExtensionWithPrimitives(
   }
   const docs = documents(p);
   const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, options);
-  const engine = { p, docs, tasks: definitions, plan, options };
+  const engine = { p, equal: schema.equal, docs, tasks: definitions, plan, options };
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),

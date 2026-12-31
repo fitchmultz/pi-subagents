@@ -3,7 +3,15 @@ import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -754,6 +762,212 @@ exec ${shellQuote(realGit)} "$@"
     assert.deepEqual(await trackedRequestPaths(repo, ["README.md"]), ["README.md"]);
   },
 );
+
+nodeTest(
+  "transient non-timeout git rev-parse errors preserve same-checkout identity while settled no-repo and checkout switches clear",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const otherRepo = path.join(root, "other");
+    const worktree = path.join(root, "linked");
+    const nested = path.join(repo, "nested");
+    initGitRepo(otherRepo, "https://example.com/team/other.git");
+    execFileSync("git", ["-C", repo, "worktree", "add", "-qb", "linked", worktree]);
+    mkdirSync(nested, { recursive: true });
+
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const shim = path.join(root, "fail-bin");
+    mkdirSync(shim);
+    writeFileSync(
+      path.join(shim, "git"),
+      `#!/bin/sh
+if [ "$3" = "rev-parse" ] && [ -n "$FAIL_REV_PARSE_CODE" ]; then
+  if [ -n "$FAIL_REV_PARSE_STDERR" ]; then
+    printf '%s\\n' "$FAIL_REV_PARSE_STDERR" >&2
+  fi
+  exit "$FAIL_REV_PARSE_CODE"
+fi
+exec ${shellQuote(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const restore = setTestEnv({
+      PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}`,
+      FAIL_REV_PARSE_CODE: undefined,
+      FAIL_REV_PARSE_STDERR: undefined,
+    });
+    t.after(restore);
+
+    const good = await resolveSessionGitContext(repo);
+    assert.equal(good.repoKey, originHash("example.com/team/one"));
+    assert.equal(good.gitBranch, "main");
+
+    // 1. Non-timeout exit 1 after branch switch preserves valid prior same-checkout identity.
+    execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/transient"]);
+    process.env["FAIL_REV_PARSE_CODE"] = "1";
+    const transientExit1 = await resolveSessionGitContext(repo, undefined, good);
+    assert.deepEqual(transientExit1, { ...good, gitPending: true });
+
+    // 2. Non-timeout exit 128 with non-no-repo stderr also preserves prior identity.
+    process.env["FAIL_REV_PARSE_CODE"] = "128";
+    process.env["FAIL_REV_PARSE_STDERR"] = "fatal: unable to read HEAD";
+    const transientExit128 = await resolveSessionGitContext(repo, undefined, good);
+    assert.deepEqual(transientExit128, { ...good, gitPending: true });
+
+    // 3. Recovery after transient failure picks up the new branch and clears gitPending.
+    delete process.env["FAIL_REV_PARSE_CODE"];
+    delete process.env["FAIL_REV_PARSE_STDERR"];
+    const recovered = await resolveSessionGitContext(repo, undefined, transientExit128);
+    assert.deepEqual(recovered, {
+      ...good,
+      gitBranch: "feat/transient",
+    });
+
+    // 4. Real cwd switch (to another repo or related worktree) must not carry over stale identity.
+    process.env["FAIL_REV_PARSE_CODE"] = "1";
+    const movedRepo = await resolveSessionGitContext(otherRepo, undefined, recovered);
+    assert.equal(movedRepo.cwd, otherRepo);
+    assert.equal(movedRepo.repoKey, undefined);
+    assert.equal(movedRepo.gitRepo, undefined);
+    assert.equal(movedRepo.gitBranch, undefined);
+    assert.equal(movedRepo.gitPending, true);
+
+    const movedWorktree = await resolveSessionGitContext(worktree, undefined, recovered);
+    assert.equal(movedWorktree.cwd, worktree);
+    assert.equal(movedWorktree.repoKey, undefined);
+    assert.equal(movedWorktree.gitRepo, undefined);
+    assert.equal(movedWorktree.gitBranch, undefined);
+    assert.equal(movedWorktree.gitPending, true);
+
+    // 5. New nested repo under the same cwd must not preserve the outer repo's identity on transient error.
+    delete process.env["FAIL_REV_PARSE_CODE"];
+    const outerNested = await resolveSessionGitContext(nested);
+    assert.equal(outerNested.projectId, good.projectId);
+    assert.equal(outerNested.repoKey, good.repoKey);
+    execFileSync(realGit, ["init", "-q", "-b", "inner-main", nested]);
+    process.env["FAIL_REV_PARSE_CODE"] = "1";
+    const nestedTransient = await resolveSessionGitContext(nested, undefined, outerNested);
+    assert.equal(nestedTransient.cwd, nested);
+    assert.equal(nestedTransient.repoKey, undefined);
+    assert.equal(nestedTransient.gitRepo, undefined);
+    assert.notEqual(nestedTransient.projectId, outerNested.projectId);
+    assert.equal(nestedTransient.gitPending, true);
+    delete process.env["FAIL_REV_PARSE_CODE"];
+    const nestedRecovered = await resolveSessionGitContext(nested, undefined, nestedTransient);
+    assert.equal(nestedRecovered.gitRepo, "nested");
+    assert.equal(nestedRecovered.gitBranch, "inner-main");
+    assert.equal(nestedRecovered.repoKey, undefined);
+
+    // 6. Legitimate settled not-a-repo (even when forcing git probe via HEAD file) clears prior identity.
+    const plainWithHead = path.join(root, "plain-head");
+    mkdirSync(plainWithHead);
+    writeFileSync(path.join(plainWithHead, "HEAD"), "not a repo\n");
+    const clearedPlain = await resolveSessionGitContext(plainWithHead, undefined, {
+      ...recovered,
+      cwd: plainWithHead,
+    });
+    assert.equal(clearedPlain.cwd, plainWithHead);
+    assert.equal(clearedPlain.repoKey, undefined);
+    assert.equal(clearedPlain.gitRepo, undefined);
+    assert.equal(clearedPlain.gitBranch, undefined);
+    assert.equal(clearedPlain.gitPending, undefined);
+
+    // 7. Pruned worktree gitdir and removed checkout directory both clear prior identity cleanly.
+    const linkedGood = await resolveSessionGitContext(worktree);
+    assert.equal(linkedGood.repoKey, good.repoKey);
+    const linkedGitDir = execFileSync(
+      realGit,
+      ["-C", worktree, "rev-parse", "--absolute-git-dir"],
+      {
+        encoding: "utf8",
+      },
+    ).trim();
+    rmSync(linkedGitDir, { recursive: true, force: true });
+    const prunedWorktree = await resolveSessionGitContext(worktree, undefined, linkedGood);
+    assert.equal(prunedWorktree.repoKey, undefined);
+    assert.equal(prunedWorktree.gitRepo, undefined);
+    assert.equal(prunedWorktree.gitBranch, undefined);
+    assert.equal(prunedWorktree.gitPending, undefined);
+
+    const removable = path.join(root, "removable");
+    initGitRepo(removable, "https://example.com/team/removable.git");
+    const removableGood = await resolveSessionGitContext(removable);
+    assert.equal(removableGood.repoKey, originHash("example.com/team/removable"));
+    rmSync(removable, { recursive: true, force: true });
+    const removedDir = await resolveSessionGitContext(removable, undefined, removableGood);
+    assert.equal(removedDir.repoKey, undefined);
+    assert.equal(removedDir.gitRepo, undefined);
+    assert.equal(removedDir.gitBranch, undefined);
+    assert.equal(removedDir.gitPending, undefined);
+  },
+);
+
+for (const layout of ["files", "linked", "bare", "reftable"] as const) {
+  nodeTest(
+    `direct Git context retries the same ${layout} checkout without carrying identity to its replacement`,
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const { root, repo } = gitFixture(t);
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const git = (...args: string[]) => execFileSync(realGit, args, { stdio: "ignore" });
+      let cwd = repo;
+      if (layout === "linked") {
+        const worktree = path.join(root, "linked");
+        git("-C", repo, "worktree", "add", "-qb", "linked", worktree);
+        cwd = path.join(root, "alias");
+        symlinkSync(repo, cwd, "dir");
+      } else if (layout === "bare") {
+        cwd = path.join(root, "bare");
+        git("clone", "-q", "--bare", repo, cwd);
+        git("-C", cwd, "remote", "set-url", "origin", "https://example.com/team/one.git");
+      } else if (layout === "reftable") {
+        cwd = path.join(root, layout);
+        try {
+          git("init", "-qb", "main", "--ref-format=reftable", cwd);
+        } catch {
+          t.skip("git on this host does not support --ref-format=reftable");
+          return;
+        }
+        git("-C", cwd, "remote", "add", "origin", "https://example.com/team/one.git");
+      }
+      const previous = await resolveSessionGitContext(cwd);
+      assert.equal(previous.gitBranch, "main");
+      assert.equal(previous.repoKey, originHash("example.com/team/one"));
+
+      const shim = path.join(root, "bin");
+      mkdirSync(shim);
+      writeFileSync(
+        path.join(shim, "git"),
+        `#!/bin/sh\n[ "$3" != rev-parse ] || exit 1\nexec ${shellQuote(realGit)} "$@"\n`,
+        { mode: 0o755 },
+      );
+      t.after(setTestEnv({ PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}` }));
+      const pending = await resolveSessionGitContext(cwd, undefined, previous);
+      assert.deepEqual(pending, { ...previous, gitPending: true });
+      if (layout === "linked") {
+        rmSync(cwd);
+        symlinkSync(path.join(root, "linked"), cwd, "dir");
+      } else if (layout === "bare") {
+        renameSync(cwd, path.join(root, "old.git"));
+        git("init", "-qb", "main", "--bare", cwd);
+      } else {
+        renameSync(path.join(cwd, ".git"), path.join(root, "old.git"));
+        git(
+          "init",
+          "-qb",
+          "main",
+          ...(layout === "reftable" ? ["--ref-format=reftable"] : []),
+          cwd,
+        );
+      }
+      const replaced = await resolveSessionGitContext(cwd, undefined, pending);
+      assert.equal(replaced.gitPending, true);
+      assert.notEqual(replaced.projectId, previous.projectId);
+      assert.equal(replaced.repoKey, undefined);
+      assert.equal(replaced.gitBranch, undefined);
+    },
+  );
+}
 
 nodeTest("device project listings match only canonical origin, preserving disambiguation", () => {
   const repoKey = "a".repeat(64);

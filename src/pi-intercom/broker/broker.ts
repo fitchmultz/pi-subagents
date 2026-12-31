@@ -37,6 +37,7 @@ import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
 import { acceptBrokerConnection, registeredSessionInfo } from "./server-connection.ts";
 import { safeLabel } from "../validation.ts";
 import { guardedDeliveryError } from "./guard.ts";
+import { SiblingGroups } from "./sibling-groups.ts";
 import {
   messageSender,
   normalizeMessage,
@@ -102,15 +103,6 @@ function assertSessionInfoFitsFrame(info: SessionInfo): void {
   }
 }
 
-function siblingChanged(previous: SessionInfo, next: SessionInfo): boolean {
-  return (
-    previous.parentSessionId !== undefined &&
-    (previous.name !== next.name ||
-      previous.status !== next.status ||
-      previous.workingOn !== next.workingOn)
-  );
-}
-
 function deliveryAcknowledgement(receipt: SendResult): BrokerMessage {
   if (!receipt.accepted) {
     return {
@@ -139,10 +131,8 @@ interface UpgradeControl {
 class IntercomBroker {
   private readonly build = brokerPackageBuild();
   private readonly sessions = new Map<string, ParkablePeer>();
-  private readonly groups = new Map<
-    string,
-    { members: Map<string, ParkablePeer>; revision: number }
-  >();
+  private readonly groups = new SiblingGroups();
+  private readonly siblingSubscribers = new WeakSet<net.Socket>();
   private readonly deviceLeads = new DeviceLeads(this.sessions);
   private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
@@ -167,24 +157,9 @@ class IntercomBroker {
     this.server = net.createServer(this.handleConnection.bind(this));
   }
 
-  private group(info: SessionInfo) {
-    // Registration requires a child's parentSessionId to equal its rootSessionId.
-    const root = info.rootSessionId ?? info.id;
-    let group = this.groups.get(root);
-    if (!group) {
-      group = { members: new Map(), revision: 0 };
-      this.groups.set(root, group);
-    }
-    return group;
-  }
-
   private indexSession(peer: ParkablePeer): void {
-    const { id, parentSessionId } = peer.info;
-    const group = this.group(peer.info);
-    group.members.set(id, peer);
-    if (parentSessionId !== undefined) {
-      group.revision++;
-    }
+    const { id } = peer.info;
+    this.groups.add(peer);
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower) ?? new Set<string>();
     this.lowerSessionIds.set(lower, bucket.add(id));
@@ -195,16 +170,10 @@ class IntercomBroker {
     this.indexSession(peer);
   }
 
-  private deleteSession(info: SessionInfo): void {
-    const { id } = info;
+  private deleteSession(peer: ParkablePeer): void {
+    const { id } = peer.info;
     this.sessions.delete(id);
-    const group = this.group(info);
-    group.members.delete(id);
-    if (group.members.size === 0) {
-      this.groups.delete(info.rootSessionId ?? id);
-    } else if (info.parentSessionId !== undefined) {
-      group.revision++;
-    }
+    this.groups.remove(peer);
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower);
     bucket?.delete(id);
@@ -389,7 +358,15 @@ class IntercomBroker {
         this.presence(msg, currentId);
         break;
       case "park":
-      case "unpark":
+      case "unpark": {
+        const peer = this.sessions.get(currentId);
+        const wasParked = peer?.parked !== undefined;
+        this.parking.handle(socket, currentId, msg);
+        if (peer) {
+          this.groups.parkingChanged(peer, wasParked);
+        }
+        break;
+      }
       case "wake_result":
         this.parking.handle(socket, currentId, msg);
         break;
@@ -468,6 +445,9 @@ class IntercomBroker {
       receiptReads: msg["receiptReads"] === 1,
     });
     setId(id);
+    if (msg["siblingChanges"] === 1 && info.parentSessionId !== undefined) {
+      this.siblingSubscribers.add(socket);
+    }
     socket.setTimeout(0);
     if (this.shutdownTimer) {
       clearTimeout(this.shutdownTimer);
@@ -480,6 +460,7 @@ class IntercomBroker {
       brokerCommit: this.build.commit,
       brokerRoot: this.build.root,
       projectLeads: 1,
+      ...(this.siblingSubscribers.has(socket) ? { siblingChanges: 1 } : {}),
       lastMessages: true,
       lastCancel: 1,
       parking: msg["parking"] === true,
@@ -530,7 +511,7 @@ class IntercomBroker {
     const expired = this.parking.evictExpiredOrphans();
     for (const orphan of expired) {
       this.lastMessages.disconnected(orphan.info.id);
-      this.deleteSession(orphan.info);
+      this.deleteSession(orphan);
       this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
     }
     this.scheduleOrphanSweep();
@@ -540,6 +521,7 @@ class IntercomBroker {
   }
 
   private removeSession(sessionId: string, socket: net.Socket): void {
+    this.siblingSubscribers.delete(socket);
     const session = this.sessions.get(sessionId);
     if (session?.socket !== socket) {
       return;
@@ -549,8 +531,10 @@ class IntercomBroker {
       projectChanged(this.sessions, session);
       this.deviceLeads.changed();
     }
-    if (!this.parking.closed(sessionId)) {
-      this.deleteSession(session.info);
+    if (this.parking.closed(sessionId)) {
+      this.groups.unwatch(session.info);
+    } else {
+      this.deleteSession(session);
       this.broadcast({ type: "session_left", sessionId }, session.info);
     }
     this.parking.mainDisconnected(session.info, socket);
@@ -587,7 +571,9 @@ class IntercomBroker {
 
   private visibleCandidates(id: string): ReadonlyMap<string, ParkablePeer> {
     const from = this.sessions.get(id);
-    return from?.info.parentSessionId === undefined ? this.sessions : this.group(from.info).members;
+    return from?.info.parentSessionId === undefined
+      ? this.sessions
+      : this.groups.members(from.info);
   }
 
   private listedRows(session: ParkablePeer, resolveTarget: unknown): readonly SessionInfo[] {
@@ -616,9 +602,23 @@ class IntercomBroker {
       if (!session) {
         throw new Error("Sender session not found");
       }
-      const frames = this.listFrames(session, msg, requestId);
+      const watch =
+        msg["siblings"] === true &&
+        msg["siblingChanges"] === 1 &&
+        msg["stream"] === true &&
+        this.siblingSubscribers.has(socket);
+      const frames = watch
+        ? sessionListFrames(
+            requestId,
+            this.groups.activePeers(session.info).map((peer) => peer.info),
+            true,
+          )
+        : this.listFrames(session, msg, requestId);
       for (const frame of frames) {
         writeFrame(socket, frame);
+      }
+      if (watch) {
+        this.groups.watch(session.info);
       }
     } catch (error) {
       const frame = serializeFrame({
@@ -641,12 +641,11 @@ class IntercomBroker {
       msg["stream"] === true &&
       session.info.parentSessionId !== undefined
     ) {
-      const group = this.group(session.info);
-      const revision = String(group.revision);
+      const revision = this.groups.revision(session.info);
       const rows =
         revision === msg["siblingRevision"]
           ? []
-          : [...group.members.values()]
+          : [...this.groups.members(session.info).values()]
               .filter((peer) => peer.info.parentSessionId === session.info.parentSessionId)
               .map((peer) => this.listed(peer));
       return sessionListFrames(requestId, rows, true, revision);
@@ -793,9 +792,7 @@ class IntercomBroker {
     if (previous !== session.lead || (previous && session.info.name !== nextInfo.name)) {
       this.deviceLeads.changed();
     }
-    if (siblingChanged(session.info, nextInfo)) {
-      this.group(nextInfo).revision++;
-    }
+    this.groups.presence(session, nextInfo);
     session.info = nextInfo;
   }
 
@@ -861,9 +858,7 @@ class IntercomBroker {
 
   private broadcast(msg: BrokerMessage, from: SessionInfo): void {
     const recipients =
-      from.parentSessionId === undefined
-        ? this.sessions
-        : (this.groups.get(from.parentSessionId)?.members ?? []);
+      from.parentSessionId === undefined ? this.sessions : this.groups.members(from);
     let frame: Buffer | undefined;
     for (const [id, session] of recipients) {
       if (id !== from.id && reachable(session) && canSeeSession(session.info, from)) {

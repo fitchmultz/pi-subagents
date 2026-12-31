@@ -29,6 +29,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useCallback, useState, type ReactElement, type ReactNode } from "react";
 import { normalizeLine } from "../src/durable/state.ts";
+import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 import {
   claimText,
   description,
@@ -36,6 +37,7 @@ import {
   failure,
   presentation,
   refusalReason,
+  sendState,
   words,
 } from "./card-words.ts";
 import { Report } from "./report-entry.ts";
@@ -316,13 +318,16 @@ function structuredField(value: unknown, key: "reason" | "error" | "guidance"): 
   return trimmed === "" ? undefined : trimmed.toWellFormed();
 }
 
-function structuredFailure(call: DescribedCall): string | undefined {
+function structuredFailure(
+  call: DescribedCall,
+  keys: readonly ("reason" | "error" | "guidance")[] = ["reason", "error", "guidance"],
+): string | undefined {
   const sources: readonly unknown[] = [
     call.details,
     parsedJsonObject(call.error),
     parsedJsonObject(call.output),
   ];
-  for (const key of ["reason", "error", "guidance"] as const) {
+  for (const key of keys) {
     for (const source of sources) {
       const value = structuredField(source, key);
       if (value !== undefined) {
@@ -350,11 +355,11 @@ function failureText(call: DescribedCall, intercom: boolean) {
 type Copy = Translator<{
   stopped: string;
   failedMessage: (name: string) => string;
-  uncertain: string;
   callFailed: string;
   interrupted: string;
   running: string;
   truncation: (offset: number, total: number) => string;
+  truncationAt: (offset: number) => string;
 }>;
 function statusMessage(
   call: DescribedCall,
@@ -374,9 +379,6 @@ function statusMessage(
     };
   }
   if (failed(call)) {
-    if (data.status === "uncertain") {
-      return { className: styles["error"], text: t("uncertain") };
-    }
     const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
     return {
       className: styles["error"],
@@ -398,12 +400,94 @@ function truncationCue(details: unknown, t: Copy): string | undefined {
   if (!("nextOffset" in details) || typeof details.nextOffset !== "number") {
     return;
   }
-  const length = "length" in details && typeof details.length === "number" ? details.length : 0;
-  return t("truncation", details.nextOffset, length);
+  return "length" in details && typeof details.length === "number"
+    ? t("truncation", details.nextOffset, details.length)
+    : t("truncationAt", details.nextOffset);
 }
+
+type IntercomCopy = Copy &
+  Translator<{
+    result: (name: string, status: string) => string;
+    resolvedRecipient: (recipient: string) => string;
+    uncertain: string;
+    uncertainGuidance: string;
+  }>;
+
+function batchRow(row: Record<string, unknown>, to: string, status: string, t: IntercomCopy) {
+  const error = status === "failed" || status === "uncertain";
+  const text = error
+    ? (structuredField(row, "reason") ?? structuredField(row, "error"))
+    : answerText(row);
+  const cue = truncationCue(row, t);
+  const recipient = row["recipient"];
+  return (
+    <li key={to}>
+      <strong>{to}</strong>
+      {typeof recipient === "string" && recipient !== "" && recipient !== to ? (
+        <div>{t("resolvedRecipient", recipient)}</div>
+      ) : null}
+      <div className={error ? styles["error"] : undefined}>
+        {t("result", "", sendState(status) ?? status)}
+      </div>
+      {hasText(text) ? <div className={styles["copy"]}>{text}</div> : null}
+      {cue === undefined ? null : <div className={styles["truncation"]}>{cue}</div>}
+    </li>
+  );
+}
+
+function batchDetail(details: unknown, t: IntercomCopy) {
+  if (!isRecord(details) || !isUnknownArray(details["results"])) {
+    return;
+  }
+  let uncertain = false;
+  const rows: ReactElement[] = [];
+  for (const row of details["results"]) {
+    if (isRecord(row) && typeof row["to"] === "string" && typeof row["status"] === "string") {
+      uncertain ||= row["status"] === "uncertain";
+      rows.push(batchRow(row, row["to"], row["status"], t));
+    }
+  }
+  return rows.length === 0 ? undefined : (
+    <>
+      {uncertain ? <div className={styles["error"]}>{t("uncertainGuidance")}</div> : null}
+      <ul>{rows}</ul>
+    </>
+  );
+}
+
+function intercomDetail(
+  call: DescribedCall,
+  { action, intercom, status }: ReturnType<typeof presentation>,
+  t: IntercomCopy,
+) {
+  if (
+    !intercom ||
+    (action !== "send" && action !== "last") ||
+    (call.status !== "done" && call.status !== "error")
+  ) {
+    return;
+  }
+  const batch = batchDetail(call.details, t);
+  if (batch !== undefined || action !== "send" || status !== "uncertain") {
+    return batch;
+  }
+  const reason = structuredFailure(call, ["reason", "error"]);
+  return (
+    <>
+      <div className={styles["error"]}>{t("uncertain")}</div>
+      {reason === undefined ? null : <div className={styles["copy"]}>{reason}</div>}
+      <div>{t("uncertainGuidance")}</div>
+    </>
+  );
+}
+
 function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
   const data = presentation(call);
+  const delivery = intercomDetail(call, data, t);
+  if (delivery !== undefined) {
+    return delivery;
+  }
   const status = statusMessage(call, data, t);
   if (status !== undefined) {
     return <div className={status.className}>{status.text}</div>;

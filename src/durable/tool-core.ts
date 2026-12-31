@@ -104,7 +104,13 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     action: oneOf(["list", "send", "last", "claim", "status"], {
       description: "List group peers; send, last, claim, or status.",
     }),
-    to: opt(union([id("Numeric conversation ID of the peer."), text("Unique peer name.")])),
+    to: opt(
+      union([
+        id("Local numeric conversation ID."),
+        text("Peer name or external name@device or ID@device."),
+        arr(text("External send or last: peer name or qualified target.")),
+      ]),
+    ),
     message: opt(
       str({
         description:
@@ -123,7 +129,7 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     external: opt(bool({ description: "Use the host's external transport for this action." })),
     scope: opt(oneOf(["project", "all"], { description: "External list or status scope." })),
     children: opt(bool({ description: "Include children in an external list." })),
-    device: opt(text("External device alias or all for list; omit scope and children.")),
+    device: opt(text("External device alias or all for list; omit children with device.")),
     exact: opt(bool({ description: "External send: address the exact session ID." })),
     entryId: opt(
       union([
@@ -151,6 +157,7 @@ export type Control = Static<Schemas["runsSchema"]> & { placement?: Placement };
 export type Intercom = Static<Schemas["intercomSchema"]>;
 export type Engine = {
   p: SubagentsDurablePrimitives;
+  equal: SchemaPrimitives["equal"];
   docs: Documents;
   tasks: Tasks;
   plan: SubagentsCompositionPlan;
@@ -229,6 +236,7 @@ export function intercomPanel(args: Intercom): Record<string, unknown> {
   const target = typeof args.to === "string" ? humanLabel(args.to) : undefined;
   return {
     action: args.action,
+    ...(Array.isArray(args.to) ? { count: new Set(args.to).size } : {}),
     ...((args.action === "send" || args.action === "last") && target !== undefined
       ? { targetLabel: target }
       : {}),

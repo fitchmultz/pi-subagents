@@ -1,4 +1,12 @@
-import { readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+  type BigIntStats,
+} from "node:fs";
 import { join } from "node:path";
 import { getPiAgentDir } from "./agent-dir.ts";
 import { isAddressName, isRecord, isUnknownArray, normalizeLabel } from "./validation.ts";
@@ -146,34 +154,135 @@ export function loadConfig(
   return readIntercomConfig(intercomConfigPath(agentDir), report);
 }
 
+function parseIntercomConfigText(raw: string): IntercomConfig {
+  const parsed: unknown = JSON.parse(raw);
+  if (!isRecord(parsed)) {
+    throw new Error("Config must be a JSON object");
+  }
+  const device = configuredDevice(parsed);
+  return {
+    brokerCommand: brokerCommand(parsed),
+    brokerArgs: configuredArgs(parsed),
+    confirmSend: configuredBoolean(parsed, "confirmSend"),
+    status: configuredString(parsed, "status"),
+    sendTimeoutMs: configuredTimeout(parsed, "sendTimeoutMs"),
+    listTimeoutMs: configuredTimeout(parsed, "listTimeoutMs"),
+    device,
+    otherDevices: configuredDevices(parsed, "otherDevices", device),
+    passiveDevices: configuredDevices(parsed, "passiveDevices", device),
+    publishLeads: configuredBoolean(parsed, "publishLeads"),
+  };
+}
+
+function isMissingPathError(error: unknown): boolean {
+  return hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
+}
+
+function configLoadError(configPath: string, error: unknown): string {
+  return `Failed to load intercom config at ${configPath}: ${errorMessage(error)}. Using defaults.`;
+}
+
 export function readIntercomConfig(
   configPath: string,
   report: (message: string) => void = console.error,
 ): IntercomConfig {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(configPath, "utf-8"));
-    if (!isRecord(parsed)) {
-      throw new Error("Config must be a JSON object");
-    }
-    const device = configuredDevice(parsed);
-    return {
-      brokerCommand: brokerCommand(parsed),
-      brokerArgs: configuredArgs(parsed),
-      confirmSend: configuredBoolean(parsed, "confirmSend"),
-      status: configuredString(parsed, "status"),
-      sendTimeoutMs: configuredTimeout(parsed, "sendTimeoutMs"),
-      listTimeoutMs: configuredTimeout(parsed, "listTimeoutMs"),
-      device,
-      otherDevices: configuredDevices(parsed, "otherDevices", device),
-      passiveDevices: configuredDevices(parsed, "passiveDevices", device),
-      publishLeads: configuredBoolean(parsed, "publishLeads"),
-    };
+    return parseIntercomConfigText(readFileSync(configPath, "utf-8"));
   } catch (error) {
-    if (!hasErrorCode(error, "ENOENT") && !hasErrorCode(error, "ENOTDIR")) {
-      report(
-        `Failed to load intercom config at ${configPath}: ${errorMessage(error)}. Using defaults.`,
-      );
+    if (!isMissingPathError(error)) {
+      report(configLoadError(configPath, error));
     }
     return { ...defaults };
   }
+}
+
+function sameConfigFile(before: BigIntStats, after: BigIntStats | undefined): boolean {
+  return (
+    after !== undefined &&
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.mode === after.mode &&
+    before.size === after.size &&
+    before.mtimeNs === after.mtimeNs &&
+    before.ctimeNs === after.ctimeNs
+  );
+}
+
+function configStat(path: string): BigIntStats | undefined {
+  return statSync(path, { bigint: true, throwIfNoEntry: false });
+}
+
+function readVerifiedConfig(path: string, stat: BigIntStats): string | undefined {
+  if (!stat.isFile()) {
+    throw new Error("Config path must be a regular file");
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!sameConfigFile(stat, fstatSync(fd, { bigint: true }))) {
+      return undefined;
+    }
+    const raw = readFileSync(fd, "utf8");
+    return sameConfigFile(stat, configStat(path)) ? raw : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** One cached generation for device leads. Other config consumers still load on demand. */
+export function createIntercomConfigReader(): () => IntercomConfig {
+  const fallback: IntercomConfig = { ...defaults };
+  let cached:
+    | { path: string; stat: BigIntStats; stable: boolean; raw: string; config: IntercomConfig }
+    | undefined;
+  let lastWarning: string | undefined;
+
+  function warn(path: string, error: unknown): void {
+    const message = configLoadError(path, error);
+    if (message !== lastWarning) {
+      console.error(message);
+      lastWarning = message;
+    }
+  }
+
+  function parse(path: string, raw: string): IntercomConfig {
+    try {
+      const config = parseIntercomConfigText(raw);
+      lastWarning = undefined;
+      return config;
+    } catch (error) {
+      warn(path, error);
+      return fallback;
+    }
+  }
+
+  return () => {
+    const path = intercomConfigPath();
+    const previous = cached?.path === path ? cached : undefined;
+    try {
+      const stat = configStat(path);
+      if (stat !== undefined) {
+        if (previous?.stable === true && sameConfigFile(previous.stat, stat)) {
+          return previous.config;
+        }
+        // Same-tick writes can preserve every stamp. Allow a full second for
+        // coarse filesystems, then verify the bytes before trusting the stamp.
+        const stable = stat.ctimeMs <= BigInt(Date.now() - 1_000);
+        const raw = readVerifiedConfig(path, stat);
+        if (raw !== undefined) {
+          const config = previous?.raw === raw ? previous.config : parse(path, raw);
+          cached = { path, stat, stable, raw, config };
+          return config;
+        }
+      }
+      lastWarning = undefined;
+    } catch (error) {
+      if (isMissingPathError(error)) {
+        lastWarning = undefined;
+      } else {
+        warn(path, error);
+      }
+    }
+    cached = undefined;
+    return fallback;
+  };
 }

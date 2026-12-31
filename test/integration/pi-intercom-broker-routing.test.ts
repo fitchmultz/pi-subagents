@@ -138,6 +138,58 @@ nodeTest("overlapping remote sends keep one sender and deliver independently", a
   assert.deepEqual(received(b.inbox), [["other", "only for bravo"]]);
 });
 
+nodeTest(
+  "an older last-message broker keeps its socket when asked for an exact read",
+  async (t) => {
+    isolatedAgent(t);
+    let connection: net.Socket | undefined;
+    const server = net.createServer((peer) => {
+      connection = peer;
+      peer.on("error", () => undefined);
+      peer.on(
+        "data",
+        createMessageReader(
+          (input) => {
+            const frame = record(input);
+            if (frame["type"] === "register") {
+              writeMessage(peer, { type: "registered", sessionId: "reader", lastMessages: true });
+            } else if (frame["type"] === "last_request") {
+              // The legacy parser requires `to`; sending `toId` closes this connection.
+              if (typeof frame["to"] !== "string") {
+                throw new Error("Invalid last message request");
+              }
+              writeMessage(peer, {
+                type: "last_response",
+                requestId: frame["requestId"],
+                result: { error: "Session not found" },
+              });
+            }
+          },
+          (error) => peer.destroy(error),
+        ),
+      );
+    });
+    const client = new IntercomClient();
+    client.on("error", () => undefined);
+    deferCleanup(t, async () => {
+      await client.disconnect();
+      connection?.destroy();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    });
+    server.listen(prepareBrokerSocketPath());
+    await once(server, "listening");
+    await client.connect({ cwd: "/client", model: "fixture" });
+    await assert.rejects(
+      client.last({ to: "peer", exact: true }),
+      /does not support exact-ID last/,
+    );
+    assert.deepEqual(await client.last("peer"), { error: "Session not found" });
+    assert.equal(client.isConnected(), true);
+  },
+);
+
 for (const outcome of ["complete", "broker-error", "identity", "disconnect", "timeout"] as const) {
   nodeTest(`session list responses stay private through ${outcome}`, async (t) => {
     isolatedAgent(t);
@@ -905,9 +957,12 @@ nodeTest(
       writeMessage(raw, replacement);
       await rejected;
       assert.ok((await child.listSessions()).some((row) => row.id === childId));
-      const latest = await sender.send(childId, {
-        text: "latest while parked",
-      });
+      const latest = await sender.send(
+        { to: childId, exact: true },
+        {
+          text: "latest while parked",
+        },
+      );
       assert.deepEqual([latest.accepted, latest.delivered, latest.queued], [true, false, true]);
       const flushedLive = once(child, "message");
       await child.park(false);
@@ -940,7 +995,11 @@ nodeTest(
           totalLength: 21,
         });
       });
-      assert.equal(record(await sender.last(childId))["text"], "from captured history");
+      assert.ok((await sender.listSessions(childId)).some((row) => row.id === childId));
+      assert.equal(
+        record(await sender.last({ to: childId, exact: true }))["text"],
+        "from captured history",
+      );
       // Only the exited child's own runtime owns its receipts: the broker refuses, never relays.
       assert.deepEqual(
         await sender.receipt(childId, { rootSessionId: "main-p", messageId: "m-1" }),

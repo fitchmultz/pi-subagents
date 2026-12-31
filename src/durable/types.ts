@@ -3,7 +3,7 @@ import type { Attachment } from "../pi-intercom/types.ts";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
 type Described = { readonly description?: string };
-export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
+export type SchemaPrimitives = Pick<typeof schema, "equal" | "obj" | "opt" | "union"> & {
   arr: <T>(item: schema.Schema<T>) => schema.Schema<T[]>;
   bool: (options?: Described) => schema.Schema<boolean>;
   int: (bounds?: { minimum?: number; maximum?: number } & Described) => schema.Schema<number>;
@@ -132,6 +132,7 @@ export type Entry = {
   id: number;
   conversationId: number;
   kind: string;
+  byTaskId?: number;
   model?: readonly {
     role: string;
     content: string | readonly { type: string; text?: string }[];
@@ -140,7 +141,12 @@ export type Entry = {
   }[];
 };
 export type EntryToken = { readonly kind: string };
-export type EntryQuery = { conversationId: number; maxEntryId?: number; minEntryId?: number };
+export type EntryQuery = {
+  conversationId: number;
+  maxEntryId?: number;
+  minEntryId?: number;
+  order?: "ascending" | "descending";
+};
 export type Cursor = Readonly<Record<string, Json>>;
 export type Page = { items: readonly Entry[]; next?: Cursor };
 export type TaskOptions = {
@@ -185,6 +191,7 @@ export interface Tx {
   ) => Promise<SignalResult>;
   entry: (token: EntryToken, id: number) => Promise<Entry | undefined>;
   scanEntries: (query: EntryQuery, limit: number, cursor?: Cursor) => Promise<Page>;
+  appendEntry?: (conversationId: number, entry: { kind: string; data: Json }) => Promise<Entry>;
 }
 export interface Reader {
   snapshot: <T extends object>(
@@ -208,6 +215,7 @@ export interface ModelCatalog {
 
 export interface ToolExecutionApi extends Invocation {
   readonly callId: string;
+  readonly caller?: "model" | "tools";
   readonly models?: ModelCatalog;
   readonly env?: { readonly cwd: string } | undefined;
   agent: (context: DurableContext) => Promise<Agent>;
@@ -372,6 +380,16 @@ export interface SubagentsDurablePrimitives {
   readonly ToolTask: TaskToken;
   readonly SubmissionSettled: SignalToken<Submission>;
 }
+type ExternalDeviceInput = { device?: string; conversationId?: number };
+type ExternalLastInput = ExternalDeviceInput & { offset?: number; limit?: number };
+type ExternalSendInput = ExternalDeviceInput & {
+  message: string;
+  exact?: boolean;
+  attachments?: readonly Attachment[];
+};
+type ExternalBatchInput = { operationId: number; conversationId: number; to: string[] };
+// Echo each requested target in order, even if multiple aliases resolve to the same peer.
+type ExternalBatchRow = { to: string; recipient?: string } & Record<string, Json>;
 export type ExternalTransport = {
   list?: (
     input: {
@@ -385,16 +403,13 @@ export type ExternalTransport = {
     context: DurableContext,
   ) => Promise<Json>;
   last?: (
-    input: {
-      to: string;
-      device?: string;
-      entryId?: string;
-      offset?: number;
-      limit?: number;
-      conversationId?: number;
-    },
+    input: ExternalLastInput & { to: string; entryId?: string },
     context: DurableContext,
   ) => Promise<Json>;
+  lastBatch?: (
+    input: ExternalLastInput & ExternalBatchInput,
+    context: DurableContext,
+  ) => Promise<{ results: (ExternalBatchRow & { ok: boolean })[] }>;
   claim?: (
     input: { workingOn: string; conversationId?: number },
     context: DurableContext,
@@ -404,18 +419,20 @@ export type ExternalTransport = {
     input?: { scope?: "project" | "all"; device?: string; conversationId?: number },
   ) => Promise<Json>;
   sendMessage?: (
-    input: {
-      operationId?: number;
-      conversationId?: number;
-      to: string;
-      message: string;
-      messageId?: string;
-      device?: string;
-      exact?: boolean;
-      attachments?: readonly Attachment[];
-    },
+    input: ExternalSendInput & { to: string; operationId?: number; messageId?: string },
     context: DurableContext,
   ) => Promise<Json>;
+  sendBatch?: (
+    input: ExternalSendInput & ExternalBatchInput,
+    context: DurableContext,
+  ) => Promise<{
+    results: (ExternalBatchRow & {
+      accepted: boolean;
+      delivered?: boolean;
+      queued?: boolean;
+      deliveryUnknown?: true;
+    })[];
+  }>;
   send: (
     input: { operationId: number; conversationId: number; to: string; message: string },
     context: DurableContext,

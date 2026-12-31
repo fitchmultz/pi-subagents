@@ -16,6 +16,8 @@ const states = new Map([
   ["read", { en: "Reply read", de: "Antwort gelesen" }],
   ["sent", { en: "Message sent", de: "Nachricht gesendet" }],
   ["uncertain", { en: "Delivery uncertain", de: "Zustellung ungewiss" }],
+  ["partial", { en: "Partial success", de: "Teilweise erfolgreich" }],
+  ["interrupted", { en: "Interrupted", de: "Unterbrochen" }],
   ["connected", { en: "Connected", de: "Verbunden" }],
   ["local", { en: "Local", de: "Lokal" }],
   ["continued", { en: "Continued", de: "Fortgesetzt" }],
@@ -26,6 +28,10 @@ const states = new Map([
 
 function state(status: string, locale: "en" | "de"): string {
   return states.get(status)?.[locale] ?? "";
+}
+
+function withState(name: string, status: string, locale: "en" | "de"): string {
+  return [name, state(status, locale)].filter(Boolean).join(" · ");
 }
 
 function count(n: number, noun: string) {
@@ -61,11 +67,15 @@ export const messages = subagentsPlugin.messages({
     model: "Model",
     cwd: "Working folder",
     running: "Running…",
-    interrupted: "Interrupted",
+    interrupted: state("interrupted", "en"),
     callFailed: "The call failed.",
     uncertain: state("uncertain", "en"),
+    uncertainGuidance:
+      "The message may have been sent. Do not retry automatically. Check with the recipient or verify delivery first.",
+    resolvedRecipient: (recipient: string) => `Recipient: ${recipient}`,
     truncation: (offset: number, total: number) =>
       `More available at offset ${formatNumber(offset)} of ${formatNumber(total)}.`,
+    truncationAt: (offset: number) => `More available at offset ${formatNumber(offset)}.`,
     stopped: "Stopped",
     cancelled: "Cancelled",
     cancelledMessage: (name: string) => `Stopped messaging ${name !== "" ? name : "a peer"}`,
@@ -77,8 +87,7 @@ export const messages = subagentsPlugin.messages({
       [forked ? "Forked" : "Delegated", readOnly ? "Read-only" : "", model]
         .filter(Boolean)
         .join(" · "),
-    result: (name: string, status: string) =>
-      [name, state(status, "en")].filter(Boolean).join(" · "),
+    result: (name: string, status: string) => withState(name, status, "en"),
     runs: (n: number) => count(n, "run"),
     unhandled: (n: number) => count(n, "unhandled run"),
     peers: (n: number) => count(n, "peer"),
@@ -114,6 +123,25 @@ export const messages = subagentsPlugin.messages({
       `${live ? "Messaging" : "Messaged"} ${name !== "" ? name : "a peer"}`,
     last: (name: string, live: boolean) =>
       `${live ? "Reading" : "Read"} ${name !== "" ? `${name}’s reply` : "a reply"}`,
+    failedLast: (name: string) => `Could not read ${name === "" ? "the reply" : `${name}’s reply`}`,
+    batchSend: (n: number, name: string, live: boolean, status: string) => {
+      if (n === 0) {
+        return "No peers to message";
+      }
+      const target = name === "" ? count(n, "peer") : name;
+      return live
+        ? `Sending a message to ${target}`
+        : withState(`Message results for ${target}`, status, "en");
+    },
+    batchLast: (n: number, name: string, live: boolean, status: string) => {
+      if (n === 0) {
+        return "No peers to read replies from";
+      }
+      const target = name === "" ? count(n, "peer") : name;
+      return live
+        ? `Reading ${n === 1 ? "a reply" : "replies"} from ${target}`
+        : withState(`Reply results for ${target}`, status, "en");
+    },
     update: (live: boolean): string => (live ? "Updating activity" : "Updated activity"),
     clear: (live: boolean): string => (live ? "Clearing activity" : "Cleared activity"),
     status: (live: boolean): string => (live ? "Checking connection" : "Checked connection"),
@@ -144,11 +172,15 @@ export const messages = subagentsPlugin.messages({
     model: "Modell",
     cwd: "Arbeitsordner",
     running: "Läuft …",
-    interrupted: "Unterbrochen",
+    interrupted: state("interrupted", "de"),
     callFailed: "Der Aufruf ist fehlgeschlagen.",
     uncertain: state("uncertain", "de"),
+    uncertainGuidance:
+      "Die Nachricht wurde möglicherweise gesendet. Nicht automatisch erneut senden. Prüfe zuerst die Zustellung oder frage beim Empfänger nach.",
+    resolvedRecipient: (recipient) => `Empfänger: ${recipient}`,
     truncation: (offset, total) =>
       `Weitere Inhalte ab Position ${formatNumber(offset)} von ${formatNumber(total)}.`,
+    truncationAt: (offset) => `Weitere Inhalte ab Position ${formatNumber(offset)}.`,
     stopped: "Gestoppt",
     cancelled: "Abgebrochen",
     cancelledMessage: (name) =>
@@ -161,7 +193,7 @@ export const messages = subagentsPlugin.messages({
       [forked ? "Abgezweigt" : "Delegiert", readOnly ? "Schreibgeschützt" : "", model]
         .filter(Boolean)
         .join(" · "),
-    result: (name, status) => [name, state(status, "de")].filter(Boolean).join(" · "),
+    result: (name, status) => withState(name, status, "de"),
     runs: (n) => germanCount(n, "Auftrag", "Aufträge"),
     unhandled: (n) => germanCount(n, "offener Auftrag", "offene Aufträge"),
     peers: (n) => germanCount(n, "anderer Agent", "andere Agenten"),
@@ -201,6 +233,29 @@ export const messages = subagentsPlugin.messages({
       `Nachricht an ${name === "" ? "einen anderen Agenten" : name} ${live ? "wird gesendet" : "gesendet"}`,
     last: (name, live) =>
       `${name === "" ? "Antwort" : `Antwort von ${name}`} ${live ? "wird gelesen" : "gelesen"}`,
+    failedLast: (name) =>
+      `${name === "" ? "Antwort" : `Antwort von ${name}`} konnte nicht gelesen werden`,
+    batchSend: (n, name, live, status) => {
+      if (n === 0) {
+        return "Keine Empfänger für die Nachricht";
+      }
+      const target = name === "" ? `${formatNumber(n)} Agenten` : name;
+      return live
+        ? `Nachricht an ${target} wird gesendet`
+        : withState(`Zustellstatus für ${target}`, status, "de");
+    },
+    batchLast: (n, name, live, status) => {
+      if (n === 0) {
+        return "Keine Agenten für die Antwortabfrage";
+      }
+      const target = name === "" ? `${formatNumber(n)} Agenten` : name;
+      if (live) {
+        return n === 1
+          ? `Antwort von ${target} wird gelesen`
+          : `Antworten von ${target} werden gelesen`;
+      }
+      return withState(`Antwortstatus für ${target}`, status, "de");
+    },
     update: (live) => (live ? "Aktivität wird aktualisiert" : "Aktivität aktualisiert"),
     clear: (live) => (live ? "Aktivität wird gelöscht" : "Aktivität gelöscht"),
     status: (live) => (live ? "Verbindung wird geprüft" : "Verbindung geprüft"),

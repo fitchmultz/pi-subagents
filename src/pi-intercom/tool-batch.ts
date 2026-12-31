@@ -1,6 +1,6 @@
 import type { DeviceAddress, DeviceBatchResult, RemoteDevices } from "./devices.ts";
 import type { ToolResultLike } from "./runtime-types.ts";
-import { toolError, toolText, uniqueTargets } from "./tool-arguments.ts";
+import { toolError, toolText } from "./tool-arguments.ts";
 import type { IntercomTransport } from "./transport.ts";
 
 export type TargetPlan<T> =
@@ -25,6 +25,7 @@ interface BatchRouting<T> {
   readonly confirm?:
     | ((sendable: readonly string[]) => Promise<ToolResultLike | undefined>)
     | undefined;
+  readonly begin?: (() => void) | undefined;
 }
 
 function uniquePlans<T extends DeviceAddress>(planned: readonly Planned<T>[]): Planned<T>[] {
@@ -36,7 +37,7 @@ function uniquePlans<T extends DeviceAddress>(planned: readonly Planned<T>[]): P
     const key =
       "local" in plan
         ? `local\0${plan.local}`
-        : `remote\0${plan.remote.device.toLowerCase()}\0${plan.remote.exact === true ? plan.remote.name : plan.remote.name.toLowerCase()}`;
+        : `remote\0${plan.remote.device.toLowerCase()}\0${plan.remote.name}`;
     if (seen.has(key)) {
       return false;
     }
@@ -59,7 +60,7 @@ async function resolveRemotePlans<T extends DeviceAddress>(
   const resolved = new Map<string, TargetPlan<T>>();
   await Promise.all(
     Array.from(remoteGroups(planned).values(), async (group) => {
-      if (group.length < 2) {
+      if (group.length < 2 && routing.confirm === undefined) {
         return;
       }
       try {
@@ -101,7 +102,8 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
   routing: BatchRouting<T>,
 ): Promise<ToolResultLike> {
   const { active, devices, confirm, dispatch } = routing;
-  const names = uniqueTargets(targets);
+  // Case can distinguish full IDs even when it doesn't distinguish names.
+  const names = [...new Set(targets.map((to) => to.trim()))];
   const multipleLocal = names.filter((to) => devices.destination(to)?.kind !== "remote").length > 1;
   let snapshot: ReturnType<IntercomTransport["listSessions"]> | undefined;
   const lookup = multipleLocal
@@ -115,12 +117,22 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
   const initial = uniquePlans(
     await Promise.all(names.map(async (to) => ({ to, plan: await plan(to, lookup) }))),
   );
-  const planned = uniquePlans(await resolveRemotePlans(initial, routing));
+  let planned = uniquePlans(await resolveRemotePlans(initial, routing));
   const sendable = planned.filter(({ plan: item }) => !("result" in item));
-  if (confirm !== undefined && sendable.length > 0) {
-    const refusal = await confirm(sendable.map(({ to }) => to));
-    if (refusal !== undefined) {
-      return refusal;
+  if (sendable.length > 0) {
+    if (confirm !== undefined) {
+      const refusal = await confirm(sendable.map(({ to }) => to));
+      if (refusal !== undefined) {
+        return refusal;
+      }
+    }
+    try {
+      routing.begin?.();
+    } catch (error) {
+      planned = planned.map(({ to, plan: item }) => ({
+        to,
+        plan: "result" in item ? item : { result: routing.failed(error) },
+      }));
     }
   }
   const results = new Map<string, ToolResultLike>();

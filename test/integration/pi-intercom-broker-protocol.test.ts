@@ -342,7 +342,7 @@ nodeTest(
     assert.equal(serialized, 1);
     assert.equal(await client.projectLeads(false), undefined);
     holdList = true;
-    assert.equal(await client.projectLeads(true, undefined, 50), undefined);
+    assert.equal(await client.projectLeads(true, undefined, { timeoutMs: 50 }), undefined);
     assert.deepEqual(await client.projectLeads(false), [], "a timeout leaves the roster dirty");
     assert.equal(
       await client.park(),
@@ -430,6 +430,174 @@ nodeTest(
       texts,
     );
     assert.deepEqual(await exited, [0, null]);
+  },
+);
+
+nodeTest(
+  "a sibling invalidation following an in-flight reply is retained across frames",
+  async (t) => {
+    isolatedAgent(t);
+    const sockets = new Set<net.Socket>();
+    const first = Promise.withResolvers<() => void>();
+    const lineage = { rootSessionId: "shared-root", parentSessionId: "shared-root" };
+    const reader = { ...lineage, id: "fixture-reader", name: "reader", cwd: ".", model: "fixture" };
+    const peer = { ...reader, id: "fixture-peer", name: "peer", status: "thinking" };
+    let connections = 0;
+    let lists = 0;
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("error", () => undefined);
+      socket.on("close", () => sockets.delete(socket));
+      const legacy = ++connections === 2;
+      socket.on(
+        "data",
+        createMessageReader(
+          (value) => {
+            const message = record(value);
+            if (message["type"] === "register") {
+              assert.equal(message["siblingChanges"], 1);
+              writeMessage(socket, {
+                type: "registered",
+                sessionId: reader.id,
+                ...(legacy ? {} : { siblingChanges: 1 }),
+              });
+            } else if (message["type"] === "list") {
+              lists++;
+              assert.equal(message["siblingChanges"], legacy ? undefined : 1);
+              const reply = { type: "sessions", requestId: message["requestId"] };
+              if (lists === 1) {
+                first.resolve(() => {
+                  socket.write(
+                    encodedFrame({ ...reply, sessions: [] }, { type: "siblings_changed" }),
+                  );
+                });
+              } else {
+                const row = { ...peer, workingOn: `revision ${lists}` };
+                writeMessage(socket, { ...reply, sessions: legacy ? [reader, row] : [row] });
+              }
+            } else if (message["type"] === "unregister") {
+              socket.end();
+            }
+          },
+          (error) => socket.destroy(error),
+        ),
+      );
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(prepareBrokerSocketPath(), resolve);
+    });
+    const client = new IntercomClient();
+    client.on("error", () => undefined);
+    deferCleanup(t, async () => {
+      await client.disconnect();
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    });
+    await client.connect(reader, reader.id);
+    const pending = [client.activeSiblings(), client.activeSiblings()];
+    (await first.promise)();
+    assert.deepEqual(await Promise.all(pending), [[], []]);
+    assert.equal(lists, 1, "concurrent boundaries share a wire read");
+    assert.equal((await client.activeSiblings())?.[0]?.workingOn, "revision 2");
+    assert.equal((await client.activeSiblings())?.[0]?.workingOn, "revision 2");
+    assert.equal(lists, 2, "the second reply remains usable without another request");
+    await client.disconnect();
+    assert.equal(await client.activeSiblings(), undefined);
+    await client.connect(reader, reader.id);
+    assert.equal((await client.activeSiblings())?.[0]?.workingOn, "revision 3");
+    assert.equal((await client.activeSiblings())?.[0]?.workingOn, "revision 4");
+    await client.disconnect();
+    await client.connect(reader, reader.id);
+    assert.deepEqual(
+      (await client.activeSiblings())?.map((row) => row.workingOn),
+      ["revision 5"],
+    );
+    assert.equal(lists, 5, "a new registration starts without a cached snapshot");
+  },
+);
+
+nodeTest(
+  "only negotiated sibling observers receive one dirty signal per burst, including parking",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const lineage = { rootSessionId: "shared-root", parentSessionId: "shared-root" };
+    const reader = { ...lineage, cwd: ".", model: "fixture" };
+    const frames = new Map<boolean, Record<string, unknown>[]>();
+    const observe = async (negotiated: boolean) => {
+      const raw = net.connect(prepareBrokerSocketPath());
+      deferCleanup(t, () => {
+        raw.destroy();
+      });
+      const received: Record<string, unknown>[] = [];
+      frames.set(negotiated, received);
+      raw.on(
+        "data",
+        createMessageReader(
+          (value) => received.push(record(value)),
+          (error) => raw.destroy(error),
+        ),
+      );
+      await once(raw, "connect");
+      writeMessage(raw, {
+        type: "register",
+        requestedId: negotiated ? "new-reader" : "old-reader",
+        session: reader,
+        ...(negotiated ? { siblingChanges: 1 } : {}),
+      });
+      await waitFor(() => received[0]?.["type"] === "registered", "observer registration");
+      assert.equal(received[0]?.["siblingChanges"], negotiated ? 1 : undefined);
+      return async (requestId: string, siblings = true) => {
+        writeMessage(raw, {
+          type: "list",
+          requestId,
+          stream: true,
+          ...(siblings ? { siblings, ...(negotiated ? { siblingChanges: 1 } : {}) } : {}),
+        });
+        await waitFor(
+          () =>
+            received.some((frame) => frame["requestId"] === requestId && frame["more"] !== true),
+          "observer list barrier",
+        );
+        return received.find((frame) => frame["requestId"] === requestId)?.["sessions"];
+      };
+    };
+    const old = await observe(false);
+    const current = await observe(true);
+    assert.deepEqual(await current("initial"), []);
+    await old("initial");
+    const peer = new IntercomClient();
+    deferCleanup(t, () => peer.disconnect());
+    await peer.connect({ ...reader, name: "busy-peer", status: "thinking" }, "busy-peer");
+    peer.updatePresence({ workingOn: "first" });
+    peer.updatePresence({ workingOn: "final" });
+    const listed = (await peer.listSessions()).find((row) => row.id === "busy-peer");
+    assert.equal(listed?.workingOn, "final");
+    assert.partialDeepStrictEqual(await current("joined"), [
+      { id: "busy-peer", workingOn: "final" },
+    ]);
+    assert.equal(await peer.park(), true);
+    assert.deepEqual(await current("parked"), []);
+    await peer.park(false);
+    await peer.listSessions();
+    assert.partialDeepStrictEqual(await current("unparked"), [
+      { id: "busy-peer", workingOn: "final" },
+    ]);
+    await peer.disconnect();
+    await waitFor(
+      () => frames.get(true)?.some((frame) => frame["type"] === "session_left") === true,
+      "peer departure",
+    );
+    assert.deepEqual(await current("left"), []);
+    await old("barrier", false);
+    const notices = (negotiated: boolean) =>
+      frames.get(negotiated)?.filter((frame) => frame["type"] === "siblings_changed").length;
+    assert.equal(notices(true), 4, "join and claim burst, park, unpark, and departure");
+    assert.equal(notices(false), 0, "old observer receives only known protocol frames");
   },
 );
 

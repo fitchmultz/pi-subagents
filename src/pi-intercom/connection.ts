@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
@@ -113,13 +112,18 @@ export class IntercomConnection {
   get active(): IntercomTransport | null {
     return this.client;
   }
-  get siblingClient(): Pick<IntercomClient, "sessionId" | "listSiblings"> | null {
+  get siblingClient(): Pick<IntercomClient, "activeSiblings"> | null {
     return this.client;
   }
   get projectClient():
     | Pick<
         IntercomClient,
-        "projectLeads" | "updatePresence" | "once" | "off" | "waitForProjectChange"
+        | "projectLeads"
+        | "hasProjectLeadChanges"
+        | "updatePresence"
+        | "once"
+        | "off"
+        | "waitForProjectChange"
       >
     | undefined {
     return this.client?.supportsProjectLeads === true ? this.client : undefined;
@@ -340,20 +344,6 @@ export class IntercomConnection {
       this.hooks.gitMoved?.();
     }
   }
-  private async readGitHead(cwd: string, force: boolean): Promise<NativeGitHeadSnapshot | null> {
-    const cached = this.gitHeadCache;
-    if (!force && cached?.cwd === cwd) {
-      if (cached.headPath === null) {
-        return cached;
-      }
-      try {
-        return { headPath: cached.headPath, headContent: await readFile(cached.headPath, "utf8") };
-      } catch {
-        // Rediscover a moved or removed checkout.
-      }
-    }
-    return await readNativeGitHeadSnapshot(cwd);
-  }
   private async runGitRefresh(
     ctx: ExtensionContext,
     cwd: string,
@@ -362,7 +352,7 @@ export class IntercomConnection {
   ): Promise<void> {
     const generation = this.lifecycle.generation;
     try {
-      const snapshot = await this.readGitHead(cwd, force);
+      const snapshot = await readNativeGitHeadSnapshot(cwd);
       if (controller.signal.aborted || (!force && this.unchangedGitHead(cwd, snapshot))) {
         return;
       }
@@ -386,11 +376,17 @@ export class IntercomConnection {
   }
   private unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null): boolean {
     const cached = this.gitHeadCache;
+    if (snapshot === null || cached?.cwd !== cwd) {
+      return false;
+    }
+    if (cached.headPath === null || snapshot.headPath === null) {
+      return cached.headPath === snapshot.headPath;
+    }
     return (
-      snapshot !== null &&
-      cached?.cwd === cwd &&
-      cached.headPath === snapshot.headPath &&
-      cached.headContent === snapshot.headContent
+      cached.checkout === snapshot.checkout &&
+      cached.headContent === snapshot.headContent &&
+      cached.config === snapshot.config &&
+      cached.worktreeConfig === snapshot.worktreeConfig
     );
   }
   private startGitRefresh(force = true): Promise<void> {

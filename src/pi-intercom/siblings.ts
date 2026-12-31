@@ -5,7 +5,6 @@ import type { IntercomConnection } from "./connection.ts";
 import { retainedBranchEntries, type IntercomLifecycle } from "./lifecycle.ts";
 import { previewText } from "./message-format.ts";
 import { applySiblingCue, siblingCue, type SiblingRoster } from "./sibling-roster.ts";
-import { sessionBusyState } from "./ui/session-format.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 
 const TYPE = "intercom-siblings";
@@ -37,18 +36,11 @@ export function registerSiblings(
       if (!client) {
         return;
       }
-      const rows = await client.listSiblings();
-      const self = rows.find((row) => row.id === client.sessionId);
-      if (self?.parentSessionId === undefined || client !== connection.siblingClient) {
+      const rows = await client.activeSiblings();
+      if (rows === undefined || client !== connection.siblingClient) {
         return;
       }
       const siblings = rows
-        .filter(
-          (row) =>
-            row.id !== self.id &&
-            row.parentSessionId === self.parentSessionId &&
-            sessionBusyState(row) === "busy",
-        )
         .map((row) => ({ to: row.id, name: previewText(row.name), workingOn: row.workingOn }))
         .sort((left, right) => left.to.localeCompare(right.to));
       return siblingCue(last, siblings);

@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
@@ -16,6 +17,7 @@ import {
   executeIntercom,
   observedSession,
   failureOf,
+  inboundId,
 } from "../support/native-intercom-replay.ts";
 import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
 
@@ -250,6 +252,10 @@ nodeTest(
     assert.equal(at(input, "content", "text"), "safe send");
     assert.equal(Object.hasOwn(input, "delivery"), false);
     assert.notEqual((await sending).isError, true);
+    const start = receiver.session.sessionManager
+      .getEntries()
+      .find((entry) => entry.type === "custom" && entry.customType === "intercom_send_start");
+    assert.equal(Object.hasOwn(record(at(start, "data")), "device"), false);
     assert.match(
       (
         await failureOf(
@@ -344,7 +350,11 @@ for (const stage of ["resolution", "confirmation"]) {
     assert.equal(
       owner.session.sessionManager
         .getEntries()
-        .some((entry) => entry.type === "custom" && entry.customType === "intercom_sent"),
+        .some(
+          (entry) =>
+            entry.type === "custom" &&
+            (entry.customType === "intercom_sent" || entry.customType === "intercom_send_start"),
+        ),
       false,
     );
     assert.equal(result.isError, true);
@@ -447,6 +457,71 @@ nodeTest(
   },
 );
 
+for (const batch of [false, true]) {
+  nodeTest(
+    `native ${batch ? "batch" : "scalar"} last cannot follow a departed ID as a name`,
+    async (t) => {
+      const reader = await makeSession(t, `last-${batch ? "batch" : "scalar"}-race`);
+      const original = new IntercomClient();
+      const replacement = new IntercomClient();
+      for (const client of [original, replacement]) {
+        t.after(() => client.disconnect());
+      }
+      const id = "last-original-peer";
+      const alias = "last-original-name";
+      const otherId = "last-replacement-peer";
+      await original.connect({ name: alias, cwd: root, model: "fixture" }, id);
+      await replacement.connect({ name: id, cwd: root, model: "fixture" }, otherId);
+      let reads = 0;
+      replacement.on("last_request", ({ requestId }: { readonly requestId: string }) => {
+        reads += 1;
+        replacement.respondLast(requestId, {
+          session: { id: otherId, name: id, cwd: root, model: "fixture" },
+          entryId: "replacement",
+          text: "Someone else's history",
+          offset: 0,
+          totalLength: "Someone else's history".length,
+        });
+      });
+      let release: (() => void) | undefined;
+      const write: unknown = Reflect.get(net.Socket.prototype, "write");
+      assert.ok(typeof write === "function");
+      t.mock.method(
+        net.Socket.prototype,
+        "write",
+        function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+          const chunk = args[0];
+          if (Buffer.isBuffer(chunk)) {
+            const json = chunk.subarray(4).toString();
+            if (json.includes('"type":"last_request"') && json.includes(`:"${id}"`)) {
+              release = () => {
+                Reflect.apply(write, this, args);
+              };
+              return true;
+            }
+          }
+          return Reflect.apply(write, this, args) === true;
+        },
+      );
+      const pending = executeIntercom(reader, { action: "last", to: batch ? [alias] : alias });
+      try {
+        await waitFor(() => release !== undefined, "last read at the broker socket");
+        await original.disconnect();
+        await waitFor(
+          async () => !(await replacement.listSessions()).some((row) => row.id === id),
+          "last target departed after the lookup",
+        );
+      } finally {
+        release?.();
+      }
+      const result = await pending;
+      assert.equal(reads, 0);
+      assert.equal(result.isError, true);
+      assert.match(text(result.content[0]?.text), /Session not found/);
+    },
+  );
+}
+
 nodeTest("last reports the end and valid range past empty and non-empty histories", async (t) => {
   const reader = await makeSession(t, "last-eof");
   const peer = await makeSession(t, "last-owner");
@@ -545,12 +620,53 @@ nodeTest("native send resolves this device's qualified targets on the local brok
   const main = await makeSession(t, "local-sender", { config });
   const peer = await makeSession(t, "local-peer", { config });
   peer.faux.setResponses([fauxAssistantMessage("Noted")]);
-
-  const sent = await executeIntercom(main, {
+  main.faux.setResponses([fauxAssistantMessage("Inbound while outbound is pending.")]);
+  let release: (() => void) | undefined;
+  const write: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.ok(typeof write === "function");
+  t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (
+        Buffer.isBuffer(chunk) &&
+        chunk.subarray(4).toString().includes('"text":"Deploy finished."')
+      ) {
+        release = () => {
+          Reflect.apply(write, this, args);
+        };
+        return true;
+      }
+      return Reflect.apply(write, this, args) === true;
+    },
+  );
+  const pending = executeIntercom(main, {
     action: "send",
     to: "local-peer@HOME",
     message: "Deploy finished.",
   });
+  const { sessionManager } = main.session;
+  try {
+    await waitFor(() => release !== undefined, "dispatch at the local broker socket");
+    const entries = sessionManager.getEntries();
+    assert.equal(
+      entries.filter(
+        (entry) => entry.type === "custom" && entry.customType === "intercom_send_start",
+      ).length,
+      1,
+      "the request boundary exists before the send reaches the broker",
+    );
+    await main.send("during-outbound-dispatch");
+    await waitFor(
+      () => main.visible("during-outbound-dispatch").length === 1,
+      "native inbound publication before the outbound acknowledgement",
+    );
+  } finally {
+    release?.();
+    await pending;
+  }
+  const sent = await pending;
   assert.match(text(sent.content[0]?.text), /^Message sent to local-peer@HOME /);
   const sentId = text(at(sent, "details", "messageId"));
   await waitFor(() => peer.visible(sentId).length === 1 && peer.session.isIdle, "the local send");
@@ -559,6 +675,26 @@ nodeTest("native send resolves this device's qualified targets on the local brok
   await duplicate.connect({ name: "local-peer", cwd: root, model: "fixture" }, "duplicate-peer");
   const peerId = (await registeredSession(peer.sender, peer.session.sessionManager.getSessionId()))
     .id;
+  const journal = fixture.parseSessionEntries(
+    readFileSync(text(sessionManager.getSessionFile()), "utf8"),
+  );
+  const boundary = journal.findIndex(
+    (entry) => entry.type === "custom" && entry.customType === "intercom_send_start",
+  );
+  const inbound = journal.findIndex((entry) => inboundId(entry) === "during-outbound-dispatch");
+  const accepted = journal.findIndex(
+    (entry) => entry.type === "custom" && entry.customType === "intercom_sent",
+  );
+  assert.ok(boundary >= 0 && boundary < inbound && inbound < accepted);
+  const requestId = text(at(journal[boundary], "data", "requestId"));
+  assert.deepEqual(at(journal[accepted], "data"), {
+    to: "local-peer@HOME",
+    message: { text: "Deploy finished." },
+    timestamp: numberValue(at(journal[accepted], "data", "timestamp")),
+    messageId: sentId,
+    requestId,
+    recipient: peerId,
+  });
   const failure = await failureOf(
     executeIntercom(main, { action: "send", to: "local-peer@HOME", message: "Ambiguous target" }),
   );

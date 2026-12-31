@@ -239,10 +239,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
   registerIntercomTools(
     pi,
     {
-      execute: async (params, signal, ctx) =>
+      execute: async (params, signal, ctx, onUpdate) =>
         toolHost
           ? toolError("Intercom is disabled in tool-host mode.")
-          : (await loadTools()).execute(params, signal, ctx),
+          : (await loadTools()).execute(params, signal, ctx, onUpdate),
     },
     child ? undefined : compactCards,
   );

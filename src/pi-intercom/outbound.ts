@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
 import type { InboundJournal } from "./inbound-journal.ts";
 import type { SendResult } from "./broker/client.ts";
 import type { IntercomTransport } from "./transport.ts";
@@ -53,16 +54,12 @@ export class IntercomOutbound {
     this.owners = owners;
     this.config = config;
   }
-  private recordSent(
-    to: string,
-    options: Readonly<Record<string, unknown>>,
-    result: SendResult,
-  ): void {
-    this.owners.pi.appendEntry("intercom_sent", {
-      to,
-      message: options,
-      messageId: result.id,
-      timestamp: Date.now(),
+  private recordStart(ctx: ExtensionContext, requestId: string): void {
+    const { device } = this.config;
+    this.owners.pi.appendEntry("intercom_send_start", {
+      requestId,
+      sessionId: ctx.sessionManager.getSessionId(),
+      ...(device === undefined ? {} : { device }),
     });
   }
   private async confirm(
@@ -70,9 +67,6 @@ export class IntercomOutbound {
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    if (!this.config.confirmSend || !ctx.hasUI) {
-      return true;
-    }
     const attachmentText = formatAttachments(params.attachments ?? []);
     const to = params.to;
     const recipients = typeof to === "string" || to === undefined ? (to ?? "") : to.join('", "');
@@ -82,10 +76,30 @@ export class IntercomOutbound {
       signal ? { signal } : undefined,
     );
   }
+  private async pinForConfirmation(
+    target: SendTarget,
+    signal: AbortSignal | undefined,
+  ): Promise<SendTarget | null> {
+    if (target.kind === "local") {
+      return target.exact === true ? target : null;
+    }
+    const [resolved] = await this.owners.devices.resolveBatch([target], signal);
+    if (resolved === undefined) {
+      throw new Error("No target resolution returned.");
+    }
+    if (!resolved.ok) {
+      throw resolved.error instanceof Error
+        ? resolved.error
+        : new Error(errorMessage(resolved.error));
+    }
+    return resolved.value;
+  }
   private sent(
     to: string,
+    recipient: string,
     options: ReturnType<typeof sendOptions>,
     result: SendResult,
+    requestId: string,
   ): ToolResultLike {
     const outcome = toolText(formatSendReceipt(to, result), {
       messageId: result.id,
@@ -96,7 +110,14 @@ export class IntercomOutbound {
     });
     const { lifecycle, connection, reporter } = this.owners;
     try {
-      this.recordSent(to, options, result);
+      this.owners.pi.appendEntry("intercom_sent", {
+        to,
+        message: options,
+        messageId: result.id,
+        timestamp: Date.now(),
+        requestId,
+        recipient,
+      });
     } catch (error) {
       reporter.report(
         undefined,
@@ -141,8 +162,15 @@ export class IntercomOutbound {
       if (targetsSelf(target, active.sessionId)) {
         return toolError("Cannot message the current session");
       }
-      if (!(await this.confirm(params, call.ctx, call.signal))) {
-        return sendCancelled();
+      if (this.config.confirmSend && call.ctx.hasUI) {
+        target = await this.pinForConfirmation(target, call.signal);
+        if (target === null) {
+          return missingLocalTarget(to);
+        }
+        call.signal?.throwIfAborted();
+        if (!(await this.confirm(params, call.ctx, call.signal))) {
+          return sendCancelled();
+        }
       }
     } catch (error) {
       return call.signal?.aborted === true
@@ -158,6 +186,19 @@ export class IntercomOutbound {
     { ctx, signal }: { readonly ctx: ExtensionContext; readonly signal: AbortSignal | undefined },
   ): Promise<ToolResultLike> {
     const options = sendOptions(params);
+    const requestId = randomUUID();
+    const confirm = async (sendable: readonly string[]) => {
+      try {
+        signal?.throwIfAborted();
+        return (await this.confirm({ ...params, to: sendable }, ctx, signal))
+          ? undefined
+          : sendCancelled();
+      } catch (error) {
+        return signal?.aborted === true
+          ? sendCancelled()
+          : sendFailure(error, { kind: "not-sent" });
+      }
+    };
     return await executeSendBatch(targets, {
       active,
       devices: this.owners.devices,
@@ -165,21 +206,11 @@ export class IntercomOutbound {
       signal,
       from: this.senderInfo(active, ctx),
       isReply: (to) => this.owners.journal.isReply(ctx, to),
-      accepted: (to, result) => this.sent(to, options, result),
-      confirm: async (sendable) => {
-        try {
-          if (
-            signal?.aborted === true ||
-            !(await this.confirm({ ...params, to: sendable }, ctx, signal))
-          ) {
-            return sendCancelled();
-          }
-          return;
-        } catch (error) {
-          return signal?.aborted === true
-            ? sendCancelled()
-            : sendFailure(error, { kind: "not-sent" });
-        }
+      accepted: (to, result, recipient) => this.sent(to, recipient, options, result, requestId),
+      confirm: this.config.confirmSend && ctx.hasUI ? confirm : undefined,
+      begin: () => {
+        signal?.throwIfAborted();
+        this.recordStart(ctx, requestId);
       },
     });
   }
@@ -198,22 +229,24 @@ export class IntercomOutbound {
   ): Promise<ToolResultLike> {
     const options = sendOptions(params);
     let progress: SendProgress = { kind: "not-sent" };
-    let result: SendResult;
     try {
       if (signal?.aborted === true) {
         return sendCancelled();
       }
+      const from = target.kind === "remote" ? this.senderInfo(active, ctx) : undefined;
+      const requestId = randomUUID();
+      this.recordStart(ctx, requestId);
       progress = { kind: "unconfirmed" };
-      result = await (target.kind === "local"
-        ? active.send(target, options)
-        : this.owners.devices.send(active, target, {
-            options,
-            signal,
-            from: this.senderInfo(active, ctx),
-          }));
+      const result =
+        target.kind === "local"
+          ? { ...(await active.send({ ...target, exact: true }, options)), recipient: target.to }
+          : await this.owners.devices.send(active, target, { options, signal, from });
+      progress = { kind: "acknowledged", result };
+      return result.accepted
+        ? this.sent(to, result.recipient, options, result, requestId)
+        : deliveryFailure(to, result);
     } catch (error) {
       return sendFailure(error, progress);
     }
-    return result.accepted ? this.sent(to, options, result) : deliveryFailure(to, result);
   }
 }

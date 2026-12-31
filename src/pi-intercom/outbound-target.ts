@@ -17,7 +17,7 @@ export async function resolveSendTarget(
 ): Promise<SendTarget | null> {
   const device = devices.address(to);
   if (device?.kind === "remote") {
-    return isReply(to.trim()) ? { ...device, exact: true } : device;
+    return isReply(`${device.name}@${device.device}`) ? { ...device, exact: true } : device;
   }
   const name = (device?.name ?? to).trim();
   const resolved = await resolveConnectedTarget(active, name, device?.suffix ?? "");

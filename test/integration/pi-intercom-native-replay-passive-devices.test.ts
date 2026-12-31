@@ -4,7 +4,7 @@ import { ChildProcess } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { channel as diagnosticChannel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -211,7 +211,7 @@ nodeTest("passive device leads bootstrap the requesting alias only", async (t) =
   await f.change(
     receiver.client,
     async () => {
-      await listDeviceLeads("mobile", "far", undefined, true);
+      await listDeviceLeads("mobile", "FAR", undefined, true);
     },
     ["main"],
   );
@@ -428,8 +428,8 @@ nodeTest(
   },
 );
 
-function passiveReceiver(t: TestContext) {
-  const config = { device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] };
+function passiveReceiver(t: TestContext, passive = "mobile") {
+  const config = { device: "far", otherDevices: ["mobile"], passiveDevices: [passive] };
   writeFileSync(path.join(agentDir, "intercom/config.json"), JSON.stringify(config));
   const receiver = new DeviceLeads(new Map());
   t.after(() => receiver.stop());
@@ -475,11 +475,12 @@ nodeTest(
   "passive device leads park silently after an empty bootstrap across clock jumps and new mains",
   async (t) => {
     const f = publicationFixture(t);
-    const receiver = passiveReceiver(t);
+    const receiver = passiveReceiver(t, "MOBILE");
     const children = observeDeviceProcesses(t);
     let now = Date.now();
     t.mock.method(Date, "now", () => now);
-    const matches = (reader = f.reader) => receiver.matches(reader).map((row) => row.name);
+    const matches = (reader = f.reader) =>
+      receiver.matches({ lead: { ...reader.lead, devices: ["MOBILE"] } }).map((row) => row.name);
     assert.deepEqual(matches(), []);
     await nextTurn();
     assert.equal(children.length, 1);
@@ -923,13 +924,13 @@ nodeTest(
       const client = net.connect(pathName);
       const socket: unknown = (await accepted)[0];
       assert.ok(socket instanceof net.Socket);
-      const header = { version: 1, type: "publish-leads", origin: "mobile" };
+      const header = { version: 1, type: "publish-leads", origin: "MOBILE" };
       discovery.receive(socket, {
         ...header,
         row: { id, cwd: ".", model: "pi", leadSignals: work.leadSignals },
       });
       discovery.receive(socket, header);
-      await once(client, "data");
+      await once(client, "data", { signal: AbortSignal.timeout(2000) });
       return client;
     };
     await using first = await publish("first");
@@ -945,11 +946,10 @@ nodeTest(
     );
     assert.ok(!current.destroyed);
     const closed = once(current, "close", { signal: AbortSignal.timeout(5000) });
-    writeFileSync(
-      path.join(agentDir, "intercom/config.json"),
-      JSON.stringify({ device: "far", otherDevices: [] }),
-    );
-    assert.deepEqual(discovery.matches(reader), [], "a profile edit revokes a live stream");
+    const file = path.join(agentDir, "intercom/config.json");
+    writeFileSync(`${file}.next`, JSON.stringify({ device: "far", otherDevices: [] }));
+    renameSync(`${file}.next`, file);
+    assert.deepEqual(discovery.matches(reader), [], "atomic replacement revokes a live stream");
     await closed;
   },
 );
@@ -1135,5 +1135,56 @@ nodeTest(
       },
       ["main"],
     );
+  },
+);
+
+nodeTest(
+  "passive device leads stop a live outgoing publisher when publishLeads is disabled",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const { leads, file } = await localDevice(t, f, {
+      device: "Mobile",
+      otherDevices: ["far"],
+      publishLeads: true,
+    });
+    mkdirSync(f.devices.farRuntime, { recursive: true });
+    await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+    await once(server, "listening");
+    const connected = once(server, "connection", { signal: AbortSignal.timeout(5000) });
+    leads.changed();
+    const socket: unknown = (await connected)[0];
+    assert.ok(socket instanceof net.Socket);
+    const committed: PromiseWithResolvers<string> = Promise.withResolvers();
+    try {
+      socket.on(
+        "data",
+        createMessageReader((value) => {
+          const frame = record(value);
+          if (frame["row"] === undefined) {
+            writeMessage(socket, { type: "published" });
+            committed.resolve(text(frame["origin"]));
+          }
+        }, committed.reject),
+      );
+      assert.equal(await committed.promise, "Mobile");
+      const publishCall = f.devices.calls().find((line) => line.includes(" far "));
+      assert.match(
+        text(publishCall),
+        /-S none -o ControlMaster=no -o ServerAliveInterval=0 -o TCPKeepAlive=no far /u,
+        "live publication preserves PRIVATE_SSH_OPTIONS and canonical alias",
+      );
+
+      // Disabling publishLeads stops the live outgoing publisher stream immediately.
+      const closed = once(socket, "close", { signal: AbortSignal.timeout(5000) });
+      writeFileSync(
+        file,
+        JSON.stringify({ device: "Mobile", otherDevices: ["far"], publishLeads: false }),
+      );
+      leads.changed();
+      await closed;
+    } finally {
+      socket.destroy();
+    }
   },
 );

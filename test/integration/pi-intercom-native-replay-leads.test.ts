@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
@@ -430,6 +430,303 @@ nodeTest(
     assert.deepEqual([...lead.errors, ...peer.errors], []);
   },
 );
+
+function holdProjectLists(t: TestContext, count: number) {
+  const held = Array.from({ length: count }, () => Promise.withResolvers<() => void>());
+  let lists = 0;
+  const original: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.ok(typeof original === "function");
+  t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (Buffer.isBuffer(chunk) && chunk.subarray(4).toString().includes('"projectLeads":true')) {
+        const frame = held[lists++];
+        if (frame) {
+          frame.resolve(() => {
+            Reflect.apply(original, this, args);
+          });
+          return true;
+        }
+      }
+      return Reflect.apply(original, this, args) === true;
+    },
+  );
+  return {
+    lists: () => lists,
+    async release(index: number) {
+      const frame = held[index];
+      assertDefined(frame);
+      return await frame.promise;
+    },
+  };
+}
+
+async function activeLeadFixture(t: TestContext, cwd: string): Promise<IntercomClient> {
+  execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+  const witness = new IntercomClient();
+  t.after(() => witness.disconnect());
+  await witness.connect({
+    ...(await resolveSessionGitContext(cwd)),
+    name: "slow-overlap",
+    model: "fixture",
+    incarnation: randomUUID(),
+  });
+  witness.updatePresence({ leadPaths: ["theirs.ts"] });
+  await witness.listSessions();
+  return witness;
+}
+
+function leadContext({ messages }: TranscriptContext): string {
+  return JSON.stringify(messages.filter((message) => message.role !== "toolResult"));
+}
+
+for (const listTimeoutMs of [2_000, 75]) {
+  nodeTest(
+    `native project leads respect ${listTimeoutMs}ms RPC timeout independently of the prompt`,
+    async (t) => {
+      const cwd = path.join(root, `delayed-leads-${listTimeoutMs}`);
+      const witness = await activeLeadFixture(t, cwd);
+      const reader = await makeSession(t, "reader", { cwd, config: { listTimeoutMs } });
+      const held = holdProjectLists(t, 1);
+      const counts: number[] = [];
+      const requests: string[] = [];
+      const check = () =>
+        fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+          stopReason: "toolUse",
+        });
+      const short = listTimeoutMs < 500;
+      const note = (context: TranscriptContext) => {
+        counts.push(held.lists());
+        requests.push(leadContext(context));
+      };
+      reader.faux.setResponses([
+        async (context) => {
+          note(context);
+          if (short) {
+            // The expired frame still reaches the real broker. Its reply must not be installed.
+            (await held.release(0))();
+            await executeIntercom(reader, { action: "list" });
+            witness.updatePresence({ leadPaths: null });
+            await witness.listSessions();
+          }
+          return check();
+        },
+        ...Array.from({ length: 3 }, () => (context: TranscriptContext) => {
+          note(context);
+          return check();
+        }),
+        async (context) => {
+          note(context);
+          if (!short) {
+            (await held.release(0))();
+            await executeIntercom(reader, { action: "list" });
+          }
+          return check();
+        },
+        (context) => {
+          note(context);
+          return fauxAssistantMessage("Done.");
+        },
+      ]);
+      const run = reader.session.prompt("Begin.");
+      await held.release(0);
+      await waitFor(
+        () => requests.length >= 1,
+        "model starts while the lead list is still held",
+        short ? 350 : 1_200,
+      );
+      await run;
+      assert.deepEqual(counts, short ? [1, 2, 2, 2, 2, 2] : [1, 1, 1, 1, 1, 1]);
+      assert.doesNotMatch(requests[0] ?? "", /slow-overlap/u);
+      if (short) {
+        assert.doesNotMatch(requests.at(-1) ?? "", /slow-overlap/u);
+      } else {
+        assert.doesNotMatch(requests.at(-2) ?? "", /slow-overlap/u);
+        assert.match(requests.at(-1) ?? "", /slow-overlap.*theirs\.ts/u);
+      }
+    },
+  );
+}
+
+for (const completion of ["settled", "aborted", "replaced"] as const) {
+  nodeTest(`a late lead cue stays scoped when its run is ${completion}`, async (t) => {
+    const cwd = path.join(root, `settled-leads-${completion}`);
+    await activeLeadFixture(t, cwd);
+    const reader = await makeSession(t, "waiting-reader", {
+      cwd,
+      config: { listTimeoutMs: 2_000 },
+      configure(pi) {
+        pi.on("agent_start", () => {
+          pi.events.emit("pi-subagents:children-active", true);
+        });
+      },
+    });
+    const held = holdProjectLists(t, 2);
+    const started = gate(t);
+    const finish = gate(t);
+    const next = Promise.withResolvers<string>();
+    reader.faux.setResponses([
+      async () => {
+        started.resolve();
+        await finish.promise;
+        return fauxAssistantMessage("Done.");
+      },
+      (context) => {
+        next.resolve(leadContext(context));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    const run = reader.session.prompt("Begin.");
+    const release = await held.release(0);
+    await started.promise;
+    const stopping = completion === "aborted" ? reader.session.abort() : undefined;
+    finish.resolve();
+    await stopping;
+    await run;
+    release();
+    await executeIntercom(reader, { action: "list" });
+    if (completion === "replaced") {
+      await reader.runtime.newSession();
+    }
+    await reader.runtime.session.prompt("Begin.");
+    if (completion === "settled") {
+      assert.match(await next.promise, /slow-overlap.*theirs\.ts/u);
+    } else {
+      assert.equal(held.lists(), 2);
+      assert.doesNotMatch(await next.promise, /slow-overlap/u);
+    }
+  });
+}
+
+for (const hadChildren of [false, true]) {
+  nodeTest(
+    `withdrawn lead refreshes after ${hadChildren ? "its last child ends" : "settling without children"}`,
+    async (t) => {
+      const cwd = path.join(root, `withdrawn-lead-${hadChildren}`);
+      const witness = await activeLeadFixture(t, cwd);
+      let endChildren: (() => void) | undefined;
+      const reader = await makeSession(t, "withdrawn-reader", {
+        cwd,
+        config: { listTimeoutMs: 2_000 },
+        configure(pi) {
+          if (hadChildren) {
+            pi.on("agent_start", () => {
+              pi.events.emit("pi-subagents:children-active", true);
+            });
+            endChildren = () => pi.events.emit("pi-subagents:children-active", false);
+          }
+        },
+      });
+      const id = nativePeerId(reader.session.sessionManager.getSessionId());
+      const held = holdProjectLists(t, 1);
+      const seen: string[] = [];
+      reader.faux.setResponses([
+        async (context) => {
+          seen.push(leadContext(context));
+          (await held.release(0))();
+          await executeIntercom(reader, { action: "list" });
+          assert.equal(
+            (await witness.projectLeads(true))?.some((row) => row.id === id),
+            true,
+          );
+          return fauxAssistantMessage("Done.");
+        },
+        (context) => {
+          seen.push(leadContext(context));
+          return fauxAssistantMessage("Done.");
+        },
+      ]);
+      await reader.session.prompt("Begin.");
+      endChildren?.();
+      await executeIntercom(reader, { action: "list" });
+      assert.equal(
+        (await witness.projectLeads(true))?.some((row) => row.id === id),
+        false,
+        "the reader withdrew before its peer changed",
+      );
+      witness.updatePresence({ leadPaths: null });
+      witness.updatePresence({ name: "fresh-overlap", leadPaths: ["now.ts"] });
+      await witness.listSessions();
+      await reader.session.prompt("Begin.");
+      assert.doesNotMatch(seen[0] ?? "", /slow-overlap/u);
+      assert.doesNotMatch(seen[1] ?? "", /slow-overlap/u);
+      assert.match(seen[1] ?? "", /fresh-overlap.*now\.ts/u);
+    },
+  );
+}
+
+nodeTest("a still-published lead can observe its pending roster on the next prompt", async (t) => {
+  const cwd = path.join(root, "published-inflight-lead");
+  const witness = await activeLeadFixture(t, cwd);
+  const nextPrompt = gate(t);
+  let prompts = 0;
+  const reader = await makeSession(t, "published-inflight-reader", {
+    cwd,
+    config: { listTimeoutMs: 2_000 },
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", () => {
+        if (++prompts === 2) {
+          setImmediate(nextPrompt.resolve);
+        }
+      });
+      pi.on("agent_start", () => {
+        pi.events.emit("pi-subagents:children-active", true);
+      });
+    },
+  });
+  const held = holdProjectLists(t, 1);
+  const requests: string[] = [];
+  reader.faux.setResponses(
+    [1, 2].map(() => (context: TranscriptContext) => {
+      requests.push(leadContext(context));
+      return fauxAssistantMessage("Done.");
+    }),
+  );
+  await reader.session.prompt("Begin.");
+  const release = await held.release(0);
+  assert.equal(held.lists(), 1);
+  const id = nativePeerId(reader.session.sessionManager.getSessionId());
+  assert.equal(
+    (await witness.projectLeads(true))?.some((row) => row.id === id),
+    true,
+  );
+  const run = reader.session.prompt("Begin.");
+  await nextPrompt.promise;
+  release();
+  await run;
+  await executeIntercom(reader, { action: "list" });
+  assert.equal(held.lists(), 2, "one reader RPC plus the witness's publication check");
+  assert.doesNotMatch(requests[0] ?? "", /slow-overlap/u);
+  assert.match(requests[1] ?? "", /slow-overlap.*theirs\.ts/u);
+});
+
+nodeTest("a withdrawn lead does not share an unfinished roster with its next prompt", async (t) => {
+  const cwd = path.join(root, "withdrawn-inflight-lead");
+  await activeLeadFixture(t, cwd);
+  const reader = await makeSession(t, "withdrawn-inflight-reader", {
+    cwd,
+    config: { listTimeoutMs: 2_000 },
+  });
+  const held = holdProjectLists(t, 1);
+  const seen = Promise.withResolvers<string>();
+  reader.faux.setResponses([
+    fauxAssistantMessage("Done."),
+    (context) => {
+      seen.resolve(leadContext(context));
+      return fauxAssistantMessage("Done.");
+    },
+  ]);
+  await reader.session.prompt("Begin.");
+  const release = await held.release(0);
+  await reader.session.prompt("Begin.");
+  release();
+  await executeIntercom(reader, { action: "list" });
+  assert.equal(held.lists(), 2);
+  assert.match(await seen.promise, /slow-overlap.*theirs\.ts/u);
+});
 
 nodeTest("native project leads see concurrent starts on the next natural request", async (t) => {
   const cwd = path.join(root, "simultaneous");

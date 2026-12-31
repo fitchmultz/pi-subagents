@@ -12,7 +12,7 @@ interface RemoteSendItem {
   readonly from: { readonly id: string; readonly name: string; readonly cwd: string };
   readonly nativeSender?: true;
   readonly to: string;
-  readonly message: SendOptions;
+  readonly message: SendOptions & { readonly messageId: string };
 }
 
 interface RemoteLastItem {

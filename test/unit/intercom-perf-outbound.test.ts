@@ -124,8 +124,11 @@ nodeDescribe("Intercom outbound routing performance", () => {
         config,
       );
       const warnings = t.mock.method(reporter, "report", () => undefined);
-      const record = t.mock.method(native.pi, "appendEntry", () => {
-        throw new Error("journal unavailable");
+      let cannotStart = false;
+      const record = t.mock.method(native.pi, "appendEntry", (customType: string) => {
+        if (cannotStart || customType === "intercom_sent") {
+          throw new Error("journal unavailable");
+        }
       });
       const status = t.mock.method(connection, "syncStatus", () => {
         throw new Error("presence unavailable");
@@ -148,12 +151,23 @@ nodeDescribe("Intercom outbound routing performance", () => {
       );
       assert.equal(wrongCase.isError, true);
       assert.equal(wrongCase.details?.["accepted"], false);
+      cannotStart = true;
+      const blocked = await outbound.send(
+        active,
+        { action: "send", to: "Reply-Peer", message: "no request boundary" },
+        call,
+      );
+      assert.equal(blocked.details?.["deliveryUnknown"], false);
+      assert.match(blocked.content[0]?.text ?? "", /journal unavailable/u);
       await recipient.listSessions();
       assert.deepEqual(
         received.map((message) => [message.id, message.content.text]),
         [[result.details["messageId"], "exact match"]],
       );
-      assert.equal(record.mock.callCount(), 1);
+      assert.deepEqual(
+        record.mock.calls.map(({ arguments: [kind] }) => kind),
+        ["intercom_send_start", "intercom_sent", "intercom_send_start"],
+      );
       assert.equal(status.mock.callCount(), 1);
       assert.deepEqual(
         warnings.mock.calls.map(({ arguments: [, detail, level] }) => [detail, level]),

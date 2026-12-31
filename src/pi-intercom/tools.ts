@@ -102,10 +102,10 @@ export async function executeLastTool(
     try {
       signal?.throwIfAborted();
       const targetName = address?.name ?? name;
-      const target =
-        (await resolveConnectedTarget(lookup, targetName, address?.suffix)) ?? targetName;
+      const resolved = await resolveConnectedTarget(lookup, targetName, address?.suffix);
+      const target = resolved === null ? targetName : ({ to: resolved, exact: true } as const);
       return {
-        local: target,
+        local: resolved ?? targetName,
         run: async () => {
           try {
             signal?.throwIfAborted();
@@ -186,6 +186,7 @@ export class IntercomTools {
     active: IntercomTransport,
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
+    onUpdate?: (result: ToolResultLike) => void,
   ): Promise<ToolResultLike> {
     const query = typeof params.to === "string" ? params.to : undefined;
     if (params.device !== undefined) {
@@ -193,6 +194,7 @@ export class IntercomTools {
         params.device,
         { scope: params.scope, query },
         signal,
+        onUpdate,
       );
     }
     return await this.owners.inspection.list(listingView(active), {
@@ -205,6 +207,7 @@ export class IntercomTools {
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
+    onUpdate?: (result: ToolResultLike) => void,
   ): Promise<ToolResultLike> {
     const invalid = validateIntercomArguments(params);
     if (invalid) {
@@ -226,7 +229,7 @@ export class IntercomTools {
 
     switch (params.action) {
       case "list":
-        return await this.list(active, params, signal);
+        return await this.list(active, params, signal, onUpdate);
       case "status":
         return await this.owners.inspection.status(listingView(active), params.scope ?? "all", ctx);
       case "last":

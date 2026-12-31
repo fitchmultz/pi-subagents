@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { SessionInfo } from "../types.ts";
+import { sessionBusyState, type SessionInfo } from "../types.ts";
 import type { IntercomSessionScope } from "../runtime-types.ts";
 import type { DeviceListing } from "../devices.ts";
 import type { IntercomTransport } from "../transport.ts";
@@ -58,26 +58,6 @@ export function formatDuration(seconds: number): string {
     return `${seconds}s`;
   }
   return seconds < 3600 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h`;
-}
-
-export function sessionBusyState(session: SessionInfo): "idle" | "busy" | "unknown" {
-  const status = session.status ?? "";
-  if (
-    status === "idle" ||
-    ["idle ", "idle ·", "idle,"].some((prefix) => status.startsWith(prefix))
-  ) {
-    return "idle";
-  }
-  if (
-    status === "thinking" ||
-    status === "working" ||
-    ["thinking ", "thinking ·", "thinking,", "working ", "working ·", "working,", "tool:"].some(
-      (prefix) => status.startsWith(prefix),
-    )
-  ) {
-    return "busy";
-  }
-  return "unknown";
 }
 
 function age(timestamp: number, now: number): string {

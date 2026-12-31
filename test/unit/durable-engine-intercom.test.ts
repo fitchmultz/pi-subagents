@@ -173,6 +173,12 @@ nodeTest(
     assert.deepEqual(await call("list", { to: "away", scope: "project", children: true }, 1), {
       peers: ["away"],
     });
+    assert.deepEqual(await call("list", { scope: "project", device: "all" }, 7, 64), {
+      peers: ["away"],
+    });
+    assert.deepEqual(await call("list", { scope: "project", device: "desk" }, 8, 64), {
+      peers: ["away"],
+    });
     const page = { to: "away", device: "desk", offset: 0, limit: 2, entryId: "entry" };
     assert.deepEqual(await call("last", page, 2, 64), { text: "ok" });
     assert.deepEqual(await call("status", { scope: "project" }, 3, 64), { connected: true });
@@ -196,6 +202,8 @@ nodeTest(
     assert.deepEqual(await call("send", send, 6), receipt);
     assert.deepEqual(calls, [
       { resolveTarget: "away", scope: "project", children: true, conversationId: 1 },
+      { scope: "project", device: "all", conversationId: 64 },
+      { scope: "project", device: "desk", conversationId: 64 },
       { ...page, conversationId: 64 },
       { workingOn: "docs", conversationId: 64 },
       { workingOn: "", conversationId: 1 },
@@ -227,10 +235,10 @@ nodeTest(
       await assert.rejects(h.call("intercom", { ...send, ...option }), /external: true/);
     }
     assert.equal(h.admissions.length, 0);
-    for (const option of [{ scope: "project" }, { children: true }]) {
+    for (const children of [true, false]) {
       await assert.rejects(
-        h.call("intercom", { external: true, action: "list", device: "all", ...option }),
-        /Omit scope/,
+        h.call("intercom", { external: true, action: "list", device: "all", children }),
+        /Omit children with device/,
       );
     }
     for (let replay = 0; replay < 2; replay++) {
@@ -277,6 +285,37 @@ nodeTest(
     assert.equal(sends, 2);
   },
 );
+
+nodeTest("scalar failure receipts replay as errors after the adapter unloads", async () => {
+  const args = { action: "send", external: true, to: "Editor", message: "Hi" };
+  const failures = [
+    [{ error: "offline" }, "failed"],
+    [{ status: "failed" }, "failed"],
+    [{ status: "uncertain" }, "uncertain"],
+    [{ status: "uncertain", error: "connection lost" }, "uncertain"],
+    [null, "uncertain"],
+  ] as const;
+  for (const [receipt, status] of failures) {
+    let live: SubagentsHostAdapters | undefined = {
+      externalTransport: {
+        send: async () => assert.fail("Unexpected legacy send"),
+        sendMessage: async () => receipt,
+      },
+    };
+    const h = memory({ hostAdapters: () => live });
+    const send = () => h.execution("intercom", args, 1);
+    const first = await send();
+    live = undefined;
+    const replay = await send();
+    for (const result of [first, replay]) {
+      assert.deepEqual(result.subject(), { action: "send", status, targetLabel: "Editor" });
+      assert.equal(result.isError, true);
+    }
+    assert.deepEqual(replay.output, first.output);
+    assert.deepEqual(h.memos.get("1:external.receipt"), receipt);
+  }
+});
+
 nodeTest(
   "live bridge receipts and uncertain intents survive unload without resending",
   async () => {
@@ -295,6 +334,15 @@ nodeTest(
           if (operationId === 3) {
             throw new Error("interrupted");
           }
+          if (operationId === 5) {
+            return {
+              accepted: false,
+              delivered: false,
+              id: "send-5",
+              deliveryUnknown: true,
+              reason: "Connection dropped after submission",
+            };
+          }
           return operationId === 1
             ? { accepted: false, delivered: false, reason: "offline" }
             : { accepted: true, delivered: false, queued: true };
@@ -311,6 +359,12 @@ nodeTest(
       const queued = await send(2);
       assert.equal(queued.isError, undefined);
       assert.deepEqual(queued.details, { action: "send", targetLabel: "Editor", status: "queued" });
+      const unconfirmed = await send(5);
+      assert.equal(unconfirmed.isError, true);
+      assert.equal(unconfirmed.details["status"], "uncertain");
+      assert.equal(unconfirmed.output["deliveryUnknown"], true);
+      assert.equal(unconfirmed.output["id"], "send-5");
+      assert.match(text(unconfirmed.output["guidance"]), /Do not retry automatically/);
     };
     await checkReceipts();
     assert.equal((await send(3)).details["status"], "uncertain");
@@ -321,7 +375,7 @@ nodeTest(
     assert.equal(uncertain.isError, true);
     assert.equal(uncertain.details["status"], "uncertain");
     await assert.rejects(send(4), /transport is not available/);
-    assert.deepEqual(sends, [1, 2, 3]);
+    assert.deepEqual(sends, [1, 2, 5, 3]);
   },
 );
 
