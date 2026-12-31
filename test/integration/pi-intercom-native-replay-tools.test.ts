@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
@@ -16,6 +17,7 @@ import {
   executeIntercom,
   observedSession,
   failureOf,
+  inboundId,
 } from "../support/native-intercom-replay.ts";
 import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
 
@@ -344,7 +346,11 @@ for (const stage of ["resolution", "confirmation"]) {
     assert.equal(
       owner.session.sessionManager
         .getEntries()
-        .some((entry) => entry.type === "custom" && entry.customType === "intercom_sent"),
+        .some(
+          (entry) =>
+            entry.type === "custom" &&
+            (entry.customType === "intercom_sent" || entry.customType === "intercom_send_start"),
+        ),
       false,
     );
     assert.equal(result.isError, true);
@@ -545,12 +551,53 @@ nodeTest("native send resolves this device's qualified targets on the local brok
   const main = await makeSession(t, "local-sender", { config });
   const peer = await makeSession(t, "local-peer", { config });
   peer.faux.setResponses([fauxAssistantMessage("Noted")]);
-
-  const sent = await executeIntercom(main, {
+  main.faux.setResponses([fauxAssistantMessage("Inbound while outbound is pending.")]);
+  let release: (() => void) | undefined;
+  const write: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.ok(typeof write === "function");
+  t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (
+        Buffer.isBuffer(chunk) &&
+        chunk.subarray(4).toString().includes('"text":"Deploy finished."')
+      ) {
+        release = () => {
+          Reflect.apply(write, this, args);
+        };
+        return true;
+      }
+      return Reflect.apply(write, this, args) === true;
+    },
+  );
+  const pending = executeIntercom(main, {
     action: "send",
     to: "local-peer@HOME",
     message: "Deploy finished.",
   });
+  const { sessionManager } = main.session;
+  try {
+    await waitFor(() => release !== undefined, "dispatch at the local broker socket");
+    const entries = sessionManager.getEntries();
+    assert.equal(
+      entries.filter(
+        (entry) => entry.type === "custom" && entry.customType === "intercom_send_start",
+      ).length,
+      1,
+      "the request boundary exists before the send reaches the broker",
+    );
+    await main.send("during-outbound-dispatch");
+    await waitFor(
+      () => main.visible("during-outbound-dispatch").length === 1,
+      "native inbound publication before the outbound acknowledgement",
+    );
+  } finally {
+    release?.();
+    await pending;
+  }
+  const sent = await pending;
   assert.match(text(sent.content[0]?.text), /^Message sent to local-peer@HOME /);
   const sentId = text(at(sent, "details", "messageId"));
   await waitFor(() => peer.visible(sentId).length === 1 && peer.session.isIdle, "the local send");
@@ -559,6 +606,26 @@ nodeTest("native send resolves this device's qualified targets on the local brok
   await duplicate.connect({ name: "local-peer", cwd: root, model: "fixture" }, "duplicate-peer");
   const peerId = (await registeredSession(peer.sender, peer.session.sessionManager.getSessionId()))
     .id;
+  const journal = fixture.parseSessionEntries(
+    readFileSync(text(sessionManager.getSessionFile()), "utf8"),
+  );
+  const boundary = journal.findIndex(
+    (entry) => entry.type === "custom" && entry.customType === "intercom_send_start",
+  );
+  const inbound = journal.findIndex((entry) => inboundId(entry) === "during-outbound-dispatch");
+  const accepted = journal.findIndex(
+    (entry) => entry.type === "custom" && entry.customType === "intercom_sent",
+  );
+  assert.ok(boundary >= 0 && boundary < inbound && inbound < accepted);
+  const requestId = text(at(journal[boundary], "data", "requestId"));
+  assert.deepEqual(at(journal[accepted], "data"), {
+    to: "local-peer@HOME",
+    message: { text: "Deploy finished." },
+    timestamp: numberValue(at(journal[accepted], "data", "timestamp")),
+    messageId: sentId,
+    requestId,
+    recipient: peerId,
+  });
   const failure = await failureOf(
     executeIntercom(main, { action: "send", to: "local-peer@HOME", message: "Ambiguous target" }),
   );

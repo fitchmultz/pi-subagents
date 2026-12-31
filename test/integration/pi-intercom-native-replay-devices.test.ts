@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
 import { test as nodeTest } from "node:test";
 import type { ExtensionAPI, AgentSession } from "@earendil-works/pi-coding-agent";
 import { listDeviceLeads, RemoteDevices } from "../../src/pi-intercom/devices.ts";
@@ -43,6 +44,7 @@ import {
   at,
   executeIntercom,
   failureOf,
+  inboundId,
 } from "../support/native-intercom-replay.ts";
 import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
 
@@ -457,13 +459,120 @@ nodeTest(
   },
 );
 
+for (const scalar of [false, true]) {
+  nodeTest(
+    `confirmed ${scalar ? "scalar" : "mixed"} send never follows a replaced alias`,
+    async (t) => {
+      const devices = standInDevices(t);
+      const original = new IntercomClient();
+      const replacement = new IntercomClient();
+      const other = new IntercomClient();
+      const local = new IntercomClient();
+      const alias = `mutable-${scalar ? "scalar" : "batch"}`;
+      const id = `original-${alias}`;
+      const peer = (name: string) => ({ name, cwd: root, model: "fixture" });
+      for (const client of [original, replacement, other, local]) {
+        t.after(() => client.disconnect());
+      }
+      await original.connect(peer(alias), id);
+      await other.connect(peer("other"), "other-id");
+      await local.connect(peer("local"), "LOCAL-ID");
+      const redirected: unknown[] = [];
+      replacement.on("message", (_from, message: unknown) => redirected.push(message));
+      const message = "Send only to the sessions selected for confirmation.";
+      const caller = await makeSession(t, `recipient-race-${scalar ? "scalar" : "batch"}`, {
+        config: { device: "home", otherDevices: ["peer", "second"], confirmSend: true },
+        hasUI: true,
+        confirm: async () => {
+          await caller.send("before-outbound-confirmation");
+          await waitFor(
+            () =>
+              caller.visible("before-outbound-confirmation").length === 1 && caller.session.isIdle,
+            "inbound publication while confirmation is open",
+          );
+          await original.disconnect();
+          await waitFor(
+            async () => !(await fixtureClient.listSessions()).some((row) => row.id === id),
+            "original recipient to leave",
+          );
+          await replacement.connect(peer(alias), `replacement-${alias}`);
+          return true;
+        },
+      });
+      caller.faux.setResponses([fauxAssistantMessage("Earlier inbound.")]);
+      const to = scalar ? `${alias}@PEER` : ["other-id@SECOND", `${alias}@PEER`, "local@HOME"];
+      const result = await executeIntercom(caller, { action: "send", to, message });
+      await replacement.listSessions();
+      assert.deepEqual(redirected, [], "a confirmed alias cannot be routed to a replacement");
+      const peerRequests = devices.requests("peer").map((request) => record(JSON.parse(request)));
+      assert.equal(peerRequests[0]?.["command"], "list");
+      const dispatch = scalar ? peerRequests[1] : records(at(peerRequests[1], "requests"))[0];
+      assert.deepEqual([at(dispatch, "command"), at(dispatch, "to")], ["send-exact", id]);
+      if (scalar) {
+        assert.equal(result.isError, true);
+        assert.equal(at(result, "details", "deliveryUnknown"), false);
+      } else {
+        const outcomes = records(at(result, "details", "results"));
+        assert.deepEqual(
+          outcomes.map(({ to: literal, isError }) => [literal, isError]),
+          [
+            ["other-id@SECOND", false],
+            [`${alias}@PEER`, true],
+            ["local@HOME", false],
+          ],
+        );
+        assert.equal(at(outcomes[1], "details", "deliveryUnknown"), false);
+      }
+
+      const { sessionManager } = caller.session;
+      const entries = fixture.parseSessionEntries(
+        readFileSync(text(sessionManager.getSessionFile()), "utf8"),
+      );
+      const starts = entries.filter(
+        (entry) => entry.type === "custom" && entry.customType === "intercom_send_start",
+      );
+      assert.equal(starts.length, 1);
+      const startIndex = entries.findIndex((entry) => entry === starts[0]);
+      const inbound = entries.findIndex(
+        (entry) => inboundId(entry) === "before-outbound-confirmation",
+      );
+      assert.ok(
+        inbound >= 0 && startIndex > inbound,
+        "dispatch starts after inbound during confirmation",
+      );
+      const requestId = text(at(entries[startIndex], "data", "requestId"));
+      assert.match(requestId, /^[a-f0-9-]{36}$/u);
+      assert.deepEqual(at(entries[startIndex], "data"), {
+        requestId,
+        sessionId: sessionManager.getSessionId(),
+      });
+      const journal = entries
+        .slice(startIndex + 1)
+        .filter((entry) => entry.type === "custom" && entry.customType === "intercom_sent");
+      assert.equal(journal.length, scalar ? 0 : 2);
+      assert.deepEqual(
+        new Map(journal.map((entry) => [at(entry, "data", "to"), at(entry, "data", "recipient")])),
+        new Map(
+          scalar
+            ? []
+            : [
+                ["local@HOME", "LOCAL-ID"],
+                ["other-id@SECOND", "other-id@second"],
+              ],
+        ),
+      );
+      assert.ok(journal.every((entry) => at(entry, "data", "requestId") === requestId));
+    },
+  );
+}
+
 nodeTest(
   "mixed batches resolve remote aliases before confirmation and journal only accepted recipients",
   async (t) => {
     const devices = standInDevices(t);
     const prompts: string[] = [];
     const caller = await makeSession(t, "mesh-batch", {
-      config: { device: "home", otherDevices: ["peer", "drop", "old"], confirmSend: true },
+      config: { device: "home", otherDevices: ["peer", "old"], confirmSend: true },
       hasUI: true,
       confirm: async (_title, message) => {
         prompts.push(message);
@@ -560,17 +669,6 @@ nodeTest(
       records(at(read, "details", "results")).map((row) => at(row, "details", "text")),
       ["batc", "batc", undefined, undefined, "batc"],
     );
-    const lost = await failureOf(
-      executeIntercom(caller, {
-        action: "send",
-        to: ["first@drop"],
-        message: "handed over",
-      }),
-    );
-    assert.deepEqual(
-      records(at(lost, "details", "results")).map((row) => at(row, "details", "deliveryUnknown")),
-      [true],
-    );
     const notRun = await failureOf(
       executeIntercom(caller, {
         action: "send",
@@ -583,12 +681,37 @@ nodeTest(
       [false, false],
     );
     assert.match(notRun.message, /Update pi-subagents on that device before retrying/u);
-    assert.equal(devices.calls().length, 6);
+    assert.equal(devices.calls().length, 5);
     assert.deepEqual(
       devices.requests("peer").map((request) => at(JSON.parse(request), "command")),
       ["list", "batch", "list", "batch"],
     );
-    assert.equal(devices.requests("drop").length, 1, "a single target needs no SSH preflight");
+
+    const headless = await makeSession(t, "headless-batch", {
+      config: { device: "home", otherDevices: ["drop"], confirmSend: true },
+    });
+    const lost = await failureOf(
+      executeIntercom(headless, { action: "send", to: ["first@drop"], message: "handed over" }),
+    );
+    assert.deepEqual(
+      records(at(lost, "details", "results")).map((row) => at(row, "details", "deliveryUnknown")),
+      [true],
+    );
+    assert.equal(
+      devices.requests("drop").length,
+      1,
+      "no confirmation means no singleton preflight",
+    );
+    assert.deepEqual(
+      headless.session.sessionManager
+        .getEntries()
+        .flatMap((entry) =>
+          entry.type === "custom" && entry.customType.startsWith("intercom_send")
+            ? [entry.customType]
+            : [],
+        ),
+      ["intercom_send_start"],
+    );
   },
 );
 
@@ -707,6 +830,36 @@ nodeTest("native and external batches dispatch all distinct targets in one SSH c
       assert.ok(items.every(({ command, exact }) => command === "last" && exact === true));
     }
   }
+
+  const upperPeer = new IntercomClient();
+  t.after(() => upperPeer.disconnect());
+  const lower = text(ids[0]);
+  const upper = lower.toUpperCase();
+  await upperPeer.connect({ cwd: root, model: "fixture" }, upper);
+  let upperSends = 0;
+  upperPeer.on("message", () => {
+    upperSends += 1;
+  });
+  const exact = await executeExternalIntercomTool(
+    external,
+    {
+      action: "send",
+      to: [`${lower}@peer`, `${upper}@PEER`, `${lower}@PEER`],
+      message: "Case-distinct exact addresses",
+      exact: true,
+    },
+    undefined,
+  );
+  assert.deepEqual(
+    records(at(exact, "details", "results")).map(({ to: target, isError }) => [target, isError]),
+    [
+      [`${lower}@peer`, false],
+      [`${upper}@PEER`, false],
+    ],
+  );
+  await upperPeer.listSessions();
+  assert.equal(sendCounts.get(lower), 3);
+  assert.equal(upperSends, 1);
 });
 
 nodeTest("remote batch envelopes keep malformed items from aborting their neighbors", () => {
@@ -1166,7 +1319,7 @@ nodeTest(
     const devices = standInDevices(t);
     const far = await farDevice(t, devices, "far-main");
     const main = await makeSession(t, "home-main", {
-      config: { device: "home", otherDevices: ["far"] },
+      config: { device: "home", otherDevices: ["far", "legacy"] },
     });
     const mainCwd = path.join(root, "home-main");
     const mainPeer = await registeredSession(
@@ -1178,7 +1331,11 @@ nodeTest(
     await duplicate.connect({ name: "home-main", cwd: root, model: "fixture" });
     const impostor: unknown[] = [];
     duplicate.on("message", (_from, message: unknown) => impostor.push(message));
-    far.faux.setResponses([fauxAssistantMessage("Noted"), fauxAssistantMessage("Noted uppercase")]);
+    far.faux.setResponses([
+      fauxAssistantMessage("Noted"),
+      fauxAssistantMessage("Noted uppercase"),
+      fauxAssistantMessage("Noted legacy"),
+    ]);
 
     const sent = await executeIntercom(main, {
       action: "send",
@@ -1235,15 +1392,42 @@ nodeTest(
       () => far.visible(upperId).length === 1 && far.session.isIdle,
       "the uppercase device send on far",
     );
+
+    // Run the real sender against the older reply shape, which has no recipient ID.
+    mkdirSync(path.dirname(devices.legacyCli), { recursive: true });
+    writeFileSync(
+      devices.legacyCli,
+      `
+      const write = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => {
+        const reply = JSON.parse(String(chunk));
+        delete reply.recipient;
+        return write(JSON.stringify(reply) + "\\n");
+      };
+      void import(${JSON.stringify(pathToFileURL(path.join(repo, "src/pi-intercom/remote-cli.ts")).href)});
+    `,
+    );
+    const legacy = await executeIntercom(main, {
+      action: "send",
+      to: "far-main@LEGACY",
+      message: "Deliver without a resolved ID on the wire.",
+    });
+    const legacyId = text(at(legacy, "details", "messageId"));
+    await waitFor(
+      () => far.visible(legacyId).length === 1 && far.session.isIdle,
+      "the legacy message on far",
+    );
+    assert.equal(devices.requests("legacy").length, 1);
+    const farId = (await registeredSession(far.sender, far.session.sessionManager.getSessionId()))
+      .id;
     const journal = main.session.sessionManager
       .getEntries()
-      .filter((entry) => entry.type === "custom")
-      // The host writes custom entries of its own, such as the fork's `pi.runtime` record.
-      .filter((entry) => entry.customType.startsWith("intercom_"))
-      .map((entry) => [entry.customType, at(entry, "data", "to") ?? at(entry, "data", "from")]);
+      .filter((entry) => entry.type === "custom" && entry.customType === "intercom_sent")
+      .map((entry) => [at(entry, "data", "to"), at(entry, "data", "recipient")]);
     assert.deepEqual(journal, [
-      ["intercom_sent", "far-main@far"],
-      ["intercom_sent", "far-main@FAR"],
+      ["far-main@far", `${farId}@far`],
+      ["far-main@FAR", `${farId}@far`],
+      ["far-main@LEGACY", "far-main@legacy"],
     ]);
 
     main.session.setSessionName("renamed-home");

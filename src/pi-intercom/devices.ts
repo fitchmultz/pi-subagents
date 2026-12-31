@@ -23,7 +23,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import { errorMessage, finiteNumber, isRecord, isUnknownArray } from "./validation.ts";
+import { errorMessage, finiteNumber, isRecord, isUnknownArray, safeLabel } from "./validation.ts";
 
 const NOT_INSTALLED = 44;
 const CLI_PATHS = ["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map(
@@ -237,6 +237,7 @@ export interface LocalDeviceTarget {
 }
 type Sender = Readonly<Pick<IntercomTransport, "listSessions" | "sessionId">>;
 type Options = Parameters<IntercomTransport["send"]>[1];
+type RemoteSendResult = SendResult & { readonly recipient: string };
 export type DeviceAddress = Pick<DeviceTarget, "device" | "name" | "exact">;
 interface DeviceMessage {
   readonly options: Options;
@@ -523,25 +524,27 @@ function batchResult<T>(read: () => T): DeviceBatchResult<T> {
 }
 
 function sendReply(
-  device: string,
+  target: DeviceTarget,
   id: string,
   reply: Reply | undefined,
   exit: Exit,
   signal?: AbortSignal,
-  batch = false,
-): SendResult {
+): RemoteSendResult {
+  const { device } = target;
   const result =
     reply === undefined ? unanswered(device, id, exit, signal) : exchange(device, id, reply);
   if (result.kind === "not-sent" || result.kind === "unknown") {
     throw result.error;
   }
-  if (batch && result.receipt.id !== id) {
+  if (result.receipt.id !== id) {
     throw unknown(
       id,
       `Delivery unknown: ${device} returned a receipt for another message. ${CHECK_FIRST}`,
     );
   }
-  return result.receipt;
+  const resolved = reply?.["recipient"];
+  const name = target.exact !== true && safeLabel(resolved) ? resolved : target.name;
+  return { ...result.receipt, recipient: `${name}@${device}` };
 }
 
 /** Read local leads on one remote broker. Never forward a device's own discoveries. */
@@ -718,7 +721,11 @@ export class RemoteDevices {
       );
     }
   }
-  async send(sender: Sender, target: DeviceTarget, message: DeviceMessage): Promise<SendResult> {
+  async send(
+    sender: Sender,
+    target: DeviceTarget,
+    message: DeviceMessage,
+  ): Promise<RemoteSendResult> {
     const { options, signal } = message;
     const messageId = options.messageId ?? randomUUID();
     sendPacket({ to: target.name, messageId, options });
@@ -734,7 +741,7 @@ export class RemoteDevices {
       message: { ...options, messageId },
     };
     const exit = await run(target.device, request, signal);
-    return sendReply(target.device, messageId, replyOf(exit), exit, signal);
+    return sendReply(target, messageId, replyOf(exit), exit, signal);
   }
   async last(
     target: DeviceAddress,
@@ -785,7 +792,7 @@ export class RemoteDevices {
     sender: Sender,
     targets: readonly DeviceTarget[],
     message: DeviceMessage,
-  ): Promise<readonly DeviceBatchResult<SendResult>[]> {
+  ): Promise<readonly DeviceBatchResult<RemoteSendResult>[]> {
     const authorization = this.access();
     if ("refusal" in authorization) {
       throw new Error(authorization.refusal);
@@ -816,7 +823,7 @@ export class RemoteDevices {
             to: target.name,
             message: { ...options, messageId },
           }) - 1;
-        return { index, messageId };
+        return { index, messageId, target };
       }),
     );
     if (items.length === 0) {
@@ -827,8 +834,8 @@ export class RemoteDevices {
       if (!item.ok) {
         return item;
       }
-      const { index, messageId } = item.value;
-      return batchResult(() => sendReply(device, messageId, forItem(index), exit, signal, true));
+      const { index, messageId, target } = item.value;
+      return batchResult(() => sendReply(target, messageId, forItem(index), exit, signal));
     });
   }
   async lastBatch(

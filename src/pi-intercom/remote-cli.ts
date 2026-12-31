@@ -48,7 +48,7 @@ export type RemoteReply =
       readonly now: number;
       readonly sessions: readonly RemoteSession[];
     }
-  | { readonly version: 1; readonly receipt: SendResult }
+  | { readonly version: 1; readonly receipt: SendResult; readonly recipient?: string }
   | { readonly version: 1; readonly result: LastMessageResult }
   | {
       readonly version: 1;
@@ -313,11 +313,9 @@ async function deliver(
     progress = { kind: "unconfirmed" };
     return {
       version: 1,
+      ...(peer === null ? {} : { recipient: peer }),
       receipt: await client.send(
-        {
-          to: peer ?? request.to,
-          ...(selected !== undefined || request.command === "send-exact" ? { exact: true } : {}),
-        },
+        peer === null ? { to: request.to } : { to: peer, exact: true },
         request.message,
       ),
     };
