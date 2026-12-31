@@ -1,0 +1,4 @@
+- Use full peer IDs to keep Intercom sends and paged history reads tied to the same session, even if display names change.
+- Intercom refreshes Git project matches for connected peers and no longer groups sessions on different machines just because their checkout paths match.
+- With newer MCP clients, Intercom returns structured send receipts and history pages alongside text. Claude Code and Codex can wait longer when an Intercom action needs it.
+- Durable and Roam preserve the original result when a send is replayed after the message reaches the child.
