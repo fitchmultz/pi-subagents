@@ -187,14 +187,8 @@ for (const failure of [
     }
     if (failure.startsWith("incumbent death")) {
       const contended = `${marker}.contended`;
-      const statusObserved = `import fs from 'node:fs'; import {Socket} from 'node:net';
-        const write = Socket.prototype.write;
-        Socket.prototype.write = function(frame, ...args) {
-          if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"broker_status"}') {
-            fs.writeFileSync(${JSON.stringify(contended)}, '');
-          }
-          return write.call(this, frame, ...args);
-        };`;
+      const statusObserved = `import fs from 'node:fs';
+        ${beforeBrokerFrame("broker_status_request", `fs.writeFileSync(${JSON.stringify(contended)}, '');`)}`;
       const cli = runNode(process.execPath, [...preloadFlags(statusObserved), entry, "--upgrade"], {
         timeout: 10_000,
         killSignal: "SIGKILL",

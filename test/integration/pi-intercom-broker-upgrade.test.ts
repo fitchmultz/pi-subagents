@@ -13,6 +13,7 @@ import { deferCleanup } from "../support/cleanup.ts";
 import { pidPath, preloadFlags, runNode, startBroker } from "../support/pi-intercom-broker.ts";
 import {
   beforeBrokerFrame,
+  brokerFrameMatcher,
   brokerGate,
   checkoutBuild,
   configureBrokerArgs,
@@ -40,9 +41,10 @@ for (const [cause, expected] of [
       t,
       script,
       preloadFlags(`import {Socket} from 'node:net';
+      const isStatusRequest = ${brokerFrameMatcher("broker_status_request")};
       const emit = Socket.prototype.emit;
       Socket.prototype.emit = function(event, frame, ...args) {
-        if (event === 'data' && Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"broker_status"}') {
+        if (event === 'data' && isStatusRequest(frame)) {
           ${cause === "close" ? "this.destroy();" : ""}
           return true;
         }

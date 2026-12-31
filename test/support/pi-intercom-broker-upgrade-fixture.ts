@@ -185,20 +185,40 @@ export function observeClaimRead(lock: string, condition: string, action: string
     }; syncBuiltinESMExports();`;
 }
 
-export function beforeBrokerFrame(
-  frame: "ready_to_commit" | "publication_ack" | "broker_status_request" | "broker_status_reply",
-  action: string,
-): string {
-  // Only the reply contains build metadata. A replacement sends a status request
-  // of its own before it can publish, so holding that request prevents takeover.
-  const prefix =
-    frame === "broker_status_reply"
-      ? '{"type":"broker_status",'
-      : `{"type":"${frame === "broker_status_request" ? "broker_status" : frame}"}`;
+type BrokerFrame =
+  | "ready_to_commit"
+  | "publication_ack"
+  | "broker_status_request"
+  | "broker_status_reply";
+
+export function brokerFrameMatcher(frame: BrokerFrame): string {
+  let pidCheck = "";
+  if (frame === "broker_status_reply") {
+    pidCheck = " && message.pid === process.pid";
+  } else if (frame === "broker_status_request") {
+    pidCheck = " && message.pid === undefined";
+  }
+  const type = pidCheck === "" ? frame : "broker_status";
+  return `(frame) => {
+    if (!Buffer.isBuffer(frame) || frame.length <= 4 || frame.readUInt32BE(0) !== frame.length - 4) {
+      return false;
+    }
+    let message;
+    try {
+      message = JSON.parse(frame.toString('utf8', 4));
+    } catch {
+      return false;
+    }
+    return message?.type === ${JSON.stringify(type)}${pidCheck};
+  }`;
+}
+
+export function beforeBrokerFrame(frame: BrokerFrame, action: string): string {
   return `import { Socket } from 'node:net';
+    const matchesFrame = ${brokerFrameMatcher(frame)};
     const write = Socket.prototype.write;
     Socket.prototype.write = function(frame, ...args) {
-      if (Buffer.isBuffer(frame) && frame.subarray(4).toString().startsWith(${JSON.stringify(prefix)})) {
+      if (matchesFrame(frame)) {
         ${action}
       }
       return write.call(this, frame, ...args);
