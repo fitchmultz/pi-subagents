@@ -167,6 +167,14 @@ function checkAction(reference, location, errors) {
   }
 }
 
+/**
+ * GitHub folds owner/repository case, but paths and refs must stay exact.
+ * @param {string} reference
+ */
+function normalizeRepository(reference) {
+  return reference.replace(/^[\w-]+\/[^/\s@]+/u, (repository) => repository.toLowerCase());
+}
+
 /** @param {string} reference */
 function sharedPinSha(reference) {
   return sharedOwnerPin.exec(reference)?.[1];
@@ -203,7 +211,7 @@ function resolvesAutomation({ jobs, job }, id) {
   return (
     typeof uses === "string" &&
     /^fitchmultz\/\.github\/\.github\/workflows\/(?:resolve-hosts|npm-release-plan)\.yml@[0-9a-f]{40}$/u.test(
-      uses,
+      normalizeRepository(uses),
     )
   );
 }
@@ -429,10 +437,11 @@ function checkShellImages(source, file, errors) {
  * @param {SharedPin[]} sharedPins
  */
 function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
-  const action = step["uses"];
-  if (typeof action !== "string") {
+  const reference = step["uses"];
+  if (typeof reference !== "string") {
     return;
   }
+  const action = normalizeRepository(reference);
   if (action.startsWith(sharedOwnerPrefix)) {
     const sha = sharedPinSha(action);
     if (sha !== undefined) {
@@ -444,7 +453,11 @@ function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
     return;
   }
   const inputs = step["with"];
-  if (isRecord(inputs) && inputs["repository"] === sharedOwner) {
+  if (
+    isRecord(inputs) &&
+    typeof inputs["repository"] === "string" &&
+    inputs["repository"].toLowerCase() === sharedOwner
+  ) {
     checkAutomationRefValue(
       inputs["ref"],
       `${stepLocation}.with.ref`,
@@ -493,14 +506,15 @@ function checkSteps(steps, location, context, errors, sharedPins) {
  * @param {SharedPin[]} sharedPins
  */
 function checkJobUses(job, location, context, errors, sharedPins) {
-  const uses = job["uses"];
-  if (uses === undefined) {
+  const reference = job["uses"];
+  if (reference === undefined) {
     return;
   }
-  checkAction(uses, `${location}.uses`, errors);
-  if (typeof uses !== "string") {
+  checkAction(reference, `${location}.uses`, errors);
+  if (typeof reference !== "string") {
     return;
   }
+  const uses = normalizeRepository(reference);
   const isShared = uses.startsWith(sharedOwnerPrefix);
   if (isShared) {
     const sha = sharedPinSha(uses);
