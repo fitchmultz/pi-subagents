@@ -167,14 +167,18 @@ function brokerOwnerRecord(pidPath: string): Exclude<BrokerOwner, { kind: "live"
   if (isPreviousAndroidBoot(evidence.clock?.boot)) {
     return { kind: "absent" };
   }
+  return probeFailure(pid) ?? { kind: "record", pid, payload, published, evidence };
+}
+
+function probeFailure(pid: number): Exclude<BrokerOwner, { kind: "live" }> | undefined {
   try {
     process.kill(pid, 0);
+    return undefined;
   } catch (error) {
     return hasErrorCode(error, "ESRCH")
       ? { kind: "absent" }
       : { kind: "uncertain", reason: `Cannot establish broker PID ${pid}: ${errorMessage(error)}` };
   }
-  return { kind: "record", pid, payload, published, evidence };
 }
 
 export function readBrokerOwner(pidPath: string): BrokerOwner {
@@ -235,6 +239,12 @@ export async function observeBrokerOwner(
 
 function liveOwner(record: BrokerRecord, observed: string | undefined): BrokerOwner {
   const { pid, published, evidence } = record;
+  // A zombie can pass the first probe, then be reaped during the native lookup.
+  // Missing metadata alone cannot distinguish exit from an unreadable identity.
+  const failure = probeFailure(pid);
+  if (failure !== undefined) {
+    return failure;
+  }
   const { identity, clock, version } = evidence;
   if (!isBrokerVersion(version)) {
     return { kind: "uncertain", reason: "Invalid broker version record" };

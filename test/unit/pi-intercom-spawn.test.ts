@@ -922,46 +922,30 @@ nodeTest("getBrokerSpawnOptions detaches the broker with no inherited stdio", (t
   );
 });
 
-nodeTest("spawn guard fails loud instead of killing a live unhealthy broker PID", async (t) => {
-  const intercomDir = pidDir;
-  fs.mkdirSync(intercomDir, { recursive: true });
-  const pidPath = path.join(intercomDir, "broker.pid");
-  const signals: Array<NodeJS.Signals | 0> = [];
-  t.mock.method(process, "kill", (_: number, signal?: NodeJS.Signals | 0) => {
-    signals.push(signal ?? "SIGTERM");
-    return true;
-  });
+for (const owner of ["live", "EPERM"]) {
+  nodeTest(
+    `spawn guard refuses a second broker without signaling the ${owner} owner`,
+    async (t) => {
+      fs.mkdirSync(pidDir, { recursive: true });
+      deferCleanup(t, () => rmSync(pidDir, { recursive: true, force: true }));
+      const signals = new Set<NodeJS.Signals | 0>();
+      t.mock.method(process, "kill", (_: number, signal?: NodeJS.Signals | 0) => {
+        signals.add(signal ?? "SIGTERM");
+        if (owner === "EPERM") {
+          throw Object.assign(new Error("alive but not owned"), { code: "EPERM" });
+        }
+        return true;
+      });
+      writeFileSync(
+        path.join(pidDir, "broker.pid"),
+        owner === "EPERM" ? String(process.pid) : brokerPidRecord(),
+      );
+      await assert.rejects(stopUnhealthyBrokerBeforeSpawn(), /refusing to spawn a second broker/);
+      assert.deepEqual(signals, new Set([0]));
+    },
+  );
+}
 
-  try {
-    writeFileSync(pidPath, `12345\nversion ${brokerPackageVersion()}\n`);
-    await assert.rejects(
-      () => stopUnhealthyBrokerBeforeSpawn(),
-      /refusing to spawn a second broker/,
-    );
-    assert.deepEqual(signals, [0]);
-  } finally {
-    rmSync(intercomDir, { recursive: true, force: true });
-  }
-});
-
-nodeTest("spawn guard treats EPERM as a live unhealthy broker PID and fails loud", async (t) => {
-  const intercomDir = pidDir;
-  fs.mkdirSync(intercomDir, { recursive: true });
-  const pidPath = path.join(intercomDir, "broker.pid");
-  t.mock.method(process, "kill", () => {
-    throw Object.assign(new Error("alive but not owned"), { code: "EPERM" });
-  });
-
-  try {
-    writeFileSync(pidPath, "12345");
-    await assert.rejects(
-      () => stopUnhealthyBrokerBeforeSpawn(),
-      /refusing to spawn a second broker/,
-    );
-  } finally {
-    rmSync(intercomDir, { recursive: true, force: true });
-  }
-});
 nodeTest(
   "explicit upgrade treats a vanished idle listener as not running but refuses a live unowned one",
   async (t) => {
