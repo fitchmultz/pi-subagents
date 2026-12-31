@@ -3,10 +3,48 @@ import * as path from "node:path";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { runActivitySchema, type Launch, type RunActivity } from "./contracts.ts";
 import { narrowDuration, type RunStatus } from "./run-state.ts";
-import { read, runDirectory, writeLiveSnapshot } from "./storage.ts";
+import { read, runDirectory, writeLiveSnapshot, writeLiveSnapshotText } from "./storage.ts";
 
 function activityFile(base: string, launch: Launch): string {
   return path.join(runDirectory(base, launch.id), "activity.json");
+}
+
+export const stalledMarker = "model-stalled";
+
+// Pi surfaces SDK and adapter deadlines and may append a transport cause.
+function isModelTransportTimeout(error: string): boolean {
+  // Google Interactions can wrap the transport error from an incomplete response's next hop.
+  const transportError =
+    /^Google Interactions ended with status "incomplete" .*Could not resume the incomplete response: (.+)\)$/s.exec(
+      error,
+    )?.[1] ?? error;
+  return (
+    /^Request timed out\.(?:$|: )/.test(transportError) ||
+    /^WebSocket (?:idle|connect) timeout after \d+ms(?:$|: )/.test(transportError) ||
+    /^(?:Unexpected HTTP client error: Error: )?[a-z][\w -]* response headers timed out after \d+ms$/i.test(
+      transportError,
+    ) ||
+    /(?:^|: )(?:Body Timeout Error \(UND_ERR_BODY_TIMEOUT\)|Headers Timeout Error \(UND_ERR_HEADERS_TIMEOUT\))$/.test(
+      transportError,
+    ) ||
+    /^(?:Body|Headers) Timeout Error$/.test(transportError)
+  );
+}
+
+function hasStreamProgress(
+  event: Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"],
+): boolean {
+  if (
+    event.type === "text_delta" ||
+    event.type === "thinking_delta" ||
+    event.type === "toolcall_delta"
+  ) {
+    return event.delta.length > 0;
+  }
+  if (event.type === "text_end" || event.type === "thinking_end") {
+    return event.content.length > 0;
+  }
+  return event.type === "toolcall_end";
 }
 
 export function readRunActivity(
@@ -97,10 +135,27 @@ export function trackRunActivity(
   session: AgentSession,
 ): { close: () => void } {
   const file = activityFile(base, launch);
+  const marker = path.join(path.dirname(file), stalledMarker);
   const runningTools = new Map<string, string>();
   let streaming = session.state.streamingMessage;
   let compacting = session.isCompacting;
   let retrying = session.isRetrying;
+  let stalled: boolean | undefined;
+  const setStalled = (value: boolean): void => {
+    if (stalled === value) {
+      return;
+    }
+    try {
+      if (value) {
+        writeLiveSnapshotText(marker, "");
+      } else {
+        fs.rmSync(marker, { force: true });
+      }
+      stalled = value;
+    } catch {
+      // Stall evidence is best effort and never stores the provider error.
+    }
+  };
   const activity: RunActivity = { phase: "working", since: Date.now(), tools: [], recentTools: [] };
   const nextPhase = (): RunActivity["phase"] => {
     const phase = classifyActivityPhase({
@@ -151,16 +206,27 @@ export function trackRunActivity(
     if (event.message.role !== "assistant") {
       return;
     }
+    if (
+      stalled === true &&
+      event.type === "message_update" &&
+      hasStreamProgress(event.assistantMessageEvent)
+    ) {
+      setStalled(false);
+    }
     streaming = event.type === "message_end" ? undefined : event.message;
     sync();
   };
-  const onLifecycle = (type: AgentSessionEvent["type"]): void => {
+  const onLifecycle = (event: AgentSessionEvent): void => {
+    const { type } = event;
     if (type === "compaction_start" || type === "compaction_end") {
       compacting = type === "compaction_start";
       sync();
     } else if (type === "auto_retry_start" || type === "auto_retry_end") {
+      setStalled(type === "auto_retry_start" && isModelTransportTimeout(event.errorMessage));
       retrying = type === "auto_retry_start";
       sync();
+    } else if (type === "agent_settled" || (type === "agent_end" && !event.willRetry)) {
+      setStalled(false);
     }
   };
   const onEvent = (event: AgentSessionEvent): void => {
@@ -171,20 +237,25 @@ export function trackRunActivity(
     ) {
       onMessage(event);
     } else if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+      setStalled(false);
       onTool(event);
+    } else if (event.type === "tool_execution_update") {
+      setStalled(false);
     } else if (event.type === "turn_end") {
       streaming = undefined;
       activity.lastTurnAt = Date.now();
       sync(true);
     } else {
-      onLifecycle(event.type);
+      onLifecycle(event);
     }
   };
+  setStalled(false);
   sync(true);
   const unsubscribe = session.subscribe(onEvent);
   return {
     close() {
       unsubscribe();
+      setStalled(false);
       try {
         fs.rmSync(file, { force: true });
       } catch {

@@ -2,6 +2,7 @@ import * as path from "node:path";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import { actorKey } from "./actor-spawn.ts";
+import { stalledMarker } from "./activity.ts";
 import type { WaveBudget } from "./completion-budget.ts";
 import { notifications, type ActorObservation } from "./notifications.ts";
 import { stamp } from "./notification-scan-cache.ts";
@@ -35,9 +36,15 @@ export class CompletionWatches {
   private observedActors = new Map<string, ActorObservation>();
   private readonly reporter: BackgroundReporter;
   private readonly wake: () => void;
-  constructor(reporter: BackgroundReporter, wake: () => void) {
+  private readonly stallChanged: ((runId: string) => void) | undefined;
+  constructor(
+    reporter: BackgroundReporter,
+    wake: () => void,
+    stallChanged?: (runId: string) => void,
+  ) {
     this.reporter = reporter;
     this.wake = wake;
+    this.stallChanged = stallChanged;
   }
 
   invalidate(runId?: string): void {
@@ -166,6 +173,14 @@ export class CompletionWatches {
         directory,
         (file) => {
           if (!every) {
+            if (
+              file === stalledMarker &&
+              this.stallChanged !== undefined &&
+              path.dirname(directory) === this.baseDir
+            ) {
+              this.stallChanged(path.basename(directory));
+              return false;
+            }
             return file === null || this.files.has(path.join(directory, file));
           }
           this.revalidateAll = true;
