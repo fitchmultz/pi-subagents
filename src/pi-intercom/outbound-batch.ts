@@ -5,7 +5,7 @@ import {
   sendCancelled,
   sendFailure,
 } from "./outbound-results.ts";
-import { resolveSendTarget, targetsSelf } from "./outbound-target.ts";
+import { resolveSendTarget, type SendTargetIntent, targetsSelf } from "./outbound-target.ts";
 import type { ToolResultLike } from "./runtime-types.ts";
 import { toolError } from "./tool-arguments.ts";
 import { dispatchToolBatch, type TargetPlan } from "./tool-batch.ts";
@@ -20,7 +20,7 @@ interface SendBatch {
   readonly options: SendOptions;
   readonly signal: AbortSignal | undefined;
   readonly from: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
-  readonly isReply: (to: string) => boolean;
+  readonly intent: SendTargetIntent;
   readonly accepted: (
     to: string,
     result: SendResult,
@@ -36,7 +36,7 @@ export async function executeSendBatch(
   targets: readonly string[],
   batch: SendBatch,
 ): Promise<ToolResultLike> {
-  const { active, devices, options, signal, from, isReply, accepted } = batch;
+  const { active, devices, options, signal, from, intent, accepted } = batch;
   const receipt = (to: string, recipient: string | undefined, result: SendResult) => {
     if (!result.accepted) {
       return deliveryFailure(to, result);
@@ -56,7 +56,7 @@ export async function executeSendBatch(
   ): Promise<TargetPlan<DeviceTarget>> {
     try {
       signal?.throwIfAborted();
-      const target = await resolveSendTarget(lookup, devices, to, isReply);
+      const target = await resolveSendTarget(lookup, devices, to, intent);
       if (target === null) {
         return { result: missingLocalTarget(to) };
       }
@@ -65,9 +65,6 @@ export async function executeSendBatch(
       }
       if (target.kind === "remote") {
         return { remote: target };
-      }
-      if (target.exact !== true) {
-        return { result: missingLocalTarget(to) };
       }
       return {
         local: target.to,

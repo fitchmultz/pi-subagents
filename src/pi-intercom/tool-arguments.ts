@@ -150,6 +150,9 @@ function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefin
 }
 
 export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
+  if (params.exact === true && params.action !== "send" && params.action !== "last") {
+    return toolError("'exact' is only valid for 'send' or 'last'.");
+  }
   const error = lastArgumentError(params) ?? listingError(params);
   if (error !== undefined) {
     return error;

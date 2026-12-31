@@ -44,7 +44,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
       description: "send/last: target or targets; list: a single filter",
     }),
   ),
-  exact: opt(bool({ description: "send/last: match only full peer IDs" })),
+  exact: opt(bool({ description: "send/last: match only case-sensitive full peer IDs" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(

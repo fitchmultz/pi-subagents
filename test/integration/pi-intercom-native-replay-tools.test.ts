@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
+import { connectIntercom } from "../../src/intercom-client.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record, records, text, numberValue } from "../support/assertions.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
@@ -37,6 +38,12 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
     reader.sender,
     original.session.sessionManager.getSessionId(),
   );
+  const client = await connectIntercom({
+    spawn: false,
+    session: { name: "page-client", cwd: root, model: "fixture" },
+  });
+  t.after(() => client.disconnect());
+  const exactWriter = { to: writer.id, exact: true } as const;
   const nextPages = [];
   for (const suffix of ["", "@peer"]) {
     const first = await executeIntercom(reader, {
@@ -61,6 +68,10 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
   }
 
   const entryId = text(original.session.sessionManager.getLeafId());
+  const query = { entryId, offset: 3, limit: 1 };
+  const clientPage = await client.last(exactWriter, query);
+  assert.equal(at(clientPage, "session", "id"), writer.id);
+  assert.equal(at(clientPage, "text"), "B");
   assert.equal((await original.runtime.fork(entryId, { position: "at" })).cancelled, false);
   const fork = original.runtime.session;
   fork.setSessionName(writer.id);
@@ -75,6 +86,10 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
     );
   }, "the original left and its fork now uses the old ID as a name");
 
+  assert.deepEqual(await client.last(exactWriter, query), { error: "Session not found" });
+  const byName = await client.last(writer.id, query);
+  assert.equal(at(byName, "session", "id"), replacement.id);
+  assert.equal(at(byName, "text"), "B");
   for (const next of nextPages) {
     const manual = await executeIntercom(reader, {
       action: "last",
@@ -702,6 +717,84 @@ nodeTest("send batches confirm only distinct, resolved recipients", async (t) =>
   await waitFor(() => worker.visible(id).length === 1, "the confirmed delivery");
 });
 
+nodeTest("native sends can pin a receipt ID after another peer takes it as a name", async (t) => {
+  const caller = await makeSession(t, "receipt-sender");
+  const original = new IntercomClient();
+  const replacement = new IntercomClient();
+  for (const peer of [original, replacement]) {
+    t.after(() => peer.disconnect());
+  }
+  const parent = caller.session.sessionManager.getSessionId();
+  const registration = {
+    name: "receipt-name",
+    cwd: root,
+    model: "fixture",
+    parentSessionId: parent,
+    rootSessionId: parent,
+  };
+  await original.connect(registration, "Receipt-Peer");
+  const send = (to: string | readonly string[], message: string, exact?: true) =>
+    executeIntercom(caller, { action: "send", to, message, ...(exact === true ? { exact } : {}) });
+  const receipt = await send("receipt-name", "Use the name before copying the receipt.");
+  assert.equal(receipt.isError, false);
+  const target = text(at(receipt, "details", "recipient"));
+  assert.equal(target, "Receipt-Peer");
+  assert.ok(text(receipt.content[0]?.text).endsWith(`\nRecipient: ${target}`));
+
+  await replacement.connect({ name: target, cwd: root, model: "fixture" }, "receipt-replacement");
+  const redirected: string[] = [];
+  replacement.on("message", (_from, message: unknown) =>
+    redirected.push(text(at(message, "content", "text"))),
+  );
+  const direct = await send(target, "Send directly to the original.", true);
+  assert.equal(direct.isError, false, direct.content[0]?.text);
+  assert.equal(at(direct, "details", "recipient"), target);
+  const liveBatch = await send([target, target.toLowerCase()], "Match full IDs by case.", true);
+  assert.deepEqual(
+    records(at(liveBatch, "details", "results")).map(({ to, isError }) => [to, isError]),
+    [
+      [target, false],
+      [target.toLowerCase(), true],
+    ],
+  );
+  assert.equal(await original.park(), true);
+  await original.disconnect();
+  const queued = await send(target, "Hold this for the original peer.", true);
+  assert.equal(at(queued, "details", "queued"), true);
+  assert.equal(at(queued, "details", "recipient"), target);
+  const resumed = once(original, "message");
+  await original.connect(registration, target);
+  assert.equal(at((await resumed)[1], "id"), at(queued, "details", "messageId"));
+  await original.disconnect();
+  await waitFor(async () => {
+    const peers = await caller.sender.listSessions();
+    return !peers.some((peer) => peer.id === target) && peers.some((peer) => peer.name === target);
+  }, "the original ID remains only as a name");
+
+  const scalar = await send(target, "Do not send this to the replacement.", true);
+  assert.equal(scalar.isError, true);
+  assert.equal(at(scalar, "details", "accepted"), false);
+  assert.equal(at(scalar, "details", "deliveryUnknown"), false);
+  const batch = await send(
+    [target, "receipt-replacement"],
+    "Send to the explicitly named replacement only.",
+    true,
+  );
+  assert.deepEqual(
+    records(at(batch, "details", "results")).map(({ to, isError }) => [to, isError]),
+    [
+      [target, true],
+      ["receipt-replacement", false],
+    ],
+  );
+  assert.equal((await send(target, "Allow ordinary name reuse.")).isError, false);
+  await waitFor(() => redirected.length >= 2, "the two intended replacement deliveries");
+  assert.deepEqual(redirected, [
+    "Send to the explicitly named replacement only.",
+    "Allow ordinary name reuse.",
+  ]);
+});
+
 nodeTest("native send resolves this device's qualified targets on the local broker", async (t) => {
   const devices = standInDevices(t);
   const config = { device: "home" };
@@ -820,7 +913,7 @@ nodeTest(
       },
       {
         params: { action: "send", to: "not-connected", message: "Missing target" },
-        expected: /not delivered/,
+        expected: /was not sent: connected session not found/,
         reason: "delivery_failed",
       },
       {

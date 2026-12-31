@@ -2,6 +2,7 @@ import {
   IntercomClient as BrokerClient,
   type IntercomClientOptions as BrokerOptions,
 } from "./pi-intercom/broker/client.ts";
+import type { BrokerTarget } from "./pi-intercom/broker/targets.ts";
 import {
   isDeliveryGuard,
   type DeliveryGuard,
@@ -34,6 +35,8 @@ export type GuardedSendOptions = Omit<SendOptions, "messageId" | "guard" | "huma
   readonly guard: DeliveryGuard;
 };
 
+export type LastMessageTarget = string | Required<BrokerTarget>;
+
 export interface IntercomClientOptions extends BrokerOptions {
   readonly spawn: false;
   readonly session: Omit<SessionInfo, "id" | "guardedDelivery" | "applicationGuard">;
@@ -46,7 +49,7 @@ export interface IntercomClient {
   readonly isConnected: () => boolean;
   readonly listSessions: () => Promise<readonly SessionInfo[]>;
   readonly send: (to: string, options: GuardedSendOptions) => Promise<SendResult>;
-  readonly last: (to: string, query?: LastMessageQuery) => Promise<LastMessageResult>;
+  readonly last: (to: LastMessageTarget, query?: LastMessageQuery) => Promise<LastMessageResult>;
   readonly receipt: (to: string, query: ReceiptQuery) => Promise<ReceiptResult>;
   readonly disconnect: () => Promise<void>;
 }
@@ -91,7 +94,7 @@ export async function connectIntercom(options: IntercomClientOptions): Promise<I
       }
       return await client.send(to, input);
     },
-    last: (to: string, query?: LastMessageQuery) => client.last(to, query),
+    last: (to: LastMessageTarget, query?: LastMessageQuery) => client.last(to, query),
     receipt: (to: string, query: ReceiptQuery) => client.receipt(to, query),
     disconnect: () => client.disconnect(),
   });

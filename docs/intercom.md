@@ -573,6 +573,12 @@ intercom({
   to: ["reviewer", "api-fix@laptop"],
   message: "Check refresh-token rotation.",
 });
+intercom({
+  action: "send",
+  to: "<full-peer-id>@laptop",
+  exact: true,
+  message: "The patch is ready to review.",
+});
 ```
 
 Use one `send` per message. To send the same message to several peers, pass an
@@ -582,9 +588,13 @@ target on a remote device) and pins each target to its exact peer ID so a send
 never silently retargets another session. Each distinct recipient has a receipt
 or error under `details.results` in first-target order, and partial or mixed
 outcomes stay per-recipient instead of failing the whole batch.
-Accepted native sends include `recipient` when the full peer ID is proven,
-qualified with `@device` for a remote recipient. Reply waits can use that ID
-to match a confirmed send made by name or alias.
+Accepted tool sends include `recipient` when the full peer ID is proven,
+qualified with `@device` for a remote recipient. When a receipt shows
+`Recipient:`, copy that address into `to` with `exact: true` to reuse it.
+Both native Pi and MCP honor `exact: true` for `send` and `last`, for one
+target or every target in an array. It matches the case-sensitive full peer
+ID, so a departed peer's ID cannot fall back to another peer's display name.
+Omit `exact` when targeting a name or alias.
 
 To reply, copy the address after `Reply via intercom send to` into `to`: the
 exact local peer ID or `peerId@device` for a remote sender. External agents
@@ -647,8 +657,7 @@ intercom({
 
 `exact: true` pins the full peer ID; `entryId` pins a response within that peer's
 history. Native Pi and MCP next-page calls include both. Without `exact: true`,
-name and ID lookups work as usual, including when `entryId` is supplied. In the
-native Pi tool, `exact: true` is only for `last`.
+name and ID lookups work as usual, including when `entryId` is supplied.
 Use `entryId`, `offset` and `limit` only with `last`. Qualify a remote recipient
 with `@device`; the configured local suffix is optional. Only mains can read
 across devices.
@@ -774,7 +783,7 @@ try {
     rootSessionId: savedTarget.rootSessionId,
     messageId: savedMessageId,
   });
-  const page = await client.last(savedTarget.peerId, { limit: 16384 });
+  const page = await client.last({ to: savedTarget.peerId, exact: true }, { limit: 16384 });
   // Keep page.entryId and page.nextOffset for subsequent pages.
 } finally {
   await client.disconnect();
@@ -786,6 +795,10 @@ to this client. Persist that record and the actual `client.sessionId` before the
 attempt. `requestedId` is optional and can collide; only the returned current
 identity attests this connection. The client creates no ledger, consent, second
 session or model loop. Registration does not grant human-origin authority.
+
+`client.last("reviewer", query)` looks up a name or ID. Use
+`client.last({ to: peerId, exact: true }, query)` to pin the read and every
+subsequent page to a case-sensitive broker ID, without name fallback.
 
 `connectIntercom` requires literal `spawn:false` and never starts a missing or
 old broker. It uses the normal same-user namespace or the caller's explicit

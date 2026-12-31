@@ -101,7 +101,7 @@ export async function executeLastTool(
     }
     try {
       signal?.throwIfAborted();
-      const targetName = address?.name ?? name;
+      const targetName = address?.name ?? name.trim();
       const resolved =
         exact === true
           ? targetName
@@ -212,9 +212,6 @@ export class IntercomTools {
     ctx: ExtensionContext,
     onUpdate?: (result: ToolResultLike) => void,
   ): Promise<ToolResultLike> {
-    if (params.exact === true && params.action !== "last") {
-      return toolError("'exact' is only valid for action='last'.");
-    }
     const invalid = validateIntercomArguments(params);
     if (invalid) {
       return invalid;
