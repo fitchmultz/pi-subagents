@@ -112,7 +112,7 @@ export type SubmissionDraft =
   | (InputFields & {
       type: "input";
       requestId: string;
-      whenBusy: "steer" | "followUp";
+      whenBusy: "steer";
       whenIdle?: "reject";
       onAbort?: "keep" | "withdraw";
       notify?: { taskId: number; key: string };
@@ -340,6 +340,12 @@ export type LiveRun = {
   taskId?: number;
   yield?: { readonly answer: number; readonly tasks: readonly number[] };
 };
+export type InboxItem = {
+  readonly id: number;
+  readonly mode: string;
+  readonly entry?: { readonly head?: unknown };
+  readonly reserved?: unknown;
+};
 export type DurableUsageBucket = {
   readonly input: number;
   readonly output: number;
@@ -367,13 +373,7 @@ export interface SubagentsDurablePrimitives {
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
   readonly UsageDoc?: Doc<DurableUsageState> | undefined;
-  readonly InboxDoc: Doc<{
-    items: {
-      readonly id: number;
-      readonly mode: string;
-      readonly entry?: { readonly head?: unknown };
-    }[];
-  }>;
+  readonly InboxDoc: Doc<{ items: InboxItem[] }>;
   readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
   readonly CompactionEntry?: EntryToken;

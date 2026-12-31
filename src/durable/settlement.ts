@@ -14,6 +14,7 @@ import {
 } from "./state.ts";
 import {
   completed,
+  flushNext,
   reporterWatchBaseline,
   type Report,
   secondaryRecords,
@@ -27,11 +28,14 @@ import {
   type FinishRun,
   type NoticeDraft,
   type ReporterState,
+  type WatchBaseline,
 } from "./reporter.ts";
 import { settledRunUsage } from "./usage.ts";
+import { watchReporterChange } from "./watch.ts";
 import type {
   ConversationHandle,
   DurableContext,
+  InboxItem,
   LiveRun,
   Next,
   SignalToken,
@@ -151,7 +155,7 @@ export function effectiveOutcome(
 
 export type AbandonedEntries = {
   readonly ids: readonly number[];
-  readonly inbox: { items: { readonly id: number }[] };
+  readonly inbox: { items: InboxItem[] };
 };
 
 export async function prepareAbandonUnkept(
@@ -164,7 +168,9 @@ export async function prepareAbandonUnkept(
     return undefined;
   }
   const inbox = await tx.doc(p.InboxDoc, run.conversationId);
-  const queued = new Set(inbox.items.map((item) => item.id));
+  const queued = new Set(
+    inbox.items.filter((item) => item.reserved === undefined).map((item) => item.id),
+  );
   const dropped = new Set<number>();
   for (const entry of entries) {
     if (!entry.keep && queued.has(entry.submissionId)) {
@@ -188,14 +194,18 @@ export function settleAbandoned(tx: Tx, abandoned: AbandonedEntries): void {
     return;
   }
   const dropped = new Set(abandoned.ids);
+  const removed = new Set<number>();
   for (let index = abandoned.inbox.items.length - 1; index >= 0; index--) {
     const item = abandoned.inbox.items[index];
-    if (item !== undefined && dropped.has(item.id)) {
+    if (item !== undefined && item.reserved === undefined && dropped.has(item.id)) {
       abandoned.inbox.items.splice(index, 1);
+      removed.add(item.id);
     }
   }
   for (const id of abandoned.ids) {
-    tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+    if (removed.has(id)) {
+      tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+    }
   }
 }
 
@@ -298,7 +308,7 @@ export function watchNext(
   };
 }
 
-export function waitOrWatch(args: {
+export function nextWhileUnsettled(args: {
   p: Pick<SubagentsDurablePrimitives, "SubmissionSettled">;
   stop: SignalToken<{ runId: number }>;
   checkpoint: ReporterCheckpoint;
@@ -307,15 +317,26 @@ export function waitOrWatch(args: {
   secondary: readonly SecondaryRecord[];
   live: LiveRun | undefined;
   inbox: readonly number[];
+  pendingMessages: boolean;
 }): Next<ReporterState> | undefined {
   const { p, stop, checkpoint, run, record, secondary, live, inbox } = args;
   const stopping = checkpoint.stopping === true || run.status === "stopping";
   const abortedYield = checkpoint.abortedYield === true || run.yieldAborted === true;
+  // Dispatch can leave a backlog waiting for the primary to join the live generation.
+  if (
+    args.pendingMessages &&
+    !stopping &&
+    record.status === "placed" &&
+    live !== undefined &&
+    live.yield === undefined &&
+    live.inputs.includes(checkpoint.submissionId)
+  ) {
+    return flushNext(checkpoint.submissionId, undefined, checkpoint.usageStart);
+  }
   const outstandingPairs = unsettledSecondary(secondary, stopping);
   const primaryPending = unsettledRecord(record);
   const queuedPrimary = record.status === "queued" && inbox.includes(record.id);
-  const stalled = !primaryPending && live === undefined && outstandingPairs.length > 0;
-  if (!primaryPending && (outstandingPairs.length === 0 || stalled)) {
+  if (!primaryPending && (outstandingPairs.length === 0 || live === undefined)) {
     return undefined;
   }
   if (
@@ -365,6 +386,65 @@ function withdrawalIds(run: Run, extraOwned: readonly number[]): Set<number> {
   ]);
 }
 
+function hasReservedOwnedInput(
+  items: readonly InboxItem[],
+  run: Run,
+  extraOwned: readonly number[],
+): boolean {
+  const owned = withdrawalIds(run, extraOwned);
+  return items.some((item) => item.reserved !== undefined && owned.has(item.id));
+}
+
+function ownsGeneration(opener: number | undefined, owned: ReadonlySet<number>, run: Run): boolean {
+  return (
+    opener !== undefined &&
+    (owned.has(opener) || run.secondary?.some((item) => item.submissionId === opener) === true)
+  );
+}
+
+function stopOwnedInputs(
+  tx: Tx,
+  run: Run,
+  live: LiveRun | undefined,
+  inbox: { items: InboxItem[] },
+  extraOwned: readonly number[],
+): "abort" | WatchBaseline | undefined {
+  const owned = withdrawalIds(run, extraOwned);
+  const reservations: number[] = [];
+  for (let index = inbox.items.length - 1; index >= 0; index--) {
+    const item = inbox.items[index];
+    if (item === undefined || !owned.has(item.id)) {
+      continue;
+    }
+    if (item.reserved !== undefined) {
+      reservations.push(item.id);
+      continue;
+    }
+    inbox.items.splice(index, 1);
+    tx.settleSubmission(item.id, { status: "unanswered", reason: "aborted" });
+  }
+  const placed = live?.inputs.filter((id) => owned.has(id)) ?? [];
+  if (placed.length > 0 && ownsGeneration(live?.inputs[0], owned, run)) {
+    return "abort";
+  }
+  // A placed steer may be part of someone else's run. Cancel its tracked input
+  // without aborting the shared generation or withdrawing the host's own queue.
+  for (const id of placed) {
+    tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+  }
+  if (live !== undefined && reservations.length > 0) {
+    return {
+      ...reporterWatchBaseline(
+        run,
+        live,
+        inbox.items.map((item) => item.id),
+      ),
+      reservations,
+    };
+  }
+  return undefined;
+}
+
 export async function abortOwnedChild(
   p: Pick<SubagentsDurablePrimitives, "LiveDoc" | "InboxDoc">,
   docs: Pick<Documents, "group" | "member">,
@@ -375,38 +455,50 @@ export async function abortOwnedChild(
   extraOwned: readonly number[] = [],
 ): Promise<void> {
   const child = await handle(runtime, input.conversationId, context);
-  const outcome = { needsAbort: false };
-  await runtime.commit(async (tx): Promise<undefined> => {
-    const group = await tx.doc(docs.group, runtime.conversationId);
-    const run = group.runs[input.runId];
+  for (;;) {
+    const outcome: { action?: "abort" | WatchBaseline | undefined } = {};
+    await runtime.commit(async (tx): Promise<undefined> => {
+      const group = await tx.doc(docs.group, runtime.conversationId);
+      const run = group.runs[input.runId];
+      if (
+        run === undefined ||
+        !(stopping ? run.status === "stopping" : active(run) || run.drainingBefore === true) ||
+        run.reporterId !== runtime.taskId ||
+        run.conversationId !== child.id ||
+        !isLatest(group, run) ||
+        (await tx.doc(docs.member, child.id)).child?.latestRunId !== run.runId
+      ) {
+        outcome.action = undefined;
+        return;
+      }
+      const live = (await tx.doc(p.LiveDoc, child.id)).run;
+      const inbox = await tx.doc(p.InboxDoc, child.id);
+      outcome.action = stopOwnedInputs(tx, run, live, inbox, extraOwned);
+      return;
+    }, context);
+    if (outcome.action === undefined) {
+      return;
+    }
+    if (outcome.action === "abort") {
+      await child.abort(context);
+      return;
+    }
+    // An offer is still queued, but the provider might already have accepted it.
+    // Reconcile after the host confirms placement or makes it withdrawable again.
     if (
-      run === undefined ||
-      !(stopping ? run.status === "stopping" : active(run) || run.drainingBefore === true) ||
-      run.reporterId !== runtime.taskId ||
-      run.conversationId !== child.id ||
-      !isLatest(group, run) ||
-      (await tx.doc(docs.member, child.id)).child?.latestRunId !== run.runId
+      !(await watchReporterChange(
+        p,
+        docs.group,
+        runtime,
+        child.id,
+        runtime.conversationId,
+        input.runId,
+        outcome.action,
+        context,
+      ))
     ) {
       return;
     }
-    const owned = withdrawalIds(run, extraOwned);
-    if (owned.size === 0) {
-      return;
-    }
-    const current = await tx.doc(p.InboxDoc, child.id);
-    for (let index = current.items.length - 1; index >= 0; index--) {
-      const item = current.items[index];
-      if (item !== undefined && owned.has(item.id)) {
-        current.items.splice(index, 1);
-        tx.settleSubmission(item.id, { status: "unanswered", reason: "aborted" });
-      }
-    }
-    const live = (await tx.doc(p.LiveDoc, child.id)).run;
-    outcome.needsAbort = live !== undefined && [...owned].some((id) => live.inputs.includes(id));
-    return;
-  }, context);
-  if (outcome.needsAbort) {
-    await child.abort(context);
   }
 }
 
@@ -564,17 +656,24 @@ export async function nextBeforeSubmission(args: {
 export function abortedBeforeStop(
   before: BeforeSubmission | undefined,
   prior: Submission | undefined,
-  live?: LiveRun,
+  live: LiveRun | undefined,
+  run: Run,
+  inbox: readonly InboxItem[],
 ): Next<ReporterState> | undefined {
   if (
-    before !== undefined &&
-    before.keep === false &&
-    prior?.status === "placed" &&
-    live?.inputs.includes(before.submissionId) === true
+    hasReservedOwnedInput(inbox, run, before?.keep === false ? [before.submissionId] : []) ||
+    (before !== undefined &&
+      before.keep === false &&
+      prior?.status === "placed" &&
+      live?.inputs.includes(before.submissionId) === true)
   ) {
     return {
       status: "running",
-      checkpoint: { phase: "dispatch", before, abortBefore: true },
+      checkpoint: {
+        phase: "dispatch",
+        ...(before === undefined ? {} : { before }),
+        abortBefore: true,
+      },
     };
   }
   return undefined;

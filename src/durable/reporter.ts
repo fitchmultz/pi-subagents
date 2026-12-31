@@ -51,6 +51,7 @@ export type WatchBaseline = {
   status: Run["status"];
   successor?: number;
   inbox?: number[];
+  reservations?: number[];
 };
 export type ReporterCheckpoint = {
   submissionId: number;
@@ -399,7 +400,9 @@ async function withdrawPredecessorPrimary(
     return;
   }
   const inbox = await tx.doc(p.InboxDoc, conversationId);
-  const index = inbox.items.findIndex((item) => item.id === predecessor.submissionId);
+  const index = inbox.items.findIndex(
+    (item) => item.id === predecessor.submissionId && item.reserved === undefined,
+  );
   if (index >= 0) {
     inbox.items.splice(index, 1);
     tx.settleSubmission(predecessor.submissionId, { status: "unanswered", reason: "aborted" });
@@ -494,7 +497,7 @@ export async function admitBeforeMessage(args: {
     content: earlier.content,
     requestId: `${NAME}:${earlier.keep ? "send" : "steer"}:${earlier.operationId}`,
     notify: { taskId, key },
-    whenBusy: "followUp",
+    whenBusy: "steer",
     onAbort: earlier.keep ? "keep" : "withdraw",
   });
   queue.splice(index, 1);
@@ -760,10 +763,9 @@ export async function admitPrimary(args: {
   tx: Tx;
   child: ConversationHandle;
   input: Report;
-  run: Run;
   taskId: number;
 }): Promise<number> {
-  const { tx, child, input, run, taskId } = args;
+  const { tx, child, input, taskId } = args;
   if (input.adopt === true) {
     return child.admit(tx, {
       type: "continue",
@@ -776,7 +778,7 @@ export async function admitPrimary(args: {
     content: input.prompt,
     requestId: `${NAME}:input:${taskId}`,
     notify: { taskId, key: "settled" },
-    whenBusy: run.predecessor !== undefined ? "followUp" : "steer",
+    whenBusy: "steer",
     // Once admitted, this is the tracked run's own input, even for an Intercom wake.
     onAbort: "withdraw",
   });

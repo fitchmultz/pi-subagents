@@ -2,7 +2,12 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import { numberValue, record, records, text } from "../support/assertions.ts";
-import { memory, parkYield } from "../support/durable-engine-memory.ts";
+import {
+  memory,
+  parkYield,
+  resolvesWithin,
+  stepThroughInboxWatch,
+} from "../support/durable-engine-memory.ts";
 
 nodeTest(
   "older inherited keeps drained before replacement dispatch never override the replacement answer",
@@ -250,7 +255,7 @@ nodeTest(
     );
     assert.ok(before);
     assert.equal(h.submissions.get(before.id)?.status, "queued");
-    assert.ok(h.inbox(child).items.some((item) => item.id === before.id));
+    assert.deepEqual(h.inbox(child).items, [{ id: before.id, mode: "steer", onAbort: "keep" }]);
     h.settleRun(child, { reason: "model_error" });
     const woke = await h.step(nextReporter);
     assert.equal(woke["status"], "running");
@@ -411,7 +416,8 @@ nodeTest("stopBeforeDispatch withdraws a queued unkept beforePrimary submission"
   );
   const nextId = numberValue(next["runId"]);
   const nextReporter = numberValue(next["reporterId"]);
-  await h.hostAdmit(child, "host live");
+  const hostLive = await h.hostAdmit(child, "host live");
+  const hostFollowup = await h.hostAdmit(child, "host follow-up", { whenBusy: "followUp" });
   const watching = await h.step(nextReporter);
   assert.equal(record(watching["checkpoint"])["phase"], "watch");
   const before = h.admissions.findLast(
@@ -419,16 +425,17 @@ nodeTest("stopBeforeDispatch withdraws a queued unkept beforePrimary submission"
   );
   assert.ok(before);
   assert.equal(h.submissions.get(before.id)?.status, "queued");
+  const followUp = { id: hostFollowup, mode: "followUp" };
+  assert.deepEqual(h.inbox(child).items, [followUp, { id: before.id, mode: "steer" }]);
   assert.equal((await h.runs("stop", nextId, {}, 4))["status"], "stopping");
   assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "dispatch");
   const stopped = await h.step(nextReporter);
   assert.equal(stopped["status"], "terminal");
   assert.equal(h.submissions.get(before.id)?.status, "unanswered");
   assert.equal(record(h.submissions.get(before.id))["reason"], "aborted");
-  assert.equal(
-    h.inbox(child).items.some((item) => item.id === before.id),
-    false,
-  );
+  assert.deepEqual(h.inbox(child).items, [followUp]);
+  assert.deepEqual(h.doc(h.live, child).run?.inputs, [hostLive]);
+  assert.deepEqual(h.aborted, []);
   const aborted = await h.runs("inspect", nextId);
   assert.equal(aborted["status"], "aborted");
   assert.equal(aborted["successor"], undefined);
@@ -480,9 +487,8 @@ nodeTest("stopBeforeDispatch aborts a placed unkept beforePrimary submission", a
   assert.equal(aborted["drainingBefore"], undefined);
 });
 
-nodeTest(
-  "stopBeforeDispatch aborts an unkept beforePrimary that becomes placed before its stop commits",
-  async () => {
+for (const outcome of ["placed", "accepted", "restored"] as const) {
+  nodeTest(`stopBeforeDispatch reconciles a racing unkept beforePrimary: ${outcome}`, async () => {
     const h = memory();
     const first = await h.call("delegate", { task: "original" }, 1);
     const child = numberValue(first["conversationId"]);
@@ -505,7 +511,7 @@ nodeTest(
     );
     const nextId = numberValue(next["runId"]);
     const nextReporter = numberValue(next["reporterId"]);
-    await h.hostAdmit(child, "host live");
+    const hostLive = await h.hostAdmit(child, "host live");
     assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "watch");
     const before = h.admissions.findLast(
       (item) => item.conversationId === child && item.draft.content === "before steer",
@@ -514,7 +520,12 @@ nodeTest(
     assert.equal(h.submissions.get(before.id)?.status, "queued");
     assert.equal((await h.runs("stop", nextId, {}, 4))["status"], "stopping");
     assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "dispatch");
+    const offer: { value?: ReturnType<typeof h.reserveHostSteer> } = {};
     h.failures.beforeCommit = async () => {
+      if (outcome !== "placed") {
+        offer.value = h.reserveHostSteer(child, before.id);
+        return;
+      }
       h.inbox(child).items = h.inbox(child).items.filter((item) => item.id !== before.id);
       const beforeRecord = h.submissions.get(before.id);
       assert.ok(beforeRecord);
@@ -525,18 +536,40 @@ nodeTest(
     assert.equal(raced["status"], "running");
     assert.equal(record(raced["checkpoint"])["phase"], "dispatch");
     assert.equal(record(raced["checkpoint"])["abortBefore"], true);
-    const stopped = await h.step(nextReporter);
+    const stopped = await (async () => {
+      const reservation = offer.value;
+      if (reservation === undefined) {
+        return h.step(nextReporter);
+      }
+      const { next: stopping } = await stepThroughInboxWatch(h, nextReporter);
+      assert.equal(h.submissions.get(before.id)?.status, "queued");
+      assert.deepEqual(h.inbox(child).items, [{ id: before.id, mode: "steer", reserved: true }]);
+      if (outcome === "accepted") {
+        reservation.accept();
+      } else {
+        reservation.restore();
+      }
+      return resolvesWithin(stopping, "beforePrimary stop missed the steering decision");
+    })();
     assert.equal(stopped["status"], "terminal");
-    assert.equal(h.aborted.includes(child), true);
+    assert.equal(h.aborted.includes(child), outcome === "placed");
     assert.equal(h.submissions.get(before.id)?.status, "unanswered");
     assert.equal(record(h.submissions.get(before.id))["reason"], "aborted");
-    assert.equal(h.doc(h.live, child).run, undefined);
+    if (outcome === "placed") {
+      assert.equal(h.doc(h.live, child).run, undefined);
+    } else {
+      assert.deepEqual(
+        h.doc(h.live, child).run?.inputs,
+        outcome === "accepted" ? [hostLive, before.id] : [hostLive],
+      );
+      assert.deepEqual(h.inbox(child).items, []);
+    }
     const aborted = await h.runs("inspect", nextId);
     assert.equal(aborted["status"], "aborted");
     assert.equal(aborted["successor"], undefined);
     assert.equal(aborted["drainingBefore"], undefined);
-  },
-);
+  });
+}
 
 nodeTest(
   "B7a-02: stopBeforeDispatch only aborts placed unkept before when present in LiveDoc.run.inputs",
