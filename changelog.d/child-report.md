@@ -1,0 +1,1 @@
+- Deliver the child's final reply as its report, even if the child sent Intercom updates. In the coding agent and shared Durable and Roam integration, preserve a finished report through silent sibling-update turns within the same assignment, without overriding new requests, new work, Stop, or errors. Usage still includes later turns.

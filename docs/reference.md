@@ -197,11 +197,17 @@ string. An unreadable run appears as `unavailable` without hiding healthy siblin
 output file. Retrieving a failed child succeeds and reports `failed`; scripts
 can inspect several siblings together. Stop receipts omit output.
 
-Pi delivers child output inline. When several reports finish together, Pi
-queues whole reports for later turns and delivers them automatically in
-completion order. If a report exceeds the 96 KiB cap or the context available
-on a fresh turn, it keeps its opening and conclusion, with a command between
-them to read just the missing bytes.
+The child's final reply is its report. Pi delivers it inline automatically,
+even if the child sent Intercom updates. When several reports finish together,
+Pi queues whole reports for later turns and delivers them in completion order.
+If a report exceeds the 96 KiB cap or the context available on a fresh turn,
+it keeps its opening and conclusion, with a command between them to read just
+the missing bytes.
+
+In the coding agent and the shared Durable and Roam integration, a finished
+reply survives later turns within the same assignment that only receive
+sibling updates and end silently. New requests, new work, Stop, and errors
+still govern the outcome. Usage includes the later turns.
 
 After acting on reports, the main can
 record several at once with `agent_runs({ action: "handled", ids: [...] })` or use
@@ -376,10 +382,10 @@ or replay of completed work.
   guidance preempts extended retry so Pi handles the new input directly.
   Stopping the run aborts preflight or retry backoff cleanly and settles the run
   as `stopped`.
-- **Missing final replies:** If a child exits without a visible final assistant
-  text reply (for example, ending on a tool call, empty or invisible text, or
-  thinking only), the run settles as `failed` with `No final reply.` instead of
-  `completed`, while preserving any saved output and journaled work.
+- **Missing final replies:** With neither a visible final reply nor a preserved
+  report, the run settles as `failed` with `No final reply.` while retaining
+  saved output and journaled work. Tool calls, empty or invisible text, and
+  thinking-only replies do not count as final replies.
 
 ### Background work of a child
 

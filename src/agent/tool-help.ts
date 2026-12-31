@@ -37,7 +37,7 @@ export const childToolHelp = {
   endOffset: "Inspect up to this exclusive UTF-8 byte offset.",
   length: "Inspect bytes (default 32768). Follow next offset (50 KiB/2000 lines).",
   delegate:
-    "Start a Pi child from a main. Spawn independent assignments as parallel children in one batch; continue the same child via agent_runs to reuse its context. Receipt only; completion is notified automatically. Work or end the turn; don’t poll.",
+    "Start a Pi child from a main. Spawn independent assignments as parallel children in one batch; continue the same child via agent_runs to reuse its context. Receipt only; automatic completion notices carry the child's final reply as its report. Work or end the turn; don’t poll.",
   runs: "List or inspect without interrupting. Continue steers live children or resumes settled ones (only then change cwd, model, readOnly, thinking or persistent). Stop requests termination.",
 } as const;
 

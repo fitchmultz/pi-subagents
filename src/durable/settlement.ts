@@ -1,6 +1,7 @@
 import {
   assistantText,
   hasVisibleText,
+  isJsonRecord,
   NAME,
   runActivity,
   type BeforeSubmission,
@@ -28,6 +29,8 @@ import {
 import { settledRunUsage } from "./usage.ts";
 import type {
   ConversationHandle,
+  Cursor,
+  Entry,
   InboxItem,
   Json,
   LiveRun,
@@ -653,79 +656,214 @@ export async function resumeSettledOwned(args: {
 
 const NO_FINAL_REPLY = "No final reply.";
 
-async function reportAnswer(
-  p: Pick<SubagentsDurablePrimitives, "AssistantEntry">,
-  tx: Tx,
+type ReportAnswer = { id: number; text: string; problem?: string; silent?: true };
+
+function hasToolCalls({ content }: NonNullable<Entry["model"]>[number]): boolean {
+  return typeof content !== "string" && content.some((block) => block.type === "toolCall");
+}
+
+function classifyAnswer(
+  entry: Entry | undefined,
   conversationId: number,
-  entryId: number,
-): Promise<{ text: string; problem?: string } | undefined> {
-  const entry = await tx.entry(p.AssistantEntry, entryId);
-  const message =
-    entry?.conversationId === conversationId
-      ? entry.model?.find((item) => item.role === "assistant")
-      : undefined;
+): ReportAnswer | undefined {
+  if (entry?.conversationId !== conversationId) {
+    return;
+  }
+  const message = entry.model?.find((item) => item.role === "assistant");
   if (message === undefined) {
     return;
   }
-  const text = assistantText(message);
+  const answer = { id: entry.id, text: assistantText(message) };
   if (message.stopReason === "length") {
-    return { text, problem: "The model reached its output limit." };
+    return { ...answer, problem: "The model reached its output limit." };
   }
   if (
     message.isError === true ||
     (message.stopReason !== undefined && message.stopReason !== "stop") ||
-    (typeof message.content !== "string" &&
-      message.content.some((block) => block.type === "toolCall")) ||
-    !hasVisibleText(text)
+    hasToolCalls(message)
   ) {
-    return { text, problem: NO_FINAL_REPLY };
+    return { ...answer, problem: NO_FINAL_REPLY };
   }
-  return { text };
+  return hasVisibleText(answer.text)
+    ? answer
+    : { ...answer, problem: NO_FINAL_REPLY, silent: true };
 }
 
-export async function publishSettlement(args: {
+function siblingTailReceipts(primary: Submission, secondary: readonly SecondaryRecord[]) {
+  // A rejected or still-unplaced parent input leaves no journal entry to stop the scan.
+  const firstEligible =
+    secondary.findLastIndex(
+      ({ entry, record }) => entry.sibling !== true && record?.entry === undefined,
+    ) + 1;
+  const answerOrder = new Map<number, number>();
+  const siblingInputs = new Map<number, number>();
+  if (primary.status === "done" && primary.answer !== undefined) {
+    answerOrder.set(primary.answer, 0);
+  }
+  for (const [index, { entry, record }] of secondary.entries()) {
+    if (
+      record?.conversationId !== primary.conversationId ||
+      record.type !== "input" ||
+      record.status !== "done" ||
+      record.entry === undefined ||
+      record.answer === undefined ||
+      !supersedesPrimary(primary, entry, record, false)
+    ) {
+      continue;
+    }
+    if (!answerOrder.has(record.answer)) {
+      answerOrder.set(record.answer, index + 1);
+    }
+    if (entry.sibling === true) {
+      siblingInputs.set(record.entry, record.answer);
+    }
+  }
+  const answers = new Set(
+    [...answerOrder].filter(([, order]) => order >= firstEligible).map(([answer]) => answer),
+  );
+  return { answers, siblingInputs };
+}
+
+type SettlementInput = {
   p: SubagentsDurablePrimitives;
   tx: Tx;
-  group: Group;
   run: Run;
-  parent: ConversationHandle;
   record: Submission;
   secondary: SecondaryRecord[];
-  latest: boolean;
   stopping: boolean;
-  abortedYield: boolean;
-  queuedIds: ReadonlySet<number>;
-  at: number;
-  notice: NoticeDraft;
-  finish: FinishRun;
-  usageStart?: UsageTotals | undefined;
-}): Promise<Next<ReporterState>> {
+};
+
+function reportBookkeeping(
+  p: SubagentsDurablePrimitives,
+  entry: Entry,
+  retryTaskId: number | undefined,
+): boolean {
+  if (entry.kind === p.SystemEntry?.kind) {
+    return true;
+  }
+  if (entry.kind === p.CompactionEntry?.kind && isJsonRecord(entry.data)) {
+    const reason = entry.data["reason"];
+    return reason === "threshold" || (reason === "overflow" && retryTaskId !== undefined);
+  }
+  return (
+    retryTaskId !== undefined &&
+    entry.byTaskId === retryTaskId &&
+    entry.kind === p.AssistantEntry.kind &&
+    entry.model?.some(
+      (message) =>
+        message.role === "assistant" && message.stopReason === "error" && !hasToolCalls(message),
+    ) === true
+  );
+}
+
+async function beforeSilentSiblingTail(
+  { p, tx, record: primary, secondary }: SettlementInput,
+  first: number,
+  tail: Entry,
+): Promise<ReportAnswer | undefined> {
+  const { answers, siblingInputs } = siblingTailReceipts(primary, secondary);
+  if (!siblingInputs.values().some((id) => id === tail.id)) {
+    return;
+  }
+  // Each silent answer must be preceded only by the placed sibling inputs it
+  // settled. A coalesced parent steer or any other work breaks that suffix.
+  const query = {
+    conversationId: primary.conversationId,
+    minEntryId: first,
+    maxEntryId: tail.id,
+    order: "descending" as const,
+  };
+  let cursor: Cursor | undefined;
+  let answer = tail;
+  let sawSibling = false;
+  do {
+    const page = await tx.scanEntries(query, 64, cursor);
+    for (const entry of page.items) {
+      const retryTaskId = sawSibling ? undefined : answer.byTaskId;
+      if (entry.id === tail.id || reportBookkeeping(p, entry, retryTaskId)) {
+        continue;
+      }
+      if (siblingInputs.get(entry.id) === answer.id) {
+        sawSibling = true;
+        continue;
+      }
+      if (!sawSibling || entry.kind !== p.AssistantEntry.kind || !answers.has(entry.id)) {
+        return;
+      }
+      const reply = classifyAnswer(entry, primary.conversationId);
+      if (reply !== undefined && reply.problem === undefined) {
+        return reply;
+      }
+      if (reply?.silent !== true) {
+        return;
+      }
+      answer = entry;
+      sawSibling = false;
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+  return undefined;
+}
+
+async function reportAnswer(args: SettlementInput, id: number): Promise<ReportAnswer | undefined> {
+  const primary = args.record;
+  const tail = await args.tx.entry(args.p.AssistantEntry, id);
+  const reply = classifyAnswer(tail, primary.conversationId);
+  if (
+    tail === undefined ||
+    reply?.silent !== true ||
+    args.stopping ||
+    primary.id !== args.run.submissionId
+  ) {
+    return reply;
+  }
+  const first = primary.entry ?? (primary.status === "done" ? primary.answer : undefined);
+  return first === undefined
+    ? reply
+    : ((await beforeSilentSiblingTail(args, first, tail)) ?? reply);
+}
+
+export async function publishSettlement(
+  args: SettlementInput & {
+    group: Group;
+    parent: ConversationHandle;
+    latest: boolean;
+    abortedYield: boolean;
+    queuedIds: ReadonlySet<number>;
+    at: number;
+    notice: NoticeDraft;
+    finish: FinishRun;
+    usageStart?: UsageTotals | undefined;
+  },
+): Promise<Next<ReporterState>> {
   const record = args.abortedYield
     ? args.record
     : effectiveSubmission(args.record, args.secondary, args.stopping);
   const result: ReturnType<typeof settlement> = args.abortedYield
     ? { status: "aborted" }
     : settlement(record);
-  const { answerEntryId } = result;
+  const { answerEntryId: terminalEntryId } = result;
   let text = result.reason;
   let failure: { reason: string; detail?: Json } | undefined =
     record.status === "unanswered" ? record : undefined;
-  if (answerEntryId !== undefined) {
-    const reply = await reportAnswer(args.p, args.tx, args.run.conversationId, answerEntryId);
+  if (terminalEntryId !== undefined) {
+    const reply = await reportAnswer(args, terminalEntryId);
+    if (reply === undefined) {
+      delete result.answerEntryId;
+    } else {
+      // Inspect can still read partial text from a present native answer entry.
+      result.answerEntryId = reply.id;
+    }
     const problem = reply === undefined ? NO_FINAL_REPLY : reply.problem;
     text = problem ?? reply?.text;
     if (problem !== undefined) {
       result.status = "unanswered";
       result.reason = problem;
       failure = { reason: "nothing_to_answer", detail: problem };
-      // Inspect can still read partial text from a present native answer entry.
-      if (reply === undefined) {
-        delete result.answerEntryId;
-      }
     }
   }
   const runUsage = await settledRunUsage(args.p, args.tx, args.run, args.usageStart);
-  Object.assign(args.run, await runActivity(args.p, args.tx, args.run, answerEntryId));
+  Object.assign(args.run, await runActivity(args.p, args.tx, args.run, terminalEntryId));
   await args.parent.admit(
     args.tx,
     args.notice(args.at, args.run, result.status, text, failure, runUsage),

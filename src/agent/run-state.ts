@@ -89,6 +89,20 @@ export function runOutcome(
   };
 }
 
+export function stopReply(message: AssistantMessage): "visible" | "silent" | undefined {
+  if (
+    message.stopReason !== "stop" ||
+    message.errorMessage !== undefined ||
+    deadlineExceeded(message) ||
+    message.content.some((block) => block.type === "toolCall")
+  ) {
+    return;
+  }
+  return message.content.some((block) => block.type === "text" && hasVisibleText(block.text))
+    ? "visible"
+    : "silent";
+}
+
 function terminalError(message: AssistantMessage | undefined): string | undefined {
   if (!message) {
     return "Native run produced no terminal assistant message.";
@@ -101,9 +115,7 @@ function terminalError(message: AssistantMessage | undefined): string | undefine
   }
   if (
     message.stopReason === "toolUse" ||
-    (message.stopReason === "stop" &&
-      (message.content.some((block) => block.type === "toolCall") ||
-        !message.content.some((block) => block.type === "text" && hasVisibleText(block.text))))
+    (message.stopReason === "stop" && stopReply(message) !== "visible")
   ) {
     return "No final reply.";
   }

@@ -47,6 +47,11 @@ export function mutatingTool(name: string, op?: unknown): boolean {
 export function mutatingName(name: string): boolean {
   return edits.has(baseName(name));
 }
+
+export function isJsonRecord(value: Json | undefined): value is { [key: string]: Json } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export type Settings = {
   readonly readOnly?: boolean;
   readonly model?: NonNullable<AgentChange["model"]>;
@@ -296,6 +301,7 @@ export type Secondary = {
   submissionId: number;
   key: string;
   keep: boolean;
+  sibling?: true;
   inherited?: true;
 };
 export function toolAllowlist(tools: readonly string[], namespaces?: readonly string[]): string[] {
@@ -330,6 +336,7 @@ export type PendingMessage = {
   operationId: number;
   content: string;
   keep: boolean;
+  sibling?: true;
   beforePrimary?: true;
 };
 export type Group = {
