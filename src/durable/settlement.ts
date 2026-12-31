@@ -1,7 +1,7 @@
-import { isRecord } from "../shared/unknown.ts";
 import {
   assistantText,
   hasVisibleText,
+  isJsonRecord,
   NAME,
   runActivity,
   type BeforeSubmission,
@@ -741,7 +741,7 @@ function reportBookkeeping(
   if (entry.kind === p.SystemEntry?.kind) {
     return true;
   }
-  if (entry.kind === p.CompactionEntry?.kind && isRecord(entry.data)) {
+  if (entry.kind === p.CompactionEntry?.kind && isJsonRecord(entry.data)) {
     const reason = entry.data["reason"];
     return reason === "threshold" || (reason === "overflow" && retryTaskId !== undefined);
   }

@@ -47,6 +47,11 @@ export function mutatingTool(name: string, op?: unknown): boolean {
 export function mutatingName(name: string): boolean {
   return edits.has(baseName(name));
 }
+
+export function isJsonRecord(value: Json | undefined): value is { [key: string]: Json } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export type Settings = {
   readonly readOnly?: boolean;
   readonly model?: NonNullable<AgentChange["model"]>;
