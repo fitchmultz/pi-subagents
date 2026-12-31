@@ -1,1 +1,0 @@
-- Stop in Durable and Roam no longer cancels a later turn or clears unrelated queued prompts. Standalone Durable hosts must pass `harness: () => harness` to the extension factory to stop a live child task.

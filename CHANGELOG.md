@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.52.194 - 2026-12-31
+
+<!-- npm-release:unreleased:start -->
+
 - Stream live progress via `onUpdate` in native Pi SDK and UI sessions as devices respond during cross-device `intercom` lists (including `scope: "project"`), while returning only the bounded final result in configured order to the model journal and MCP adapters.
 - Resolve and pin all `intercom` send recipients before UI confirmation (including a single target on a remote device) so sends never silently retarget another session, dispatch each remote host in one batch after on-demand SSH preflight, and keep uncertain deliveries distinct from confirmed failures.
 - Allow `scope` with `device` (without `children`) on Durable and Roam `external: true` `intercom` lists, and add optional `sendBatch`/`lastBatch` host transport support for multi-target external `send` and `last` with per-recipient outcomes and uncertain-vs-failed reporting.
@@ -11,6 +15,124 @@
 - Keep HTTPS list cancellation scoped to that request, and let Claude and Codex MCP all-device lists honor the hub's per-device deadlines and preserve healthy rows.
 - Report read-only physical subagent conversation spend via Fitch Pi's `session_usage` hook, show the same aggregate rollup in `/agents`, and include settled child spend in Durable completion notices when `UsageDoc` is available.
 - Deliver child reports while the parent keeps working after automatic context rollover, instead of waiting for it to go idle.
+
+- On Android, resume sessions when the saved attachment is confirmed to be from a previous boot, even if its PID has been reused (PSA-311).
+
+- On Android, Intercom can start when a stale broker record or startup claim is confirmed to be from a previous boot, even if the saved PID is inaccessible. Child runs confirmed to have been interrupted by a reboot now show as interrupted instead of pending (PSA-313).
+
+- Expose delegated run association and background wait transitions on the child's Pi event bus.
+
+- Report confirmed model transport stalls in child counts without changing check-in timing.
+
+- On consecutive Posthorse rollovers, child reports that fit the new window reach the next parent request without unnecessary truncation.
+
+- Guidance queued during a Durable review now steers the child when its work resumes, without interrupting the review.
+
+- Preserve accepted Intercom messages when a hook delivery fails. Senders now see when the recipient's queue is full and can retry after it drains.
+- Flush newly published run records and bridge credentials to disk.
+
+- Use full peer IDs to keep Intercom sends and paged history reads tied to the same session, even if display names change.
+- Intercom refreshes Git project matches for connected peers and no longer groups sessions on different machines just because their checkout paths match.
+- With newer MCP clients, Intercom returns structured send receipts and history pages alongside text. Claude Code and Codex can wait longer when an Intercom action needs it.
+- Durable and Roam preserve the original result when a send is replayed after the message reaches the child.
+
+- In Durable and Roam, messages to a child that became busy while waking or resuming now steer its active run instead of waiting for it to finish.
+
+- Retrying a child after an interrupted workspace move preserves queued Intercom message receipts, so Stop can cancel the retry even when a kept message opened its turn.
+
+- Stop in Durable and Roam no longer cancels a later turn or clears unrelated queued prompts. Standalone Durable hosts must pass `harness: () => harness` to the extension factory to stop a live child task.
+
+<!-- npm-release:unreleased:end -->
+
+<!-- npm-release:carried:start -->
+
+- Check the live Intercom broker and macOS bridge against the installed Git build with `node dist/pi-intercom/activate.js --check --json`. Omit `--check` to activate the build. (PIF-450)
+
+<!-- npm-release:carried:end -->
+
+- Supersedes unpublished 0.52.193 from 345483f80291f9d0376bfa437225c7c7ce4e314c. Includes all changes since v0.52.192; the original release records remain unchanged.
+
+- Adopt Baseline 1.9 and preserve accepted Intercom messages under load (#761) ([d4ccd68](https://github.com/fitchmultz/pi-subagents/commit/d4ccd68eaad89b0ee0d4c382bef2a0cb6efca02e))
+
+### What's Changed
+
+- Start the longest unit test file first so it gets the full suite budget (PIF-449) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/687
+- Check and activate installed Intercom builds and batch npm versions daily (PIF-450) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/688
+- fix: harden hub/broker/standby lifetimes, agy trust boundaries, dead modules, and baseline config (PIF-454) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/689
+- feat: de-thrash multi-subagent observation, scale /agents, add /peers overlay, fix Overseer JSON & Git cache (PIF-455) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/690
+- Reduce swarm launch blocking, repeat inventory reads and Intercom backlog cost by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/691
+- test(agent): fix delayed-lf fixture for Fitch Pi atomic journal writes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/696
+- fix(overseer): harden verdict parsing and actor launch lifecycle by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/693
+- fix(read-only): suppress edit tool schemas for fresh read-only children by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/692
+- perf(notifications): cache notification scans and observe late Overseer notes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/694
+- fix(intercom,release): harden session target stamps and release coverage by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/695
+- refactor(intercom): simplify RepositoryIdentity to direct git remote lookup by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/697
+- chore: migrate pi-subagents to FitchHub standards v1.5 / v6.2 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/698
+- feat: support 6-cell Official/Fitch Pi, Durable, and Roam compatibility by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/699
+- feat(roam): add first-party Pi Roam Web UI for subagents, run controls, and Overseer notices by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/700
+- feat(roam): adopt OpenHarness.moveLocation and live SubagentsHostAdapters (PSA-294) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/701
+- fix(roam): polish nested failed send and wake-send card wording by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/702
+- Start pinned children without waiting for unrelated credentials by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/703
+- Speed up parallel child runs by skipping disk flushes for live status snapshots by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/704
+- Expose external Intercom actions in Durable and support remote reply reads by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/705
+- Share the Intercom attachment type and show cancelled Roam delegations by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/708
+- ci: qualify Node 26 instead of Node 24 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/709
+- fix(agent): bound speculative standby runners, park displaced idle siblings, and contain test fixtures by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/710
+- Keep Overseer reviews scoped to each child and support Codex-first fallback by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/707
+- feat: report physical child usage via session_usage hook, /agents rollup, and Durable/Roam notices by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/711
+- test(agent): stop host shell watchdog before orphan-shell actor SIGKILL by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/713
+- perf(ci): reuse Ubuntu fork build and cache macOS tools in pi-compatibility by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/712
+- test(agent): type malformed inputTokensByModality fixture for fork Usage by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/714
+- chore: admit Node 24 installs without support by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/715
+- fix: end-to-end audit remediation across subagents, Overseer, Durable/Roam, and Intercom (PSA-295) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/706
+- Publish active project leads and retire idle completion probes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/716
+- Add native Pi Roam Global Settings for Pi Subagents by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/717
+- chore: refine quiet-wakeup wording for Intercom headers and child check-ins by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/718
+- feat(roam): Durable/Roam parity for subagent controls, inspect caps, and read-only cards by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/719
+- perf(subagents): use kill(0) fast path before /bin/ps in macOS presence checks by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/720
+- fix(ci): resolve flaky observer, broker, bridge, parking, and sentinel tests by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/721
+- chore(roam): polish Pi Subagents Roam settings and card copy in EN and DE by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/722
+- fix(overseer): PR evidence freshness, parent urgency calibration, rule dedup, and override evals (PSA-300) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/723
+- fix(overseer): honor approval-exempt REVIEW_REQUIRED and preserve unanswered prompts (PSA-300) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/724
+- fix(roam): cross-model ChatModels hydration, full-width cards, and inline checkpoint controls by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/725
+- chore(roam): dedupe checkpoint model restore test and remove vacuous error assertions by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/726
+- refactor: remove Overseer, checkpoints, and standalone bash guards by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/727
+- test: purge redundant, tool-only, and always-passing tests and compat assertions by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/728
+- perf: eliminate shutdown child-scan/intercom/watcher stalls and cache completion receipts by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/729
+- fix(intercom): stop periodic SSH polling of idle passive devices by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/730
+- fix: land 100 lifecycle, durability, concurrency, and efficiency improvements by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/731
+- fix(durable,roam): harden placement/stop lifecycles, Intercom parity, and Roam plugin (24 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/734
+- fix(intercom): harden broker protocol, handoff, inbound delivery, targeting, and client surface (53 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/735
+- fix(scripts,quality): harden test supervisor, build/smoke scripts, compat matrix, and lint policy (32 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/733
+- fix(shared): harden journal, paging, JSON, stdio, and reporting primitives (27 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/732
+- fix(agent): harden completion delivery, usage accounting, observation state, and view inspection (26 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/737
+- fix(observe): harden /agents store, transcript, drawer, and TUI interactions (30 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/736
+- fix(bridge): harden HTTP/TLS handshakes, SQLite/audit files, release durability, and wake reloads (19 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/738
+- fix(intercom): harden external harness daemon, MCP, Claude, Codex, and Agy lifecycles (46 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/739
+- fix(agent): harden spawn, runner, parking, locking, storage, controls, and host lifecycles (47 improvements) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/740
+- feat(roam): steer parent reports, compact cards, model names, and native Roam subagent registration by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/741
+- chore(standards): adopt FitchHub Baseline v1.8 and Oxlint/Oxfmt v6.4 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/742
+- Fix shared CI host selection and clear dev dependency audit findings by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/743
+- feat(intercom): publish active subagent and background job fleet metadata by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/744
+- feat(intercom): add Stage 4 cross-device mesh fixes (repoKey, remote last, bounded list, batch send/last) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/745
+- refactor(intercom): remove unrequested caps/caches and use single-batch device dispatch by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/746
+- fix(intercom): recognize absolute-path SCP origins and exclude C:/ drive paths by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/747
+- Deliver child reports while the parent keeps working after context rollover by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/748
+- Steer busy Durable and Roam children without waiting for the next run by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/751
+- Report child stalls during model transport timeout recovery by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/749
+- fix(intercom): keep cross-device results timely and match replies to accepted sends by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/750
+- Limit Stop to the child’s own turn in Durable and Roam by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/752
+- Show a stalled child when Pi retries an HTTP connection timeout by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/754
+- Keep Intercom replies, history pages, and project lists tied to the right peers by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/753
+- Deliver child guidance and Stop at the first eligible opportunity by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/755
+- Recover background agents after Android reuses a process ID on reboot by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/756
+- Recover Intercom startup and interrupted child runs after Android reboots by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/757
+- Resolve Intercom recipients once and keep project and delivery state current by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/759
+- Price child reports against the turn that will receive them by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/758
+- Distinguish background waits from active child work by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/760
+- Adopt Baseline 1.9 and preserve accepted Intercom messages under load by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/761
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.192...v0.52.194
 
 ## 0.52.193 - 2026-12-27
 

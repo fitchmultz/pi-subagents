@@ -1,6 +1,6 @@
 {
   "name": "fitchmultz.subagents",
-  "version": "1.0.0",
+  "version": "0.52.194",
   "title": "Pi Subagents",
   "icon": "smart_toy",
   "description": "Background delegation, run controls, and Intercom messaging.",

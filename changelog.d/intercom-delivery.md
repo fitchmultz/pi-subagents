@@ -1,2 +1,0 @@
-- Preserve accepted Intercom messages when a hook delivery fails. Senders now see when the recipient's queue is full and can retry after it drains.
-- Flush newly published run records and bridge credentials to disk.

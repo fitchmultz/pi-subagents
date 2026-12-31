@@ -1,1 +1,0 @@
-- On Android, resume sessions when the saved attachment is confirmed to be from a previous boot, even if its PID has been reused (PSA-311).

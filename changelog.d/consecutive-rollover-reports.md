@@ -1,1 +1,0 @@
-- On consecutive Posthorse rollovers, child reports that fit the new window reach the next parent request without unnecessary truncation.

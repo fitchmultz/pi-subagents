@@ -1,1 +1,0 @@
-- Retrying a child after an interrupted workspace move preserves queued Intercom message receipts, so Stop can cancel the retry even when a kept message opened its turn.
