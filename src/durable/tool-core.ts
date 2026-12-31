@@ -168,6 +168,7 @@ export type ClosedSignal = {
     readonly reason: string;
     readonly runId: number;
     readonly conversationId: number;
+    readonly reporterId: number;
   };
 };
 export type SyncedResult = {

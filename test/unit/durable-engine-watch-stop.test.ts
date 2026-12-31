@@ -8,6 +8,7 @@ import { numberValue, record, records, text } from "../support/assertions.ts";
 import {
   invoke,
   memory,
+  type MemoryHarness,
   parkYield,
   resolvesWithin,
   stepThroughInboxWatch,
@@ -286,6 +287,147 @@ nodeTest("stopping an answered run leaves a live host follow-up generation untou
     assert.equal(h.submissions.get(hostLive)?.status, "placed");
   }
 });
+
+function finishHostWork(h: MemoryHarness, child: number, host: number, followUp: number) {
+  assert.deepEqual(h.aborted, []);
+  assert.deepEqual(h.doc(h.live, child).run?.inputs, [host]);
+  assert.deepEqual(h.inbox(child).items, [{ id: followUp, mode: "followUp" }]);
+  assert.equal(h.submissions.get(host)?.status, "placed");
+  assert.equal(h.submissions.get(followUp)?.status, "queued");
+  h.settleRun(child, { answer: "host answer" });
+  h.settleRun(child, { answer: "follow-up answer" });
+  assert.equal(h.submissions.get(host)?.status, "done");
+  assert.equal(h.submissions.get(followUp)?.status, "done");
+}
+
+nodeTest(
+  "a Stop delayed after ownership commits spares the next host task and its queue",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "tracked" }, 1);
+    const child = numberValue(run["conversationId"]);
+    const reporter = numberValue(run["reporterId"]);
+    await h.step(reporter);
+    const generation = numberValue(h.doc(h.live, child).run?.taskId);
+    const host = await h.hostAdmit(child, "host", { whenBusy: "followUp" });
+    const followUp = await h.hostAdmit(child, "later", { whenBusy: "followUp" });
+    await h.runs("stop", 1);
+    h.failures.afterCommit = () => {
+      h.settleRun(child, { answer: "finished" });
+      assert.notEqual(h.doc(h.live, child).run?.taskId, generation);
+    };
+    assert.equal((await h.step(reporter))["status"], "terminal");
+    assert.equal((await h.runs("inspect", 1))["text"], "finished");
+    finishHostWork(h, child, host, followUp);
+  },
+);
+
+nodeTest("a reporter closed before dispatch owns neither the host task nor its queue", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "never admitted" }, 1);
+  const child = numberValue(run["conversationId"]);
+  const host = await h.hostAdmit(child, "host");
+  const followUp = await h.hostAdmit(child, "later", { whenBusy: "followUp" });
+  h.failures.taskId = numberValue(run["reporterId"]);
+  h.failures.result = "closed";
+  await assert.rejects(h.runs("stop", 1), /closed/);
+  assert.equal((await h.runs("inspect", 1))["status"], "failed");
+  finishHostWork(h, child, host, followUp);
+});
+
+for (const mode of ["closed queued", "closed placed", "unbound placed"]) {
+  nodeTest(`Stop during guidance before the primary prompt: ${mode}`, async () => {
+    const h = memory(mode === "unbound placed" ? { harness: () => undefined } : {});
+    const first = await h.call("delegate", { task: "original" }, 1);
+    const child = numberValue(first["conversationId"]);
+    await h.runs("continue", 1, { prompt: "earlier guidance" }, 2);
+    await h.step(numberValue(first["reporterId"]));
+    h.settleRun(child, { answer: "finished" });
+    const next = await h.runs("continue", 1, { prompt: "next", readOnly: true }, 3);
+    const reporter = numberValue(next["reporterId"]);
+    const host = mode === "closed queued" ? await h.hostAdmit(child, "host") : undefined;
+    await h.step(reporter);
+    const before = h.admissions.at(-1);
+    assert.ok(before);
+    assert.equal(before.draft.content, "earlier guidance");
+    const { id } = before;
+    assert.equal(h.submissions.get(id)?.status, host === undefined ? "placed" : "queued");
+    const followUp = await h.hostAdmit(child, "later", { whenBusy: "followUp" });
+
+    if (mode === "unbound placed") {
+      await assert.rejects(h.runs("stop", 3), /Harness/);
+      assert.equal((await h.runs("inspect", 3))["status"], "pending");
+      assert.equal(h.signals.has(`${reporter}:stop`), false);
+      assert.equal(h.submissions.get(id)?.status, "placed");
+      assert.deepEqual(h.doc(h.live, child).run?.inputs, [id]);
+      return;
+    }
+    h.failures.taskId = reporter;
+    h.failures.result = "closed";
+    await assert.rejects(h.runs("stop", 3), /closed/);
+    assert.equal((await h.runs("inspect", 3))["status"], "failed");
+    assert.equal(h.submissions.get(id)?.status, "unanswered");
+    assert.equal(record(h.submissions.get(id))["reason"], "aborted");
+    if (host !== undefined) {
+      finishHostWork(h, child, host, followUp);
+    } else {
+      assert.deepEqual(h.aborted, [child]);
+      assert.equal(h.doc(h.live, child).run, undefined);
+      assert.deepEqual(h.inbox(child).items, [{ id: followUp, mode: "followUp" }]);
+      assert.equal(h.submissions.get(followUp)?.status, "queued");
+    }
+  });
+}
+
+for (const handoff of [false, true]) {
+  nodeTest(
+    `Stop cancels only the owned task and preserves host input (handoff: ${handoff})`,
+    async () => {
+      const h = memory();
+      const run = await h.call("delegate", { task: "tracked" }, 1);
+      const child = numberValue(run["conversationId"]);
+      const reporter = numberValue(run["reporterId"]);
+      await h.step(reporter);
+      const owned = numberValue(h.admissions[0]?.id);
+      const followUp = await h.hostAdmit(child, "later", { whenBusy: "followUp" });
+      await h.runs("stop", 1);
+      if (handoff) {
+        const generation = numberValue(h.doc(h.live, child).run?.taskId);
+        h.failures.afterCommit = () => {
+          h.hostToolBoundary(child);
+          assert.notEqual(h.doc(h.live, child).run?.taskId, generation);
+        };
+      }
+      assert.equal((await h.step(reporter))["status"], "terminal");
+      assert.equal((await h.runs("inspect", 1))["status"], "aborted");
+      assert.deepEqual(h.aborted, [child]);
+      assert.equal(h.submissions.get(owned)?.status, "unanswered");
+      assert.equal(h.doc(h.live, child).run, undefined);
+      assert.equal(h.submissions.get(followUp)?.status, "queued");
+      assert.deepEqual(h.inbox(child).items, [{ id: followUp, mode: "followUp" }]);
+    },
+  );
+}
+
+nodeTest(
+  "without a Harness, Stop remains usable before admission and rejects live work cleanly",
+  async () => {
+    const h = memory({ harness: () => undefined });
+    const pending = await h.call("delegate", { task: "pending" }, 1);
+    assert.equal((await h.runs("stop", 1))["status"], "stopping");
+    await h.step(numberValue(pending["reporterId"]));
+    assert.equal((await h.runs("inspect", 1))["status"], "aborted");
+    const run = await h.call("delegate", { task: "live" }, 2);
+    const reporter = numberValue(run["reporterId"]);
+    await h.step(reporter);
+    await assert.rejects(h.runs("stop", 2), /Harness/);
+    assert.equal((await h.runs("inspect", 2))["status"], "running");
+    assert.equal(h.signals.has(`${reporter}:stop`), false);
+    h.settleRun(numberValue(run["conversationId"]), { answer: "still running" });
+    await h.step(reporter);
+    assert.equal((await h.runs("inspect", 2))["text"], "still running");
+  },
+);
 
 nodeTest("a failed watch setup stops earlier document watches", async () => {
   const h = memory();

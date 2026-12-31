@@ -5,17 +5,13 @@ import type {
   DocumentWatch,
   DurableContext,
   InboxItem,
+  Invocation,
   LiveRun,
   SubagentsDurablePrimitives,
 } from "./types.ts";
 
-type WatchRuntime = {
+type WatchRuntime = Pick<Invocation, "watchDoc"> & {
   readonly signal?: AbortSignal;
-  watchDoc: <T extends object>(
-    token: Doc<T>,
-    conversationId: number,
-    context: DurableContext,
-  ) => Promise<DocumentWatch<T> | undefined>;
 };
 
 function isAborted(runtime: WatchRuntime, context: DurableContext): boolean {

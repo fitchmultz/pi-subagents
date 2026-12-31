@@ -32,6 +32,13 @@ export type AgentDocState = {
 // Only the common 1.12 surface used by the engine. The host owns the opaque context,
 // branded numeric IDs, task definitions, and (importantly) the signal token registry.
 export type DurableContext = { readonly abortSignal?: AbortSignal | undefined };
+// Preserve method bivariance for native task ID and context brands, then expose
+// the methods as a structural type with no class instance at the binding edge.
+declare abstract class GenerationTaskMethods {
+  abstract abortTask(id: number, context: DurableContext): Promise<"marked" | "terminal">;
+  abstract waitForTask(id: number, context: DurableContext): Promise<unknown>;
+}
+export type GenerationHarness = Pick<GenerationTaskMethods, keyof GenerationTaskMethods>;
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ToolNamespace = { name: string; description: string; instructions?: string };
@@ -75,6 +82,8 @@ export type SignalResult = "delivered" | "duplicate" | "closed" | "invalid" | "n
 export type Submission = {
   id: number;
   conversationId: number;
+  readonly requestId?: string;
+  readonly notify?: { readonly taskId: number; readonly key: string };
   type: "input" | "write" | "continue";
   entry?: number;
 } & (
@@ -125,7 +134,6 @@ export type SubmissionDraft =
 export interface ConversationHandle {
   readonly id: number;
   admit: (tx: Tx, input: SubmissionDraft) => Promise<number>;
-  abort: (context: DurableContext) => Promise<{ readonly withdrawn: readonly unknown[] }>;
 }
 export type Conversation = { id: number; owner?: { conversationId: number; taskId: number } };
 export type Entry = {
@@ -208,6 +216,11 @@ export interface Invocation extends Reader {
   readonly taskId: number;
   now: () => number;
   conversation: (id: number, context: DurableContext) => Promise<ConversationHandle | undefined>;
+  watchDoc: <T extends object>(
+    token: Doc<T>,
+    conversationId: number,
+    context: DurableContext,
+  ) => Promise<DocumentWatch<T> | undefined>;
 }
 export interface ModelCatalog {
   getModel: (provider: string, id: string) => { readonly reasoning: boolean } | undefined;
@@ -252,11 +265,6 @@ export interface TaskRuntime<S> extends Invocation {
     change: (tx: Tx) => Next<S> | undefined | Promise<Next<S> | undefined>,
     context: DurableContext,
   ) => Promise<void>;
-  watchDoc: <T extends object>(
-    token: Doc<T>,
-    conversationId: number,
-    context: DurableContext,
-  ) => Promise<DocumentWatch<T> | undefined>;
   readSignal: <T>(
     token: SignalToken<T>,
     key: string,
@@ -487,6 +495,8 @@ export type SubagentsDurableOptions = Partial<
 > &
   SubagentsHostAdapters & {
     host?: "durable" | "roam";
+    /** Return the current Harness for the session running this extension, for run-specific Stop. */
+    harness?: () => GenerationHarness | undefined;
     inputDraft?: (notice: InputNotice) => InputFields;
     mainOnlyTools?: readonly string[];
     moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
