@@ -102,7 +102,7 @@ for (const exhaustBudget of [false, true]) {
       const reply = brokerGate(t, "successor status reply");
       const publication = exhaustBudget ? brokerGate(t, "candidate publication ack") : undefined;
       const flags = preloadFlags(
-        `import fs from 'node:fs'; ${beforeBrokerFrame("broker_status", reply.pause)}`,
+        `import fs from 'node:fs'; ${beforeBrokerFrame("broker_status_reply", reply.pause)}`,
       );
       if (publication !== undefined) {
         flags.push(

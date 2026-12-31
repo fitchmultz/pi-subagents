@@ -227,7 +227,7 @@ nodeTest("competing upgrades converge on the newest owner without a losing launc
     [
       ...preloadFlags(`import fs from 'node:fs';
         ${beforeBrokerFrame(
-          "broker_status",
+          "broker_status_request",
           `if (!fs.existsSync(${JSON.stringify(observed.marker)})) {
           const sent = write.call(this, frame, ...args);
           ${observed.pause}

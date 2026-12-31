@@ -186,10 +186,15 @@ export function observeClaimRead(lock: string, condition: string, action: string
 }
 
 export function beforeBrokerFrame(
-  frame: "ready_to_commit" | "publication_ack" | "broker_status",
+  frame: "ready_to_commit" | "publication_ack" | "broker_status_request" | "broker_status_reply",
   action: string,
 ): string {
-  const prefix = `{"type":"${frame}"`;
+  // Only the reply contains build metadata. A replacement sends a status request
+  // of its own before it can publish, so holding that request prevents takeover.
+  const prefix =
+    frame === "broker_status_reply"
+      ? '{"type":"broker_status",'
+      : `{"type":"${frame === "broker_status_request" ? "broker_status" : frame}"}`;
   return `import { Socket } from 'node:net';
     const write = Socket.prototype.write;
     Socket.prototype.write = function(frame, ...args) {
