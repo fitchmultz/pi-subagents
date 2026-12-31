@@ -221,14 +221,16 @@ compatibility with older remote helpers and delivered as steering sends.
 
 `last` reads a visible main's completed response without starting a turn.
 It accepts only the listed fields, uses UTF-16 offsets, and limits pages to
-1–16,384 code units. Pass the returned `entryId` and `nextOffset` to continue.
+1–16,384 code units. To continue on the same peer, pass `session.id` as `to`,
+`exact: true`, the returned `entryId`, and `nextOffset` as `offset`.
 The response has the same `session`, `entryId`, `text`, `offset`, `totalLength`,
 and optional `nextOffset` and `latestTurnError` fields as a native last result
 (or a string `error` from the reader). Target failures are `404 peer_offline`,
 `409 ambiguous_target`, or `400 self_target`. Broker timeouts and outages are
-`504 list_timeout` and `503 broker_unavailable`. Closing a read cancels the
-request without retiring the authenticated bridge session. Listing rows and
-history session metadata may carry `repoKey`, a lowercase 64-hex Git origin key.
+`504 list_timeout` and `503 broker_unavailable`. Cancelling a list or history
+read ends only that request, without retiring the authenticated bridge session
+or interrupting its other operations. Listing rows and history session metadata
+may carry `repoKey`, a lowercase 64-hex Git origin key.
 
 The maintained client is `scripts/intercom-remote.mjs`. Copy it unchanged with
 only the CA, client certificate and private key to a private remote directory.
