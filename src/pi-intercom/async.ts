@@ -1,33 +1,19 @@
-/** Bounded observation; the caller continues to own the underlying operation. */
+import { setTimeout as delay } from "node:timers/promises";
+
+/** Bound the wait, not the operation: a later prompt may still need its result. */
 export async function settleWithin<T>(
   operation: () => Promise<T>,
   timeoutMs: number,
 ): Promise<T | null> {
-  return await new Promise((resolve) => {
-    let settled = false;
-    const finish = (value: T | null) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(null), timeoutMs);
-    timer.unref();
-    Promise.resolve()
-      .then(operation)
-      .then(
-        (value) => {
-          finish(value);
-        },
-        () => {
-          finish(null);
-        },
-      )
-      .catch(() => {
-        // Both terminal handlers are synchronous; retain rejection ownership if a native timer fails.
-        finish(null);
-      });
-  });
+  const timer = new AbortController();
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      delay(timeoutMs, null, { ref: false, signal: timer.signal }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    timer.abort();
+  }
 }
