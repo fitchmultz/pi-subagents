@@ -158,6 +158,7 @@ export class IntercomClient extends EventEmitter {
     readonly resolve: (r: SendResult) => void;
     readonly reject: (e: Readonly<Error>) => void;
   }>();
+  private readonly abandonedSends = new Map<string, number>();
   private siblingSnapshot: { revision: string; rows: SessionInfo[] } | undefined;
   private activeSiblingSnapshot: SessionInfo[] | undefined;
   private activeSiblingRequest: Promise<SessionInfo[]> | undefined;
@@ -192,6 +193,7 @@ export class IntercomClient extends EventEmitter {
   private failPending(error: Readonly<Error>): void {
     this.lastRequests.fail(error);
     this.pendingSends.fail(error);
+    this.abandonedSends.clear();
     this.pendingLists.fail(error);
   }
 
@@ -501,8 +503,17 @@ export class IntercomClient extends EventEmitter {
     if (type !== "delivered" && typeof reason !== "string") {
       throw new Error(`Invalid ${errorMessage(type)} message`);
     }
+    // The broker replies in write order. A same-ID retry cannot own an earlier receipt.
+    const abandoned = this.abandonedSends.get(messageId);
+    if (abandoned !== undefined) {
+      if (abandoned === 1) {
+        this.abandonedSends.delete(messageId);
+      } else {
+        this.abandonedSends.set(messageId, abandoned - 1);
+      }
+      return;
+    }
     const pending = this.pendingSends.take(messageId);
-    // Late responses are harmless after the caller has timed out.
     if (!pending) {
       return;
     }
@@ -757,6 +768,10 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
+  private abandonSend(messageId: string): void {
+    this.abandonedSends.set(messageId, (this.abandonedSends.get(messageId) ?? 0) + 1);
+  }
+
   async send(
     target: string | BrokerTarget,
     options: SendOptions,
@@ -779,28 +794,33 @@ export class IntercomClient extends EventEmitter {
     }
     const address = typeof target === "string" ? { to: target } : target;
     const { packet, frame } = prepareSend({ ...address, messageId, options });
+    signal?.throwIfAborted();
+    const { promise, resolve, reject } = Promise.withResolvers<SendResult>();
+    const pending = {
+      resolve,
+      reject: (error: Readonly<Error>) =>
+        reject(new SendError({ kind: "unconfirmed", messageId }, error)),
+    };
+    this.pendingSends.set(messageId, pending, this.sendTimeoutMs, () => {
+      this.abandonSend(messageId);
+      return new Error("Send timeout");
+    });
+    try {
+      writeFrame(socket, frame);
+    } catch (error) {
+      this.pendingSends.take(messageId)?.reject(toError(error));
+      return await promise;
+    }
     const abort =
       signal &&
       addAbortListener(signal, () => {
-        this.pendingSends.take(messageId)?.reject(toError(signal.reason));
+        if (this.pendingSends.get(messageId) === pending) {
+          this.pendingSends.take(messageId);
+          this.abandonSend(messageId);
+          pending.reject(toError(signal.reason));
+        }
       });
-    const result = await new Promise<SendResult>((resolve, reject) => {
-      this.pendingSends.set(
-        messageId,
-        {
-          resolve,
-          reject: (error) => reject(new SendError({ kind: "unconfirmed", messageId }, error)),
-        },
-        this.sendTimeoutMs,
-        () => new Error("Send timeout"),
-      );
-
-      try {
-        writeFrame(socket, frame);
-      } catch (error) {
-        this.pendingSends.take(messageId)?.reject(toError(error));
-      }
-    }).finally(() => abort?.[Symbol.dispose]());
+    const result = await promise.finally(() => abort?.[Symbol.dispose]());
     if ("toId" in packet && !result.accepted && result.reason === "Invalid message format") {
       return {
         ...result,
