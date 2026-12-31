@@ -6,6 +6,7 @@
 - Resolve and pin all `intercom` send recipients before UI confirmation (including a single target on a remote device) so sends never silently retarget another session, dispatch each remote host in one batch after on-demand SSH preflight, and keep uncertain deliveries distinct from confirmed failures.
 - Allow `scope` with `device` (without `children`) on Durable and Roam `external: true` `intercom` lists, and add optional `sendBatch`/`lastBatch` host transport support for multi-target external `send` and `last` with per-recipient outcomes and uncertain-vs-failed reporting.
 - Report read-only physical subagent conversation spend via Fitch Pi's `session_usage` hook, show the same aggregate rollup in `/agents`, and include settled child spend in Durable completion notices when `UsageDoc` is available.
+- Deliver child reports while the parent keeps working after automatic context rollover, instead of waiting for it to go idle.
 
 ## 0.52.193 - 2026-12-27
 
