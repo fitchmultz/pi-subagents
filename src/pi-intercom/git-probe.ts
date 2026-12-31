@@ -1,6 +1,10 @@
 import { execFile, type ExecFileException } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import type { BigIntStats, Stats } from "node:fs";
+import { lstat, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { originKey } from "./lead-signals.ts";
+import { hasErrorCode } from "../shared/unknown.ts";
+import { configuredOriginKey, originKey } from "./lead-signals.ts";
 
 export const GIT_QUERY_TIMEOUT_MS = 2_000;
 
@@ -19,7 +23,51 @@ interface GitOutput {
   readonly lines: readonly string[];
 }
 
-export const GIT_OUTPUT_BYTES = 4096;
+const GIT_OUTPUT_BYTES = 4096;
+
+function missingGitPath(error: unknown): boolean {
+  return hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
+}
+
+export async function gitEntry(file: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(file);
+  } catch (error) {
+    if (missingGitPath(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function gitFileStamp({ dev, ino, mtimeNs, ctimeNs, size }: BigIntStats): string {
+  return `${dev}:${ino}:${mtimeNs}:${ctimeNs}:${size}`;
+}
+
+export async function gitFile(
+  file: string,
+): Promise<{ content: string; stamp: string } | undefined> {
+  try {
+    const entry = await lstat(file, { bigint: true });
+    if (!entry.isFile() || entry.size > BigInt(GIT_OUTPUT_BYTES)) {
+      throw new Error("Unsupported Git metadata file");
+    }
+    return { content: await readFile(file, "utf8"), stamp: gitFileStamp(entry) };
+  } catch (error) {
+    if (missingGitPath(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+export async function gitConfigStamp(file: string): Promise<string | undefined> {
+  try {
+    return gitFileStamp(await stat(file, { bigint: true }));
+  } catch (error) {
+    return missingGitPath(error) ? "missing" : undefined;
+  }
+}
 
 function gitNoResult(command: string | undefined, code: unknown, stderr: string): boolean {
   switch (command ?? "") {
@@ -66,6 +114,7 @@ function execGit(
   args: readonly string[],
   signal: AbortSignal | undefined,
   maxBuffer?: number,
+  env = sanitizedGitEnv(),
 ): Promise<{ error: ExecFileException | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFile(
@@ -74,7 +123,7 @@ function execGit(
       {
         cwd: path.dirname(process.execPath),
         encoding: "utf8",
-        env: sanitizedGitEnv(),
+        env,
         ...(maxBuffer === undefined ? {} : { maxBuffer }),
         timeout: GIT_QUERY_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
@@ -237,16 +286,23 @@ export async function repositoryIdentity(
   if (raw === undefined) {
     return { key: undefined, settled: records !== undefined, records };
   }
-  // A bare SCP-like host can be an insteadOf prefix. Preserve the original
-  // identity for qualified URLs and explicit SCP addresses, including helpers.
-  const shorthand = /^[\w-]+:(?!:|\/\/)/u;
-  const key = shorthand.test(raw.trim()) ? undefined : originKey(raw);
+  const key = configuredOriginKey(raw);
   if (key !== undefined) {
     return { key, settled: true, records };
   }
-  // --get-url expands shorthand without contacting the remote, even when its
-  // definition came from global/system config rather than the repository.
-  const result = await runGitLines(cwd, ["ls-remote", "--get-url", "--", "origin"], signal);
+  // Expand the selected record, not the origin list: older Git uses the
+  // pre-reset URL. Keep the value in the child environment, never in argv.
+  const query = `pi-intercom-origin-${randomUUID()}`;
+  const env = sanitizedGitEnv();
+  env["PI_INTERCOM_GIT_URL"] = raw;
+  const { error, stdout, stderr } = await execGit(
+    cwd,
+    [`--config-env=remote.${query}.url=PI_INTERCOM_GIT_URL`, "ls-remote", "--get-url", "--", query],
+    signal,
+    GIT_OUTPUT_BYTES,
+    env,
+  );
+  const result = gitOutput("ls-remote", error, stdout, stderr);
   const origin = gitValue(result);
   return {
     key: origin === undefined ? undefined : originKey(origin),

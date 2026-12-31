@@ -840,6 +840,117 @@ nodeDescribe("Intercom session and presence performance", () => {
     );
   }
 
+  nodeIt(
+    "refreshes relative Git config and includes from the actual Git setup directory",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-relative-");
+      const repo = initGitRepo(root, "repo");
+      const cwd = path.join(repo, "sub");
+      const tree = path.join(root, "tree");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(tree);
+      const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(git, ["-C", repo, "config", "core.worktree", tree]);
+      execFileSync(git, ["-C", repo, "config", "remote.origin.url", "project/repo.git"]);
+      const cfg = path.join(cwd, "cfg");
+      const include = path.join(cwd, "include.conf");
+      const rewrite = (host: string) => `[url "https://${host}/team/"]\n  insteadOf = project/\n`;
+      fs.writeFileSync(path.join(repo, "cfg"), rewrite("decoy.example"));
+      fs.writeFileSync(cfg, "[include]\n  path = include.conf\n");
+      fs.writeFileSync(include, rewrite("first.example"));
+      const env = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "cfg",
+        GIT_CONFIG_NOSYSTEM: "1",
+      };
+      t.mock.property(process, "env", env);
+      const calls = installCountingWrapper(t, root, "git");
+      const { row, sync, client } = await connectGitSession(t, cwd);
+      const key = (host: string) => hash("sha256", `${host}/team/repo`, "hex");
+      assert.equal(row.repoKey, key("first.example"));
+      for (const [file, host] of [
+        [include, "second.example"],
+        [cfg, "third.example"],
+      ] as const) {
+        fs.writeFileSync(file, rewrite(host));
+        assert.equal(
+          execFileSync(git, ["-C", cwd, "ls-remote", "--get-url", "--", "origin"], {
+            env,
+            encoding: "utf8",
+          }).trim(),
+          `https://${host}/team/repo.git`,
+        );
+        await sync();
+        assert.equal(
+          (await client.listSessions()).find(({ id }) => id === row.id)?.repoKey,
+          key(host),
+        );
+        const settled = calls();
+        await sync();
+        assert.equal(calls(), settled);
+      }
+    },
+  );
+
+  nodeIt(
+    "does not cache an origin read during a branch switch away and back",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-branch-race-");
+      const repo = initGitRepo(root, "repo", "start");
+      const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(git, ["-C", repo, "branch", "next"]);
+      for (const branch of ["start", "next"]) {
+        const include = `${branch}.conf`;
+        fs.writeFileSync(
+          path.join(repo, ".git", include),
+          `[remote "origin"]\n  url = https://example.com/${branch}/repo.git\n`,
+        );
+        execFileSync(git, ["-C", repo, "config", `includeIf.onbranch:${branch}.path`, include]);
+      }
+      const bin = path.join(root, "bin");
+      const arm = path.join(root, "armed");
+      const capture = path.join(root, "capture");
+      fs.mkdirSync(bin);
+      fs.writeFileSync(
+        path.join(bin, "git"),
+        `#!/bin/sh
+set -e
+if [ "$3" = config ] && [ "$6" = --get-regexp ] && [ -f ${JSON.stringify(arm)} ]; then
+  /bin/rm ${JSON.stringify(arm)}
+  ${JSON.stringify(git)} -C "$2" switch -q next
+  ${JSON.stringify(git)} "$@" > ${JSON.stringify(capture)}
+  ${JSON.stringify(git)} -C "$2" switch -q start
+  exec /bin/cat ${JSON.stringify(capture)}
+fi
+exec ${JSON.stringify(git)} "$@"
+`,
+        { mode: 0o755 },
+      );
+      t.mock.property(process, "env", {
+        ...process.env,
+        PATH: `${bin}${path.delimiter}${process.env["PATH"] ?? ""}`,
+      });
+      const calls = installCountingWrapper(t, root, "git");
+      const { row, refresh, sync, client } = await connectGitSession(t, repo);
+      const startKey = hash("sha256", "example.com/start/repo", "hex");
+      const lookup = async () => (await client.listSessions()).find(({ id }) => id === row.id);
+      assert.equal(row.repoKey, startKey);
+      fs.writeFileSync(arm, "");
+      await refresh(true);
+      assert.match(fs.readFileSync(capture, "utf8"), /https:\/\/example\.com\/next\/repo\.git/u);
+      assert.notEqual((await lookup())?.repoKey, hash("sha256", "example.com/next/repo", "hex"));
+      await sync();
+      assert.equal((await lookup())?.repoKey, startKey);
+      const settled = calls();
+      await sync();
+      assert.equal(calls(), settled);
+    },
+  );
+
   for (const setting of ["include.path", "includeIf.onbranch:main.path"]) {
     nodeIt(
       `republishes an origin edited through ${setting} without another prompt`,
