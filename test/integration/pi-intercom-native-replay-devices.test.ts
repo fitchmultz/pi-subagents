@@ -801,6 +801,11 @@ nodeTest(
     );
     assert.equal(at(results[3], "details", "reasonCode"), "ambiguous_target");
     await waitFor(() => received.size === 3, "each intended recipient gets the batch");
+    assert.deepEqual(
+      results.map((row) => at(row, "details", "recipient")),
+      ["batch-local-id", "batch-remote-id@peer", undefined, undefined, "batch-other-id@peer"],
+    );
+    assert.match(text(sent.content[0]?.text), /Recipient: batch-remote-id@peer/u);
     const entries = caller.session.sessionManager
       .getEntries()
       .filter((entry) => entry.type === "custom" && entry.customType === "intercom_sent");
@@ -1509,6 +1514,8 @@ nodeTest(
       fauxAssistantMessage("Noted"),
       fauxAssistantMessage("Noted uppercase"),
       fauxAssistantMessage("Noted legacy"),
+      fauxAssistantMessage("Noted exact"),
+      fauxAssistantMessage("Noted conflicting receipt"),
     ]);
 
     const sent = await executeIntercom(main, {
@@ -1517,7 +1524,6 @@ nodeTest(
       message: "Deploy finished on home.",
     });
     const sentId = text(at(sent, "details", "messageId"));
-    assert.equal(sent.content[0]?.text, `Message sent to far-main@far (${sentId.slice(0, 8)})`);
     assert.deepEqual(
       [at(sent, "details", "accepted"), at(sent, "details", "delivered")],
       [true, true],
@@ -1568,19 +1574,7 @@ nodeTest(
     );
 
     // Run the real sender against the older reply shape, which has no recipient ID.
-    mkdirSync(path.dirname(devices.legacyCli), { recursive: true });
-    writeFileSync(
-      devices.legacyCli,
-      `
-      const write = process.stdout.write.bind(process.stdout);
-      process.stdout.write = (chunk) => {
-        const reply = JSON.parse(String(chunk));
-        delete reply.recipient;
-        return write(JSON.stringify(reply) + "\\n");
-      };
-      void import(${JSON.stringify(pathToFileURL(path.join(repo, "src/pi-intercom/remote-cli.ts")).href)});
-    `,
-    );
+    devices.legacySendReceipt();
     const legacy = await executeIntercom(main, {
       action: "send",
       to: "far-main@LEGACY",
@@ -1601,8 +1595,38 @@ nodeTest(
     assert.deepEqual(journal, [
       ["far-main@far", `${farId}@far`],
       ["far-main@FAR", `${farId}@far`],
-      ["far-main@LEGACY", "far-main@legacy"],
+      ["far-main@LEGACY", undefined],
     ]);
+    assert.equal(legacy.isError, false);
+    assert.equal(at(legacy, "details", "accepted"), true);
+    assert.equal(at(legacy, "details", "delivered"), true);
+    assert.equal(at(legacy, "details", "recipient"), undefined);
+    assert.doesNotMatch(text(legacy.content[0]?.text), /Recipient:/u);
+    assert.equal(at(sent, "details", "recipient"), `${farId}@far`);
+    assert.ok(text(sent.content[0]?.text).endsWith(`\nRecipient: ${farId}@far`));
+
+    const remote = new RemoteDevices({ device: "home", otherDevices: ["legacy"] }, false);
+    const target = remote.address(`${farId}@legacy`);
+    assert.ok(target?.kind === "remote");
+    for (const [reported, proven] of [
+      [undefined, `${farId}@legacy`],
+      ["different-peer", undefined],
+    ]) {
+      devices.legacySendReceipt(reported);
+      const pinned = await remote.send(
+        main.sender,
+        { ...target, exact: true },
+        {
+          options: { text: "Pinned legacy send." },
+        },
+      );
+      assert.ok(pinned.accepted && pinned.delivered);
+      assert.equal(pinned.recipient, proven);
+      await waitFor(
+        () => far.visible(pinned.id).length === 1 && far.session.isIdle,
+        "the pinned legacy send arrives once",
+      );
+    }
 
     main.session.setSessionName("renamed-home");
     await waitFor(
@@ -1613,9 +1637,10 @@ nodeTest(
       "rename before remote reply",
     );
     main.faux.setResponses([fauxAssistantMessage("Thanks")]);
+    const backAddress = replyTarget.replace(/@home$/u, "@HOME");
     const back = await executeIntercom(far, {
       action: "send",
-      to: replyTarget,
+      to: backAddress,
       message: "Rollback is ready.",
     });
     const backId = text(at(back, "details", "messageId"));
@@ -1625,6 +1650,8 @@ nodeTest(
     );
     await duplicate.listSessions();
     assert.deepEqual(impostor, []);
+    assert.equal(at(back, "details", "recipient"), replyTarget);
+    assert.equal(back.content[0]?.text, `Message sent to ${backAddress} (${backId.slice(0, 8)})`);
     const farPeer = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
     assert.equal(
       at(main.visible(backId)[0], "content"),

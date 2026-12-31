@@ -87,9 +87,10 @@ function listInput(args: Intercom) {
   };
 }
 
-function lastOptions({ device, offset, limit }: Intercom) {
+function lastOptions({ device, exact, offset, limit }: Intercom) {
   return {
     ...(device === undefined ? {} : { device }),
+    ...(exact === undefined ? {} : { exact }),
     ...(offset === undefined ? {} : { offset }),
     ...(limit === undefined ? {} : { limit }),
   };

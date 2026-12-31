@@ -13,7 +13,9 @@ import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, readJson, record, text, textAt } from "../support/assertions.ts";
+import { deferCleanup } from "../support/cleanup.ts";
 import { waitForValue } from "../support/native-readiness.ts";
+import { isolatedAgent, preloadFlags, startBroker } from "../support/pi-intercom-broker.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
@@ -36,7 +38,7 @@ import { applyClaudeHookEvent, parseClaudeHookInput } from "../../src/pi-interco
 import { CodexAppServerPool, withCodexAppServer } from "../../src/pi-intercom/codex/app-server.ts";
 import { installCodexHooks } from "../../src/pi-intercom/codex/install-hooks.ts";
 import { sendViaCodexQueue } from "../../src/pi-intercom/codex/wake.ts";
-import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { intercomConfigPath, loadConfig } from "../../src/pi-intercom/config.ts";
 import {
   ExternalAgentOwner,
   type ExternalNoticeDeliverer,
@@ -190,6 +192,153 @@ nodeTest(
       Array(6).fill(-32600),
     );
     assert.deepEqual(responses.at(-1)?.["result"], {});
+  },
+);
+
+nodeTest(
+  "Claude and Codex MCP retain healthy rows after the old all-device deadline",
+  { timeout: 18_000 },
+  async (t) => {
+    isolatedAgent(t);
+    const configPath = intercomConfigPath();
+    const directory = path.dirname(configPath);
+    const listTimeoutMs = 150_000;
+    fs.mkdirSync(directory);
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ device: "home", otherDevices: ["fast", "slow"], listTimeoutMs }),
+    );
+    const previousPath = process.env["PATH"];
+    const previousCodex = process.env["PI_INTERCOM_CODEX_EXE"];
+    const fast = path.join(directory, "fast");
+    const slow = path.join(directory, "slow");
+    fs.writeFileSync(
+      path.join(directory, "ssh"),
+      `#!${process.execPath}
+const { readFileSync, writeFileSync } = require("node:fs");
+const device = process.argv.at(-2);
+console.log("");
+if (JSON.parse(readFileSync(0, "utf8")).command !== "list") process.exit(1);
+if (device === "fast") {
+  console.log(JSON.stringify({ version: 1, now: Date.now(), sessions: [
+    { id: "healthy-fixture", name: "Healthy", cwd: "/fixture", model: "fixture" },
+  ] }));
+}
+writeFileSync(device === "fast" ? ${JSON.stringify(fast)} : ${JSON.stringify(slow)}, String(process.pid));
+if (device === "slow") setInterval(() => {}, 1000);
+`,
+      { mode: 0o700 },
+    );
+    process.env["PATH"] = `${directory}${path.delimiter}${previousPath ?? ""}`;
+    process.env["PI_INTERCOM_CODEX_EXE"] = path.join(directory, "no-codex");
+    deferCleanup(t, () => {
+      if (previousPath === undefined) {
+        delete process.env["PATH"];
+      } else {
+        process.env["PATH"] = previousPath;
+      }
+      if (previousCodex === undefined) {
+        delete process.env["PI_INTERCOM_CODEX_EXE"];
+      } else {
+        process.env["PI_INTERCOM_CODEX_EXE"] = previousCodex;
+      }
+    });
+    await startBroker(t);
+    const hub = new ExternalHarnessHub();
+    deferCleanup(t, () => hub.close());
+    assert.notEqual(await hub.start(), null);
+
+    let peerDeadline = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, "timeout", (ms: number) =>
+      ms === listTimeoutMs ? peerDeadline.signal : timeout(ms),
+    );
+    const observedPid = (file: string) =>
+      waitForValue(() => {
+        const pid = fs.existsSync(file) ? Number(fs.readFileSync(file)) : 0;
+        return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+      });
+
+    for (const harness of ["claude", "codex"]) {
+      await t.test(harness, async (test) => {
+        peerDeadline = new AbortController();
+        fs.rmSync(fast, { force: true });
+        fs.rmSync(slow, { force: true });
+        const clock = path.join(directory, `${harness}-clock`);
+        const ticked = `${clock}-ticked`;
+        fs.writeFileSync(clock, "0");
+        const { proc, closed } = child(test, [
+          ...preloadFlags(`
+import { readFileSync, watchFile, writeFileSync } from "node:fs";
+${harness === "codex" ? "delete process.env.PI_CODING_AGENT_DIR;" : ""}
+const clock = ${JSON.stringify(clock)};
+const deadlines = new Map();
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) => {
+  if (ms < 120_000) return timeout(ms);
+  const controller = new AbortController();
+  deadlines.set(controller, ms);
+  return controller.signal;
+};
+watchFile(clock, { interval: 5, persistent: false }, () => {
+  const elapsed = Number(readFileSync(clock));
+  for (const [controller, ms] of deadlines) {
+    if (elapsed >= ms) controller.abort(new DOMException("Elapsed", "TimeoutError"));
+  }
+  writeFileSync(${JSON.stringify(ticked)}, String(elapsed));
+});
+`),
+          script(harness, "mcp-server"),
+        ]);
+        const lines = createInterface({ input: proc.stdout });
+        const responses = new Map<unknown, Record<string, unknown>>();
+        lines.on("line", (line) => {
+          const response = json(line);
+          responses.set(response["id"], response);
+        });
+        const list = (id: number, device: string) =>
+          proc.stdin.write(
+            rpc("tools/call", id, {
+              name: "intercom",
+              arguments: { action: "list", device },
+              _meta: { "claudecode/sessionId": "roster-claude", threadId: "roster-codex" },
+            }),
+          );
+        const result = async (id: number) =>
+          textAt(record((await waitForValue(() => responses.get(id)))["result"])["content"]);
+
+        list(1, "fast");
+        assert.match(await result(1), /Healthy@fast/u);
+        fs.rmSync(fast);
+
+        list(2, "all");
+        await observedPid(slow);
+        const fastPid = await observedPid(fast);
+        await waitForValue(() => (isPidDead(fastPid) ? true : undefined));
+        fs.writeFileSync(`${clock}.next`, "120000");
+        fs.renameSync(`${clock}.next`, clock);
+        await waitForValue(() => (fs.existsSync(ticked) ? true : undefined));
+        assert.equal(fs.readFileSync(ticked, "utf8"), "120000");
+        peerDeadline.abort(new DOMException("Elapsed", "TimeoutError"));
+        const roster = await result(2);
+        assert.match(roster, /Healthy@fast/u);
+        assert.match(roster, /slow:\*\* not listed: timed out after 150000 ms/u);
+        assert.ok(isPidDead(await observedPid(slow)));
+
+        fs.rmSync(slow);
+        peerDeadline = new AbortController();
+        list(3, "all");
+        const pid = await observedPid(slow);
+        proc.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 3 } })}\n`,
+        );
+        await waitForValue(() => (isPidDead(pid) ? true : undefined));
+        proc.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+        assert.equal(responses.has(3), false);
+        fs.rmSync(slow);
+      });
+    }
   },
 );
 

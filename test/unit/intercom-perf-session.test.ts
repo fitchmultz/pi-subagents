@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -721,6 +722,160 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(calls(), 4, "no Git subprocesses when the checkout and config are unchanged");
     },
   );
+
+  for (const setting of ["include.path", "includeIf.onbranch:main.path"]) {
+    nodeIt(
+      `republishes an origin edited through ${setting} without another prompt`,
+      { skip: process.platform === "win32" },
+      async (t) => {
+        await startIsolatedBroker(t);
+        const root = makeTempDir(t, "git-include-");
+        const repo = initGitRepo(root, "repo");
+        const cwd = path.join(repo, "subdir");
+        fs.mkdirSync(cwd);
+        const relative = setting === "include.path";
+        execFileSync("git", [
+          "-C",
+          repo,
+          "config",
+          setting,
+          relative ? "origin.conf" : "~/origin.conf",
+        ]);
+        const include = path.join(relative ? path.join(repo, ".git") : os.homedir(), "origin.conf");
+        fs.writeFileSync(include, '[remote "origin"]\n\turl = https://github.com/demo/first.git\n');
+        const calls = installCountingWrapper(t, root, "git");
+        const { row, sync, client } = await connectGitSession(t, cwd);
+        assert.equal(row.repoKey, hash("sha256", "github.com/demo/first", "hex"));
+        const initial = calls();
+        await sync();
+        assert.equal(calls(), initial, "unchanged includes do not spawn Git on routine sync");
+
+        fs.writeFileSync(
+          include,
+          '[remote "origin"]\n\turl = https://github.com/demo/second.git\n',
+        );
+        await sync();
+        const listed = async () => (await client.listSessions()).find(({ id }) => id === row.id);
+        const edited = await listed();
+        assert.equal(edited?.repoKey, hash("sha256", "github.com/demo/second", "hex"));
+        fs.rmSync(include);
+        await sync();
+        assert.equal((await listed())?.repoKey, undefined);
+        fs.writeFileSync(include, '[remote "origin"]\n\turl = https://github.com/demo/first.git\n');
+        await sync();
+        assert.equal((await listed())?.repoKey, row.repoKey);
+      },
+    );
+  }
+
+  for (const phase of ["registration", "forced refresh"]) {
+    for (const mode of ["included origin", "included rewrite"]) {
+      nodeIt(
+        `does not cache a stale ${mode} changed during ${phase}`,
+        { skip: process.platform === "win32" },
+        async (t) => {
+          await startIsolatedBroker(t);
+          const root = makeTempDir(t, "git-include-race-");
+          const repo = initGitRepo(root, "repo");
+          execFileSync("git", ["-C", repo, "config", "include.path", "origin.conf"]);
+          const include = path.join(repo, ".git", "origin.conf");
+          const replacement = path.join(root, "replacement.conf");
+          const config = (owner: string) =>
+            mode === "included origin"
+              ? `[remote "origin"]\n\turl = https://github.com/${owner}/repo.git\n`
+              : `[url "https://github.com/${owner}/"]\n\tinsteadOf = project/\n`;
+          if (mode === "included rewrite") {
+            execFileSync("git", ["-C", repo, "config", "remote.origin.url", "project/repo.git"]);
+          }
+          fs.writeFileSync(include, config("old"));
+          const log = path.join(root, "git-calls");
+          const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+          const shim = path.join(root, "race");
+          fs.mkdirSync(shim);
+          // The real origin query already exited. Replace the file before letting
+          // the next real Git invocation expand the include paths.
+          fs.writeFileSync(
+            path.join(shim, "git"),
+            `#!/bin/sh
+set -e
+printf . >> ${JSON.stringify(log)}
+if [ "$6" = "--type=path" ] && [ -f ${JSON.stringify(replacement)} ]; then
+  /bin/mv ${JSON.stringify(replacement)} ${JSON.stringify(include)}
+fi
+exec ${JSON.stringify(git)} "$@"
+`,
+            { mode: 0o755 },
+          );
+          const previousPath = process.env["PATH"];
+          process.env["PATH"] = `${shim}${path.delimiter}${previousPath ?? ""}`;
+          t.after(() => {
+            if (previousPath === undefined) {
+              delete process.env["PATH"];
+            } else {
+              process.env["PATH"] = previousPath;
+            }
+          });
+          if (phase === "registration") {
+            fs.writeFileSync(replacement, config("new"));
+          }
+          const { row, refresh, sync, client } = await connectGitSession(t, repo);
+          if (phase === "forced refresh") {
+            assert.equal(row.repoKey, hash("sha256", "github.com/old/repo", "hex"));
+            fs.writeFileSync(replacement, config("new"));
+            await refresh(true);
+          }
+          assert.equal(fs.existsSync(replacement), false, "Git reached the gated include query");
+          await sync();
+          const peers = await client.listSessions();
+          assert.equal(
+            peers.find(({ id }) => id === row.id)?.repoKey,
+            hash("sha256", "github.com/new/repo", "hex"),
+          );
+          const settled = fs.statSync(log).size;
+          await sync();
+          assert.equal(fs.statSync(log).size, settled, "the next unchanged sync skips Git");
+        },
+      );
+    }
+  }
+
+  for (const failed of ["rev-parse", "config"]) {
+    nodeIt(
+      `idle Git registration recovers after one failed ${failed} probe`,
+      { skip: process.platform === "win32" },
+      async (t) => {
+        await startIsolatedBroker(t);
+        const root = makeTempDir(t, "idle-git-");
+        const repo = initGitRepo(root, "repo");
+        execFileSync("git", [
+          "-C",
+          repo,
+          "config",
+          "remote.origin.url",
+          "https://github.com/demo/repo.git",
+        ]);
+        const fail = path.join(root, "fail");
+        installCountingWrapper(t, root, "git", fail);
+        fs.writeFileSync(fail, failed);
+        const observer = new IntercomClient();
+        registerDisconnect(t, observer);
+        await observer.connect({ name: "observer", cwd: root, model: "fixture" });
+        const { connection, lifecycle } = await connectionFixture(t, repo);
+        const client = await connection.ensure();
+        assert.equal(fs.existsSync(fail), false, "registration hit the failed Git command");
+        assert.equal(lifecycle.gitContext?.repoKey, undefined, "first lookup had no origin");
+        await waitFor(
+          async () =>
+            (await observer.listSessions()).some(
+              ({ id, repoKey }) =>
+                id === client.sessionId &&
+                repoKey === hash("sha256", "github.com/demo/repo", "hex"),
+            ),
+          "the idle peer publishes recovered Git identity without its own request",
+        );
+      },
+    );
+  }
 
   nodeIt(
     "a broker reconnect does not reregister the origin of a replaced checkout",

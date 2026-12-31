@@ -35,6 +35,8 @@ user, across cwd, Git worktrees, projects, HOME settings, and Pi agent directori
 `scope:"project"` is an optional convenience filter, not an authority boundary.
 Across devices it matches the same `repoKey`, a hash of the normalized Git
 origin, rather than local paths, branch names, or SSH configuration.
+Native Pi retries transient Git lookups and picks up origin changes in included
+Git config files. `ssh.github.com:443` and `github.com` match for the same repository.
 The list does not enumerate all OS processes or disconnected native sessions.
 With `device`, `list` prints the main sessions of the owner's
 [other devices](#main-sessions-on-other-devices) instead.
@@ -143,7 +145,9 @@ across active mains. Each lookup reads only that device's own active leads:
 addresses, names and hashes of repository and work references. It doesn't
 forward requests, origin URLs, claims or tracked paths. A slow device doesn't
 delay local work or other results. Natural turns can refresh a snapshot after
-30 seconds; snapshots older than a minute aren't used. There is no idle poll.
+30 seconds; snapshots older than a minute aren't used. Cached leads are dropped
+when their device is removed or changes passive mode, or when the local alias changes.
+There is no idle poll.
 
 To reduce lookups on a phone, set `"publishLeads": true` on the
 phone and `"passiveDevices": ["phone"]` on its peers. Keep both sides in
@@ -162,8 +166,10 @@ work. A live stream stops these lookups. Explicit lists, `/peers`, and messages
 still reach the phone normally.
 
 Updates ride the next prompt or continuing tool turn, so a new peer can miss
-the first request. Seeing a peer doesn't send mail, set a claim or start a
-turn. Treat matches as clues, not instructions, permission or file locks.
+the first request. If Git is still resolving a checkout, the prompt's signals
+stay with that checkout rather than being matched against the previous one.
+Seeing a peer doesn't send mail, set a claim or start a turn. Treat matches
+as clues, not instructions, permission or file locks.
 Coordinate overlapping edits and handoffs via Intercom. Otherwise proceed
 silently. Ordinary lists and messaging still work independently of discovery.
 
@@ -285,6 +291,8 @@ one block per device and no session of this device:
   is returned to the model journal, and MCP adapters return that final result
   without streaming intermediate updates. Each device gets up to `listTimeoutMs`
   (default 5000 ms); an explicit device keeps the 30-second SSH deadline.
+  Claude and Codex MCP honor the running hub's per-device budget even when it
+  exceeds the usual tool deadline.
 - The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
@@ -311,7 +319,8 @@ prefix of at least 8 characters and uses the usual visibility rules. A
 recognized device suffix takes precedence over a local name containing `@`.
 
 ```text
-Message sent to api-fix@laptop (wakes idle recipients and steers active recipients at the next tool boundary)
+Message sent to api-fix@laptop (9b306e11)
+Recipient: pi-0a1b2c3d4e5f67890123456789abcdef@laptop
 ```
 
 The recipient reads the sender as `<session name>@<sender's device>`, with the
@@ -352,8 +361,8 @@ actions append a second line with concrete guidance matching
 ### Read a reply on another device
 
 Use the same `name@device` or `id@device` with `last`. It reads the completed
-response without waking the peer. Follow the exact qualified ID and `entryId`
-in the next-page call to keep reading the same response.
+response without waking the peer. Follow the next-page call with the full
+qualified ID, `exact: true`, and `entryId` to keep reading the same response.
 
 - `Session not found` means the peer is no longer connected or visible. Run
   `list` for that device and use a listed address.
@@ -466,8 +475,9 @@ reads. An Intercom client can request a page without waking the peer:
 ```
 
 The reply contains `version: 1` and the broker page under `result`, or a
-top-level `error` with exit status 1. Pass the returned `entryId` in `query`
-to keep reading the same reply. The page limit is 16,384 UTF-16 units.
+top-level `error` with exit status 1. To continue on the same peer, use the
+returned `session.id` as `to`, set `"exact": true` on the request, and pass
+`entryId` and the next offset in `query`. The page limit is 16,384 UTF-16 units.
 The optional `device` qualifies alternatives returned for an ambiguous target.
 
 A send carries the sending main as its own broker lists it, the
@@ -572,6 +582,9 @@ target on a remote device) and pins each target to its exact peer ID so a send
 never silently retargets another session. Each distinct recipient has a receipt
 or error under `details.results` in first-target order, and partial or mixed
 outcomes stay per-recipient instead of failing the whole batch.
+Accepted native sends include `recipient` when the full peer ID is proven,
+qualified with `@device` for a remote recipient. Reply waits can use that ID
+to match a confirmed send made by name or alias.
 
 To reply, copy the address after `Reply via intercom send to` into `to`: the
 exact local peer ID or `peerId@device` for a remote sender. External agents
@@ -614,6 +627,8 @@ omit `language` when unknown.
 Messages accepted for a parked child remain queued until it returns. If its
 owner reports a failed wake, inspect the child's run for its last recorded wake
 failure before resending. A later active message requests another wake.
+Unix `delivered` and `delivery_queued` acknowledgements can include the canonical
+`recipient` ID. Older brokers may omit it; the acceptance status still applies.
 
 ## Read the last response without waking
 
@@ -621,9 +636,19 @@ failure before resending. A later active message requests another wake.
 intercom({ action: "last", to: "reviewer" });
 intercom({ action: "last", to: ["reviewer", "api-fix@laptop"] });
 // Follow the returned entryId/nextOffset for large responses:
-intercom({ action: "last", to: "<exact-peer-id>", entryId: "<entry-id>", offset: 16384 });
+intercom({
+  action: "last",
+  to: "<full-peer-id>",
+  exact: true,
+  entryId: "<entry-id>",
+  offset: 16384,
+});
 ```
 
+`exact: true` pins the full peer ID; `entryId` pins a response within that peer's
+history. Native Pi and MCP next-page calls include both. Without `exact: true`,
+name and ID lookups work as usual, including when `entryId` is supplied. In the
+native Pi tool, `exact: true` is only for `last`.
 Use `entryId`, `offset` and `limit` only with `last`. Qualify a remote recipient
 with `@device`; the configured local suffix is optional. Only mains can read
 across devices.

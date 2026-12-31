@@ -82,11 +82,13 @@ function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefin
 
 function lastCall(
   to: string | readonly string[],
-  { entryId, offset, limit }: IntercomToolParams,
+  { exact, entryId, offset, limit }: IntercomToolParams,
 ): string {
   const target =
-    entryId !== undefined && typeof to !== "string" && uniqueTargets(to).length > 1 ? "<peer>" : to;
-  return `intercom(${JSON.stringify({ action: "last", to: target, entryId, offset, limit })})`;
+    entryId !== undefined && typeof to !== "string" && uniqueTargets(to, exact).length > 1
+      ? "<peer>"
+      : to;
+  return `intercom(${JSON.stringify({ action: "last", to: target, exact, entryId, offset, limit })})`;
 }
 
 function validTarget(value: unknown): boolean {
@@ -99,12 +101,12 @@ function validTargets(to: IntercomToolParams["to"]): boolean {
     : to !== undefined && to.length > 0 && to.every(validTarget);
 }
 
-export function uniqueTargets(to: readonly string[]): string[] {
+export function uniqueTargets(to: readonly string[], exact?: true): string[] {
   const seen = new Set<string>();
   return to
     .map((target) => target.trim())
     .filter((target) => {
-      const key = target.toLowerCase();
+      const key = exact === true ? target : target.toLowerCase();
       if (seen.has(key)) {
         return false;
       }
@@ -127,7 +129,7 @@ function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefin
       entryId !== undefined &&
       to !== undefined &&
       typeof to !== "string" &&
-      uniqueTargets(to).length > 1
+      uniqueTargets(to, params.exact).length > 1
     ) {
       return toolError("'entryId' belongs to one session. Omit it when reading multiple targets.");
     }

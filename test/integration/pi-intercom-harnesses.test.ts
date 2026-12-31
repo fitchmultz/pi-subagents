@@ -770,8 +770,12 @@ nodeTest(
     const to = [...names, `${names[0]}-id@here`];
     const sent = await peer.executeTool({ action: "send", to, message: "One snapshot" }, undefined);
     assert.deepEqual(
-      records(sent.details?.["results"]).map(({ to: name, isError }) => [name, isError]),
-      names.map((name) => [name, false]),
+      records(sent.details?.["results"]).map(({ to: name, isError, details }) => [
+        name,
+        isError,
+        record(details)["recipient"],
+      ]),
+      names.map((name) => [name, false, `${name}-id`]),
     );
     await Promise.all(delivered);
     assert.deepEqual(

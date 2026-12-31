@@ -46,8 +46,9 @@ function publicationFixture(t: TestContext) {
   const startDevice = async (runtime: string, config: object) => {
     let log = "";
     const profile = path.join(devices.fixture, path.basename(runtime));
+    const profileFile = path.join(profile, "intercom/config.json");
     mkdirSync(path.join(profile, "intercom"), { recursive: true });
-    writeFileSync(path.join(profile, "intercom/config.json"), JSON.stringify(config));
+    writeFileSync(profileFile, JSON.stringify(config));
     const child = launchBroker(
       runtime,
       (chunk) => {
@@ -62,13 +63,13 @@ function publicationFixture(t: TestContext) {
     clients.push(client);
     const registration = { name: "main", cwd: root, model: "fixture", incarnation: randomUUID() };
     await client.connect(registration);
-    return { client, child, registration };
+    return { client, child, registration, profileFile };
   };
-  const receiver = () =>
+  const receiver = (passiveDevices: readonly string[] = ["mobile"]) =>
     startDevice(devices.farRuntime, {
       device: "far",
       otherDevices: ["mobile"],
-      passiveDevices: ["mobile"],
+      passiveDevices,
     });
   const sender = (
     runtime = "local",
@@ -341,6 +342,66 @@ nodeTest(
     assert.deepEqual(leads.matches(f.reader), []);
   },
 );
+
+for (const edit of ["remove pulled", "switch pulled", "remove pushed"] as const) {
+  nodeTest(`device profile edits invalidate lead readers: ${edit}`, async (t) => {
+    const f = publicationFixture(t);
+    const pushed = edit === "remove pushed";
+    const switchMode = edit === "switch pulled";
+    const sender = await f.sender("local", [], pushed ? ["far"] : []);
+    const { client, profileFile, registration } = await f.receiver(pushed ? ["mobile"] : []);
+    const unrelated = new IntercomClient();
+    t.after(() => unrelated.disconnect());
+    await unrelated.connect({ ...registration, incarnation: randomUUID() });
+    client.updatePresence(f.watch);
+    await client.listSessions();
+    await f.change(client, async () => {
+      sender.client.updatePresence(f.work);
+      await sender.client.listSessions();
+      if (!pushed) {
+        assert.deepEqual(await client.projectLeads(true), []);
+      }
+    }, ["main"]);
+    unrelated.updatePresence({
+      ...f.watch,
+      leadSignals: { refs: [hash("sha256", "unrelated", "hex")], dependencies: [] },
+    });
+    assert.deepEqual(await unrelated.projectLeads(true), []);
+    let changes = 0;
+    client.on("project_changed", () => changes++);
+    const calls = f.devices.calls().length;
+    writeFileSync(
+      profileFile,
+      JSON.stringify({
+        device: "far",
+        otherDevices: switchMode ? ["mobile"] : [],
+        passiveDevices: ["mobile"],
+      }),
+    );
+    // Another main's presence triggers the config reload before the reader's next turn.
+    unrelated.updatePresence({ name: "reload-profile" });
+    await unrelated.listSessions();
+    if (pushed) {
+      await waitFor(() => existsSync(path.join(f.devices.fixture, "ended.log")), "stream closed");
+    }
+    await client.listSessions();
+    assert.equal(changes, 1, "the affected reader should get one invalidation");
+    assert.equal(unrelated.hasProjectLeadChanges, false);
+    assert.equal(f.devices.calls().length, calls, "reloading should not initiate an SSH lookup");
+    assert.deepEqual(
+      await client.projectLeads(false),
+      [],
+      "continuing turns clear the cached lead",
+    );
+    if (switchMode) {
+      await waitFor(() => client.hasProjectLeadChanges, "on-demand pull after the mode switch");
+      assert.deepEqual(
+        (await client.projectLeads(false))?.map((row) => row.name),
+        ["main"],
+      );
+    }
+  });
+}
 
 nodeTest(
   "passive device leads notify on a matching publication after the cached pull expired",

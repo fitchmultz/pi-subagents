@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import {
   createMessageReader,
@@ -13,7 +13,8 @@ import {
   writeMessage,
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
-import { waitFor } from "../support/native-readiness.ts";
+import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
+import { waitFor, waitForValue } from "../support/native-readiness.ts";
 import { assertDefined, record, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import {
@@ -35,6 +36,136 @@ function encodedFrame(...messages: readonly unknown[]): Buffer {
     }),
   );
 }
+
+async function rawSender(t: TestContext) {
+  const socket = net.connect(prepareBrokerSocketPath());
+  deferCleanup(t, () => {
+    socket.destroy();
+  });
+  const frames: Record<string, unknown>[] = [];
+  socket.on("error", (error) => assert.fail(error.message));
+  socket.on(
+    "data",
+    createMessageReader(
+      (frame) => frames.push(record(frame)),
+      (error) => socket.destroy(error),
+    ),
+  );
+  const write = (frame: unknown) => writeMessage(socket, frame);
+  const frame = (match: (row: Record<string, unknown>) => boolean) =>
+    waitForValue(() => Promise.resolve(frames.find(match)));
+  await once(socket, "connect");
+  const id = "ack-root";
+  write({
+    type: "register",
+    requestedId: id,
+    session: { cwd: ".", model: "m" },
+    parking: true,
+    wakeResults: 1,
+  });
+  assert.equal((await frame((row) => row["type"] === "registered"))["sessionId"], id);
+  const send = (address: { to: string } | { toId: string }, messageId: string) => {
+    write({
+      type: "send",
+      ...address,
+      message: { id: messageId, timestamp: 0, content: { text: "" } },
+    });
+    return frame((row) => row["messageId"] === messageId);
+  };
+  return { id, write, frame, send };
+}
+
+nodeTest("Unix alias receipts identify the peer that sends the reply", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t);
+  const sender = await rawSender(t);
+  const workerId = "peer-actual-id";
+  const alias = "worker-alias";
+  const worker = new IntercomClient();
+  deferCleanup(t, () => worker.disconnect());
+  await worker.connect({ cwd: ".", model: "m", name: alias }, workerId);
+
+  assert.deepEqual(await sender.send({ toId: alias }, "missing"), {
+    type: "delivery_failed",
+    messageId: "missing",
+    reason: "Session not found",
+  });
+  const mail = once(worker, "message");
+  const receipt = await sender.send({ to: alias }, "alias-send");
+  assert.equal(record((await mail)[1])["id"], "alias-send");
+  const reply = await worker.send({ to: sender.id, exact: true }, { text: "reply" });
+  assert.deepEqual(reply, { id: reply.id, accepted: true, delivered: true });
+  const incoming = await sender.frame((row) => row["type"] === "message");
+  assert.equal(record(incoming["from"])["id"], workerId);
+  assert.deepEqual(receipt, {
+    type: "delivered",
+    messageId: "alias-send",
+    recipient: workerId,
+  });
+});
+
+nodeTest("Unix parked alias receipts stay bounded and preserve admitted mail", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t);
+  const sender = await rawSender(t);
+  const child = new IntercomClient();
+  deferCleanup(t, () => child.disconnect());
+  const childId = "p".repeat(80);
+  const alias = "parked-alias";
+  const registration = {
+    cwd: ".",
+    model: "m",
+    name: alias,
+    rootSessionId: sender.id,
+    parentSessionId: sender.id,
+  };
+  await child.connect(registration, childId);
+  assert.equal(await child.park(), true);
+  await child.disconnect();
+
+  const first = await sender.send({ to: alias }, "queued");
+  const wake = await sender.frame((row) => row["type"] === "wake");
+  assert.equal(wake["sessionId"], childId);
+  const prefix = "Queued for a parked child; the last wake failed: ";
+  const suffix = " The message may still arrive after a later wake.";
+  const compact =
+    "Queued for a parked child; its last wake failed. Inspect the agent run for details.";
+  const detailed = { type: "delivery_queued", messageId: "after-wake", reason: prefix + suffix };
+  // The old receipt fits exactly; adding the recipient must select the bounded reason.
+  const bytes = MAX_FRAME_SIZE_BYTES - Buffer.byteLength(JSON.stringify(detailed));
+  const wakeFailure = "é".repeat(Math.floor(bytes / 2)) + "x".repeat(bytes % 2);
+  sender.write({
+    type: "wake_result",
+    requestId: text(wake["requestId"]),
+    result: { status: "failed", reason: wakeFailure },
+  });
+  const afterWake = await sender.send({ to: alias }, detailed.messageId);
+
+  // An admitted mail envelope can have room for the legacy ACK but not the recipient.
+  const enriched = { type: detailed.type, messageId: "", reason: compact, recipient: childId };
+  const longId = "x".repeat(MAX_FRAME_SIZE_BYTES - Buffer.byteLength(JSON.stringify(enriched)) + 1);
+  const nearLimit = await sender.send({ to: alias }, longId);
+  assert.equal(nearLimit["type"], "delivery_queued");
+  assert.equal(nearLimit["reason"], compact);
+  assert.equal(nearLimit["recipient"], undefined);
+  assert.ok(nearLimit["messageId"] === longId);
+
+  const received: string[] = [];
+  child.on("message", (_from: SessionInfo, message: Message) => received.push(message.id));
+  await child.connect(registration, childId);
+  await waitFor(() => received.length === 3, "admitted parked mail");
+  assert.deepEqual(received.slice(0, 2), ["queued", detailed.messageId]);
+  assert.ok(received[2] === longId);
+  assert.deepEqual(first, {
+    type: "delivery_queued",
+    messageId: "queued",
+    reason: "Queued for a parked child; delivery awaits its return.",
+    recipient: childId,
+  });
+  assert.equal(afterWake["type"], detailed.type);
+  assert.equal(afterWake["recipient"], childId);
+  assert.ok(afterWake["reason"] === compact, "the enriched ACK uses the bounded wake reason");
+});
 
 for (const shutdown of ["SIGTERM", "listener error"]) {
   nodeTest(

@@ -1,6 +1,6 @@
 import {
-  parseHubToolResult,
   sendHubRequest,
+  sendHubToolRequest,
   type CodexToolContext,
 } from "../harness/daemon-protocol.ts";
 import { runExternalStdioMcpServer, type ValidExternalToolCall } from "../harness/mcp-server.ts";
@@ -58,7 +58,7 @@ async function dispatchCodexTool(
   context: CodexToolContext,
   signal: AbortSignal,
 ): Promise<ToolResultLike> {
-  const response = await sendHubRequest(
+  return await sendHubToolRequest(
     {
       type: "tool",
       harness: "codex",
@@ -66,9 +66,8 @@ async function dispatchCodexTool(
       args: call.value,
       context,
     },
-    { spawn: true, timeoutMs: 120_000, signal },
+    signal,
   );
-  return parseHubToolResult(response);
 }
 
 async function runCodexMcpServer(): Promise<void> {

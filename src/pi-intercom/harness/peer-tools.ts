@@ -3,8 +3,8 @@ import { listDeviceSessions } from "../inspection.ts";
 import { normalizeLine } from "../message-format.ts";
 import { executeSendBatch } from "../outbound-batch.ts";
 import {
+  acceptedSendReceipt,
   deliveryFailure,
-  formatSendReceipt,
   missingLocalTarget,
   sendFailure,
 } from "../outbound-results.ts";
@@ -107,19 +107,18 @@ function executeClaim(peer: ExternalToolPeer, params: IntercomToolParams): ToolR
   return toolText(`Updated workingOn claim: ${normalized}`, { workingOn: normalized });
 }
 
-function sentResult(peer: ExternalToolPeer, to: string, result: SendResult): ToolResultLike {
+function sentResult(
+  peer: ExternalToolPeer,
+  to: string,
+  result: SendResult,
+  recipient: string | undefined,
+): ToolResultLike {
   if (!result.accepted) {
     return deliveryFailure(to, result);
   }
   peer.markActivity();
   peer.syncPresence();
-  return toolText(formatSendReceipt(to, result), {
-    messageId: result.id,
-    accepted: result.accepted,
-    delivered: result.delivered,
-    queued: result.queued === true,
-    reasonCode: result.queued === true ? "message_queued" : "message_accepted",
-  });
+  return acceptedSendReceipt(to, result, recipient, peer.devices);
 }
 
 function cancelled(params: IntercomToolParams): ToolResultLike {
@@ -153,10 +152,13 @@ async function dispatchExternalSend(
   active: IntercomTransport,
   target: SendTarget,
   call: { readonly params: IntercomToolParams; readonly signal: AbortSignal | undefined },
-): Promise<SendResult> {
+) {
   const options = sendOptions(call.params);
   return target.kind === "local"
-    ? await active.send(target, options)
+    ? {
+        ...(await active.send(target, options)),
+        ...(target.exact === true ? { recipient: target.to } : {}),
+      }
     : await peer.devices.send(active, target, {
         options,
         signal: call.signal,
@@ -179,7 +181,7 @@ async function executeSend(
       signal,
       from: peer.senderInfo?.(),
       isReply: () => params.exact === true,
-      accepted: (name, result) => sentResult(peer, name, result),
+      accepted: (name, result, recipient) => sentResult(peer, name, result, recipient),
     });
   }
   let progress: SendProgress = { kind: "not-sent" };
@@ -195,7 +197,7 @@ async function executeSend(
     progress = { kind: "unconfirmed" };
     const result = await dispatchExternalSend(peer, active, target, { params, signal });
     progress = { kind: "acknowledged", result };
-    return sentResult(peer, to, result);
+    return sentResult(peer, to, result, result.recipient);
   } catch (error) {
     return sendError(error, progress, signal, params);
   }

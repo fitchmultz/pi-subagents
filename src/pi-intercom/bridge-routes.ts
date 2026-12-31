@@ -24,10 +24,10 @@ type Route = Operation["route"];
 
 export function cancellationScopeFor(route: Route): "request" | "session" {
   switch (route) {
+    case "GET /v1/list":
     case "GET /v1/inbox":
     case "POST /v1/last":
       return "request";
-    case "GET /v1/list":
     case "POST /v1/register":
     case "POST /v1/ack":
     case "POST /v1/send":

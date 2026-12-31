@@ -44,7 +44,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
       description: "send/last: target or targets; list: a single filter",
     }),
   ),
-  exact: opt(bool({ description: "send: match only the supplied peer IDs" })),
+  exact: opt(bool({ description: "send/last: match only full peer IDs" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(
@@ -244,8 +244,12 @@ export function parseExternalToolCall(
         return { ok: false, kind: "invalid", message: checked.message };
       }
       const { exact, ...rest } = checked.value;
-      if (exact === true && rest.action !== "send") {
-        return { ok: false, kind: "invalid", message: "'exact' is only valid for action='send'." };
+      if (exact === true && rest.action !== "send" && rest.action !== "last") {
+        return {
+          ok: false,
+          kind: "invalid",
+          message: "'exact' is only valid for 'send' or 'last'.",
+        };
       }
       return {
         ok: true,

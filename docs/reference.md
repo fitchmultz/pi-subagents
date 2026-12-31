@@ -544,9 +544,10 @@ repository, optional `working_on` claims with claim age (set or cleared via
 `claim` without waking peers), duplicate-name `target:<target>` tags,
 `last_intercom_activity` and `last_seen` health ages, and `last_turn_error`
 when the latest assistant turn failed, locally and across devices.
-With `device: "all"`, lookups publish progress as devices respond and return
-bounded final results in configured order within each device's `listTimeoutMs`
-deadline.
+With `device: "all"`, native Pi publishes progress as devices respond. The
+final result stays in configured order and includes each device's outcome.
+Claude and Codex MCP return that final result using the hub's `listTimeoutMs`
+per device.
 Adding `scope: "project"` matches `repoKey`, the hash of the normalized Git
 origin. Use `last` with `name@device` for a remote reply without waking the
 peer. Unpinned reads warn when a newer assistant turn failed after or without
@@ -561,8 +562,10 @@ accept an array in `to` and return per-target outcomes in `details.results`.
 Before UI confirmation, `send` resolves and pins all recipients (including a
 single target on a remote device) so dispatch never silently retargets another
 session, and distinguishes confirmed failures from uncertain deliveries.
-Use a single target when pinning a `last` page by `entryId`. Reply to the
-exact address in the incoming message, not the display name.
+Use the `recipient` ID from an accepted send when available to match replies
+to a send made by alias. For `last` paging, pass a single full peer ID with
+`exact: true` and the response's `entryId`. Reply to the exact address in the
+incoming message, not the display name.
 `send` uses local visibility rules for `name@this-device`, without SSH.
 Device discovery includes bridge mailboxes. For an automated forward, use the
 [verified `returnAddress` field](intercom.md#forward-a-notice-with-a-return-address)
@@ -835,6 +838,7 @@ Roam connects Stop to the current session automatically. In standalone Durable, 
 - **`locationPolicy`:** `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` rejects explicit `cwd` arguments. `"host-adapter"` requires either `options.moveLocation(tx, conversationId, cwd)` or `options.hostLocation`. The transactional callback takes precedence. Otherwise `prepare` resolves the target before the transaction, and the reporter calls `apply` before admitting any input or applying continuation settings. A worker restart can repeat `apply` with the same target.
 - **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport` and `modelThinkingLevel`. Omitted values fall back to the corresponding static options. `modelThinkingLevel(provider, modelId)` supplies the default effort when switching models without an explicit effort or suffix. Confirmed external send refusals report as failed, unconfirmed deliveries (`deliveryUnknown: true` or lost responses) report as uncertain without automatic server-side retry, and accepted queued messages report as queued.
 - **External Intercom:** set `external: true` to use the host transport instead of this conversation group; group-local messaging, scalar `send`, and legacy receipts stay intact. Hosts can provide optional `list`, `last`, `lastBatch`, `status`, `claim`, `sendMessage`, and `sendBatch` alongside the required `send`. `list` can combine `scope` with `device` and cannot combine `children` with `device` (local lists can still include child rows); `status` accepts `scope` or `device`. `send` and `last` accept a single target string or an array of target strings, with `entryId` allowed only for a single `last` target. Rich scalar sends with `device`, `exact`, or `attachments` require `sendMessage`. Multi-target external `send` and `last` require the host's optional `sendBatch(input, context)` and `lastBatch(input, context)` methods (older hosts without them continue working for scalar calls without faking batches via repeated scalar writes): batched inputs match scalar `sendMessage`/`last` with `to: string[]` instead of `string`, omit `messageId` and `entryId`, and receive `operationId` and `conversationId` from Durable. Both batch methods return JSON `{ results: [{ to, ... }] }` in request order after deduplication, with no raw `Error` objects: each row keeps its original `to` target (and optional canonical `recipient`). In the `sendBatch` contract, each successful row requires `accepted: true` (alongside `id`, `delivered`, and optional `queued`), confirmed refusals report `accepted: false` with `reason` (or `ok: false`), and unconfirmed sends report `deliveryUnknown: true` (also accepted on scalar sends); legacy scalar `send`/`sendMessage` receipts that omit `accepted` keep their existing behavior. Each `lastBatch` row carries `ok` and the scalar page or `error` fields. The tool retains that JSON shape, keeps partial or mixed batch results per recipient instead of failing the whole call, and distinguishes uncertain deliveries from confirmed failures.
+  In Durable and Roam, continue an external `last` read with the returned full peer ID (including `@device` when remote), `exact: true`, `entryId`, and `nextOffset` as `offset`. Without `exact: true`, a manual name lookup still works with or without `entryId`.
 - **External transport memoization:** before calling `adapter.sendBatch(...)`, `adapter.sendMessage(...)`, or the legacy `adapter.send(...)`, the tool writes `external.intent` with `api.memo`, then stores the returned value under `external.receipt`. On replay, a saved `external.receipt` returns immediately without re-sending (preserving both legacy and batch receipts). When `external.intent` has no receipt, the tool never repeats the write with the same `operationId` or retries automatically: scalar replay returns `{ status: "uncertain", operationId, deliveryUnknown: true, guidance }`, while batch replay returns per-recipient `{ results: [{ to, deliveryUnknown: true, guidance }, ...] }` without a top-level `operationId` and with `details.status: "uncertain"`.
 
 ### Pi Roam plugin (`fitchmultz.subagents`)

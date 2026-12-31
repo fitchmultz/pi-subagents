@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { parseOwnerInputs } from "../agent/host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
+import { isRecord } from "../shared/unknown.ts";
 import { settleWithin } from "./async.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
@@ -222,29 +223,48 @@ export function registerProjectLeads(
       // A later event or settlement retries pending path verification.
     });
   }
-  function bindRequest(current: string): void {
-    if (!request) {
+  function requestAtCwd(ctx: ExtensionContext): RequestPaths | undefined {
+    if (request && request.cwd !== lifecycle.currentCwd(ctx)) {
+      request = undefined;
+    }
+    return request;
+  }
+  function bindRequest(current: string): RequestPaths | undefined {
+    const ctx = request ? lifecycle.live() : null;
+    if (!ctx) {
       return;
     }
+    const active = requestAtCwd(ctx);
     const git = lifecycle.gitContext;
+    // A prompt can start before Git publishes its new cwd. Keep the request,
+    // but do not attach its signals to the previous checkout.
+    if (!active || active.cwd !== git?.cwd) {
+      return;
+    }
+    // Git can finish while Pi is dispatching settlement, before our handler.
     if (
-      request.cwd !== git?.cwd ||
-      (request.project !== undefined && request.project !== current)
+      active.project === undefined
+        ? ctx.isIdle() || ctx.signal?.aborted === true
+        : active.project !== current
     ) {
       request = undefined;
-    } else if (git.gitPending !== true) {
-      request.project ??= current;
+      return;
     }
+    if (git.gitPending !== true) {
+      active.project ??= current;
+    }
+    return active;
   }
   function publication(current: string) {
+    const active = bindRequest(current);
     const paths =
-      needsPaths(request) &&
+      needsPaths(active) &&
       (lifecycle.gitContext?.gitRepo !== undefined || lifecycle.gitContext?.gitPending === true)
         ? ("pending" as const)
-        : (request?.tracked ?? []);
+        : (active?.tracked ?? []);
     const repo =
       lifecycle.gitContext?.projectId === current ? lifecycle.gitContext.repoKey : undefined;
-    const signals = request?.signals ?? { refs: [], dependencies: [] };
+    const signals = active?.signals ?? { refs: [], dependencies: [] };
     return { leadPaths: paths, leadSignals: { ...signals, repo }, leadDevices: leadDevices() };
   }
   function publish(): void {
@@ -272,7 +292,6 @@ export function registerProjectLeads(
       published = { client, project, payload };
       return;
     }
-    bindRequest(project);
     const work = publication(project);
     if (work.leadPaths === "pending") {
       client.once("project_changed", peerJoined);
@@ -489,6 +508,18 @@ export function registerProjectLeads(
     }
     publish();
   });
+  pi.events.on("pi-change-working-dir:execution-cwd-changed", (event) => {
+    const ctx = lifecycle.live();
+    if (
+      request &&
+      ctx &&
+      isRecord(event) &&
+      event["sessionManager"] === ctx.sessionManager &&
+      !requestAtCwd(ctx)
+    ) {
+      publish();
+    }
+  });
   pi.on("before_agent_start", async (event, ctx) => {
     clearStartGuard();
     const cwd = lifecycle.currentCwd(ctx);
@@ -544,7 +575,8 @@ export function registerProjectLeads(
       return;
     }
     running = false;
-    if (!children) {
+    // Waiting children can keep a bound request, not one that never reached its project.
+    if (!children || (request !== undefined && request.project === undefined)) {
       request = undefined;
       publish();
     }

@@ -1,7 +1,7 @@
 import type net from "node:net";
 import type { LeadSignals } from "../lead-signals.ts";
 import { randomUUID } from "node:crypto";
-import type { Message, SessionInfo } from "../types.ts";
+import type { BrokerMessage, Message, SessionInfo } from "../types.ts";
 import { nativePeerId } from "../session-targets.ts";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 import type { WakeResult } from "../../shared/parking.ts";
@@ -9,7 +9,6 @@ import {
   frameSizeError,
   reachable,
   serializeFrame,
-  validateIntercomMessageSize,
   writableSocket,
   writeFrame,
   writeMessage,
@@ -355,15 +354,32 @@ export class ParkedSessions<T extends ParkablePeer> {
     this.wake(target);
     return null;
   }
-  queueReason(target: T | undefined, messageId: string): string {
-    const last = target?.parked?.lastFailure;
+  queueAcknowledgement(target: T, messageId: string): ReturnType<typeof serializeFrame> {
+    const last = target.parked?.lastFailure;
     const reason =
       last === undefined
         ? "Queued for a parked child; delivery awaits its return."
         : `Queued for a parked child; the last wake failed: ${last} The message may still arrive after a later wake.`;
-    return validateIntercomMessageSize({ type: "delivery_queued", messageId, reason }) === null
-      ? reason
-      : "Queued for a parked child; its last wake failed. Inspect the agent run for details.";
+    const receipt = { type: "delivery_queued", messageId, reason } satisfies BrokerMessage;
+    const resolved = { ...receipt, recipient: target.info.id } satisfies BrokerMessage;
+    const frame = serializeFrame(resolved);
+    if (frameSizeError(frame.size) === null) {
+      return frame;
+    }
+    // The mail is already retained. Keep the positive receipt even if the recipient will not fit.
+    if (last === undefined) {
+      return serializeFrame(receipt);
+    }
+    const fallback =
+      "Queued for a parked child; its last wake failed. Inspect the agent run for details.";
+    const compact = serializeFrame({ ...resolved, reason: fallback });
+    if (frameSizeError(compact.size) === null) {
+      return compact;
+    }
+    const legacy = serializeFrame(receipt);
+    return frameSizeError(legacy.size) === null
+      ? legacy
+      : serializeFrame({ ...receipt, reason: fallback });
   }
   /** Reads of an exited parked child go to its main, which answers from captured history. */
   reader(id: string): T | undefined {

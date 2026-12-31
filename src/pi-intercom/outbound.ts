@@ -12,14 +12,14 @@ import { formatAttachments } from "./message-format.ts";
 import type { SendProgress } from "./tool-results.ts";
 import { executeSendBatch } from "./outbound-batch.ts";
 import {
+  acceptedSendReceipt,
   deliveryFailure,
-  formatSendReceipt,
   missingLocalTarget,
   sendCancelled,
   sendFailure,
 } from "./outbound-results.ts";
 import type { RemoteDevices } from "./devices.ts";
-import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
+import { sendOptions, toolError } from "./tool-arguments.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { errorMessage } from "./validation.ts";
 
@@ -96,18 +96,12 @@ export class IntercomOutbound {
   }
   private sent(
     to: string,
-    recipient: string,
+    recipient: string | undefined,
     options: ReturnType<typeof sendOptions>,
     result: SendResult,
     requestId: string,
   ): ToolResultLike {
-    const outcome = toolText(formatSendReceipt(to, result), {
-      messageId: result.id,
-      accepted: result.accepted,
-      delivered: result.delivered,
-      queued: result.queued === true,
-      reasonCode: result.queued === true ? "message_queued" : "message_accepted",
-    });
+    const outcome = acceptedSendReceipt(to, result, recipient, this.owners.devices);
     const { lifecycle, connection, reporter } = this.owners;
     try {
       this.owners.pi.appendEntry("intercom_sent", {
@@ -116,7 +110,7 @@ export class IntercomOutbound {
         messageId: result.id,
         timestamp: Date.now(),
         requestId,
-        recipient,
+        ...(recipient === undefined ? {} : { recipient }),
       });
     } catch (error) {
       reporter.report(
