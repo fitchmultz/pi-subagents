@@ -334,6 +334,7 @@ nodeTest(
       "ssh://git@github.com-personal:22/Demo/Core.git",
       "ssh://git@github.com/Demo/Core.git",
       "ssh://git@GITHUB.COM:22/Demo/Core.git",
+      "ssh://git@SSH.GITHUB.COM:443/Demo/Core.git",
       "git://github.com:9418/Demo/Core.git",
     ]) {
       setOrigin(repo, origin);
@@ -345,6 +346,12 @@ nodeTest(
     }
     setOrigin(repo, "ssh://git@github.com:2222/Demo/Core.git");
     assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com:2222/Demo/Core"));
+    setOrigin(repo, "ssh://git@ssh.github.com:2222/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("ssh.github.com:2222/Demo/Core"));
+    setOrigin(repo, "https://ssh.github.com:443/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("ssh.github.com/Demo/Core"));
+    setOrigin(repo, "ssh://git@example.com:443/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com:443/Demo/Core"));
     setOrigin(repo, "git@github.com-evil.com:Demo/Core.git");
     assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com-evil.com/Demo/Core"));
     setOrigin(repo, "https://github.com/demo/other.git");
@@ -450,24 +457,39 @@ nodeTest(
   },
 );
 
-nodeTest("repository identity uses Git's first configured fetch URL", async (t) => {
-  const { repo } = gitFixture(t);
-  execFileSync("git", [
-    "-C",
-    repo,
-    "config",
-    "--add",
-    "remote.origin.url",
-    "https://mirror.example/other.git",
-  ]);
-  const fetchUrl = execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], {
-    encoding: "utf8",
-  }).trim();
-  assert.equal(fetchUrl, "https://example.com/team/one.git");
-  const expected = originHash("example.com/team/one");
-  assert.equal(await lookupRepositoryIdentity(repo), expected);
-  assert.equal((await resolveSessionGitContext(repo)).repoKey, expected);
-});
+nodeTest(
+  "repository identity keeps the first fetch URL with a large mirrored origin",
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const mirrors = path.join(root, "mirrors.gitconfig");
+    writeFileSync(
+      mirrors,
+      '[remote "origin"]\n' +
+        Array.from(
+          { length: 80 },
+          (_, i) =>
+            `  url = https://mirror-${i}.example/automated-replica-for-project/team/one.git\n`,
+        ).join(""),
+    );
+    execFileSync("git", ["-C", repo, "config", "include.path", mirrors]);
+    const values = execFileSync("git", [
+      "-C",
+      repo,
+      "config",
+      "--null",
+      "--get-all",
+      "remote.origin.url",
+    ]);
+    assert.ok(values.byteLength > 4_096);
+    const fetchUrl = execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(fetchUrl, "https://example.com/team/one.git");
+    const expected = originHash("example.com/team/one");
+    assert.equal(await lookupRepositoryIdentity(repo), expected);
+    assert.equal((await resolveSessionGitContext(repo)).repoKey, expected);
+  },
+);
 
 nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);

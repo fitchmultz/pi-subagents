@@ -166,6 +166,8 @@ async function rawOriginUrl(cwd: string, signal?: AbortSignal) {
     cwd,
     ["config", "--null", "--get-all", "remote.origin.url"],
     signal,
+    // Additional mirror URLs must not suppress the first fetch URL.
+    Number.POSITIVE_INFINITY,
   );
   if (error?.killed === true || typeof error?.signal === "string") {
     return { kind: "timeout" } as const;
@@ -173,10 +175,10 @@ async function rawOriginUrl(cwd: string, signal?: AbortSignal) {
   if (error !== null) {
     return { kind: gitNoResult("config", error.code, stderr) ? "none" : "error" } as const;
   }
-  const origin = stdout.split("\0")[0]?.trim();
-  return origin !== undefined && stdout.includes("\0")
-    ? ({ kind: "ok", origin } as const)
-    : ({ kind: "error" } as const);
+  const end = stdout.indexOf("\0");
+  return end === -1
+    ? ({ kind: "error" } as const)
+    : ({ kind: "ok", origin: stdout.slice(0, end).trim() } as const);
 }
 
 function gitValue(result: GitOutput): string | undefined {

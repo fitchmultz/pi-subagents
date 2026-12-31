@@ -97,7 +97,11 @@ export function originKey(origin: string): string | undefined {
 }
 
 function sshHost(host: string): string {
-  return /^github\.com-[a-z0-9_-]+$/i.test(host) ? "github.com" : host.toLowerCase();
+  const lower = host.toLowerCase();
+  // GitHub also serves SSH on its dedicated port 443 endpoint.
+  return lower === "ssh.github.com:443" || /^github\.com-[a-z0-9_-]+$/u.test(lower)
+    ? "github.com"
+    : lower;
 }
 
 /** A technical term can have the same spelling as a ticket. Require work context. */
