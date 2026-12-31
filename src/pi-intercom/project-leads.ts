@@ -359,19 +359,22 @@ export function registerProjectLeads(
     },
   ): Promise<void> {
     const options = { signal };
-    let rows = await client.projectLeads(force, undefined, options);
-    if (rows === undefined || signal.aborted) {
+    const initial = await client.projectLeads(force, undefined, options);
+    if (initial === undefined || signal.aborted) {
       return;
     }
-    rowsState.record(rows);
-    if (rows.length === 0) {
-      return;
+    let rows = initial;
+    if (!client.hasProjectLeadChanges) {
+      rowsState.record(rows);
     }
     const verification = startVerification(rows);
     // Concurrent starts can be resolving the same index. Never hold a broker
     // request open or wait for a model turn; show names alone if Git stalls.
     const remaining = deadline - performance.now();
-    if (remaining <= 0 || (!verification.isPending() && !rows.some(pending))) {
+    const shouldContinue = () =>
+      client.hasProjectLeadChanges ||
+      (rows.length > 0 && (verification.isPending() || rows.some(pending)));
+    if (remaining <= 0 || !shouldContinue()) {
       return;
     }
     const wait = new AbortController();
@@ -385,7 +388,7 @@ export function registerProjectLeads(
     };
     watchInvalidation();
     try {
-      while (rows.length > 0 && (verification.isPending() || rows.some(pending))) {
+      while (shouldContinue()) {
         await verification.wait(client, stop);
         if (stop.aborted) {
           break;
@@ -398,8 +401,10 @@ export function registerProjectLeads(
           break;
         }
         rows = updated;
-        rowsState.record(rows);
-        watchInvalidation();
+        if (!client.hasProjectLeadChanges) {
+          rowsState.record(rows);
+          watchInvalidation();
+        }
       }
     } finally {
       client.off("project_changed", onInvalidated);
@@ -594,6 +599,7 @@ export function registerProjectLeads(
     if (
       owner.rows === undefined ||
       signal?.aborted === true ||
+      (owner.scope?.project !== undefined && owner.scope.client.hasProjectLeadChanges) ||
       !canCommitRead(owner, ctx, generation)
     ) {
       return;
