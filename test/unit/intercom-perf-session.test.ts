@@ -768,6 +768,77 @@ nodeDescribe("Intercom session and presence performance", () => {
     );
   }
 
+  for (const phase of ["registration", "forced refresh"]) {
+    for (const mode of ["included origin", "included rewrite"]) {
+      nodeIt(
+        `does not cache a stale ${mode} changed during ${phase}`,
+        { skip: process.platform === "win32" },
+        async (t) => {
+          await startIsolatedBroker(t);
+          const root = makeTempDir(t, "git-include-race-");
+          const repo = initGitRepo(root, "repo");
+          execFileSync("git", ["-C", repo, "config", "include.path", "origin.conf"]);
+          const include = path.join(repo, ".git", "origin.conf");
+          const replacement = path.join(root, "replacement.conf");
+          const config = (owner: string) =>
+            mode === "included origin"
+              ? `[remote "origin"]\n\turl = https://github.com/${owner}/repo.git\n`
+              : `[url "https://github.com/${owner}/"]\n\tinsteadOf = project/\n`;
+          if (mode === "included rewrite") {
+            execFileSync("git", ["-C", repo, "config", "remote.origin.url", "project/repo.git"]);
+          }
+          fs.writeFileSync(include, config("old"));
+          const log = path.join(root, "git-calls");
+          const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+          const shim = path.join(root, "race");
+          fs.mkdirSync(shim);
+          // The real origin query already exited. Replace the file before letting
+          // the next real Git invocation expand the include paths.
+          fs.writeFileSync(
+            path.join(shim, "git"),
+            `#!/bin/sh
+set -e
+printf . >> ${JSON.stringify(log)}
+if [ "$6" = "--type=path" ] && [ -f ${JSON.stringify(replacement)} ]; then
+  /bin/mv ${JSON.stringify(replacement)} ${JSON.stringify(include)}
+fi
+exec ${JSON.stringify(git)} "$@"
+`,
+            { mode: 0o755 },
+          );
+          const previousPath = process.env["PATH"];
+          process.env["PATH"] = `${shim}${path.delimiter}${previousPath ?? ""}`;
+          t.after(() => {
+            if (previousPath === undefined) {
+              delete process.env["PATH"];
+            } else {
+              process.env["PATH"] = previousPath;
+            }
+          });
+          if (phase === "registration") {
+            fs.writeFileSync(replacement, config("new"));
+          }
+          const { row, refresh, sync, client } = await connectGitSession(t, repo);
+          if (phase === "forced refresh") {
+            assert.equal(row.repoKey, hash("sha256", "github.com/old/repo", "hex"));
+            fs.writeFileSync(replacement, config("new"));
+            await refresh(true);
+          }
+          assert.equal(fs.existsSync(replacement), false, "Git reached the gated include query");
+          await sync();
+          const peers = await client.listSessions();
+          assert.equal(
+            peers.find(({ id }) => id === row.id)?.repoKey,
+            hash("sha256", "github.com/new/repo", "hex"),
+          );
+          const settled = fs.statSync(log).size;
+          await sync();
+          assert.equal(fs.statSync(log).size, settled, "the next unchanged sync skips Git");
+        },
+      );
+    }
+  }
+
   for (const failed of ["rev-parse", "config"]) {
     nodeIt(
       `idle Git registration recovers after one failed ${failed} probe`,
