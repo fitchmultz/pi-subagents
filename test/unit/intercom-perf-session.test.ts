@@ -1420,34 +1420,7 @@ exec ${JSON.stringify(git)} "$@"
       const nested = path.join(outer, "inner-repo");
       fs.mkdirSync(nested, { recursive: true });
 
-      let piRef: ExtensionAPI | undefined;
-      const native = await createNativeSessionFixture({
-        cwd: nested,
-        agentDir: getPiAgentDir(),
-        configure: (pi) => {
-          piRef = pi;
-        },
-      });
-      t.after(() => native.dispose());
-      assert.ok(piRef);
-
-      const config = loadConfig();
-      const lifecycle = new IntercomLifecycle(piRef, config);
-      const reporter = new BackgroundReporter(() => lifecycle.live());
-      const connection = new IntercomConnection(
-        lifecycle,
-        config,
-        {
-          receipt: () => ({ error: "receipt_not_found" }),
-          incoming: async () => undefined,
-          parkedHistory: async () => undefined,
-          wake: async () => ({ status: "failed", reason: "unused" }),
-        },
-        reporter,
-      );
-      t.after(() => connection.shutdown());
-
-      lifecycle.start(native.context);
+      const { connection, lifecycle } = await connectionFixture(t, nested);
       await connection.ensure();
       const outerProjectId = lifecycle.gitContext?.projectId;
       assert.equal(lifecycle.gitContext?.gitRepo, "outer-repo");
