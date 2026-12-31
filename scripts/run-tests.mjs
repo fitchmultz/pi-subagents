@@ -150,6 +150,8 @@ const priorities = new Map([
   ["intercom-activate", 30],
   ["agent-persistent", 17],
   ["agent-continue-model", 14],
+  ["agent-preflight-worker", 13],
+  ["pi-intercom-codex-process-contract", 12],
   ["pi-intercom-git-checkout", 12],
   ["lazy-factory-startup", 10],
   ["build-script-swap", 9],

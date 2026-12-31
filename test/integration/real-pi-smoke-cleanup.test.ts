@@ -138,6 +138,8 @@ function assertSmokeResult(
     assert.notEqual(code, 0, "failure/cancellation must not report success");
     if (scenario === "timeout") {
       assert.match(output, /real Pi intercom prompt timed out after 5000ms/);
+    } else if (scenario === "async-timeout") {
+      assert.match(output, /real Pi delegate prompt timed out after 5000ms/);
     } else if (scenario === "SIGTERM") {
       assert.match(output, /Cancelled by SIGTERM/);
     }
@@ -148,7 +150,14 @@ nodeTest(
   "real smoke stops its owned detached processes before deleting credentials and artifacts",
   { timeout: 150_000, concurrency: 2 },
   async (t) => {
-    const cases = ["timeout", "startup-failure", "SIGTERM", "async-failure", "success"];
+    const cases = [
+      "timeout",
+      "startup-failure",
+      "SIGTERM",
+      "async-failure",
+      "async-timeout",
+      "success",
+    ];
     await Promise.all(
       cases.map((scenario) =>
         t.test(scenario, async () => {
