@@ -4,6 +4,7 @@ const KIND = "fitchmultz.subagents.intercom.sent";
 
 export type AcceptedRequest = {
   to: string;
+  conversationId?: number;
   recipient?: string;
   device?: string;
   transport?: string;

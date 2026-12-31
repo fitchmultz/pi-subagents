@@ -667,6 +667,7 @@ async function recordLocalSend(
   tx: Tx,
   api: ToolExecutionApi,
   { to, message }: Intercom,
+  conversationId: number,
   dispatch: () => Promise<ToolExecutionResult | PrepareChild>,
 ): Promise<ToolExecutionResult | PrepareChild> {
   const reference = nestedSendReference(api, message);
@@ -680,7 +681,7 @@ async function recordLocalSend(
     await appendNestedSend(tx, api.conversationId, {
       reference,
       after,
-      requests: [{ to: String(to) }],
+      requests: [{ to: String(to), conversationId }],
     });
   }
   return result;
@@ -740,12 +741,12 @@ async function intercom(
       }
       case "last":
         return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
-      case "send":
-        return recordLocalSend(tx, api, args, async () => {
-          const target = resolve(group, parentId, args.to);
-          if (recipient?.id !== target.conversationId) {
-            throw new Error(`Unknown child conversation ${target.conversationId}`);
-          }
+      case "send": {
+        const target = resolve(group, parentId, args.to);
+        if (recipient?.id !== target.conversationId) {
+          throw new Error(`Unknown child conversation ${target.conversationId}`);
+        }
+        return recordLocalSend(tx, api, args, target.conversationId, async () => {
           if (args.message === undefined) {
             throw new Error("Send requires a message");
           }
@@ -794,6 +795,7 @@ async function intercom(
             status: "sent",
           });
         });
+      }
     }
   };
   for (;;) {
