@@ -1,5 +1,7 @@
 import { syncReplayedContinue } from "./host-sync.ts";
 import { appendNestedSend, nestedSendBoundary, nestedSendReference } from "./intercom-sent.ts";
+import { settleAbandoned } from "./settlement.ts";
+import { abortOwnedChild, prepareUnboundStop } from "./stop.ts";
 import {
   active,
   completedAssistantText,
@@ -47,6 +49,7 @@ import type {
   ConversationHandle,
   Cursor,
   DurableContext,
+  GenerationHarness,
   LiveRun,
   SchemaPrimitives,
   SignalResult,
@@ -74,6 +77,7 @@ async function stop(
   tx: Tx,
   group: Group,
   run: Run,
+  harness: GenerationHarness | undefined,
 ): Promise<ClosedSignal | { runId: number; status: "stopping" }> {
   if (!isLatest(group, run)) {
     if (run.successor !== undefined) {
@@ -86,18 +90,28 @@ async function stop(
   if (!active(run)) {
     throw new Error(`Run is already ${run.status}`);
   }
+  const withdrawn = harness === undefined ? await prepareUnboundStop(engine.p, tx, run) : undefined;
   const signal = await tx.signal(run.reporterId, engine.tasks.stop, "stop", {
     runId: run.runId,
   });
-  if (signal === "closed") {
-    run.status = "stopping";
-    run.reason ??= "Reporter closed unexpectedly";
-    return { closed: { runId: run.runId, conversationId: run.conversationId, reason: run.reason } };
-  }
-  if (signal !== "duplicate" || run.status !== "stopping") {
+  if (signal !== "closed" && (signal !== "duplicate" || run.status !== "stopping")) {
     delivered(signal);
   }
+  if (withdrawn !== undefined) {
+    settleAbandoned(tx, withdrawn);
+  }
   run.status = "stopping";
+  if (signal === "closed") {
+    run.reason ??= "Reporter closed unexpectedly";
+    return {
+      closed: {
+        runId: run.runId,
+        conversationId: run.conversationId,
+        reporterId: run.reporterId,
+        reason: run.reason,
+      },
+    };
+  }
   return { runId: run.runId, status: run.status };
 }
 function requirePlacement(
@@ -283,30 +297,36 @@ async function reconcileClosed(
   api: ToolExecutionApi,
   context: DurableContext,
   closed: ClosedSignal["closed"],
+  harness: GenerationHarness | undefined,
 ): Promise<ToolExecutionResult> {
-  const child = await handle(api, closed.conversationId, context);
-  const before = await api.snapshot(engine.docs.group, api.conversationId, context);
-  const member = (await api.snapshot(engine.docs.member, closed.conversationId, context))?.child;
-  const current = before?.runs[closed.runId];
-  if (current?.status !== "stopping" || member?.latestRunId !== current.runId) {
-    throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is no longer active`);
-  }
-  await child.abort(context);
+  const failure = await abortOwnedChild(
+    engine.p,
+    engine.docs,
+    api,
+    { ...closed, harness, stopping: true },
+    context,
+  );
   const parent = await handle(api, api.conversationId, context);
   const reconciled = await api.commit(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
     const run = group.runs[closed.runId];
     const childMember = (await tx.doc(engine.docs.member, closed.conversationId)).child;
-    if (run?.status !== "stopping" || childMember?.latestRunId !== run.runId) {
+    if (
+      run?.status !== "stopping" ||
+      run.reporterId !== closed.reporterId ||
+      run.conversationId !== closed.conversationId ||
+      !isLatest(group, run) ||
+      childMember?.latestRunId !== run.runId
+    ) {
       return false;
     }
-    await engine.tasks.failClosed(tx, group, run, parent, closed.reason, api.now());
+    await engine.tasks.failClosed(tx, group, run, parent, failure ?? closed.reason, api.now());
     return true;
   }, context);
   if (!reconciled) {
     throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is no longer active`);
   }
-  throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} marked failed`);
+  throw new Error(`Signal closed: ${failure ?? closed.reason}; run ${closed.runId} marked failed`);
 }
 
 function controlRunId({ runId, id }: Control): number | undefined {
@@ -387,6 +407,7 @@ async function controls(
 ) {
   validateControlArgs(args);
   const runId = controlRunId(args);
+  const harness = args.action === "stop" ? engine.options.harness?.() : undefined;
   const continued =
     args.action === "continue"
       ? await prepareContinue(engine, args, runId, api, context)
@@ -418,7 +439,7 @@ async function controls(
       case "inspect":
         return inspectSnapshot(engine, tx, run, api.now());
       case "stop": {
-        const stopped = await stop(engine, tx, group, run);
+        const stopped = await stop(engine, tx, group, run, harness);
         return "closed" in stopped ? stopped : remember(group, api.taskId, "stop", stopped);
       }
       case "continue":
@@ -429,7 +450,7 @@ async function controls(
     }
   }, context);
   if ("closed" in outcome) {
-    return reconcileClosed(engine, api, context, outcome.closed);
+    return reconcileClosed(engine, api, context, outcome.closed, harness);
   }
   if ("inspect" in outcome) {
     return formatInspect(engine, outcome.inspect, args);

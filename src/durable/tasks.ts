@@ -9,6 +9,7 @@ import {
   NAME,
   requireRun,
   trackSecondary,
+  type BeforeSubmission,
   type Documents,
   type Placement,
   type PendingMessage,
@@ -32,7 +33,6 @@ import {
   settledCheckpoint,
   settledNext,
   startRun,
-  type BeforeSubmission,
   type FinishRun,
   type MoveCheckpoint,
   type NoticeDraft,
@@ -42,19 +42,14 @@ import {
 } from "./reporter.ts";
 import {
   abandonUnkeptEntries,
-  abortOwnedChild,
-  abortedBeforeStop,
   prepareAbandonUnkept,
   settleAbandoned,
   hasKeptEntries,
-  hasOwnedParkedYield,
   hasUnsettledKept,
   nextBeforeSubmission,
   nextWhileUnsettled,
   notifyAbortedRun,
   publishSettlement,
-  isAbortedYield,
-  lateStop,
   requireSettledRecord,
   resumeSettledOwned,
   shouldAdoptAborted,
@@ -63,6 +58,16 @@ import {
   waitForSettlement,
   watchQueuedPrimary,
 } from "./settlement.ts";
+import {
+  abortOwnedChild,
+  abortedBeforeStop,
+  hasOwnedParkedYield,
+  isAbortedYield,
+  lateStop,
+  markParkedYield,
+  resolveBeforeSubmission,
+  stoppingReporter,
+} from "./stop.ts";
 import { beginRunUsage, readRunUsage } from "./usage.ts";
 import { watchReporterChange } from "./watch.ts";
 import type {
@@ -108,7 +113,11 @@ async function preserveQueuedBefore(
   run: Run,
   before: BeforeSubmission | undefined,
 ): Promise<void> {
-  if (before === undefined || before.keep === false) {
+  if (
+    before === undefined ||
+    before.keep === false ||
+    run.secondary?.some((entry) => entry.submissionId === before.submissionId) === true
+  ) {
     return;
   }
   const record = await tx.submission(before.submissionId);
@@ -116,10 +125,7 @@ async function preserveQueuedBefore(
     return;
   }
   const inbox = await tx.doc(p.InboxDoc, run.conversationId);
-  if (
-    inbox.items.some((item) => item.id === before.submissionId) &&
-    !(run.secondary ?? []).some((entry) => entry.submissionId === before.submissionId)
-  ) {
+  if (inbox.items.some((item) => item.id === before.submissionId)) {
     trackSecondary(run, {
       submissionId: before.submissionId,
       key: before.key,
@@ -135,10 +141,11 @@ export function tasks(
   { int, obj }: SchemaPrimitives,
   agentRuns: string,
   {
+    harness,
     inputDraft,
     hostLocation,
     syncChildModel,
-  }: Pick<SubagentsDurableOptions, "inputDraft" | "hostLocation" | "syncChildModel">,
+  }: Pick<SubagentsDurableOptions, "harness" | "inputDraft" | "hostLocation" | "syncChildModel">,
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const anchor = p.defineTask<null, { phase: "done" }>({
@@ -246,6 +253,7 @@ export function tasks(
       }
     }
     await handOff(tx, group, run, keptEntries, kept, true, at);
+    delete run.beforeSubmission;
     return completed({ status: "aborted" });
   }
   async function place(
@@ -294,6 +302,7 @@ export function tasks(
       delete group.pendingMessages[run.runId];
     }
     run.status = "aborted";
+    delete run.beforeSubmission;
     await parent.admit(tx, notice(at, run, run.status));
     if (!fenced && (keptEntries || kept.length > 0)) {
       await handOff(tx, group, run, keptEntries, kept, true, at);
@@ -338,13 +347,33 @@ export function tasks(
       toolsChanged: change.tools !== undefined,
     });
   }
-  async function markParkedYield(tx: Tx, run: Run): Promise<boolean> {
-    const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
-    if (hasOwnedParkedYield(live, run)) {
-      run.yieldAborted = true;
-      return true;
+  async function abortChild(
+    runtime: TaskRuntime<ReporterState>,
+    input: Report,
+    context: DurableContext,
+    stopping: boolean,
+    extraOwned?: readonly number[],
+  ) {
+    const reason = await abortOwnedChild(
+      p,
+      docs,
+      runtime,
+      { ...input, reporterId: runtime.taskId, harness: harness?.(), stopping, extraOwned },
+      context,
+    );
+    if (reason === undefined) {
+      return false;
     }
-    return false;
+    const parent = await handle(runtime, runtime.conversationId, context);
+    await runtime.commit(async (tx) => {
+      const { group, run } = await reporterRun(tx, runtime, input);
+      if (!isLatest(group, run) || (!active(run) && run.drainingBefore !== true)) {
+        return aborted;
+      }
+      await failClosed(tx, group, run, parent, reason, runtime.now());
+      return stopping ? completed({ status: "failed", reason }) : aborted;
+    }, context);
+    return true;
   }
   async function applyBeforeStop(
     input: Report,
@@ -362,26 +391,7 @@ export function tasks(
         live?.run?.inputs.includes(before.submissionId) === true &&
         group?.runs[input.runId]?.status === "stopping";
     }
-    if (abortBefore) {
-      await abortOwnedChild(p, docs, runtime, input, context, true, owned);
-    }
-  }
-  function stoppingReporter(
-    group: Readonly<Group> | undefined,
-    input: Report,
-    taskId: number,
-  ): Run | undefined {
-    const run = group?.runs[input.runId];
-    if (
-      group === undefined ||
-      run?.status !== "stopping" ||
-      !isLatest(group, run) ||
-      run.reporterId !== taskId ||
-      run.conversationId !== input.conversationId
-    ) {
-      return undefined;
-    }
-    return run;
+    return abortBefore && abortChild(runtime, input, context, true, owned);
   }
   async function stopRace(
     checkpoint: {
@@ -393,7 +403,7 @@ export function tasks(
     runtime: TaskRuntime<ReporterState>,
     input: Report,
     context: DurableContext,
-  ): Promise<{ stopping: boolean; abortedYield: boolean }> {
+  ): Promise<{ stopping: boolean; abortedYield: boolean } | undefined> {
     let stopping = checkpoint.stopping === true;
     let abortedYield = checkpoint.abortedYield === true;
     if (stopping) {
@@ -421,7 +431,7 @@ export function tasks(
           outcome.committed = false;
           return;
         }
-        outcome.marked = await markParkedYield(tx, run);
+        outcome.marked = await markParkedYield(p, tx, run);
         return settledNext(checkpoint.submissionId, {
           abortedYield: outcome.marked || run.yieldAborted === true,
           usageStart: checkpoint.usageStart,
@@ -432,8 +442,9 @@ export function tasks(
       }
       abortedYield = outcome.marked || groupRun.yieldAborted === true;
     }
-    await abortOwnedChild(p, docs, runtime, input, context, true);
-    return { stopping, abortedYield };
+    return (await abortChild(runtime, input, context, true))
+      ? undefined
+      : { stopping, abortedYield };
   }
   const finish: FinishRun = async (tx, group, run, adopt, stopping, at) => {
     const remaining = pending(group, run.runId);
@@ -453,6 +464,7 @@ export function tasks(
     }
     delete run.drainingBefore;
     delete run.secondary;
+    delete run.beforeSubmission;
   };
   async function failClosed(
     tx: Tx,
@@ -463,6 +475,10 @@ export function tasks(
     at: number,
     secondary?: SecondaryRecord[],
   ) {
+    const before = await resolveBeforeSubmission(tx, run, async () =>
+      (await tx.doc(p.InboxDoc, run.conversationId)).items.map((item) => item.id),
+    );
+    await preserveQueuedBefore(p, tx, run, before);
     if (run.pendingPlacement !== undefined) {
       interruptedPlacement(
         group,
@@ -535,6 +551,7 @@ export function tasks(
             }
             if (result.status === "failed") {
               run.status = "failed";
+              delete run.beforeSubmission;
               run.reason = result.detail;
               await parent.admit(
                 tx,
@@ -562,7 +579,9 @@ export function tasks(
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
         const storedBefore = state.checkpoint.before;
-        await applyBeforeStop(input, state.checkpoint, runtime, context);
+        if (await applyBeforeStop(input, state.checkpoint, runtime, context)) {
+          return;
+        }
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           // Stop and dispatch serialize on the group document. The primary is not admitted yet.
@@ -580,8 +599,10 @@ export function tasks(
               usageStart: state.checkpoint.usageStart,
             });
             if (waiting !== undefined) {
+              run.beforeSubmission = storedBefore;
               return waiting;
             }
+            run.beforeSubmission = null;
           }
           const pred = run.predecessor === undefined ? undefined : group.runs[run.predecessor];
           const usageStart =
@@ -628,6 +649,7 @@ export function tasks(
             taskId: runtime.taskId,
           });
           run.submissionId = submissionId;
+          delete run.beforeSubmission;
           run.status = "running";
           if (queue !== undefined && queue.length > 0) {
             return flushNext(submissionId, undefined, usageStart);
@@ -670,6 +692,7 @@ export function tasks(
             (input.adopt === true && messages.length > 0) || (await hasKeptEntries(p, tx, run));
           await handOff(tx, group, run, adopt, messages, true, runtime.now());
           delete run.drainingBefore;
+          delete run.beforeSubmission;
           return completed({ status: "aborted" });
         }, context);
       },
@@ -723,6 +746,9 @@ export function tasks(
       },
       settled: async ({ input, state }, runtime, context) => {
         const race = await stopRace(state.checkpoint, runtime, input, context);
+        if (race === undefined) {
+          return;
+        }
         let stopping = race.stopping;
         const abortedYield = race.abortedYield;
         const parent = await handle(runtime, runtime.conversationId, context);
@@ -734,7 +760,7 @@ export function tasks(
           await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
             const { group, run } = await current(tx, runtime, input);
             if (lateStop(stopping, run) && isLatest(group, run)) {
-              await markParkedYield(tx, run);
+              await markParkedYield(p, tx, run);
               progress.stopDetected = true;
               return settledNext(submissionId, { abortedYield, usageStart });
             }
@@ -827,7 +853,9 @@ export function tasks(
           if (!progress.stopDetected) {
             return;
           }
-          await abortOwnedChild(p, docs, runtime, input, context, true);
+          if (await abortChild(runtime, input, context, true)) {
+            return;
+          }
           stopping = true;
         }
       },
@@ -893,7 +921,9 @@ export function tasks(
       const before = "before" in state.checkpoint ? state.checkpoint.before : undefined;
       if (!moving) {
         const extraOwned = before?.keep === false ? [before.submissionId] : [];
-        await abortOwnedChild(p, docs, runtime, input, context, false, extraOwned);
+        if (await abortChild(runtime, input, context, false, extraOwned)) {
+          return;
+        }
       }
       const parent = await handle(runtime, runtime.conversationId, context);
       return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
@@ -940,6 +970,7 @@ export function tasks(
           delete run.secondary;
         }
         delete run.drainingBefore;
+        delete run.beforeSubmission;
         return aborted;
       }, context);
     },

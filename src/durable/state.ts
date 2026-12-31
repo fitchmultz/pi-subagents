@@ -196,6 +196,7 @@ export function agentSettings(
   };
 }
 export type UsageTotals = { readonly costUsd: number; readonly totalTokens: number };
+export type BeforeSubmission = { submissionId: number; key: string; keep?: boolean };
 export type Run = RunLineage & {
   runId: number;
   conversationId: number;
@@ -221,6 +222,8 @@ export type Run = RunLineage & {
   drainingBefore?: true;
   pendingPlacement?: "fresh" | "move" | "attempted";
   hostSync?: ChildModelSync;
+  // Null means a predecessor run has no current before-primary receipt; absence can be legacy.
+  beforeSubmission?: BeforeSubmission | null;
   secondary?: Secondary[];
   yieldAborted?: true;
   usageEnd?: UsageTotals;

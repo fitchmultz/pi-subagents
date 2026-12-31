@@ -516,6 +516,10 @@ export default defineFacet((host) => {
     const adapters = () => runtime.value.host.usableRegistry(SubagentsHostAdapters)?.value;
     const subagents = createSubagentsDurableExtensionWithPrimitives(worker, schema, {
       host: "roam",
+      harness: () => {
+        const open = harness.value;
+        return open?.closing === false ? open.durable : undefined;
+      },
       // Optional registries must not park our contribution when the bridge is absent.
       hostAdapters: adapters,
       registerChild(child, context) {
