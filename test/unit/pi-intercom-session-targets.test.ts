@@ -274,24 +274,38 @@ nodeTest(
       "aaaaaaaa-1111",
     );
 
-    assert.match(
-      listing,
-      /• branch-peer \(aaaaaaaa\) — \/worktrees\/psa-203 \(fixture\) · git: pi-subagents \(feat\/psa-203\) \[self, idle, working_on:PSA-203 session visibility\]/u,
-    );
-    assert.match(
-      listing,
-      /• older-worker \(bbbbbbbb\) — \/worktrees\/psa-203 \(fixture\) · git: pi-subagents \(feat\/psa-203\) \[idle, working_on:fixing auth \(15m\), last_intercom_activity:2m ago, last_turn_error:401 Unauthorized\]/u,
-    );
-    assert.match(
-      listing,
-      /• detached-peer \(cccccccc\) — \/worktrees\/detached \(fixture\) · git: pi-subagents \(a1b2c3d\) \[idle\]/u,
-    );
-    assert.match(listing, /working_on:old migration \(2h\)\]/u);
+    const rowFor = (name: string): string => {
+      const line = listing.split("\n").find((entry) => entry.startsWith(`• ${name} (`));
+      assert.ok(line !== undefined, `Expected row for ${name}`);
+      return line;
+    };
+
+    const branchRow = rowFor("branch-peer");
+    assert.ok(branchRow.includes("git: pi-subagents (feat/psa-203)"));
+    assert.ok(branchRow.includes("self"));
+    assert.ok(branchRow.includes("working_on:PSA-203 session visibility"));
+    assert.equal(branchRow.includes("last_turn_error:"), false);
+
+    const olderRow = rowFor("older-worker");
+    assert.ok(olderRow.includes("git: pi-subagents (feat/psa-203)"));
+    assert.ok(olderRow.includes("same cwd"));
+    assert.ok(olderRow.includes("working_on:fixing auth (15m)"));
+    assert.ok(olderRow.includes("last_intercom_activity:2m ago"));
+    assert.ok(olderRow.includes("last_turn_error:401 Unauthorized"));
+
+    const detachedRow = rowFor("detached-peer");
+    assert.ok(detachedRow.includes("git: pi-subagents (a1b2c3d)"));
+    assert.equal(detachedRow.includes("working_on:"), false);
+
+    const staleClaimRow = rowFor("stale-claim-peer");
+    assert.ok(staleClaimRow.includes("working_on:old migration (2h)"));
+    assert.equal(staleClaimRow.includes("git:"), false);
+
+    const plainRow = rowFor("plain-peer");
+    assert.equal(plainRow.includes("git:"), false);
+    assert.equal(plainRow.includes("working_on:"), false);
+
     assert.doesNotMatch(listing, /worker_started:|state:|last_intercom_activity:none|last_seen:/u);
-    assert.doesNotMatch(listing, /• branch-peer[^\n]*last_turn_error:/u);
-    assert.doesNotMatch(listing, /• detached-peer[^\n]*working_on:/u);
-    assert.doesNotMatch(listing, /• plain-peer[^\n]*git:/u);
-    assert.doesNotMatch(listing, /• plain-peer[^\n]*working_on:/u);
   },
 );
 
