@@ -12,7 +12,7 @@ import {
   connectBrokerSocket,
   PendingRequests,
 } from "./connection.ts";
-import { LastMessageRequests, lastRequest } from "./client-last.ts";
+import { LastMessageRequests, lastRequest, type ReadCapabilities } from "./client-last.ts";
 import { WakeMessages } from "./client-wake.ts";
 import { isNativeReadResult } from "./last.ts";
 import { isBrokerCommit, isBrokerVersion } from "./version.ts";
@@ -716,6 +716,14 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
+  private readCapabilities(): ReadCapabilities {
+    return {
+      lastMessages: this.registration?.lastMessages === true,
+      lastCancel: this.registration?.lastCancel === true,
+      receiptReads: this.registration?.receiptReads === true,
+    };
+  }
+
   async last(
     target: string | BrokerTarget,
     query: LastMessageQuery = {},
@@ -725,19 +733,17 @@ export class IntercomClient extends EventEmitter {
       this.requireRequestSocket(),
       target,
       query,
-      {
-        lastMessages: this.registration?.lastMessages === true,
-        lastCancel: this.registration?.lastCancel === true,
-        receiptReads: this.registration?.receiptReads === true,
-      },
+      this.readCapabilities(),
       signal,
     );
   }
   async receipt(to: string, query: ReceiptQuery): Promise<ReceiptResult> {
-    return await this.lastRequests.receipt(this.requireRequestSocket(), to, query, {
-      lastMessages: this.registration?.lastMessages === true,
-      receiptReads: this.registration?.receiptReads === true,
-    });
+    return await this.lastRequests.receipt(
+      this.requireRequestSocket(),
+      to,
+      query,
+      this.readCapabilities(),
+    );
   }
   respondWake(requestId: string, result: Parameters<WakeMessages["respond"]>[1]): void {
     this.wakes.respond(requestId, result, this.registration?.wakeResults === true);
