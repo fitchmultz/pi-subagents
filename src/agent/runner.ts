@@ -4,7 +4,7 @@ import type { ValidatedTarget } from "./preflight.ts";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
-import { STOP_ESCALATION_TIMEOUT_MS, type Command, type Launch } from "./contracts.ts";
+import { STOP_ESCALATION_TIMEOUT_MS, type Command, type Launch, type Result } from "./contracts.ts";
 import { withRuntime, runDirectory, safeId, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
@@ -37,6 +37,7 @@ import { captureResult, saveResult, saveTerminalResult } from "./runner-result.t
 
 interface LiveActor {
   readonly session: AgentSession;
+  readonly sessionId: string;
   readonly context: { readonly pi: ExtensionAPI; readonly ctx: ExtensionContext };
   readonly observation: ActorObservation;
   readonly turns: NativeTurnObserver;
@@ -48,6 +49,9 @@ type ActorPhase =
 type StopPhase =
   | { readonly kind: "active" }
   | { readonly kind: "stopping"; deadline?: NodeJS.Timeout; ended?: Promise<void> | undefined };
+type ObserveRun = (
+  event: { kind: "bind" | "wait" | "resume" } | { kind: "release"; reason: Result["status"] },
+) => void;
 class Actor {
   private work:
     | { readonly kind: "idle"; readonly wait?: never }
@@ -166,12 +170,32 @@ class Actor {
   private run(launch: Launch): void {
     const actor = this.requireActor();
     this.latestLaunch = launch;
-    const task = Promise.resolve().then(() => this.executeRun(launch, actor));
-    // executeRun saves its own failures; only a failing save rejects past it. That
-    // rejection stays observed here even after the work slot returns to idle.
+    const { id, rootId, owner, predecessor } = launch;
+    const identity = {
+      version: 1,
+      sessionId: actor.sessionId,
+      childRunId: id,
+      rootId,
+      owner,
+      ...(predecessor === undefined ? {} : { predecessor }),
+    };
+    const observe: ObserveRun = (event) => {
+      try {
+        actor.context.pi.events.emit("pi-subagents:run-lifecycle", {
+          ...identity,
+          at: Date.now(),
+          ...event,
+        });
+      } catch {
+        // Optional observers cannot affect delegated execution or the saved result.
+      }
+    };
+    const task = Promise.resolve().then(() => this.executeRun(launch, actor, observe));
+    // A failure publishing the result remains observed after the work slot returns to idle.
     const observed = task.catch((error: unknown) => this.observeBrokenRun(launch, error));
     this.work = { kind: "running", launch, task: observed };
     actor.observation.working(true);
+    observe({ kind: "bind" });
   }
   private requestExitWhenIdle(): void {
     if (this.exitWhenIdle) {
@@ -317,30 +341,33 @@ class Actor {
       signal.throwIfAborted();
     }
   }
-  private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {
-    const { session, context } = actor;
-    const work = this.work;
-    if (work.kind !== "running") {
-      throw new Error("Delegated run lost its admission.");
-    }
-    const journalBoundary = () =>
-      new Set(getDeferredEntries(session.sessionManager).map((entry) => entry.id));
-    // Keep pre-prompt compaction billable, but advance past any independent wake
-    // that settles before the delegated prompt starts.
-    let boundary = journalBoundary();
-    let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
-    const tracking = new DisposableStack();
-    const onSettled = () => {
-      if (work.baseline === undefined && work.finalizing !== true) {
-        boundary = journalBoundary();
-      }
-    };
-    const stopWatching = actor.turns.watch({
-      onSettled,
-      refreshUsage: () => telemetry?.refresh(),
-    });
-    let handled = false;
+  private async executeRun(launch: Launch, actor: LiveActor, observe: ObserveRun): Promise<void> {
+    let reason: Result["status"] | undefined;
     try {
+      const { session, context } = actor;
+      const work = this.work;
+      if (work.kind !== "running") {
+        throw new Error("Delegated run lost its admission.");
+      }
+      const journalBoundary = () =>
+        new Set(getDeferredEntries(session.sessionManager).map((entry) => entry.id));
+      // Keep pre-prompt compaction billable, but advance past any independent wake
+      // that settles before the delegated prompt starts.
+      let boundary = journalBoundary();
+      let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
+      using tracking = new DisposableStack();
+      using _turns = {
+        [Symbol.dispose]: actor.turns.watch({
+          onStarted: () => work.wait?.foregroundStarted(),
+          onSettled: () => {
+            if (work.baseline === undefined && work.finalizing !== true) {
+              boundary = journalBoundary();
+            }
+          },
+          refreshUsage: () => telemetry?.refresh(),
+        }),
+      };
+      let handled = false;
       try {
         this.preparePrompt(session, launch);
         const disposition = await this.submitPrompt(actor, launch, () => {
@@ -369,9 +396,12 @@ class Actor {
         if (disposition === "started" && !this.stopping && reporting(session)) {
           // No await since the prompt: guidance for the now idle session always finds the wait.
           const file = path.join(runDirectory(this.base, launch.id), "waiting.json");
-          work.wait = new BackgroundWait(session, file, (failure) => {
-            this.errors.push(errorText(failure));
-          });
+          work.wait = new BackgroundWait(
+            session,
+            file,
+            (failure) => this.errors.push(errorText(failure)),
+            (kind) => observe({ kind }),
+          );
           await work.wait.settled();
         }
       } catch (failure) {
@@ -391,11 +421,15 @@ class Actor {
       tracking.dispose();
       telemetry = undefined;
       this.publishRunResult(settled);
+      reason = settled.result.status;
     } finally {
-      stopWatching();
-      tracking.dispose();
+      // The shutdown wake can be consumed as soon as this frame returns.
       this.work = { kind: "idle" };
-      actor.observation.working(false);
+      try {
+        actor.observation.working(false);
+      } finally {
+        observe({ kind: "release", reason: reason ?? (this.stopping ? "stopped" : "failed") });
+      }
     }
   }
   private admitPending(): void {
@@ -666,7 +700,7 @@ class Actor {
       observation.close();
       throw error;
     }
-    this.phase = { kind: "live", actor: { session, context, observation, turns } };
+    this.phase = { kind: "live", actor: { session, sessionId, context, observation, turns } };
     await this.publishIdentity(session, context.pi);
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,

@@ -66,6 +66,9 @@ export function prepareFixture(root, repo, sdkRoot, phase) {
     JSON.stringify({
       extensions: [
         path.join(repo, "test/fixtures/single-agent-provider.mjs"),
+        ...(["background-job", "background-guidance", "background-stop"].includes(phase)
+          ? [path.join(repo, "test/fixtures/single-agent-run-lifecycle.mjs")]
+          : []),
         ...(gate ? [gateFile] : []),
       ],
       defaultProjectTrust: "always",

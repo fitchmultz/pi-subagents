@@ -66,6 +66,41 @@ export async function background(fixture) {
     reply.content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("\n");
   // The fixture child holds its background work on this file; its shell runs in the project cwd.
   const backgroundCommand = "while [ ! -e ../release-job ]; do sleep 0.05; done; echo JOB_DONE";
+  const lifecycle = () =>
+    fs
+      .readFileSync(path.join(root, "run-lifecycle.jsonl"), "utf8")
+      .split("\n")
+      .slice(0, -1)
+      .map((line) => {
+        /** @type {unknown} */
+        const record = JSON.parse(line);
+        assert.ok(isRecord(record));
+        const { at, ...metadata } = record;
+        if (!("native" in metadata)) {
+          assert.ok(typeof at === "number" && Number.isSafeInteger(at) && at > 0);
+        }
+        return metadata;
+      });
+  const released = (/** @type {string} */ id) =>
+    until(
+      () => lifecycle().some((event) => event["childRunId"] === id && event["kind"] === "release"),
+      "the child publishes its release on the native bus",
+    );
+  const identity = (/** @type {string} */ id) => {
+    const { sessionId, rootId, owner, predecessor } = readValidated(
+      LaunchSchema,
+      path.join(runDir(id), "launch.json"),
+    );
+    return {
+      version: 1,
+      sessionId,
+      childRunId: id,
+      rootId,
+      owner,
+      ...(predecessor === undefined ? {} : { predecessor }),
+    };
+  };
+  const nativeStart = { native: "agent_start" };
   /** Official Pi: the child has no background_command, and its run ends at the first idle. */
   async function withoutBackgroundWork() {
     const model = "single-agent-fixture/literal-model";
@@ -77,6 +112,14 @@ export async function background(fixture) {
     assert.equal(runDetails(done).waiting, undefined);
     assert.equal(requestFor("BACKGROUND_JOB").tools?.includes("background_command"), false);
     assert.equal(requests().length, 2, "nothing woke the child after its turn");
+    const main = identity(runDetails(done).id);
+    await released(main.childRunId);
+    assert.deepEqual(lifecycle(), [
+      { native: "session_start", sessionId: main.sessionId },
+      { ...main, kind: "bind" },
+      nativeStart,
+      { ...main, kind: "release", reason: "completed" },
+    ]);
   }
 
   /** A waiting run as its parent sees it: the list row, the inspection and the absent result. */
@@ -208,11 +251,29 @@ export async function background(fixture) {
     ]);
     if (phase === "background-stop") {
       await stopBackgroundWork(id, item.id);
+      const main = identity(id);
+      assert.deepEqual(lifecycle(), [
+        { native: "session_start", sessionId: main.sessionId },
+        { ...main, kind: "bind" },
+        nativeStart,
+        { ...main, kind: "wait" },
+        { ...main, kind: "release", reason: "stopped" },
+      ]);
       return;
     }
     const guided = phase === "background-guidance";
     if (guided) {
-      await guideBackgroundWork(id, run, first.since);
+      const handled = await call(
+        "agent_runs",
+        { action: "continue", id, prompt: "LIFECYCLE_HANDLED_INPUT" },
+        "handle-guidance-in-preflight",
+      );
+      assert.equal(runDetails(handled).receipt, "guidance");
+      const afterHandled = await run.waiting(
+        first.since,
+        "preflight settled without a native turn",
+      );
+      await guideBackgroundWork(id, run, afterHandled.since);
     }
     fs.writeFileSync(path.join(root, "release-job"), "");
     await finishedBackgroundWork(
@@ -224,6 +285,43 @@ export async function background(fixture) {
           ),
       ["", "BACKGROUND_INTERIM", ...(guided ? ["CHILD_LITERAL_RESULT:BACKGROUND_GUIDED"] : [])],
     );
+    if (phase === "background-job") {
+      await released(id);
+    }
+    if (guided) {
+      const main = identity(id);
+      const handled = runDetails(
+        await settled(
+          await call(
+            "agent_runs",
+            { action: "continue", id, prompt: "LIFECYCLE_HANDLED_INPUT" },
+            "handle-successor-in-preflight",
+          ),
+        ),
+      );
+      assert.equal(handled.status, "failed");
+      assert.equal(handled.sessionId, main.sessionId);
+      const successor = identity(handled.id);
+      assert.equal(successor.predecessor, id);
+      assert.equal(successor.rootId, id);
+      await released(successor.childRunId);
+      assert.deepEqual(lifecycle(), [
+        { native: "session_start", sessionId: main.sessionId },
+        { ...main, kind: "bind" },
+        nativeStart,
+        { ...main, kind: "wait" },
+        { native: "input_handled" },
+        nativeStart,
+        { ...main, kind: "resume" },
+        { ...main, kind: "wait" },
+        nativeStart,
+        { ...main, kind: "resume" },
+        { ...main, kind: "release", reason: "completed" },
+        { ...successor, kind: "bind" },
+        { native: "input_handled" },
+        { ...successor, kind: "release", reason: "failed" },
+      ]);
+    }
   }
   /** Stop cancels the child's job before it aborts the session; the run's result is `stopped`. */
   async function stopBackgroundWork(/** @type {string} */ id, /** @type {string} */ job) {
@@ -301,5 +399,29 @@ export async function background(fixture) {
     await withoutBackgroundWork();
   } else {
     fs.writeFileSync(path.join(root, "background-work-unsupported"), "");
+  }
+  if (phase === "background-job") {
+    fs.writeFileSync(path.join(root, "fail-run-journal-boundary"), "");
+    const failed = runDetails(
+      await settled(
+        await call(
+          "delegate",
+          { model: "single-agent-fixture/literal-model", prompt: "UNREACHED_JOURNAL_BOUNDARY" },
+          "fail-journal-boundary",
+        ),
+      ),
+    );
+    assert.equal(failed.result?.status, "failed");
+    assert.match(failed.result.error ?? "", /Synthetic journal boundary failure/);
+    const bound = identity(failed.id);
+    assert.deepEqual(lifecycle().slice(-3), [
+      { native: "session_start", sessionId: bound.sessionId },
+      { ...bound, kind: "bind" },
+      { ...bound, kind: "release", reason: "failed" },
+    ]);
+    await until(
+      () => fs.readdirSync(runDir(failed.id)).some((entry) => /^exit-.+\.json$/.test(entry)),
+      "the child exits after the failed journal capture",
+    );
   }
 }

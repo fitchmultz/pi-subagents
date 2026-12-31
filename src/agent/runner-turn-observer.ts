@@ -4,6 +4,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 export type PromptDisposition = "started" | "handled";
 interface NativeTurnHandlers {
+  readonly onStarted: () => void;
   readonly onSettled: () => void;
   readonly refreshUsage: () => void;
 }
@@ -78,6 +79,7 @@ export function observeNativeTurn(
   const unsubscribe = session.subscribe((event) => {
     if (event.type === "agent_start") {
       settled ??= Promise.withResolvers<undefined>();
+      handlers?.onStarted();
     } else if (event.type === "tool_execution_start" || event.type === "turn_end") {
       // Both hosts persist after message_end. Refresh before a long tool or a background wait.
       handlers?.refreshUsage();
