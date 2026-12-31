@@ -312,6 +312,11 @@ export type HookHandlers = {
     api: HookApi & { readonly taskId: number } & Partial<Pick<GenerationHarness, "waitForTask">>,
     context: DurableContext,
   ) => Promise<void>;
+  onRetryExhausted?: (
+    failure: { readonly attempt: number; readonly reason: "model_error" | "interrupted" },
+    api: HookApi & { readonly taskId: number },
+    context: DurableContext,
+  ) => Promise<{ readonly retry: true } | undefined>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
 export type PromptSection<

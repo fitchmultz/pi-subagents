@@ -570,7 +570,7 @@ function preparePendingNotices(
       }
       const file = path.join(runDirectory(base, run.id), "output.txt");
       const size = fs.statSync(file, { throwIfNoEntry: false })?.size;
-      const header = notificationHeader(loaded.launch, loaded.result);
+      const header = notificationHeader(loaded.launch, loaded.result, size);
       const headerBytes = Buffer.byteLength(header, "utf8");
       prepared.push({
         kind: "result",

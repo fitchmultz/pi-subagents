@@ -402,10 +402,10 @@ export async function handle(
   }
   return result;
 }
-export function assistantText(answer: Assistant): string {
-  return answer.content
-    .flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []))
-    .join("\n");
+export function assistantText({ content }: { content: string | Assistant["content"] }): string {
+  return typeof content === "string"
+    ? content
+    : content.flatMap((block) => (block.type === "text" ? [block.text ?? ""] : [])).join("\n");
 }
 export function entryText(entry: Entry | undefined, conversationId: number): string {
   if (entry?.conversationId !== conversationId) {
@@ -415,9 +415,7 @@ export function entryText(entry: Entry | undefined, conversationId: number): str
   if (message === undefined) {
     throw new Error("Entry has no assistant message");
   }
-  return typeof message.content === "string"
-    ? message.content
-    : assistantText({ content: message.content });
+  return assistantText(message);
 }
 
 function isCompletedStopReason(stopReason: string | undefined): boolean {
@@ -438,9 +436,7 @@ export function completedAssistantText(
   if (message === undefined) {
     return undefined;
   }
-  return typeof message.content === "string"
-    ? message.content
-    : assistantText({ content: message.content });
+  return assistantText(message);
 }
 
 export {

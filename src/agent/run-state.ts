@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { hasVisibleText } from "../shared/intercom-text.ts";
 import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 import {
   commandSchema,
@@ -95,10 +96,18 @@ function terminalError(message: AssistantMessage | undefined): string | undefine
   if (deadlineExceeded(message)) {
     return "Persistent deadline reached. Continue the run in persistent mode to renew it.";
   }
-  return (
-    message.errorMessage ??
-    (message.stopReason === "length" ? "The model reached its output limit." : undefined)
-  );
+  if (message.errorMessage !== undefined || message.stopReason === "length") {
+    return message.errorMessage ?? "The model reached its output limit.";
+  }
+  if (
+    message.stopReason === "toolUse" ||
+    (message.stopReason === "stop" &&
+      (message.content.some((block) => block.type === "toolCall") ||
+        !message.content.some((block) => block.type === "text" && hasVisibleText(block.text))))
+  ) {
+    return "No final reply.";
+  }
+  return;
 }
 
 /** A startup failure can settle without an admission. Neither terminal nor superseded

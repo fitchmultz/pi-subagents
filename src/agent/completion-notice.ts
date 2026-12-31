@@ -53,10 +53,15 @@ function formatNoticeError(runId: string, error: string | undefined): string {
   return `${safePrefix(error, MAX_NOTICE_ERROR_CHARS)}... [error truncated; see agent_runs inspect id=${runId}]`;
 }
 
-export function notificationHeader(launch: Launch, result: Result): string {
+export function notificationHeader(
+  launch: Launch,
+  result: Result,
+  size: number | undefined,
+): string {
   const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
   const error = formatNoticeError(launch.id, result.error);
-  return `Agent run ${launch.id}: ${result.status}.${reportName(launch)}${telemetry} ${error}\n`;
+  const unavailable = size === undefined ? " Reply unavailable." : "";
+  return `Agent run ${launch.id}: ${result.status}.${reportName(launch)}${telemetry}${error === "" ? "" : ` ${error}`}${unavailable} For review.\n`;
 }
 
 export function notification(
@@ -66,7 +71,7 @@ export function notification(
     file,
     size,
     budget,
-    header = notificationHeader(launch, result),
+    header = notificationHeader(launch, result, size),
   }: { file: string; size: number | undefined; budget: number; header?: string },
 ): Completion {
   const output =

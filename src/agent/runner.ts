@@ -10,7 +10,7 @@ import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
-import { trackRunActivity } from "./activity.ts";
+import { trackRunActivity, writeRetryingActivity } from "./activity.ts";
 import { UsageIndex } from "./usage.ts";
 import { initializeCwd, selectCwd } from "./cwd.ts";
 import { childRuntime, type PreparedChild } from "./child-runtime.ts";
@@ -34,6 +34,8 @@ import {
   type PromptDisposition,
 } from "./runner-turn-observer.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
+import { waitForProvider } from "./provider-readiness.ts";
+import { createTurnRecovery } from "./turn-recovery.ts";
 
 interface LiveActor {
   readonly session: AgentSession;
@@ -370,6 +372,21 @@ class Actor {
       let handled = false;
       try {
         this.preparePrompt(session, launch);
+        let activity: ReturnType<typeof trackRunActivity> | undefined;
+        const recovery = {
+          launch,
+          session,
+          signal: this.stoppingController.signal,
+          onRetrying: (retrying: boolean) => {
+            if (activity !== undefined) {
+              activity.setRetrying(retrying);
+            } else {
+              writeRetryingActivity(this.base, launch, retrying);
+            }
+          },
+        };
+        await waitForProvider(recovery);
+        this.stoppingController.signal.throwIfAborted();
         const disposition = await this.submitPrompt(actor, launch, () => {
           work.baseline = boundary;
           try {
@@ -379,13 +396,19 @@ class Actor {
             }
             telemetry = this.accounting.watch(this.base, launch, work.baseline);
             tracking.defer(telemetry.close);
-            tracking.defer(trackRunActivity(this.base, launch, session).close);
+            const tracker = trackRunActivity(this.base, launch, session);
+            activity = tracker;
+            tracking.defer(() => {
+              activity = undefined;
+              tracker.close();
+            });
             if (launch.persistent === true) {
               renewExhaustedDeadline(session);
             }
             // Preflight may have held guidance before the actor's first change hint.
             // Pi now owns this turn and drains steering before the first request.
             this.admitGuidance(launch);
+            tracking.defer(context.pi.on("agent_before_settle", createTurnRecovery(recovery)));
           } catch (failure) {
             // Native preflightResult runs outside Pi's prompt cleanup. Abort rather than throw.
             work.error ??= errorText(failure);

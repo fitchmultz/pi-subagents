@@ -13,7 +13,7 @@ import { ownerDirectory, read, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { record } from "../support/assertions.ts";
+import { record, records, textAt } from "../support/assertions.ts";
 import { until } from "../support/observation-child.ts";
 
 for (const recover of [true, false]) {
@@ -132,9 +132,10 @@ nodeTest(
     manager.appendMessage({ role: "user", content: "Synthetic owner", timestamp: 1 });
     const owner = manager.getSessionId();
     const base = ownerDirectory(getPiAgentDir(), owner);
-    for (const [id, endedAt] of [
-      ["later", 20],
-      ["earlier", 10],
+    for (const [id, endedAt, output] of [
+      ["later", 20, "I couldn't finish the assignment."],
+      ["earlier", 10, "Literal earlier output"],
+      ["missing", 30, undefined],
     ] as const) {
       write(path.join(base, id, "launch.json"), {
         ...usageLaunch(path.join(root, "unused-child.jsonl")),
@@ -149,7 +150,9 @@ nodeTest(
         status: "completed",
         endedAt,
       });
-      fs.writeFileSync(path.join(base, id, "output.txt"), `Literal ${id} output`);
+      if (output !== undefined) {
+        fs.writeFileSync(path.join(base, id, "output.txt"), output);
+      }
     }
     const native = await createNativeSessionFixture({
       cwd: root,
@@ -185,31 +188,63 @@ nodeTest(
     const runs = native.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
     assert.ok(runs);
     const listed = record((await runs.execute("first-list", { action: "list" })).details);
-    assert.equal(listed["total"], 2, "the first needed tool sees the complete attached inventory");
+    assert.equal(listed["total"], 3, "the first needed tool sees the complete attached inventory");
     const receipts = () =>
       manager
         .getEntries()
         .flatMap((entry) =>
           entry.type === "custom_message" && entry.customType === "agent-completion" ? [entry] : [],
         );
-    await until(() => receipts().length === 2, "timer publishes the recovered completions", 5_000);
+    await until(() => receipts().length === 3, "timer publishes the recovered completions", 5_000);
     await native.session.waitForIdle();
     assert.deepEqual(
       receipts().map((entry) => record(entry.details)["id"]),
-      ["earlier", "later"],
+      ["earlier", "later", "missing"],
     );
     assert.deepEqual(
       receipts().map((entry) => entry.content),
       [
-        `Agent run earlier: completed. \nLiteral earlier output`,
-        `Agent run later: completed. \nLiteral later output`,
+        "Agent run earlier: completed. For review.\nLiteral earlier output",
+        "Agent run later: completed. For review.\nI couldn't finish the assignment.",
+        "Agent run missing: completed. Reply unavailable. For review.\n",
       ],
     );
-    await runs.execute("after-recovery", { action: "inspect", id: "earlier" });
+    const outstanding = async () => {
+      const reply = await runs.execute("outstanding", { action: "unhandled" });
+      return records(record(reply.details)["runs"]).map((row) => row["id"]);
+    };
+    assert.deepEqual(await outstanding(), ["earlier", "later", "missing"]);
+    const reviewRow = async () => {
+      const list = await runs.execute("list-reports", { action: "list" });
+      const row = records(record(list.details)["runs"]).find((run) => run["id"] === "later");
+      return { row, text: textAt(list.content) };
+    };
+    const pending = await reviewRow();
+    assert.equal(pending.row?.["handled"], false);
+    assert.match(pending.text, /^later completed .*\[unhandled\]/mu);
+    const inspect = async (offset = 0) =>
+      runs.execute("inspect-report", { action: "inspect", id: "later", offset });
+    const report = await inspect();
+    assert.equal(record(report.details)["handled"], false);
+    assert.match(
+      textAt(report.content),
+      /\[unhandled\].*\n[\s\S]*I couldn't finish the assignment\./u,
+    );
+    assert.match(textAt((await inspect(2)).content), /\[unhandled\]/u);
     await native.session.waitForIdle();
+    assert.deepEqual(await outstanding(), ["earlier", "later", "missing"]);
+    assert.equal((await reviewRow()).row?.["handled"], false);
+    await runs.execute("handled", { action: "handled", ids: ["earlier", "later"] });
+    assert.deepEqual(await outstanding(), ["missing"]);
+    const reviewed = await reviewRow();
+    assert.equal(reviewed.row?.["handled"], true);
+    assert.doesNotMatch(reviewed.text, /^later .*\[unhandled\]/mu);
+    const inspected = await inspect();
+    assert.equal(record(inspected.details)["handled"], true);
+    assert.doesNotMatch(textAt(inspected.content), /\[unhandled\]/u);
     assert.equal(
       receipts().length,
-      2,
+      3,
       "explicit reconciliation does not duplicate native receipts",
     );
   },

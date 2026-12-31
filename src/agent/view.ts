@@ -33,8 +33,8 @@ import {
   safeId,
 } from "./storage.ts";
 import { published } from "./notifications.ts";
-import { completionReceipts } from "./receipts.ts";
-import { safePrefix, type BranchReports } from "./reports.ts";
+import { readCompletionReceipts } from "./receipts.ts";
+import { branchReports, safePrefix, type BranchReports } from "./reports.ts";
 import {
   accountingState,
   readCanonicalResult,
@@ -85,6 +85,7 @@ interface RunSummary {
   admission: string;
   status: RunStatus;
   completed: boolean;
+  handled?: boolean;
   telemetry?: RunTelemetry | undefined;
   result?: Pick<Result, "status" | "endedAt" | "error"> | undefined;
   waiting?: Waiting | undefined;
@@ -370,8 +371,32 @@ interface Unavailable {
 type InventoryEntry = Launch | Unavailable;
 type InventoryRow = RunSummary | Unavailable;
 
+interface InventoryPublication {
+  readonly owner: string;
+  readonly receipts: ReadonlyMap<string, string | undefined>;
+}
+
 function unavailable(id: string): Unavailable {
   return { id, status: "unavailable" };
+}
+
+function ownerReports(ctx: ExtensionContext, owner: string): BranchReports | undefined {
+  try {
+    if (ctx.sessionManager.getSessionId() === owner) {
+      return branchReports(ctx.sessionManager);
+    }
+  } catch {
+    // Review is unknown; the saved run and publication receipt are still usable.
+  }
+  return;
+}
+
+function reviewField(reports: BranchReports | undefined, id: string): { handled?: boolean } {
+  return reports?.has(id) === true ? { handled: reports.get(id) === undefined } : {};
+}
+
+function reviewMarker(handled: boolean | undefined): string {
+  return handled === false ? " [unhandled]" : "";
 }
 
 async function summaries(
@@ -379,19 +404,10 @@ async function summaries(
   page: readonly InventoryEntry[],
   ctx: ExtensionContext | undefined,
   options: { observer: ProcessObserver; reader?: InventoryReader | undefined },
-): Promise<InventoryRow[]> {
+): Promise<{ runs: InventoryRow[]; publication: InventoryPublication | undefined }> {
   // Share the command scan and actor observation within each conversation, never across failures.
   const launches = page.filter((entry): entry is Launch => !("status" in entry));
   await options.observer.prefetch(launches);
-  const firstLaunch = launches[0];
-  let receipts: ReadonlyMap<string, string | undefined> | undefined;
-  if (ctx && firstLaunch) {
-    try {
-      receipts = completionReceipts(ctx.sessionManager, firstLaunch.owner);
-    } catch {
-      // Publication is unknown; the run files still determine each row's status.
-    }
-  }
   const conversations = new Map<
     string,
     {
@@ -413,8 +429,28 @@ async function summaries(
       // No trustworthy shared metadata for this conversation.
     }
   }
+  const owner = launches[0]?.owner;
+  let publication: InventoryPublication | undefined;
+  let reports: BranchReports | undefined;
+  if (ctx && owner !== undefined && ctx.sessionManager.getSessionId() === owner) {
+    try {
+      const receipts = readCompletionReceipts(ctx.sessionManager, owner);
+      if (receipts !== undefined) {
+        publication = { owner, receipts };
+      }
+    } catch {
+      // Publication is unknown; the run files still determine each row's status.
+    }
+    if (
+      launches.some(
+        (launch) => launch.owner === owner && publication?.receipts.has(launch.id) === true,
+      )
+    ) {
+      reports = ownerReports(ctx, owner);
+    }
+  }
   const loadMetadata = options.reader?.metadata;
-  return page.map((launch): InventoryRow => {
+  const runs = page.map((launch): InventoryRow => {
     if ("status" in launch) {
       return launch;
     }
@@ -423,6 +459,7 @@ async function summaries(
       return unavailable(launch.id);
     }
     try {
+      const receipts = publication?.owner === launch.owner ? publication.receipts : undefined;
       const load = () => readCanonicalResult(base, launch);
       const result = options.reader ? options.reader.result(launch.id, load) : load();
       const view = metadata(base, launch, result, {
@@ -434,6 +471,7 @@ async function summaries(
       });
       return {
         ...view,
+        ...(receipts?.has(launch.id) === true ? reviewField(reports, launch.id) : {}),
         telemetry: runTelemetry(base, launch, view.result, loadMetadata),
         name: view.name === undefined ? undefined : safePrefix(view.name, 256),
         result: view.result
@@ -450,6 +488,7 @@ async function summaries(
       return unavailable(launch.id);
     }
   });
+  return { runs, publication };
 }
 
 export function renderReceipt(
@@ -562,13 +601,18 @@ function inventoryRow(
   models: ReadonlyMap<string, string>,
   endTime: string,
   allReadOnly: boolean,
+  publication: InventoryPublication | undefined,
 ): string {
   if (run.status === "unavailable") {
     return `${run.id} unavailable`;
   }
+  const pending =
+    run.result !== undefined &&
+    publication?.owner === run.owner &&
+    !publication.receipts.has(run.id);
   return [
     run.id,
-    run.status,
+    `${run.status}${pending ? " [delivery pending]" : reviewMarker(run.handled)}`,
     endTime,
     models.get(run.model),
     run.name === undefined ? "" : JSON.stringify(run.name),
@@ -582,7 +626,10 @@ function inventoryRow(
     .join(" ");
 }
 
-function inventoryText({ runs, offset, nextOffset, total }: Inventory): string {
+function inventoryText(
+  { runs, offset, nextOffset, total }: Inventory,
+  publication: InventoryPublication | undefined,
+): string {
   if (runs.length === 0) {
     return total === 0
       ? "No saved agent runs."
@@ -607,7 +654,7 @@ function inventoryText({ runs, offset, nextOffset, total }: Inventory): string {
       if (date !== "") {
         day = date;
       }
-      return heading + inventoryRow(run, models, end.slice(11, 16), allReadOnly);
+      return heading + inventoryRow(run, models, end.slice(11, 16), allReadOnly, publication);
     }),
     nextOffset === undefined ? "" : `Next: agent_runs list offset=${nextOffset}`,
   ]
@@ -650,10 +697,12 @@ export async function renderInventory(
   );
   const observer = processObserver(base, loaded, input.reader);
   const ordered = await inventoryOrder(base, launches, observer, input.reader);
-  const runs = await summaries(base, ordered.slice(offset, offset + PAGE_ROWS), ctx, {
-    observer,
-    reader: input.reader,
-  });
+  const { runs, publication } = await summaries(
+    base,
+    ordered.slice(offset, offset + PAGE_ROWS),
+    ctx,
+    { observer, reader: input.reader },
+  );
   const details: Inventory = {
     runs,
     offset,
@@ -661,7 +710,7 @@ export async function renderInventory(
     total: launches.length,
   };
   return {
-    ...toolResult(details, inventoryText(details)),
+    ...toolResult(details, inventoryText(details, publication)),
     structuredContent: JSON.stringify(details, null, 2),
   };
 }
@@ -710,7 +759,7 @@ function inspectionHeader(details: RunView, hasOutput: boolean, launchFile: stri
     .join("\n");
   const error = details.result?.error;
   return [
-    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummary[details.process.state]}.`,
+    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummary[details.process.state]}.${reviewMarker(details.handled)}`,
     details.status === "interrupted" &&
       "Interrupted: the child exited before saving a result. Check actual work and the native journal before continuing; nothing is replayed automatically.",
     identityText(details),
@@ -767,17 +816,23 @@ function inspectionMetadata(
   if (!ctx || result !== undefined || !process.live) {
     scanCompletions?.();
   }
-  return metadata(base, launch, result, {
-    process,
-    actorToken,
-    nativeReceipt: ctx && published(ctx, launch),
-    guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
-  });
+  const nativeReceipt = ctx && published(ctx, launch);
+  return {
+    ...metadata(base, launch, result, {
+      process,
+      actorToken,
+      nativeReceipt,
+      guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
+    }),
+    ...(ctx && nativeReceipt !== undefined
+      ? reviewField(ownerReports(ctx, launch.owner), launch.id)
+      : {}),
+  };
 }
 
-function continuationHeader({ id, name, output, outputFile }: RunView): string {
+function continuationHeader({ id, name, handled, output, outputFile }: RunView): string {
   const title = previewText(name, 256);
-  const label = `Agent run ${id}${title === undefined ? "" : ` (${title})`}`;
+  const label = `Agent run ${id}${title === undefined ? "" : ` (${title})`}${reviewMarker(handled)}`;
   if (!output || output.text === "") {
     return `${label} · ${outputFile}`;
   }
