@@ -15,22 +15,15 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
+import {
+  MAX_REMOTE_BATCH_ITEMS,
+  type RemoteMessage,
+  type RemoteRequest,
+} from "./remote-protocol.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
-import { errorMessage, hasErrorCode, isRecord } from "../shared/unknown.ts";
+import { errorMessage, hasErrorCode, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
-export interface RemoteRequest {
-  readonly version: 1;
-  readonly command: string;
-  readonly origin: string;
-}
-export interface RemoteMessage extends RemoteRequest {
-  readonly command: "send" | "send-exact";
-  readonly device: string;
-  readonly from: { readonly id: string; readonly name: string; readonly cwd: string };
-  readonly nativeSender?: true;
-  readonly to: string;
-  readonly message: SendOptions;
-}
+export type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
 export type RemoteSession = Pick<
   SessionInfo,
   | "id"
@@ -38,6 +31,7 @@ export type RemoteSession = Pick<
   | "cwd"
   | "model"
   | "projectId"
+  | "repoKey"
   | "gitRepo"
   | "gitBranch"
   | "workingOn"
@@ -99,6 +93,7 @@ function listed(session: SessionInfo): RemoteSession {
     cwd: session.cwd,
     model: session.model,
     projectId: session.projectId,
+    repoKey: session.repoKey,
     gitRepo: session.gitRepo,
     gitBranch: session.gitBranch,
     workingOn: session.workingOn,
@@ -118,14 +113,20 @@ function listed(session: SessionInfo): RemoteSession {
 }
 
 type Input = Readonly<Record<string, unknown>>;
+type BatchReply = { readonly version: 1; readonly results: readonly RemoteReply[] };
 
-function print(reply: RemoteReply): void {
+function print(reply: RemoteReply | BatchReply): void {
   process.stdout.write(`${JSON.stringify(reply)}\n`);
 }
 
 async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> {
-  const { to, query } = input;
-  if (!safeLabel(to) || !isRecord(query) || !isLastMessageQuery(query)) {
+  const { to, query, device } = input;
+  if (
+    !safeLabel(to) ||
+    !isRecord(query) ||
+    !isLastMessageQuery(query) ||
+    (device !== undefined && !isAddressName(device))
+  ) {
     throw new Error(
       `Expected a target and a last-message query (limit 1-${LAST_MESSAGE_PAGE_LIMIT}).`,
     );
@@ -135,7 +136,7 @@ async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> 
     return { version: 1, error: "No Pi session is connected there" };
   }
   try {
-    const peer = await resolveConnectedTarget(client, to);
+    const peer = await resolveConnectedTarget(client, to, device === undefined ? "" : `@${device}`);
     const result = await client.last(peer ?? to, {
       ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
       ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
@@ -312,6 +313,37 @@ const commands: ReadonlyMap<
   ["send-exact", deliver],
 ]);
 
+async function batchItem(base: RemoteRequest, input: unknown): Promise<RemoteReply> {
+  try {
+    if (!isRecord(input)) {
+      throw new Error("Expected a batch request item.");
+    }
+    const command = input["command"];
+    if (command !== "send" && command !== "send-exact" && command !== "last") {
+      throw new Error("Expected a send, send-exact, or last batch item.");
+    }
+    const request = { ...base, command };
+    return await (command === "last" ? last(request, input) : deliver(request, input));
+  } catch (error) {
+    return failed(error, { kind: "not-sent" }, errorMessage(error));
+  }
+}
+
+async function batch(request: RemoteRequest, input: Input): Promise<BatchReply> {
+  const requests = input["requests"];
+  if (
+    !isUnknownArray(requests) ||
+    requests.length === 0 ||
+    requests.length > MAX_REMOTE_BATCH_ITEMS
+  ) {
+    throw new Error(`Expected 1..${MAX_REMOTE_BATCH_ITEMS} batch request items.`);
+  }
+  return {
+    version: 1,
+    results: await Promise.all(requests.map((item) => batchItem(request, item))),
+  };
+}
+
 function parseRequest(input: string): { readonly request: RemoteRequest; readonly body: Input } {
   const body: unknown = JSON.parse(input);
   if (
@@ -325,9 +357,12 @@ function parseRequest(input: string): { readonly request: RemoteRequest; readonl
   return { request: { version: 1, command: body["command"], origin: body["origin"] }, body };
 }
 
-async function answer(input: string): Promise<RemoteReply> {
+async function answer(input: string): Promise<RemoteReply | BatchReply> {
   try {
     const { request, body } = parseRequest(input);
+    if (request.command === "batch") {
+      return await batch(request, body);
+    }
     const command = commands.get(request.command);
     return command === undefined
       ? { version: 1, error: `Unsupported command ${JSON.stringify(request.command)}.` }

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { DeviceTarget } from "./devices.ts";
 import { normalizeLine } from "./message-format.ts";
 import { contentProblem } from "./types.ts";
 import { MAX_WORKING_ON_LENGTH, safeLabel } from "./validation.ts";
@@ -17,13 +16,11 @@ export function toolText(
   return { content: [{ type: "text", text }], isError: false, details };
 }
 function listingError(params: IntercomToolParams): ToolResultLike | undefined {
-  const { action, scope, children, device, to } = params;
-  if (
-    device !== undefined &&
-    (action !== "list" || scope !== undefined || children !== undefined)
-  ) {
+  const { action, scope, children, device } = params;
+  const to = typeof params.to === "string" ? params.to : undefined;
+  if (device !== undefined && (action !== "list" || children === true)) {
     return toolError(
-      `'device' is only valid for action='list', without 'scope' and 'children'; use intercom(${JSON.stringify({ action: "list", to, device })}).`,
+      `'device' is only valid for action='list', without 'children: true'; use intercom(${JSON.stringify({ action: "list", to, device, scope })}).`,
     );
   }
   const local = () => JSON.stringify({ action: "list", to, scope, children });
@@ -60,7 +57,7 @@ function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefin
     return;
   }
   let problem: string | undefined;
-  if (!safeLabel(params.to) || params.to.trim() === "") {
+  if (!validTargets(params.to)) {
     problem = "to must be a nonempty name or ID without control characters";
   } else if (params.message === undefined || params.message === "") {
     problem = "message must be nonempty";
@@ -83,28 +80,58 @@ function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefin
   );
 }
 
-function lastCall(to: string, { entryId, offset, limit }: IntercomToolParams): string {
-  return `intercom(${JSON.stringify({ action: "last", to, entryId, offset, limit })})`;
+function lastCall(
+  to: string | readonly string[],
+  { entryId, offset, limit }: IntercomToolParams,
+): string {
+  const target =
+    entryId !== undefined && typeof to !== "string" && uniqueTargets(to).length > 1 ? "<peer>" : to;
+  return `intercom(${JSON.stringify({ action: "last", to: target, entryId, offset, limit })})`;
 }
 
-export function remoteLastError(
-  { name, device }: Pick<DeviceTarget, "name" | "device">,
-  params: IntercomToolParams,
-): ToolResultLike {
-  return toolError(
-    `last is local-only. No history read. Run ${lastCall(name, params)} on ${device}.`,
-  );
+function validTarget(value: unknown): boolean {
+  return safeLabel(value) && value.trim() !== "";
+}
+
+function validTargets(to: IntercomToolParams["to"]): boolean {
+  return typeof to === "string"
+    ? validTarget(to)
+    : to !== undefined && to.length > 0 && to.every(validTarget);
+}
+
+export function uniqueTargets(to: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return to
+    .map((target) => target.trim())
+    .filter((target) => {
+      const key = target.toLowerCase();
+      if (seen.has(key)) {
+        return false;
+      }
+      seen.add(key);
+      return true;
+    });
 }
 
 function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
+  const { to, entryId } = params;
   if (params.action === "last") {
-    return safeLabel(params.to) && params.to.trim() !== ""
-      ? undefined
-      : toolError(
-          params.to === undefined
-            ? "Missing 'to' parameter"
-            : "'to' must be a nonempty name or ID without control characters",
-        );
+    if (!validTargets(to)) {
+      return toolError(
+        to === undefined
+          ? "Missing 'to' parameter"
+          : "'to' must be a nonempty name or ID without control characters",
+      );
+    }
+    if (
+      entryId !== undefined &&
+      to !== undefined &&
+      typeof to !== "string" &&
+      uniqueTargets(to).length > 1
+    ) {
+      return toolError("'entryId' belongs to one session. Omit it when reading multiple targets.");
+    }
+    return;
   }
   const hasPageParam = params.offset !== undefined || params.limit !== undefined;
   if (params.action === "list" && params.entryId === undefined && hasPageParam) {
@@ -121,12 +148,19 @@ function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefin
 }
 
 export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
-  return (
-    lastArgumentError(params) ??
-    listingError(params) ??
-    claimError(params) ??
-    sendArgumentError(params)
-  );
+  const error = lastArgumentError(params) ?? listingError(params);
+  if (error !== undefined) {
+    return error;
+  }
+  if (
+    params.action !== "send" &&
+    params.action !== "last" &&
+    params.to !== undefined &&
+    typeof params.to !== "string"
+  ) {
+    return toolError("'to' accepts multiple targets only for 'send' and 'last'.");
+  }
+  return claimError(params) ?? sendArgumentError(params);
 }
 export function sendOptions(params: IntercomToolParams): {
   readonly text: string;

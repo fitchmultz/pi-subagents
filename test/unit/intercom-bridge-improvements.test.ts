@@ -35,6 +35,7 @@ import { PersistentPresence } from "../../src/pi-intercom/bridge-presence.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session } from "../../src/pi-intercom/bridge-session.ts";
 import { privateDatabase, stateDirectory } from "../../src/pi-intercom/bridge-storage.ts";
+import { resolveBridgeTarget } from "../../src/pi-intercom/bridge-target.ts";
 import { WakeOwner } from "../../src/pi-intercom/bridge-wake-owner.ts";
 import { WakeState } from "../../src/pi-intercom/bridge-wake-state.ts";
 import { IntercomClient, SendError } from "../../src/pi-intercom/broker/client.ts";
@@ -50,6 +51,17 @@ import {
 } from "../support/intercom-bridge-improvements.ts";
 
 nodeDescribe("Lane F bridge, mailbox, storage, and remote improvements", () => {
+  nodeIt("bridge target resolution ignores children and rejects the bridge's own stable ID", () => {
+    const base = { cwd: "/repo", model: "fixture" };
+    const self = { ...base, id: "remote-self", name: "bridge" };
+    const main = { ...base, id: "main-recipient", name: "review" };
+    const child = { ...base, id: "child-recipient", name: "review", parentSessionId: main.id };
+    const roster = [self, main, child];
+    assert.equal(resolveBridgeTarget(roster, main.name, self.id).id, main.id);
+    assert.throws(() => resolveBridgeTarget(roster, child.id, self.id), { code: "peer_offline" });
+    assert.throws(() => resolveBridgeTarget(roster, self.name, self.id), { code: "self_target" });
+  });
+
   // IMP-054
   nodeIt("WakeState.close skips idle settle, is idempotent, and guards ROLLBACK", (t) => {
     const stateDir = makePrivateDir(t, "pib-imp054-close-");

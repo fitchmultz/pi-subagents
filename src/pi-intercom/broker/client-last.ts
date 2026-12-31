@@ -1,4 +1,5 @@
 import type net from "node:net";
+import { addAbortListener } from "node:events";
 import { randomUUID } from "node:crypto";
 import { errorMessage, type UnknownRecord } from "../../shared/unknown.ts";
 import {
@@ -77,8 +78,9 @@ export class LastMessageRequests {
     to: string,
     query: LastMessageQuery,
     supported: ReadCapabilities,
+    signal?: AbortSignal,
   ): Promise<LastMessageResult> {
-    const result = await this.request(socket, to, query, supported);
+    const result = await this.request(socket, to, query, supported, signal);
     return isLastMessageResult(result) ? result : { error: "Invalid last-message response" };
   }
   async receipt(
@@ -90,12 +92,14 @@ export class LastMessageRequests {
     const result = await this.request(socket, to, query, supported);
     return isReceiptResult(result) ? result : { error: "Invalid receipt response" };
   }
-  private request(
+  private async request(
     socket: net.Socket,
     to: string,
     query: unknown,
     supported: ReadCapabilities,
+    signal?: AbortSignal,
   ): Promise<NativeReadResult> {
+    signal?.throwIfAborted();
     if (!supported.lastMessages) {
       return Promise.reject(
         new Error("This broker does not support last-message reads; reload after it exits."),
@@ -107,7 +111,8 @@ export class LastMessageRequests {
     if (isReceiptQuery(query) && !supported.receiptReads) {
       return Promise.reject(new Error("publication_unavailable"));
     }
-    return new Promise((resolve, reject) => {
+    let abort: Disposable | undefined;
+    return await new Promise<NativeReadResult>((resolve, reject) => {
       const requestId = randomUUID();
       this.pending.set(
         requestId,
@@ -117,16 +122,33 @@ export class LastMessageRequests {
       );
       try {
         writeMessage(socket, { type: "last_request", requestId, to, query });
+        if (signal !== undefined) {
+          abort = addAbortListener(signal, () => {
+            const pending = this.pending.take(requestId);
+            if (!pending) {
+              return;
+            }
+            if (supported.lastCancel === true) {
+              try {
+                writeMessage(socket, { type: "last_cancel", requestId });
+              } catch {
+                // A closed socket releases this request at the broker.
+              }
+            }
+            pending.reject(new Error("Last-message read cancelled"));
+          });
+        }
       } catch (error) {
         this.pending
           .take(requestId)
           ?.reject(error instanceof Error ? error : new Error(errorMessage(error)));
       }
-    });
+    }).finally(() => abort?.[Symbol.dispose]());
   }
 }
 /** What a broker advertised in its registration for read-only history. */
 export interface ReadCapabilities {
   readonly lastMessages: boolean;
+  readonly lastCancel?: boolean;
   readonly receiptReads: boolean;
 }

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { IntercomClient, SendError } from "./broker/client.ts";
-import { nativePeerId, resolveSessionGitContext } from "./session-targets.ts";
+import { resolveSessionGitContext, type SessionGitContext } from "./session-targets.ts";
+import { loadConfig as loadIntercomConfig, type IntercomConfig } from "./config.ts";
+import { LAST_MESSAGE_TIMEOUT_ERROR } from "./broker/last.ts";
 import type { Message, SendResult, SessionInfo } from "./types.ts";
 import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
@@ -13,13 +15,12 @@ import type { RequestContext } from "./bridge-http.ts";
 import { resolveBridgeTarget, bridgeSessionList } from "./bridge-target.ts";
 const MAX_REQUESTS = 8;
 const IDLE_TIMEOUT = 5 * 60 * 1000;
-const SEND_TIMEOUT = 8000;
-const LIST_TIMEOUT = 5000;
 
 interface SendOptions {
   readonly messageId?: string | undefined;
 }
 export interface SessionOwner {
+  readonly intercom?: Pick<IntercomConfig, "sendTimeoutMs" | "listTimeoutMs">;
   readonly stateDir?: string | undefined;
   readonly notifications?: boolean | undefined;
   readonly acquireMailbox?:
@@ -46,9 +47,11 @@ type SessionPhase =
 export class Session {
   readonly generation = randomUUID();
   readonly identity: Identity;
+  private readonly selfId: string;
   private readonly owner: SessionOwner;
   private readonly expires: number;
   private client: IntercomClient;
+  private gitContext?: SessionGitContext;
   private readonly retiringClients = new Set<Promise<void>>();
   private readonly requests = new Set<AbortController>();
   private readonly inbox: Mailbox;
@@ -62,6 +65,7 @@ export class Session {
   constructor(owner: SessionOwner, identity: Identity, expires: number) {
     this.owner = owner;
     this.identity = identity;
+    this.selfId = `remote-${identity.fingerprint256.toLowerCase()}`;
     this.expires = expires;
     if (owner.acquireMailbox !== undefined) {
       const lease = owner.acquireMailbox(identity.fingerprint256, owner.notifications === true);
@@ -76,7 +80,8 @@ export class Session {
   }
 
   private createClient(): IntercomClient {
-    const client = new IntercomClient({ sendTimeoutMs: SEND_TIMEOUT, listTimeoutMs: LIST_TIMEOUT });
+    const { sendTimeoutMs, listTimeoutMs } = this.owner.intercom ?? loadIntercomConfig();
+    const client = new IntercomClient({ sendTimeoutMs, listTimeoutMs });
     client.on("error", () => {
       if (this.client === client) {
         this.close(new Fault(503, "broker_unavailable", "Broker connection failed."));
@@ -177,25 +182,26 @@ export class Session {
   }
 
   private async establish(client: IntercomClient): Promise<void> {
-    const git = await resolveSessionGitContext(this.identity.cwd);
+    const git = await resolveSessionGitContext(this.identity.cwd, undefined, this.gitContext);
     this.guard();
-    const id = `remote-${this.identity.fingerprint256.toLowerCase()}`;
+    this.gitContext = git;
+    const { gitPending: _gitPending, ...gitPresence } = git;
     await client.connect(
       {
         name: this.identity.name,
         model: REMOTE_BRIDGE_MODEL,
         ...(this.inbox.persistent ? { durableMailbox: true } : {}),
-        ...git,
+        ...gitPresence,
         status: "idle",
       },
-      id,
+      this.selfId,
     );
     this.guard();
     if (this.client !== client) {
       await this.establish(this.client);
       return;
     }
-    if (client.sessionId !== id) {
+    if (client.sessionId !== this.selfId) {
       const fault = new Fault(
         409,
         "identity_in_use",
@@ -387,11 +393,11 @@ export class Session {
       return await wait(request(this.client), signal);
     }
   }
-  private async peers(signal: AbortSignal, resolveTarget?: string): Promise<SessionInfo[]> {
+  private async peers(signal: AbortSignal): Promise<SessionInfo[]> {
     this.guard(signal);
     let peers: SessionInfo[];
     try {
-      peers = await this.brokerRequest(signal, (client) => client.listSessions(resolveTarget));
+      peers = await this.brokerRequest(signal, (client) => client.listSessions());
     } catch (error) {
       cancelled(signal);
       if (hasErrorCode(error, "list_timeout")) {
@@ -403,12 +409,36 @@ export class Session {
     return peers;
   }
   private async target(to: string, signal: AbortSignal): Promise<SessionInfo> {
-    const nativeId = nativePeerId(to);
-    const byNative = await this.peers(signal, nativeId);
-    if (byNative.some((peer) => peer.id === nativeId)) {
-      return resolveBridgeTarget(byNative, to, this.client.sessionId);
+    const peers = await this.peers(signal);
+    return resolveBridgeTarget(peers, to, this.selfId);
+  }
+  private async readLast(
+    operation: Extract<Operation, { readonly route: "POST /v1/last" }>,
+    context: RequestContext,
+  ): Promise<UnknownRecord> {
+    const { signal } = context;
+    await this.connect(signal);
+    const peer = await this.target(operation.to, signal);
+    context.onPeer(peer.id);
+    this.guard(signal);
+    const timedOut = () => new Fault(504, "list_timeout", "Broker history read deadline exceeded.");
+    const result = await this.brokerRequest(signal, (client) =>
+      client.last(peer.id, operation.query, signal),
+    ).catch((error: unknown) => {
+      cancelled(signal);
+      if (
+        hasErrorCode(error, "list_timeout") ||
+        (error instanceof Error && error.message === LAST_MESSAGE_TIMEOUT_ERROR)
+      ) {
+        throw timedOut();
+      }
+      throw new Fault(503, "broker_unavailable", "Broker history read failed.");
+    });
+    this.guard(signal);
+    if ("error" in result && result.error === LAST_MESSAGE_TIMEOUT_ERROR) {
+      throw timedOut();
     }
-    return resolveBridgeTarget(await this.peers(signal, to.trim()), to, this.client.sessionId);
+    return { ...result };
   }
   async send(
     peer: string,
@@ -519,6 +549,16 @@ export class Session {
   }
   async execute(operation: Operation, context: RequestContext): Promise<UnknownRecord> {
     this.guard(context.signal);
+    if (operation.route === "POST /v1/last") {
+      try {
+        return await this.readLast(operation, context);
+      } catch (error) {
+        if (hasErrorCode(error, "broker_disconnected")) {
+          throw new Fault(503, "broker_unavailable", "Broker history read failed.");
+        }
+        throw error;
+      }
+    }
     if (operation.route === "GET /v1/inbox" || operation.route === "POST /v1/ack") {
       // Durable reads/acks remain available while the local broker is down.
       if (!this.inbox.persistent) {

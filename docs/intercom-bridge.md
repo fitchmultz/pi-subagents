@@ -48,7 +48,12 @@ connection that closes without sending a byte, such as a port health probe, is
 not an authentication attempt and is not recorded.
 
 Connections are capped at 128, concurrent operations per identity at eight,
-request bodies at 64 KiB and ordinary HTTP deadlines at 15 seconds.
+and request bodies at 64 KiB. The HTTP deadline is at least 15 seconds. The
+route budgets are `2 * listTimeoutMs + 5000` for `POST /v1/last`,
+`listTimeoutMs + sendTimeoutMs + 5000` for `POST /v1/send`,
+and `listTimeoutMs + 5000` for `GET /v1/list`, in milliseconds. Other routes use
+`max(listTimeoutMs, sendTimeoutMs) + 5000`. Configured broker timeouts are capped
+at 600,000 ms, and HTTP timers never exceed 2,147,483,647 ms.
 Browser-origin/fetch-metadata requests are denied.
 
 ## Configuration
@@ -189,6 +194,7 @@ retries. A lost response is **UNKNOWN**, not proof that a message was unsent.
 | `POST /v1/register` | `{}`                                       | credential-derived `sessionId`, `name`                     |
 | `GET /v1/list`      | none                                       | `sessionId`, peers with exact IDs/unambiguous targets      |
 | `POST /v1/send`     | `{to,message,messageId?}`                  | real broker send receipt                                   |
+| `POST /v1/last`     | `{to,entryId?,offset?,limit?}`             | last response and paging metadata at the top level         |
 | `GET /v1/inbox`     | `after`, `limit=1..256`, `waitMs=0..10000` | complete envelopes, `nextCursor`, `hasMore`, loss metadata |
 | `POST /v1/ack`      | `{ids}` (at most 256)                      | `acked`; durable intake ownership transferred              |
 
@@ -205,14 +211,28 @@ completion. A bare `ok:true` is not an acceptance receipt.
 Unknown legacy JSON fields on `POST /v1/send` are ignored for backwards
 compatibility with older remote helpers and delivered as steering sends.
 
+`last` reads a visible main's completed response without starting a turn.
+It accepts only the listed fields, uses UTF-16 offsets, and limits pages to
+1–16,384 code units. Pass the returned `entryId` and `nextOffset` to continue.
+The response has the same `session`, `entryId`, `text`, `offset`, `totalLength`,
+and optional `nextOffset` and `latestTurnError` fields as a native last result
+(or a string `error` from the reader). Target failures are `404 peer_offline`,
+`409 ambiguous_target`, or `400 self_target`. Broker timeouts and outages are
+`504 list_timeout` and `503 broker_unavailable`. Closing a read cancels the
+request without retiring the authenticated bridge session. Listing rows and
+history session metadata may carry `repoKey`, a lowercase 64-hex Git origin key.
+
 The maintained client is `scripts/intercom-remote.mjs`. Copy it unchanged with
 only the CA, client certificate and private key to a private remote directory.
 Set `INTERCOM_BRIDGE_URL` to the local forwarder HTTPS origin and
-`INTERCOM_BRIDGE_CA/CERT/KEY` to the appropriate files. It accepts only
-`register`, `list`, `send`, `inbox` and `ack`; run `--help` for arguments.
+`INTERCOM_BRIDGE_CA/CERT/KEY` to the appropriate files. The helper's HTTP
+deadline defaults to 25 seconds. Set `INTERCOM_BRIDGE_TIMEOUT_MS` to an integer
+from 1 to 2,147,483,647 to override it. It accepts only
+`register`, `list`, `send`, `last`, `inbox` and `ack`; run `--help` for arguments.
 
 ```sh
 node intercom-remote.mjs list
+node intercom-remote.mjs last --to EXACT_ID --limit 4096
 node intercom-remote.mjs send --to EXACT_ID --id REQUEST_ID --message 'Status?'
 node intercom-remote.mjs send --to ORIGINAL_SENDER_ID --message 'Answer'
 ```

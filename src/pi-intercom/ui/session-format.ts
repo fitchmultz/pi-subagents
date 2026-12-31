@@ -17,6 +17,13 @@ const PACKAGE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const SOURCE_CHECKOUT = import.meta.url.endsWith(".ts");
 const STALE_IDLE_MS = 10 * 60_000;
 
+/** Render availability without rewriting the status stored by the broker. */
+export function withReaderStatus(peer: SessionInfo): SessionInfo {
+  return peer.lastReader === false
+    ? { ...peer, status: [peer.status, "no last reader"].filter(Boolean).join(", ") }
+    : peer;
+}
+
 export function formatBrokerStatus(active: IntercomTransport): string {
   const revision = active.brokerCommit === undefined ? "" : ` @ ${active.brokerCommit.slice(0, 8)}`;
   return `Broker: ${active.brokerVersion ?? "unknown"}${revision}\nBroker root: ${normalizeLine(active.brokerRoot) ?? "unknown"}`;
@@ -436,7 +443,24 @@ function withoutDevice(query: string, device: string): string {
   return query.toLowerCase().endsWith(suffix) ? query.slice(0, -suffix.length) : query;
 }
 
-function deviceBlock(listing: DeviceListing, query: string): string {
+export interface DeviceListView extends Pick<SessionListView, "scope" | "query"> {
+  readonly repoKey?: string | undefined;
+}
+
+export function deviceSessionsForScope(
+  sessions: readonly SessionInfo[],
+  view?: DeviceListView,
+): readonly SessionInfo[] {
+  if (view?.scope !== "project") {
+    return sessions;
+  }
+  const key = view.repoKey;
+  return key === undefined || key === ""
+    ? []
+    : sessions.filter((session) => session.repoKey === key);
+}
+
+function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListView): string {
   if ("failure" in listing) {
     return `**${listing.device}:** ${listing.failure}`;
   }
@@ -444,25 +468,37 @@ function deviceBlock(listing: DeviceListing, query: string): string {
   if (sessions.length === 0) {
     return `**Main sessions on ${device} (0):** no Pi session is connected there.`;
   }
+  const scoped = deviceSessionsForScope(sessions, view);
+  if (scoped.length === 0) {
+    const reason =
+      view?.repoKey === undefined || view.repoKey === ""
+        ? "the current session has no Git origin identity."
+        : "none match the current Git repository.";
+    return `**Main sessions on ${device} (0 of ${sessions.length}):** ${reason}`;
+  }
   const options = {
     conflicts: sessionNameConflicts(sessions),
     target: sessionTargetFormatter(sessions),
     now,
     device,
   };
-  const peers = matching(byProjectGroupThenName(sessions), withoutDevice(query, device));
+  const peers = matching(byProjectGroupThenName(scoped), withoutDevice(query, device));
   const count =
     query === ""
-      ? `(${sessions.length})`
-      : `matching ${JSON.stringify(query)} (${peers.length} of ${sessions.length})`;
+      ? `(${scoped.length})`
+      : `matching ${JSON.stringify(query)} (${peers.length} of ${scoped.length})`;
   return [`**Main sessions on ${device} ${count}:**`, ...renderGroupedPeers(peers, options)].join(
     "\n",
   );
 }
 
-export function formatDeviceListings(listings: readonly DeviceListing[], query = ""): string {
+export function formatDeviceListings(
+  listings: readonly DeviceListing[],
+  query = "",
+  view?: DeviceListView,
+): string {
   return [
-    ...listings.map((listing) => deviceBlock(listing, query.trim())),
-    "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.",
+    ...listings.map((listing) => deviceBlock(listing, query.trim(), view)),
+    "**Other devices:** send and last use the targets above, which end in @device.",
   ].join("\n\n");
 }

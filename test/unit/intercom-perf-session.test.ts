@@ -73,7 +73,13 @@ async function connectGitSession(t: TestContext, repo: string) {
     assert.ok(pending);
     await pending.promise;
   };
-  return { lifecycle, row, refresh };
+  return {
+    lifecycle,
+    row,
+    refresh,
+    sync: () => connection.syncGitContextIfCwdChanged(native.context),
+    client,
+  };
 }
 
 nodeDescribe("Intercom session and presence performance", () => {
@@ -535,21 +541,26 @@ nodeDescribe("Intercom session and presence performance", () => {
       await second.connect({ ...info, name: "two" }, "child-two");
       let rows = await first.listSiblings();
       assert.equal(rows.length, 2);
-      for (const update of [
-        { workingOn: "task" },
-        { status: "idle" },
-        { name: "three" },
-        { activeSubagents: 2 },
-        { activeBackgroundJobs: 1 },
-        { activeSubagents: null },
-        { activeBackgroundJobs: null },
-      ]) {
+      for (const update of [{ workingOn: "task" }, { status: "idle" }, { name: "three" }]) {
         second.updatePresence(update);
         await second.listSessions();
         const next = await first.listSiblings();
         assert.notEqual(next, rows);
         assert.equal(await first.listSiblings(), next);
         const sibling = next.find((row) => row.id === "child-two");
+        assert.partialDeepStrictEqual(sibling, update);
+        rows = next;
+      }
+      for (const update of [
+        { activeSubagents: 2 },
+        { activeBackgroundJobs: 1 },
+        { activeSubagents: null },
+        { activeBackgroundJobs: null },
+      ]) {
+        second.updatePresence(update);
+        const roster = await second.listSessions();
+        assert.equal(await first.listSiblings(), rows);
+        const sibling = roster.find((row) => row.id === "child-two");
         assert.ok(sibling !== undefined);
         if ("activeSubagents" in update) {
           if (update.activeSubagents === null) {
@@ -565,7 +576,6 @@ nodeDescribe("Intercom session and presence performance", () => {
             assert.equal(sibling.activeBackgroundJobs, update.activeBackgroundJobs);
           }
         }
-        rows = next;
       }
       const left = once(first, "session_left");
       const mainSawDeparture = once(main, "session_left");
@@ -614,32 +624,68 @@ nodeDescribe("Intercom session and presence performance", () => {
   );
 
   nodeIt(
-    "probes Git once on registration and branch switches, skipping unchanged HEAD refreshes",
+    "skips unchanged Git probes and republishes origin edits without a HEAD change",
     { skip: process.platform === "win32" },
     async (t) => {
       await startIsolatedBroker(t);
       const root = makeTempDir(t, "git-perf-");
       const repo = initGitRepo(root, "alpha", "main");
       const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/demo/alpha.git",
+      ]);
       const gitCalls = installCountingWrapper(t, root, "git");
 
-      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
+      const { lifecycle, row, refresh, sync, client } = await connectGitSession(t, repo);
       assert.equal(row.gitBranch, "main");
       assert.equal(row.gitRepo, "alpha");
       assert.equal(row.projectId, lifecycle.gitContext?.projectId);
-      assert.equal(gitCalls(), 1, "initial registration");
+      assert.equal(gitCalls(), 2, "initial branch and origin probes");
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
 
       await refresh();
-      assert.equal(gitCalls(), 1, "unchanged HEAD");
+      assert.equal(gitCalls(), 2, "unchanged HEAD");
 
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/switch"]);
       await refresh();
       assert.equal(lifecycle.gitContext.gitBranch, "feat/switch");
-      assert.equal(gitCalls(), 2, "branch switch");
+      assert.equal(gitCalls(), 3, "branch switch without repeating the origin probe");
 
       await refresh();
-      assert.equal(gitCalls(), 2, "unchanged HEAD after switch");
+      assert.equal(gitCalls(), 3, "unchanged HEAD after switch");
+      const repoKey = async () =>
+        (await client.listSessions()).find((session) => session.id === client.sessionId)?.repoKey;
+      assert.match(row.repoKey ?? "", /^[0-9a-f]{64}$/u);
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "set-url",
+        "origin",
+        "git@github.com-work:DEMO/Beta.git",
+      ]);
+      await sync();
+      const changed = await repoKey();
+      assert.match(changed ?? "", /^[0-9a-f]{64}$/u);
+      assert.notEqual(changed, row.repoKey);
+      execFileSync(realGit, ["-C", repo, "remote", "remove", "origin"]);
+      await sync();
+      assert.equal(await repoKey(), undefined);
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/demo/alpha.git",
+      ]);
+      await sync();
+      assert.equal(await repoKey(), row.repoKey);
     },
   );
 
@@ -651,6 +697,14 @@ nodeDescribe("Intercom session and presence performance", () => {
       const root = makeTempDir(t, "git-retry-");
       const repo = initGitRepo(root, "alpha");
       const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/demo/alpha.git",
+      ]);
       const failOnce = path.join(root, "fail-next");
       const calls = installCountingWrapper(t, root, "git", failOnce);
       fs.writeFileSync(failOnce, "");
@@ -658,7 +712,7 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(row.gitBranch, undefined);
       assert.equal(calls(), 1);
       await refresh();
-      assert.equal(calls(), 2);
+      assert.equal(calls(), 3);
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
       const projectId = lifecycle.gitContext.projectId;
       assert.notEqual(projectId, row.projectId);
@@ -666,13 +720,13 @@ nodeDescribe("Intercom session and presence performance", () => {
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feature"]);
       fs.writeFileSync(failOnce, "");
       await refresh();
-      assert.equal(calls(), 3);
-      await refresh();
       assert.equal(calls(), 4);
+      await refresh();
+      assert.equal(calls(), 5);
       assert.equal(lifecycle.gitContext.gitBranch, "feature");
       assert.equal(lifecycle.gitContext.projectId, projectId);
       await refresh();
-      assert.equal(calls(), 4);
+      assert.equal(calls(), 5);
     },
   );
 

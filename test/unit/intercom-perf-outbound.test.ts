@@ -165,7 +165,7 @@ nodeDescribe("Intercom outbound routing performance", () => {
     },
   );
 
-  nodeIt("remote last provides the exact local-only recovery call before connecting", async (t) => {
+  nodeIt("a cancelled or invalid Intercom call never connects", async (t) => {
     const { native, connection, config } = await connectionFixture(t, makeTempDir(t, "ic-last-"));
     const devices = new RemoteDevices(
       { ...config, device: "desk", otherDevices: ["laptop"] },
@@ -179,20 +179,10 @@ nodeDescribe("Intercom outbound routing performance", () => {
     };
     const tools = new IntercomTools({
       connection,
-      outbound: { destination: devices.destination.bind(devices), send: unused },
+      devices,
+      outbound: { send: unused },
       inspection: { list: unused, listDevices: unused, status: unused },
     });
-    const result = await tools.execute(
-      { action: "last", to: "worker@LAPTOP", entryId: "previous", offset: 12 },
-      undefined,
-      native.context,
-    );
-    assert.equal(result.isError, true);
-    assert.equal(ensure.mock.callCount(), 0);
-    assert.equal(
-      result.content[0]?.text,
-      'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"previous","offset":12}) on laptop.',
-    );
     const cancelled = AbortSignal.abort();
     for (const params of [
       { action: "list" },
@@ -306,7 +296,7 @@ nodeDescribe("Intercom outbound routing performance", () => {
       await realGotMessage;
       assert.deepEqual(
         lookups.mock.calls.map((call) => call.arguments[0]),
-        [nativePeerId(rawPiSessionId)],
+        [undefined],
       );
       await impostor.listSessions(); // Socket barrier: any delivery to impostor precedes this reply.
       assert.deepEqual(deliveredToReal, ["deliver to native id"]);

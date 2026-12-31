@@ -7,7 +7,7 @@ import { getSanitizedAssistantError } from "./message-format.ts";
 import {
   readNativeGitHeadSnapshot,
   resolveGitHeadContext,
-  type NativeGitHeadSnapshot,
+  type SettledGitHeadSnapshot,
   type SessionGitContext,
 } from "./session-targets.ts";
 import {
@@ -167,16 +167,20 @@ export class IntercomLifecycle {
     if (
       this.git?.cwd === next.cwd &&
       this.git.projectId === next.projectId &&
+      this.git.repoKey === next.repoKey &&
       this.git.gitRepo === next.gitRepo &&
-      this.git.gitBranch === next.gitBranch
+      this.git.gitBranch === next.gitBranch &&
+      this.git.gitPending === next.gitPending
     ) {
       return false;
     }
     this.git = {
       cwd: next.cwd,
       projectId: next.projectId,
+      ...(next.repoKey !== undefined ? { repoKey: next.repoKey } : {}),
       ...(next.gitRepo !== undefined ? { gitRepo: next.gitRepo } : {}),
       ...(next.gitBranch !== undefined ? { gitBranch: next.gitBranch } : {}),
+      ...(next.gitPending === true ? { gitPending: next.gitPending } : {}),
     };
     return true;
   }
@@ -398,7 +402,7 @@ export class IntercomLifecycle {
   }
   async registration(signal?: AbortSignal): Promise<{
     readonly registration: Omit<SessionInfo, "id">;
-    readonly headSnapshot: NativeGitHeadSnapshot | null;
+    readonly headSnapshot: SettledGitHeadSnapshot | null;
   }> {
     const live = this.live();
     if (!live || this.state.kind !== "live") {
@@ -410,6 +414,7 @@ export class IntercomLifecycle {
       cwd,
       await readNativeGitHeadSnapshot(cwd),
       signal,
+      this.git,
     );
     signal?.throwIfAborted();
     if (this.live(live, generation)) {
@@ -419,6 +424,7 @@ export class IntercomLifecycle {
           latestCwd,
           await readNativeGitHeadSnapshot(latestCwd),
           signal,
+          this.git,
         );
         signal?.throwIfAborted();
         git = refreshed.context;
@@ -428,12 +434,13 @@ export class IntercomLifecycle {
         this.updateGitContext(git);
       }
     }
+    const { gitPending: _gitPending, ...gitPresence } = git;
     const registration = {
       ...this.identity(this.state.sessionId),
       incarnation: this.state.incarnation,
       guardedDelivery: 1,
       applicationGuard: this.applicationGuard,
-      ...git,
+      ...gitPresence,
       model: this.modelId,
       ...(this.workingOnText !== undefined
         ? {

@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { isUnknownArray } from "../shared/unknown.ts";
 import { Fault, INBOX_COUNT, label, object, text } from "./bridge-protocol.ts";
 import { body } from "./bridge-http.ts";
+import { isLastMessageQuery, LAST_MESSAGE_PAGE_LIMIT, type LastMessageQuery } from "./types.ts";
 
 export type Operation =
   | { readonly route: "GET /v1/list" | "POST /v1/register" }
@@ -12,6 +13,7 @@ export type Operation =
       readonly waitMs: number;
     }
   | { readonly route: "POST /v1/ack"; readonly ids: readonly string[] }
+  | { readonly route: "POST /v1/last"; readonly to: string; readonly query: LastMessageQuery }
   | {
       readonly route: "POST /v1/send";
       readonly to: string;
@@ -23,6 +25,7 @@ type Route = Operation["route"];
 export function cancellationScopeFor(route: Route): "request" | "session" {
   switch (route) {
     case "GET /v1/inbox":
+    case "POST /v1/last":
       return "request";
     case "GET /v1/list":
     case "POST /v1/register":
@@ -37,6 +40,7 @@ const fields = {
   "GET /v1/inbox": [],
   "POST /v1/register": [],
   "POST /v1/ack": ["ids"],
+  "POST /v1/last": ["to", "entryId", "offset", "limit"],
   "POST /v1/send": [
     "to",
     "message",
@@ -140,7 +144,29 @@ export async function operationFor(
     }
     case "POST /v1/send":
       return send(raw);
+    case "POST /v1/last":
+      return last(raw, route);
   }
+}
+function last(raw: unknown, route: "POST /v1/last"): Operation {
+  const input = object(raw, fields[route]);
+  const { offset, limit, entryId } = input;
+  if (!isLastMessageQuery(input)) {
+    throw new Fault(
+      400,
+      "invalid_input",
+      `offset must be a nonnegative safe integer; limit must be 1..${LAST_MESSAGE_PAGE_LIMIT}.`,
+    );
+  }
+  return {
+    route,
+    to: label(input["to"], "to").trim(),
+    query: {
+      entryId: entryId === undefined ? undefined : label(entryId, "entryId"),
+      offset: typeof offset === "number" ? offset : undefined,
+      limit: typeof limit === "number" ? limit : undefined,
+    },
+  };
 }
 function send(raw: unknown): Extract<Operation, { readonly route: "POST /v1/send" }> {
   const input = object(raw, fields["POST /v1/send"]);

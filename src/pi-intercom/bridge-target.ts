@@ -15,10 +15,11 @@ export function bridgeSessionList(
 export function resolveBridgeTarget(
   peers: readonly SessionInfo[],
   to: string,
-  self: string | null,
+  self: string,
 ): SessionInfo {
-  const exactNative = peers.find((peer) => peer.id === nativePeerId(to));
-  const resolution = resolveSessionTarget(peers, exactNative?.id ?? to);
+  const mains = peers.filter((peer) => peer.parentSessionId === undefined);
+  const exactNative = mains.find((peer) => peer.id === nativePeerId(to));
+  const resolution = resolveSessionTarget(mains, exactNative?.id ?? to);
   if (resolution.status === "none") {
     throw new Fault(404, "peer_offline", "Peer is not connected.");
   }

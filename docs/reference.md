@@ -538,16 +538,20 @@ include name, target, cwd, model and status, Git repo/branch context when in a
 repository, optional `working_on` claims with claim age (set or cleared via
 `claim` without waking peers), duplicate-name `target:<target>` tags,
 `last_intercom_activity` and `last_seen` health ages, and `last_turn_error`
-when the latest assistant turn failed, locally and across devices. Unpinned `last` reads
-warn when a newer assistant turn failed after or
-without a completed response. See [local messaging](intercom.md)
+when the latest assistant turn failed, locally and across devices.
+With `device: "all"`, each device has its own `listTimeoutMs` deadline.
+Adding `scope: "project"` matches `repoKey`, the hash of the normalized Git
+origin. Use `last` with `name@device` for a remote reply without waking the
+peer. Unpinned reads warn when a newer assistant turn failed after or without
+a completed response. See [Intercom](intercom.md)
 for topology, target resolution, native replay, and delivery distinctions.
 
 Native mains see [active project leads](intercom.md#active-project-leads)
 automatically. Coordination still uses ordinary Intercom messages.
 
-Use one [`send`](intercom.md#sending-messages) per message. Sends can run in
-parallel, even to different peers on the same remote device. Reply to the
+Use one [`send`](intercom.md#sending-messages) per message. `send` and `last`
+accept an array in `to` and return per-target outcomes in `details.results`.
+Use a single target when pinning a `last` page by `entryId`. Reply to the
 exact address in the incoming message, not the display name.
 `send` uses local visibility rules for `name@this-device`, without SSH.
 Device discovery includes bridge mailboxes. For an automated forward, use the

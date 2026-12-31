@@ -2,14 +2,28 @@ import { execFile, spawn, type ExecFileException } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { SendError, sendPacket } from "./broker/client-send.ts";
 import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
+import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
-import type { RemoteMessage, RemoteRequest } from "./remote-cli.ts";
+import {
+  MAX_REMOTE_BATCH_ITEMS,
+  type RemoteBatch,
+  type RemoteBatchItem,
+  type RemoteLast,
+  type RemoteMessage,
+  type RemoteRequest,
+} from "./remote-protocol.ts";
 import { shellQuote } from "./shell-quote.ts";
 import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
-import { normalizeSessionInfo, type SendResult, type SessionInfo } from "./types.ts";
-import { finiteNumber, isRecord, isUnknownArray } from "./validation.ts";
+import {
+  normalizeSessionInfo,
+  type LastMessageQuery,
+  type LastMessageResult,
+  type SendResult,
+  type SessionInfo,
+} from "./types.ts";
+import { errorMessage, finiteNumber, isRecord, isUnknownArray } from "./validation.ts";
 
 const NOT_INSTALLED = 44;
 const CLI_PATHS = ["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map(
@@ -223,6 +237,15 @@ export interface LocalDeviceTarget {
 }
 type Sender = Readonly<Pick<IntercomTransport, "listSessions" | "sessionId">>;
 type Options = Parameters<IntercomTransport["send"]>[1];
+type DeviceAddress = Pick<DeviceTarget, "device" | "name">;
+interface DeviceMessage {
+  readonly options: Options;
+  readonly signal?: AbortSignal | undefined;
+  readonly from?: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
+}
+export type DeviceBatchResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: unknown };
 
 interface Exit {
   readonly error: ExecFileException | null;
@@ -232,29 +255,45 @@ interface Exit {
 }
 type Reply = Readonly<Record<string, unknown>>;
 
-function run(device: string, request: RemoteRequest, signal?: AbortSignal): Promise<Exit> {
+function run(
+  device: string,
+  request: RemoteRequest | RemoteBatch,
+  signal?: AbortSignal,
+): Promise<Exit> {
   return new Promise((resolve) => {
     let requested = false;
     const readOnly = request.command === "leads" || request.command === "list";
     const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
     const timeout = AbortSignal.timeout(SSH_TIMEOUT_MS);
+    const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const child = execFile(
       "ssh",
       [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
-      // A reply holds at most one broker frame.
       {
         encoding: "utf8",
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        maxBuffer: 2 * MAX_FRAME_SIZE_BYTES,
+        signal: abort,
+        maxBuffer:
+          (("requests" in request ? request.requests.length : 1) + 1) * MAX_FRAME_SIZE_BYTES,
       },
       (error, stdout, stderr) => {
+        abort.removeEventListener("abort", endInput);
         resolve({ error, stdout, stderr, requested });
       },
     );
+    const endInput = () => child.stdin?.end();
     child.stdin?.on("error", () => {
       // ssh can exit before it reads the request; its exit status says why.
     });
+    if (abort.aborted) {
+      endInput();
+    } else {
+      abort.addEventListener("abort", endInput, { once: true });
+    }
     child.stdout?.once("data", () => {
+      if (abort.aborted) {
+        endInput();
+        return;
+      }
       requested = true;
       child.stdin?.end(JSON.stringify(request));
     });
@@ -365,12 +404,12 @@ function unanswered(
   exit: Exit,
   signal?: AbortSignal,
 ): Extract<Exchange, { kind: "not-sent" | "unknown" }> {
+  const { reason, unreachable, ran } = noReply(exit);
   if (signal?.aborted === true) {
-    return exit.requested
+    return ran
       ? { kind: "unknown", error: unknown(messageId, "Cancelled") }
       : { kind: "not-sent", error: notSent(messageId, new Error("Cancelled")) };
   }
-  const { reason, unreachable, ran } = noReply(exit);
   return ran
     ? {
         kind: "unknown",
@@ -424,10 +463,96 @@ function refusal(words: string, code: unknown): Error {
   return code === "ambiguous_target" ? new RecoveryError(code, words) : new Error(words);
 }
 
+function lastReply(target: DeviceAddress, reply: Reply | undefined, exit: Exit): LastMessageResult {
+  const result = reply?.["result"];
+  if (isLastMessageResult(result)) {
+    return result;
+  }
+  const address = `${target.name}@${target.device}`;
+  const reason = reply?.["error"];
+  if (typeof reason !== "string") {
+    throw new Error(`${address}: ${noReply(exit).reason}`);
+  }
+  const code = reply?.["code"];
+  const words = reason.startsWith(`Target "${address}"`) ? reason : `${address}: ${reason}`;
+  throw refusal(words, code);
+}
+
 type Access =
   | { readonly self: string; readonly others: readonly string[] }
   | { readonly refusal: string };
-type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices">;
+type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices"> & {
+  readonly listTimeoutMs?: number;
+};
+
+async function listPeer(
+  device: string,
+  request: RemoteRequest,
+  timeoutMs: number,
+  signal?: AbortSignal,
+) {
+  const timeout = AbortSignal.timeout(Math.min(Math.trunc(timeoutMs), 2_147_483_647));
+  const exit = await run(
+    device,
+    request,
+    signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+  );
+  return timeout.aborted
+    ? { device, failure: `not listed: timed out after ${timeoutMs} ms` }
+    : listing(device, exit);
+}
+
+function batchDevice(targets: readonly DeviceAddress[]): string {
+  const device = targets[0]?.device;
+  if (
+    device === undefined ||
+    targets.some((target) => target.device.toLowerCase() !== device.toLowerCase())
+  ) {
+    throw new Error("Expected targets for one remote device.");
+  }
+  return device;
+}
+
+async function batchChunks<T, R>(
+  targets: readonly T[],
+  dispatch: (chunk: readonly T[]) => Promise<readonly R[]>,
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let offset = 0; offset < targets.length; offset += MAX_REMOTE_BATCH_ITEMS) {
+    results.push(...(await dispatch(targets.slice(offset, offset + MAX_REMOTE_BATCH_ITEMS))));
+  }
+  return results;
+}
+
+function batchResult<T>(read: () => T): DeviceBatchResult<T> {
+  try {
+    return { ok: true, value: read() };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function sendReply(
+  device: string,
+  id: string,
+  reply: Reply | undefined,
+  exit: Exit,
+  signal?: AbortSignal,
+  batch = false,
+): SendResult {
+  const result =
+    reply === undefined ? unanswered(device, id, exit, signal) : exchange(device, id, reply);
+  if (result.kind === "not-sent" || result.kind === "unknown") {
+    throw result.error;
+  }
+  if (batch && result.receipt.id !== id) {
+    throw unknown(
+      id,
+      `Delivery unknown: ${device} returned a receipt for another message. ${CHECK_FIRST}`,
+    );
+  }
+  return result.receipt;
+}
 
 /** Read local leads on one remote broker. Never forward a device's own discoveries. */
 export async function listDeviceLeads(
@@ -496,7 +621,7 @@ export class RemoteDevices {
       return resolved;
     }
     const { others } = resolved;
-    let selected = others;
+    const request: RemoteRequest = { version: 1, command: "list", origin: resolved.self };
     if (selector !== "all") {
       const device = others.find((alias) => alias.toLowerCase() === wanted);
       if (device === undefined) {
@@ -504,13 +629,20 @@ export class RemoteDevices {
           refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
         };
       }
-      selected = [device];
+      return { listings: [listing(device, await run(device, request, signal))] };
     }
-    const request: RemoteRequest = { version: 1, command: "list", origin: resolved.self };
-    const listings = await Promise.all(
-      selected.map(async (alias) => listing(alias, await run(alias, request, signal))),
+    const perPeerMs = this.config.listTimeoutMs ?? 5000;
+    const results = await Promise.allSettled(
+      others.map((device) => listPeer(device, request, perPeerMs, signal)),
     );
-    return { listings };
+    return {
+      listings: others.map((device, index) => {
+        const result = results[index];
+        return result?.status === "fulfilled"
+          ? result.value
+          : { device, failure: `not listed: ${errorMessage(result?.reason)}` };
+      }),
+    };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
   destination(to: string): Omit<DeviceTarget, "origin"> | LocalDeviceTarget | undefined {
@@ -566,15 +698,7 @@ export class RemoteDevices {
       );
     }
   }
-  async send(
-    sender: Sender,
-    target: DeviceTarget,
-    message: {
-      readonly options: Options;
-      readonly signal?: AbortSignal | undefined;
-      readonly from?: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
-    },
-  ): Promise<SendResult> {
+  async send(sender: Sender, target: DeviceTarget, message: DeviceMessage): Promise<SendResult> {
     const { options, signal } = message;
     const messageId = options.messageId ?? randomUUID();
     sendPacket({ to: target.name, messageId, options });
@@ -590,14 +714,150 @@ export class RemoteDevices {
       message: { ...options, messageId },
     };
     const exit = await run(target.device, request, signal);
-    const reply = replyOf(exit);
-    const result =
-      reply === undefined
-        ? unanswered(target.device, messageId, exit, signal)
-        : exchange(target.device, messageId, reply);
-    if (result.kind === "not-sent" || result.kind === "unknown") {
-      throw result.error;
+    return sendReply(target.device, messageId, replyOf(exit), exit, signal);
+  }
+  async last(
+    target: DeviceAddress,
+    query: LastMessageQuery,
+    signal?: AbortSignal,
+  ): Promise<LastMessageResult> {
+    const authorization = this.access();
+    if ("refusal" in authorization) {
+      throw new Error(authorization.refusal);
     }
-    return result.receipt;
+    signal?.throwIfAborted();
+    const request: RemoteLast = {
+      version: 1,
+      command: "last",
+      origin: authorization.self,
+      device: target.device,
+      to: target.name,
+      query,
+    };
+    const exit = await run(target.device, request, signal);
+    return lastReply(target, replyOf(exit), exit);
+  }
+  private async batch(
+    origin: string,
+    device: string,
+    items: readonly RemoteBatchItem[],
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted();
+    const exit = await run(
+      device,
+      { version: 1, command: "batch", origin, requests: items },
+      signal,
+    );
+    const reply = replyOf(exit);
+    const results = reply?.["results"];
+    const forItem = (index: number): Reply | undefined => {
+      // A top-level rejection (e.g. an older CLI) means no item was attempted.
+      if (typeof reply?.["error"] === "string") {
+        return reply;
+      }
+      const item = isUnknownArray(results) ? results[index] : undefined;
+      return isRecord(item) && item["version"] === 1 ? item : undefined;
+    };
+    return { exit, forItem };
+  }
+  async sendBatch(
+    sender: Sender,
+    targets: readonly DeviceTarget[],
+    message: DeviceMessage,
+  ): Promise<readonly DeviceBatchResult<SendResult>[]> {
+    const authorization = this.access();
+    if ("refusal" in authorization) {
+      throw new Error(authorization.refusal);
+    }
+    const { options, signal } = message;
+    const device = batchDevice(targets);
+    const requests = targets.map((target) => ({ target, messageId: randomUUID() }));
+    const cancelled = (messageId: string): DeviceBatchResult<SendResult> => ({
+      ok: false,
+      error: notSent(messageId, new Error("Cancelled")),
+    });
+    if (signal?.aborted === true) {
+      return requests.map(({ messageId }) => cancelled(messageId));
+    }
+    const from = await this.resolveSender(
+      sender,
+      requests[0]?.messageId ?? randomUUID(),
+      message.from,
+    );
+    return await batchChunks(requests, async (chunk) => {
+      if (signal?.aborted === true) {
+        return chunk.map(({ messageId }) => cancelled(messageId));
+      }
+      return await this.sendChunk(authorization.self, device, chunk, from, options, signal);
+    });
+  }
+  private async sendChunk(
+    origin: string,
+    device: string,
+    requests: readonly { readonly target: DeviceTarget; readonly messageId: string }[],
+    from: Pick<SessionInfo, "id" | "name" | "cwd">,
+    options: Options,
+    signal?: AbortSignal,
+  ): Promise<readonly DeviceBatchResult<SendResult>[]> {
+    const items: RemoteBatchItem[] = [];
+    const prepared = requests.map(({ target, messageId }) =>
+      batchResult(() => {
+        sendPacket({ to: target.name, messageId, options });
+        const index =
+          items.push({
+            command: target.exact === true ? "send-exact" : "send",
+            device: target.device,
+            from: { id: from.id, name: from.name ?? from.id, cwd: from.cwd },
+            nativeSender: true,
+            to: target.name,
+            message: { ...options, messageId },
+          }) - 1;
+        return { index, messageId };
+      }),
+    );
+    const host = items.length === 0 ? undefined : await this.batch(origin, device, items, signal);
+    return prepared.map((item) => {
+      if (!item.ok) {
+        return item;
+      }
+      if (host === undefined) {
+        return {
+          ok: false,
+          error: notSent(item.value.messageId, new Error("No valid send requests.")),
+        };
+      }
+      const { index, messageId } = item.value;
+      return batchResult(() =>
+        sendReply(device, messageId, host.forItem(index), host.exit, signal, true),
+      );
+    });
+  }
+  async lastBatch(
+    targets: readonly DeviceAddress[],
+    query: LastMessageQuery,
+    signal?: AbortSignal,
+  ): Promise<readonly DeviceBatchResult<LastMessageResult>[]> {
+    const authorization = this.access();
+    if ("refusal" in authorization) {
+      throw new Error(authorization.refusal);
+    }
+    const device = batchDevice(targets);
+    return await batchChunks(targets, async (chunk) => {
+      const items = chunk.map((target): RemoteBatchItem => ({
+        command: "last",
+        device: target.device,
+        to: target.name,
+        query,
+      }));
+      try {
+        const { exit, forItem } = await this.batch(authorization.self, device, items, signal);
+        return chunk.map((target, index) =>
+          batchResult(() => lastReply(target, forItem(index), exit)),
+        );
+      } catch (error) {
+        return chunk.map(() => ({ ok: false, error }) as const);
+      }
+    });
   }
 }

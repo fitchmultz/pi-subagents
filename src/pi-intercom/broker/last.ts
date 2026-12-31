@@ -330,6 +330,18 @@ export class LastMessageRelay {
     );
   }
 
+  cancel(fromId: string, message: UnknownRecord): void {
+    const { requestId } = message;
+    if (!safeLabel(requestId) || requestId.length > 256) {
+      throw new Error("Invalid last message cancellation");
+    }
+    for (const [token, pending] of this.pending) {
+      if (pending.fromId === fromId && pending.requestId === requestId) {
+        this.take(token);
+      }
+    }
+  }
+
   disconnected(sessionId: string): void {
     for (const [token, pending] of this.pending) {
       if ([pending.fromId, pending.toId, pending.via].includes(sessionId)) {
@@ -338,13 +350,21 @@ export class LastMessageRelay {
     }
   }
 
-  private finish(token: string, result: NativeReadResult): void {
+  private take(token: string): PendingLast | undefined {
     const pending = this.pending.get(token);
     if (!pending) {
       return;
     }
     clearTimeout(pending.timer);
     this.pending.delete(token);
+    return pending;
+  }
+
+  private finish(token: string, result: NativeReadResult): void {
+    const pending = this.take(token);
+    if (!pending) {
+      return;
+    }
     const from = this.sessions.get(pending.fromId);
     if (!reachable(from)) {
       return;

@@ -3,11 +3,14 @@ import type { IntercomTransport } from "./transport.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import type { IntercomSessionScope, ToolResultLike } from "./runtime-types.ts";
 import {
+  deviceSessionsForScope,
   formatBrokerStatus,
   formatDeviceListings,
   formatSessionListSections,
   sessionsForScope,
+  withReaderStatus,
   type SessionListView,
+  type DeviceListView,
 } from "./ui/session-format.ts";
 import type { RemoteDevices } from "./devices.ts";
 import { toolError, toolText } from "./tool-arguments.ts";
@@ -16,12 +19,38 @@ import { formatMessageBody } from "./message-format.ts";
 type Journal = Readonly<Pick<InboundJournal, "entries" | "pendingKind" | "reconcileConsumed">>;
 type Devices = Readonly<Pick<RemoteDevices, "list">>;
 
+export async function listDeviceSessions(
+  devices: Devices,
+  device: string,
+  view: DeviceListView,
+  signal: AbortSignal | undefined,
+): Promise<ToolResultLike> {
+  const result = await devices.list(device, signal);
+  if ("refusal" in result) {
+    return toolError(result.refusal);
+  }
+  const listings = result.listings.map((listing) =>
+    "sessions" in listing
+      ? { ...listing, sessions: listing.sessions.map(withReaderStatus) }
+      : listing,
+  );
+  return toolText(formatDeviceListings(listings, view.query, view), {
+    sessionCount: result.listings.reduce(
+      (count, listing) =>
+        count + ("sessions" in listing ? deviceSessionsForScope(listing.sessions, view).length : 0),
+      0,
+    ),
+  });
+}
+
 export class IntercomInspection {
   private readonly journal: Journal;
   private readonly devices: Devices;
-  constructor(journal: Journal, devices: Devices) {
+  private readonly repoKey: () => string | undefined;
+  constructor(journal: Journal, devices: Devices, repoKey: () => string | undefined) {
     this.journal = journal;
     this.devices = devices;
+    this.repoKey = repoKey;
   }
   async list(active: IntercomTransport, view: SessionListView): Promise<ToolResultLike> {
     try {
@@ -40,19 +69,15 @@ export class IntercomInspection {
   /** The mains of the owner's other devices: `device` is one alias or "all". */
   async listDevices(
     device: string,
-    query: string | undefined,
+    view: DeviceListView,
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
-    const result = await this.devices.list(device, signal);
-    if ("refusal" in result) {
-      return toolError(result.refusal);
-    }
-    return toolText(formatDeviceListings(result.listings, query), {
-      sessionCount: result.listings.reduce(
-        (count, listing) => count + ("sessions" in listing ? listing.sessions.length : 0),
-        0,
-      ),
-    });
+    return await listDeviceSessions(
+      this.devices,
+      device,
+      { ...view, repoKey: this.repoKey() },
+      signal,
+    );
   }
   async status(
     active: IntercomTransport,

@@ -707,15 +707,12 @@ nodeTest(
     const reads = t.mock.method(active, "last");
     const result = await peer.executeTool({ action: "last", to: "worker@THERE" }, undefined);
     assert.equal(result.isError, true);
-    assert.equal(
-      result.content[0]?.text,
-      'last is local-only. No history read. Run intercom({"action":"last","to":"worker"}) on there.',
-    );
+    assert.match(text(result.content[0]?.text), /No devices are configured\. Set "device"/u);
     assert.equal(reads.mock.callCount(), 0);
   },
 );
 
-nodeTest("external tools refuse remote last and abort local sends during resolution", async (t) => {
+nodeTest("external tools abort local sends during resolution", async (t) => {
   const cwd = isolatedAgent(t);
   const config = { ...loadConfig(() => undefined), device: "here", otherDevices: ["there"] };
   const { peer } = createManagedClaudePeer(config, "tool-abort", { cwd });
@@ -726,15 +723,6 @@ nodeTest("external tools refuse remote last and abort local sends during resolut
     AbortSignal.abort(),
   );
   assert.equal(cancelled.details?.["accepted"], false);
-  const remote = await peer.executeTool(
-    { action: "last", to: "worker@there", entryId: "pinned", offset: 42, limit: 17 },
-    undefined,
-  );
-  assert.equal(remote.isError, true);
-  assert.equal(
-    remote.content[0]?.text,
-    'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"pinned","offset":42,"limit":17}) on there.',
-  );
   const abort = new AbortController();
   const list = active.listSessions.bind(active);
   t.mock.method(active, "listSessions", async () => {

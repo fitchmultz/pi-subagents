@@ -31,6 +31,8 @@ import { waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record } from "../support/assertions.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { nativePeerId, resolveSessionGitContext } from "../../src/pi-intercom/session-targets.ts";
+import { shellQuote } from "../../src/pi-intercom/shell-quote.ts";
 import {
   createNativeIntercomReplay,
   gate,
@@ -114,7 +116,6 @@ nodeTest(
     execFileSync("git", ["init", "-q", "-b", "main", cwd]);
     writeFileSync(path.join(cwd, "mine.ts"), "");
     execFileSync("git", ["-C", cwd, "add", "mine.ts"]);
-    const { resolveSessionGitContext } = await import("../../src/pi-intercom/session-targets.ts");
     const witness = new IntercomClient();
     await witness.connect({
       ...(await resolveSessionGitContext(cwd)),
@@ -140,6 +141,77 @@ nodeTest(
     assert.match(seen, /ready-peer/);
     assert.match(seen, /theirs\.ts/);
     assert.match(published, /mine\.ts/);
+  },
+);
+
+nodeTest(
+  "a failed tracked-path probe rearms observation for the next active peer change",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const cwd = path.join(root, "retry-paths");
+    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+    writeFileSync(path.join(cwd, "mine.ts"), "");
+    execFileSync("git", ["-C", cwd, "add", "mine.ts"]);
+    const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const bin = path.join(cwd, "bin");
+    const failed = path.join(cwd, "first-probe");
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+case "$*" in
+  *' ls-files '*)
+    if [ ! -f ${shellQuote(failed)} ]; then
+      : > ${shellQuote(failed)}
+      exit 2
+    fi ;;
+esac
+exec ${shellQuote(git)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"] ?? "";
+    process.env["PATH"] = `${bin}${path.delimiter}${previousPath}`;
+    t.after(() => {
+      process.env["PATH"] = previousPath;
+    });
+
+    const witness = new IntercomClient();
+    await witness.connect({
+      ...(await resolveSessionGitContext(cwd)),
+      name: "retry-witness",
+      model: "fixture",
+      incarnation: randomUUID(),
+    });
+    t.after(() => witness.disconnect());
+    const owner = await makeSession(t, "retry-owner", { cwd });
+    const id = nativePeerId(owner.session.sessionManager.getSessionId());
+    const release = gate(t);
+    owner.faux.setResponses([
+      async () => {
+        await release.promise;
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    const running = owner.session.prompt("Edit mine.ts.");
+    try {
+      await waitFor(() => owner.faux.state.callCount === 1, "owner is active with paths deferred");
+      witness.updatePresence({ leadPaths: ["theirs.ts"] });
+      const ownerPaths = async () => {
+        const found = (await witness.projectLeads(true))?.find((peer) => peer.id === id);
+        return found && "leadPaths" in found ? found.leadPaths : undefined;
+      };
+      assert.equal(await ownerPaths(), "pending");
+      await waitFor(() => existsSync(failed), "the Git probe failed");
+      let revision = 0;
+      await waitFor(async () => {
+        witness.updatePresence({ leadPaths: [`peer-${++revision}.ts`] });
+        return JSON.stringify(await ownerPaths()) === '["mine.ts"]';
+      }, "tracked paths follow a real peer change after the failed probe");
+    } finally {
+      release.resolve();
+      await running;
+    }
   },
 );
 

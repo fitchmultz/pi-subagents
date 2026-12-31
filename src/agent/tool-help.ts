@@ -2,11 +2,11 @@
 export { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 
 export const intercomToolHelp =
-  "Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. " +
+  'Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. `scope: "project"` also works across devices using the Git origin. ' +
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
-  "Sends can run in parallel, even to one device. Only mains reach other groups or devices. To reply, use the exact address or complete tool call in the message. " +
+  "Only mains reach other groups or devices. To reply, use the exact address or complete tool call in the message. " +
   "Acceptance ≠ delivery or completion. Check uncertain delivery before retrying. " +
-  "`last`: read a local peer's last reply without waking it (skip `no last reader`). " +
+  "`last`: read a peer's last reply without waking it (skip `no last reader`). Use `name@device` for remote `send` or `last`. Both accept a target array and report each result. Pin `entryId` only for one target. " +
   "`claim`: set/clear `workingOn`. `status`: connection and queue.";
 
 export const childToolHelp = {

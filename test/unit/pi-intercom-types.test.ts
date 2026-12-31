@@ -9,11 +9,11 @@ import { isLastMessageResult } from "../../src/pi-intercom/broker/last.ts";
 import { parseBrokerTarget } from "../../src/pi-intercom/broker/targets.ts";
 import { getSanitizedAssistantError, previewText } from "../../src/pi-intercom/message-format.ts";
 import { sendFailure } from "../../src/pi-intercom/outbound-results.ts";
-import { EXTERNAL_TOOL_DEFINITIONS } from "../../src/pi-intercom/harness/mcp-server.ts";
 import {
-  remoteLastError,
-  validateIntercomArguments,
-} from "../../src/pi-intercom/tool-arguments.ts";
+  EXTERNAL_TOOL_DEFINITIONS,
+  parseExternalToolCall,
+} from "../../src/pi-intercom/harness/mcp-server.ts";
+import { validateIntercomArguments } from "../../src/pi-intercom/tool-arguments.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import {
   isAttachment,
@@ -309,17 +309,6 @@ nodeDescribe("pi-intercom wire validation", () => {
   );
 });
 
-nodeIt("remote last retries keep the pinned entry, explicit zero offset and page size", () => {
-  const result = remoteLastError(
-    { name: "worker", device: "laptop" },
-    { action: "last", to: "worker@laptop", entryId: "earlier", offset: 0, limit: 32 },
-  );
-  assert.equal(
-    textAt(result.content),
-    'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"earlier","offset":0,"limit":32}) on laptop.',
-  );
-});
-
 nodeDescribe("intercomSchema strict property validation", () => {
   const intercomValidator = compile(intercomSchema);
   const tool = {
@@ -385,6 +374,45 @@ nodeDescribe("intercomSchema strict property validation", () => {
       });
     }
   });
+
+  nodeIt(
+    "allows batch send and last while rejecting invalid targets and multi-target pinned history",
+    () => {
+      for (const request of [
+        { action: "send", to: ["one", "two@remote"], message: "check" },
+        { action: "last", to: ["one", "two"], offset: 0, limit: 4 },
+      ]) {
+        assertValid(intercomValidator, request);
+        const parsed = parseExternalToolCall({ name: "intercom", arguments: request });
+        assert.ok(parsed.ok && parsed.tool === "intercom");
+        assert.deepEqual(parsed.value.to, request.to);
+        assert.equal(validateIntercomArguments(parsed.value), undefined);
+      }
+      for (const params of [
+        { action: "last", to: [], offset: 0 },
+        { action: "last", to: ["one", " \n"] },
+        { action: "last", to: ["one", "two"], entryId: "pinned" },
+        { action: "list", to: ["one"] },
+        { action: "status", to: ["one"] },
+        { action: "claim", to: ["one"], message: "claim" },
+      ] as const) {
+        assert.equal(validateIntercomArguments(params)?.isError, true);
+      }
+      assert.equal(
+        validateIntercomArguments({ action: "last", to: [" one ", "one"], entryId: "pinned" }),
+        undefined,
+      );
+      assert.equal(
+        validateIntercomArguments({
+          action: "list",
+          device: "all",
+          scope: "project",
+          children: false,
+        }),
+        undefined,
+      );
+    },
+  );
 
   nodeIt("rejects unexpected properties on the root schema and attachment items", () => {
     const rootExtra = { action: "list", extraField: true };
@@ -480,6 +508,11 @@ nodeDescribe("intercomSchema strict property validation", () => {
     assert.deepEqual(failed("This broker does not support guarded delivery; no message sent."), [
       { action: "send", guidance: "Upgrade the local Intercom broker before retrying." },
     ]);
+    for (const command of ["batch", "last"]) {
+      assert.deepEqual(failed(`Unsupported command "${command}".`), [
+        { action: "send", guidance: "Update pi-subagents on that device before retrying." },
+      ]);
+    }
     assert.deepEqual(failed("Connection closed"), [
       { action: "send", guidance: "Check the connection or device availability, then retry." },
     ]);

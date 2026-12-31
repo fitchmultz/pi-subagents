@@ -287,6 +287,7 @@ export class ExternalPeer {
     return {
       cwd: this.cwd,
       projectId: git?.projectId ?? null,
+      repoKey: git?.repoKey ?? null,
       gitRepo: git?.gitRepo ?? null,
       gitBranch: git?.gitBranch ?? null,
     };
@@ -323,7 +324,7 @@ export class ExternalPeer {
     this.gitRefresh?.abort();
     const controller = new AbortController();
     this.gitRefresh = controller;
-    void resolveSessionGitContext(cwd, controller.signal)
+    void resolveSessionGitContext(cwd, controller.signal, this.gitContext)
       .then((git) => {
         if (this.closed || this.gitRefresh !== controller) {
           return;
@@ -332,6 +333,7 @@ export class ExternalPeer {
         const changed =
           git.cwd !== prev?.cwd ||
           git.projectId !== prev.projectId ||
+          git.repoKey !== prev.repoKey ||
           git.gitRepo !== prev.gitRepo ||
           git.gitBranch !== prev.gitBranch;
         this.gitContext = git;
@@ -520,7 +522,7 @@ export class ExternalPeer {
 
   private async connectOnce(): Promise<IntercomTransport> {
     const cwd = this.cwd;
-    const gitContext = await resolveSessionGitContext(cwd);
+    const gitContext = await resolveSessionGitContext(cwd, undefined, this.gitContext);
     if (this.isClosed()) {
       throw new Error(`${this.label} intercom peer is closed.`);
     }

@@ -1,6 +1,7 @@
-import { resolveConnectedTarget } from "../connected-target.ts";
 import type { RemoteDevices } from "../devices.ts";
+import { listDeviceSessions } from "../inspection.ts";
 import { normalizeLine } from "../message-format.ts";
+import { executeSendBatch } from "../outbound-batch.ts";
 import {
   deliveryFailure,
   formatSendReceipt,
@@ -9,22 +10,16 @@ import {
 } from "../outbound-results.ts";
 import { resolveSendTarget, type SendTarget, targetsSelf } from "../outbound-target.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
-import {
-  remoteLastError,
-  sendOptions,
-  toolError,
-  toolText,
-  validateIntercomArguments,
-} from "../tool-arguments.ts";
+import { sendOptions, toolError, toolText, validateIntercomArguments } from "../tool-arguments.ts";
 import { failureDetails, type SendProgress } from "../tool-results.ts";
-import { formatLastPage, withReaderStatus } from "../tools.ts";
+import { executeLastTool } from "../tools.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { SendResult, SessionInfo } from "../types.ts";
 import {
   formatBrokerStatus,
-  formatDeviceListings,
   formatSessionListSections,
   sessionsForScope,
+  withReaderStatus,
 } from "../ui/session-format.ts";
 import { errorMessage } from "../validation.ts";
 
@@ -36,7 +31,7 @@ export interface ExternalToolPeer {
   readonly setWorkingOn: (value: string | undefined) => void;
   readonly markActivity: () => void;
   readonly syncPresence: () => void;
-  readonly senderInfo?: () => Pick<SessionInfo, "id" | "name" | "cwd">;
+  readonly senderInfo?: () => Pick<SessionInfo, "id" | "name" | "cwd" | "repoKey">;
 }
 
 async function executeList(
@@ -45,17 +40,18 @@ async function executeList(
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
+  const query = typeof params.to === "string" ? params.to : undefined;
   if (params.device !== undefined) {
-    const result = await peer.devices.list(params.device, signal);
-    if ("refusal" in result) {
-      return toolError(result.refusal);
-    }
-    return toolText(formatDeviceListings(result.listings, params.to), {
-      sessionCount: result.listings.reduce(
-        (count, listing) => count + ("sessions" in listing ? listing.sessions.length : 0),
-        0,
-      ),
-    });
+    return await listDeviceSessions(
+      peer.devices,
+      params.device,
+      {
+        scope: params.scope,
+        query,
+        repoKey: peer.senderInfo?.().repoKey,
+      },
+      signal,
+    );
   }
   try {
     const id = active.sessionId;
@@ -63,7 +59,7 @@ async function executeList(
       throw new Error("Current intercom session id is unavailable.");
     }
     const all = (await active.listSessions()).map(withReaderStatus);
-    const view = { scope: params.scope, query: params.to, children: params.children };
+    const view = { scope: params.scope, query, children: params.children };
     return toolText(formatSessionListSections(all, id, view), {
       sessionCount: sessionsForScope(all, id, params.scope ?? "all").length,
     });
@@ -99,47 +95,6 @@ async function executeStatus(
     );
   } catch (error) {
     return toolError(`Failed to get status: ${errorMessage(error)}`);
-  }
-}
-
-function validateExternalRequest(
-  peer: ExternalToolPeer,
-  params: IntercomToolParams,
-): ToolResultLike | undefined {
-  if (params.action === "last") {
-    if (params.to === undefined || params.to === "") {
-      return toolError("Missing 'to' parameter");
-    }
-    const address = peer.devices.destination(params.to);
-    if (address?.kind === "remote") {
-      return remoteLastError(address, params);
-    }
-  }
-  return;
-}
-
-async function executeLast(
-  peer: ExternalToolPeer,
-  active: IntercomTransport,
-  params: IntercomToolParams,
-  signal: AbortSignal | undefined,
-): Promise<ToolResultLike> {
-  const to = params.to ?? "";
-  try {
-    const address = peer.devices.destination(to);
-    const { name, suffix } = address?.kind === "local" ? address : { name: to, suffix: "" };
-    const target = (await resolveConnectedTarget(active, name, suffix)) ?? name;
-    signal?.throwIfAborted();
-    const result = await active.last(target, {
-      entryId: params.entryId,
-      offset: params.offset,
-      limit: params.limit,
-    });
-    return "error" in result
-      ? toolError(result.error)
-      : formatLastPage(result, params.offset, params.limit);
-  } catch (error) {
-    return toolError(`Failed to read last response: ${errorMessage(error)}`);
   }
 }
 
@@ -216,6 +171,17 @@ async function executeSend(
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
   const to = params.to ?? "";
+  if (typeof to !== "string") {
+    return await executeSendBatch(to, {
+      active,
+      devices: peer.devices,
+      options: sendOptions(params),
+      signal,
+      from: peer.senderInfo?.(),
+      isReply: () => params.exact === true,
+      accepted: (name, result) => sentResult(peer, name, result),
+    });
+  }
   let progress: SendProgress = { kind: "not-sent" };
   try {
     const target = await resolveSendTarget(active, peer.devices, to, () => params.exact === true);
@@ -240,7 +206,7 @@ export async function executeExternalIntercomTool(
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
-  const invalid = validateIntercomArguments(params) ?? validateExternalRequest(peer, params);
+  const invalid = validateIntercomArguments(params);
   if (invalid) {
     return invalid;
   }
@@ -260,7 +226,7 @@ export async function executeExternalIntercomTool(
     case "status":
       return await executeStatus(peer, active, params);
     case "last":
-      return await executeLast(peer, active, params, signal);
+      return await executeLastTool(active, peer.devices, params, signal);
     case "send":
       return await executeSend(peer, active, params, signal);
     case "claim":

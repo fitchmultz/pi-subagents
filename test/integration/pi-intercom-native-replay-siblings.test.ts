@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -22,6 +23,52 @@ import {
 
 const { root, fauxAssistantMessage, fauxToolCall, makeSession } =
   await createNativeIntercomReplay();
+
+nodeTest(
+  "rapid continuing turns coalesce empty sibling polls but a new prompt checks again",
+  async (t) => {
+    const rootSessionId = randomUUID();
+    const lineage = { rootSessionId, parentSessionId: rootSessionId };
+    const reader = await makeSession(t, "coalesced-roster", { lineage });
+    let polls = 0;
+    let now = 1000;
+    const write: unknown = Reflect.get(net.Socket.prototype, "write");
+    assert.ok(typeof write === "function");
+    t.mock.method(
+      net.Socket.prototype,
+      "write",
+      function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+        if (
+          Buffer.isBuffer(args[0]) &&
+          args[0].subarray(4).toString().includes('"siblings":true')
+        ) {
+          polls++;
+          if (polls === 2) {
+            // Advance the monotonic clock while the second snapshot is in flight.
+            now += 500;
+          }
+        }
+        return Reflect.apply(write, this, args) === true;
+      },
+    );
+    t.mock.method(performance, "now", () => now);
+    const check = () =>
+      fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+        stopReason: "toolUse",
+      });
+    reader.faux.setResponses([check, check, check, fauxAssistantMessage("Done.")]);
+    await reader.session.prompt("Take several tool turns without new siblings.");
+    assert.equal(reader.faux.state.callCount, 4);
+    assert.equal(
+      polls,
+      2,
+      "check before the prompt and once across consecutive intermediate turns",
+    );
+    reader.faux.setResponses([fauxAssistantMessage("Done again.")]);
+    await reader.session.prompt("A separate prompt must check fresh presence.");
+    assert.equal(polls, 3);
+  },
+);
 
 nodeTest("native siblings share active assignments only on natural requests", async (t) => {
   const rootSessionId = randomUUID();

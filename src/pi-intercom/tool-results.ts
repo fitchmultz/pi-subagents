@@ -43,6 +43,8 @@ function sendCause(error: unknown): unknown {
   return error instanceof SendError ? error.cause : error;
 }
 
+const REMOTE_VERSION_ERROR = /update pi-subagents there|Unsupported command "(?:batch|last)"/iu;
+
 export function sendFailureCategory(error: unknown, progress: SendProgress): SendFailureCategory {
   const facts = sendErrorFacts(error, progress);
   if (facts.deliveryUnknown) {
@@ -67,7 +69,8 @@ export function sendFailureCategory(error: unknown, progress: SendProgress): Sen
     return "validation";
   }
   if (
-    /Upgrade the .*Intercom broker|Exact-ID format rejected|does not support guarded delivery|update pi-subagents there/iu.test(
+    REMOTE_VERSION_ERROR.test(message) ||
+    /Upgrade the .*Intercom broker|Exact-ID format rejected|does not support guarded delivery/iu.test(
       message,
     )
   ) {
@@ -101,7 +104,7 @@ export function sendRecoveryGuidance(category: SendFailureCategory, error: unkno
       }
       return "Configure the device alias and other devices, then retry.";
     case "version":
-      return /update pi-subagents there/iu.test(message)
+      return REMOTE_VERSION_ERROR.test(message)
         ? "Update pi-subagents on that device before retrying."
         : "Upgrade the local Intercom broker before retrying.";
     case "transport":

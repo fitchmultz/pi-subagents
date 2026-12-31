@@ -1,5 +1,15 @@
 import { readFileSync } from "node:fs";
-import { arr, bool, compile, int, obj, opt, str, type Validator } from "@earendil-works/pi-schema";
+import {
+  arr,
+  bool,
+  compile,
+  int,
+  obj,
+  opt,
+  str,
+  union,
+  type Validator,
+} from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
 import { childToolHelp, INSPECT_MAX_BYTES, intercomToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
@@ -24,13 +34,17 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   action: stringEnum(["list", "send", "status", "last", "claim"] as const),
   scope: opt(
     stringEnum(["project", "all"] as const, {
-      description: "list/status: all (default) or project; omit with device",
+      description: "list/status: all (default) or project",
     }),
   ),
   children: opt(bool({ description: "list: print child rows" })),
-  device: opt(str({ description: "list: remote alias or all; omit scope and children" })),
-  to: opt(str({ minLength: 1, description: "send/last: target; list: filter" })),
-  exact: opt(bool({ description: "send: match only the supplied peer ID" })),
+  device: opt(str({ description: "list: remote alias or all; omit children" })),
+  to: opt(
+    union([str({ minLength: 1 }), arr(str({ minLength: 1 }), { minItems: 1 })], {
+      description: "send/last: target or targets; list: a single filter",
+    }),
+  ),
+  exact: opt(bool({ description: "send: match only the supplied peer IDs" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(

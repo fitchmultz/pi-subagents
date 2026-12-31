@@ -55,12 +55,14 @@ function repository(host: string, path: string): string | undefined {
 }
 
 export function originKey(origin: string): string | undefined {
+  const transport = /^(?:[\w.+-]+::)(?:.*::)?((?:https?|ssh|git):\/\/.+)$/iu.exec(origin)?.[1];
+  const address = transport ?? origin;
   // Git's scp-like syntax and transport URLs identify the same hosted repository.
-  const scp = /^(?:[^/@:]+@)?([\w.-]+):([^/].*)$/u.exec(origin);
-  if (scp?.[1] !== undefined && scp[2] !== undefined && !/^[A-Za-z]:\\/u.test(origin)) {
-    return repository(scp[1].toLowerCase(), scp[2]);
+  const scp = /^(?:[^/@:]+@)?([\w.-]+):([^/].*)$/u.exec(address);
+  if (scp?.[1] !== undefined && scp[2] !== undefined && !/^[A-Za-z]:\\/u.test(address)) {
+    return repository(sshHost(scp[1]), scp[2]);
   }
-  const url = URL.parse(origin);
+  const url = URL.parse(address);
   if (!url || !["https:", "http:", "ssh:", "git:"].includes(url.protocol)) {
     return;
   }
@@ -68,7 +70,12 @@ export function originKey(origin: string): string | undefined {
   const standardPort =
     (url.protocol === "ssh:" && url.port === "22") ||
     (url.protocol === "git:" && url.port === "9418");
-  return repository((standardPort ? url.hostname : url.host).toLowerCase(), url.pathname);
+  const host = standardPort ? url.hostname : url.host;
+  return repository(url.protocol === "ssh:" ? sshHost(host) : host.toLowerCase(), url.pathname);
+}
+
+function sshHost(host: string): string {
+  return /^github\.com-[a-z0-9_-]+$/i.test(host) ? "github.com" : host.toLowerCase();
 }
 
 /** A technical term can have the same spelling as a ticket. Require work context. */

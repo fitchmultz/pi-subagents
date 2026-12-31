@@ -23,7 +23,7 @@ Open `/agents` to watch the review. You’ll get the result in your main session
 
 - **Continue a task.** Ask Pi to send checkout-review a follow-up. It can steer an active child, continue a saved conversation, or stop a run. Only main sessions can delegate.
 - **Watch without interrupting.** Open `/agents` for a live split workbench with filter tabs (`Active`, `Attention`, `All` via `Shift+Tab` or `1`/`2`/`3`), `/` live search, `[` / `]` or `←` / `→` in-place child switching, `a` to jump to attention runs, `z` to zoom, `Ctrl+T` to toggle thinking, and `i` / `Ctrl+P` for an inline Details drawer. Click a running child in fullscreen mode or use `/agents <run-id>` to revisit a saved run; `Enter` or `Ctrl+O` expands a card.
-- **Send a message.** Ask Pi to list connected sessions and send questions to several at once, even on the same remote device. Intercom shows the exact address for replies. Sending wakes an idle peer. Reading a local peer’s last reply does not.
+- **Send a message.** Ask Pi to list connected sessions and send questions to several at once, even on the same remote device. Intercom shows the exact address for replies. Sending wakes an idle peer. Reading a peer’s last reply does not.
 
 ## Compatibility and limits
 

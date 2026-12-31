@@ -432,29 +432,20 @@ nodeTest("list distinguishes peers with and without a last reader", async (t) =>
   assert.equal(await advertised(), false);
 });
 
-nodeTest("last is local-only and qualified self targets stay local", async (t) => {
-  const devices = standInDevices(t);
-  const reader = await makeSession(t, "last-local", {
-    config: { device: "home", otherDevices: ["far"] },
-  });
-  const response = await executeIntercom(reader, {
-    action: "last",
-    to: "other@FAR",
-    entryId: "prior",
-    offset: 120,
-    limit: 30,
-  });
-  assert.equal(response.isError, true);
-  assert.equal(
-    text(response.content[0]?.text),
-    'last is local-only. No history read. Run intercom({"action":"last","to":"other","entryId":"prior","offset":120,"limit":30}) on far.',
-  );
-  const peer = await makeSession(t, "self-qualified");
-  const local = await executeIntercom(reader, { action: "last", to: "self-qualified@HOME" });
-  assert.equal(at(local, "details", "entryId"), null);
-  assert.equal(peer.faux.state.callCount, 0);
-  assert.deepEqual(devices.calls(), []);
-});
+nodeTest(
+  "qualified self targets for last stay local even when remote devices are configured",
+  async (t) => {
+    const devices = standInDevices(t);
+    const reader = await makeSession(t, "last-local", {
+      config: { device: "home", otherDevices: ["far"] },
+    });
+    const peer = await makeSession(t, "self-qualified");
+    const local = await executeIntercom(reader, { action: "last", to: "self-qualified@HOME" });
+    assert.equal(at(local, "details", "entryId"), null);
+    assert.equal(peer.faux.state.callCount, 0);
+    assert.deepEqual(devices.calls(), []);
+  },
+);
 
 nodeTest("last reports the end and valid range past empty and non-empty histories", async (t) => {
   const reader = await makeSession(t, "last-eof");
@@ -485,13 +476,15 @@ nodeTest("wrong-action parameters suggest an exact valid call", async (t) => {
     );
   }
   {
-    const result = await executeIntercom(owner, { action: "list", entryId: "abc" });
-    assert.equal(result.isError, true);
-    assert.ok(
-      text(result.content[0]?.text).includes(
-        `intercom(${JSON.stringify({ action: "last", to: "<peer>", entryId: "abc" })})`,
-      ),
-    );
+    for (const to of [undefined, ["worker", "reviewer"]]) {
+      const result = await executeIntercom(owner, { action: "list", entryId: "abc", to });
+      assert.equal(result.isError, true);
+      assert.ok(
+        text(result.content[0]?.text).includes(
+          `intercom(${JSON.stringify({ action: "last", to: "<peer>", entryId: "abc" })})`,
+        ),
+      );
+    }
   }
   for (const params of [{ children: true }, { scope: "all" }, { device: "far" }]) {
     const result = await executeIntercom(owner, { action: "last", to: "worker", ...params });
@@ -502,6 +495,48 @@ nodeTest("wrong-action parameters suggest an exact valid call", async (t) => {
       ),
     );
   }
+  const batch = await executeIntercom(owner, { action: "last", to: ["a", "b"], device: "far" });
+  assert.match(text(batch.content[0]?.text), /intercom\(\{"action":"list","device":"far"\}\)/u);
+});
+
+nodeTest("send batches confirm only distinct, resolved recipients", async (t) => {
+  const prompts: string[] = [];
+  const sender = await makeSession(t, "confirming-sender", {
+    config: { confirmSend: true, device: "home" },
+    hasUI: true,
+    confirm: async (_title, message) => {
+      prompts.push(message);
+      return true;
+    },
+  });
+  const worker = await makeSession(t, "confirmed-peer");
+  assert.equal(
+    (
+      await executeIntercom(sender, {
+        action: "send",
+        to: ["missing-local", "confirming-sender"],
+        message: "Nobody can receive this",
+      })
+    ).isError,
+    true,
+  );
+  assert.deepEqual(prompts, []);
+  const result = await executeIntercom(sender, {
+    action: "send",
+    to: ["confirmed-peer", "CONFIRMED-PEER", "confirmed-peer@HOME", "missing-local"],
+    message: "Deliver once",
+  });
+  assert.deepEqual(prompts, ['Send to "confirmed-peer":\n\nDeliver once']);
+  const outcomes = records(at(result, "details", "results"));
+  assert.deepEqual(
+    outcomes.map(({ to, isError }) => [to, isError]),
+    [
+      ["confirmed-peer", false],
+      ["missing-local", true],
+    ],
+  );
+  const id = text(at(outcomes[0], "details", "messageId"));
+  await waitFor(() => worker.visible(id).length === 1, "the confirmed delivery");
 });
 
 nodeTest("native send resolves this device's qualified targets on the local broker", async (t) => {
@@ -551,12 +586,12 @@ nodeTest(
       },
       {
         params: { action: "status", device: "all" },
-        expected: /'device' is only valid for action='list', without 'scope' and 'children'/,
+        expected: /'device' is only valid for action='list', without 'children: true'/,
         reason: undefined,
       },
       {
         params: { action: "list", device: "all", children: true },
-        expected: /'device' is only valid for action='list', without 'scope' and 'children'/,
+        expected: /'device' is only valid for action='list', without 'children: true'/,
         reason: undefined,
       },
       {

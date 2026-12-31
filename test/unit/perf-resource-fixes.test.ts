@@ -422,7 +422,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
       const git = (cwd: string, ...args: string[]) =>
         execFileSync(realGit, ["-C", cwd, ...args], { encoding: "utf8" }).trim();
-      const checkBranch = async (cwd: string) => {
+      const checkBranch = async (cwd: string, expectedCalls = 1) => {
         const before = countCalls();
         const commonDir = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
         assert.deepEqual(await resolveSessionGitContext(cwd), {
@@ -431,7 +431,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
           gitRepo: "repo",
           gitBranch: git(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
         });
-        assert.equal(countCalls(), before + 1, cwd);
+        assert.equal(countCalls(), before + expectedCalls, cwd);
       };
       const fakeBin = path.join(root, "fake-bin");
       const gitCalls = path.join(root, "git-calls.log");
@@ -448,7 +448,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       const previousPath = process.env["PATH"];
       process.env["PATH"] = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
       try {
-        await checkBranch(path.join(repo, "nested"));
+        await checkBranch(path.join(repo, "nested"), 2);
         await checkBranch(worktree);
         const gitDir = git(worktree, "rev-parse", "--absolute-git-dir");
         fs.writeFileSync(

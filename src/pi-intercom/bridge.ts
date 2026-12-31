@@ -20,6 +20,25 @@ import { loadConfig as loadIntercomConfig } from "./config.ts";
 import { errorMessage } from "./validation.ts";
 
 const MAX_CONNECTIONS = 128;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function brokerBudget(
+  route: ReturnType<typeof routeFor>,
+  { sendTimeoutMs, listTimeoutMs }: ReturnType<typeof loadIntercomConfig>,
+): number {
+  switch (route) {
+    case "POST /v1/last":
+      return 2 * listTimeoutMs;
+    case "POST /v1/send":
+      return listTimeoutMs + sendTimeoutMs;
+    case "GET /v1/list":
+      return listTimeoutMs;
+    case "GET /v1/inbox":
+    case "POST /v1/ack":
+    case "POST /v1/register":
+      return Math.max(listTimeoutMs, sendTimeoutMs);
+  }
+}
 
 function errorDetail(error: unknown): string {
   const message = errorMessage(error)
@@ -46,7 +65,7 @@ interface Connection {
 
 /** One HTTP request's progress: the admitted session, its deadline, peer and cancellation scope. */
 class RequestProgress {
-  private readonly started = Date.now();
+  private readonly started = performance.now();
   private readonly cancellation = new AbortController();
   session?: Session | undefined;
   controller?: AbortController | undefined;
@@ -89,7 +108,7 @@ class RequestProgress {
             "HTTP operation deadline exceeded; delivery may be unknown.",
           ),
         ),
-      Math.max(1, ms - (Date.now() - this.started)),
+      Math.min(MAX_TIMEOUT_MS, Math.max(1, ms - (performance.now() - this.started))),
     );
   }
   settle(): void {
@@ -102,6 +121,7 @@ class RequestProgress {
 
 class Bridge {
   private config: Config;
+  private readonly intercom = loadIntercomConfig();
   private readonly configPath: string;
   private readonly sessions = new Map<string, Session>();
   private readonly losses = new Map<string, number>();
@@ -249,6 +269,7 @@ class Bridge {
       this.deliveries.session(identity, expires);
       const session = new Session(
         {
+          intercom: this.intercom,
           stateDir: this.config.stateDir,
           notifications: identity.wake !== undefined,
           acquireMailbox: (mailboxFp, notifications) =>
@@ -485,7 +506,7 @@ class Bridge {
       const route = routeFor(req);
       req.once("aborted", abort);
       res.once("close", onClose);
-      progress.deadlineIn(15000);
+      progress.deadlineIn(Math.max(15_000, brokerBudget(route, this.intercom) + 5_000));
       const session = await this.session(identity, expires, progress.signal);
       const controller = progress.admit(session, cancellationScopeFor(route));
       const signal = controller.signal;
