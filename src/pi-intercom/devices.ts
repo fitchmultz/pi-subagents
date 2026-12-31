@@ -805,6 +805,7 @@ export class RemoteDevices {
       origin: authorization.self,
       device: target.device,
       to: target.name,
+      ...(target.exact === true ? { exact: true } : {}),
       query,
     };
     const exit = await run(target.device, request, signal);

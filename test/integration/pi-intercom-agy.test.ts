@@ -257,7 +257,7 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
   const intercomProps = record(intercomWire["properties"]);
   assert.deepEqual(
     Object.keys(intercomProps).sort(),
-    [...Object.keys(intercomSchema.properties), "exact"].sort(),
+    Object.keys(intercomSchema.properties).sort(),
   );
   assert.deepEqual(intercomWire["required"], intercomSchema.required);
   assert.equal(intercomWire["additionalProperties"], false);
