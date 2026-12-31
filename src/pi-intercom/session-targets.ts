@@ -692,10 +692,17 @@ function configFilePath(base: string, file: string): string {
 
 async function withOriginFiles(
   cwd: string,
-  head: GitCheckoutHead,
-  records: readonly GitConfigRecord[],
+  head: GitCheckoutHead | null,
+  records: readonly GitConfigRecord[] | undefined,
   signal?: AbortSignal,
-): Promise<GitCheckoutHead | null | typeof incompleteGitLookup> {
+): Promise<GitCheckoutHead | null> {
+  if (
+    !head ||
+    !records ||
+    [head.headContent, head.config, head.worktreeConfig].includes(undefined)
+  ) {
+    return null;
+  }
   const files = new Set(
     records.flatMap(({ file }) => (file === undefined ? [] : [configFilePath(head.root, file)])),
   );
@@ -706,9 +713,6 @@ async function withOriginFiles(
       ["config", "--null", "--show-origin", "--type=path", "--get-regexp", `^${INCLUDE_KEY}$`],
       signal,
     );
-    if (included.error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-      return incompleteGitLookup;
-    }
     const includes = included.error === null ? gitConfigRecords(included.stdout) : undefined;
     if (!includes) {
       return null;
@@ -743,20 +747,11 @@ async function repositorySnapshot(
 ) {
   const repo = await repositoryIdentity(cwd, signal);
   signal?.throwIfAborted();
-  if (
-    !repo.settled ||
-    branch === undefined ||
-    !head ||
-    !repo.records ||
-    [head.headContent, head.config, head.worktreeConfig].includes(undefined)
-  ) {
-    return { ...repo, snapshot: null };
-  }
-  const snapshot = await withOriginFiles(cwd, head, repo.records, signal);
-  if (snapshot === incompleteGitLookup) {
-    return { ...repo, key: undefined, settled: false, snapshot: null };
-  }
-  const sampled = new Set(head.originFiles.map(({ file }) => file));
+  const snapshot =
+    repo.settled && branch !== undefined
+      ? await withOriginFiles(cwd, head, repo.records, signal)
+      : null;
+  const sampled = new Set(head?.originFiles.map(({ file }) => file));
   if (snapshot === null || !snapshot.originFiles.some(({ file }) => !sampled.has(file))) {
     return { ...repo, snapshot };
   }
