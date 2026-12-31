@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { parseOwnerInputs } from "../agent/host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
@@ -312,34 +313,84 @@ export function registerProjectLeads(
     published = { client, project, payload };
   }
 
-  async function roster(client: Client, force: boolean, signal: AbortSignal) {
+  function startVerification(rows: readonly SessionInfo[]) {
+    let active = needsPaths(request) && rows.some((row) => !("leadMatch" in row));
+    let flush = false;
+    let wake: (() => void) | undefined;
+    if (active) {
+      const finish = () => {
+        active = false;
+        flush = true;
+        wake?.();
+      };
+      void verify().then(finish).catch(finish);
+    }
+    return {
+      isPending: () => active || flush,
+      takeFlush: () => {
+        const due = flush;
+        flush = false;
+        return due;
+      },
+      async wait(client: Client, stop: AbortSignal): Promise<void> {
+        if (flush || client.hasProjectLeadChanges) {
+          return;
+        }
+        const step = new AbortController();
+        const stepSignal = AbortSignal.any([stop, step.signal]);
+        wake = () => step.abort();
+        try {
+          await client.waitForProjectChange(stepSignal);
+        } finally {
+          wake = undefined;
+        }
+      },
+    };
+  }
+
+  async function roster(
+    client: Client,
+    force: boolean,
+    signal: AbortSignal,
+    deadline: number,
+    record: (rows: SessionInfo[]) => void,
+  ): Promise<void> {
     const options = { signal };
     let rows = await client.projectLeads(force, undefined, options);
-    if (rows === undefined || rows.length === 0 || signal.aborted) {
-      return rows;
+    if (rows === undefined || signal.aborted) {
+      return;
     }
-    if (needsPaths(request) && rows.some((row) => !("leadMatch" in row))) {
-      await verify();
-      signal.throwIfAborted();
-      rows = (await client.projectLeads(true, undefined, options)) ?? rows;
+    record(rows);
+    if (rows.length === 0) {
+      return;
     }
+    const verification = startVerification(rows);
     // Concurrent starts can be resolving the same index. Never hold a broker
     // request open or wait for a model turn; show names alone if Git stalls.
-    if (rows.some(pending)) {
-      const pathWait = AbortSignal.any([signal, AbortSignal.timeout(PROMPT_OBSERVATION_MS)]);
-      while (rows.some(pending)) {
-        await client.waitForProjectChange(pathWait);
-        if (pathWait.aborted) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0 || (!verification.isPending() && !rows.some(pending))) {
+      return;
+    }
+    const wait = new AbortController();
+    const timer = setTimeout(() => wait.abort(), remaining);
+    timer.unref();
+    const stop = AbortSignal.any([signal, wait.signal]);
+    try {
+      while (rows.length > 0 && (verification.isPending() || rows.some(pending))) {
+        await verification.wait(client, stop);
+        if (stop.aborted) {
           break;
         }
-        const updated = await client.projectLeads(false, undefined, options);
+        const updated = await client.projectLeads(verification.takeFlush(), undefined, options);
         if (!updated) {
           break;
         }
         rows = updated;
+        record(rows);
       }
+    } finally {
+      clearTimeout(timer);
     }
-    return rows;
   }
 
   function notice(rows: SessionInfo[]) {
@@ -387,12 +438,18 @@ export function registerProjectLeads(
     start: boolean,
     signal: AbortSignal,
     confirmedClient: Client | undefined,
+    deadline: number,
   ): Promise<void> {
     const generation = lifecycle.generation;
     const live = () =>
       !signal.aborted &&
       lifecycle.live(ctx, generation) !== null &&
       lifecycle.currentCwd(ctx) === owner.cwd;
+    const record = (rows: SessionInfo[]) => {
+      if (read === owner && live() && !scopeChanged(owner) && (running || children)) {
+        owner.rows = rows;
+      }
+    };
     await connection.prepareProject();
     const client = connection.projectClient;
     if (!client || !live()) {
@@ -413,10 +470,11 @@ export function registerProjectLeads(
       claim: lifecycle.workingOn,
     };
     const refresh = refreshProject(owner.scope, start);
-    const rows = project === undefined ? [] : await roster(client, refreshDue() || refresh, signal);
-    if (rows !== undefined && live() && !scopeChanged(owner)) {
-      owner.rows = rows;
+    if (project === undefined) {
+      record([]);
+      return;
     }
+    await roster(client, refreshDue() || refresh, signal, deadline, record);
   }
 
   function discardStaleRead(cwd: string): void {
@@ -444,6 +502,7 @@ export function registerProjectLeads(
   }
 
   async function snapshot(ctx: ExtensionContext, start: boolean) {
+    const generation = lifecycle.generation;
     const cwd = lifecycle.currentCwd(ctx);
     discardStaleRead(cwd);
     const retained = read;
@@ -461,19 +520,60 @@ export function registerProjectLeads(
     discardStaleRead(cwd);
     const pendingTask = read === retained ? retainedTask : read?.task;
     if (read && pendingTask) {
-      return start ? await observe(read, pendingTask, deadline) : undefined;
+      return start ? await observe(read, pendingTask, deadline, ctx, generation) : undefined;
     }
     const ready = read?.scope?.client.hasProjectLeadChanges === false ? read.rows : undefined;
-    const { owner, task } = startRead(ctx, start, cwd, confirmedClient);
+    const { owner, task } = startRead(ctx, start, cwd, confirmedClient, deadline);
     if (ready !== undefined) {
       return notice(ready);
     }
-    return await observe(owner, task, deadline);
+    return await observe(owner, task, deadline, ctx, generation);
   }
 
-  async function observe(owner: LeadRead, task: Promise<void>, deadline: number) {
-    await settleWithin(() => task, Math.max(0, deadline - performance.now()));
-    if (read !== owner || owner.rows === undefined || scopeChanged(owner)) {
+  async function waitForTask(
+    task: Promise<void>,
+    deadline: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const remaining = Math.max(0, deadline - performance.now());
+    if (!signal) {
+      await settleWithin(() => task, remaining);
+      return;
+    }
+    if (signal.aborted) {
+      return;
+    }
+    let cancel: Disposable | undefined;
+    const wait = new Promise<void>((resolve) => {
+      cancel = addAbortListener(signal, () => resolve());
+      void task.then(resolve).catch(resolve);
+    });
+    try {
+      await settleWithin(() => wait, remaining);
+    } finally {
+      cancel?.[Symbol.dispose]();
+    }
+  }
+
+  async function observe(
+    owner: LeadRead,
+    task: Promise<void>,
+    deadline: number,
+    ctx: ExtensionContext,
+    generation: number,
+  ) {
+    const signal = ctx.signal;
+    await waitForTask(task, deadline, signal);
+    if (
+      read !== owner ||
+      owner.rows === undefined ||
+      scopeChanged(owner) ||
+      !(running || children) ||
+      signal?.aborted === true ||
+      owner.controller.signal.aborted ||
+      lifecycle.live(ctx, generation) === null ||
+      lifecycle.currentCwd(ctx) !== owner.cwd
+    ) {
       return;
     }
     const rows = owner.rows;
@@ -486,13 +586,14 @@ export function registerProjectLeads(
     start: boolean,
     cwd: string,
     confirmedClient: Client | undefined,
+    deadline: number,
   ) {
     const owner: LeadRead = { controller: new AbortController(), cwd, workKey: request?.workKey };
     read = owner;
     const run = ctx.signal;
     const abort = owner.controller.signal;
     const signal = run ? AbortSignal.any([run, abort]) : abort;
-    const task = collect(owner, ctx, start, signal, confirmedClient)
+    const task = collect(owner, ctx, start, signal, confirmedClient, deadline)
       .catch(() => undefined)
       .finally(() => {
         delete owner.task;

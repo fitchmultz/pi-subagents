@@ -550,3 +550,238 @@ for (const staysPublished of [true, false]) {
     },
   );
 }
+
+nodeTest(
+  "native project leads show known peer names while peer paths stay pending and add paths on the next turn",
+  async (t) => {
+    const cwd = path.join(root, "pending-peer-paths");
+    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+    const witness = new IntercomClient();
+    t.after(() => witness.disconnect());
+    await witness.connect({
+      ...(await resolveSessionGitContext(cwd)),
+      name: "ready-peer",
+      model: "fixture",
+      incarnation: randomUUID(),
+    });
+    witness.updatePresence({ leadPaths: "pending" });
+    await witness.projectLeads(true);
+    const reader = await makeSession(t, "pending-reader", { cwd });
+    const check = () =>
+      fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+        stopReason: "toolUse",
+      });
+    const requests: string[] = [];
+    reader.faux.setResponses([
+      async (context) => {
+        requests.push(leadContext(context));
+        witness.updatePresence({ leadPaths: ["theirs.ts"] });
+        await witness.projectLeads(true);
+        await executeIntercom(reader, { action: "list" });
+        return check();
+      },
+      (context) => {
+        requests.push(leadContext(context));
+        return check();
+      },
+      (context) => {
+        requests.push(leadContext(context));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    await reader.session.prompt("Begin.");
+    assert.equal(requests.length, 3);
+    assert.match(requests[0] ?? "", /ready-peer/u);
+    assert.doesNotMatch(requests[0] ?? "", /theirs\.ts/u);
+    assert.match(requests[1] ?? "", /ready-peer.*theirs\.ts/u);
+    assert.equal(requests[2]?.match(/theirs\.ts/g)?.length, 1);
+    assert.deepEqual(reader.errors, []);
+  },
+);
+
+for (const outcome of ["resolved", "withdrawn"] as const) {
+  nodeTest(
+    `native project leads show current peers while own path lookup is pending (${outcome})`,
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const cwd = path.join(root, `pending-own-paths-${outcome}`);
+      execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+      writeFileSync(path.join(cwd, "mine.ts"), "");
+      execFileSync("git", ["-C", cwd, "add", "mine.ts"]);
+      const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const bin = path.join(root, `ls-files-bin-${outcome}`);
+      const started = path.join(bin, "started");
+      const resume = path.join(bin, "resume");
+      mkdirSync(bin);
+      writeFileSync(
+        path.join(bin, "git"),
+        `#!/bin/sh
+case "$*" in
+  *' ls-files '*)
+    : > ${shellQuote(started)}
+    while [ ! -f ${shellQuote(resume)} ]; do sleep 0.01; done ;;
+esac
+exec ${shellQuote(git)} "$@"
+`,
+        { mode: 0o755 },
+      );
+      const previousPath = process.env["PATH"] ?? "";
+      process.env["PATH"] = `${bin}${path.delimiter}${previousPath}`;
+      t.after(() => {
+        writeFileSync(resume, "");
+        process.env["PATH"] = previousPath;
+      });
+      const gitContext = await resolveSessionGitContext(cwd);
+      const witness = new IntercomClient();
+      t.after(() => witness.disconnect());
+      await witness.connect({
+        ...gitContext,
+        name: "pending-peer",
+        model: "fixture",
+        incarnation: randomUUID(),
+      });
+      witness.updatePresence({ leadPaths: "pending" });
+      let kept: IntercomClient | undefined;
+      if (outcome === "withdrawn") {
+        kept = new IntercomClient();
+        t.after(() => kept?.disconnect());
+        await kept.connect({
+          ...gitContext,
+          name: "kept-peer",
+          model: "fixture",
+          incarnation: randomUUID(),
+        });
+        kept.updatePresence({ leadPaths: ["kept.ts"] });
+      }
+      await witness.projectLeads(true);
+      const reader = await makeSession(t, `own-pending-reader-${outcome}`, { cwd });
+      const requests: string[] = [];
+      const check = () =>
+        fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+          stopReason: "toolUse",
+        });
+      reader.faux.setResponses(
+        outcome === "resolved"
+          ? [
+              async (context) => {
+                requests.push(leadContext(context));
+                assert.equal(
+                  existsSync(started),
+                  true,
+                  "own Git path lookup started before the first model request",
+                );
+                writeFileSync(resume, "");
+                witness.updatePresence({ leadPaths: ["theirs.ts"] });
+                await waitFor(
+                  async () => JSON.stringify(await witness.projectLeads(true)).includes("mine.ts"),
+                  "reader published its tracked path after ls-files resumed",
+                );
+                await executeIntercom(reader, { action: "list" });
+                return check();
+              },
+              (context) => {
+                requests.push(leadContext(context));
+                return fauxAssistantMessage("Done.");
+              },
+            ]
+          : [
+              (context) => {
+                requests.push(leadContext(context));
+                return fauxAssistantMessage("Done.");
+              },
+            ],
+      );
+      const run = reader.session.prompt("Edit mine.ts.");
+      try {
+        await waitFor(() => existsSync(started), "own Git path lookup blocked");
+        if (outcome === "withdrawn") {
+          witness.updatePresence({ leadPaths: null });
+          await witness.listSessions();
+        }
+        await run;
+      } finally {
+        writeFileSync(resume, "");
+        await run.catch(() => undefined);
+      }
+      if (outcome === "resolved") {
+        assert.equal(requests.length, 2);
+        assert.match(requests[0] ?? "", /pending-peer/u);
+        assert.doesNotMatch(requests[0] ?? "", /theirs\.ts/u);
+        assert.match(requests[1] ?? "", /pending-peer.*theirs\.ts/u);
+      } else {
+        assert.equal(requests.length, 1);
+        assert.match(requests[0] ?? "", /kept-peer.*kept\.ts/u);
+        assert.doesNotMatch(requests[0] ?? "", /pending-peer/u);
+      }
+      assert.deepEqual(reader.errors, []);
+    },
+  );
+}
+
+nodeTest(
+  "an aborted turn wait while peer paths are pending does not append or leak the pending roster",
+  async (t) => {
+    const cwd = path.join(root, "aborted-pending-turn");
+    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+    const witness = new IntercomClient();
+    t.after(() => witness.disconnect());
+    await witness.connect({
+      ...(await resolveSessionGitContext(cwd)),
+      name: "aborted-pending-peer",
+      model: "fixture",
+      incarnation: randomUUID(),
+    });
+    const reader = await makeSession(t, "aborted-pending-reader", { cwd });
+    const secondListSent = gate(t);
+    let projectListWrites = 0;
+    const originalWrite: unknown = Reflect.get(net.Socket.prototype, "write");
+    assert.ok(typeof originalWrite === "function");
+    t.mock.method(
+      net.Socket.prototype,
+      "write",
+      function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+        const chunk = args[0];
+        if (
+          Buffer.isBuffer(chunk) &&
+          chunk.subarray(4).toString().includes('"projectLeads":true') &&
+          ++projectListWrites === 2
+        ) {
+          secondListSent.resolve();
+        }
+        return Reflect.apply(originalWrite, this, args) === true;
+      },
+    );
+    const nextRequest = Promise.withResolvers<string>();
+    reader.faux.setResponses([
+      async () => {
+        witness.updatePresence({ leadPaths: "pending" });
+        await witness.listSessions();
+        await executeIntercom(reader, { action: "list" });
+        return fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+          stopReason: "toolUse",
+        });
+      },
+      (context) => {
+        nextRequest.resolve(leadContext(context));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    const run = reader.session.prompt("Begin.");
+    await secondListSent.promise;
+    await executeIntercom(reader, { action: "list" });
+    await reader.session.abort();
+    await run;
+    assert.equal(reader.faux.state.callCount, 1);
+    const notices = reader.session.sessionManager
+      .getBranch()
+      .filter(
+        (entry) => entry.type === "custom_message" && entry.customType === "intercom-project-leads",
+      );
+    assert.equal(notices.length, 0);
+    witness.updatePresence({ leadPaths: null });
+    await witness.listSessions();
+    await reader.session.prompt("Begin.");
+    assert.doesNotMatch(await nextRequest.promise, /aborted-pending-peer/u);
+    assert.deepEqual(reader.errors, []);
+  },
+);
