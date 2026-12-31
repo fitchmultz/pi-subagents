@@ -135,7 +135,7 @@ function execGit(
   cwd: string,
   args: readonly string[],
   signal: AbortSignal | undefined,
-  maxBuffer = GIT_OUTPUT_BYTES,
+  maxBuffer?: number,
 ): Promise<{ error: ExecFileException | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFile(
@@ -145,7 +145,7 @@ function execGit(
         cwd: path.dirname(process.execPath),
         encoding: "utf8",
         env: sanitizedGitEnv(),
-        maxBuffer,
+        ...(maxBuffer === undefined ? {} : { maxBuffer }),
         timeout: GIT_QUERY_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
       },
@@ -158,7 +158,7 @@ async function runGitLines(
   cwd: string,
   args: readonly string[],
   signal?: AbortSignal,
-  maxBuffer?: number,
+  maxBuffer = GIT_OUTPUT_BYTES,
 ): Promise<GitOutput> {
   const { error, stdout, stderr } = await execGit(cwd, args, signal, maxBuffer);
   return gitOutput(args[0], error, stdout, stderr);
@@ -166,11 +166,7 @@ async function runGitLines(
 
 const INCLUDE_KEY = "include(\\.path|if\\..*\\.path)";
 
-interface GitConfigRecord {
-  readonly file?: string | undefined;
-  readonly key: string;
-  readonly value: string;
-}
+type GitConfigRecord = Readonly<{ file: string | undefined; key: string; value: string }>;
 
 function gitConfigRecords(stdout: string): GitConfigRecord[] | undefined {
   const fields = stdout.split("\0");
@@ -197,7 +193,6 @@ async function originConfig(cwd: string, signal?: AbortSignal) {
     cwd,
     ["config", "--null", "--show-origin", "--get-regexp", pattern],
     signal,
-    Number.POSITIVE_INFINITY,
   );
   if (error !== null) {
     return gitNoResult("config", error.code, stderr) ? [] : undefined;
@@ -697,17 +692,10 @@ function configFilePath(base: string, file: string): string {
 
 async function withOriginFiles(
   cwd: string,
-  head: GitCheckoutHead | null,
-  records: readonly GitConfigRecord[] | undefined,
+  head: GitCheckoutHead,
+  records: readonly GitConfigRecord[],
   signal?: AbortSignal,
-): Promise<GitCheckoutHead | null> {
-  if (
-    !head ||
-    !records ||
-    [head.headContent, head.config, head.worktreeConfig].includes(undefined)
-  ) {
-    return null;
-  }
+): Promise<GitCheckoutHead | null | typeof incompleteGitLookup> {
   const files = new Set(
     records.flatMap(({ file }) => (file === undefined ? [] : [configFilePath(head.root, file)])),
   );
@@ -717,8 +705,10 @@ async function withOriginFiles(
       cwd,
       ["config", "--null", "--show-origin", "--type=path", "--get-regexp", `^${INCLUDE_KEY}$`],
       signal,
-      Number.POSITIVE_INFINITY,
     );
+    if (included.error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      return incompleteGitLookup;
+    }
     const includes = included.error === null ? gitConfigRecords(included.stdout) : undefined;
     if (!includes) {
       return null;
@@ -753,11 +743,20 @@ async function repositorySnapshot(
 ) {
   const repo = await repositoryIdentity(cwd, signal);
   signal?.throwIfAborted();
-  const snapshot =
-    repo.settled && branch !== undefined
-      ? await withOriginFiles(cwd, head, repo.records, signal)
-      : null;
-  const sampled = new Set(head?.originFiles.map(({ file }) => file));
+  if (
+    !repo.settled ||
+    branch === undefined ||
+    !head ||
+    !repo.records ||
+    [head.headContent, head.config, head.worktreeConfig].includes(undefined)
+  ) {
+    return { ...repo, snapshot: null };
+  }
+  const snapshot = await withOriginFiles(cwd, head, repo.records, signal);
+  if (snapshot === incompleteGitLookup) {
+    return { ...repo, key: undefined, settled: false, snapshot: null };
+  }
+  const sampled = new Set(head.originFiles.map(({ file }) => file));
   if (snapshot === null || !snapshot.originFiles.some(({ file }) => !sampled.has(file))) {
     return { ...repo, snapshot };
   }

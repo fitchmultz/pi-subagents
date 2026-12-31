@@ -18,8 +18,10 @@ import {
   filterProjectSessions,
   formatSessionTarget,
   GIT_QUERY_TIMEOUT_MS,
+  incompleteGitLookup,
   lookupRepositoryIdentity,
   readNativeGitHeadSnapshot,
+  resolveGitHeadContext,
   resolveSessionGitContext,
   resolveSessionProjectId,
   resolveSessionTarget,
@@ -517,6 +519,52 @@ nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", as
     });
   }
 });
+
+for (const probe of ["raw records", "expanded paths"]) {
+  nodeTest(`Git config overflow in ${probe} stays incomplete and can recover`, async (t) => {
+    const { root, repo } = gitFixture(t);
+    const home = path.join(root, "home".padEnd(100, "x"));
+    mkdirSync(home);
+    t.after(setTestEnv({ HOME: home, USERPROFILE: home }));
+    const previous = await resolveSessionGitContext(repo);
+    const initial = originHash("example.com/team/one");
+    const updated = originHash("example.com/team/two");
+    assert.equal(previous.repoKey, initial);
+    setOrigin(repo, "https://example.com/team/two.git");
+    const dotGit = path.join(repo, ".git");
+    const config = path.join(dotGit, "config");
+    const clean = readFileSync(config, "utf8");
+    const leaf =
+      probe === "raw records"
+        ? '[remote "origin"]\n  url = https://mirror.example/team/replica.git\n'.repeat(2)
+        : '[includeIf "onbranch:unused"]\n  path = ~/unused\n';
+    writeFileSync(path.join(dotGit, "repeat-4"), leaf);
+    // Four tiny fan-out levels produce 10,000 visits to the leaf without a large fixture.
+    for (let level = 0; level < 4; level++) {
+      const filename = level === 0 ? config : path.join(dotGit, `repeat-${level}`);
+      writeFileSync(
+        filename,
+        `${level === 0 ? clean : ""}[include]\n${`  path = repeat-${level + 1}\n`.repeat(10)}`,
+      );
+    }
+    const head = await readNativeGitHeadSnapshot(repo);
+    const partial = await resolveGitHeadContext(repo, head, undefined, previous);
+    assert.equal(partial.context.repoKey, initial);
+    assert.equal(partial.context[incompleteGitLookup], true);
+    assert.equal(partial.headSnapshot, null);
+    // A complete raw query still works when only path expansion exceeds the buffer.
+    assert.equal(
+      await lookupRepositoryIdentity(repo),
+      probe === "expanded paths" ? updated : undefined,
+    );
+    assert.equal((await resolveSessionGitContext(repo)).repoKey, undefined);
+    writeFileSync(config, clean);
+    assert.equal(
+      (await resolveSessionGitContext(repo, undefined, partial.context)).repoKey,
+      updated,
+    );
+  });
+}
 
 nodeTest("resolveSessionGitContext follows edits to an included local origin URL", async (t) => {
   const { root, repo } = gitFixture(t);
