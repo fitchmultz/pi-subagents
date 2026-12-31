@@ -167,6 +167,14 @@ function checkAction(reference, location, errors) {
   }
 }
 
+/**
+ * GitHub folds owner/repository case, but paths and refs must stay exact.
+ * @param {string} reference
+ */
+function normalizeRepository(reference) {
+  return reference.replace(/^[\w-]+\/[^/\s@]+/u, (repository) => repository.toLowerCase());
+}
+
 /** @param {string} reference */
 function sharedPinSha(reference) {
   return sharedOwnerPin.exec(reference)?.[1];
@@ -186,7 +194,19 @@ function hasWorkflowCallInput(workflow, name) {
     return false;
   }
   const inputs = call["inputs"];
-  return isRecord(inputs) && Object.hasOwn(inputs, name);
+  return actionInput(inputs, name) !== undefined;
+}
+
+/**
+ * Only Actions input names are case-insensitive, not arbitrary YAML keys.
+ * @param {unknown} inputs
+ * @param {string} name
+ */
+function actionInput(inputs, name) {
+  if (!isRecord(inputs)) {
+    return;
+  }
+  return Object.entries(inputs).find(([key]) => key.toLowerCase() === name)?.[1];
 }
 
 /**
@@ -203,7 +223,7 @@ function resolvesAutomation({ jobs, job }, id) {
   return (
     typeof uses === "string" &&
     /^fitchmultz\/\.github\/\.github\/workflows\/(?:resolve-hosts|npm-release-plan)\.yml@[0-9a-f]{40}$/u.test(
-      uses,
+      normalizeRepository(uses),
     )
   );
 }
@@ -429,10 +449,11 @@ function checkShellImages(source, file, errors) {
  * @param {SharedPin[]} sharedPins
  */
 function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
-  const action = step["uses"];
-  if (typeof action !== "string") {
+  const reference = step["uses"];
+  if (typeof reference !== "string") {
     return;
   }
+  const action = normalizeRepository(reference);
   if (action.startsWith(sharedOwnerPrefix)) {
     const sha = sharedPinSha(action);
     if (sha !== undefined) {
@@ -444,9 +465,10 @@ function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
     return;
   }
   const inputs = step["with"];
-  if (isRecord(inputs) && inputs["repository"] === sharedOwner) {
+  const repository = actionInput(inputs, "repository");
+  if (typeof repository === "string" && repository.trim().toLowerCase() === sharedOwner) {
     checkAutomationRefValue(
-      inputs["ref"],
+      actionInput(inputs, "ref"),
       `${stepLocation}.with.ref`,
       context,
       false,
@@ -493,14 +515,15 @@ function checkSteps(steps, location, context, errors, sharedPins) {
  * @param {SharedPin[]} sharedPins
  */
 function checkJobUses(job, location, context, errors, sharedPins) {
-  const uses = job["uses"];
-  if (uses === undefined) {
+  const reference = job["uses"];
+  if (reference === undefined) {
     return;
   }
-  checkAction(uses, `${location}.uses`, errors);
-  if (typeof uses !== "string") {
+  checkAction(reference, `${location}.uses`, errors);
+  if (typeof reference !== "string") {
     return;
   }
+  const uses = normalizeRepository(reference);
   const isShared = uses.startsWith(sharedOwnerPrefix);
   if (isShared) {
     const sha = sharedPinSha(uses);
@@ -508,8 +531,8 @@ function checkJobUses(job, location, context, errors, sharedPins) {
       sharedPins.push({ sha, location: `${location}.uses` });
     }
   }
-  const inputs = job["with"];
-  if (!isRecord(inputs) || !Object.hasOwn(inputs, "automation-ref")) {
+  const automationRef = actionInput(job["with"], "automation-ref");
+  if (automationRef === undefined) {
     return;
   }
   if (isShared && noOverrideWorkflow.test(uses)) {
@@ -520,7 +543,7 @@ function checkJobUses(job, location, context, errors, sharedPins) {
   }
   if (isShared || isSafeLocalReference(uses)) {
     checkAutomationRefValue(
-      inputs["automation-ref"],
+      automationRef,
       `${location}.with.automation-ref`,
       context,
       uses.startsWith(`${sharedOwnerPrefix}.github/workflows/resolve-hosts.yml@`),
