@@ -32,7 +32,7 @@ import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { registerForkEvent } from "../shared/fork-events.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
-import { SteeringBudget } from "./steering-budget.ts";
+import type { SteeringBudget } from "./steering-budget.ts";
 import { isToolHostEvent } from "../shared/tool-host.ts";
 import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
@@ -77,6 +77,7 @@ const agentModules = {
   backgroundWork: lazyModule(() => import("./background-work.ts")),
   parking: lazyModule(() => import("./parking.ts")),
   sessionUsage: lazyModule(() => import("./session-usage.ts")),
+  steeringBudget: lazyModule(() => import("./steering-budget.ts")),
   completionCoordinator: lazyModule(() => import("./completion-coordinator.ts")),
   cwd: lazyModule(() => import("./cwd.ts")),
   launch: lazyModule(() => import("./launch.ts")),
@@ -129,7 +130,7 @@ class AgentRuntime {
   private toolHost = false;
   private disposed = false;
   private releaseEpoch = 0;
-  private readonly steering = new SteeringBudget();
+  private steering: SteeringBudget | undefined;
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
   private readonly uiObserver: typeof Observer | undefined;
@@ -680,14 +681,14 @@ class AgentRuntime {
   };
   register(): void {
     if (!this.child) {
-      this.pi.on("turn_start", (_event, ctx) => this.steering.startTurn(ctx));
+      this.pi.on("turn_start", (_event, ctx) => this.steering?.startTurn(ctx));
       this.compactCards?.registerCompactMessages(this.pi, [
         "agent-completion",
         "agent-watchdog",
         "subagent-notify",
       ]);
       this.pi.on("session_tree", () => {
-        this.steering.clear();
+        this.steering?.clear();
         this.standby.close();
         this.completion?.clearDeferredPhase();
         this.completion?.branchChanged();
@@ -695,7 +696,7 @@ class AgentRuntime {
         this.completion?.wake();
       });
       this.pi.on("session_before_compact", () => {
-        this.steering.clear();
+        this.steering?.clear();
         this.completion?.beginDeferredPhase();
       });
       this.pi.on("session_compact", (event, ctx) => {
@@ -708,7 +709,7 @@ class AgentRuntime {
         this.completion?.beginDeferredPhase("tree", event.signal);
       });
       this.pi.on("agent_start", () => {
-        this.steering.clear();
+        this.steering?.clear();
         this.completion?.endCompactionIfComplete();
         this.completion?.endTreeIfPending();
       });
@@ -744,7 +745,7 @@ class AgentRuntime {
       );
       this.pi.on("message_end", ({ message }) => {
         if (message.role === "assistant") {
-          this.steering.clear();
+          this.steering?.clear();
         }
         if (message.role === "assistant" && this.standby.active) {
           if (message.stopReason === "aborted" || message.stopReason === "error") {
@@ -817,11 +818,20 @@ class AgentRuntime {
         request.reply(this.parked?.history(request.peer) ?? Promise.resolve(undefined));
       }
     });
-    this.pi.on("session_start", (event, context) => {
-      if (!this.child && !this.disposed && !isToolHostEvent(event)) {
+    this.pi.on("session_start", async (event, context) => {
+      if (!this.child && !isToolHostEvent(event)) {
+        // Only the first main startup needs the full SDK. Reattachment must
+        // still enqueue its work synchronously with respect to shutdown.
+        if (this.steering === undefined) {
+          const { SteeringBudget } = await agentModules.steeringBudget();
+          this.steering ??= new SteeringBudget();
+        }
+        if (this.disposed) {
+          return;
+        }
         this.steering.start(this.pi, context.sessionManager, this.finishTurn);
       } else {
-        this.steering.close();
+        this.steering?.close();
       }
       return this.start(context, event);
     });
@@ -837,7 +847,7 @@ class AgentRuntime {
       if (
         event.outcome === "completed" &&
         context.signal?.aborted !== true &&
-        this.steering.endTurn(event, context)
+        this.steering?.endTurn(event, context, pending) === true
       ) {
         this.finishTurn();
       }
@@ -846,11 +856,11 @@ class AgentRuntime {
       }
     });
     this.pi.on("agent_settled", () => {
-      this.steering.clear();
+      this.steering?.clear();
       this.completion?.settled();
     });
     this.pi.on("session_shutdown", (event) => {
-      this.steering.close();
+      this.steering?.close();
       return this.dispose(event);
     });
     const current = (): SubagentBackgroundWorkInput | undefined => {

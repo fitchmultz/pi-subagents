@@ -23,6 +23,7 @@ type Decision =
 
 interface Turn {
   readonly messageEntryId: string;
+  readonly continuing: boolean;
   readonly pendingBytes: number;
   readonly signal: AbortSignal | undefined;
   readonly preview: Preview | undefined;
@@ -179,9 +180,10 @@ export class SteeringBudget {
     finish();
   }
 
-  endTurn(event: TurnEndEvent, context: ExtensionContext): boolean {
+  endTurn(event: TurnEndEvent, context: ExtensionContext, pending: boolean): boolean {
     const turn = {
       messageEntryId: event.messageEntryId,
+      continuing: pending || event.continue || event.toolResults.length > 0,
       pendingBytes: pendingReports(event),
       signal: context.signal,
     };

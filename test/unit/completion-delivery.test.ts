@@ -798,6 +798,66 @@ nodeTest("ordinary delivery releases consumed bytes without Posthorse", async (t
   ]);
 });
 
+nodeTest("an ordinary tool turn retries a deferred suffix only if it now fits", async (t) => {
+  for (const size of [60, 92]) {
+    await t.test(`${size} KiB suffix`, async (subtest) => {
+      const { agentDir, sessionManager, finish } = reports(subtest);
+      const native = await createNativeSessionFixture({
+        cwd: process.cwd(),
+        agentDir,
+        sessionManager,
+        settings: {
+          compaction: { enabled: true, reserveTokens: 64_000, keepRecentTokens: 30_000 },
+        },
+        configure(pi) {
+          agents(pi);
+          pi.registerTool({
+            name: "step",
+            label: "step",
+            description: "Continue without checking on children.",
+            parameters: { type: "object", properties: {} },
+            execute: async () => ({ content: [{ type: "text", text: "Next." }], details: {} }),
+          });
+        },
+      });
+      const { session, faux } = native;
+      subtest.after(async () => {
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        await native.dispose();
+      });
+      const first = "x".repeat(80 * KiB);
+      const second = "y".repeat(size * KiB);
+      const step = () => fauxAssistantMessage(fauxToolCall("step", {}), { stopReason: "toolUse" });
+      const requests: string[] = [];
+      const capture = ({ messages }: TranscriptContext) => {
+        requests.push(JSON.stringify(messages));
+        return requests.length === 1 ? step() : fauxAssistantMessage("Done.");
+      };
+      faux.setResponses([
+        async () => {
+          finish(first);
+          const { id } = finish(second).launch;
+          const runs = session.agent.state.tools.find(({ name }) => name === "agent_runs");
+          assert.ok(runs);
+          await runs.execute(id, { action: "inspect", id, length: 8 });
+          return step();
+        },
+        capture,
+        capture,
+        capture,
+      ]);
+      await session.prompt("Take two steps.");
+      await subtest.waitFor(() => assert.equal(requests.length, size === 60 ? 2 : 3));
+      await session.waitForIdle();
+      assert.equal(requests[0]?.includes(first), true);
+      assert.equal(requests[0].includes("Agent run report-2:"), false);
+      assert.equal(requests[1]?.includes("Agent run report-2:"), size === 60);
+      assert.equal(requests[1].includes(second), size === 60);
+      assert.equal(requests.at(-1)?.includes("Agent run report-2:"), true);
+    });
+  }
+});
+
 nodeTest("shared-bus rollovers respect both extension orders", async (t) => {
   for (const mode of ["producer first", "subagents first", "native threshold"]) {
     await t.test(mode, async (subtest) => {

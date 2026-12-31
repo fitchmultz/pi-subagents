@@ -48,7 +48,6 @@ export class CompletionCoordinator {
   private unconsumedBytes = 0;
   private hasReports = false;
   private deferred = false;
-  private waitingForBudget = false;
   private deferredPhase?: DeferredPhase | undefined;
   private flush?: NodeJS.Immediate | undefined;
   private flushRecheck?: NodeJS.Timeout | undefined;
@@ -184,9 +183,6 @@ export class CompletionCoordinator {
         deferNotices,
       );
       this.deferred = result.deferredCount > 0;
-      this.waitingForBudget =
-        this.deferred &&
-        (steering.current.kind === "proposed" || steering.current.kind === "waiting");
       const { watchPaths, outcome, active } = result;
       this.probeRequired = result.awaitedRunIds.size > 0 || outcome.kind === "partial";
       this.inputs = watchPaths;
@@ -410,7 +406,10 @@ export class CompletionCoordinator {
     if (at === "turn_end") {
       this.rebaseWave(boundary);
     }
-    if (this.deferredPhase === undefined && boundary.kind !== "draft" && !this.waitingForBudget) {
+    // Retry before Pi polls steering for ongoing work. At a terminal turn,
+    // settlement can wake the parent once with the entire deferred batch.
+    const retry = this.deferred && boundary.kind === "ordinary" && boundary.continuing;
+    if (this.deferredPhase === undefined && boundary.kind !== "draft" && !retry) {
       return;
     }
     const compacted = this.deferredPhase === "compacted";
@@ -495,7 +494,6 @@ export class CompletionCoordinator {
     this.stalledChildrenCount = 0;
     this.resetWave();
     this.deferred = false;
-    this.waitingForBudget = false;
     this.clearDeferredPhase();
     this.watchdog.close();
     this.schedule.cancel();
