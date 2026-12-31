@@ -8,6 +8,7 @@ import {
   SessionManager,
   type SessionBeforeCompactEvent,
   type SessionCompactEvent,
+  type SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   allocateCompletionBudgets,
@@ -744,7 +745,7 @@ nodeTest(
   },
 );
 
-nodeTest("overflow retry deferral clears on settlement or terminal end", async (t) => {
+nodeTest("overflow retries defer and cancelled compaction preserves the wave debit", async (t) => {
   const { base, owner, agentDir, finish, sessionManager } = reports(t);
   const native = await createNativeSessionFixture({
     cwd: process.cwd(),
@@ -762,7 +763,7 @@ nodeTest("overflow retry deferral clears on settlement or terminal end", async (
   });
   const binding = { context, base, owner, agentDir, host: undefined };
   t.mock.method(pi, "getSettings");
-  t.mock.method(context, "getContextUsage", () => ({
+  const usage = t.mock.method(context, "getContextUsage", () => ({
     contextWindow: 100_000,
     tokens: 100_000,
     percent: 100,
@@ -782,17 +783,33 @@ nodeTest("overflow retry deferral clears on settlement or terminal end", async (
   coordinator.beginDeferredPhase();
   coordinator.scan();
   assert.deepEqual(sent, [], "active compaction defers delivery");
-  coordinator.endDeferredPhase(false, context);
+  coordinator.endDeferredPhase(compactEvent(true), context);
   coordinator.scan();
   assert.deepEqual(sent, [], "overflow retry keeps delivery deferred");
   coordinator.settled();
   assert.deepEqual(sent, [first]);
 
   const second = finish("second").launch.id;
+  const busy = t.mock.method(context, "isIdle", () => false);
+  coordinator.beginDeferredPhase();
+  const cancelled: SessionCompactFailedEvent = {
+    type: "session_compact_failed",
+    reason: "threshold",
+    aborted: true,
+    willRetry: false,
+    fromExtension: false,
+  };
+  coordinator.endDeferredPhase(cancelled, context);
+  const readsBeforeTurnEnd = usage.mock.callCount();
+  coordinator.endCompactionIfComplete("turn_end");
+  assert.equal(usage.mock.callCount(), readsBeforeTurnEnd + 1, "turn_end rechecks the wave budget");
+  assert.deepEqual(sent, [first], "continued work cannot spend the progress floor twice");
+  busy.mock.restore();
+
   coordinator.beginDeferredPhase();
   coordinator.scan();
   assert.deepEqual(sent, [first]);
-  coordinator.endDeferredPhase(true, context);
+  coordinator.endDeferredPhase(compactEvent(false), context);
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
@@ -804,7 +821,7 @@ nodeTest("overflow retry deferral clears on settlement or terminal end", async (
   const third = finish("third").launch.id;
   coordinator.beginDeferredPhase();
   coordinator.scan();
-  coordinator.endDeferredPhase(true, context);
+  coordinator.endDeferredPhase(compactEvent(false), context);
   coordinator.beginDeferredPhase();
   await new Promise<void>((resolve) => {
     setImmediate(resolve);

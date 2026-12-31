@@ -686,10 +686,10 @@ class AgentRuntime {
         this.completion?.beginDeferredPhase();
       });
       this.pi.on("session_compact", (event, ctx) => {
-        this.completion?.endDeferredPhase(!event.willRetry, ctx);
+        this.completion?.endDeferredPhase(event, ctx);
       });
       this.pi.on("session_compact_failed", (event, ctx) => {
-        this.completion?.endDeferredPhase(!event.willRetry, ctx);
+        this.completion?.endDeferredPhase(event, ctx);
       });
       this.pi.on("session_before_tree", (event) => {
         this.completion?.beginDeferredPhase("tree", event.signal);
@@ -699,13 +699,9 @@ class AgentRuntime {
         this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());
-      this.pi.on("message_start", ({ message }, ctx) => {
+      this.pi.on("message_start", ({ message }) => {
         if (message.role === "assistant") {
           this.standby.close();
-          // Mid-run compaction can run after turn_start during routing; an aborted run will not drain steering.
-          if (ctx.signal?.aborted !== true) {
-            this.completion?.endCompactionIfComplete();
-          }
         }
       });
       turnEvents(this.pi).on(
@@ -816,6 +812,10 @@ class AgentRuntime {
       }
       if (!pending) {
         this.completion?.flushWatchdog();
+      }
+      if (event.outcome === "completed" && context.signal?.aborted !== true) {
+        // Release completed compaction after usage lands and before the loop polls steering.
+        this.completion?.endCompactionIfComplete("turn_end");
       }
     });
     this.pi.on("agent_settled", () => this.completion?.settled());

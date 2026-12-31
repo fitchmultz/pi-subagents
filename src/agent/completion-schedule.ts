@@ -57,11 +57,14 @@ export class CompletionSchedule {
     this.probe = undefined;
     this.probeMs = undefined;
   }
+  cancelWake(): void {
+    clearImmediate(this.hint);
+    this.hint = undefined;
+  }
   cancel(): void {
     this.cancelPoll();
     this.retryMs = pollMs;
     this.stopProbe();
-    clearImmediate(this.hint);
-    this.hint = undefined;
+    this.cancelWake();
   }
 }
