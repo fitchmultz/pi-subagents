@@ -15,11 +15,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import {
-  MAX_REMOTE_BATCH_ITEMS,
-  type RemoteMessage,
-  type RemoteRequest,
-} from "./remote-protocol.ts";
+import type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, hasErrorCode, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
@@ -403,12 +399,8 @@ function batchRecipient(origin: string): BatchRecipient {
 
 async function batch(request: RemoteRequest, input: Input): Promise<BatchReply> {
   const requests = input["requests"];
-  if (
-    !isUnknownArray(requests) ||
-    requests.length === 0 ||
-    requests.length > MAX_REMOTE_BATCH_ITEMS
-  ) {
-    throw new Error(`Expected 1..${MAX_REMOTE_BATCH_ITEMS} batch request items.`);
+  if (!isUnknownArray(requests) || requests.length === 0) {
+    throw new Error("Expected a non-empty array of batch request items.");
   }
   const select = requests.length > 1 ? batchRecipient(request.origin) : undefined;
   return {

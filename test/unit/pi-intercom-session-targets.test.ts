@@ -475,6 +475,22 @@ nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", as
   }
 });
 
+nodeTest("resolveSessionGitContext follows edits to an included local origin URL", async (t) => {
+  const { root, repo } = gitFixture(t);
+  const include = path.join(root, "local-origin.gitconfig");
+  execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
+  execFileSync("git", ["-C", repo, "config", "--local", "include.path", include]);
+
+  writeFileSync(include, '[remote "origin"]\n  url = https://example.dev/team/one.git\n');
+  const first = await resolveSessionGitContext(repo);
+  assert.equal(first.repoKey, originHash("example.dev/team/one"));
+
+  writeFileSync(include, '[remote "origin"]\n  url = https://example.dev/team/two.git\n');
+  const second = await resolveSessionGitContext(repo);
+  assert.equal(second.repoKey, originHash("example.dev/team/two"));
+  assert.equal(second.projectId, first.projectId);
+});
+
 nodeTest("lookupRepositoryIdentity ignores edits to a removed local include", async (t) => {
   const { root, repo } = gitFixture(t);
   const includeFile = path.join(root, "removed-include.gitconfig");
@@ -671,7 +687,7 @@ nodeTest(
 );
 
 nodeTest(
-  "checkout identity retries timed-out Git and shares its origin across worktrees",
+  "checkout identity retries timed-out Git and resolves the origin for each worktree",
   {
     skip: process.platform === "win32",
   },
@@ -709,7 +725,7 @@ exec ${shellQuote(realGit)} "$@"
     assert.equal(linked.repoKey, good.repoKey);
     assert.equal(
       readFileSync(log, "utf8").match(/ config --null --get-all remote\.origin\.url/gu)?.length,
-      2,
+      3,
     );
     process.env["STALL_GIT"] = "rev-parse";
     assert.deepEqual(await resolveSessionGitContext(repo, undefined, good), {

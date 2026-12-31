@@ -1,7 +1,5 @@
 import type { LastMessageQuery, SendOptions } from "./types.ts";
 
-export const MAX_REMOTE_BATCH_ITEMS = 16;
-
 export interface RemoteRequest {
   readonly version: 1;
   readonly command: string;

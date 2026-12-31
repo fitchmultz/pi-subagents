@@ -38,6 +38,8 @@ nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t
   assert.equal(config.brokerCommand, process.execPath);
   assert.deepEqual(config.brokerArgs, []);
   assert.equal(config.confirmSend, true);
+  assert.equal(config.sendTimeoutMs, 8_000);
+  assert.equal(config.listTimeoutMs, 5_000);
   assert.equal("enabled" in config, false);
   assert.equal("shortcut" in config, false);
   assert.equal("replyHint" in config, false);
@@ -48,11 +50,18 @@ nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t
   assert.equal(config.publishLeads, false);
 });
 
-nodeTest("broker deadlines are capped below Node's timer limit", (t) => {
-  configFile(t, { sendTimeoutMs: Number.MAX_SAFE_INTEGER, listTimeoutMs: 2_147_483_648 });
+nodeTest("broker deadlines accept positive integers and clamp to Node's timer limit", (t) => {
+  const file = configFile(t, { sendTimeoutMs: 900_000, listTimeoutMs: 1 });
+  assert.equal(loadConfig().sendTimeoutMs, 900_000);
+  assert.equal(loadConfig().listTimeoutMs, 1);
+
+  writeFileSync(
+    file,
+    JSON.stringify({ sendTimeoutMs: Number.MAX_SAFE_INTEGER, listTimeoutMs: 2_147_483_647 }),
+  );
   const { sendTimeoutMs, listTimeoutMs } = loadConfig();
-  assert.equal(sendTimeoutMs, 600_000);
-  assert.equal(listTimeoutMs, 600_000);
+  assert.equal(sendTimeoutMs, 2_147_483_647);
+  assert.equal(listTimeoutMs, 2_147_483_647);
 });
 
 nodeTest("device aliases load, and a name that ssh would read as an option is refused", (t) => {

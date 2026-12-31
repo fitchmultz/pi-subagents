@@ -46,17 +46,10 @@ function uniquePlans<T extends DeviceAddress>(planned: readonly Planned<T>[]): P
 }
 
 function remoteGroups<T extends DeviceAddress>(planned: readonly Planned<T>[]) {
-  const groups = new Map<string, RemoteItem<T>[]>();
-  for (const { to, plan } of planned) {
-    if (!("remote" in plan)) {
-      continue;
-    }
-    const device = plan.remote.device.toLowerCase();
-    const group = groups.get(device) ?? [];
-    group.push({ to, target: plan.remote });
-    groups.set(device, group);
-  }
-  return groups;
+  const items = planned.flatMap(({ to, plan }) =>
+    "remote" in plan ? [{ to, target: plan.remote }] : [],
+  );
+  return Map.groupBy(items, ({ target }) => target.device.toLowerCase());
 }
 
 async function resolveRemotePlans<T extends DeviceAddress>(

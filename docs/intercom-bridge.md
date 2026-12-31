@@ -52,8 +52,8 @@ and request bodies at 64 KiB. The HTTP deadline is at least 15 seconds. The
 route budgets are `2 * listTimeoutMs + 5000` for `POST /v1/last`,
 `listTimeoutMs + sendTimeoutMs + 5000` for `POST /v1/send`,
 and `listTimeoutMs + 5000` for `GET /v1/list`, in milliseconds. Other routes use
-`max(listTimeoutMs, sendTimeoutMs) + 5000`. Configured broker timeouts are capped
-at 600,000 ms, and HTTP timers never exceed 2,147,483,647 ms.
+`max(listTimeoutMs, sendTimeoutMs) + 5000`. Configured broker timeouts and
+HTTP timers never exceed Node's 2,147,483,647 ms timer limit.
 Browser-origin/fetch-metadata requests are denied.
 
 ## Configuration

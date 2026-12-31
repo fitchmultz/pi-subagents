@@ -19,6 +19,7 @@ import { test as nodeTest } from "node:test";
 import type { ExtensionAPI, AgentSession } from "@earendil-works/pi-coding-agent";
 import { listDeviceLeads, RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { SendError } from "../../src/pi-intercom/broker/client-send.ts";
+import { LAST_MESSAGE_PAGE_LIMIT } from "../../src/pi-intercom/types.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import {
   assertDefined,
@@ -591,7 +592,7 @@ nodeTest(
   },
 );
 
-nodeTest("native and external batches collapse remote aliases across SSH chunks", async (t) => {
+nodeTest("native and external batches dispatch all distinct targets in one SSH call", async (t) => {
   const devices = standInDevices(t);
   const config = { device: "home", otherDevices: ["peer"] };
   const remote = new RemoteDevices(config, false);
@@ -610,13 +611,16 @@ nodeTest("native and external batches collapse remote aliases across SSH chunks"
       cwd: root,
     }),
   };
-  const names = Array.from({ length: 17 }, (_, index) => `chunk-recipient-${index}`);
-  const ids = names.map((_, index) => `chunk-id-${index}`);
+  const names = Array.from({ length: 17 }, (_, index) => `batch-recipient-${index}`);
+  const ids = names.map((_, index) => `batch-id-${index}`);
+  // JSON escapes these characters, so the aggregate reply exceeds 1 MiB.
+  const pages = names.map((name) => name.padEnd(LAST_MESSAGE_PAGE_LIMIT, "\u001b"));
   const sendCounts = new Map<string, number>();
   const readCounts = new Map<string, number>();
   for (const [index, name] of names.entries()) {
     const client = new IntercomClient();
     const id = text(ids[index]);
+    const page = text(pages[index]);
     t.after(() => client.disconnect());
     client.on("message", () => sendCounts.set(id, (sendCounts.get(id) ?? 0) + 1));
     client.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
@@ -624,9 +628,9 @@ nodeTest("native and external batches collapse remote aliases across SSH chunks"
       client.respondLast(requestId, {
         session: { id, name, cwd: root, model: "fixture" },
         entryId: `entry-${id}`,
-        text: name,
+        text: page,
         offset: 0,
-        totalLength: name.length,
+        totalLength: page.length,
       });
     });
     await client.connect({ name, cwd: root, model: "fixture" }, id);
@@ -651,13 +655,13 @@ nodeTest("native and external batches collapse remote aliases across SSH chunks"
   assert.deepEqual(devices.calls(), []);
 
   const targets = names.map((name) => `${name}@peer`);
-  const duplicate = `${text(ids[0])}@peer`;
+  const duplicate = `${text(ids[0])}@PEER`;
   const to = [...targets, duplicate];
   for (const execute of [
     (params: IntercomToolParams) => executeIntercom(native, { ...params }),
     (params: IntercomToolParams) => executeExternalIntercomTool(external, params, undefined),
   ]) {
-    const sent = await execute({ action: "send", to, message: "Chunked" });
+    const sent = await execute({ action: "send", to, message: "Batched" });
     const read = await execute({ action: "last", to });
     for (const result of [sent, read]) {
       assert.deepEqual(
@@ -670,7 +674,7 @@ nodeTest("native and external batches collapse remote aliases across SSH chunks"
     }
     assert.deepEqual(
       records(at(read, "details", "results")).map((row) => at(row, "details", "text")),
-      names,
+      pages,
     );
   }
   assert.deepEqual(
@@ -689,22 +693,18 @@ nodeTest("native and external batches collapse remote aliases across SSH chunks"
   const requests = devices.requests("peer").map((request) => record(JSON.parse(request)));
   assert.deepEqual(
     requests.map(({ command }) => command),
-    Array.from({ length: 4 }, () => ["list", "batch", "batch"]).flat(),
+    Array.from({ length: 4 }, () => ["list", "batch"]).flat(),
   );
-  for (const offset of [0, 3, 6, 9]) {
-    const first = records(at(requests[offset + 1], "requests"));
-    const second = records(at(requests[offset + 2], "requests"));
-    assert.deepEqual([first.length, second.length], [16, 1]);
+  for (const offset of [0, 2, 4, 6]) {
+    const items = records(at(requests[offset + 1], "requests"));
     assert.deepEqual(
-      [...first, ...second].map(({ to: id }) => id),
+      items.map(({ to: id }) => id),
       ids,
     );
-    if (offset % 6 === 0) {
-      assert.ok([...first, ...second].every(({ command }) => command === "send-exact"));
+    if (offset % 4 === 0) {
+      assert.ok(items.every(({ command }) => command === "send-exact"));
     } else {
-      assert.ok(
-        [...first, ...second].every(({ command, exact }) => command === "last" && exact === true),
-      );
+      assert.ok(items.every(({ command, exact }) => command === "last" && exact === true));
     }
   }
 });
@@ -737,13 +737,11 @@ nodeTest("remote batch envelopes keep malformed items from aborting their neighb
       "Expected a send, send-exact, or last batch item.",
     ],
   );
-  const invalid = run(
-    Array.from({ length: 17 }, () => ({ command: "last", to: "not-present", query: {} })),
-  );
+  const invalid = run([]);
   assert.equal(invalid.status, 1);
   assert.match(
     text(at(JSON.parse(invalid.stdout), "error")),
-    /Expected 1\.\.16 batch request items/u,
+    /Expected a non-empty array of batch request items/u,
   );
 });
 

@@ -5,9 +5,9 @@ import type { IntercomConfig } from "./config.ts";
 import { buildPresenceIdentity, WORKER_STARTED_AT, type IntercomLineage } from "./identity.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
 import {
+  type NativeGitHeadSnapshot,
   readNativeGitHeadSnapshot,
   resolveGitHeadContext,
-  type SettledGitHeadSnapshot,
   type SessionGitContext,
 } from "./session-targets.ts";
 import {
@@ -402,7 +402,7 @@ export class IntercomLifecycle {
   }
   async registration(signal?: AbortSignal): Promise<{
     readonly registration: Omit<SessionInfo, "id">;
-    readonly headSnapshot: SettledGitHeadSnapshot | null;
+    readonly headSnapshot: NativeGitHeadSnapshot | null;
   }> {
     const live = this.live();
     if (!live || this.state.kind !== "live") {

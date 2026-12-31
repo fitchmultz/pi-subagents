@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -24,51 +23,52 @@ import {
 const { root, fauxAssistantMessage, fauxToolCall, makeSession } =
   await createNativeIntercomReplay();
 
-nodeTest(
-  "rapid continuing turns coalesce empty sibling polls but a new prompt checks again",
-  async (t) => {
-    const rootSessionId = randomUUID();
-    const lineage = { rootSessionId, parentSessionId: rootSessionId };
-    const reader = await makeSession(t, "coalesced-roster", { lineage });
-    let polls = 0;
-    let now = 1000;
-    const write: unknown = Reflect.get(net.Socket.prototype, "write");
-    assert.ok(typeof write === "function");
-    t.mock.method(
-      net.Socket.prototype,
-      "write",
-      function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
-        if (
-          Buffer.isBuffer(args[0]) &&
-          args[0].subarray(4).toString().includes('"siblings":true')
-        ) {
-          polls++;
-          if (polls === 2) {
-            // Advance the monotonic clock while the second snapshot is in flight.
-            now += 500;
-          }
-        }
-        return Reflect.apply(write, this, args) === true;
-      },
-    );
-    t.mock.method(performance, "now", () => now);
-    const check = () =>
-      fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
-        stopReason: "toolUse",
-      });
-    reader.faux.setResponses([check, check, check, fauxAssistantMessage("Done.")]);
-    await reader.session.prompt("Take several tool turns without new siblings.");
-    assert.equal(reader.faux.state.callCount, 4);
-    assert.equal(
-      polls,
-      2,
-      "check before the prompt and once across consecutive intermediate turns",
-    );
-    reader.faux.setResponses([fauxAssistantMessage("Done again.")]);
-    await reader.session.prompt("A separate prompt must check fresh presence.");
-    assert.equal(polls, 3);
-  },
-);
+nodeTest("a sibling becoming active after an empty turn appears on the next turn", async (t) => {
+  const rootSessionId = randomUUID();
+  const lineage = { rootSessionId, parentSessionId: rootSessionId };
+  const reader = await makeSession(t, "fast-roster", { lineage });
+  const peer = new IntercomClient();
+  t.after(() => peer.disconnect());
+  await peer.connect({ ...lineage, name: "fast-writer", cwd: root, model: "fixture" });
+  const workingOn = "updating the wire format";
+  // Keep both turn boundaries within the old polling interval regardless of machine speed.
+  t.mock.method(performance, "now", () => 1000);
+  const requests: string[] = [];
+  const check = () =>
+    fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+      stopReason: "toolUse",
+    });
+  reader.faux.setResponses([
+    ({ messages }) => {
+      requests.push(JSON.stringify(messages));
+      return check();
+    },
+    async ({ messages }) => {
+      requests.push(JSON.stringify(messages));
+      peer.updatePresence({ status: "thinking", workingOn });
+      await waitFor(
+        async () =>
+          (await reader.sender.listSessions()).some(
+            (row) => row.id === peer.sessionId && row.workingOn === workingOn,
+          ),
+        "sibling's new claim reaches the broker",
+      );
+      return check();
+    },
+    ({ messages }) => {
+      requests.push(JSON.stringify(messages));
+      return fauxAssistantMessage("Done.");
+    },
+  ]);
+  await reader.session.prompt("Take several quick tool turns.");
+  assert.equal(requests.length, 3);
+  assert.doesNotMatch(text(requests[0]), /Intercom: active siblings/u);
+  assert.doesNotMatch(text(requests[1]), /Intercom: active siblings/u);
+  assert.match(
+    text(requests[2]),
+    /Intercom: active siblings.*fast-writer.*updating the wire format/u,
+  );
+});
 
 nodeTest("native siblings share active assignments only on natural requests", async (t) => {
   const rootSessionId = randomUUID();

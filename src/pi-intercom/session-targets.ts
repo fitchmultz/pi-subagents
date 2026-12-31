@@ -455,21 +455,6 @@ export type NativeGitHeadSnapshot =
   | { readonly headPath: string; readonly headContent: string }
   | { readonly headPath: null; readonly headContent: null };
 
-type GitConfigSnapshot = { readonly file: string; readonly stamp: string | undefined };
-export type SettledGitHeadSnapshot = NativeGitHeadSnapshot & {
-  readonly config?: GitConfigSnapshot;
-};
-
-export async function readGitConfigSnapshot(file: string): Promise<GitConfigSnapshot> {
-  try {
-    const { mtimeNs, size, ino } = await stat(file, { bigint: true });
-    return { file, stamp: `${mtimeNs}:${size}:${ino}` };
-  } catch (error) {
-    const missing = hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
-    return { file, stamp: missing ? "missing" : undefined };
-  }
-}
-
 /**
  * Inspect `.git/HEAD` natively in Node without spawning `git`.
  * Returns `null` when the directory needs a full `git` probe (bare repo, unreadable, etc.).
@@ -522,45 +507,24 @@ function buildGitContext(
   };
 }
 
-// All linked worktrees share Git's origin config. Keep negative results only
-// for completed probes, and share in-flight probes across concurrent callers.
-const repositoryKeys = new Map<
-  string,
-  { readonly stamp: string; readonly lookup: ReturnType<typeof repositoryIdentity> }
->();
-
-async function cachedRepositoryIdentity(config: GitConfigSnapshot, cwd: string) {
-  const { file, stamp } = config;
-  const cached = repositoryKeys.get(file);
-  if (cached !== undefined && cached.stamp === stamp) {
-    return await cached.lookup;
-  }
-  const lookup = repositoryIdentity(cwd);
-  if (stamp !== undefined) {
-    repositoryKeys.set(file, { stamp, lookup });
-  }
-  const outcome = await lookup;
-  if (!outcome.settled && repositoryKeys.get(file)?.lookup === lookup) {
-    repositoryKeys.delete(file);
-  }
-  return outcome;
-}
-
 async function gitContextIdentity(
   cwd: string,
   gitDirectory: string | undefined,
   previous: SessionGitContext | undefined,
+  signal?: AbortSignal,
 ) {
   if (gitDirectory === undefined) {
-    return { key: undefined, settled: false, config: undefined };
+    return { key: undefined, settled: false };
   }
-  const config = await readGitConfigSnapshot(path.join(gitDirectory, "config"));
-  const repo = await cachedRepositoryIdentity(config, cwd);
+  const repo = await repositoryIdentity(cwd, signal);
+  if (repo.settled) {
+    return repo;
+  }
   const previousKey =
     previous?.projectId === projectIdFromGitCommonDirectory(cwd, gitDirectory)
       ? previous.repoKey
       : undefined;
-  return { ...repo, config, key: repo.settled ? repo.key : previousKey };
+  return { key: previousKey, settled: false };
 }
 
 export async function resolveSessionGitContext(
@@ -584,7 +548,7 @@ export async function resolveGitHeadContext(
   previous?: SessionGitContext,
 ): Promise<{
   readonly context: SessionGitContext;
-  readonly headSnapshot: SettledGitHeadSnapshot | null;
+  readonly headSnapshot: NativeGitHeadSnapshot | null;
 }> {
   if (head?.headPath === null) {
     return { context: buildGitContext(cwd, undefined, undefined), headSnapshot: head };
@@ -596,15 +560,12 @@ export async function resolveGitHeadContext(
     const context = previous?.cwd === cwd ? previous : buildGitContext(cwd, undefined, undefined);
     return { context: { ...context, gitPending: true }, headSnapshot: null };
   }
-  const repo = await gitContextIdentity(cwd, gitDirectory, previous);
+  const repo = await gitContextIdentity(cwd, gitDirectory, previous, signal);
   signal?.throwIfAborted();
   return {
     context: buildGitContext(cwd, gitDirectory, gitBranch, repo.key),
     // A failed probe must be retried even if HEAD hasn't changed.
-    headSnapshot:
-      head !== null && repo.settled && gitBranch !== undefined && repo.config?.stamp !== undefined
-        ? { ...head, config: repo.config }
-        : null,
+    headSnapshot: repo.settled && gitBranch !== undefined ? head : null,
   };
 }
 

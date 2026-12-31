@@ -19,11 +19,9 @@ import { asError } from "./validation.ts";
 import {
   nativePeerId,
   type NativeGitHeadSnapshot,
-  readGitConfigSnapshot,
   readNativeGitHeadSnapshot,
   resolveGitHeadContext,
   type SessionGitContext,
-  type SettledGitHeadSnapshot,
 } from "./session-targets.ts";
 import type { WakeResult } from "../shared/parking.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
@@ -98,7 +96,7 @@ export class IntercomConnection {
     readonly controller: AbortController;
     readonly promise: Promise<void>;
   } | null = null;
-  private gitHeadCache: (SettledGitHeadSnapshot & { readonly cwd: string }) | null = null;
+  private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
   private gitRefreshPending = false;
   private readonly reporter: BackgroundReporter;
   constructor(
@@ -365,7 +363,7 @@ export class IntercomConnection {
     const generation = this.lifecycle.generation;
     try {
       const snapshot = await this.readGitHead(cwd, force);
-      if (controller.signal.aborted || (await this.unchangedGitHead(cwd, snapshot))) {
+      if (controller.signal.aborted || this.unchangedGitHead(cwd, snapshot)) {
         return;
       }
       const { context, headSnapshot } = await resolveGitHeadContext(
@@ -386,19 +384,13 @@ export class IntercomConnection {
       }
     }
   }
-  private async unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null) {
+  private unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null): boolean {
     const cached = this.gitHeadCache;
-    if (
-      snapshot === null ||
-      cached?.cwd !== cwd ||
-      cached.headPath !== snapshot.headPath ||
-      cached.headContent !== snapshot.headContent
-    ) {
-      return false;
-    }
     return (
-      cached.config === undefined ||
-      (await readGitConfigSnapshot(cached.config.file)).stamp === cached.config.stamp
+      snapshot !== null &&
+      cached?.cwd === cwd &&
+      cached.headPath === snapshot.headPath &&
+      cached.headContent === snapshot.headContent
     );
   }
   private startGitRefresh(force = true): Promise<void> {
