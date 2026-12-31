@@ -1137,3 +1137,89 @@ nodeTest(
     );
   },
 );
+
+nodeTest(
+  "passive device leads match mixed-case passiveDevices and bootstrap aliases while stopping revoked publishers",
+  { timeout: 10_000 },
+  async (t) => {
+    const f = publicationFixture(t);
+    const configPath = path.join(agentDir, "intercom/config.json");
+
+    // Receiver has mixed-case passiveDevices ("MOBILE") vs canonical otherDevices ("mobile").
+    writeFileSync(
+      configPath,
+      JSON.stringify({ device: "Far", otherDevices: ["mobile"], passiveDevices: ["MOBILE"] }),
+    );
+    const receiver = new DeviceLeads(new Map());
+    t.after(() => receiver.stop());
+    const pulls = observeDeviceProcesses(t);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const reader = {
+      lead: { signals: f.work.leadSignals, devices: ["MOBILE"], paths: f.work.leadPaths },
+    };
+
+    assert.deepEqual(receiver.matches(reader), []);
+    await nextTurn();
+    assert.equal(pulls.length, 1);
+    await pulls[0];
+    await nextTurn();
+    assert.match(
+      text(f.devices.calls()[0]),
+      /-o BatchMode=yes -o ConnectTimeout=10 -S none -o ControlMaster=no -o ServerAliveInterval=0 -o TCPKeepAlive=no mobile /u,
+      "lead lookups preserve PRIVATE_SSH_OPTIONS and canonical otherDevices alias",
+    );
+
+    // Mixed-case passiveDevices must park after an empty bootstrap instead of polling every 30s.
+    now += 3_600_000;
+    assert.deepEqual(receiver.matches(reader), []);
+    await nextTurn();
+    assert.equal(pulls.length, 1, "mixed-case passive device parks silently after empty bootstrap");
+
+    // Publisher configured with lowercase otherDevices ("far") must match bootstrap("FAR")
+    // and publish with origin "Mobile" using PRIVATE_SSH_OPTIONS, then stop when revoked.
+    const { leads, file } = await localDevice(t, f, {
+      device: "Mobile",
+      otherDevices: ["far"],
+      publishLeads: true,
+    });
+    mkdirSync(f.devices.farRuntime, { recursive: true });
+    await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
+    await once(server, "listening");
+    const connected = once(server, "connection", { signal: AbortSignal.timeout(5000) });
+    leads.bootstrap("FAR");
+    const socket: unknown = (await connected)[0];
+    assert.ok(socket instanceof net.Socket);
+    const committed: PromiseWithResolvers<string> = Promise.withResolvers();
+    try {
+      socket.on(
+        "data",
+        createMessageReader((value) => {
+          const frame = record(value);
+          if (frame["row"] === undefined) {
+            writeMessage(socket, { type: "published" });
+            committed.resolve(text(frame["origin"]));
+          }
+        }, committed.reject),
+      );
+      assert.equal(await committed.promise, "Mobile");
+      const publishCall = f.devices.calls().find((line) => line.includes(" far "));
+      assert.match(
+        text(publishCall),
+        /-S none -o ControlMaster=no -o ServerAliveInterval=0 -o TCPKeepAlive=no far /u,
+        "live publication preserves PRIVATE_SSH_OPTIONS and canonical alias",
+      );
+
+      // Disabling publishLeads stops the live outgoing publisher stream immediately.
+      const closed = once(socket, "close", { signal: AbortSignal.timeout(5000) });
+      writeFileSync(
+        file,
+        JSON.stringify({ device: "Mobile", otherDevices: ["far"], publishLeads: false }),
+      );
+      leads.changed();
+      await closed;
+    } finally {
+      socket.destroy();
+    }
+  },
+);

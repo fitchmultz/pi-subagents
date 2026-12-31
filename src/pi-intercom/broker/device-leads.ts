@@ -1,4 +1,4 @@
-import { intercomConfigPath, readIntercomConfig } from "../config.ts";
+import { IntercomConfigCache, type IntercomConfig } from "../config.ts";
 import { setImmediate as yieldToBroker } from "node:timers/promises";
 import type { Socket } from "node:net";
 import {
@@ -64,9 +64,23 @@ function lead(row: SessionInfo): RemoteLead[] {
   return [{ id: row.id, name: row.name, signals: row.leadSignals }];
 }
 
+function hasAlias(aliases: readonly string[] | undefined, target: string): boolean {
+  if (aliases === undefined || aliases.length === 0) {
+    return false;
+  }
+  const lowered = target.toLowerCase();
+  return aliases.some((alias) => alias.toLowerCase() === lowered);
+}
+
+function canonicalAlias(aliases: readonly string[], target: string): string | undefined {
+  const lowered = target.toLowerCase();
+  return aliases.find((alias) => alias.toLowerCase() === lowered);
+}
+
 /** Shared across requesting mains. No polling or SSH on the session's prompt path. */
 export class DeviceLeads {
-  private config = readIntercomConfig(intercomConfigPath());
+  private readonly configCache = new IntercomConfigCache();
+  private config: IntercomConfig = this.configCache.read();
   private readonly cache = new Map<string, Snapshot>();
   private readonly incoming = new Map<string, Publication>();
   private readonly outgoing = new Map<string, ReturnType<typeof publishDeviceLeads>>();
@@ -110,14 +124,17 @@ export class DeviceLeads {
   /** A running broker follows profile edits without keeping old streams or
    * letting a queued lookup contact an alias that was just removed. */
   private reload(): void {
-    const next = readIntercomConfig(intercomConfigPath());
+    const next = this.configCache.reload();
+    if (next === undefined) {
+      return;
+    }
     const previous = this.config;
     this.config = next;
     for (const target of previous.otherDevices) {
       const removed = next.device !== previous.device || !next.otherDevices.includes(target);
       if (
         removed ||
-        previous.passiveDevices?.includes(target) !== next.passiveDevices?.includes(target)
+        hasAlias(previous.passiveDevices, target) !== hasAlias(next.passiveDevices, target)
       ) {
         this.cache.delete(target);
         const live = this.incoming.get(target);
@@ -143,16 +160,19 @@ export class DeviceLeads {
     return this.retries.has(target) || Date.now() < (this.backoff.get(target)?.at ?? 0);
   }
 
-  private schedulePublication(changed: boolean, subscriber?: string): void {
-    this.reload();
-    const { device, publishLeads, otherDevices } = this.config;
-    if (device === undefined || publishLeads !== true || this.abort.signal.aborted) {
-      return;
+  private queueTargets(
+    otherDevices: readonly string[],
+    changed: boolean,
+    subscriber: string | undefined,
+  ): void {
+    let candidates: readonly string[];
+    if (subscriber === undefined) {
+      candidates = otherDevices;
+    } else {
+      const requested = canonicalAlias(otherDevices, subscriber);
+      candidates = requested === undefined ? [] : [requested];
     }
-    for (const target of otherDevices) {
-      if (subscriber !== undefined && subscriber !== target) {
-        continue;
-      }
+    for (const target of candidates) {
       const stream = this.outgoing.get(target);
       if (stream && !changed) {
         stream.probe();
@@ -165,6 +185,15 @@ export class DeviceLeads {
       }
       this.targets.add(target);
     }
+  }
+
+  private schedulePublication(changed: boolean, subscriber?: string): void {
+    this.reload();
+    const { device, publishLeads, otherDevices } = this.config;
+    if (device === undefined || publishLeads !== true || this.abort.signal.aborted) {
+      return;
+    }
+    this.queueTargets(otherDevices, changed, subscriber);
     if (this.targets.size === 0) {
       return;
     }
@@ -239,33 +268,38 @@ export class DeviceLeads {
     stream.update(frames);
   }
 
-  private accepts(socket: Socket, origin: string, commit: boolean): boolean {
-    if (commit || this.incoming.get(origin)?.socket !== socket) {
+  private acceptedOrigin(socket: Socket, origin: string, commit: boolean): string | undefined {
+    const current = canonicalAlias(this.config.otherDevices, origin);
+    if (commit || current === undefined || this.incoming.get(current)?.socket !== socket) {
       this.reload();
     }
-    return (
-      writableSocket(socket) &&
-      this.config.otherDevices.includes(origin) &&
-      this.config.passiveDevices?.includes(origin) === true
-    );
+    const device = canonicalAlias(this.config.otherDevices, origin);
+    if (
+      !writableSocket(socket) ||
+      device === undefined ||
+      !hasAlias(this.config.passiveDevices, device)
+    ) {
+      return undefined;
+    }
+    return device;
   }
 
   /** A row per frame preserves large inventories. Publish only complete snapshots,
    * and let only the current connection withdraw one on EOF. */
   receive(socket: Socket, msg: UnknownRecord): void {
     const { origin, row } = msg;
-    if (
-      msg["version"] !== 1 ||
-      !isAddressName(origin) ||
-      !this.accepts(socket, origin, row === undefined)
-    ) {
+    const device =
+      msg["version"] === 1 && isAddressName(origin)
+        ? this.acceptedOrigin(socket, origin, row === undefined)
+        : undefined;
+    if (device === undefined) {
       if (writableSocket(socket)) {
         socket.end();
       }
       return;
     }
     if (msg["pong"] === true || msg["ping"] === true) {
-      const current = this.incoming.get(origin);
+      const current = this.incoming.get(device);
       if (current?.socket === socket) {
         heard(current);
         if (msg["ping"] === true) {
@@ -281,28 +315,28 @@ export class DeviceLeads {
         socket.destroy();
         return;
       }
-      this.publication(origin, socket).pending.push(item);
+      this.publication(device, socket).pending.push(item);
       socket.setTimeout(0);
       return;
     }
-    const publication = this.publication(origin, socket);
+    const publication = this.publication(device, socket);
     socket.setTimeout(0);
     heard(publication);
     const previous = publication.rows;
     publication.rows = publication.pending;
     publication.pending = [];
     if (publication.rows.length === 0) {
-      this.cache.set(origin, {
+      this.cache.set(device, {
         rows: [],
         refreshed: Date.now(),
         pending: false,
         retryMs: Number.POSITIVE_INFINITY,
       });
     } else {
-      this.cache.delete(origin);
+      this.cache.delete(device);
     }
     if (JSON.stringify(previous) !== JSON.stringify(publication.rows)) {
-      this.notify(origin, [...previous, ...publication.rows]);
+      this.notify(device, [...previous, ...publication.rows]);
     }
     writeMessage(socket, { type: "published" });
   }
@@ -337,7 +371,7 @@ export class DeviceLeads {
     }
     for (const device of otherDevices) {
       // Only pull aliases configured by both the broker owner and the requesting main.
-      if (!local.devices.includes(device)) {
+      if (!hasAlias(local.devices, device)) {
         continue;
       }
       for (const row of this.snapshot(device)) {
@@ -416,7 +450,7 @@ export class DeviceLeads {
     ) {
       return;
     }
-    const passive = this.config.passiveDevices?.includes(device) === true;
+    const passive = hasAlias(this.config.passiveDevices, device);
     const result = await listDeviceLeads(device, self, this.abort.signal, passive).catch(
       () => undefined,
     );
@@ -447,7 +481,7 @@ export class DeviceLeads {
       const local = peer.lead?.signals;
       if (
         local &&
-        peer.lead?.devices.includes(device) === true &&
+        hasAlias(peer.lead?.devices, device) &&
         reachable(peer) &&
         changed.some((row) => overlap(local, row.signals) !== undefined)
       ) {
