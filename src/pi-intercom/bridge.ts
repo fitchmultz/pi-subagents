@@ -522,7 +522,12 @@ class Bridge {
           progress.peer = id;
         },
       });
-      session.guard(signal);
+      session.guard(
+        signal,
+        operation.route === "POST /v1/send" && typeof data["id"] === "string"
+          ? data["id"]
+          : undefined,
+      );
       if (progress.emptyInboxTimeout) {
         session.countEmptyPoll();
       } else {
@@ -539,6 +544,7 @@ class Bridge {
         requestId,
         peer: progress.peer,
         result: fault.code,
+        ...(fault.details["deliveryUnknown"] === true ? { deliveryUnknown: true } : {}),
       });
       replyFault(res, requestId, fault);
     } finally {

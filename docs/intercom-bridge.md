@@ -193,12 +193,18 @@ retries. A lost response is **UNKNOWN**, not proof that a message was unsent.
 | ------------------- | ------------------------------------------ | ---------------------------------------------------------- |
 | `POST /v1/register` | `{}`                                       | credential-derived `sessionId`, `name`                     |
 | `GET /v1/list`      | none                                       | `sessionId`, peers with exact IDs/unambiguous targets      |
-| `POST /v1/send`     | `{to,message,messageId?}`                  | real broker send receipt                                   |
-| `POST /v1/last`     | `{to,entryId?,offset?,limit?}`             | last response and paging metadata at the top level         |
+| `POST /v1/send`     | `{to,exact?,message,messageId?}`           | real broker send receipt with the resolved `recipient` ID  |
+| `POST /v1/last`     | `{to,exact?,entryId?,offset?,limit?}`      | last response and paging metadata at the top level         |
 | `GET /v1/inbox`     | `after`, `limit=1..256`, `waitMs=0..10000` | complete envelopes, `nextCursor`, `hasMore`, loss metadata |
 | `POST /v1/ack`      | `{ids}` (at most 256)                      | `acked`; durable intake ownership transferred              |
 
-`to` uses the existing exact-ID/name resolver; ambiguity never selects a peer.
+By default, `to` uses the existing resolver; ambiguity never selects a peer.
+To send to or read the peer selected from a list, pass its `id` as `to` and
+`exact: true`. Only that case-sensitive broker ID can match, even if another
+peer takes its name. An older bridge rejects the unknown `exact` field; do not
+retry without it. Both routes pin the resolved ID on the broker hop, including
+when `to` was a name or alias. If the broker does not support exact addressing,
+upgrade it before retrying. The `recipient` in a successful send is the bare broker ID.
 Explicit message IDs survive byte-for-byte. Use a fresh `--id` / `messageId` for
 each new logical message; reuse it only to retry that same message. Updated native
 recipients ignore an already-admitted ID even if a retry changes its payload,
@@ -208,6 +214,8 @@ ID to send a different instruction.
 Every `send` delivers as immediate steering. Acceptance means transport/broker
 admission, not native journal persistence, model start, reply completion or task
 completion. A bare `ok:true` is not an acceptance receipt.
+An error with `error.deliveryUnknown: true` means the send may have reached the
+peer; `error.id` is its message ID. A lost HTTP response has the same uncertainty.
 Unknown legacy JSON fields on `POST /v1/send` are ignored for backwards
 compatibility with older remote helpers and delivered as steering sends.
 

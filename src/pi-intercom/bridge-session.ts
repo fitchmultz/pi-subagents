@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { IntercomClient, SendError } from "./broker/client.ts";
+import type { BrokerTarget } from "./broker/targets.ts";
 import { resolveSessionGitContext, type SessionGitContext } from "./session-targets.ts";
 import { loadConfig as loadIntercomConfig, type IntercomConfig } from "./config.ts";
 import { LAST_MESSAGE_TIMEOUT_ERROR } from "./broker/last.ts";
@@ -9,7 +10,7 @@ import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
 import { Fault, cancelled, log, wait } from "./bridge-protocol.ts";
 import { Mailbox, type MailboxLease } from "./bridge-mailbox.ts";
-import { hasErrorCode, type UnknownRecord } from "../shared/unknown.ts";
+import { errorMessage, hasErrorCode, type UnknownRecord } from "../shared/unknown.ts";
 import type { Operation } from "./bridge-routes.ts";
 import type { RequestContext } from "./bridge-http.ts";
 import { resolveBridgeTarget, bridgeSessionList } from "./bridge-target.ts";
@@ -19,6 +20,11 @@ const IDLE_TIMEOUT = 5 * 60 * 1000;
 interface SendOptions {
   readonly messageId?: string | undefined;
 }
+
+function unconfirmed(fault: Readonly<Fault>, id: string): Fault {
+  return new Fault(fault.status, fault.code, fault.message, { id, deliveryUnknown: true });
+}
+
 export interface SessionOwner {
   readonly intercom?: Pick<IntercomConfig, "sendTimeoutMs" | "listTimeoutMs">;
   readonly stateDir?: string | undefined;
@@ -115,13 +121,20 @@ export class Session {
     return client;
   }
 
-  guard(signal?: AbortSignal): void {
-    signal?.throwIfAborted();
-    const reason = this.closeReason;
-    if (reason) {
-      throw reason;
+  guard(signal?: AbortSignal, acceptedSendId?: string): void {
+    try {
+      signal?.throwIfAborted();
+      const reason = this.closeReason;
+      if (reason) {
+        throw reason;
+      }
+      this.authorize();
+    } catch (error) {
+      if (acceptedSendId !== undefined && error instanceof Fault) {
+        throw unconfirmed(error, acceptedSendId);
+      }
+      throw error instanceof Error ? error : new Error(errorMessage(error));
     }
-    this.authorize();
   }
   private get closeReason(): Fault | undefined {
     switch (this.phase.kind) {
@@ -382,7 +395,7 @@ export class Session {
     await this.connect(signal);
     const client = this.client;
     try {
-      return await wait(request(client), signal);
+      return await request(client);
     } catch (error) {
       // Only the ordered reconnect frame replaces this client. All accepted sends
       // precede that barrier; a socket failure with unknown delivery never retries.
@@ -390,14 +403,14 @@ export class Session {
         throw error;
       }
       await this.connect(signal);
-      return await wait(request(this.client), signal);
+      return await request(this.client);
     }
   }
   private async peers(signal: AbortSignal): Promise<SessionInfo[]> {
     this.guard(signal);
     let peers: SessionInfo[];
     try {
-      peers = await this.brokerRequest(signal, (client) => client.listSessions());
+      peers = await this.brokerRequest(signal, (client) => wait(client.listSessions(), signal));
     } catch (error) {
       cancelled(signal);
       if (hasErrorCode(error, "list_timeout")) {
@@ -408,9 +421,12 @@ export class Session {
     this.guard(signal);
     return peers;
   }
-  private async target(to: string, signal: AbortSignal): Promise<SessionInfo> {
+  private async target(address: BrokerTarget, signal: AbortSignal): Promise<BrokerTarget> {
     const peers = await this.peers(signal);
-    return resolveBridgeTarget(peers, to, this.selfId);
+    const peer = resolveBridgeTarget(peers, address.to, this.selfId, address.exact);
+    // Even a scalar alias is pinned once resolved. A second lookup could reach
+    // a replacement peer and make the receipt name the wrong recipient.
+    return { to: peer.id, exact: true };
   }
   private async readLast(
     operation: Extract<Operation, { readonly route: "POST /v1/last" }>,
@@ -418,12 +434,12 @@ export class Session {
   ): Promise<UnknownRecord> {
     const { signal } = context;
     await this.connect(signal);
-    const peer = await this.target(operation.to, signal);
-    context.onPeer(peer.id);
+    const target = await this.target(operation, signal);
+    context.onPeer(target.to);
     this.guard(signal);
     const timedOut = () => new Fault(504, "list_timeout", "Broker history read deadline exceeded.");
     const result = await this.brokerRequest(signal, (client) =>
-      client.last(peer.id, operation.query, signal),
+      wait(client.last(target, operation.query, signal), signal),
     ).catch((error: unknown) => {
       cancelled(signal);
       if (
@@ -441,25 +457,33 @@ export class Session {
     return { ...result };
   }
   async send(
-    peer: string,
+    target: string | BrokerTarget,
     message: string,
     context: RequestContext,
     options: SendOptions = {},
   ): Promise<SendResult> {
     await this.connect(context.signal);
     const { signal, requestId } = context;
+    const peer = typeof target === "string" ? target : target.to;
     context.onPeer(peer);
     this.guard(signal);
     const id = options.messageId ?? randomUUID();
     log("send", { ...this.fields(), requestId, peer, messageId: id, result: "attempt" });
     let result: SendResult;
     try {
-      result = await this.brokerRequest(signal, (client) =>
-        client.send(peer, { text: message, ...options, messageId: id }),
-      );
+      result = await this.brokerRequest(signal, (client) => {
+        this.guard(signal);
+        // Cancellation retires the session and fails pending sends. Let the
+        // transport classify the outcome before translating the cancellation.
+        return client.send(target, { text: message, ...options, messageId: id });
+      });
     } catch (error) {
-      cancelled(signal);
-      if (error instanceof SendError && error.outcome.kind === "not-sent") {
+      if (!(error instanceof SendError)) {
+        cancelled(signal);
+        throw error;
+      }
+      if (error.outcome.kind === "not-sent") {
+        cancelled(signal);
         const fault = new Fault(
           503,
           "broker_unavailable",
@@ -471,16 +495,19 @@ export class Session {
         }
         throw fault;
       }
-      const fault = new Fault(
-        504,
-        "send_unconfirmed",
-        "Broker acknowledgement was not received; delivery is unknown. Do not automatically retry.",
-        { id, deliveryUnknown: true },
-      );
+      const reason: unknown = signal.reason;
+      const fault =
+        reason instanceof Fault
+          ? reason
+          : new Fault(
+              504,
+              "send_unconfirmed",
+              "Broker acknowledgement was not received; delivery is unknown. Do not automatically retry.",
+            );
       this.close(fault);
-      throw fault;
+      throw unconfirmed(fault, id);
     }
-    this.guard(signal);
+    this.guard(signal, result.accepted ? id : undefined);
     log("send_result", {
       ...this.fields(),
       requestId,
@@ -582,11 +609,11 @@ export class Session {
           sessions: bridgeSessionList(await this.peers(context.signal)),
         };
       case "POST /v1/send": {
-        const peer = await this.target(operation.to, context.signal);
-        const receipt = await this.send(peer.id, operation.message, context, {
+        const target = await this.target(operation, context.signal);
+        const receipt = await this.send(target, operation.message, context, {
           messageId: operation.messageId,
         });
-        return { ...receipt };
+        return { ...receipt, recipient: target.to };
       }
     }
   }

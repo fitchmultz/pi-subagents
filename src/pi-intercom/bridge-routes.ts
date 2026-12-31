@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
-import { isUnknownArray } from "../shared/unknown.ts";
+import { isUnknownArray, type UnknownRecord } from "../shared/unknown.ts";
+import type { BrokerTarget } from "./broker/targets.ts";
 import { Fault, INBOX_COUNT, label, object, text } from "./bridge-protocol.ts";
 import { body } from "./bridge-http.ts";
 import { isLastMessageQuery, LAST_MESSAGE_PAGE_LIMIT, type LastMessageQuery } from "./types.ts";
@@ -13,13 +14,12 @@ export type Operation =
       readonly waitMs: number;
     }
   | { readonly route: "POST /v1/ack"; readonly ids: readonly string[] }
-  | { readonly route: "POST /v1/last"; readonly to: string; readonly query: LastMessageQuery }
-  | {
+  | (BrokerTarget & { readonly route: "POST /v1/last"; readonly query: LastMessageQuery })
+  | (BrokerTarget & {
       readonly route: "POST /v1/send";
-      readonly to: string;
       readonly message: string;
       readonly messageId?: string | undefined;
-    };
+    });
 type Route = Operation["route"];
 
 export function cancellationScopeFor(route: Route): "request" | "session" {
@@ -40,9 +40,10 @@ const fields = {
   "GET /v1/inbox": [],
   "POST /v1/register": [],
   "POST /v1/ack": ["ids"],
-  "POST /v1/last": ["to", "entryId", "offset", "limit"],
+  "POST /v1/last": ["to", "exact", "entryId", "offset", "limit"],
   "POST /v1/send": [
     "to",
+    "exact",
     "message",
     "messageId",
     // Accepted and ignored during the companion grok-pi-bridge (GPB-202) cutover:
@@ -148,6 +149,13 @@ export async function operationFor(
       return last(raw, route);
   }
 }
+function target({ to: value, exact }: UnknownRecord): BrokerTarget {
+  if (exact !== undefined && typeof exact !== "boolean") {
+    throw new Fault(400, "invalid_input", "exact must be a boolean.");
+  }
+  const to = label(value, "to");
+  return exact === true ? { to, exact } : { to: to.trim() };
+}
 function last(raw: unknown, route: "POST /v1/last"): Operation {
   const input = object(raw, fields[route]);
   const { offset, limit, entryId } = input;
@@ -160,7 +168,7 @@ function last(raw: unknown, route: "POST /v1/last"): Operation {
   }
   return {
     route,
-    to: label(input["to"], "to").trim(),
+    ...target(input),
     query: {
       entryId: entryId === undefined ? undefined : label(entryId, "entryId"),
       offset: typeof offset === "number" ? offset : undefined,
@@ -172,7 +180,7 @@ function send(raw: unknown): Extract<Operation, { readonly route: "POST /v1/send
   const input = object(raw, fields["POST /v1/send"]);
   return {
     route: "POST /v1/send",
-    to: label(input["to"], "to").trim(),
+    ...target(input),
     message: text(input["message"]),
     messageId:
       input["messageId"] === undefined ? undefined : label(input["messageId"], "message ID"),
