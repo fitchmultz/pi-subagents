@@ -556,6 +556,14 @@ export class IntercomClient extends EventEmitter {
     if (!pending) {
       return;
     }
+    if (
+      type === "delivery_failed" &&
+      msg["deliveryUnknown"] === true &&
+      typeof reason === "string"
+    ) {
+      pending.reject(new Error(reason));
+      return;
+    }
     pending.resolve({
       id: messageId,
       accepted: type !== "delivery_failed",

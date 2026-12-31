@@ -388,6 +388,7 @@ export type BrokerMessage =
       readonly type: "message";
       readonly from: SessionInfo;
       readonly message: Message;
+      readonly placementToken?: string;
     }
   | {
       readonly type: "last_request";
@@ -408,4 +409,9 @@ export type BrokerMessage =
       readonly reason: string;
       readonly recipient?: string;
     }
-  | { readonly type: "delivery_failed"; readonly messageId: string; readonly reason: string };
+  | {
+      readonly type: "delivery_failed";
+      readonly messageId: string;
+      readonly reason: string;
+      readonly deliveryUnknown?: true;
+    };
