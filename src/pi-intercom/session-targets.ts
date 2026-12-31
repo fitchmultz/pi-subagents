@@ -555,10 +555,7 @@ interface GitCheckoutHead {
   readonly originFiles: readonly GitConfigStamp[];
 }
 
-interface GitConfigStamp {
-  readonly file: string;
-  readonly stamp: string | undefined;
-}
+type GitConfigStamp = Readonly<{ file: string; stamp: string | undefined }>;
 
 export type NativeGitHeadSnapshot =
   | GitCheckoutHead
@@ -705,10 +702,9 @@ async function withOriginFiles(
   signal?: AbortSignal,
 ): Promise<GitCheckoutHead | null> {
   if (
-    head?.headContent === undefined ||
-    head.config === undefined ||
-    head.worktreeConfig === undefined ||
-    !records
+    !head ||
+    !records ||
+    [head.headContent, head.config, head.worktreeConfig].includes(undefined)
   ) {
     return null;
   }
@@ -735,8 +731,15 @@ async function withOriginFiles(
       }
     }
   }
-  files.delete(path.join(head.gitCommonDir, "config"));
-  files.delete(path.join(path.dirname(head.headPath), "config.worktree"));
+  const localDirs = { config: head.gitCommonDir, "config.worktree": path.dirname(head.headPath) };
+  for (const [name, dir] of Object.entries(localDirs)) {
+    files.delete(path.join(dir, name));
+    // Git can report a checkout's .git alias instead of the directory already sampled.
+    const alias = configFilePath(head.root, `.git/${name}`);
+    if (files.has(alias) && (await canonicalPath(path.dirname(alias))) === dir) {
+      files.delete(alias);
+    }
+  }
   const prior = new Map(head.originFiles.map((stamp) => [stamp.file, stamp]));
   const originFiles = await stampConfigFiles(files, prior);
   return originFiles.some(({ stamp }) => stamp === undefined) ? null : { ...head, originFiles };
@@ -812,12 +815,9 @@ export async function resolveGitHeadContext(
   signal?.throwIfAborted();
   const key =
     repo.key ?? (repo.settled ? undefined : previousAtCheckout(cwd, verified, previous)?.repoKey);
+  const context = buildGitContext(cwd, gitDirectory, gitBranch, key);
   return {
-    context: withCheckout(
-      buildGitContext(cwd, gitDirectory, gitBranch, key),
-      verified?.checkout,
-      !repo.settled,
-    ),
+    context: withCheckout(context, verified?.checkout, !repo.settled),
     // Checkout evidence survives a partial failure, but only settled probes can skip Git.
     headSnapshot: repo.snapshot,
   };
