@@ -50,7 +50,7 @@ export function isBrokerPidReused(pid: number, record: string, published?: numbe
   const separator = record.indexOf("\n");
   return (
     separator >= 0 &&
-    parseBrokerPid(record.slice(0, separator)) !== undefined &&
+    parseBrokerPid(record.slice(0, separator)) === pid &&
     isBrokerProcessReplaced(pid, record.slice(separator + 1), published)
   );
 }

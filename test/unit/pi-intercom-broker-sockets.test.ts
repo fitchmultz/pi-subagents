@@ -11,7 +11,11 @@ import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
 import { LastMessageRelay } from "../../src/pi-intercom/broker/last.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
-import { observeBrokerOwner, readBrokerOwner } from "../../src/pi-intercom/broker/pid.ts";
+import {
+  isBrokerPidReused,
+  observeBrokerOwner,
+  readBrokerOwner,
+} from "../../src/pi-intercom/broker/pid.ts";
 import { acquireSpawnClaim, isSpawnClaimActive } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { PUBLISH_LIVENESS_STALE_MS } from "../../src/pi-intercom/devices.ts";
 import { json, text } from "../support/assertions.ts";
@@ -80,8 +84,9 @@ nodeTest("Android broker ownership retires prior boots even for hidden, reused P
     for (const birth of [`Fri Dec 4 12:10:00 2026 ${pid}\n`, ""]) {
       const context = `${label}, ${birth === "" ? "clock only" : "birth and clock"}`;
       const payload = `${birth}clock ${saved} time:[42] 100\nversion 1.2.3\n`;
+      const record = `${pid}\n${payload}`;
       const claim = `${pid}\n1\n${payload}`;
-      writeFileSync(pidFile, `${pid}\n${payload}`);
+      writeFileSync(pidFile, record);
       writeFileSync(claimFile, claim);
 
       const probes = kill.mock.callCount();
@@ -99,6 +104,9 @@ nodeTest("Android broker ownership retires prior boots even for hidden, reused P
         const actual = readFileSync(claimFile, "utf8");
         if (retired) {
           assert.equal(actual.split("\n")[0], String(process.pid), context);
+          assert.equal(isBrokerPidReused(pid, record), true, context);
+          // An interrupted Android exchange can leave the candidate under the incumbent's filename.
+          assert.equal(isBrokerPidReused(pid + 1, record), false, context);
           assert.equal(kill.mock.callCount(), probes, context);
         } else {
           assert.equal(actual, claim, context);
