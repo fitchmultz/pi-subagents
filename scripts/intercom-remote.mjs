@@ -11,12 +11,14 @@ Environment: INTERCOM_BRIDGE_CA, INTERCOM_BRIDGE_CERT, INTERCOM_BRIDGE_KEY
 (owned private regular key, mode 0600), INTERCOM_BRIDGE_URL (HTTPS origin;
 default https://127.0.0.1:9443), INTERCOM_BRIDGE_TIMEOUT_MS (default 25000).
 
-send --to PEER --message TEXT [--id ID]
+send --to PEER [--exact] --message TEXT [--id ID]
   Exact peer IDs or existing unambiguous resolver names. Every send is immediate
   steering (wakes dormant/idle peers; delivers at the next tool boundary when busy).
   --id is preserved unchanged.
-last --to PEER [--entry-id ID] [--offset UTF16] [--limit 1..16384]
+last --to PEER [--exact] [--entry-id ID] [--offset UTF16] [--limit 1..16384]
   Read a page of a peer's latest completed response without starting a turn.
+  For send and last, --exact requires the full, case-sensitive peer ID.
+  Use --exact with the returned session.id when continuing a history read.
 inbox [--after CURSOR] [--limit 1..256] [--wait-ms 0..10000]
 ack ID [ID...] (at most 256)
   ACK transfers durable intake ownership.
@@ -33,8 +35,8 @@ const actions = {
   list: [],
   ack: [],
   inbox: ["after", "limit", "wait-ms"],
-  send: ["to", "message", "id"],
-  last: ["to", "entry-id", "offset", "limit"],
+  send: ["to", "exact", "message", "id"],
+  last: ["to", "exact", "entry-id", "offset", "limit"],
 };
 function messageId(/** @type {string | undefined} */ id) {
   const controls = /[\u0000-\u001f\u007f-\u009f]/;
@@ -65,6 +67,7 @@ function lastBody(/** @type {Record<string, string | boolean | undefined>} */ op
   }
   return {
     to,
+    exact: options["exact"] === true ? true : undefined,
     entryId: typeof entryId === "string" ? messageId(entryId) : undefined,
     offset: lastNumber(options["offset"], "offset", 0, Number.MAX_SAFE_INTEGER),
     limit: lastNumber(options["limit"], "limit", 1, 16384),
@@ -96,6 +99,7 @@ function requestBody(
     const { to, message } = requireSendOptions(options);
     return {
       to,
+      exact: options["exact"] === true ? true : undefined,
       message,
       messageId: messageId(typeof options["id"] === "string" ? options["id"] : undefined),
     };
@@ -170,6 +174,7 @@ try {
     options: {
       help: { type: "boolean", short: "h" },
       to: { type: "string" },
+      exact: { type: "boolean" },
       message: { type: "string" },
       id: { type: "string" },
       "entry-id": { type: "string" },

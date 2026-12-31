@@ -242,10 +242,16 @@ from 1 to 2,147,483,647 to override it. It accepts only
 
 ```sh
 node intercom-remote.mjs list
-node intercom-remote.mjs last --to EXACT_ID --limit 4096
-node intercom-remote.mjs send --to EXACT_ID --id REQUEST_ID --message 'Status?'
-node intercom-remote.mjs send --to ORIGINAL_SENDER_ID --message 'Answer'
+node intercom-remote.mjs last --to EXACT_ID --exact --limit 4096
+node intercom-remote.mjs last --to SESSION_ID --exact --entry-id ENTRY_ID --offset NEXT_OFFSET --limit 4096
+node intercom-remote.mjs send --to EXACT_ID --exact --id REQUEST_ID --message 'Status?'
+node intercom-remote.mjs send --to ORIGINAL_SENDER_ID --exact --message 'Answer'
 ```
+
+For a continuation, copy `session.id`, `entryId`, and `nextOffset` from the prior
+page. `--exact` keeps the read or send tied to that full, case-sensitive peer ID,
+even if another peer takes the same name. Omit `--exact` for ordinary name or ID
+prefix lookup.
 
 Replies are ordinary steering sends. The consumer must fsync the **complete
 sender/message envelope** before ACK. ACK
