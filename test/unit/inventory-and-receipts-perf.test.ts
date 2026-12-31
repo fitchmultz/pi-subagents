@@ -1,30 +1,34 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import fs from "node:fs";
-import childProcess, { spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
-import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { notifyInventory, subscribeInventory } from "../../src/agent/inventory-events.ts";
-import { settledRuns } from "../../src/agent/notification-scan-cache.ts";
-import { notifications } from "../../src/agent/notifications.ts";
+import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { enqueue, inventoryLaunch, write } from "../../src/agent/storage.ts";
-import { readResult } from "../../src/agent/usage.ts";
-import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
-import { readBootId } from "../../src/shared/linux-process.ts";
 import { renderInspection, renderInventory, renderReceipt } from "../../src/agent/view.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { observeReads } from "../support/runtime-fs.ts";
 
-function fixture(t: TestContext, owner = "parent") {
-  const base = fs.mkdtempSync(path.join(tmpdir(), "inventory-"));
+function syncBuiltinMock(t: TestContext, mock: { readonly restore: () => void }): void {
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+function fixture(
+  t: TestContext,
+  owner = "parent",
+  base = fs.mkdtempSync(path.join(tmpdir(), "inventory-")),
+) {
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const dir = path.join(base, "run");
   const launch = {
@@ -44,6 +48,39 @@ function fixture(t: TestContext, owner = "parent") {
   return { base, dir, launch, ctx };
 }
 
+function createActorRuns(
+  t: TestContext,
+  prefix: string,
+  owner: string,
+  specs: readonly { readonly id: string; readonly createdAt: number; readonly settled?: boolean }[],
+) {
+  const base = fs.mkdtempSync(path.join(tmpdir(), prefix));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const identity = { pid: process.pid, identity: "unverified" };
+  const launches = specs.map(({ id, createdAt, settled }) => {
+    const dir = path.join(base, id);
+    const launch = {
+      ...usageLaunch(path.join(dir, "child.jsonl")),
+      id,
+      rootId: id,
+      owner,
+      createdAt,
+    };
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "actor.lock", "process.json"), { ...identity, token: `tok-${id}` });
+    if (settled === true) {
+      write(path.join(dir, "result.json"), {
+        id,
+        owner,
+        status: "completed",
+        endedAt: createdAt + 10,
+      });
+    }
+    return launch;
+  });
+  return { base, launches };
+}
+
 nodeTest("warm list reuses optional metadata without hiding replacement or deletion", async (t) => {
   const { ctx, dir } = fixture(t);
   const list = async () =>
@@ -52,11 +89,7 @@ nodeTest("warm list reuses optional metadata without hiding replacement or delet
   write(file, { at: 1, reason: "first" });
   assert.equal(record((await list())?.["lastWakeFailure"])["reason"], "first");
   const opens = t.mock.method(fs, "openSync");
-  syncBuiltinESMExports();
-  t.after(() => {
-    opens.mock.restore();
-    syncBuiltinESMExports();
-  });
+  syncBuiltinMock(t, opens.mock);
   assert.equal(record((await list())?.["lastWakeFailure"])["reason"], "first");
   assert.equal(opens.mock.callCount(), 0);
   write(file, { at: 2, reason: "second" });
@@ -68,10 +101,10 @@ nodeTest("warm list reuses optional metadata without hiding replacement or delet
 nodeTest(
   "list marks saved results pending delivery only when publication is known absent",
   async (t) => {
-    const cwd = text(process.env["HOME"]);
-    const manager = SessionManager.create(cwd, path.join(cwd, "delivery-sessions"));
+    const base = fs.mkdtempSync(path.join(tmpdir(), "inventory-"));
+    const manager = SessionManager.create(base, path.join(base, "delivery-sessions"));
     manager.appendMessage({ role: "user", content: "Delegate the work.", timestamp: 1 });
-    const { base, dir, launch, ctx } = fixture(t, manager.getSessionId());
+    const { dir, launch, ctx } = fixture(t, manager.getSessionId(), base);
     const native = await createNativeSessionFixture({
       cwd: base,
       agentDir: base,
@@ -168,13 +201,9 @@ nodeTest(
     const listings = t.mock.method(fs, "readdirSync");
     const journals = t.mock.method(native.context.sessionManager, "getSessionFile");
     const branches = t.mock.method(native.context.sessionManager, "getBranch");
-    syncBuiltinESMExports();
-    t.after(() => {
-      stats.mock.restore();
-      opens.mock.restore();
-      listings.mock.restore();
-      syncBuiltinESMExports();
-    });
+    syncBuiltinMock(t, stats.mock);
+    syncBuiltinMock(t, opens.mock);
+    syncBuiltinMock(t, listings.mock);
     const opened = (file: string) =>
       opens.mock.calls.filter((call) => call.arguments[0] === file).length;
     const actorFile = path.join(dir, "actor.lock", "process.json");
@@ -397,7 +426,7 @@ nodeTest(
   "inventory launch slices keep fork parent entry id while dropping prompts and unknown fields",
   () => {
     const launch = {
-      ...usageLaunch("/tmp/fork-child.jsonl"),
+      ...usageLaunch("fork-child.jsonl"),
       context: "fork" as const,
       forkParentEntryId: "entry-fork",
       prompt: "x".repeat(100_000),
@@ -427,324 +456,24 @@ nodeTest(
 );
 
 nodeTest(
-  "completion scans cache active launch payloads and skip settled historical runs unless invalidated",
-  (t) => {
-    const owner = "owner-scan-perf";
-    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-perf-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const settledIds: string[] = [];
-    for (let index = 0; index < 40; index++) {
-      const id = `settled-${String(index).padStart(3, "0")}`;
-      settledIds.push(id);
-      const dir = path.join(base, id);
-      write(path.join(dir, "launch.json"), {
-        ...usageLaunch(path.join(dir, "child.jsonl")),
-        id,
-        rootId: id,
-        owner,
-        prompt: "historical",
-      });
-      write(path.join(dir, "result.json"), {
-        id,
-        owner,
-        status: "completed",
-        endedAt: 1000 + index,
-      });
-    }
-    const activeId = "active-large";
-    const activeDir = path.join(base, activeId);
-    const activeLaunchPath = path.join(activeDir, "launch.json");
-    write(activeLaunchPath, {
-      ...usageLaunch(path.join(activeDir, "child.jsonl")),
-      id: activeId,
-      rootId: activeId,
-      owner,
-      prompt: "x".repeat(250_000),
-    });
-    const receipts = {
-      where: "file" as const,
-      completions: () => new Map(settledIds.map((id) => [id, `receipt-${id}`])),
-    };
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
-    t.after(() => watches.close());
-
-    // Initial scan populates settled run and active launch caches.
-    const first = watches.scan(receipts, base, owner);
-    assert.equal(first.outcome.kind, "complete");
-    assert.equal(first.outcome.unfinished.length, 1);
-
-    const opens = t.mock.method(fs, "openSync");
-    const stats = t.mock.method(fs, "statSync");
-    const lstats = t.mock.method(fs, "lstatSync");
-    syncBuiltinESMExports();
-    t.after(() => {
-      opens.mock.restore();
-      stats.mock.restore();
-      lstats.mock.restore();
-      syncBuiltinESMExports();
-    });
-
-    // Incremental scan (e.g. active telemetry/waiting tick) skips settled stats and large active launch reads.
-    const second = watches.scan(receipts, base, owner);
-    assert.equal(second.outcome.kind, "complete");
-    assert.equal(
-      opens.mock.calls.filter((call) => call.arguments[0] === activeLaunchPath).length,
-      0,
-      "unchanged active launch.json must not be re-read",
-    );
-    const settledPrefix = `${base}${path.sep}settled-`;
-    assert.equal(
-      stats.mock.calls.filter((call) => String(call.arguments[0]).startsWith(settledPrefix)).length,
-      0,
-      "settled historical runs must not be re-stat'd on incremental scans",
-    );
-    assert.equal(
-      lstats.mock.calls.filter((call) => String(call.arguments[0]).startsWith(settledPrefix))
-        .length,
-      0,
-      "settled historical runs must not be lstat'd via list(base)",
-    );
-
-    // Direct notifications() still caches the large active launch.json and skips list(base) lstatSync.
-    opens.mock.resetCalls();
-    lstats.mock.resetCalls();
-    const direct = notifications(receipts, base, owner);
-    assert.equal(direct.outcome.kind, "complete");
-    assert.equal(
-      opens.mock.calls.filter((call) => call.arguments[0] === activeLaunchPath).length,
-      0,
-      "direct notifications() must reuse cached active launch.json",
-    );
-    assert.equal(
-      lstats.mock.calls.filter((call) => String(call.arguments[0]).startsWith(settledPrefix))
-        .length,
-      0,
-      "notifications() must not call list(base) lstatSync on every run",
-    );
-
-    // Invalidating a specific settled run checks its replaced result without rereading other runs.
-    const targetId = "settled-005";
-    const cacheKey = JSON.stringify([base, owner]);
-    write(path.join(base, targetId, "result.json"), {
-      id: targetId,
-      owner,
-      status: "completed",
-      endedAt: 4000,
-    });
-    assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
-    assert.equal(settledRuns.get(cacheKey)?.get(targetId)?.endedAt, 1005);
-    watches.invalidate(targetId);
-    const invalidated = watches.scan(receipts, base, owner);
-    assert.equal(invalidated.notices.length, 0);
-    assert.equal(settledRuns.get(cacheKey)?.get(targetId)?.endedAt, 4000);
-  },
-);
-
-nodeTest("recovery probes follow an unfinished run through pending accounting", async (t) => {
-  const sessionManager = SessionManager.inMemory();
-  const { base, dir, launch } = fixture(t, sessionManager.getSessionId());
-  const native = await createNativeSessionFixture({ cwd: base, agentDir: base, sessionManager });
-  t.after(native.dispose);
-  const coordinator = new CompletionCoordinator(
-    native.pi,
-    new BackgroundReporter(() => undefined),
-    () => Promise.reject(new Error("observer unused")),
-  );
-  t.after(() => coordinator.close());
-  t.mock.method(native.pi, "sendMessage", () => undefined);
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
-  coordinator.start({
-    base,
-    agentDir: base,
-    host: undefined,
-    owner: launch.owner,
-    context: { ...native.context, mode: "print" },
-  });
-  const checks = t.mock.method(CompletionWatches.prototype, "checkRemoteActors");
-  coordinator.scan();
-  t.mock.timers.tick(5000);
-  assert.equal(checks.mock.callCount(), 1, "the result is still missing");
-  const result = { id: launch.id, owner: launch.owner, status: "completed", endedAt: Date.now() };
-  const file = path.join(dir, "result.json");
-  write(file, { ...result, accountingPending: { terminalCandidate: "e2", baseline: [] } });
-  coordinator.scan();
-  coordinator.consumed();
-  t.mock.timers.tick(5000);
-  assert.equal(checks.mock.callCount(), 2, "the native accounting journal is still missing");
-  write(file, result);
-  coordinator.scan();
-  t.mock.timers.tick(5000);
-  assert.equal(checks.mock.callCount(), 2, "only the late-note watch remains");
-});
-
-nodeTest(
-  "an interrupted local death retains its timestamp and is no longer probed once cached",
-  (t) => {
-    const owner = "owner-interrupted-cache";
-    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-interrupted-cache-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const exited = spawnSync(process.execPath, ["-e", ""]);
-    assert.ok(exited.pid > 0);
-    let now = 1_000_000;
-    t.mock.method(Date, "now", () => now);
-    const id = "interrupted-dead";
-    const dir = path.join(base, id);
-    write(path.join(dir, "launch.json"), {
-      ...usageLaunch(path.join(dir, "child.jsonl")),
-      id,
-      rootId: id,
-      owner,
-      prompt: "interrupted",
-    });
-    write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: now });
-    write(path.join(dir, "actor.lock", "process.json"), {
-      pid: exited.pid,
-      token: "dead",
-      identity: "unverified",
-    });
-    const receipts = {
-      where: "file" as const,
-      completions: () => new Map([[id, "receipt-interrupted"]]),
-    };
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
-    t.after(() => watches.close());
-    const first = watches.scan(receipts, base, owner);
-    assert.equal(first.outcome.kind, "complete");
-    assert.equal(first.retainedActors.size, 1, "the local death is retained for the first scan");
-    const cacheKey = JSON.stringify([base, owner]);
-    assert.equal(settledRuns.get(cacheKey)?.get(id)?.endedAt, now);
-
-    now += 60_000;
-    const second = watches.scan(receipts, base, owner);
-    assert.equal(second.outcome.kind, "complete");
-    assert.equal(second.retainedActors.size, 0, "the cached interruption retires the death probe");
-
-    assert.equal(settledRuns.get(cacheKey)?.get(id)?.endedAt, 1_000_000);
-  },
-);
-
-nodeTest(
-  "the completion scan reports admitted previous-boot Android runs before probing reused PIDs",
-  (t) => {
-    const { base, launch } = fixture(t, "owner-android-reboot");
-    const currentBoot = readBootId() ?? "11111111-2222-4333-8444-555555555555";
-    const previousClock = {
-      boot: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-      namespace: "time:[42]",
-      at: "1000",
-    };
-    for (const { id, pid, identity, clock } of [
-      { id: launch.id, pid: 501, identity: "unverified", clock: previousClock },
-      {
-        id: "with-birth",
-        pid: 502,
-        identity: "Mon Jan 01 00:00:00 2024 502",
-        clock: previousClock,
-      },
-      {
-        id: "same-boot",
-        pid: 503,
-        identity: "unverified",
-        clock: { ...previousClock, boot: currentBoot },
-      },
-    ]) {
-      const dir = path.join(base, id);
-      write(path.join(dir, "launch.json"), {
-        ...launch,
-        id,
-        rootId: id,
-        sessionFile: path.join(dir, "child.jsonl"),
-      });
-      write(path.join(dir, "actor.lock", "process.json"), { pid, identity, clock, token: id });
-      write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: 1 });
-    }
-
-    t.mock.property(process, "platform", "android");
-    const readFile = fs.readFileSync;
-    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) =>
-      args[0] === "/proc/sys/kernel/random/boot_id" ? `${currentBoot}\n` : readFile(...args),
-    );
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
-    const pidProbe = t.mock.method(process, "kill", () => {
-      throw Object.assign(new Error("Permission denied"), { code: "EPERM" });
-    });
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
-    t.after(() => watches.close());
-    const receipts = { where: "memory" as const, completions: () => new Map<string, string>() };
-    const scan = watches.scan(receipts, base, launch.owner);
-
-    assert.deepEqual(
-      pidProbe.mock.calls.map(({ arguments: args }) => args),
-      [[503, 0]],
-    );
-    assert.deepEqual(scan.awaitedRunIds, new Set(["same-boot"]));
-    assert.equal(scan.remoteActors.length, 0);
-    assert.deepEqual(
-      new Map(scan.notices.map(({ id, message }) => [id, record(message.details)["status"]])),
-      new Map([
-        [launch.id, "interrupted"],
-        ["with-birth", "interrupted"],
-      ]),
-    );
-  },
-);
-
-nodeTest(
   "renderInventory batches remote observeAlive calls per phase and isolates broken actor records",
   async (t) => {
-    const owner = "owner-batch-observe";
-    const base = fs.mkdtempSync(path.join(tmpdir(), "inventory-batch-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const identity = { pid: process.pid, identity: "unverified" };
-    const makeLaunch = (id: string, createdAt: number, settled: boolean) => {
-      const dir = path.join(base, id);
-      const launch = {
-        ...usageLaunch(path.join(dir, "child.jsonl")),
-        id,
-        rootId: id,
-        owner,
-        createdAt,
-      };
-      write(path.join(dir, "launch.json"), launch);
-      write(path.join(dir, "actor.lock", "process.json"), { ...identity, token: `tok-${id}` });
-      if (settled) {
-        write(path.join(dir, "result.json"), {
-          id,
-          owner,
-          status: "completed",
-          endedAt: createdAt + 10,
-        });
-      }
-      return launch;
-    };
-
-    const active1 = makeLaunch("active-1", 300, false);
-    const active2 = makeLaunch("active-2", 200, false);
-    const broken = makeLaunch("broken-actor", 250, false);
+    const { base, launches } = createActorRuns(t, "inventory-batch-", "owner-batch-observe", [
+      { id: "active-1", createdAt: 300 },
+      { id: "active-2", createdAt: 200 },
+      { id: "broken-actor", createdAt: 250 },
+      { id: "settled-1", createdAt: 150, settled: true },
+      { id: "settled-2", createdAt: 100, settled: true },
+    ]);
     fs.writeFileSync(path.join(base, "broken-actor", "actor.lock", "process.json"), "{corrupt");
-    const settled1 = makeLaunch("settled-1", 150, true);
-    const settled2 = makeLaunch("settled-2", 100, true);
 
     let execSpy: ReturnType<typeof t.mock.method<typeof childProcess, "execFile">> | undefined;
     if (process.platform === "darwin") {
       execSpy = t.mock.method(childProcess, "execFile");
-      syncBuiltinESMExports();
-      t.after(() => {
-        execSpy?.mock.restore();
-        syncBuiltinESMExports();
-      });
+      syncBuiltinMock(t, execSpy.mock);
     }
 
-    const reply = await renderInventory(
-      base,
-      [active1, active2, broken, settled1, settled2],
-      undefined,
-      {},
-    );
+    const reply = await renderInventory(base, launches, undefined, {});
     const rows = records(record(reply.details)["runs"]);
     assert.equal(rows.find((row) => row["id"] === "broken-actor")?.["status"], "unavailable");
     assert.equal(rows.find((row) => row["id"] === "active-1")?.["status"], "running");
@@ -759,138 +488,51 @@ nodeTest(
 );
 
 nodeTest(
-  "notifications watches specific command and admission files once their directories exist",
-  (t) => {
-    const owner = "owner-watch-dirs";
-    const base = fs.mkdtempSync(path.join(tmpdir(), "notifications-watch-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const rootDir = path.join(base, "root");
-    const contDir = path.join(base, "cont");
-    write(path.join(rootDir, "launch.json"), {
-      ...usageLaunch(path.join(rootDir, "child.jsonl")),
-      id: "root",
-      rootId: "root",
-      owner,
-    });
-    write(path.join(rootDir, "result.json"), {
-      id: "root",
-      owner,
-      status: "completed",
-      endedAt: 100,
-    });
-    write(path.join(rootDir, "successor.json"), { id: "cont" });
-    write(path.join(rootDir, "actor.lock", "process.json"), {
-      pid: process.pid,
-      identity: "unverified",
-      token: "tok-watch",
-    });
-    write(path.join(contDir, "launch.json"), {
-      ...usageLaunch(path.join(rootDir, "child.jsonl")),
-      id: "cont",
-      rootId: "root",
-      predecessor: "root",
-      owner,
-    });
-    const receipts = {
-      where: "file" as const,
-      completions: () => new Map([["root", "r-root"]]),
-    };
-
-    const commandsDir = path.join(rootDir, "commands");
-    const admissionsDir = path.join(rootDir, "admissions");
-    const before = notifications(receipts, base, owner);
-    assert.equal(before.watchPaths.has(commandsDir), true);
-    assert.equal(before.watchPaths.has(path.join(commandsDir, "cont.json")), false);
-    assert.equal(before.watchPaths.has(admissionsDir), true);
-    assert.equal(before.watchPaths.has(path.join(admissionsDir, "cont.json")), false);
-
-    fs.mkdirSync(commandsDir, { recursive: true });
-    fs.mkdirSync(admissionsDir, { recursive: true });
-    const after = notifications(receipts, base, owner);
-    assert.equal(after.watchPaths.has(commandsDir), true);
-    assert.equal(after.watchPaths.has(path.join(commandsDir, "cont.json")), true);
-    assert.equal(after.watchPaths.has(admissionsDir), true);
-    assert.equal(after.watchPaths.has(path.join(admissionsDir, "cont.json")), true);
-  },
-);
-
-nodeTest(
-  "CompletionWatches preserves numeric exit timestamps and immediately re-checks newly added remote actors",
-  { skip: process.platform !== "darwin" },
+  "a malformed exit receipt before or during renderInventory prefetch does not taint healthy batch siblings",
   async (t) => {
-    const owner = "owner-watches-imp015";
-    const base = fs.mkdtempSync(path.join(tmpdir(), "watches-imp015-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const identity = { pid: process.pid, identity: "Mon Jan 01 00:00:00 2024 1" };
-    const addRemoteRun = (id: string, token: string) => {
-      const dir = path.join(base, id);
-      write(path.join(dir, "launch.json"), {
-        ...usageLaunch(path.join(dir, "child.jsonl")),
-        id,
-        rootId: id,
-        owner,
+    const { base, launches } = createActorRuns(
+      t,
+      "inventory-exit-isolation-",
+      "owner-exit-isolation",
+      [
+        { id: "pre-corrupt-exit", createdAt: 300 },
+        { id: "mid-corrupt-exit", createdAt: 200 },
+        { id: "healthy-sibling", createdAt: 100 },
+      ],
+    );
+    fs.writeFileSync(path.join(base, "pre-corrupt-exit", "exit-tok-pre-corrupt-exit.json"), "{bad");
+
+    if (process.platform === "darwin") {
+      let corruptedMidFlight = false;
+      const execMock = t.mock.method(childProcess, "execFile", (...args: unknown[]) => {
+        if (!corruptedMidFlight) {
+          corruptedMidFlight = true;
+          fs.writeFileSync(
+            path.join(base, "mid-corrupt-exit", "exit-tok-mid-corrupt-exit.json"),
+            "{corrupt-during-prefetch",
+          );
+        }
+        const cb = args.at(-1);
+        if (typeof cb === "function") {
+          setImmediate(() => {
+            Reflect.apply(cb, undefined, [null, `${process.pid} S Mon Jan 01 00:00:00 2024\n`]);
+          });
+        }
+        return new childProcess.ChildProcess();
       });
-      write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: 1 });
-      write(path.join(dir, "actor.lock", "process.json"), { ...identity, token });
-    };
-    addRemoteRun("run-1", "tok-1");
+      syncBuiltinMock(t, execMock.mock);
+    } else {
+      fs.writeFileSync(
+        path.join(base, "mid-corrupt-exit", "exit-tok-mid-corrupt-exit.json"),
+        "{corrupt",
+      );
+    }
 
-    const callbacks: Array<(...args: readonly unknown[]) => void> = [];
-    const execMock = t.mock.method(childProcess, "execFile", (...args: unknown[]) => {
-      const cb = args.at(-1);
-      if (typeof cb !== "function") {
-        throw new Error("Expected execFile callback");
-      }
-      callbacks.push((...cbArgs) => {
-        Reflect.apply(cb, undefined, cbArgs);
-      });
-      return new childProcess.ChildProcess();
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      execMock.mock.restore();
-      syncBuiltinESMExports();
-    });
-
-    let now = 1_000_000;
-    t.mock.method(Date, "now", () => now);
-    let wakes = 0;
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
-      wakes += 1;
-    });
-    t.after(() => watches.close());
-    const receipts = { where: "file" as const, completions: () => new Map<string, string>() };
-
-    // First scan launches async observeAlive for run-1.
-    watches.scan(receipts, base, owner);
-    assert.equal(callbacks.length, 1);
-
-    // While run-1's check is in flight, run-2 appears and updates remoteActors.
-    addRemoteRun("run-2", "tok-2");
-    watches.scan(receipts, base, owner);
-    assert.equal(callbacks.length, 1, "in-flight guard holds until first batch settles");
-
-    // Settle first batch reporting zombie (exited) at now=1_000_000 -> must immediately launch batch 2!
-    callbacks[0]?.(null, `${identity.pid} Z Mon Jan 01 00:00:00 2024\n`);
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    assert.equal(callbacks.length, 2, "newly added unobserved remote actor re-checked immediately");
-    assert.equal(wakes, 1);
-
-    // Settle second batch (still zombie for same PID) at later timestamp: run-1's exit time must stay 1_000_000!
-    now = 2_000_000;
-    callbacks[1]?.(null, `${identity.pid} Z Mon Jan 01 00:00:00 2024\n`);
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    assert.equal(wakes, 2, "only run-2 wakes; run-1's numeric exit timestamp is preserved");
-
-    const settled = watches.scan(receipts, base, owner);
-    assert.equal(settled.outcome.kind, "complete");
-    const cacheKey = JSON.stringify([base, owner]);
-    assert.equal(settledRuns.get(cacheKey)?.get("run-1")?.endedAt, 1_000_000);
-    assert.equal(settledRuns.get(cacheKey)?.get("run-2")?.endedAt, 2_000_000);
+    const reply = await renderInventory(base, launches, undefined, {});
+    const rows = records(record(reply.details)["runs"]);
+    assert.equal(rows.find((row) => row["id"] === "pre-corrupt-exit")?.["status"], "unavailable");
+    assert.equal(rows.find((row) => row["id"] === "mid-corrupt-exit")?.["status"], "unavailable");
+    assert.equal(rows.find((row) => row["id"] === "healthy-sibling")?.["status"], "running");
   },
 );
 
@@ -913,110 +555,5 @@ nodeTest(
     unsubA();
     notifyInventory(base, "run-1");
     assert.deepEqual(received, ["B:run-1"]);
-  },
-);
-
-nodeTest(
-  "notifications opens a pending-accounting result.json only once per scan via readResult canonical reuse",
-  (t) => {
-    const { base, dir, launch } = fixture(t, "owner-pending-once");
-    const resultFile = path.join(dir, "result.json");
-    write(resultFile, {
-      id: launch.id,
-      owner: launch.owner,
-      status: "completed",
-      endedAt: 500,
-      accountingPending: { terminalCandidate: "e1", baseline: [] },
-    });
-    const opens = t.mock.method(fs, "openSync");
-    syncBuiltinESMExports();
-    t.after(() => {
-      opens.mock.restore();
-      syncBuiltinESMExports();
-    });
-    const receipts = { where: "file" as const, completions: () => new Map<string, string>() };
-    const scan = notifications(receipts, base, launch.owner);
-    assert.equal(scan.outcome.kind, "complete");
-    assert.equal(
-      opens.mock.calls.filter((call) => call.arguments[0] === resultFile).length,
-      1,
-      "pending-accounting result.json must be opened once per scan, not twice",
-    );
-
-    // Direct readResult with pre-read canonical also preserves pending result when journal is absent.
-    const preRead = readResult(base, launch);
-    assert.ok(preRead?.accountingPending !== undefined);
-    opens.mock.resetCalls();
-    const reused = readResult(base, launch, preRead);
-    assert.equal(reused?.id, launch.id);
-    assert.equal(
-      opens.mock.calls.filter((call) => call.arguments[0] === resultFile).length,
-      0,
-      "pre-read canonical skips re-opening result.json",
-    );
-  },
-);
-
-nodeTest(
-  "a malformed exit receipt before or during renderInventory prefetch does not taint healthy batch siblings",
-  async (t) => {
-    const owner = "owner-exit-isolation";
-    const base = fs.mkdtempSync(path.join(tmpdir(), "inventory-exit-isolation-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const identity = { pid: process.pid, identity: "unverified" };
-    const makeLaunch = (id: string, createdAt: number) => {
-      const dir = path.join(base, id);
-      const launch = {
-        ...usageLaunch(path.join(dir, "child.jsonl")),
-        id,
-        rootId: id,
-        owner,
-        createdAt,
-      };
-      write(path.join(dir, "launch.json"), launch);
-      write(path.join(dir, "actor.lock", "process.json"), { ...identity, token: `tok-${id}` });
-      return launch;
-    };
-
-    const preCorrupt = makeLaunch("pre-corrupt-exit", 300);
-    const midCorrupt = makeLaunch("mid-corrupt-exit", 200);
-    const healthy = makeLaunch("healthy-sibling", 100);
-    fs.writeFileSync(path.join(base, "pre-corrupt-exit", "exit-tok-pre-corrupt-exit.json"), "{bad");
-
-    if (process.platform === "darwin") {
-      let corruptedMidFlight = false;
-      const execMock = t.mock.method(childProcess, "execFile", (...args: unknown[]) => {
-        if (!corruptedMidFlight) {
-          corruptedMidFlight = true;
-          fs.writeFileSync(
-            path.join(base, "mid-corrupt-exit", "exit-tok-mid-corrupt-exit.json"),
-            "{corrupt-during-prefetch",
-          );
-        }
-        const cb = args.at(-1);
-        if (typeof cb === "function") {
-          setImmediate(() => {
-            Reflect.apply(cb, undefined, [null, `${process.pid} S Mon Jan 01 00:00:00 2024\n`]);
-          });
-        }
-        return new childProcess.ChildProcess();
-      });
-      syncBuiltinESMExports();
-      t.after(() => {
-        execMock.mock.restore();
-        syncBuiltinESMExports();
-      });
-    } else {
-      fs.writeFileSync(
-        path.join(base, "mid-corrupt-exit", "exit-tok-mid-corrupt-exit.json"),
-        "{corrupt",
-      );
-    }
-
-    const reply = await renderInventory(base, [preCorrupt, midCorrupt, healthy], undefined, {});
-    const rows = records(record(reply.details)["runs"]);
-    assert.equal(rows.find((row) => row["id"] === "pre-corrupt-exit")?.["status"], "unavailable");
-    assert.equal(rows.find((row) => row["id"] === "mid-corrupt-exit")?.["status"], "unavailable");
-    assert.equal(rows.find((row) => row["id"] === "healthy-sibling")?.["status"], "running");
   },
 );

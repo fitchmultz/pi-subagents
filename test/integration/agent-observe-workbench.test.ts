@@ -5,39 +5,25 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  Container,
-  ScrollView,
-  stripTerminalSequences,
-  TuiAltScreen,
-  visibleWidth,
-  type Component,
-  type TUI,
-} from "@earendil-works/pi-tui";
-import * as sdk from "@earendil-works/pi-coding-agent";
-import {
   fauxAssistantMessage,
-  fauxProvider,
   fauxText,
   fauxThinking,
-  InMemoryCredentialStore,
   type AssistantMessage,
 } from "@earendil-works/pi-ai";
+import * as sdk from "@earendil-works/pi-coding-agent";
+import { ScrollView, TuiAltScreen, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { spy } from "sinon";
-import { nativeSdkRoot } from "../support/native-sdk.ts";
-import { assertDefined } from "../support/assertions.ts";
-import { usageLaunch } from "../support/agent-launch.ts";
-import {
-  CaptureTerminal,
-  components,
-  observerSettings,
-  observesNativeProgress,
-  restoreEnvironment,
-  until,
-} from "../support/agent-observe-integration.ts";
-import { Observer } from "../../src/agent/observe.ts";
-import { registerAgentsCommand } from "../../src/agent/observe-command.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
+import {
+  components,
+  observesNativeProgress,
+  until,
+  type CaptureTerminal,
+} from "../support/agent-observe-integration.ts";
+import { createObserveTuiSession } from "../support/agent-observe-tui.ts";
+import { assertDefined } from "../support/assertions.ts";
 
 interface WorkbenchRunSpec {
   readonly id: string;
@@ -61,6 +47,10 @@ interface WorkbenchFixture {
   readonly shown: () => string;
   readonly lines: () => string[];
   readonly overlayRoot: () => Component;
+}
+
+function waitAll(fx: WorkbenchFixture, parts: readonly string[], reason: string): Promise<void> {
+  return until(() => parts.every((part) => fx.shown().includes(part)), reason, fx.shown);
 }
 
 function publishWorkbenchRun(options: {
@@ -103,81 +93,59 @@ function publishWorkbenchRun(options: {
 function populateWorkbenchRuns(root: string, base: string, owner: string): void {
   const identity = { ...ownIdentity(), token: "workbench-actor" };
   const now = Date.now();
-  const w1Messages: (string | AssistantMessage)[] = [];
-  for (let i = 0; i < 20; i++) {
-    const tag = `ANCHOR_${String(i).padStart(2, "0")}`;
-    w1Messages.push(`${tag}\n${`${tag} history row `.repeat(8)}`);
-  }
-  w1Messages.push(
-    fauxAssistantMessage([
-      fauxThinking("SECRET_THOUGHT_01 deep reasoning block"),
-      fauxText(`VISIBLE_ANSWER_01\n${"ANSWER_BODY_01 ".repeat(12)}`),
-    ]),
-  );
-  for (let i = 21; i < 36; i++) {
-    const tag = `ANCHOR_${String(i).padStart(2, "0")}`;
-    w1Messages.push(`${tag}\n${`${tag} trailing row `.repeat(8)}`);
-  }
-  w1Messages.push("W01_TAIL");
-  publishWorkbenchRun({
-    root,
-    base,
-    owner,
-    identity,
-    spec: {
-      id: "wb-worker-01",
-      name: "worker-01",
-      createdAt: now - 10_000,
-      provider: "anthropic",
-      model: "claude-sonnet-4",
-      thinking: "high",
-      live: true,
-      messages: w1Messages,
-    },
+  const publish = (spec: WorkbenchRunSpec) =>
+    publishWorkbenchRun({ root, base, owner, identity, spec });
+  const anchorRange = (from: number, to: number, label: string) =>
+    Array.from({ length: to - from }, (_, offset) => {
+      const tag = `ANCHOR_${String(from + offset).padStart(2, "0")}`;
+      return `${tag}\n${`${tag} ${label} `.repeat(8)}`;
+    });
+
+  publish({
+    id: "wb-worker-01",
+    name: "worker-01",
+    createdAt: now - 10_000,
+    provider: "anthropic",
+    model: "claude-sonnet-4",
+    thinking: "high",
+    live: true,
+    messages: [
+      ...anchorRange(0, 20, "history row"),
+      fauxAssistantMessage([
+        fauxThinking("SECRET_THOUGHT_01 deep reasoning block"),
+        fauxText(`VISIBLE_ANSWER_01\n${"ANSWER_BODY_01 ".repeat(12)}`),
+      ]),
+      ...anchorRange(21, 36, "trailing row"),
+      "W01_TAIL",
+    ],
   });
-  publishWorkbenchRun({
-    root,
-    base,
-    owner,
-    identity,
-    spec: {
-      id: "wb-worker-02",
-      name: "worker-02",
-      createdAt: now - 9_000,
-      provider: "openai",
-      model: "gpt-5.4",
-      thinking: "xhigh",
-      live: true,
-      messages: [
-        fauxAssistantMessage([fauxThinking("SECRET_THOUGHT_02 reasoning"), fauxText("W02_MARKER")]),
-      ],
-    },
+  publish({
+    id: "wb-worker-02",
+    name: "worker-02",
+    createdAt: now - 9_000,
+    provider: "openai",
+    model: "gpt-5.4",
+    thinking: "xhigh",
+    live: true,
+    messages: [
+      fauxAssistantMessage([fauxThinking("SECRET_THOUGHT_02 reasoning"), fauxText("W02_MARKER")]),
+    ],
   });
   for (let index = 3; index <= 17; index++) {
     const num = String(index).padStart(2, "0");
-    publishWorkbenchRun({
-      root,
-      base,
-      owner,
-      identity,
-      spec: {
-        id: `wb-worker-${num}`,
-        name: `worker-${num}`,
-        createdAt: now - (10_000 + index * 1000),
-        provider: "google",
-        model: "gemini-4",
-        thinking: "low",
-        live: true,
-        messages: [`W${num}_MARKER`],
-      },
+    publish({
+      id: `wb-worker-${num}`,
+      name: `worker-${num}`,
+      createdAt: now - (10_000 + index * 1000),
+      provider: "google",
+      model: "gemini-4",
+      thinking: "low",
+      live: true,
+      messages: [`W${num}_MARKER`],
     });
   }
-  publishWorkbenchRun({
-    root,
-    base,
-    owner,
-    identity,
-    spec: {
+  const settled: readonly WorkbenchRunSpec[] = [
+    {
       id: "wb-done-run",
       name: "done-run",
       createdAt: now - 50_000,
@@ -187,13 +155,7 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
       result: { status: "completed", endedAt: now - 30_000 },
       messages: ["DONE_TRANSCRIPT"],
     },
-  });
-  publishWorkbenchRun({
-    root,
-    base,
-    owner,
-    identity,
-    spec: {
+    {
       id: "wb-fail-run",
       name: "fail-run",
       createdAt: now - 45_000,
@@ -203,25 +165,13 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
       result: { status: "failed", endedAt: now - 25_000, error: "Exit code 1" },
       messages: ["FAIL_TRANSCRIPT"],
     },
-  });
-  publishWorkbenchRun({
-    root,
-    base,
-    owner,
-    identity,
-    spec: {
+    {
       id: "wb-lost-run",
       name: "lost-run",
       createdAt: now - 41_000,
       messages: ["LOST_TRANSCRIPT"],
     },
-  });
-  publishWorkbenchRun({
-    root,
-    base,
-    owner,
-    identity,
-    spec: {
+    {
       id: "wb-stop-run",
       name: "stop-run",
       createdAt: now - 40_000,
@@ -231,7 +181,10 @@ function populateWorkbenchRuns(root: string, base: string, owner: string): void 
       result: { status: "stopped", endedAt: now - 20_000 },
       messages: ["STOP_TRANSCRIPT"],
     },
-  });
+  ];
+  for (const spec of settled) {
+    publish(spec);
+  }
 }
 
 async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
@@ -251,73 +204,54 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
       `simultaneous overview + live inspector mounts at ${width}x${height}`,
       shown,
     );
-    assert.match(shown(), /\bhigh\b/, `worker-01 high thinking badge surfaces at width ${width}`);
-    assert.match(shown(), /\bxhigh\b/, `worker-02 xhigh thinking badge surfaces at width ${width}`);
   }
   terminal.setSize(150, 32);
-  await until(
-    () => shown().includes("anthropic/claude-sonnet-4") && shown().includes("openai/gpt-5.4"),
+  await waitAll(
+    fx,
+    ["anthropic/claude-sonnet-4", "openai/gpt-5.4"],
     "wide split roster and banner surface both provider and model",
-    shown,
   );
-  // Direct in-place cycling in inspector (←/→) and anywhere ([/]) with zero modal round-trips.
+
   terminal.send("\r");
-  await until(() => shown().includes("tab list"), "Enter focuses inspector pane", shown);
-  terminal.send("\x1b[C");
-  await until(
-    () => shown().includes("W01_TAIL") && shown().includes("tab list"),
-    "→ cycles directly to worker-01 without leaving inspector",
-    shown,
-  );
-  terminal.send("\x1b[D");
-  await until(
-    () => shown().includes("W02_MARKER") && shown().includes("tab list"),
-    "← cycles back to worker-02 without leaving inspector",
-    shown,
-  );
-  terminal.send("]");
-  await until(() => shown().includes("W01_TAIL"), "] cycles forward from inspector", shown);
-  terminal.send("\t");
-  await until(() => shown().includes("enter read"), "Tab focuses roster", shown);
-  terminal.send("]");
-  await until(() => shown().includes("W03_MARKER"), "] cycles forward from roster", shown);
-  terminal.send("[");
-  await until(() => shown().includes("W01_TAIL"), "[ cycles backward from roster", shown);
-  // `a` cycles through failed and interrupted work.
+  await waitAll(fx, ["tab list"], "Enter focuses inspector pane");
+  for (const [key, expected, reason] of [
+    ["\x1b[C", ["W01_TAIL", "tab list"], "→ cycles directly to worker-01 in inspector"],
+    ["\x1b[D", ["W02_MARKER", "tab list"], "← cycles back to worker-02 in inspector"],
+    ["]", ["W01_TAIL"], "] cycles forward from inspector"],
+    ["\t", ["enter read"], "Tab focuses roster"],
+    ["]", ["W03_MARKER"], "] cycles forward from roster"],
+    ["[", ["W01_TAIL"], "[ cycles backward from roster"],
+  ] as const) {
+    terminal.send(key);
+    await waitAll(fx, expected, reason);
+  }
+
   terminal.send("a");
-  await until(
-    () =>
-      shown().includes("FAIL_TRANSCRIPT") &&
-      shown().includes("Failed · end of transcript") &&
-      shown().includes("◉ Attention"),
+  await waitAll(
+    fx,
+    ["FAIL_TRANSCRIPT", "Failed · end of transcript", "◉ Attention"],
     "a jumps directly to the failed child on Attention",
-    shown,
   );
   assert.doesNotMatch(shown(), /Following live/, "failed run never claims Following live");
   terminal.send("a");
-  await until(
-    () =>
-      shown().includes("LOST_TRANSCRIPT") && shown().includes("Interrupted · end of transcript"),
+  await waitAll(
+    fx,
+    ["LOST_TRANSCRIPT", "Interrupted · end of transcript"],
     "a cycles to the interrupted child",
-    shown,
   );
   terminal.send("a");
-  await until(
-    () => shown().includes("FAIL_TRANSCRIPT"),
-    "a cycles back to the failed child",
-    shown,
-  );
+  await waitAll(fx, ["FAIL_TRANSCRIPT"], "a cycles back to the failed child");
 }
 
 async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
   const { terminal, screen, shown, lines, overlayRoot } = fx;
   terminal.send("1");
-  await until(() => shown().includes("◉ Active"), "return to Active tab", shown);
+  await waitAll(fx, ["◉ Active"], "return to Active tab");
   terminal.setSize(120, 18);
   await until(() => visibleWidth(lines()[0] ?? "") === 120, "resize to 120x18 for roster paging");
   if (shown().includes("tab list")) {
     terminal.send("\t");
-    await until(() => shown().includes("enter read"), "focus roster before PgDn", shown);
+    await waitAll(fx, ["enter read"], "focus roster before PgDn");
   }
   const rosterScroll = () =>
     components(overlayRoot()).find(
@@ -349,14 +283,14 @@ async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
     const scroll = rosterScroll();
     return scroll !== undefined && scroll.scrollTop < pagedTop;
   }, "PgUp moves roster selection and viewport back up together");
-  // Visit 5 other children after freezing worker-01 deep in history to prove the 16-entry LRU.
+
   terminal.setSize(150, 32);
   terminal.send("g");
-  await until(() => shown().includes("W02_MARKER"), "g jumps to top of roster", shown);
+  await waitAll(fx, ["W02_MARKER"], "g jumps to top of roster");
   terminal.click(screen, "worker-01");
-  await until(() => shown().includes("W01_TAIL"), "select worker-01", shown);
+  await waitAll(fx, ["W01_TAIL"], "select worker-01");
   terminal.send("\r");
-  await until(() => shown().includes("tab list"), "focus worker-01 inspector", shown);
+  await waitAll(fx, ["tab list"], "focus worker-01 inspector");
   for (let step = 0; step < 12 && !shown().includes("ANCHOR_15"); step++) {
     terminal.send("\x1b[5~");
     await delay(40);
@@ -376,41 +310,32 @@ async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
     ["worker-06", "W06_MARKER"],
   ] as const) {
     terminal.click(screen, name);
-    await until(() => shown().includes(marker), `hydrate ${name} into reading LRU`, shown);
+    await waitAll(fx, [marker], `hydrate ${name} into reading LRU`);
   }
   terminal.click(screen, "worker-01");
-  await until(
-    () => shown().includes(frozenAnchor) && shown().includes("Reading earlier"),
+  await waitAll(
+    fx,
+    [frozenAnchor, "Reading earlier"],
     "16-entry LRU retains worker-01 frozen history anchor after visiting 5 other children",
-    shown,
   );
 }
 
 async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
   const { terminal, screen, shown } = fx;
-  // Filter tabs via Shift+Tab and clicks.
   terminal.send("\x1b[Z");
-  await until(() => shown().includes("◉ Attention 2"), "⇧Tab switches Active → Attention", shown);
+  await waitAll(fx, ["◉ Attention 2"], "⇧Tab switches Active → Attention");
   terminal.send("\x1b[Z");
-  await until(() => shown().includes("◉ All 21"), "⇧Tab switches Attention → All", shown);
+  await waitAll(fx, ["◉ All 21"], "⇧Tab switches Attention → All");
   if (shown().includes("tab list")) {
     terminal.send("\t");
-    await until(
-      () => shown().includes("enter read"),
-      "focus roster before jumping to its top",
-      shown,
-    );
+    await waitAll(fx, ["enter read"], "focus roster before jumping to its top");
   }
   terminal.send("g");
-  await until(() => shown().includes("W02_MARKER"), "newest worker is selected", shown);
+  await waitAll(fx, ["W02_MARKER"], "newest worker is selected");
   terminal.send("\x1b[<64;10;5M");
-  await until(() => shown().includes("▾ Active"), "Active group header is visible", shown);
+  await waitAll(fx, ["▾ Active"], "Active group header is visible");
   terminal.click(screen, "▾ Active");
-  await until(
-    () => shown().includes("▸ Active") && shown().includes("done-run"),
-    "collapsing Active group on All exposes completed and settled runs",
-    shown,
-  );
+  await waitAll(fx, ["▸ Active", "done-run"], "collapsing Active group exposes settled runs");
   terminal.click(screen, "Active 17");
   await until(
     () => shown().includes("◉ Active 17") && !shown().includes("done-run"),
@@ -418,16 +343,12 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
     shown,
   );
   terminal.click(screen, "All 21");
-  await until(
-    () => shown().includes("◉ All 21") && shown().includes("done-run"),
-    "clicking All tab restores completed runs",
-    shown,
-  );
+  await waitAll(fx, ["◉ All 21", "done-run"], "clicking All tab restores completed runs");
   terminal.click(screen, "▸ Active");
-  await until(() => shown().includes("▾ Active"), "re-expanding Active group on All", shown);
-  // Live `/` multi-token search + truthful settled terminal strips (Completed, Failed, Cancelled).
+  await waitAll(fx, ["▾ Active"], "re-expanding Active group on All");
+
   terminal.send("/");
-  await until(() => shown().includes("enter apply"), "/ opens inline live search", shown);
+  await waitAll(fx, ["enter apply"], "/ opens inline live search");
   terminal.send("done");
   await until(
     () => shown().includes("done-run") && !shown().includes("worker-01"),
@@ -435,55 +356,41 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
     shown,
   );
   terminal.send("\r");
-  await until(
-    () =>
-      shown().includes("[/done]") &&
-      shown().includes("DONE_TRANSCRIPT") &&
-      shown().includes("Completed · end of transcript"),
+  await waitAll(
+    fx,
+    ["[/done]", "DONE_TRANSCRIPT", "Completed · end of transcript"],
     "applying search opens completed run with truthful Completed strip",
-    shown,
   );
   assert.doesNotMatch(shown(), /Following live/, "completed run never claims Following live");
   terminal.send("\x1b");
-  await until(() => shown().includes("[/]"), "Esc clears active search filter", shown);
+  await waitAll(fx, ["[/]"], "Esc clears active search filter");
+
   terminal.send("g");
-  await until(() => shown().includes("◉ … worker-02"), "select active group row", shown);
+  await waitAll(fx, ["◉ … worker-02"], "select active group row");
   terminal.send("\x1b[D");
-  await until(
-    () => shown().includes("▸ Active") && shown().includes("stop-run"),
-    "collapse Active group to reveal settled stop-run on All tab",
-    shown,
-  );
+  await waitAll(fx, ["▸ Active", "stop-run"], "collapse Active group to reveal settled stop-run");
   terminal.click(screen, "stop-run");
-  await until(
-    () => shown().includes("STOP_TRANSCRIPT") && shown().includes("Cancelled · end of transcript"),
+  await waitAll(
+    fx,
+    ["STOP_TRANSCRIPT", "Cancelled · end of transcript"],
     "stopped run displays truthful Cancelled · end of transcript strip",
-    shown,
   );
   assert.doesNotMatch(shown(), /Following live/, "stopped run never claims Following live");
   terminal.click(screen, "▸ Active");
-  await until(
-    () => shown().includes("worker-17"),
-    "restore Active group on All tab while keeping selected stop-run visible",
-    shown,
-  );
+  await waitAll(fx, ["worker-17"], "restore Active group on All tab");
 }
 
 async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<void> {
   const { terminal, screen, shown, lines } = fx;
   terminal.send("1");
-  await until(() => shown().includes("◉ Active 17"), "return to Active tab", shown);
+  await waitAll(fx, ["◉ Active 17"], "return to Active tab");
   terminal.click(screen, "worker-02");
-  await until(
-    () => shown().includes("SECRET_THOUGHT_02") && shown().includes("W02_MARKER"),
-    "worker-02 initially renders thinking block",
-    shown,
-  );
+  await waitAll(fx, ["SECRET_THOUGHT_02", "W02_MARKER"], "worker-02 initially renders thinking");
   terminal.click(screen, "worker-01");
-  await until(() => shown().includes("Reading earlier"), "return to frozen worker-01", shown);
+  await waitAll(fx, ["Reading earlier"], "return to frozen worker-01");
   if (shown().includes("enter read")) {
     terminal.send("\r");
-    await until(() => shown().includes("tab list"), "focus worker-01 inspector", shown);
+    await waitAll(fx, ["tab list"], "focus worker-01 inspector");
   }
   for (let step = 0; step < 12 && !shown().includes("VISIBLE_ANSWER_01"); step++) {
     terminal.send("\x1b[6~");
@@ -493,15 +400,12 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
     terminal.send("\x1b[A");
     await delay(20);
   }
-  await until(
-    () =>
-      shown().includes("SECRET_THOUGHT_01") &&
-      shown().includes("VISIBLE_ANSWER_01") &&
-      shown().includes("Reading earlier"),
+  await waitAll(
+    fx,
+    ["SECRET_THOUGHT_01", "VISIBLE_ANSWER_01", "Reading earlier"],
     "worker-01 is frozen on entry with thinking block",
-    shown,
   );
-  // Ctrl+T hides thinking across active + cached readings while preserving scroll anchors.
+
   terminal.send("\x14");
   await until(
     () =>
@@ -527,77 +431,60 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
     shown,
   );
   terminal.send("\x14");
-  await until(
-    () => shown().includes("SECRET_THOUGHT_01") && shown().includes("VISIBLE_ANSWER_01"),
+  await waitAll(
+    fx,
+    ["SECRET_THOUGHT_01", "VISIBLE_ANSWER_01"],
     "second Ctrl+T restores thinking while keeping anchor",
-    shown,
   );
-  // Details drawer (i / Ctrl+P) does not hijack End / Follow strip.
+
   terminal.send("i");
-  await until(
-    () => shown().includes("Identity & Lineage") && shown().includes("Reading earlier"),
+  await waitAll(
+    fx,
+    ["Identity & Lineage", "Reading earlier"],
     "i opens Details drawer while preserving follow strip",
-    shown,
   );
   terminal.send("\x1b[F");
-  await until(
-    () =>
-      shown().includes("Following live") &&
-      shown().includes("W01_TAIL") &&
-      shown().includes("Identity & Lineage"),
+  await waitAll(
+    fx,
+    ["Following live", "W01_TAIL", "Identity & Lineage"],
     "End resumes live following without being hijacked by Details drawer",
-    shown,
   );
   terminal.send("\x10");
   await until(() => !shown().includes("Identity & Lineage"), "Ctrl+P closes Details drawer", shown);
-  // Full-row trailing whitespace click, clickable group header, inspector header, and footer hints.
+
   const worker3Row = lines().findIndex((line) => line.includes("worker-03"));
   assert.ok(worker3Row >= 0, "worker-03 row is visible in wide roster");
   const dividerX = (lines()[worker3Row] ?? "").indexOf("│");
   assert.ok(dividerX > 10, "wide vertical divider locates trailing column of roster row");
   terminal.clickAt(dividerX - 2, worker3Row);
-  await until(
-    () => shown().includes("W03_MARKER"),
-    "clicking trailing padded whitespace of roster row selects child",
-    shown,
-  );
+  await waitAll(fx, ["W03_MARKER"], "clicking trailing whitespace of roster row selects child");
+
   terminal.send("\x1b[<64;10;5M");
-  await until(() => shown().includes("▾ Running"), "Running group header is visible", shown);
+  await waitAll(fx, ["▾ Running"], "Running group header is visible");
   terminal.click(screen, "▾ Running");
-  await until(
-    () => shown().includes("▸ Running"),
-    "clicking group header collapses Running group",
-    shown,
-  );
+  await waitAll(fx, ["▸ Running"], "clicking group header collapses Running group");
   terminal.click(screen, "▸ Running");
-  await until(
-    () => shown().includes("▾ Running"),
-    "clicking collapsed group header expands Running group",
-    shown,
-  );
+  await waitAll(fx, ["▾ Running"], "clicking collapsed group header expands Running group");
   terminal.click(screen, "i details");
-  await until(
-    () => shown().includes("Identity & Lineage"),
-    "clickable footer opens details",
-    shown,
-  );
+  await waitAll(fx, ["Identity & Lineage"], "clickable footer opens details");
   terminal.click(screen, "▾ details");
   await until(
     () => !shown().includes("Identity & Lineage"),
     "clickable inspector header closes details",
     shown,
   );
-  // Clean 4-layer Esc precedence: drawer → zoom → search → close.
+
   terminal.send("/");
   terminal.send("worker-01");
   terminal.send("\r");
-  await until(() => shown().includes("[/worker-01]"), "search applied before Esc chain", shown);
+  await waitAll(fx, ["[/worker-01]"], "search applied before Esc chain");
   terminal.send("\r");
-  await until(() => shown().includes("tab list"), "focus inspector before zoom", shown);
+  await waitAll(fx, ["tab list"], "focus inspector before zoom");
   terminal.send("z");
-  await until(() => shown().includes("▾ split"), "z zooms inspector", shown);
+  await waitAll(fx, ["▾ split"], "z zooms inspector");
   terminal.send("i");
-  await until(() => shown().includes("Identity & Lineage"), "i opens drawer over zoom", shown);
+  await waitAll(fx, ["Identity & Lineage"], "i opens drawer over zoom");
+
   terminal.send("\x1b");
   await until(
     () => !shown().includes("Identity & Lineage") && shown().includes("▾ split"),
@@ -605,117 +492,31 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
     shown,
   );
   terminal.send("\x1b");
-  await until(
-    () => shown().includes("▸ full") && shown().includes("[/worker-01]"),
-    "Esc #2 exits zoom second",
-    shown,
-  );
+  await waitAll(fx, ["▸ full", "[/worker-01]"], "Esc #2 exits zoom second");
   terminal.send("\x1b");
-  await until(
-    () => shown().includes("[/]") && shown().includes("Agents · read-only"),
-    "Esc #3 clears search query third",
-    shown,
-  );
+  await waitAll(fx, ["[/]", "Agents · read-only"], "Esc #3 clears search query third");
   terminal.send("\x1b");
   await until(() => !shown().includes("Agents · read-only"), "Esc #4 closes workbench last", shown);
 }
 
 nodeTest(
-  "live split workbench supports responsive simultaneous panes, direct cycling, attention jump, paging, 16-entry LRU, filters, search, details/Esc precedence, live thinking toggle and mouse targets",
+  "live split workbench supports responsive panes, direct cycling, attention jump, paging, 16-entry LRU, filters, search, details/Esc precedence, live thinking toggle, and mouse targets",
   { timeout: 30000 },
   async (t) => {
-    const sdkRoot = nativeSdkRoot(process.env["PI_SINGLE_AGENT_TEST_SDK"]);
-    const root = fs.mkdtempSync(path.join(process.env["HOME"] ?? "", "observer-workbench-"));
-    const agentDir = path.join(root, "agent");
-    fs.mkdirSync(agentDir, { recursive: true });
-    const prior = {
-      PI_PACKAGE_DIR: process.env["PI_PACKAGE_DIR"],
-      PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
-    };
-    process.env["PI_PACKAGE_DIR"] = sdkRoot;
-    process.env["PI_CODING_AGENT_DIR"] = agentDir;
-    const manager = sdk.SessionManager.create(root, path.join(root, "sessions"));
-    const owner = manager.getSessionId();
-    const base = path.join(agentDir, "sessions/agent-runs", owner);
-    populateWorkbenchRuns(root, base, owner);
-
-    const models = await sdk.ModelRuntime.create({
-      credentials: new InMemoryCredentialStore(),
-      modelsPath: null,
-      refreshOnCreate: false,
-    });
-    const faux = fauxProvider({
-      provider: "observe-workbench",
-      models: [{ id: "native-observe" }],
-    });
-    models.registerNativeProvider(faux.provider);
-    let view: TUI | undefined;
-    let observer: Observer | undefined;
-    const services = await sdk.createAgentSessionServices({
-      cwd: root,
-      agentDir,
-      modelRuntime: models,
-      settingsManager: sdk.SettingsManager.inMemory(observerSettings),
-      resourceLoaderOptions: {
-        noExtensions: true,
-        noSkills: true,
-        noContextFiles: true,
-        noThemes: true,
-        noPromptTemplates: true,
-        extensionFactories: [
-          (pi) => {
-            registerAgentsCommand(pi, () => observer);
-            pi.on("session_start", (_event, ctx) => {
-              observer = new Observer(ctx, base, () => undefined);
-              observer.scan();
-              ctx.ui.setWidget("test-workbench-screen", (tui) => {
-                view = tui;
-                return new Container();
-              });
-            });
-            pi.on("session_shutdown", () => observer?.dispose());
-          },
-        ],
-      },
-    });
-    const runtime = await sdk.createAgentSessionRuntime(
-      async ({ sessionManager }) => ({
-        ...(await sdk.createAgentSessionFromServices({
-          services,
-          sessionManager,
-          model: faux.getModel(),
-        })),
-        services,
-        diagnostics: services.diagnostics,
-      }),
-      { cwd: root, agentDir, sessionManager: manager },
-    );
-    const terminal = new CaptureTerminal();
-    const mode = new sdk.InteractiveMode(runtime, {
-      terminal,
-      tuiMode: "fullscreen",
-      initialThemeSetting: "dark",
-    });
     const overlays = spy(TuiAltScreen.prototype, "showOverlay");
-    t.after(async () => {
-      overlays.restore();
-      try {
-        await runtime.dispose();
-      } finally {
-        await Promise.try(mode.stop.bind(mode));
-        restoreEnvironment(prior);
-        fs.rmSync(root, { recursive: true, force: true });
-      }
+    t.after(() => overlays.restore());
+
+    const session = await createObserveTuiSession(t, {
+      prefix: "observer-workbench-",
+      providerName: "observe-workbench",
+      observerMode: "manual",
+      prepare: ({ root, base, owner }) => populateWorkbenchRuns(root, base, owner),
     });
-    await mode.init();
-    assert.ok(view instanceof TuiAltScreen);
-    const screen = view;
-    const lines = () => screen.getScreenLines().map(stripTerminalSequences);
-    const shown = () => lines().join("\n");
+
+    const { terminal, runtime, shown, lines, sendCommand } = session;
+    const screen = session.screen();
     await until(() => shown().includes("Agents: 17 active"), "initial workbench scan ready", shown);
-    const openCommand = mode.getUserInput().then((text) => runtime.session.prompt(text));
-    terminal.send("/agents");
-    terminal.send("\r");
+    const openCommand = sendCommand("/agents");
     await until(
       () => shown().includes("Agents · read-only") && shown().includes("W02_MARKER"),
       "live split workbench opens on Active with newest worker-02 selected",

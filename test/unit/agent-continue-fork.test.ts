@@ -1,0 +1,386 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import defaultFs from "node:fs";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test as nodeTest } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { Launch } from "../../src/agent/contracts.ts";
+import { packageRoot } from "../../src/agent/host.ts";
+import { continuationThinkingDiagnostics, prepareLaunch } from "../../src/agent/launch.ts";
+import { runDirectory, savedLaunch, successor, write } from "../../src/agent/storage.ts";
+import { record } from "../support/assertions.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
+
+nodeTest("a continuation preserves the fork boundary and the run name in its saved launch", () => {
+  using fixture = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "successor-launch-"));
+  const base = fixture.path;
+  const launch: Launch = {
+    ...usageLaunch(path.join(base, "child.jsonl")),
+    sdk: packageRoot(),
+    context: "fork",
+    forkParentEntryId: null,
+    name: "Historical child",
+    persistent: false,
+  };
+  write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+  const next = successor(base, savedLaunch(base, launch.id, launch.owner), "Follow up");
+  assert.ok(next);
+  const saved = record(
+    JSON.parse(fs.readFileSync(path.join(runDirectory(base, next.id), "launch.json"), "utf8")),
+  );
+  assert.equal(saved["name"], "Historical child");
+  assert.equal(saved["forkParentEntryId"], null);
+  assert.equal(saved["persistent"], false);
+  assert.equal(saved["predecessor"], launch.id);
+  assert.equal(saved["prompt"], "Follow up");
+});
+
+nodeTest(
+  "delegate forks through a named entry on another branch without moving the main",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-entry-"));
+    const base = path.join(root, "runs");
+    const current = path.join(root, "current");
+    fs.mkdirSync(base);
+    fs.mkdirSync(current);
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const first = manager.appendMessage({
+      role: "user",
+      content: "Choose an approach",
+      timestamp: 1,
+    });
+    const decision = manager.appendCustomEntry("decision", { choice: "A" });
+    manager.appendCustomEntry("later", { private: true });
+    manager.branch(first);
+    const tip = manager.appendCustomEntry("decision", { choice: "B" });
+    const launch = (forkEntryId: string, context?: "fresh" | "fork") =>
+      prepareLaunch({
+        input: {
+          prompt: "Compare",
+          cwd: root,
+          forkEntryId,
+          ...(context !== undefined ? { context } : {}),
+        },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: current,
+        thinking: "off",
+      });
+    await assert.rejects(launch(decision), /forkEntryId requires context: "fork"/u);
+    await assert.rejects(launch(decision, "fresh"), /forkEntryId requires context: "fork"/u);
+    await assert.rejects(launch("unknown", "fork"), /Unknown forkEntryId/u);
+    assert.deepEqual(fs.readdirSync(base), []);
+    const child = await launch(decision, "fork");
+    const journal = SessionManager.open(child.sessionFile);
+    assert.equal(child.forkParentEntryId, decision);
+    assert.equal(child.explicitCwd, true);
+    assert.equal(child.cwd, root);
+    assert.equal(journal.getCwd(), root);
+    assert.equal(journal.getHeader()?.parentSession, manager.getSessionFile());
+    assert.equal(Reflect.get(journal.getHeader() ?? {}, "cacheSessionId"), manager.getSessionId());
+    assert.deepEqual(
+      journal.getEntries().map((entry) => entry.id),
+      manager.getBranch(decision).map((entry) => entry.id),
+    );
+    assert.equal(manager.getLeafId(), tip);
+  },
+);
+
+nodeTest(
+  "fork and continuation cache diagnostics account for the active authentication route",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-diag-"));
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true });
+    const baseModel = native.context.model;
+    assert.ok(baseModel !== undefined);
+    const geminiModel = {
+      ...baseModel,
+      provider: "google",
+      id: "gemini-4-neon",
+      api: "google-interactions",
+      compat: {},
+    };
+    const codexMidEffortModel = {
+      ...baseModel,
+      provider: "openai-codex",
+      id: "gpt-6.2-sol",
+      api: "openai-codex-responses",
+      compat: { supportsMidConvoEffort: true },
+    };
+    const chatgptRotateModel = {
+      ...baseModel,
+      provider: "chatgpt-rotate",
+      id: "gpt-6.2-sol",
+      api: "openai-codex-responses",
+      compat: { supportsMidConvoEffort: true },
+    };
+    const openai = { ...codexMidEffortModel, provider: "openai", api: "openai-responses" };
+    const claude = {
+      ...baseModel,
+      provider: "anthropic",
+      id: "claude-opus-5",
+      api: "anthropic-messages",
+      reasoning: true,
+      thinkingLevelMap: {},
+      compat: { supportsMidConvoEffort: true },
+    };
+    const adaptiveOnly = { ...claude, id: "claude-opus-5-5", thinkingLevelMap: { off: null } };
+    const models = [
+      geminiModel,
+      codexMidEffortModel,
+      chatgptRotateModel,
+      openai,
+      claude,
+      adaptiveOnly,
+    ];
+    const makeCtx = (parentModel: typeof geminiModel, oauth = false) => ({
+      cwd: root,
+      isProjectTrusted: () => true,
+      model: parentModel,
+      modelRegistry: {
+        find: (provider: string, id: string) =>
+          models.find((m) => m.provider === provider && m.id === id),
+        getAll: () => models,
+        getAvailable: () => models,
+        isUsingOAuth: () => oauth,
+      },
+      sessionManager: native.context.sessionManager,
+    });
+
+    // 1. Cross-model fork warns about likely cache loss.
+    const crossDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Fork across models", context: "fork", model: "openai-codex/gpt-6.2-sol" },
+      context: makeCtx(geminiModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "medium",
+      executionCwd: root,
+      onDiagnostic: (msg) => crossDiag.push(msg),
+    });
+    assert.equal(crossDiag.length, 1);
+    assert.match(crossDiag[0] ?? "", /may miss the parent prompt cache/u);
+
+    // 2. Same-model fork with thinking mismatch on Gemini (lacks supportsMidConvoEffort) emits warning.
+    const geminiThinkingDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Fork Gemini thinking change", context: "fork", thinking: "high" },
+      context: makeCtx(geminiModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "low",
+      executionCwd: root,
+      onDiagnostic: (msg) => geminiThinkingDiag.push(msg),
+    });
+    assert.equal(geminiThinkingDiag.length, 1);
+    assert.match(geminiThinkingDiag[0] ?? "", /Changing thinking \(low -> high\)/u);
+
+    // 3. Same-model fork with thinking mismatch on chatgpt-rotate emits warning even with compat flag.
+    const rotateThinkingDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Fork chatgpt-rotate thinking change", context: "fork", thinking: "high" },
+      context: makeCtx(chatgptRotateModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "low",
+      executionCwd: root,
+      onDiagnostic: (msg) => rotateThinkingDiag.push(msg),
+    });
+    assert.equal(rotateThinkingDiag.length, 1);
+    assert.match(rotateThinkingDiag[0] ?? "", /chatgpt-rotate\/gpt-6\.2-sol/u);
+
+    // 4. Clean same-model fork (matching thinking) and mid-convo-effort model thinking change emit NO warning.
+    const cleanDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Clean fork", context: "fork" },
+      context: makeCtx(geminiModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "medium",
+      executionCwd: root,
+      onDiagnostic: (msg) => cleanDiag.push(msg),
+    });
+    await prepareLaunch({
+      input: { prompt: "Mid-convo effort fork", context: "fork", thinking: "high" },
+      context: makeCtx(codexMidEffortModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "low",
+      executionCwd: root,
+      onDiagnostic: (msg) => cleanDiag.push(msg),
+    });
+    assert.deepEqual(cleanDiag, []);
+
+    // Sign-in and API keys share the same OpenAI catalog entry.
+    const warnings = (model: typeof geminiModel, oauth: boolean) =>
+      continuationThinkingDiagnostics({
+        provider: model.provider,
+        modelId: model.id,
+        previousThinking: "low",
+        nextThinking: "high",
+        ctx: makeCtx(model, oauth),
+      });
+    assert.equal(warnings(openai, true).length, 1);
+    assert.deepEqual(warnings(openai, false), []);
+    assert.deepEqual(warnings(codexMidEffortModel, true), []);
+    assert.equal(warnings(chatgptRotateModel, false).length, 1);
+    assert.equal(warnings(geminiModel, false).length, 1);
+    assert.equal(warnings({ ...openai, id: "missing" }, false).length, 1);
+
+    const forkWarnings: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Disable thinking", context: "fork", thinking: "off" },
+      context: makeCtx(claude),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "high",
+      executionCwd: root,
+      onDiagnostic: (msg) => forkWarnings.push(msg),
+    });
+    assert.match(forkWarnings[0] ?? "", /Changing thinking \(high -> off\)/u);
+    assert.deepEqual(warnings(claude, false), []);
+    for (const model of [claude, adaptiveOnly]) {
+      const diagnostics = continuationThinkingDiagnostics({
+        provider: model.provider,
+        modelId: model.id,
+        previousThinking: "off",
+        nextThinking: "high",
+        ctx: makeCtx(model),
+      });
+      assert.equal(diagnostics.length, model === claude ? 1 : 0);
+    }
+  },
+);
+
+nodeTest(
+  "prepareLaunch fails fast on aborted signal or unknown forkEntryId before preflight and fsyncs sessionFile before launch.json",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-imp089-"));
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true });
+    const manager = SessionManager.create(root, path.join(root, "parent"));
+    const native = await createNativeSessionFixture({
+      agentDir: root,
+      cwd: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const forkSpy = t.mock.method(childProcess, "fork");
+    syncBuiltinESMExports();
+    t.after(() => {
+      forkSpy.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // 1) Aborted signal rejects immediately at entry without forking or creating run dirs.
+    const aborted = new AbortController();
+    aborted.abort(new DOMException("already aborted", "AbortError"));
+    await assert.rejects(
+      prepareLaunch({
+        signal: aborted.signal,
+        input: { prompt: "Aborted" },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: root,
+        thinking: "off",
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(forkSpy.mock.callCount(), 0);
+    assert.deepEqual(fs.readdirSync(base), []);
+
+    // 2) Unknown forkEntryId fails before selectLaunchModel() / preflight even when cwd differs.
+    const otherCwd = path.join(root, "other-cwd");
+    fs.mkdirSync(otherCwd, { recursive: true });
+    await assert.rejects(
+      prepareLaunch({
+        input: {
+          prompt: "Fork bad entry",
+          cwd: otherCwd,
+          context: "fork",
+          forkEntryId: "does-not-exist",
+          model: "some-provider/some-model",
+        },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: root,
+        thinking: "off",
+      }),
+      /Unknown forkEntryId "does-not-exist"/u,
+    );
+    assert.equal(forkSpy.mock.callCount(), 0, "unknown forkEntryId must not spawn preflight");
+    assert.deepEqual(fs.readdirSync(base), []);
+
+    // 3) Successful prepareLaunch fsyncs sessionFile before launch.json is published.
+    const originalFsync = defaultFs.fsyncSync;
+    const syncedInodes: number[] = [];
+    const fsyncSpy = t.mock.method(defaultFs, "fsyncSync", (fd: number) => {
+      originalFsync.call(defaultFs, fd);
+      syncedInodes.push(fs.fstatSync(fd).ino);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      fsyncSpy.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const launch = await prepareLaunch({
+      input: { prompt: "Durable session" },
+      context: native.context,
+      owner: manager.getSessionId(),
+      base,
+      agentDir: root,
+      executionCwd: root,
+      thinking: "off",
+    });
+    const sessionIno = fs.statSync(launch.sessionFile).ino;
+    const launchJsonIno = fs.statSync(path.join(runDirectory(base, launch.id), "launch.json")).ino;
+    const sessionSyncIdx = syncedInodes.indexOf(sessionIno);
+    const launchSyncIdx = syncedInodes.indexOf(launchJsonIno);
+    assert.notEqual(sessionSyncIdx, -1, "sessionFile must be fsynced");
+    assert.notEqual(launchSyncIdx, -1, "launch.json must be fsynced");
+    assert.ok(sessionSyncIdx < launchSyncIdx, "sessionFile must be fsynced before launch.json");
+  },
+);

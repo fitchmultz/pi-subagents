@@ -1,29 +1,31 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest, type TestContext } from "node:test";
-import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import type { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import type { BrokerTarget } from "../../src/pi-intercom/broker/targets.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
-import { json, record, text } from "../support/assertions.ts";
-import { deferCleanup } from "../support/cleanup.ts";
-import { isolatedAgent, runNode, startBroker } from "../support/pi-intercom-broker.ts";
+import { record } from "../support/assertions.ts";
+import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
+import { connectPeer, runRemoteCli } from "../support/pi-intercom-broker-harness.ts";
 
 async function peer(t: TestContext, id: string, info: Partial<SessionInfo> = {}) {
-  const client = new IntercomClient();
-  deferCleanup(t, () => client.disconnect());
   const session = { cwd: "/fixture", model: "fixture", ...info, id };
   const messages: Message[] = [];
-  client.on("message", (_from: SessionInfo, message: Message) => messages.push(message));
-  client.on("last_request", ({ requestId }: { requestId: string }) => {
-    client.respondLast(requestId, {
-      session,
-      entryId: "fixture-entry",
-      text: id,
-      offset: 0,
-      totalLength: id.length,
-    });
+  const client = await connectPeer(t, session, {
+    requestedId: id,
+    beforeConnect: (instance) => {
+      instance.on("message", (_from: SessionInfo, message: Message) => messages.push(message));
+      instance.on("last_request", ({ requestId }: { requestId: string }) => {
+        instance.respondLast(requestId, {
+          session,
+          entryId: "fixture-entry",
+          text: id,
+          offset: 0,
+          totalLength: id.length,
+        });
+      });
+    },
   });
-  await client.connect(session, id);
   assert.equal(client.sessionId, id);
   return { client, messages };
 }
@@ -112,10 +114,9 @@ nodeTest("SSH send and last prefer a literal full ID over a case-folded collisio
   await startBroker(t);
   const upper = await peer(t, "CasePeer-ID");
   const lower = await peer(t, "casepeer-id");
-  const request = async (command: string, to: string) => {
-    const task = runNode(process.execPath, ["src/pi-intercom/remote-cli.ts"], { timeout: 5000 });
-    task.child.stdin?.end(
-      JSON.stringify({
+  const request = (command: string, to: string) =>
+    runRemoteCli(
+      {
         version: 1,
         command,
         to,
@@ -125,17 +126,9 @@ nodeTest("SSH send and last prefer a literal full ID over a case-folded collisio
         nativeSender: true,
         message: { messageId: to, text: "SSH message" },
         query: {},
-      }),
+      },
+      { timeoutMs: 5000, allowExitOne: true },
     );
-    const { stdout } = await task.catch((error: unknown) => {
-      const failure = record(error);
-      if (failure["code"] !== 1) {
-        throw error;
-      }
-      return { stdout: text(failure["stdout"]) };
-    });
-    return json(stdout);
-  };
   const send = await request("send", "CasePeer-ID");
   const last = await request("last", "casepeer-id");
   assert.deepEqual(

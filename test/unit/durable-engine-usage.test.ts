@@ -1,8 +1,41 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import type { InputNotice } from "../../src/durable/index.ts";
 import { numberValue, record } from "../support/assertions.ts";
 import { memory, parkYield } from "../support/durable-engine-memory.ts";
+
+function usageHarness() {
+  const reports: InputNotice[] = [];
+  const h = memory(
+    {
+      inputDraft(notice) {
+        reports.push(notice);
+        return { content: notice.text };
+      },
+    },
+    { withUsageDoc: true },
+  );
+  return { h, reports };
+}
+
+function recordModelSpend(
+  usage: Record<string, unknown>,
+  input: number,
+  output: number,
+  cost: number,
+): void {
+  usage["models"] = {
+    "openai/gpt-6.3-astra": {
+      input,
+      output,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: input + output,
+      cost: { total: cost },
+    },
+  };
+}
 
 nodeTest(
   "Durable completion notices report per-run UsageDoc spend (models + tools) and omit usage for upgraded tasks without usageStart",
@@ -17,16 +50,7 @@ nodeTest(
 
     // Record spend across BOTH models and tools buckets during run 1.
     const usageState = h.doc(h.usageDoc, child);
-    usageState["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 800_000,
-        output: 200_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 1_000_000,
-        cost: { total: 0.35 },
-      },
-    };
+    recordModelSpend(usageState, 800_000, 200_000, 0.35);
     usageState["tools"] = {
       codemode: {
         input: 150_000,
@@ -50,16 +74,7 @@ nodeTest(
     await h.step(reporter2);
     const input2 = h.admissions.at(-1);
     assert.ok(input2 !== undefined);
-    usageState["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 850_000,
-        output: 200_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 1_050_000,
-        cost: { total: 0.4 },
-      },
-    };
+    recordModelSpend(usageState, 850_000, 200_000, 0.4);
     h.settle(input2.id, "second answer");
     await h.step(reporter2);
     assert.equal(
@@ -89,16 +104,7 @@ nodeTest(
 nodeTest(
   "delayed Durable reporter freezes predecessor usageEnd before successor bills and passes usage to inputDraft",
   async () => {
-    const reports: Record<string, unknown>[] = [];
-    const h = memory(
-      {
-        inputDraft: (notice) => {
-          reports.push(notice);
-          return { content: notice.text };
-        },
-      },
-      { withUsageDoc: true },
-    );
+    const { h, reports } = usageHarness();
     const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
     const child = numberValue(first["conversationId"]);
     const reporter1 = numberValue(first["reporterId"]);
@@ -108,16 +114,7 @@ nodeTest(
 
     // Run 1 incurs $1.00 / 100K tokens and settles, BEFORE reporter 1 runs settled.
     const usageState = h.doc(h.usageDoc, child);
-    usageState["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 80_000,
-        output: 20_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 100_000,
-        cost: { total: 1.0 },
-      },
-    };
+    recordModelSpend(usageState, 80_000, 20_000, 1);
     h.settle(input1.id, "run 1 done");
 
     // Continuation run 2 starts immediately, incurs $2.00 / 200K tokens (total $3.00 / 300K),
@@ -127,16 +124,7 @@ nodeTest(
     await h.step(reporter2);
     const input2 = h.admissions.at(-1);
     assert.ok(input2 !== undefined);
-    usageState["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 240_000,
-        output: 60_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 300_000,
-        cost: { total: 3.0 },
-      },
-    };
+    recordModelSpend(usageState, 240_000, 60_000, 3);
     h.settle(input2.id, "run 2 done");
 
     // Now reporter 1 wakes up late — it MUST report $1.00 (not $3.00), and reporter 2 reports $2.00!
@@ -147,25 +135,16 @@ nodeTest(
     const [firstReport, secondReport] = reports;
     assert.ok(firstReport !== undefined && secondReport !== undefined);
     assert.equal(firstReport["usage"], "$1.00, 100.0K tokens");
-    assert.match(String(firstReport["text"]), /runId 10\) answered \[\$1\.00, 100\.0K tokens\]/);
+    assert.match(firstReport["text"], /runId 10\) answered \[\$1\.00, 100\.0K tokens\]/);
     assert.equal(secondReport["usage"], "$2.00, 200.0K tokens");
-    assert.match(String(secondReport["text"]), /runId 20\) answered \[\$2\.00, 200\.0K tokens\]/);
+    assert.match(secondReport["text"], /runId 20\) answered \[\$2\.00, 200\.0K tokens\]/);
   },
 );
 
 nodeTest(
   "overlapped follow-up dispatched while predecessor is still placed omits usage on both runs instead of reporting combined spend",
   async () => {
-    const reports: Record<string, unknown>[] = [];
-    const h = memory(
-      {
-        inputDraft: (notice) => {
-          reports.push(notice);
-          return { content: notice.text };
-        },
-      },
-      { withUsageDoc: true },
-    );
+    const { h, reports } = usageHarness();
     const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
     const child = numberValue(first["conversationId"]);
     const reporter1 = numberValue(first["reporterId"]);
@@ -184,27 +163,9 @@ nodeTest(
 
     // Now run 1 finishes ($1) and run 2 finishes ($2 -> total $3).
     const usageState = h.doc(h.usageDoc, child);
-    usageState["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 80_000,
-        output: 20_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 100_000,
-        cost: { total: 1.0 },
-      },
-    };
+    recordModelSpend(usageState, 80_000, 20_000, 1);
     h.settle(input1.id, "run 1 done");
-    usageState["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 240_000,
-        output: 60_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 300_000,
-        cost: { total: 3.0 },
-      },
-    };
+    recordModelSpend(usageState, 240_000, 60_000, 3);
     h.settle(input2.id, "run 2 done");
 
     await h.step(reporter1);
@@ -233,31 +194,13 @@ nodeTest(
 
     // Predecessor settles BEFORE run 4 dispatches!
     const usageState2 = h.doc(h.usageDoc, child2);
-    usageState2["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 80_000,
-        output: 20_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 100_000,
-        cost: { total: 1.0 },
-      },
-    };
+    recordModelSpend(usageState2, 80_000, 20_000, 1);
     h.settle(input3.id, "run 3 done");
 
     await h.step(reporter4);
     const input4 = h.admissions.at(-1);
     assert.ok(input4 !== undefined);
-    usageState2["models"] = {
-      "openai/gpt-6.3-astra": {
-        input: 240_000,
-        output: 60_000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 300_000,
-        cost: { total: 3.0 },
-      },
-    };
+    recordModelSpend(usageState2, 240_000, 60_000, 3);
     h.settle(input4.id, "run 4 done");
     await h.step(reporter3);
     await h.step(reporter4);
@@ -273,16 +216,7 @@ nodeTest(
   async () => {
     // 1) Placed secondary on predecessor (even after primary is done) marks overlap and omits usage
     {
-      const reports: Record<string, unknown>[] = [];
-      const h = memory(
-        {
-          inputDraft: (notice) => {
-            reports.push(notice);
-            return { content: notice.text };
-          },
-        },
-        { withUsageDoc: true },
-      );
+      const { h, reports } = usageHarness();
       const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
       const child = numberValue(first["conversationId"]);
       const reporter1 = numberValue(first["reporterId"]);
@@ -310,16 +244,7 @@ nodeTest(
       assert.ok(primary2);
 
       const usageState = h.doc(h.usageDoc, child);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 100_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 100_000,
-          cost: { total: 1.5 },
-        },
-      };
+      recordModelSpend(usageState, 100_000, 0, 1.5);
       h.settle(secondaryId, "secondary done");
       h.settle(primary2.id, "run 2 done");
 
@@ -332,16 +257,7 @@ nodeTest(
 
     // 2) Queued secondary during restart() does NOT mark overlap when primary is settled
     {
-      const reports: Record<string, unknown>[] = [];
-      const h = memory(
-        {
-          inputDraft: (notice) => {
-            reports.push(notice);
-            return { content: notice.text };
-          },
-        },
-        { withUsageDoc: true },
-      );
+      const { h, reports } = usageHarness();
       const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
       const child = numberValue(first["conversationId"]);
       const reporter1 = numberValue(first["reporterId"]);
@@ -356,16 +272,7 @@ nodeTest(
       );
       const keepId = numberValue(sent["submissionId"]);
       const usageState = h.doc(h.usageDoc, child);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 80_000,
-          output: 20_000,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 100_000,
-          cost: { total: 1.0 },
-        },
-      };
+      recordModelSpend(usageState, 80_000, 20_000, 1);
       h.settle(primary1.id, undefined, "model_error");
       assert.equal(h.submissions.get(keepId)?.status, "queued");
 
@@ -375,16 +282,7 @@ nodeTest(
       const primary2 = h.admissions.at(-1);
       assert.ok(primary2);
 
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 240_000,
-          output: 60_000,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 300_000,
-          cost: { total: 3.0 },
-        },
-      };
+      recordModelSpend(usageState, 240_000, 60_000, 3);
       h.settle(keepId, "keep done");
       h.settle(primary2.id, "run 2 done");
 
@@ -397,16 +295,7 @@ nodeTest(
 
     // 3) Predecessor already marked usageOverlapped via beforePrimary does not freeze usageEnd or bill successor
     {
-      const reports: Record<string, unknown>[] = [];
-      const h = memory(
-        {
-          inputDraft: (notice) => {
-            reports.push(notice);
-            return { content: notice.text };
-          },
-        },
-        { withUsageDoc: true },
-      );
+      const { h, reports } = usageHarness();
       const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
       const child = numberValue(first["conversationId"]);
       const reporter1 = numberValue(first["reporterId"]);
@@ -432,16 +321,7 @@ nodeTest(
       assert.ok(before);
 
       const usageState = h.doc(h.usageDoc, child);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 100_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 100_000,
-          cost: { total: 1.0 },
-        },
-      };
+      recordModelSpend(usageState, 100_000, 0, 1);
       // Both primary1 and before settle BEFORE run 2 dispatches its own primary!
       h.settle(primary1.id, "run 1 done");
       h.settle(before.id, "before done");
@@ -449,16 +329,7 @@ nodeTest(
       await h.step(reporter2);
       const primary2 = h.admissions.at(-1);
       assert.ok(primary2);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 200_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 200_000,
-          cost: { total: 2.0 },
-        },
-      };
+      recordModelSpend(usageState, 200_000, 0, 2);
       h.settle(primary2.id, "run 2 done");
 
       assert.equal((await h.runs("inspect", 10))["usageEnd"], undefined);
@@ -479,16 +350,7 @@ nodeTest(
   async () => {
     // 1) beforePrimary spend is included in the continuation run's usage
     {
-      const reports: Record<string, unknown>[] = [];
-      const h = memory(
-        {
-          inputDraft: (notice) => {
-            reports.push(notice);
-            return { content: notice.text };
-          },
-        },
-        { withUsageDoc: true },
-      );
+      const { h, reports } = usageHarness();
       const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
       const child = numberValue(first["conversationId"]);
       const reporter1 = numberValue(first["reporterId"]);
@@ -499,16 +361,7 @@ nodeTest(
       parkYield(h, child, "draft");
       await h.call("intercom", { action: "send", to: child, message: "earlier keep" }, 11);
       const usageState = h.doc(h.usageDoc, child);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 100_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 100_000,
-          cost: { total: 1.0 },
-        },
-      };
+      recordModelSpend(usageState, 100_000, 0, 1);
       h.settle(primary1.id, undefined, "model_error");
 
       const second = await h.runs("continue", 10, { prompt: "run 2", readOnly: true }, 20);
@@ -521,32 +374,14 @@ nodeTest(
       );
       assert.ok(before);
       // beforePrimary spends $0.50 / 50K
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 150_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 150_000,
-          cost: { total: 1.5 },
-        },
-      };
+      recordModelSpend(usageState, 150_000, 0, 1.5);
       h.settle(before.id, "before done");
 
       // Dispatches primary2 (must reuse persisted usageStart = $1.00 / 100K)
       await h.step(reporter2);
       const primary2 = h.admissions.at(-1);
       assert.ok(primary2);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 300_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 300_000,
-          cost: { total: 3.0 },
-        },
-      };
+      recordModelSpend(usageState, 300_000, 0, 3);
       h.settle(primary2.id, "run 2 done");
       await h.step(reporter2);
       assert.equal(reports.at(-1)?.["usage"], "$2.00, 200.0K tokens");
@@ -554,16 +389,7 @@ nodeTest(
 
     // 2) watchAdoptNext -> watch -> dispatch preserves persisted usageStart across watch spend
     {
-      const reports: Record<string, unknown>[] = [];
-      const h = memory(
-        {
-          inputDraft: (notice) => {
-            reports.push(notice);
-            return { content: notice.text };
-          },
-        },
-        { withUsageDoc: true },
-      );
+      const { h, reports } = usageHarness();
       const first = await h.call("delegate", { task: "run 1", name: "worker" }, 1);
       const child = numberValue(first["conversationId"]);
       const reporter1 = numberValue(first["reporterId"]);
@@ -573,16 +399,7 @@ nodeTest(
       const sent = await h.call("intercom", { action: "send", to: child, message: "kept" }, 2);
       const keepId = numberValue(sent["submissionId"]);
       const usageState = h.doc(h.usageDoc, child);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 100_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 100_000,
-          cost: { total: 1.0 },
-        },
-      };
+      recordModelSpend(usageState, 100_000, 0, 1);
       // Stop run 1 so it hands off an adopted run 2 for keepId
       await h.runs("stop", 1, {}, 3);
       h.settle(primary1.id, undefined, "aborted");
@@ -597,16 +414,7 @@ nodeTest(
       assert.equal(record(watching["checkpoint"])["phase"], "watch");
       assert.equal(record(watching["checkpoint"])["adopt"], true);
       // Host run spends $0.50 / 50K before ending
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 150_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 150_000,
-          cost: { total: 1.5 },
-        },
-      };
+      recordModelSpend(usageState, 150_000, 0, 1.5);
       h.settle(hostId, "host done");
       // Watch returns to dispatch carrying usageStart = $1.00 / 100K
       const backToDispatch = await h.step(adoptReporter);
@@ -617,16 +425,7 @@ nodeTest(
       });
       h.failures.continuePlacesInbox = true;
       await h.step(adoptReporter);
-      usageState["models"] = {
-        "openai/gpt-6.3-astra": {
-          input: 250_000,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 250_000,
-          cost: { total: 2.5 },
-        },
-      };
+      recordModelSpend(usageState, 250_000, 0, 2.5);
       h.settleRun(child, { answer: "adopted answer" });
       await h.step(adoptReporter);
       assert.equal(reports.at(-1)?.["usage"], "$1.50, 150.0K tokens");

@@ -14,7 +14,8 @@ const STATIC_GATES = [
   "check:workflow-pins",
   "check:quality",
 ];
-const RUNTIME_GATES = ["smoke:package", "smoke:install", "test:unit", "test:integration"];
+const SMOKE_GATES = ["smoke:package", "smoke:install"];
+const TEST_GATES = ["test:unit", "test:integration"];
 
 const {
   positionals,
@@ -29,20 +30,15 @@ assert.ok(
   "Expected all, static or runtime",
 );
 assert.ok(
-  phase === undefined || (mode === "runtime" && (phase === "base" || phase === "integration")),
-  "Only runtime supports --phase base or integration",
+  phase === undefined || (mode === "runtime" && (phase === "smoke" || phase === "tests")),
+  "Only runtime supports --phase smoke or tests",
 );
-assert.ok(shard === undefined || phase === "integration", "--shard requires --phase integration");
+assert.ok(shard === undefined || phase === "tests", "--shard requires --phase tests");
 
 const gates = [
   ...(mode === "runtime" ? [] : STATIC_GATES),
-  ...(mode === "static"
-    ? []
-    : RUNTIME_GATES.filter(
-        (gate) =>
-          phase === undefined ||
-          (gate === "test:integration" ? phase === "integration" : phase === "base"),
-      )),
+  ...(mode === "static" || phase === "tests" ? [] : SMOKE_GATES),
+  ...(mode === "static" || phase === "smoke" ? [] : TEST_GATES),
 ];
 for (const gate of gates) {
   const args = shard === undefined ? [] : ["--", "--shard", shard];

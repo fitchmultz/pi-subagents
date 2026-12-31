@@ -9,7 +9,7 @@ import type { BranchReports } from "../../src/agent/reports.ts";
 import { runDirectory, write } from "../../src/agent/storage.ts";
 import { renderInspection, renderInventory, renderUnhandled } from "../../src/agent/view.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { record, records } from "../support/assertions.ts";
+import { record, records, textAt } from "../support/assertions.ts";
 
 function tempBase(t: TestContext): string {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "view-bounds-"));
@@ -36,7 +36,7 @@ nodeTest("unhandled offset past the end reports no reports at that offset and re
     ["run-1", { id: "run-1", status: "completed", name: "worker" }],
   ]);
   const reply = renderUnhandled(reports, 50);
-  const text = reply.content[0]?.text ?? "";
+  const text = textAt(reply.content);
   assert.match(text, /No unhandled child reports at offset 50; 1 outstanding\./);
   assert.match(text, /Next: agent_runs unhandled offset=0/);
   assert.deepEqual(reply.details, { runs: [], offset: 50, nextOffset: undefined, total: 1 });
@@ -49,7 +49,15 @@ nodeTest(
     const id = "failed-run";
     const launch = savedLaunch(base, id);
     const dir = runDirectory(base, id);
-    fs.writeFileSync(path.join(dir, "output.txt"), "failed output");
+    const outputFile = path.join(dir, "output.txt");
+    const launchFile = path.join(dir, "launch.json");
+    fs.writeFileSync(outputFile, "failed output");
+    const requiredPaths = [
+      `Native journal: ${launch.sessionFile}`,
+      `Output file: ${outputFile}`,
+      `Launch file: ${launchFile}`,
+    ];
+
     const errorDetail = `failure details ${"e".repeat(3000)} error tail`;
     const wakeReason = `wake reason ${"r".repeat(1200)} reason tail`;
     write(path.join(dir, "result.json"), {
@@ -60,12 +68,10 @@ nodeTest(
       error: `first line\n${errorDetail}`,
     });
     write(path.join(dir, "wake-failure.json"), { at: 500, reason: wakeReason });
-    const reply = renderInspection(base, launch);
-    const text = reply.content[0]?.text ?? "";
+    const text = textAt(renderInspection(base, launch).content);
     assert.match(text, /: failed;/);
-    assert.match(text, /^Error: first line failure details /m);
     assert.ok(
-      text.includes(`Error: first line ${errorDetail}`),
+      text.includes(`\nError: first line ${errorDetail}`),
       "error content that fits the header budget stays complete",
     );
     assert.ok(
@@ -75,35 +81,29 @@ nodeTest(
       "wake failure reason stays complete within the header budget",
     );
     assert.doesNotMatch(text, /Metadata shortened/);
-    assert.ok(text.includes(`Native journal: ${launch.sessionFile}`));
-    assert.ok(text.includes(`Output file: ${path.join(dir, "output.txt")}`));
-    assert.ok(text.includes(`Launch file: ${path.join(dir, "launch.json")}`));
+    for (const line of requiredPaths) {
+      assert.ok(text.includes(line), line);
+    }
 
     const insideHeader = "error-marker-inside-header";
     const beyondHeader = "error-tail-beyond-header";
-    const overflowError = `overflow ${"e".repeat(4000)}${insideHeader}${"e".repeat(20_000)}${beyondHeader}`;
     fs.rmSync(path.join(dir, "wake-failure.json"));
     write(path.join(dir, "result.json"), {
       id,
       owner: "parent",
       status: "failed",
       endedAt: Date.now(),
-      error: overflowError,
+      error: `overflow ${"e".repeat(4000)}${insideHeader}${"e".repeat(20_000)}${beyondHeader}`,
     });
-    const large = renderInspection(base, launch).content[0]?.text ?? "";
+    const large = textAt(renderInspection(base, launch).content);
     assert.match(large, /Metadata shortened/);
     assert.ok(!large.includes(beyondHeader));
     const header = Buffer.from(large)
       .subarray(0, 16 * 1024)
       .toString();
-    assert.ok(header.includes(`Cwd: ${base}`));
-    assert.ok(header.includes(`Native journal: ${launch.sessionFile}`));
-    assert.ok(header.includes(`Output file: ${path.join(dir, "output.txt")}`));
-    assert.ok(header.includes(`Launch file: ${path.join(dir, "launch.json")}`));
-    assert.ok(
-      header.includes(insideHeader),
-      "whole-header overflow bounds content, not field caps",
-    );
+    for (const line of [`Cwd: ${base}`, ...requiredPaths, insideHeader]) {
+      assert.ok(header.includes(line), line);
+    }
   },
 );
 
@@ -159,8 +159,7 @@ nodeTest(
     assert.equal(secondGuidance["id"], "steer-24");
     assert.equal(secondGuidance["state"], "accepted");
 
-    const inspected = renderInspection(base, launch);
-    const inspectDetails = record(inspected.details);
+    const inspectDetails = record(renderInspection(base, launch).details);
     assert.equal(inspectDetails["status"], "completed");
     assert.equal(inspectDetails["lastWakeFailure"], undefined);
     assert.equal(records(inspectDetails["guidance"]).length, 20);

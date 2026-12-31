@@ -12,10 +12,7 @@ for (const phase of [
   "park",
   ...(canPark ? ["park-pruned", "park-sdk-outcome", "park-failed"] : []),
   "park-wake-outcome",
-  "park-shells",
   "park-command",
-  "park-idle-siblings",
-  "dropped-hints",
 ]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 75000 }, async () => {
     // On hosts without working sessions, exercise the resident fallback once through

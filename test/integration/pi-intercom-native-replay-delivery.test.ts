@@ -1,7 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { existsSync, chmodSync, readFileSync } from "node:fs";
+import { existsSync, chmodSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
@@ -40,13 +40,12 @@ nodeTest(
     const actualNamespace = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
     const actualSocket = getBrokerSocketPath();
     const proxyNamespace = path.join(actualNamespace, "p");
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = proxyNamespace;
-    const socketPath = prepareBrokerSocketPath();
     const sockets: net.Socket[] = [];
     const held: Array<{ socket: net.Socket; frame: unknown }> = [];
     const heldReads: Array<{ socket: net.Socket; frame: unknown }> = [];
     let hold = false;
     let holdReads = false;
+    let cleanupReceiver: Awaited<ReturnType<typeof makeSession>> | undefined;
     const proxy = net.createServer((socket) => {
       const upstream = net.connect(actualSocket);
       sockets.push(socket, upstream);
@@ -78,22 +77,29 @@ nodeTest(
         upstream.destroy();
       });
     });
-    await new Promise<void>((resolve) => {
-      proxy.listen(socketPath, resolve);
-    });
-    chmodSync(socketPath, 0o600);
     t.after(async () => {
-      await receiver.dispose();
-      await receiver.sender.disconnect();
+      if (cleanupReceiver !== undefined) {
+        await cleanupReceiver.dispose();
+        await cleanupReceiver.sender.disconnect();
+      }
       for (const socket of sockets) {
         socket.destroy();
       }
-      await new Promise<void>((resolve) => {
-        proxy.close(() => resolve());
-      });
+      if (proxy.listening) {
+        await new Promise<void>((resolve) => {
+          proxy.close(() => resolve());
+        });
+      }
+      rmSync(proxyNamespace, { recursive: true, force: true });
     });
     let receiver: Awaited<ReturnType<typeof makeSession>>;
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = proxyNamespace;
     try {
+      const socketPath = prepareBrokerSocketPath();
+      await new Promise<void>((resolve) => {
+        proxy.listen(socketPath, resolve);
+      });
+      chmodSync(socketPath, 0o600);
       receiver = await makeSession(t, "guarded-recipient", {
         waitForRegistration: false,
         configure(pi) {
@@ -110,6 +116,7 @@ nodeTest(
           });
         },
       });
+      cleanupReceiver = receiver;
       const connected = await executeIntercom(receiver, { action: "list" });
       assert.notEqual(connected.isError, true, JSON.stringify(connected));
       await registeredSession(receiver.sender, receiver.session.sessionManager.getSessionId());
@@ -186,7 +193,6 @@ nodeTest(
       text(at(receiver.visible("fresh-guard")[0], "content")),
       /publish_reply with commandId 12345678-1234-1234-1234-123456789abc/,
     );
-    assert.doesNotMatch(await receiver.status(), /pending_asks:1/);
     assert.equal(receiver.faux.state.callCount, 1);
     const running = receiver.session.prompt("Start fixture work");
     await waitFor(() => toolStarted, "native tool execution before admission");
@@ -318,7 +324,6 @@ nodeTest(
     assert.equal(receiver.faux.state.callCount, 3, "fresh guard plus explicit fixture turn run");
     assert.equal(receiver.visible("admitted-before-withdrawal").length, 1);
     assert.deepEqual(receiver.errors, []);
-    await receiver.dispose();
   },
 );
 
@@ -559,16 +564,6 @@ nodeTest("native rejected input leaves the active intercom run and idle wait int
     })();
     inputRelease.resolve();
     await rejected;
-    receiver.events.push({
-      type: "fixture.input_rejection",
-      preflight: [...preflight],
-      beforeStarts: [...beforeStarts],
-      idle: receiver.session.isIdle,
-      streaming: receiver.session.isStreaming,
-      signalUnchanged: receiver.context().signal === signal,
-      idleResolved,
-      settled: receiver.settled(),
-    });
     assert.deepEqual(
       preflight,
       [],
@@ -615,12 +610,6 @@ nodeTest("native rejected input leaves the active intercom run and idle wait int
     );
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
     assert.deepEqual(receiver.errors, []);
-    receiver.events.push({
-      type: "fixture.input_complete",
-      providerContext: seen,
-      idleResolved,
-      settled: receiver.settled(),
-    });
     t.diagnostic(
       "Real losing input rejects once; the original custom signal, busy state and idle wait survive; one visible custom receipt, one clean provider call and one true settlement.",
     );

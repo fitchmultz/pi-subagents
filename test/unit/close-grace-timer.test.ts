@@ -138,84 +138,78 @@ nodeDescribe("child process lifecycle", () => {
     },
   );
 
-  nodeIt("reports whether a termination signal was actually delivered", () => {
-    assert.equal(trySignalChildTree({ kill: () => true }, "SIGTERM"), true);
-    assert.equal(trySignalChildTree({ kill: () => false }, "SIGTERM"), false);
-    assert.equal(
-      trySignalChildTree(
-        {
-          kill: () => {
-            throw new Error("gone");
+  nodeIt(
+    "trySignalChildTree reports delivery and falls back to direct child signaling without a process group",
+    () => {
+      assert.equal(trySignalChildTree({ kill: () => true }, "SIGTERM"), true);
+      assert.equal(trySignalChildTree({ kill: () => false }, "SIGTERM"), false);
+      assert.equal(
+        trySignalChildTree(
+          {
+            kill: () => {
+              throw new Error("gone");
+            },
           },
-        },
-        "SIGTERM",
-      ),
-      false,
-    );
-  });
-
-  nodeIt("falls back to signaling the child when no process group exists", () => {
-    const signals: Array<NodeJS.Signals | number | undefined> = [];
-    assert.equal(
-      trySignalChildTree(
-        {
-          pid: 2_147_483_647,
-          kill: (signal) => {
-            signals.push(signal);
-            return true;
+          "SIGTERM",
+        ),
+        false,
+      );
+      const signals: Array<NodeJS.Signals | number | undefined> = [];
+      assert.equal(
+        trySignalChildTree(
+          {
+            pid: 2_147_483_647,
+            kill: (signal) => {
+              signals.push(signal);
+              return true;
+            },
           },
-        },
-        "SIGTERM",
-      ),
-      true,
-    );
-    assert.deepEqual(signals, ["SIGTERM"]);
-  });
+          "SIGTERM",
+        ),
+        true,
+      );
+      assert.deepEqual(signals, ["SIGTERM"]);
+    },
+  );
 
-  nodeIt("cancels cleanup after a clean close", (t) => {
-    enableTimers(t);
-    const child = makeChild();
-    attachChildProcessLifecycle(child);
+  nodeIt(
+    "post-exit stdio guard cancels on clean close and enforces idle and hard deadlines",
+    (t) => {
+      enableTimers(t);
 
-    child.emit("exit", 0, null);
-    child.emit("close", 0, null);
-    t.mock.timers.tick(8000);
+      const clean = makeChild();
+      attachChildProcessLifecycle(clean);
+      clean.emit("exit", 0, null);
+      clean.emit("close", 0, null);
+      t.mock.timers.tick(8000);
+      assert.equal(clean.stdout.destroyed, false);
+      assert.equal(clean.stderr.destroyed, false);
+      clean.stdout.destroy();
+      clean.stderr.destroy();
 
-    assert.equal(child.stdout.destroyed, false);
-    assert.equal(child.stderr.destroyed, false);
-  });
+      const silent = makeChild();
+      attachChildProcessLifecycle(silent);
+      silent.emit("exit", 0, null);
+      t.mock.timers.tick(1999);
+      assert.equal(silent.stdout.destroyed, false);
+      assert.equal(silent.stderr.destroyed, false);
+      t.mock.timers.tick(1);
+      assert.equal(silent.stdout.destroyed, true);
+      assert.equal(silent.stderr.destroyed, true);
 
-  nodeIt("destroys silent stdio at the idle deadline", (t) => {
-    enableTimers(t);
-    const child = makeChild();
-    attachChildProcessLifecycle(child);
-
-    child.emit("exit", 0, null);
-    t.mock.timers.tick(1999);
-    assert.equal(child.stdout.destroyed, false);
-    assert.equal(child.stderr.destroyed, false);
-
-    t.mock.timers.tick(1);
-    assert.equal(child.stdout.destroyed, true);
-    assert.equal(child.stderr.destroyed, true);
-  });
-
-  nodeIt("destroys chatty stdio at the hard deadline", (t) => {
-    enableTimers(t);
-    const child = makeChild();
-    attachChildProcessLifecycle(child);
-
-    child.emit("exit", 0, null);
-    for (let tick = 0; tick < 5; tick++) {
-      t.mock.timers.tick(1500);
-      child.stdout.emit("data", Buffer.from("tick"));
-    }
-    t.mock.timers.tick(499);
-    assert.equal(child.stdout.destroyed, false);
-    assert.equal(child.stderr.destroyed, false);
-
-    t.mock.timers.tick(1);
-    assert.equal(child.stdout.destroyed, true);
-    assert.equal(child.stderr.destroyed, true);
-  });
+      const chatty = makeChild();
+      attachChildProcessLifecycle(chatty);
+      chatty.emit("exit", 0, null);
+      for (let tick = 0; tick < 5; tick++) {
+        t.mock.timers.tick(1500);
+        chatty.stdout.emit("data", Buffer.from("tick"));
+      }
+      t.mock.timers.tick(499);
+      assert.equal(chatty.stdout.destroyed, false);
+      assert.equal(chatty.stderr.destroyed, false);
+      t.mock.timers.tick(1);
+      assert.equal(chatty.stdout.destroyed, true);
+      assert.equal(chatty.stderr.destroyed, true);
+    },
+  );
 });

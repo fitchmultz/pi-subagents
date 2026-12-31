@@ -49,7 +49,7 @@ export async function queue(fixture) {
     () => requests().some((request) => request.prompt === "HOLD:queue"),
     "native child provider starts",
   );
-  if (phase !== "queue-drop" && phase !== "queue-drop-sessionless") {
+  if (phase !== "queue-drop-sessionless") {
     const second = await call(
       "delegate",
       {

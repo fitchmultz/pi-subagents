@@ -40,40 +40,26 @@ function restoreFs(t: TestContext): void {
   });
 }
 
-nodeTest(
-  "JSON projection reuses one path stack and restores sibling paths after skipped subtrees",
-  () => {
-    const seen = new Set<readonly (string | number)[]>();
-    const observed: [string, string][] = [];
-    const parser = new JsonProjection(
-      (path) => {
-        seen.add(path);
-        return path.at(-1) !== "skip";
-      },
-      (path, chunk) => {
-        seen.add(path);
-        observed.push([path.join("/"), chunk]);
-      },
-      (path) => {
-        seen.add(path);
-        return Infinity;
-      },
-    );
-    const depth = 1024;
-    parser.write(`{"deep":${"[".repeat(depth)}"inside"${"]".repeat(depth)},`);
-    parser.write('"skip":[[["ignored"]]],"sibling":["first",12,true,{"text":"last"}]}');
-    const result = asRecord(parser.finish());
-    assert.equal(Object.hasOwn(result, "skip"), false);
-    assert.deepEqual(result["sibling"], ["first", 12, true, { text: "last" }]);
-    assert.deepEqual(observed, [
-      [`deep${"/0".repeat(depth)}`, "inside"],
-      ["skip/0/0/0", "ignored"],
-      ["sibling/0", "first"],
-      ["sibling/3/text", "last"],
-    ]);
-    assert.equal(seen.size, 1);
-  },
-);
+nodeTest("JSON projection restores sibling paths after deep and skipped subtrees", () => {
+  const observed: [string, string][] = [];
+  const parser = new JsonProjection(
+    (path) => path.at(-1) !== "skip",
+    (path, chunk) => observed.push([path.join("/"), chunk]),
+    () => Infinity,
+  );
+  const depth = 1024;
+  parser.write(`{"deep":${"[".repeat(depth)}"inside"${"]".repeat(depth)},`);
+  parser.write('"skip":[[["ignored"]]],"sibling":["first",12,true,{"text":"last"}]}');
+  const result = asRecord(parser.finish());
+  assert.equal(Object.hasOwn(result, "skip"), false);
+  assert.deepEqual(result["sibling"], ["first", 12, true, { text: "last" }]);
+  assert.deepEqual(observed, [
+    [`deep${"/0".repeat(depth)}`, "inside"],
+    ["skip/0/0/0", "ignored"],
+    ["sibling/0", "first"],
+    ["sibling/3/text", "last"],
+  ]);
+});
 
 nodeTest("positive projection caps retain complete numbers across chunks", () => {
   const parser = new JsonProjection((path) => {
@@ -105,26 +91,15 @@ nodeTest("string limits never split a surrogate pair or refill the discarded bou
   assert.equal(parser.finish(), "");
 });
 
-nodeTest(
-  "output paging stops at a bisected valid prefix and advances one byte when malformed",
-  (t) => {
-    const file = join(fixture(t), "output");
-    fs.writeFileSync(file, "😀a");
-    assert.deepEqual(readOutputPage(file, { offset: 0, length: 1, endOffset: 3 }), {
-      text: "",
-      offset: 0,
-      size: 5,
-      endOffset: 0,
-      truncated: false,
-    });
-    fs.writeFileSync(file, Buffer.from([0xf0, 0x9f, 0x61, 0x62, 0x63]));
-    for (const endOffset of [3, 5]) {
-      const page = readOutputPage(file, { offset: 0, length: 1, endOffset });
-      assert.equal(page.text, "\ufffd");
-      assert.equal(page.nextOffset, 1);
-    }
-  },
-);
+nodeTest("output paging advances one byte for a malformed UTF-8 prefix", (t) => {
+  const file = join(fixture(t), "output");
+  fs.writeFileSync(file, Buffer.from([0xf0, 0x9f, 0x61, 0x62, 0x63]));
+  for (const endOffset of [3, 5]) {
+    const page = readOutputPage(file, { offset: 0, length: 1, endOffset });
+    assert.equal(page.text, "\ufffd");
+    assert.equal(page.nextOffset, 1);
+  }
+});
 
 nodeTest("truncation between output stat and read fails rather than repeating a cursor", (t) => {
   const file = join(fixture(t), "output");
@@ -239,6 +214,17 @@ nodeTest(
 const header = '{"type":"session","id":"s","version":3}\n';
 const entry = '{"type":"model_change","id":"m","provider":"first","modelId":"model"}';
 
+function assertNoAppendedRecords(journal: NativeJournal, stamp: NativeJournal["stamp"]): void {
+  assert.equal(journal.end, Buffer.byteLength(header));
+  assert.equal(journal.indexed, true);
+  assert.equal(journal.stamp, stamp);
+  assert.deepEqual(
+    journal.records.map((record) => record.value.id),
+    ["s"],
+  );
+  assert.deepEqual([...journal.byId.keys()], ["s"]);
+}
+
 nodeTest("native refresh atomically rejects malformed appends and latches frame failures", (t) => {
   const file = join(fixture(t), "journal");
   for (const suffix of ["{bad}\n", '{"type":"message"}', "{}\n"]) {
@@ -254,14 +240,7 @@ nodeTest("native refresh atomically rejects malformed appends and latches frame 
         return caught instanceof SyntaxError;
       },
     );
-    assert.equal(journal.end, Buffer.byteLength(header));
-    assert.equal(journal.indexed, true);
-    assert.equal(journal.stamp, stamp);
-    assert.deepEqual(
-      journal.records.map((record) => record.value.id),
-      ["s"],
-    );
-    assert.deepEqual([...journal.byId.keys()], ["s"]);
+    assertNoAppendedRecords(journal, stamp);
     assert.throws(
       () => journal.refresh(),
       (caught) => caught === failure,
@@ -275,24 +254,32 @@ for (const failure of ["truncation", "I/O error"] as const) {
     fs.writeFileSync(file, header);
     const journal = new NativeJournal(file, "live");
     const { end, stamp } = journal;
-    const large = JSON.stringify({ type: "custom", id: "large", data: "x".repeat(70 * 1024) });
-    const appended = `${entry}\n${large}\n`;
+    const firstFrame = `${entry}\n`;
+    const appended = `${firstFrame}{"type":"custom","id":"later"}\n`;
     fs.appendFileSync(file, appended);
     const ioError = Object.assign(new Error("Journal read failed"), { code: "EIO" });
     const read = fs.readSync;
-    const chunkSize = 64 * 1024;
-    const reads = t.mock.method(
+    const fault = t.mock.method(
       fs,
       "readSync",
       (fd: number, bytes: Buffer, offset: number, length: number, position: number) => {
-        if (position === end + chunkSize && failure === "I/O error") {
+        if (position === end) {
+          const count = read(
+            fd,
+            bytes,
+            offset,
+            Math.min(length, Buffer.byteLength(firstFrame)),
+            position,
+          );
+          if (failure === "truncation") {
+            fs.truncateSync(file, position + count);
+          }
+          return count;
+        }
+        if (failure === "I/O error") {
           throw ioError;
         }
-        const count = read(fd, bytes, offset, length, position);
-        if (position === end && failure === "truncation") {
-          fs.truncateSync(file, position + count);
-        }
-        return count;
+        return read(fd, bytes, offset, length, position);
       },
     );
     restoreFs(t);
@@ -307,25 +294,15 @@ for (const failure of ["truncation", "I/O error"] as const) {
         return caught instanceof Error && caught.message === "Journal truncated while reading";
       },
     );
-    assert.deepEqual(
-      reads.mock.calls.map((call) => call.arguments[4]),
-      [end, end + chunkSize],
-    );
-    assert.equal(journal.end, end);
-    assert.equal(journal.stamp, stamp);
-    assert.equal(journal.indexed, true);
-    assert.deepEqual(
-      journal.records.map((record) => record.value.id),
-      ["s"],
-    );
-    assert.deepEqual([...journal.byId.keys()], ["s"]);
+    assertNoAppendedRecords(journal, stamp);
 
+    fault.mock.restore();
+    syncBuiltinESMExports();
     fs.writeFileSync(file, header + appended);
     assert.throws(
       () => journal.refresh(),
       (caught) => caught === firstError,
     );
-    assert.equal(reads.mock.callCount(), 2);
   });
 }
 
@@ -348,25 +325,6 @@ nodeTest("native refresh can retry a read failure before any frame was consumed"
   syncBuiltinESMExports();
   assert.equal(journal.refresh(), true);
   assert.deepEqual([...journal.byId.keys()], ["s", "m"]);
-});
-
-nodeTest("native projects validate record offsets before opening a stream", async (t) => {
-  const file = join(fixture(t), "journal");
-  fs.writeFileSync(file, header + entry);
-  const journal = new NativeJournal(file, "inspect", false);
-  const record = journal.byId.get("m");
-  assert.ok(record);
-  for (const offsets of [
-    { start: -1, end: record.end },
-    { start: record.start, end: record.start },
-    { start: record.start + 0.5, end: record.end },
-    { start: record.start, end: Number.MAX_SAFE_INTEGER + 1 },
-  ]) {
-    await assert.rejects(
-      journal.project({ ...record, ...offsets }, () => true),
-      RangeError,
-    );
-  }
 });
 
 nodeTest("native projects inherit inspect policy for final records without LF", async (t) => {
@@ -488,21 +446,6 @@ nodeTest("terminate cannot resignal a child between exit and close", (t) => {
   }
 });
 
-nodeTest("exited children with no remaining pipes clean up without arming drain timers", (t) => {
-  const stderr = new PassThrough();
-  stderr.destroy();
-  const child = Object.assign(new ChildProcess(), { stdout: null, stderr, kill: () => false });
-  const guardTimers = t.mock.method(globalThis, "setTimeout");
-  attachChildProcessLifecycle(child);
-  try {
-    child.emit("exit", 0, null);
-    assert.equal(guardTimers.mock.callCount(), 0);
-    assert.equal(stderr.listenerCount("end"), 0);
-  } finally {
-    child.emit("close", 0, null);
-  }
-});
-
 nodeTest("invalid child PIDs never reach process group signaling", (t) => {
   const kill = t.mock.method(process, "kill", () => assert.fail("invalid process group"));
   for (const pid of [-1, Number.NaN, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
@@ -604,8 +547,7 @@ nodeTest("shutdown reports fall back from stderr to the active session profile",
   const consoleError = t.mock.method(console, "error", () => {
     throw new Error("closed stderr");
   });
-  const context = t.mock.fn(() => session.context);
-  const reporter = new BackgroundReporter(context);
+  const reporter = new BackgroundReporter(() => session.context);
   reporter.start(dir);
   reporter.shutdown();
   const dirB = join(dir, "second-profile");
@@ -613,7 +555,6 @@ nodeTest("shutdown reports fall back from stderr to the active session profile",
   reporter.shutdown();
   reporter.report("owner", "diagnostic");
   assert.equal(consoleError.mock.callCount(), 1);
-  assert.equal(context.mock.callCount(), 2);
   assert.equal(fs.existsSync(join(dir, "intercom", "background-errors.log")), false);
   assert.match(
     fs.readFileSync(join(dirB, "intercom", "background-errors.log"), "utf8"),

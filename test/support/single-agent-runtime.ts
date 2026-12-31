@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,10 +14,6 @@ export const repo = fileURLToPath(new URL("../../", import.meta.url));
 const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
 assert.notEqual(manifest, undefined);
 export const sdk = process.env["PI_SINGLE_AGENT_TEST_SDK"] ?? path.dirname(manifest ?? "");
-const brokers = new Map<
-  string,
-  { child: ChildProcess; exited: Promise<void>; output: () => string }
->();
 const brokerValidator = compile(
   obj({ pid: int(), sessionId: str({ minLength: 1 }) }, { open: true }),
 );
@@ -47,16 +43,21 @@ export function seed(root: string): {
 }
 
 export async function runNativePhase(phase: string, timeoutMs?: number): Promise<string> {
-  const root = await nativeRoot("sa-native-");
-  try {
-    return run(root, phase, false, timeoutMs);
-  } finally {
-    await cleanup(root);
-  }
+  await using fixture = await nativeFixture();
+  return fixture.run(phase, false, timeoutMs);
 }
 
-export async function nativeRoot(prefix: string): Promise<string> {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+export async function nativeFixture(): Promise<
+  AsyncDisposable & {
+    readonly root: string;
+    readonly run: (phase: string, killed?: boolean, timeoutMs?: number) => string;
+  }
+> {
+  await using resources = new AsyncDisposableStack();
+  const tempBase =
+    process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] ??
+    (process.platform === "android" || process.platform === "win32" ? os.tmpdir() : "/tmp");
+  const { path: root } = resources.use(fs.mkdtempDisposableSync(path.join(tempBase, "sa-")));
   const child = spawn(
     process.execPath,
     [path.join(repo, "test/fixtures/single-agent-broker.mjs"), root, repo],
@@ -77,75 +78,71 @@ export async function nativeRoot(prefix: string): Promise<string> {
   child.once("error", (error) => {
     failure = error;
   });
+  // With parent-initiated IPC disconnect, Node can emit exit without close.
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
   });
-  brokers.set(root, { child, exited, output: () => output });
-  try {
-    await until(() => {
-      assert.equal(failure, undefined, output);
-      assert.equal(child.exitCode, null, output);
-      assert.equal(child.signalCode, null, output);
-      return registration !== undefined;
-    }, "owned broker keeper registers before native phases");
-    assertValid(brokerValidator, registration);
-    assert.equal(registration.pid, child.pid);
-    assertBroker(root);
-    return root;
-  } catch (error) {
-    if (child.pid !== undefined) {
+  let ready = false;
+  resources.defer(async () => {
+    if (!ready && child.pid !== undefined) {
       child.kill("SIGTERM");
+    } else if (ready && child.connected) {
+      child.disconnect();
+    }
+    if (child.pid !== undefined) {
       await exited;
     }
-    brokers.delete(root);
-    fs.rmSync(root, { recursive: true, force: true });
-    throw error;
-  }
-}
-function assertBroker(root: string): void {
-  const owner = brokers.get(root);
-  assert.ok(owner, "native root owns its broker");
-  assert.equal(owner.child.exitCode, null, owner.output());
-  assert.equal(owner.child.signalCode, null, owner.output());
-  assert.equal(
-    Number.parseInt(fs.readFileSync(path.join(root, "ic/broker.pid"), "utf8"), 10),
-    owner.child.pid,
-    "native phases keep the root's registered broker",
-  );
-}
-async function stopBroker(root: string): Promise<void> {
-  const owner = brokers.get(root);
-  assert.ok(owner, "native root retains its broker until cleanup");
-  try {
-    if (owner.child.connected) {
-      owner.child.disconnect();
+    if (ready) {
+      assert.equal(child.exitCode, 0, output);
+      assert.equal(child.signalCode, null, output);
     }
-    await owner.exited;
-    assert.equal(owner.child.exitCode, 0, owner.output());
-    assert.equal(owner.child.signalCode, null, owner.output());
-  } finally {
-    brokers.delete(root);
+  });
+  function assertBrokerAlive(): void {
+    assert.equal(failure, undefined, output);
+    assert.equal(child.exitCode, null, output);
+    assert.equal(child.signalCode, null, output);
   }
-}
-export function run(root: string, phase: string, killed = false, timeoutMs = 55000): string {
-  assertBroker(root);
-  const result = spawnSync(
-    process.execPath,
-    [path.join(repo, "test/fixtures/single-agent-parent.mjs"), root, repo, sdk, phase],
-    { cwd: repo, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
-  );
-  assert.equal(result.error, undefined, `${phase}: ${result.error?.message ?? ""}`);
-  assert.equal(
-    result.signal,
-    killed ? "SIGKILL" : null,
-    `${phase}: ${result.stderr}\n${result.stdout}`,
-  );
-  assert.equal(result.status, killed ? null : 0, `${phase}: ${result.stderr}\n${result.stdout}`);
-  assertBroker(root);
-  if (["command-polling", "usage", "thinking", "background-stop"].includes(phase)) {
-    console.log(result.stdout.trim());
+  function assertBroker(): void {
+    assertBrokerAlive();
+    assert.equal(
+      Number.parseInt(fs.readFileSync(path.join(root, "ic/broker.pid"), "utf8"), 10),
+      child.pid,
+      "native phases keep the root's registered broker",
+    );
   }
-  return result.stderr;
+  await until(() => {
+    assertBrokerAlive();
+    return registration !== undefined;
+  }, "owned broker keeper registers before native phases");
+  assertValid(brokerValidator, registration);
+  assert.equal(registration.pid, child.pid);
+  assertBroker();
+  ready = true;
+  resources.defer(() => cleanupActors(root));
+
+  function run(phase: string, killed = false, timeoutMs = 55000): string {
+    assertBroker();
+    const result = spawnSync(
+      process.execPath,
+      [path.join(repo, "test/fixtures/single-agent-parent.mjs"), root, repo, sdk, phase],
+      { cwd: repo, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+    );
+    assert.equal(result.error, undefined, `${phase}: ${result.error?.message ?? ""}`);
+    assert.equal(
+      result.signal,
+      killed ? "SIGKILL" : null,
+      `${phase}: ${result.stderr}\n${result.stdout}`,
+    );
+    assert.equal(result.status, killed ? null : 0, `${phase}: ${result.stderr}\n${result.stdout}`);
+    assertBroker();
+    if (["command-polling", "usage", "thinking", "background-stop"].includes(phase)) {
+      console.log(result.stdout.trim());
+    }
+    return result.stderr;
+  }
+
+  const owned = resources.move();
+  return { root, run, [Symbol.asyncDispose]: (): Promise<void> => owned.disposeAsync() };
 }
 export async function until(check: () => boolean, reason: string): Promise<void> {
   const deadline = Date.now() + 15000;
@@ -183,7 +180,7 @@ function stopShells(root: string): void {
     }
   }
 }
-export async function cleanup(root: string): Promise<void> {
+async function cleanupActors(root: string): Promise<void> {
   let pids: number[] = [];
   try {
     for (const name of [
@@ -218,17 +215,12 @@ export async function cleanup(root: string): Promise<void> {
       "owned native actors must exit after main attachment is gone",
     );
   } finally {
-    try {
-      for (const pid of pids) {
-        if (!dead(pid)) {
-          killIfPresent(-pid);
-        }
+    for (const pid of pids) {
+      if (!dead(pid)) {
+        killIfPresent(-pid);
       }
-      stopShells(root);
-      await until(() => pids.every(dead), "native actors are joined before broker teardown");
-    } finally {
-      await stopBroker(root);
     }
+    stopShells(root);
+    await until(() => pids.every(dead), "native actors are joined before broker teardown");
   }
-  fs.rmSync(root, { recursive: true, force: true });
 }

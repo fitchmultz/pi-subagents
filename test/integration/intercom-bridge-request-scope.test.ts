@@ -1,23 +1,15 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { connect as connectTls, type ConnectionOptions, type TLSSocket } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest } from "node:test";
-import {
-  bridgeApi,
-  exec,
-  parseCredential,
-  start,
-  stop,
-  type Credential,
-} from "../support/intercom-bridge.ts";
-import { assertDefined, json, readJson, record } from "../support/assertions.ts";
+import { bridgeApi, start, stop, type Credential } from "../support/intercom-bridge.ts";
+import { assertDefined, record } from "../support/assertions.ts";
+import { bridgeHome, bridgeKeys } from "../support/bridge-fixture-setup.ts";
+import { deferCleanup } from "../support/cleanup.ts";
 import { getBrokerRuntimeDir, getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
-
-const repo = resolve(import.meta.dirname, "../..");
 
 function partialAckSocket(port: number, credential: Credential): Promise<TLSSocket> {
   const options: ConnectionOptions = {
@@ -43,53 +35,16 @@ nodeTest(
   "aborting a POST during body upload releases its slot without closing the session",
   { timeout: 20000 },
   async (t) => {
-    const root = mkdtempSync(join(tmpdir(), "pib-request-scope-"));
-    const env = {
-      ...process.env,
-      HOME: root,
-      TMPDIR: root,
-      TMP: root,
-      TEMP: root,
-      PI_CODING_AGENT_DIR: join(root, "agent"),
-    };
-    const keys = join(root, "keys");
-    const children: ReturnType<typeof start>[] = [];
+    const { root, env } = bridgeHome(t);
+    const { credential, configPath } = await bridgeKeys(root, env);
+    const bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
+    deferCleanup(t, () => stop(bridge.child));
     const sockets: TLSSocket[] = [];
-    t.after(async () => {
+    deferCleanup(t, () => {
       for (const socket of sockets) {
         socket.destroy();
       }
-      for (const child of children) {
-        await stop(child.child);
-      }
-      rmSync(root, { recursive: true, force: true });
     });
-    const credential = parseCredential(
-      json(
-        (
-          await exec(
-            process.execPath,
-            [
-              join(repo, "scripts/intercom-bridge-credentials.mjs"),
-              "init",
-              keys,
-              "client",
-              "--cwd",
-              root,
-              "--port",
-              "0",
-            ],
-            { env },
-          )
-        ).stdout,
-      ),
-    );
-    const configPath = join(keys, "config.json");
-    const config = record(readJson(configPath));
-    config["port"] = 0;
-    writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-    const bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
-    children.push(bridge);
     const { url, api } = await bridgeApi(bridge, credential);
     const port = Number(new URL(url).port);
 

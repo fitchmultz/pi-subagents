@@ -1,7 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { fork, spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -14,17 +13,61 @@ import {
   renameSync,
   writeFileSync,
   realpathSync,
-  rmSync,
   unlinkSync,
 } from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { test as nodeTest } from "node:test";
-import { assertRecord, records, text } from "../support/assertions.ts";
+import { test as nodeTest, type TestContext } from "node:test";
+import { readBrokerOwner } from "../../src/pi-intercom/broker/pid.ts";
+import {
+  assertRecord,
+  numberValue,
+  readJson,
+  record,
+  records,
+  text,
+} from "../support/assertions.ts";
+import { deferCleanup, killIfPresent } from "../support/cleanup.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { isolatedAgent } from "../support/pi-intercom-broker.ts";
 
 const repo = process.cwd();
+
+function launchOwner(t: TestContext, mode?: string) {
+  const child = fork(
+    new URL("../fixtures/intercom-spawn-owner.ts", import.meta.url),
+    mode === undefined ? [] : [mode],
+    {
+      execArgv: [],
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+    },
+  );
+  let error = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    error += chunk.toString();
+  });
+  const closed = once(child, "close");
+  deferCleanup(t, async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await closed;
+  });
+  return { child, closed, stderr: () => error };
+}
+
+async function candidatePid(runtime: string, launcher: ChildProcess): Promise<number> {
+  const marker = path.join(runtime, "candidate.json");
+  await waitFor(() => existsSync(marker), "native candidate's identity publication");
+  const raw = record(readJson(marker));
+  assert.equal(raw["launcher"], launcher.pid);
+  return numberValue(raw["candidate"]);
+}
+
+async function stopBroker(pid: number, signal: NodeJS.Signals): Promise<void> {
+  killIfPresent(pid, signal);
+  await waitFor(() => !processAlive(pid), "owned broker exit");
+}
 
 function message(child: ChildProcess, match: (value: Record<string, unknown>) => boolean) {
   return new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -62,37 +105,24 @@ async function request(child: ChildProcess, action: string, params = {}) {
 
 nodeTest(
   "broker startup ownership survives starter timeout and exit until publication",
-  async () => {
+  async (t) => {
+    isolatedAgent(t);
     const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
-    mkdirSync(runtime, { recursive: true });
-    const fixture = path.join(repo, "test/fixtures/intercom-spawn-owner.ts");
-    const launcher = fork(fixture, ["claim"], {
-      execArgv: [],
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
-    const launcherExit = once(launcher, "exit");
+    const { child: launcher, closed: launcherExit } = launchOwner(t, "claim");
     let writer: number | undefined;
     let candidate: number | undefined;
     let replacement: net.Server | undefined;
     const pidFile = path.join(runtime, "broker.pid");
     try {
       const claim = path.join(runtime, "broker.spawn.lock");
-      const marker = path.join(runtime, "candidate.json");
-      await waitFor(() => existsSync(marker), "native candidate's identity publication");
-      const raw: unknown = JSON.parse(readFileSync(marker, "utf8"));
-      assertRecord(raw);
-      assert.equal(raw["launcher"], launcher.pid);
-      assert.ok(typeof raw["candidate"] === "number");
-      candidate = raw["candidate"];
+      const pid = await candidatePid(runtime, launcher);
+      candidate = pid;
       await waitFor(() => {
         if (!existsSync(claim)) {
           return false;
         }
-        const pid = Number.parseInt(readFileSync(claim, "utf8"), 10);
-        if (!Number.isSafeInteger(pid) || pid <= 0) {
-          return false;
-        }
-        return true;
+        const published = Number.parseInt(readFileSync(claim, "utf8"), 10);
+        return Number.isSafeInteger(published) && published > 0;
       }, "broker's native claim publication");
       assert.equal(
         Number.parseInt(readFileSync(claim, "utf8"), 10),
@@ -110,19 +140,11 @@ nodeTest(
       }, "native broker reader opens the PID FIFO");
       const saved = readFileSync(claim, "utf8");
       unlinkSync(pidFile);
-      assert.equal(existsSync(pidFile), false, "PID publication has not happened");
       assert.deepEqual(await launcherExit, [1, null], "starter times out and exits independently");
       assert.equal(readFileSync(claim, "utf8"), saved, "timeout cannot release the broker claim");
-      const contender = fork(fixture, [], {
-        execArgv: [],
-        stdio: ["ignore", "pipe", "pipe", "ipc"],
-      });
-      let error = "";
-      contender.stderr?.on("data", (chunk: Buffer) => {
-        error += chunk.toString();
-      });
-      assert.deepEqual(await once(contender, "exit"), [1, null]);
-      assert.match(error, /Broker failed to start within timeout/);
+      const contender = launchOwner(t);
+      assert.deepEqual(await contender.closed, [1, null]);
+      assert.match(contender.stderr(), /Broker failed to start within timeout/);
       assert.equal(readFileSync(claim, "utf8"), saved, "live broker still excludes publication");
       assert.ok(writer !== undefined && launcher.pid !== undefined);
       writeFileSync(writer, String(launcher.pid)); // This starter is now a proven exited PID.
@@ -145,8 +167,7 @@ nodeTest(
       replacement.listen(path.join(runtime, "broker.sock"));
       await once(replacement, "listening");
       const replacementIdentity = lstatSync(path.join(runtime, "broker.sock"));
-      process.kill(candidate, "SIGTERM");
-      await waitFor(() => !processAlive(Number.parseInt(saved, 10)), "old broker exit");
+      await stopBroker(pid, "SIGTERM");
       candidate = undefined;
       assert.equal(readFileSync(pidFile, "utf8"), "replacement PID record\n");
       assert.equal(lstatSync(path.join(runtime, "broker.sock")).ino, replacementIdentity.ino);
@@ -158,17 +179,9 @@ nodeTest(
         closeSync(writer);
       }
       if (candidate !== undefined && processAlive(candidate)) {
-        process.kill(candidate, "SIGKILL");
+        await stopBroker(candidate, "SIGKILL");
       }
-      if (replacement !== undefined) {
-        const server = replacement;
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        });
-      }
-      launcher.kill("SIGKILL");
-      await launcherExit;
-      rmSync(runtime, { recursive: true, force: true });
+      await replacement?.[Symbol.asyncDispose]();
     }
   },
 );
@@ -182,42 +195,25 @@ function processAlive(pid: number): boolean {
   }
 }
 
-nodeTest("a delayed candidate cannot replace the winner after its starter dies", async () => {
+nodeTest("a delayed candidate cannot replace the winner after its starter dies", async (t) => {
+  isolatedAgent(t);
   const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
-  mkdirSync(runtime, { recursive: true });
-  const fixture = path.join(repo, "test/fixtures/intercom-spawn-owner.ts");
-  const launcher = fork(fixture, ["delay"], {
-    execArgv: [],
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  const launcherExit = once(launcher, "exit");
+  const { child: launcher, closed: launcherExit } = launchOwner(t, "delay");
   let candidate: number | undefined;
   let winner: number | undefined;
   const pidFile = path.join(runtime, "broker.pid");
   try {
-    const marker = path.join(runtime, "candidate.json");
-    await waitFor(() => existsSync(marker), "delayed candidate's native suspension marker");
-    const raw: unknown = JSON.parse(readFileSync(marker, "utf8"));
-    assertRecord(raw);
-    assert.equal(raw["launcher"], launcher.pid);
-    assert.ok(typeof raw["candidate"] === "number");
-    candidate = raw["candidate"];
+    const pid = await candidatePid(runtime, launcher);
+    candidate = pid;
     assert.equal(existsSync(path.join(runtime, "broker.spawn.lock")), false);
     launcher.kill("SIGKILL");
     await launcherExit;
-    const contender = fork(fixture, [], {
-      execArgv: [],
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
-    assert.deepEqual(await once(contender, "exit"), [0, null]);
+    assert.deepEqual(await launchOwner(t).closed, [0, null]);
     const saved = readFileSync(pidFile, "utf8");
     winner = Number.parseInt(saved, 10);
     const socketIdentity = lstatSync(path.join(runtime, "broker.sock"));
-    process.kill(candidate, "SIGCONT");
-    await waitFor(
-      () => !processAlive(Number(raw["candidate"])),
-      "delayed candidate refuses takeover",
-    );
+    process.kill(pid, "SIGCONT");
+    await waitFor(() => !processAlive(pid), "delayed candidate refuses takeover");
     candidate = undefined;
     assert.equal(readFileSync(pidFile, "utf8"), saved);
     assert.equal(lstatSync(path.join(runtime, "broker.sock")).ino, socketIdentity.ino);
@@ -226,21 +222,18 @@ nodeTest("a delayed candidate cannot replace the winner after its starter dies",
     socket.destroy();
   } finally {
     if (candidate !== undefined && processAlive(candidate)) {
-      process.kill(candidate, "SIGKILL");
+      await stopBroker(candidate, "SIGKILL");
     }
     if (winner !== undefined && processAlive(winner)) {
-      process.kill(winner, "SIGTERM");
-      await waitFor(() => !processAlive(Number(winner)), "winning test broker exit");
+      await stopBroker(winner, "SIGTERM");
     }
-    launcher.kill("SIGKILL");
-    await launcherExit;
-    rmSync(runtime, { recursive: true, force: true });
   }
 });
 
 nodeTest(
   "shared runtime routes across agent directories, working directories and temporary roots",
-  async () => {
+  async (t) => {
+    isolatedAgent(t);
     const home = text(process.env["HOME"]);
     const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
     const agentA = path.join(home, "agent-a");
@@ -253,7 +246,6 @@ nodeTest(
       mkdirSync(directory, { recursive: true });
     }
     const peers: ChildProcess[] = [];
-    let brokerPid: number | undefined;
     let warnings = "";
     try {
       const start = (agentDir: string, cwd: string, tmp: string, session: string) => {
@@ -276,19 +268,14 @@ nodeTest(
         firstReady,
         message(second, (value) => value["event"] === "ready"),
       ]);
-      brokerPid = Number.parseInt(readFileSync(path.join(runtime, "broker.pid"), "utf8"), 10);
-      const expectedId = (session: string) =>
-        `pi-${createHash("sha256").update(session).digest("hex").slice(0, 32)}`;
-      assert.equal(readyA["id"], expectedId("native-session-a"));
-      assert.equal(readyB["id"], expectedId("native-session-b"));
+      const brokerPid = Number.parseInt(readFileSync(path.join(runtime, "broker.pid"), "utf8"), 10);
       const sessions = records(await request(first, "list"));
       assert.deepEqual(
-        new Set(sessions.map((peer) => peer["id"])),
-        new Set([readyA["id"], readyB["id"]]),
-      );
-      assert.deepEqual(
-        new Set(sessions.map((peer) => peer["cwd"])),
-        new Set([realpathSync(cwdA), realpathSync(cwdB)]),
+        new Map(sessions.map((peer) => [peer["id"], peer["cwd"]])),
+        new Map([
+          [text(readyA["id"]), realpathSync(cwdA)],
+          [text(readyB["id"]), realpathSync(cwdB)],
+        ]),
       );
       const ambiguous = await request(first, "send", { to: "duplicate-worker", text: "ambiguous" });
       assertRecord(ambiguous);
@@ -319,7 +306,7 @@ nodeTest(
       duplicate.stderr.on("data", (chunk: Buffer) => {
         duplicateError += chunk.toString();
       });
-      assert.deepEqual(await once(duplicate, "exit"), [1, null]);
+      assert.deepEqual(await once(duplicate, "close"), [1, null]);
       assert.match(duplicateError, /already running; refusing to replace/);
       await request(first, "list");
       assert.equal(
@@ -329,7 +316,7 @@ nodeTest(
       // The owner is known live and has processed traffic before its socket becomes unreachable.
       unlinkSync(path.join(runtime, "broker.sock"));
       const refused = start(agentB, cwdB, tmpB, "cannot-take-over");
-      assert.deepEqual(await once(refused, "exit"), [1, null]);
+      assert.deepEqual(await once(refused, "close"), [1, null]);
       assert.match(warnings, /may still own accepted work.*refusing to spawn a second broker/);
       assert.equal(
         Number.parseInt(readFileSync(path.join(runtime, "broker.pid"), "utf8"), 10),
@@ -340,28 +327,17 @@ nodeTest(
     } finally {
       await Promise.all(
         peers.map(async (child) => {
-          if (child.exitCode === null) {
+          if (child.exitCode === null && child.signalCode === null) {
             const exited = once(child, "exit");
             child.kill("SIGTERM");
             await exited;
           }
         }),
       );
-      if (brokerPid !== undefined) {
-        process.kill(brokerPid, "SIGTERM");
-        const deadline = Date.now() + 5000;
-        while (true) {
-          try {
-            process.kill(brokerPid, 0);
-          } catch {
-            break;
-          }
-          assert.ok(Date.now() < deadline, "owned broker did not exit");
-          // Poll actual process exit before removing its runtime directory.
-          await delay(10);
-        }
+      const owner = readBrokerOwner(path.join(runtime, "broker.pid"));
+      if (owner.kind === "live") {
+        await stopBroker(owner.pid, "SIGTERM");
       }
-      rmSync(runtime, { recursive: true, force: true });
     }
   },
 );

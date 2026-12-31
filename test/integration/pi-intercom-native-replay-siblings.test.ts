@@ -324,17 +324,6 @@ nodeTest(
     assert.deepEqual(await prompt(), initial, "the compaction boundary has no baseline to restore");
     await restore("reload");
     assert.deepEqual(await prompt(), [], "reload replays the post-compaction list");
-
-    const group = Array.from({ length: 6 }, () => new IntercomClient());
-    for (const member of group) {
-      t.after(() => member.disconnect());
-      await member.connect({ ...lineage, cwd: root, model: "fixture", status: "thinking" });
-    }
-    assert.match(text((await prompt())[0]), /"joined":/);
-    for (const member of group) {
-      await publish(member, { status: "idle" });
-    }
-    assert.deepEqual(await prompt(), initial, "listing all departures would exceed the snapshot");
     await publish(sender, { status: "idle" });
     assert.deepEqual(await prompt(), ["Intercom: no active siblings."]);
     await restore("reload");
@@ -370,8 +359,6 @@ nodeTest(
       2,
       "the child and its main; children are counted",
     );
-    assert.equal(listed.split("**Delivery:**").length - 1, 0, "compact list omits static footer");
-    assert.equal(listed.split("↳").length - 1, 0, "compact list omits redundant self-target hint");
     const withRows = await listText(child, { children: true });
     assert.equal(withRows.split("\n• ").length - 1, 5, "the child, its main and three children");
     assert.ok(

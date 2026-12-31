@@ -25,7 +25,6 @@ import {
   waitForOwnerExit,
 } from "../../src/pi-intercom/broker/spawn.ts";
 import { brokerPackageVersion } from "../../src/pi-intercom/broker/version.ts";
-import { loadConfig } from "../../src/pi-intercom/config.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
 import { json, text } from "../support/assertions.ts";
@@ -51,7 +50,9 @@ nodeTest(
     const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
     const previousRuntime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
     const runtime = mkdtempSync(path.join(path.dirname(previousRuntime), "i"));
+    deferCleanup(t, () => removeTempDir(runtime));
     const root = mkdtempSync(path.join(text(process.env["HOME"]), "profile-"));
+    deferCleanup(t, () => removeTempDir(root));
     const ambientProfile = writeProfile(root, "ambient", {
       device: "home",
       otherDevices: ["near"],
@@ -140,8 +141,6 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
         process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
       }
       process.env["PI_INTERCOM_RUNTIME_DIR"] = previousRuntime;
-      removeTempDir(runtime);
-      removeTempDir(root);
     });
     deferCleanup(t, async () => {
       const owner = readBrokerOwner(path.join(runtime, "broker.pid"));
@@ -171,12 +170,6 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
     await fixture.session.extensionRunner.emit(startEvent);
     await waitFor(isBrokerRunning, "broker spawned from bound profile");
 
-    const assertBoundProfile = (agentDir: string | undefined): void => {
-      assert.equal(agentDir, boundProfile);
-      const config = loadConfig(() => undefined, boundProfile);
-      assert.equal(config.device, "home");
-      assert.deepEqual(config.otherDevices, ["far"]);
-    };
     const assertLiveDeviceLeads = async (label: string, pid: number): Promise<void> => {
       if (!canExecuteFakeSsh) {
         return;
@@ -220,12 +213,17 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
         `${label} queries only the bound profile's device`,
       );
     };
-    const cold = await readBrokerStatus(2000);
-    assertBoundProfile(cold.agentDir);
-    assert.equal(cold.version, brokerPackageVersion());
-    assert.equal(readFileSync(boundLauncherMarker, "utf8"), String(cold.pid));
+    const verifyBroker = async (label: string, version: string, previousPid?: number) => {
+      const status = await readBrokerStatus(2000);
+      assert.notEqual(status.pid, previousPid, `${label} starts a new broker`);
+      assert.equal(status.version, version, label);
+      assert.equal(status.agentDir, boundProfile, label);
+      assert.equal(readFileSync(boundLauncherMarker, "utf8"), String(status.pid), label);
+      await assertLiveDeviceLeads(label, status.pid);
+      return status;
+    };
+    const cold = await verifyBroker("cold start", brokerPackageVersion());
     assert.equal(process.env["PI_CODING_AGENT_DIR"], ambientProfile);
-    await assertLiveDeviceLeads("cold start", cold.pid);
 
     const releaseRoot = path.join(root, "release");
     mkdirSync(releaseRoot, { recursive: true });
@@ -248,13 +246,8 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
       (await runNode(process.execPath, [releaseBroker, "--upgrade"], { timeout: 15_000 })).stdout,
     );
     assert.equal(upgrade["status"], "upgraded");
-    const explicit = await readBrokerStatus(2000);
+    const explicit = await verifyBroker("explicit upgrade", explicitVersion, cold.pid);
     assert.equal(explicit.pid, upgrade["pid"]);
-    assert.notEqual(explicit.pid, cold.pid);
-    assert.equal(explicit.version, explicitVersion);
-    assertBoundProfile(explicit.agentDir);
-    assert.equal(readFileSync(boundLauncherMarker, "utf8"), String(explicit.pid));
-    await assertLiveDeviceLeads("explicit upgrade", explicit.pid);
 
     const optionedVersion = `${String(baseMajor + 2)}.0.0`;
     setReleaseVersion(optionedVersion);
@@ -267,12 +260,7 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
       ],
       { timeout: 15_000 },
     );
-    const optioned = await readBrokerStatus(2000);
-    assert.notEqual(optioned.pid, explicit.pid);
-    assert.equal(optioned.version, optionedVersion);
-    assertBoundProfile(optioned.agentDir);
-    assert.equal(readFileSync(boundLauncherMarker, "utf8"), String(optioned.pid));
-    await assertLiveDeviceLeads("explicit options upgrade", optioned.pid);
+    const optioned = await verifyBroker("explicit options upgrade", optionedVersion, explicit.pid);
 
     const automaticVersion = `${String(baseMajor + 3)}.0.0`;
     setReleaseVersion(automaticVersion);
@@ -285,11 +273,6 @@ process.stdout.write(${JSON.stringify(`${response}\n`)});
       ],
       { timeout: 15_000 },
     );
-    const automatic = await readBrokerStatus(2000);
-    assert.notEqual(automatic.pid, optioned.pid);
-    assert.equal(automatic.version, automaticVersion);
-    assertBoundProfile(automatic.agentDir);
-    assert.equal(readFileSync(boundLauncherMarker, "utf8"), String(automatic.pid));
-    await assertLiveDeviceLeads("automatic upgrade", automatic.pid);
+    await verifyBroker("automatic upgrade", automaticVersion, optioned.pid);
   },
 );

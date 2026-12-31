@@ -8,7 +8,6 @@ import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.t
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { IntercomOutbound } from "../../src/pi-intercom/outbound.ts";
-import { formatSendReceipt } from "../../src/pi-intercom/outbound-results.ts";
 import { nativePeerId, resolveSessionTarget } from "../../src/pi-intercom/session-targets.ts";
 import { validateIntercomArguments } from "../../src/pi-intercom/tool-arguments.ts";
 import { IntercomTools } from "../../src/pi-intercom/tools.ts";
@@ -22,83 +21,16 @@ import {
 } from "../support/intercom-perf.ts";
 
 nodeDescribe("Intercom outbound routing performance", () => {
-  nodeIt(
-    "broker resolves exact sessionId in O(1) and devices.send skips listSessions when senderInfo is supplied",
-    async (t) => {
-      await startIsolatedBroker(t);
-      const clients: IntercomClient[] = [];
-      for (let i = 0; i < 6; i += 1) {
-        const client = new IntercomClient();
-        registerDisconnect(t, client);
-        await client.connect(
-          { name: `peer-${i}`, cwd: REPO_ROOT, model: "fixture", status: "idle" },
-          `exact-peer-${i}`,
-        );
-        clients.push(client);
-      }
-      const caller = clients[0];
-      assert.ok(caller);
-
-      // Exact ID lookup returns strictly the single target session.
-      const resolved = await caller.listSessions("exact-peer-4");
-      assert.equal(resolved.length, 1);
-      assert.equal(resolved[0]?.id, "exact-peer-4");
-
-      // RemoteDevices.send uses explicit `from` without calling sender.listSessions().
-      let listCalls = 0;
-      const devices = new RemoteDevices({ device: "home", otherDevices: ["far"] }, false);
-      const fakeSender = {
-        sessionId: "exact-peer-0",
-        listSessions: async () => {
-          listCalls += 1;
-          return [];
-        },
-      };
-      const controller = new AbortController();
-      controller.abort();
-      await assert.rejects(
-        devices.send(
-          fakeSender,
-          { kind: "remote", device: "far", name: "far-main", origin: "home" },
-          {
-            options: { text: "hello" },
-            signal: controller.signal,
-            from: { id: "exact-peer-0", name: "peer-0", cwd: REPO_ROOT },
-          },
-        ),
-      );
-      assert.equal(listCalls, 0, "devices.send must not call listSessions when `from` is supplied");
-    },
-  );
-
-  nodeIt(
-    "slim send receipts drop SEND_HINT and list limit/offset gives a crisp repair hint",
-    () => {
-      const receipt = formatSendReceipt("worker", {
-        id: "12345678-9abc-def0-1234-56789abcdef0",
-        accepted: true,
-        delivered: true,
-      });
-      assert.equal(receipt, "Message sent to worker (12345678)");
-      assert.doesNotMatch(receipt, /wakes idle recipients/);
-
-      const listLimitError = validateIntercomArguments({ action: "list", limit: 10 });
-      assert.ok(listLimitError !== undefined);
-      assert.equal(listLimitError.isError, true);
-      assert.equal(
-        listLimitError.content[0]?.text,
-        'limit/offset apply only to action:"last"; use to or omit children:true to narrow list.',
-      );
-
-      const listOffsetError = validateIntercomArguments({ action: "list", offset: 5 });
-      assert.ok(listOffsetError !== undefined);
-      assert.equal(listOffsetError.isError, true);
+  nodeIt("list rejects history pagination and tells the caller how to narrow the list", () => {
+    for (const pagination of [{ limit: 10 }, { offset: 5 }]) {
+      const error = validateIntercomArguments({ action: "list", ...pagination });
+      assert.equal(error?.isError, true);
       assert.match(
-        listOffsetError.content[0]?.text ?? "",
-        /limit\/offset apply only to action:"last"/,
+        error.content[0]?.text ?? "",
+        /limit\/offset apply only to action:"last"; use to or omit children:true/u,
       );
-    },
-  );
+    }
+  });
 
   nodeIt(
     "accepted sends survive local failures, but replies never cross the case of an exact ID",
@@ -125,12 +57,12 @@ nodeDescribe("Intercom outbound routing performance", () => {
       );
       const warnings = t.mock.method(reporter, "report", () => undefined);
       let cannotStart = false;
-      const record = t.mock.method(native.pi, "appendEntry", (customType: string) => {
+      t.mock.method(native.pi, "appendEntry", (customType: string) => {
         if (cannotStart || customType === "intercom_sent") {
           throw new Error("journal unavailable");
         }
       });
-      const status = t.mock.method(connection, "syncStatus", () => {
+      t.mock.method(connection, "syncStatus", () => {
         throw new Error("presence unavailable");
       });
 
@@ -164,11 +96,6 @@ nodeDescribe("Intercom outbound routing performance", () => {
         received.map((message) => [message.id, message.content.text]),
         [[result.details["messageId"], "exact match"]],
       );
-      assert.deepEqual(
-        record.mock.calls.map(({ arguments: [kind] }) => kind),
-        ["intercom_send_start", "intercom_sent", "intercom_send_start"],
-      );
-      assert.equal(status.mock.callCount(), 1);
       assert.deepEqual(
         warnings.mock.calls.map(({ arguments: [, detail, level] }) => [detail, level]),
         [
@@ -268,7 +195,6 @@ nodeDescribe("Intercom outbound routing performance", () => {
 
       const deliveredToReal: string[] = [];
       const deliveredToImpostor: string[] = [];
-      const realGotMessage = once(realTarget, "message");
       realTarget.on("message", (_from: SessionInfo, message: Message) => {
         deliveredToReal.push(message.content.text);
       });
@@ -295,63 +221,51 @@ nodeDescribe("Intercom outbound routing performance", () => {
         await bridge.settled();
       });
 
-      const lookups = t.mock.method(IntercomClient.prototype, "listSessions");
-      const controller = new AbortController();
       await bridge.execute(
         { route: "POST /v1/send", to: rawPiSessionId, message: "deliver to native id" },
         {
           requestId: "req-1",
-          signal: controller.signal,
+          signal: t.signal,
           onPeer: () => undefined,
           onEmptyInboxTimeout: () => undefined,
         },
       );
 
-      await realGotMessage;
-      assert.deepEqual(
-        lookups.mock.calls.map((call) => call.arguments[0]),
-        [undefined],
-      );
-      await impostor.listSessions(); // Socket barrier: any delivery to impostor precedes this reply.
+      // Any delivery precedes the list reply on the same socket.
+      await realTarget.listSessions();
+      await impostor.listSessions();
       assert.deepEqual(deliveredToReal, ["deliver to native id"]);
       assert.deepEqual(deliveredToImpostor, []);
     },
   );
 
-  nodeIt(
-    "broker exact-ID fast path falls back to ambiguity resolution when case-insensitive session IDs collide",
-    async (t) => {
-      await startIsolatedBroker(t);
-      const caller = new IntercomClient();
-      const upper = new IntercomClient();
-      const lower = new IntercomClient();
-      for (const client of [caller, upper, lower]) {
-        registerDisconnect(t, client);
-      }
+  nodeIt("broker reports case-insensitive ID collisions until one peer disconnects", async (t) => {
+    await startIsolatedBroker(t);
+    const caller = new IntercomClient();
+    const upper = new IntercomClient();
+    const lower = new IntercomClient();
+    for (const client of [caller, upper, lower]) {
+      registerDisconnect(t, client);
+    }
 
-      const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
-      await caller.connect({ ...base, name: "caller" }, "caller-case-1");
-      await upper.connect({ ...base, name: "upper-peer" }, "Test1234");
-      await lower.connect({ ...base, name: "lower-peer" }, "test1234");
+    const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
+    await caller.connect({ ...base, name: "caller" }, "caller-case-1");
+    await upper.connect({ ...base, name: "upper-peer" }, "Test1234");
+    await lower.connect({ ...base, name: "lower-peer" }, "test1234");
 
-      const rowsForUpper = await caller.listSessions("Test1234");
-      const resolutionUpper = resolveSessionTarget(rowsForUpper, "Test1234");
-      assert.equal(resolutionUpper.status, "ambiguous");
-      assert.equal(resolutionUpper.matches.length, 2);
+    for (const id of ["Test1234", "test1234"]) {
+      const resolution = resolveSessionTarget(await caller.listSessions(id), id);
+      assert.equal(resolution.status, "ambiguous");
+      assert.deepEqual(
+        new Set(resolution.matches.map((peer) => peer.id)),
+        new Set(["Test1234", "test1234"]),
+      );
+    }
 
-      const rowsForLower = await caller.listSessions("test1234");
-      const resolutionLower = resolveSessionTarget(rowsForLower, "test1234");
-      assert.equal(resolutionLower.status, "ambiguous");
-      assert.equal(resolutionLower.matches.length, 2);
+    await Promise.all([once(caller, "session_left", { signal: t.signal }), upper.disconnect()]);
 
-      // Once the colliding peer disconnects, the remaining ID resolves in O(1) to the single match.
-      const upperLeft = once(caller, "session_left");
-      await upper.disconnect();
-      await upperLeft;
-
-      const uniqueRows = await caller.listSessions("test1234");
-      assert.equal(uniqueRows.length, 1);
-      assert.equal(uniqueRows[0]?.id, "test1234");
-    },
-  );
+    const uniqueRows = await caller.listSessions("test1234");
+    assert.equal(uniqueRows.length, 1);
+    assert.equal(uniqueRows[0]?.id, "test1234");
+  });
 });

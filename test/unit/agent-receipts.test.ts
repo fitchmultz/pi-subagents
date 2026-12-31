@@ -3,57 +3,76 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { completionReceipts } from "../../src/agent/receipts.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 import { observeReads } from "../support/runtime-fs.ts";
 
-nodeTest(
-  "cold completion receipts trust only a validated cache for the exact owned journal",
-  async (t) => {
-    const directory = fs.mkdtempSync(path.join(tmpdir(), "agent-receipts-"));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const file = path.join(directory, "owner.jsonl");
-    const cache = `${file}.agent-completions.json`;
-    const owner = "owner";
-    const completion = (id: string | undefined, run: string) => ({
+function createJournalFixture(t: TestContext, prefix: string, owner: string) {
+  const directory = fs.mkdtempSync(path.join(tmpdir(), prefix));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "owner.jsonl");
+  const cache = `${file}.agent-completions.json`;
+  const manager = SessionManager.inMemory();
+  t.mock.method(manager, "getSessionFile", () => file);
+  const header = JSON.stringify({ type: "session", version: 3, id: owner, cwd: directory });
+  const completionRow = (id: string | undefined, run: string) =>
+    JSON.stringify({
       type: "custom_message",
       customType: "agent-completion",
       id,
       details: { id: run, owner, completed: true },
     });
+  return { directory, file, cache, manager, header, completionRow };
+}
+
+async function loadColdCompletionReceipts(
+  tag: string,
+): Promise<(manager: SessionManager, owner: string) => unknown> {
+  // Independent in-memory index, like a new Pi process, without parsing the journal in the fixture.
+  const url = new URL("../../src/agent/receipts.ts", import.meta.url);
+  url.search = tag;
+  const imported: unknown = await import(url.href);
+  assert.ok(isRecord(imported) && typeof imported["completionReceipts"] === "function");
+  const fn = imported["completionReceipts"];
+  return (manager, owner) => {
+    const receipts: unknown = Reflect.apply(fn, undefined, [manager, owner]);
+    return receipts;
+  };
+}
+
+nodeTest(
+  "cold completion receipts trust only a validated cache for the exact owned journal",
+  async (t) => {
+    const owner = "owner";
+    const { directory, file, cache, manager, header, completionRow } = createJournalFixture(
+      t,
+      "agent-receipts-",
+      owner,
+    );
     const source =
       [
-        { type: "session", version: 3, id: owner, cwd: directory },
-        { type: "message", id: "noise", message: { role: "user", content: "x".repeat(300_000) } },
-        completion("receipt-first", "run"),
-        completion("receipt-duplicate", "run"),
-        completion(undefined, "missing-id"),
-      ]
-        .map((record) => JSON.stringify(record))
-        .join("\n") + "\n";
+        header,
+        JSON.stringify({
+          type: "message",
+          id: "noise",
+          message: { role: "user", content: "x".repeat(300_000) },
+        }),
+        completionRow("receipt-first", "run"),
+        completionRow("receipt-duplicate", "run"),
+        completionRow(undefined, "missing-id"),
+      ].join("\n") + "\n";
     fs.writeFileSync(file, source);
-    const manager = SessionManager.inMemory();
-    t.mock.method(manager, "getSessionFile", () => file);
     let bytes = 0;
     observeReads(t, ({ count }) => {
       bytes += count;
     });
     let instance = 0;
     const cold = async (requested = owner) => {
-      // Independent in-memory index, like a new Pi process, without parsing the journal in the fixture.
-      const url = new URL("../../src/agent/receipts.ts", import.meta.url);
-      url.search = String(++instance);
-      const imported: unknown = await import(url.href);
-      assert.ok(isRecord(imported));
-      assert.ok(typeof imported["completionReceipts"] === "function");
+      const readReceipts = await loadColdCompletionReceipts(String(++instance));
       bytes = 0;
-      const receipts: unknown = Reflect.apply(imported["completionReceipts"], undefined, [
-        manager,
-        requested,
-      ]);
-      return receipts;
+      return readReceipts(manager, requested);
     };
     const expected = new Map([
       ["run", "receipt-first"],
@@ -107,25 +126,17 @@ nodeTest(
 );
 
 nodeTest("oversized receipt indexes are not written to disk", (t) => {
-  const directory = fs.mkdtempSync(path.join(tmpdir(), "agent-receipts-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const file = path.join(directory, "owner.jsonl");
   const owner = "owner";
+  const { directory, file, manager, header, completionRow } = createJournalFixture(
+    t,
+    "agent-receipts-",
+    owner,
+  );
   const prefix = "é".repeat(4000);
   const count = 530; // Two 8,000-byte IDs per receipt exceed 8 MiB, but only in UTF-8.
   const id = (index: number) => `${prefix}${index}`;
-  const rows = Array.from({ length: count }, (_, index) =>
-    JSON.stringify({
-      type: "custom_message",
-      customType: "agent-completion",
-      id: id(index),
-      details: { id: id(index), owner, completed: true },
-    }),
-  );
-  const header = JSON.stringify({ type: "session", version: 3, id: owner, cwd: directory });
+  const rows = Array.from({ length: count }, (_, index) => completionRow(id(index), id(index)));
   fs.writeFileSync(file, `${header}\n${rows.join("\n")}\n`);
-  const manager = SessionManager.inMemory();
-  t.mock.method(manager, "getSessionFile", () => file);
 
   const receipts = completionReceipts(manager, owner);
   assert.equal(receipts.size, count);
@@ -136,39 +147,31 @@ nodeTest("oversized receipt indexes are not written to disk", (t) => {
 nodeTest(
   "receipt index preserves verified prefix on mid-read append and restores sidecar after journal replacement",
   async (t) => {
-    const directory = fs.mkdtempSync(path.join(tmpdir(), "agent-receipts-imp017-"));
-    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const file = path.join(directory, "owner.jsonl");
     const owner = "owner-imp017";
-    const row = (id: string, run: string) =>
-      `${JSON.stringify({
-        type: "custom_message",
-        customType: "agent-completion",
-        id,
-        details: { id: run, owner, completed: true },
-      })}\n`;
-    const header = `${JSON.stringify({ type: "session", version: 3, id: owner, cwd: directory })}\n`;
-    const noise = `${JSON.stringify({
+    const { directory, file, manager, header, completionRow } = createJournalFixture(
+      t,
+      "agent-receipts-imp017-",
+      owner,
+    );
+    const noise = JSON.stringify({
       type: "message",
       id: "noise",
       message: { role: "user", content: "x".repeat(200_000) },
-    })}\n`;
-    fs.writeFileSync(file, header + noise + row("r1", "run-1"));
-    const manager = SessionManager.inMemory();
-    t.mock.method(manager, "getSessionFile", () => file);
+    });
+    fs.writeFileSync(file, `${header}\n${noise}\n${completionRow("r1", "run-1")}\n`);
 
     // 1. Prime cached prefix for `file`.
     assert.deepEqual(completionReceipts(manager, owner), new Map([["run-1", "r1"]]));
 
     // 2. Append run-2, then append run-3 mid-read to trigger JournalChangedError.
-    fs.appendFileSync(file, row("r2", "run-2"));
+    fs.appendFileSync(file, `${completionRow("r2", "run-2")}\n`);
     let mutated = false;
     let bytes = 0;
     observeReads(t, ({ count }) => {
       bytes += count;
       if (!mutated) {
         mutated = true;
-        fs.appendFileSync(file, row("r3", "run-3"));
+        fs.appendFileSync(file, `${completionRow("r3", "run-3")}\n`);
       }
     });
     assert.throws(() => completionReceipts(manager, owner), /changed while reading/);
@@ -187,16 +190,13 @@ nodeTest(
 
     // 3. Build a replacement journal, swap it into place, then let a cold reader write its valid sidecar.
     const replacement = path.join(directory, "replacement.jsonl");
-    fs.writeFileSync(replacement, header + noise + row("rep-1", "run-replaced"));
-    fs.renameSync(replacement, file);
-    const coldUrl = new URL("../../src/agent/receipts.ts", import.meta.url);
-    coldUrl.search = "replacement-sidecar";
-    const coldModule: unknown = await import(coldUrl.href);
-    assert.ok(isRecord(coldModule) && typeof coldModule["completionReceipts"] === "function");
-    assert.deepEqual(
-      Reflect.apply(coldModule["completionReceipts"], undefined, [manager, owner]),
-      new Map([["run-replaced", "rep-1"]]),
+    fs.writeFileSync(
+      replacement,
+      `${header}\n${noise}\n${completionRow("rep-1", "run-replaced")}\n`,
     );
+    fs.renameSync(replacement, file);
+    const readCold = await loadColdCompletionReceipts("replacement-sidecar");
+    assert.deepEqual(readCold(manager, owner), new Map([["run-replaced", "rep-1"]]));
 
     // Even with a prior cached index for `file`, replacement must restore the valid sidecar.
     bytes = 0;
@@ -206,8 +206,15 @@ nodeTest(
 );
 
 nodeTest(
-  "in-memory completionReceipts caches by entry count, scans incrementally, and handles shrink or absent getEntryCount",
+  "in-memory completionReceipts caches by entry count, scans incrementally, and handles shrink, reset, or absent getEntryCount",
   (t) => {
+    const appendReceipt = (manager: SessionManager, owner: string, id: string, body = "done") =>
+      manager.appendCustomMessageEntry("agent-completion", body, false, {
+        owner,
+        id,
+        completed: true,
+      });
+
     const manager = SessionManager.inMemory();
     const owner = manager.getSessionId();
     const getEntries = t.mock.method(manager, "getEntries");
@@ -218,21 +225,13 @@ nodeTest(
     assert.deepEqual(completionReceipts(manager, owner), new Map());
     assert.equal(getEntries.mock.callCount(), 1, "unchanged count reuses cached receipts");
 
-    const firstId = manager.appendCustomMessageEntry("agent-completion", "done 1", false, {
-      owner,
-      id: "run-a",
-      completed: true,
-    });
+    const firstId = appendReceipt(manager, owner, "run-a", "done 1");
     assert.deepEqual(completionReceipts(manager, owner), new Map([["run-a", firstId]]));
     assert.equal(getEntries.mock.callCount(), 2);
     assert.deepEqual(completionReceipts(manager, owner), new Map([["run-a", firstId]]));
     assert.equal(getEntries.mock.callCount(), 2);
 
-    const secondId = manager.appendCustomMessageEntry("agent-completion", "done 2", false, {
-      owner,
-      id: "run-b",
-      completed: true,
-    });
+    const secondId = appendReceipt(manager, owner, "run-b", "done 2");
     assert.deepEqual(
       completionReceipts(manager, owner),
       new Map([
@@ -250,21 +249,8 @@ nodeTest(
     // Fallback when getEntryCount shrinks (e.g. reset) or is absent on older Pi versions.
     const shrinkManager = SessionManager.inMemory();
     const shrinkOwner = shrinkManager.getSessionId();
-    const shrinkFirst = shrinkManager.appendCustomMessageEntry(
-      "agent-completion",
-      "done 1",
-      false,
-      {
-        owner: shrinkOwner,
-        id: "run-s1",
-        completed: true,
-      },
-    );
-    shrinkManager.appendCustomMessageEntry("agent-completion", "done 2", false, {
-      owner: shrinkOwner,
-      id: "run-s2",
-      completed: true,
-    });
+    const shrinkFirst = appendReceipt(shrinkManager, shrinkOwner, "run-s1", "done 1");
+    appendReceipt(shrinkManager, shrinkOwner, "run-s2", "done 2");
     let currentEntries = shrinkManager.getEntries();
     let count = currentEntries.length;
     t.mock.method(shrinkManager, "getEntries", () => currentEntries);
@@ -279,11 +265,7 @@ nodeTest(
 
     const noCountManager = SessionManager.inMemory();
     const noCountOwner = noCountManager.getSessionId();
-    const noCountId = noCountManager.appendCustomMessageEntry("agent-completion", "done", false, {
-      owner: noCountOwner,
-      id: "run-nc",
-      completed: true,
-    });
+    const noCountId = appendReceipt(noCountManager, noCountOwner, "run-nc");
     Object.defineProperty(noCountManager, "getEntryCount", {
       value: undefined,
       configurable: true,
@@ -296,26 +278,13 @@ nodeTest(
     // Resetting an in-memory session with the same owner ID and entry count must invalidate cache.
     const resetManager = SessionManager.inMemory();
     const resetOwner = resetManager.getSessionId();
-    const beforeResetId = resetManager.appendCustomMessageEntry(
-      "agent-completion",
-      "before",
-      false,
-      {
-        owner: resetOwner,
-        id: "run-before-reset",
-        completed: true,
-      },
-    );
+    const beforeResetId = appendReceipt(resetManager, resetOwner, "run-before-reset", "before");
     assert.deepEqual(
       completionReceipts(resetManager, resetOwner),
       new Map([["run-before-reset", beforeResetId]]),
     );
     resetManager.newSession({ id: resetOwner });
-    const afterResetId = resetManager.appendCustomMessageEntry("agent-completion", "after", false, {
-      owner: resetOwner,
-      id: "run-after-reset",
-      completed: true,
-    });
+    const afterResetId = appendReceipt(resetManager, resetOwner, "run-after-reset", "after");
     assert.equal(resetManager.getEntryCount(), 1, "same entry count after session reset");
     assert.deepEqual(
       completionReceipts(resetManager, resetOwner),

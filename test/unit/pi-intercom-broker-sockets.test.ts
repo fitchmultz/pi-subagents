@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { join } from "node:path";
@@ -33,10 +33,9 @@ function transport(t: TestContext) {
   return { socket, frames };
 }
 
-nodeTest("oversized spawn claims stay uncertain even with a dead PID prefix", (t) => {
-  const directory = mkdtempSync(join(text(process.env["HOME"]), "claims-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const file = join(directory, "broker.spawn.lock");
+nodeTest("oversized spawn claims stay uncertain even with a dead PID prefix", () => {
+  using fixture = mkdtempDisposableSync(join(text(process.env["HOME"]), "claims-"));
+  const file = join(fixture.path, "broker.spawn.lock");
   const oversized = "2147483647\n1\n".padEnd(4097, "x");
   writeFileSync(file, oversized);
   assert.equal(isSpawnClaimActive(file), true);
@@ -45,9 +44,9 @@ nodeTest("oversized spawn claims stay uncertain even with a dead PID prefix", (t
 });
 
 nodeTest("Android broker ownership retires prior boots even for hidden, reused PIDs", async (t) => {
-  const directory = mkdtempSync(join(text(process.env["HOME"]), "claims-"));
-  const pidFile = join(directory, "broker.pid");
-  const claimFile = join(directory, "broker.spawn.lock");
+  using fixture = mkdtempDisposableSync(join(text(process.env["HOME"]), "claims-"));
+  const pidFile = join(fixture.path, "broker.pid");
+  const claimFile = join(fixture.path, "broker.spawn.lock");
   const pid = 2000000000;
   const boot = "11111111-2222-4333-8444-555555555555";
   const previous = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -70,7 +69,6 @@ nodeTest("Android broker ownership retires prior boots even for hidden, reused P
   t.after(() => {
     t.mock.restoreAll();
     syncBuiltinESMExports();
-    rmSync(directory, { recursive: true, force: true });
   });
 
   // The unavailable-boot control must run before the valid kernel UUID is memoized.
@@ -160,7 +158,7 @@ nodeTest(
       () => relay.request(fromInfo.id, { ...input, requestId: "x".repeat(257) }, reader),
       /Invalid last message request/u,
     );
-    relay.request(fromInfo.id, { ...input, query: { messageId: undefined } }, reader);
+    relay.request(fromInfo.id, input, reader);
     const token = text(via.frames[0]?.["requestId"]);
     assert.deepEqual(via.frames[0]?.["parked"], child);
 
@@ -191,7 +189,8 @@ nodeTest(
 );
 
 nodeTest("device lead snapshots discard ending publishers before ping or acknowledgement", (t) => {
-  const configDir = join(text(process.env["HOME"]), "broker-sockets");
+  using fixture = mkdtempDisposableSync(join(text(process.env["HOME"]), "broker-sockets-"));
+  const configDir = fixture.path;
   mkdirSync(join(configDir, "intercom"), { recursive: true });
   let now = 1_000_000;
   t.mock.method(Date, "now", () => now);
@@ -338,99 +337,45 @@ nodeTest("parking releases the closed socket without replacing the indexed peer"
   assert.equal(sessions.get(peer.info.id), peer);
 });
 
-nodeTest("last and receipt timeouts cancel once only on writable capable sockets", async (t) => {
+nodeTest("last and receipt reads cancel once only on writable capable sockets", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const requests = new LastMessageRequests(50);
+  const capable = { lastMessages: true, lastCancel: true, receiptReads: true };
 
-  // 1. Timeout sends one last_cancel; late abort does not duplicate it.
-  {
+  for (const mode of ["timeout", "receipt", "abort", "legacy", "closed"] as const) {
     const { socket, frames } = transport(t);
     const controller = new AbortController();
-    const read = requests.last(
-      socket,
-      "peer",
-      {},
-      { lastMessages: true, lastCancel: true, receiptReads: true },
-      controller.signal,
-    );
-    t.mock.timers.tick(50);
-    await assert.rejects(read, { message: "Last-message read timed out" });
-    controller.abort();
-    assert.deepEqual(
-      frames.map((frame) => frame["type"]),
-      ["last_request", "last_cancel"],
-    );
-    assert.equal(frames[1]?.["requestId"], frames[0]?.["requestId"]);
-  }
+    const pending =
+      mode === "receipt"
+        ? requests.receipt(socket, "peer", { rootSessionId: "root-1", messageId: "msg-1" }, capable)
+        : requests.last(
+            socket,
+            "peer",
+            {},
+            mode === "legacy" ? { lastMessages: true, receiptReads: false } : capable,
+            controller.signal,
+          );
 
-  // 2. Receipt timeout also sends one last_cancel when capable.
-  {
-    const { socket, frames } = transport(t);
-    const receipt = requests.receipt(
-      socket,
-      "peer",
-      { rootSessionId: "root-1", messageId: "msg-1" },
-      { lastMessages: true, lastCancel: true, receiptReads: true },
-    );
-    t.mock.timers.tick(50);
-    await assert.rejects(receipt, { message: "Last-message read timed out" });
+    if (mode === "abort") {
+      controller.abort();
+      await assert.rejects(pending, { message: "Last-message read cancelled" });
+      t.mock.timers.tick(50);
+    } else {
+      if (mode === "closed") {
+        socket.destroy();
+      }
+      t.mock.timers.tick(50);
+      await assert.rejects(pending, { message: "Last-message read timed out" });
+      controller.abort();
+    }
+    const cancels = mode !== "legacy" && mode !== "closed";
     assert.deepEqual(
       frames.map((frame) => frame["type"]),
-      ["last_request", "last_cancel"],
+      cancels ? ["last_request", "last_cancel"] : ["last_request"],
+      mode,
     );
-    assert.equal(frames[1]?.["requestId"], frames[0]?.["requestId"]);
-  }
-
-  // 3. Explicit abort sends one last_cancel; ticking past the deadline does not duplicate it.
-  {
-    const { socket, frames } = transport(t);
-    const controller = new AbortController();
-    const read = requests.last(
-      socket,
-      "peer",
-      {},
-      { lastMessages: true, lastCancel: true, receiptReads: true },
-      controller.signal,
-    );
-    controller.abort();
-    await assert.rejects(read, { message: "Last-message read cancelled" });
-    t.mock.timers.tick(50);
-    assert.deepEqual(
-      frames.map((frame) => frame["type"]),
-      ["last_request", "last_cancel"],
-    );
-  }
-
-  // 4. Legacy brokers without lastCancel receive no last_cancel frame on timeout.
-  {
-    const { socket, frames } = transport(t);
-    const read = requests.last(socket, "peer", {}, { lastMessages: true, receiptReads: false });
-    t.mock.timers.tick(50);
-    await assert.rejects(read, { message: "Last-message read timed out" });
-    assert.deepEqual(
-      frames.map((frame) => frame["type"]),
-      ["last_request"],
-    );
-  }
-
-  // 5. A destroyed socket skips last_cancel on timeout without writing after close.
-  {
-    const { socket, frames } = transport(t);
-    const errors: unknown[] = [];
-    socket.on("error", (error) => errors.push(error));
-    const read = requests.last(
-      socket,
-      "peer",
-      {},
-      { lastMessages: true, lastCancel: true, receiptReads: true },
-    );
-    socket.destroy();
-    t.mock.timers.tick(50);
-    await assert.rejects(read, { message: "Last-message read timed out" });
-    assert.deepEqual(
-      frames.map((frame) => frame["type"]),
-      ["last_request"],
-    );
-    assert.deepEqual(errors, []);
+    if (cancels) {
+      assert.equal(frames[1]?.["requestId"], frames[0]?.["requestId"], mode);
+    }
   }
 });

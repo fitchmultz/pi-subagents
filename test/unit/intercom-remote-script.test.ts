@@ -2,110 +2,71 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test } from "node:test";
 import { exec } from "../support/intercom-bridge.ts";
 import { json, record, text } from "../support/assertions.ts";
 
 const repo = resolve(import.meta.dirname, "../..");
 const script = join(repo, "scripts/intercom-remote.mjs");
+const send = ["send", "--to", "peer", "--message", "hello"];
 
-function cleanEnv(): NodeJS.ProcessEnv {
+async function runError(
+  args: readonly string[],
+  status: number,
+  overrides: Readonly<NodeJS.ProcessEnv> = {},
+) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith("INTERCOM_BRIDGE_")) {
       delete env[key];
     }
   }
-  return env;
-}
-
-interface RunResult {
-  readonly code: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-function run(args: readonly string[], env: Readonly<NodeJS.ProcessEnv>): Promise<RunResult> {
-  return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [script, ...args], {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (data: string) => {
-      stdout += data;
-    });
-    child.stderr.setEncoding("utf8").on("data", (data: string) => {
-      stderr += data;
-    });
-    child.once("close", (code) => resolveRun({ code, stdout, stderr }));
+  const child = spawn(process.execPath, [script, ...args], {
+    env: { ...env, ...overrides },
+    stdio: ["ignore", "ignore", "pipe"],
   });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (data: string) => {
+    stderr += data;
+  });
+  await once(child, "close");
+  assert.equal(child.exitCode, status, stderr);
+  return record(json(stderr)["error"]);
 }
 
-nodeTest("remote helper rejects deadlines that cannot be represented by a Node timer", async () => {
+function assertLocalError(error: Awaited<ReturnType<typeof runError>>) {
+  assert.equal(error["code"], "local_error");
+  assert.equal(error["deliveryUnknown"], false);
+  assert.equal(Object.hasOwn(error, "delivery"), false);
+}
+
+await test("remote helper accepts the maximum Node timer and rejects invalid deadlines", async () => {
   for (const timeout of ["0", "", "1.5", "2147483648"]) {
-    const result = await run(["list"], { ...cleanEnv(), INTERCOM_BRIDGE_TIMEOUT_MS: timeout });
-    assert.equal(result.code, 2);
-    assert.match(text(record(json(result.stderr)["error"])["message"]), /1 to 2147483647/u);
+    const error = await runError(["list"], 2, { INTERCOM_BRIDGE_TIMEOUT_MS: timeout });
+    assert.equal(error["code"], "invalid_arguments");
+    assert.match(text(error["message"]), /1 to 2147483647/u);
   }
-  const accepted = await run(["list"], {
-    ...cleanEnv(),
-    INTERCOM_BRIDGE_TIMEOUT_MS: "2147483647",
-  });
-  assert.equal(record(json(accepted.stderr)["error"])["code"], "local_error");
+  assertLocalError(await runError(send, 1, { INTERCOM_BRIDGE_TIMEOUT_MS: "2147483647" }));
 });
 
-nodeTest("remote helper validates --exact with other action options", async () => {
+await test("remote helper validates --exact with other action options", async () => {
   for (const [args, expected] of [
     [["list", "--exact"], /Unexpected arguments for this action/u],
     [["last", "--to", "peer", "--exact", "--exact"], /--exact must not be repeated/u],
   ] as const) {
-    const result = await run(args, cleanEnv());
-    assert.equal(result.code, 2);
-    const error = record(json(result.stderr)["error"]);
+    const error = await runError(args, 2);
     assert.equal(error["code"], "invalid_arguments");
     assert.match(text(error["message"]), expected);
   }
 });
 
-nodeTest("local TLS validation failures are known-config errors", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pib-remote-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const missing = await run(["list"], cleanEnv());
-  assert.equal(missing.code, 1);
-  const missingError = record(json(missing.stderr)["error"]);
-  assert.equal(missingError["code"], "local_error");
-  assert.equal(missingError["deliveryUnknown"], false);
-  assert.equal(Object.hasOwn(missingError, "delivery"), false);
-
-  const files: Record<string, string> = {};
-  for (const field of ["CA", "CERT", "KEY"]) {
-    const path = join(root, `${field.toLowerCase()}.pem`);
-    writeFileSync(path, "not valid pem", { mode: 0o600 });
-    files[field] = path;
-  }
-  const malformed = await run(["send", "--to", "peer", "--message", "hello"], {
-    ...cleanEnv(),
-    INTERCOM_BRIDGE_CA: files["CA"],
-    INTERCOM_BRIDGE_CERT: files["CERT"],
-    INTERCOM_BRIDGE_KEY: files["KEY"],
-  });
-  assert.equal(malformed.code, 1);
-  const malformedError = record(json(malformed.stderr)["error"]);
-  assert.equal(malformedError["code"], "local_error");
-  assert.equal(malformedError["deliveryUnknown"], false);
-  assert.equal(Object.hasOwn(malformedError, "delivery"), false);
-});
-
-nodeTest("deliveryUnknown is true only for mutating requests after handoff", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "pib-remote-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const keys = join(root, "keys");
+await test("only mutations with a request handed off to the bridge have unknown delivery", async () => {
+  using fixture = mkdtempDisposableSync(join(tmpdir(), "pib-remote-"));
+  const keys = join(fixture.path, "keys");
   await exec(
     process.execPath,
     [
@@ -114,48 +75,40 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
       keys,
       "client",
       "--cwd",
-      root,
+      fixture.path,
       "--port",
       "0",
     ],
-    { env: { ...cleanEnv(), HOME: root } },
+    { env: { ...process.env, HOME: fixture.path } },
   );
   const config = record(json(readFileSync(join(keys, "config.json"), "utf8")));
-  const server = createServer(
+  const received: string[] = [];
+  await using server = createServer(
     { cert: readFileSync(text(config["cert"])), key: readFileSync(text(config["key"])) },
-    (_req, res) => {
-      res.writeHead(200, { "Content-Type": "application/json" });
+    (req, res) => {
+      received.push(req.url ?? "");
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
       res.end("not json");
     },
   );
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise<void>((resolveClose) => {
-      server.close(() => resolveClose());
-    });
-  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   assert.ok(address !== null && typeof address !== "string");
   const env = {
-    ...cleanEnv(),
     INTERCOM_BRIDGE_URL: `https://127.0.0.1:${address.port}`,
     INTERCOM_BRIDGE_CA: text(config["ca"]),
     INTERCOM_BRIDGE_CERT: text(config["cert"]),
     INTERCOM_BRIDGE_KEY: text(config["key"]),
   };
+  const corrupt = join(fixture.path, "corrupt.pem");
+  writeFileSync(corrupt, "not valid pem", { mode: 0o600 });
   for (const field of ["CERT", "KEY"]) {
-    const corrupt = join(root, `corrupt-${field.toLowerCase()}.pem`);
-    writeFileSync(corrupt, "not valid pem", { mode: 0o600 });
-    const result = await run(["list"], { ...env, [`INTERCOM_BRIDGE_${field}`]: corrupt });
-    assert.equal(result.code, 1);
-    const error = record(json(result.stderr)["error"]);
-    assert.equal(error["code"], "local_error");
-    assert.equal(error["deliveryUnknown"], false);
-    assert.equal(Object.hasOwn(error, "delivery"), false);
+    assertLocalError(await runError(send, 1, { ...env, [`INTERCOM_BRIDGE_${field}`]: corrupt }));
   }
-  const unrelatedCa = join(root, "unrelated-ca.pem");
+  assert.deepEqual(received, []);
+
+  const unrelatedCa = join(fixture.path, "unrelated-ca.pem");
   await exec("openssl", [
     "req",
     "-x509",
@@ -163,7 +116,7 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
     "rsa:2048",
     "-nodes",
     "-keyout",
-    join(root, "unrelated-ca.key"),
+    join(fixture.path, "unrelated-ca.key"),
     "-out",
     unrelatedCa,
     "-subj",
@@ -171,36 +124,27 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
     "-days",
     "1",
   ]);
-  const bundleCa = join(root, "bundle-ca.pem");
+  const bundleCa = join(fixture.path, "bundle-ca.pem");
   writeFileSync(
     bundleCa,
-    `${readFileSync(unrelatedCa, "utf8")}${readFileSync(text(config["ca"]), "utf8")}`,
+    readFileSync(unrelatedCa, "utf8") + readFileSync(env.INTERCOM_BRIDGE_CA, "utf8"),
     { mode: 0o600 },
   );
-  const bundled = await run(["list"], { ...env, INTERCOM_BRIDGE_CA: bundleCa });
-  assert.equal(bundled.code, 1);
-  const bundleError = record(json(bundled.stderr)["error"]);
-  assert.equal(bundleError["code"], "transport_error");
-  assert.equal(bundleError["message"], "Bridge returned invalid JSON.");
-
-  for (const args of [["list"], ["last", "--to", "peer", "--limit", "4"]]) {
-    const listed = await run(args, env);
-    assert.equal(listed.code, 1);
-    const listError = record(json(listed.stderr)["error"]);
-    assert.equal(listError["code"], "transport_error");
-    assert.equal(listError["deliveryUnknown"], false);
-    assert.equal(Object.hasOwn(listError, "delivery"), false);
-  }
-
-  for (const args of [
-    ["send", "--to", "peer", "--message", "hello"],
-    ["ack", "message-id"],
-  ]) {
-    const result = await run(args, env);
-    assert.equal(result.code, 1);
-    const error = record(json(result.stderr)["error"]);
+  for (const [args, mutating, overrides] of [
+    [["list"], false, { INTERCOM_BRIDGE_CA: bundleCa }],
+    [["last", "--to", "peer", "--limit", "4"], false, {}],
+    [send, true, {}],
+    [["ack", "message-id"], true, {}],
+  ] as const) {
+    const error = await runError(args, 1, { ...env, ...overrides });
     assert.equal(error["code"], "transport_error");
-    assert.equal(error["deliveryUnknown"], true);
-    assert.equal(error["delivery"], "unknown; do not blindly retry mutations");
+    assert.equal(error["message"], "Bridge returned invalid JSON.");
+    assert.equal(error["deliveryUnknown"], mutating);
+    if (mutating) {
+      assert.equal(error["delivery"], "unknown; do not blindly retry mutations");
+    } else {
+      assert.equal(Object.hasOwn(error, "delivery"), false);
+    }
   }
+  assert.deepEqual(received, ["/v1/list", "/v1/last", "/v1/send", "/v1/ack"]);
 });

@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -84,14 +85,32 @@ function mountScreen(
   });
   t.after(() => screen.dispose());
   const renderText = () => screen.render(width).map(tui.stripTerminalSequences).join("\n");
-  return {
-    screen,
-    terminal,
-    watchCalls,
-    detailsCalls,
-    renderText,
-    requests,
-  };
+  return { screen, terminal, watchCalls, detailsCalls, renderText, requests };
+}
+
+async function multiObservationSocket(t: TestContext, token: string): Promise<net.Socket[]> {
+  const socketPath = preparePrivateSocketPath(agentObservationSocketPath(token));
+  const sockets: net.Socket[] = [];
+  const server = net.createServer((socket) => {
+    socket.resume();
+    sockets.push(socket);
+  });
+  t.after(() => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    server.close();
+  });
+  server.listen(socketPath);
+  await once(server, "listening");
+  fs.chmodSync(socketPath, 0o600);
+  return sockets;
+}
+
+function clickAt(screen: ObserverScreen, x: number, y: number, width = 120): void {
+  mouse(screen, "press", x, width, y);
+  mouse(screen, "release", x, width, y);
+  mouse(screen, "click", x, width, y);
 }
 
 nodeTest(
@@ -206,7 +225,6 @@ nodeTest(
     await waitUntil(() => mounted.renderText().includes("MARKER_ONE"), "run-1 rendered");
     mounted.watchCalls.length = 0;
 
-    // Down to uncached run-2 -> immediate Tab (<100ms) commits run-2 and focuses its inspector.
     mounted.screen.handleInput("\x1b[B");
     assert.deepEqual(mounted.watchCalls, [], "uncached Down waits for scrub debounce");
     mounted.screen.handleInput("\t");
@@ -217,7 +235,6 @@ nodeTest(
       "inspector focuses newly selected run-2 transcript",
     );
 
-    // Return to roster, Down to uncached run-3 -> immediate i opens run-3 and loads its details.
     mounted.screen.handleInput("\t");
     mounted.watchCalls.length = 0;
     mounted.detailsCalls.length = 0;
@@ -233,7 +250,6 @@ nodeTest(
       "immediate i commits pending run-3 and opens its Details drawer",
     );
 
-    // Close details, return to roster, Down to uncached run-4 -> Shift+Tab cancels pending open.
     mounted.screen.handleInput("\x1b");
     mounted.screen.handleInput("\t");
     mounted.watchCalls.length = 0;
@@ -242,7 +258,6 @@ nodeTest(
     await delay(140);
     assert.deepEqual(mounted.watchCalls, [], "tab switch cancels pending open without opening");
 
-    // Back to All tab on cached run-3, Down to uncached run-4 -> / cancels pending open.
     mounted.screen.handleInput("3");
     mounted.screen.handleInput("\x1b[B");
     mounted.screen.handleInput("/");
@@ -256,39 +271,13 @@ nodeTest(
   { timeout: 5000 },
   async (t) => {
     const { base, store } = fixture(t);
-    const previous = process.env["PI_INTERCOM_RUNTIME_DIR"];
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = path.join(base, "ic");
-    t.after(() => {
-      if (previous === undefined) {
-        delete process.env["PI_INTERCOM_RUNTIME_DIR"];
-      } else {
-        process.env["PI_INTERCOM_RUNTIME_DIR"] = previous;
-      }
-    });
-
+    isolateObservationSockets(t, base);
     saveSettledRun(base, "settled-run", 100, "SETTLED_BODY");
     const liveDir = saveActor(base, "live-run", 200);
     writeSessionJournal(liveDir, "live-run", "LIVE_BODY");
-
-    const socketPath = preparePrivateSocketPath(agentObservationSocketPath("live-run"));
-    const sockets: net.Socket[] = [];
-    const server = net.createServer((socket) => {
-      socket.resume();
-      sockets.push(socket);
-    });
-    t.after(() => {
-      for (const socket of sockets) {
-        socket.destroy();
-      }
-      server.close();
-    });
-    server.listen(socketPath);
-    await once(server, "listening");
-    fs.chmodSync(socketPath, 0o600);
-
+    const sockets = await multiObservationSocket(t, "live-run");
     await store.scanNow();
 
-    // Settled run: connect() never calls watch() on render, update, or refreshActivity.
     const settled = mountScreen(t, store, { selected: "settled-run" });
     await waitUntil(
       () => settled.renderText().includes("SETTLED_BODY"),
@@ -301,13 +290,11 @@ nodeTest(
     settled.renderText();
     assert.deepEqual(settled.watchCalls, [], "settled run never triggers watch() in connect()");
 
-    // Live run: skips watch() while connecting and while connected; reconnects after disconnect.
     const live = mountScreen(t, store, { selected: "live-run" });
     await waitUntil(() => sockets.length === 1, "live detail client connects");
     const firstSocket = sockets[0];
     assert.ok(firstSocket !== undefined);
 
-    // Still connecting (awaiting baseline snapshot): connect() must not re-call watch().
     live.watchCalls.length = 0;
     live.renderText();
     live.screen.update();
@@ -336,7 +323,6 @@ nodeTest(
     live.screen.update();
     assert.deepEqual(live.watchCalls, [], "connected live run skips duplicate watch() calls");
 
-    // Disconnect the actor socket: next update()/render() calls watch() once and reconnects.
     live.watchCalls.length = 0;
     const disconnected = once(firstSocket, "close");
     firstSocket.destroy();
@@ -354,7 +340,7 @@ nodeTest(
 );
 
 nodeTest(
-  "ObserverScreen keeps filter selection in sync, avoids autoOpen during search, and normalizes zoom drawer state",
+  "ObserverScreen keeps filter selection in sync, normalizes zoom drawer state, and avoids autoOpen during search",
   async (t) => {
     const { base, store } = fixture(t);
     saveSettledRun(base, "done-run", 300, "DONE_TEXT");
@@ -389,19 +375,17 @@ nodeTest(
     const reopened = mounted.renderText();
     assert.ok(reopened.includes("Identity & Lineage"), "first i in zoom-roster opens Details");
     assert.ok(reopened.includes("▾ details"), "opening Details exits zoom-roster to split");
+
+    const empty = fixture(t);
+    await empty.store.scanNow();
+    const searching = mountScreen(t, empty.store);
+    searching.screen.handleInput("/");
+    saveSettledRun(empty.base, "late-run", 100, "LATE_TEXT");
+    await empty.store.scanNow();
+    searching.screen.update();
+    assert.deepEqual(searching.watchCalls, [], "search focus blocks autoOpen of a new run");
   },
 );
-
-nodeTest("background scan does not steal focus from active search", async (t) => {
-  const { base, store } = fixture(t);
-  await store.scanNow();
-  const mounted = mountScreen(t, store);
-  mounted.screen.handleInput("/");
-  saveSettledRun(base, "late-run", 100, "LATE_TEXT");
-  await store.scanNow();
-  mounted.screen.update();
-  assert.deepEqual(mounted.watchCalls, [], "search focus blocks autoOpen of a new run");
-});
 
 nodeTest(
   "short stacked Details keeps banner, reading, and follow visible, omits the orphan divider, and survives resize",
@@ -423,11 +407,7 @@ nodeTest(
       });
     }
     await store.scanNow();
-    const mounted = mountScreen(t, store, {
-      selected: "fail-a",
-      width: 100,
-      height: 10,
-    });
+    const mounted = mountScreen(t, store, { selected: "fail-a", width: 100, height: 10 });
     await waitUntil(() => mounted.renderText().includes("FAIL_A_TEXT"), "failed transcript loads");
     mounted.terminal.height = 8;
     const compactClosed = mounted.renderText();
@@ -436,6 +416,7 @@ nodeTest(
     assert.match(compactClosed, /banner fail-a/);
     assert.match(compactClosed, /FAIL_A_TEXT/);
     assert.match(compactClosed, /Failed · end of transcript/);
+
     mounted.terminal.height = 10;
     mounted.screen.handleInput("i");
     const guarded = mounted.renderText();
@@ -476,52 +457,30 @@ nodeTest(
   { timeout: 15000 },
   async (t) => {
     const { base, store } = fixture(t);
-    const previous = process.env["PI_INTERCOM_RUNTIME_DIR"];
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = path.join(base, "ic");
-    t.after(() => {
-      if (previous === undefined) {
-        delete process.env["PI_INTERCOM_RUNTIME_DIR"];
-      } else {
-        process.env["PI_INTERCOM_RUNTIME_DIR"] = previous;
-      }
-    });
+    isolateObservationSockets(t, base);
     const dir = saveActor(base, "resume-run", 300);
     writeSessionJournal(dir, "resume-run", "OLD_MARKER");
-    const socketPath = preparePrivateSocketPath(agentObservationSocketPath("resume-run"));
-    const sockets: net.Socket[] = [];
-    const server = net.createServer((socket) => {
-      socket.resume();
-      sockets.push(socket);
-    });
-    t.after(() => {
-      for (const socket of sockets) {
-        socket.destroy();
-      }
-      server.close();
-    });
-    server.listen(socketPath);
-    await once(server, "listening");
-    fs.chmodSync(socketPath, 0o600);
+    await observationSocket(t, "resume-run");
     await store.scanNow();
     const mounted = mountScreen(t, store, { selected: "resume-run" });
     await waitUntil(() => mounted.renderText().includes("OLD_MARKER"), "transcript loads");
     const journal = path.join(dir, "session.jsonl");
+    const appendMessage = (id: string, parentId: string, text: string, timestamp: number) => {
+      fs.appendFileSync(
+        journal,
+        `${JSON.stringify({
+          type: "message",
+          id,
+          parentId,
+          message: { role: "assistant", content: [{ type: "text", text }], timestamp },
+        })}\n`,
+      );
+    };
+
     mounted.screen.handleInput("\t");
     mounted.screen.handleInput("z");
     assert.doesNotMatch(mounted.renderText(), /OLD_MARKER/, "zoom-roster hides reading");
-    fs.appendFileSync(
-      journal,
-      `${JSON.stringify({
-        type: "message",
-        id: "m-new",
-        parentId: "m-resume-run",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "NEW_MARKER" }],
-          timestamp: now,
-        },
-      })}\n`,
-    );
+    appendMessage("m-new", "m-resume-run", "NEW_MARKER", now);
     mounted.screen.handleInput("z");
     await waitUntil(
       () => mounted.renderText().includes("NEW_MARKER"),
@@ -533,19 +492,7 @@ nodeTest(
     await waitUntil(() => mounted.renderText().includes("Reading earlier"), "reading freezes");
     mounted.screen.handleInput("\t");
     mounted.screen.handleInput("z");
-    fs.appendFileSync(
-      journal,
-      `${JSON.stringify({
-        type: "message",
-        id: "m-newer",
-        parentId: "m-new",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "NEWER_MARKER" }],
-          timestamp: now + 1,
-        },
-      })}\n`,
-    );
+    appendMessage("m-newer", "m-new", "NEWER_MARKER", now + 1);
     mounted.screen.handleInput("z");
     await waitUntil(
       () => mounted.renderText().includes("New activity below"),
@@ -562,8 +509,10 @@ nodeTest(
     saveSettledRun(base, "other", Date.now() - 2 * 86400000, "OTHER_TRANSCRIPT");
     await store.scanNow();
     const done = t.mock.fn();
-    const mounted = mountScreen(t, store, { selected: "focused", done });
-    const { screen, renderText, watchCalls } = mounted;
+    const { screen, renderText, watchCalls } = mountScreen(t, store, {
+      selected: "focused",
+      done,
+    });
     await waitUntil(() => renderText().includes("DETAILS_FOCUSED"), "focused run hydrates");
     screen.handleInput("\t");
     screen.handleInput("\x1b[D");
@@ -573,9 +522,7 @@ nodeTest(
     const x = lines[y]?.indexOf("tab pane") ?? -1;
     assert.ok(x >= 0 && y >= 0);
     watchCalls.length = 0;
-    mouse(screen, "press", x, 120, y);
-    mouse(screen, "release", x, 120, y);
-    mouse(screen, "click", x, 120, y);
+    clickAt(screen, x, y);
     assert.deepEqual(watchCalls, []);
     assert.match(renderText(), /tab list/u);
     assert.match(renderText(), /DETAILS_FOCUSED/u);
@@ -662,6 +609,7 @@ nodeTest(
   "collapsed roster groups survive search but reset when their last unfiltered row disappears",
   async (t) => {
     const { base, store } = fixture(t);
+    isolateObservationSockets(t, base);
     const removed = saveActor(base, "old-running-row", 100);
     saveSettledRun(base, "past", 50, "PAST");
     await store.scanNow();

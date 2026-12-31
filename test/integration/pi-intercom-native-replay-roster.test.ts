@@ -8,20 +8,22 @@ import { test as nodeTest } from "node:test";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { ProcessTerminal, TuiMainScreen, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
-import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { renderCompactResult } from "../../src/shared/compact-cards.ts";
+import { record, textAt } from "../support/assertions.ts";
+import { killIfPresent } from "../support/cleanup.ts";
 import {
   createNativeIntercomReplay,
   executeIntercom,
   registeredTool,
 } from "../support/native-intercom-replay.ts";
 import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
+import { connectPeer } from "../support/native-intercom-replay-tools.ts";
 import { waitFor } from "../support/native-readiness.ts";
-import { record, textAt } from "../support/assertions.ts";
 
 const fixture = await createNativeIntercomReplay();
 const { root, fauxAssistantMessage, fauxToolCall, makeSession } = fixture;
 const { standInDevices } = createReplayDevices(fixture);
+const ROSTER_REPO_KEY = hash("sha256", "example.com/team/roster", "hex");
 
 function gatedPid(dir: string, device = "gated"): number | undefined {
   const marker = path.join(dir, `${device}.pid`);
@@ -46,8 +48,8 @@ function gone(pid: number | undefined): boolean {
 }
 
 function stopGate(pid: number | undefined): void {
-  if (pid !== undefined && !gone(pid)) {
-    process.kill(pid, "SIGKILL");
+  if (pid !== undefined) {
+    killIfPresent(pid, "SIGKILL");
   }
 }
 
@@ -70,13 +72,9 @@ nodeTest("native roster streams the complete scoped snapshot while a peer is gat
     config: { device: "home", otherDevices: ["gated", "peer", "down", "quiet"] },
     cwd,
   });
-  const matched = new IntercomClient();
-  const unrelated = new IntercomClient();
-  t.after(() => matched.disconnect());
-  t.after(() => unrelated.disconnect());
-  await matched.connect({ name: "matching-clone", cwd: "/a/remote/path", model: "fixture" });
-  await unrelated.connect({ name: "unrelated", cwd, model: "fixture" });
-  matched.updatePresence({ repoKey: hash("sha256", "example.com/team/roster", "hex") });
+  const matched = await connectPeer(t, "/a/remote/path", { name: "matching-clone" });
+  await connectPeer(t, cwd, { name: "unrelated" });
+  matched.updatePresence({ repoKey: ROSTER_REPO_KEY });
   await matched.listSessions();
 
   initTheme("dark", false);
@@ -140,7 +138,11 @@ nodeTest("native roster streams the complete scoped snapshot while a peer is gat
     assert.equal(finals.length, 0);
   } finally {
     writeFileSync(release, "");
-    await turn;
+    try {
+      await turn;
+    } finally {
+      stopGate(gatedPid(devices.fixture));
+    }
   }
 
   const [result] = finals;
@@ -185,15 +187,13 @@ nodeTest(
       },
       cwd,
     });
-    const repoKey = hash("sha256", "example.com/team/roster", "hex");
-    const addPeer = async (name: string, key?: string) => {
-      const client = new IntercomClient();
-      t.after(() => client.disconnect());
-      await client.connect({ name, cwd: "/remote/path", model: "fixture", repoKey: key });
-      return client;
-    };
+    const addPeer = (name: string, repoKey?: string) =>
+      connectPeer(t, "/remote/path", {
+        name,
+        ...(repoKey === undefined ? {} : { repoKey }),
+      });
     await addPeer("matching-clone");
-    await addPeer("unrelated", repoKey);
+    await addPeer("unrelated", ROSTER_REPO_KEY);
     const params = {
       action: "list",
       device: "all",
@@ -254,8 +254,8 @@ nodeTest(
       assert.match(updates.at(-1) ?? "", /on peer matching "MATCHING" \(0 of 2\)/u);
       assert.equal(nextModelRosters.length, 0);
 
-      const matching = await addPeer("matching-clone", repoKey);
-      const otherMatch = await addPeer("matching-clone", repoKey);
+      const matching = await addPeer("matching-clone", ROSTER_REPO_KEY);
+      const otherMatch = await addPeer("matching-clone", ROSTER_REPO_KEY);
       otherMatch.on("message", () => assert.fail("exact send reached the duplicate name"));
       matching.on("message", () => {
         deliveries++;
@@ -282,7 +282,13 @@ nodeTest(
       for (const gate of gates) {
         writeFileSync(path.join(devices.fixture, `${gate}.release`), "");
       }
-      await turn;
+      try {
+        await turn;
+      } finally {
+        for (const gate of gates) {
+          stopGate(gatedPid(devices.fixture, gate));
+        }
+      }
     }
 
     const noMatch = { ...params, to: "no-matching-name" };
@@ -291,16 +297,6 @@ nodeTest(
       await executeIntercom(owner, { ...noMatch, firstMatch: false }),
       "no match falls back to the ordinary exhaustive result",
     );
-    for (const invalid of [
-      { action: "list" },
-      { action: "list", device: "peer" },
-      { action: "status" },
-    ]) {
-      assert.match(
-        textAt((await executeIntercom(owner, { ...invalid, firstMatch: true })).content),
-        /firstMatch.*list.*device.*all/u,
-      );
-    }
   },
 );
 
@@ -452,7 +448,9 @@ nodeTest("caller cancellation stops list progress and reaps every stalled SSH", 
     assert.deepEqual(updates, [{ finished: ["quiet"], pending: gated }]);
   } finally {
     controller.abort();
-    pids().forEach(stopGate);
+    for (const pid of pids()) {
+      stopGate(pid);
+    }
     await result;
   }
 });

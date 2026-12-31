@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { record } from "../support/assertions.ts";
+import { setTestEnv } from "../support/cleanup.ts";
 import {
   agentObservationSocketPath,
   getBrokerRuntimeDir,
@@ -22,27 +23,20 @@ import {
 import { waitForBroker } from "../../src/pi-intercom/broker/spawn.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 
-function restoreEnvironment(t: TestContext): void {
-  const original = { ...process.env };
-  t.after(() => {
-    for (const key of Object.keys(process.env)) {
-      if (!(key in original)) {
-        delete process.env[key];
-      }
-    }
-    Object.assign(process.env, original);
+function sessionRoot(t: TestContext, root: string): void {
+  setTestEnv(t, {
+    HOME: root,
+    PI_CODING_AGENT_DIR: `${root}/agent`,
+    TMPDIR: `${root}/tmp`,
+    PI_INTERCOM_RUNTIME_DIR: undefined,
   });
 }
 
 nodeTest("default socket is pure, UID-scoped and independent of all session directories", (t) => {
-  restoreEnvironment(t);
   t.mock.property(process, "platform", "linux");
-  delete process.env["PI_INTERCOM_RUNTIME_DIR"];
   const uid = t.mock.property(process, "getuid", () => 501);
   for (const root of ["/first", "/second"]) {
-    process.env["HOME"] = root;
-    process.env["PI_CODING_AGENT_DIR"] = `${root}/agent`;
-    process.env["TMPDIR"] = `${root}/tmp`;
+    sessionRoot(t, root);
     assert.equal(getBrokerSocketPath(), "/tmp/pi-intercom-501/broker.sock");
   }
   uid.mock.mockImplementation(() => 502);
@@ -50,41 +44,32 @@ nodeTest("default socket is pure, UID-scoped and independent of all session dire
 });
 
 nodeTest("Android defaults to its shared Termux prefix rather than session HOME or TMPDIR", (t) => {
-  restoreEnvironment(t);
   t.mock.property(process, "platform", "android");
   t.mock.property(process, "getuid", () => 10442);
-  delete process.env["PI_INTERCOM_RUNTIME_DIR"];
-  process.env["PREFIX"] = "/data/data/com.termux/files/usr";
+  setTestEnv(t, { PREFIX: "/data/data/com.termux/files/usr" });
   for (const root of ["/first", "/second"]) {
-    process.env["HOME"] = root;
-    process.env["PI_CODING_AGENT_DIR"] = `${root}/agent`;
-    process.env["TMPDIR"] = `${root}/tmp`;
+    sessionRoot(t, root);
     assert.equal(
       getBrokerSocketPath(),
       "/data/data/com.termux/files/usr/tmp/pi-intercom-10442/broker.sock",
     );
   }
-  delete process.env["PREFIX"];
-  process.env["TMPDIR"] = "/native-android-tmp";
+  setTestEnv(t, { PREFIX: undefined, TMPDIR: "/native-android-tmp" });
   assert.equal(getBrokerSocketPath(), "/native-android-tmp/pi-intercom-10442/broker.sock");
 });
 
 nodeTest(
   "explicit runtime namespace binds observation and isolates without fallback",
   async (t) => {
-    restoreEnvironment(t);
-    using root = fs.mkdtempDisposableSync(
-      join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"),
-    );
-    const runtimeDir = join(root.path, "isolated");
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = runtimeDir;
+    const root = isolatedRuntime(t);
+    const runtimeDir = join(root, "ic");
     const socketPath = preparePrivateSocketPath(agentObservationSocketPath("test-namespace"));
     const server = net.createServer();
     try {
       server.listen(socketPath);
       await once(server, "listening");
       assert.equal(isOwnedBrokerSocket(socketPath), true);
-      const link = join(root.path, "link");
+      const link = join(root, "link");
       fs.symlinkSync(socketPath, link);
       assert.equal(isOwnedBrokerSocket(link), false);
     } finally {
@@ -104,13 +89,12 @@ nodeTest(
   },
 );
 
-function observationRuntime(t: TestContext): string {
-  restoreEnvironment(t);
+function isolatedRuntime(t: TestContext): string {
   const root = fs.mkdtempDisposableSync(
     join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"),
   );
   t.after(() => root.remove());
-  process.env["PI_INTERCOM_RUNTIME_DIR"] = join(root.path, "ic");
+  setTestEnv(t, { PI_INTERCOM_RUNTIME_DIR: join(root.path, "ic") });
   return root.path;
 }
 
@@ -123,7 +107,7 @@ async function leaveSocket(path: string): Promise<void> {
 }
 
 nodeTest("aborting broker readiness destroys a connecting probe", async (t) => {
-  observationRuntime(t);
+  isolatedRuntime(t);
   const path = prepareBrokerSocketPath();
   await using server = net.createServer((socket) => socket.end()).listen(path);
   await once(server, "listening");
@@ -145,7 +129,7 @@ for (const probe of [1, 2]) {
     `aborting broker readiness cancels ps probe ${probe}`,
     { skip: process.platform !== "darwin" },
     async (t) => {
-      observationRuntime(t);
+      isolatedRuntime(t);
       const path = prepareBrokerSocketPath();
       await using server = net.createServer((socket) => socket.end()).listen(path);
       await once(server, "listening");
@@ -178,7 +162,7 @@ for (const probe of [1, 2]) {
 }
 
 nodeTest("hub startup reclaims interrupted binds without disturbing live sockets", async (t) => {
-  observationRuntime(t);
+  isolatedRuntime(t);
   const directory = dirname(preparePrivateSocketPath(harnessControlSocketPath()));
   const stale = join(directory, ".bind-dead");
   const live = join(directory, ".bind-live");
@@ -202,7 +186,7 @@ nodeTest(
   "the observation sweep removes only old, refused sockets and leaves live listeners reachable",
   { skip: process.platform === "win32" },
   async (t) => {
-    observationRuntime(t);
+    isolatedRuntime(t);
     const stale = preparePrivateSocketPath(agentObservationSocketPath("dead"));
     const fresh = agentObservationSocketPath("fresh");
     const live = agentObservationSocketPath("live");
@@ -245,7 +229,7 @@ nodeTest(
   "a missing observation socket during connect is not evidence of refusal",
   { skip: process.platform === "win32" },
   async (t) => {
-    const root = observationRuntime(t);
+    const root = isolatedRuntime(t);
     const stale = preparePrivateSocketPath(agentObservationSocketPath("missing"));
     await leaveSocket(stale);
     fs.utimesSync(stale, 1, 1);
@@ -268,7 +252,7 @@ nodeTest(
   "a live replacement published during a refused observation probe survives cleanup",
   { skip: process.platform === "win32" },
   async (t) => {
-    const root = observationRuntime(t);
+    const root = isolatedRuntime(t);
     const stale = preparePrivateSocketPath(agentObservationSocketPath("replaced"));
     await leaveSocket(stale);
     fs.utimesSync(stale, 1, 1);
@@ -296,10 +280,7 @@ nodeTest(
 nodeTest(
   "runtime preparation rejects files, symlinks and foreign owners; owned directory is private",
   (t) => {
-    restoreEnvironment(t);
-    const runtimeDir = join(process.env["HOME"] ?? "", "unsafe");
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = runtimeDir;
-    t.after(() => fs.rmSync(runtimeDir, { recursive: true, force: true }));
+    const runtimeDir = join(isolatedRuntime(t), "ic");
     fs.writeFileSync(runtimeDir, "blocked");
     assert.throws(() => prepareBrokerSocketPath());
     fs.unlinkSync(runtimeDir);

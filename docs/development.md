@@ -30,6 +30,7 @@ Qualify the package across the 2x3 host matrix: Official Pi (`earendil-works/pi`
 Use these checks together to cover the matrix:
 
 - `npm run test:unit`: runs the unit suite against the lockfile's official Pi packages, including coding-agent compatibility and Durable/Roam engine contract tests.
+- `npm run test:integration`: runs the process, broker, and native session tests. To reproduce one CI shard, run `npm run test:unit -- --shard 1/3` and `npm run test:integration -- --shard 1/3` with the same shard number. CI distributes each suite by file across three jobs per host and runs package and install checks separately.
 - `npm run test:fork`: runs the unit suite against the installed Fitch Pi build (`pi --build-info`, or `--fork-dir <path>` / `PI_FORK_DIR`) without mutating `node_modules`.
 - `npm run smoke:package`: packs and installs the package without development dependencies, verifies the manifest and the `./intercom-client` and `./durable` declarations, checks host SDK identity, and executes a native child session with an isolated broker.
 - `node scripts/verify-6cell-matrix.mjs`: runs end-to-end verification across all six real host and companion cells against a checkout or packed tarball (`--cells 1,2,3,4,5,6`, `--target <path>`, `--pack`, `--hosts-dir <path>`, `--fork-dir <path>`, `--json`, and `--keep-temp`).

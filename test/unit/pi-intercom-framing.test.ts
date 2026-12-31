@@ -8,38 +8,6 @@ import {
   writeMessage,
 } from "../../src/pi-intercom/broker/framing.ts";
 
-nodeTest("framing rejects oversized incoming frames before buffering payload", () => {
-  const errors: Error[] = [];
-  const messages: unknown[] = [];
-  const reader = createMessageReader(
-    (message) => {
-      messages.push(message);
-    },
-    (error) => {
-      errors.push(error);
-    },
-  );
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(MAX_FRAME_SIZE_BYTES + 1, 0);
-
-  reader(header);
-
-  assert.equal(messages.length, 0);
-  assert.equal(errors.length, 1);
-  const [oversized] = errors;
-  assert.ok(oversized !== undefined, "expected one framing error");
-  assert.match(oversized.message, /frame too large/);
-});
-
-nodeTest("framing refuses to write oversized messages", () => {
-  const socket = new Socket();
-
-  assert.throws(
-    () => writeMessage(socket, { text: "x".repeat(MAX_FRAME_SIZE_BYTES + 1) }),
-    /message too large/,
-  );
-});
-
 function frame(json: string): Buffer {
   const payload = Buffer.from(json);
   const header = Buffer.alloc(4);
@@ -78,8 +46,15 @@ nodeTest(
   },
 );
 
-nodeTest("framing remains failed after oversized, malformed or rejected frames", () => {
-  for (const failure of ["size", "parse", "handler", "empty"] as const) {
+const oversizedHeader = Buffer.alloc(4);
+oversizedHeader.writeUInt32BE(MAX_FRAME_SIZE_BYTES + 1);
+for (const [label, invalid, expected] of [
+  ["oversized length without payload", oversizedHeader, /frame too large/u],
+  ["invalid JSON", frame("{"), /Failed to parse intercom message/u],
+  ["handler rejection", frame('"throw"'), /Failed to handle intercom message/u],
+  ["empty JSON payload", frame(""), /Failed to parse intercom message/u],
+] as const) {
+  nodeTest(`framing reports ${label} once and stops reading`, () => {
     const errors: Error[] = [];
     const messages: unknown[] = [];
     const reader = createMessageReader(
@@ -93,26 +68,19 @@ nodeTest("framing remains failed after oversized, malformed or rejected frames",
         errors.push(error);
       },
     );
-    const invalid = Buffer.alloc(4);
-    invalid.writeUInt32BE(MAX_FRAME_SIZE_BYTES + 1);
-    const bad = { size: invalid, parse: frame("{"), handler: frame('"throw"'), empty: frame("") };
-    const wire = Buffer.concat([bad[failure], frame('{"retained":true}')]);
-    reader(wire.subarray(0, 2));
-    reader(wire.subarray(2));
-    assert.deepEqual(messages, []);
-    assert.equal(errors.length, 1);
-    const expectedError =
-      failure === "size" ? /frame too large/ : /Failed to (?:parse|handle) intercom message/;
-    const [failureError] = errors;
-    assert.ok(failureError !== undefined, "expected one framing error");
-    assert.match(failureError.message, expectedError);
+    reader(invalid.subarray(0, 2));
+    reader(
+      invalid === oversizedHeader
+        ? invalid.subarray(2)
+        : Buffer.concat([invalid.subarray(2), frame('{"retained":true}')]),
+    );
+    assert.match(errors[0]?.message ?? "", expected);
     reader(Buffer.alloc(0));
-    assert.deepEqual(messages, []);
     reader(frame('{"fresh":true}'));
     assert.deepEqual(messages, []);
     assert.equal(errors.length, 1);
-  }
-});
+  });
+}
 
 nodeTest("framing validates and writes the same single JSON encoding", (t) => {
   const socket = new Socket();
@@ -130,9 +98,11 @@ nodeTest("framing validates and writes the same single JSON encoding", (t) => {
   });
   assert.equal(encodings, 1);
   assert.deepEqual(writes, [frame('{"text":"one encoding"}')]);
-  assert.throws(
-    () => writeMessage(socket, { text: "日".repeat(MAX_FRAME_SIZE_BYTES / 2) }),
-    /message too large/,
-  );
+  for (const text of [
+    "x".repeat(MAX_FRAME_SIZE_BYTES + 1),
+    "日".repeat(MAX_FRAME_SIZE_BYTES / 2),
+  ]) {
+    assert.throws(() => writeMessage(socket, { text }), /message too large/u);
+  }
   assert.equal(writes.length, 1);
 });

@@ -28,9 +28,14 @@ function syncMocks(t: TestContext): void {
   });
 }
 
+function fixture(t: TestContext): string {
+  const dir = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "ps-record-"));
+  t.after(() => dir.remove());
+  return dir.path;
+}
+
 nodeIt("live activity and telemetry replace snapshots atomically without fsync", async (t) => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-json-"));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const base = fixture(t);
   const manager = SessionManager.create(base, base);
   const journal = manager.getSessionFile();
   assert.ok(journal !== undefined);
@@ -81,8 +86,7 @@ nodeIt("live activity and telemetry replace snapshots atomically without fsync",
 });
 
 nodeIt("durable records sync the inode before publication and the directory afterward", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-durable-json-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = fixture(t);
   const fsync = fs.fsyncSync;
   const synced: number[] = [];
   const files = ["record.json", "launch.json", "result.json"].map((name) => path.join(dir, name));
@@ -115,25 +119,18 @@ nodeIt("durable records sync the inode before publication and the directory afte
     synced,
     files.map((file) => fs.statSync(file).ino),
   );
-});
-
-nodeIt("native agent storage creates private files", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-atomic-json-"));
-  try {
-    const file = path.join(dir, "status.json");
-    write(file, { ok: true });
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf-8")), { ok: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "record.json"), "utf8")), {
+    ok: true,
+  });
+  for (const file of files) {
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
 nodeIt(
   "exclusive records remain complete and cannot be replaced when hard links are denied",
   (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-atomic-exclusive-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dir = fixture(t);
     t.mock.method(fs, "linkSync", () => {
       throw Object.assign(new Error("Hard links are denied"), { code: "EACCES" });
     });
@@ -155,8 +152,7 @@ nodeIt(
 );
 
 nodeIt("exclusive record failures do not publish data or hide unrelated filesystem errors", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-atomic-failure-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = fixture(t);
   const failure = Object.assign(new Error("I/O failure"), { code: "EIO" });
   t.mock.method(fs, "linkSync", () => {
     throw failure;
@@ -167,10 +163,10 @@ nodeIt("exclusive record failures do not publish data or hide unrelated filesyst
 });
 
 function writer(file: string, id: number, gate?: string) {
-  const fixture = fileURLToPath(new URL("../fixtures/atomic-record-writer.mjs", import.meta.url));
+  const script = fileURLToPath(new URL("../fixtures/atomic-record-writer.mjs", import.meta.url));
   const child = spawn(
     process.execPath,
-    [fixture, file, String(id), ...(gate === undefined ? [] : [gate])],
+    [script, file, String(id), ...(gate === undefined ? [] : [gate])],
     { stdio: ["ignore", "ignore", "inherit", "ipc"] },
   );
   return {
@@ -273,9 +269,7 @@ nodeIt("native run paths reject traversal and separators before accessing storag
 });
 
 nodeIt("saved owner reads preserve values with snapshot-sized reads and a 64 KiB ceiling", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agent-owner-read-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "question-owner.json");
+  const file = path.join(fixture(t), "question-owner.json");
   const schema = obj({ sessionId: str() }, { open: true });
   const lengths: number[] = [];
   observeReads(t, ({ length }) => {
@@ -294,8 +288,7 @@ nodeIt("saved owner reads preserve values with snapshot-sized reads and a 64 KiB
 nodeIt(
   "writeText publishes raw text durably, atomically, and with Termux exclusive fallback",
   (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-atomic-text-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const dir = fixture(t);
     const fsync = fs.fsyncSync;
     const synced: number[] = [];
     t.mock.method(fs, "fsyncSync", (fd: number) => {
@@ -329,8 +322,7 @@ nodeIt(
 );
 
 nodeIt("saveResult and saveTerminalResult publish output.txt durably before result.json", (t) => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-runner-result-"));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const base = fixture(t);
   const launchA = usageLaunch(path.join(base, "a.jsonl"));
   const dirA = runDirectory(base, launchA.id);
   fs.mkdirSync(dirA, { recursive: true });

@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -5,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it as nodeIt } from "node:test";
 import { fileURLToPath } from "node:url";
+
+const RUNNER = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
 
 nodeIt("runs explicit tests and their child processes against a built fork checkout", (t) => {
   const checkout = mkdtempSync(join(tmpdir(), "ps fork "));
@@ -98,7 +101,6 @@ assert.equal(child.status, 0, child.stderr);
 `,
   );
 
-  const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_OPTIONS: "--import=data:text/javascript,globalThis.existingPreload=true",
@@ -107,7 +109,7 @@ assert.equal(child.status, 0, child.stderr);
   delete env["NODE_TEST_CONTEXT"];
   const result = spawnSync(
     process.execPath,
-    [runner, "unit", "--fork", "--fork-dir", checkout, probe],
+    [RUNNER, "unit", "--fork", "--fork-dir", checkout, probe],
     {
       cwd: checkout,
       encoding: "utf8",
@@ -147,7 +149,7 @@ process.exit(1);`,
   const callerAgentDir = join(checkout, "caller-agent");
   const officialRejected = spawnSync(
     process.execPath,
-    [runner, "unit", "--fork-dir", officialDir, probe],
+    [RUNNER, "unit", "--fork-dir", officialDir, probe],
     { cwd: checkout, encoding: "utf8", env: { ...env, PI_CODING_AGENT_DIR: callerAgentDir } },
   );
   assert.equal(officialRejected.status, 1);
@@ -157,7 +159,7 @@ process.exit(1);`,
   // --fork-dir without --fork must still take effect and reject invalid directories.
   const missingDir = spawnSync(
     process.execPath,
-    [runner, "unit", "--fork-dir", join(checkout, "does-not-exist"), probe],
+    [RUNNER, "unit", "--fork-dir", join(checkout, "does-not-exist"), probe],
     { cwd: checkout, encoding: "utf8", env },
   );
   assert.equal(missingDir.status, 1);
@@ -165,7 +167,7 @@ process.exit(1);`,
   // Local --fork is restricted to unit tests.
   const integrationRejected = spawnSync(
     process.execPath,
-    [runner, "integration", "--fork", "--fork-dir", checkout],
+    [RUNNER, "integration", "--fork", "--fork-dir", checkout],
     { cwd: checkout, encoding: "utf8", env },
   );
   assert.equal(integrationRejected.status, 2);
@@ -200,7 +202,7 @@ for (const key of [
 assert.equal(process.env.PI_MANAGED_INSTALL_ROOT, "/opt/fitch-pi");
 `,
   );
-  const officialClean = spawnSync(process.execPath, [runner, "unit", envProbe], {
+  const officialClean = spawnSync(process.execPath, [RUNNER, "unit", envProbe], {
     cwd: checkout,
     encoding: "utf8",
     env: {
@@ -229,11 +231,10 @@ assert.equal(process.env.PI_MANAGED_INSTALL_ROOT, "/opt/fitch-pi");
 });
 
 nodeIt("rejects explicit unit globs that match no files", () => {
-  const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
   const pattern = "test/unit/does-not-exist-*.test.ts";
   const env = { ...process.env };
   delete env["NODE_TEST_CONTEXT"];
-  const result = spawnSync(process.execPath, [runner, "unit", pattern], {
+  const result = spawnSync(process.execPath, [RUNNER, "unit", pattern], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     encoding: "utf8",
     env,
@@ -251,9 +252,8 @@ nodeIt(
   (t) => {
     const directory = mkdtempSync(join(tmpdir(), "ps-fork-probe-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
-    const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
     const probe = () =>
-      spawnSync(process.execPath, [runner, "unit", "--fork"], {
+      spawnSync(process.execPath, [RUNNER, "unit", "--fork"], {
         cwd: directory,
         env: { PATH: directory },
         encoding: "utf8",

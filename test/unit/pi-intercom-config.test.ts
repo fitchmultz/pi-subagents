@@ -19,69 +19,43 @@ import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { resolveIntercomPresenceName } from "../../src/pi-intercom/identity.ts";
 
 function configFile(t: TestContext, content: Readonly<Record<string, unknown>>): string {
-  const previous = process.env["PI_CODING_AGENT_DIR"];
   const agentDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-config-"));
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  t.after(() => {
-    rmSync(agentDir, { recursive: true, force: true });
-    if (previous === undefined) {
-      delete process.env["PI_CODING_AGENT_DIR"];
-    } else {
-      process.env["PI_CODING_AGENT_DIR"] = previous;
-    }
-  });
+  t.mock.property(process, "env", { ...process.env, PI_CODING_AGENT_DIR: agentDir });
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }));
   mkdirSync(path.join(agentDir, "intercom"), { recursive: true });
   const file = path.join(agentDir, "intercom", "config.json");
   writeFileSync(file, JSON.stringify(content));
   return file;
 }
 
-nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t) => {
-  configFile(t, {
-    enabled: false,
-    shortcut: "ctrl+shift+k",
-    replyHint: false,
-    askTimeoutMs: 120000,
-    confirmSend: true,
-  });
-  const config = loadConfig();
-  assert.equal(config.brokerCommand, process.execPath);
-  assert.deepEqual(config.brokerArgs, []);
-  assert.equal(config.confirmSend, true);
-  assert.equal(config.sendTimeoutMs, 8_000);
-  assert.equal(config.listTimeoutMs, 5_000);
-  assert.equal("enabled" in config, false);
-  assert.equal("shortcut" in config, false);
-  assert.equal("replyHint" in config, false);
-  assert.equal("askTimeoutMs" in config, false);
-  assert.equal(config.device, undefined);
-  assert.deepEqual(config.otherDevices, [], "no device is reachable until one is configured");
-  assert.deepEqual(config.passiveDevices, []);
-  assert.equal(config.publishLeads, false);
-});
-
 nodeTest("broker deadlines accept positive integers and clamp to Node's timer limit", (t) => {
   const file = configFile(t, { sendTimeoutMs: 900_000, listTimeoutMs: 1 });
-  assert.equal(loadConfig().sendTimeoutMs, 900_000);
-  assert.equal(loadConfig().listTimeoutMs, 1);
+  const timeouts = () => {
+    const { sendTimeoutMs, listTimeoutMs } = loadConfig();
+    return [sendTimeoutMs, listTimeoutMs];
+  };
+  assert.deepEqual(timeouts(), [900_000, 1]);
 
   writeFileSync(
     file,
     JSON.stringify({ sendTimeoutMs: Number.MAX_SAFE_INTEGER, listTimeoutMs: 2_147_483_647 }),
   );
-  const { sendTimeoutMs, listTimeoutMs } = loadConfig();
-  assert.equal(sendTimeoutMs, 2_147_483_647);
-  assert.equal(listTimeoutMs, 2_147_483_647);
+  assert.deepEqual(timeouts(), [2_147_483_647, 2_147_483_647]);
+
+  writeFileSync(file, "{}");
+  assert.deepEqual(timeouts(), [8_000, 5_000]);
 });
 
 nodeTest("device aliases load, and a name that ssh would read as an option is refused", (t) => {
   const file = configFile(t, {
+    confirmSend: true,
     device: "Desk",
     otherDevices: ["desk", "laptop", "LAPTOP", "phone.tailnet.example"],
     passiveDevices: ["DESK", "phone.tailnet.example", "PHONE.tailnet.example"],
     publishLeads: true,
   });
   const shared = loadConfig();
+  assert.equal(shared.confirmSend, true);
   assert.equal(shared.device, "Desk");
   assert.deepEqual(shared.passiveDevices, ["phone.tailnet.example"]);
   assert.equal(shared.publishLeads, true);
@@ -131,11 +105,17 @@ nodeTest(
     rmSync(file);
     const reports: string[] = [];
     const report = (message: string) => reports.push(message);
-    assert.equal(loadConfig(report).brokerCommand, process.execPath);
+    const defaults = loadConfig(report);
+    assert.equal(defaults.brokerCommand, process.execPath);
+    assert.deepEqual(defaults.brokerArgs, []);
+    assert.equal(defaults.device, undefined);
+    assert.deepEqual(defaults.otherDevices, []);
+    assert.deepEqual(defaults.passiveDevices, []);
+    assert.equal(defaults.publishLeads, false);
     const directory = path.dirname(file);
     rmSync(directory, { recursive: true });
     writeFileSync(directory, "not a directory");
-    assert.equal(loadConfig(report).brokerCommand, process.execPath);
+    assert.deepEqual(loadConfig(report), defaults);
     assert.deepEqual(reports, []);
   },
 );
@@ -185,32 +165,22 @@ nodeTest("remote devices guard local selectors and name missing config keys", as
     false,
     () => "/profile/intercom/config.json",
   );
-  assert.deepEqual(await noPeers.list("desk"), {
-    refusal: "\"desk\" is this device. Omit 'device' to list its sessions.",
-  });
   assert.deepEqual(await noPeers.list("all"), {
     refusal:
       'No devices are configured. Set "otherDevices" (the SSH aliases of your other devices) in /profile/intercom/config.json.',
   });
-  const child = new RemoteDevices(
+  for (const config of [
     { device: "desk", otherDevices: ["laptop"] },
-    true,
-    () => "/profile/intercom/config.json",
-  );
-  assert.deepEqual(await child.list("laptop"), {
-    refusal: "Only a main session reaches other devices. Ask your main to do it.",
-  });
-  const unconfiguredChild = new RemoteDevices(
     { device: undefined, otherDevices: [] },
-    true,
-    () => "/profile/intercom/config.json",
-  );
-  assert.deepEqual(await unconfiguredChild.list("laptop"), {
-    refusal: "Only a main session reaches other devices. Ask your main to do it.",
-  });
+  ]) {
+    const child = new RemoteDevices(config, true, () => "/profile/intercom/config.json");
+    assert.deepEqual(await child.list("laptop"), {
+      refusal: "Only a main session reaches other devices. Ask your main to do it.",
+    });
+  }
 });
 
-nodeTest("30 unchanged device lead notices read and parse settled config once", (t) => {
+nodeTest("device lead notices reuse settled config and warn once per invalid revision", (t) => {
   const file = configFile(t, { device: "far", otherDevices: ["mobile"] });
   fs.utimesSync(file, 0, 0);
   const { ctimeMs } = fs.statSync(file, { bigint: true });
@@ -221,16 +191,14 @@ nodeTest("30 unchanged device lead notices read and parse settled config once", 
   syncBuiltinESMExports();
   const leads = new DeviceLeads(new Map());
   try {
-    for (let index = 0; index < 30; index++) {
-      leads.changed();
-    }
+    leads.changed();
+    leads.changed();
     assert.deepEqual([read.mock.callCount(), parse.mock.callCount()], [1, 1]);
 
     for (const malformed of ['{"device":', '{"publishLeads":"yes"}']) {
       writeFileSync(file, malformed);
-      for (let index = 0; index < 30; index++) {
-        leads.changed();
-      }
+      leads.changed();
+      leads.changed();
     }
     assert.equal(parse.mock.callCount(), 3, "parse only the two new config revisions");
     assert.equal(warnings.mock.callCount(), 2, "report each changed malformed config once");

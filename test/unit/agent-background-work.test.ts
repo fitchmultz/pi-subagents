@@ -64,12 +64,15 @@ nodeTest(
       syncBuiltinESMExports();
     });
 
+    let stopped: unknown;
     const work = await subagentBackgroundWork({
       base,
       owner: draft.owner,
       sessionManager,
       survivesRestart: true,
-      stop: (launch) => assert.deepEqual(launch, first),
+      stop: (launch) => {
+        stopped = launch;
+      },
     });
     assert.deepEqual(
       work.map(({ id }) => id),
@@ -86,5 +89,6 @@ nodeTest(
       !readFile.mock.calls.some(({ arguments: [file] }) => file === path.join(sdk, "package.json")),
     );
     await item.cancel();
+    assert.deepEqual(stopped, first);
   },
 );
