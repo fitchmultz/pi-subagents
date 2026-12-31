@@ -43,7 +43,6 @@ import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { waitForValue as waitFor } from "../support/native-readiness.ts";
-import { startBroker } from "../support/pi-intercom-broker.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -437,7 +436,6 @@ nodeTest("agy replies to the exact native sender after a cross-device relay exit
 
 nodeTest("MCP send and last select literal IDs that differ only in case", async (t) => {
   isolatedAgent(t);
-  await startBroker(t);
   const mcp = await startMcpServer(t);
   const convId = "case-mcp-conversation";
   const cwd = text(process.env["HOME"]);
