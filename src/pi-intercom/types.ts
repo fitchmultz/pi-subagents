@@ -410,8 +410,7 @@ export type BrokerMessage =
       readonly recipient?: string;
     }
   | {
-      readonly type: "delivery_failed";
+      readonly type: "delivery_failed" | "delivery_unknown";
       readonly messageId: string;
       readonly reason: string;
-      readonly deliveryUnknown?: true;
     };

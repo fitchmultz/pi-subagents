@@ -91,11 +91,52 @@ await test("Roam delivery receipts belong to the staging socket and preserve sam
   );
   const secondOffer = receiver.next();
   const retry = sender.send(address, options);
+  let retrySettled = false;
+  void retry.then(
+    () => {
+      retrySettled = true;
+    },
+    () => {
+      retrySettled = true;
+    },
+  );
   const newToken = text((await secondOffer)["placementToken"]);
   assert.notEqual(newToken, oldToken);
+  const staleBarrier = receiver.next();
   receiver.send(stage(oldToken));
+  receiver.send({ type: "list", requestId: "after-stale-receipt" });
+  assert.equal((await staleBarrier)["requestId"], "after-stale-receipt");
+  await sender.listSessions();
+  assert.equal(retrySettled, false, "the stale receipt must not settle the retry");
   receiver.send(stage(newToken));
   assert.deepEqual(await retry, { id: options.messageId, accepted: true, delivered: true });
+
+  const oldSender = await rawPeer("legacy-sender", false);
+  const packet = {
+    type: "send",
+    toId: address.to,
+    message: { id: "legacy-assignment", timestamp: Date.now(), content: { text: "legacy" } },
+  };
+  const oldOffer = receiver.next();
+  oldSender.send(packet);
+  const oldPlacement = text((await oldOffer)["placementToken"]);
+  const oldBarrier = receiver.next();
+  receiver.send({ ...stage(oldPlacement), staged: false });
+  receiver.send({ type: "list", requestId: "after-unconfirmed-placement" });
+  assert.equal((await oldBarrier)["requestId"], "after-unconfirmed-placement");
+  const oldList = oldSender.next();
+  oldSender.send({ type: "list", requestId: "legacy-concurrent-read" });
+  assert.equal((await oldList)["requestId"], "legacy-concurrent-read");
+
+  // Legacy clients only reissue the same ID after abandoning the previous wait.
+  const abandoned = oldSender.next();
+  const oldRetry = receiver.next();
+  oldSender.send(packet);
+  assert.equal((await abandoned)["messageId"], packet.message.id);
+  const oldRetriedToken = text((await oldRetry)["placementToken"]);
+  const oldReceipt = oldSender.next();
+  receiver.send(stage(oldRetriedToken));
+  assert.equal((await oldReceipt)["type"], "delivered");
 
   const interruptedOffer = receiver.next();
   const interrupted = sender.send(address, { ...options, messageId: "interrupted" });

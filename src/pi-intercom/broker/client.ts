@@ -327,6 +327,7 @@ export class IntercomClient extends EventEmitter {
           hookWindow: this.availableSlots?.(),
           requestedId,
           lastMessages: true,
+          placementUncertainty: 1,
           parking: true,
           receiptReads: 1,
           guardedDelivery: 1,
@@ -444,6 +445,7 @@ export class IntercomClient extends EventEmitter {
       case "delivered":
       case "delivery_queued":
       case "delivery_failed":
+      case "delivery_unknown":
         this.receiveDelivery(msg);
         break;
       case "parked":
@@ -556,11 +558,7 @@ export class IntercomClient extends EventEmitter {
     if (!pending) {
       return;
     }
-    if (
-      type === "delivery_failed" &&
-      msg["deliveryUnknown"] === true &&
-      typeof reason === "string"
-    ) {
+    if (type === "delivery_unknown" && typeof reason === "string") {
       pending.reject(new Error(reason));
       return;
     }

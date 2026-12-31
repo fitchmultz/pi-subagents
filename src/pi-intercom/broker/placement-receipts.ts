@@ -16,12 +16,17 @@ interface PendingPlacement {
 /** Await a receiver's commit without changing delivery for peers that have no staging protocol. */
 export class PlacementReceipts {
   private readonly enabled = new WeakMap<Socket, number>();
+  private readonly explicitUncertainty = new WeakSet<Socket>();
+  private readonly legacyUnconfirmed = new WeakMap<Socket, Set<string>>();
   private readonly placements = new Map<string, PendingPlacement>();
   private readonly sends = new WeakMap<Socket, Map<string, string>>();
 
-  register(socket: Socket, capability: unknown): void {
-    if (capability === 1) {
+  register(socket: Socket, registration: UnknownRecord): void {
+    if (registration["placementReceipts"] === 1) {
       this.enabled.set(socket, loadConfig().sendTimeoutMs);
+    }
+    if (registration["placementUncertainty"] === 1) {
+      this.explicitUncertainty.add(socket);
     }
   }
 
@@ -30,6 +35,15 @@ export class PlacementReceipts {
     if (token !== undefined) {
       // Existing senders match receipts by message ID and discard abandoned receipts in order.
       this.finish(token, false);
+    }
+    if (this.legacyUnconfirmed.get(sender)?.delete(messageId) === true) {
+      // Legacy clients don't send the same ID again until their first wait ends.
+      // The abandoned slot must consume a receipt before the new attempt can answer.
+      writeMessage(sender, {
+        type: "delivery_failed",
+        messageId,
+        reason: "The previous delivery attempt was unconfirmed.",
+      } satisfies BrokerMessage);
     }
   }
 
@@ -67,6 +81,8 @@ export class PlacementReceipts {
 
   disconnected(socket: Socket): void {
     this.enabled.delete(socket);
+    this.explicitUncertainty.delete(socket);
+    this.legacyUnconfirmed.delete(socket);
     for (const [token, pending] of this.placements) {
       if (pending.sender === socket) {
         this.cancel(token);
@@ -74,6 +90,16 @@ export class PlacementReceipts {
         this.finish(token, false);
       }
     }
+  }
+
+  interrupt(): void {
+    for (const token of this.placements.keys()) {
+      this.finish(token, false);
+    }
+  }
+
+  canReplayAfterUpgrade(socket: Socket): boolean {
+    return (this.legacyUnconfirmed.get(socket)?.size ?? 0) === 0;
   }
 
   cancel(token: string): PendingPlacement | undefined {
@@ -93,13 +119,18 @@ export class PlacementReceipts {
     }
     if (staged) {
       pending.deliver();
-    } else {
+    } else if (this.explicitUncertainty.has(pending.sender)) {
       writeMessage(pending.sender, {
-        type: "delivery_failed",
+        type: "delivery_unknown",
         messageId: pending.messageId,
-        deliveryUnknown: true,
         reason: "Recipient did not confirm durable delivery. The message may still arrive.",
       } satisfies BrokerMessage);
+    } else {
+      // Old clients treat every supported receipt as definitive. Let their original
+      // wait expire without affecting any other request on this connection.
+      const abandoned = this.legacyUnconfirmed.get(pending.sender) ?? new Set<string>();
+      abandoned.add(pending.messageId);
+      this.legacyUnconfirmed.set(pending.sender, abandoned);
     }
   }
 }

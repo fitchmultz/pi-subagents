@@ -440,7 +440,7 @@ class IntercomBroker {
       ...this.parking.features(msg),
       receiptReads: msg["receiptReads"] === 1,
     });
-    this.placements.register(socket, msg["placementReceipts"]);
+    this.placements.register(socket, msg);
     setId(id);
     if (msg["siblingChanges"] === 1 && info.parentSessionId !== undefined) {
       this.siblingSubscribers.add(socket);
@@ -915,11 +915,16 @@ class IntercomBroker {
     }
     this.clearOrphanTimer();
     console.log("Broker shutting down");
+    this.placements.interrupt();
     for (const socket of this.sockets) {
       if (!socket.writable || socket.writableEnded) {
         continue;
       }
-      if (reconnect && socket !== this.control?.socket) {
+      if (
+        reconnect &&
+        socket !== this.control?.socket &&
+        this.placements.canReplayAfterUpgrade(socket)
+      ) {
         writeMessage(socket, { type: "reconnect" });
       }
       socket.setTimeout(5000, () => socket.destroy());
