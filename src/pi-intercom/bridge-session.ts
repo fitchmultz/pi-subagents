@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { IntercomClient, SendError } from "./broker/client.ts";
+import { BROKER_RECONNECT_CODE, IntercomClient, SendError } from "./broker/client.ts";
 import type { BrokerTarget } from "./broker/targets.ts";
 import { projectPresence, ProjectGitRefresh } from "./project-presence.ts";
 import type { SessionGitContext } from "./session-targets.ts";
@@ -421,7 +421,13 @@ export class Session {
     } catch (error) {
       // Only the ordered reconnect frame replaces this client. All accepted sends
       // precede that barrier; a socket failure with unknown delivery never retries.
-      if (this.client === client) {
+      if (
+        this.client === client ||
+        signal.aborted ||
+        (error instanceof SendError &&
+          error.outcome.kind === "unconfirmed" &&
+          !hasErrorCode(error.cause, BROKER_RECONNECT_CODE))
+      ) {
         throw error;
       }
       await this.connect(signal);
@@ -499,9 +505,7 @@ export class Session {
     try {
       result = await this.brokerRequest(signal, (client) => {
         this.guard(signal);
-        // Cancellation retires the session and fails pending sends. Let the
-        // transport classify the outcome before translating the cancellation.
-        return client.send(target, { text: message, ...options, messageId: id });
+        return client.send(target, { text: message, ...options, messageId: id }, signal);
       });
     } catch (error) {
       if (!(error instanceof SendError)) {
@@ -530,7 +534,8 @@ export class Session {
               "send_unconfirmed",
               "Broker acknowledgement was not received; delivery is unknown. Do not automatically retry.",
             );
-      this.close(fault);
+      // An expired acknowledgement only leaves this send unconfirmed. The
+      // socket's error/disconnect handlers own transport-wide retirement.
       throw unconfirmed(fault, id);
     }
     this.guard(signal, result.accepted ? id : undefined);

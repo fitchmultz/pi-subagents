@@ -428,6 +428,9 @@ lookups can return an empty result without starting Node when there is no
 broker socket. Publications require a separate `publish-leads.js` entry point.
 Other requests have a 30-second SSH deadline. A send that times out after the
 request was handed over has unknown delivery status.
+Within that SSH request, the helper uses the receiving device's Intercom
+configuration for broker reads (`listTimeoutMs`, including history and lead
+lookups) and send acknowledgements (`sendTimeoutMs`).
 
 The other device needs:
 

@@ -216,6 +216,8 @@ admission, not native journal persistence, model start, reply completion or task
 completion. A bare `ok:true` is not an acceptance receipt.
 An error with `error.deliveryUnknown: true` means the send may have reached the
 peer; `error.id` is its message ID. A lost HTTP response has the same uncertainty.
+An acknowledgement or server HTTP deadline ends only that request. A client
+disconnect during an admitted send can retire the bridge session.
 Unknown legacy JSON fields on `POST /v1/send` are ignored for backwards
 compatibility with older remote helpers and delivered as steering sends.
 

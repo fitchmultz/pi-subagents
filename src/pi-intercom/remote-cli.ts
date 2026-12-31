@@ -2,6 +2,7 @@ import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
+import { loadConfig } from "./config.ts";
 import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
@@ -64,7 +65,8 @@ async function joinBroker(
   if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
     return undefined;
   }
-  const client = new IntercomClient();
+  const { sendTimeoutMs, listTimeoutMs } = loadConfig();
+  const client = new IntercomClient({ sendTimeoutMs, listTimeoutMs });
   client.on("error", () => {
     // The pending request rejects with the same failure.
   });

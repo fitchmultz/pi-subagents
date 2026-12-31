@@ -42,6 +42,7 @@ export { SendError };
 const DEFAULT_SEND_TIMEOUT_MS = 8000;
 /** Default timeout for `listSessions` responses. */
 const DEFAULT_LIST_TIMEOUT_MS = 5000;
+export const BROKER_RECONNECT_CODE = "broker_reconnect";
 
 export interface IntercomClientOptions {
   /** Timeout (ms) for the broker to acknowledge message delivery. */
@@ -397,7 +398,11 @@ export class IntercomClient extends EventEmitter {
         this.emit("reconnect");
         // The old broker has frozen admissions. All completed sends and lists on
         // this socket were acknowledged before this frame.
-        this.failPending(new Error("Broker upgraded before accepting the request"));
+        this.failPending(
+          Object.assign(new Error("Broker upgraded before accepting the request"), {
+            code: BROKER_RECONNECT_CODE,
+          }),
+        );
         break;
       case "registered":
         this.receiveRegistration(msg);
@@ -752,7 +757,12 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
-  async send(target: string | BrokerTarget, options: SendOptions): Promise<SendResult> {
+  async send(
+    target: string | BrokerTarget,
+    options: SendOptions,
+    signal?: AbortSignal,
+  ): Promise<SendResult> {
+    signal?.throwIfAborted();
     const messageId = options.messageId ?? (options.guard ? "" : randomUUID());
     let socket: net.Socket;
     try {
@@ -769,6 +779,11 @@ export class IntercomClient extends EventEmitter {
     }
     const address = typeof target === "string" ? { to: target } : target;
     const { packet, frame } = prepareSend({ ...address, messageId, options });
+    const abort =
+      signal &&
+      addAbortListener(signal, () => {
+        this.pendingSends.take(messageId)?.reject(toError(signal.reason));
+      });
     const result = await new Promise<SendResult>((resolve, reject) => {
       this.pendingSends.set(
         messageId,
@@ -785,7 +800,7 @@ export class IntercomClient extends EventEmitter {
       } catch (error) {
         this.pendingSends.take(messageId)?.reject(toError(error));
       }
-    });
+    }).finally(() => abort?.[Symbol.dispose]());
     if ("toId" in packet && !result.accepted && result.reason === "Invalid message format") {
       return {
         ...result,
