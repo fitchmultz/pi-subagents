@@ -144,12 +144,12 @@ async function brokerGate(t: TestContext, name: string) {
   };
 }
 
-function configuredUpgrade(args: string[], preload: string) {
+function configuredUpgrade(args: string[], preload: string, timeout = 12_000) {
   const configDir = path.join(text(process.env["PI_CODING_AGENT_DIR"]), "intercom");
   mkdirSync(configDir, { recursive: true });
   writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ brokerArgs: args }));
   const upgrade = runNode(process.execPath, [...preloadFlags(preload), entry, "--upgrade"], {
-    timeout: 12_000,
+    timeout,
     killSignal: "SIGKILL",
   });
   void upgrade.catch(() => undefined);
@@ -164,11 +164,15 @@ function observeClaimRead(lock: string, condition: string, pause: string): strin
     }; syncBuiltinESMExports();`;
 }
 
-function beforeCandidateFrame(frame: "ready_to_commit" | "publication_ack", action: string) {
+function beforeCandidateFrame(
+  frame: "ready_to_commit" | "publication_ack" | "broker_status",
+  action: string,
+) {
+  const prefix = `{"type":"${frame}"${frame === "broker_status" ? "," : "}"}`;
   return `import { Socket } from 'node:net';
     const write = Socket.prototype.write;
     Socket.prototype.write = function(frame, ...args) {
-      if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"${frame}"}') {
+      if (Buffer.isBuffer(frame) && frame.subarray(4).toString().startsWith(${JSON.stringify(prefix)})) {
         ${action}
       }
       return write.call(this, frame, ...args);
@@ -719,6 +723,71 @@ for (const previous of ["a".repeat(40), undefined]) {
       assert.deepEqual(await upgrade(candidate), current);
       assert.deepEqual(await upgrade(release(t, version)), current);
       assert.deepEqual(await upgrade(release(t, "0.52.80", "c".repeat(40))), current);
+    },
+  );
+}
+
+for (const exhaustBudget of [false, true]) {
+  nodeTest(
+    `same-version upgrade ${exhaustBudget ? "times out at its deadline" : "waits for a delayed successor status"}`,
+    async (t) => {
+      isolatedAgent(t);
+      const { version, commit } = await checkoutBuild();
+      assertDefined(commit);
+      const old = await startBroker(
+        t,
+        release(t, version, (commit[0] === "a" ? "b" : "a").repeat(40)),
+      );
+      const exited = once(old, "exit");
+      const lock = path.join(path.dirname(pidPath()), "broker.spawn.lock");
+      const reply = await brokerGate(t, "successor status reply");
+      const publication = exhaustBudget
+        ? await brokerGate(t, "candidate publication ack")
+        : undefined;
+      const flags = preloadFlags(
+        `import fs from 'node:fs'; ${beforeCandidateFrame("broker_status", reply.pause)}`,
+      );
+      if (publication !== undefined) {
+        flags.push(
+          ...preloadFlags(
+            `import fs from 'node:fs'; ${beforeCandidateFrame("publication_ack", publication.pause)}`,
+          ),
+        );
+      }
+      // A fresh 8s read after spending 2.5s before publication would hit this
+      // watchdog instead of reporting the upgrade's own timeout.
+      const upgrade = configuredUpgrade(flags, "", 9_750);
+      if (publication !== undefined) {
+        await publication.reached();
+        await delay(2_500);
+        publication.resume();
+      }
+      await reply.reached();
+      const pid = Number(readFileSync(reply.marker, "utf8"));
+      try {
+        assert.notEqual(pid, old.pid);
+        assert.equal(Number.parseInt(readFileSync(pidPath(), "utf8"), 10), pid);
+        assert.equal(existsSync(lock), false);
+        assert.deepEqual(await exited, [0, null]);
+        if (exhaustBudget) {
+          await assert.rejects(upgrade, /Broker status timed out/);
+        } else {
+          await delay(1_250); // The successor already has the real request.
+        }
+      } finally {
+        reply.resume();
+        stopReplacement(t, pid);
+      }
+      if (!exhaustBudget) {
+        assert.deepEqual(json((await upgrade).stdout), {
+          status: "upgraded",
+          previousVersion: version,
+          version,
+          commit,
+          root: process.cwd(),
+          pid,
+        });
+      }
     },
   );
 }

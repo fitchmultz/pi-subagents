@@ -1,0 +1,1 @@
+- Let in-place Intercom broker upgrades verify a slow successor within the existing upgrade deadline, so a completed handoff no longer reports a premature status timeout.
