@@ -79,14 +79,18 @@ interface RequestPaths {
   tracked?: string[];
 }
 
+interface LeadProject {
+  readonly project: string | undefined;
+  readonly repoKey: string | undefined;
+}
+
 interface LeadRead {
   readonly controller: AbortController;
   readonly cwd: string;
   readonly workKey: string | undefined;
   task?: Promise<void>;
-  scope?: {
+  scope?: LeadProject & {
     readonly client: Client;
-    readonly project: string | undefined;
     readonly branch: string | undefined;
     readonly claim: string | undefined;
   };
@@ -107,7 +111,7 @@ export function registerProjectLeads(
   let running = false;
   let children = false;
   let request: RequestPaths | undefined;
-  let observedProject: string | undefined;
+  let observedProject: LeadProject | undefined;
   let last: string | undefined;
   let published:
     | { readonly client: Client; readonly project: string | undefined; readonly payload: string }
@@ -361,9 +365,20 @@ export function registerProjectLeads(
       scope !== undefined &&
       (scope.client !== connection.projectClient ||
         scope.project !== currentProject() ||
+        scope.repoKey !== lifecycle.gitContext?.repoKey ||
         scope.branch !== lifecycle.gitContext?.gitBranch ||
         scope.claim !== lifecycle.workingOn)
     );
+  }
+
+  function refreshProject({ project, repoKey }: LeadProject, start: boolean): boolean {
+    const refresh =
+      start || project !== observedProject?.project || repoKey !== observedProject?.repoKey;
+    observedProject = { project, repoKey };
+    if (refresh) {
+      publish();
+    }
+    return refresh;
   }
 
   async function collect(
@@ -386,18 +401,15 @@ export function registerProjectLeads(
     if (!live() || client !== connection.projectClient || !(running || children)) {
       return;
     }
-    const project = currentProject();
+    const { projectId: project, repoKey, gitBranch: branch } = lifecycle.gitContext ?? {};
     owner.scope = {
       client,
       project,
-      branch: lifecycle.gitContext?.gitBranch,
+      repoKey,
+      branch,
       claim: lifecycle.workingOn,
     };
-    const refresh = start || project !== observedProject;
-    observedProject = project;
-    if (refresh) {
-      publish();
-    }
+    const refresh = refreshProject(owner.scope, start);
     const rows = project === undefined ? [] : await roster(client, refreshDue() || refresh, signal);
     if (rows !== undefined && live() && !scopeChanged(owner)) {
       owner.rows = rows;

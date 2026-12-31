@@ -76,7 +76,10 @@ export function projectChanged(peers: Peers, from: ParkablePeer, next?: Parkable
     }
     if (
       peer === from
-        ? next !== undefined && referencesChanged(peer.info, next.info)
+        ? next !== undefined &&
+          (referencesChanged(peer.info, next.info) ||
+            // Git presence can arrive before the signals used for matching.
+            (next.lead !== undefined && peer.lead.signals?.repo !== next.lead.signals?.repo))
         : match(peer, from) !== undefined || (next !== undefined && match(peer, next) !== undefined)
     ) {
       writeMessage(peer.socket, { type: "project_changed" });
