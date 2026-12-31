@@ -6,11 +6,11 @@ import {
   sendContentProblem,
 } from "../shared/intercom-text.ts";
 import { sliceUtf16Page } from "../shared/utf16-page.ts";
+import type { SavedChildModelSync } from "./host-sync.ts";
 import type {
   AgentChange,
   AgentDocState,
   AgentToolFilter,
-  ChildModelSync,
   Doc,
   ConversationHandle,
   Assistant,
@@ -31,7 +31,7 @@ import type {
 
 export const NAME = "fitchmultz.subagents";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-export const utf8 = new TextEncoder();
+export const utf8: InstanceType<typeof TextEncoder> = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 function baseName(name: string): string {
@@ -221,7 +221,7 @@ export type Run = RunLineage & {
   successor?: number;
   drainingBefore?: true;
   pendingPlacement?: "fresh" | "move" | "attempted";
-  hostSync?: ChildModelSync;
+  hostSync?: SavedChildModelSync;
   // Null means a predecessor run has no current before-primary receipt; absence can be legacy.
   beforeSubmission?: BeforeSubmission | null;
   secondary?: Secondary[];

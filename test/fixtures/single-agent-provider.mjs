@@ -3,6 +3,7 @@ import path from "node:path";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { loadNativeAI } from "../support/native-host.ts";
+import { registerForkEvent } from "../../src/shared/fork-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
 import writeFileAtomic from "write-file-atomic";
@@ -237,22 +238,6 @@ export default async function fixture(
     parkClock.startsWith("park") &&
     /runner\.[jt]s$/.test(process.argv[1] ?? "")
   ) {
-    /**
-     * The fork's working-session save participation event; official Pi types do not
-     * export it yet, so the handler below is registered through a narrowed on().
-     * @typedef {object} OfficialHostSaveShape
-     * @property {AbortSignal} signal
-     * @property {unknown} boundary
-     * @property {(message: string) => void} invalidate
-     * @property {(name: string, details: unknown) => void} appendEntry
-     */
-    /** @typedef {Extract<import("@earendil-works/pi-coding-agent").ExtensionEvent, { type: "working_session_save" }>} NativeSaveEvent */
-    /** @typedef {[NativeSaveEvent] extends [never] ? OfficialHostSaveShape : NativeSaveEvent} ParkSaveEvent */
-    const onParkSave =
-      /** @type {(name: "working_session_save", handler: (event: ParkSaveEvent) => Promise<void> | void) => void} */ (
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- QX-006: the selected fork implements this native save participation event.
-        /** @type {unknown} */ (pi.on.bind(pi))
-      );
     // Parking scenarios accelerate the runner's clock; park-shells pins exact idle boundaries.
     const now = performance.now.bind(performance);
     const advanced = path.join(root, "advance-clock");
@@ -260,7 +245,7 @@ export default async function fixture(
     /** @type {number | undefined} */ let pinned;
     // A real save participant appends during preparation, changing the leaf being captured.
     let saves = 0;
-    onParkSave("working_session_save", async (event) => {
+    registerForkEvent(pi, "working_session_save", async (event) => {
       saves += 1;
       if (saves === 1 && /^park-(orphan|command)$/.test(parkClock)) {
         // The first save blocks until the test releases it or the acquisition is cancelled.

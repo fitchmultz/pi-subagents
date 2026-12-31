@@ -1,7 +1,7 @@
 import { githubTags } from "@earendil-works/elanor-markdown/core";
 import { imageLinks, Markdown } from "@earendil-works/elanor-markdown/react";
 import { FileCard, Heading, IconButton, Tooltip } from "@earendil-works/elanor-react";
-import { checkValue, type SessionId, type Translator } from "@earendil-works/pi-roam/v1";
+import { checkValue, type SessionId } from "@earendil-works/pi-roam/v1";
 import { type ConversationKey, inputAuthor } from "@earendil-works/pi-roam/v1/harness";
 import {
   ChevronRightIcon,
@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
 import {
-  type SubagentRow,
+  type SessionAgent,
   useFailureWords,
   useSessionAgent,
 } from "@earendil-works/pi-roam/v1/web/sessions";
@@ -43,6 +43,11 @@ import {
 import { Report } from "./report-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
+
+function useCopy() {
+  return useMessages(messages).t;
+}
+type Copy = ReturnType<typeof useCopy>;
 
 type ModelTable = Extract<
   ReturnType<typeof useSessionModels>,
@@ -94,7 +99,7 @@ function useOpenChild(conversation: ConversationKey | undefined) {
 }
 
 function OpenChild({ label, press }: { label: string; press: () => void }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const hint = t("open", label);
   return (
     <Tooltip.Root>
@@ -134,6 +139,7 @@ function delegationStatus(call: DescribedCall, forked: boolean) {
 }
 
 const SUBAGENTS_READ = ["subagents"] as const;
+type SubagentRow = SessionAgent<typeof SUBAGENTS_READ>["data"]["subagents"]["rows"][number];
 
 type LiveBadge = {
   readonly status: "delegated" | "forked" | "running" | "done" | "failedBadge" | "stopped";
@@ -171,7 +177,7 @@ function DelegationStatusBadge({
   conversation: ConversationKey;
   forked: boolean;
 }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const hold = useSessionAgent(session, SUBAGENTS_READ);
   const [remembered, setRemembered] = useState<
     { readonly conversation: ConversationKey; readonly badge: LiveBadge } | undefined
@@ -194,7 +200,7 @@ function DelegationStatusBadge({
 }
 
 function DelegationCard({ call }: { call: DescribedCall }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const data = presentation(call);
   const { label, conversation, forked, readOnly, model } = data;
   const name = label ?? t("subagent");
@@ -352,15 +358,6 @@ function failureText(call: DescribedCall, intercom: boolean) {
   );
 }
 
-type Copy = Translator<{
-  stopped: string;
-  failedMessage: (name: string) => string;
-  callFailed: string;
-  interrupted: string;
-  running: string;
-  truncation: (offset: number, total: number) => string;
-  truncationAt: (offset: number) => string;
-}>;
 function statusMessage(
   call: DescribedCall,
   data: ReturnType<typeof presentation>,
@@ -405,15 +402,7 @@ function truncationCue(details: unknown, t: Copy): string | undefined {
     : t("truncationAt", details.nextOffset);
 }
 
-type IntercomCopy = Copy &
-  Translator<{
-    result: (name: string, status: string) => string;
-    resolvedRecipient: (recipient: string) => string;
-    uncertain: string;
-    uncertainGuidance: string;
-  }>;
-
-function batchRow(row: Record<string, unknown>, to: string, status: string, t: IntercomCopy) {
+function batchRow(row: Record<string, unknown>, to: string, status: string, t: Copy) {
   const error = status === "failed" || status === "uncertain";
   const text = error
     ? (structuredField(row, "reason") ?? structuredField(row, "error"))
@@ -435,7 +424,7 @@ function batchRow(row: Record<string, unknown>, to: string, status: string, t: I
   );
 }
 
-function batchDetail(details: unknown, t: IntercomCopy) {
+function batchDetail(details: unknown, t: Copy) {
   if (!isRecord(details) || !isUnknownArray(details["results"])) {
     return;
   }
@@ -458,7 +447,7 @@ function batchDetail(details: unknown, t: IntercomCopy) {
 function intercomDetail(
   call: DescribedCall,
   { action, intercom, status }: ReturnType<typeof presentation>,
-  t: IntercomCopy,
+  t: Copy,
 ) {
   if (
     !intercom ||
@@ -482,7 +471,7 @@ function intercomDetail(
 }
 
 function Detail({ call }: { call: ToolCall | NestedCall }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const data = presentation(call);
   const delivery = intercomDetail(call, data, t);
   if (delivery !== undefined) {
@@ -615,7 +604,7 @@ function Facts({ rows }: { rows: readonly DetailFact[] }) {
 }
 
 function ReportLineage({ data, session }: { data: Report; session: SessionId }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   if (!hasLineage(data)) {
     return null;
   }
@@ -675,7 +664,7 @@ function routedAddress(address: string, href: (path: string) => string): string 
 }
 
 function ReportText({ data }: { data: Report }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const href = useLinkHref();
   const urlTransform = useCallback(
     (_url: string, _kind: "link" | "image", address: string | null) =>
@@ -724,7 +713,7 @@ function ReportSummary({
   session: SessionId;
   usage: string | undefined;
 }) {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const [tone, status] = REPORT_BADGES[outcome];
   return (
     <>
@@ -749,7 +738,7 @@ function ReportEntryCard({
   child: { readonly conversation: ConversationKey; readonly name: string } | undefined;
   session: SessionId;
 }): ReactElement {
-  const { t } = useMessages(messages);
+  const t = useCopy();
   const open = useOpenChild(child?.conversation);
   const [expanded, setExpanded] = useState(report.outcome === "failed");
   const toggle = useCallback(() => setExpanded((current) => !current), []);

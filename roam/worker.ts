@@ -33,6 +33,7 @@ import {
   inputDraft,
   LocationInput,
   type Location,
+  ModelChoice,
   switchOf,
 } from "@earendil-works/pi-roam/v1/harness";
 import * as worker from "@earendil-works/pi-roam/v1/worker";
@@ -55,7 +56,6 @@ import type {
   ChildModelSync,
   ChildRegistration,
   DurableContext,
-  DurableExtension,
   Json,
   SchemaPrimitives,
   SubagentsHostAdapters as BridgeHostAdapterBundle,
@@ -67,7 +67,10 @@ import { subagentsPlugin } from "./plugin.ts";
 
 // Roam's Chord builders take short bounds and variadic literals. Its `compile`
 // compiles store expressions; `checkValue` is the schema validator.
-function annotated<S>(value: S, description: string | undefined): S {
+function annotated<S extends Parameters<typeof described>[0]>(
+  value: S,
+  description: string | undefined,
+): S {
   return description === undefined ? value : described(value, description);
 }
 const schema: SchemaPrimitives = {
@@ -202,6 +205,10 @@ function candidateAgentNames(
   return candidates;
 }
 
+function isModelChoice(value: unknown): value is ModelChoice {
+  return checkValue(ModelChoice, value) === undefined;
+}
+
 function modelChoiceOf({
   model,
   thinking,
@@ -211,19 +218,28 @@ function modelChoiceOf({
   if (model === undefined) {
     return;
   }
-  return {
+  const choice = {
     provider: model.provider,
     model: model.modelId,
     thinking: thinking ?? "off",
     ...(persistence === undefined ? {} : { persistence }),
     ...(renewPersistentDeadline === undefined ? {} : { renewPersistentDeadline }),
   };
+  return isModelChoice(choice) ? choice : undefined;
+}
+
+function isEntryId(value: number): value is worker.EntryId {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 function baseRegistrationPayload(conversation: ConversationKey, child: ChildRegistration) {
+  const { forkedAt } = child;
+  if (forkedAt !== undefined && !isEntryId(forkedAt)) {
+    throw new Error("Invalid fork entry ID");
+  }
   return {
     conversation,
-    ...(child.forkedAt === undefined ? {} : { forkedAt: child.forkedAt }),
+    ...(forkedAt === undefined ? {} : { forkedAt }),
     ...(child.tools === undefined ? {} : { tools: [...child.tools] }),
   };
 }
@@ -380,6 +396,8 @@ async function waitForSeal(context: Context) {
 }
 
 type SwitchesRef = HeldThing<typeof SubagentsToolsKind>["ref"];
+type Tools = NonNullable<worker.Extension["tools"]>;
+type InstalledExtension = worker.Extension & { readonly tools: Tools };
 
 async function waitForSwitches(ref: SwitchesRef, context: DurableContext) {
   assertContext(context);
@@ -392,12 +410,12 @@ async function waitForSwitches(ref: SwitchesRef, context: DurableContext) {
 
 function offerTools(
   self: Pick<StoreSelf, "contribute" | "writable">,
-  extension: DurableExtension,
+  extension: worker.Extension,
   harness: NativeWatchable<OpenHarness | undefined>,
   recoverModels: (open: OpenHarness, context: Context) => Promise<void>,
 ) {
-  const { namespace, sections, ...lifecycle } = extension;
-  const contribution = (tools: DurableExtension["tools"]): DurableExtension => ({
+  const { namespace, sections = [], tools: registered = [], ...lifecycle } = extension;
+  const contribution = (tools: Tools): InstalledExtension => ({
     ...lifecycle,
     tools,
     ...(tools.length > 0 && namespace !== undefined ? { namespace } : {}),
@@ -405,10 +423,10 @@ function offerTools(
     sections: [...sections],
   });
   // Saved children select this extension by name. Keep its tasks, hooks, and sections installed even without tools.
-  const installed = self.writable<readonly [DurableExtension]>([contribution([])]);
+  const installed = self.writable<readonly [InstalledExtension]>([contribution([])]);
   self.contribute(HarnessPlugins, installed);
   let active: { readonly ref: SwitchesRef } | undefined;
-  const tools = extension.tools.map((tool) => {
+  const tools = registered.map((tool) => {
     const name = switchOf(tool.name);
     return {
       name,
@@ -431,7 +449,7 @@ function offerTools(
       },
     };
   });
-  const publish = (next: DurableExtension["tools"]) => {
+  const publish = (next: Tools) => {
     const before = installed.value[0].tools;
     if (before.length !== next.length || before.some((tool, index) => tool !== next[index])) {
       installed.set([contribution(next)]);

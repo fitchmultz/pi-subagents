@@ -137,6 +137,7 @@ export class AuditFile {
   private readonly path: string;
   private protectedPaths: readonly string[];
   private current: Generation | undefined;
+  private disposed = false;
   private needsLineBreak = false;
 
   constructor(path: string, protectedPaths: readonly string[] = []) {
@@ -148,6 +149,11 @@ export class AuditFile {
   /** True while writes and rotations are suspended after detecting a protected path alias. */
   get suspended(): boolean {
     return this.current === undefined;
+  }
+
+  [Symbol.dispose](): void {
+    this.disposed = true;
+    this.suspend();
   }
 
   private suspend(): void {
@@ -166,6 +172,9 @@ export class AuditFile {
 
   /** Verifies that the active audit file does not alias any protected configuration path. */
   assertNotAliased(protectedPaths: readonly string[], commit = true): void {
+    if (this.disposed) {
+      throw new Error("Audit file is closed.");
+    }
     if (this.current !== undefined) {
       try {
         assertFileNotAliased(fstatSync(this.current.fd), protectedPaths);
@@ -251,11 +260,15 @@ export class AuditFile {
       }
     }
     try {
-      const next = openGeneration(this.path, this.protectedPaths);
-      closeSync(current.fd);
-      this.current = next;
+      this.current = openGeneration(this.path, this.protectedPaths);
     } catch {
       // Keep appending to the current descriptor; the next line retries the rotation.
+      return;
+    }
+    try {
+      closeSync(current.fd);
+    } catch {
+      // The new generation owns all subsequent writes. Never retry a failed close.
     }
   }
 }

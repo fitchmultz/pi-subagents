@@ -128,6 +128,8 @@ export class BrokerConnection {
       },
       (error) =>
         this.onError(new Error(`Intercom protocol error: ${error.message}`, { cause: error })),
+      undefined,
+      () => socket.isPaused(),
     );
     socket.on("data", this.reader);
     socket.on("error", this.onError);
@@ -227,6 +229,14 @@ export class BrokerConnection {
       !this.socket.writableEnded &&
       this.socket.writable
     );
+  }
+
+  resumeMessages(): void {
+    if (this.isActive() && this.socket.isPaused()) {
+      this.socket.resume();
+      // A single read may contain more complete frames than the hook window can admit.
+      this.reader(Buffer.alloc(0));
+    }
   }
 
   disconnect(): Promise<void> {

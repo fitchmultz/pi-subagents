@@ -11,7 +11,6 @@ import type { Control, Delegate, Engine } from "./tool-core.ts";
 import type {
   Agent,
   AgentDocState,
-  ChildModelSync,
   ChildRegistration,
   DurableContext,
   Json,
@@ -93,7 +92,7 @@ function modelSyncFields(
   thinking: ThinkingLevel | undefined,
   persistence: ReasoningPersistence | undefined,
   renewPersistentDeadline: boolean | undefined,
-): Omit<ChildModelSync, "conversationId" | "tools"> {
+) {
   return {
     model,
     ...(thinking === undefined ? {} : { thinking }),
@@ -102,11 +101,17 @@ function modelSyncFields(
   };
 }
 
+// The queued sync lives in a JSON document. Omit absent fields and store a concrete tool list.
+export type SavedChildModelSync = Partial<ReturnType<typeof modelSyncFields>> & {
+  conversationId: number;
+  tools?: string[];
+};
+
 export function buildChildSync(
   conversationId: number,
   member: { readonly toolNamespaces?: readonly string[] | undefined } | undefined,
   configured: ConfiguredModel | undefined,
-): ChildModelSync | undefined {
+): SavedChildModelSync | undefined {
   if (configured === undefined) {
     return;
   }

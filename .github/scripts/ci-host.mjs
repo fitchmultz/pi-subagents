@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -41,14 +42,20 @@ const automation = resolve(automationArg);
 const { isolatedEnvironment, stageSource } = await import(
   pathToFileURL(join(automation, "scripts/workspace.mjs")).href
 );
-/** @type {{ run: (command: string, args: string[], options?: { cwd?: string, env?: NodeJS.ProcessEnv, quiet?: boolean, timeout?: number, stdio?: "inherit" | "pipe" }) => string }} */
-// oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
-const { run } = await import(pathToFileURL(join(automation, "scripts/process.mjs")).href);
 /** @type {{ prepareHost: (host: string, flavor: string, target: string, env: NodeJS.ProcessEnv) => Promise<HostRecord>, selectDevelopmentHost: (development: string, host: HostRecord, env: NodeJS.ProcessEnv) => Promise<HostRecord> }} */
 // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
 const { prepareHost, selectDevelopmentHost } = await import(
   pathToFileURL(join(automation, "scripts/hosts.mjs")).href
 );
+
+/**
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd: string, env: NodeJS.ProcessEnv, timeout?: number }} options
+ */
+function run(command, args, { cwd, env, timeout = 600_000 }) {
+  execFileSync(command, args, { cwd, env, timeout, stdio: "inherit" });
+}
 
 /**
  * @param {HostRecord} host
@@ -151,7 +158,7 @@ try {
     env,
   });
   if (phase === "sanity") {
-    run("npm", ["run", "smoke:package"], { cwd: development, env: testEnv, stdio: "inherit" });
+    run("npm", ["run", "smoke:package"], { cwd: development, env: testEnv });
   } else {
     const editor = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
     assert.ok(editor !== undefined, "CI must supply the frozen native editor receipt source");
@@ -173,14 +180,19 @@ try {
           PI_EDITOR_RECEIPT_PREPARED: "1",
         },
         timeout: 1_650_000,
-        stdio: "inherit",
       },
     );
   }
   if (phase === "base") {
     const consumer = join(root, "git-consumer");
     stageSource(resolve(sourceArg), consumer);
-    run("npm", ["install", "--omit=dev"], { cwd: consumer, env });
+    run("npm", ["ci", "--omit=dev", "--legacy-peer-deps", "--ignore-scripts"], {
+      cwd: consumer,
+      env,
+    });
+    // Run only our Git install lifecycle. Compare every emitted file, including declarations.
+    run("npm", ["run", "prepare", "--omit=dev"], { cwd: consumer, env });
+    run("diff", ["-r", join(development, "dist"), join(consumer, "dist")], { cwd: consumer, env });
     assert.equal(
       existsSync(join(consumer, "node_modules/typescript")),
       false,

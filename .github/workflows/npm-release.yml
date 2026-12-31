@@ -19,62 +19,64 @@ jobs:
     permissions:
       contents: write
     if: vars.NPM_RELEASE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.repository_owner == 'fitchmultz'
-    uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-plan.yml@63f87eb29a342d2751a7579a45035077687bc426
 
   prepare:
     needs: plan
     if: needs.plan.outputs.release == 'true'
     permissions:
       contents: write
-    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-prepare.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
 
-  coverage:
+  editor:
     needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.editor.outputs.ref }}
+    steps:
+      - id: editor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref=$(gh api repos/fitchmultz/pi-apply-edits/commits/main --jq .sha)
+          [[ $ref =~ ^[0-9a-f]{40}$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  coverage:
+    needs: [plan, editor]
     if: needs.plan.outputs.release == 'true'
     permissions:
       actions: read
       contents: read
       pull-requests: read
-    runs-on: ubuntu-latest
-    outputs:
-      covered: ${{ steps.evidence.outputs.covered }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.source }}
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ">=26.13.1 <27"
-          package-manager-cache: false
-      - id: evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_REF: ${{ needs.plan.outputs.source }}
-          RELEASE_SOURCE: ${{ needs.plan.outputs.release-source }}
-          OFFICIAL_VERSION: ${{ needs.plan.outputs.official-version }}
-          FORK_REF: ${{ needs.plan.outputs.fork-ref }}
-          AUTOMATION_REF: ${{ needs.plan.outputs.automation-ref }}
-        run: |
-          set -euo pipefail
-          result=$(node .github/scripts/release-coverage.mjs)
-          jq -r .reason <<< "$result"
-          covered=$(jq -r .covered <<< "$result")
-          echo "covered=$covered" >> "$GITHUB_OUTPUT"
+    uses: fitchmultz/.github/.github/workflows/npm-release-coverage.yml@63f87eb29a342d2751a7579a45035077687bc426
+    with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
+      source-ref: ${{ needs.plan.outputs.source }}
+      release-source: ${{ needs.plan.outputs.release-source }}
+      official-version: ${{ needs.plan.outputs.official-version }}
+      fork-ref: ${{ needs.plan.outputs.fork-ref }}
+      required-lanes: '[{"os":"ubuntu-latest","host":"official","node":"26"},{"os":"ubuntu-latest","host":"fork","node":"26"},{"os":"macos-latest","host":"fork","node":"26"}]'
+      extra-json: '{"editorRef":"${{ needs.editor.outputs.ref }}"}'
 
   checks:
-    needs: [plan, prepare, coverage]
+    needs: [plan, prepare, editor, coverage]
     if: needs.plan.outputs.release == 'true' && needs.coverage.outputs.covered != 'true'
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/pi-compatibility.yml
     with:
+      automation-ref: ${{ needs.plan.outputs.automation-ref }}
+      editor-ref: ${{ needs.editor.outputs.ref }}
       source-ref: ${{ needs.plan.outputs.source }}
       release-source: ${{ needs.plan.outputs.release-source }}
       candidate-artifact: npm-candidate-${{ needs.plan.outputs.source }}
@@ -167,7 +169,7 @@ jobs:
       actions: read
       contents: write
       id-token: write
-    uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@main
+    uses: fitchmultz/.github/.github/workflows/npm-release-qualified.yml@63f87eb29a342d2751a7579a45035077687bc426
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
     with:

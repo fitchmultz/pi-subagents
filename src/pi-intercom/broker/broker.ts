@@ -87,6 +87,13 @@ const STREAM_SESSION_FRAME_OVERHEAD = intercomMessageSizeBytes({
   sessions: [],
 });
 
+function releaseMessageSlots(current: number, released: unknown): number {
+  if (typeof released !== "number" || released < 0 || !Number.isSafeInteger(current + released)) {
+    throw new Error("Invalid hook message capacity");
+  }
+  return current + released;
+}
+
 function assertSessionInfoFitsFrame(info: SessionInfo): void {
   const listed = {
     ...info,
@@ -416,12 +423,15 @@ class IntercomBroker {
     const info: SessionInfo = { ...registered, id };
     assertMainParent(info, this.sessions);
     assertSessionInfoFitsFrame(info);
+    const slots =
+      msg["hookWindow"] === undefined ? undefined : releaseMessageSlots(0, msg["hookWindow"]);
     resumed?.socket?.destroy();
     this.setSession(id, {
       socket,
       info,
       lead: resumed?.lead ? updateProjectLead(this.sessions, resumed, info, {}) : undefined,
       lastMessages: msg["lastMessages"] === true,
+      ...(slots === undefined ? {} : { messageSlots: slots }),
       ...this.parking.features(msg),
       receiptReads: msg["receiptReads"] === 1,
     });
@@ -441,6 +451,7 @@ class IntercomBroker {
       brokerCommit: this.build.commit,
       brokerRoot: this.build.root,
       projectLeads: 1,
+      ...(slots === undefined ? {} : { hookWindow: slots }),
       ...(this.siblingSubscribers.has(socket) ? { siblingChanges: 1 } : {}),
       lastMessages: true,
       lastCancel: 1,
@@ -713,6 +724,11 @@ class IntercomBroker {
     if (!session) {
       return;
     }
+    const released = msg["messageSlots"];
+    if (session.messageSlots !== undefined && released !== undefined) {
+      session.messageSlots = releaseMessageSlots(session.messageSlots, released);
+      return;
+    }
     const update: Record<string, unknown> = {
       ...session.info,
       lastSeen: Date.now(),
@@ -828,9 +844,15 @@ class IntercomBroker {
     if (!reachable(target)) {
       return "Recipient disconnected before delivery";
     }
+    if (target.messageSlots === 0) {
+      return "Recipient hook queue is full.";
+    }
     this.touchActivity(toId, true);
     try {
       writeFrame(target.socket, frame);
+      if (target.messageSlots !== undefined) {
+        target.messageSlots--;
+      }
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : errorMessage(error);

@@ -10,8 +10,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { syncParentDirectory } from "../shared/sync-directory.ts";
 
 export function readBridgeFile(path: string, privateFile: boolean, limit: number): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -75,12 +75,7 @@ export function writeBridgeFile(path: string, data: string | Buffer, mode: numbe
     }
     renameSync(temporary, path);
     renamed = true;
-    const directory = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY);
-    try {
-      fsyncSync(directory);
-    } finally {
-      closeSync(directory);
-    }
+    syncParentDirectory(path);
   } finally {
     if (!renamed) {
       try {

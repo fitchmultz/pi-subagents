@@ -22,6 +22,7 @@ import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { conversation, runDirectory, write } from "./storage.ts";
 import { recordAt } from "../shared/unknown.ts";
+import { syncParentDirectory } from "../shared/sync-directory.ts";
 
 export interface LaunchContext extends ModelContext {
   readonly cwd: string;
@@ -322,6 +323,7 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
+  syncParentDirectory(directory);
   const manager = sdk.SessionManager.create(cwd, directory);
   const sessionFile = manager.getSessionFile();
   const header = manager.getHeader();
@@ -398,6 +400,7 @@ export async function prepareHeadlessLaunch(options: {
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
+  syncParentDirectory(directory);
   const manager = sdk.SessionManager.create(cwd, directory);
   const sessionFile = manager.getSessionFile();
   const header = manager.getHeader();

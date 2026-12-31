@@ -371,13 +371,13 @@
             "max": 8
           }
         ],
-        "max-lines": ["error", { "max": 2000, "skipBlankLines": true, "skipComments": true }],
-        "import/no-unassigned-import": [
-          "error",
-          {
-            "allow": ["../support/isolated-home.ts", "./isolated-home.ts"]
-          }
-        ]
+        "max-lines": ["error", { "max": 2000, "skipBlankLines": true, "skipComments": true }]
+      }
+    },
+    {
+      "files": ["test/{integration,unit}/*.test.ts"],
+      "rules": {
+        "import/no-unassigned-import": ["error", { "allow": ["../support/isolated-home.ts"] }]
       }
     },
     {

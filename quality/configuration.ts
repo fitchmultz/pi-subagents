@@ -79,10 +79,21 @@ export function checkEmitConfigs(root: string): void {
   for (const [project, required] of [
     ["tsconfig.build.json", ["src/index.ts", ...declarationEntries]],
     ["tsconfig.client.json", declarationEntries],
+    [
+      "tsconfig.roam.json",
+      ["roam/web.tsx", "types/pi-roam-peer.d.ts", "types/pi-roam-web-peer.d.ts"],
+    ],
   ] as const) {
     const { compilerOptions, files } = compilerConfig(root, project);
     assert.ok(isRecord(compilerOptions), `${project} must report compiler options`);
     assert.equal(compilerOptions["noCheck"], false, `${project} requires noCheck = false`);
+    if (project !== "tsconfig.build.json") {
+      assert.equal(
+        compilerOptions["skipLibCheck"],
+        false,
+        `${project} requires skipLibCheck = false`,
+      );
+    }
     assert.ok(isUnknownArray(files), `${project} must report file membership`);
     const entries = new Set(
       files.map((file) => {
@@ -121,6 +132,7 @@ export function checkConfiguration(root: string, files: readonly string[]): void
       "tsconfig.build.json",
       "tsconfig.client.json",
       "tsconfig.json",
+      "tsconfig.roam.json",
     ]),
     `Review nested configuration and compiler coverage explicitly: ${compositions.join(", ")}`,
   );

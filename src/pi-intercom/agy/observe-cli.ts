@@ -361,6 +361,7 @@ function waitForKeypress(): Promise<void> {
         stdin.off(event, cleanup);
       }
       process.off("SIGINT", onSigint);
+      process.off("exit", cleanup);
       for (const signal of signals) {
         process.off(signal, cleanup);
       }
@@ -368,6 +369,7 @@ function waitForKeypress(): Promise<void> {
       stdin.pause();
       resolve();
     };
+    process.once("exit", cleanup);
     setRawModeSafe(stdin, true);
     for (const event of events) {
       stdin.once(event, cleanup);

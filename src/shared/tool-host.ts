@@ -21,13 +21,5 @@ export function queryHostCapabilities(pi: Pick<ExtensionAPI, "events">): Subagen
 }
 
 export function isToolHostEvent(event: object | undefined): boolean {
-  return event !== undefined && Reflect.get(event, "toolHost") === true;
-}
-
-export function eventAgentDir(event: object | undefined): string | undefined {
-  if (event === undefined) {
-    return undefined;
-  }
-  const value: unknown = Reflect.get(event, "agentDir");
-  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+  return event !== undefined && "toolHost" in event && event.toolHost === true;
 }

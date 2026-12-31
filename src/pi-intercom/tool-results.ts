@@ -108,6 +108,12 @@ export function sendRecoveryGuidance(category: SendFailureCategory, error: unkno
         ? "Update pi-subagents on that device before retrying."
         : "Upgrade the local Intercom broker before retrying.";
     case "transport":
+      if (message.startsWith("Local hook queue is full.")) {
+        return "Process the pending hook messages before retrying.";
+      }
+      if (message === "Recipient hook queue is full.") {
+        return "Retry after the recipient handles its pending messages.";
+      }
       return "Check the connection or device availability, then retry.";
     case "target":
       return "Retry with an exact active recipient target.";

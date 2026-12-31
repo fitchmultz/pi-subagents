@@ -41,13 +41,6 @@ const sites: readonly Site[] = [
     id: "QX-004",
     rule: "typescript/no-unsafe-assignment",
     selector:
-      '<module>/{ run } = await import(pathToFileURL(join(automation, "scripts/process.mjs")).href)',
-  },
-  {
-    file: ".github/scripts/ci-host.mjs",
-    id: "QX-004",
-    rule: "typescript/no-unsafe-assignment",
-    selector:
       '<module>/{ prepareHost, selectDevelopmentHost } = await import( pathToFileURL(join(automation, "scripts/hosts.mjs")).href )',
   },
   {
@@ -121,12 +114,6 @@ const sites: readonly Site[] = [
       'childRegistered/{ IntercomClient } = await import( pathToFileURL(path.join(repo, "dist/pi-intercom/broker/client.js")).href )',
   },
   {
-    file: "test/fixtures/single-agent-provider.mjs",
-    id: "QX-006",
-    rule: "typescript/no-unsafe-type-assertion",
-    selector: "fixture/onParkSave/pi.on.bind(pi)",
-  },
-  {
     file: "test/fixtures/intercom-wake-window.ts",
     id: "QX-007",
     rule: "typescript/unbound-method",
@@ -137,7 +124,6 @@ const sites: readonly Site[] = [
 function operations(parsed: ParseResult, source: string): Operation[] {
   const found: Operation[] = [];
   const owners: string[] = [];
-  const bindings: string[] = [];
   const names = new WeakMap<Node, string>();
   const text = (node: Node): string =>
     source.slice(node.start, node.end).replace(/\s+/g, " ").trim();
@@ -165,16 +151,8 @@ function operations(parsed: ParseResult, source: string): Operation[] {
     MethodDefinition(node) {
       names.set(node.value, text(node.key));
     },
-    CallExpression(node) {
-      add(
-        node,
-        "typescript/no-unsafe-type-assertion",
-        `${bindings.at(-1) ?? "<expression>"}/${text(node)}`,
-      );
-    },
     VariableDeclarator(node) {
       const binding = node.id.type === "Identifier" ? node.id.name : text(node.id);
-      bindings.push(binding);
       if (node.init !== null) {
         names.set(node.init, binding);
         const selector = `${binding} = ${text(node.init)}`;
@@ -183,9 +161,6 @@ function operations(parsed: ParseResult, source: string): Operation[] {
           add(node, "typescript/unbound-method", selector);
         }
       }
-    },
-    "VariableDeclarator:exit"() {
-      bindings.pop();
     },
     AssignmentExpression(node) {
       names.set(node.right, text(node.left));
@@ -204,32 +179,29 @@ export function checkDirectiveFiles(files: readonly string[]): void {
 
 function checkComment(file: string, value: string): void {
   assert.ok(
-    !/^(?:eslint-(?:disable|enable)|oxlint-(?:enable|disable(?!-next-line))|oxlint\s|(?:prettier|oxfmt)-ignore)\b/.test(
+    !/^(?:(?:eslint|oxlint)[\s\u0085]|(?:eslint-(?:disable|enable)|oxlint-(?:enable|disable(?!-next-line))|(?:prettier|oxfmt)-ignore)\b)/u.test(
       value,
     ),
     `${file}: unapproved inline configuration: ${value}`,
   );
-  // TypeScript recognizes extra leading slashes and the last line of a block
-  // comment. Check directive prefixes regardless of case.
-  const directive =
-    value
-      .split(/[\r\n\u2028\u2029]/u)
-      .at(-1)
-      ?.replace(/^\s*[/*]*\s*/, "") ?? "";
-  assert.ok(
-    !/^@ts-(?:nocheck|ignore)/i.test(directive),
-    `${file}: compiler suppression is forbidden`,
-  );
-  if (/^@ts-expect-error/i.test(directive)) {
-    assert.match(
-      file,
-      /\.(?:test|spec)-d\.(?:ts|tsx|mts|cts)$/,
-      "Expected compiler failures belong in negative type tests",
-    );
+  // Check every comment line, even spellings the current compiler treats as inert.
+  for (const line of value.split(/[\r\n\u2028\u2029]/u)) {
+    const directive = line.replace(/^[\s\u0085/*]*/u, "");
     assert.ok(
-      directive.slice("@ts-expect-error".length).trim().length >= 10,
-      `${file}: explain the expected type error`,
+      !/^@ts-(?:nocheck|ignore)/iu.test(directive),
+      `${file}: compiler suppression is forbidden`,
     );
+    if (/^@ts-expect-error/iu.test(directive)) {
+      assert.match(
+        file,
+        /\.(?:test|spec)-d\.(?:ts|tsx|mts|cts)$/,
+        "Expected compiler failures belong in negative type tests",
+      );
+      assert.ok(
+        directive.slice("@ts-expect-error".length).trim().length >= 10,
+        `${file}: explain the expected type error`,
+      );
+    }
   }
 }
 
@@ -240,7 +212,8 @@ export function checkDirectives(file: string, source: string): void {
   const expected = sites.filter((site) => site.file === file);
   const seen = new Set<Site>();
   for (const comment of parsed.comments) {
-    const value = comment.value.trim();
+    // Oxlint trims U+0085 (NEXT LINE), which JavaScript's trim() does not.
+    const value = comment.value.replace(/^[\s\u0085]+|[\s\u0085]+$/gu, "");
     checkComment(file, value);
     if (!value.startsWith("oxlint-disable-next-line")) {
       continue;

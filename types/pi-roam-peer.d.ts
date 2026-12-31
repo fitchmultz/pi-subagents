@@ -2,7 +2,7 @@
 // slice of the peer API; the published facets resolve the host's declarations.
 declare module "@earendil-works/pi-roam/v1" {
   import type { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
-  import type { DurableExtension } from "@fitchmultz/pi-subagents/durable";
+  import type { Extension as DurableExtension } from "@earendil-works/pi-roam/v1/worker";
   import type { Schema, Static } from "@earendil-works/pi-schema";
   export { arr, bool, equal, lit, obj, opt, union, type Static } from "@earendil-works/pi-schema";
   export type SessionId = string & { readonly session: unique symbol };
@@ -73,7 +73,7 @@ declare module "@earendil-works/pi-roam/v1" {
   export function nul(): Schema<null>;
   export function oneOf<const V extends string[]>(...values: V): Schema<V[number]>;
   export function checkValue(shape: Schema, value: unknown): string | undefined;
-  export function described<S>(schema: S, text: string): S;
+  export function described<S extends Schema>(schema: S, text: string): S;
 
   export type Method<I extends Schema, O extends Schema> = {
     readonly kind: "method";
@@ -247,7 +247,21 @@ declare module "@earendil-works/pi-roam/v1/harness" {
   import type { Method, PluginName } from "@earendil-works/pi-roam/v1";
   import type { ConversationId } from "@earendil-works/pi-roam/v1/worker";
   import type { Schema } from "@earendil-works/pi-schema";
-  import type { Json, SubmissionDraft } from "@fitchmultz/pi-subagents/durable";
+  import type {
+    Json,
+    SubmissionDraft,
+    ReasoningPersistence,
+    ThinkingLevel,
+  } from "@fitchmultz/pi-subagents/durable";
+  import type { ProviderId, ModelId } from "@earendil-works/pi-roam/v1/providers";
+  export type ModelChoice = {
+    readonly provider: ProviderId;
+    readonly model: ModelId;
+    readonly thinking: ThinkingLevel;
+    readonly persistence?: ReasoningPersistence;
+    readonly renewPersistentDeadline?: boolean;
+  };
+  export const ModelChoice: Schema<ModelChoice>;
   export type ConversationKey = string & { readonly conversation: unique symbol };
   export const ConversationKey: Schema<ConversationKey>;
   export function conversationKey(id: ConversationId): ConversationKey;
@@ -391,9 +405,11 @@ declare module "@earendil-works/pi-roam/v1/worker" {
     Cursor,
     Doc,
     SubagentsDurablePrimitives as Worker,
+    DurableExtension,
   } from "@fitchmultz/pi-subagents/durable";
   export type { Cursor };
   export type ConversationId = number & { readonly conversation: unique symbol };
+  export type EntryId = number & { readonly entry: unique symbol };
   export type ConversationDocToken<T> = Doc<T>;
   export type WorkerRuntime = {
     readonly host: {
@@ -411,7 +427,9 @@ declare module "@earendil-works/pi-roam/v1/worker" {
     context: Context,
   ): PlainReference<C>;
   export const defineDoc: Worker["defineDoc"];
-  export const defineExtension: Worker["defineExtension"];
+  export type Extension = Omit<DurableExtension, "tools" | "sections"> &
+    Partial<Pick<DurableExtension, "tools" | "sections">>;
+  export function defineExtension(extension: Extension): Extension;
   export const defineSignal: Worker["defineSignal"];
   export const defineTask: Worker["defineTask"];
   export const defineTool: Worker["defineTool"];
@@ -495,6 +513,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     ConversationKey,
     Location,
     LocationInput,
+    ModelChoice,
   } from "@earendil-works/pi-roam/v1/harness";
   import type { ConversationId } from "@earendil-works/pi-roam/v1/worker";
   import type { Schema } from "@earendil-works/pi-schema";
@@ -502,17 +521,9 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
     Cursor,
     GenerationHarness,
     Reader,
-    ReasoningPersistence,
     ThinkingLevel,
     Tx,
   } from "@fitchmultz/pi-subagents/durable";
-  type ModelChoice = {
-    readonly provider: string;
-    readonly model: string;
-    readonly thinking: ThinkingLevel;
-    readonly persistence?: ReasoningPersistence;
-    readonly renewPersistentDeadline?: boolean;
-  };
   type AddAgentInput = {
     readonly conversation: ConversationKey;
     readonly name: string;

@@ -21,6 +21,7 @@ import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { acquireSpawnClaim } from "../broker/spawn-claim.ts";
+import { syncParentDirectory } from "../../shared/sync-directory.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../validation.ts";
 import { type CodexRequest, defaultCodexHome, withCodexAppServer } from "./app-server.ts";
 import {
@@ -55,17 +56,6 @@ function quote(value: string): string {
 
 function defaultHookCommand(): string {
   return `${quote(process.execPath)} ${quote(join(import.meta.dirname, "hook-cli.js"))}`;
-}
-
-function syncParentDirectory(filePath: string): void {
-  if (constants.O_DIRECTORY > 0) {
-    const fd = openSync(dirname(filePath), constants.O_RDONLY | constants.O_DIRECTORY);
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  }
 }
 
 function writeFileAtomically(

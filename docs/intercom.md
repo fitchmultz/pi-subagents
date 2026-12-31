@@ -646,6 +646,11 @@ or connection error can occur before a receipt exists. Intercom never retries
 a send automatically.
 Cancelling while choosing targets or confirming a send leaves it unsent.
 
+If an Antigravity, Claude Code, or Codex peer reports that its hook queue is
+full, retry after it processes pending messages. The broker refuses new mail
+instead of replacing accepted messages. A hook response that fails to reach
+the recipient keeps its place in the queue.
+
 Keep messages self-contained. Leave out secrets and unrelated private context.
 Use plain text without ANSI escapes; give each attachment a nonempty name and
 omit `language` when unknown.

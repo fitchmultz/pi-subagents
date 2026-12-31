@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import {
@@ -651,7 +651,12 @@ nodeTest("createManagedCodexPeer uses live updated cwd and skips wake after clos
   const fakeCodexBin = path.join(binDir, "codex");
   writeFileSync(
     fakeCodexBin,
-    `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(argsFile)}, process.cwd());\n`,
+    `#!${process.execPath}
+import { renameSync, writeFileSync } from "node:fs";
+const target = ${JSON.stringify(argsFile)};
+writeFileSync(target + ".tmp", process.cwd());
+renameSync(target + ".tmp", target);
+`,
     { mode: 0o755 },
   );
   const prevPath = process.env["PATH"];
@@ -688,6 +693,7 @@ nodeTest("createManagedCodexPeer uses live updated cwd and skips wake after clos
   assert.equal(entry.peer.currentCwd, updatedCwd);
   entry.peer.queue.enqueue("m1", "wake with updated cwd");
   entry.peer.deliverQueuedWake();
-  await waitFor(() => (existsSync(argsFile) ? true : undefined), 3000);
+  // Commit follows successful child exit. File creation alone can precede the first write.
+  await waitFor(() => (entry.peer.queue.hasPending ? undefined : true), 3000);
   assert.equal(fs.realpathSync(fs.readFileSync(argsFile, "utf8")), fs.realpathSync(updatedCwd));
 });

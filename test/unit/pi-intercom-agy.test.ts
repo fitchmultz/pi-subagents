@@ -270,48 +270,57 @@ nodeTest(
   },
 );
 
-nodeTest("AgyInboundQueue invokes onDrain on commit and onEvict on overflow or clear", () => {
-  const queue = new AgyInboundQueue();
-  const drained: string[] = [];
-  const evicted: string[] = [];
+nodeTest(
+  "AgyInboundQueue reserves rollback space and releases it only on commit or clear",
+  async () => {
+    const queue = new AgyInboundQueue();
+    const drained: string[] = [];
+    const evicted: string[] = [];
 
-  for (let index = 0; index < 65; index += 1) {
-    const id = `notice-${index}`;
-    assert.equal(queue.remember(id), true);
-    queue.enqueue(id, `Body ${index}`, {
-      onDrain: () => drained.push(id),
-      onEvict: () => evicted.push(id),
+    for (let index = 0; index < 64; index += 1) {
+      const id = `notice-${index}`;
+      assert.equal(queue.remember(id), true);
+      queue.enqueue(id, `Body ${index}`, {
+        onDrain: () => drained.push(id),
+        onEvict: () => evicted.push(id),
+      });
+    }
+    assert.equal(queue.enqueue("notice-64", "overflow"), "full");
+    const pending = queue.take();
+    assert.ok(pending);
+    assert.equal(queue.enqueue("notice-64", "overflow"), "full");
+    const ready = queue.waitForCapacity();
+    pending.rollback();
+    assert.equal(await Promise.race([ready, Promise.resolve("waiting")]), "waiting");
+    assert.equal(queue.enqueue("notice-64", "overflow"), "full");
+    assert.equal(evicted.length, 0);
+    assert.equal(drained.length, 0);
+    assert.equal(queue.remember("notice-0"), false);
+
+    const batch = queue.take();
+    assert.ok(batch !== undefined);
+    assert.match(batch.text, /^Body 0/);
+    assert.match(batch.text, /Body 63$/);
+    batch.commit();
+    await ready;
+    assert.equal(drained.length, 64);
+    assert.equal(drained[0], "notice-0");
+    assert.equal(drained[63], "notice-63");
+    assert.equal(evicted.length, 0);
+    // Drained items stay remembered against duplicate delivery.
+    assert.equal(queue.remember("notice-1"), false);
+
+    assert.equal(queue.remember("notice-clear"), true);
+    queue.enqueue("notice-clear", "Pending at shutdown", {
+      onDrain: () => drained.push("notice-clear"),
+      onEvict: () => evicted.push("notice-clear"),
     });
-  }
-  assert.deepEqual(evicted, ["notice-0"]);
-  assert.equal(drained.length, 0);
-  // Evicted notice-0 is forgotten so the scanner can re-enqueue it, while active notice-1 remains remembered.
-  assert.equal(queue.remember("notice-1"), false);
-  assert.equal(queue.remember("notice-0"), true);
-  queue.forget("notice-0");
-
-  const batch = queue.take();
-  assert.ok(batch !== undefined);
-  assert.match(batch.text, /Body 1/);
-  assert.match(batch.text, /Body 64/);
-  batch.commit();
-  assert.equal(drained.length, 64);
-  assert.equal(drained[0], "notice-1");
-  assert.equal(drained[63], "notice-64");
-  assert.deepEqual(evicted, ["notice-0"]);
-  // Drained items stay remembered against duplicate delivery.
-  assert.equal(queue.remember("notice-1"), false);
-
-  assert.equal(queue.remember("notice-clear"), true);
-  queue.enqueue("notice-clear", "Pending at shutdown", {
-    onDrain: () => drained.push("notice-clear"),
-    onEvict: () => evicted.push("notice-clear"),
-  });
-  queue.clear();
-  assert.equal(queue.length, 0);
-  assert.deepEqual(evicted, ["notice-0", "notice-clear"]);
-  assert.equal(queue.remember("notice-clear"), true);
-});
+    queue.clear();
+    assert.equal(queue.length, 0);
+    assert.deepEqual(evicted, ["notice-clear"]);
+    assert.equal(queue.remember("notice-clear"), true);
+  },
+);
 
 nodeTest("formatExternalAgentNotice explains how to inspect or continue a completion", () => {
   const completion: Completion = {

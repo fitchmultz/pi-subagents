@@ -19,6 +19,7 @@ nodeTest("source configuration requires reviewed compiler projects and formatter
     "tsconfig.build.json",
     "tsconfig.client.json",
     "tsconfig.json",
+    "tsconfig.roam.json",
   ];
   const formatter = readJson(root, ".oxfmtrc.json");
   writeFileSync(
@@ -155,38 +156,136 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "directive-looking strings are data, while real broad and compiler suppressions fail",
-  () => {
-    checkDirectives("src/example.ts", 'export const example = "// oxlint-disable no-debugger";');
+nodeTest("compiler suppressions fail in maintained TypeScript and checked JavaScript", () => {
+  for (const extension of ["ts", "js", "mjs", "cjs"]) {
+    const file = `src/example.${extension}`;
     for (const directive of [
-      "// oxlint-disable no-debugger",
-      "// oxlint-disable-next-line no-debugger no-void -- QX-999: more than one rule",
-      "/* eslint-disable no-debugger */",
       "// @ts-ignore",
       "// @TS-IGNORE",
+      "///\t@ts-ignore",
+      "//\ufeff@ts-ignore",
+      "//\u0085@ts-ignore",
       "// @ts-nocheck",
       "/// @TS-NOCHECK",
+      "// @TS-NOCHECKK",
       "// @ts-ignore123",
+      "/* @ts-ignore */",
       "/*\n * @ts-ignore */",
+      "/* text\r * @ts-ignore */",
+      "/* text\u2028 * @ts-ignore */",
+      "/* text\u2029 * @ts-ignore */",
+      "/*\r\n * @ts-ignore\r\n * trailing text\r\n */",
+      "/* first line\u2028 * @ts-ignore\u2029 * trailing text */",
+    ]) {
+      assert.throws(
+        () => checkDirectives(file, directive + "\nvoid 0;"),
+        /compiler suppression is forbidden/,
+        `${file}: ${directive}`,
+      );
+    }
+    for (const directive of [
       "//// @ts-expect-error: unexpected debugger",
       "// @TS-EXPECT-ERROR: unexpected debugger",
-      "// prettier-ignore",
-      "// oxlint-disable-next-line no-debugger -- QX-999: unauthorized",
+      "/*\n * @ts-expect-error: unexpected debugger */",
+      "/*\n * @ts-expect-error: unexpected debugger\n * trailing text\n */",
     ]) {
-      assert.throws(() => checkDirectives("src/example.ts", directive + "\ndebugger;"));
-      assert.throws(() => checkDirectives("scripts/example.mjs", directive + "\ndebugger;"));
+      assert.throws(
+        () => checkDirectives(file, directive + "\nvoid 0;"),
+        /negative type tests/,
+        `${file}: ${directive}`,
+      );
     }
-  },
-);
+  }
+});
+
+nodeTest("only authorized Oxlint next-line directives can disable lint rules", () => {
+  const file = "src/example.ts";
+  for (const directive of [
+    "// oxlint-disable no-debugger",
+    "// oxlint-disable-line no-debugger",
+    "// oxlint-enable no-debugger",
+    "/*\u0085oxlint-disable no-debugger */",
+    "/* eslint-disable no-debugger */",
+    "/*\u0085eslint-disable no-debugger */",
+    "/*\n\teslint-disable no-debugger\n*/",
+    "// eslint-disable-next-line no-debugger",
+    "// eslint-disable-line no-debugger",
+    "// eslint-enable no-debugger",
+    '/* eslint "no-debugger": "off" */',
+    "/* oxlint-disable typescript/ban-ts-comment */",
+    "// prettier-ignore",
+  ]) {
+    assert.throws(
+      () => checkDirectives(file, directive + "\ndebugger;"),
+      /unapproved inline configuration/,
+      directive,
+    );
+  }
+  assert.throws(
+    () =>
+      checkDirectives(
+        file,
+        "// oxlint-disable-next-line no-debugger no-void -- QX-999: more than one rule\ndebugger;",
+      ),
+    /use one rule/,
+  );
+  assert.throws(
+    () =>
+      checkDirectives(
+        file,
+        "// oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-999: unauthorized\n" +
+          "export const operation = await import(specifier);",
+      ),
+    /unauthorized directive operation/,
+  );
+});
+
+nodeTest("enabling type checking and directive-looking strings are allowed", () => {
+  const source = [
+    "// @ts-check",
+    'export const line = "// oxlint-disable no-debugger";',
+    "export const block = `",
+    "/* eslint-disable no-debugger */",
+    "/// @TS-NOCHECK",
+    "// @ts-ignore",
+    "// @ts-expect-error",
+    "`;",
+  ].join("\n");
+  checkDirectives("src/example.ts", source);
+  checkDirectives("src/example.mjs", source);
+});
 
 nodeTest("negative type tests require explained compiler-checked expectations", () => {
   const source =
     '// @ts-expect-error deliberate incompatible primitive assignment\nconst bad: number = "wrong";';
-  checkDirectives("test/fixtures/consumer.test-d.ts", source);
-  checkDirectives("test/fixtures/consumer.spec-d.mts", source);
-  checkDirectives("test/fixtures/consumer.test-d.tsx", source);
+  for (const kind of ["test", "spec"]) {
+    for (const extension of ["ts", "tsx", "mts", "cts"]) {
+      checkDirectives(`test/fixtures/consumer.${kind}-d.${extension}`, source);
+    }
+  }
+  checkDirectives(
+    "test/fixtures/consumer.test-d.ts",
+    '/*\n * @ts-expect-error: deliberate incompatible primitive assignment */\nconst bad: number = "wrong";',
+  );
+  for (const extension of ["js", "mjs", "cjs"]) {
+    assert.throws(
+      () =>
+        checkDirectives(
+          `test/fixtures/consumer.test-d.${extension}`,
+          "// @ts-expect-error deliberate incompatible primitive assignment\nvoid 0;",
+        ),
+      /negative type tests/,
+    );
+  }
   assert.throws(() => checkDirectives("src/consumer.ts", source), /negative type tests/);
+  assert.throws(
+    () =>
+      checkDirectives(
+        "src/consumer.d.ts",
+        "// @ts-expect-error deliberate incompatible primitive assignment\ndeclare const bad: number;",
+      ),
+    /negative type tests/,
+  );
   assert.throws(
     () =>
       checkDirectives(

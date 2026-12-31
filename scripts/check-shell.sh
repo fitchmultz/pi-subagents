@@ -15,19 +15,19 @@ actionlint_bin="$(command -v actionlint)"
 "$shellcheck_bin" scripts/*.sh
 
 # https://github.com/rhysd/actionlint/issues/657: 1.7.12 cannot validate concurrency.queue.
+# Match its single diagnostic at the actual top-level key, never a job-level queue.
 version=.github/workflows/npm-version.yml
-if ! awk '
-  /^concurrency:[[:space:]]*(#.*)?$/ { in_concurrency = 1; next }
-  /^[^[:space:]#]/ { in_concurrency = 0 }
-  in_concurrency && /^[[:space:]]+queue:[[:space:]]*max([[:space:]]+#.*|[[:space:]]*)$/ { found++ }
-  END { exit (found == 1 ? 0 : 1) }
-' "$version"; then
-  printf '%s\n' "$version must retain concurrency.queue: max" >&2
-  exit 1
+queue_position=$(node scripts/version-queue.mjs "$version")
+format='{{range .}}{{.Line}}:{{.Column}}:{{.Kind}}:{{println .Message}}{{end}}'
+expected='unexpected key "queue" for "concurrency" section. expected one of "cancel-in-progress", "group"'
+if ! diagnostics=$("$actionlint_bin" -shellcheck "$shellcheck_bin" -format "$format" "$version"); then
+  if [[ "$diagnostics" != "$queue_position:syntax-check:$expected" ]]; then
+    printf '%s: %s\n' "$version" "$diagnostics" >&2
+    exit 1
+  fi
 fi
-"$actionlint_bin" -shellcheck "$shellcheck_bin" \
-  -ignore 'unexpected key "queue" for "concurrency" section' "$version"
-for workflow in .github/workflows/*.yml; do
+shopt -s nullglob
+for workflow in .github/workflows/*.yml .github/workflows/*.yaml; do
   if [[ $workflow != "$version" ]]; then
     "$actionlint_bin" -shellcheck "$shellcheck_bin" "$workflow"
   fi
