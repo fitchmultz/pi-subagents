@@ -434,7 +434,7 @@ export class ExternalHarnessHub {
     }
     switch (parsed["type"]) {
       case "ping":
-        writeJsonLineAndEnd(socket, { ok: true });
+        writeJsonLineAndEnd(socket, { ok: true, listTimeoutMs: this.config.listTimeoutMs });
         return;
       case "wait_inbound":
         await this.handleWaitInbound(socket, parsed);
