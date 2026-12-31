@@ -592,7 +592,7 @@ for (const scalar of [false, true]) {
       replacement.on("message", (_from, message: unknown) => redirected.push(message));
       const message = "Send only to the sessions selected for confirmation.";
       const caller = await makeSession(t, `recipient-race-${scalar ? "scalar" : "batch"}`, {
-        config: { device: "home", otherDevices: ["peer", "second"], confirmSend: true },
+        config: { device: "Home", otherDevices: ["peer", "second"], confirmSend: true },
         hasUI: true,
         confirm: async () => {
           await caller.send("before-outbound-confirmation");
@@ -656,6 +656,7 @@ for (const scalar of [false, true]) {
       assert.deepEqual(at(entries[startIndex], "data"), {
         requestId,
         sessionId: sessionManager.getSessionId(),
+        device: "Home",
       });
       const journal = entries
         .slice(startIndex + 1)

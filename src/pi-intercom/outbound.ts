@@ -55,9 +55,11 @@ export class IntercomOutbound {
     this.config = config;
   }
   private recordStart(ctx: ExtensionContext, requestId: string): void {
+    const { device } = this.config;
     this.owners.pi.appendEntry("intercom_send_start", {
       requestId,
       sessionId: ctx.sessionManager.getSessionId(),
+      ...(device === undefined ? {} : { device }),
     });
   }
   private async confirm(

@@ -252,6 +252,10 @@ nodeTest(
     assert.equal(at(input, "content", "text"), "safe send");
     assert.equal(Object.hasOwn(input, "delivery"), false);
     assert.notEqual((await sending).isError, true);
+    const start = receiver.session.sessionManager
+      .getEntries()
+      .find((entry) => entry.type === "custom" && entry.customType === "intercom_send_start");
+    assert.equal(Object.hasOwn(record(at(start, "data")), "device"), false);
     assert.match(
       (
         await failureOf(
