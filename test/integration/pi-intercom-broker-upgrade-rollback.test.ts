@@ -45,12 +45,14 @@ for (const role of ["observing", "initiating"]) {
     }`;
     const flags = preloadFlags(`import fs from 'node:fs';
       ${beforeBrokerFrame("publication_ack", crashOnce)}`);
+    let candidateExit: Promise<unknown[]> | undefined;
     if (role === "observing") {
       const child = spawn(process.execPath, [...flags, entry, "--replace-pid", String(old.pid)], {
         detached: true,
         stdio: "ignore",
       });
       const exited = once(child, "exit");
+      candidateExit = exited;
       deferCleanup(t, async () => {
         child.kill("SIGKILL");
         await exited;
@@ -69,14 +71,24 @@ for (const role of ["observing", "initiating"]) {
     await claimRead.reached();
     const candidatePid = Number(readFileSync(candidate.marker, "utf8"));
     assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), candidatePid);
-    // Delay EOF handling so the published PID still points to the dead candidate.
+    // Keep the incumbent from restoring its PID until the upgrader sees the failed handoff.
     old.kill("SIGSTOP");
     try {
       candidate.resume();
       await waitFor(() => !isSpawnClaimActive(lock), "candidate exited before publication_ack");
+      if (candidateExit !== undefined) {
+        // A zombie can lose its claim before its parent has reaped it.
+        assert.deepEqual(await candidateExit, [null, "SIGKILL"]);
+      } else {
+        // The initiating CLI owns the child. Exercise an incomplete PID during rollback.
+        writeFileSync(file, "");
+      }
       claimRead.resume();
-      await delay(400);
-      assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), candidatePid);
+      assert.equal(
+        await Promise.race([upgrade, delay(400)]),
+        undefined,
+        "the upgrader must wait for rollback instead of reporting a stopped broker",
+      );
     } finally {
       old.kill("SIGCONT");
     }
