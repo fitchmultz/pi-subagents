@@ -182,6 +182,7 @@ function brokerServer(state: BrokerState) {
               sessionId: "roam-test",
               brokerVersion: "2.4.0",
               lastMessages: true,
+              lastCancel: 1,
             });
           } else if (msg["type"] === "list") {
             writeMessage(socket, {

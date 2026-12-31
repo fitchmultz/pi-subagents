@@ -601,10 +601,10 @@ before retrying. If a target disappears, use `list` again.
 
 When a send loses its acknowledgement after handoff, the error retains any
 original `messageId` and reports `deliveryUnknown: true`, omitting `accepted`
-and `delivered` because delivery is uncertain. Validation, resolution, or
-refusal failures before or at broker admission report `deliveryUnknown: false`,
-`accepted: false`, and `delivered: false` so confirmed failures stay distinct
-from uncertain sends. Neither path retries the message automatically.
+and `delivered` because delivery is uncertain. A broker refusal reports
+`deliveryUnknown: false`, `accepted: false`, and `delivered: false`. An input
+or connection error can occur before a receipt exists. Intercom never retries
+a send automatically.
 Cancelling while choosing targets or confirming a send leaves it unsent.
 
 Keep messages self-contained. Leave out secrets and unrelated private context.
