@@ -624,7 +624,7 @@ nodeDescribe("Intercom session and presence performance", () => {
   );
 
   nodeIt(
-    "skips Git probes on unchanged HEAD and republishes current origin on a branch switch",
+    "skips unchanged Git probes and republishes config-only origin edits on routine sync",
     { skip: process.platform === "win32" },
     async (t) => {
       await startIsolatedBroker(t);
@@ -649,7 +649,7 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
 
       await refresh();
-      assert.equal(gitCalls(), 2, "unchanged HEAD");
+      assert.equal(gitCalls(), 2, "unchanged HEAD and config");
 
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/switch"]);
       await refresh();
@@ -657,7 +657,7 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(gitCalls(), 4, "branch switch probes both branch and origin");
 
       await refresh();
-      assert.equal(gitCalls(), 4, "unchanged HEAD after switch");
+      assert.equal(gitCalls(), 4, "unchanged HEAD and config after switch");
       const repoKey = async () =>
         (await client.listSessions()).find((session) => session.id === client.sessionId)?.repoKey;
       assert.match(row.repoKey ?? "", /^[0-9a-f]{64}$/u);
@@ -670,15 +670,18 @@ nodeDescribe("Intercom session and presence performance", () => {
         "git@github.com-work:DEMO/Beta.git",
       ]);
       await sync();
-      assert.equal(gitCalls(), 4, "a config-only edit does not trigger a routine HEAD refresh");
-      assert.equal(await repoKey(), row.repoKey);
-      await refresh(true);
       const changed = await repoKey();
       assert.match(changed ?? "", /^[0-9a-f]{64}$/u);
       assert.notEqual(changed, row.repoKey);
+      const callsAfterSetUrl = gitCalls();
+      await sync();
+      assert.equal(gitCalls(), callsAfterSetUrl, "unchanged config skips routine Git probes");
       execFileSync(realGit, ["-C", repo, "remote", "remove", "origin"]);
-      await refresh(true);
+      await sync();
       assert.equal(await repoKey(), undefined);
+      const callsAfterRemove = gitCalls();
+      await sync();
+      assert.equal(gitCalls(), callsAfterRemove, "unchanged originless config skips probes");
       execFileSync(realGit, [
         "-C",
         repo,
@@ -687,13 +690,13 @@ nodeDescribe("Intercom session and presence performance", () => {
         "origin",
         "https://github.com/demo/alpha.git",
       ]);
-      await refresh(true);
+      await sync();
       assert.equal(await repoKey(), row.repoKey);
     },
   );
 
   nodeIt(
-    "retries a failed registration or branch probe on the next unchanged HEAD refresh",
+    "retries a failed registration or branch probe without losing prior same-checkout identity",
     { skip: process.platform === "win32" },
     async (t) => {
       await startIsolatedBroker(t);
@@ -711,25 +714,172 @@ nodeDescribe("Intercom session and presence performance", () => {
       const failOnce = path.join(root, "fail-next");
       const calls = installCountingWrapper(t, root, "git", failOnce);
       fs.writeFileSync(failOnce, "");
-      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
+      const { lifecycle, row, refresh, client } = await connectGitSession(t, repo);
+      const selfRow = async () =>
+        (await client.listSessions()).find((session) => session.id === client.sessionId);
       assert.equal(row.gitBranch, undefined);
       assert.equal(calls(), 1);
       await refresh();
       assert.equal(calls(), 3);
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
       const projectId = lifecycle.gitContext.projectId;
+      const repoKey = lifecycle.gitContext.repoKey;
       assert.notEqual(projectId, row.projectId);
+      assert.match(repoKey ?? "", /^[0-9a-f]{64}$/u);
 
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feature"]);
       fs.writeFileSync(failOnce, "");
       await refresh();
       assert.equal(calls(), 4);
+      assert.equal(lifecycle.gitContext.projectId, projectId);
+      assert.equal(lifecycle.gitContext.repoKey, repoKey);
+      assert.equal(lifecycle.gitContext.gitRepo, "alpha");
+      assert.equal(lifecycle.gitContext.gitBranch, "main");
+      assert.equal(lifecycle.gitContext.gitPending, true);
+      const duringTransient = await selfRow();
+      assert.ok(duringTransient);
+      assert.equal(duringTransient.projectId, projectId);
+      assert.equal(duringTransient.repoKey, repoKey);
+
       await refresh();
       assert.equal(calls(), 6);
       assert.equal(lifecycle.gitContext.gitBranch, "feature");
       assert.equal(lifecycle.gitContext.projectId, projectId);
+      assert.equal(lifecycle.gitContext.repoKey, repoKey);
+      assert.equal(lifecycle.gitContext.gitPending, undefined);
+      const afterRecovery = await selfRow();
+      assert.ok(afterRecovery);
+      assert.equal(afterRecovery.gitBranch, "feature");
+      assert.equal(afterRecovery.projectId, projectId);
+      assert.equal(afterRecovery.repoKey, repoKey);
       await refresh();
       assert.equal(calls(), 6);
+    },
+  );
+
+  nodeIt(
+    "detects symlinked worktree moves and shared config origin edits without stale identity",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-wt-link-");
+      const repo = initGitRepo(root, "alpha", "main");
+      const worktree = path.join(root, "linked");
+      const link = path.join(root, "active-link");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/demo/alpha.git",
+      ]);
+      execFileSync(realGit, ["-C", repo, "worktree", "add", "-q", "-b", "wt-branch", worktree]);
+      fs.symlinkSync(repo, link, "dir");
+
+      const failOnce = path.join(root, "fail-next");
+      installCountingWrapper(t, root, "git", failOnce);
+
+      const session = await connectGitSession(t, link);
+      const git = () => session.lifecycle.gitContext;
+      assert.equal(git()?.gitBranch, "main");
+      const alphaKey = git()?.repoKey;
+      assert.match(alphaKey ?? "", /^[0-9a-f]{64}$/u);
+
+      fs.unlinkSync(link);
+      fs.symlinkSync(worktree, link, "dir");
+      fs.writeFileSync(failOnce, "");
+      await session.sync();
+      assert.equal(git()?.gitBranch, undefined);
+      assert.equal(git()?.repoKey, undefined);
+      assert.equal(git()?.gitPending, true);
+
+      await session.sync();
+      assert.equal(git()?.gitBranch, "wt-branch");
+      assert.equal(git()?.repoKey, alphaKey);
+
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/demo/beta.git",
+      ]);
+      await session.sync();
+      const betaKey = git()?.repoKey;
+      assert.match(betaKey ?? "", /^[0-9a-f]{64}$/u);
+      assert.notEqual(betaKey, alphaKey);
+    },
+  );
+
+  nodeIt(
+    "clears stale identity on replaced repo and removed checkout during routine sync",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-checkout-clear-");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const failOnce = path.join(root, "fail-next");
+      installCountingWrapper(t, root, "git", failOnce);
+
+      // 1. Replaced repo at the exact same path and branch clears old origin even on transient error.
+      const replaced = initGitRepo(root, "replaced", "main");
+      execFileSync(realGit, [
+        "-C",
+        replaced,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/demo/replaced.git",
+      ]);
+      const replacedSession = await connectGitSession(t, replaced);
+      const replacedGit = () => replacedSession.lifecycle.gitContext;
+      assert.match(replacedGit()?.repoKey ?? "", /^[0-9a-f]{64}$/u);
+      fs.rmSync(path.join(replaced, ".git"), { recursive: true, force: true });
+      execFileSync(realGit, ["init", "-q", "-b", "main", replaced]);
+      fs.writeFileSync(failOnce, "");
+      await replacedSession.sync();
+      assert.equal(replacedGit()?.repoKey, undefined);
+      assert.equal(replacedGit()?.gitPending, true);
+      await replacedSession.sync();
+      assert.equal(replacedGit()?.gitBranch, "main");
+      assert.equal(replacedGit()?.repoKey, undefined);
+      assert.equal(replacedGit()?.gitPending, undefined);
+
+      // 2. Ordinary removed .git clears repo identity immediately on routine sync.
+      fs.rmSync(path.join(replaced, ".git"), { recursive: true, force: true });
+      await replacedSession.sync();
+      assert.equal(replacedGit()?.gitRepo, undefined);
+      assert.equal(replacedGit()?.gitBranch, undefined);
+      assert.equal(replacedGit()?.repoKey, undefined);
+      assert.equal(replacedGit()?.gitPending, undefined);
+      const clearedRow = (await replacedSession.client.listSessions()).find(
+        (session) => session.id === replacedSession.client.sessionId,
+      );
+      assert.ok(clearedRow);
+      assert.equal(clearedRow.gitRepo, undefined);
+      assert.equal(clearedRow.repoKey, undefined);
+
+      // 3. Deleting the checkout directory itself also clears repo identity on routine sync.
+      const removable = initGitRepo(root, "removable", "main");
+      execFileSync(realGit, [
+        "-C",
+        removable,
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/demo/removable.git",
+      ]);
+      const removableSession = await connectGitSession(t, removable);
+      const removableGit = () => removableSession.lifecycle.gitContext;
+      assert.match(removableGit()?.repoKey ?? "", /^[0-9a-f]{64}$/u);
+      fs.rmSync(removable, { recursive: true, force: true });
+      await removableSession.sync();
+      assert.equal(removableGit()?.gitRepo, undefined);
+      assert.equal(removableGit()?.repoKey, undefined);
+      assert.equal(removableGit()?.gitPending, undefined);
     },
   );
 

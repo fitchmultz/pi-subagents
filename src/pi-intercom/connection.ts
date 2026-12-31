@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
@@ -17,6 +16,7 @@ import type { NativeReadQuery, NativeReadResult } from "./broker/last.ts";
 import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
 import {
+  type GitConfigSnapshot,
   nativePeerId,
   type NativeGitHeadSnapshot,
   readNativeGitHeadSnapshot,
@@ -74,6 +74,22 @@ type AttemptState =
       readonly controller: AbortController;
     };
 
+function sameConfigStamp(
+  left: GitConfigSnapshot | undefined,
+  right: GitConfigSnapshot | undefined,
+): boolean {
+  if (left === undefined && right === undefined) {
+    return true;
+  }
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.file === right.file &&
+    left.stamp !== undefined &&
+    left.stamp === right.stamp
+  );
+}
+
 function importBroker() {
   return Promise.all([import("./broker/client.ts"), import("./broker/spawn.ts")]);
 }
@@ -97,6 +113,7 @@ export class IntercomConnection {
     readonly promise: Promise<void>;
   } | null = null;
   private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
+  private lastSettledGitHead: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
   private gitRefreshPending = false;
   private readonly reporter: BackgroundReporter;
   constructor(
@@ -188,6 +205,7 @@ export class IntercomConnection {
     this.parkEpoch += 1;
     this.parked = null;
     this.gitHeadCache = null;
+    this.lastSettledGitHead = null;
     this.gitRefreshPending = false;
     this.clearTimers();
     this.scheduleStartup(ctx, generation);
@@ -345,19 +363,17 @@ export class IntercomConnection {
       this.hooks.gitMoved?.();
     }
   }
-  private async readGitHead(cwd: string, force: boolean): Promise<NativeGitHeadSnapshot | null> {
-    const cached = this.gitHeadCache;
-    if (!force && cached?.cwd === cwd) {
-      if (cached.headPath === null) {
-        return cached;
-      }
-      try {
-        return { headPath: cached.headPath, headContent: await readFile(cached.headPath, "utf8") };
-      } catch {
-        // Rediscover a moved or removed checkout.
-      }
+  private recordGitHead(
+    cwd: string,
+    context: SessionGitContext | undefined,
+    headSnapshot: NativeGitHeadSnapshot | null,
+  ): void {
+    this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
+    if (headSnapshot !== null) {
+      this.lastSettledGitHead = this.gitHeadCache;
+    } else if (context?.gitRepo === undefined || this.lastSettledGitHead?.cwd !== cwd) {
+      this.lastSettledGitHead = null;
     }
-    return await readNativeGitHeadSnapshot(cwd);
   }
   private async runGitRefresh(
     ctx: ExtensionContext,
@@ -367,7 +383,7 @@ export class IntercomConnection {
   ): Promise<void> {
     const generation = this.lifecycle.generation;
     try {
-      const snapshot = await this.readGitHead(cwd, force);
+      const snapshot = await readNativeGitHeadSnapshot(cwd);
       if (controller.signal.aborted || (!force && this.unchangedGitHead(cwd, snapshot))) {
         return;
       }
@@ -376,9 +392,10 @@ export class IntercomConnection {
         snapshot,
         controller.signal,
         this.lifecycle.gitContext,
+        this.lastSettledGitHead?.cwd === cwd ? this.lastSettledGitHead : undefined,
       );
       if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
-        this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
+        this.recordGitHead(cwd, context, headSnapshot);
         this.publishGitContext(context);
       }
     } catch {
@@ -391,11 +408,20 @@ export class IntercomConnection {
   }
   private unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null): boolean {
     const cached = this.gitHeadCache;
+    if (snapshot === null || cached?.cwd !== cwd) {
+      return false;
+    }
+    if (cached.headPath === null || snapshot.headPath === null) {
+      return cached.headPath === snapshot.headPath;
+    }
     return (
-      snapshot !== null &&
-      cached?.cwd === cwd &&
       cached.headPath === snapshot.headPath &&
-      cached.headContent === snapshot.headContent
+      cached.headContent === snapshot.headContent &&
+      cached.resolvedCwd === snapshot.resolvedCwd &&
+      cached.gitDirIdentity === snapshot.gitDirIdentity &&
+      cached.gitCommonDir === snapshot.gitCommonDir &&
+      sameConfigStamp(cached.config, snapshot.config) &&
+      sameConfigStamp(cached.worktreeConfig, snapshot.worktreeConfig)
     );
   }
   private startGitRefresh(force = true): Promise<void> {
@@ -641,7 +667,7 @@ export class IntercomConnection {
     if (!this.lifecycle.live(ctx, generation)) {
       throw new Error("Intercom runtime no longer active");
     }
-    this.gitHeadCache = headSnapshot === null ? null : { cwd: registration.cwd, ...headSnapshot };
+    this.recordGitHead(registration.cwd, this.lifecycle.gitContext, headSnapshot);
     const peerId = nativePeerId(sessionId);
     const next = await connectOrSpawnBroker(
       this.config.brokerCommand,
@@ -733,6 +759,7 @@ export class IntercomConnection {
     this.cancelWakes();
     this.abortGitRefresh();
     this.gitHeadCache = null;
+    this.lastSettledGitHead = null;
     this.gitRefreshPending = false;
     const acquisition = this.acquisition;
     const task =
