@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
+import { stalledMarker } from "./activity.ts";
+import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
@@ -10,7 +13,7 @@ import { CompletionSchedule } from "./completion-schedule.ts";
 import { computeWaveBudget, createCompactionBudgetReader } from "./completion-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
-import { invalidateInventoryMembership } from "./storage.ts";
+import { invalidateInventoryMembership, runDirectory } from "./storage.ts";
 import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
@@ -32,7 +35,9 @@ export class CompletionCoordinator {
   private observerLoading?: Promise<Observer | undefined> | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
   private childrenActive = false;
+  private activeLaunches: readonly Launch[] = [];
   private activeChildrenCount = 0;
+  private stalledChildrenCount = 0;
   private unconsumedBytes = 0;
   private deferred = false;
   private deferredPhase?: "compaction" | "tree" | undefined;
@@ -56,7 +61,7 @@ export class CompletionCoordinator {
     this.reporter = reporter;
     this.watchdog = new ChildWatchdog(() => this.scan("expiry"), reporter);
     this.loadObserver = loadObserver;
-    this.watches = new CompletionWatches(reporter, this.wake);
+    this.watches = new CompletionWatches(reporter, this.wake, this.stallChanged);
   }
 
   start(binding: AttachmentBinding): void {
@@ -121,6 +126,9 @@ export class CompletionCoordinator {
       }
     }
     this.observer?.recoverActivity();
+    if (this.binding !== undefined) {
+      this.syncChildrenActivity(this.binding);
+    }
   };
   readonly scan = (check?: WatchdogCheck): void => {
     this.schedule.cancelPoll();
@@ -178,7 +186,8 @@ export class CompletionCoordinator {
         reconciled = outcome.retryRunIds.size === 0;
         failure = errorText(outcome.error);
       }
-      if (!this.syncChildrenActivity(binding, active.length)) {
+      this.activeLaunches = active;
+      if (!this.syncChildrenActivity(binding)) {
         return true;
       }
       if (interactive && active.length > 0) {
@@ -205,7 +214,14 @@ export class CompletionCoordinator {
     }
     return reconciled;
   }
-  private syncChildrenActivity(binding: AttachmentBinding, activeCount: number): boolean {
+  private readonly stallChanged = (runId: string): void => {
+    const binding = this.binding;
+    if (binding !== undefined && this.activeLaunches.some(({ id }) => id === runId)) {
+      this.syncChildrenActivity(binding);
+    }
+  };
+  private syncChildrenActivity(binding: AttachmentBinding): boolean {
+    const activeCount = this.activeLaunches.length;
     const active = activeCount > 0;
     if (this.childrenActive !== active) {
       this.childrenActive = active;
@@ -214,9 +230,16 @@ export class CompletionCoordinator {
         return false;
       }
     }
-    if (this.activeChildrenCount !== activeCount) {
+    const stalledCount = this.activeLaunches.filter(({ id }) =>
+      fs.existsSync(path.join(runDirectory(binding.base, id), stalledMarker)),
+    ).length;
+    if (this.activeChildrenCount !== activeCount || this.stalledChildrenCount !== stalledCount) {
       this.activeChildrenCount = activeCount;
-      this.pi.events.emit("pi-subagents:children-count", { activeCount });
+      this.stalledChildrenCount = stalledCount;
+      this.pi.events.emit(
+        "pi-subagents:children-count",
+        stalledCount > 0 ? { activeCount, stalledCount } : { activeCount },
+      );
       if (this.binding !== binding) {
         return false;
       }
@@ -424,7 +447,9 @@ export class CompletionCoordinator {
   close(options?: Parameters<CompletionWatches["close"]>[0]): void {
     this.binding = undefined;
     this.childrenActive = false;
+    this.activeLaunches = [];
     this.activeChildrenCount = 0;
+    this.stalledChildrenCount = 0;
     this.unconsumedBytes = 0;
     this.deferred = false;
     this.clearDeferredPhase();
