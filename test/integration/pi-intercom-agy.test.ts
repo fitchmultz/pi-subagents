@@ -43,6 +43,7 @@ import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { waitForValue as waitFor } from "../support/native-readiness.ts";
+import { startBroker } from "../support/pi-intercom-broker.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -432,6 +433,50 @@ nodeTest("agy replies to the exact native sender after a cross-device relay exit
     delivered,
   );
   await checkReplyRoute(mcp, conversationId, sender, delivered, "pi-coord-11112222@desk");
+});
+
+nodeTest("MCP send and last select literal IDs that differ only in case", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t);
+  const mcp = await startMcpServer(t);
+  const convId = "case-mcp-conversation";
+  const cwd = text(process.env["HOME"]);
+  await runHook({ hookEventName: "SessionStart", conversationId: convId, cwd });
+  const upper = new IntercomClient();
+  const lower = new IntercomClient();
+  for (const client of [upper, lower]) {
+    deferCleanup(t, () => client.disconnect());
+  }
+  await upper.connect({ cwd, model: "fixture" }, "CasePeer-ID");
+  await lower.connect({ cwd, model: "fixture" }, "casepeer-id");
+  lower.on("last_request", ({ requestId }: { requestId: string }) => {
+    lower.respondLast(requestId, {
+      session: { id: "casepeer-id", cwd, model: "fixture" },
+      entryId: "case-entry",
+      text: "lowercase history",
+      offset: 0,
+      totalLength: 17,
+    });
+  });
+  const call = (args: Readonly<Record<string, unknown>>) =>
+    mcp.call("tools/call", {
+      name: "intercom",
+      arguments: args,
+      _meta: {
+        "antigravity.google/conversation_id": convId,
+        "antigravity.google/root_conversation_id": convId,
+      },
+    });
+  const received: string[] = [];
+  upper.on("message", (_from: SessionInfo, message: Message) => {
+    received.push(message.content.text);
+  });
+  const send = await call({ action: "send", to: "CasePeer-ID", message: "upper peer message" });
+  const last = await call({ action: "last", to: "casepeer-id" });
+  assert.match(mcpText(send), /^Message sent to CasePeer-ID\b/u);
+  assert.match(mcpText(last), /lowercase history/u);
+  await upper.listSessions();
+  assert.deepEqual(received, ["upper peer message"]);
 });
 
 nodeTest(

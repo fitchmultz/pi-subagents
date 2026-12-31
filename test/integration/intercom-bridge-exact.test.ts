@@ -19,7 +19,7 @@ import { json, numberValue, readJson, record, records, text } from "../support/a
 import { deferCleanup } from "../support/cleanup.ts";
 import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
 import { nextMessage, repo } from "../support/intercom-bridge-integration.ts";
-import { startBroker } from "../support/pi-intercom-broker.ts";
+import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 
 // Let the real broker receive requests normally, but gate one frame to place a peer
 // change or transport failure exactly between two otherwise adjacent operations.
@@ -82,6 +82,7 @@ nodeTest(
   "HTTPS pins a listed identity through selection and broker dispatch",
   { timeout: 20000 },
   async (t) => {
+    isolatedAgent(t);
     const cwd = text(process.env["HOME"]);
     const keys = join(cwd, "keys");
     const { stdout } = await exec(process.execPath, [
@@ -321,6 +322,31 @@ nodeTest(
         "peer_offline",
       );
     }
+
+    await t.test("HTTPS chooses literal IDs and still rejects wrong-case ambiguity", async () => {
+      await register("CasePeer-ID", "mixed case");
+      await register("casepeer-id", "lowercase");
+      const send = await api("send", input("send", "CasePeer-ID"));
+      const last = await api("last", input("last", "casepeer-id"));
+      assert.deepEqual(
+        [send.status, send.body["recipient"], last.status, last.body["text"]],
+        [200, "CasePeer-ID", 200, "lowercase"],
+      );
+      for (const route of ["send", "last"]) {
+        const ambiguous = await api(route, input(route, "CASEPEER-ID"));
+        assert.equal(ambiguous.status, 409);
+        assert.equal(record(ambiguous.body["error"])["code"], "ambiguous_target");
+      }
+    });
+    await t.test("HTTPS chooses a literal ID before the raw native alias", async () => {
+      await register(id, "literal");
+      const send = await api("send", input("send", id));
+      const last = await api("last", input("last", id));
+      assert.deepEqual(
+        [send.status, send.body["recipient"], last.status, last.body["text"]],
+        [200, id, 200, "literal"],
+      );
+    });
 
     for (const mode of ["broker_disconnected", "broker_unavailable", "shutting_down"]) {
       await t.test(`keeps delivery uncertain after ${mode}`, async () => {

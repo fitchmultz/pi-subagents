@@ -800,6 +800,49 @@ nodeTest("send batches confirm only distinct, resolved recipients", async (t) =>
   await waitFor(() => worker.visible(id).length === 1, "the confirmed delivery");
 });
 
+nodeTest("native send and last use literal full IDs from the broker roster", async (t) => {
+  const caller = await makeSession(t, "case-id-caller");
+  const registration = { cwd: root, model: "fixture" };
+  const upper = new IntercomClient();
+  const lower = new IntercomClient();
+  t.after(async () => {
+    await lower.disconnect();
+    await upper.disconnect();
+  });
+  await upper.connect(registration, "CasePeer-ID");
+  await lower.connect(registration, "casepeer-id");
+  lower.on("last_request", ({ requestId }: { requestId: string }) => {
+    lower.respondLast(requestId, {
+      session: { ...registration, id: "casepeer-id" },
+      entryId: "case-entry",
+      text: "lower peer history",
+      offset: 0,
+      totalLength: 18,
+    });
+  });
+  const delivered: string[] = [];
+  upper.on("message", (_from, message: unknown) => {
+    delivered.push(text(at(message, "content", "text")));
+  });
+  const sent = await executeIntercom(caller, {
+    action: "send",
+    to: "CasePeer-ID",
+    message: "upper peer message",
+  });
+  const read = await executeIntercom(caller, { action: "last", to: "casepeer-id" });
+  assert.deepEqual(
+    [at(sent, "details", "recipient"), read.content[0]?.text],
+    ["CasePeer-ID", "lower peer history"],
+  );
+  for (const params of [{ action: "send", message: "ambiguous" }, { action: "last" }]) {
+    const result = await executeIntercom(caller, { ...params, to: "CASEPEER-ID" });
+    assert.equal(result.isError, true);
+    assert.match(text(result.content[0]?.text), /matches multiple sessions/u);
+  }
+  await upper.listSessions();
+  assert.deepEqual(delivered, ["upper peer message"]);
+});
+
 nodeTest("native sends can pin a receipt ID after another peer takes it as a name", async (t) => {
   const caller = await makeSession(t, "receipt-sender");
   const original = new IntercomClient();

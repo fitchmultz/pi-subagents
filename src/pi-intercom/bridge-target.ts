@@ -1,4 +1,4 @@
-import { resolveSessionTarget, sessionTargetFormatter, nativePeerId } from "./session-targets.ts";
+import { resolveSessionAddress, sessionTargetFormatter, nativePeerId } from "./session-targets.ts";
 import { Fault } from "./bridge-protocol.ts";
 import { withoutMachineKey, type SessionInfo } from "./types.ts";
 
@@ -30,8 +30,9 @@ export function resolveBridgeTarget(
 }
 
 function resolveBridgeAlias(mains: readonly SessionInfo[], to: string): SessionInfo | undefined {
-  const exactNative = mains.find((peer) => peer.id === nativePeerId(to));
-  const { status, target } = resolveSessionTarget(mains, exactNative?.id ?? to);
+  const nativeId = nativePeerId(to);
+  const exactNative = mains.find((peer) => peer.id === nativeId);
+  const { status, target } = resolveSessionAddress(mains, to, exactNative?.id);
   if (status !== "none" && status !== "found") {
     throw new Fault(
       409,

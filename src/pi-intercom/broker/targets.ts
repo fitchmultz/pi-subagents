@@ -1,5 +1,5 @@
 import type { SessionInfo } from "../types.ts";
-import { nativePeerId, resolveSessionTarget } from "../session-targets.ts";
+import { nativePeerId, resolveSessionAddress } from "../session-targets.ts";
 import { safeLabel } from "../validation.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 
@@ -80,6 +80,6 @@ export function findSessions<T extends { readonly info: SessionInfo }>(
     const lowerId = nameOrId.toLowerCase();
     return visible.filter(({ id }) => id.toLowerCase() === lowerId).map(({ session }) => session);
   }
-  const { status, matches } = resolveSessionTarget(visible, nameOrId);
+  const { status, matches } = resolveSessionAddress(visible, nameOrId);
   return status === "found" || status === "ambiguous" ? matches.map(({ session }) => session) : [];
 }

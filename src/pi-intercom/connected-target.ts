@@ -1,6 +1,6 @@
 import {
   formatTargetOptions,
-  resolveSessionTarget,
+  resolveSessionAddress,
   type TargetIdentity,
 } from "./session-targets.ts";
 import { RecoveryError } from "./tool-results.ts";
@@ -12,7 +12,7 @@ export function resolveListedTarget(
   name: string,
   at = "",
 ): string | null {
-  const resolution = resolveSessionTarget(sessions, name);
+  const resolution = resolveSessionAddress(sessions, name);
   if (resolution.status === "found" && resolution.target) {
     return resolution.target.id;
   }

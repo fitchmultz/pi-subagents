@@ -4,8 +4,9 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import type { BrokerTarget } from "../../src/pi-intercom/broker/targets.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
+import { json, record, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
-import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
+import { isolatedAgent, runNode, startBroker } from "../support/pi-intercom-broker.ts";
 
 async function peer(t: TestContext, id: string, info: Partial<SessionInfo> = {}) {
   const client = new IntercomClient();
@@ -104,4 +105,52 @@ nodeTest("broker target resolution keeps literal IDs and relay restrictions", as
   assert.deepEqual(await routes(relay, "Fixture owner"), missing);
   assert.deepEqual(await routes(relay, "CasePeer"), missing);
   assert.deepEqual(await routes(relay, "CasePeer-ID"), { send: "delivered", last: "CasePeer-ID" });
+});
+
+nodeTest("SSH send and last prefer a literal full ID over a case-folded collision", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t);
+  const upper = await peer(t, "CasePeer-ID");
+  const lower = await peer(t, "casepeer-id");
+  const request = async (command: string, to: string) => {
+    const task = runNode(process.execPath, ["src/pi-intercom/remote-cli.ts"], { timeout: 5000 });
+    task.child.stdin?.end(
+      JSON.stringify({
+        version: 1,
+        command,
+        to,
+        origin: "desk",
+        device: "laptop",
+        from: { id: "ssh-caller", name: "Caller", cwd: "/fixture" },
+        nativeSender: true,
+        message: { messageId: to, text: "SSH message" },
+        query: {},
+      }),
+    );
+    const { stdout } = await task.catch((error: unknown) => {
+      const failure = record(error);
+      if (failure["code"] !== 1) {
+        throw error;
+      }
+      return { stdout: text(failure["stdout"]) };
+    });
+    return json(stdout);
+  };
+  const send = await request("send", "CasePeer-ID");
+  const last = await request("last", "casepeer-id");
+  assert.deepEqual(
+    [send["recipient"], record(last["result"] ?? {})["text"]],
+    ["CasePeer-ID", "casepeer-id"],
+    JSON.stringify({ send, last }),
+  );
+  assert.equal(record(send["receipt"])["delivered"], true);
+  assert.equal((await request("send", "CASEPEER-ID"))["code"], "ambiguous_target");
+  assert.equal((await request("last", "CASEPEER-ID"))["code"], "ambiguous_target");
+  await upper.client.listSessions();
+  await lower.client.listSessions();
+  assert.deepEqual(
+    upper.messages.map(({ id }) => id),
+    ["CasePeer-ID"],
+  );
+  assert.deepEqual(lower.messages, []);
 });

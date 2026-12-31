@@ -881,6 +881,20 @@ function shortTargetResolution<T extends TargetIdentity>(
   }
   return matchedTargets([...byId.values()]);
 }
+
+/** An address can pin a literal ID even when discovery needs to report a folded collision. */
+export function resolveSessionAddress<T extends TargetIdentity>(
+  sessions: readonly T[],
+  rawTarget: string,
+  fallbackTarget = rawTarget,
+): TargetResolution<T> {
+  const literal = rawTarget.trim();
+  const exact = sessions.find(({ id }) => id === literal);
+  return exact === undefined
+    ? resolveSessionTarget(sessions, fallbackTarget)
+    : matchedTargets([exact]);
+}
+
 export function resolveSessionTarget<T extends TargetIdentity>(
   sessions: readonly T[],
   rawTarget: string,
