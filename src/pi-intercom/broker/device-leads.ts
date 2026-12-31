@@ -1,4 +1,4 @@
-import { IntercomConfigCache, type IntercomConfig } from "../config.ts";
+import { createIntercomConfigReader, type IntercomConfig } from "../config.ts";
 import { setImmediate as yieldToBroker } from "node:timers/promises";
 import type { Socket } from "node:net";
 import {
@@ -64,23 +64,22 @@ function lead(row: SessionInfo): RemoteLead[] {
   return [{ id: row.id, name: row.name, signals: row.leadSignals }];
 }
 
-function hasAlias(aliases: readonly string[] | undefined, target: string): boolean {
-  if (aliases === undefined || aliases.length === 0) {
-    return false;
-  }
+function canonicalAlias(
+  aliases: readonly string[] | undefined,
+  target: string,
+): string | undefined {
   const lowered = target.toLowerCase();
-  return aliases.some((alias) => alias.toLowerCase() === lowered);
+  return aliases?.find((alias) => alias.toLowerCase() === lowered);
 }
 
-function canonicalAlias(aliases: readonly string[], target: string): string | undefined {
-  const lowered = target.toLowerCase();
-  return aliases.find((alias) => alias.toLowerCase() === lowered);
+function isPassive(config: IntercomConfig, target: string): boolean {
+  return canonicalAlias(config.passiveDevices, target) !== undefined;
 }
 
 /** Shared across requesting mains. No polling or SSH on the session's prompt path. */
 export class DeviceLeads {
-  private readonly configCache = new IntercomConfigCache();
-  private config: IntercomConfig = this.configCache.read();
+  private readonly readConfig = createIntercomConfigReader();
+  private config = this.readConfig();
   private readonly cache = new Map<string, Snapshot>();
   private readonly incoming = new Map<string, Publication>();
   private readonly outgoing = new Map<string, ReturnType<typeof publishDeviceLeads>>();
@@ -118,24 +117,21 @@ export class DeviceLeads {
     this.schedulePublication(true);
   }
   bootstrap(origin: string): void {
-    this.schedulePublication(false, origin);
+    this.schedulePublication(false, origin.toLowerCase());
   }
 
   /** A running broker follows profile edits without keeping old streams or
    * letting a queued lookup contact an alias that was just removed. */
   private reload(): void {
-    const next = this.configCache.reload();
-    if (next === undefined) {
+    const previous = this.config;
+    const next = this.readConfig();
+    if (next === previous) {
       return;
     }
-    const previous = this.config;
     this.config = next;
     for (const target of previous.otherDevices) {
       const removed = next.device !== previous.device || !next.otherDevices.includes(target);
-      if (
-        removed ||
-        hasAlias(previous.passiveDevices, target) !== hasAlias(next.passiveDevices, target)
-      ) {
+      if (removed || isPassive(previous, target) !== isPassive(next, target)) {
         this.cache.delete(target);
         const live = this.incoming.get(target);
         if (live) {
@@ -160,19 +156,16 @@ export class DeviceLeads {
     return this.retries.has(target) || Date.now() < (this.backoff.get(target)?.at ?? 0);
   }
 
-  private queueTargets(
-    otherDevices: readonly string[],
-    changed: boolean,
-    subscriber: string | undefined,
-  ): void {
-    let candidates: readonly string[];
-    if (subscriber === undefined) {
-      candidates = otherDevices;
-    } else {
-      const requested = canonicalAlias(otherDevices, subscriber);
-      candidates = requested === undefined ? [] : [requested];
+  private schedulePublication(changed: boolean, subscriber?: string): void {
+    this.reload();
+    const { device, publishLeads, otherDevices } = this.config;
+    if (device === undefined || publishLeads !== true || this.abort.signal.aborted) {
+      return;
     }
-    for (const target of candidates) {
+    for (const target of otherDevices) {
+      if (subscriber !== undefined && subscriber !== target.toLowerCase()) {
+        continue;
+      }
       const stream = this.outgoing.get(target);
       if (stream && !changed) {
         stream.probe();
@@ -185,15 +178,6 @@ export class DeviceLeads {
       }
       this.targets.add(target);
     }
-  }
-
-  private schedulePublication(changed: boolean, subscriber?: string): void {
-    this.reload();
-    const { device, publishLeads, otherDevices } = this.config;
-    if (device === undefined || publishLeads !== true || this.abort.signal.aborted) {
-      return;
-    }
-    this.queueTargets(otherDevices, changed, subscriber);
     if (this.targets.size === 0) {
       return;
     }
@@ -269,16 +253,12 @@ export class DeviceLeads {
   }
 
   private acceptedOrigin(socket: Socket, origin: string, commit: boolean): string | undefined {
-    const current = canonicalAlias(this.config.otherDevices, origin);
-    if (commit || current === undefined || this.incoming.get(current)?.socket !== socket) {
+    let device = canonicalAlias(this.config.otherDevices, origin);
+    if (commit || device === undefined || this.incoming.get(device)?.socket !== socket) {
       this.reload();
+      device = canonicalAlias(this.config.otherDevices, origin);
     }
-    const device = canonicalAlias(this.config.otherDevices, origin);
-    if (
-      !writableSocket(socket) ||
-      device === undefined ||
-      !hasAlias(this.config.passiveDevices, device)
-    ) {
+    if (!writableSocket(socket) || device === undefined || !isPassive(this.config, device)) {
       return undefined;
     }
     return device;
@@ -371,7 +351,7 @@ export class DeviceLeads {
     }
     for (const device of otherDevices) {
       // Only pull aliases configured by both the broker owner and the requesting main.
-      if (!hasAlias(local.devices, device)) {
+      if (canonicalAlias(local.devices, device) === undefined) {
         continue;
       }
       for (const row of this.snapshot(device)) {
@@ -450,7 +430,7 @@ export class DeviceLeads {
     ) {
       return;
     }
-    const passive = hasAlias(this.config.passiveDevices, device);
+    const passive = isPassive(this.config, device);
     const result = await listDeviceLeads(device, self, this.abort.signal, passive).catch(
       () => undefined,
     );
@@ -481,7 +461,7 @@ export class DeviceLeads {
       const local = peer.lead?.signals;
       if (
         local &&
-        hasAlias(peer.lead?.devices, device) &&
+        canonicalAlias(peer.lead?.devices, device) !== undefined &&
         reachable(peer) &&
         changed.some((row) => overlap(local, row.signals) !== undefined)
       ) {

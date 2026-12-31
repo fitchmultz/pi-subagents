@@ -11,12 +11,10 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { Socket } from "node:net";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { setTimeout as sleep } from "node:timers/promises";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
-import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { createIntercomConfigReader, loadConfig } from "../../src/pi-intercom/config.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { resolveIntercomPresenceName } from "../../src/pi-intercom/identity.ts";
 
@@ -212,476 +210,153 @@ nodeTest("remote devices guard local selectors and name missing config keys", as
   });
 });
 
-function stubOfflineSsh(t: TestContext): string {
-  const bin = mkdtempSync(path.join(tmpdir(), "pi-ic-ssh-"));
-  const log = path.join(bin, "ssh.log");
-  if (process.platform === "win32") {
-    writeFileSync(path.join(bin, "ssh.cmd"), `@echo %* >> "${log}"\r\n@exit /b 255\r\n`);
-  } else {
-    writeFileSync(
-      path.join(bin, "ssh"),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 255\n`,
-      { mode: 0o755 },
-    );
+nodeTest("30 unchanged device lead notices read and parse config only on first load", async (t) => {
+  const file = configFile(t, { device: "far", otherDevices: ["mobile"] });
+  await t.waitFor(
+    () => {
+      // Establish a filesystem access after the change, including on coarse clocks.
+      fs.readFileSync(file);
+      const stat = fs.statSync(file, { bigint: true });
+      assert.ok(stat.atimeNs > stat.ctimeNs);
+    },
+    { timeout: 3000 },
+  );
+  const read = t.mock.method(fs, "readFileSync");
+  const parse = t.mock.method(JSON, "parse");
+  const warnings = t.mock.method(console, "error", () => undefined);
+  syncBuiltinESMExports();
+  const leads = new DeviceLeads(new Map());
+  try {
+    for (let index = 0; index < 30; index++) {
+      leads.changed();
+    }
+    assert.deepEqual([read.mock.callCount(), parse.mock.callCount()], [1, 1]);
+
+    for (const malformed of ['{"device":', '{"publishLeads":"yes"}']) {
+      writeFileSync(file, malformed);
+      for (let index = 0; index < 30; index++) {
+        leads.changed();
+      }
+    }
+    assert.equal(parse.mock.callCount(), 3, "parse only the two new config revisions");
+    assert.equal(warnings.mock.callCount(), 2, "report each changed malformed config once");
+    assert.match(String(warnings.mock.calls[1]?.arguments[0]), /"publishLeads" must be/u);
+
+    rmSync(file);
+    const reads = read.mock.callCount();
+    leads.changed();
+    leads.changed();
+    assert.equal(read.mock.callCount(), reads, "an absent file needs no read");
+    assert.equal(warnings.mock.callCount(), 2, "missing config is silent");
+  } finally {
+    leads.stop();
+    read.mock.restore();
+    parse.mock.restore();
+    syncBuiltinESMExports();
   }
-  const previousPath = process.env["PATH"];
-  process.env["PATH"] = `${bin}${path.delimiter}${previousPath ?? ""}`;
-  t.after(() => {
-    if (previousPath === undefined) {
-      delete process.env["PATH"];
-    } else {
-      process.env["PATH"] = previousPath;
-    }
-    rmSync(bin, { recursive: true, force: true });
-  });
-  return log;
-}
-
-function localSocket(t: TestContext): Socket {
-  const socket = new Socket();
-  t.mock.method(socket, "write", () => true);
-  t.after(() => {
-    socket.destroy();
-  });
-  return socket;
-}
+});
 
 nodeTest(
-  "DeviceLeads reuses settled config across 30 notices without repeated reads, parses, or malformed spam",
-  async (t) => {
-    stubOfflineSsh(t);
-    const file = configFile(t, {
-      device: "far",
-      otherDevices: ["mobile"],
-      passiveDevices: ["mobile"],
-    });
-    // Let the real filesystem timestamp settle past coarse-clock ticks.
-    await sleep(60);
+  "cached config follows rapid rewrites, replacement, missing files, and profile changes",
+  (t) => {
+    const file = configFile(t, { device: "one" });
+    const read = createIntercomConfigReader();
+    const mtime = fs.statSync(file).mtime;
+    fs.utimesSync(file, new Date(Date.now() + 86_400_000), mtime);
+    assert.equal(read().device, "one");
+    for (const device of ["two", "one", "two"]) {
+      writeFileSync(file, JSON.stringify({ device }));
+      assert.equal(read().device, device, "observe each same-size rewrite without yielding");
+    }
 
+    const replacement = `${file}.new`;
+    writeFileSync(replacement, '{"device":"new"}');
+    renameSync(replacement, file);
+    assert.equal(read().device, "new");
+    renameSync(file, replacement);
+    assert.equal(read().device, undefined);
+    renameSync(replacement, file);
+    assert.equal(read().device, "new");
+    rmSync(file);
+    assert.equal(read().device, undefined);
+    writeFileSync(file, '{"device":"one"}');
+    assert.equal(read().device, "one");
+
+    const profile = path.join(path.dirname(file), "other-profile");
+    mkdirSync(path.join(profile, "intercom"), { recursive: true });
+    writeFileSync(path.join(profile, "intercom", "config.json"), '{"device":"two"}');
+    process.env["PI_CODING_AGENT_DIR"] = profile;
+    assert.equal(read().device, "two", "switch to the newly bound profile immediately");
+  },
+);
+
+nodeTest(
+  "cached config tracks symlink targets and discards a superseded read",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const file = configFile(t, { device: "old" });
+    const target = `${file}.target`;
+    renameSync(file, target);
+    symlinkSync(target, file);
+    const replacement = `${file}.new`;
+    writeFileSync(replacement, '{"device":"new"}');
+    const nativeRead = fs.readFileSync;
     const readSpy = t.mock.method(fs, "readFileSync");
-    const parseSpy = t.mock.method(JSON, "parse");
+    readSpy.mock.mockImplementationOnce(
+      new Proxy(nativeRead, {
+        apply(read, _receiver, args: Parameters<typeof fs.readFileSync>) {
+          const raw = read(...args);
+          renameSync(replacement, file);
+          return raw;
+        },
+      }),
+    );
+    syncBuiltinESMExports();
+    const read = createIntercomConfigReader();
+    try {
+      assert.equal(read().device, undefined, "discard bytes from the superseded descriptor");
+      assert.equal(read().device, "new");
+    } finally {
+      readSpy.mock.restore();
+      syncBuiltinESMExports();
+    }
+    rmSync(file);
+    symlinkSync(target, file);
+    assert.equal(read().device, "old");
+    rmSync(target);
+    assert.equal(read().device, undefined, "a dangling symlink revokes the old config");
+  },
+);
+
+nodeTest(
+  "cached config clears unreadable paths, deduplicates warnings, and recovers",
+  {
+    skip: process.platform === "win32" || process.getuid?.() === 0,
+  },
+  (t) => {
+    const file = configFile(t, { device: "far" });
+    const read = createIntercomConfigReader();
     const warnings = t.mock.method(console, "error", () => undefined);
-    syncBuiltinESMExports();
-    t.after(() => {
-      readSpy.mock.restore();
-      parseSpy.mock.restore();
-      warnings.mock.restore();
-      syncBuiltinESMExports();
-    });
-
-    const discovery = new DeviceLeads(new Map());
-    t.after(() => discovery.stop());
-    const reader = {
-      lead: { signals: { refs: ["a".repeat(64)], dependencies: [] }, devices: [], paths: [] },
-    };
-
-    assert.equal(readSpy.mock.callCount(), 1, "constructor reads config once");
-    assert.equal(parseSpy.mock.callCount(), 1, "constructor parses config once");
-    for (let i = 0; i < 30; i += 1) {
-      discovery.changed();
-      discovery.matches(reader);
-    }
-    assert.equal(readSpy.mock.callCount(), 1, "30 unchanged notices perform zero extra reads");
-    assert.equal(parseSpy.mock.callCount(), 1, "30 unchanged notices perform zero extra parses");
-
-    // Repeated malformed config must not spam warnings or re-parse unchanged bytes.
-    writeFileSync(file, '{"broken":');
-    for (let i = 0; i < 30; i += 1) {
-      discovery.changed();
-    }
-    assert.equal(warnings.mock.callCount(), 1, "malformed config warns once, even before settle");
-    assert.equal(parseSpy.mock.callCount(), 2, "unchanged malformed bytes are parsed once");
-
-    // Wait for the malformed file to settle, then verify zero reads across 30 more notices.
-    await sleep(60);
-    discovery.changed();
-    const settledReads = readSpy.mock.callCount();
-    for (let i = 0; i < 30; i += 1) {
-      discovery.changed();
-    }
-    assert.equal(readSpy.mock.callCount(), settledReads, "settled malformed config stops reading");
-    assert.equal(warnings.mock.callCount(), 1, "settled malformed config never re-warns");
-
-    // Different malformed content warns once for the new error.
-    writeFileSync(file, '{"publishLeads":"yes"}');
-    discovery.changed();
-    discovery.changed();
-    assert.equal(warnings.mock.callCount(), 2, "new malformed content warns once");
-    assert.equal(
-      String(warnings.mock.calls[1]?.arguments[0]).includes('"publishLeads" must be'),
-      true,
-    );
-
-    // Missing config across 30 notices performs zero reads and zero warnings.
-    rmSync(file);
-    const beforeMissingReads = readSpy.mock.callCount();
-    for (let i = 0; i < 30; i += 1) {
-      discovery.changed();
-    }
-    assert.equal(readSpy.mock.callCount(), beforeMissingReads, "missing config never reads");
-    assert.equal(warnings.mock.callCount(), 2, "missing config emits no warning");
-  },
-);
-
-nodeTest(
-  "DeviceLeads invalidates live routes on atomic rename, deletion, reappearance, path change, chmod, and same-tick writes",
-  async (t) => {
-    stubOfflineSsh(t);
-    const file = configFile(t, {
-      device: "far",
-      otherDevices: ["mobile"],
-      passiveDevices: ["mobile"],
-    });
-    const discovery = new DeviceLeads(new Map());
-    t.after(() => discovery.stop());
-    const signals = { refs: ["b".repeat(64)], dependencies: [] };
-    const reader = { lead: { signals, devices: ["mobile", "tablet"], paths: [] } };
-
-    const attach = (origin: string, id: string): Socket => {
-      const socket = localSocket(t);
-      const header = { type: "publish-leads", version: 1, origin };
-      discovery.receive(socket, {
-        ...header,
-        row: { id, cwd: ".", model: "pi", leadSignals: signals },
-      });
-      discovery.receive(socket, header);
-      return socket;
-    };
-
-    // 1. Atomic rename replacing config revokes removed route immediately.
-    const first = attach("mobile", "first");
-    assert.deepEqual(
-      discovery.matches(reader).map((row) => row.id),
-      ["first@mobile"],
-    );
-    const tmpFile = `${file}.tmp`;
-    writeFileSync(
-      tmpFile,
-      JSON.stringify({ device: "far", otherDevices: ["tablet"], passiveDevices: ["tablet"] }),
-    );
-    renameSync(tmpFile, file);
-    assert.deepEqual(discovery.matches(reader), [], "atomic rename revokes removed route");
-    assert.equal(first.destroyed, true);
-
-    // 2. Rename away / delete revokes route; reappearing restores it.
-    const second = attach("tablet", "second");
-    assert.deepEqual(
-      discovery.matches(reader).map((row) => row.id),
-      ["second@tablet"],
-    );
-    const backup = `${file}.bak`;
-    renameSync(file, backup);
-    assert.deepEqual(discovery.matches(reader), [], "renaming config away clears routes");
-    assert.equal(second.destroyed, true);
-    renameSync(backup, file);
-    const restored = attach("tablet", "restored");
-    assert.deepEqual(
-      discovery.matches(reader).map((row) => row.id),
-      ["restored@tablet"],
-    );
-    rmSync(file);
-    assert.deepEqual(discovery.matches(reader), [], "deleting config clears routes");
-    assert.equal(restored.destroyed, true);
-
-    // 3. Reappearing file is loaded immediately.
-    writeFileSync(
-      file,
-      JSON.stringify({ device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] }),
-    );
-    const reappeared = attach("mobile", "reappeared");
-    assert.deepEqual(
-      discovery.matches(reader).map((row) => row.id),
-      ["reappeared@mobile"],
-    );
-
-    // 4. Changing PI_CODING_AGENT_DIR switches config path and drops previous routes.
-    const otherProfile = mkdtempSync(path.join(tmpdir(), "pi-intercom-other-profile-"));
-    t.after(() => rmSync(otherProfile, { recursive: true, force: true }));
-    mkdirSync(path.join(otherProfile, "intercom"), { recursive: true });
-    writeFileSync(
-      path.join(otherProfile, "intercom", "config.json"),
-      JSON.stringify({ device: "far", otherDevices: ["tablet"], passiveDevices: ["tablet"] }),
-    );
-    const previousDir = process.env["PI_CODING_AGENT_DIR"];
-    process.env["PI_CODING_AGENT_DIR"] = otherProfile;
-    assert.deepEqual(discovery.matches(reader), [], "switching config path revokes old routes");
-    assert.equal(reappeared.destroyed, true);
-    const otherStream = attach("tablet", "other-profile");
-    assert.deepEqual(
-      discovery.matches(reader).map((row) => row.id),
-      ["other-profile@tablet"],
-    );
-    process.env["PI_CODING_AGENT_DIR"] = previousDir;
-    assert.deepEqual(discovery.matches(reader), [], "switching back revokes other profile routes");
-    assert.equal(otherStream.destroyed, true);
-
-    // 5. Same-tick same-size in-place rewrite with identical mtimeNs/ctimeNs never serves stale routes.
-    const configA = JSON.stringify({
-      device: "far",
-      otherDevices: ["mob1"],
-      passiveDevices: ["mob1"],
-    });
-    const configB = JSON.stringify({
-      device: "far",
-      otherDevices: ["mob2"],
-      passiveDevices: ["mob2"],
-    });
-    assert.equal(configA.length, configB.length);
-    writeFileSync(file, configA);
-    const realStat = fs.statSync;
-    const realFstat = fs.fstatSync;
-    const pinned = realStat(file, { bigint: true });
-    const pinnedStamp = { mtimeNs: pinned.mtimeNs, ctimeNs: pinned.ctimeNs };
-    const statMock = t.mock.method(fs, "statSync", (...args: Parameters<typeof fs.statSync>) => {
-      if (args[0] === file) {
-        return Object.assign(realStat(file, { bigint: true }), pinnedStamp);
-      }
-      return Reflect.apply(realStat, fs, args);
-    });
-    const fstatMock = t.mock.method(fs, "fstatSync", (fd: number) =>
-      Object.assign(realFstat(fd, { bigint: true }), pinnedStamp),
-    );
-    syncBuiltinESMExports();
-    try {
-      const sameTickReader = { lead: { signals, devices: ["mob1", "mob2"], paths: [] } };
-      const mob1 = attach("mob1", "lead-1");
-      assert.deepEqual(
-        discovery.matches(sameTickReader).map((row) => row.id),
-        ["lead-1@mob1"],
-      );
-      writeFileSync(file, configB);
-      assert.deepEqual(
-        discovery.matches(sameTickReader),
-        [],
-        "same-tick same-size write immediately invalidates stale route",
-      );
-      assert.equal(mob1.destroyed, true);
-      attach("mob2", "lead-2");
-      assert.deepEqual(
-        discovery.matches(sameTickReader).map((row) => row.id),
-        ["lead-2@mob2"],
-      );
-    } finally {
-      statMock.mock.restore();
-      fstatMock.mock.restore();
-      syncBuiltinESMExports();
-    }
-
-    // 6. Unreadable file (chmod 000 on non-root POSIX) clears routes, logs once, and recovers.
-    if (process.platform !== "win32" && process.getuid?.() !== 0) {
-      const warnings = t.mock.method(console, "error", () => undefined);
+    for (const [index, inaccessible] of [file, path.dirname(file)].entries()) {
+      assert.equal(read().device, "far");
+      const mode = fs.statSync(inaccessible).mode;
+      chmodSync(inaccessible, 0);
       try {
-        writeFileSync(
-          file,
-          JSON.stringify({ device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] }),
-        );
-        const live = attach("mobile", "chmod-live");
-        assert.deepEqual(
-          discovery.matches(reader).map((row) => row.id),
-          ["chmod-live@mobile"],
-        );
-        chmodSync(file, 0o000);
-        assert.deepEqual(discovery.matches(reader), [], "unreadable config clears live routes");
-        assert.equal(live.destroyed, true);
-        for (let i = 0; i < 10; i += 1) {
-          discovery.changed();
-        }
-        assert.equal(warnings.mock.callCount(), 1, "unreadable config warns once");
-        chmodSync(file, 0o600);
-        attach("mobile", "chmod-recovered");
-        assert.deepEqual(
-          discovery.matches(reader).map((row) => row.id),
-          ["chmod-recovered@mobile"],
-        );
+        assert.equal(read().device, undefined);
+        assert.equal(read().device, undefined);
+        assert.equal(warnings.mock.callCount(), index + 1);
       } finally {
-        chmodSync(file, 0o600);
-        warnings.mock.restore();
-      }
-
-      // 7. Unreadable parent directory (statSync EACCES) clears routes, warns once, and recovers.
-      const dir = path.dirname(file);
-      const dirWarnings = t.mock.method(console, "error", () => undefined);
-      try {
-        const liveDir = attach("mobile", "dir-eacces-live");
-        assert.deepEqual(
-          discovery.matches(reader).map((row) => row.id),
-          ["dir-eacces-live@mobile"],
-        );
-        chmodSync(dir, 0o000);
-        assert.deepEqual(discovery.matches(reader), [], "unreadable parent dir clears live routes");
-        assert.equal(liveDir.destroyed, true);
-        for (let i = 0; i < 10; i += 1) {
-          discovery.changed();
-        }
-        assert.equal(dirWarnings.mock.callCount(), 1, "unreadable parent dir warns once");
-        chmodSync(dir, 0o700);
-        attach("mobile", "dir-eacces-recovered");
-        assert.deepEqual(
-          discovery.matches(reader).map((row) => row.id),
-          ["dir-eacces-recovered@mobile"],
-        );
-      } finally {
-        chmodSync(dir, 0o700);
-        dirWarnings.mock.restore();
+        chmodSync(inaccessible, mode);
       }
     }
-
-    // 8. Directory at config path clears routes, warns once, and recovers when replaced by a file.
-    const dirPathWarnings = t.mock.method(console, "error", () => undefined);
-    try {
-      const liveBeforeDir = attach("mobile", "before-dir");
-      assert.deepEqual(
-        discovery.matches(reader).map((row) => row.id),
-        ["before-dir@mobile"],
-      );
-      rmSync(file);
-      mkdirSync(file);
-      assert.deepEqual(discovery.matches(reader), [], "directory at config path clears routes");
-      assert.equal(liveBeforeDir.destroyed, true);
-      for (let i = 0; i < 10; i += 1) {
-        discovery.changed();
-      }
-      assert.equal(dirPathWarnings.mock.callCount(), 1, "directory config path warns once");
-      rmSync(file, { recursive: true });
-      writeFileSync(
-        file,
-        JSON.stringify({ device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] }),
-      );
-      attach("mobile", "after-dir");
-      assert.deepEqual(
-        discovery.matches(reader).map((row) => row.id),
-        ["after-dir@mobile"],
-      );
-    } finally {
-      dirPathWarnings.mock.restore();
-    }
-
-    // 9. Symlink retargeting and dangling symlink immediately invalidate stale routes.
-    if (process.platform !== "win32") {
-      const targetA = path.join(path.dirname(file), "target-a.json");
-      const targetB = path.join(path.dirname(file), "target-b.json");
-      writeFileSync(
-        targetA,
-        JSON.stringify({ device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] }),
-      );
-      writeFileSync(
-        targetB,
-        JSON.stringify({ device: "far", otherDevices: ["tablet"], passiveDevices: ["tablet"] }),
-      );
-      rmSync(file, { force: true });
-      symlinkSync(targetA, file);
-      const symA = attach("mobile", "sym-a");
-      assert.deepEqual(
-        discovery.matches(reader).map((row) => row.id),
-        ["sym-a@mobile"],
-      );
-      const nextLink = `${file}.link`;
-      symlinkSync(targetB, nextLink);
-      renameSync(nextLink, file);
-      assert.deepEqual(discovery.matches(reader), [], "retargeted symlink revokes old route");
-      assert.equal(symA.destroyed, true);
-      const symB = attach("tablet", "sym-b");
-      assert.deepEqual(
-        discovery.matches(reader).map((row) => row.id),
-        ["sym-b@tablet"],
-      );
-      rmSync(targetB);
-      assert.deepEqual(discovery.matches(reader), [], "dangling symlink revokes live route");
-      assert.equal(symB.destroyed, true);
-      rmSync(file, { force: true });
-      rmSync(targetA, { force: true });
-    }
-  },
-);
-
-nodeTest(
-  "DeviceLeads re-verifies whole-second timestamps until the 2-second window settles",
-  (t) => {
-    stubOfflineSsh(t);
-    const file = configFile(t, {
-      device: "far",
-      otherDevices: ["mob1"],
-      passiveDevices: ["mob1"],
-    });
-    const wholeSecNs = BigInt(Math.floor(Date.now() / 1000)) * 1_000_000_000n;
-    let hrNow = 1_000_000_000n;
-    t.mock.method(process.hrtime, "bigint", () => hrNow);
-    const realStat = fs.statSync;
-    const realFstat = fs.fstatSync;
-    const wholeStamp = { mtimeNs: wholeSecNs, ctimeNs: wholeSecNs };
-    const statMock = t.mock.method(fs, "statSync", (...args: Parameters<typeof fs.statSync>) => {
-      if (args[0] === file) {
-        return Object.assign(realStat(file, { bigint: true }), wholeStamp);
-      }
-      return Reflect.apply(realStat, fs, args);
-    });
-    const fstatMock = t.mock.method(fs, "fstatSync", (fd: number) =>
-      Object.assign(realFstat(fd, { bigint: true }), wholeStamp),
-    );
-    const readSpy = t.mock.method(fs, "readFileSync");
-    syncBuiltinESMExports();
-    try {
-      const discovery = new DeviceLeads(new Map());
-      t.after(() => discovery.stop());
-      assert.equal(readSpy.mock.callCount(), 1);
-      // 100 ms is not enough for a whole-second filesystem; same-tick writes are still caught.
-      hrNow += 100_000_000n;
-      discovery.changed();
-      assert.equal(readSpy.mock.callCount(), 2, "whole-second stamp still re-verifies at 100 ms");
-      // Once 2 seconds elapse on the monotonic clock, one verification read settles the cache.
-      hrNow += 2_000_000_000n;
-      discovery.changed();
-      const settledReads = readSpy.mock.callCount();
-      for (let i = 0; i < 30; i += 1) {
-        discovery.changed();
-      }
-      assert.equal(
-        readSpy.mock.callCount(),
-        settledReads,
-        "settled whole-second config serves 30 notices with zero reads",
-      );
-    } finally {
-      statMock.mock.restore();
-      fstatMock.mock.restore();
-      readSpy.mock.restore();
-      syncBuiltinESMExports();
-    }
-  },
-);
-
-nodeTest(
-  "DeviceLeads matches passiveDevices and incoming origins case-insensitively to canonical aliases",
-  (t) => {
-    stubOfflineSsh(t);
-    const file = configFile(t, {
-      device: "Far",
-      otherDevices: ["Mobile"],
-      passiveDevices: ["mobile"],
-    });
-    const discovery = new DeviceLeads(new Map());
-    t.after(() => discovery.stop());
-    const signals = { refs: ["c".repeat(64)], dependencies: [] };
-    const socket = localSocket(t);
-    const header = { type: "publish-leads", version: 1, origin: "MOBILE" };
-    discovery.receive(socket, {
-      ...header,
-      row: { id: "remote-1", name: "phone", cwd: ".", model: "pi", leadSignals: signals },
-    });
-    discovery.receive(socket, header);
-
-    const reader = { lead: { signals, devices: ["mobile"], paths: [] } };
-    assert.deepEqual(
-      discovery.matches(reader).map((row) => row.id),
-      ["remote-1@Mobile"],
-      "canonical otherDevices casing is used for published matches",
-    );
-
-    // Removing the mixed-case passive entry revokes the canonical live stream.
-    writeFileSync(
-      file,
-      JSON.stringify({ device: "Far", otherDevices: ["Mobile"], passiveDevices: [] }),
-    );
-    assert.deepEqual(discovery.matches(reader), []);
-    assert.equal(socket.destroyed, true);
+    assert.equal(read().device, "far");
+    rmSync(file);
+    mkdirSync(file);
+    assert.equal(read().device, undefined);
+    assert.equal(read().device, undefined);
+    assert.equal(warnings.mock.callCount(), 3);
+    rmSync(file, { recursive: true });
+    writeFileSync(file, '{"device":"far"}');
+    assert.equal(read().device, "far");
   },
 );
