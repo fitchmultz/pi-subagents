@@ -337,7 +337,7 @@ export type Group = {
   children: Record<string, { name: string; latestRunId: number; placementIncomplete?: true }>;
   claims: Record<string, string>;
   pendingMessages: Record<string, PendingMessage[]>;
-  receipts: Record<string, Record<string, string | number | boolean | string[]>>;
+  receipts: Record<string, Record<string, string | number | boolean | string[] | null>>;
 };
 const conversationDoc = {
   version: 1,

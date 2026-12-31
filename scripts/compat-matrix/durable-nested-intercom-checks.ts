@@ -4,6 +4,7 @@ import type { ExternalTransport } from "../../src/durable/types.ts";
 import { recordAt } from "../../src/shared/unknown.ts";
 import {
   assertDeepSame,
+  assertFunction,
   assertNumber,
   assertRecord,
   assertSame,
@@ -11,6 +12,7 @@ import {
   callMethod,
   type CellCheckResult,
   createShortTempDir,
+  getProp,
   removeTempDir,
   runCheck,
 } from "./common.ts";
@@ -21,6 +23,7 @@ import {
   findToolResults,
   flattenStorageWrites,
   getFauxHelpers,
+  hasChildAssistantAnswerWrite,
   latestUserText,
   lastNonSystemMessage,
   makeTextMessage,
@@ -104,8 +107,8 @@ function responses(host: DurableHost, localTarget?: () => string | number | unde
     if (lastNonSystemMessage(ctx)?.["role"] === "toolResult") {
       return makeTextMessage(helpers, "Complete");
     }
-    if (action === "DELEGATE" || action === "DELEGATE-ALIAS") {
-      const name = action === "DELEGATE" ? "listener" : String(localTarget?.());
+    if (action.startsWith("DELEGATE")) {
+      const name = action === "DELEGATE-ALIAS" ? String(localTarget?.()) : "listener";
       return makeToolCallMessage(helpers, [["delegate", { name, task: "Stand by" }]]);
     }
     if (action === "DIRECT") {
@@ -355,12 +358,14 @@ async function checkLocal(host: DurableHost) {
     );
     const direct = assertRecord(findToolResults(before, "intercom").at(-1), "direct send");
     assert.equal(parseToolResultMessageJson(direct, "direct send")["conversationId"], numbered);
+    assert.equal(recordAt(direct, "details")?.["recipientName"], "listener");
 
     let start = before.length;
-    for (const [label, conversationId] of [
-      [String(numbered), child],
-      [numbered, numbered],
-    ] as const) {
+    const checkNested = async (
+      label: string | number,
+      conversationId: number,
+      recipientName: string | null,
+    ) => {
       to = label;
       await submitAndWait(host, opened.root, "LOCAL");
       await waitForHarnessQuiet(host, opened.harness, "nested local send");
@@ -382,12 +387,188 @@ async function checkLocal(host: DurableHost) {
       assert.deepEqual(marker["data"], {
         reference: "Local-1",
         after: anchor["id"],
-        requests: [{ to: String(label), conversationId }],
+        requests: [{ to: String(label), conversationId, recipientName }],
       });
       start = entries.length;
-    }
+    };
+    await checkNested(String(numbered), child, String(numbered));
+    await checkNested(numbered, numbered, "listener");
+    await delegate("DELEGATE-DUPLICATE");
+    start = (await rootEntries()).length;
+    await checkNested(numbered, numbered, null);
   } finally {
     await opened.close();
+  }
+}
+
+async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
+  const ctx = host.backgroundContext;
+  const helpers = getFauxHelpers(host);
+  const wakeText = "Followup-1 Main reply";
+  const queuedText = "Followup-2 Queued reply";
+  const wakeAnswer = "FIRST_REPLY_ANSWERED";
+  let rootId = 0;
+  let childId = 0;
+  const send = (to: number, text: string) => ({ action: "send", to, message: text });
+  const replyResponses = createRoutedResponder((request) => {
+    if (lastNonSystemMessage(request)?.["role"] === "toolResult") {
+      return makeTextMessage(helpers, "Complete");
+    }
+    const user = latestUserText(request);
+    if (user === "Launch") {
+      return makeToolCallMessage(helpers, [["delegate", { name: "reviewer", task: "Ask main" }]]);
+    }
+    if (user === "Ask main") {
+      return makeToolCallMessage(helpers, [["intercom", send(rootId, "Followup-1 Child asks")]]);
+    }
+    if (user === "Reply") {
+      return makeToolCallMessage(helpers, [["intercom", send(childId, wakeText)]]);
+    }
+    if (user === "Queue reply") {
+      const args = JSON.stringify(send(childId, queuedText));
+      return makeToolCallMessage(helpers, [
+        ["codemode", { code: `await tools.intercom(${args})` }],
+      ]);
+    }
+    return makeTextMessage(helpers, user.endsWith(wakeText) ? wakeAnswer : "Ready");
+  });
+  const common = { sqliteFile, responses: replyResponses, withCodingTools: true };
+  const cut = Promise.withResolvers<undefined>();
+  const dispatchGate = Promise.withResolvers<undefined>();
+  let close: Promise<void> | undefined;
+  const first = await openDurableHarness(host, {
+    ...common,
+    async beforeReporterPhase(task) {
+      if (String(recordAt(task, "input")?.["prompt"]).endsWith(wakeText)) {
+        await dispatchGate.promise;
+      }
+    },
+    onCommit(batches) {
+      const markerWritten = flattenStorageWrites(batches).some(
+        (write) => recordAt(write, "value")?.["kind"] === kind,
+      );
+      if (markerWritten && close === undefined) {
+        close = first.close();
+        dispatchGate.resolve(undefined);
+        cut.resolve(undefined);
+      }
+    },
+  });
+  try {
+    rootId = assertNumber(getProp(first.root, "id"), "main conversation");
+    await submitAndWait(host, first.root, "Launch");
+    await waitForHarnessQuiet(host, first.harness, "child asked main and settled");
+    const entries = await allConversationEntries(host, first.root);
+    const delegate = assertRecord(findToolResults(entries, "delegate")[0], "delegate result");
+    childId = assertNumber(
+      parseToolResultMessageJson(delegate, "delegate")["conversationId"],
+      "child",
+    );
+    assert.ok(
+      entries.some((entry) => JSON.stringify(entry["model"]).includes("Followup-1 Child asks")),
+    );
+    await submitAndWait(host, first.root, "Reply");
+    await Promise.race([
+      cut.promise,
+      submitAndWait(host, first.root, "Queue reply").then(
+        () => assert.ok(close, "the nested receipt must commit before the outer result"),
+        (error: unknown) => {
+          if (close === undefined) {
+            throw error;
+          }
+        },
+      ),
+    ]);
+    await close;
+  } finally {
+    dispatchGate.resolve(undefined);
+    await first.close();
+  }
+
+  const answered = Promise.withResolvers<undefined>();
+  const second = await openDurableHarness(host, {
+    ...common,
+    async beforeReporterPhase(task) {
+      const checkpoint = recordAt(recordAt(task, "state"), "checkpoint");
+      // Let the native generation settle before the reporter tries to flush the queue.
+      if (checkpoint?.["phase"] === "flush") {
+        await answered.promise;
+      }
+    },
+    onCommit(batches) {
+      if (hasChildAssistantAnswerWrite(batches, wakeAnswer, rootId)) {
+        answered.resolve(undefined);
+      }
+    },
+  });
+  try {
+    callMethod(second.harness, "resume");
+    await waitForHarnessQuiet(host, second.harness, "wake, queued handoff, and nested replay");
+    const entries = await allConversationEntries(host, second.root);
+    const direct = assertRecord(findToolResults(entries, "intercom").at(-1), "wake result");
+    const wake = parseToolResultMessageJson(direct, "wake");
+    assert.equal(wake["status"], "pending");
+    assert.equal(recordAt(direct, "details")?.["recipientName"], "reviewer");
+    const marker = onlyMarker(entries);
+    const queuedTask = assertNumber(marker["byTaskId"], "original nested send task");
+    assert.deepEqual(recordAt(marker, "data")?.["requests"], [
+      { to: String(childId), conversationId: childId, recipientName: "reviewer" },
+    ]);
+    const codeResults = findToolResults(entries, "codemode");
+    assert.equal(codeResults.length, 1);
+    assert.equal(codeResults[0]?.["isError"], false);
+
+    const defineDoc = assertFunction(host.durable["defineDoc"], "defineDoc");
+    const groupDoc = defineDoc({
+      kind: "fitchmultz.subagents.group",
+      version: 1,
+      scope: "conversation",
+      history: "latest",
+      fork: "initial",
+      initial: () => ({}),
+    });
+    const group = await callAsyncMethod(second.harness, "snapshot", groupDoc, rootId, ctx);
+    const target = await callAsyncMethod(second.harness, "conversation", childId, ctx);
+    const childEntries = await allConversationEntries(host, target);
+    await callAsyncMethod(
+      target,
+      "commit",
+      async (tx: unknown) => {
+        for (const [taskId, text, state] of [
+          [assertNumber(wake["runId"], "original main send task"), wakeText, "sent"],
+          [queuedTask, queuedText, "queued"],
+        ] as const) {
+          const receipt = recordAt(recordAt(group, "receipts"), String(taskId));
+          assert.equal(receipt?.["conversationId"], childId);
+          assert.equal(receipt["status"], state);
+          const requestId = `fitchmultz.subagents:send:${taskId}`;
+          const admission = assertRecord(
+            await callAsyncMethod(tx, "submissionByRequest", childId, requestId),
+            `admission for ${text}`,
+          );
+          assert.equal(admission["type"], "input");
+          assertSame(receipt["submissionId"], admission["id"]);
+          const origin = await callAsyncMethod(tx, "task", taskId);
+          assertSame(getProp(origin, "conversationId"), rootId);
+          const matches = childEntries.filter((entry) =>
+            JSON.stringify(entry["model"]).includes(text),
+          );
+          assert.equal(matches.length, 1, `${text} must be delivered once`);
+          assertSame(matches[0]?.["id"], admission["entry"]);
+          if (taskId === queuedTask) {
+            assert.equal(
+              recordAt(admission, "notify")?.["key"],
+              "settled",
+              "handed off as a primary",
+            );
+          }
+        }
+      },
+      ctx,
+    );
+  } finally {
+    answered.resolve(undefined);
+    await second.close();
   }
 }
 
@@ -405,6 +586,7 @@ export async function checkNestedIntercomReceipts(
         await checkReplay(host, join(dir, "receipt.sqlite"), false);
         await checkReplay(host, join(dir, "marker.sqlite"), true);
         await checkLocal(host);
+        await checkLocalHandoff(host, join(dir, "local.sqlite"));
         return "External and local nested sends leave accepted-only receipts without changing model output";
       } finally {
         if (!keepTemp) {

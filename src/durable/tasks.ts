@@ -232,7 +232,7 @@ export function tasks(
         group.pendingMessages[input.runId]?.findLastIndex((item) => item.beforePrimary === true) ??
         -1;
       messages.splice(lastBefore + 1, 0, {
-        operationId: input.runId,
+        operationId: input.sendTaskId ?? input.runId,
         content: input.prompt,
         keep: true,
       });
@@ -655,6 +655,7 @@ export function tasks(
           const submissionId = await admitPrimary({
             tx,
             child,
+            group,
             input,
             taskId: runtime.taskId,
           });
@@ -730,7 +731,7 @@ export function tasks(
             // The settled phase owns waits and excludes already-consumed keys.
             return settledNext(submissionId, { usageStart });
           }
-          await admitPendingMessage(child, tx, run, message);
+          await admitPendingMessage(child, tx, group, run, message);
           queue.shift();
           if (queue.length > 0) {
             return flushNext(submissionId, flushed + 1, usageStart);

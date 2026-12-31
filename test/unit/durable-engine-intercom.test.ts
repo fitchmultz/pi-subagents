@@ -45,7 +45,8 @@ nodeTest(
         truncated: false,
       });
       const args = { action: "send", to: "one", message: "again" };
-      const wake = await h.call("intercom", args, 8);
+      const wakeResult = await h.execution("intercom", args, 8);
+      const wake = wakeResult.output;
       assert.equal(wake["conversationId"], child);
       assert.equal(wake["runId"], 8);
       assert.equal(wake["predecessor"], 1);
@@ -61,6 +62,7 @@ nodeTest(
       const primary = h.admissions.at(-1);
       assert.ok(primary);
       assert.equal(primary.draft.content, "Intercom from 1: again");
+      assert.equal(primary.draft.requestId, "fitchmultz.subagents:send:8");
       assert.equal(primary.draft.onAbort, "withdraw");
       assert.equal(primary.draft.whenBusy, "steer");
       assert.equal(h.submissions.get(primary.id)?.status, "placed");
@@ -70,8 +72,15 @@ nodeTest(
       const steer = await h.call("intercom", args, 9);
       assert.equal(steer["status"], "sent");
       assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
+      assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:send:9");
       await h.call("delegate", { task: "hi", name: "one" }, 10);
       await assert.rejects(h.call("intercom", args, 11), /Ambiguous/);
+      assert.equal(wakeResult.details["recipientName"], "one");
+      const replayedWake = await h.execution("intercom", args, 8);
+      assert.equal(replayedWake.details["recipientName"], "one");
+      const byId = { ...args, to: child };
+      assert.equal((await h.execution("intercom", byId, 13)).details["recipientName"], null);
+      assert.equal((await h.execution("intercom", byId, 13)).details["recipientName"], null);
       const count = h.admissions.length;
       assert.deepEqual(await h.call("intercom", args, 9), steer);
       assert.deepEqual(await h.call("intercom", args, 8), wake);

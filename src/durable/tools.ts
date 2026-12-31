@@ -1,5 +1,10 @@
 import { syncReplayedContinue } from "./host-sync.ts";
-import { appendNestedSend, nestedSendBoundary, nestedSendReference } from "./intercom-sent.ts";
+import {
+  appendNestedSend,
+  localSendRequestId,
+  nestedSendBoundary,
+  nestedSendReference,
+} from "./intercom-sent.ts";
 import { settleAbandoned } from "./settlement.ts";
 import { abortOwnedChild, prepareUnboundStop } from "./stop.ts";
 import {
@@ -202,7 +207,7 @@ async function routeChild(
   request: RouteRequest,
   route?: Awaited<ReturnType<typeof childRoute>>,
 ): Promise<ToolExecutionResult | SyncedResult | undefined> {
-  const { taskId, content, args } = request;
+  const { taskId, content, args, recipientName } = request;
   const disposition = route ?? (await childRoute(engine, tx, group, run, request));
   if (disposition === "restart") {
     return restart(engine, tx, group, run, request);
@@ -228,6 +233,7 @@ async function routeChild(
     conversationId: run.conversationId,
     runId: run.runId,
     status: "queued",
+    ...(recipientName === undefined ? {} : { recipientName }),
   });
 }
 type PrepareChild = { modelFor: Pick<Run, "runId" | "conversationId"> };
@@ -236,7 +242,7 @@ async function routeIntercomChild(
   tx: Tx,
   group: Group,
   run: Run,
-  request: RouteRequest,
+  request: RouteRequest & { recipientName: string | null },
   preparedRunId: number | undefined,
 ): Promise<ToolExecutionResult | PrepareChild | undefined> {
   const disposition = await childRoute(engine, tx, group, run, request);
@@ -246,6 +252,14 @@ async function routeIntercomChild(
     preparedRunId !== run.runId
   ) {
     return { modelFor: { runId: run.runId, conversationId: run.conversationId } };
+  }
+  if (disposition === "restart") {
+    const { taskId, recipientName } = request;
+    group.receipts[taskId] = {
+      conversationId: run.conversationId,
+      status: "pending",
+      recipientName,
+    };
   }
   const routed = await routeChild(engine, tx, group, run, request, disposition);
   return routed !== undefined && "synced" in routed ? routed.synced.result : routed;
@@ -485,11 +499,11 @@ function peers(group: Group, parentId: number) {
   }
   return members;
 }
-function resolve(group: Group, parentId: number, to: Intercom["to"]) {
+function resolve(members: Peer[], to: Intercom["to"]) {
   if (to === undefined) {
     throw new Error("Recipient (to) is required for this action");
   }
-  const matches = peers(group, parentId).filter((peer) =>
+  const matches = members.filter((peer) =>
     typeof to === "number" ? peer.conversationId === to : peer.name === to,
   );
   const target = matches[0];
@@ -668,7 +682,7 @@ async function recordLocalSend(
   tx: Tx,
   api: ToolExecutionApi,
   { to, message }: Intercom,
-  conversationId: number,
+  target: { conversationId: number; recipientName: string | null },
   dispatch: () => Promise<ToolExecutionResult | PrepareChild>,
 ): Promise<ToolExecutionResult | PrepareChild> {
   const reference = nestedSendReference(api, message);
@@ -682,7 +696,7 @@ async function recordLocalSend(
     await appendNestedSend(tx, api.conversationId, {
       reference,
       after,
-      requests: [{ to: String(to), conversationId }],
+      requests: [{ to: String(to), ...target }],
     });
   }
   return result;
@@ -716,7 +730,7 @@ async function intercom(
   }
   const recipient =
     action === "send"
-      ? await handle(api, resolve(view, parentId, args.to).conversationId, context)
+      ? await handle(api, resolve(peers(view, parentId), args.to).conversationId, context)
       : undefined;
   const { prepareModels } = engine.options;
   let preparedRunId: number | undefined;
@@ -741,13 +755,26 @@ async function intercom(
         return remember(group, api.taskId, action, { workingOn: claim });
       }
       case "last":
-        return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
+        return last(
+          engine,
+          tx,
+          group,
+          resolve(peers(group, parentId), args.to).conversationId,
+          args,
+        );
       case "send": {
-        const target = resolve(group, parentId, args.to);
+        const members = peers(group, parentId);
+        const target = resolve(members, args.to);
         if (recipient?.id !== target.conversationId) {
           throw new Error(`Unknown child conversation ${target.conversationId}`);
         }
-        return recordLocalSend(tx, api, args, target.conversationId, async () => {
+        const { conversationId, name } = target;
+        const recipientName = members.some(
+          (peer) => peer.conversationId !== conversationId && peer.name === name,
+        )
+          ? null
+          : name;
+        return recordLocalSend(tx, api, args, { conversationId, recipientName }, async () => {
           if (args.message === undefined) {
             throw new Error("Send requires a message");
           }
@@ -759,7 +786,13 @@ async function intercom(
               tx,
               group,
               run,
-              { taskId: api.taskId, at: api.now(), content, fromChild: member !== undefined },
+              {
+                taskId: api.taskId,
+                at: api.now(),
+                content,
+                fromChild: member !== undefined,
+                recipientName,
+              },
               preparedRunId,
             );
             if (routed !== undefined) {
@@ -772,15 +805,16 @@ async function intercom(
               whenBusy: "steer",
               whenIdle: "reject",
               onAbort: "keep",
-              requestId: `${NAME}:send:${api.taskId}`,
+              requestId: localSendRequestId(api.taskId),
               notify: { taskId: run.reporterId, key },
             });
             run.secondary ??= [];
             run.secondary.push({ submissionId, key, keep: true });
             return remember(group, api.taskId, args.action, {
-              conversationId: target.conversationId,
+              conversationId,
               submissionId,
               status: "sent",
+              recipientName,
             });
           }
           const submissionId = await recipient.admit(tx, {
@@ -788,12 +822,13 @@ async function intercom(
             content,
             whenBusy: "steer",
             onAbort: "keep",
-            requestId: `${NAME}:send:${api.taskId}`,
+            requestId: localSendRequestId(api.taskId),
           });
           return remember(group, api.taskId, args.action, {
-            conversationId: target.conversationId,
+            conversationId,
             submissionId,
             status: "sent",
+            recipientName,
           });
         });
       }
