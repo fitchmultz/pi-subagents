@@ -23,12 +23,18 @@ const {
 });
 if (help === true) {
   console.log(
-    "Usage: node .github/scripts/ci-host.mjs official|fork VERSION|FORK_PACKAGE AUTOMATION SOURCE --phase base|integration|sanity [--shard i/N]\nSet PI_COMPAT_TARBALL or PI_RELEASE_CANDIDATE; base and integration require a prepared PI_EDITOR_RECEIPT_TEST_ROOT.\nFork runs expect PI_FORK_REF to match the fork artifact receipt ref when set; when unset the expected ref comes from receipt.json.",
+    "Usage: node .github/scripts/ci-host.mjs official|fork VERSION|FORK_PACKAGE AUTOMATION SOURCE --phase smoke|tests|base|integration|sanity [--shard i/N]\nSet PI_COMPAT_TARBALL or PI_RELEASE_CANDIDATE; tests, base and integration require a prepared PI_EDITOR_RECEIPT_TEST_ROOT.\nFork runs expect PI_FORK_REF to match the fork artifact receipt ref when set; when unset the expected ref comes from receipt.json.",
   );
   process.exit(0);
 }
-assert.ok(phase === "base" || phase === "integration" || phase === "sanity");
-assert.ok(shard === undefined || phase === "integration");
+assert.ok(
+  phase === "smoke" ||
+    phase === "tests" ||
+    phase === "base" ||
+    phase === "integration" ||
+    phase === "sanity",
+);
+assert.ok(shard === undefined || phase === "tests" || phase === "integration");
 assert.ok(
   flavor !== undefined &&
     ["official", "fork"].includes(flavor) &&
@@ -160,8 +166,14 @@ try {
   if (phase === "sanity") {
     run("npm", ["run", "smoke:package"], { cwd: development, env: testEnv });
   } else {
-    const editor = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
-    assert.ok(editor !== undefined, "CI must supply the frozen native editor receipt source");
+    /** @type {NodeJS.ProcessEnv} */
+    const compatEnv = { ...testEnv };
+    if (phase !== "smoke") {
+      const editor = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
+      assert.ok(editor !== undefined, "CI must supply the frozen native editor receipt source");
+      compatEnv["PI_EDITOR_RECEIPT_TEST_ROOT"] = resolve(editor);
+      compatEnv["PI_EDITOR_RECEIPT_PREPARED"] = "1";
+    }
     run(
       "npm",
       [
@@ -174,16 +186,12 @@ try {
       ],
       {
         cwd: development,
-        env: {
-          ...testEnv,
-          PI_EDITOR_RECEIPT_TEST_ROOT: resolve(editor),
-          PI_EDITOR_RECEIPT_PREPARED: "1",
-        },
+        env: compatEnv,
         timeout: 1_650_000,
       },
     );
   }
-  if (phase === "base") {
+  if (phase === "smoke" || phase === "base") {
     const consumer = join(root, "git-consumer");
     stageSource(resolve(sourceArg), consumer);
     run("npm", ["ci", "--omit=dev", "--legacy-peer-deps", "--ignore-scripts"], {

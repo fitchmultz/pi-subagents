@@ -23,6 +23,7 @@ for (const lead of ["read", "stream"]) {
       const socket = join(root, "s");
       const ready = join(root, "ready");
       const marker = join(root, "advanced");
+      const args = join(root, "args");
       const proxyPath = join(root, "proxy.cjs");
       const configPath = join(root, "config");
       writeFileSync(
@@ -50,7 +51,7 @@ setTimeout(() => process.exit(0), 4000).unref();
       );
       writeFileSync(
         join(root, "ssh"),
-        `#!${shell}\nexec ${shellQuote(realSsh)} -F ${shellQuote(configPath)} "$@"\n`,
+        `#!${shell}\nprintf '%s\\n' "$@" > ${shellQuote(args)}\nexec ${shellQuote(realSsh)} -F ${shellQuote(configPath)} "$@"\n`,
         { mode: 0o700 },
       );
       for (const [key, value] of Object.entries({
@@ -75,19 +76,19 @@ setTimeout(() => process.exit(0), 4000).unref();
       await once(listener, "listening", { signal: t.signal });
       const connected: Promise<unknown[]> = once(listener, "connection", { signal: t.signal });
       const caller = new AbortController();
-      const streamClose = Promise.withResolvers<undefined>();
       const publisher =
-        lead === "stream"
-          ? publishDeviceLeads("peer", "home", () => streamClose.resolve(undefined))
-          : undefined;
-      const request = publisher
-        ? streamClose.promise
-        : listDeviceLeads("peer", "home", caller.signal);
+        lead === "stream" ? publishDeviceLeads("peer", "home", () => undefined) : undefined;
+      const request = publisher ? publisher.closed : listDeviceLeads("peer", "home", caller.signal);
       let proxy: Socket | undefined;
       try {
         const [connection] = await connected;
         assert.ok(connection instanceof Socket);
         proxy = connection;
+        const invocation = readFileSync(args, "utf8");
+        assert.match(invocation, /(?:^|\n)-S\nnone\n/u);
+        for (const option of ["ControlMaster=no", "ServerAliveInterval=0", "TCPKeepAlive=no"]) {
+          assert.ok(invocation.includes(`-o\n${option}\n`), option);
+        }
         const ssh = Number(readFileSync(ready, "utf8"));
         assert.ok(Number.isSafeInteger(ssh) && ssh > 1 && ssh !== process.pid);
         process.kill(ssh, 0);

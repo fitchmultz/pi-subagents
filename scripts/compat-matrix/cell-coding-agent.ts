@@ -646,6 +646,7 @@ async function runFitchSpecificChecks(
     const unitFiles = [
       join(repoRoot, "test/unit/pi-coding-agent-dir.test.ts"),
       join(repoRoot, "test/unit/agent-host-sdk-loader.test.ts"),
+      join(repoRoot, "test/unit/agent-host-sdk-resolution.test.ts"),
     ];
     for (const file of unitFiles) {
       assert.ok(existsSync(file), `Expected fork parity unit test: ${file}`);

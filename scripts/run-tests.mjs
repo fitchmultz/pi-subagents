@@ -15,7 +15,7 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function usage() {
   console.log(
-    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --shard <i/n>      Run integration shard i of n (1-based)\n  --timeout-ms <ms>  Per-suite watchdog in milliseconds, 1 to ${MAX_TIMEOUT_MS}\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
+    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --shard <i/n>      Run shard i of n (1-based) in unit or integration mode\n  --timeout-ms <ms>  Per-suite watchdog in milliseconds, 1 to ${MAX_TIMEOUT_MS}\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
   );
 }
 
@@ -121,32 +121,56 @@ function expandUnitFiles(/** @type {string[]} */ patterns) {
   return files;
 }
 
-// Approximate relative costs. Discovery, not this list, determines suite membership.
+// Approximate seconds for the slow files from the official and fork CI logs.
+// Discovery controls membership; unlisted files share the short-job estimate.
 const priorities = new Map([
-  ["single-agent-runtime-journals", 45],
-  ["single-agent-control", 40],
-  ["single-agent-runtime-death", 35],
-  ["single-agent-lifecycle", 32],
-  ["single-agent-configuration", 30],
-  ["single-agent-parking", 28],
-  ["single-agent-runtime-features", 24],
-  ["pi-intercom-native-replay", 22],
-  ["real-pi-smoke-cleanup", 18],
-  ["pi-intercom-broker", 16],
-  ["agent-observe", 12],
-  ["pi-intercom-runtime", 10],
+  ["single-agent-runtime-receipts", 48],
+  ["single-agent-configuration", 42],
+  ["single-agent-runtime-death", 42],
+  ["single-agent-runtime-features", 42],
+  ["single-agent-lifecycle", 41],
+  ["agent-observation", 41],
+  ["single-agent-control", 39],
+  ["single-agent-runtime-journals", 38],
+  ["single-agent-parking", 33],
+  ["single-agent-parking-boundaries", 31],
+  ["intercom-bridge-wake-budget", 26],
+  ["intercom-deadlines", 23],
+  ["agent-delegation-core", 22],
+  ["real-pi-smoke-cleanup", 20],
+  ["suite-runner", 19],
+  ["pi-intercom-agy-delegation", 13],
+  ["pi-intercom-namespace", 13],
+  ["intercom-bridge-mailbox", 11],
+  ["agent-runner-recovery", 11],
+  ["agent-observe-native", 11],
+  ["pi-intercom-harnesses-delegation", 11],
+  ["pi-intercom-native-replay-reload", 11],
+  ["pi-intercom-native-replay-passive-devices-bootstrap", 10],
+  ["intercom-activate", 30],
+  ["agent-persistent", 17],
+  ["agent-continue-model", 14],
+  ["pi-intercom-git-checkout", 12],
+  ["lazy-factory-startup", 10],
+  ["build-script-swap", 9],
+  ["journal-reader", 6],
 ]);
 const weight = (/** @type {string} */ file) => priorities.get(basename(file, ".test.ts")) ?? 3;
 const longestFirst = (/** @type {string} */ a, /** @type {string} */ b) => weight(b) - weight(a);
 
-function integrationFiles(/** @type {string[]} */ files, /** @type {string | undefined} */ shard) {
-  const ordered = testFiles("test/integration", files).sort(longestFirst);
+/**
+ * @param {"unit" | "integration"} suite
+ * @param {string[]} files
+ * @param {string | undefined} shard
+ */
+function selectFiles(suite, files, shard) {
+  const ordered = files.sort(longestFirst);
   if (shard === undefined) {
     return ordered;
   }
   const [index = 0, total = 0] = shard.split("/").map(Number);
   if (!/^[1-9]\d*\/[1-9]\d*$/.test(shard) || index > total || total > ordered.length) {
-    console.error("Expected --shard i/n with 1 <= i <= n <= integration file count.");
+    console.error(`Expected --shard i/n with 1 <= i <= n <= ${suite} file count.`);
     process.exit(2);
   }
   const bins = Array.from({ length: total }, () => ({
@@ -346,8 +370,8 @@ if (mode === "all" && files.length > 0) {
   console.error("Select unit or integration when passing test files.");
   process.exit(2);
 }
-if (values.shard !== undefined && mode !== "integration") {
-  console.error("--shard requires integration mode.");
+if (values.shard !== undefined && mode === "all") {
+  console.error("--shard requires unit or integration mode.");
   process.exit(2);
 }
 const useFork = values.fork === true || values["fork-dir"] !== undefined;
@@ -363,21 +387,29 @@ const timeoutMs =
 const explicitUnitFiles = mode === "unit" && files.length > 0 ? expandUnitFiles(files) : undefined;
 const hostEnv = useFork ? forkTestEnv(values["fork-dir"]) : {};
 const runner = join(import.meta.dirname, "run-suite.mjs");
-const unit = () =>
-  runNodeTest(
+const unit = () => {
+  const selected = selectFiles(
+    "unit",
+    explicitUnitFiles ?? testFiles("test/unit", []),
+    values.shard,
+  );
+  return runNodeTest(
     "unit tests",
-    explicitUnitFiles === undefined
-      ? [runner, "unit", ...testFiles("test/unit", []).sort(longestFirst)]
-      : ["--test", ...explicitUnitFiles.sort(longestFirst)],
+    explicitUnitFiles === undefined ? [runner, "unit", ...selected] : ["--test", ...selected],
     {
       timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.unit,
       hostEnv,
     },
   );
+};
 const integration = () =>
   runNodeTest(
     "integration tests",
-    [runner, "integration", ...integrationFiles(files, values.shard)],
+    [
+      runner,
+      "integration",
+      ...selectFiles("integration", testFiles("test/integration", files), values.shard),
+    ],
     {
       timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.integration,
       hostEnv,

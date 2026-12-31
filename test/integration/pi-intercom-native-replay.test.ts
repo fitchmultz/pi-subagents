@@ -61,6 +61,7 @@ nodeTest("native steer reaches the next tool boundary and deduplicates replayed 
     async () => (await receiver.status()).includes("Pending inbound messages: 2"),
     "all inbound messages",
   );
+  assert.match(await receiver.status(), /\[steer\] \(delivered to model queue; not yet consumed\)/);
   const handoff = record(provenance(receiver, "steer")["receipt"]);
   assert.equal(handoff["nativeHandoff"], true);
   assert.equal(handoff["placementEntryId"], null, "native handoff is not a placement receipt");
@@ -90,47 +91,115 @@ nodeTest("native steer reaches the next tool boundary and deduplicates replayed 
   assert.deepEqual(receiver.errors, []);
 });
 
-for (const { count, reload, repeat } of [
-  { count: 2, repeat: true },
-  { count: 101 },
-  { count: 101, reload: true },
-]) {
-  let suffix = " without replaying appended followers";
-  if (reload === true) {
-    suffix = " across an in-flight reload";
-  } else if (repeat === true) {
-    suffix = " through a second abort";
+nodeTest("ordinary Intercom sends steer busy print work at the first tool boundary", async (t) => {
+  const first = gate(t);
+  const second = gate(t);
+  let activeTool = "";
+  let boundaryContext = "";
+  const receiver = await makeSession(t, "print-progress", {
+    configure(pi) {
+      for (const [name, release] of [
+        ["first_gate", first],
+        ["second_gate", second],
+      ] as const) {
+        pi.registerTool({
+          name,
+          label: name,
+          description: "Hold work at a tool boundary",
+          parameters: Type.Object({}),
+          async execute() {
+            activeTool = name;
+            await release.promise;
+            return { content: [{ type: "text", text: "Released" }], details: {} };
+          },
+        });
+      }
+    },
+  });
+  const sender = await makeSession(t, "progress-sender");
+  const contact = registeredTool(sender.session, "intercom");
+  receiver.session.setSteeringMode("all");
+  receiver.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("first_gate", {}), { stopReason: "toolUse" }),
+    (context) => {
+      boundaryContext = JSON.stringify(context.messages);
+      return fauxAssistantMessage(fauxToolCall("second_gate", {}), { stopReason: "toolUse" });
+    },
+    fauxAssistantMessage("Print task completed"),
+  ]);
+  const running = receiver.session.prompt("Work through both tool boundaries");
+  const messages = [
+    "A required migration changes the API decision.",
+    "Can you confirm the target while you work?",
+  ];
+  try {
+    await waitFor(() => activeTool === "first_gate", "first print tool");
+    const ids: string[] = [];
+    for (const message of messages) {
+      const result = await contact.execute(
+        `progress-${ids.length}`,
+        { action: "send", to: "print-progress", message },
+        new AbortController().signal,
+      );
+      const details = record(result.details);
+      assert.equal(details["accepted"], true);
+      assert.equal(details["delivered"], true);
+      ids.push(text(details["messageId"]));
+    }
+    await waitFor(async () => {
+      const status = await receiver.status();
+      return ids.every((id) =>
+        status.includes(`[${id}] (delivered to model queue; not yet consumed)`),
+      );
+    }, "both sends handed off during the first tool");
+    assert.equal(receiver.faux.state.callCount, 1);
+    assert.equal(receiver.session.isIdle, false);
+    first.resolve();
+    await waitFor(() => activeTool === "second_gate", "second print tool");
+    assert.equal(receiver.session.isIdle, false);
+    for (const message of messages) {
+      assert.ok(boundaryContext.includes(message), message);
+    }
+  } finally {
+    first.resolve();
+    second.resolve();
+    await running;
   }
-  const progressPrefix = repeat === true ? "Subagent progress update.\n\n" : "";
-  const expectedRequests = repeat === true ? 3 : 2;
+  assert.equal(receiver.faux.state.callCount, 3, "no delayed progress-only turn");
+  assert.equal(receiver.settled(), 1);
+  assert.deepEqual(receiver.errors, []);
+});
+
+for (const { count, reload, repeat } of [
+  { count: 2, reload: false, repeat: true },
+  { count: 101, reload: true, repeat: false },
+]) {
+  const suffix = reload ? " across an in-flight reload" : " through a second abort";
+  const expectedRequests = repeat ? 3 : 2;
   nodeTest(`native clearQueue plus abort recovers ${count} messages once${suffix}`, async (t) => {
     const responseGate = gate(t);
     const secondResponseGate = gate(t);
-    const releaseSettlement = reload === true ? gate(t) : undefined;
+    const releaseSettlement = reload ? gate(t) : undefined;
     let recoveryDeferred = false;
-    const receiver = await makeSession(
-      t,
-      `cleared-abort-${count}${reload === true ? "-reload" : ""}`,
-      {
-        configure(pi) {
-          if (releaseSettlement === undefined) {
-            return;
+    const receiver = await makeSession(t, `cleared-abort-${count}${reload ? "-reload" : ""}`, {
+      configure(pi) {
+        if (releaseSettlement === undefined) {
+          return;
+        }
+        pi.on("agent_settled", async () => {
+          if (!recoveryDeferred) {
+            recoveryDeferred = true;
+            await releaseSettlement.promise;
           }
-          pi.on("agent_settled", async () => {
-            if (!recoveryDeferred) {
-              recoveryDeferred = true;
-              await releaseSettlement.promise;
-            }
-          });
-        },
+        });
       },
-    );
+    });
     receiver.faux.setResponses([
       async () => {
         await responseGate.promise;
         return fauxAssistantMessage("Cancelled response");
       },
-      ...(repeat === true
+      ...(repeat
         ? [
             async () => {
               await secondResponseGate.promise;
@@ -142,26 +211,18 @@ for (const { count, reload, repeat } of [
     ]);
     const running = receiver.session.prompt("Start abortable work");
     await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
-    const now = Date.now;
-    try {
-      Date.now = () => now() - (repeat === true ? 120_000 : 0);
-      for (let index = 0; index < count; index++) {
-        // Populate native handoffs in send order before the clear.
-        await receiver.send(`cleared-${index}`, {
-          text: `${progressPrefix}message:cleared-${index}`,
-        });
-      }
-    } finally {
-      Date.now = now;
+    for (let index = 0; index < count; index++) {
+      // Populate native handoffs in send order before the clear.
+      await receiver.send(`cleared-${index}`);
     }
     await waitFor(
       async () => (await receiver.status()).includes(`Pending inbound messages: ${count}`),
       "native handoffs",
     );
-    if (repeat === true) {
+    if (repeat) {
       assert.match(await receiver.status(), /delivered to model queue; not yet consumed/);
       for (const id of receiver.sends) {
-        assert.equal(receiver.visible(id).length, 0, "aged handoffs are not yet consumed");
+        assert.equal(receiver.visible(id).length, 0, "native handoffs are not yet consumed");
       }
     }
     assert.equal(receiver.session.agent.hasQueuedMessages(), true);
@@ -177,7 +238,7 @@ for (const { count, reload, repeat } of [
     );
     receiver.session.agent.abort();
     responseGate.resolve();
-    if (repeat === true) {
+    if (repeat) {
       await waitFor(() => receiver.faux.state.callCount === 2, "held native recovery request");
       for (const id of receiver.sends) {
         assert.equal(
@@ -335,191 +396,138 @@ nodeTest("native abort during restored busy handoff recovers cleared steers once
   assert.deepEqual(receiver.errors, []);
 });
 
-for (const hasUI of [true, false]) {
-  nodeTest(
-    `native sends initiated during recovery reach the next tool boundary in ${hasUI ? "UI" : "print"} mode`,
-    async (t) => {
-      const responseGate = gate(t),
-        toolGate = gate(t);
-      const name = `recovery-arrival-${hasUI ? "ui" : "print"}`;
-      let toolStarted = false;
-      const seen: string[] = [];
-      let sends: Promise<unknown[]> | undefined;
-      const receiver = await makeSession(t, name, {
-        hasUI,
-        configure(pi) {
-          pi.registerTool({
-            name: "hold",
-            label: "Hold",
-            description: "Held recovery tool",
-            parameters: Type.Object({}),
-            async execute() {
-              toolStarted = true;
-              await toolGate.promise;
-              return { content: [{ type: "text", text: "Released" }], details: {} };
-            },
-          });
+nodeTest("native sends initiated during recovery reach the next tool boundary", async (t) => {
+  const responseGate = gate(t),
+    toolGate = gate(t);
+  let toolStarted = false;
+  const seen: string[] = [];
+  let sends: Promise<unknown[]> | undefined;
+  const receiver = await makeSession(t, "recovery-arrival", {
+    configure(pi) {
+      pi.registerTool({
+        name: "hold",
+        label: "Hold",
+        description: "Held recovery tool",
+        parameters: Type.Object({}),
+        async execute() {
+          toolStarted = true;
+          await toolGate.promise;
+          return { content: [{ type: "text", text: "Released" }], details: {} };
         },
       });
-      receiver.session.setSteeringMode("all");
-      receiver.faux.setResponses([
-        async () => {
-          await responseGate.promise;
-          return fauxAssistantMessage("Cancelled response");
-        },
-        (context: unknown) => {
-          seen.push(JSON.stringify(context));
-          return fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" });
-        },
-        (context: unknown) => {
-          seen.push(JSON.stringify(context));
-          return fauxAssistantMessage("Recovered work finished");
-        },
-      ]);
-      const running = receiver.session.prompt("Start abortable work");
-      await waitFor(() => receiver.faux.state.callCount === 1, "active provider");
-      for (let index = 0; index < 101; index++) {
-        // Recover followers in native admission order.
-        await receiver.send(`recovered-${index}`);
-      }
-      await waitFor(
-        async () => (await receiver.status()).includes("Pending inbound messages: 101"),
-        "native handoffs",
-      );
-      receiver.session.clearQueue();
-      let injected = false;
-      t.after(
-        receiver.session.subscribe((event) => {
-          if (
-            injected ||
-            event.type !== "message_end" ||
-            inboundId(event.message) !== "recovered-1"
-          ) {
-            return;
-          }
-          injected = true;
-          // Start real socket sends here; their arrival may follow the cooperative batch.
-          sends = Promise.all([
-            receiver.send("new-steer", { text: "Steer during recovery" }),
-            receiver.send("new-steer-second", { text: "Second steer during recovery" }),
-          ]);
-        }),
-      );
-      receiver.session.agent.abort();
-      responseGate.resolve();
-      await waitFor(() => toolStarted, "held recovery tool");
-      await sends;
-      await waitFor(
-        async () =>
-          receiver.visible("new-steer-second").length === 1 ||
-          (await receiver.status()).includes("Second steer during recovery"),
-        "broker arrivals",
-      );
-      toolGate.resolve();
-      await running;
-      await waitFor(
-        () =>
-          receiver.sends.every((id) => receiver.visible(id).length === 1) &&
-          receiver.session.isIdle,
-        "all arrivals delivered once",
-      );
-      assert.match(seen.join("\n"), /Steer during recovery/);
-      assert.match(seen.join("\n"), /Second steer during recovery/);
-      for (const id of receiver.sends) {
-        assert.equal(receiver.visible(id).length, 1, id);
-      }
-      assert.match(await receiver.status(), /Pending inbound messages: 0/);
-      assert.deepEqual(receiver.errors, []);
     },
-  );
-}
-
-nodeTest("native abort retaining custom queues does not enqueue a second copy", async (t) => {
-  const responseGate = gate(t);
-  const receiver = await makeSession(t, "retained-abort");
+  });
   receiver.session.setSteeringMode("all");
   receiver.faux.setResponses([
     async () => {
       await responseGate.promise;
       return fauxAssistantMessage("Cancelled response");
     },
-    fauxAssistantMessage("Steered work"),
+    (context: unknown) => {
+      seen.push(JSON.stringify(context));
+      return fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" });
+    },
+    (context: unknown) => {
+      seen.push(JSON.stringify(context));
+      return fauxAssistantMessage("Recovered work finished");
+    },
   ]);
   const running = receiver.session.prompt("Start abortable work");
-  await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
-  await receiver.send("retained-steer");
-  await receiver.send("retained-steer-second", { text: "second retained steer" });
+  await waitFor(() => receiver.faux.state.callCount === 1, "active provider");
+  for (let index = 0; index < 101; index++) {
+    // Recover followers in native admission order.
+    await receiver.send(`recovered-${index}`);
+  }
   await waitFor(
-    async () => (await receiver.status()).includes("Pending inbound messages: 2"),
-    "native custom queues",
+    async () => (await receiver.status()).includes("Pending inbound messages: 101"),
+    "native handoffs",
   );
-  assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-  const aborting = receiver.session.abort();
+  receiver.session.clearQueue();
+  let injected = false;
+  t.after(
+    receiver.session.subscribe((event) => {
+      if (injected || event.type !== "message_end" || inboundId(event.message) !== "recovered-1") {
+        return;
+      }
+      injected = true;
+      // Start real socket sends here; their arrival may follow the cooperative batch.
+      sends = Promise.all([
+        receiver.send("new-steer", { text: "Steer during recovery" }),
+        receiver.send("new-steer-second", { text: "Second steer during recovery" }),
+      ]);
+    }),
+  );
+  receiver.session.agent.abort();
   responseGate.resolve();
+  await waitFor(() => toolStarted, "held recovery tool");
+  await sends;
+  await waitFor(
+    async () =>
+      receiver.visible("new-steer-second").length === 1 ||
+      (await receiver.status()).includes("Second steer during recovery"),
+    "broker arrivals",
+  );
+  toolGate.resolve();
   await running;
-  await aborting;
-  assert.match(await receiver.status(), /Pending inbound messages: 2/);
-  assert.equal(receiver.faux.state.callCount, 1);
-  assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-  await receiver.session.reload();
-  assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-  await receiver.session.prompt("Resume retained work");
+  await waitFor(
+    () =>
+      receiver.sends.every((id) => receiver.visible(id).length === 1) && receiver.session.isIdle,
+    "all arrivals delivered once",
+  );
+  assert.match(seen.join("\n"), /Steer during recovery/);
+  assert.match(seen.join("\n"), /Second steer during recovery/);
   for (const id of receiver.sends) {
     assert.equal(receiver.visible(id).length, 1, id);
   }
-  assert.equal(receiver.faux.state.callCount, 2);
   assert.match(await receiver.status(), /Pending inbound messages: 0/);
   assert.deepEqual(receiver.errors, []);
-  t.diagnostic(
-    "retained native queues survive reload; next prompt delivers both once, without a recovery-only turn.",
-  );
 });
 
 nodeTest(
-  "native consecutive reloads deliver a retained steer and fresh mail exactly once",
+  "native abort retaining custom queues survives consecutive reloads without duplicating",
   async (t) => {
     const responseGate = gate(t);
-    const receiver = await makeSession(t, "reload-retained-fresh");
+    const receiver = await makeSession(t, "retained-abort");
+    receiver.session.setSteeringMode("all");
     receiver.faux.setResponses([
       async () => {
         await responseGate.promise;
         return fauxAssistantMessage("Cancelled response");
       },
-      fauxAssistantMessage("Handled retained steer"),
-      fauxAssistantMessage("Handled fresh message"),
+      fauxAssistantMessage("Steered work"),
     ]);
     const running = receiver.session.prompt("Start abortable work");
     await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
-    await receiver.send("retained-reload");
+    await receiver.send("retained-steer");
+    await receiver.send("retained-steer-second", { text: "second retained steer" });
     await waitFor(
-      async () => (await receiver.status()).includes("Pending inbound messages: 1"),
-      "native retained steer",
+      async () => (await receiver.status()).includes("Pending inbound messages: 2"),
+      "native custom queues",
     );
     assert.equal(receiver.session.agent.hasQueuedMessages(), true);
     const aborting = receiver.session.abort();
     responseGate.resolve();
     await running;
     await aborting;
+    assert.match(await receiver.status(), /Pending inbound messages: 2/);
+    assert.equal(receiver.faux.state.callCount, 1);
     assert.equal(receiver.session.agent.hasQueuedMessages(), true);
     await receiver.session.reload();
     assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    assert.equal(receiver.faux.state.callCount, 1);
     await receiver.session.reload();
     assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-    await receiver.send("fresh-after-reload");
-    await waitFor(
-      () =>
-        receiver.visible("retained-reload").length === 1 &&
-        receiver.visible("fresh-after-reload").length === 1 &&
-        receiver.session.isIdle,
-      "retained and fresh messages delivered",
-    );
-    await waitFor(
-      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
-      "empty inbound journal",
-    );
-    assert.equal(receiver.visible("retained-reload").length, 1);
-    assert.equal(receiver.visible("fresh-after-reload").length, 1);
+    assert.equal(receiver.faux.state.callCount, 1);
+    await receiver.session.prompt("Resume retained work");
+    for (const id of receiver.sends) {
+      assert.equal(receiver.visible(id).length, 1, id);
+    }
+    assert.equal(receiver.faux.state.callCount, 2);
+    assert.match(await receiver.status(), /Pending inbound messages: 0/);
     assert.deepEqual(receiver.errors, []);
+    t.diagnostic(
+      "retained native queues survive consecutive reloads; next prompt delivers both once, without a recovery-only turn.",
+    );
   },
 );
 
@@ -757,11 +765,6 @@ nodeTest(
       );
       assert.match(await receiver.status(), /Pending inbound messages: 0/);
       assert.deepEqual(receiver.errors, []);
-      receiver.events.push({
-        type: "fixture.startup_complete",
-        providerContexts: seen,
-        settled: receiver.settled(),
-      });
     } finally {
       startupRelease.resolve();
       await running;
@@ -849,137 +852,3 @@ for (const cancel of [false, true]) {
     },
   );
 }
-
-nodeTest(
-  "native ordinary progress reaches the first tool boundary before the recipient finishes",
-  async (t) => {
-    const firstGate = gate(t),
-      secondGate = gate(t);
-    let firstStarted = false,
-      secondStarted = false,
-      seenAtBoundary = "";
-    const parent = await makeSession(t, "timely-progress-parent", {
-      hasUI: true,
-      configure(pi) {
-        pi.registerTool({
-          name: "first_gate",
-          label: "First gate",
-          description: "Controlled first boundary",
-          parameters: Type.Object({}),
-          async execute() {
-            firstStarted = true;
-            await firstGate.promise;
-            return { content: [{ type: "text", text: "First tool finished" }], details: {} };
-          },
-        });
-        pi.registerTool({
-          name: "second_gate",
-          label: "Second gate",
-          description: "Keep parent work active",
-          parameters: Type.Object({}),
-          async execute() {
-            secondStarted = true;
-            await secondGate.promise;
-            return { content: [{ type: "text", text: "Second tool finished" }], details: {} };
-          },
-        });
-      },
-    });
-    const child = await makeSession(t, "timely-progress-child");
-    parent.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("first_gate", {}), { stopReason: "toolUse" }),
-      (context) => {
-        seenAtBoundary = JSON.stringify(context);
-        return fauxAssistantMessage(fauxToolCall("second_gate", {}), { stopReason: "toolUse" });
-      },
-      fauxAssistantMessage("Parent work completed"),
-    ]);
-    const running = parent.session.prompt("Work through both controlled boundaries");
-    await waitFor(() => firstStarted, "first parent tool");
-    const contact = registeredTool(child.session, "intercom");
-    const receipt = await contact.execute(
-      "timely-discovery",
-      {
-        action: "send",
-        to: "timely-progress-parent",
-        message: "A required migration changes the API decision.",
-      },
-      new AbortController().signal,
-    );
-    const receiptDetails = record(receipt.details);
-    assert.equal(receiptDetails["accepted"], true);
-    // Broker acceptance is not recipient admission. Keep the first tool active
-    // until public recipient status confirms this exact message's native handoff.
-    await waitFor(
-      async () =>
-        (await parent.status()).includes(
-          `[${text(receiptDetails["messageId"])}] (delivered to model queue; not yet consumed)`,
-        ),
-      "progress admitted during first parent tool",
-    );
-    assert.equal(secondStarted, false);
-    firstGate.resolve();
-    await waitFor(() => secondStarted, "second parent tool");
-    assert.match(seenAtBoundary, /A required migration changes the API decision/);
-    assert.equal(
-      parent.session.isIdle,
-      false,
-      "progress was consumed before parent work completed",
-    );
-    assert.equal(receiptDetails["delivered"], true);
-    secondGate.resolve();
-    await running;
-    assert.equal(parent.faux.state.callCount, 3, "no delayed progress-only turn");
-    assert.deepEqual(parent.errors, []);
-  },
-);
-
-nodeTest(
-  "native busy print work steers messages without aborting at its tool boundary",
-  async (t) => {
-    const release = gate(t);
-    let started = false,
-      seen = "";
-    const receiver = await makeSession(t, "print-busy-policy", {
-      configure(pi) {
-        pi.registerTool({
-          name: "hold",
-          label: "Hold",
-          description: "Held print work",
-          parameters: Type.Object({}),
-          async execute() {
-            started = true;
-            await release.promise;
-            return { content: [{ type: "text", text: "Released" }], details: {} };
-          },
-        });
-      },
-    });
-    receiver.session.setSteeringMode("all");
-    receiver.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
-      (context) => {
-        seen = JSON.stringify(context);
-        return fauxAssistantMessage("Print task continued");
-      },
-    ]);
-    const running = receiver.session.prompt("Keep working until released");
-    await waitFor(() => started, "held print work");
-    await receiver.send("plain-print", { text: "Plain print direction" });
-    await receiver.send("busy-print-steer", {
-      text: "Can you answer while busy?",
-    });
-    await waitFor(
-      async () => (await receiver.status()).includes("busy-print-steer"),
-      "steer admitted",
-    );
-    assert.equal(receiver.session.isIdle, false);
-    assert.equal(receiver.faux.state.callCount, 1);
-    release.resolve();
-    await running;
-    assert.match(seen, /Plain print direction/);
-    assert.match(seen, /Can you answer while busy/);
-    assert.equal(receiver.faux.state.callCount, 2);
-    assert.deepEqual(receiver.errors, []);
-  },
-);

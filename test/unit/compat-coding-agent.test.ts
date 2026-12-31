@@ -1,6 +1,5 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -50,13 +49,12 @@ import {
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
-import {
-  PI_SUBAGENTS_HOST_CAPABILITIES_EVENT,
-  queryHostCapabilities,
-} from "../../src/shared/tool-host.ts";
+import { PI_SUBAGENTS_HOST_CAPABILITIES_EVENT } from "../../src/shared/tool-host.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { record } from "../support/assertions.ts";
+import { json, record } from "../support/assertions.ts";
+import { deferCleanup } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+import { isolatedAgent, runNode, startBroker } from "../support/pi-intercom-broker.ts";
 
 function isolatedRuntimeDir(t: TestContext, prefix: string): string {
   const dir = fs.mkdtempSync(
@@ -64,37 +62,6 @@ function isolatedRuntimeDir(t: TestContext, prefix: string): string {
   );
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
-
-async function startFixtureBroker(runtimeDir: string): Promise<() => Promise<void>> {
-  const broker: ChildProcess = spawn(process.execPath, ["src/pi-intercom/broker/broker.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtimeDir },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  await new Promise<void>((resolve, reject) => {
-    const onData = (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-      if (output.includes("broker started")) {
-        broker.stdout?.off("data", onData);
-        broker.stderr?.off("data", onData);
-        resolve();
-      }
-    };
-    broker.stdout?.on("data", onData);
-    broker.stderr?.on("data", onData);
-    broker.once("exit", (code) => {
-      reject(new Error(`Broker exited early (${String(code)}): ${output}`));
-    });
-  });
-  return async () => {
-    if (broker.pid !== undefined && broker.exitCode === null && broker.signalCode === null) {
-      const exited = once(broker, "exit");
-      broker.kill("SIGTERM");
-      await exited;
-    }
-  };
 }
 
 function withEnv(t: TestContext, entries: Readonly<Record<string, string | undefined>>): void {
@@ -123,7 +90,7 @@ nodeTest(
   (t) => {
     const sdk = packageRoot();
     const agentDir = getPiAgentDir();
-    withEnv(t, {
+    const stripped = {
       PI_RESTART_SOCKET: "/tmp/restart.sock",
       PI_RESTART_HANDOFF: "1",
       PI_WORKING_SESSION_LAUNCH: "1",
@@ -134,31 +101,15 @@ nodeTest(
       PI_MANAGED_PROTOCOL: "1",
       PI_MANAGED_INVOCATION: "inv-1",
       PI_MANAGED_WORKER: "w-1",
-      PI_MANAGED_INSTALL_ROOT: "/opt/fitch-pi",
       PI_ROAM_TOKEN: "secret",
       PI_ROAM_HOST: "roam.local",
       PI_PROVIDER: "parent-provider",
       PI_MODEL: "parent-model",
       PI_REASONING_LEVEL: "high",
-    });
+    };
+    withEnv(t, { ...stripped, PI_MANAGED_INSTALL_ROOT: "/opt/fitch-pi" });
     const env = childEnvironment({ sdk, agentDir, owner: "owner-123" });
-    for (const key of [
-      "PI_RESTART_SOCKET",
-      "PI_RESTART_HANDOFF",
-      "PI_WORKING_SESSION_LAUNCH",
-      "PI_WORKING_SESSION_WORKER",
-      "PI_WORKING_SESSION_SOCKET",
-      "PI_WORKING_SESSION_EXIT_PATH",
-      "PI_MANAGED_CLI",
-      "PI_MANAGED_PROTOCOL",
-      "PI_MANAGED_INVOCATION",
-      "PI_MANAGED_WORKER",
-      "PI_ROAM_TOKEN",
-      "PI_ROAM_HOST",
-      "PI_PROVIDER",
-      "PI_MODEL",
-      "PI_REASONING_LEVEL",
-    ]) {
+    for (const key of Object.keys(stripped)) {
       assert.equal(env[key], undefined, `${key} must be stripped from child env`);
     }
     assert.equal(env["PI_MANAGED_INSTALL_ROOT"], "/opt/fitch-pi");
@@ -183,14 +134,17 @@ nodeTest(
       noContextFiles: true,
       extensionFactories: [
         (pi: ExtensionAPI) => {
-          pi.events.on(PI_SUBAGENTS_HOST_CAPABILITIES_EVENT, (payload) => {
-            if (typeof payload === "object" && payload !== null && "reply" in payload) {
-              const reply = Reflect.get(payload, "reply");
-              if (typeof reply === "function") {
-                Reflect.apply(reply, payload, [{ toolHost: true }]);
+          // A later false response cannot undo the tool-host decision.
+          for (const toolHost of [true, false]) {
+            pi.events.on(PI_SUBAGENTS_HOST_CAPABILITIES_EVENT, (payload) => {
+              if (typeof payload === "object" && payload !== null && "reply" in payload) {
+                const reply: unknown = Reflect.get(payload, "reply");
+                if (typeof reply === "function") {
+                  Reflect.apply(reply, payload, [{ toolHost }]);
+                }
               }
-            }
-          });
+            });
+          }
           extension(pi);
         },
       ],
@@ -204,36 +158,6 @@ nodeTest(
     assert.equal(registered.commands.size, 0);
     assert.equal(registered.handlers.size, 0);
     assert.equal(registered.messageRenderers.size, 0);
-
-    // A later false reply must not undo an earlier toolHost: true signal.
-    assert.deepEqual(
-      queryHostCapabilities({
-        events: {
-          on: () => () => undefined,
-          emit: (_channel, payload) => {
-            if (typeof payload === "object" && payload !== null && "reply" in payload) {
-              const reply: unknown = Reflect.get(payload, "reply");
-              if (typeof reply === "function") {
-                Reflect.apply(reply, payload, [{ toolHost: true }]);
-                Reflect.apply(reply, payload, [{ toolHost: false }]);
-              }
-            }
-          },
-        },
-      }),
-      { toolHost: true },
-    );
-
-    // No responder leaves capabilities empty (normal Pi host behavior unchanged).
-    assert.deepEqual(
-      queryHostCapabilities({
-        events: {
-          on: () => () => undefined,
-          emit: () => undefined,
-        },
-      }),
-      {},
-    );
   },
 );
 
@@ -308,27 +232,8 @@ nodeTest(
 nodeTest(
   "dynamic session_start toolHost disables Intercom broker enrollment, inbound delivery, and tool calls then resets",
   async (t) => {
-    const runtimeDir = isolatedRuntimeDir(t, "pi-ic-toolhost-");
-    withEnv(t, { PI_INTERCOM_RUNTIME_DIR: runtimeDir });
-    const stopBroker = await startFixtureBroker(runtimeDir);
-    const cleanup: {
-      observer?: IntercomClient;
-      native?: Awaited<ReturnType<typeof createNativeSessionFixture>>;
-    } = {};
-    t.after(async () => {
-      try {
-        await cleanup.observer?.disconnect();
-        if (cleanup.native !== undefined) {
-          await cleanup.native.session.extensionRunner.emit({
-            type: "session_shutdown",
-            reason: "quit",
-          });
-          await cleanup.native.dispose();
-        }
-      } finally {
-        await stopBroker();
-      }
-    });
+    isolatedAgent(t);
+    await startBroker(t);
 
     const agentDir = getPiAgentDir();
     const manager = SessionManager.inMemory(process.cwd());
@@ -341,12 +246,15 @@ nodeTest(
         intercom(pi);
       },
     });
-    cleanup.native = fixture;
+    deferCleanup(t, fixture.dispose);
+    deferCleanup(t, async () => {
+      await fixture.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    });
     const probe = new IntercomClient();
     probe.on("error", () => {
       // Errors during teardown are handled by explicit disconnect before broker stop.
     });
-    cleanup.observer = probe;
+    deferCleanup(t, () => probe.disconnect());
     await probe.connect({ name: "probe", cwd: process.cwd(), model: "probe" }, "probe-1");
 
     const emitStart = (extra: object = {}) => {
@@ -623,38 +531,13 @@ nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
   });
 
   async function invoke(request: object) {
-    const child = spawn(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
-      cwd: process.cwd(),
-      env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtimeDir },
-      stdio: ["pipe", "pipe", "pipe"],
+    const task = runNode(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
+      timeout: 10_000,
     });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const closed = new Promise<number | null>((resolve) => {
-      child.once("close", (status) => {
-        resolve(status);
-      });
-    });
-    child.stdin.end(
-      JSON.stringify({
-        version: 1,
-        ...request,
-        origin: "desk",
-        device: "mac",
-        to: "peer-1",
-      }),
+    task.child.stdin?.end(
+      JSON.stringify({ version: 1, origin: "desk", device: "mac", to: "peer-1", ...request }),
     );
-    const code = await closed;
-    assert.equal(code, 0, stderr + stdout);
-    return record(JSON.parse(stdout));
+    return json((await task).stdout);
   }
   const query = { entryId: "entry", offset: 1, limit: 2 };
   const reply = await invoke({ command: "last", query });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempDisposableSync } from "node:fs";
 import net from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { IntercomClient, SendError } from "../../src/pi-intercom/broker/client.ts";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
@@ -45,15 +45,20 @@ nodeTest(
 
     // Forward real broker traffic, withholding one selected response at a time.
     const broker = getBrokerSocketPath();
-    const runtime = mkdtempDisposableSync("/tmp/ict-");
     const previous = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
+    const runtime = mkdtempDisposableSync(join(dirname(previous), "i"));
+    deferCleanup(t, () => runtime.remove());
     const sockets = new Set<net.Socket>();
     const sends: string[] = [];
     let heldId: string | undefined;
     let heldList: unknown;
     let lookup: { readonly resolveTarget: string | undefined } | undefined;
-    let hold: ((frame: Readonly<Record<string, unknown>>) => boolean) | undefined;
-    let observe: ((resume: () => void) => void) | undefined;
+    let heldReply:
+      | {
+          readonly matches: (frame: Readonly<Record<string, unknown>>) => boolean;
+          readonly resolve: (resume: () => void) => void;
+        }
+      | undefined;
     const proxy = net.createServer((client) => {
       const upstream = net.connect(broker);
       sockets.add(client).add(upstream);
@@ -99,9 +104,13 @@ nodeTest(
               writeMessage(client, frame);
             }
           };
-          if (hold?.(frame) === true) {
-            observe?.(forward);
-            hold = undefined;
+          if (heldReply?.matches(frame) === true) {
+            let release: (() => void) | undefined = forward;
+            heldReply.resolve(() => {
+              release?.();
+              release = undefined;
+            });
+            heldReply = undefined;
           } else {
             forward();
           }
@@ -114,9 +123,8 @@ nodeTest(
         socket.destroy();
       }
       await proxy[Symbol.asyncDispose]();
-      runtime.remove();
     });
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = join(runtime.path, "broker");
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = runtime.path;
     proxy.listen(prepareBrokerSocketPath());
     await once(proxy, "listening");
 
@@ -134,17 +142,13 @@ nodeTest(
         heldList = undefined;
         lookup = { resolveTarget };
       }
-      hold = (frame) =>
-        frame["type"] === type &&
-        (type === "sessions"
-          ? frame["requestId"] === heldList && frame["more"] !== true
-          : frame["messageId"] === heldId);
-      observe = (forward) => {
-        let release: (() => void) | undefined = forward;
-        held.resolve(() => {
-          release?.();
-          release = undefined;
-        });
+      heldReply = {
+        matches: (frame) =>
+          frame["type"] === type &&
+          (type === "sessions"
+            ? frame["requestId"] === heldList && frame["more"] !== true
+            : frame["messageId"] === heldId),
+        resolve: held.resolve,
       };
       return held.promise;
     }

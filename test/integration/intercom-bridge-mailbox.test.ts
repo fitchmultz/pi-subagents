@@ -18,7 +18,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { X509Certificate } from "node:crypto";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
-import { exec, start, stop, parseCredential, bridgeApi } from "../support/intercom-bridge.ts";
+import { bridgeHome, bridgeKeys } from "../support/bridge-fixture-setup.ts";
+import { exec, start, stop, bridgeApi } from "../support/intercom-bridge.ts";
 import { assertDefined, json, readJson, record, records, text } from "../support/assertions.ts";
 import {
   envelope,
@@ -32,12 +33,7 @@ nodeTest(
   "persistent mailbox survives restart, lease, broker outage and bounded paging",
   { timeout: 60000 },
   async (t) => {
-    const root = mkdtempSync("/tmp/pib-mailbox-");
-    const previous = process.env["PI_CODING_AGENT_DIR"];
-    const previousTmp = process.env["TMPDIR"];
-    process.env["PI_CODING_AGENT_DIR"] = join(root, "agent");
-    process.env["TMPDIR"] = root;
-    const env = { ...process.env, HOME: root, TMP: root, TEMP: root };
+    const { root, env } = bridgeHome(t);
     const peer = new IntercomClient();
     peer.on("error", () => {
       /* Broker outage is verified through mailbox reads below. */
@@ -45,26 +41,8 @@ nodeTest(
     let broker: ReturnType<typeof start> | undefined;
     let bridge: ReturnType<typeof start> | undefined;
     try {
-      const credential = parseCredential(
-        json(
-          (
-            await exec(
-              process.execPath,
-              [
-                join(repo, "scripts/intercom-bridge-credentials.mjs"),
-                "init",
-                join(root, "keys"),
-                "--cwd",
-                root,
-              ],
-              { env },
-            )
-          ).stdout,
-        ),
-      );
-      const configPath = join(root, "keys/config.json");
+      const { credential, configPath } = await bridgeKeys(root, env, "grok-bot");
       const config = record(readJson(configPath));
-      config["port"] = 0;
       config["stateDir"] = join(root, "mailbox");
       mkdirSync(text(config["stateDir"]), { mode: 0o700 });
       writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
@@ -860,17 +838,6 @@ nodeTest(
       if (broker) {
         await stop(broker.child);
       }
-      if (previous === undefined) {
-        delete process.env["PI_CODING_AGENT_DIR"];
-      } else {
-        process.env["PI_CODING_AGENT_DIR"] = previous;
-      }
-      if (previousTmp === undefined) {
-        delete process.env["TMPDIR"];
-      } else {
-        process.env["TMPDIR"] = previousTmp;
-      }
-      rmSync(root, { recursive: true, force: true });
     }
   },
 );

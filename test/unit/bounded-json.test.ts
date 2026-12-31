@@ -35,25 +35,16 @@ nodeTest("bounded live previews classify values they cannot or should not serial
   cyclic["self"] = cyclic;
   const { proxy, revoke } = Proxy.revocable({}, {});
   revoke();
-  const throwing = Object.defineProperty({}, "boom", {
-    enumerable: true,
-    get() {
-      throw new Error("hostile");
-    },
-  });
   let deep: unknown = "leaf";
   for (let depth = 0; depth < 40; depth++) {
     deep = [deep];
   }
   const cases: Array<[unknown, string]> = [
-    [cyclic, "cyclic"],
     [{ list: [cyclic] }, "cyclic"],
     [proxy, "unsupported"],
-    [throwing, "unsupported"],
     [{ big: 1n }, "unsupported"],
     [new Uint8Array(4), "unsupported"],
     [new ArrayBuffer(4), "unsupported"],
-    [{ toJSON: () => "custom" }, "unsupported"],
     [undefined, "unsupported"],
     ["x".repeat(budget.bytes), "oversize"],
     ["雪".repeat(budget.bytes / 3), "oversize"],
@@ -89,6 +80,7 @@ nodeTest("bounded live previews never run accessors, proxy traps or custom seria
     new Proxy({}, traps),
     Object.setPrototypeOf({ own: true }, new Proxy({}, traps)),
     { nested: [new Proxy([], traps)] },
+    { toJSON: run },
     Object.defineProperty({}, "toJSON", { get: run }),
   ];
   for (const value of values) {

@@ -30,6 +30,15 @@ function settings(t: TestContext, listTimeoutMs: number, sendTimeoutMs: number):
   return dir;
 }
 
+function replyAfter(socket: Socket, frame: UnknownRecord, ms: number): void {
+  const timer = setTimeout(() => {
+    if (!socket.destroyed) {
+      writeMessage(socket, frame);
+    }
+  }, ms).unref();
+  socket.once("close", () => clearTimeout(timer));
+}
+
 async function broker(
   t: TestContext,
   request: (socket: Socket, frame: UnknownRecord, name: string) => void,
@@ -55,12 +64,7 @@ async function broker(
             if (registrationDelay === undefined) {
               writeMessage(socket, registration);
             } else {
-              const timer = setTimeout(() => {
-                if (!socket.destroyed) {
-                  writeMessage(socket, registration);
-                }
-              }, registrationDelay).unref();
-              socket.once("close", () => clearTimeout(timer));
+              replyAfter(socket, registration, registrationDelay);
             }
           } else if (frame["type"] === "list" || frame["type"] === "send") {
             request(socket, frame, name);
@@ -232,21 +236,16 @@ await test(
   { timeout: 12_000 },
   async (t) => {
     settings(t, 8_000, 120);
-    const held = Promise.withResolvers<undefined>();
+    const held: PromiseWithResolvers<void> = Promise.withResolvers();
     const roster: (() => void)[] = [];
-    const timers = new Set<NodeJS.Timeout>();
-    deferCleanup(t, () => {
-      for (const timer of timers) {
-        clearTimeout(timer);
-      }
-    });
+    const rosterReaders = new Set([
+      "intercom-list@direct",
+      "intercom-list@lead",
+      "intercom-list@batch",
+    ]);
     await broker(t, (socket, frame, name) => {
       if (frame["type"] === "list") {
-        if (
-          name === "intercom-list@direct" ||
-          name === "intercom-list@lead" ||
-          name === "intercom-list@batch"
-        ) {
+        if (rosterReaders.delete(name)) {
           if (name === "intercom-list@lead") {
             assert.equal(frame["projectLeads"], true);
             assert.equal(frame["publishTo"], "lead");
@@ -256,8 +255,8 @@ await test(
               sessions(socket, frame["requestId"]);
             }
           });
-          if (roster.length === 3) {
-            held.resolve(undefined);
+          if (rosterReaders.size === 0) {
+            held.resolve();
           }
         } else {
           sessions(socket, frame["requestId"]);
@@ -265,20 +264,16 @@ await test(
         return;
       }
       const messageId = text(record(frame["message"])["id"]);
+      const ack = { type: "delivered", messageId };
       if (messageId.endsWith("late")) {
-        timers.add(
-          setTimeout(() => {
-            if (!socket.destroyed) {
-              writeMessage(socket, { type: "delivered", messageId });
-            }
-          }, 400),
-        );
+        replyAfter(socket, ack, 400);
       } else {
-        writeMessage(socket, { type: "delivered", messageId });
+        writeMessage(socket, ack);
       }
     });
     const cli = async (command: string, origin: string, input: UnknownRecord = {}) => {
       const child = runNode(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
+        signal: t.signal,
         timeout: 12_000,
       });
       child.child.stdin?.end(JSON.stringify({ version: 1, command, origin, ...input }));
@@ -302,12 +297,21 @@ await test(
       requests: [send("first", "batch-late"), send("second", "batch-ok")],
     });
     const sending = cli("send", "send", send("first", "direct-late"));
-    await held.promise;
-    await delay(5_500);
-    for (const publish of roster) {
-      publish();
+    async function releaseRoster() {
+      await held.promise;
+      // Reply after the default 5s deadline, but within the receiving profile's 8s deadline.
+      await delay(5_500, undefined, { signal: t.signal });
+      for (const publish of roster) {
+        publish();
+      }
     }
-    const [listed, published, batched, sent] = await Promise.all([direct, leads, batch, sending]);
+    const [listed, published, batched, sent] = await Promise.all([
+      direct,
+      leads,
+      batch,
+      sending,
+      releaseRoster(),
+    ]);
     const [late, ok] = records(batched["results"]);
     assert.deepEqual(
       {

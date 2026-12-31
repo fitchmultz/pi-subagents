@@ -4,6 +4,87 @@ import { test as nodeTest } from "node:test";
 import type { DurableContext } from "../../src/durable/types.ts";
 import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 import { createRoamCardHarness } from "../support/roam-card-harness.ts";
+import { captureRoamWebFacet } from "../support/roam-web-copy.ts";
+
+function createMockRoamAgent() {
+  const addCalls: Record<string, unknown>[] = [];
+  const setModelCalls: Record<string, unknown>[] = [];
+  const setToolsCalls: Record<string, unknown>[] = [];
+  const existingSubagents: { conversation: string; name: string }[] = [];
+  const flags = {
+    failFirstTaken: false,
+    failAlreadyRegistered: false,
+    failModelValidation: false,
+    failUnexpected: false,
+    failMissingConversation: false,
+  };
+  const makeAgent = (ticks: readonly string[]) => ({
+    granted: new Set(ticks),
+    subagents: {
+      get value() {
+        // Matches real Chord Followed member behavior when AgentKind is held without follow.
+        throw Object.assign(
+          new Error("subagents: a followed member has a value only while something follows it"),
+          { code: "not_ready" },
+        );
+      },
+    },
+    addAgent: async (input: Record<string, unknown>) => {
+      if (flags.failUnexpected) {
+        throw new Error("boom");
+      }
+      if (flags.failAlreadyRegistered) {
+        throw new Error("sessions: conversation 55 is a subagent already");
+      }
+      if (flags.failModelValidation && ("model" in input || "location" in input)) {
+        throw new Error("sessions: model is not available in this session");
+      }
+      if (
+        existingSubagents.some((row) => row.name === input["name"]) ||
+        (flags.failFirstTaken && input["name"] === "race-name")
+      ) {
+        if (input["name"] === "race-name") {
+          flags.failFirstTaken = false;
+        }
+        throw Object.assign(
+          new Error(`sessions: a subagent named ${String(input["name"])} exists already`),
+          { details: { message: { key: "agentNameTaken" } } },
+        );
+      }
+      addCalls.push(input);
+      existingSubagents.push({
+        conversation: String(input["conversation"]),
+        name: String(input["name"]),
+      });
+      return null;
+    },
+    setModel: async (input: Record<string, unknown>) => {
+      if (flags.failMissingConversation) {
+        throw Object.assign(new Error("This conversation isn't one of this session's."), {
+          details: { message: { key: "noConversation" } },
+        });
+      }
+      if (flags.failUnexpected) {
+        throw new Error("sync boom");
+      }
+      setModelCalls.push(input);
+      return null;
+    },
+    setTools: async (input: Record<string, unknown>) => {
+      if (flags.failMissingConversation) {
+        throw Object.assign(new Error("This conversation isn't one of this session's."), {
+          details: { message: { key: "noConversation" } },
+        });
+      }
+      if (flags.failUnexpected) {
+        throw new Error("tools sync boom");
+      }
+      setToolsCalls.push(input);
+      return null;
+    },
+  });
+  return { addCalls, setModelCalls, setToolsCalls, flags, makeAgent };
+}
 
 nodeTest("Roam facets register switches, settings, and child host sync", async (t) => {
   const harness = await createRoamCardHarness(t);
@@ -18,6 +99,21 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
     webMod,
     workerState,
   } = harness;
+  const ctx: DurableContext & { readonly telemetry: object; readonly value: unknown } = {
+    abortSignal: undefined,
+    telemetry: {},
+    value: () => undefined,
+  };
+  const setAgent = (agent: unknown) => {
+    workerState.harness = {
+      closing: false,
+      objects: {
+        here: { info: { value: { workspace: "ws-1" } } },
+        ...(agent === undefined ? {} : { agent }),
+      },
+    };
+  };
+
   await t.test(
     "nearest switches filter only the selected tools and leave lifecycle installed",
     async () => {
@@ -118,23 +214,7 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
   );
 
   await t.test("registers separate Pi Subagents settings with English and German copy", () => {
-    let pageKind: unknown;
-    let switchesPage: unknown;
-    let translations: unknown;
-    assert.ok(typeof webMod["default"] === "function");
-    Reflect.apply(webMod["default"], undefined, [
-      {},
-      {
-        capturePage(kind: unknown, page: unknown) {
-          pageKind = kind;
-          switchesPage = page;
-        },
-        contribute(_registry: unknown, value: unknown) {
-          translations = value;
-        },
-      },
-    ]);
-    assert.ok(isRecord(pageKind) && isRecord(switchesPage));
+    const { pageKind, switchesPage, catalogs, copy } = captureRoamWebFacet(webMod);
     assert.equal(pageKind["name"], "fitchmultz.subagents.tools");
     assert.deepEqual(switchDeclaration, [["delegate", "agent_runs", "intercom"], "Pi Subagents"]);
     assert.deepEqual(switchesPage["switches"], ["delegate", "agent_runs", "intercom"]);
@@ -142,42 +222,24 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
     assert.deepEqual(Object.keys(switchesPage["labels"]), ["delegate", "agent_runs", "intercom"]);
     const note = switchesPage["note"];
     assert.ok(isRecord(note) && typeof note["key"] === "string");
-    const noteKey = note["key"];
-    assert.ok(isUnknownArray(translations));
-    const entries = translations.map((entry) => {
-      assert.ok(
-        isRecord(entry) && isRecord(entry["messages"]) && typeof entry["locale"] === "string",
-      );
-      return [entry["locale"], entry["messages"]] as const;
-    });
-    assert.deepEqual(
-      entries.map(([locale]) => locale),
-      ["en", "de"],
-    );
-    const catalogs = new Map(entries);
+    assert.deepEqual([...catalogs.keys()], ["en", "de"]);
     const en = catalogs.get("en");
     const de = catalogs.get("de");
     assert.ok(en !== undefined && de !== undefined);
-    assert.ok(Object.hasOwn(en, noteKey));
+    assert.ok(Object.hasOwn(en, note["key"]));
     assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
-    assert.equal(Object.hasOwn(en, "answered"), false);
-    const callMessage = (
-      catalog: Record<string, unknown>,
-      key: string,
-      ...args: unknown[]
-    ): string => {
-      const entry = catalog[key];
-      assert.ok(typeof entry === "function");
-      return String(Reflect.apply(entry, undefined, args));
-    };
-    assert.equal(callMessage(en, "managed", 1, "first"), "Used subagent controls");
-    assert.equal(callMessage(en, "managed", 3, "later"), "used subagent controls 3 times");
-    assert.equal(callMessage(en, "communicated", 1, "first"), "Used Intercom");
-    assert.equal(callMessage(en, "communicated", 3, "later"), "used Intercom 3 times");
-    assert.equal(callMessage(de, "managed", 1, "first"), "Subagenten-Steuerung genutzt");
-    assert.equal(callMessage(de, "managed", 3, "later"), "Subagenten-Steuerung 3-mal genutzt");
-    assert.equal(callMessage(de, "communicated", 1, "first"), "Intercom genutzt");
-    assert.equal(callMessage(de, "communicated", 3, "later"), "Intercom 3-mal genutzt");
+    for (const [locale, key, count, place, expected] of [
+      ["en", "managed", 1, "first", "Used subagent controls"],
+      ["en", "managed", 3, "later", "used subagent controls 3 times"],
+      ["en", "communicated", 1, "first", "Used Intercom"],
+      ["en", "communicated", 3, "later", "used Intercom 3 times"],
+      ["de", "managed", 1, "first", "Subagenten-Steuerung genutzt"],
+      ["de", "managed", 3, "later", "Subagenten-Steuerung 3-mal genutzt"],
+      ["de", "communicated", 1, "first", "Intercom genutzt"],
+      ["de", "communicated", 3, "later", "Intercom 3-mal genutzt"],
+    ] as const) {
+      assert.equal(copy(locale, key, count, place), expected);
+    }
   });
 
   await t.test("settings reads and lock checks normalize legacy switches", async () => {
@@ -241,104 +303,15 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
   });
 
   await t.test(
-    "worker registers delegated children without reading unfollowed subagents.value, passes explicit tools, retries fallback, and syncs model/tools",
+    "worker registers delegated children without reading unfollowed subagents.value and retries collisions or validation fallback",
     async () => {
       const registerChild = capturedOptions.registerChild;
-      const syncChildModel = capturedOptions.syncChildModel;
-      assert.ok(registerChild !== undefined && syncChildModel !== undefined);
-      const ctx: DurableContext & { readonly telemetry: object; readonly value: unknown } = {
-        abortSignal: undefined,
-        telemetry: {},
-        value: () => undefined,
-      };
-      const addCalls: Record<string, unknown>[] = [];
-      const setModelCalls: Record<string, unknown>[] = [];
-      const setToolsCalls: Record<string, unknown>[] = [];
-      const existingSubagents: { conversation: string; name: string }[] = [];
-      let failFirstTaken = false;
-      let failAlreadyRegistered = false;
-      let failModelValidation = false;
-      let failUnexpected = false;
-      let failMissingConversation = false;
-      const makeAgent = (ticks: readonly string[]) => ({
-        granted: new Set(ticks),
-        subagents: {
-          get value() {
-            // Matches real Chord Followed member behavior when AgentKind is held without follow.
-            throw Object.assign(
-              new Error("subagents: a followed member has a value only while something follows it"),
-              { code: "not_ready" },
-            );
-          },
-        },
-        addAgent: async (input: Record<string, unknown>) => {
-          if (failUnexpected) {
-            throw new Error("boom");
-          }
-          if (failAlreadyRegistered) {
-            throw new Error("sessions: conversation 55 is a subagent already");
-          }
-          if (failModelValidation && ("model" in input || "location" in input)) {
-            throw new Error("sessions: model is not available in this session");
-          }
-          if (
-            existingSubagents.some((row) => row.name === input["name"]) ||
-            (failFirstTaken && input["name"] === "race-name")
-          ) {
-            if (input["name"] === "race-name") {
-              failFirstTaken = false;
-            }
-            throw Object.assign(
-              new Error(`sessions: a subagent named ${String(input["name"])} exists already`),
-              {
-                details: { message: { key: "agentNameTaken" } },
-              },
-            );
-          }
-          addCalls.push(input);
-          existingSubagents.push({
-            conversation: String(input["conversation"]),
-            name: String(input["name"]),
-          });
-          return null;
-        },
-        setModel: async (input: Record<string, unknown>) => {
-          if (failMissingConversation) {
-            throw Object.assign(new Error("This conversation isn't one of this session's."), {
-              details: { message: { key: "noConversation" } },
-            });
-          }
-          if (failUnexpected) {
-            throw new Error("sync boom");
-          }
-          setModelCalls.push(input);
-          return null;
-        },
-        setTools: async (input: Record<string, unknown>) => {
-          if (failMissingConversation) {
-            throw Object.assign(new Error("This conversation isn't one of this session's."), {
-              details: { message: { key: "noConversation" } },
-            });
-          }
-          if (failUnexpected) {
-            throw new Error("tools sync boom");
-          }
-          setToolsCalls.push(input);
-          return null;
-        },
-      });
+      assert.ok(registerChild !== undefined);
+      const mock = createMockRoamAgent();
       const prevHarness = workerState.harness;
       const errorsBefore = restoreErrors.length;
       try {
-        // 1) Registers child with name, resolved model, persistence, location, forkedAt, and explicit tools
-        //    without touching unfollowed agent.subagents.value.
-        workerState.harness = {
-          closing: false,
-          objects: {
-            here: { info: { value: { workspace: "ws-1" } } },
-            agent: makeAgent(["read", "spawn", "configure"]),
-          },
-        };
+        setAgent(mock.makeAgent(["read", "spawn", "configure"]));
         await registerChild(
           {
             runId: 10,
@@ -355,7 +328,7 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
           ctx,
         );
-        assert.deepEqual(addCalls, [
+        assert.deepEqual(mock.addCalls, [
           {
             conversation: "42",
             name: "recon-roam",
@@ -372,25 +345,23 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
         ]);
 
-        // 2) Duplicate name triggers server agentNameTaken and retries with -runId; "main" avoided; race retried.
+        // Duplicate name, reserved "main", and race collisions retry with -runId.
         await registerChild(
           { runId: 11, conversationId: 43, name: "recon-roam", label: "recon-roam" },
           ctx,
         );
-        assert.equal(addCalls.at(-1)?.name, "recon-roam-11");
-
+        assert.equal(mock.addCalls.at(-1)?.["name"], "recon-roam-11");
         await registerChild({ runId: 12, conversationId: 44, name: "main", label: "main" }, ctx);
-        assert.equal(addCalls.at(-1)?.name, "main-12");
-
-        failFirstTaken = true;
+        assert.equal(mock.addCalls.at(-1)?.["name"], "main-12");
+        mock.flags.failFirstTaken = true;
         await registerChild(
           { runId: 13, conversationId: 45, name: "race-name", label: "race-name" },
           ctx,
         );
-        assert.equal(addCalls.at(-1)?.name, "race-name-13");
+        assert.equal(mock.addCalls.at(-1)?.["name"], "race-name-13");
 
-        // 3) Model/location validation failure retries once without model/location so child still registers.
-        failModelValidation = true;
+        // Model/location validation failure retries once with the base payload.
+        mock.flags.failModelValidation = true;
         await registerChild(
           {
             runId: 19,
@@ -404,56 +375,54 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
           ctx,
         );
-        failModelValidation = false;
-        assert.deepEqual(addCalls.at(-1), {
+        mock.flags.failModelValidation = false;
+        assert.deepEqual(mock.addCalls.at(-1), {
           conversation: "59",
           name: "hidden-model-child",
           forkedAt: 3,
           tools: ["read", "intercom"],
         });
-        assert.equal(restoreErrors.length, errorsBefore);
 
-        // 4) >200-char names clamped cleanly to <=200 chars.
+        // >200-char names clamp cleanly; already-registered conversations are idempotent.
         await registerChild(
           { runId: 14, conversationId: 46, name: "x".repeat(250), label: "x".repeat(250) },
           ctx,
         );
-        assert.equal(String(addCalls.at(-1)?.name).length, 200);
-
-        // 5) Already registered conversation is idempotent without error report.
-        failAlreadyRegistered = true;
+        assert.equal(String(mock.addCalls.at(-1)?.["name"]).length, 200);
+        mock.flags.failAlreadyRegistered = true;
         await registerChild({ runId: 15, conversationId: 55, name: "dup-conv" }, ctx);
-        failAlreadyRegistered = false;
+        mock.flags.failAlreadyRegistered = false;
         assert.equal(restoreErrors.length, errorsBefore);
 
-        // 6) Missing spawn tick or missing agent falls back gracefully without throwing.
-        workerState.harness = {
-          closing: false,
-          objects: {
-            here: { info: { value: { workspace: "ws-1" } } },
-            agent: makeAgent(["read"]),
-          },
-        };
-        const countBefore = addCalls.length;
+        // Missing spawn tick or agent is a no-op; unexpected errors report without throwing.
+        const countBefore = mock.addCalls.length;
+        setAgent(mock.makeAgent(["read"]));
         await registerChild({ runId: 16, conversationId: 56, name: "no-spawn" }, ctx);
-        assert.equal(addCalls.length, countBefore);
-
-        workerState.harness = {
-          closing: false,
-          objects: { here: { info: { value: { workspace: "ws-1" } } } },
-        };
+        setAgent(undefined);
         await registerChild({ runId: 17, conversationId: 57, name: "no-agent" }, ctx);
-        assert.equal(addCalls.length, countBefore);
+        assert.equal(mock.addCalls.length, countBefore);
 
-        // 7) syncChildModel updates AgentKind.setModel (preserving persistence only when defined)
-        //    and AgentKind.setTools, ignoring unregistered conversations.
-        workerState.harness = {
-          closing: false,
-          objects: {
-            here: { info: { value: { workspace: "ws-1" } } },
-            agent: makeAgent(["read", "spawn", "configure"]),
-          },
-        };
+        setAgent(mock.makeAgent(["read", "spawn", "configure"]));
+        mock.flags.failUnexpected = true;
+        await registerChild({ runId: 18, conversationId: 58, name: "err-child" }, ctx);
+        assert.equal(restoreErrors.length, errorsBefore + 1);
+      } finally {
+        workerState.harness = prevHarness;
+        restoreErrors.length = errorsBefore;
+      }
+    },
+  );
+
+  await t.test(
+    "worker syncs child models and tools, omits undefined persistence keys, and handles errors",
+    async () => {
+      const syncChildModel = capturedOptions.syncChildModel;
+      assert.ok(syncChildModel !== undefined);
+      const mock = createMockRoamAgent();
+      const prevHarness = workerState.harness;
+      const errorsBefore = restoreErrors.length;
+      try {
+        setAgent(mock.makeAgent(["read", "spawn", "configure"]));
         await syncChildModel(
           {
             conversationId: 42,
@@ -465,7 +434,7 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
           ctx,
         );
-        assert.deepEqual(setModelCalls, [
+        assert.deepEqual(mock.setModelCalls, [
           {
             conversation: "42",
             model: {
@@ -477,14 +446,10 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
             },
           },
         ]);
-        assert.deepEqual(setToolsCalls, [
-          {
-            conversation: "42",
-            tools: ["read", "edit", "intercom"],
-          },
+        assert.deepEqual(mock.setToolsCalls, [
+          { conversation: "42", tools: ["read", "edit", "intercom"] },
         ]);
 
-        // When persistence fields are omitted, ModelChoice does not include those keys.
         await syncChildModel(
           {
             conversationId: 42,
@@ -493,12 +458,12 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
           ctx,
         );
-        const secondModel = setModelCalls[1]?.model;
+        const secondModel = mock.setModelCalls[1]?.["model"];
         assert.ok(isRecord(secondModel));
         assert.equal(Object.hasOwn(secondModel, "persistence"), false);
         assert.equal(Object.hasOwn(secondModel, "renewPersistentDeadline"), false);
 
-        failMissingConversation = true;
+        mock.flags.failMissingConversation = true;
         await syncChildModel(
           {
             conversationId: 99,
@@ -507,12 +472,10 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
           ctx,
         );
-        failMissingConversation = false;
+        mock.flags.failMissingConversation = false;
         assert.equal(restoreErrors.length, errorsBefore);
 
-        // 8) Unexpected server errors are reported via reportError without breaking delegation/continue.
-        failUnexpected = true;
-        await registerChild({ runId: 18, conversationId: 58, name: "err-child" }, ctx);
+        mock.flags.failUnexpected = true;
         await syncChildModel(
           {
             conversationId: 42,
@@ -521,8 +484,7 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           },
           ctx,
         );
-        failUnexpected = false;
-        assert.equal(restoreErrors.length, errorsBefore + 3);
+        assert.equal(restoreErrors.length, errorsBefore + 2);
       } finally {
         workerState.harness = prevHarness;
         restoreErrors.length = errorsBefore;

@@ -7,26 +7,25 @@ import { installProcessCancellation, runDetached } from "./process-cancellation.
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/check-compat.mjs [--phase base|integration [--shard i/N]]\n\nRun selected-host full CI and native package checks with actual editor receipts.\nAn owned temporary editor checkout is removed after checks; supplied sources stay read-only.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT optionally supplies a clean frozen Git checkout.\nExamples:\n  npm run check:compat\n  PI_EDITOR_RECEIPT_TEST_ROOT=/path/to/pi-apply-edits npm run check:compat\nExit codes: 0 passed; 1 invalid input, unavailable source or failed checks.",
+    "Usage: node scripts/check-compat.mjs [--phase smoke|tests|base|integration [--shard i/N]]\n\nRun selected-host full CI and native package checks with actual editor receipts.\nShards are supported in the tests and integration phases.\nAn owned temporary editor checkout is removed after checks; supplied sources stay read-only.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT optionally supplies a clean frozen Git checkout.\nExamples:\n  npm run check:compat\n  PI_EDITOR_RECEIPT_TEST_ROOT=/path/to/pi-apply-edits npm run check:compat\nExit codes: 0 passed; 1 invalid input, unavailable source or failed checks.",
   );
   process.exit(0);
 }
 const phaseArgs = process.argv.slice(2);
+const phase = phaseArgs[1];
 if (phaseArgs.length > 0) {
-  assert.equal(phaseArgs[0], "--phase", "Expected --phase base|integration; use --help");
-  const phase = phaseArgs[1];
+  assert.equal(phaseArgs[0], "--phase", "Expected --phase; use --help");
   assert.ok(
-    phase === "base" || phase === "integration",
-    `Invalid --phase "${phase ?? ""}"; expected base or integration`,
+    phase === "smoke" || phase === "tests" || phase === "base" || phase === "integration",
+    `Invalid --phase "${phase ?? ""}"; expected smoke, tests, base or integration`,
   );
   if (phaseArgs.length > 2) {
-    assert.equal(
-      phaseArgs[2],
-      "--shard",
-      "Expected --phase base|integration [--shard i/N]; use --help",
-    );
+    assert.equal(phaseArgs[2], "--shard", "Expected --shard i/N; use --help");
     assert.equal(phaseArgs.length, 4, "Unexpected arguments; use --help");
-    assert.equal(phase, "integration", "--shard requires --phase integration");
+    assert.ok(
+      phase === "tests" || phase === "integration",
+      "--shard requires --phase tests or integration",
+    );
     const shard = phaseArgs[3] ?? "";
     assert.match(shard, /^[1-9]\d*\/[1-9]\d*$/, "Expected --shard i/N with positive integers");
     const [index, total] = shard.split("/").map(Number);
@@ -34,10 +33,12 @@ if (phaseArgs.length > 0) {
       index !== undefined && total !== undefined && index <= total,
       "Expected --shard i/N with 1 <= i <= N",
     );
-    const count = readdirSync(new URL("../test/integration/", import.meta.url)).filter((name) =>
-      name.endsWith(".test.ts"),
-    ).length;
-    assert.ok(total <= count, `Expected --shard i/n with n <= ${count} integration test files`);
+    for (const suite of phase === "tests" ? ["unit", "integration"] : ["integration"]) {
+      const count = readdirSync(new URL(`../test/${suite}/`, import.meta.url)).filter((name) =>
+        name.endsWith(".test.ts"),
+      ).length;
+      assert.ok(total <= count, `Expected --shard i/n with n <= ${count} ${suite} test files`);
+    }
   }
 }
 await import("./compat-host.mjs");
@@ -47,11 +48,10 @@ const run = async (
   /** @type {string[]} */ args,
   /** @type {import("node:child_process").SpawnOptions} */ options = {},
 ) => {
-  // Outlasts the 1_200_000 ms integration watchdog in scripts/run-tests.mjs.
   const result = await runDetached(command, args, {
     stdio: "inherit",
     ...options,
-    timeout: 1_500_000,
+    timeout: options.timeout ?? 1_500_000,
     signal: cancellation.signal,
   });
   assert.equal(
@@ -63,9 +63,8 @@ const run = async (
 };
 const git = (/** @type {string} */ cwd, /** @type {string[]} */ args) =>
   run("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
-const root = mkdtempSync(join(tmpdir(), "ps-editor-"));
-let editor = join(root, "source");
-try {
+async function prepareEditor(/** @type {string} */ root) {
+  let editor = join(root, "source");
   const supplied = process.env["PI_EDITOR_RECEIPT_TEST_ROOT"];
   const prepared = supplied !== undefined && process.env["PI_EDITOR_RECEIPT_PREPARED"] === "1";
   /** @type {string | undefined} */
@@ -125,17 +124,30 @@ try {
       },
     }),
   );
-  const env = { ...process.env, PI_EDITOR_RECEIPT_TEST_ROOT: editor };
+  return editor;
+}
+
+let root;
+try {
+  const env = { ...process.env };
+  if (phase !== "smoke") {
+    root = mkdtempSync(join(tmpdir(), "ps-editor-"));
+    env["PI_EDITOR_RECEIPT_TEST_ROOT"] = await prepareEditor(root);
+  }
   await run(
     "npm",
     ["run", ...(phaseArgs.length > 0 ? ["ci:runtime", "--", ...phaseArgs] : ["ci"])],
     {
       env,
+      // Both test watchdogs and their cleanup must fit within the combined phase.
+      ...(phase === "tests" ? { timeout: 1_600_000 } : {}),
     },
   );
 } finally {
   try {
-    rmSync(root, { recursive: true, force: true });
+    if (root !== undefined) {
+      rmSync(root, { recursive: true, force: true });
+    }
   } finally {
     cancellation.finish();
   }

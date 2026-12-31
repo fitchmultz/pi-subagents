@@ -204,7 +204,7 @@ export async function openParentSession({
           async execute() { return { content: [], details: {} }; },
         });
         for(const event of ['resolve','set']) pi.events.on('pi-change-working-dir:'+event+'-execution-cwd',r=>{
-          if(!ctx || r.sessionManager!==ctx.sessionManager || ${JSON.stringify(invalid)}==='missing-resolver' || ${JSON.stringify(invalid)}==='wrong-owner') return;
+          if(!ctx || r.sessionManager!==ctx.sessionManager || ${JSON.stringify(invalid)}==='missing-resolver') return;
           if(event==='set' && ${JSON.stringify(invalid)}==='missing-setter') return;
           r.result={cwd:ctx.cwd,...(${JSON.stringify(invalid)}==='error'?{error:'CWD_OWNER_CONTROLLED_ERROR'}:{})};
           if(event==='set' && ${JSON.stringify(invalid)}!=='wrong-directory') r.result={cwd:r.path};

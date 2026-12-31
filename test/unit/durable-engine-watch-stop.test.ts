@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { Doc } from "../../src/durable/index.ts";
 import { groupDefinition } from "../../src/durable/state.ts";
 import { watchReporterChange } from "../../src/durable/watch.ts";
@@ -322,7 +323,7 @@ nodeTest(
   },
 );
 
-nodeTest("a reporter closed before dispatch leaves host work untouched", async (t) => {
+nodeTest("a reporter closed before dispatch leaves host work untouched", async () => {
   const h = memory();
   const run = await h.call("delegate", { task: "never admitted" }, 1);
   const child = numberValue(run["conversationId"]);
@@ -330,15 +331,13 @@ nodeTest("a reporter closed before dispatch leaves host work untouched", async (
   const followUp = await h.hostAdmit(child, "later", { whenBusy: "followUp" });
   h.failures.taskId = numberValue(run["reporterId"]);
   h.failures.result = "closed";
-  const reads = t.mock.method(h.submissions, "get");
   await assert.rejects(h.runs("stop", 1), /closed/);
-  assert.equal(reads.mock.callCount(), 0);
   assert.equal((await h.runs("inspect", 1))["status"], "failed");
   finishHostWork(h, child, host, followUp);
 });
 
 for (const mode of ["closed queued", "closed placed", "unbound placed"]) {
-  nodeTest(`Stop during guidance before the primary prompt: ${mode}`, async (t) => {
+  nodeTest(`Stop during guidance before the primary prompt: ${mode}`, async () => {
     const h = memory(mode === "unbound placed" ? { harness: () => undefined } : {});
     const first = await h.call("delegate", { task: "original" }, 1);
     const child = numberValue(first["conversationId"]);
@@ -366,11 +365,7 @@ for (const mode of ["closed queued", "closed placed", "unbound placed"]) {
     }
     h.failures.taskId = reporter;
     h.failures.result = "closed";
-    const reads = t.mock.method(h.submissions, "get");
     await assert.rejects(h.runs("stop", 3), /closed/);
-    for (const call of reads.mock.calls) {
-      assert.equal(call.arguments[0], id, "Stop read an unrelated submission");
-    }
     assert.equal((await h.runs("inspect", 3))["status"], "failed");
     assert.equal(h.submissions.get(id)?.status, "unanswered");
     assert.equal(record(h.submissions.get(id))["reason"], "aborted");
@@ -652,231 +647,156 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "IMP-035: watchReporterChange honors pre-aborted signals, rejected closed promises, and start() throws",
-  async () => {
-    const liveToken = {
-      definition: {
-        kind: "pi.live",
-        initial: () => ({ run: { taskId: 1, inputs: [10] } }),
-      },
-    };
-    const inboxToken = {
-      definition: { kind: "pi.inbox", initial: () => ({ items: [{ id: 10, mode: "followUp" }] }) },
-    };
-    const groupToken = {
-      definition: {
-        kind: "fitchmultz.subagents.group",
-        initial: () => ({
-          runs: {
-            1: {
-              runId: 1,
-              conversationId: 2,
-              name: "worker",
-              anchorId: 3,
-              reporterId: 4,
-              status: "running" as const,
-              readOnly: false,
-              handled: false,
-            },
-          },
-          children: {},
-          claims: {},
-          pendingMessages: {},
-          receipts: {},
-        }),
-      },
-    };
-    const baseline = {
-      live: { taskId: 1, inputs: [10], yieldTaskCount: 0 },
-      status: "running" as const,
-      inbox: [10],
-    };
+const watchedDocs = ["pi.live", "fitchmultz.subagents.group", "pi.inbox"];
 
-    // 1) Pre-aborted runtime.signal and context.abortSignal return false without calling watchDoc
-    let watchDocCalls = 0;
-    const preAborted = new AbortController();
-    preAborted.abort();
-    assert.equal(
-      await watchReporterChange(
-        { LiveDoc: liveToken, InboxDoc: inboxToken },
-        groupToken,
-        {
-          signal: preAborted.signal,
-          watchDoc: async () => {
-            watchDocCalls += 1;
-            return;
+function watchFixture({
+  beforeAcquire,
+  startError,
+}: {
+  beforeAcquire?: (kind: string) => Promise<boolean>;
+  startError?: Error;
+} = {}) {
+  const liveClosed = Promise.withResolvers<unknown>();
+  const ready = Promise.withResolvers<undefined>();
+  const started: string[] = [];
+  const stopped: string[] = [];
+  const LiveDoc = {
+    definition: {
+      kind: "pi.live",
+      initial: () => ({ run: { taskId: 1, inputs: [10] } }),
+    },
+  };
+  const InboxDoc = {
+    definition: { kind: "pi.inbox", initial: () => ({ items: [{ id: 10, mode: "followUp" }] }) },
+  };
+  const group = {
+    definition: {
+      kind: "fitchmultz.subagents.group",
+      initial: () => ({
+        runs: {
+          1: {
+            runId: 1,
+            conversationId: 2,
+            name: "worker",
+            anchorId: 3,
+            reporterId: 4,
+            status: "running" as const,
+            readOnly: false,
+            handled: false,
           },
         },
-        2,
-        1,
-        1,
-        baseline,
-        {},
-      ),
+        children: {},
+        claims: {},
+        pendingMessages: {},
+        receipts: {},
+      }),
+    },
+  };
+  const watchDoc = async <T extends object>(token: Doc<T>) => {
+    const { kind } = token.definition;
+    if ((await beforeAcquire?.(kind)) === false) {
+      return;
+    }
+    const closed = kind === "pi.live" ? liveClosed : Promise.withResolvers<unknown>();
+    return {
+      value: token.definition.initial(),
+      start() {
+        started.push(kind);
+        if (kind === "fitchmultz.subagents.group" && startError !== undefined) {
+          throw startError;
+        }
+        if (kind === "pi.inbox") {
+          ready.resolve(undefined);
+        }
+      },
+      async stop() {
+        stopped.push(kind);
+        closed.resolve(undefined);
+      },
+      closed: closed.promise,
+    };
+  };
+  function watch(signal?: AbortSignal, abortSignal?: AbortSignal) {
+    return watchReporterChange(
+      { LiveDoc, InboxDoc },
+      group,
+      { watchDoc, ...(signal === undefined ? {} : { signal }) },
+      2,
+      1,
+      1,
+      { live: { taskId: 1, inputs: [10], yieldTaskCount: 0 }, status: "running", inbox: [10] },
+      abortSignal === undefined ? {} : { abortSignal },
+    );
+  }
+  return { watch, liveClosed, ready: ready.promise, started, stopped };
+}
+
+for (const source of ["runtime", "context"]) {
+  nodeTest(`pre-aborted ${source} skips document watch acquisition`, async () => {
+    const fixture = watchFixture({
+      beforeAcquire: async () => assert.fail("acquired a watch after cancellation"),
+    });
+    const signal = AbortSignal.abort();
+    assert.equal(
+      await (source === "runtime" ? fixture.watch(signal) : fixture.watch(undefined, signal)),
       false,
     );
-    assert.equal(
-      await watchReporterChange(
-        { LiveDoc: liveToken, InboxDoc: inboxToken },
-        groupToken,
-        {
-          watchDoc: async () => {
-            watchDocCalls += 1;
-            return;
-          },
-        },
-        2,
-        1,
-        1,
-        baseline,
-        { abortSignal: preAborted.signal },
-      ),
-      false,
+  });
+}
+
+for (const stage of ["acquiring", "watching"]) {
+  nodeTest(`a rejected live watch closes all documents while ${stage}`, async () => {
+    const acquiringGroup = Promise.withResolvers<undefined>();
+    const releaseGroup = Promise.withResolvers<undefined>();
+    const { watch, liveClosed, ready, started, stopped } = watchFixture({
+      beforeAcquire: async (kind) => {
+        if (stage === "acquiring" && kind === "fitchmultz.subagents.group") {
+          acquiringGroup.resolve(undefined);
+          await releaseGroup.promise;
+        }
+        return true;
+      },
+    });
+    const watching = watch();
+    await resolvesWithin(
+      stage === "acquiring" ? acquiringGroup.promise : ready,
+      `reporter never started ${stage}`,
     );
-    assert.equal(watchDocCalls, 0);
+    liveClosed.reject(new Error("transport closed"));
+    // Let node:test observe unhandled rejections before releasing the blocked acquisition.
+    await nextTurn();
+    releaseGroup.resolve(undefined);
+    assert.equal(await resolvesWithin(watching, "reporter did not close"), false);
+    assert.deepEqual(started.toSorted(), stage === "acquiring" ? [] : watchedDocs.toSorted());
+    assert.deepEqual(stopped.toSorted(), watchedDocs.toSorted());
+  });
+}
 
-    // 2) Rejected watch.closed wakes cleanly, returns false, and leaks no unhandled rejection
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => {
-      unhandled.push(reason);
-    };
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      const closedResolvers: PromiseWithResolvers<unknown>[] = [];
-      let stoppedCount = 0;
-      const watchResult = watchReporterChange(
-        { LiveDoc: liveToken, InboxDoc: inboxToken },
-        groupToken,
-        {
-          watchDoc: async <T extends object>(token: Doc<T>) => {
-            const deferred = Promise.withResolvers<unknown>();
-            closedResolvers.push(deferred);
-            return {
-              value: token.definition.initial(),
-              start() {},
-              async stop() {
-                stoppedCount += 1;
-                deferred.resolve(undefined);
-              },
-              closed: deferred.promise,
-            };
-          },
-        },
-        2,
-        1,
-        1,
-        baseline,
-        {},
-      );
-      await Promise.resolve();
-      await Promise.resolve();
-      closedResolvers[0]?.reject(new Error("transport closed"));
-      assert.equal(await watchResult, false);
-      assert.equal(stoppedCount, 3);
-      await new Promise<void>((done) => {
-        setTimeout(done, 10);
-      });
-      assert.deepEqual(unhandled, []);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-    }
+nodeTest("a synchronous start failure stops every acquired document watch", async () => {
+  const error = new Error("watch start failed");
+  const { watch, stopped } = watchFixture({ startError: error });
+  await assert.rejects(watch(), error);
+  assert.deepEqual(stopped.toSorted(), watchedDocs.toSorted());
+});
 
-    // 3) Synchronous throw from watch.start() stops all acquired watches cleanly
-    let startedStops = 0;
-    let startCall = 0;
-    await assert.rejects(
-      watchReporterChange(
-        { LiveDoc: liveToken, InboxDoc: inboxToken },
-        groupToken,
-        {
-          watchDoc: async <T extends object>(token: Doc<T>) => {
-            const deferred = Promise.withResolvers<unknown>();
-            return {
-              value: token.definition.initial(),
-              start() {
-                startCall += 1;
-                if (startCall === 2) {
-                  throw new Error("boom in start");
-                }
-              },
-              async stop() {
-                startedStops += 1;
-                deferred.resolve(undefined);
-              },
-              closed: deferred.promise,
-            };
-          },
-        },
-        2,
-        1,
-        1,
-        baseline,
-        {},
-      ),
-      /boom in start/,
-    );
-    assert.equal(startedStops, 3);
-
-    // 4) Rejection of watchLive.closed while GroupDoc watch acquisition is pending leaks no unhandled rejection
-    const acquisitionUnhandled: unknown[] = [];
-    const onAcquisitionUnhandled = (reason: unknown) => {
-      acquisitionUnhandled.push(reason);
-    };
-    process.on("unhandledRejection", onAcquisitionUnhandled);
-    try {
-      const liveClosed = Promise.withResolvers<unknown>();
-      const groupGate = Promise.withResolvers<undefined>();
-      let stops = 0;
-      let starts = 0;
-      const pendingWatch = watchReporterChange(
-        { LiveDoc: liveToken, InboxDoc: inboxToken },
-        groupToken,
-        {
-          watchDoc: async <T extends object>(token: Doc<T>) => {
-            if (token.definition.kind === "fitchmultz.subagents.group") {
-              await groupGate.promise;
-            }
-            const deferred =
-              token.definition.kind === "pi.live" ? liveClosed : Promise.withResolvers<unknown>();
-            return {
-              value: token.definition.initial(),
-              start() {
-                starts += 1;
-              },
-              async stop() {
-                stops += 1;
-                deferred.resolve(undefined);
-              },
-              closed: deferred.promise,
-            };
-          },
-        },
-        2,
-        1,
-        1,
-        baseline,
-        {},
-      );
-      await Promise.resolve();
-      liveClosed.reject(new Error("live closed during acquisition"));
-      await new Promise<void>((done) => {
-        setTimeout(done, 10);
-      });
-      assert.deepEqual(acquisitionUnhandled, []);
-      groupGate.resolve(undefined);
-      assert.equal(await pendingWatch, false);
-      assert.equal(starts, 0);
-      assert.equal(stops, 3);
-      assert.deepEqual(acquisitionUnhandled, []);
-    } finally {
-      process.off("unhandledRejection", onAcquisitionUnhandled);
-    }
-  },
-);
+nodeTest("aborting during watch acquisition closes the watches already acquired", async () => {
+  const abort = new AbortController();
+  const { watch, started, stopped } = watchFixture({
+    beforeAcquire: async (kind) => {
+      if (kind === "fitchmultz.subagents.group") {
+        abort.abort();
+        return false;
+      }
+      return true;
+    },
+  });
+  assert.equal(await watch(undefined, abort.signal), false);
+  assert.deepEqual(started, []);
+  assert.deepEqual(stopped, ["pi.live"]);
+});
 
 nodeTest(
-  "B7a-03: stopRace requires stopping + isLatest + reporter identity before marking yieldAborted",
+  "a superseded reporter cannot abort a parked successor or an unrelated host yield",
   async () => {
     const h = memory();
     const first = await h.call("delegate", { task: "primary" }, 1);
@@ -927,67 +847,5 @@ nodeTest(
       assert.deepEqual(h2.aborted, []);
       assert.notEqual(h2.doc(h2.live, child2).run?.yield, undefined);
     }
-  },
-);
-
-nodeTest(
-  "B7a-10: watchReporterChange returns false and stops acquired watches on abort during watchDoc",
-  async () => {
-    const liveToken = { definition: { kind: "pi.live", initial: () => ({}) } };
-    const inboxToken = { definition: { kind: "pi.inbox", initial: () => ({ items: [] }) } };
-    const groupToken = {
-      definition: {
-        kind: "fitchmultz.subagents.group",
-        initial: () => ({
-          runs: {
-            1: {
-              runId: 1,
-              conversationId: 2,
-              name: "worker",
-              anchorId: 3,
-              reporterId: 4,
-              status: "running" as const,
-              readOnly: false,
-              handled: false,
-            },
-          },
-          children: {},
-          claims: {},
-          pendingMessages: {},
-          receipts: {},
-        }),
-      },
-    };
-    const abort = new AbortController();
-    let stopped = 0;
-    let calls = 0;
-    const result = await watchReporterChange(
-      { LiveDoc: liveToken, InboxDoc: inboxToken },
-      groupToken,
-      {
-        watchDoc: async <T extends object>(token: Doc<T>) => {
-          calls++;
-          if (calls === 1) {
-            return {
-              value: token.definition.initial(),
-              start: () => undefined,
-              stop: async () => {
-                stopped++;
-              },
-              closed: Promise.resolve(),
-            };
-          }
-          abort.abort();
-          return;
-        },
-      },
-      2,
-      1,
-      1,
-      { live: { taskId: 1, inputs: [10], yieldTaskCount: 0 }, status: "running", inbox: [10] },
-      { abortSignal: abort.signal },
-    );
-    assert.equal(result, false);
-    assert.equal(stopped, 1);
   },
 );

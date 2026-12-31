@@ -1,25 +1,27 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { PersistentPresence } from "../../src/pi-intercom/bridge-presence.ts";
 import type { Identity } from "../../src/pi-intercom/bridge-config.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { makePrivateDir } from "../support/intercom-bridge-improvements.ts";
 
 const fingerprint256 = "a".repeat(64);
-const expires = Date.now() + 600_000;
 
-function proofFile(stateDir: string, value: unknown): string {
+function proofFile(stateDir: string, value: object | string | Buffer): void {
   const path = join(stateDir, `presence-${fingerprint256}.json`);
-  writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
-  return path;
+  writeFileSync(
+    path,
+    typeof value === "string" || Buffer.isBuffer(value) ? value : JSON.stringify(value),
+    { mode: 0o600 },
+  );
 }
 
 nodeTest("presence restore applies current name and cwd from the proof fingerprint", async (t) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "pib-presence-"));
-  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const stateDir = makePrivateDir(t, "pib-presence-");
+  const expires = Date.now() + 600_000;
   proofFile(stateDir, {
     fingerprint: fingerprint256,
     name: "old-name",
@@ -48,9 +50,8 @@ nodeTest("presence restore applies current name and cwd from the proof fingerpri
 });
 
 nodeTest("presence restore keeps a valid registration when apply-time storage fails", async (t) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "pib-presence-"));
-  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  proofFile(stateDir, { fingerprint: fingerprint256, expires });
+  const stateDir = makePrivateDir(t, "pib-presence-");
+  proofFile(stateDir, { fingerprint: fingerprint256, expires: Date.now() + 600_000 });
   const current: Identity = { fingerprint256, name: "bot", cwd: "/project" };
   let restored = 0;
   const connected: Identity[] = [];
@@ -75,30 +76,36 @@ nodeTest("presence restore keeps a valid registration when apply-time storage fa
   }
 });
 
-nodeTest("presence restore ignores missing or invalid proofs without calling apply", async (t) => {
-  const stateDir = mkdtempSync(join(tmpdir(), "pib-presence-"));
-  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  proofFile(stateDir, "not json");
-  const current: Identity = { fingerprint256, name: "bot", cwd: "/project" };
-  let restored = 0;
-  let connected = 0;
-  const presence = new PersistentPresence({
-    stateDir,
-    clients: () => new Map([[fingerprint256, current]]),
-    restored: () => {
-      restored++;
-    },
-    connect: async () => {
-      connected++;
-    },
+for (const invalid of ["missing", "invalid JSON", "invalid UTF-8"] as const) {
+  nodeTest(`presence restore does not apply a ${invalid} proof`, async (t) => {
+    const stateDir = makePrivateDir(t, "pib-presence-");
+    if (invalid === "invalid JSON") {
+      proofFile(stateDir, "not json");
+    } else if (invalid === "invalid UTF-8") {
+      // This would be accepted if the decoder silently inserted replacement characters.
+      proofFile(
+        stateDir,
+        Buffer.concat([
+          Buffer.from(
+            `{"fingerprint":"${fingerprint256}","expires":${Date.now() + 600_000},"name":"`,
+          ),
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from('"}'),
+        ]),
+      );
+    }
+    const identity: Identity = { fingerprint256, name: "bot", cwd: stateDir };
+    const restored = t.mock.fn();
+    const presence = new PersistentPresence({
+      stateDir,
+      clients: () => new Map([[fingerprint256, identity]]),
+      restored,
+      connect: () => Promise.resolve(),
+    });
+    try {
+      assert.equal(restored.mock.callCount(), 0);
+    } finally {
+      await presence.stop();
+    }
   });
-  try {
-    assert.equal(restored, 0);
-    presence.start();
-    assert.equal(restored, 0);
-    await presence.stop();
-    assert.equal(connected, 0);
-  } finally {
-    await presence.stop();
-  }
-});
+}

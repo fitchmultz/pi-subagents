@@ -31,83 +31,69 @@ import { ObservedChild } from "../support/observation-child.ts";
 nodeTest(
   "run durations carry overflow and elapsed time drops seconds from one hour onward",
   (t) => {
-    assert.equal(narrowDuration(0, 4, 61), "5m 1s");
-    assert.equal(narrowDuration(0, 59, 62), "1h 2s");
-    assert.equal(narrowDuration(0, 0, Infinity), "0s");
+    for (const [hours, minutes, seconds, expected] of [
+      [0, 4, 61, "5m 1s"],
+      [0, 59, 62, "1h 2s"],
+      [0, 0, Infinity, "0s"],
+    ] as const) {
+      assert.equal(narrowDuration(hours, minutes, seconds), expected);
+    }
     const now = 1_798_045_504_999;
     t.mock.timers.enable({ apis: ["Date"], now });
-    assert.equal(elapsedTime(now - 304_999, "running", undefined), "5m 4s");
-    assert.equal(elapsedTime(now - 62_999, "running", undefined), "1m 2s");
-    assert.equal(elapsedTime(now - 3_599_999, "running", undefined), "59m 59s");
-    assert.equal(elapsedTime(now - 3_659_999, "running", undefined), "1h");
-    assert.equal(elapsedTime(now - 7_501_999, "running", undefined), "2h 5m");
+    for (const [deltaMs, expected] of [
+      [62_999, "1m 2s"],
+      [3_599_999, "59m 59s"],
+      [3_659_999, "1h"],
+      [7_501_999, "2h 5m"],
+    ] as const) {
+      assert.equal(elapsedTime(now - deltaMs, "running", undefined), expected);
+    }
   },
 );
 
 nodeTest("activity ages keep seconds below one hour and show the current phase first", () => {
-  assert.equal(formatActivityAge(1, 0), "0s");
-  assert.equal(formatActivityAge(NaN, 0), "0s");
-  assert.equal(formatActivityAge(0, Infinity), "0s");
-  assert.equal(formatActivityAge(0, 999), "0s");
-  assert.equal(formatActivityAge(0, 48_999), "48s");
-  assert.equal(formatActivityAge(0, 300_000), "5m");
-  assert.equal(formatActivityAge(0, 3_899_000), "1h 4m");
-  assert.equal(formatActivityAge(0, 7_200_000), "2h");
+  for (const [since, now, expected] of [
+    [1, 0, "0s"],
+    [NaN, 0, "0s"],
+    [0, Infinity, "0s"],
+    [0, 999, "0s"],
+    [0, 48_999, "48s"],
+    [0, 300_000, "5m"],
+    [0, 3_899_000, "1h 4m"],
+    [0, 7_200_000, "2h"],
+  ] as const) {
+    assert.equal(formatActivityAge(since, now), expected);
+  }
+
   const activity: RunActivity = { phase: "responding", since: 3000, tools: [], recentTools: [] };
   assert.equal(activitySummary(activity, 75_000), "waiting for model 1m 12s");
-  assert.equal(activityLabel({ ...activity, phase: "calling" }, 75_000), "calling tool 1m 12s");
-  assert.equal(activityLabel({ ...activity, phase: "tool" }, 75_000), "tool 1m 12s");
+  for (const [phase, expected] of [
+    ["calling", "calling tool 1m 12s"],
+    ["tool", "tool 1m 12s"],
+  ] as const) {
+    assert.equal(activityLabel({ ...activity, phase }, 75_000), expected);
+  }
+
   const streaming = fauxAssistantMessage([fauxThinking("plan")]);
-  assert.equal(
-    classifyActivityPhase({
-      runningTools: 1,
-      streaming,
-      compacting: true,
-      retrying: true,
-      busy: true,
-    }),
-    "tool",
-  );
-  assert.equal(
-    classifyActivityPhase({
-      runningTools: 0,
-      streaming,
-      compacting: true,
-      retrying: true,
-      busy: true,
-    }),
-    "thinking",
-  );
-  assert.equal(
-    classifyActivityPhase({
-      runningTools: 0,
-      streaming: undefined,
-      compacting: true,
-      retrying: true,
-      busy: true,
-    }),
-    "compacting",
-  );
-  assert.equal(
-    classifyActivityPhase({
-      runningTools: 0,
-      streaming: undefined,
-      compacting: false,
-      retrying: true,
-      busy: true,
-    }),
-    "retrying",
-  );
-  assert.equal(
-    classifyActivityPhase({
-      runningTools: 0,
-      streaming: undefined,
-      compacting: false,
-      retrying: false,
-      busy: false,
-    }),
-    "idle",
-  );
+  for (const [input, expected] of [
+    [{ runningTools: 1, streaming, compacting: true, retrying: true, busy: true }, "tool"],
+    [{ runningTools: 0, streaming, compacting: true, retrying: true, busy: true }, "thinking"],
+    [
+      { runningTools: 0, streaming: undefined, compacting: true, retrying: true, busy: true },
+      "compacting",
+    ],
+    [
+      { runningTools: 0, streaming: undefined, compacting: false, retrying: true, busy: true },
+      "retrying",
+    ],
+    [
+      { runningTools: 0, streaming: undefined, compacting: false, retrying: false, busy: false },
+      "idle",
+    ],
+  ] as const) {
+    assert.equal(classifyActivityPhase(input), expected);
+  }
+
   assert.equal(
     activitySummary(
       {

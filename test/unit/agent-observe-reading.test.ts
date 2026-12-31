@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as path from "node:path";
@@ -68,7 +69,6 @@ nodeTest("entry-relative anchors clamp offsets to the current card height", () =
   assert.deepEqual(anchor, { id: "card", offset: 2 });
   transcript.positions[0] = { id: "card", start: 10, end: 11 };
   assert.equal(transcript.line(anchor), 10, "offset clamps to the collapsed card height");
-  transcript.positions[0] = { id: "card", start: 10, end: 11 };
   assert.deepEqual(transcript.anchor(10), { id: "card", offset: 0 });
 });
 

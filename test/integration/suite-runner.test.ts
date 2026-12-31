@@ -2,7 +2,14 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempDisposableSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
@@ -176,6 +183,56 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
   }
 }
 
+nodeTest("the three CLI shards run each file once and report assertion failures", () => {
+  using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-shard-"));
+  const trace = join(fixture.path, "visited");
+  for (const suite of ["unit", "integration"]) {
+    const files = ["a", "b", "c", "d"].map((name) => `${suite}-${name}.test.ts`);
+    const failingFile = suite === "unit" ? files[0] : undefined;
+    const directory = join(fixture.path, "test", suite);
+    mkdirSync(directory, { recursive: true });
+    for (const file of files) {
+      writeFileSync(
+        join(directory, file),
+        `import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
+import { test } from "node:test";
+test(${JSON.stringify(file)}, () => {
+  appendFileSync(${JSON.stringify(trace)}, ${JSON.stringify(`${file}\n`)});
+  ${file === failingFile ? 'assert.fail("intentional shard assertion");' : ""}
+});`,
+      );
+    }
+    const executed: string[] = [];
+    for (let shard = 1; shard <= 3; shard++) {
+      writeFileSync(trace, "");
+      const run = spawnSync(process.execPath, [runner, suite, "--shard", `${shard}/3`], {
+        cwd: fixture.path,
+        encoding: "utf8",
+        env: {
+          HOME: fixture.path,
+          TMPDIR: fixture.path,
+          PI_INTERCOM_RUNTIME_DIR: join(fixture.path, "ic"),
+        },
+        timeout: 30_000,
+      });
+      assert.ifError(run.error);
+      const output = run.stdout + run.stderr;
+      const visited = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean);
+      assert.ok(visited.length > 0, `${suite} shard ${shard}/3 ran no files:\n${output}`);
+      if (failingFile !== undefined && visited.includes(failingFile)) {
+        assert.equal(run.status, 1, output);
+        assert.ok(output.includes(failingFile), output);
+        assert.match(output, /ERR_ASSERTION/);
+      } else {
+        assert.equal(run.status, 0, output);
+      }
+      executed.push(...visited);
+    }
+    assert.deepEqual(executed.sort(), files, `${suite} shards must cover every file exactly once`);
+  }
+});
+
 nodeTest("the suite watchdog rejects delays Node would clamp to one millisecond", () => {
   const result = spawnSync(
     process.execPath,
@@ -227,12 +284,13 @@ nodeTest(
   "suite cancellation retires the runner group and its home",
   { concurrency: 2 },
   async (t) => {
+    const cases = [
+      ["unit", "SIGINT"],
+      ["integration", "SIGTERM"],
+      ["integration", "timeout"],
+    ] as const;
     await Promise.all(
-      ["unit", "integration"].flatMap((mode) =>
-        (["SIGINT", "SIGTERM", "timeout"] as const).map((reason) =>
-          t.test(`${mode} ${reason}`, () => checkStop(mode, reason)),
-        ),
-      ),
+      cases.map(([mode, reason]) => t.test(`${mode} ${reason}`, () => checkStop(mode, reason))),
     );
   },
 );

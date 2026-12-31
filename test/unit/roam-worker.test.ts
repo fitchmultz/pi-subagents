@@ -7,6 +7,28 @@ import type { ModelReference } from "../../src/durable/types.ts";
 import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
 import { createRoamCardHarness } from "../support/roam-card-harness.ts";
 
+function heldProvider(
+  thing: string,
+  kind: string,
+  providerName: string,
+  providerType: string,
+  models: object,
+  use = true,
+) {
+  const granted = new Set<string>(use ? ["use"] : []);
+  return {
+    thing,
+    kind,
+    granted,
+    ref: {
+      state: { value: { kind: "live" } },
+      granted,
+      models,
+      info: { value: { status: "signedIn", providerName, providerType } },
+    },
+  };
+}
+
 nodeTest("Roam worker resolves host locations, model choices, and restarts", async (t) => {
   const harness = await createRoamCardHarness(t);
   const { capturedOptions, part, providersPart, registration, restoreErrors, workerState } =
@@ -49,13 +71,14 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
       },
     }),
   };
-  assert.deepEqual(await prepare("~/work"), { machine: "remote", folder: "/remote/home/work" });
-  assert.deepEqual(await prepare("~\\sub\\work"), {
-    machine: "remote",
-    folder: "/remote/home/sub/work",
-  });
-  assert.deepEqual(await prepare("~"), { machine: "remote", folder: "/remote/home" });
-  assert.deepEqual(await prepare("../work"), { machine: "remote", folder: "/projects/work" });
+  for (const [cwd, folder] of [
+    ["~/work", "/remote/home/work"],
+    ["~\\sub\\work", "/remote/home/sub/work"],
+    ["~", "/remote/home"],
+    ["../work", "/projects/work"],
+  ] as const) {
+    assert.deepEqual(await prepare(cwd), { machine: "remote", folder });
+  }
   await t.test("rejects an unresolved remote home before resolving any suffix", async () => {
     for (const unresolved of ["/projects/parent/~", "~"]) {
       home = unresolved;
@@ -65,7 +88,7 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
     }
   });
   await t.test(
-    "B7a-23: throws suffix-specific error when bare ~ resolves but ~/suffix fails",
+    "throws suffix-specific error when bare tilde resolves but suffix lookup fails",
     async () => {
       home = "/remote/home";
       suffixError = true;
@@ -97,8 +120,6 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
         { provider: google, name: "Google Gemini", fileKey: "google-team" },
         { provider: rotate, name: "ChatGPT Rotate" },
       ];
-      const granted = new Set(["use"]);
-      const state = { value: { kind: "live" } };
       const models = {
         watch: () => ({
           value: {
@@ -112,57 +133,15 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
         }),
       };
       const held = [
-        {
-          thing: google,
-          kind: "pi.providers.google",
-          granted,
-          ref: {
-            state,
-            granted,
-            models,
-            info: {
-              value: {
-                status: "signedIn",
-                providerName: "Google",
-                providerType: "google",
-              },
-            },
-          },
-        },
-        {
-          thing: rotate,
-          kind: "fitchmultz.chatgpt-rotate",
-          granted,
-          ref: {
-            state,
-            granted,
-            models,
-            info: {
-              value: {
-                status: "signedIn",
-                providerName: "ChatGPT Rotate",
-                providerType: "openai-compatible",
-              },
-            },
-          },
-        },
-        {
-          thing: denied,
-          kind: "pi.providers.anthropic",
-          granted: new Set<string>(),
-          ref: {
-            state,
-            granted: new Set<string>(),
-            models,
-            info: {
-              value: {
-                status: "signedIn",
-                providerName: "Anthropic",
-                providerType: "anthropic",
-              },
-            },
-          },
-        },
+        heldProvider(google, "pi.providers.google", "Google", "google", models),
+        heldProvider(
+          rotate,
+          "fitchmultz.chatgpt-rotate",
+          "ChatGPT Rotate",
+          "openai-compatible",
+          models,
+        ),
+        heldProvider(denied, "pi.providers.anthropic", "Anthropic", "anthropic", models, false),
       ];
       Reflect.apply(captureProviders, undefined, [held]);
       let acquired = 0;
@@ -227,17 +206,8 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
             children: { 2: { latestRunId: 12 }, 3: { latestRunId: 13 } },
             receipts: pendingPlacement === undefined ? {} : { 12: { model: pendingPlacement } },
             runs: {
-              12: {
-                runId: 12,
-                conversationId: 2,
-                status: firstStatus,
-                secondary,
-              },
-              13: {
-                runId: 13,
-                conversationId: 3,
-                status: secondStatus,
-              },
+              12: { runId: 12, conversationId: 2, status: firstStatus, secondary },
+              13: { runId: 13, conversationId: 3, status: secondStatus },
             },
           };
         },
@@ -276,9 +246,13 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
         modelId: "literal:high",
       });
       assert.deepEqual(fetches, [`${google}/second`, `${rotate}/literal:high`]);
-      await assert.rejects(resolveChoice("anthropic", "second"), /not granted Use/u);
-      await assert.rejects(resolveChoice("missing", "second"), /Unknown model provider/u);
-      await assert.rejects(resolveChoice(google, "missing"), /is not offered/u);
+      for (const [provider, modelId, pattern] of [
+        ["anthropic", "second", /not granted Use/u],
+        ["missing", "second", /Unknown model provider/u],
+        [google, "missing", /is not offered/u],
+      ] as const) {
+        await assert.rejects(resolveChoice(provider, modelId), pattern);
+      }
 
       // Official workers expose the catalog to the tool, not on OpenHarness.
       workerState.chatModels = undefined;
@@ -375,24 +349,21 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
       });
 
       await modelsTest.test(
-        "B7a-17: offerTools.ready returns immediately when host omits sections on extensions",
+        "offerTools.ready returns immediately when host omits sections on extensions",
         async () => {
           let agentReads = 0;
-          const noSectionsHarness = {
+          workerState.harness = {
             ...open(),
             durable: {
               ...durable,
               root: () => ({
                 agent: () => {
                   agentReads++;
-                  return {
-                    extensions: [{ name: "fitchmultz.subagents", tools: [] }],
-                  };
+                  return { extensions: [{ name: "fitchmultz.subagents", tools: [] }] };
                 },
               }),
             },
           };
-          workerState.harness = noSectionsHarness;
           loaded.set(`${google}/second`, token);
           loaded.set(`${rotate}/second`, token);
           await ready();
@@ -401,11 +372,11 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
       );
 
       await modelsTest.test(
-        "B7a-19: overlapping recover calls share one in-flight pass without duplicate scans or fetches",
+        "overlapping recover calls share one in-flight pass without duplicate scans or fetches",
         async () => {
           let scans = 0;
           const scanGate = Promise.withResolvers<undefined>();
-          const dedupHarness = {
+          workerState.harness = {
             ...open(),
             durable: {
               ...durable,
@@ -417,7 +388,6 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
             },
           };
           loaded.delete(`${rotate}/second`);
-          workerState.harness = dedupHarness;
           const before = fetches.length;
           const firstReady = ready();
           const secondReady = ready();
@@ -429,9 +399,9 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
       );
 
       await modelsTest.test(
-        "B7a-20: closing or replaced harness stops recover, restore, resolve, and prepare before provider hold or AgentDoc commit",
+        "closing or replaced harness stops recover, restore, resolve, and prepare before provider hold or AgentDoc commit",
         async () => {
-          // 1) Closing during missingModels prevents withListedProviders AND prevents open.durable.root()
+          // 1) Closing during missingModels prevents withListedProviders and open.durable.root().
           let holdsBefore = acquired;
           let rootCalls = 0;
           const closingDuringScan = {
@@ -455,7 +425,7 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
           assert.equal(acquired, holdsBefore);
           assert.equal(rootCalls, 0);
 
-          // 1b) Closing during root.agent() returns immediately without retrying stale sections
+          // 2) Closing during root.agent() returns immediately without retrying stale sections.
           let staleAgentReads = 0;
           const closingDuringAgent = {
             ...open(),
@@ -465,9 +435,7 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
                 agent: async () => {
                   staleAgentReads++;
                   closingDuringAgent.closing = true;
-                  return {
-                    extensions: [{ name: "fitchmultz.subagents", sections: [] }],
-                  };
+                  return { extensions: [{ name: "fitchmultz.subagents", sections: [] }] };
                 },
               }),
             },
@@ -478,7 +446,7 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
           await ready();
           assert.equal(staleAgentReads, 1);
 
-          // 2) Closing during loadModel prevents AgentDoc commit in restore
+          // 3) Closing during loadModel prevents AgentDoc commit in restore.
           let committedAgents = 0;
           const closingDuringLoad = {
             ...open(),
@@ -511,7 +479,7 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
             workerState.chatModels = prevChatModels;
           }
 
-          // 3) Closing during prepare snapshot throws without holding providers
+          // 4) Closing during prepare snapshot throws without holding providers.
           holdsBefore = acquired;
           const closingDuringPrepare = {
             ...open(),
@@ -531,9 +499,8 @@ nodeTest("Roam worker resolves host locations, model choices, and restarts", asy
           );
           assert.equal(acquired, holdsBefore);
 
-          // 4) Replacing harness during resolve throws
-          const replacedDuringResolve = open();
-          workerState.harness = replacedDuringResolve;
+          // 5) Replacing harness during resolve throws.
+          workerState.harness = open();
           const origHold = harness.holdModelCatalog;
           harness.holdModelCatalog = (definition, params) => {
             workerState.harness = open();

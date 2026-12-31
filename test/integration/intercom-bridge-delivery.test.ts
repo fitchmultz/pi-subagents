@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { createServer } from "node:https";
 import { createServer as createTcpServer, createConnection, type Socket } from "node:net";
 import { performance } from "node:perf_hooks";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, X509Certificate } from "node:crypto";
@@ -13,7 +13,8 @@ import { waitFor } from "../support/native-readiness.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
-import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
+import { bridgeHome, bridgeKeys } from "../support/bridge-fixture-setup.ts";
+import { bridgeApi, exec, start, stop } from "../support/intercom-bridge.ts";
 import {
   assertDefined,
   json,
@@ -117,12 +118,7 @@ nodeTest(
   "persistent presence and event-driven HTTPS fallback survive helper crashes without consumer polling",
   { timeout: 60000 },
   async (t) => {
-    const root = mkdtempSync("/tmp/pib-delivery-");
-    const previousAgent = process.env["PI_CODING_AGENT_DIR"];
-    const previousTmp = process.env["TMPDIR"];
-    process.env["PI_CODING_AGENT_DIR"] = join(root, "agent");
-    process.env["TMPDIR"] = root;
-    const env = { ...process.env, HOME: root, TMP: root, TEMP: root };
+    const { root, env } = bridgeHome(t);
     const peer = new IntercomClient();
     peer.on("error", () => {
       /* Owned broker is stopped during teardown. */
@@ -133,25 +129,7 @@ nodeTest(
     let server: ReturnType<typeof createServer> | undefined;
     let relay: ReturnType<typeof delayedRelay> | undefined;
     try {
-      const credential = parseCredential(
-        json(
-          (
-            await exec(
-              process.execPath,
-              [
-                join(repo, "scripts/intercom-bridge-credentials.mjs"),
-                "init",
-                join(root, "keys"),
-                "fitch-os",
-                "--cwd",
-                root,
-              ],
-              { env },
-            )
-          ).stdout,
-        ),
-      );
-      const configPath = join(root, "keys/config.json");
+      const { credential, configPath } = await bridgeKeys(root, env, "fitch-os");
       const config = record(readJson(configPath));
       const stateDir = join(root, "state");
       mkdirSync(stateDir, { mode: 0o700 });
@@ -208,7 +186,6 @@ nodeTest(
         `GROK_WAKE_WEBHOOK_URL=https://127.0.0.1:${relayAddress.port}/wake\nGROK_WAKE_WEBHOOK_KEY=fixture-bearer-secret\n`,
         { mode: 0o600 },
       );
-      config["port"] = 0;
       config["stateDir"] = stateDir;
       const [client] = records(config["clients"]);
       assert.ok(client !== undefined, "expected a configured bridge client");
@@ -577,17 +554,6 @@ nodeTest(
           server.close((error) => (error ? reject(error) : resolveClose()));
         });
       }
-      if (previousAgent === undefined) {
-        delete process.env["PI_CODING_AGENT_DIR"];
-      } else {
-        process.env["PI_CODING_AGENT_DIR"] = previousAgent;
-      }
-      if (previousTmp === undefined) {
-        delete process.env["TMPDIR"];
-      } else {
-        process.env["TMPDIR"] = previousTmp;
-      }
-      rmSync(root, { recursive: true, force: true });
     }
   },
 );

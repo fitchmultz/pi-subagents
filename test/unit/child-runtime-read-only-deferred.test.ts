@@ -4,22 +4,19 @@ import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
-import { childRuntime, prepareChildServices } from "../../src/agent/child-runtime.ts";
-import type { Launch } from "../../src/agent/contracts.ts";
-import { loadSDK, packageRoot, runtimeEntry, type WorkingState } from "../../src/agent/host.ts";
+import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import { read } from "../../src/agent/storage.ts";
-import { usageLaunch } from "../support/agent-launch.ts";
 import {
   EDIT_SCHEMA_TOOLS,
   EXTENSION_EDIT_TOOLS,
   NATIVE_EDIT_TOOLS,
   SUPPRESSED_FILE,
-  isParkable,
   openChild,
+  park,
   readDeclared,
   suppressedSchema,
-  writeEditorFixtureExtension,
 } from "../support/child-runtime-read-only.ts";
+import { reopenWithSettings } from "../support/child-runtime-settings-reopen.ts";
 
 async function searchToolText(
   session: Awaited<ReturnType<typeof openChild>>["session"],
@@ -189,413 +186,131 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "global empty defaultTools with project modifier-only override and explicit +write deferred survive promotion on Fitch Pi",
-  async (t) => {
-    const probe = await loadSDK(packageRoot());
-    if (typeof Reflect.get(probe.SettingsManager.prototype, "getToolExposure") !== "function") {
-      t.skip("official Pi does not support toolExposure or layered empty defaultTools");
-      return;
-    }
+nodeTest("project modifiers over global empty defaultTools keep native editors off", async (t) => {
+  const sdk = await loadSDK(packageRoot());
+  if (typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") !== "function") {
+    t.skip("official Pi does not support layered empty defaultTools");
+    return;
+  }
 
-    // Item 2: global defaultTools: [] + project defaultTools: ["+tool_search"] must not reactivate editors.
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ro-layered-empty-"));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const cwd = path.join(root, "cwd");
-    const projectPi = path.join(cwd, ".pi");
-    const agentDir = path.join(root, "agent");
-    const extDir = path.join(agentDir, "extensions");
-    fs.mkdirSync(projectPi, { recursive: true });
-    fs.mkdirSync(extDir, { recursive: true });
-    fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultTools: [] }));
-    fs.writeFileSync(
-      path.join(projectPi, "settings.json"),
-      JSON.stringify({ defaultTools: ["+tool_search"] }),
-    );
-    const sdkRoot = packageRoot();
-    const sdk = await loadSDK(sdkRoot);
-    const logFile = path.join(root, "declared.jsonl");
-    writeEditorFixtureExtension(path.join(extDir, "editor-fixture.js"), sdkRoot, logFile);
-    const sessionFile = path.join(root, "child.jsonl");
-    const header = sdk.SessionManager.create(cwd, root).getHeader();
-    assert.ok(header !== null);
-    fs.writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, "utf8");
-    const reopened = sdk.SessionManager.open(sessionFile);
-    const baseLaunch: Launch = {
-      ...usageLaunch(sessionFile),
-      cwd,
-      agentDir,
-      sdk: sdkRoot,
-      entry: runtimeEntry(),
-      sessionId: reopened.getSessionId(),
-      context: "fresh",
-      provider: "ro-schema-fixture",
-      model: "test-model",
-      thinking: "off",
-      trusted: true,
-    };
-    let active: Launch = { ...baseLaunch, readOnly: true };
-    const runtime = await sdk.createAgentSessionRuntime(
-      childRuntime(sdk, baseLaunch, {
-        directory: root,
-        token: "layered-empty",
-        activeLaunch: () => active,
-        saved: undefined,
-        started: () => undefined,
-        tool: () => undefined,
-      }),
-      { cwd, agentDir, sessionManager: reopened },
-    );
-    t.after(() => runtime.dispose());
-    await runtime.session.bindExtensions({ mode: "print" });
-    await runtime.session.prompt("turn 1 read-only");
-    active = baseLaunch;
-    await runtime.session.prompt("turn 2 promoted writable");
-    const [t0, t1] = readDeclared(logFile);
-    assert.ok(t0 !== undefined && t1 !== undefined);
-    for (const tool of EDIT_SCHEMA_TOOLS) {
-      assert.equal(t0.includes(tool), false);
-    }
-    for (const tool of NATIVE_EDIT_TOOLS) {
-      assert.equal(
-        t1.includes(tool),
-        false,
-        `global [] + project [+tool_search] must keep built-in ${tool} off on promotion`,
-      );
-    }
-    for (const tool of EXTENSION_EDIT_TOOLS) {
-      assert.equal(
-        t1.includes(tool),
-        true,
-        `global [] + project [+tool_search] must preserve extension ${tool} on promotion`,
-      );
-    }
+  const root = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "pi-ro-layered-"));
+  t.after(() => root.remove());
+  const project = path.join(root.path, "cwd", ".pi");
+  fs.mkdirSync(project, { recursive: true });
+  fs.writeFileSync(
+    path.join(project, "settings.json"),
+    JSON.stringify({ defaultTools: ["+tool_search"] }),
+  );
+  const child = await openChild(t, {
+    root: root.path,
+    readOnly: true,
+    settings: { defaultTools: [] },
+  });
+  await child.session.prompt("read-only");
+  child.setReadOnly(false);
+  await child.session.prompt("promoted");
+  const editorNames = new Set<string>(EDIT_SCHEMA_TOOLS);
+  const turns = readDeclared(child.logFile).map((turn) =>
+    turn.filter((name) => editorNames.has(name)).sort(),
+  );
+  assert.deepEqual(turns, [[], [...EXTENSION_EDIT_TOOLS].sort()]);
+});
 
-    // Item 3: explicit +write with toolExposure.write: "deferred" survives fresh read-only -> promote.
-    const explicit = await openChild(t, {
-      readOnly: true,
-      settings: {
-        defaultTools: ["+write"],
-        toolExposure: { write: "deferred" },
-      },
-    });
-    await explicit.session.prompt("turn 1 read-only with +write deferred");
-    explicit.setReadOnly(false);
-    await explicit.session.prompt("turn 2 promoted with +write deferred");
-    const [e0, e1] = readDeclared(explicit.logFile);
-    assert.ok(e0 !== undefined && e1 !== undefined);
-    assert.equal(e0.includes("write"), false);
-    assert.equal(
-      e1.includes("write"),
-      true,
-      "explicit defaultTools +write with deferred exposure must be restored on promotion",
-    );
+for (const mode of ["fresh", "hot", "parked"] as const) {
+  nodeTest(
+    `explicit +write with deferred exposure survives ${mode} promotion only when not manually disabled`,
+    async (t) => {
+      const sdk = await loadSDK(packageRoot());
+      if (typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") !== "function") {
+        t.skip("official Pi does not support toolExposure");
+        return;
+      }
+      const settings = { defaultTools: ["+write"], toolExposure: { write: "deferred" } };
+      const first = await openChild(t, { readOnly: mode === "fresh", settings });
+      if (mode !== "fresh") {
+        first.pi.setActiveTools(first.pi.getActiveTools().filter((name) => name !== "write"));
+        await first.session.prompt("writable with write manually disabled");
+        first.setReadOnly(true);
+      }
+      await first.session.prompt("read-only");
+      if (mode !== "fresh") {
+        const meta = read(path.join(first.root, SUPPRESSED_FILE), suppressedSchema);
+        assert.ok(meta !== undefined && !meta.tools.includes("write"));
+        assert.equal(meta.inactive?.includes("write"), true);
+        assert.equal(meta.inactiveOverrides?.includes("write"), true);
+      }
+      let child = first;
+      if (mode === "parked") {
+        const saved = await park(first);
+        assert.ok(saved !== undefined, "expected a native working session");
+        child = await openChild(t, { ...first, readOnly: false, saved, settings });
+      } else {
+        first.setReadOnly(false);
+      }
+      await child.session.prompt("promoted");
+      const turns = readDeclared(first.logFile).map((turn) => turn.includes("write"));
+      assert.deepEqual(turns, mode === "fresh" ? [false, true] : [false, false, false]);
+    },
+  );
+}
 
-    // Explicitly deactivated +write with deferred exposure stays off across hot demote -> promote.
-    const deactivated = await openChild(t, {
-      readOnly: false,
-      settings: {
-        defaultTools: ["+write"],
-        toolExposure: { write: "deferred" },
-      },
-    });
-    deactivated.pi.setActiveTools(
-      deactivated.pi.getActiveTools().filter((name) => name !== "write"),
-    );
-    await deactivated.session.prompt("turn 1 writable with +write deferred deactivated");
-    deactivated.setReadOnly(true);
-    await deactivated.session.prompt("turn 2 hot demoted read-only");
-    const deactivatedMeta = read(path.join(deactivated.root, SUPPRESSED_FILE), suppressedSchema);
-    assert.ok(deactivatedMeta !== undefined);
-    assert.equal(deactivatedMeta.tools.includes("write"), false);
-    assert.equal(deactivatedMeta.inactive?.includes("write"), true);
-    assert.equal(deactivatedMeta.inactiveOverrides?.includes("write"), true);
-    deactivated.setReadOnly(false);
-    await deactivated.session.prompt("turn 3 hot promoted writable");
-    const [d0, d1, d2] = readDeclared(deactivated.logFile);
-    assert.ok(d0 !== undefined && d1 !== undefined && d2 !== undefined);
-    assert.equal(d0.includes("write"), false);
-    assert.equal(d1.includes("write"), false);
-    assert.equal(
-      d2.includes("write"),
-      false,
-      "explicitly deactivated +write deferred must stay off after hot promotion",
-    );
-
-    // Cold reopen after parking while read-only with unchanged +write deferred settings must keep write off.
-    const coldFirst = await openChild(t, {
-      readOnly: false,
-      settings: {
-        defaultTools: ["+write"],
-        toolExposure: { write: "deferred" },
-      },
-    });
-    coldFirst.pi.setActiveTools(coldFirst.pi.getActiveTools().filter((name) => name !== "write"));
-    await coldFirst.session.prompt("turn 1 writable with +write deferred deactivated");
-    coldFirst.setReadOnly(true);
-    await coldFirst.session.prompt("turn 2 hot demoted read-only");
-    const coldSession = coldFirst.session;
-    assert.ok(isParkable(coldSession));
-    const hold = await coldSession.acquireWorkingSession({
-      boundary: "settled",
-      entries: "journal",
-    });
-    const parkedCold = hold.state;
-    await hold.release();
-    const reopenedCold = await openChild(t, {
-      readOnly: false,
-      saved: parkedCold,
-      root: coldFirst.root,
-      sessionFile: coldFirst.sessionFile,
-      settings: {
-        defaultTools: ["+write"],
-        toolExposure: { write: "deferred" },
-      },
-    });
-    await reopenedCold.session.prompt("turn 3 cold reopened writable");
-    const [c0, c1, c2] = readDeclared(coldFirst.logFile);
-    assert.ok(c0 !== undefined && c1 !== undefined && c2 !== undefined);
-    assert.equal(c0.includes("write"), false);
-    assert.equal(c1.includes("write"), false);
-    assert.equal(
-      c2.includes("write"),
-      false,
-      "cold reopen with unchanged +write deferred settings must keep deactivated write off",
-    );
-  },
-);
-
-nodeTest(
-  "reopening read-only with deferred -write/-replace_text changed to +name restores both on hot promote and cold reopen",
-  async (t) => {
-    const probe = await loadSDK(packageRoot());
-    if (typeof Reflect.get(probe.SettingsManager.prototype, "getToolExposure") !== "function") {
+for (const mode of ["hot", "parked", "empty marker"] as const) {
+  nodeTest(`changed deferred editor opt-ins are restored on ${mode} promotion`, async (t) => {
+    const sdk = await loadSDK(packageRoot());
+    if (typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") !== "function") {
       t.skip("official Pi does not support toolExposure");
       return;
     }
-
-    const startAndReopenReadOnly = async () => {
-      const exposure = { write: "deferred", replace_text: "deferred" } as const;
-      const first = await openChild(t, {
-        readOnly: true,
-        settings: {
-          defaultTools: ["-write", "-replace_text"],
-          toolExposure: exposure,
-        },
-      });
-      await first.session.prompt("turn 1 read-only with deferred -write and -replace_text");
-      const meta1 = read(path.join(first.root, SUPPRESSED_FILE), suppressedSchema);
-      assert.ok(meta1 !== undefined);
-      assert.equal(meta1.inactiveOverrides?.includes("write") ?? false, false);
-      assert.equal(meta1.inactiveOverrides?.includes("replace_text") ?? false, false);
-
-      const firstSession = first.session;
-      const saved1 = isParkable(firstSession)
-        ? await (async () => {
-            const hold = await firstSession.acquireWorkingSession({
-              boundary: "settled",
-              entries: "journal",
-            });
-            try {
-              return hold.state;
-            } finally {
-              await hold.release();
-            }
-          })()
-        : undefined;
-
-      const reopen = async (
-        readOnly: boolean,
-        saved: WorkingState | undefined,
-        token: string,
-        readOnlyRef?: { current: boolean },
-      ) => {
-        const cwd = path.join(first.root, "cwd");
-        const agentDir = path.join(first.root, "agent");
-        const nextSettings = {
-          defaultTools: ["+write", "+replace_text"],
-          toolExposure: exposure,
-        };
-        fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify(nextSettings));
-        const reopened =
-          saved !== undefined && first.sdk.openWorkingSession !== undefined
-            ? first.sdk.openWorkingSession(saved)
-            : first.sdk.SessionManager.open(first.sessionFile);
-        const launch: Launch = {
-          ...usageLaunch(first.sessionFile),
-          cwd,
-          agentDir,
-          sdk: packageRoot(),
-          entry: runtimeEntry(),
-          sessionId: reopened.getSessionId(),
-          context: "fresh",
-          provider: "ro-schema-fixture",
-          model: "test-model",
-          thinking: "off",
-          trusted: true,
-          ...(readOnly ? { readOnly: true } : {}),
-        };
-        const prepared = await prepareChildServices(first.sdk, launch, saved);
-        const runtime = await first.sdk.createAgentSessionRuntime(
-          childRuntime(
-            first.sdk,
-            launch,
-            {
-              directory: first.root,
-              token,
-              activeLaunch: () => {
-                const { readOnly: _previous, ...rest } = launch;
-                const isReadOnly = readOnlyRef?.current ?? readOnly;
-                return isReadOnly ? { ...rest, readOnly: true } : rest;
-              },
-              saved,
-              started: () => undefined,
-              tool: () => undefined,
-            },
-            prepared,
-          ),
-          { cwd, agentDir, sessionManager: reopened },
-        );
-        t.after(() => runtime.dispose());
-        if (saved !== undefined) {
-          prepared.services.settingsManager.applyOverrides(nextSettings);
-        }
-        await runtime.session.bindExtensions({ mode: "print" });
-        return runtime.session;
-      };
-
-      const readOnlyFlag = { current: true };
-      const secondSession = await reopen(true, saved1, "inv2-ro", readOnlyFlag);
-      await secondSession.prompt("turn 2 reopened read-only with +write and +replace_text");
-      const meta2 = read(path.join(first.root, SUPPRESSED_FILE), suppressedSchema);
-      assert.ok(meta2 !== undefined);
-      assert.equal(meta2.inactiveOverrides?.includes("write") ?? false, false);
-      assert.equal(meta2.inactiveOverrides?.includes("replace_text") ?? false, false);
-      return { first, secondSession, readOnlyFlag, reopen };
-    };
-
-    const hot = await startAndReopenReadOnly();
-    hot.readOnlyFlag.current = false;
-    await hot.secondSession.prompt("turn 3 hot promoted");
-    const [h0, h1, h2] = readDeclared(hot.first.logFile);
-    assert.ok(h0 !== undefined && h1 !== undefined && h2 !== undefined);
-    for (const tool of ["write", "replace_text"] as const) {
-      assert.equal(h0.includes(tool), false);
-      assert.equal(h1.includes(tool), false);
-      assert.equal(
-        h2.includes(tool),
-        true,
-        `hot promotion after read-only reopen with +${tool} deferred must restore ${tool}`,
-      );
-    }
-
-    const cold = await startAndReopenReadOnly();
-    const coldSecond = cold.secondSession;
-    const saved2 = isParkable(coldSecond)
-      ? await (async () => {
-          const hold = await coldSecond.acquireWorkingSession({
-            boundary: "settled",
-            entries: "journal",
-          });
-          try {
-            return hold.state;
-          } finally {
-            await hold.release();
-          }
-        })()
-      : undefined;
-    const thirdSession = await cold.reopen(false, saved2, "inv2-rw");
-    await thirdSession.prompt("turn 3 cold reopened writable");
-    const [c0, c1, c2] = readDeclared(cold.first.logFile);
-    assert.ok(c0 !== undefined && c1 !== undefined && c2 !== undefined);
-    for (const tool of ["write", "replace_text"] as const) {
-      assert.equal(c0.includes(tool), false);
-      assert.equal(c1.includes(tool), false);
-      assert.equal(
-        c2.includes(tool),
-        true,
-        `cold reopen after read-only reopen with +${tool} deferred must restore ${tool}`,
-      );
-    }
-
-    // All editors deferred with -edit/-write writes an empty { tools: [] } marker; cold writable reopen with +edit/+write must still run overrides.
-    const allDeferred = Object.fromEntries(
-      EDIT_SCHEMA_TOOLS.map((name) => [name, "deferred"] as const),
-    );
-    const emptyMarker = await openChild(t, {
-      readOnly: true,
-      settings: {
-        defaultTools: ["-edit", "-write"],
-        toolExposure: allDeferred,
-      },
-    });
-    await emptyMarker.session.prompt("turn 1 read-only with all editors deferred and -edit/-write");
-    assert.deepEqual(read(path.join(emptyMarker.root, SUPPRESSED_FILE), suppressedSchema), {
-      tools: [],
-    });
-    const emptyMarkerSession = emptyMarker.session;
-    assert.ok(isParkable(emptyMarkerSession));
-    const emptyHold = await emptyMarkerSession.acquireWorkingSession({
-      boundary: "settled",
-      entries: "journal",
-    });
-    const emptySaved = emptyHold.state;
-    await emptyHold.release();
-    const emptyCwd = path.join(emptyMarker.root, "cwd");
-    const emptyAgentDir = path.join(emptyMarker.root, "agent");
-    const emptyNextSettings = {
-      defaultTools: ["+edit", "+write"],
-      toolExposure: allDeferred,
-    };
-    fs.writeFileSync(path.join(emptyAgentDir, "settings.json"), JSON.stringify(emptyNextSettings));
-    const emptyReopened =
-      emptyMarker.sdk.openWorkingSession !== undefined
-        ? emptyMarker.sdk.openWorkingSession(emptySaved)
-        : emptyMarker.sdk.SessionManager.open(emptyMarker.sessionFile);
-    const emptyLaunch: Launch = {
-      ...usageLaunch(emptyMarker.sessionFile),
-      cwd: emptyCwd,
-      agentDir: emptyAgentDir,
-      sdk: packageRoot(),
-      entry: runtimeEntry(),
-      sessionId: emptyReopened.getSessionId(),
-      context: "fresh",
-      provider: "ro-schema-fixture",
-      model: "test-model",
-      thinking: "off",
-      trusted: true,
-    };
-    const emptyPrepared = await prepareChildServices(emptyMarker.sdk, emptyLaunch, emptySaved);
-    const emptyRuntime = await emptyMarker.sdk.createAgentSessionRuntime(
-      childRuntime(
-        emptyMarker.sdk,
-        emptyLaunch,
-        {
-          directory: emptyMarker.root,
-          token: "empty-marker-rw",
-          activeLaunch: () => emptyLaunch,
-          saved: emptySaved,
-          started: () => undefined,
-          tool: () => undefined,
-        },
-        emptyPrepared,
+    const tools = mode === "empty marker" ? NATIVE_EDIT_TOOLS : ["write", "replace_text"];
+    const toolExposure = Object.fromEntries(
+      (mode === "empty marker" ? EDIT_SCHEMA_TOOLS : tools).map(
+        (name) => [name, "deferred"] as const,
       ),
-      { cwd: emptyCwd, agentDir: emptyAgentDir, sessionManager: emptyReopened },
     );
-    t.after(() => emptyRuntime.dispose());
-    emptyPrepared.services.settingsManager.applyOverrides(emptyNextSettings);
-    await emptyRuntime.session.bindExtensions({ mode: "print" });
-    await emptyRuntime.session.prompt("turn 2 cold reopened writable with +edit/+write");
-    assert.equal(fs.existsSync(path.join(emptyMarker.root, SUPPRESSED_FILE)), false);
-    const [e0, e1] = readDeclared(emptyMarker.logFile);
-    assert.ok(e0 !== undefined && e1 !== undefined);
-    for (const tool of NATIVE_EDIT_TOOLS) {
-      assert.equal(e0.includes(tool), false);
-      assert.equal(
-        e1.includes(tool),
-        true,
-        `cold writable reopen from empty { tools: [] } marker with +${tool} deferred must activate ${tool}`,
+    const first = await openChild(t, {
+      readOnly: true,
+      settings: { defaultTools: tools.map((name) => `-${name}`), toolExposure },
+    });
+    const marker = path.join(first.root, SUPPRESSED_FILE);
+    await first.session.prompt("read-only with excluded tools");
+    const initial = read(marker, suppressedSchema);
+    if (mode === "empty marker") {
+      assert.deepEqual(initial, { tools: [] });
+    } else {
+      assert.ok(
+        initial !== undefined &&
+          !tools.some((name) => initial.inactiveOverrides?.includes(name) === true),
       );
     }
-  },
-);
+
+    const settings = { defaultTools: tools.map((name) => `+${name}`), toolExposure };
+    let child;
+    if (mode === "empty marker") {
+      child = await reopenWithSettings(t, first, false, settings);
+    } else {
+      const second = await reopenWithSettings(t, first, true, settings);
+      await second.session.prompt("reopened read-only with opted-in tools");
+      const reopened = read(marker, suppressedSchema);
+      assert.ok(
+        reopened !== undefined &&
+          !tools.some((name) => reopened.inactiveOverrides?.includes(name) === true),
+      );
+      if (mode === "parked") {
+        child = await reopenWithSettings(t, second, false, settings);
+      } else {
+        second.setReadOnly(false);
+        child = second;
+      }
+    }
+    await child.session.prompt("promoted");
+    const turns = readDeclared(first.logFile);
+    for (const name of tools) {
+      assert.deepEqual(
+        turns.map((turn) => turn.includes(name)),
+        mode === "empty marker" ? [false, true] : [false, false, true],
+        name,
+      );
+    }
+    assert.equal(fs.existsSync(marker), false);
+  });
+}

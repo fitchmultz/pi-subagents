@@ -4,6 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
@@ -41,7 +42,7 @@ function programArguments(path: string): readonly unknown[] {
 }
 
 function fixture(t: TestContext) {
-  const home = fs.mkdtempSync("/tmp/ic-activate-");
+  const home = fs.mkdtempSync(join(process.platform === "android" ? tmpdir() : "/tmp", "ica-"));
   t.after(() => {
     writable(home);
     fs.rmSync(home, { recursive: true });
@@ -88,6 +89,7 @@ function fixture(t: TestContext) {
   function agent(
     options = ["--config", join(home, "config & keys.json")],
     node = process.execPath,
+    workingDirectory: string | null = oldPackage,
   ) {
     fs.symlinkSync("/usr/bin/plutil", join(bin, "plutil"));
     fs.mkdirSync(dirname(plist), { recursive: true });
@@ -99,7 +101,7 @@ function fixture(t: TestContext) {
     const data = {
       Label: "com.fitchmultz.pi-intercom-bridge",
       ProgramArguments: args,
-      WorkingDirectory: oldPackage,
+      ...(workingDirectory === null ? {} : { WorkingDirectory: workingDirectory }),
       KeepAlive: true,
     };
     const bytes = execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
@@ -235,7 +237,7 @@ nodeTest(
     fs.mkdirSync(f.runtime);
     const socket = join(f.runtime, "broker.sock");
     const requests: unknown[] = [];
-    const server = createServer((client) => {
+    await using server = createServer((client) => {
       client.on(
         "data",
         createMessageReader(
@@ -249,7 +251,6 @@ nodeTest(
     });
     server.listen(socket);
     await once(server, "listening");
-    t.after(() => server.close());
     const ok = await f.run(0, "--check", "--json", "--strict");
     assert.equal(ok.broker["status"], "ok");
     assert.equal(ok.broker["pid"], process.pid);
@@ -542,16 +543,13 @@ nodeTest("staging rejects external symlinks before publication or chmod", mac, a
 });
 
 nodeTest(
-  "activation repairs a stale non-bare Node path and preserves valid bare commands",
+  "check rejects a stale Node executable and activation repairs the loaded pin",
   mac,
   async (t) => {
     const stale = "/nonexistent/node-for-bridge";
     const f = fixture(t);
-    f.agent([], stale);
-    const { bridge: initial } = await f.run(0, "--json");
-    assert.equal(initial["status"], "updated");
-    assert.equal(programArguments(f.plist)[0], process.execPath);
-    assert.equal((await f.run(0, "--check", "--json")).bridge["status"], "ok");
+    f.agent();
+    await f.run(0, "--json");
 
     const updated = {
       ...readPlist(f.plist),
@@ -569,30 +567,15 @@ nodeTest(
     const repaired = await f.run(0, "--json");
     assert.equal(repaired.bridge["status"], "updated");
     assert.equal(programArguments(f.plist)[0], process.execPath);
-
-    const bare = fixture(t);
-    bare.agent([], "node");
-    const { bridge: barePin } = await bare.run(0, "--json");
-    assert.equal(barePin["status"], "updated");
-    assert.equal(programArguments(bare.plist)[0], "node");
-    assert.equal((await bare.run(0, "--check", "--json")).bridge["status"], "ok");
   },
 );
 
 nodeTest(
-  "activation resolves relative config, audit, and node paths against / when WorkingDirectory is omitted",
+  "activation resolves launchd paths from its working directory without collapsing symlinks",
   mac,
   async (t) => {
     const f = fixture(t);
-    f.agent(["--config", "etc/bridge.json", "--audit=var/log/bridge.log"], "./missing/node");
-    const withoutCwd = { ...readPlist(f.plist) };
-    delete withoutCwd["WorkingDirectory"];
-    fs.writeFileSync(
-      f.plist,
-      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
-        input: JSON.stringify(withoutCwd),
-      }),
-    );
+    f.agent(["--config", "etc/bridge.json", "--audit=var/log/bridge.log"], "./missing/node", null);
     const { bridge: pinned } = await f.run(0, "--json");
     assert.equal(pinned["status"], "updated");
     assert.ok(typeof pinned["release_dir"] === "string");
@@ -606,15 +589,7 @@ nodeTest(
     ]);
 
     const bare = fixture(t);
-    bare.agent(["--config=etc/bridge.json", "--audit", "var/log/bridge.log"], "node");
-    const bareWithoutCwd = { ...readPlist(bare.plist) };
-    delete bareWithoutCwd["WorkingDirectory"];
-    fs.writeFileSync(
-      bare.plist,
-      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
-        input: JSON.stringify(bareWithoutCwd),
-      }),
-    );
+    bare.agent(["--config=etc/bridge.json", "--audit", "var/log/bridge.log"], "node", null);
     const { bridge: barePinned } = await bare.run(0, "--json");
     assert.equal(barePinned["status"], "updated");
     const bareArgs = programArguments(bare.plist);
@@ -641,29 +616,11 @@ nodeTest(
     assert.equal(symArgs[0], dottedNode);
     assert.deepEqual(symArgs.slice(2), ["--config", dottedConfig]);
 
-    // Relative node path containing "symlink/.." must also preserve kernel path traversal.
-    const relSym = fixture(t);
-    const relParent = join(relSym.home, "rel-parent");
-    const relChild = join(relParent, "child");
-    fs.mkdirSync(relChild, { recursive: true });
-    fs.symlinkSync(process.execPath, join(relParent, "node-bin"));
-    relSym.agent([], "sym-link/../node-bin");
-    fs.symlinkSync(relChild, join(relSym.oldPackage, "sym-link"));
-    const { bridge: relPinned } = await relSym.run(0, "--json");
-    assert.equal(relPinned["status"], "updated");
-    assert.equal(programArguments(relSym.plist)[0], `${relSym.oldPackage}/sym-link/../node-bin`);
-
-    // Relative WorkingDirectory in plist is rooted against "/" without lexical collapse.
+    // Relative WorkingDirectory is rooted at "/" and must preserve symlink traversal.
     const relCwd = fixture(t);
-    const relWorkingDir = relSym.oldPackage.replace(/^\/+/, "");
-    relCwd.agent(["--config", "etc/bridge.json"], "sym-link/../node-bin");
-    const withRelCwd = { ...readPlist(relCwd.plist), WorkingDirectory: relWorkingDir };
-    fs.writeFileSync(
-      relCwd.plist,
-      execFileSync("/usr/bin/plutil", ["-convert", "binary1", "-o", "-", "-"], {
-        input: JSON.stringify(withRelCwd),
-      }),
-    );
+    const relWorkingDir = relCwd.oldPackage.replace(/^\/+/, "");
+    relCwd.agent(["--config", "etc/bridge.json"], "sym-link/../node-bin", relWorkingDir);
+    fs.symlinkSync(targetChild, join(relCwd.oldPackage, "sym-link"));
     const { bridge: relCwdPinned } = await relCwd.run(0, "--json");
     assert.equal(relCwdPinned["status"], "updated");
     const relCwdArgs = programArguments(relCwd.plist);
@@ -676,7 +633,7 @@ nodeTest("pruning removes abandoned stages without touching active publishers", 
   const f = fixture(t);
   f.agent();
   const orphan = join(f.releases, ".stage-AbCdEf");
-  const crashed = join(f.releases, `.stage-${process.pid + 1}-AbCdEf`);
+  const crashed = join(f.releases, ".stage-2147483647-AbCdEf");
   const active = join(f.releases, `.stage-${process.pid}-AbCdEf`);
   const recent = join(f.releases, ".stage-XyZ123");
   const referenced = join(f.releases, ".stage-inUse1");

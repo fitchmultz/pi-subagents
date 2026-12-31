@@ -1,9 +1,9 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
-import type { SubagentsDurableOptions } from "../../src/durable/index.ts";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { numberValue, record, records, text } from "../support/assertions.ts";
-import { memory } from "../support/durable-engine-memory.ts";
+import { memory, resolvesWithin, stepThroughInboxWatch } from "../support/durable-engine-memory.ts";
 
 nodeTest(
   "stop before dispatch hands kept messages to one tracked successor without the abandoned task or steers",
@@ -118,8 +118,8 @@ nodeTest(
   },
 );
 
-async function adoptedKeepsAwaitingSecond(options: SubagentsDurableOptions = {}) {
-  const h = memory(options);
+async function adoptedKeepsAwaitingSecond() {
+  const h = memory();
   const first = await h.call("delegate", { task: "keep" }, 1);
   const child = numberValue(first["conversationId"]);
   const reporter = numberValue(first["reporterId"]);
@@ -181,75 +181,54 @@ async function adoptedKeepsAwaitingSecond(options: SubagentsDurableOptions = {})
   return { h, child, retainedId, retainedReporter, keepTwo };
 }
 
-nodeTest(
-  "adoption preserves queued keep tracking and wakes when a later keep settles",
-  async () => {
-    const { h, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
-    const watchState = await h.step(retainedReporter);
-    assert.equal(watchState["status"], "running");
-    assert.equal(record(watchState["checkpoint"])["phase"], "watch");
-    const watching = h.step(retainedReporter);
-    await new Promise((done) => {
-      setImmediate(done);
-    });
-    h.settle(keepTwo.id, "second adopted answer");
-    const afterWatch = await watching;
-    assert.equal(afterWatch["status"], "running");
-    assert.equal(record(afterWatch["checkpoint"])["phase"], "settled");
-    await h.step(retainedReporter);
-    const final = await h.runs("inspect", retainedId);
-    assert.equal(final["status"], "answered");
-    assert.equal(final["text"], "second adopted answer");
-    const report = h.admissions.at(-1);
-    assert.ok(report);
-    assert.equal(report.conversationId, 1);
-    assert.match(text(report.draft.content), /second adopted answer/);
-    for (const message of ["Intercom from 1: keep one", "Intercom from 1: keep two"]) {
-      assert.equal(
-        h.admissions.filter((item) => item.draft.content === message).length,
-        1,
-        `${message} must stay once-only`,
-      );
-    }
-  },
-);
-
-nodeTest(
-  "adoption watch catches an inherited settlement that precedes its phase baseline",
-  async () => {
+for (const timing of ["before watching", "while watching"]) {
+  nodeTest(`an adopted keep publishes the latest answer when it settles ${timing}`, async () => {
     const { h, child, retainedId, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();
     const watchState = await h.step(retainedReporter);
     assert.equal(watchState["status"], "running");
     assert.equal(record(watchState["checkpoint"])["phase"], "watch");
-    // The inherited keep settles and Durable starts the next generation before the watch phase runs.
-    h.settle(keepTwo.id, "raced adopted answer");
-    h.doc(h.live, child).run = { first: keepTwo.id, inputs: [keepTwo.id], taskId: 43 };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const afterWatch = await Promise.race([
-      h.step(retainedReporter),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("watch missed between-phase settlement")), 500);
-      }),
-    ]).finally(() => clearTimeout(timer));
+
+    const answer = "second adopted answer";
+    let watching: ReturnType<typeof h.step>;
+    if (timing === "before watching") {
+      // Durable starts another generation before the reporter resumes its saved watch.
+      h.settle(keepTwo.id, answer);
+      h.doc(h.live, child).run = { first: keepTwo.id, inputs: [keepTwo.id], taskId: 43 };
+      watching = h.step(retainedReporter);
+    } else {
+      const { next } = await stepThroughInboxWatch(h, retainedReporter);
+      watching = next;
+      await nextTurn();
+      assert.ok(
+        h.createdWatches.some((watch) => watch.id === child && watch.started && !watch.stopped),
+        "reporter hasn't subscribed to child state",
+      );
+      h.settle(keepTwo.id, answer);
+    }
+    const afterWatch = await resolvesWithin(watching, `watch missed settlement ${timing}`);
     assert.equal(afterWatch["status"], "running");
     assert.equal(record(afterWatch["checkpoint"])["phase"], "settled");
     await h.step(retainedReporter);
     const final = await h.runs("inspect", retainedId);
     assert.equal(final["status"], "answered");
-    assert.equal(final["text"], "raced adopted answer");
+    assert.equal(final["text"], answer);
     const report = h.admissions.at(-1);
     assert.ok(report);
     assert.equal(report.conversationId, 1);
-    assert.match(text(report.draft.content), /raced adopted answer/);
-    for (const message of ["Intercom from 1: keep one", "Intercom from 1: keep two"]) {
-      assert.equal(
-        h.admissions.filter((item) => item.draft.content === message).length,
-        1,
-        `${message} must stay once-only`,
-      );
-    }
-  },
-);
+    assert.match(text(report.draft.content), /second adopted answer/);
+    assert.deepEqual(
+      h.admissions
+        .filter(
+          (item) =>
+            item.conversationId === child &&
+            typeof item.draft.content === "string" &&
+            item.draft.content.startsWith("Intercom from 1:"),
+        )
+        .map((item) => item.draft.content),
+      ["Intercom from 1: keep one", "Intercom from 1: keep two"],
+    );
+  });
+}
 
 nodeTest("saved watch checkpoints without a baseline recheck settlement", async () => {
   const { h, retainedReporter, keepTwo } = await adoptedKeepsAwaitingSecond();

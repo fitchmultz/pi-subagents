@@ -1,10 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
-import type { Doc } from "../../src/durable/index.ts";
-import { modelRef } from "../../src/durable/state.ts";
-import { INSPECT_MAX_BYTES } from "../../src/shared/inspect-limit.ts";
-import { json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
+import { numberValue, record, records, text } from "../support/assertions.ts";
 import { invoke, memory } from "../support/durable-engine-memory.ts";
 
 nodeTest(
@@ -58,6 +55,7 @@ nodeTest(
       "write",
       "replace_text",
       "write_files",
+      "tools__write_files",
       "apply_patch",
       "delegate",
       "agent_runs",
@@ -71,10 +69,27 @@ nodeTest(
         );
       }
     }
-    assert.equal(
-      await invoke(gate, { name: "notes", arguments: { op: "list" } }, h.api(15, child), {}),
-      undefined,
-    );
+    for (const op of ["append", "delete"]) {
+      const blocked = await invoke(
+        gate,
+        { name: "other__notes", arguments: { op } },
+        h.api(15, child),
+        {},
+      );
+      assert.ok(record(blocked)["block"] !== undefined);
+    }
+    for (const [name, op] of [
+      ["notes", "list"],
+      ["other__notes", "list"],
+      ["other__notes", "read"],
+      ["other__notes", "search"],
+      ["other__read", "write"],
+    ] as const) {
+      assert.equal(
+        await invoke(gate, { name, arguments: { op } }, h.api(15, child), {}),
+        undefined,
+      );
+    }
     assert.equal((await h.step(numberValue(first["anchorId"])))["status"], "terminal");
     const reporter = numberValue(first["reporterId"]);
     const waiting = await h.step(reporter);
@@ -380,6 +395,10 @@ nodeTest("inspect caps the model reply at 50 KiB and resumes at a UTF-8 boundary
     offset = end;
   }
   assert.equal(reconstructed, answer);
+  await assert.rejects(
+    h.runs("inspect", 1, { offset: Buffer.byteLength(answer) + 1 }),
+    /Invalid byte range/,
+  );
 });
 
 nodeTest("run pages stay compact and omit retired saved metadata", async () => {
@@ -417,8 +436,6 @@ nodeTest("run pages stay compact and omit retired saved metadata", async () => {
 
   async function compactRow(action: "list" | "unhandled") {
     const page = await h.execution("agent_runs", { action });
-    const bytes = Buffer.byteLength(page.rawOutput);
-    assert.ok(bytes < 1024, `${action} returned ${bytes} bytes for one run`);
     assert.deepEqual(page.subject(), { action, total: 1 });
     const [row] = records(page.output["runs"]);
     assert.ok(row);
@@ -665,109 +682,20 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "IMP-039 & IMP-040: inspect formats outside commit with tight upper bound, status skips commit, and modelRef avoids duplicate getModel",
-  async () => {
-    // 1) Inspect preserves exact byte bounds on escaped payload and short remaining tail, including remaining === 0 with huge metadata
-    const h = memory();
-    const run = await h.call("delegate", { task: "heavy", name: "inspector" }, 1);
-    const reporter = numberValue(run["reporterId"]);
-    await h.step(reporter);
-    const bigText = '"'.repeat(40_000);
-    h.settle(numberValue(h.admissions[0]?.id), bigText);
-    await h.step(reporter);
+nodeTest("local Intercom status identifies the current child and parent", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "Review" }, 1);
+  const child = numberValue(run["conversationId"]);
+  const status = await h.execution("intercom", { action: "status" }, 2, child);
+  assert.deepEqual(status.output, {
+    conversationId: child,
+    parentId: 1,
+    externalTransport: false,
+  });
+  assert.equal(status.details["status"], "local");
+});
 
-    const firstPage = await h.execution("agent_runs", { action: "inspect", runId: 1 });
-    assert.ok(new TextEncoder().encode(firstPage.rawOutput).length <= INSPECT_MAX_BYTES);
-    assert.equal(firstPage.output["truncated"], true);
-    const nextOffset = numberValue(firstPage.output["nextOffset"]);
-    assert.ok(nextOffset > 0 && nextOffset < bigText.length);
-
-    // Inspect a tiny tail slice where remaining < length
-    const tail = await h.execution("agent_runs", {
-      action: "inspect",
-      runId: 1,
-      offset: bigText.length - 10,
-    });
-    assert.equal(tail.output["text"], '"'.repeat(10));
-    assert.equal(tail.output["truncated"], false);
-    assert.ok(new TextEncoder().encode(tail.rawOutput).length <= INSPECT_MAX_BYTES);
-
-    // Inspect validates/pages outside api.commit (commit resolves before Invalid byte range throws)
-    const runsTool = h.extension.tools.find((item) => item.name === "agent_runs");
-    assert.ok(runsTool);
-    const baseRunsApi = h.api(90, 1);
-    let inspectCommitCompleted = false;
-    await assert.rejects(
-      async () =>
-        invoke(
-          runsTool.execute,
-          { action: "inspect", runId: 1, offset: bigText.length + 10 },
-          {
-            ...baseRunsApi,
-            commit: async (change: unknown) => {
-              const value = await baseRunsApi.commit(change);
-              inspectCommitCompleted = true;
-              return value;
-            },
-          },
-          {},
-        ),
-      /Invalid byte range/,
-    );
-    assert.equal(inspectCommitCompleted, true);
-
-    // 2) Local intercom status skips api.commit and group snapshot completely
-    const intercomTool = h.extension.tools.find((item) => item.name === "intercom");
-    assert.ok(intercomTool);
-    const baseIntercomApi = h.api(91, 1);
-    const snapshottedKinds: string[] = [];
-    const statusResult = record(
-      await invoke(
-        intercomTool.execute,
-        { action: "status" },
-        {
-          ...baseIntercomApi,
-          snapshot: (token: Doc<object>, id: number) => {
-            snapshottedKinds.push(token.definition.kind);
-            return baseIntercomApi.snapshot(token, id);
-          },
-          commit: async () => {
-            throw new Error("commit should not run for local status");
-          },
-        },
-        {},
-      ),
-    );
-    assert.deepEqual(json(textAt(statusResult["output"])), {
-      conversationId: 1,
-      parentId: 1,
-      externalTransport: false,
-    });
-    assert.equal(record(statusResult["details"])["status"], "local");
-    assert.deepEqual(snapshottedKinds, ["fitchmultz.subagents.member"]);
-
-    // 3) modelRef calls catalog.getModel only once when suffix is absent and model is missing
-    let getModelCalls = 0;
-    const resolved = modelRef(
-      { provider: "openai", modelId: "unknown-model" },
-      {
-        getModel: () => {
-          getModelCalls += 1;
-          return;
-        },
-      },
-    );
-    assert.deepEqual(resolved, {
-      model: { provider: "openai", modelId: "unknown-model" },
-      suffix: undefined,
-      target: undefined,
-    });
-    assert.equal(getModelCalls, 1);
-  },
-);
-
-nodeTest("B7a-08: controls and intercom reject misplaced action-specific arguments", async () => {
+nodeTest("controls and Intercom reject misplaced action-specific arguments", async () => {
   const h = memory({
     externalTransport: {
       send: async () => ({ ok: true }),

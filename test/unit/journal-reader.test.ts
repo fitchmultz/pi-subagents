@@ -72,19 +72,11 @@ nodeTest(
     );
     skipped.write(Buffer.from('{"id":"x","ignored":{"bad":truX}}'));
     assert.throws(() => skipped.finish(), SyntaxError);
-    const projection = new JsonProjection((keys) => {
-      if (keys.length === 0) {
-        return true;
-      }
-      return keys[0] === "text" ? 3 : Number.NaN;
-    });
-    projection.write('{"skip":{"x":"ignored"},"text":"abcdef","number":1234}');
-    assert.deepEqual(projection.finish(), { text: "abc" });
   },
 );
 
 nodeTest(
-  "JSON projection ignores negative caps without emitting empty scalars or containers",
+  "JSON projection ignores negative and NaN caps without emitting empty scalars or containers",
   () => {
     const project = (
       json: string,
@@ -97,12 +89,15 @@ nodeTest(
       return p.finish();
     };
     const json =
-      '{"text":"abcdef","dropStr":"x","dropNum":99,"dropObj":{"a":1},"dropArr":[1],"dropBool":true}';
+      '{"text":"abcdef","dropStr":"x","dropNum":99,"dropNaN":1234,"dropObj":{"a":1},"dropArr":[1],"dropBool":true}';
     const result = project(json, (keys) => {
       if (keys.length === 0) {
         return true;
       }
       const key = String(keys[0]);
+      if (key === "dropNaN") {
+        return Number.NaN;
+      }
       if (key.startsWith("drop")) {
         return key === "dropNum" ? Number.NEGATIVE_INFINITY : -3;
       }

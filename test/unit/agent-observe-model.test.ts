@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import { DetailsDrawer } from "../../src/agent/observe-details.ts";
@@ -134,63 +135,45 @@ nodeTest(
       provider: "chatgpt-rotate",
       model: "gpt-6.3-astra",
     });
-    const neon = row("neon", "running", {
-      provider: "google",
-      model: "gemini-4-neon",
+    const neon = row("neon", "running", { provider: "google", model: "gemini-4-neon" });
+    const workers = row("wk", "running", {
+      provider: "cloudflare-workers",
+      model: "gpt-6.3-astra",
     });
-    assert.equal(
-      formatModelForBudget(neon, { maxWidth: 20, compact: false, forceProvider: false }),
-      "google/gemini-4-neon",
-    );
-    assert.equal(
-      formatModelForBudget(neon, { maxWidth: 17, compact: false, forceProvider: false }),
-      "gemini-4-neon",
-    );
-    assert.equal(
-      formatModelForBudget(gateway, { maxWidth: 18, compact: false, forceProvider: true }),
-      "clo…/gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(gateway, { maxWidth: 18, compact: true, forceProvider: false }),
-      "gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(gateway, { maxWidth: 40, compact: false, forceProvider: true }),
-      "cloudflare-ai-gateway/gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(gateway, { maxWidth: 24, compact: true, forceProvider: true }),
-      "cloudflare/gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(gateway, { maxWidth: 22, compact: true, forceProvider: true }),
-      "cloudfl…/gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(rotate, { maxWidth: 24, compact: true, forceProvider: true }),
-      "chatgpt/gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(gateway, { maxWidth: 12, compact: true, forceProvider: true }),
-      "gpt-6.3-astra",
-    );
     const peers = new Set(["cloudflare-ai-gateway", "cloudflare-workers"]);
-    assert.equal(
-      formatModelForBudget(gateway, {
-        maxWidth: 22,
-        compact: true,
-        forceProvider: true,
-        peerProviders: peers,
-      }),
-      "cag/gpt-6.3-astra",
-    );
-    assert.equal(
-      formatModelForBudget(
-        row("wk", "running", { provider: "cloudflare-workers", model: "gpt-6.3-astra" }),
+
+    const cases: readonly (readonly [
+      typeof gateway,
+      Parameters<typeof formatModelForBudget>[1],
+      string,
+    ])[] = [
+      [neon, { maxWidth: 20, compact: false, forceProvider: false }, "google/gemini-4-neon"],
+      [neon, { maxWidth: 17, compact: false, forceProvider: false }, "gemini-4-neon"],
+      [gateway, { maxWidth: 18, compact: false, forceProvider: true }, "clo…/gpt-6.3-astra"],
+      [gateway, { maxWidth: 18, compact: true, forceProvider: false }, "gpt-6.3-astra"],
+      [
+        gateway,
+        { maxWidth: 40, compact: false, forceProvider: true },
+        "cloudflare-ai-gateway/gpt-6.3-astra",
+      ],
+      [gateway, { maxWidth: 24, compact: true, forceProvider: true }, "cloudflare/gpt-6.3-astra"],
+      [gateway, { maxWidth: 22, compact: true, forceProvider: true }, "cloudfl…/gpt-6.3-astra"],
+      [rotate, { maxWidth: 24, compact: true, forceProvider: true }, "chatgpt/gpt-6.3-astra"],
+      [gateway, { maxWidth: 12, compact: true, forceProvider: true }, "gpt-6.3-astra"],
+      [
+        gateway,
         { maxWidth: 22, compact: true, forceProvider: true, peerProviders: peers },
-      ),
-      "cw/gpt-6.3-astra",
-    );
+        "cag/gpt-6.3-astra",
+      ],
+      [
+        workers,
+        { maxWidth: 22, compact: true, forceProvider: true, peerProviders: peers },
+        "cw/gpt-6.3-astra",
+      ],
+    ];
+    for (const [target, options, expected] of cases) {
+      assert.equal(formatModelForBudget(target, options), expected);
+    }
   },
 );
 
@@ -304,7 +287,7 @@ nodeTest("compact time displays live age, then freezes duration at settlement", 
 });
 
 nodeTest(
-  "cost suppresses missing or nonpositive amounts and cwd shortens only a true home prefix",
+  "cost suppresses nonpositive amounts and shortenCwd normalizes home prefixes without abbreviating roots",
   () => {
     assert.deepEqual([undefined, Number.NaN, -1, 0, 1.2, 12.349].map(formatCost), [
       "",
@@ -314,11 +297,20 @@ nodeTest(
       "$1.20",
       "$12.35",
     ]);
-    assert.equal(shortenCwd("/home/dev", "/home/dev/"), "~");
-    assert.equal(shortenCwd("/home/dev/code", "/home/dev"), "~/code");
-    assert.equal(shortenCwd("/home/develop/code", "/home/dev"), "/home/develop/code");
-    assert.equal(shortenCwd("C:\\Users\\dev\\repo", "C:\\Users\\dev"), "~\\repo");
-    assert.equal(shortenCwd(undefined), "");
+    const cwdCases: readonly (readonly [string | undefined, string | undefined, string])[] = [
+      ["/home/dev", "/home/dev/", "~"],
+      ["/home/dev/code", "/home/dev", "~/code"],
+      ["/home/dev/code", "/home/dev///", "~/code"],
+      ["/home/develop/code", "/home/dev", "/home/develop/code"],
+      ["C:\\Users\\dev\\repo", "C:\\Users\\dev", "~\\repo"],
+      ["C:\\Users\\dev\\repo", "C:\\Users\\dev\\\\", "~\\repo"],
+      ["C:\\code", "C:\\", "C:\\code"],
+      ["/code", "///", "/code"],
+      [undefined, undefined, ""],
+    ];
+    for (const [cwd, home, expected] of cwdCases) {
+      assert.equal(shortenCwd(cwd, home), expected);
+    }
   },
 );
 
@@ -336,13 +328,6 @@ nodeTest("out-of-range timestamps go to Earlier and never break Details", () => 
   const text = drawer.render(80).join("\n");
   assert.match(text, /Identity & Lineage/u);
   assert.doesNotMatch(text, /Started:|Ended:/u);
-});
-
-nodeTest("home shortening normalizes repeated separators but never abbreviates a root", () => {
-  assert.equal(shortenCwd("/home/dev/code", "/home/dev///"), "~/code");
-  assert.equal(shortenCwd("C:\\Users\\dev\\repo", "C:\\Users\\dev\\\\"), "~\\repo");
-  assert.equal(shortenCwd("C:\\code", "C:\\"), "C:\\code");
-  assert.equal(shortenCwd("/code", "///"), "/code");
 });
 
 nodeTest("live and pinned inventories release disappeared run IDs", () => {

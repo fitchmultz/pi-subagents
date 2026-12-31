@@ -7,7 +7,7 @@ import type { TestContext } from "node:test";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { waitFor } from "./native-readiness.ts";
 import { text } from "./assertions.ts";
-import { deferCleanup, removeTempDir } from "./cleanup.ts";
+import { deferCleanup, removeTempDir, setTestEnv } from "./cleanup.ts";
 
 export const entry = "src/pi-intercom/broker/broker.ts";
 
@@ -22,21 +22,14 @@ export function preloadFlags(script: string): string[] {
 }
 
 export function isolatedAgent(t: TestContext): void {
-  const previous = process.env["PI_CODING_AGENT_DIR"];
   const previousRuntime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
   const directory = mkdtempSync(path.join(text(process.env["HOME"]), "broker-"));
+  deferCleanup(t, () => removeTempDir(directory));
   const runtime = mkdtempSync(path.join(path.dirname(previousRuntime), "i"));
-  process.env["PI_CODING_AGENT_DIR"] = directory;
-  process.env["PI_INTERCOM_RUNTIME_DIR"] = runtime;
-  deferCleanup(t, () => {
-    if (previous === undefined) {
-      delete process.env["PI_CODING_AGENT_DIR"];
-    } else {
-      process.env["PI_CODING_AGENT_DIR"] = previous;
-    }
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = previousRuntime;
-    removeTempDir(runtime);
-    removeTempDir(directory);
+  deferCleanup(t, () => removeTempDir(runtime));
+  setTestEnv(t, {
+    PI_CODING_AGENT_DIR: directory,
+    PI_INTERCOM_RUNTIME_DIR: runtime,
   });
 }
 

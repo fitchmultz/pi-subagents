@@ -8,15 +8,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
 import { connectIntercom } from "../../src/intercom-client.ts";
 import { IntercomClient, SendError } from "../../src/pi-intercom/broker/client.ts";
-import {
-  createMessageReader,
-  MAX_FRAME_SIZE_BYTES,
-  writeMessage,
-} from "../../src/pi-intercom/broker/framing.ts";
+import { MAX_FRAME_SIZE_BYTES, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
-import { waitFor, waitForValue } from "../support/native-readiness.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { assertDefined, record, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import {
@@ -26,55 +22,34 @@ import {
   isolatedAgent,
   startBroker,
 } from "../support/pi-intercom-broker.ts";
-
-function encodedFrame(...messages: readonly unknown[]): Buffer {
-  return Buffer.concat(
-    messages.map((message) => {
-      const payload = Buffer.from(JSON.stringify(message), "utf8");
-      const frame = Buffer.allocUnsafe(4 + payload.length);
-      frame.writeUInt32BE(payload.length, 0);
-      payload.copy(frame, 4);
-      return frame;
-    }),
-  );
-}
+import {
+  connectPeer,
+  connectRawPeer,
+  encodedFrames,
+  startMockBroker,
+} from "../support/pi-intercom-broker-harness.ts";
 
 async function rawSender(t: TestContext) {
-  const socket = net.connect(prepareBrokerSocketPath());
-  deferCleanup(t, () => {
-    socket.destroy();
-  });
-  const frames: Record<string, unknown>[] = [];
-  socket.on("error", (error) => assert.fail(error.message));
-  socket.on(
-    "data",
-    createMessageReader(
-      (frame) => frames.push(record(frame)),
-      (error) => socket.destroy(error),
-    ),
-  );
-  const write = (frame: unknown) => writeMessage(socket, frame);
-  const frame = (match: (row: Record<string, unknown>) => boolean) =>
-    waitForValue(() => Promise.resolve(frames.find(match)));
-  await once(socket, "connect");
   const id = "ack-root";
-  write({
-    type: "register",
-    requestedId: id,
-    session: { cwd: ".", model: "m" },
-    parking: true,
-    wakeResults: 1,
+  const peer = await connectRawPeer(t, {
+    onError: "fail",
+    register: {
+      requestedId: id,
+      session: { cwd: ".", model: "m" },
+      parking: true,
+      wakeResults: 1,
+    },
   });
-  assert.equal((await frame((row) => row["type"] === "registered"))["sessionId"], id);
+  assert.equal(peer.registered?.["sessionId"], id);
   const send = (address: { to: string } | { toId: string }, messageId: string) => {
-    write({
+    peer.write({
       type: "send",
       ...address,
       message: { id: messageId, timestamp: 0, content: { text: "" } },
     });
-    return frame((row) => row["messageId"] === messageId);
+    return peer.waitForFrame((row) => row["messageId"] === messageId);
   };
-  return { id, write, frame, send };
+  return { id, write: peer.write, frame: peer.waitForFrame, send };
 }
 
 async function observeSocket<T>(t: TestContext, connect: () => Promise<T>) {
@@ -94,10 +69,9 @@ const receiptGuard = {
   applicationGuard: "consent",
 };
 
-async function receiptRecipient(t: TestContext) {
-  const recipient = new IntercomClient();
-  deferCleanup(t, () => recipient.disconnect());
-  await recipient.connect(
+function receiptRecipient(t: TestContext): Promise<IntercomClient> {
+  return connectPeer(
+    t,
     {
       cwd: ".",
       model: "m",
@@ -106,9 +80,8 @@ async function receiptRecipient(t: TestContext) {
       applicationGuard: receiptGuard.applicationGuard,
       guardedDelivery: 1,
     },
-    receiptPeer,
+    { requestedId: receiptPeer },
   );
-  return recipient;
 }
 
 nodeTest(
@@ -263,9 +236,11 @@ nodeTest("Unix alias receipts identify the peer that sends the reply", async (t)
   const sender = await rawSender(t);
   const workerId = "peer-actual-id";
   const alias = "worker-alias";
-  const worker = new IntercomClient();
-  deferCleanup(t, () => worker.disconnect());
-  await worker.connect({ cwd: ".", model: "m", name: alias }, workerId);
+  const worker = await connectPeer(
+    t,
+    { cwd: ".", model: "m", name: alias },
+    { requestedId: workerId },
+  );
 
   assert.deepEqual(await sender.send({ toId: alias }, "missing"), {
     type: "delivery_failed",
@@ -290,8 +265,6 @@ nodeTest("Unix parked alias receipts stay bounded and preserve admitted mail", a
   isolatedAgent(t);
   await startBroker(t);
   const sender = await rawSender(t);
-  const child = new IntercomClient();
-  deferCleanup(t, () => child.disconnect());
   const childId = "p".repeat(80);
   const alias = "parked-alias";
   const registration = {
@@ -301,7 +274,7 @@ nodeTest("Unix parked alias receipts stay bounded and preserve admitted mail", a
     rootSessionId: sender.id,
     parentSessionId: sender.id,
   };
-  await child.connect(registration, childId);
+  const child = await connectPeer(t, registration, { requestedId: childId });
   assert.equal(await child.park(), true);
   await child.disconnect();
 
@@ -406,14 +379,12 @@ nodeTest("broker sizes mail and broadcast frames once regardless of fan-out", as
     };
   `),
   );
-  const sender = new IntercomClient();
-  const a = new IntercomClient();
-  const b = new IntercomClient();
   const session = { cwd: ".", model: "fixture" };
-  deferCleanup(t, async () => {
-    await Promise.all([sender.disconnect(), a.disconnect(), b.disconnect()]);
-  });
-  await Promise.all([sender.connect(session), a.connect(session), b.connect(session)]);
+  const [sender, a, b] = await Promise.all([
+    connectPeer(t, session),
+    connectPeer(t, session),
+    connectPeer(t, session),
+  ]);
   const aId = text(a.sessionId);
   const senderId = text(sender.sessionId);
   let serialized = 0;
@@ -447,45 +418,17 @@ nodeTest(
   { timeout: 15000 },
   async (t) => {
     isolatedAgent(t);
-    const sockets = new Set<net.Socket>();
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => {
-        // Closing acquisition may reset the peer before registration.
-      });
-      socket.on(
-        "data",
-        createMessageReader(
-          (value) => {
-            const message = record(value);
-            if (message["type"] === "register") {
-              writeMessage(socket, { type: "registered", sessionId: "closing-client" });
-            } else if (message["type"] === "unregister") {
-              socket.end();
-            }
-          },
-          () => socket.destroy(),
-        ),
-      );
-    });
-    await new Promise<void>((resolve) => {
-      server.listen(prepareBrokerSocketPath(), resolve);
+    const mock = await startMockBroker(t, (socket, message) => {
+      if (message["type"] === "register") {
+        writeMessage(socket, { type: "registered", sessionId: "closing-client" });
+      } else if (message["type"] === "unregister") {
+        socket.end();
+      }
     });
     const client = new IntercomClient();
-    client.on("error", () => {
-      // This case deliberately closes acquisition before registration.
-    });
-    deferCleanup(t, async () => {
-      await client.disconnect();
-      for (const socket of sockets) {
-        socket.destroy();
-      }
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    });
-    const acquired = once(server, "connection");
+    client.on("error", () => undefined);
+    deferCleanup(t, () => client.disconnect());
+    const acquired = once(mock.server, "connection");
     const connecting = client.connect({ cwd: "/closing", model: "fixture" }).then(
       () => "connected",
       () => "cancelled",
@@ -555,88 +498,65 @@ nodeTest(
   { timeout: 15000 },
   async (t) => {
     isolatedAgent(t);
-    const sockets = new Set<net.Socket>();
     const presence: number[] = [];
     const leadPaths: unknown[] = [];
-    let connections = 0;
     let slowList = true;
     let holdList = false;
-    let activePeer: net.Socket | undefined;
-    const server = net.createServer((socket) => {
-      activePeer = socket;
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => undefined);
-      connections += 1;
-      const current = connections;
-      socket.on(
-        "data",
-        createMessageReader(
-          (value) => {
-            const message = record(value);
-            if (message["type"] === "register") {
-              if (current === 1) {
-                socket.write(
-                  encodedFrame(
-                    { type: "registered", sessionId: "first-session" },
-                    { type: "reconnect" },
-                  ),
-                );
-              } else {
-                writeMessage(socket, {
-                  type: "registered",
-                  sessionId: "second-session",
-                  projectLeads: 1,
-                  parking: true,
-                });
-              }
-            } else if (message["type"] === "presence") {
-              presence.push(current);
-              if (message["leadPaths"] !== undefined) {
-                leadPaths.push(message["leadPaths"]);
-              }
-            } else if (message["type"] === "list") {
-              if (holdList) {
-                holdList = false;
-                return;
-              }
-              const reply = () =>
-                writeMessage(socket, {
-                  type: "sessions",
-                  requestId: message["requestId"],
-                  sessions: [],
-                });
-              if (slowList) {
-                slowList = false;
-                setTimeout(reply, 650).unref();
-              } else {
-                reply();
-              }
-            } else if (message["type"] === "unregister") {
-              socket.end();
-            }
-          },
-          (error) => socket.destroy(error),
-        ),
-      );
-    });
-    await new Promise<void>((resolve) => {
-      server.listen(prepareBrokerSocketPath(), resolve);
-    });
-    const client = new IntercomClient({ sendTimeoutMs: 75, listTimeoutMs: 1600 });
-    client.on("error", () => undefined);
-    client.on("reconnect", () => client.updatePresence({ status: "must not reach old broker" }));
-    deferCleanup(t, async () => {
-      await client.disconnect();
-      for (const socket of sockets) {
-        socket.destroy();
+    const mock = await startMockBroker(t, (socket, message, current) => {
+      if (message["type"] === "register") {
+        if (current === 1) {
+          socket.write(
+            encodedFrames(
+              { type: "registered", sessionId: "first-session" },
+              { type: "reconnect" },
+            ),
+          );
+        } else {
+          writeMessage(socket, {
+            type: "registered",
+            sessionId: "second-session",
+            projectLeads: 1,
+            parking: true,
+          });
+        }
+      } else if (message["type"] === "presence") {
+        presence.push(current);
+        if (message["leadPaths"] !== undefined) {
+          leadPaths.push(message["leadPaths"]);
+        }
+      } else if (message["type"] === "list") {
+        if (holdList) {
+          holdList = false;
+          return;
+        }
+        const reply = () =>
+          writeMessage(socket, {
+            type: "sessions",
+            requestId: message["requestId"],
+            sessions: [],
+          });
+        if (slowList) {
+          slowList = false;
+          setTimeout(reply, 650).unref();
+        } else {
+          reply();
+        }
+      } else if (message["type"] === "unregister") {
+        socket.end();
       }
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
     });
-    await client.connect({ cwd: "/coalesced", model: "fixture" });
-    assert.equal(connections, 2);
+    const client = await connectPeer(
+      t,
+      { cwd: "/coalesced", model: "fixture" },
+      {
+        clientOptions: { sendTimeoutMs: 75, listTimeoutMs: 1600 },
+        onError: "ignore",
+        beforeConnect: (peer) => {
+          peer.on("reconnect", () => peer.updatePresence({ status: "must not reach old broker" }));
+        },
+      },
+    );
+    assert.equal(mock.connections(), 2);
     assert.equal(client.sessionId, "second-session");
     assert.equal(client.isConnected(), true);
     // The redirected transport has closed before the next registration.
@@ -674,6 +594,7 @@ nodeTest(
     assert.deepEqual(leadPaths, [["README.md"]]);
     const signal = AbortSignal.timeout(1000);
     const changed = client.waitForProjectChange(signal);
+    const activePeer = mock.currentSocket();
     assertDefined(activePeer);
     writeMessage(activePeer, { type: "reconnect" });
     await changed;
@@ -690,34 +611,18 @@ nodeTest(
   async (t) => {
     isolatedAgent(t);
     const broker = await startBroker(t);
-    const sender = new IntercomClient({ sendTimeoutMs: 12000 });
-    sender.on("error", () => undefined);
-    deferCleanup(t, () => sender.disconnect());
-    await sender.connect({ name: "flush-sender", cwd: "/send", model: "fixture" });
-    const frames: Array<Record<string, unknown>> = [];
-    const raw = net.connect(prepareBrokerSocketPath());
-    raw.on("error", () => undefined);
-    deferCleanup(t, () => {
-      raw.destroy();
-    });
-    raw.on(
-      "data",
-      createMessageReader(
-        (msg) => frames.push(record(msg)),
-        () => undefined,
-      ),
+    const sender = await connectPeer(
+      t,
+      { name: "flush-sender", cwd: "/send", model: "fixture" },
+      { clientOptions: { sendTimeoutMs: 12000 }, onError: "ignore" },
     );
-    await once(raw, "connect");
-    writeMessage(raw, {
-      type: "register",
-      requestedId: "flush-receiver",
-      session: { name: "flush-receiver", cwd: "/recv", model: "fixture" },
+    const raw = await connectRawPeer(t, {
+      register: {
+        requestedId: "flush-receiver",
+        session: { name: "flush-receiver", cwd: "/recv", model: "fixture" },
+      },
     });
-    await waitFor(
-      () => frames.some((frame) => frame["type"] === "registered"),
-      "receiver registration",
-    );
-    raw.pause();
+    raw.socket.pause();
     const size = MAX_FRAME_SIZE_BYTES - 8192;
     const texts = Array.from({ length: 3 }, (_, index) => String(index).repeat(size));
     for (const body of texts) {
@@ -731,13 +636,13 @@ nodeTest(
       delay(150).then(() => "waiting"),
     ]);
     assert.equal(settled, "waiting", "queued socket writes keep shutdown alive");
-    raw.resume();
+    raw.socket.resume();
     await waitFor(
-      () => frames.filter((frame) => frame["type"] === "message").length === texts.length,
+      () => raw.frames.filter((frame) => frame["type"] === "message").length === texts.length,
       "queued message delivery",
     );
     assert.deepEqual(
-      frames
+      raw.frames
         .filter((frame) => frame["type"] === "message")
         .map((frame) => record(record(frame["message"])["content"])["text"]),
       texts,
@@ -750,67 +655,37 @@ nodeTest(
   "a sibling invalidation following an in-flight reply is retained across frames",
   async (t) => {
     isolatedAgent(t);
-    const sockets = new Set<net.Socket>();
     const first = Promise.withResolvers<() => void>();
     const lineage = { rootSessionId: "shared-root", parentSessionId: "shared-root" };
     const reader = { ...lineage, id: "fixture-reader", name: "reader", cwd: ".", model: "fixture" };
     const peer = { ...reader, id: "fixture-peer", name: "peer", status: "thinking" };
-    let connections = 0;
     let lists = 0;
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.on("error", () => undefined);
-      socket.on("close", () => sockets.delete(socket));
-      const legacy = ++connections === 2;
-      socket.on(
-        "data",
-        createMessageReader(
-          (value) => {
-            const message = record(value);
-            if (message["type"] === "register") {
-              assert.equal(message["siblingChanges"], 1);
-              writeMessage(socket, {
-                type: "registered",
-                sessionId: reader.id,
-                ...(legacy ? {} : { siblingChanges: 1 }),
-              });
-            } else if (message["type"] === "list") {
-              lists++;
-              assert.equal(message["siblingChanges"], legacy ? undefined : 1);
-              const reply = { type: "sessions", requestId: message["requestId"] };
-              if (lists === 1) {
-                first.resolve(() => {
-                  socket.write(
-                    encodedFrame({ ...reply, sessions: [] }, { type: "siblings_changed" }),
-                  );
-                });
-              } else {
-                const row = { ...peer, workingOn: `revision ${lists}` };
-                writeMessage(socket, { ...reply, sessions: legacy ? [reader, row] : [row] });
-              }
-            } else if (message["type"] === "unregister") {
-              socket.end();
-            }
-          },
-          (error) => socket.destroy(error),
-        ),
-      );
-    });
-    await new Promise<void>((resolve) => {
-      server.listen(prepareBrokerSocketPath(), resolve);
-    });
-    const client = new IntercomClient();
-    client.on("error", () => undefined);
-    deferCleanup(t, async () => {
-      await client.disconnect();
-      for (const socket of sockets) {
-        socket.destroy();
+    await startMockBroker(t, (socket, message, current) => {
+      const legacy = current === 2;
+      if (message["type"] === "register") {
+        assert.equal(message["siblingChanges"], 1);
+        writeMessage(socket, {
+          type: "registered",
+          sessionId: reader.id,
+          ...(legacy ? {} : { siblingChanges: 1 }),
+        });
+      } else if (message["type"] === "list") {
+        lists++;
+        assert.equal(message["siblingChanges"], legacy ? undefined : 1);
+        const reply = { type: "sessions", requestId: message["requestId"] };
+        if (lists === 1) {
+          first.resolve(() => {
+            socket.write(encodedFrames({ ...reply, sessions: [] }, { type: "siblings_changed" }));
+          });
+        } else {
+          const row = { ...peer, workingOn: `revision ${lists}` };
+          writeMessage(socket, { ...reply, sessions: legacy ? [reader, row] : [row] });
+        }
+      } else if (message["type"] === "unregister") {
+        socket.end();
       }
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
     });
-    await client.connect(reader, reader.id);
+    const client = await connectPeer(t, reader, { requestedId: reader.id, onError: "ignore" });
     const pending = [client.activeSiblings(), client.activeSiblings()];
     (await first.promise)();
     assert.deepEqual(await Promise.all(pending), [[], []]);
@@ -842,50 +717,37 @@ nodeTest(
     const reader = { ...lineage, cwd: ".", model: "fixture" };
     const frames = new Map<boolean, Record<string, unknown>[]>();
     const observe = async (negotiated: boolean) => {
-      const raw = net.connect(prepareBrokerSocketPath());
-      deferCleanup(t, () => {
-        raw.destroy();
+      const raw = await connectRawPeer(t, {
+        register: {
+          requestedId: negotiated ? "new-reader" : "old-reader",
+          session: reader,
+          ...(negotiated ? { siblingChanges: 1 } : {}),
+        },
       });
-      const received: Record<string, unknown>[] = [];
-      frames.set(negotiated, received);
-      raw.on(
-        "data",
-        createMessageReader(
-          (value) => received.push(record(value)),
-          (error) => raw.destroy(error),
-        ),
-      );
-      await once(raw, "connect");
-      writeMessage(raw, {
-        type: "register",
-        requestedId: negotiated ? "new-reader" : "old-reader",
-        session: reader,
-        ...(negotiated ? { siblingChanges: 1 } : {}),
-      });
-      await waitFor(() => received[0]?.["type"] === "registered", "observer registration");
-      assert.equal(received[0]?.["siblingChanges"], negotiated ? 1 : undefined);
+      frames.set(negotiated, raw.frames);
+      assert.equal(raw.registered?.["siblingChanges"], negotiated ? 1 : undefined);
       return async (requestId: string, siblings = true) => {
-        writeMessage(raw, {
+        raw.write({
           type: "list",
           requestId,
           stream: true,
           ...(siblings ? { siblings, ...(negotiated ? { siblingChanges: 1 } : {}) } : {}),
         });
-        await waitFor(
-          () =>
-            received.some((frame) => frame["requestId"] === requestId && frame["more"] !== true),
-          "observer list barrier",
+        await raw.waitForFrame(
+          (frame) => frame["requestId"] === requestId && frame["more"] !== true,
         );
-        return received.find((frame) => frame["requestId"] === requestId)?.["sessions"];
+        return raw.frames.find((frame) => frame["requestId"] === requestId)?.["sessions"];
       };
     };
     const old = await observe(false);
     const current = await observe(true);
     assert.deepEqual(await current("initial"), []);
     await old("initial");
-    const peer = new IntercomClient();
-    deferCleanup(t, () => peer.disconnect());
-    await peer.connect({ ...reader, name: "busy-peer", status: "thinking" }, "busy-peer");
+    const peer = await connectPeer(
+      t,
+      { ...reader, name: "busy-peer", status: "thinking" },
+      { requestedId: "busy-peer" },
+    );
     peer.updatePresence({ workingOn: "first" });
     peer.updatePresence({ workingOn: "final" });
     const listed = (await peer.listSessions()).find((row) => row.id === "busy-peer");
@@ -925,9 +787,7 @@ nodeTest("a silent unregistered socket expires without affecting registered peer
         return timeout.call(this, ms === 5000 ? 50 : ms, listener);
       };`),
   );
-  const active = new IntercomClient();
-  deferCleanup(t, () => active.disconnect());
-  await active.connect({ cwd: "/steady", model: "fixture" });
+  const active = await connectPeer(t, { cwd: "/steady", model: "fixture" });
   const silent = net.connect(prepareBrokerSocketPath());
   deferCleanup(t, () => {
     silent.destroy();

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { loadSDK } from "../../src/agent/host.ts";
-import { sdk, nativeRoot, run, cleanup } from "../support/single-agent-runtime.ts";
+import { nativeFixture, runNativePhase, sdk } from "../support/single-agent-runtime.ts";
 
 const host = await loadSDK(sdk);
 const hasBackgroundWork =
@@ -29,38 +29,16 @@ for (const phase of [
         "the selected host cannot list a session's background work",
     },
     async () => {
-      const root = await nativeRoot("sa-background-");
-      try {
-        run(root, phase);
-        if (hasBackgroundWork) {
-          assert.equal(fs.existsSync(path.join(root, "background-work-unsupported")), false);
-        }
-      } finally {
-        await cleanup(root);
+      await using fixture = await nativeFixture();
+      fixture.run(phase);
+      if (hasBackgroundWork) {
+        assert.equal(fs.existsSync(path.join(fixture.root, "background-work-unsupported")), false);
       }
     },
   );
 }
-for (const phase of [
-  "tool-exposure-unset",
-  "tool-exposure-deferred",
-  "tool-exposure-precedence",
-  "tool-exposure-project",
-  "park-exposure",
-]) {
+for (const phase of ["model-selection", "thinking-selection", "thinking-clamping"]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
-    const root = await nativeRoot("sa-exposure-");
-    try {
-      run(root, phase);
-      if (fs.existsSync(path.join(root, "tool-exposure-unsupported"))) {
-        assert.notEqual(
-          process.env["PI_COMPAT_HOST"],
-          "fork",
-          "the qualified fork has the toolExposure setting",
-        );
-      }
-    } finally {
-      await cleanup(root);
-    }
+    await runNativePhase(phase);
   });
 }

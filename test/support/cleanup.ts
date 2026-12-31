@@ -26,6 +26,29 @@ export function removeTempDir(directory: string): void {
   rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 
+export function setTestEnv(
+  t: TestContext,
+  values: Readonly<Record<string, string | undefined>>,
+): void {
+  const previous = new Map(Object.keys(values).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+  deferCleanup(t, () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  });
+}
+
 export function killIfPresent(target: number, signal: NodeJS.Signals = "SIGKILL"): void {
   try {
     process.kill(target, signal);
