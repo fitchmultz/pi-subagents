@@ -253,6 +253,7 @@ interface Exit {
   readonly stdout: string;
   readonly stderr: string;
   readonly requested: boolean;
+  readonly interruption: "timeout" | "cancelled" | undefined;
 }
 type Reply = Readonly<Record<string, unknown>>;
 
@@ -260,15 +261,15 @@ function run(
   device: string,
   request: RemoteRequest | RemoteBatch,
   signal?: AbortSignal,
+  timeoutMs = SSH_TIMEOUT_MS,
 ): Promise<Exit> {
   return new Promise((resolve) => {
     let requested = false;
     const isList = request.command === "list";
     const readOnly = request.command === "leads" || isList;
     const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
-    // Lists already carry their per-peer deadline.
-    const timeout = (isList ? signal : undefined) ?? AbortSignal.timeout(SSH_TIMEOUT_MS);
-    const abort = !isList && signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const abort = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
     const replyFrames = "requests" in request ? request.requests.length : 1;
     const child = execFile(
       "ssh",
@@ -281,7 +282,11 @@ function run(
       },
       (error, stdout, stderr) => {
         abort.removeEventListener("abort", onAbort);
-        resolve({ error, stdout, stderr, requested });
+        let interruption: Exit["interruption"];
+        if (abort.aborted) {
+          interruption = abort.reason === timeout.reason ? "timeout" : "cancelled";
+        }
+        resolve({ error, stdout, stderr, requested, interruption });
       },
     );
     const endInput = () => child.stdin?.end();
@@ -506,13 +511,15 @@ async function listPeer(
   timeoutMs: number | undefined,
   signal?: AbortSignal,
 ): Promise<DeviceListing> {
-  const timeout = AbortSignal.timeout(timeoutMs ?? SSH_TIMEOUT_MS);
-  const abort = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
-  const result = abort.aborted ? undefined : listing(device, await run(device, request, abort));
-  if (result !== undefined && ("sessions" in result || !abort.aborted)) {
+  if (signal?.aborted === true) {
+    return { device, failure: "not listed: cancelled" };
+  }
+  const exit = await run(device, request, signal, timeoutMs);
+  const result = listing(device, exit);
+  if ("sessions" in result || exit.interruption === undefined) {
     return result;
   }
-  if (abort.reason !== timeout.reason) {
+  if (exit.interruption === "cancelled") {
     return { device, failure: "not listed: cancelled" };
   }
   const reason = timeoutMs === undefined ? "ssh timed out" : `timed out after ${timeoutMs} ms`;
@@ -705,7 +712,7 @@ export class RemoteDevices {
     signal?.throwIfAborted();
     const device = batchDevice(targets);
     const request = { version: 1, command: "list", origin: authorization.self } as const;
-    const snapshot = listing(device, await run(device, request, signal));
+    const snapshot = await listPeer(device, request, undefined, signal);
     signal?.throwIfAborted();
     if ("failure" in snapshot) {
       throw new Error(`${device}: ${snapshot.failure}`);

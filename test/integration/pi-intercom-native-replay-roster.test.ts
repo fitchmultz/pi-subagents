@@ -170,10 +170,11 @@ nodeTest("all-device SSH uses the configured deadline even beyond thirty seconds
   );
   const thirtySeconds = new AbortController();
   const configured = new AbortController();
+  const caller = new AbortController();
   const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) =>
     ms === 30_000 ? thirtySeconds.signal : configured.signal,
   );
-  const result = remote.list("all");
+  const result = remote.list("all", caller.signal);
   const release = path.join(devices.fixture, "gated.release");
   try {
     await waitFor(() => gatedPid(devices.fixture) !== undefined, "gated SSH ready");
@@ -190,6 +191,47 @@ nodeTest("all-device SSH uses the configured deadline even beyond thirty seconds
   } finally {
     stopGate(gatedPid(devices.fixture));
     await waitFor(() => gone(gatedPid(devices.fixture)), "gated SSH cleanup");
+  }
+});
+
+nodeTest("recipient preflight retains the SSH deadline with a native caller signal", async (t) => {
+  const devices = standInDevices(t);
+  const remote = new RemoteDevices(
+    { device: "home", otherDevices: ["handed"], listTimeoutMs: 45_000 },
+    false,
+  );
+  const caller = new AbortController();
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  let settled = false;
+  const result = remote
+    .resolveBatch([{ device: "handed", name: "target" }], caller.signal)
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    .finally(() => {
+      settled = true;
+    });
+  const handed = path.join(devices.fixture, "handed");
+  try {
+    await waitFor(
+      () => existsSync(handed) && readFileSync(handed, "utf8").includes('"command":"list"'),
+      "SSH received the recipient preflight request",
+    );
+    deadline.abort(new DOMException("SSH deadline elapsed", "TimeoutError"));
+    await waitFor(() => settled, "recipient preflight to end on its own SSH deadline", 1_500);
+    assert.deepEqual(
+      timeout.mock.calls.map((call) => call.arguments),
+      [[30_000]],
+    );
+    const error = await result;
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, "handed: not listed: ssh timed out");
+    assert.equal(caller.signal.aborted, false);
+  } finally {
+    caller.abort();
+    await result;
   }
 });
 
