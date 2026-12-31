@@ -1,5 +1,10 @@
 import * as fs from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionCompactEvent,
+  SessionCompactFailedEvent,
+} from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
@@ -15,6 +20,7 @@ import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
 type WatchdogCheck = "expiry" | "boundary";
+type DeferredPhase = "compaction" | "compacted" | "failed" | "tree";
 
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
@@ -35,8 +41,7 @@ export class CompletionCoordinator {
   private activeChildrenCount = 0;
   private unconsumedBytes = 0;
   private deferred = false;
-  private deferredPhase?: "compaction" | "tree" | undefined;
-  private compactionCompleted = false;
+  private deferredPhase?: DeferredPhase | undefined;
   private flush?: NodeJS.Immediate | undefined;
   private flushRecheck?: NodeJS.Timeout | undefined;
   private treeAbort?: (() => void) | undefined;
@@ -287,7 +292,6 @@ export class CompletionCoordinator {
     this.cancelFlush();
     this.clearTreeWatch();
     this.deferredPhase = kind;
-    this.compactionCompleted = false;
     if (kind !== "tree") {
       return;
     }
@@ -306,11 +310,13 @@ export class CompletionCoordinator {
     }
     this.scheduleTreeRecheck();
   }
-  endDeferredPhase(consume: boolean, context: ExtensionContext): void {
-    if (!consume) {
+  endDeferredPhase(
+    event: SessionCompactEvent | SessionCompactFailedEvent,
+    context: ExtensionContext,
+  ): void {
+    if (event.willRetry) {
       // Overflow retries stay deferred inside the same run until settlement or terminal failure.
       this.deferredPhase = "compaction";
-      this.compactionCompleted = false;
       return;
     }
     if (this.binding === undefined) {
@@ -318,7 +324,7 @@ export class CompletionCoordinator {
       return;
     }
     if (this.deferredPhase === "compaction") {
-      this.compactionCompleted = true;
+      this.deferredPhase = event.type === "session_compact" ? "compacted" : "failed";
     }
     const binding = this.binding;
     // Pi clears compaction state only after all session_compact handlers resolve; keep rechecking
@@ -350,12 +356,26 @@ export class CompletionCoordinator {
       this.endTreeDeferredPhase();
     }
   }
-  endCompactionIfComplete(): void {
-    if (this.deferredPhase !== "compaction" || !this.compactionCompleted) {
+  endCompactionIfComplete(at: "agent_start" | "turn_end" = "agent_start"): void {
+    if (this.deferredPhase !== "compacted" && this.deferredPhase !== "failed") {
       return;
     }
+    if (at === "turn_end" && this.binding === undefined) {
+      return;
+    }
+    const compacted = this.deferredPhase === "compacted";
     this.clearDeferredPhase();
-    this.consumed();
+    if (at === "turn_end") {
+      if (compacted) {
+        this.unconsumedBytes = 0;
+      }
+      this.schedule.cancelWake();
+      this.scan();
+      return;
+    }
+    if (compacted) {
+      this.consumed();
+    }
     this.wake();
   }
   private endTreeDeferredPhase(): void {
@@ -391,7 +411,6 @@ export class CompletionCoordinator {
     this.cancelFlush();
     this.clearTreeWatch();
     this.deferredPhase = undefined;
-    this.compactionCompleted = false;
   }
   private cancelFlush(): void {
     if (this.flush !== undefined) {

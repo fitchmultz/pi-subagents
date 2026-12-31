@@ -686,10 +686,10 @@ class AgentRuntime {
         this.completion?.beginDeferredPhase();
       });
       this.pi.on("session_compact", (event, ctx) => {
-        this.completion?.endDeferredPhase(!event.willRetry, ctx);
+        this.completion?.endDeferredPhase(event, ctx);
       });
       this.pi.on("session_compact_failed", (event, ctx) => {
-        this.completion?.endDeferredPhase(!event.willRetry, ctx);
+        this.completion?.endDeferredPhase(event, ctx);
       });
       this.pi.on("session_before_tree", (event) => {
         this.completion?.beginDeferredPhase("tree", event.signal);
@@ -812,6 +812,10 @@ class AgentRuntime {
       }
       if (!pending) {
         this.completion?.flushWatchdog();
+      }
+      if (event.outcome === "completed" && context.signal?.aborted !== true) {
+        // Release completed compaction after usage lands and before the loop polls steering.
+        this.completion?.endCompactionIfComplete("turn_end");
       }
     });
     this.pi.on("agent_settled", () => this.completion?.settled());
