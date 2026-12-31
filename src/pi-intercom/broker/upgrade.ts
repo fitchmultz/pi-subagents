@@ -155,6 +155,8 @@ type BrokerStatusAttempt =
   | { readonly kind: "closed" }
   | { readonly kind: "failed"; readonly error: Error };
 
+const BROKER_STATUS_TIMEOUT_MS = 1000;
+
 class LegacyBrokerStatusError extends Error {
   constructor() {
     super(
@@ -177,23 +179,28 @@ function readBrokerStatusOnce(
   timeout: number,
   signal?: AbortSignal,
 ): Promise<BrokerStatusAttempt> {
-  const socket = net.connect({ path, signal });
+  const budget = AbortSignal.timeout(timeout);
+  const socket = net.connect({
+    path,
+    signal: signal === undefined ? budget : AbortSignal.any([signal, budget]),
+  });
   let connected = false;
   return new Promise<BrokerStatusAttempt>((resolve) => {
-    socket.setTimeout(timeout, () =>
-      resolve({ kind: "failed", error: new Error("Broker status timed out.") }),
-    );
     socket.once("connect", () => {
       connected = true;
       writeMessage(socket, { type: "broker_status" });
     });
-    socket.once("error", (error) =>
+    socket.once("error", (error) => {
+      if (budget.aborted) {
+        resolve({ kind: "failed", error: new Error("Broker status timed out.") });
+        return;
+      }
       resolve(
         isTransientListenerError(error, connected)
           ? { kind: "transient", error }
           : { kind: "failed", error },
-      ),
-    );
+      );
+    });
     socket.once("close", () => resolve({ kind: "closed" }));
     socket.on(
       "data",
@@ -218,18 +225,25 @@ function readBrokerStatusOnce(
 }
 
 async function waitForStatusRetry(deadline: number, signal?: AbortSignal): Promise<void> {
-  if (Date.now() >= deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
     throw new Error("Broker status timed out.");
   }
-  await sleep(25, undefined, { signal });
+  await sleep(Math.min(25, remaining), undefined, { signal });
 }
 
 /** Query the live socket without creating a runtime directory or acquiring a spawn claim. */
 export async function readBrokerStatus(
-  timeout = 1000,
+  timeout = BROKER_STATUS_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<BrokerStatus> {
-  const deadline = Date.now() + timeout;
+  return await readBrokerStatusUntil(Date.now() + timeout, signal);
+}
+
+async function readBrokerStatusUntil(
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<BrokerStatus> {
   let handoff = false;
   for (;;) {
     signal?.throwIfAborted();
@@ -246,6 +260,9 @@ export async function readBrokerStatus(
       }
       const attempt = await readBrokerStatusOnce(path, remaining, signal);
       signal?.throwIfAborted();
+      if (Date.now() >= deadline) {
+        throw new Error("Broker status timed out.");
+      }
       switch (attempt.kind) {
         case "status":
           return attempt.build;
@@ -273,11 +290,16 @@ export async function readBrokerStatus(
 }
 
 /** Never attribute a different socket owner's build to the PID we observed. */
-export async function upgradeTarget(owner: LiveOwner, explicit = false): Promise<LiveOwner> {
+export async function upgradeTarget(
+  owner: LiveOwner,
+  explicit = false,
+  deadline = Date.now() + BROKER_STATUS_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<LiveOwner> {
   if (!explicit || brokerNeedsUpgrade(owner)) {
     return owner;
   }
-  const build = await readBrokerStatus();
+  const build = await readBrokerStatusUntil(deadline, signal);
   if (build.pid !== owner.pid || build.version !== owner.version) {
     throw new Error("Broker status does not match the observed owner.");
   }
@@ -639,7 +661,7 @@ async function upgradeFrom(
     if (next.kind === "uncertain") {
       throw new Error("Broker ownership changed during upgrade");
     }
-    owner = await upgradeTarget(next, launch.upgrade);
+    owner = await upgradeTarget(next, launch.upgrade, deadline, signal);
   }
 }
 
@@ -665,7 +687,12 @@ export async function upgradeHealthyBroker(
   if (initial.kind === "uncertain") {
     return { status: "blocked", reason: initial.reason };
   }
-  const target = await upgradeTarget(initial, launch.upgrade);
+  const target = await upgradeTarget(
+    initial,
+    launch.upgrade,
+    Math.min(deadline, Date.now() + BROKER_STATUS_TIMEOUT_MS),
+    launch.signal,
+  );
   if (!brokerNeedsUpgrade(target, launch.upgrade)) {
     return receipt(target, target);
   }
