@@ -938,22 +938,6 @@ function matchedTargets<T extends TargetIdentity>(matches: readonly T[]): Target
   }
   return matches.length > 1 ? { status: "ambiguous", matches } : { status: "none", matches: [] };
 }
-function shortTargetResolution<T extends TargetIdentity>(
-  names: readonly T[],
-  prefixes: readonly T[],
-): TargetResolution<T> {
-  if (names.length === 0) {
-    return {
-      status: "prefix_too_short",
-      matches: prefixes,
-    };
-  }
-  const byId = new Map<string, T>();
-  for (const session of [...names, ...prefixes]) {
-    byId.set(session.id, session);
-  }
-  return matchedTargets([...byId.values()]);
-}
 
 /** An address can pin a literal ID even when discovery needs to report a folded collision. */
 export function resolveSessionAddress<T extends TargetIdentity>(
@@ -986,12 +970,15 @@ export function resolveSessionTarget<T extends TargetIdentity>(
   const nameMatches = sessions.filter(
     (session) => session.name?.trim().toLowerCase() === lowerTarget,
   );
-  const allPrefixMatches = sessions.filter((session) =>
+  const prefixMatches = sessions.filter((session) =>
     session.id.toLowerCase().startsWith(lowerTarget),
   );
-  const prefixMatches = target.length >= MIN_SESSION_TARGET_PREFIX_LENGTH ? allPrefixMatches : [];
-  if (target.length < MIN_SESSION_TARGET_PREFIX_LENGTH && allPrefixMatches.length > 0) {
-    return shortTargetResolution(nameMatches, allPrefixMatches);
+  if (
+    target.length < MIN_SESSION_TARGET_PREFIX_LENGTH &&
+    nameMatches.length === 0 &&
+    prefixMatches.length > 0
+  ) {
+    return { status: "prefix_too_short", matches: prefixMatches };
   }
 
   const matchesById = new Map<string, T>();
