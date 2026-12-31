@@ -5,7 +5,13 @@ import type { Doc } from "../../src/durable/index.ts";
 import { groupDefinition } from "../../src/durable/state.ts";
 import { watchReporterChange } from "../../src/durable/watch.ts";
 import { numberValue, record, records, text } from "../support/assertions.ts";
-import { invoke, memory, parkYield } from "../support/durable-engine-memory.ts";
+import {
+  invoke,
+  memory,
+  parkYield,
+  resolvesWithin,
+  stepThroughInboxWatch,
+} from "../support/durable-engine-memory.ts";
 
 nodeTest(
   "continue queues before dispatch, steers while busy, and restarts before the reporter catches up",
@@ -98,7 +104,7 @@ nodeTest("reporters wait only for outstanding submission and stop signals", asyn
   assert.deepEqual(h.aborted, [run["conversationId"]]);
 });
 
-nodeTest("stopping a tracked Intercom follow-up withdraws its queued primary", async () => {
+async function trackedWakeBehindHost() {
   const h = memory();
   const run = await h.call("delegate", { task: "original" }, 1);
   const reporter = numberValue(run["reporterId"]);
@@ -107,21 +113,106 @@ nodeTest("stopping a tracked Intercom follow-up withdraws its queued primary", a
   h.settle(numberValue(h.admissions[0]?.id), "answered");
   await h.step(reporter);
   const wake = await h.call("intercom", { action: "send", to, message: "wake" }, 2);
-  // Another input took the conversation before the wake reporter dispatched.
-  h.doc(h.live, to).run = { first: 7, inputs: [7] };
-  const followup = numberValue(wake["reporterId"]);
-  await h.step(followup);
+  // An unrelated host run and follow-up arrived before the wake reporter dispatched.
+  const hostLive = await h.hostAdmit(to, "host live");
+  const hostFollowup = await h.hostAdmit(to, "host follow-up", { whenBusy: "followUp" });
+  const wakeReporter = numberValue(wake["reporterId"]);
+  assert.equal(record((await h.step(wakeReporter))["checkpoint"])["phase"], "watch");
   const input = h.admissions.at(-1);
   assert.ok(input);
-  assert.equal(input.draft.whenBusy, "followUp");
+  assert.equal(input.draft.content, "Intercom from 1: wake");
   assert.equal(h.submissions.get(input.id)?.status, "queued");
-  await h.runs("stop", 2);
-  assert.equal(record((await h.step(followup))["checkpoint"])["phase"], "settled");
-  assert.equal((await h.step(followup))["status"], "terminal");
-  assert.equal((await h.runs("inspect", 2))["status"], "aborted");
-  assert.equal(h.submissions.get(input.id)?.status, "unanswered");
-  assert.match(text(h.admissions.at(-1)?.draft.content), /aborted/);
-});
+  const followUp = { id: hostFollowup, mode: "followUp" };
+  assert.deepEqual(h.inbox(to).items, [followUp, { id: input.id, mode: "steer" }]);
+  return { h, to, wakeReporter, input, hostLive, hostFollowup, followUp };
+}
+
+for (const outcome of ["tool boundary", "queued stop", "accept", "restore"] as const) {
+  nodeTest(`a tracked Intercom wake racing a host run: ${outcome}`, async () => {
+    const { h, to, wakeReporter, input, hostLive, hostFollowup, followUp } =
+      await trackedWakeBehindHost();
+    if (outcome !== "tool boundary") {
+      const reservation = outcome === "queued stop" ? undefined : h.reserveHostSteer(to, input.id);
+      await h.runs("stop", 2);
+      assert.equal(record((await h.step(wakeReporter))["checkpoint"])["phase"], "settled");
+      if (reservation === undefined) {
+        assert.equal((await h.step(wakeReporter))["status"], "terminal");
+      } else {
+        const { next: stopped } = await stepThroughInboxWatch(h, wakeReporter);
+        assert.equal(h.submissions.get(input.id)?.status, "queued");
+        assert.deepEqual(h.inbox(to).items, [
+          followUp,
+          { id: input.id, mode: "steer", reserved: true },
+        ]);
+        assert.deepEqual(h.doc(h.live, to).run?.inputs, [hostLive]);
+        assert.deepEqual(h.aborted, []);
+        if (outcome === "accept") {
+          reservation.accept();
+        } else {
+          reservation.restore();
+        }
+        assert.equal(
+          (await resolvesWithin(stopped, "stop missed the steering decision"))["status"],
+          "terminal",
+        );
+      }
+      assert.equal((await h.runs("inspect", 2))["status"], "aborted");
+      assert.equal(h.submissions.get(input.id)?.status, "unanswered");
+      assert.match(text(h.admissions.at(-1)?.draft.content), /aborted/);
+      assert.deepEqual(
+        h.doc(h.live, to).run?.inputs,
+        outcome === "accept" ? [hostLive, input.id] : [hostLive],
+      );
+      assert.deepEqual(h.inbox(to).items, [followUp]);
+      assert.deepEqual(h.aborted, []);
+      h.settleRun(to, { answer: "host answered" });
+      assert.equal(h.submissions.get(hostLive)?.status, "done");
+      assert.equal(h.submissions.get(hostFollowup)?.status, "placed");
+      assert.equal(h.submissions.get(input.id)?.status, "unanswered");
+    } else {
+      const messages = ["first later wake", "second later wake"];
+      for (const [index, message] of messages.entries()) {
+        assert.equal(
+          (await h.call("intercom", { action: "send", to, message }, index + 10))["status"],
+          "queued",
+        );
+      }
+      const pendingWatch = h.step(wakeReporter);
+      h.hostToolBoundary(to);
+      const woke = await resolvesWithin(pendingWatch, "wake reporter missed tool boundary");
+      assert.equal(record(woke["checkpoint"])["phase"], "settled");
+      const ready = await h.step(wakeReporter);
+      assert.equal(record(ready["checkpoint"])["phase"], "flush");
+      assert.deepEqual(h.doc(h.live, to).run?.inputs, [hostLive, input.id]);
+      assert.equal(h.submissions.get(input.id)?.status, "placed");
+      assert.equal(h.submissions.get(hostLive)?.status, "placed");
+      assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
+      assert.deepEqual(h.inbox(to).items, [followUp]);
+      await h.step(wakeReporter);
+      assert.equal((await h.step(wakeReporter))["status"], "sleeping");
+      const sent = h.admissions.slice(-2);
+      assert.deepEqual(
+        sent.map(({ draft }) => draft.content),
+        messages.map((message) => `Intercom from 1: ${message}`),
+      );
+      assert.deepEqual(h.inbox(to).items, [
+        followUp,
+        ...sent.map(({ id }) => ({ id, mode: "steer", onAbort: "keep" })),
+      ]);
+      h.hostToolBoundary(to);
+      h.hostToolBoundary(to);
+      assert.deepEqual(h.doc(h.live, to).run?.inputs, [
+        hostLive,
+        input.id,
+        ...sent.map(({ id }) => id),
+      ]);
+      assert.deepEqual(h.inbox(to).items, [followUp]);
+      h.settleRun(to, { answer: "wake answer" });
+      assert.equal((await h.step(wakeReporter))["status"], "terminal");
+      assert.equal((await h.runs("inspect", 2))["text"], "wake answer");
+    }
+  });
+}
 
 nodeTest(
   "stopping a run queued behind an unrelated host generation withdraws only its own submissions",
@@ -132,7 +223,7 @@ nodeTest(
       const child = numberValue(run["conversationId"]);
       const reporter = numberValue(run["reporterId"]);
       const hostLive = await h.hostAdmit(child, "host live");
-      const hostFollowup = await h.hostAdmit(child, "host follow up");
+      const hostFollowup = await h.hostAdmit(child, "host follow up", { whenBusy: "followUp" });
       assert.equal(h.submissions.get(hostLive)?.status, "placed");
       assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
       assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "watch");
@@ -141,6 +232,8 @@ nodeTest(
       );
       assert.ok(primary);
       assert.equal(h.submissions.get(primary.id)?.status, "queued");
+      const followUp = { id: hostFollowup, mode: "followUp" };
+      assert.deepEqual(h.inbox(child).items, [followUp, { id: primary.id, mode: "steer" }]);
       assert.equal((await h.runs("stop", numberValue(run["runId"]), {}, 2))["status"], "stopping");
       if (lateStop) {
         h.signals.delete(`${reporter}:stop`);
@@ -156,16 +249,9 @@ nodeTest(
       assert.equal((await h.runs("inspect", numberValue(run["runId"])))["status"], "aborted");
       assert.equal(h.submissions.get(primary.id)?.status, "unanswered");
       assert.equal(record(h.submissions.get(primary.id))["reason"], "aborted");
-      assert.equal(
-        h.inbox(child).items.some((item) => item.id === primary.id),
-        false,
-      );
+      assert.deepEqual(h.inbox(child).items, [followUp]);
       assert.equal(h.submissions.get(hostLive)?.status, "placed");
       assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
-      assert.equal(
-        h.inbox(child).items.some((item) => item.id === hostFollowup),
-        true,
-      );
       assert.deepEqual(h.doc(h.live, child).run?.inputs, [hostLive]);
     }
   },

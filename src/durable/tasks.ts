@@ -50,6 +50,7 @@ import {
   hasOwnedParkedYield,
   hasUnsettledKept,
   nextBeforeSubmission,
+  nextWhileUnsettled,
   notifyAbortedRun,
   publishSettlement,
   isAbortedYield,
@@ -60,7 +61,6 @@ import {
   stopBeforeOutcome,
   unsettledRecord,
   waitForSettlement,
-  waitOrWatch,
   watchQueuedPrimary,
 } from "./settlement.ts";
 import { beginRunUsage, readRunUsage } from "./usage.ts";
@@ -207,7 +207,8 @@ export function tasks(
       before !== undefined && before.keep === false && prior?.status === "placed"
         ? (await tx.doc(p.LiveDoc, run.conversationId)).run
         : undefined;
-    const raced = abortedBeforeStop(before, prior, live);
+    const inbox = (await tx.doc(p.InboxDoc, run.conversationId)).items;
+    const raced = abortedBeforeStop(before, prior, live, run, inbox);
     if (raced !== undefined) {
       return raced;
     }
@@ -344,6 +345,26 @@ export function tasks(
       return true;
     }
     return false;
+  }
+  async function applyBeforeStop(
+    input: Report,
+    checkpoint: Extract<ReporterState, { phase: "dispatch" }>,
+    runtime: TaskRuntime<ReporterState>,
+    context: DurableContext,
+  ) {
+    const before = checkpoint.before;
+    const owned = before?.keep === false ? [before.submissionId] : [];
+    let abortBefore = checkpoint.abortBefore === true;
+    if (!abortBefore && before?.keep === false) {
+      const live = await runtime.snapshot(p.LiveDoc, input.conversationId, context);
+      const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+      abortBefore =
+        live?.run?.inputs.includes(before.submissionId) === true &&
+        group?.runs[input.runId]?.status === "stopping";
+    }
+    if (abortBefore) {
+      await abortOwnedChild(p, docs, runtime, input, context, true, owned);
+    }
   }
   function stoppingReporter(
     group: Readonly<Group> | undefined,
@@ -541,19 +562,7 @@ export function tasks(
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
         const storedBefore = state.checkpoint.before;
-        if (storedBefore !== undefined && storedBefore.keep === false) {
-          const live = await runtime.snapshot(p.LiveDoc, input.conversationId, context);
-          const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
-          if (
-            state.checkpoint.abortBefore === true ||
-            (live?.run?.inputs.includes(storedBefore.submissionId) === true &&
-              group?.runs[input.runId]?.status === "stopping")
-          ) {
-            await abortOwnedChild(p, docs, runtime, input, context, true, [
-              storedBefore.submissionId,
-            ]);
-          }
-        }
+        await applyBeforeStop(input, state.checkpoint, runtime, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           // Stop and dispatch serialize on the group document. The primary is not admitted yet.
@@ -616,7 +625,6 @@ export function tasks(
             tx,
             child,
             input,
-            run,
             taskId: runtime.taskId,
           });
           run.submissionId = submissionId;
@@ -772,7 +780,7 @@ export function tasks(
               return resumed.next;
             }
             const pendingNext = latest
-              ? waitOrWatch({
+              ? nextWhileUnsettled({
                   p,
                   stop,
                   checkpoint: settledCheckpoint(submissionId, {
@@ -785,6 +793,7 @@ export function tasks(
                   secondary,
                   live,
                   inbox: inboxIds,
+                  pendingMessages: (group.pendingMessages[run.runId]?.length ?? 0) > 0,
                 })
               : undefined;
             if (pendingNext !== undefined) {

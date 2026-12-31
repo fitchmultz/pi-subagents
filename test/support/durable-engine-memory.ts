@@ -66,8 +66,11 @@ function createMemory(
     return id;
   }
   const config = new Map<number, AgentChange>();
-  type InputDraft = Extract<SubmissionDraft, { readonly type: "input" }>;
-  const admissions: { conversationId: number; draft: InputDraft; id: number }[] = [];
+  type HostInputDraft = Omit<Extract<SubmissionDraft, { type: "input" }>, "whenBusy"> & {
+    whenBusy: "steer" | "followUp";
+  };
+  type HostDraft = HostInputDraft | Extract<SubmissionDraft, { type: "continue" }>;
+  const admissions: { conversationId: number; draft: HostInputDraft; id: number }[] = [];
   const submissions = new Map<number, Submission>();
   const requestIds = new Map<string, number>();
   const aborted: number[] = [];
@@ -101,7 +104,7 @@ function createMemory(
     watchDoc?: (call: number, kind: string) => void;
     failWatchStart?: { readonly kind: string; readonly conversationId: number };
   } = {};
-  type FakeInboxItem = { id: number; mode: string; onAbort?: string };
+  type FakeInboxItem = { id: number; mode: string; onAbort?: string; reserved?: true };
   type FakeInboxState = { items: FakeInboxItem[] };
   type FakeLiveState = { run?: LiveRun };
   const live = { definition: { kind: "pi.live", initial: (): FakeLiveState => ({}) } };
@@ -391,7 +394,9 @@ function createMemory(
       for (const id of ids) {
         const submission = submissions.get(id);
         assert.ok(submission);
-        submissions.set(id, { ...submission, status: "done", answer: entryId });
+        if (submission.status === "queued" || submission.status === "placed") {
+          submissions.set(id, { ...submission, status: "done", answer: entryId });
+        }
       }
       const modes = new Set<string>();
       const selected: FakeInboxItem[] = [];
@@ -423,12 +428,14 @@ function createMemory(
       for (const id of ids) {
         const submission = submissions.get(id);
         assert.ok(submission);
-        submissions.set(id, {
-          ...submission,
-          status: "unanswered",
-          reason,
-          ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
-        });
+        if (submission.status === "queued" || submission.status === "placed") {
+          submissions.set(id, {
+            ...submission,
+            status: "unanswered",
+            reason,
+            ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
+          });
+        }
       }
     }
     notifyWatchers();
@@ -505,7 +512,7 @@ function createMemory(
   }
   function conversation(conversationId: number) {
     assert.equal(inside, false, "handle acquired in commit");
-    function dedupedSubmissionId(draft: SubmissionDraft): number | undefined {
+    function dedupedSubmissionId(draft: HostDraft): number | undefined {
       const { requestId } = draft;
       if (requestId === undefined) {
         return undefined;
@@ -523,7 +530,7 @@ function createMemory(
       }
       return existingId;
     }
-    function rememberRequestId(draft: SubmissionDraft, id: number) {
+    function rememberRequestId(draft: HostDraft, id: number) {
       if (draft.requestId !== undefined) {
         requestIds.set(`${conversationId}:${draft.requestId}`, id);
       }
@@ -554,7 +561,7 @@ function createMemory(
     }
     return {
       id: conversationId,
-      admit: (_tx: object, draft: SubmissionDraft) => {
+      admit: (_tx: object, draft: HostDraft) => {
         assert.ok(inside);
         readable();
         const existingId = dedupedSubmissionId(draft);
@@ -741,18 +748,60 @@ function createMemory(
   function hostAdmit(
     conversationId: number,
     content: string,
-    onAbort: "keep" | "withdraw" = "withdraw",
+    {
+      onAbort = "withdraw",
+      whenBusy = "steer",
+    }: Pick<Partial<HostInputDraft>, "onAbort" | "whenBusy"> = {},
   ) {
     const handle = conversation(conversationId);
     return commit(async (txObj: object) =>
       handle.admit(txObj, {
         type: "input",
         content,
-        whenBusy: "steer",
+        whenBusy,
         onAbort,
         requestId: `host:${content}`,
       }),
     ).then((id) => numberValue(id));
+  }
+  function placeSteer(conversationId: number, id: number) {
+    const { items } = inboxState(conversationId);
+    const index = items.findIndex((item) => item.id === id && item.mode === "steer");
+    assert.ok(index >= 0, "Missing offered steering input");
+    const run = liveState(conversationId).run;
+    assert.ok(run);
+    const submission = submissions.get(id);
+    assert.equal(submission?.status, "queued");
+    items.splice(index, 1);
+    submissions.set(id, { ...submission, status: "placed" });
+    run.inputs.push(id);
+    notifyWatchers();
+  }
+  function hostToolBoundary(conversationId: number) {
+    // Under the default one-at-a-time settings, only the first unreserved steer joins the run.
+    const steer = inboxState(conversationId).items.find(
+      (item) => item.mode === "steer" && item.reserved === undefined,
+    );
+    if (steer !== undefined) {
+      placeSteer(conversationId, steer.id);
+    }
+  }
+  function reserveHostSteer(conversationId: number, id: number) {
+    const inbox = inboxState(conversationId);
+    const item = inbox.items.find((candidate) => candidate.id === id && candidate.mode === "steer");
+    assert.ok(item);
+    assert.equal(item.reserved, undefined);
+    item.reserved = true;
+    notifyWatchers();
+    return {
+      accept: () => placeSteer(conversationId, id),
+      restore: () => {
+        assert.ok(inbox.items.includes(item), "Missing offered steering input");
+        assert.equal(item.reserved, true);
+        delete item.reserved;
+        notifyWatchers();
+      },
+    };
   }
   return {
     advanceClock: (ms: number) => {
@@ -786,6 +835,8 @@ function createMemory(
     extension,
     hook,
     hostAdmit,
+    hostToolBoundary,
+    reserveHostSteer,
     failures,
     memos,
     signals,
@@ -808,6 +859,27 @@ export function parkYield(h: MemoryHarness, child: number, answer: string): void
     model: [{ role: "assistant", content: [{ type: "text", text: answer }] }],
   });
   record(h.doc(h.live, child).run)["yield"] = { answer: entryId, tasks: [] };
+}
+export async function stepThroughInboxWatch(
+  h: MemoryHarness,
+  reporter: number,
+): Promise<{ next: ReturnType<MemoryHarness["step"]> }> {
+  const inboxWatch = Promise.withResolvers<undefined>();
+  h.failures.watchDoc = (_call, kind) => {
+    if (kind === "pi.inbox") {
+      inboxWatch.resolve(undefined);
+    }
+  };
+  const next = h.step(reporter);
+  await resolvesWithin(
+    Promise.race([
+      inboxWatch.promise,
+      next.then(() => assert.fail("reporter completed before the provider resolved its offer")),
+    ]),
+    "reporter missed the pending steering reservation",
+  );
+  delete h.failures.watchDoc;
+  return { next };
 }
 export async function resolvesWithin<T>(promise: Promise<T>, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
