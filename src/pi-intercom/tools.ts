@@ -176,6 +176,13 @@ interface ToolOwners {
   readonly devices: LastDevices;
   readonly inspection: Readonly<Pick<IntercomInspection, "list" | "listDevices" | "status">>;
 }
+
+function actionCancelled(action: IntercomToolParams["action"]): ToolResultLike {
+  return action === "send"
+    ? sendCancelled()
+    : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
+}
+
 export class IntercomTools {
   private readonly owners: ToolOwners;
   constructor(owners: ToolOwners) {
@@ -220,18 +227,24 @@ export class IntercomTools {
     if (invalid) {
       return invalid;
     }
-    if (signal?.aborted === true) {
-      return params.action === "send"
-        ? sendCancelled()
-        : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
-    }
     let active: IntercomTransport;
     try {
+      signal?.throwIfAborted();
       active = await this.owners.connection.ensure();
     } catch (error) {
-      return toolError(`Intercom not connected: ${errorMessage(error)}`);
+      return signal?.aborted === true
+        ? actionCancelled(params.action)
+        : toolError(`Intercom not connected: ${errorMessage(error)}`);
     }
-    await this.owners.connection.syncGitContextIfCwdChanged(ctx);
+    try {
+      await this.owners.connection.syncGitContextIfCwdChanged(ctx, signal);
+      signal?.throwIfAborted();
+    } catch (error) {
+      if (signal?.aborted === true) {
+        return actionCancelled(params.action);
+      }
+      throw error;
+    }
     this.owners.connection.syncIdentity(ctx.sessionManager.getSessionId());
 
     switch (params.action) {

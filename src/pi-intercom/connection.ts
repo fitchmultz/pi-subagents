@@ -335,7 +335,7 @@ export class IntercomConnection {
       this.hooks.gitMoved?.();
     }
   }
-  private startGitRefresh(force: boolean): Promise<void> {
+  private startGitRefresh(force: boolean, signal?: AbortSignal): Promise<void> {
     if (!this.lifecycle.live()) {
       return Promise.resolve();
     }
@@ -344,15 +344,17 @@ export class IntercomConnection {
       return Promise.resolve();
     }
     this.gitRefreshPending = false;
-    return this.gitRefresh.refresh(force);
+    return force || signal === undefined
+      ? this.gitRefresh.refresh(force)
+      : this.gitRefresh.wait(signal);
   }
   private abortGitRefresh(): void {
     if (this.gitRefresh.cancel()) {
       this.gitRefreshPending = true;
     }
   }
-  syncGitContextIfCwdChanged(ctx: ExtensionContext): Promise<void> {
-    return this.lifecycle.live(ctx) ? this.startGitRefresh(false) : Promise.resolve();
+  syncGitContextIfCwdChanged(ctx: ExtensionContext, signal?: AbortSignal): Promise<void> {
+    return this.lifecycle.live(ctx) ? this.startGitRefresh(false, signal) : Promise.resolve();
   }
   private liveSession(id: string, ctx: ExtensionContext): SessionInfo {
     const git = this.lifecycle.gitContext;

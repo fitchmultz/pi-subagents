@@ -6,6 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { AgyPeer } from "../../src/pi-intercom/agy/peer.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
@@ -19,12 +21,14 @@ import {
   createManagedCodexPeer,
 } from "../../src/pi-intercom/harness/daemon-peers.ts";
 import type { HarnessKind } from "../../src/pi-intercom/harness/types.ts";
+import intercom from "../../src/pi-intercom/index.ts";
 import type { ToolResultLike } from "../../src/pi-intercom/runtime-types.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
-import { record, records, text } from "../support/assertions.ts";
+import { record, records, text, textAt } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { installCountingWrapper } from "../support/intercom-perf.ts";
-import { waitFor, waitForValue } from "../support/native-readiness.ts";
+import { registeredSession, waitFor, waitForValue } from "../support/native-readiness.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 
 const config = loadConfig(() => undefined);
@@ -328,6 +332,86 @@ function processGone(pid: number): boolean {
     throw error;
   }
 }
+
+nodeTest(
+  "native list and send cancel only their waits on a pending project refresh",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    isolatedAgent(t);
+    const repo = checkout(t);
+    await startBroker(t);
+    const alpha = await observer(t, "alpha");
+    const beta = await observer(t, "beta");
+    const native = await createNativeSessionFixture({
+      cwd: repo.cwd,
+      agentDir: getPiAgentDir(),
+      configure: intercom,
+    });
+    deferCleanup(t, async () => {
+      try {
+        await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      } finally {
+        await native.dispose();
+      }
+    });
+    const registered = await registeredSession(alpha, native.session.sessionManager.getSessionId());
+    assert.equal(registered.repoKey, projectKey("alpha"));
+    const tool = native.session.agent.state.tools.find(({ name }) => name === "intercom");
+    assert.ok(tool);
+    const messages: unknown[] = [];
+    beta.on("message", (...args: unknown[]) => messages.push(args));
+
+    const projectList = { action: "list", scope: "project" };
+    const listAbort = new AbortController();
+    const sendAbort = new AbortController();
+    repo.writeInclude("beta");
+    const gate = holdGit(t, repo.root);
+    const list = tool.execute("cancel-list", projectList, listAbort.signal);
+    let send: typeof list | undefined;
+    let surviving: typeof list | undefined;
+    try {
+      const pid = await gate.ready();
+      send = tool.execute(
+        "cancel-send",
+        { action: "send", to: "fixture-beta", message: "should not be sent" },
+        sendAbort.signal,
+      );
+      surviving = tool.execute("keep-list", projectList);
+      await setImmediate();
+      listAbort.abort();
+      sendAbort.abort();
+      const [cancelledList, cancelledSend] = await Promise.all([list, send]);
+      assert.equal(processGone(pid), false, "cancelled requests settled before Git released");
+      assert.equal(cancelledList.isError, true);
+      assert.equal(textAt(cancelledList.content), "Intercom action cancelled.");
+      assert.equal(record(cancelledList.details)["reasonCode"], "cancelled");
+      assert.equal(cancelledSend.isError, true);
+      assert.equal(textAt(cancelledSend.content), "Send cancelled. Message not sent.");
+      const receipt = record(cancelledSend.details);
+      assert.equal(receipt["reasonCode"], "not_sent");
+      assert.equal(receipt["accepted"], false);
+      assert.equal(receipt["delivered"], false);
+      assert.equal(receipt["deliveryUnknown"], false);
+
+      gate.release();
+      const fresh = textAt((await surviving).content);
+      assert.match(fresh, /fixture-beta/u);
+      assert.doesNotMatch(fresh, /fixture-alpha/u);
+      assert.equal(gate.probes(), 1, "all three callers shared a single Git lookup");
+      assert.equal(
+        (await beta.listSessions()).find(({ id }) => id === registered.id)?.repoKey,
+        projectKey("beta"),
+      );
+      assert.deepEqual(messages, []);
+      const settled = repo.calls();
+      await tool.execute("unchanged-list", projectList);
+      assert.equal(repo.calls(), settled, "unchanged native lists do not spawn Git");
+    } finally {
+      gate.release();
+      await Promise.allSettled([list, send, surviving]);
+    }
+  },
+);
 
 nodeTest(
   "an external list waiting on Git follows its peer to a new cwd",
