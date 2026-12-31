@@ -817,6 +817,15 @@ class IntercomBroker {
       target.parked === undefined && reachable(target)
         ? this.placements.begin(sender, target.socket, messageId, delivered)
         : undefined;
+    if (token === null) {
+      writeMessage(sender, {
+        type: "delivery_failed",
+        messageId,
+        reason:
+          "This connection cannot track more unconfirmed deliveries. Reconnect or upgrade Intercom.",
+      } satisfies BrokerMessage);
+      return;
+    }
     const reason = this.deliverMessage(target.info.id, from, message, token);
     if (reason !== null) {
       if (token !== undefined) {

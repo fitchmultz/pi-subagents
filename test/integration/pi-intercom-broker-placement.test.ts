@@ -5,7 +5,11 @@ import net from "node:net";
 import { test } from "node:test";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { SendError } from "../../src/pi-intercom/broker/client-send.ts";
-import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import {
+  createMessageReader,
+  MAX_FRAME_SIZE_BYTES,
+  writeMessage,
+} from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { record, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
@@ -137,6 +141,28 @@ await test("Roam delivery receipts belong to the staging socket and preserve sam
   const oldReceipt = oldSender.next();
   receiver.send(stage(oldRetriedToken));
   assert.equal((await oldReceipt)["type"], "delivered");
+
+  const large = {
+    ...packet,
+    message: { ...packet.message, id: "x".repeat(MAX_FRAME_SIZE_BYTES / 2) },
+  };
+  const largeOffer = receiver.next();
+  oldSender.send(large);
+  const largeToken = text((await largeOffer)["placementToken"]);
+  const overBudget = oldSender.next();
+  const noForward = receiver.next();
+  oldSender.send(packet);
+  assert.equal((await overBudget)["type"], "delivery_failed");
+  receiver.send({ type: "list", requestId: "after-refused-offer" });
+  assert.equal((await noForward)["requestId"], "after-refused-offer");
+  const largeReceipt = oldSender.next();
+  receiver.send(stage(largeToken));
+  assert.equal((await largeReceipt)["type"], "delivered");
+  const afterRelease = receiver.next();
+  oldSender.send(packet);
+  const afterReleaseReceipt = oldSender.next();
+  receiver.send(stage(text((await afterRelease)["placementToken"])));
+  assert.equal((await afterReleaseReceipt)["type"], "delivered");
 
   const interruptedOffer = receiver.next();
   const interrupted = sender.send(address, { ...options, messageId: "interrupted" });
