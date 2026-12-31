@@ -3,6 +3,7 @@ import type { IntercomTransport } from "./transport.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import type { IntercomSessionScope, ToolResultLike } from "./runtime-types.ts";
 import {
+  deviceRoster,
   deviceSessionsForScope,
   formatBrokerStatus,
   formatDeviceListings,
@@ -29,6 +30,7 @@ export async function listDeviceSessions(
   const format = (
     rows: readonly DeviceListing[],
     pending: readonly string[] = [],
+    skippedDevices?: readonly string[],
   ): ToolResultLike => {
     const listings = rows.map((listing) =>
       "sessions" in listing
@@ -36,9 +38,13 @@ export async function listDeviceSessions(
         : listing,
     );
     const text = formatDeviceListings(listings, view.query, view);
+    const summary =
+      skippedDevices === undefined
+        ? text
+        : `${text}\n\n**Skipped devices (stopped after a match):** ${skippedDevices.join(", ")}. Use the full ID@device with \`exact: true\`.`;
     return toolText(
       pending.length === 0
-        ? text
+        ? summary
         : `**Devices:** ${listings.length} of ${listings.length + pending.length} finished (${pending.length} pending).\n\n${text}\n\n**Waiting for:** ${pending.join(", ")}`,
       {
         sessionCount: rows.reduce(
@@ -48,6 +54,7 @@ export async function listDeviceSessions(
           0,
         ),
         ...(pending.length > 0 ? { pendingDevices: pending } : {}),
+        ...(skippedDevices === undefined ? {} : { skippedDevices }),
       },
     );
   };
@@ -55,8 +62,17 @@ export async function listDeviceSessions(
     device,
     signal,
     onUpdate === undefined ? undefined : (rows, pending) => onUpdate(format(rows, pending)),
+    view.firstMatch === true
+      ? (listing) => "sessions" in listing && deviceRoster(listing, view).peers.length > 0
+      : undefined,
   );
-  return "refusal" in result ? toolError(result.refusal) : format(result.listings);
+  if ("refusal" in result) {
+    return toolError(result.refusal);
+  }
+  if (result.skippedDevices !== undefined && signal?.aborted === true) {
+    return toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
+  }
+  return format(result.listings, [], result.skippedDevices);
 }
 
 export class IntercomInspection {

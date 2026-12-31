@@ -256,6 +256,7 @@ hard-coded, and a hint does not prove a reply exists.
 ```js
 intercom({ action: "list", device: "all" });
 intercom({ action: "list", device: "all", scope: "project" });
+intercom({ action: "list", device: "all", scope: "project", to: "review", firstMatch: true });
 intercom({ action: "list", device: "laptop" });
 intercom({ action: "list", device: "laptop", to: "review" });
 intercom({ action: "send", to: "api-fix@laptop", message: "The schema change is merged." });
@@ -300,6 +301,14 @@ one block per device and no session of this device:
   without streaming intermediate updates. Each device gets up to `listTimeoutMs`
   (default 5000 ms); an explicit device keeps the 30-second SSH deadline.
   See [MCP results and timeouts](#mcp-results-and-timeouts) for host limits.
+- If any matching peer will do, set `firstMatch: true` with `device: "all"`.
+  The first completed device with peers matching `scope` and `to` ends the
+  search. The result keeps answers and failures already received and labels
+  any unfinished devices as skipped (`skippedDevices` in native `details` and
+  structured MCP results). Skipped devices were not checked for absence or
+  uniqueness. Use the full `ID@device` shown with `exact: true` to pin a peer.
+  If nothing matches, or `firstMatch` is omitted or false, the search runs to
+  completion as usual.
 - The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.

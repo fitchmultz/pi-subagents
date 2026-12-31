@@ -16,7 +16,10 @@ export function toolText(
   return { content: [{ type: "text", text }], isError: false, details };
 }
 function listingError(params: IntercomToolParams): ToolResultLike | undefined {
-  const { action, scope, children, device } = params;
+  const { action, scope, children, device, firstMatch } = params;
+  if (firstMatch === true && (action !== "list" || device !== "all")) {
+    return toolError(`'firstMatch: true' requires action:"list" and device:"all".`);
+  }
   const to = typeof params.to === "string" ? params.to : undefined;
   if (device !== undefined && (action !== "list" || children === true)) {
     return toolError(

@@ -130,6 +130,11 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
     scope: opt(oneOf(["project", "all"], { description: "External list or status scope." })),
     children: opt(bool({ description: "Include children in an external list." })),
     device: opt(text("External device alias or all for list; omit children with device.")),
+    firstMatch: opt(
+      bool({
+        description: 'With external list and device:"all", stop once a device has matching peers.',
+      }),
+    ),
     exact: opt(
       bool({ description: "External send or last: require the canonical session ID when true." }),
     ),

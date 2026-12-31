@@ -48,6 +48,7 @@ async function executeList(
       {
         scope: params.scope,
         query,
+        firstMatch: params.firstMatch,
         repoKey: peer.senderInfo?.().repoKey,
       },
       signal,

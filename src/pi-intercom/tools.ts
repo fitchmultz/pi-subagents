@@ -207,7 +207,7 @@ export class IntercomTools {
     if (params.device !== undefined) {
       return await this.owners.inspection.listDevices(
         params.device,
-        { scope: params.scope, query },
+        { scope: params.scope, query, firstMatch: params.firstMatch },
         signal,
         onUpdate,
       );

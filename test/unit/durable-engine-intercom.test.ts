@@ -156,6 +156,9 @@ nodeTest(
         send: async () => assert.fail("legacy send used"),
         list: async (input) => {
           calls.push(input);
+          if (input.firstMatch === true) {
+            return { peers: ["pi-peer-full-address@desk"], skippedDevices: ["slower"] };
+          }
           return { peers: ["away"] };
         },
         last: async (input) => {
@@ -188,6 +191,13 @@ nodeTest(
     assert.deepEqual(await call("list", { scope: "project", device: "desk" }, 8, 64), {
       peers: ["away"],
     });
+    assert.deepEqual(
+      await call("list", { to: "Peer", scope: "project", device: "all", firstMatch: true }, 10, 64),
+      { peers: ["pi-peer-full-address@desk"], skippedDevices: ["slower"] },
+    );
+    assert.deepEqual(await call("list", { device: "desk", firstMatch: false }, 11, 64), {
+      peers: ["away"],
+    });
     const page = { to: "away", device: "desk", offset: 0, limit: 2, entryId: "entry" };
     assert.deepEqual(await call("last", page, 2, 64), { text: "ok" });
     assert.deepEqual(await call("last", { ...page, exact: false }, 9, 64), { text: "ok" });
@@ -214,6 +224,14 @@ nodeTest(
       { resolveTarget: "away", scope: "project", children: true, conversationId: 1 },
       { scope: "project", device: "all", conversationId: 64 },
       { scope: "project", device: "desk", conversationId: 64 },
+      {
+        resolveTarget: "Peer",
+        scope: "project",
+        device: "all",
+        firstMatch: true,
+        conversationId: 64,
+      },
+      { device: "desk", firstMatch: false, conversationId: 64 },
       { ...page, conversationId: 64 },
       { ...page, exact: false, conversationId: 64 },
       { workingOn: "docs", conversationId: 64 },
@@ -252,6 +270,24 @@ nodeTest(
     await assert.rejects(
       h.call("intercom", { action: "list", external: true, exact: true }),
       /only valid for send and last/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "list", device: "all", firstMatch: true }),
+      /external: true/,
+    );
+    for (const args of [
+      { action: "list" },
+      { action: "list", device: "desk" },
+      { action: "status", device: "all" },
+    ]) {
+      await assert.rejects(
+        h.call("intercom", { ...args, external: true, firstMatch: true }),
+        /firstMatch.*list.*device.*all/,
+      );
+    }
+    assert.deepEqual(
+      (await h.call("intercom", { action: "list", firstMatch: false }))["peers"],
+      (await h.call("intercom", { action: "list" }))["peers"],
     );
     assert.equal(h.admissions.length, 0);
     for (const children of [true, false]) {
