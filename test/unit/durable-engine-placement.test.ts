@@ -690,6 +690,45 @@ nodeTest(
   },
 );
 
+nodeTest("an orphaned move leaves the queued Intercom receipt for an explicit retry", async () => {
+  const { h, started, placed } = placementFixture();
+  const first = await h.call("delegate", { task: "start", name: "worker" }, 1);
+  const child = numberValue(first["conversationId"]);
+  await h.step(numberValue(first["reporterId"]));
+  const primary = h.admissions.find((admission) => admission.conversationId === child);
+  assert.ok(primary);
+  const sent = await h.call("intercom", { action: "send", to: child, message: "keep" }, 2);
+  const keepId = numberValue(sent["submissionId"]);
+  await h.runs("continue", 1, { prompt: "withdrawable steer" }, 3);
+  const steer = h.admissions.find((admission) => admission.draft.content === "withdrawable steer");
+  assert.ok(steer);
+  h.settle(primary.id, undefined, "model_error");
+
+  const move = await h.runs("continue", 1, { cwd: "/next", prompt: "move" }, 4);
+  const moveId = numberValue(move["runId"]);
+  const abort = new AbortController();
+  const moving = h.step(numberValue(move["reporterId"]), false, { abortSignal: abort.signal });
+  await started.promise;
+  abort.abort(new Error("reporter removed"));
+  placed.resolve(undefined);
+  await assert.rejects(moving, /reporter removed/);
+  h.failures.result = "closed";
+  await assert.rejects(h.runs("stop", moveId, {}, 5), /marked failed/);
+  delete h.failures.result;
+  assert.equal((await h.runs("inspect", moveId))["successor"], undefined);
+  assert.deepEqual(
+    h.inbox(child).items.map((item) => item.id),
+    [keepId],
+  );
+  assert.equal(record(h.submissions.get(steer.id))["reason"], "aborted");
+
+  const retry = await h.runs("continue", moveId, { cwd: "/next", prompt: "retry" }, 6);
+  const inspected = await h.runs("inspect", numberValue(retry["runId"]));
+  assert.deepEqual(inspected["secondary"], [
+    { submissionId: keepId, key: "secondary:2", keep: true, inherited: true },
+  ]);
+});
+
 nodeTest(
   "B7a-04: stopped continuation after placement records result.cwd while skipping applyPlacementSettings",
   async () => {

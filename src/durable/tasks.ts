@@ -463,7 +463,14 @@ export function tasks(
       }
     }
     delete run.drainingBefore;
-    delete run.secondary;
+    // A fenced child cannot hand off now. An explicit retry inherits only receipts still queued.
+    const kept =
+      fenced && isLatest(group, run) ? run.secondary?.filter((entry) => entry.keep) : undefined;
+    if (kept !== undefined && kept.length > 0) {
+      run.secondary = kept;
+    } else {
+      delete run.secondary;
+    }
     delete run.beforeSubmission;
   };
   async function failClosed(
