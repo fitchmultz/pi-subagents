@@ -25,6 +25,7 @@ import {
   flushNext,
   interruptedPlacement,
   admitBeforeMessage,
+  admitPendingMessage,
   admitPrimary,
   handoff,
   noticeDraft,
@@ -40,6 +41,7 @@ import {
   type ReporterState,
   type SecondaryRecord,
 } from "./reporter.ts";
+import { reviewGuidanceTasks } from "./review-guidance.ts";
 import {
   abandonUnkeptEntries,
   prepareAbandonUnkept,
@@ -157,6 +159,7 @@ export function tasks(
     },
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
+  const reviewGuidance = reviewGuidanceTasks(p, docs);
 
   const notice: NoticeDraft = (at, run, status, text, record, usage) => {
     run.endedAt ??= at;
@@ -727,17 +730,7 @@ export function tasks(
             // The settled phase owns waits and excludes already-consumed keys.
             return settledNext(submissionId, { usageStart });
           }
-          const key = `secondary:${message.operationId}`;
-          const admitted = await child.admit(tx, {
-            type: "input",
-            content: message.content,
-            whenBusy: "steer",
-            whenIdle: "reject",
-            onAbort: message.keep ? "keep" : "withdraw",
-            requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,
-            notify: { taskId: runtime.taskId, key },
-          });
-          trackSecondary(run, { submissionId: admitted, key, keep: message.keep });
+          await admitPendingMessage(child, tx, run, message);
           queue.shift();
           if (queue.length > 0) {
             return flushNext(submissionId, flushed + 1, usageStart);
@@ -982,11 +975,12 @@ export function tasks(
       }, context);
     },
   });
-  return { anchor, reporter, stop, failClosed };
+  return { anchor, reporter, reviewGuidance, stop, failClosed };
 }
 export type Tasks = {
   anchor: Task<null, { phase: "done" }>;
   reporter: Task<Report, ReporterState>;
+  reviewGuidance: ReturnType<typeof reviewGuidanceTasks>;
   stop: SignalToken<{ runId: number }>;
   failClosed: (
     tx: Tx,

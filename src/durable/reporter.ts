@@ -3,6 +3,7 @@ import {
   NAME,
   pageBytes,
   runLineage,
+  trackSecondary,
   utf8,
   type BeforeSubmission,
   type Group,
@@ -126,6 +127,25 @@ export function reporterWatchBaseline(
 export const completed = (result: Json = null) =>
   ({ status: "terminal", outcome: { status: "completed", result } }) as const;
 export const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
+
+export async function admitPendingMessage(
+  child: ConversationHandle,
+  tx: Tx,
+  run: Run,
+  message: PendingMessage,
+): Promise<void> {
+  const key = `secondary:${message.operationId}`;
+  const submissionId = await child.admit(tx, {
+    type: "input",
+    content: message.content,
+    whenBusy: "steer",
+    whenIdle: "reject",
+    onAbort: message.keep ? "keep" : "withdraw",
+    requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,
+    notify: { taskId: run.reporterId, key },
+  });
+  trackSecondary(run, { submissionId, key, keep: message.keep });
+}
 
 export async function secondaryRecords(tx: Tx, run: Run): Promise<SecondaryRecord[]> {
   const records: SecondaryRecord[] = [];

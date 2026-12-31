@@ -1,0 +1,1 @@
+- Guidance queued during a Durable review now steers the child when its work resumes, without interrupting the review.

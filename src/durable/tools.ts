@@ -223,6 +223,7 @@ async function routeChild(
   } else {
     queue.push(message);
   }
+  await engine.tasks.reviewGuidance.schedule(tx, run);
   return remember(group, taskId, args === undefined ? "send" : "continue", {
     conversationId: run.conversationId,
     runId: run.runId,

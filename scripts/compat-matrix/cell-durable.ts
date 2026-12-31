@@ -49,6 +49,7 @@ import {
 } from "./durable-recovery-checks.ts";
 import { checkExternalBatchIntercom } from "./durable-intercom-checks.ts";
 import { checkNestedIntercomReceipts } from "./durable-nested-intercom-checks.ts";
+import { checkReviewGuidance } from "./durable-review-checks.ts";
 
 async function checkDelegationForkAndCompletion(
   host: DurableHost,
@@ -838,6 +839,7 @@ async function main(): Promise<void> {
     await checkReadOnlyAndContinuationUpgrade(host, checks, keepTemp);
     await checkCrashBeforeReporterDispatch(host, checks, keepTemp);
     await checkStopNoResurrectionAndIntercomWake(host, checks, keepTemp);
+    await checkReviewGuidance(host, checks);
     await checkExternalTransportCrashReplaySafety(host, checks, keepTemp);
     await checkExternalBatchIntercom(host, checks, keepTemp);
     await checkNestedIntercomReceipts(host, checks, keepTemp);

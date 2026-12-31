@@ -13,7 +13,7 @@ import type {
 // A native namespace has private ID brands and generic factories. Keep those
 // brands in the caller's return type, and bind the common ABI only at this edge.
 export type DurableModule = {
-  [K in keyof SubagentsDurablePrimitives]: SubagentsDurablePrimitives[K] extends (
+  [K in keyof SubagentsDurablePrimitives]: NonNullable<SubagentsDurablePrimitives[K]> extends (
     ...args: never[]
   ) => unknown
     ? (...args: never[]) => unknown
@@ -89,11 +89,13 @@ export function createSubagentsDurableExtensionWithPrimitives(
   const docs = documents(p);
   const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, options);
   const engine = { p, equal: schema.equal, docs, tasks: definitions, plan, options };
+  const policies = hooks(p, docs, plan, options);
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),
     tools: registrations(engine, schema),
-    tasks: [definitions.anchor, definitions.reporter],
-    ...hooks(p, docs, plan, options),
+    tasks: [definitions.anchor, definitions.reporter, ...definitions.reviewGuidance.tasks],
+    sections: policies.sections,
+    hooks: [...policies.hooks, ...definitions.reviewGuidance.hooks],
   });
 }
