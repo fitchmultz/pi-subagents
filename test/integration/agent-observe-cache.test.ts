@@ -992,6 +992,12 @@ nodeTest(
       token: "tok-1",
     });
     notifyInventory(base, run1Id);
+    // The first launch also loads and attaches the observer. Measure rendering from its first scan.
+    await until(
+      () => watchStub.calledWith(base),
+      "launch notification attaches the inventory watch for this fresh session",
+      shown,
+    );
     await until(
       () => shown().includes("Agents: 1 active") && shown().includes(run1Row),
       "in-process wake shows run-1 immediately despite silent fs.watch",

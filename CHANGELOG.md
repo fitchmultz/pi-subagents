@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - Report read-only physical subagent conversation spend via Fitch Pi's `session_usage` hook, show the same aggregate rollup in `/agents`, and include settled child spend in Durable completion notices when `UsageDoc` is available.
+- Deliver child reports while the parent keeps working after automatic context rollover, instead of waiting for it to go idle.
 
 ## 0.52.193 - 2026-12-27
 
