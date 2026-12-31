@@ -392,14 +392,18 @@ export function registerProjectLeads(
       clearRead();
     }
     if (read?.task) {
-      // Its first boundary already gave it time to return a synchronous cue.
-      return;
+      // Each prompt can observe retained work. Continuing tool turns do not wait again.
+      return start ? await observe(read, read.task) : undefined;
     }
     const ready = read?.scope?.client.hasProjectLeadChanges === false ? read.rows : undefined;
     const { owner, task } = startRead(ctx, start, cwd, workKey);
     if (ready !== undefined) {
       return notice(ready);
     }
+    return await observe(owner, task);
+  }
+
+  async function observe(owner: LeadRead, task: Promise<void>) {
     await settleWithin(() => task, PROMPT_OBSERVATION_MS);
     if (read !== owner || owner.rows === undefined || scopeChanged(owner)) {
       return;

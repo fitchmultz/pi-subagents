@@ -513,10 +513,10 @@ for (const listTimeoutMs of [2_000, 75]) {
           }
           return check();
         },
-        (context) => {
+        ...Array.from({ length: 3 }, () => (context: TranscriptContext) => {
           note(context);
           return check();
-        },
+        }),
         async (context) => {
           note(context);
           if (!short) {
@@ -538,13 +538,13 @@ for (const listTimeoutMs of [2_000, 75]) {
         short ? 350 : 1_200,
       );
       await run;
-      assert.deepEqual(counts, short ? [1, 2, 2, 2] : [1, 1, 1, 1]);
+      assert.deepEqual(counts, short ? [1, 2, 2, 2, 2, 2] : [1, 1, 1, 1, 1, 1]);
       assert.doesNotMatch(requests[0] ?? "", /slow-overlap/u);
       if (short) {
-        assert.doesNotMatch(requests[3] ?? "", /slow-overlap/u);
+        assert.doesNotMatch(requests.at(-1) ?? "", /slow-overlap/u);
       } else {
-        assert.doesNotMatch(requests[2] ?? "", /slow-overlap/u);
-        assert.match(requests[3] ?? "", /slow-overlap.*theirs\.ts/u);
+        assert.doesNotMatch(requests.at(-2) ?? "", /slow-overlap/u);
+        assert.match(requests.at(-1) ?? "", /slow-overlap.*theirs\.ts/u);
       }
     },
   );
@@ -656,6 +656,52 @@ for (const hadChildren of [false, true]) {
     },
   );
 }
+
+nodeTest("a still-published lead can observe its pending roster on the next prompt", async (t) => {
+  const cwd = path.join(root, "published-inflight-lead");
+  const witness = await activeLeadFixture(t, cwd);
+  const nextPrompt = gate(t);
+  let prompts = 0;
+  const reader = await makeSession(t, "published-inflight-reader", {
+    cwd,
+    config: { listTimeoutMs: 2_000 },
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", () => {
+        if (++prompts === 2) {
+          setImmediate(nextPrompt.resolve);
+        }
+      });
+      pi.on("agent_start", () => {
+        pi.events.emit("pi-subagents:children-active", true);
+      });
+    },
+  });
+  const held = holdProjectLists(t, 1);
+  const requests: string[] = [];
+  reader.faux.setResponses(
+    [1, 2].map(() => (context: TranscriptContext) => {
+      requests.push(leadContext(context));
+      return fauxAssistantMessage("Done.");
+    }),
+  );
+  await reader.session.prompt("Begin.");
+  const release = await held.release(0);
+  assert.equal(held.lists(), 1);
+  const id = nativePeerId(reader.session.sessionManager.getSessionId());
+  assert.equal(
+    (await witness.projectLeads(true))?.some((row) => row.id === id),
+    true,
+  );
+  const run = reader.session.prompt("Begin.");
+  await nextPrompt.promise;
+  release();
+  await run;
+  await executeIntercom(reader, { action: "list" });
+  assert.equal(held.lists(), 2, "one reader RPC plus the witness's publication check");
+  assert.doesNotMatch(requests[0] ?? "", /slow-overlap/u);
+  assert.match(requests[1] ?? "", /slow-overlap.*theirs\.ts/u);
+});
 
 nodeTest("a withdrawn lead does not share an unfinished roster with its next prompt", async (t) => {
   const cwd = path.join(root, "withdrawn-inflight-lead");
