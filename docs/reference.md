@@ -504,15 +504,15 @@ assumes native record timestamps have not been backdated and the clock did not
 move backward between process birth and publication. Missing timestamps,
 same-second uncertainty and timezone differences alone do not prove replacement.
 Linux uses its native process-clock and namespace identity instead.
-New Android actor and shell records also save a native monotonic-clock bound
-after process birth, qualified by the real boot ID and reader's time namespace.
-Only a conservative birth lower bound from native process elapsed age, in that
-same clock context, can disprove ownership. This survives controller clock and
-timezone changes without comparing `ps` boot-epoch dates with record timestamps.
-Unreadable ages, missing legacy clock bounds, different clock contexts and
-whole-second/tick uncertainty do not prove replacement; identity checks still
-fail closed rather than signal an unverified PID. An existing record without a
-clock bound remains usable when its original process identity is verifiable.
+On Android, a valid saved boot ID that differs from the current kernel boot ID
+disproves ownership without inspecting the PID. Android actor and shell records
+save a native monotonic-clock bound after process birth when available. Within
+the same boot and time namespace, a conservative birth lower bound from native
+process elapsed age can also disprove ownership. Neither check uses wall time.
+Missing or malformed boot IDs, a time namespace mismatch alone, unreadable ages,
+and whole-second/tick uncertainty do not prove replacement. Identity checks
+still fail closed rather than signal an unverified PID. A legacy record without
+a clock bound remains usable when its original process identity is verifiable.
 
 ### Prune shell witnesses
 

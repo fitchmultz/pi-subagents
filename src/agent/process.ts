@@ -12,6 +12,7 @@ import {
   readProcessClock,
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
+import { isPreviousAndroidBoot } from "../shared/linux-process.ts";
 import { agentObservationSocketPath } from "../pi-intercom/broker/paths.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import {
@@ -80,7 +81,10 @@ export function published<T extends object>(
   return record && { ...record, published: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs };
 }
 /** Settles liveness without a birth lookup; undefined means compare the recorded birth. */
-function probe(identity: Pick<ProcessIdentity, "pid" | "identity">): boolean | undefined {
+function probe(identity: Pick<ProcessIdentity, "pid" | "identity" | "clock">): boolean | undefined {
+  if (isPreviousAndroidBoot(identity.clock?.boot)) {
+    return false;
+  }
   try {
     process.kill(identity.pid, 0);
   } catch (error) {
@@ -465,6 +469,9 @@ function removeObservationEndpoint(token: string): void {
   }
 }
 function verifyLiveness(identity: OwnedProcess): boolean {
+  if (isPreviousAndroidBoot(identity.clock?.boot)) {
+    return false;
+  }
   try {
     process.kill(identity.pid, 0);
   } catch (error) {

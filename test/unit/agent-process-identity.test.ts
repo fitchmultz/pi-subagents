@@ -4,7 +4,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest } from "node:test";
-import { alive, ownIdentity, signalProcess } from "../../src/agent/process.ts";
+import { alive, observeAlive, ownIdentity, signalProcess } from "../../src/agent/process.ts";
 import {
   isChildProcessReplaced,
   observeChildProcessReplaced,
@@ -350,6 +350,88 @@ nodeTest(
     assert.equal(secondClock.namespace, timeNs);
     assert.equal(bootCalls, 3);
     assert.equal(timeNsCalls, 4);
+
+    await t.test("Android retires a previous-boot owner of a reused PID", async (sub) => {
+      const pid = 555;
+      const identity = `Fri Dec 4 12:10:00 2026 ${pid}`;
+      const claim = { pid, identity, published: undefined, token: "owner" };
+      const previous = {
+        ...claim,
+        clock: { ...firstClock, boot: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" },
+      };
+      const claims = [
+        previous,
+        { ...claim, clock: firstClock },
+        { ...claim, clock: { ...firstClock, namespace: "time:[43]" } },
+        { ...claim, clock: { ...firstClock, boot: "not-a-uuid" } },
+        claim,
+      ];
+      let visible = false;
+      const psOutput = (args: readonly string[]) => {
+        if (!visible) {
+          return "";
+        }
+        if (args.includes("pid=")) {
+          return `${pid} S 600\n`;
+        }
+        if (args.includes("etimes=")) {
+          return "600\n";
+        }
+        return args.includes("state=") ? `S ${identity}` : identity;
+      };
+      sub.mock.method(childProcess, "execFileSync", (_command: string, args: readonly string[]) =>
+        psOutput(args),
+      );
+      sub.mock.method(
+        childProcess,
+        "execFile",
+        (
+          _command: string,
+          args: readonly string[],
+          _options: unknown,
+          cb: (err: Error | null, stdout: string) => void,
+        ) => cb(null, psOutput(args)),
+      );
+      const kill = sub.mock.method(process, "kill", () => {
+        if (!visible) {
+          throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        }
+        return true;
+      });
+      syncBuiltinESMExports();
+      sub.after(() => {
+        sub.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+
+      for (const psRow of [false, true]) {
+        visible = psRow;
+        const context = visible ? "matching ps birth" : "missing ps row and an EPERM PID";
+        const exits = [true, false, false, false, false];
+        for (const [index, candidate] of claims.entries()) {
+          const clock = "clock" in candidate ? candidate.clock : undefined;
+          assert.equal(
+            isChildProcessReplaced(pid, identity, undefined, clock),
+            exits[index],
+            context,
+          );
+          assert.equal(
+            await observeChildProcessReplaced(pid, identity, {
+              mode: "allow-local-birth-match",
+              clock,
+            }),
+            exits[index],
+            context,
+          );
+        }
+        assert.deepEqual(await observeProcessExits(claims), exits, context);
+        const live = exits.map((exited) => !exited);
+        assert.deepEqual(claims.map(alive), live, context);
+        assert.deepEqual(await observeAlive(claims), live, context);
+        assert.equal(signalProcess(previous, "SIGTERM"), false, context);
+      }
+      assert.ok(kill.mock.calls.every(({ arguments: [, signal] }) => signal === 0));
+    });
 
     // On Linux allow-local-birth-match, readLinuxProcess runs once whether missing or replaced.
     platform.mock.restore();

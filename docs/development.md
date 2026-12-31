@@ -39,7 +39,7 @@ Use these checks together to cover the matrix:
 - Use app-private storage, not `/sdcard`.
 - Android ARM64 checkouts with development dependencies use TypeScript's npm compiler. Without it, or on other Android architectures, provide a native `tsgo` on `PATH` for source builds. The prebuilt npm tarball needs no compiler.
 - Default broker and observation sockets use `$PREFIX/tmp` on Termux (falling back to `os.tmpdir()`), keeping paths within the 100-byte Unix-domain socket limit.
-- Android process-reuse checks compare native elapsed age against a saved monotonic bound qualified by boot ID and time namespace; legacy records without clock evidence fail closed.
+- On Android, a valid saved [kernel boot ID](https://docs.kernel.org/admin-guide/sysctl/kernel.html#random) that differs from the current boot ID proves the attachment owner is gone. Same-boot process-reuse checks still compare native elapsed age against a saved monotonic bound in the same time namespace; legacy records without clock evidence fail closed.
 - `npm run lint` requires `tsrs-lint` and fails if its native backend is missing. Because `tsrs` publishes no Android binary, run type-aware lint on macOS/Linux or in hosted CI. Syntax-only lint does not qualify.
 
 ## Isolation invariants
