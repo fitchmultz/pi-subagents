@@ -570,6 +570,56 @@ nodeTest(
   },
 );
 
+nodeTest("pinned last rejects a different session ID in a valid SSH reply", async (t) => {
+  const devices = standInDevices(t);
+  const name = "pinned-history";
+  const far = await farDevice(t, devices, name);
+  far.faux.setResponses([fauxAssistantMessage("Completed reply")]);
+  await far.session.prompt("Create fixture history");
+  const { id } = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
+  const neighbor = text(far.sender.sessionId);
+  far.sender.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+    far.sender.respondLast(requestId, {
+      session: { id: neighbor, cwd: root, model: "fixture" },
+      entryId: null,
+      text: "",
+      offset: 0,
+      totalLength: 0,
+    });
+  });
+
+  // Let the real CLI and broker produce the page, then change only its ID on the SSH wire.
+  mkdirSync(path.dirname(devices.legacyCli), { recursive: true });
+  const cli = pathToFileURL(path.join(repo, "src/pi-intercom/remote-cli.ts")).href;
+  writeFileSync(
+    devices.legacyCli,
+    `
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk) => {
+      const reply = JSON.parse(String(chunk));
+      for (const { result } of reply.results ?? [reply]) {
+        if (result?.session.id === ${JSON.stringify(id)}) {
+          result.session.id = result.session.id.toUpperCase();
+        }
+      }
+      return write(JSON.stringify(reply) + "\\n");
+    };
+    void import(${JSON.stringify(cli)});
+  `,
+  );
+  const remote = new RemoteDevices({ device: "home", otherDevices: ["legacy"] }, false);
+  const pinned = { device: "legacy", name: id, exact: true } as const;
+  const alias = await remote.last({ device: "legacy", name }, {});
+  assert.equal(at(alias, "session", "id"), id.toUpperCase());
+  assert.equal(at(alias, "text"), "Completed reply");
+  const [wrong, correct] = await remote.lastBatch([pinned, { ...pinned, name: neighbor }], {});
+  assert.equal(correct?.ok, true);
+  assert.equal(at(correct, "value", "session", "id"), neighbor);
+  assert.ok(wrong?.ok === false && wrong.error instanceof Error);
+  assert.match(wrong.error.message, /returned history for a different session/u);
+  await assert.rejects(remote.last(pinned, {}), /returned history for a different session/u);
+});
+
 for (const scalar of [false, true]) {
   nodeTest(
     `confirmed ${scalar ? "scalar" : "mixed"} send never follows a replaced alias`,

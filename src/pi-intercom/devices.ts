@@ -484,11 +484,14 @@ function refusal(words: string, code: unknown): Error {
 }
 
 function lastReply(target: DeviceAddress, reply: Reply | undefined, exit: Exit): LastMessageResult {
+  const address = `${target.name}@${target.device}`;
   const result = reply?.["result"];
   if (isLastMessageResult(result)) {
+    if (target.exact === true && !("error" in result) && result.session.id !== target.name) {
+      throw new Error(`${address}: remote returned history for a different session`);
+    }
     return result;
   }
-  const address = `${target.name}@${target.device}`;
   const reason = reply?.["error"];
   if (typeof reason !== "string") {
     throw new Error(`${address}: ${noReply(exit).reason}`);
