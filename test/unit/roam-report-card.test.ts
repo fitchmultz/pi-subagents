@@ -475,7 +475,13 @@ nodeTest("Roam report cards carry child usage and live status into transcript ca
               { to: "AlsoAway@desk", recipient: "pi-EXACT@desk", accepted: true, delivered: true },
               { to: "Taken@phone", accepted: false, reason: "Recipient no longer present" },
               { to: "Wait@desk", accepted: true, delivered: false, queued: true },
-              { to: "Lost@phone", deliveryUnknown: true, error: "Connection reset" },
+              {
+                to: "Lost@phone",
+                accepted: false,
+                delivered: false,
+                deliveryUnknown: true,
+                reason: "Connection reset",
+              },
             ],
           };
         },
