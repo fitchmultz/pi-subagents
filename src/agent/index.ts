@@ -699,9 +699,13 @@ class AgentRuntime {
         this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());
-      this.pi.on("message_start", ({ message }) => {
+      this.pi.on("message_start", ({ message }, ctx) => {
         if (message.role === "assistant") {
           this.standby.close();
+          // Mid-run compaction can run after turn_start during routing; an aborted run will not drain steering.
+          if (ctx.signal?.aborted !== true) {
+            this.completion?.endCompactionIfComplete();
+          }
         }
       });
       turnEvents(this.pi).on(

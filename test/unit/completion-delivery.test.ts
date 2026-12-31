@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import {
   SessionManager,
   type SessionBeforeCompactEvent,
@@ -642,6 +642,105 @@ nodeTest(
       );
     });
     await session.waitForIdle();
+  },
+);
+
+nodeTest(
+  "a completion during automatic rollover reaches the ongoing tool loop before it yields",
+  { timeout: 5_000 },
+  async (t) => {
+    const { agentDir, sessionManager, finish } = reports(t);
+    const output = "Child finished while the parent was compacting.";
+    const inspectCallId = "inspect-completed-child";
+    let id = "";
+    let ended = 0;
+    const compactions: SessionCompactEvent[] = [];
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager,
+      // Turn the faux model's 128k context window into a 2k compaction threshold.
+      settings: { compaction: { enabled: true, reserveTokens: 126_000, keepRecentTokens: 1 } },
+      configure(pi) {
+        agents(pi);
+        pi.on("session_before_compact", ({ reason }) => {
+          if (reason === "threshold") {
+            id = finish(output).launch.id;
+          }
+        });
+        pi.on("session_compact", (event) => {
+          compactions.push(event);
+        });
+        pi.on("agent_end", () => {
+          ended += 1;
+        });
+      },
+    });
+    const { session, faux } = native;
+    t.after(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await native.dispose();
+    });
+    const receiptIds = () =>
+      sessionManager
+        .getBranch()
+        .flatMap((entry) =>
+          entry.type === "custom_message" && entry.customType === "agent-completion"
+            ? [record(entry.details)["id"]]
+            : [],
+        );
+    let continuedAfterRollover = false;
+    let beforeYield:
+      | { ended: number; inspected: boolean; receipts: unknown[]; seen: boolean }
+      | undefined;
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("agent_runs", { action: "list" }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("The parent is continuing a tool loop."),
+      () => {
+        continuedAfterRollover = compactions.length === 1 && session.isStreaming && ended === 0;
+        // Inspect is a real reconciliation path, so the result need not wait for a watch hint.
+        return fauxAssistantMessage(
+          fauxToolCall("agent_runs", { action: "inspect", id }, { id: inspectCallId }),
+          { stopReason: "toolUse" },
+        );
+      },
+      ({ messages }) => {
+        beforeYield = {
+          ended,
+          inspected: messages.some(
+            (message) =>
+              message.role === "toolResult" &&
+              message.toolCallId === inspectCallId &&
+              !message.isError,
+          ),
+          receipts: receiptIds(),
+          seen: messages.some(
+            (message) =>
+              message.role === "user" && JSON.stringify(message.content).includes(output),
+          ),
+        };
+        return fauxAssistantMessage("Finished the original tool loop.");
+      },
+      fauxAssistantMessage("Finished the late wake-up."), // Baseline recovery after the parent yields.
+    ]);
+
+    await session.prompt("Continue the tool loop. ".repeat(400));
+    await t.waitFor(() => assert.deepEqual(receiptIds(), [id]));
+    await session.waitForIdle();
+    assert.notEqual(id, "");
+    assert.deepEqual(
+      compactions.map(({ reason, willRetry }) => [reason, willRetry]),
+      [["threshold", false]],
+    );
+    assert.equal(continuedAfterRollover, true, "the original tool loop continued after compaction");
+    assert.deepEqual(receiptIds(), [id], "settlement did not duplicate the receipt");
+    assert.deepEqual(
+      beforeYield,
+      { ended: 0, inspected: true, receipts: [id], seen: true },
+      "the child report must reach the same running parent before agent_end",
+    );
   },
 );
 
