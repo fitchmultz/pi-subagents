@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest, type TestContext } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
@@ -840,6 +841,63 @@ for (const inFlight of [false, true]) {
     },
   );
 }
+
+nodeTest(
+  "native lead turns recheck a retained roster after an ordinary tool edits origin",
+  async (t) => {
+    const cwd = path.join(root, "origin-tool-reader");
+    const oldCwd = path.join(root, "origin-tool-old");
+    const nextCwd = path.join(root, "origin-tool-new");
+    originCheckout(cwd, "old");
+    originCheckout(oldCwd, "old");
+    originCheckout(nextCwd, "new");
+    await originLead(t, oldCwd, "old-origin-lead");
+    await originLead(t, nextCwd, "new-origin-lead");
+    let deliverOld: (() => void) | undefined;
+    const reader = await makeSession(t, "origin-tool-reader", {
+      cwd,
+      config: { listTimeoutMs: 5_000 },
+      configure(pi) {
+        pi.registerTool({
+          name: "swap_origin",
+          label: "Swap origin",
+          description: "Change the fixture repository origin",
+          parameters: Type.Object({}),
+          async execute() {
+            execFileSync("git", ["-C", cwd, "remote", "set-url", "origin", originUrl("new")]);
+            assertDefined(deliverOld);
+            deliverOld();
+            await nextTurn();
+            return { content: [{ type: "text", text: "Origin changed." }], details: null };
+          },
+        });
+      },
+    });
+    const held = holdFirstProjectReply(t);
+    const seen: string[] = [];
+    reader.faux.setResponses([
+      async (context) => {
+        seen.push(leadContext(context));
+        await waitFor(() => {
+          const reply = held.text();
+          return reply.includes("old-origin-lead") && reply.includes('"more":false,"sessions":[]}');
+        }, "old-origin roster held past the first model observation");
+        deliverOld = held.take();
+        return fauxAssistantMessage([fauxToolCall("swap_origin", {})], { stopReason: "toolUse" });
+      },
+      (context) => {
+        seen.push(leadContext(context));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    await reader.session.prompt("Begin.");
+    assert.deepEqual(reader.errors, []);
+    assert.equal(seen.length, 2);
+    assert.doesNotMatch(seen[0] ?? "", /old-origin-lead|new-origin-lead/u);
+    assert.doesNotMatch(seen[1] ?? "", /old-origin-lead/u);
+    assert.match(seen[1] ?? "", /new-origin-lead/u);
+  },
+);
 
 for (const listTimeoutMs of [2_000, 75]) {
   nodeTest(
