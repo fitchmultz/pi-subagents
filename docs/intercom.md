@@ -633,9 +633,11 @@ mistake. When you need an answer from another session, send your question and en
 your turn (or continue independent work); the peer sends its answer back with
 `send`, waking or steering you when ready.
 
-`send` is non-blocking. Its response means broker acceptance, not
-recipient journal persistence, model consumption, reply, or task completion. A
-lost transport response can leave delivery uncertain. Check with the recipient
+`send` does not wait for model consumption, a reply, or task completion. For
+recipients that support durable placement receipts, such as an updated Pi Roam
+host, the broker confirms delivery after the host saves the input. Other peers
+still acknowledge the broker handoff, without promising persistence. A lost
+transport response can leave delivery uncertain. Check with the recipient
 before retrying. If a target disappears, use `list` again.
 
 When a send loses its acknowledgement after handoff, the error retains any

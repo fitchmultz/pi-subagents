@@ -30,6 +30,7 @@ import {
 } from "./spawn.ts";
 import { acquireSpawnClaim } from "./spawn-claim.ts";
 import { LastMessageRelay } from "./last.ts";
+import { PlacementReceipts } from "./placement-receipts.ts";
 import { assertMainParent, canSeeSession, findSessions, parseBrokerTarget } from "./targets.ts";
 import { projectChanged, projectLeads, updateProjectLead } from "./project-leads.ts";
 import { DeviceLeads } from "./device-leads.ts";
@@ -128,6 +129,7 @@ class IntercomBroker {
   private serving = false;
   private stopping = false;
   private readonly lastMessages = new LastMessageRelay(this.sessions);
+  private readonly placements = new PlacementReceipts();
   private readonly parking = new ParkedSessions(
     this.sessions,
     (id, from, message) =>
@@ -327,6 +329,9 @@ class IntercomBroker {
       case "send":
         this.send(socket, msg, currentId);
         break;
+      case "message_staged":
+        this.placements.respond(socket, msg);
+        break;
       case "last_request":
         // Reads never spawn a parked child.
         this.lastMessages.request(
@@ -435,6 +440,7 @@ class IntercomBroker {
       ...this.parking.features(msg),
       receiptReads: msg["receiptReads"] === 1,
     });
+    this.placements.register(socket, msg);
     setId(id);
     if (msg["siblingChanges"] === 1 && info.parentSessionId !== undefined) {
       this.siblingSubscribers.add(socket);
@@ -514,6 +520,7 @@ class IntercomBroker {
 
   private removeSession(sessionId: string, socket: net.Socket): void {
     this.siblingSubscribers.delete(socket);
+    this.placements.disconnected(socket);
     const session = this.sessions.get(sessionId);
     if (session?.socket !== socket) {
       return;
@@ -657,15 +664,16 @@ class IntercomBroker {
 
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
     this.flushExpiredOrphans();
-    const message = normalizeMessage(msg["message"]);
+    const raw = msg["message"];
+    if (isRecord(raw) && safeLabel(raw["id"])) {
+      this.placements.supersede(socket, raw["id"]);
+    }
+    const message = normalizeMessage(raw);
     const address = parseBrokerTarget(msg);
     if (!address || !message) {
       const frame = {
         type: "delivery_failed",
-        messageId:
-          isRecord(msg["message"]) && safeLabel(msg["message"]["id"])
-            ? msg["message"]["id"]
-            : "unknown",
+        messageId: isRecord(raw) && safeLabel(raw["id"]) ? raw["id"] : "unknown",
         reason: "Invalid message format",
       };
       const serialized = serializeFrame(frame);
@@ -706,7 +714,7 @@ class IntercomBroker {
         return;
       }
       this.touchActivity(currentId, true);
-      writeFrame(socket, this.sendToSession(target, fromSession.info, message));
+      this.sendToSession(socket, target, fromSession.info, message);
       return;
     }
     writeMessage(socket, {
@@ -794,18 +802,41 @@ class IntercomBroker {
     session.info = nextInfo;
   }
 
-  private sendToSession(target: ParkablePeer, from: SessionInfo, message: Message) {
+  private sendToSession(
+    sender: net.Socket,
+    target: ParkablePeer,
+    from: SessionInfo,
+    message: Message,
+  ): void {
     const messageId = message.id;
-    const reason = this.deliverMessage(target.info.id, from, message);
-    if (reason !== null) {
-      return serializeFrame({ type: "delivery_failed", messageId, reason } satisfies BrokerMessage);
-    }
-    if (target.parked !== undefined) {
-      return this.parking.queueAcknowledgement(target, messageId);
-    }
     const receipt = { type: "delivered", messageId } satisfies BrokerMessage;
     const frame = serializeFrame({ ...receipt, recipient: target.info.id } satisfies BrokerMessage);
-    return frameSizeError(frame.size) === null ? frame : serializeFrame(receipt);
+    const delivered = () =>
+      writeFrame(sender, frameSizeError(frame.size) === null ? frame : serializeFrame(receipt));
+    const token =
+      target.parked === undefined && reachable(target)
+        ? this.placements.begin(sender, target.socket, messageId, delivered)
+        : undefined;
+    if (token === null) {
+      writeMessage(sender, {
+        type: "delivery_failed",
+        messageId,
+        reason:
+          "This connection cannot track more unconfirmed deliveries. Reconnect or upgrade Intercom.",
+      } satisfies BrokerMessage);
+      return;
+    }
+    const reason = this.deliverMessage(target.info.id, from, message, token);
+    if (reason !== null) {
+      if (token !== undefined) {
+        this.placements.cancel(token);
+      }
+      writeMessage(sender, { type: "delivery_failed", messageId, reason } satisfies BrokerMessage);
+    } else if (target.parked !== undefined) {
+      writeFrame(sender, this.parking.queueAcknowledgement(target, messageId));
+    } else if (token === undefined) {
+      delivered();
+    }
   }
 
   /** Update liveness/intercom-activity timestamps for a connected session. */
@@ -822,11 +853,21 @@ class IntercomBroker {
     };
   }
 
-  private deliverMessage(toId: string, from: SessionInfo, message: Message): string | null {
+  private deliverMessage(
+    toId: string,
+    from: SessionInfo,
+    message: Message,
+    placementToken?: string,
+  ): string | null {
     const target = this.sessions.get(toId);
     // Size the frame we actually send. Parked mail retains the connection for handoff and wakes.
     const sender = target?.parked === undefined ? messageSender(from) : from;
-    const frame = serializeFrame({ type: "message", from: sender, message });
+    const frame = serializeFrame({
+      type: "message",
+      from: sender,
+      message,
+      ...(placementToken === undefined ? {} : { placementToken }),
+    } satisfies BrokerMessage);
     const invalid = frameSizeError(frame.size);
     if (invalid) {
       return invalid.message;
@@ -883,11 +924,16 @@ class IntercomBroker {
     }
     this.clearOrphanTimer();
     console.log("Broker shutting down");
+    this.placements.interrupt();
     for (const socket of this.sockets) {
       if (!socket.writable || socket.writableEnded) {
         continue;
       }
-      if (reconnect && socket !== this.control?.socket) {
+      if (
+        reconnect &&
+        socket !== this.control?.socket &&
+        this.placements.canReplayAfterUpgrade(socket)
+      ) {
         writeMessage(socket, { type: "reconnect" });
       }
       socket.setTimeout(5000, () => socket.destroy());
