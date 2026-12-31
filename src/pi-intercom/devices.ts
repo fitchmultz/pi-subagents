@@ -109,8 +109,9 @@ function privateSshStop(child: ChildProcess): () => void {
 export function publishDeviceLeads(
   device: string,
   origin: string,
-  closed: (published: boolean, withdrawn: boolean) => void,
+  onClose: (published: boolean, withdrawn: boolean) => void,
 ): {
+  readonly closed: Promise<void>;
   readonly update: (frames: readonly string[]) => void;
   readonly withdraw: (frame: string) => void;
   readonly probe: () => void;
@@ -121,6 +122,7 @@ export function publishDeviceLeads(
     stdio: ["pipe", "pipe", "ignore"],
   });
   const stopSsh = privateSshStop(ssh);
+  const closed: PromiseWithResolvers<void> = Promise.withResolvers();
   let lastHeardAt: number | undefined;
   let deadline: NodeJS.Timeout | undefined;
   let publishDeadlineAt: number | undefined;
@@ -133,6 +135,7 @@ export function publishDeviceLeads(
     deadline = undefined;
     publishDeadlineAt = undefined;
     ssh.stdin.end();
+    ssh.stdout.destroy();
     stopSsh();
   }
   function probe() {
@@ -194,9 +197,11 @@ export function publishDeviceLeads(
   );
   ssh.once("close", () => {
     clearTimeout(deadline);
-    closed(lastHeardAt !== undefined, withdrawing);
+    closed.resolve();
+    onClose(lastHeardAt !== undefined, withdrawing);
   });
   return {
+    closed: closed.promise,
     update(frames: readonly string[]): void {
       const wasWithdrawing = withdrawing;
       withdrawing = false;

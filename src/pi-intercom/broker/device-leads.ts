@@ -83,6 +83,7 @@ export class DeviceLeads {
   private readonly cache = new Map<string, Snapshot>();
   private readonly incoming = new Map<string, Publication>();
   private readonly outgoing = new Map<string, ReturnType<typeof publishDeviceLeads>>();
+  private readonly lifetimes = new Set<Promise<void>>();
   private readonly retries = new Map<string, NodeJS.Timeout>();
   private readonly backoff = new Map<string, { at: number; delay: number }>();
   private readonly targets = new Set<string>();
@@ -111,6 +112,17 @@ export class DeviceLeads {
     this.retries.clear();
     this.backoff.clear();
     this.targets.clear();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.stop();
+    await Promise.all(this.lifetimes);
+  }
+
+  private track(lifetime: Promise<void>): void {
+    this.lifetimes.add(lifetime);
+    const release = () => this.lifetimes.delete(lifetime);
+    void lifetime.then(release, release);
   }
 
   changed(): void {
@@ -250,6 +262,9 @@ export class DeviceLeads {
           }
         }
       });
+    if (current === undefined) {
+      this.track(stream.closed);
+    }
     this.outgoing.set(device, stream);
     stream.update(frames);
   }
@@ -411,11 +426,13 @@ export class DeviceLeads {
     if (!snapshot.pending && age >= snapshot.retryMs) {
       const pending = { ...snapshot, pending: true };
       this.cache.set(device, pending);
-      void this.refresh(device, pending).catch(() => {
-        if (this.cache.get(device) === pending) {
-          this.cache.delete(device);
-        }
-      });
+      this.track(
+        this.refresh(device, pending).catch(() => {
+          if (this.cache.get(device) === pending) {
+            this.cache.delete(device);
+          }
+        }),
+      );
     }
     return currentRows(snapshot);
   }
