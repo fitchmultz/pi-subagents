@@ -837,7 +837,8 @@ nodeTest(
     }
     const lookups = t.mock.method(active, "listSessions");
     const to = [...names, `${names[0]}-id@here`];
-    const sent = await peer.executeTool({ action: "send", to, message: "One snapshot" }, undefined);
+    const { signal } = new AbortController();
+    const sent = await peer.executeTool({ action: "send", to, message: "One snapshot" }, signal);
     assert.deepEqual(
       records(sent.details?.["results"]).map(({ to: name, isError, details }) => [
         name,
@@ -849,7 +850,7 @@ nodeTest(
     await Promise.all(delivered);
     assert.deepEqual(
       lookups.mock.calls.map(({ arguments: args }) => args),
-      [[]],
+      [[undefined, { signal }]],
     );
     lookups.mock.resetCalls();
 
@@ -859,16 +860,16 @@ nodeTest(
       names,
     );
     assert.deepEqual(
-      lookups.mock.calls.map(({ arguments: args }) => args),
-      [[]],
+      lookups.mock.calls.map(({ arguments: [target] }) => target),
+      [undefined],
     );
     lookups.mock.resetCalls();
 
     const single = await peer.executeTool({ action: "last", to: [names[0]] }, undefined);
     assert.equal(single.isError, false);
     assert.deepEqual(
-      lookups.mock.calls.map(({ arguments: args }) => args),
-      [[names[0]]],
+      lookups.mock.calls.map(({ arguments: [target] }) => target),
+      [names[0]],
     );
   },
 );

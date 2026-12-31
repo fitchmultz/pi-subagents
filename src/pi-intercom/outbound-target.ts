@@ -19,6 +19,7 @@ export async function resolveSendTarget(
   devices: Readonly<Pick<RemoteDevices, "address">>,
   to: string,
   { exact, isReply }: SendTargetIntent,
+  signal?: AbortSignal,
 ): Promise<SendTarget | null> {
   const device = devices.address(to);
   if (device?.kind === "remote") {
@@ -26,12 +27,12 @@ export async function resolveSendTarget(
       ? { ...device, exact: true }
       : device;
   }
-  const name = (device?.name ?? to).trim();
+  const name = (device === undefined ? to : device.name).trim();
   if (exact === true || isReply?.(name) === true) {
     // Only a case-sensitive ID match can pin a send, even if a name now matches.
-    const sessions = await active.listSessions(name);
+    const sessions = await active.listSessions(name, signal === undefined ? undefined : { signal });
     return sessions.some(({ id }) => id === name) ? { kind: "local", to: name, exact: true } : null;
   }
-  const resolved = await resolveConnectedTarget(active, name, device?.suffix ?? "");
+  const resolved = await resolveConnectedTarget(active, name, device?.suffix ?? "", signal);
   return resolved === null ? null : { kind: "local", to: resolved, exact: true };
 }

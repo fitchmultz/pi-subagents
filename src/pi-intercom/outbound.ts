@@ -146,10 +146,16 @@ export class IntercomOutbound {
     let target: Dispatch["target"] | null;
     try {
       call.signal?.throwIfAborted();
-      target = await resolveSendTarget(active, this.owners.devices, to, {
-        exact: params.exact,
-        isReply: (address) => this.owners.journal.isReply(call.ctx, address),
-      });
+      target = await resolveSendTarget(
+        active,
+        this.owners.devices,
+        to,
+        {
+          exact: params.exact,
+          isReply: (address) => this.owners.journal.isReply(call.ctx, address),
+        },
+        call.signal,
+      );
       call.signal?.throwIfAborted();
       if (target === null) {
         return missingLocalTarget(to);
@@ -231,7 +237,7 @@ export class IntercomOutbound {
       progress = { kind: "unconfirmed" };
       const result =
         target.kind === "local"
-          ? { ...(await active.send(target, options)), recipient: target.to }
+          ? { ...(await active.send(target, options, signal)), recipient: target.to }
           : await this.owners.devices.send(active, target, { options, signal, from });
       progress = { kind: "acknowledged", result };
       return result.accepted

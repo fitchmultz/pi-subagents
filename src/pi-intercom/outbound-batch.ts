@@ -56,7 +56,8 @@ export async function executeSendBatch(
   ): Promise<TargetPlan<DeviceTarget>> {
     try {
       signal?.throwIfAborted();
-      const target = await resolveSendTarget(lookup, devices, to, intent);
+      const target = await resolveSendTarget(lookup, devices, to, intent, signal);
+      signal?.throwIfAborted();
       if (target === null) {
         return { result: missingLocalTarget(to) };
       }
@@ -73,7 +74,7 @@ export async function executeSendBatch(
             return sendCancelled();
           }
           try {
-            return receipt(to, target.to, await active.send(target, options));
+            return receipt(to, target.to, await active.send(target, options, signal));
           } catch (error) {
             return sendFailure(error, { kind: "unconfirmed" });
           }

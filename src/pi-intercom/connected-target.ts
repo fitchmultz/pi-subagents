@@ -35,6 +35,11 @@ export async function resolveConnectedTarget(
   active: Pick<IntercomTransport, "listSessions">,
   name: string,
   at?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
-  return resolveListedTarget(await active.listSessions(name.trim()), name, at);
+  const sessions = await active.listSessions(
+    name.trim(),
+    signal === undefined ? undefined : { signal },
+  );
+  return resolveListedTarget(sessions, name, at);
 }
