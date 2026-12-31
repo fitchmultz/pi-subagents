@@ -264,13 +264,12 @@ export function createIntercomConfigReader(): () => IntercomConfig {
         if (previous?.stable === true && sameConfigFile(previous.stat, stat)) {
           return previous.config;
         }
+        // Same-tick writes can preserve every stamp. Allow a full second for
+        // coarse filesystems, then verify the bytes before trusting the stamp.
+        const stable = stat.ctimeMs <= BigInt(Date.now() - 1_000);
         const raw = readVerifiedConfig(path, stat);
         if (raw !== undefined) {
           const config = previous?.raw === raw ? previous.config : parse(path, raw);
-          // Use an earlier access to this file as a filesystem clock witness. A restored
-          // future atime does not prove the change tick is over. Without a witness, recheck
-          // the bytes but reuse the parse.
-          const stable = stat.atimeNs > stat.ctimeNs && stat.atimeMs <= BigInt(Date.now());
           cached = { path, stat, stable, raw, config };
           return config;
         }

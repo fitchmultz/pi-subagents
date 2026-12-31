@@ -210,17 +210,11 @@ nodeTest("remote devices guard local selectors and name missing config keys", as
   });
 });
 
-nodeTest("30 unchanged device lead notices read and parse config only on first load", async (t) => {
+nodeTest("30 unchanged device lead notices read and parse settled config once", (t) => {
   const file = configFile(t, { device: "far", otherDevices: ["mobile"] });
-  await t.waitFor(
-    () => {
-      // Establish a filesystem access after the change, including on coarse clocks.
-      fs.readFileSync(file);
-      const stat = fs.statSync(file, { bigint: true });
-      assert.ok(stat.atimeNs > stat.ctimeNs);
-    },
-    { timeout: 3000 },
-  );
+  fs.utimesSync(file, 0, 0);
+  const { ctimeMs } = fs.statSync(file, { bigint: true });
+  t.mock.timers.enable({ apis: ["Date"], now: Number(ctimeMs) + 1_000 });
   const read = t.mock.method(fs, "readFileSync");
   const parse = t.mock.method(JSON, "parse");
   const warnings = t.mock.method(console, "error", () => undefined);
@@ -256,13 +250,36 @@ nodeTest("30 unchanged device lead notices read and parse config only on first l
   }
 });
 
+nodeTest("fresh config is reread before settling and on the first settled notice", (t) => {
+  const file = configFile(t, { device: "one" });
+  const { ctimeMs } = fs.statSync(file, { bigint: true });
+  t.mock.timers.enable({ apis: ["Date"], now: Number(ctimeMs) });
+  const bytes = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  const read = createIntercomConfigReader();
+  try {
+    assert.equal(read().device, "one");
+    t.mock.timers.tick(999);
+    assert.equal(read().device, "one");
+    assert.equal(bytes.mock.callCount(), 2);
+    t.mock.timers.tick(1);
+    assert.equal(read().device, "one");
+    assert.equal(bytes.mock.callCount(), 3, "verify the bytes before trusting the old stamp");
+    assert.equal(read().device, "one");
+    assert.equal(bytes.mock.callCount(), 3, "reuse the verified settled generation");
+  } finally {
+    bytes.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 nodeTest(
   "cached config follows rapid rewrites, replacement, missing files, and profile changes",
   (t) => {
     const file = configFile(t, { device: "one" });
     const read = createIntercomConfigReader();
-    const mtime = fs.statSync(file).mtime;
-    fs.utimesSync(file, new Date(Date.now() + 86_400_000), mtime);
+    const { ctimeMs } = fs.statSync(file, { bigint: true });
+    t.mock.timers.enable({ apis: ["Date"], now: Number(ctimeMs) });
     assert.equal(read().device, "one");
     for (const device of ["two", "one", "two"]) {
       writeFileSync(file, JSON.stringify({ device }));
