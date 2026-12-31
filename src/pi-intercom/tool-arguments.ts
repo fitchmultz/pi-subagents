@@ -9,6 +9,9 @@ export function toolError(
 ): ToolResultLike {
   return { content: [{ type: "text", text }], isError: true, details };
 }
+export function intercomCancelled(): ToolResultLike {
+  return toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
+}
 export function toolText(
   text: string,
   details: Readonly<Record<string, unknown>> = {},

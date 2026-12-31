@@ -7,7 +7,12 @@ import type { IntercomOutbound } from "./outbound.ts";
 import type { IntercomInspection } from "./inspection.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 import { sendCancelled } from "./outbound-results.ts";
-import { validateIntercomArguments, toolError, toolText } from "./tool-arguments.ts";
+import {
+  intercomCancelled,
+  validateIntercomArguments,
+  toolError,
+  toolText,
+} from "./tool-arguments.ts";
 import { dispatchToolBatch, type TargetPlan } from "./tool-batch.ts";
 import { RecoveryError } from "./tool-results.ts";
 import { normalizeLine } from "./message-format.ts";
@@ -179,9 +184,7 @@ interface ToolOwners {
 }
 
 function actionCancelled(action: IntercomToolParams["action"]): ToolResultLike {
-  return action === "send"
-    ? sendCancelled()
-    : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
+  return action === "send" ? sendCancelled() : intercomCancelled();
 }
 
 export class IntercomTools {

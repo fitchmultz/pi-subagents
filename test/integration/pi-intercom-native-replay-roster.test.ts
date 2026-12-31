@@ -2,7 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
@@ -304,32 +304,49 @@ nodeTest(
   },
 );
 
-nodeTest("explicit cancellation still stops a first-match search before a match", async (t) => {
+nodeTest("explicit cancellation is a tool error for first-match searches only", async (t) => {
   const devices = standInDevices(t);
   const owner = await makeSession(t, "cancel-first-match", {
     config: { device: "home", otherDevices: ["gated"], listTimeoutMs: 20_000 },
   });
-  const caller = new AbortController();
-  const result = registeredTool(owner.session, "intercom").execute(
-    "cancel-first-match",
-    { action: "list", device: "all", firstMatch: true },
-    caller.signal,
+  const tool = registeredTool(owner.session, "intercom");
+  const params = { action: "list", device: "all" };
+  const preAborted = await tool.execute(
+    "pre-aborted-first-match",
+    { ...params, firstMatch: true },
+    AbortSignal.abort(),
   );
-  try {
-    await waitFor(
-      () => gatedPid(devices.fixture) !== undefined,
-      "first-match SSH before caller abort",
+  assert.deepEqual(preAborted, {
+    isError: true,
+    content: [{ type: "text", text: "Intercom action cancelled." }],
+    details: { reasonCode: "cancelled" },
+  });
+
+  async function abortInFlight(firstMatch: boolean) {
+    const caller = new AbortController();
+    const result = tool.execute(
+      `abort-list-${firstMatch}`,
+      { ...params, firstMatch },
+      caller.signal,
     );
-    caller.abort();
-    const cancelled = await result;
-    assert.match(textAt(cancelled.content), /cancelled/u);
-    assert.doesNotMatch(textAt(cancelled.content), /Skipped devices/u);
-    assert.ok(gone(gatedPid(devices.fixture)));
-  } finally {
-    caller.abort();
-    stopGate(gatedPid(devices.fixture));
-    await result;
+    try {
+      await waitFor(() => gatedPid(devices.fixture) !== undefined, "list SSH before caller abort");
+      caller.abort();
+      const cancelled = await result;
+      assert.ok(gone(gatedPid(devices.fixture)));
+      return cancelled;
+    } finally {
+      caller.abort();
+      stopGate(gatedPid(devices.fixture));
+      await result;
+      rmSync(path.join(devices.fixture, "gated.pid"), { force: true });
+    }
   }
+  assert.deepEqual(await abortInFlight(true), preAborted);
+  const exhaustive = await abortInFlight(false);
+  assert.equal(exhaustive.isError, false);
+  assert.match(textAt(exhaustive.content), /\*\*gated:\*\* not listed: cancelled/u);
+  assert.deepEqual(exhaustive.details, { sessionCount: 0 });
 });
 
 nodeTest("all-device SSH uses the configured deadline even beyond thirty seconds", async (t) => {

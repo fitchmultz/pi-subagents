@@ -14,7 +14,7 @@ import {
   type DeviceListView,
 } from "./ui/session-format.ts";
 import type { DeviceListing, RemoteDevices } from "./devices.ts";
-import { toolError, toolText } from "./tool-arguments.ts";
+import { intercomCancelled, toolError, toolText } from "./tool-arguments.ts";
 import { errorMessage } from "./validation.ts";
 import { formatMessageBody } from "./message-format.ts";
 type Journal = Readonly<Pick<InboundJournal, "entries" | "pendingKind" | "reconcileConsumed">>;
@@ -66,13 +66,12 @@ export async function listDeviceSessions(
       ? (listing) => "sessions" in listing && deviceRoster(listing, view).peers.length > 0
       : undefined,
   );
-  if ("refusal" in result) {
-    return toolError(result.refusal);
+  if (view.firstMatch === true && signal?.aborted === true) {
+    return intercomCancelled();
   }
-  if (result.skippedDevices !== undefined && signal?.aborted === true) {
-    return toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
-  }
-  return format(result.listings, [], result.skippedDevices);
+  return "refusal" in result
+    ? toolError(result.refusal)
+    : format(result.listings, [], result.skippedDevices);
 }
 
 export class IntercomInspection {
