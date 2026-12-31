@@ -27,6 +27,7 @@ export interface TargetIdentity {
 export interface ProjectSessionIdentity extends TargetIdentity {
   readonly cwd: string;
   readonly projectId?: string | undefined;
+  readonly machineKey?: string | undefined;
   readonly repoKey?: string | undefined;
 }
 
@@ -847,8 +848,8 @@ export function filterProjectSessions<T extends ProjectSessionIdentity>(
   return sessions.filter(
     (session) =>
       session.id === currentSessionId ||
-      session.cwd === current.cwd ||
-      sameIdentity(session.projectId, current.projectId) ||
+      (session.machineKey === current.machineKey &&
+        (session.cwd === current.cwd || sameIdentity(session.projectId, current.projectId))) ||
       sameIdentity(session.repoKey, current.repoKey),
   );
 }

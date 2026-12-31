@@ -15,8 +15,11 @@ import {
   writeMessage,
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
+import { Session } from "../../src/pi-intercom/bridge-session.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
-import { array, record, records } from "../support/assertions.ts";
+import { formatSessionListSections } from "../../src/pi-intercom/ui/session-format.ts";
+import { array, record, records, text } from "../support/assertions.ts";
 
 // Native SDK delivery/lifecycle contracts live in pi-intercom-native-replay.test.ts.
 // These remaining contracts belong to the broker process, without an SDK session.
@@ -301,6 +304,157 @@ async function runRemoteCli(
   assert.equal(code, 0, `remote-cli failed: ${stderr}`);
   return record(JSON.parse(stdout));
 }
+
+nodeTest("broker project lists and local leads distinguish execution machines", async (t) => {
+  const fixture = await brokerFixture(t);
+  const cwd = "/workspace/api";
+  const projectId = "1".repeat(64);
+  const repoKey = "2".repeat(64);
+  const machineA = "a".repeat(64);
+  const machineB = "b".repeat(64);
+  const caller = await fixture.client("machine-a", {
+    cwd,
+    projectId,
+    repoKey,
+    machineKey: machineA,
+    gitRepo: "api",
+    incarnation: "inc-a",
+  });
+  const collision = await fixture.client("machine-b", {
+    cwd,
+    projectId,
+    repoKey: "3".repeat(64),
+    machineKey: machineB,
+    gitRepo: "api",
+    incarnation: "inc-b",
+  });
+  await fixture.client("same-cwd", { cwd, machineKey: machineA, gitRepo: "api" });
+  await fixture.client("same-group", { cwd, projectId, machineKey: machineA, gitRepo: "api" });
+  await fixture.client("same-project", { cwd: "/worktree", projectId, machineKey: machineA });
+  await fixture.client("same-origin", { cwd: "/elsewhere", repoKey, machineKey: machineB });
+  const local = await fixture.client("default-local", { cwd, projectId });
+  const rows = await caller.listSessions();
+  const callerId = caller.sessionId ?? "";
+  const scoped = formatSessionListSections(rows, callerId, { scope: "project" });
+  assert.doesNotMatch(scoped, /machine-b|default-local/);
+  assert.match(scoped, /same-cwd/);
+  assert.match(scoped, /same-project/);
+  assert.match(scoped, /same-origin/);
+  assert.equal(rows.find(({ name }) => name === "machine-b")?.machineKey, machineB);
+  const all = formatSessionListSections(rows, callerId);
+  assert.match(all, /^• machine-b .* — \/workspace\/api \(fixture\) · git: api$/mu);
+  assert.ok(!all.includes(machineA) && !all.includes(machineB));
+
+  caller.updatePresence({ leadPaths: ["src/a.ts"] });
+  collision.updatePresence({ leadPaths: ["src/b.ts"] });
+  await collision.listSessions();
+  assert.deepEqual(await caller.projectLeads(true), []);
+  collision.updatePresence({ machineKey: machineA, leadPaths: ["src/b.ts"] });
+  await collision.listSessions();
+  const matchingLeads = await caller.projectLeads(true);
+  assert.equal(matchingLeads?.[0]?.id, collision.sessionId);
+  assert.deepEqual(record(matchingLeads[0])["leadPaths"], ["src/b.ts"]);
+  collision.updatePresence({ name: "moved-peer" });
+  const retained = (await collision.listSessions()).find(({ name }) => name === "moved-peer");
+  assert.equal(retained?.machineKey, machineA);
+
+  collision.updatePresence({ machineKey: null });
+  const clearedRows = await collision.listSessions();
+  const cleared = clearedRows.find(({ name }) => name === "moved-peer");
+  assert.ok(cleared);
+  assert.equal(Object.hasOwn(cleared, "machineKey"), false);
+  const localScoped = formatSessionListSections(clearedRows, local.sessionId ?? "", {
+    scope: "project",
+  });
+  assert.match(localScoped, /moved-peer/);
+  assert.doesNotMatch(localScoped, /machine-a|same-cwd|same-group|same-project/);
+  assert.deepEqual(await caller.projectLeads(true), []);
+  collision.updatePresence({ machineKey: machineA });
+  await collision.listSessions();
+  assert.deepEqual(await caller.projectLeads(true), [], "moving invalidates old lead paths");
+
+  const disconnected = once(collision, "disconnected");
+  collision.updatePresence({ machineKey: machineB.toUpperCase() });
+  await disconnected;
+  assert.equal(collision.isConnected(), false);
+});
+
+nodeTest("execution machine identity stays out of SSH and HTTPS replies", async (t) => {
+  const fixture = await brokerFixture(t);
+  const cwd = "/workspace/api";
+  const projectId = "1".repeat(64);
+  const repoKey = "2".repeat(64);
+  const machineKey = "a".repeat(64);
+  const peer = await fixture.client("scoped-peer", { cwd, projectId, repoKey, machineKey });
+  const local = (await peer.listSessions()).find(({ name }) => name === "scoped-peer");
+  assert.ok(local);
+  assert.equal(local.machineKey, machineKey);
+  peer.on("last_request", (request: { readonly requestId: string }) => {
+    peer.respondLast(request.requestId, {
+      session: local,
+      entryId: null,
+      text: "",
+      offset: 0,
+      totalLength: 0,
+    });
+  });
+  peer.updatePresence({ lastReader: true });
+  await peer.listSessions();
+  const assertPublicPeer = (value: unknown) => {
+    const session = record(value);
+    assert.equal(session["id"], local.id);
+    assert.equal(session["cwd"], cwd);
+    assert.equal(session["projectId"], projectId);
+    assert.equal(session["repoKey"], repoKey);
+    assert.equal(Object.hasOwn(session, "machineKey"), false);
+  };
+
+  const ssh = { version: 1, origin: "desk" };
+  const sshList = await runRemoteCli(fixture.directory, { ...ssh, command: "list" });
+  assertPublicPeer(records(sshList["sessions"]).find((row) => row["id"] === local.id));
+  const sshLast = await runRemoteCli(fixture.directory, {
+    ...ssh,
+    command: "last",
+    to: local.id,
+    exact: true,
+    query: {},
+  });
+  assertPublicPeer(record(sshLast["result"])["session"]);
+
+  // Use the bridge's real HTTPS response handler without external services or credentials.
+  const bridge = new Session(
+    { allowed: () => true, losses: () => 0, lost: () => {}, retired: () => {} },
+    { name: "https-peer", fingerprint256: "c".repeat(64), cwd: fixture.directory },
+    Date.now() + 5_000,
+  );
+  t.after(async () => {
+    bridge.close(new Fault(503, "shutdown", "Fixture closed"));
+    await bridge.settled();
+  });
+  const context = {
+    signal: AbortSignal.timeout(5_000),
+    requestId: "fixture-request",
+    onPeer: () => {},
+    onEmptyInboxTimeout: () => {},
+  };
+  const httpsList = await bridge.execute({ route: "GET /v1/list" }, context);
+  assertPublicPeer(records(httpsList["sessions"]).find((row) => row["id"] === local.id));
+  const httpsLast = await bridge.execute(
+    { route: "POST /v1/last", to: local.id, exact: true, query: {} },
+    context,
+  );
+  assertPublicPeer(httpsLast["session"]);
+  const bridgedId = text(httpsList["sessionId"]);
+  assert.equal(
+    (await peer.send({ to: bridgedId, exact: true }, { text: "fixture" })).accepted,
+    true,
+  );
+  const inbox = await bridge.execute(
+    { route: "GET /v1/inbox", after: 0, limit: 1, waitMs: 500 },
+    context,
+  );
+  assertPublicPeer(records(inbox["messages"])[0]?.["from"]);
+});
 
 nodeTest(
   "broker presence updates and clears fleet counts while keeping rootSessionId immutable and remote-cli omits unset counts",

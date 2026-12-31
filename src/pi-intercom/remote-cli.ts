@@ -10,6 +10,7 @@ import {
   isLastMessageQuery,
   isMessage,
   LAST_MESSAGE_PAGE_LIMIT,
+  withoutMachineKey,
   type LastMessageResult,
   type SendResult,
   type SessionInfo,
@@ -159,7 +160,9 @@ async function last(
       selected ?? (exact === true ? to : await resolveConnectedTarget(client, to, suffix));
     const target = resolved === null ? to : ({ to: resolved, exact: true } as const);
     const result = await client.last(target, query);
-    return "error" in result ? { version: 1, error: result.error } : { version: 1, result };
+    return "error" in result
+      ? { version: 1, error: result.error }
+      : { version: 1, result: { ...result, session: withoutMachineKey(result.session) } };
   } finally {
     await client.disconnect();
   }

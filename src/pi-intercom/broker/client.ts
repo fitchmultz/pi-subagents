@@ -806,6 +806,7 @@ export class IntercomClient extends EventEmitter {
     readonly status?: string | undefined;
     readonly model?: string | undefined;
     readonly projectId?: string | null | undefined;
+    readonly machineKey?: string | null | undefined;
     readonly repoKey?: string | null | undefined;
     readonly startedAt?: number | undefined;
     readonly lastIntercomActivity?: number | undefined;

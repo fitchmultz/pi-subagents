@@ -1,7 +1,13 @@
 import type { DatabaseSync, SQLTagStore } from "node:sqlite";
 import { privateDatabase, runSql } from "./bridge-storage.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
-import { normalizeMessage, normalizeSessionInfo, type Message, type SessionInfo } from "./types.ts";
+import {
+  normalizeMessage,
+  normalizeSessionInfo,
+  withoutMachineKey,
+  type Message,
+  type SessionInfo,
+} from "./types.ts";
 import {
   Fault,
   INBOX_BYTES,
@@ -73,7 +79,7 @@ function decode(value: unknown): Envelope {
   if (!from || !message) {
     throw new Fault(507, "mailbox_storage_failed", "Stored mailbox entry is invalid.");
   }
-  return { from, message };
+  return { from: withoutMachineKey(from), message };
 }
 
 type StoredPayload =

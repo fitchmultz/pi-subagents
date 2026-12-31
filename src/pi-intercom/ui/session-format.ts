@@ -98,13 +98,17 @@ function healthTags(session: SessionInfo, now: number): readonly string[] {
 }
 
 interface RowOptions {
-  readonly currentCwd?: string;
+  readonly current?: SessionInfo;
   readonly self: boolean;
   readonly grouped?: boolean;
   readonly conflicts: (session: SessionInfo) => boolean;
   readonly target: ReturnType<typeof sessionTargetFormatter>;
   readonly now: number;
   readonly device?: string;
+}
+
+function atCurrentCwd(session: SessionInfo, current: SessionInfo | undefined): boolean {
+  return current?.cwd === session.cwd && current.machineKey === session.machineKey;
 }
 
 function locationTag(session: SessionInfo, options: RowOptions): string | undefined {
@@ -114,7 +118,7 @@ function locationTag(session: SessionInfo, options: RowOptions): string | undefi
   if (options.grouped === true) {
     return undefined;
   }
-  return session.cwd === options.currentCwd ? "same cwd" : undefined;
+  return atCurrentCwd(session, options.current) ? "same cwd" : undefined;
 }
 
 function gitLabel(session: SessionInfo): string | undefined {
@@ -165,14 +169,14 @@ function row(session: SessionInfo, options: RowOptions): string {
 }
 
 function groupKey(session: SessionInfo): string {
-  return `${session.cwd}\0${session.gitRepo ?? ""}\0${session.gitBranch ?? ""}`;
+  return `${session.machineKey ?? ""}\0${session.cwd}\0${session.gitRepo ?? ""}\0${session.gitBranch ?? ""}`;
 }
 
 function groupHeader(session: SessionInfo, options: Omit<RowOptions, "self" | "grouped">): string {
   const cwdText = displayCwd(session.cwd, options.device);
   const git = gitLabel(session);
   const same =
-    options.device === undefined && session.cwd === options.currentCwd ? " [same cwd]" : "";
+    options.device === undefined && atCurrentCwd(session, options.current) ? " [same cwd]" : "";
   return git === undefined ? `▸ ${cwdText}${same}` : `▸ git: ${git} · ${cwdText}${same}`;
 }
 
@@ -243,9 +247,9 @@ function stateCounts(sessions: readonly SessionInfo[]): string {
 }
 
 function projectKey(session: SessionInfo): string {
-  return session.projectId === undefined || session.projectId === ""
-    ? session.cwd
-    : session.projectId;
+  const key =
+    session.projectId === undefined || session.projectId === "" ? session.cwd : session.projectId;
+  return `${session.machineKey ?? ""}\0${key}`;
 }
 
 function compareText(left: string, right: string): number {
@@ -389,7 +393,7 @@ export function formatSessionListSections(
   const others = scoped.filter((session) => session.id !== id);
   const now = Date.now();
   const options = {
-    currentCwd: current.cwd,
+    current,
     conflicts: sessionNameConflicts(allSessions),
     target: sessionTargetFormatter(allSessions),
     now,

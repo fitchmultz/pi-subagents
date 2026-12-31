@@ -33,8 +33,12 @@ intercom({ action: "status" });
 Default discovery includes every eligible connected session under the same OS
 user, across cwd, Git worktrees, projects, HOME settings, and Pi agent directories.
 `scope:"project"` is an optional convenience filter, not an authority boundary.
-Across devices it matches the same `repoKey`, a hash of the normalized Git
-origin, rather than local paths, branch names, or SSH configuration.
+On the local broker, checkout paths and project IDs match only within the
+same execution machine. This keeps sessions on different Roam machines from
+matching just because they use the same path. Clients running on the broker
+host omit the machine identity. Across execution machines and devices,
+project scope matches `repoKey`, a hash of the normalized Git origin, rather
+than local paths, branch names, or SSH configuration.
 Native Pi retries transient Git lookups and picks up origin changes in included
 Git config files. `ssh.github.com:443` and `github.com` match for the same repository.
 The list does not enumerate all OS processes or disconnected native sessions.
@@ -538,6 +542,12 @@ ID, name, cwd, model, project ID, `repoKey`, `gitRepo`, `gitBranch`, `workingOn`
 `workingOnUpdatedAt`, `rootSessionId`, `activeSubagents`, `activeBackgroundJobs`,
 status, `startedAt`, `lastSeen`, `lastIntercomActivity`, `lastTurnError`, and
 `lastReader`, when available.
+
+An off-host client using the local Unix socket can include an opaque
+64-character lowercase hexadecimal `machineKey` in registration and presence.
+Omission during registration means the broker host; omission in a presence
+update leaves the value unchanged, and `null` clears it. The key is available
+in local broker listings and is not exported over SSH or HTTPS.
 
 ### Forward a notice with a return address
 

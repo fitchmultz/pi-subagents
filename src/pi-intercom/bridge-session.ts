@@ -5,7 +5,7 @@ import type { BrokerTarget } from "./broker/targets.ts";
 import { resolveSessionGitContext, type SessionGitContext } from "./session-targets.ts";
 import { loadConfig as loadIntercomConfig, type IntercomConfig } from "./config.ts";
 import { LAST_MESSAGE_TIMEOUT_ERROR } from "./broker/last.ts";
-import type { Message, SendResult, SessionInfo } from "./types.ts";
+import { withoutMachineKey, type Message, type SendResult, type SessionInfo } from "./types.ts";
 import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
 import { Fault, cancelled, log, wait } from "./bridge-protocol.ts";
@@ -346,7 +346,7 @@ export class Session {
   private storeReceive(from: SessionInfo, message: Message): void {
     let result: "stored" | "duplicate" | "lost";
     try {
-      result = this.inbox.add({ from, message });
+      result = this.inbox.add({ from: withoutMachineKey(from), message });
     } catch {
       log("inbox_overflow", {
         ...this.fields(),
@@ -456,7 +456,9 @@ export class Session {
     if ("error" in result && result.error === LAST_MESSAGE_TIMEOUT_ERROR) {
       throw timedOut();
     }
-    return { ...result };
+    return "error" in result
+      ? { ...result }
+      : { ...result, session: withoutMachineKey(result.session) };
   }
   async send(
     target: string | BrokerTarget,

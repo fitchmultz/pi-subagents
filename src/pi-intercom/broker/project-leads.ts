@@ -56,7 +56,8 @@ function match(a: ParkablePeer, b: ParkablePeer): string | undefined {
     a.info.gitRepo !== undefined &&
     b.info.gitRepo !== undefined &&
     a.info.projectId !== undefined &&
-    a.info.projectId === b.info.projectId
+    a.info.projectId === b.info.projectId &&
+    a.info.machineKey === b.info.machineKey
   ) {
     return "local";
   }
@@ -163,7 +164,7 @@ export function updateProjectLead(
   let lead = peer.lead;
   if (msg["leadPaths"] !== undefined) {
     lead = published(next, msg);
-  } else if (previous.projectId !== next.projectId) {
+  } else if (previous.projectId !== next.projectId || previous.machineKey !== next.machineKey) {
     lead = undefined;
   } else if (lead && referencesChanged(previous, next)) {
     lead = { ...lead, signals: signals(next, lead.request) };
