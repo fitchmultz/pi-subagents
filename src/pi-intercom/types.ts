@@ -221,6 +221,26 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
   );
 }
 
+export function sessionBusyState(session: SessionInfo): "idle" | "busy" | "unknown" {
+  const status = session.status ?? "";
+  if (
+    status === "idle" ||
+    ["idle ", "idle ·", "idle,"].some((prefix) => status.startsWith(prefix))
+  ) {
+    return "idle";
+  }
+  if (
+    status === "thinking" ||
+    status === "working" ||
+    ["thinking ", "thinking ·", "thinking,", "working ", "working ·", "working,", "tool:"].some(
+      (prefix) => status.startsWith(prefix),
+    )
+  ) {
+    return "busy";
+  }
+  return "unknown";
+}
+
 export function normalizeSessionInfo(value: unknown): SessionInfo | null {
   if (!isRecord(value) || !safeLabel(value["id"])) {
     return null;
@@ -329,6 +349,7 @@ export type ReceiptResult = { readonly receipt: NativeReceipt } | { readonly err
 
 export type BrokerMessage =
   | { readonly type: "project_changed" }
+  | { readonly type: "siblings_changed" }
   | { readonly type: "reconnect" }
   | {
       readonly type: "registered";
@@ -340,6 +361,7 @@ export type BrokerMessage =
       readonly lastCancel?: 1;
       readonly receiptReads?: 1;
       readonly guardedDelivery?: 1;
+      readonly siblingChanges?: 1;
     }
   | {
       readonly type: "sessions";

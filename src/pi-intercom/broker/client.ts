@@ -1,4 +1,4 @@
-import { EventEmitter, once } from "node:events";
+import { addAbortListener, EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
@@ -26,6 +26,7 @@ import {
   messageSender,
   normalizeMessage,
   normalizeSessionInfo,
+  sessionBusyState,
   type SessionInfo,
   type SendResult,
   type LastMessageQuery,
@@ -49,6 +50,11 @@ export interface IntercomClientOptions {
   readonly listTimeoutMs?: number;
 }
 
+interface ListOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
 }
@@ -59,6 +65,7 @@ type ClientPhase =
 /** Everything one accepted registration negotiated; absent until `registered` arrives. */
 interface Registration {
   readonly projectLeads: boolean;
+  readonly siblingChanges: boolean;
   readonly brokerVersion: string | null;
   readonly brokerCommit: string | undefined;
   readonly brokerRoot: string | undefined;
@@ -151,11 +158,13 @@ export class IntercomClient extends EventEmitter {
     readonly reject: (e: Readonly<Error>) => void;
   }>();
   private siblingSnapshot: { revision: string; rows: SessionInfo[] } | undefined;
+  private activeSiblingSnapshot: SessionInfo[] | undefined;
+  private activeSiblingRequest: Promise<SessionInfo[]> | undefined;
   private readonly pendingLists = new PendingRequests<{
     readonly resolve: (sessions: SessionInfo[]) => void;
     readonly reject: (e: Readonly<Error>) => void;
     readonly sessions: SessionInfo[];
-    readonly siblings: boolean;
+    readonly siblings: false | "conditional" | "active";
   }>();
   private phase: ClientPhase = { kind: "idle" };
   private readonly sendTimeoutMs: number;
@@ -269,6 +278,7 @@ export class IntercomClient extends EventEmitter {
         const established = this.registration !== undefined;
         this.connection = null;
         this.registration = undefined;
+        this.activeSiblingSnapshot = undefined;
         this.parking.settle(false);
         if (this.phase.kind === "connected") {
           this.phase = { kind: "idle" };
@@ -304,6 +314,7 @@ export class IntercomClient extends EventEmitter {
           parking: true,
           receiptReads: 1,
           guardedDelivery: 1,
+          ...(session.parentSessionId !== undefined ? { siblingChanges: 1 } : {}),
           ...this.wakes.registration(),
         },
         remaining,
@@ -380,6 +391,7 @@ export class IntercomClient extends EventEmitter {
     switch (msg["type"]) {
       case "reconnect":
         this.reconnectRequested = true;
+        this.activeSiblingSnapshot = undefined;
         this.parking.settle(false);
         this.emit("project_changed");
         this.emit("reconnect");
@@ -396,6 +408,9 @@ export class IntercomClient extends EventEmitter {
       case "project_changed":
         this.projectChanged = true;
         this.emit("project_changed");
+        break;
+      case "siblings_changed":
+        this.activeSiblingSnapshot = undefined;
         break;
       case "last_request":
         this.receiveLastRequest(msg);
@@ -441,6 +456,7 @@ export class IntercomClient extends EventEmitter {
     this.projectChanged = true;
     this.registration = {
       projectLeads: msg["projectLeads"] === 1,
+      siblingChanges: msg["siblingChanges"] === 1,
       brokerVersion: isBrokerVersion(msg["brokerVersion"]) ? msg["brokerVersion"] : null,
       brokerCommit: isBrokerCommit(msg["brokerCommit"]) ? msg["brokerCommit"] : undefined,
       brokerRoot: typeof msg["brokerRoot"] === "string" ? msg["brokerRoot"] : undefined,
@@ -512,9 +528,14 @@ export class IntercomClient extends EventEmitter {
       pending.sessions.push(info);
     }
     if (!more) {
-      const rows = pending.siblings
-        ? this.siblingRows(pending.sessions, brokerMessage["siblingRevision"])
-        : pending.sessions;
+      const rows =
+        pending.siblings === "conditional"
+          ? this.siblingRows(pending.sessions, brokerMessage["siblingRevision"])
+          : pending.sessions;
+      // Commit before decoding the next frame: it can invalidate this very snapshot.
+      if (pending.siblings === "active") {
+        this.activeSiblingSnapshot = rows;
+      }
       this.pendingLists.take(requestId)?.resolve(rows);
     }
   }
@@ -569,15 +590,51 @@ export class IntercomClient extends EventEmitter {
     return this.requestSessions(resolveTarget);
   }
 
-  // Validate at the broker on every boundary. A legacy broker simply returns a full list.
   listSiblings(): Promise<readonly SessionInfo[]> {
-    return this.requestSessions(undefined, undefined, true);
+    return this.requestSessions(undefined, undefined, "conditional");
+  }
+
+  async activeSiblings(): Promise<readonly SessionInfo[] | undefined> {
+    if (!this.isConnected()) {
+      return;
+    }
+    const registration = this.registration;
+    if (registration?.siblingChanges !== true) {
+      const rows = await this.listSiblings();
+      if (registration !== this.registration || !this.isConnected()) {
+        return;
+      }
+      const self = rows.find((row) => row.id === registration?.sessionId);
+      if (self?.parentSessionId !== undefined) {
+        return rows.filter(
+          (row) =>
+            row.id !== self.id &&
+            row.parentSessionId === self.parentSessionId &&
+            sessionBusyState(row) === "busy",
+        );
+      }
+      return;
+    }
+    if (this.activeSiblingSnapshot !== undefined) {
+      return this.activeSiblingSnapshot;
+    }
+    this.activeSiblingRequest ??= this.requestSessions(undefined, undefined, "active").finally(
+      () => {
+        this.activeSiblingRequest = undefined;
+      },
+    );
+    const rows = await this.activeSiblingRequest;
+    return registration === this.registration && this.isConnected() ? rows : undefined;
   }
 
   private projectChanged = true;
 
   get supportsProjectLeads(): boolean {
-    return this.registration?.projectLeads === true;
+    return this.isConnected() && this.registration?.projectLeads === true;
+  }
+
+  get hasProjectLeadChanges(): boolean {
+    return this.projectChanged;
   }
 
   async waitForProjectChange(signal: AbortSignal): Promise<void> {
@@ -589,14 +646,14 @@ export class IntercomClient extends EventEmitter {
   async projectLeads(
     force: boolean,
     publishTo?: string,
-    timeoutMs?: number,
+    options?: ListOptions,
   ): Promise<SessionInfo[] | undefined> {
     if (!this.supportsProjectLeads || !(force || this.projectChanged)) {
       return;
     }
     this.projectChanged = false;
     try {
-      return await this.requestSessions(undefined, { publishTo }, false, timeoutMs);
+      return await this.requestSessions(undefined, { publishTo }, false, options);
     } catch {
       // Keep the change for the next natural boundary, without polling here.
       this.projectChanged = true;
@@ -638,45 +695,53 @@ export class IntercomClient extends EventEmitter {
     writeMessage(this.requireActiveSocket(), { type: "last_response", requestId, result });
   }
 
-  private requestSessions(
+  private async requestSessions(
     resolveTarget?: string,
     leads?: { readonly publishTo: string | undefined },
-    siblings = false,
-    timeoutMs = this.listTimeoutMs,
+    siblings: false | "conditional" | "active" = false,
+    { timeoutMs = this.listTimeoutMs, signal }: ListOptions = {},
   ): Promise<SessionInfo[]> {
-    let socket: net.Socket;
+    signal?.throwIfAborted();
+    const socket = this.requireActiveSocket();
+    const requestId = randomUUID();
+    const abort =
+      signal &&
+      addAbortListener(signal, () => {
+        this.pendingLists.take(requestId)?.reject(toError(signal.reason));
+      });
     try {
-      socket = this.requireActiveSocket();
-    } catch (error) {
-      return Promise.reject(toError(error));
-    }
-
-    return new Promise((resolve, reject) => {
-      const requestId = randomUUID();
-      this.pendingLists.set(
-        requestId,
-        {
-          resolve,
-          reject,
-          sessions: [],
-          siblings,
-        },
-        timeoutMs,
-        () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
-      );
-      try {
-        writeMessage(socket, {
-          type: "list",
+      return await new Promise((resolve, reject) => {
+        this.pendingLists.set(
           requestId,
-          stream: true,
-          resolveTarget,
-          ...(leads && { projectLeads: true, publishTo: leads.publishTo }),
-          ...(siblings ? { siblings, siblingRevision: this.siblingSnapshot?.revision } : {}),
-        });
-      } catch (error) {
-        this.pendingLists.take(requestId)?.reject(toError(error));
-      }
-    });
+          {
+            resolve,
+            reject,
+            sessions: [],
+            siblings,
+          },
+          timeoutMs,
+          () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
+        );
+        try {
+          writeMessage(socket, {
+            type: "list",
+            requestId,
+            stream: true,
+            resolveTarget,
+            ...(leads && { projectLeads: true, publishTo: leads.publishTo }),
+            ...(siblings === "active" && { siblings: true, siblingChanges: 1 }),
+            ...(siblings === "conditional" && {
+              siblings: true,
+              siblingRevision: this.siblingSnapshot?.revision,
+            }),
+          });
+        } catch (error) {
+          this.pendingLists.take(requestId)?.reject(toError(error));
+        }
+      });
+    } finally {
+      abort?.[Symbol.dispose]();
+    }
   }
 
   private requireSendSocket(options: SendOptions): net.Socket {

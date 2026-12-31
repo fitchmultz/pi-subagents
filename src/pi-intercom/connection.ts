@@ -113,13 +113,18 @@ export class IntercomConnection {
   get active(): IntercomTransport | null {
     return this.client;
   }
-  get siblingClient(): Pick<IntercomClient, "sessionId" | "listSiblings"> | null {
+  get siblingClient(): Pick<IntercomClient, "activeSiblings"> | null {
     return this.client;
   }
   get projectClient():
     | Pick<
         IntercomClient,
-        "projectLeads" | "updatePresence" | "once" | "off" | "waitForProjectChange"
+        | "projectLeads"
+        | "hasProjectLeadChanges"
+        | "updatePresence"
+        | "once"
+        | "off"
+        | "waitForProjectChange"
       >
     | undefined {
     return this.client?.supportsProjectLeads === true ? this.client : undefined;

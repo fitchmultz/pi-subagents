@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -34,6 +35,21 @@ nodeTest("a sibling becoming active after an empty turn appears on the next turn
   // Keep both turn boundaries within the old polling interval regardless of machine speed.
   t.mock.method(performance, "now", () => 1000);
   const requests: string[] = [];
+  const counts: number[] = [];
+  let queries = 0;
+  const original: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.ok(typeof original === "function");
+  t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (Buffer.isBuffer(chunk) && chunk.subarray(4).toString().includes('"siblings":true')) {
+        queries++;
+      }
+      return Reflect.apply(original, this, args) === true;
+    },
+  );
   const check = () =>
     fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
       stopReason: "toolUse",
@@ -41,33 +57,56 @@ nodeTest("a sibling becoming active after an empty turn appears on the next turn
   reader.faux.setResponses([
     ({ messages }) => {
       requests.push(JSON.stringify(messages));
+      counts.push(queries);
       return check();
     },
     async ({ messages }) => {
       requests.push(JSON.stringify(messages));
-      peer.updatePresence({ status: "thinking", workingOn });
-      await waitFor(
-        async () =>
-          (await reader.sender.listSessions()).some(
-            (row) => row.id === peer.sessionId && row.workingOn === workingOn,
-          ),
-        "sibling's new claim reaches the broker",
+      counts.push(queries);
+      peer.updatePresence({ status: "thinking", workingOn: "first edit" });
+      peer.updatePresence({ workingOn: "second edit" });
+      peer.updatePresence({ workingOn });
+      await peer.listSessions();
+      assert.match(
+        (await executeIntercom(reader, { action: "list" })).content[0]?.text ?? "",
+        /updating the wire format/u,
       );
+      return check();
+    },
+    async ({ messages }) => {
+      requests.push(JSON.stringify(messages));
+      counts.push(queries);
+      peer.updatePresence({ status: "tool:bash" });
+      assert.ok((await peer.listSessions()).some((row) => row.status === "tool:bash"));
+      await executeIntercom(reader, { action: "list" });
+      return check();
+    },
+    async ({ messages }) => {
+      requests.push(JSON.stringify(messages));
+      counts.push(queries);
+      await peer.disconnect();
+      await waitFor(
+        async () => !(await reader.sender.listSessions()).some((row) => row.name === "fast-writer"),
+        "active sibling departed",
+      );
+      await executeIntercom(reader, { action: "list" });
       return check();
     },
     ({ messages }) => {
       requests.push(JSON.stringify(messages));
+      counts.push(queries);
       return fauxAssistantMessage("Done.");
     },
   ]);
   await reader.session.prompt("Take several quick tool turns.");
-  assert.equal(requests.length, 3);
+  assert.deepEqual(counts, [1, 1, 2, 2, 3]);
   assert.doesNotMatch(text(requests[0]), /Intercom: active siblings/u);
   assert.doesNotMatch(text(requests[1]), /Intercom: active siblings/u);
   assert.match(
     text(requests[2]),
     /Intercom: active siblings.*fast-writer.*updating the wire format/u,
   );
+  assert.match(text(requests[4]), /Intercom: no active siblings/u);
 });
 
 nodeTest("native siblings share active assignments only on natural requests", async (t) => {
