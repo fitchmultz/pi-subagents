@@ -359,6 +359,7 @@ class Actor {
       // that settles before the delegated prompt starts.
       let boundary = journalBoundary();
       let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
+      const automaticCompactions = new Set<string>();
       using tracking = new DisposableStack();
       using _turns = {
         [Symbol.dispose]: actor.turns.watch({
@@ -391,6 +392,22 @@ class Actor {
             tracking.defer(telemetry.close);
             const tracker = trackRunActivity(this.base, launch, session);
             tracking.defer(tracker.close);
+            tracking.defer(
+              context.pi.on("session_compact", ({ reason }) => {
+                if (reason === "manual") {
+                  return;
+                }
+                const manager = session.sessionManager;
+                // Official Pi locates the event entry by summary, which can match an older copy.
+                let entry = manager.getLeafEntry();
+                while (entry !== undefined && entry.type !== "compaction") {
+                  entry = entry.parentId === null ? undefined : manager.getEntry(entry.parentId);
+                }
+                if (entry !== undefined) {
+                  automaticCompactions.add(entry.id);
+                }
+              }),
+            );
             if (launch.persistent === true) {
               renewExhaustedDeadline(session);
             }
@@ -432,6 +449,7 @@ class Actor {
       const settled = captureResult(launch, {
         session,
         baseline: work.baseline ?? journalBoundary(),
+        automaticCompactions,
         accounting: this.accounting,
         stopping: this.stopping,
         error: work.error,

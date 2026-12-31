@@ -577,6 +577,7 @@ export type RouteRequest = {
   readonly content: string;
   readonly args?: Resume;
   readonly fromChild?: boolean;
+  readonly sibling?: true;
   readonly recipientName?: string | null;
 };
 export function changesSettings(args: Control | undefined): boolean {

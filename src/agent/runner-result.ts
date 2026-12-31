@@ -1,13 +1,17 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
+import { isExplicitCompactionDetails } from "../pi-intercom/lifecycle.ts";
+import { nativePeerId } from "../pi-intercom/session-targets.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import type { AccountingState, Launch, Result } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { deadlineExceeded } from "./persistent.ts";
-import { runOutcome } from "./run-state.ts";
+import { posthorseRecoveryReason } from "./reports.ts";
+import { runOutcome, stopReply } from "./run-state.ts";
 import { runDirectory, write, writeText } from "./storage.ts";
 import {
   buildConversationUsageSnapshot,
@@ -25,9 +29,133 @@ function output(message: AssistantMessage | undefined): string {
   );
 }
 
+function isSiblingNotification(
+  entry: Extract<SessionEntry, { type: "custom_message" }>,
+  owner: string,
+  self: string,
+): boolean {
+  if (entry.customType !== "intercom_message" || !entry.display) {
+    return false;
+  }
+  const inbound = readInboundEntry(entry);
+  return (
+    inbound !== undefined &&
+    inbound.from.parentSessionId === owner &&
+    inbound.from.id !== self &&
+    inbound.message.human === undefined &&
+    inbound.message.replyHint === undefined
+  );
+}
+
+/** Walk only the active suffix. Every silent reply must have answered a sibling notification. */
+function reportBeforeSiblingWakes(
+  branch: readonly SessionEntry[],
+  terminalId: string,
+  { baseline, automaticCompactions }: EndedRun,
+  { owner, sessionId }: Launch,
+): AssistantMessage | undefined {
+  const self = nativePeerId(sessionId);
+  let sawTerminal = false;
+  let siblingWake = false;
+  let retryTarget: string | undefined;
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry === undefined || baseline.has(entry.id)) {
+      break;
+    }
+    switch (entry.type) {
+      case "message": {
+        if (entry.message.role === "system" && entry.message.content === "") {
+          break;
+        }
+        if (entry.message.role !== "assistant") {
+          return;
+        }
+        if (retryTarget !== undefined) {
+          if (
+            entry.id !== retryTarget ||
+            entry.message.stopReason !== "error" ||
+            entry.message.content.some((block) => block.type === "toolCall")
+          ) {
+            return;
+          }
+          retryTarget = undefined;
+          break;
+        }
+        if (entry.id === terminalId) {
+          sawTerminal = true;
+          break;
+        }
+        if (!siblingWake) {
+          return;
+        }
+        const reply = stopReply(entry.message);
+        if (reply === "visible") {
+          return entry.message;
+        }
+        if (reply !== "silent") {
+          return;
+        }
+        siblingWake = false;
+        break;
+      }
+      case "custom_message": {
+        if (entry.customType === "intercom-siblings" && !entry.display) {
+          break;
+        }
+        if (
+          retryTarget !== undefined ||
+          !sawTerminal ||
+          !isSiblingNotification(entry, owner, self)
+        ) {
+          return;
+        }
+        siblingWake = true;
+        break;
+      }
+      case "custom":
+      case "usage":
+      case "label":
+      case "session_info":
+        break;
+      case "compaction": {
+        const reason = posthorseRecoveryReason(entry);
+        if (
+          reason === "threshold" ||
+          reason === "overflow" ||
+          (automaticCompactions?.has(entry.id) && !isExplicitCompactionDetails(entry.details))
+        ) {
+          break;
+        }
+        return;
+      }
+      case "context_edit":
+        // Native retry leaves the failed attempt in history and omits it before the next reply.
+        // Pair the edit within that reply's tail, before reaching its sibling input.
+        if (
+          !sawTerminal ||
+          siblingWake ||
+          retryTarget !== undefined ||
+          entry.replacement !== null
+        ) {
+          return;
+        }
+        retryTarget = entry.targetId;
+        break;
+      case "branch_summary":
+      case "model_change":
+      case "thinking_level_change":
+      default:
+        return;
+    }
+  }
+  return;
+}
+
 export interface EndedRun {
   readonly session: AgentSession;
   readonly baseline: ReadonlySet<string>;
+  readonly automaticCompactions?: ReadonlySet<string>;
   readonly accounting: UsageIndex;
   readonly stopping: boolean;
   readonly error?: string | undefined;
@@ -97,9 +225,19 @@ export function captureResult(
   terminalFailure: boolean;
   conversationUsage?: { readonly rootId: string; readonly snapshot: ConversationUsageSnapshot };
 } {
-  const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
+  const branch = getDeferredBranch(run.session.sessionManager);
+  const terminal = settledReply(branch, run.baseline);
   const message = terminal?.message;
-  const outcome = runOutcome(run.stopping, message, run.error, run.handled === true);
+  const report =
+    terminal !== undefined &&
+    !run.stopping &&
+    run.error === undefined &&
+    run.handled !== true &&
+    stopReply(terminal.message) === "silent"
+      ? reportBeforeSiblingWakes(branch, terminal.id, run, launch)
+      : undefined;
+  const reply = report ?? message;
+  const outcome = runOutcome(run.stopping, reply, run.error, run.handled === true);
   const accounting = usage(launch, run, terminal);
   const conversationUsage = buildConversationUsageSnapshot(launch, run.accounting.prefixView());
   const result: Result = {
@@ -114,7 +252,7 @@ export function captureResult(
     (run.error !== undefined || (message?.stopReason === "error" && !deadlineExceeded(message)));
   return {
     result,
-    output: output(message),
+    output: output(reply),
     terminalFailure,
     ...(conversationUsage === undefined ? {} : { conversationUsage }),
   };

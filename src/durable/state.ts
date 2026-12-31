@@ -296,6 +296,7 @@ export type Secondary = {
   submissionId: number;
   key: string;
   keep: boolean;
+  sibling?: true;
   inherited?: true;
 };
 export function toolAllowlist(tools: readonly string[], namespaces?: readonly string[]): string[] {
@@ -330,6 +331,7 @@ export type PendingMessage = {
   operationId: number;
   content: string;
   keep: boolean;
+  sibling?: true;
   beforePrimary?: true;
 };
 export type Group = {
