@@ -13,16 +13,21 @@ export const stalledMarker = "model-stalled";
 
 // Pi surfaces SDK and adapter deadlines and may append a transport cause.
 function isModelTransportTimeout(error: string): boolean {
-  return (
-    /^Request timed out\.(?:$|: )/.test(error) ||
-    /^WebSocket (?:idle|connect) timeout after \d+ms(?:$|: )/.test(error) ||
-    /^(?:Unexpected HTTP client error: Error: )?[a-z][\w -]* response headers timed out after \d+ms$/i.test(
+  // Google Interactions can wrap the transport error from an incomplete response's next hop.
+  const transportError =
+    /^Google Interactions ended with status "incomplete" .*Could not resume the incomplete response: (.+)\)$/s.exec(
       error,
+    )?.[1] ?? error;
+  return (
+    /^Request timed out\.(?:$|: )/.test(transportError) ||
+    /^WebSocket (?:idle|connect) timeout after \d+ms(?:$|: )/.test(transportError) ||
+    /^(?:Unexpected HTTP client error: Error: )?[a-z][\w -]* response headers timed out after \d+ms$/i.test(
+      transportError,
     ) ||
     /(?:^|: )(?:Body Timeout Error \(UND_ERR_BODY_TIMEOUT\)|Headers Timeout Error \(UND_ERR_HEADERS_TIMEOUT\))$/.test(
-      error,
+      transportError,
     ) ||
-    /^(?:Body|Headers) Timeout Error$/.test(error)
+    /^(?:Body|Headers) Timeout Error$/.test(transportError)
   );
 }
 

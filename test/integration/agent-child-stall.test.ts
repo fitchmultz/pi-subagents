@@ -47,6 +47,8 @@ await test("reports confirmed child stalls and recovery through the native count
   const ok = fauxAssistantMessage("Child recovered");
   const failure = (errorMessage: string) =>
     fauxAssistantMessage([], { stopReason: "error", errorMessage });
+  const incompleteRecovery = (cause: string) =>
+    `Google Interactions ended with status "incomplete" after exhausting 10000 output tokens (5000 reasoning) without usable output. Retry the request. (Could not resume the incomplete response: ${cause})`;
   const cleanup: (() => Promise<void>)[] = [];
   async function child(id: string, attempts: number, identity: ReturnType<typeof ownIdentity>) {
     const dir = path.join(base, id);
@@ -67,7 +69,7 @@ await test("reports confirmed child stalls and recovery through the native count
     const fixture = await createNativeSessionFixture({
       cwd: root.path,
       agentDir: root.path,
-      settings: { retry: { enabled: true, baseDelayMs: 1, maxRetries: 3 } },
+      settings: { retry: { enabled: true, baseDelayMs: 1, maxRetries: attempts - 1 } },
     });
     const replies = Array.from({ length: attempts }, () =>
       Promise.withResolvers<ReturnType<typeof fauxAssistantMessage>>(),
@@ -122,8 +124,8 @@ await test("reports confirmed child stalls and recovery through the native count
     assert.ok(actor.pid !== undefined);
     const identity = ownIdentity(actor.pid);
     assert.notEqual(identity.identity, "unverified");
-    const a = await child("a", 4, identity);
-    const b = await child("b", 4, identity);
+    const a = await child("a", 6, identity);
+    const b = await child("b", 5, identity);
     coordinator.start(binding);
     await expectCount(2);
     await waitFor(
@@ -135,14 +137,18 @@ await test("reports confirmed child stalls and recovery through the native count
     a.reply(1, failure("WebSocket idle timeout after 300000ms"));
     await expectCount(2, 1);
     await waitFor(() => a.faux.state.callCount === 2, "retry without output from child a");
-    b.reply(1, failure("terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)"));
+    const bodyTimeout = "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)";
+    const headerTimeout =
+      "Unexpected HTTP client error: Error: Google Interactions response headers timed out after 350ms";
+    b.reply(1, failure(bodyTimeout));
     await expectCount(2, 2);
     assert.equal(fs.readFileSync(a.marker, "utf8"), "");
     assert.equal(fs.readFileSync(b.marker, "utf8"), "");
 
     const deadlines = [
-      "Unexpected HTTP client error: Error: Google Interactions response headers timed out after 350ms",
+      headerTimeout,
       "WebSocket connect timeout after 350ms: This operation was aborted (20)",
+      incompleteRecovery(headerTimeout),
     ];
     for (const [index, error] of deadlines.entries()) {
       b.reply(index + 2, failure(error));
@@ -156,7 +162,7 @@ await test("reports confirmed child stalls and recovery through the native count
         markerDuringOutput ??= fs.existsSync(b.marker);
       }
     });
-    b.reply(4, ok);
+    b.reply(5, ok);
     await b.done;
     unsubscribe();
     assert.equal(markerDuringOutput, false);
@@ -166,13 +172,17 @@ await test("reports confirmed child stalls and recovery through the native count
 
     a.reply(3, failure("Request timed out.: This operation was aborted (20)"));
     await expectCount(2, 1);
+    a.reply(4, failure(incompleteRecovery('503: {"message":"Service unavailable"}')));
+    await expectCount(2);
+    a.reply(5, failure(incompleteRecovery(bodyTimeout)));
+    await expectCount(2, 1);
     coordinator.close();
     assert.deepEqual(counts, expected);
     coordinator.start(binding);
     await expectCount(2, 1);
 
     const abort = a.session.abort();
-    a.reply(4, ok);
+    a.reply(6, ok);
     await abort;
     await a.done;
     await expectCount(2);
