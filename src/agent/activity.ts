@@ -27,6 +27,9 @@ function isModelTransportTimeout(error: string): boolean {
     /(?:^|: )(?:Body Timeout Error \(UND_ERR_BODY_TIMEOUT\)|Headers Timeout Error \(UND_ERR_HEADERS_TIMEOUT\))$/.test(
       transportError,
     ) ||
+    /(?:^|: )Connect Timeout Error(?: \([^)\r\n]+\))? \(UND_ERR_CONNECT_TIMEOUT\)$/.test(
+      transportError,
+    ) ||
     /^(?:Body|Headers) Timeout Error$/.test(transportError)
   );
 }
