@@ -372,6 +372,16 @@ export interface SubagentsDurablePrimitives {
   readonly ToolTask: TaskToken;
   readonly SubmissionSettled: SignalToken<Submission>;
 }
+type ExternalDeviceInput = { device?: string; conversationId?: number };
+type ExternalLastInput = ExternalDeviceInput & { offset?: number; limit?: number };
+type ExternalSendInput = ExternalDeviceInput & {
+  message: string;
+  exact?: boolean;
+  attachments?: readonly Attachment[];
+};
+type ExternalBatchInput = { operationId: number; conversationId: number; to: string[] };
+// Echo each requested target in order, even if multiple aliases resolve to the same peer.
+type ExternalBatchRow = { to: string; recipient?: string } & Record<string, Json>;
 export type ExternalTransport = {
   list?: (
     input: {
@@ -385,16 +395,13 @@ export type ExternalTransport = {
     context: DurableContext,
   ) => Promise<Json>;
   last?: (
-    input: {
-      to: string;
-      device?: string;
-      entryId?: string;
-      offset?: number;
-      limit?: number;
-      conversationId?: number;
-    },
+    input: ExternalLastInput & { to: string; entryId?: string },
     context: DurableContext,
   ) => Promise<Json>;
+  lastBatch?: (
+    input: ExternalLastInput & ExternalBatchInput,
+    context: DurableContext,
+  ) => Promise<{ results: (ExternalBatchRow & { ok: boolean })[] }>;
   claim?: (
     input: { workingOn: string; conversationId?: number },
     context: DurableContext,
@@ -404,18 +411,13 @@ export type ExternalTransport = {
     input?: { scope?: "project" | "all"; device?: string; conversationId?: number },
   ) => Promise<Json>;
   sendMessage?: (
-    input: {
-      operationId?: number;
-      conversationId?: number;
-      to: string;
-      message: string;
-      messageId?: string;
-      device?: string;
-      exact?: boolean;
-      attachments?: readonly Attachment[];
-    },
+    input: ExternalSendInput & { to: string; operationId?: number; messageId?: string },
     context: DurableContext,
   ) => Promise<Json>;
+  sendBatch?: (
+    input: ExternalSendInput & ExternalBatchInput,
+    context: DurableContext,
+  ) => Promise<{ results: (ExternalBatchRow & { deliveryUnknown?: true })[] }>;
   send: (
     input: { operationId: number; conversationId: number; to: string; message: string },
     context: DurableContext,

@@ -548,7 +548,15 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
   throw new Error("No assistant reply yet");
 }
 function validateActionArgs(args: Intercom) {
-  const { action } = args;
+  const { action, device, scope, children } = args;
+  if (device !== undefined) {
+    if (children !== undefined) {
+      throw new Error("Omit children with device");
+    }
+    if (scope !== undefined && action === "status") {
+      throw new Error("Omit scope with device for status");
+    }
+  }
   if (action === "claim" && (args.to !== undefined || args.attachments !== undefined)) {
     throw new Error("to and attachments are not valid for claim");
   }
@@ -562,6 +570,18 @@ function validateActionArgs(args: Intercom) {
     throw new Error("entryId, offset, and limit are only valid for last");
   }
 }
+function validateRecipientShape({ to, action, external, entryId }: Intercom) {
+  if (!Array.isArray(to)) {
+    return;
+  }
+  if (external !== true || (action !== "send" && action !== "last")) {
+    throw new Error("Recipient arrays require external: true and action send or last");
+  }
+  if (entryId !== undefined) {
+    throw new Error("entryId belongs to one recipient; pass to as a string");
+  }
+}
+
 function validateRouting(args: Intercom) {
   const { action, device, scope, children } = args;
   const options = {
@@ -575,9 +595,6 @@ function validateRouting(args: Intercom) {
   if (args.external !== true && Object.values(options).some((value) => value !== undefined)) {
     throw new Error("Bridge options require external: true");
   }
-  if (device !== undefined && (scope !== undefined || children !== undefined)) {
-    throw new Error("Omit scope and children with device");
-  }
   if (scope !== undefined && action !== "list" && action !== "status") {
     throw new Error("Scope is only valid for list and status");
   }
@@ -587,6 +604,7 @@ function validateRouting(args: Intercom) {
   if (device !== undefined && action === "claim") {
     throw new Error("Claims apply to this session; omit device");
   }
+  validateRecipientShape(args);
   validateActionArgs(args);
 }
 function localStatus(
@@ -769,7 +787,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
     p.defineTool({
       ...common,
       name: plan.toolNames.intercom,
-      description: `List group peers. Send or read last by numeric conversation ID or unique name; pin entryId and page last in UTF-16 units. Acceptance is not delivery: check uncertain delivery before retrying. Claim sets or clears workingOn; message stands in for workingOn when omitted. status reports connection and external transport availability; use external:true for bridge peers, device (alias or all for list), scope, children, exact sends, attachments, and last by string entryId.`,
+      description: `List group peers. Send or read last by numeric conversation ID or unique name. Claim sets or clears workingOn; message stands in for workingOn when omitted. Status reports connection and external transport availability. Use external:true for bridge peers, list with scope and device (alias or all), or send and last with name@device, ID@device, or an array of targets. Omit children with device. Last pages in UTF-16 units; pin entryId on a single target string. External sends support exact IDs and attachments. Check each batch receipt; never automatically retry when delivery is uncertain.`,
       parameters: intercomSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details ?? intercomPanel(args)),
       execute: (args, api, context) => intercom(engine, args, api, context),

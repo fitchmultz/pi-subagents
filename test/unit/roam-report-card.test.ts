@@ -392,6 +392,62 @@ nodeTest("Roam report cards carry child usage and live status into transcript ca
     );
   });
 
+  await t.test("Intercom cards show each delivery or read outcome for a mixed batch", () => {
+    const card = cardMod["intercomCard"];
+    assert.ok(
+      isRecord(card) &&
+        typeof card["detail"] === "function" &&
+        typeof card["description"] === "function",
+    );
+    const call = {
+      name: "fitchmultz__subagents__tools__intercom",
+      status: "done",
+      args: { kind: "object", value: {} },
+    };
+    const cases = [
+      {
+        action: "send",
+        results: [
+          { to: "Away@desk", status: "sent" },
+          { to: "Taken@phone", status: "failed", reason: "Recipient no longer present" },
+          { to: "Wait@desk", status: "queued" },
+          { to: "Lost@phone", status: "uncertain", reason: "Connection reset" },
+        ],
+        visible: ["Recipient no longer present", "Connection reset"],
+      },
+      {
+        action: "last",
+        results: [
+          {
+            to: "Away@desk",
+            status: "read",
+            text: "Reply page",
+            offset: 0,
+            length: 20,
+            nextOffset: 10,
+            truncated: true,
+          },
+          { to: "Taken@phone", status: "failed", error: "No reply" },
+        ],
+        visible: ["Reply page", "truncation", "No reply"],
+      },
+    ];
+    for (const { action, results, visible } of cases) {
+      const item = {
+        ...call,
+        details: { action, count: results.length, status: "partial", results },
+      };
+      const elements = collectElements(Reflect.apply(card["detail"], undefined, [{ call: item }]));
+      const lines = new Set(elements.map((element) => element.props["children"]));
+      for (const line of visible) {
+        assert.ok(lines.has(line), line);
+      }
+      for (const { to } of results) {
+        assert.ok(lines.has(to), to);
+      }
+    }
+  });
+
   const runsCard = cardMod["runsCard"];
   assert.ok(
     isRecord(runsCard) &&

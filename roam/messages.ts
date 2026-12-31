@@ -114,6 +114,10 @@ export const messages = subagentsPlugin.messages({
       `${live ? "Messaging" : "Messaged"} ${name !== "" ? name : "a peer"}`,
     last: (name: string, live: boolean) =>
       `${live ? "Reading" : "Read"} ${name !== "" ? `${name}’s reply` : "a reply"}`,
+    batchSend: (n: number, live: boolean) =>
+      `${live ? "Sending a message to" : "Message results for"} ${count(n, "peer")}`,
+    batchLast: (n: number, live: boolean) =>
+      `${live ? "Reading replies from" : "Reply results for"} ${count(n, "peer")}`,
     update: (live: boolean): string => (live ? "Updating activity" : "Updated activity"),
     clear: (live: boolean): string => (live ? "Clearing activity" : "Cleared activity"),
     status: (live: boolean): string => (live ? "Checking connection" : "Checked connection"),
@@ -201,6 +205,10 @@ export const messages = subagentsPlugin.messages({
       `Nachricht an ${name === "" ? "einen anderen Agenten" : name} ${live ? "wird gesendet" : "gesendet"}`,
     last: (name, live) =>
       `${name === "" ? "Antwort" : `Antwort von ${name}`} ${live ? "wird gelesen" : "gelesen"}`,
+    batchSend: (n, live) =>
+      `${live ? "Nachricht an" : "Zustellstatus für"} ${germanCount(n, "Agenten", "Agenten")}`,
+    batchLast: (n, live) =>
+      `${live ? "Lese Antworten von" : "Antwortstatus für"} ${germanCount(n, "Agenten", "Agenten")}`,
     update: (live) => (live ? "Aktivität wird aktualisiert" : "Aktivität aktualisiert"),
     clear: (live) => (live ? "Aktivität wird gelöscht" : "Aktivität gelöscht"),
     status: (live) => (live ? "Verbindung wird geprüft" : "Verbindung geprüft"),

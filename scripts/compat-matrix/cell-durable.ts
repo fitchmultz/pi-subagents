@@ -47,6 +47,7 @@ import {
   checkExternalTransportCrashReplaySafety,
   checkStopNoResurrectionAndIntercomWake,
 } from "./durable-recovery-checks.ts";
+import { checkExternalBatchIntercom } from "./durable-intercom-checks.ts";
 
 async function checkDelegationForkAndCompletion(
   host: DurableHost,
@@ -837,6 +838,7 @@ async function main(): Promise<void> {
     await checkCrashBeforeReporterDispatch(host, checks, keepTemp);
     await checkStopNoResurrectionAndIntercomWake(host, checks, keepTemp);
     await checkExternalTransportCrashReplaySafety(host, checks, keepTemp);
+    await checkExternalBatchIntercom(host, checks, keepTemp);
 
     const report: CellReport = {
       cell,

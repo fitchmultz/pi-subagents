@@ -283,7 +283,7 @@ function callStatus(
   return;
 }
 
-function sendState(status: string | undefined) {
+export function sendState(status: string | undefined): string | undefined {
   if (status === "queued") {
     return "messageQueued";
   }
@@ -302,6 +302,10 @@ function retainedCount(
   const count = kept(intercom || action === "handled" ? "count" : "total");
   if (typeof count === "number") {
     return count;
+  }
+  const targets = args["to"];
+  if (intercom && (action === "send" || action === "last") && Array.isArray(targets)) {
+    return new Set(targets).size;
   }
   // Direct labels can lack a receipt. Complete arguments still show the batch.
   if (action === "handled" && Array.isArray(args["ids"]) && args["ids"].length > 0) {
@@ -357,6 +361,15 @@ function cancelledVerb(action: string, name: string) {
   return messages.message("cancelled");
 }
 
+function batchVerb({ action, intercom, count }: Presentation, cancelled: boolean, live: boolean) {
+  if (!intercom || count === undefined || (action !== "send" && action !== "last")) {
+    return;
+  }
+  return cancelled
+    ? messages.message("cancelled")
+    : messages.message(action === "send" ? "batchSend" : "batchLast", count, live);
+}
+
 export function words(call: ItemCall, running = false): Label {
   // Roam calls describe even on failed, interrupted, and parked steps. Its own
   // status marker says how the attempt ended; only a done or cancelled call is terminal.
@@ -406,7 +419,8 @@ export function words(call: ItemCall, running = false): Label {
         return messages.message(intercom ? "communicate" : "manage", live);
     }
   };
-  const message = verb();
+  const message =
+    batchVerb(data, call.status === "cancelled", live && status === undefined) ?? verb();
   return {
     kind: "agent",
     verb: message,
@@ -441,7 +455,7 @@ export function refusalReason(call: ItemCall): string | undefined {
 }
 
 function countDescription(action: string, intercom: boolean, count: number) {
-  if (action === "handled") {
+  if (action === "handled" || (intercom && (action === "send" || action === "last"))) {
     return ""; // The headline already includes the count.
   }
   const runs = action === "unhandled" ? "unhandled" : "runs";

@@ -29,6 +29,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useCallback, useState, type ReactElement, type ReactNode } from "react";
 import { normalizeLine } from "../src/durable/state.ts";
+import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 import {
   claimText,
   description,
@@ -36,6 +37,7 @@ import {
   failure,
   presentation,
   refusalReason,
+  sendState,
   words,
 } from "./card-words.ts";
 import { Report } from "./report-entry.ts";
@@ -375,7 +377,7 @@ function statusMessage(
   }
   if (failed(call)) {
     if (data.status === "uncertain") {
-      return { className: styles["error"], text: t("uncertain") };
+      return { className: styles["error"], text: refusalReason(call) ?? t("uncertain") };
     }
     const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
     return {
@@ -401,9 +403,54 @@ function truncationCue(details: unknown, t: Copy): string | undefined {
   const length = "length" in details && typeof details.length === "number" ? details.length : 0;
   return t("truncation", details.nextOffset, length);
 }
+
+function batchDetail(
+  details: unknown,
+  t: Copy &
+    Translator<{
+      result: (name: string, status: string) => string;
+    }>,
+) {
+  if (!isRecord(details) || !isUnknownArray(details["results"])) {
+    return;
+  }
+  const rows = details["results"].flatMap((row) => {
+    if (!isRecord(row) || typeof row["to"] !== "string" || typeof row["status"] !== "string") {
+      return [];
+    }
+    const status = row["status"];
+    const error = status === "failed" || status === "uncertain";
+    const text = error
+      ? (structuredField(row, "reason") ?? structuredField(row, "error"))
+      : answerText(row);
+    const cue = truncationCue(row, t);
+    return [
+      <li key={row["to"]}>
+        <strong>{row["to"]}</strong>
+        <div className={error ? styles["error"] : undefined}>
+          {t("result", "", sendState(status) ?? status)}
+        </div>
+        {text === undefined ? null : <div className={styles["copy"]}>{text}</div>}
+        {cue === undefined ? null : <div className={styles["truncation"]}>{cue}</div>}
+      </li>,
+    ];
+  });
+  return rows.length === 0 ? undefined : <ul>{rows}</ul>;
+}
+
 function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
   const data = presentation(call);
+  if (
+    data.intercom &&
+    (data.action === "send" || data.action === "last") &&
+    (call.status === "done" || call.status === "error")
+  ) {
+    const batch = batchDetail(call.details, t);
+    if (batch !== undefined) {
+      return batch;
+    }
+  }
   const status = statusMessage(call, data, t);
   if (status !== undefined) {
     return <div className={status.className}>{status.text}</div>;

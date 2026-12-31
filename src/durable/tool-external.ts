@@ -30,13 +30,11 @@ function finiteNumberField(record: { [key: string]: Json }, key: string): number
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-function externalLastReply(result: Json): ToolExecutionResult {
-  if (!isJsonRecord(result)) {
-    return reply(result, { action: "last" });
-  }
-  if (result["ok"] === false || typeof result["error"] === "string") {
-    return { ...reply(result, { action: "last", status: "failed" }), isError: true };
-  }
+function lastFailed(result: Record<string, Json>) {
+  return result["ok"] === false || typeof result["error"] === "string";
+}
+
+function lastPage(result: Record<string, Json>) {
   const offset = finiteNumberField(result, "offset");
   const length = finiteNumberField(result, "length") ?? finiteNumberField(result, "totalLength");
   const nextOffset = finiteNumberField(result, "nextOffset");
@@ -49,13 +47,22 @@ function externalLastReply(result: Json): ToolExecutionResult {
     const textLength = typeof result["text"] === "string" ? result["text"].length : undefined;
     truncated = textLength === undefined ? false : offset + textLength < length;
   }
-  return reply(result, {
-    action: "last",
+  return {
     ...(offset === undefined ? {} : { offset }),
     ...(length === undefined ? {} : { length }),
     ...(nextOffset === undefined ? {} : { nextOffset }),
     ...(truncated === undefined ? {} : { truncated }),
-  });
+  };
+}
+
+function externalLastReply(result: Json): ToolExecutionResult {
+  if (!isJsonRecord(result)) {
+    return reply(result, { action: "last" });
+  }
+  if (lastFailed(result)) {
+    return { ...reply(result, { action: "last", status: "failed" }), isError: true };
+  }
+  return reply(result, { action: "last", ...lastPage(result) });
 }
 
 function statusInput({ device, scope }: Intercom) {
@@ -74,7 +81,16 @@ function listInput(args: Intercom) {
   };
 }
 
-function lastInput({ device, to, entryId, offset, limit }: Intercom) {
+function lastOptions({ device, offset, limit }: Intercom) {
+  return {
+    ...(device === undefined ? {} : { device }),
+    ...(offset === undefined ? {} : { offset }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
+
+function lastInput(args: Intercom) {
+  const { to, entryId } = args;
   if (typeof to !== "string" || to.trim() === "") {
     throw new Error("External last requires a recipient");
   }
@@ -83,10 +99,8 @@ function lastInput({ device, to, entryId, offset, limit }: Intercom) {
   }
   return {
     to,
-    ...(device === undefined ? {} : { device }),
+    ...lastOptions(args),
     ...(entryId === undefined ? {} : { entryId }),
-    ...(offset === undefined ? {} : { offset }),
-    ...(limit === undefined ? {} : { limit }),
   };
 }
 
@@ -108,18 +122,169 @@ function externalReply(args: Intercom, result: Json, claimValue?: string): ToolE
   return reply(result, { action });
 }
 
-function sendOptions({ device, exact, attachments }: Intercom, adapter: ExternalTransport) {
-  if (adapter.sendMessage === undefined) {
-    if (device !== undefined || exact === true || attachments !== undefined) {
-      throw new Error("External device, exact, and attachment sends require sendMessage support");
-    }
-    return {};
-  }
+function sendOptions({ device, exact, attachments }: Intercom) {
   return {
     ...(device === undefined ? {} : { device }),
     ...(exact === undefined ? {} : { exact }),
     ...(attachments === undefined ? {} : { attachments }),
   };
+}
+
+function sendStatus(value: Json) {
+  if (isJsonRecord(value)) {
+    if (value["deliveryUnknown"] === true) {
+      return "uncertain";
+    }
+    if (value["accepted"] === false || value["ok"] === false) {
+      return "failed";
+    }
+    if (value["accepted"] === true && value["delivered"] === false && value["queued"] === true) {
+      return "queued";
+    }
+  }
+  return "sent";
+}
+
+async function journaledSend(
+  api: ToolExecutionApi,
+  context: DurableContext,
+  prepare: () => { intent: Json; dispatch: () => Promise<Json> },
+): Promise<Json | undefined> {
+  const receipt = await api.memo("external.receipt", context);
+  if (receipt !== undefined || (await api.memo("external.intent", context)) !== undefined) {
+    return receipt;
+  }
+  const { intent, dispatch } = prepare();
+  await api.memo("external.intent", intent, context);
+  context.abortSignal?.throwIfAborted();
+  let result: Json;
+  try {
+    result = await dispatch();
+  } catch {
+    context.abortSignal?.throwIfAborted();
+    return;
+  }
+  return api.memo("external.receipt", result, context);
+}
+
+function validateTarget(to: string) {
+  if (!safeLabel(to)) {
+    throw new Error("External recipient (to) must be single-line text without control characters");
+  }
+  if (to.trim() === "") {
+    throw new Error("External recipient (to) must not be blank");
+  }
+}
+
+function batchTargets(to: string[]): string[] {
+  if (to.length === 0) {
+    throw new Error("External batch requires at least one recipient");
+  }
+  to.forEach(validateTarget);
+  return [...new Set(to)];
+}
+
+function batchRows(action: "send" | "last", to: string[], value: Json | undefined) {
+  const rows = value !== undefined && isJsonRecord(value) ? value["results"] : undefined;
+  const found = new Map<string, Record<string, Json>>();
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (isJsonRecord(row) && typeof row["to"] === "string") {
+        found.set(row["to"], row);
+      }
+    }
+  }
+  const missing: Record<string, Json> =
+    action === "send"
+      ? { deliveryUnknown: true, guidance: UNCERTAIN_GUIDANCE }
+      : { ok: false, error: "The transport returned no reply receipt." };
+  return to.map((target) => found.get(target) ?? { ...missing, to: target });
+}
+
+function batchReply(action: "send" | "last", to: string[], value: Json | undefined) {
+  const results = batchRows(action, to, value);
+  const detailed =
+    action === "send"
+      ? results.map((row) => ({ ...row, status: sendStatus(row) }))
+      : results.map((row) => ({
+          ...row,
+          ...lastPage(row),
+          status: lastFailed(row) ? "failed" : "read",
+        }));
+  const states = new Set(detailed.map((row) => row.status));
+  const good = states.has("sent") || states.has("queued") || states.has("read");
+  let status = states.has("sent") ? "sent" : "queued";
+  if (action === "last") {
+    status = "read";
+  }
+  if (states.has("failed")) {
+    status = good ? "partial" : "failed";
+  }
+  if (states.has("uncertain")) {
+    status = good ? "partial" : "uncertain";
+  }
+  return {
+    ...reply(
+      { results },
+      {
+        action,
+        status,
+        count: to.length,
+        results: detailed,
+        ...(states.has("uncertain") ? { guidance: UNCERTAIN_GUIDANCE } : {}),
+      },
+    ),
+    ...(good ? {} : { isError: true }),
+  };
+}
+
+function prepareSend(
+  options: SubagentsDurableOptions,
+  args: Intercom,
+  base: { operationId: number; conversationId: number; message: string },
+  to: string | string[],
+  context: DurableContext,
+) {
+  const adapter = externalTransport(options);
+  if (adapter === undefined) {
+    throw new Error("External transport is not available for this conversation");
+  }
+  if (Array.isArray(to)) {
+    const { sendBatch } = adapter;
+    if (sendBatch === undefined) {
+      throw new Error("External recipient arrays require sendBatch support; use a single target");
+    }
+    const intent = { ...base, to, ...sendOptions(args) };
+    return { intent, dispatch: () => sendBatch.call(adapter, intent, context) };
+  }
+  const { sendMessage } = adapter;
+  if (sendMessage !== undefined) {
+    const intent = { ...base, to, ...sendOptions(args) };
+    return { intent, dispatch: () => sendMessage.call(adapter, intent, context) };
+  }
+  if (args.device !== undefined || args.exact === true || args.attachments !== undefined) {
+    throw new Error("External device, exact, and attachment sends require sendMessage support");
+  }
+  const intent = { ...base, to };
+  return { intent, dispatch: () => adapter.send(intent, context) };
+}
+
+function scalarSendReply(to: string, op: number, receipt: Json | undefined): ToolExecutionResult {
+  const targetLabel = humanLabel(to);
+  const value = receipt === undefined ? { operationId: op, deliveryUnknown: true } : receipt;
+  const status = sendStatus(value);
+  const details = { action: "send", status, ...(targetLabel === undefined ? {} : { targetLabel }) };
+  if (isJsonRecord(value) && (status === "uncertain" || status === "failed")) {
+    const guidance = status === "uncertain" ? UNCERTAIN_GUIDANCE : FAILED_GUIDANCE;
+    return {
+      ...reply(
+        { ...value, ...(status === "uncertain" ? { status } : {}), guidance },
+        { ...details, guidance },
+      ),
+      isError: true,
+    };
+  }
+  return reply(value, details);
 }
 
 async function externalSend(
@@ -128,14 +293,6 @@ async function externalSend(
   api: ToolExecutionApi,
   context: DurableContext,
 ): Promise<ToolExecutionResult> {
-  if (typeof args.to !== "string" || args.to.trim() === "") {
-    throw new Error("External send requires a recipient name (to)");
-  }
-  if (!safeLabel(args.to)) {
-    throw new Error(
-      "External send recipient (to) must be single-line text without control characters",
-    );
-  }
   if (args.message === undefined || normalizeLine(args.message) === undefined) {
     throw new Error("External send requires a non-empty message");
   }
@@ -143,62 +300,21 @@ async function externalSend(
   if (problem !== undefined) {
     throw new Error(problem);
   }
-  const receipt = await api.memo("external.receipt", context);
-  const targetLabel = humanLabel(args.to);
-  const details = {
-    action: "send",
-    ...(targetLabel === undefined ? {} : { targetLabel }),
-  };
-  const uncertain = (): ToolExecutionResult => ({
-    ...reply(
-      { status: "uncertain", operationId: api.taskId, guidance: UNCERTAIN_GUIDANCE },
-      { ...details, status: "uncertain", guidance: UNCERTAIN_GUIDANCE },
-    ),
-    isError: true,
-  });
-  function received(value: Json): ToolExecutionResult {
-    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-      if (value["accepted"] === false || value["ok"] === false) {
-        const failed: Json = { ...value, guidance: FAILED_GUIDANCE };
-        return {
-          ...reply(failed, { ...details, status: "failed", guidance: FAILED_GUIDANCE }),
-          isError: true,
-        };
-      }
-      if (value["accepted"] === true && value["delivered"] === false && value["queued"] === true) {
-        return reply(value, { ...details, status: "queued" });
-      }
-    }
-    return reply(value, { ...details, status: "sent" });
+  const { message } = args;
+  const to = Array.isArray(args.to) ? batchTargets(args.to) : args.to;
+  if (typeof to !== "string" && !Array.isArray(to)) {
+    throw new Error("External send requires a recipient name (to)");
   }
-  if (receipt !== undefined) {
-    return received(receipt);
+  if (typeof to === "string") {
+    validateTarget(to);
   }
-  if ((await api.memo("external.intent", context)) !== undefined) {
-    return uncertain();
-  }
-  const adapter = externalTransport(engine.options);
-  if (adapter === undefined) {
-    throw new Error("External transport is not available for this conversation");
-  }
-  const intent = {
-    operationId: api.taskId,
-    conversationId: api.conversationId,
-    to: args.to,
-    message: args.message,
-    ...sendOptions(args, adapter),
-  };
-  await api.memo("external.intent", intent, context);
-  let result: Json;
-  try {
-    result =
-      adapter.sendMessage === undefined
-        ? await adapter.send(intent, context)
-        : await adapter.sendMessage(intent, context);
-  } catch {
-    return uncertain();
-  }
-  return received(await api.memo("external.receipt", result, context));
+  const base = { operationId: api.taskId, conversationId: api.conversationId, message };
+  const receipt = await journaledSend(api, context, () =>
+    prepareSend(engine.options, args, base, to, context),
+  );
+  return Array.isArray(to)
+    ? batchReply("send", to, receipt)
+    : scalarSendReply(to, api.taskId, receipt);
 }
 
 export async function externalIntercom(
@@ -220,6 +336,19 @@ export async function externalIntercom(
       result = await adapter?.list?.({ ...listInput(args), ...source }, context);
       break;
     case "last":
+      if (Array.isArray(args.to)) {
+        if (adapter?.lastBatch === undefined) {
+          throw new Error(
+            "External recipient arrays require lastBatch support; use a single target",
+          );
+        }
+        const to = batchTargets(args.to);
+        const value = await adapter.lastBatch(
+          { ...source, operationId: api.taskId, to, ...lastOptions(args) },
+          context,
+        );
+        return batchReply("last", to, value);
+      }
       result = await adapter?.last?.({ ...lastInput(args), ...source }, context);
       break;
     case "status":

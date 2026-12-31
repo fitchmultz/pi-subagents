@@ -170,6 +170,12 @@ nodeTest(
     assert.deepEqual(await call("list", { to: "away", scope: "project", children: true }, 1), {
       peers: ["away"],
     });
+    assert.deepEqual(await call("list", { scope: "project", device: "all" }, 7, 64), {
+      peers: ["away"],
+    });
+    assert.deepEqual(await call("list", { scope: "project", device: "desk" }, 8, 64), {
+      peers: ["away"],
+    });
     const page = { to: "away", device: "desk", offset: 0, limit: 2, entryId: "entry" };
     assert.deepEqual(await call("last", page, 2, 64), { text: "ok" });
     assert.deepEqual(await call("status", { scope: "project" }, 3, 64), { connected: true });
@@ -193,6 +199,8 @@ nodeTest(
     assert.deepEqual(await call("send", send, 6), receipt);
     assert.deepEqual(calls, [
       { resolveTarget: "away", scope: "project", children: true, conversationId: 1 },
+      { scope: "project", device: "all", conversationId: 64 },
+      { scope: "project", device: "desk", conversationId: 64 },
       { ...page, conversationId: 64 },
       { workingOn: "docs", conversationId: 64 },
       { workingOn: "", conversationId: 1 },
@@ -224,10 +232,10 @@ nodeTest(
       await assert.rejects(h.call("intercom", { ...send, ...option }), /external: true/);
     }
     assert.equal(h.admissions.length, 0);
-    for (const option of [{ scope: "project" }, { children: true }]) {
+    for (const children of [true, false]) {
       await assert.rejects(
-        h.call("intercom", { external: true, action: "list", device: "all", ...option }),
-        /Omit scope/,
+        h.call("intercom", { external: true, action: "list", device: "all", children }),
+        /Omit children with device/,
       );
     }
     for (let replay = 0; replay < 2; replay++) {
@@ -292,6 +300,15 @@ nodeTest(
           if (operationId === 3) {
             throw new Error("interrupted");
           }
+          if (operationId === 5) {
+            return {
+              accepted: false,
+              delivered: false,
+              id: "send-5",
+              deliveryUnknown: true,
+              reason: "Connection dropped after submission",
+            };
+          }
           return operationId === 1
             ? { accepted: false, delivered: false, reason: "offline" }
             : { accepted: true, delivered: false, queued: true };
@@ -308,6 +325,12 @@ nodeTest(
       const queued = await send(2);
       assert.equal(queued.isError, undefined);
       assert.deepEqual(queued.details, { action: "send", targetLabel: "Editor", status: "queued" });
+      const unconfirmed = await send(5);
+      assert.equal(unconfirmed.isError, true);
+      assert.equal(unconfirmed.details["status"], "uncertain");
+      assert.equal(unconfirmed.output["deliveryUnknown"], true);
+      assert.equal(unconfirmed.output["id"], "send-5");
+      assert.match(text(unconfirmed.output["guidance"]), /Do not retry automatically/);
     };
     await checkReceipts();
     assert.equal((await send(3)).details["status"], "uncertain");
@@ -318,7 +341,7 @@ nodeTest(
     assert.equal(uncertain.isError, true);
     assert.equal(uncertain.details["status"], "uncertain");
     await assert.rejects(send(4), /transport is not available/);
-    assert.deepEqual(sends, [1, 2, 3]);
+    assert.deepEqual(sends, [1, 2, 5, 3]);
   },
 );
 
