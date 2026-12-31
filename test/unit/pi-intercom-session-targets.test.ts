@@ -18,8 +18,10 @@ import {
   filterProjectSessions,
   formatSessionTarget,
   GIT_QUERY_TIMEOUT_MS,
+  incompleteGitLookup,
   lookupRepositoryIdentity,
   readNativeGitHeadSnapshot,
+  resolveGitHeadContext,
   resolveSessionGitContext,
   resolveSessionProjectId,
   resolveSessionTarget,
@@ -334,6 +336,7 @@ nodeTest(
       "ssh://git@github.com-personal:22/Demo/Core.git",
       "ssh://git@github.com/Demo/Core.git",
       "ssh://git@GITHUB.COM:22/Demo/Core.git",
+      "ssh://git@SSH.GITHUB.COM:443/Demo/Core.git",
       "git://github.com:9418/Demo/Core.git",
     ]) {
       setOrigin(repo, origin);
@@ -345,6 +348,12 @@ nodeTest(
     }
     setOrigin(repo, "ssh://git@github.com:2222/Demo/Core.git");
     assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com:2222/Demo/Core"));
+    setOrigin(repo, "ssh://git@ssh.github.com:2222/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("ssh.github.com:2222/Demo/Core"));
+    setOrigin(repo, "https://ssh.github.com:443/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("ssh.github.com/Demo/Core"));
+    setOrigin(repo, "ssh://git@example.com:443/Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com:443/Demo/Core"));
     setOrigin(repo, "git@github.com-evil.com:Demo/Core.git");
     assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com-evil.com/Demo/Core"));
     setOrigin(repo, "https://github.com/demo/other.git");
@@ -450,24 +459,39 @@ nodeTest(
   },
 );
 
-nodeTest("repository identity uses Git's first configured fetch URL", async (t) => {
-  const { repo } = gitFixture(t);
-  execFileSync("git", [
-    "-C",
-    repo,
-    "config",
-    "--add",
-    "remote.origin.url",
-    "https://mirror.example/other.git",
-  ]);
-  const fetchUrl = execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], {
-    encoding: "utf8",
-  }).trim();
-  assert.equal(fetchUrl, "https://example.com/team/one.git");
-  const expected = originHash("example.com/team/one");
-  assert.equal(await lookupRepositoryIdentity(repo), expected);
-  assert.equal((await resolveSessionGitContext(repo)).repoKey, expected);
-});
+nodeTest(
+  "repository identity keeps the first fetch URL with a large mirrored origin",
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const mirrors = path.join(root, "mirrors.gitconfig");
+    writeFileSync(
+      mirrors,
+      '[remote "origin"]\n' +
+        Array.from(
+          { length: 80 },
+          (_, i) =>
+            `  url = https://mirror-${i}.example/automated-replica-for-project/team/one.git\n`,
+        ).join(""),
+    );
+    execFileSync("git", ["-C", repo, "config", "include.path", mirrors]);
+    const values = execFileSync("git", [
+      "-C",
+      repo,
+      "config",
+      "--null",
+      "--get-all",
+      "remote.origin.url",
+    ]);
+    assert.ok(values.byteLength > 4_096);
+    const fetchUrl = execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(fetchUrl, "https://example.com/team/one.git");
+    const expected = originHash("example.com/team/one");
+    assert.equal(await lookupRepositoryIdentity(repo), expected);
+    assert.equal((await resolveSessionGitContext(repo)).repoKey, expected);
+  },
+);
 
 nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);
@@ -495,6 +519,59 @@ nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", as
     });
   }
 });
+
+for (const probe of ["raw records", "expanded paths"]) {
+  nodeTest(
+    `Git config overflow in ${probe} preserves verified identity without caching`,
+    async (t) => {
+      const { root, repo } = gitFixture(t);
+      const expandPaths = probe === "expanded paths";
+      if (expandPaths) {
+        const home = path.join(root, "home".padEnd(128, "x"));
+        mkdirSync(home);
+        t.after(setTestEnv({ HOME: home, USERPROFILE: home }));
+      }
+      const previous = await resolveSessionGitContext(repo);
+      const initial = originHash("example.com/team/one");
+      const updated = originHash("example.com/team/two");
+      assert.equal(previous.repoKey, initial);
+      setOrigin(repo, "https://example.com/team/two.git");
+      const dotGit = path.join(repo, ".git");
+      const config = path.join(dotGit, "config");
+      const clean = readFileSync(config, "utf8");
+      const section = expandPaths ? 'includeIf "onbranch:unused"' : 'remote "origin"';
+      const line = expandPaths
+        ? "  path = ~/unused\n"
+        : `  url = https://mirror.example/team/${"replica/".repeat(10)}repo.git\n`;
+      writeFileSync(config, `${clean}[include]\n${"  path = repeat-1\n".repeat(10)}`);
+      writeFileSync(
+        path.join(dotGit, "repeat-1"),
+        `[include]\n${"  path = repeat-2\n".repeat(10)}`,
+      );
+      writeFileSync(path.join(dotGit, "repeat-2"), `[${section}]\n${line.repeat(100)}`);
+      // Only the path-expansion query overflows when the raw query returns the new origin.
+      assert.equal(await lookupRepositoryIdentity(repo), expandPaths ? updated : undefined);
+      const head = await readNativeGitHeadSnapshot(repo);
+      const partial = await resolveGitHeadContext(repo, head, undefined, previous);
+      assert.equal(partial.context.repoKey, expandPaths ? updated : initial);
+      assert.equal(partial.context[incompleteGitLookup], expandPaths ? undefined : true);
+      assert.equal(partial.headSnapshot, null);
+      assert.equal(
+        (await resolveSessionGitContext(repo)).repoKey,
+        expandPaths ? updated : undefined,
+      );
+      writeFileSync(config, clean);
+      const recovered = await resolveGitHeadContext(
+        repo,
+        await readNativeGitHeadSnapshot(repo),
+        undefined,
+        partial.context,
+      );
+      assert.equal(recovered.context.repoKey, updated);
+      assert.ok(recovered.headSnapshot);
+    },
+  );
+}
 
 nodeTest("resolveSessionGitContext follows edits to an included local origin URL", async (t) => {
   const { root, repo } = gitFixture(t);
@@ -745,7 +822,7 @@ exec ${shellQuote(realGit)} "$@"
     assert.equal(linked.projectId, good.projectId);
     assert.equal(linked.repoKey, good.repoKey);
     assert.equal(
-      readFileSync(log, "utf8").match(/ config --null --get-all remote\.origin\.url/gu)?.length,
+      readFileSync(log, "utf8").match(/ config --null --show-origin --get-regexp /gu)?.length,
       3,
     );
     process.env["STALL_GIT"] = "rev-parse";

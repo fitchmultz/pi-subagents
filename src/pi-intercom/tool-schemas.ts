@@ -20,6 +20,7 @@ export const intercomSchema = Type.Object(
         },
       ),
     ),
+    exact: Type.Optional(Type.Literal(true, { description: "last: match only full peer IDs" })),
     message: Type.Optional(
       Type.String({ description: "send text, or claim note (≤256 chars; empty clears)" }),
     ),

@@ -81,11 +81,12 @@ const requests = [
   },
 ];
 
-function responses(host: DurableHost, localTarget?: () => number) {
+function responses(host: DurableHost, localTarget?: () => string | number | undefined) {
   const helpers = getFauxHelpers(host);
+  const localSend = () => ({ action: "send", to: localTarget?.(), message: "Local-1 Check" });
   const sends: Record<string, () => Record<string, unknown>> = {
     NESTED: () => external,
-    LOCAL: () => ({ action: "send", to: localTarget?.(), message: "Local-1 Check" }),
+    LOCAL: localSend,
     REFUSED: () => ({ ...external, to: ["away@phone"], message: "Refused-1 Check" }),
     UNIX: () => ({ action: "send", external: true, to: "pi-fixtureaa", message: "Unix-2 Check" }),
     LEGACY: () => ({ action: "send", external: true, to: "legacy", message: "Legacy-2 Check" }),
@@ -103,11 +104,17 @@ function responses(host: DurableHost, localTarget?: () => number) {
     if (lastNonSystemMessage(ctx)?.["role"] === "toolResult") {
       return makeTextMessage(helpers, "Complete");
     }
-    if (action === "DELEGATE") {
-      return makeToolCallMessage(helpers, [["delegate", { name: "listener", task: "Stand by" }]]);
+    if (action === "DELEGATE" || action === "DELEGATE-ALIAS") {
+      const name = action === "DELEGATE" ? "listener" : String(localTarget?.());
+      return makeToolCallMessage(helpers, [["delegate", { name, task: "Stand by" }]]);
     }
     if (action === "DIRECT") {
       return makeToolCallMessage(helpers, [["intercom", external]]);
+    }
+    if (action === "DIRECT-LOCAL") {
+      return makeToolCallMessage(helpers, [
+        ["intercom", { ...localSend(), message: "Direct-1 Check" }],
+      ]);
     }
     const send = sends[action];
     if (send !== undefined) {
@@ -317,46 +324,68 @@ async function checkReplay(host: DurableHost, sqliteFile: string, cutAtMarker: b
 }
 
 async function checkLocal(host: DurableHost) {
-  let child: number | undefined;
+  let to: string | number | undefined;
   const opened = await openDurableHarness(host, {
     withCodingTools: true,
-    responses: responses(host, () => assertNumber(child, "delegated conversation")),
+    responses: responses(host, () => to),
   });
   try {
-    await submitAndWait(host, opened.root, "DELEGATE");
-    await waitForHarnessQuiet(host, opened.harness, "delegated listener ready");
-    const delegate = findToolResults(
-      await allConversationEntries(host, opened.root),
-      "delegate",
-    )[0];
-    child = assertNumber(
-      parseToolResultMessageJson(assertRecord(delegate, "delegate result"), "delegate")[
-        "conversationId"
-      ],
-      "listener conversation",
+    const rootEntries = () => allConversationEntries(host, opened.root);
+    const delegate = async (action: string) => {
+      await submitAndWait(host, opened.root, action);
+      await waitForHarnessQuiet(host, opened.harness, "delegated listener ready");
+      const result = assertRecord(
+        findToolResults(await rootEntries(), "delegate").at(-1),
+        "delegate result",
+      );
+      return assertNumber(
+        parseToolResultMessageJson(result, "delegate")["conversationId"],
+        "listener conversation",
+      );
+    };
+    const numbered = await delegate("DELEGATE");
+    to = numbered;
+    const child = await delegate("DELEGATE-ALIAS");
+    assert.notEqual(child, numbered);
+    await submitAndWait(host, opened.root, "DIRECT-LOCAL");
+    const before = await rootEntries();
+    assert.equal(
+      before.some((entry) => entry["kind"] === kind),
+      false,
     );
-    await submitAndWait(host, opened.root, "LOCAL");
-    await waitForHarnessQuiet(host, opened.harness, "nested local send");
-    const entries = await allConversationEntries(host, opened.root);
-    const marker = onlyMarker(entries);
-    const anchor = entries.at(entries.indexOf(marker) - 1);
-    assert.equal(anchor?.["kind"], "pi.assistant");
-    assert.deepEqual(marker["data"], {
-      reference: "Local-1",
-      after: anchor["id"],
-      requests: [{ to: String(child) }],
-    });
-    const target = await callAsyncMethod(
-      opened.harness,
-      "conversation",
-      child,
-      host.backgroundContext,
-    );
-    assert.ok(
-      (await allConversationEntries(host, target)).some((entry) =>
-        JSON.stringify(entry["model"]).includes("Local-1 Check"),
-      ),
-    );
+    const direct = assertRecord(findToolResults(before, "intercom").at(-1), "direct send");
+    assert.equal(parseToolResultMessageJson(direct, "direct send")["conversationId"], numbered);
+
+    let start = before.length;
+    for (const [label, conversationId] of [
+      [String(numbered), child],
+      [numbered, numbered],
+    ] as const) {
+      to = label;
+      await submitAndWait(host, opened.root, "LOCAL");
+      await waitForHarnessQuiet(host, opened.harness, "nested local send");
+      const entries = await rootEntries();
+      const marker = onlyMarker(entries.slice(start));
+      const anchor = entries.at(entries.indexOf(marker) - 1);
+      assert.equal(anchor?.["kind"], "pi.assistant");
+      const target = await callAsyncMethod(
+        opened.harness,
+        "conversation",
+        conversationId,
+        host.backgroundContext,
+      );
+      assert.ok(
+        (await allConversationEntries(host, target)).some((entry) =>
+          JSON.stringify(entry["model"]).includes("Local-1 Check"),
+        ),
+      );
+      assert.deepEqual(marker["data"], {
+        reference: "Local-1",
+        after: anchor["id"],
+        requests: [{ to: String(label), conversationId }],
+      });
+      start = entries.length;
+    }
   } finally {
     await opened.close();
   }

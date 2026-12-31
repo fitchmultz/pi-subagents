@@ -356,6 +356,171 @@ nodeTest(
   },
 );
 
+for (const state of ["fast", "slow", "moved", "settling", "aborted", "replaced"] as const) {
+  nodeTest(
+    `native project leads scope a new prompt's ticket across cwd discovery (${state})`,
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const slow = state !== "fast";
+      const initial = path.join(root, `initial-${state}`);
+      const destination = path.join(root, `destination-${state}`);
+      for (const cwd of [initial, destination]) {
+        execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+        execFileSync("git", [
+          "-C",
+          cwd,
+          "remote",
+          "add",
+          "origin",
+          `https://github.com/demo/${path.basename(cwd)}`,
+        ]);
+      }
+      const newRepo = hash("sha256", `github.com/demo/${path.basename(destination)}`, "hex");
+      const ticket = hash("sha256", "MOB-421", "hex");
+      let events: ExtensionAPI["events"] | undefined;
+      const settling = Promise.withResolvers<boolean>();
+      const finishSettlement = gate(t);
+      const mover = await makeSession(t, "ticket-mover", {
+        cwd: initial,
+        fixtureFirst: state === "settling",
+        configure(pi) {
+          events = pi.events;
+          registerNativeExecutionCwdOwner(pi);
+          if (state === "settling") {
+            pi.on("agent_settled", async (_event, ctx) => {
+              settling.resolve(ctx.isIdle());
+              await finishSettlement.promise;
+            });
+          }
+        },
+      });
+      assertDefined(events);
+      const bus = events;
+      const move = async (cwd: string) => {
+        await mover.session.prompt(`/cwd ${cwd}`);
+        bus.emit("pi-change-working-dir:execution-cwd-changed", {
+          sessionManager: mover.context().sessionManager,
+          cwd,
+        });
+      };
+      const id = nativePeerId(mover.session.sessionManager.getSessionId());
+      const reader = new IntercomClient();
+      await reader.connect({ name: "ticket-reader", cwd: root, model: "remote-cli" });
+      t.after(() => reader.disconnect());
+      const signals = async () => {
+        const row = (await reader.projectLeads(true))?.find((peer) => peer.id === id);
+        return row === undefined ? {} : record(at(row, "leadSignals"));
+      };
+      const bin = path.join(root, `discovery-bin-${state}`);
+      const started = path.join(bin, "started");
+      const resume = path.join(bin, "resume");
+      if (slow) {
+        const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+        mkdirSync(bin);
+        writeFileSync(
+          path.join(bin, "git"),
+          `#!/bin/sh
+if [ "$2" = ${shellQuote(destination)} ] && [ "$3" = rev-parse ] && [ "$5" = --git-common-dir ]; then
+  : > ${shellQuote(started)}
+  while [ ! -f ${shellQuote(resume)} ]; do sleep 0.01; done
+fi
+exec ${shellQuote(git)} "$@"
+`,
+          { mode: 0o755 },
+        );
+        const previousPath = process.env["PATH"] ?? "";
+        process.env["PATH"] = `${bin}${path.delimiter}${previousPath}`;
+        t.after(() => {
+          process.env["PATH"] = previousPath;
+        });
+      }
+      await move(destination);
+      bus.emit("pi-subagents:children-active", true);
+      const finish = gate(t);
+      const finishNext = gate(t);
+      mover.faux.setResponses(
+        [finish, finishNext].map((response) => async () => {
+          await response.promise;
+          return fauxAssistantMessage("Done.");
+        }),
+      );
+      const running = mover.session.prompt("Fix MOB-421.");
+      let next: Promise<void> | undefined;
+      let stopping: Promise<void> | undefined;
+      try {
+        await waitFor(() => mover.faux.state.callCount === 1, "first model request");
+        if (slow) {
+          assert.ok(existsSync(started), "Git discovery started before the model request");
+          assert.equal(
+            (await fixtureClient.listSessions()).find((row) => row.id === id)?.cwd,
+            initial,
+            "the model request did not wait for Git discovery",
+          );
+          const earlyRefs = (await signals())["refs"];
+          assert.ok(
+            earlyRefs === undefined || !array(earlyRefs).includes(ticket),
+            "the previous project has no new prompt ticket",
+          );
+          if (state === "moved") {
+            // Switching away and back can happen before either Git refresh completes.
+            await move(initial);
+            await move(destination);
+          } else if (state === "settling") {
+            finish.resolve();
+            assert.equal(await settling.promise, true);
+          } else if (state === "aborted") {
+            const signal = mover.context().signal;
+            assertDefined(signal);
+            stopping = mover.session.abort();
+            await waitFor(() => signal.aborted, "native cancellation");
+            assert.equal(
+              mover.context().isIdle(),
+              false,
+              "the cancelled provider is still unwinding",
+            );
+          } else if (state === "replaced") {
+            finish.resolve();
+            await running;
+            next = mover.session.prompt("Fix MOB-422.");
+            await waitFor(() => mover.faux.state.callCount === 2, "replacement model request");
+          }
+          writeFileSync(resume, "");
+        }
+        await waitFor(
+          async () => (await signals())["repo"] === newRepo,
+          "new repository publication",
+        );
+        const expected = state === "replaced" ? [hash("sha256", "MOB-422", "hex")] : [];
+        if (state === "fast" || state === "slow") {
+          expected.push(ticket);
+        }
+        assert.deepEqual((await signals())["refs"], expected);
+        if (state === "fast") {
+          finish.resolve();
+          await running;
+          assert.deepEqual(
+            (await signals())["refs"],
+            [ticket],
+            "a waiting lead keeps its bound ticket",
+          );
+          await mover.session.compact();
+          assert.deepEqual((await signals())["refs"], [], "manual compaction clears the ticket");
+        }
+      } finally {
+        if (slow) {
+          writeFileSync(resume, "");
+        }
+        finish.resolve();
+        finishNext.resolve();
+        finishSettlement.resolve();
+        await running;
+        await stopping;
+        await next;
+      }
+    },
+  );
+}
+
 nodeTest(
   "native project leads retry a failed snapshot only on the next continuing turn",
   async (t) => {

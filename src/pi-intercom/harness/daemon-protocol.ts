@@ -3,8 +3,10 @@ import { once } from "node:events";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
+import { BROKER_REGISTRATION_TIMEOUT_MS } from "../broker/connection.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import { harnessControlSocketPath } from "../broker/paths.ts";
+import { MAX_TIMER_MS } from "../config.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import { isRecord } from "../validation.ts";
@@ -82,6 +84,7 @@ export interface WaitInboundResponse {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+const MCP_TOOL_TIMEOUT_MS = 120_000;
 const SPAWN_WAIT_MS = 5000;
 const SPAWN_RETRY_MS = 50;
 const MAX_HUB_REPLY_BYTES = 16 * 1024 * 1024;
@@ -410,6 +413,33 @@ export async function sendHubRequest(
     attempt = await readLineFromSocket(socketPath, serialized, timeoutMs, options.signal);
   }
   return parseResponseLine(attempt.line);
+}
+
+export async function sendHubToolRequest(
+  request: Extract<HubRequest, { type: "tool" }>,
+  signal: AbortSignal,
+): Promise<ToolResultLike> {
+  let timeoutMs = MCP_TOOL_TIMEOUT_MS;
+  const { args } = request;
+  if (
+    !signal.aborted &&
+    request.tool === "intercom" &&
+    isRecord(args) &&
+    args["action"] === "list" &&
+    args["device"] === "all"
+  ) {
+    // The running hub owns the SSH budget, even when the adapter uses a different profile.
+    const hub = await sendHubRequest({ type: "ping" }, { spawn: true, signal });
+    const listTimeoutMs = hub?.["listTimeoutMs"];
+    if (typeof listTimeoutMs === "number" && Number.isInteger(listTimeoutMs) && listTimeoutMs > 0) {
+      // Allow for the hub to join its local broker before starting the parallel SSH lists.
+      timeoutMs = Math.min(
+        MAX_TIMER_MS,
+        Math.max(timeoutMs, listTimeoutMs + SPAWN_WAIT_MS + BROKER_REGISTRATION_TIMEOUT_MS),
+      );
+    }
+  }
+  return parseHubToolResult(await sendHubRequest(request, { spawn: true, timeoutMs, signal }));
 }
 
 export async function waitHubInbound(options: {

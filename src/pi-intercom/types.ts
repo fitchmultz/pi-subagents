@@ -388,6 +388,11 @@ export type BrokerMessage =
       readonly result: LastMessageResult | ReceiptResult;
     }
   | { readonly type: "session_left"; readonly sessionId: string }
-  | { readonly type: "delivered"; readonly messageId: string }
-  | { readonly type: "delivery_queued"; readonly messageId: string; readonly reason: string }
+  | { readonly type: "delivered"; readonly messageId: string; readonly recipient?: string }
+  | {
+      readonly type: "delivery_queued";
+      readonly messageId: string;
+      readonly reason: string;
+      readonly recipient?: string;
+    }
   | { readonly type: "delivery_failed"; readonly messageId: string; readonly reason: string };

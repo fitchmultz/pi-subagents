@@ -1,6 +1,6 @@
 import {
-  parseHubToolResult,
   sendHubRequest,
+  sendHubToolRequest,
   type ClaudeToolContext,
 } from "../harness/daemon-protocol.ts";
 import { runExternalStdioMcpServer, type ValidExternalToolCall } from "../harness/mcp-server.ts";
@@ -34,7 +34,7 @@ async function dispatchClaudeTool(
   context: ClaudeToolContext,
   signal: AbortSignal,
 ): Promise<ToolResultLike> {
-  const response = await sendHubRequest(
+  return await sendHubToolRequest(
     {
       type: "tool",
       harness: "claude",
@@ -42,9 +42,8 @@ async function dispatchClaudeTool(
       args: call.value,
       context,
     },
-    { spawn: true, timeoutMs: 120_000, signal },
+    signal,
   );
-  return parseHubToolResult(response);
 }
 
 async function runClaudeMcpServer(): Promise<void> {

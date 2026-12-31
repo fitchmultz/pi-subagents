@@ -2,12 +2,14 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { it as nodeIt, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { deferCleanup } from "../support/cleanup.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { PARK, isParkRequest } from "../../src/shared/parking.ts";
@@ -63,7 +65,7 @@ function syncMocks(t: TestContext): void {
 
 function makeTempDir(t: TestContext, prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
@@ -1022,7 +1024,7 @@ nodeIt(
       agentDir: root,
       sessionManager: manager,
     });
-    t.after(native.dispose);
+    deferCleanup(t, native.dispose);
     const builtin = native.context.modelRegistry.getAll().find((m) => m.provider === "openai");
     assert.ok(builtin !== undefined);
     manager.appendMessage({
@@ -1046,7 +1048,7 @@ nodeIt(
     const validateSpy = t.mock.method(RunnerPreparation, "validate");
     const abort = new AbortController();
     const preparation = new RunnerPreparation(abort.signal);
-    t.after(() => preparation[Symbol.dispose]());
+    deferCleanup(t, () => preparation[Symbol.dispose]());
 
     const launch = await prepareLaunch({
       signal: preparation.signal,
@@ -1066,8 +1068,12 @@ nodeIt(
     assert.equal(validateSpy.mock.callCount(), 1);
     const validatedWorker = await validateSpy.mock.calls[0]?.result;
     assert.ok(validatedWorker !== undefined, "cold fork must keep a reusable preflight worker");
-    t.after(() => {
-      trySignalChildTree(validatedWorker, "SIGKILL");
+    deferCleanup(t, async () => {
+      if (validatedWorker.exitCode === null && validatedWorker.signalCode === null) {
+        const exited = once(validatedWorker, "exit");
+        trySignalChildTree(validatedWorker, "SIGKILL");
+        await exited;
+      }
     });
 
     preparation.bind(launch);

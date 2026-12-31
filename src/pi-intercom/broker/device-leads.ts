@@ -132,14 +132,16 @@ export class DeviceLeads {
     for (const target of previous.otherDevices) {
       const removed = next.device !== previous.device || !next.otherDevices.includes(target);
       if (removed || isPassive(previous, target) !== isPassive(next, target)) {
-        this.cache.delete(target);
         const live = this.incoming.get(target);
+        // A new stream can still be committing while readers have seen a pulled snapshot.
+        const rows = [...(this.cache.get(target)?.rows ?? []), ...(live?.rows ?? [])];
+        this.cache.delete(target);
         if (live) {
           clearTimeout(live.deadline);
           this.incoming.delete(target);
           live.socket.destroy();
-          this.notify(target, live.rows);
         }
+        this.notify(target, rows);
       }
       if (removed || (previous.publishLeads === true && next.publishLeads !== true)) {
         this.targets.delete(target);
@@ -457,6 +459,9 @@ export class DeviceLeads {
   }
 
   private notify(device: string, changed: readonly RemoteLead[]): void {
+    if (changed.length === 0) {
+      return;
+    }
     for (const peer of this.peers.values()) {
       const local = peer.lead?.signals;
       if (

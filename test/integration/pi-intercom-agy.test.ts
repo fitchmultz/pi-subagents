@@ -206,6 +206,7 @@ async function checkReplyRoute(
   );
   const sent = await send({ ...reply, message: "Token rotation looks good." });
   assert.ok(mcpText(sent).includes(`Message sent to ${expectedAddress}`), mcpText(sent));
+  assert.doesNotMatch(mcpText(sent), /Recipient:/u);
   const received = await waitFor(() => replies[0]);
   assert.equal(received.content.text, "Token rotation looks good.");
 
@@ -241,6 +242,18 @@ async function checkReplyRoute(
   const ordinary = await send({ action: "send", to: expectedAddress, message: "By name." });
   assert.ok(mcpText(ordinary).includes(`Message sent to ${expectedAddress}`), mcpText(ordinary));
   assert.equal((await waitFor(() => replies[1])).content.text, "By name.");
+  const recipient = `replacement${expectedAddress.slice(id.length)}`;
+  assert.ok(mcpText(ordinary).endsWith(`\nRecipient: ${recipient}`), mcpText(ordinary));
+
+  const batch = await send({
+    action: "send",
+    to: [expectedAddress, recipient],
+    message: "By alias and exact ID.",
+  });
+  assert.ok(mcpText(batch).endsWith(`\nRecipient: ${recipient}`), mcpText(batch));
+  assert.equal((await waitFor(() => replies[2])).content.text, "By alias and exact ID.");
+  await sender.listSessions();
+  assert.equal(replies.length, 3);
 }
 
 function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void {
@@ -257,7 +270,7 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
   const intercomProps = record(intercomWire["properties"]);
   assert.deepEqual(
     Object.keys(intercomProps).sort(),
-    [...Object.keys(intercomSchema.properties), "exact"].sort(),
+    Object.keys(intercomSchema.properties).sort(),
   );
   assert.deepEqual(intercomWire["required"], intercomSchema.required);
   assert.equal(intercomWire["additionalProperties"], false);

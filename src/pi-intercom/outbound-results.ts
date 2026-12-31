@@ -1,5 +1,6 @@
 import type { SendResult } from "./types.ts";
 import type { ToolResultLike } from "./runtime-types.ts";
+import type { RemoteDevices } from "./devices.ts";
 import { errorMessage } from "./validation.ts";
 import {
   failureDetails,
@@ -11,7 +12,7 @@ import {
   type RecoveryAction,
   type SendProgress,
 } from "./tool-results.ts";
-import { toolError } from "./tool-arguments.ts";
+import { toolError, toolText } from "./tool-arguments.ts";
 
 export function outboundError(
   message: string,
@@ -83,10 +84,30 @@ export function missingLocalTarget(to: string): ToolResultLike {
   );
 }
 
-export function formatSendReceipt(to: string, result: SendResult): string {
+export function formatSendReceipt(to: string, result: SendResult, recipient?: string): string {
+  const resolved = recipient === undefined ? "" : `\nRecipient: ${recipient}`;
   if (result.queued === true) {
-    return `Message queued for ${to} (${result.reason ?? "queued"})`;
+    return `Message queued for ${to} (${result.reason ?? "queued"})${resolved}`;
   }
   const id = result.id.length > 8 ? result.id.slice(0, 8) : result.id;
-  return `Message sent to ${to} (${id})`;
+  return `Message sent to ${to} (${id})${resolved}`;
+}
+
+export function acceptedSendReceipt(
+  to: string,
+  result: SendResult,
+  recipient: string | undefined,
+  devices: Pick<RemoteDevices, "destination">,
+): ToolResultLike {
+  const address = devices.destination(to);
+  const requested =
+    address?.kind === "remote" ? `${address.name}@${address.device}` : (address?.name ?? to.trim());
+  return toolText(formatSendReceipt(to, result, recipient === requested ? undefined : recipient), {
+    messageId: result.id,
+    accepted: result.accepted,
+    delivered: result.delivered,
+    queued: result.queued === true,
+    reasonCode: result.queued === true ? "message_queued" : "message_accepted",
+    ...(recipient === undefined ? {} : { recipient }),
+  });
 }

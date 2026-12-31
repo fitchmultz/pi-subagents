@@ -237,7 +237,7 @@ export interface LocalDeviceTarget {
 }
 type Sender = Readonly<Pick<IntercomTransport, "listSessions" | "sessionId">>;
 type Options = Parameters<IntercomTransport["send"]>[1];
-type RemoteSendResult = SendResult & { readonly recipient: string };
+type RemoteSendResult = SendResult & { readonly recipient?: string };
 export type DeviceAddress = Pick<DeviceTarget, "device" | "name" | "exact">;
 interface DeviceMessage {
   readonly options: Options;
@@ -568,8 +568,13 @@ function sendReply(
     );
   }
   const resolved = reply?.["recipient"];
-  const name = target.exact !== true && safeLabel(resolved) ? resolved : target.name;
-  return { ...result.receipt, recipient: `${name}@${device}` };
+  // Older helpers may omit the recipient. Only an exact dispatch can prove it without a reply field.
+  const peer = resolved === undefined && target.exact === true ? target.name : resolved;
+  return result.receipt.accepted &&
+    safeLabel(peer) &&
+    (target.exact !== true || peer === target.name)
+    ? { ...result.receipt, recipient: `${peer}@${device}` }
+    : result.receipt;
 }
 
 /** Read local leads on one remote broker. Never forward a device's own discoveries. */
@@ -800,6 +805,7 @@ export class RemoteDevices {
       origin: authorization.self,
       device: target.device,
       to: target.name,
+      ...(target.exact === true ? { exact: true } : {}),
       query,
     };
     const exit = await run(target.device, request, signal);

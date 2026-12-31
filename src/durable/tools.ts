@@ -582,8 +582,8 @@ function validateActionArgs(args: Intercom) {
   if (action === "claim" && (args.to !== undefined || args.attachments !== undefined)) {
     throw new Error("to and attachments are not valid for claim");
   }
-  if ((args.exact !== undefined || args.attachments !== undefined) && action !== "send") {
-    throw new Error("exact and attachments are only valid for send");
+  if (args.attachments !== undefined && action !== "send") {
+    throw new Error("attachments are only valid for send");
   }
   if (
     (args.entryId !== undefined || args.offset !== undefined || args.limit !== undefined) &&
@@ -628,6 +628,9 @@ function validateRouting(args: Intercom) {
   }
   validateRecipientShape(args);
   validateActionArgs(args);
+  if (args.exact !== undefined && action !== "send" && action !== "last") {
+    throw new Error("exact is only valid for send and last");
+  }
 }
 function localStatus(
   engine: Engine,
@@ -664,6 +667,7 @@ async function recordLocalSend(
   tx: Tx,
   api: ToolExecutionApi,
   { to, message }: Intercom,
+  conversationId: number,
   dispatch: () => Promise<ToolExecutionResult | PrepareChild>,
 ): Promise<ToolExecutionResult | PrepareChild> {
   const reference = nestedSendReference(api, message);
@@ -677,7 +681,7 @@ async function recordLocalSend(
     await appendNestedSend(tx, api.conversationId, {
       reference,
       after,
-      requests: [{ to: String(to) }],
+      requests: [{ to: String(to), conversationId }],
     });
   }
   return result;
@@ -737,12 +741,12 @@ async function intercom(
       }
       case "last":
         return last(engine, tx, group, resolve(group, parentId, args.to).conversationId, args);
-      case "send":
-        return recordLocalSend(tx, api, args, async () => {
-          const target = resolve(group, parentId, args.to);
-          if (recipient?.id !== target.conversationId) {
-            throw new Error(`Unknown child conversation ${target.conversationId}`);
-          }
+      case "send": {
+        const target = resolve(group, parentId, args.to);
+        if (recipient?.id !== target.conversationId) {
+          throw new Error(`Unknown child conversation ${target.conversationId}`);
+        }
+        return recordLocalSend(tx, api, args, target.conversationId, async () => {
           if (args.message === undefined) {
             throw new Error("Send requires a message");
           }
@@ -791,6 +795,7 @@ async function intercom(
             status: "sent",
           });
         });
+      }
     }
   };
   for (;;) {
@@ -834,7 +839,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
     p.defineTool({
       ...common,
       name: plan.toolNames.intercom,
-      description: `List group peers. Send or read last by numeric conversation ID or unique name. Claim sets or clears workingOn; message stands in for workingOn when omitted. Status reports connection and external transport availability. Use external:true for bridge peers, list with scope and device (alias or all), or send and last with name@device, ID@device, or an array of targets. Omit children with device. Last pages in UTF-16 units; pin entryId on a single target string. External sends support exact IDs and attachments. Check each batch receipt; never automatically retry when delivery is uncertain.`,
+      description: `List group peers. Send or read last by numeric conversation ID or unique name. Claim sets or clears workingOn; message stands in for workingOn when omitted. Status reports connection and external transport availability. Use external:true for bridge peers, list with scope and device (alias or all), or send and last with name@device, ID@device, or an array of targets. Omit children with device. Last pages in UTF-16 units. For the next external page, use the canonical ID with exact:true and pin entryId on a single target string. Attachments are for external sends. Check each batch receipt; never automatically retry when delivery is uncertain.`,
       parameters: intercomSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details ?? intercomPanel(args)),
       execute: (args, api, context) => intercom(engine, args, api, context),

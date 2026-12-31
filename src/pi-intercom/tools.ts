@@ -54,7 +54,7 @@ export function formatLastPage(
   const next =
     result.nextOffset === undefined
       ? ""
-      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: device === undefined ? result.session.id : `${result.session.id}@${device}`, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
+      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: device === undefined ? result.session.id : `${result.session.id}@${device}`, exact: true, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
   return {
     content: [
       { type: "text", text: result.text },
@@ -84,7 +84,7 @@ export async function executeLastTool(
   params: IntercomToolParams,
   signal?: AbortSignal,
 ): Promise<ToolResultLike> {
-  const { to, entryId, offset, limit } = params;
+  const { to, exact, entryId, offset, limit } = params;
   if (to === undefined) {
     return toolError("Missing 'to' parameter");
   }
@@ -97,12 +97,15 @@ export async function executeLastTool(
   ): Promise<TargetPlan<DeviceAddress>> {
     const address = devices.destination(name);
     if (address?.kind === "remote") {
-      return { remote: address };
+      return { remote: exact === true ? { ...address, exact } : address };
     }
     try {
       signal?.throwIfAborted();
       const targetName = address?.name ?? name;
-      const resolved = await resolveConnectedTarget(lookup, targetName, address?.suffix);
+      const resolved =
+        exact === true
+          ? targetName
+          : await resolveConnectedTarget(lookup, targetName, address?.suffix);
       const target = resolved === null ? targetName : ({ to: resolved, exact: true } as const);
       return {
         local: resolved ?? targetName,
@@ -209,6 +212,9 @@ export class IntercomTools {
     ctx: ExtensionContext,
     onUpdate?: (result: ToolResultLike) => void,
   ): Promise<ToolResultLike> {
+    if (params.exact === true && params.action !== "last") {
+      return toolError("'exact' is only valid for action='last'.");
+    }
     const invalid = validateIntercomArguments(params);
     if (invalid) {
       return invalid;

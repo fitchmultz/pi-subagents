@@ -389,7 +389,7 @@ export interface SubagentsDurablePrimitives {
   readonly SubmissionSettled: SignalToken<Submission>;
 }
 type ExternalDeviceInput = { device?: string; conversationId?: number };
-type ExternalLastInput = ExternalDeviceInput & { offset?: number; limit?: number };
+type ExternalLastInput = ExternalDeviceInput & { exact?: boolean; offset?: number; limit?: number };
 type ExternalSendInput = ExternalDeviceInput & {
   message: string;
   exact?: boolean;

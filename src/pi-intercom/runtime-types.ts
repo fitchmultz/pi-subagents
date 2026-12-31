@@ -28,7 +28,7 @@ export interface IntercomToolParams {
   readonly children?: boolean;
   readonly device?: string;
   readonly to?: string | readonly string[];
-  /** MCP replies carry their own routing intent across peer restarts. */
+  /** Last reads and MCP replies can target only the supplied peer IDs. */
   readonly exact?: true;
   readonly message?: string;
   readonly attachments?: readonly Attachment[];

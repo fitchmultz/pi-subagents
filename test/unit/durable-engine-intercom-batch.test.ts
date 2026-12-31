@@ -185,15 +185,25 @@ nodeTest(
       records(result.details["results"]).map((row) => row["status"]),
       ["read", "failed"],
     );
-    await assert.rejects(h.call("intercom", { ...args, entryId: "opaque/42" }), /one recipient/);
+    const exact = { ...args, exact: true };
+    await assert.rejects(h.call("intercom", { ...exact, entryId: "opaque/42" }), /one recipient/);
+    await assert.rejects(
+      h.call("intercom", { ...exact, to: to[0], entryId: 42 }),
+      /string entryId/,
+    );
+    await assert.rejects(h.call("intercom", { ...exact, attachments: [] }), /only valid for send/);
     await assert.rejects(h.call("intercom", { ...args, external: false }), /external: true/);
+    assert.deepEqual(await h.call("intercom", { ...args, exact: false }, 22, 64), { results });
     live = { externalTransport: { send: live.externalTransport?.send ?? assert.fail() } };
     await assert.rejects(h.call("intercom", args), /lastBatch/);
     await assert.rejects(
       h.call("intercom", { action: "send", external: true, to, message: "Check" }, 21),
       /sendBatch/,
     );
-    assert.deepEqual(calls, [{ to, offset: 1, limit: 2, operationId: 20, conversationId: 64 }]);
+    assert.deepEqual(calls, [
+      { to, offset: 1, limit: 2, operationId: 20, conversationId: 64 },
+      { to, exact: false, offset: 1, limit: 2, operationId: 22, conversationId: 64 },
+    ]);
     assert.equal(h.memos.has("21:external.intent"), false);
   },
 );

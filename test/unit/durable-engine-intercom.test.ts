@@ -181,6 +181,7 @@ nodeTest(
     });
     const page = { to: "away", device: "desk", offset: 0, limit: 2, entryId: "entry" };
     assert.deepEqual(await call("last", page, 2, 64), { text: "ok" });
+    assert.deepEqual(await call("last", { ...page, exact: false }, 9, 64), { text: "ok" });
     assert.deepEqual(await call("status", { scope: "project" }, 3, 64), { connected: true });
     const claim = (message: string, id: number) =>
       h.execution("intercom", { external: true, action: "claim", message }, id, 64);
@@ -205,6 +206,7 @@ nodeTest(
       { scope: "project", device: "all", conversationId: 64 },
       { scope: "project", device: "desk", conversationId: 64 },
       { ...page, conversationId: 64 },
+      { ...page, exact: false, conversationId: 64 },
       { workingOn: "docs", conversationId: 64 },
       { workingOn: "", conversationId: 1 },
       { ...send, operationId: 6, conversationId: 1 },
@@ -234,6 +236,14 @@ nodeTest(
     ]) {
       await assert.rejects(h.call("intercom", { ...send, ...option }), /external: true/);
     }
+    await assert.rejects(
+      h.call("intercom", { action: "last", to: 1, entryId: 42, exact: true }),
+      /external: true/,
+    );
+    await assert.rejects(
+      h.call("intercom", { action: "list", external: true, exact: true }),
+      /only valid for send and last/,
+    );
     assert.equal(h.admissions.length, 0);
     for (const children of [true, false]) {
       await assert.rejects(

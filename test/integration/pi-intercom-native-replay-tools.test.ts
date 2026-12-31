@@ -25,6 +25,94 @@ const fixture = await createNativeIntercomReplay();
 const { root, fauxAssistantMessage, fauxToolCall, makeSession } = fixture;
 const { standInDevices } = createReplayDevices(fixture);
 
+nodeTest("generated last pages never follow the original peer's ID as a name", async (t) => {
+  standInDevices(t);
+  const reader = await makeSession(t, "page-reader", {
+    config: { device: "home", otherDevices: ["peer"] },
+  });
+  const original = await makeSession(t, "page-writer");
+  original.faux.setResponses([fauxAssistantMessage("A😀B")]);
+  await original.session.prompt("Create history that survives a fork");
+  const writer = await registeredSession(
+    reader.sender,
+    original.session.sessionManager.getSessionId(),
+  );
+  const nextPages = [];
+  for (const suffix of ["", "@peer"]) {
+    const first = await executeIntercom(reader, {
+      action: "last",
+      to: `page-writer${suffix}`,
+      offset: 2,
+      limit: 1,
+    });
+    const details = record(first.details);
+    assert.equal(first.content[0]?.text, "😀");
+    assert.equal(details["offset"], 1);
+    assert.equal(details["nextOffset"], 3);
+    assert.equal(details["totalLength"], 4);
+    const command = /Next page: intercom\((.+)\)/u.exec(text(first.content[1]?.text));
+    const next = record(JSON.parse(text(command?.[1])));
+    assert.equal(next["to"], `${writer.id}${suffix}`);
+    assert.equal(next["exact"], true);
+    const page = await executeIntercom(reader, next);
+    assert.equal(at(page, "details", "session", "id"), writer.id);
+    assert.equal(page.content[0]?.text, "B");
+    nextPages.push(next);
+  }
+
+  const entryId = text(original.session.sessionManager.getLeafId());
+  assert.equal((await original.runtime.fork(entryId, { position: "at" })).cancelled, false);
+  const fork = original.runtime.session;
+  fork.setSessionName(writer.id);
+  assert.ok(fork.sessionManager.getBranch().some((entry) => entry.id === entryId));
+  const replacement = await registeredSession(reader.sender, fork.sessionManager.getSessionId());
+  assert.notEqual(replacement.id, writer.id);
+  await waitFor(async () => {
+    const roster = await reader.sender.listSessions();
+    return (
+      !roster.some((row) => row.id === writer.id) &&
+      roster.some((row) => row.id === replacement.id && row.name === writer.id)
+    );
+  }, "the original left and its fork now uses the old ID as a name");
+
+  for (const next of nextPages) {
+    const manual = await executeIntercom(reader, {
+      action: "last",
+      to: next["to"],
+      entryId,
+      offset: 3,
+      limit: 1,
+    });
+    assert.equal(at(manual, "details", "session", "id"), replacement.id);
+    assert.equal(manual.content[0]?.text, "B");
+  }
+  const departed = [];
+  for (const next of nextPages) {
+    const result = await executeIntercom(reader, next);
+    departed.push(
+      result.isError === true ? result.content[0]?.text : at(result, "details", "session", "id"),
+    );
+  }
+  assert.deepEqual(departed, [
+    "Session not found",
+    `Failed to read last response: ${writer.id}@peer: Session not found`,
+  ]);
+  const batch = await executeIntercom(reader, {
+    action: "last",
+    to: [writer.id, `${writer.id}@peer`, replacement.id, `${replacement.id}@peer`],
+    exact: true,
+    limit: 1,
+  });
+  const results = records(at(batch, "details", "results"));
+  assert.deepEqual(
+    results.map((result) => result["isError"]),
+    [true, true, false, false],
+  );
+  for (const result of results.slice(2)) {
+    assert.equal(at(result, "details", "session", "id"), replacement.id);
+  }
+});
+
 nodeTest(
   "native inbound header gives the sender name, working directory and exact local reply address",
   async (t) => {

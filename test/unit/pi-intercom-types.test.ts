@@ -357,7 +357,7 @@ nodeDescribe("intercomSchema strict property validation", () => {
     for (const field of [fields.scope, fields.children, fields.device]) {
       assert.match(text(record(field)["description"]), /list/);
     }
-    for (const field of [fields.entryId, fields.limit, fields.offset]) {
+    for (const field of [fields.exact, fields.entryId, fields.limit, fields.offset]) {
       assert.match(text(record(field)["description"]), /last/);
     }
     for (const invalid of [{ name: "" }, { language: "" }, { content: "\u001b[1mmarked" }]) {
@@ -380,24 +380,30 @@ nodeDescribe("intercomSchema strict property validation", () => {
     () => {
       for (const request of [
         { action: "send", to: ["one", "two@remote"], message: "check" },
-        { action: "last", to: ["one", "two"], offset: 0, limit: 4 },
+        { action: "last", to: ["one", "two"], exact: true, offset: 0, limit: 4 },
       ]) {
         assertValid(intercomValidator, request);
         const parsed = parseExternalToolCall({ name: "intercom", arguments: request });
         assert.ok(parsed.ok && parsed.tool === "intercom");
         assert.deepEqual(parsed.value.to, request.to);
+        assert.equal(parsed.value.exact, request.exact);
         assert.equal(validateIntercomArguments(parsed.value), undefined);
       }
       for (const params of [
         { action: "last", to: [], offset: 0 },
         { action: "last", to: ["one", " \n"] },
         { action: "last", to: ["one", "two"], entryId: "pinned" },
+        { action: "last", to: ["one", "ONE"], exact: true, entryId: "pinned" },
         { action: "list", to: ["one"] },
         { action: "status", to: ["one"] },
         { action: "claim", to: ["one"], message: "claim" },
       ] as const) {
         assert.equal(validateIntercomArguments(params)?.isError, true);
       }
+      assert.equal(
+        parseExternalToolCall({ name: "intercom", arguments: { action: "list", exact: true } }).ok,
+        false,
+      );
       assert.equal(
         validateIntercomArguments({ action: "last", to: [" one ", "one"], entryId: "pinned" }),
         undefined,
