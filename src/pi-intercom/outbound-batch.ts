@@ -14,7 +14,9 @@ import type { SendOptions, SendResult, SessionInfo } from "./types.ts";
 
 interface SendBatch {
   readonly active: IntercomTransport;
-  readonly devices: Readonly<Pick<RemoteDevices, "address" | "sendBatch">>;
+  readonly devices: Readonly<
+    Pick<RemoteDevices, "address" | "destination" | "resolveBatch" | "sendBatch">
+  >;
   readonly options: SendOptions;
   readonly signal: AbortSignal | undefined;
   readonly from: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
@@ -41,10 +43,13 @@ export async function executeSendBatch(
   const notSent = (error: unknown) =>
     signal?.aborted === true ? sendCancelled() : sendFailure(error, { kind: "not-sent" });
 
-  async function plan(to: string): Promise<TargetPlan<DeviceTarget>> {
+  async function plan(
+    to: string,
+    lookup: Pick<IntercomTransport, "listSessions">,
+  ): Promise<TargetPlan<DeviceTarget>> {
     try {
       signal?.throwIfAborted();
-      const target = await resolveSendTarget(active, devices, to, isReply);
+      const target = await resolveSendTarget(lookup, devices, to, isReply);
       if (target === null) {
         return { result: missingLocalTarget(to) };
       }
@@ -74,10 +79,12 @@ export async function executeSendBatch(
       return { result: notSent(error) };
     }
   }
-  return await dispatchToolBatch(
-    targets,
-    plan,
-    async (group) => {
+  return await dispatchToolBatch(targets, plan, {
+    active,
+    devices,
+    resolve: (group) => devices.resolveBatch(group, signal),
+    failed: notSent,
+    async dispatch(group) {
       try {
         const result = await devices.sendBatch(
           active,
@@ -94,6 +101,6 @@ export async function executeSendBatch(
         return group.map(() => notSent(error));
       }
     },
-    batch.confirm,
-  );
+    confirm: batch.confirm,
+  });
 }

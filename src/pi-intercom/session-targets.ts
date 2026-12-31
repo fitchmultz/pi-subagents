@@ -118,12 +118,12 @@ function gitOutput(
   return { kind: gitNoResult(command, error.code, stderr) ? "none" : "error", lines };
 }
 
-function runGitLines(
+function execGit(
   cwd: string,
   args: readonly string[],
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
   maxBuffer = GIT_OUTPUT_BYTES,
-): Promise<GitOutput> {
+): Promise<{ error: ExecFileException | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFile(
       "git",
@@ -136,9 +136,37 @@ function runGitLines(
         timeout: GIT_QUERY_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
       },
-      (error, stdout, stderr) => resolve(gitOutput(args[0], error, stdout, stderr)),
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }),
     );
   });
+}
+
+async function runGitLines(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+  maxBuffer?: number,
+): Promise<GitOutput> {
+  const { error, stdout, stderr } = await execGit(cwd, args, signal, maxBuffer);
+  return gitOutput(args[0], error, stdout, stderr);
+}
+
+async function rawOriginUrl(cwd: string, signal?: AbortSignal) {
+  const { error, stdout, stderr } = await execGit(
+    cwd,
+    ["config", "--null", "--get-all", "remote.origin.url"],
+    signal,
+  );
+  if (error?.killed === true || typeof error?.signal === "string") {
+    return { kind: "timeout" } as const;
+  }
+  if (error !== null) {
+    return { kind: gitNoResult("config", error.code, stderr) ? "none" : "error" } as const;
+  }
+  const origin = stdout.split("\0")[0]?.trim();
+  return origin !== undefined && stdout.includes("\0")
+    ? ({ kind: "ok", origin } as const)
+    : ({ kind: "error" } as const);
 }
 
 function gitValue(result: GitOutput): string | undefined {
@@ -163,14 +191,13 @@ export async function lookupRepositoryIdentity(cwd: string): Promise<string | un
 }
 
 async function repositoryIdentity(cwd: string, signal?: AbortSignal) {
-  const raw = await runGitLines(cwd, ["config", "--get", "remote.origin.url"], signal);
-  if (raw.kind === "none") {
-    return { key: undefined, settled: true };
+  const raw = await rawOriginUrl(cwd, signal);
+  if (raw.kind !== "ok") {
+    return { key: undefined, settled: raw.kind === "none" };
   }
-  const rawOrigin = gitValue(raw);
-  const key = rawOrigin === undefined ? undefined : originKey(rawOrigin);
-  if (key !== undefined || raw.kind === "timeout") {
-    return { key, settled: key !== undefined };
+  const key = originKey(raw.origin);
+  if (key !== undefined) {
+    return { key, settled: true };
   }
   const result = await runGitLines(cwd, ["remote", "get-url", "origin"], signal);
   const origin = gitValue(result);

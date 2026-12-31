@@ -388,7 +388,9 @@ A session reads the file when it starts or reloads.
 ### How a device is reached
 
 A list or single-target `send` or `last` uses one `ssh` command. An array of
-targets is grouped by device and sent in batches of up to 16 per command.
+targets is grouped by device. For each device with multiple targets, one list
+request resolves names and IDs before dispatch. The remaining distinct
+targets are sent in batches of up to 16 per command.
 With `device: "all"`, list commands run concurrently, each with its own
 `listTimeoutMs` deadline.
 
@@ -489,6 +491,7 @@ An array of targets uses `"command": "batch"`. Its `requests` array contains
 up to 16 `send`, `send-exact`, or `last` items without their individual
 `version` and `origin` fields. The reply has a `results` array in request order,
 using the normal success or error envelope for each item.
+Resolved `last` items carry `"exact": true` and use only the stated peer ID.
 
 A failure is `{ "version": 1, "error": "…" }` with exit status 1. A package
 that lacks a command answers `Unsupported command "<command>".`
@@ -613,8 +616,9 @@ An offset past the end returns an empty page at the end, the total length and
 the valid offset range, including for empty history.
 
 Both `send` and `last` accept an array of targets. Intercom removes duplicate
-recipients, preserves the order of the first occurrence, and opens an SSH
-connection for each batch of up to 16 targets on a remote host. Read
+recipients by session ID and preserves the order of the first occurrence.
+Remote groups with multiple targets use one SSH connection to resolve them,
+then one per batch of up to 16 recipients. Read
 `details.results` for each recipient's result. When reading multiple targets, `offset` and `limit`
 apply to each; pass `entryId` only for one target. If a send batch loses its
 reply after handoff, check each recipient before retrying.

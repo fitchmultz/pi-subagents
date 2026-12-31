@@ -429,15 +429,36 @@ nodeTest(
   },
 );
 
+nodeTest("repository identity uses Git's first configured fetch URL", async (t) => {
+  const { repo } = gitFixture(t);
+  execFileSync("git", [
+    "-C",
+    repo,
+    "config",
+    "--add",
+    "remote.origin.url",
+    "https://mirror.example/other.git",
+  ]);
+  const fetchUrl = execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], {
+    encoding: "utf8",
+  }).trim();
+  assert.equal(fetchUrl, "https://example.com/team/one.git");
+  const expected = originHash("example.com/team/one");
+  assert.equal(await lookupRepositoryIdentity(repo), expected);
+  assert.equal((await resolveSessionGitContext(repo)).repoKey, expected);
+});
+
 nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);
   const localInclude = path.join(root, "local-included.gitconfig");
   const standaloneGitConfig = path.join(root, "standalone.gitconfig");
   writeFileSync(localInclude, "");
   writeFileSync(standaloneGitConfig, "[user]\n  name = Standalone\n");
+  execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
   execFileSync("git", ["-C", repo, "config", "--local", "include.path", localInclude], {
     stdio: "ignore",
   });
+  setOrigin(repo, "https://example.com/team/one.git");
   const restoreEnv = setTestEnv({ GIT_CONFIG: standaloneGitConfig });
   try {
     assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
@@ -461,9 +482,18 @@ nodeTest("lookupRepositoryIdentity ignores edits to a removed local include", as
     includeFile,
     '[remote "origin"]\n  url = https://example.dev/removed-one/one.git\n',
   );
+  execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
   execFileSync("git", ["-C", repo, "config", "--local", "include.path", includeFile], {
     stdio: "ignore",
   });
+  execFileSync("git", [
+    "-C",
+    repo,
+    "config",
+    "--add",
+    "remote.origin.url",
+    "https://example.com/team/one.git",
+  ]);
   assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/removed-one/one"));
   execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
     stdio: "ignore",
@@ -490,6 +520,7 @@ nodeTest(
     });
     try {
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
+      execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
       writeFileSync(
         envInclude,
         '[remote "origin"]\n  url = https://example.test/env-rewrite/one.git\n',
@@ -676,7 +707,10 @@ exec ${shellQuote(realGit)} "$@"
     const linked = await resolveSessionGitContext(worktree);
     assert.equal(linked.projectId, good.projectId);
     assert.equal(linked.repoKey, good.repoKey);
-    assert.equal(readFileSync(log, "utf8").match(/ config --get remote\.origin\.url/gu)?.length, 2);
+    assert.equal(
+      readFileSync(log, "utf8").match(/ config --null --get-all remote\.origin\.url/gu)?.length,
+      2,
+    );
     process.env["STALL_GIT"] = "rev-parse";
     assert.deepEqual(await resolveSessionGitContext(repo, undefined, good), {
       ...good,

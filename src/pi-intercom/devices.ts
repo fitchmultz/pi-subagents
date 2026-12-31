@@ -5,6 +5,7 @@ import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/
 import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
+import { resolveListedTarget } from "./connected-target.ts";
 import {
   MAX_REMOTE_BATCH_ITEMS,
   type RemoteBatch,
@@ -237,7 +238,7 @@ export interface LocalDeviceTarget {
 }
 type Sender = Readonly<Pick<IntercomTransport, "listSessions" | "sessionId">>;
 type Options = Parameters<IntercomTransport["send"]>[1];
-type DeviceAddress = Pick<DeviceTarget, "device" | "name">;
+export type DeviceAddress = Pick<DeviceTarget, "device" | "name" | "exact">;
 interface DeviceMessage {
   readonly options: Options;
   readonly signal?: AbortSignal | undefined;
@@ -670,6 +671,36 @@ export class RemoteDevices {
     }
     return { ...destination, origin: resolved.self };
   }
+  async resolveBatch<T extends DeviceAddress>(
+    targets: readonly T[],
+    signal?: AbortSignal,
+  ): Promise<readonly DeviceBatchResult<T>[]> {
+    const authorization = this.access();
+    if ("refusal" in authorization) {
+      throw new Error(authorization.refusal);
+    }
+    signal?.throwIfAborted();
+    const device = batchDevice(targets);
+    const request = { version: 1, command: "list", origin: authorization.self } as const;
+    const snapshot = listing(device, await run(device, request, signal));
+    signal?.throwIfAborted();
+    if ("failure" in snapshot) {
+      throw new Error(`${device}: ${snapshot.failure}`);
+    }
+    return targets.map((target) =>
+      batchResult(() => {
+        const address = `${target.name}@${device}`;
+        const id =
+          target.exact === true
+            ? snapshot.sessions.find((session) => session.id === target.name)?.id
+            : resolveListedTarget(snapshot.sessions, target.name, `@${device}`);
+        if (id === null || id === undefined) {
+          throw new Error(`Target "${address}": Session not found`);
+        }
+        return { ...target, name: id, exact: true };
+      }),
+    );
+  }
   private async resolveSender(
     sender: Sender,
     messageId: string,
@@ -848,6 +879,7 @@ export class RemoteDevices {
         command: "last",
         device: target.device,
         to: target.name,
+        ...(target.exact === true ? { exact: true } : {}),
         query,
       }));
       try {

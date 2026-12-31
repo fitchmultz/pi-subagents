@@ -28,6 +28,7 @@ import { ownerDirectory, write } from "../../src/agent/storage.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import { agyPeerId, agyWakeFilePath } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import type { lastRequest } from "../../src/pi-intercom/broker/client-last.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
@@ -43,7 +44,7 @@ import { harnessSubagentsStatusPath } from "../../src/pi-intercom/harness/paths.
 import { externalPeerId } from "../../src/pi-intercom/harness/types.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { json, readJson, record, text } from "../support/assertions.ts";
+import { json, readJson, record, records, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { shortCodexHome, startCodexDaemon } from "../support/codex-daemon.ts";
 import { waitForValue } from "../support/native-readiness.ts";
@@ -739,6 +740,65 @@ nodeTest("external tools abort local sends during resolution", async (t) => {
   assert.equal(result.details?.["accepted"], false);
   assert.equal(sends.mock.callCount(), 0);
 });
+
+nodeTest(
+  "external local send and last batches resolve all recipients from one broker list",
+  async (t) => {
+    const cwd = isolatedAgent(t);
+    const config = { ...loadConfig(() => undefined), device: "here" };
+    const { peer } = createManagedClaudePeer(config, "local-batch", { cwd });
+    deferCleanup(t, () => peer.close());
+    const active = await peer.ensureConnected();
+    const names = ["local-batch-first", "local-batch-second"] as const;
+    const delivered = [];
+    for (const name of names) {
+      const client = new IntercomClient();
+      deferCleanup(t, () => client.disconnect());
+      client.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+        client.respondLast(requestId, {
+          session: { id: text(client.sessionId), name, cwd, model: "fixture" },
+          entryId: `entry-${name}`,
+          text: name,
+          offset: 0,
+          totalLength: name.length,
+        });
+      });
+      await client.connect({ name, cwd, model: "fixture" }, `${name}-id`);
+      delivered.push(once(client, "message"));
+    }
+    const lookups = t.mock.method(active, "listSessions");
+    const to = [...names, `${names[0]}-id@here`];
+    const sent = await peer.executeTool({ action: "send", to, message: "One snapshot" }, undefined);
+    assert.deepEqual(
+      records(sent.details?.["results"]).map(({ to: name, isError }) => [name, isError]),
+      names.map((name) => [name, false]),
+    );
+    await Promise.all(delivered);
+    assert.deepEqual(
+      lookups.mock.calls.map(({ arguments: args }) => args),
+      [[]],
+    );
+    lookups.mock.resetCalls();
+
+    const read = await peer.executeTool({ action: "last", to }, undefined);
+    assert.deepEqual(
+      records(read.details?.["results"]).map(({ details }) => record(details)["text"]),
+      names,
+    );
+    assert.deepEqual(
+      lookups.mock.calls.map(({ arguments: args }) => args),
+      [[]],
+    );
+    lookups.mock.resetCalls();
+
+    const single = await peer.executeTool({ action: "last", to: [names[0]] }, undefined);
+    assert.equal(single.isError, false);
+    assert.deepEqual(
+      lookups.mock.calls.map(({ arguments: args }) => args),
+      [[names[0]]],
+    );
+  },
+);
 
 nodeTest(
   "Pi, Antigravity, Claude Code, and Codex interoperate end-to-end on discovery, status, claims, last, wake, and messaging",

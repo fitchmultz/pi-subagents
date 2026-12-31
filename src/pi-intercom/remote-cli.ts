@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
-import { resolveConnectedTarget } from "./connected-target.ts";
+import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
@@ -114,39 +114,66 @@ function listed(session: SessionInfo): RemoteSession {
 
 type Input = Readonly<Record<string, unknown>>;
 type BatchReply = { readonly version: 1; readonly results: readonly RemoteReply[] };
+type BatchRecipient = (
+  to: string,
+  suffix: string,
+  exact: boolean,
+  operation: "send" | "last",
+) => Promise<string>;
 
 function print(reply: RemoteReply | BatchReply): void {
   process.stdout.write(`${JSON.stringify(reply)}\n`);
 }
 
-async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> {
-  const { to, query, device } = input;
+function lastQuery(query: unknown) {
+  if (!isRecord(query) || !isLastMessageQuery(query)) {
+    return;
+  }
+  return {
+    ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
+    ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
+    ...(typeof query["limit"] === "number" ? { limit: query["limit"] } : {}),
+  };
+}
+
+async function last(
+  request: RemoteRequest,
+  input: Input,
+  select?: BatchRecipient,
+): Promise<RemoteReply> {
+  const { to, device, exact } = input;
+  const query = lastQuery(input["query"]);
   if (
     !safeLabel(to) ||
-    !isRecord(query) ||
-    !isLastMessageQuery(query) ||
-    (device !== undefined && !isAddressName(device))
+    query === undefined ||
+    (device !== undefined && !isAddressName(device)) ||
+    (exact !== undefined && exact !== true)
   ) {
     throw new Error(
       `Expected a target and a last-message query (limit 1-${LAST_MESSAGE_PAGE_LIMIT}).`,
     );
   }
+  const suffix = device === undefined ? "" : `@${device}`;
+  const selected = await select?.(to, suffix, exact === true, "last");
   const client = await joinBroker({ name: `intercom-last@${request.origin}`, cwd: process.cwd() });
   if (client === undefined) {
     return { version: 1, error: "No Pi session is connected there" };
   }
   try {
-    const peer = await resolveConnectedTarget(client, to, device === undefined ? "" : `@${device}`);
-    const result = await client.last(peer ?? to, {
-      ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
-      ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
-      ...(typeof query["limit"] === "number" ? { limit: query["limit"] } : {}),
-    });
+    const target =
+      selected !== undefined || exact === true
+        ? ({ to: selected ?? to, exact: true } as const)
+        : ((await resolveConnectedTarget(client, to, suffix)) ?? to);
+    const result = await client.last(target, query);
     return "error" in result ? { version: 1, error: result.error } : { version: 1, result };
   } finally {
     await client.disconnect();
   }
 }
+async function listedTargets(client: IntercomClient): Promise<SessionInfo[]> {
+  return (await client.listSessions()).filter(({ model }) => model !== REMOTE_CLI_MODEL);
+}
+
 async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
   const client = await joinBroker({
     name: `intercom-list@${request.origin}`,
@@ -165,11 +192,11 @@ async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> 
         ? { version: 1, error: "Could not read project leads" }
         : { version: 1, now: Date.now(), sessions };
     }
-    const sessions = await client.listSessions();
+    const sessions = await listedTargets(client);
     return {
       version: 1,
       now: Date.now(),
-      sessions: sessions.filter(({ model }) => model !== REMOTE_CLI_MODEL).map(listed),
+      sessions: sessions.map(listed),
     };
   } finally {
     await client.disconnect();
@@ -262,9 +289,14 @@ async function recipient(client: IntercomClient, request: RemoteMessage): Promis
   return to;
 }
 
-async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> {
+async function deliver(
+  base: RemoteRequest,
+  input: Input,
+  select?: BatchRecipient,
+): Promise<RemoteReply> {
   const request = parseMessage(base, input);
   const { origin, device, from, to } = request;
+  const selected = await select?.(to, `@${device}`, request.command === "send-exact", "send");
   const identity = hash("sha256", `${origin}\0${from.id}`, "hex").slice(0, 32);
   const client = await joinBroker({
     name: `${from.name}@${origin}`,
@@ -280,13 +312,16 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
   let progress: SendProgress = { kind: "not-sent" };
   let peer: string | null = null;
   try {
-    peer = await recipient(client, request);
+    peer = selected ?? (await recipient(client, request));
     await validateReturnAddress(client, request.message.returnAddress);
     progress = { kind: "unconfirmed" };
     return {
       version: 1,
       receipt: await client.send(
-        { to: peer ?? request.to, ...(request.command === "send-exact" ? { exact: true } : {}) },
+        {
+          to: peer ?? request.to,
+          ...(selected !== undefined || request.command === "send-exact" ? { exact: true } : {}),
+        },
         request.message,
       ),
     };
@@ -313,7 +348,11 @@ const commands: ReadonlyMap<
   ["send-exact", deliver],
 ]);
 
-async function batchItem(base: RemoteRequest, input: unknown): Promise<RemoteReply> {
+async function batchItem(
+  base: RemoteRequest,
+  input: unknown,
+  select?: BatchRecipient,
+): Promise<RemoteReply> {
   try {
     if (!isRecord(input)) {
       throw new Error("Expected a batch request item.");
@@ -323,10 +362,43 @@ async function batchItem(base: RemoteRequest, input: unknown): Promise<RemoteRep
       throw new Error("Expected a send, send-exact, or last batch item.");
     }
     const request = { ...base, command };
-    return await (command === "last" ? last(request, input) : deliver(request, input));
+    return await (command === "last"
+      ? last(request, input, select)
+      : deliver(request, input, select));
   } catch (error) {
     return failed(error, { kind: "not-sent" }, errorMessage(error));
   }
+}
+
+function batchRecipient(origin: string): BatchRecipient {
+  let snapshot: Promise<readonly SessionInfo[]> | undefined;
+  const seen = new Set<string>();
+  async function listTargets() {
+    const client = await joinBroker({ name: `intercom-list@${origin}`, cwd: process.cwd() });
+    if (client === undefined) {
+      return [];
+    }
+    try {
+      return await listedTargets(client);
+    } finally {
+      await client.disconnect();
+    }
+  }
+  return async (to, suffix, exact, operation) => {
+    const sessions = await (snapshot ??= listTargets());
+    const id = exact
+      ? sessions.find((session) => session.id === to)?.id
+      : resolveListedTarget(sessions, to, suffix);
+    if (id === null || id === undefined) {
+      throw new Error("Session not found");
+    }
+    const key = `${operation}\0${id}`;
+    if (seen.has(key)) {
+      throw new Error(`Duplicate batch target "${to}${suffix}".`);
+    }
+    seen.add(key);
+    return id;
+  };
 }
 
 async function batch(request: RemoteRequest, input: Input): Promise<BatchReply> {
@@ -338,9 +410,10 @@ async function batch(request: RemoteRequest, input: Input): Promise<BatchReply> 
   ) {
     throw new Error(`Expected 1..${MAX_REMOTE_BATCH_ITEMS} batch request items.`);
   }
+  const select = requests.length > 1 ? batchRecipient(request.origin) : undefined;
   return {
     version: 1,
-    results: await Promise.all(requests.map((item) => batchItem(request, item))),
+    results: await Promise.all(requests.map((item) => batchItem(request, item, select))),
   };
 }
 

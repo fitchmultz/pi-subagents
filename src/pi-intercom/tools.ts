@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomTransport } from "./transport.ts";
 import { resolveConnectedTarget } from "./connected-target.ts";
 import type { IntercomConnection } from "./connection.ts";
-import type { RemoteDevices } from "./devices.ts";
+import type { DeviceAddress, RemoteDevices } from "./devices.ts";
 import type { IntercomOutbound } from "./outbound.ts";
 import type { IntercomInspection } from "./inspection.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
@@ -67,10 +67,8 @@ export function formatLastPage(
   };
 }
 
-type LastDevices = Readonly<Pick<RemoteDevices, "destination" | "last" | "lastBatch">>;
-type RemoteLastTarget = Extract<
-  ReturnType<LastDevices["destination"]>,
-  { readonly kind: "remote" }
+type LastDevices = Readonly<
+  Pick<RemoteDevices, "destination" | "resolveBatch" | "last" | "lastBatch">
 >;
 
 function lastFailure(error: unknown, remote = false): ToolResultLike {
@@ -93,7 +91,10 @@ export async function executeLastTool(
   const query: LastMessageQuery = { entryId, offset, limit };
   const render = (result: LastMessageResult, device?: string) =>
     "error" in result ? toolError(result.error) : formatLastPage(result, offset, limit, device);
-  async function plan(name: string): Promise<TargetPlan<RemoteLastTarget>> {
+  async function plan(
+    name: string,
+    lookup: Pick<IntercomTransport, "listSessions">,
+  ): Promise<TargetPlan<DeviceAddress>> {
     const address = devices.destination(name);
     if (address?.kind === "remote") {
       return { remote: address };
@@ -102,7 +103,7 @@ export async function executeLastTool(
       signal?.throwIfAborted();
       const targetName = address?.name ?? name;
       const target =
-        (await resolveConnectedTarget(active, targetName, address?.suffix)) ?? targetName;
+        (await resolveConnectedTarget(lookup, targetName, address?.suffix)) ?? targetName;
       return {
         local: target,
         run: async () => {
@@ -119,7 +120,7 @@ export async function executeLastTool(
     }
   }
   if (typeof to === "string") {
-    const target = await plan(to);
+    const target = await plan(to, active);
     if ("result" in target) {
       return target.result;
     }
@@ -132,22 +133,28 @@ export async function executeLastTool(
       return lastFailure(error, true);
     }
   }
-  return await dispatchToolBatch(to, plan, async (group) => {
-    try {
-      const results = await devices.lastBatch(
-        group.map(({ target }) => target),
-        query,
-        signal,
-      );
-      return group.map(({ target }, index) => {
-        const result = results[index];
-        return result?.ok === true
-          ? render(result.value, target.device)
-          : lastFailure(result?.error, true);
-      });
-    } catch (error) {
-      return group.map(() => lastFailure(error, true));
-    }
+  return await dispatchToolBatch(to, plan, {
+    active,
+    devices,
+    resolve: (group) => devices.resolveBatch(group, signal),
+    failed: (error) => lastFailure(error, true),
+    async dispatch(group) {
+      try {
+        const results = await devices.lastBatch(
+          group.map(({ target }) => target),
+          query,
+          signal,
+        );
+        return group.map(({ target }, index) => {
+          const result = results[index];
+          return result?.ok === true
+            ? render(result.value, target.device)
+            : lastFailure(result?.error, true);
+        });
+      } catch (error) {
+        return group.map(() => lastFailure(error, true));
+      }
+    },
   });
 }
 

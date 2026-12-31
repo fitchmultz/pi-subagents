@@ -382,7 +382,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
   );
 
   nodeIt(
-    "resolveSessionGitContext probes Git once for ordinary checkouts and skips non-repos",
+    "resolveSessionGitContext probes Git twice on cold config, once when warm, and skips non-repos",
     { skip: process.platform === "win32" },
     async (t) => {
       const root = makeTempDir(t, "ps-git-");
@@ -395,6 +395,12 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       fs.writeFileSync(path.join(repo, "README.md"), "hi\n");
       execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
       execFileSync("git", ["init", "-q", "-b", "main", unborn], { stdio: "ignore" });
+      for (const origin of [
+        "https://first.example/team/repo.git",
+        "https://mirror.example/repo.git",
+      ]) {
+        execFileSync("git", ["-C", repo, "config", "--add", "remote.origin.url", origin]);
+      }
       execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
       execFileSync(
         "git",
@@ -428,6 +434,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
         assert.deepEqual(await resolveSessionGitContext(cwd), {
           cwd,
           projectId: hash("sha256", `git:${fs.realpathSync(commonDir)}`, "hex"),
+          repoKey: hash("sha256", "first.example/team/repo", "hex"),
           gitRepo: "repo",
           gitBranch: git(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
         });

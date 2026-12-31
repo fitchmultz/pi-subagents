@@ -26,7 +26,9 @@ type Lifecycle = Readonly<
   Pick<IntercomLifecycle, "currentCwd" | "gitContext" | "identity" | "markActivity">
 >;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
-type Devices = Readonly<Pick<RemoteDevices, "address" | "send" | "sendBatch">>;
+type Devices = Readonly<
+  Pick<RemoteDevices, "address" | "destination" | "resolveBatch" | "send" | "sendBatch">
+>;
 
 interface Dispatch {
   readonly to: string;

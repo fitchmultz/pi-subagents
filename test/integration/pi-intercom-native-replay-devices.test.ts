@@ -32,6 +32,11 @@ import { bridgeApi, exec, parseCredential, start, stop } from "../support/interc
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import type { lastRequest } from "../../src/pi-intercom/broker/client-last.ts";
 import {
+  executeExternalIntercomTool,
+  type ExternalToolPeer,
+} from "../../src/pi-intercom/harness/peer-tools.ts";
+import type { IntercomToolParams } from "../../src/pi-intercom/runtime-types.ts";
+import {
   createNativeIntercomReplay,
   repo,
   at,
@@ -452,11 +457,17 @@ nodeTest(
 );
 
 nodeTest(
-  "mixed send and last batches use one SSH per host and journal only accepted recipients",
+  "mixed batches resolve remote aliases before confirmation and journal only accepted recipients",
   async (t) => {
     const devices = standInDevices(t);
+    const prompts: string[] = [];
     const caller = await makeSession(t, "mesh-batch", {
-      config: { device: "home", otherDevices: ["peer", "drop", "old"] },
+      config: { device: "home", otherDevices: ["peer", "drop", "old"], confirmSend: true },
+      hasUI: true,
+      confirm: async (_title, message) => {
+        prompts.push(message);
+        return true;
+      },
     });
     const recipients = ["batch-local", "batch-remote", "batch-other"];
     const received = new Map<string, Record<string, unknown>>();
@@ -476,7 +487,12 @@ nodeTest(
           nextOffset: 4,
         });
       });
-      await client.connect({ name, cwd: root, model: "fixture" }, name);
+      await client.connect({ name, cwd: root, model: "fixture" }, `${name}-id`);
+    }
+    for (const id of ["batch-ambiguous-a", "batch-ambiguous-b"]) {
+      const client = new IntercomClient();
+      t.after(() => client.disconnect());
+      await client.connect({ name: "batch-ambiguous", cwd: root, model: "fixture" }, id);
     }
     const targets = [
       "batch-local",
@@ -484,7 +500,9 @@ nodeTest(
       "batch-local@HOME",
       " batch-remote@peer ",
       "batch-remote@PEER",
+      "batch-remote-id@peer",
       "missing@peer",
+      "batch-ambiguous@peer",
       "batch-other@peer",
     ];
     const attachments = [{ type: "context", name: "batch-note", content: "context" }];
@@ -495,15 +513,21 @@ nodeTest(
       attachments,
     });
     const results = records(at(sent, "details", "results"));
+    assert.match(
+      text(prompts[0]),
+      /^Send to "batch-local", "batch-remote@peer", "batch-other@peer":/u,
+    );
     assert.deepEqual(
       results.map(({ to, isError }) => [to, isError]),
       [
         ["batch-local", false],
         ["batch-remote@peer", false],
         ["missing@peer", true],
+        ["batch-ambiguous@peer", true],
         ["batch-other@peer", false],
       ],
     );
+    assert.equal(at(results[3], "details", "reasonCode"), "ambiguous_target");
     await waitFor(() => received.size === 3, "each intended recipient gets the batch");
     const entries = caller.session.sessionManager
       .getEntries()
@@ -533,18 +557,18 @@ nodeTest(
     });
     assert.deepEqual(
       records(at(read, "details", "results")).map((row) => at(row, "details", "text")),
-      ["batc", "batc", undefined, "batc"],
+      ["batc", "batc", undefined, undefined, "batc"],
     );
     const lost = await failureOf(
       executeIntercom(caller, {
         action: "send",
-        to: ["first@drop", "second@drop"],
+        to: ["first@drop"],
         message: "handed over",
       }),
     );
     assert.deepEqual(
       records(at(lost, "details", "results")).map((row) => at(row, "details", "deliveryUnknown")),
-      [true, true],
+      [true],
     );
     const notRun = await failureOf(
       executeIntercom(caller, {
@@ -558,54 +582,131 @@ nodeTest(
       [false, false],
     );
     assert.match(notRun.message, /Update pi-subagents on that device before retrying/u);
-    assert.equal(devices.calls().length, 4, "each send or last batch opens a single SSH");
+    assert.equal(devices.calls().length, 6);
     assert.deepEqual(
       devices.requests("peer").map((request) => at(JSON.parse(request), "command")),
-      ["batch", "batch"],
+      ["list", "batch", "list", "batch"],
     );
+    assert.equal(devices.requests("drop").length, 1, "a single target needs no SSH preflight");
   },
 );
 
-nodeTest("large device batches keep every receipt in input order across SSH chunks", async (t) => {
+nodeTest("native and external batches collapse remote aliases across SSH chunks", async (t) => {
   const devices = standInDevices(t);
-  const remote = new RemoteDevices({ device: "home", otherDevices: ["peer"] }, false);
-  const targets = Array.from({ length: 19 }, (_, index) => ({
+  const config = { device: "home", otherDevices: ["peer"] };
+  const remote = new RemoteDevices(config, false);
+  const native = await makeSession(t, "native-batch-owner", { config });
+  const external: ExternalToolPeer = {
+    devices: remote,
+    ensureConnected: async () => fixtureClient,
+    wakeStatusNote: () => "",
+    queuedInboundCount: () => 0,
+    setWorkingOn: () => undefined,
+    markActivity: () => undefined,
+    syncPresence: () => undefined,
+    senderInfo: () => ({
+      id: text(fixtureClient.sessionId),
+      name: "external-batch-owner",
+      cwd: root,
+    }),
+  };
+  const names = Array.from({ length: 17 }, (_, index) => `chunk-recipient-${index}`);
+  const ids = names.map((_, index) => `chunk-id-${index}`);
+  const sendCounts = new Map<string, number>();
+  const readCounts = new Map<string, number>();
+  for (const [index, name] of names.entries()) {
+    const client = new IntercomClient();
+    const id = text(ids[index]);
+    t.after(() => client.disconnect());
+    client.on("message", () => sendCounts.set(id, (sendCounts.get(id) ?? 0) + 1));
+    client.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+      readCounts.set(id, (readCounts.get(id) ?? 0) + 1);
+      client.respondLast(requestId, {
+        session: { id, name, cwd: root, model: "fixture" },
+        entryId: `entry-${id}`,
+        text: name,
+        offset: 0,
+        totalLength: name.length,
+      });
+    });
+    await client.connect({ name, cwd: root, model: "fixture" }, id);
+  }
+
+  const remoteTargets = names.map((name) => ({
     kind: "remote" as const,
     origin: "home",
     device: "peer",
-    name: `chunk-missing-${index}`,
+    name,
   }));
-  const cancelled = await remote.sendBatch(fixtureClient, targets, {
+  const cancelled = await remote.sendBatch(fixtureClient, remoteTargets, {
     options: { text: "Do not start SSH" },
     signal: AbortSignal.abort(),
   });
-  const ids = cancelled.map((item) => {
+  const cancelledIds = cancelled.map((item) => {
     assert.ok(!item.ok && item.error instanceof SendError);
     assert.equal(item.error.outcome.kind, "not-sent");
     return item.error.outcome.messageId;
   });
-  assert.equal(new Set(ids).size, targets.length);
+  assert.equal(new Set(cancelledIds).size, names.length);
   assert.deepEqual(devices.calls(), []);
 
-  const sent = await remote.sendBatch(fixtureClient, targets, { options: { text: "Chunked" } });
-  const read = await remote.lastBatch(targets, {});
-  assert.equal(sent.length, targets.length);
-  for (const [index, item] of read.entries()) {
-    assert.ok(!item.ok && item.error instanceof Error);
-    assert.equal(item.error.message, `chunk-missing-${index}@peer: Session not found`);
+  const targets = names.map((name) => `${name}@peer`);
+  const duplicate = `${text(ids[0])}@peer`;
+  const to = [...targets, duplicate];
+  for (const execute of [
+    (params: IntercomToolParams) => executeIntercom(native, { ...params }),
+    (params: IntercomToolParams) => executeExternalIntercomTool(external, params, undefined),
+  ]) {
+    const sent = await execute({ action: "send", to, message: "Chunked" });
+    const read = await execute({ action: "last", to });
+    for (const result of [sent, read]) {
+      assert.deepEqual(
+        records(at(result, "details", "results")).map(({ to: target, isError }) => [
+          target,
+          isError,
+        ]),
+        targets.map((target) => [target, false]),
+      );
+    }
+    assert.deepEqual(
+      records(at(read, "details", "results")).map((row) => at(row, "details", "text")),
+      names,
+    );
   }
-  const batches = devices
-    .requests("peer")
-    .map((request) => records(record(JSON.parse(request))["requests"]));
   assert.deepEqual(
-    batches.map((batch) => batch.length),
-    [16, 3, 16, 3],
+    ids.map((id) => sendCounts.get(id)),
+    ids.map(() => 2),
   );
-  const expected = targets.map((target) => target.name);
   assert.deepEqual(
-    batches.flat().map(({ to }) => to),
-    [...expected, ...expected],
+    ids.map((id) => readCounts.get(id)),
+    ids.map(() => 2),
   );
+  const journal = native.session.sessionManager
+    .getEntries()
+    .filter((entry) => entry.type === "custom" && entry.customType === "intercom_sent");
+  assert.deepEqual(new Set(journal.map((entry) => at(entry, "data", "to"))), new Set(targets));
+  assert.equal(journal.length, targets.length);
+  const requests = devices.requests("peer").map((request) => record(JSON.parse(request)));
+  assert.deepEqual(
+    requests.map(({ command }) => command),
+    Array.from({ length: 4 }, () => ["list", "batch", "batch"]).flat(),
+  );
+  for (const offset of [0, 3, 6, 9]) {
+    const first = records(at(requests[offset + 1], "requests"));
+    const second = records(at(requests[offset + 2], "requests"));
+    assert.deepEqual([first.length, second.length], [16, 1]);
+    assert.deepEqual(
+      [...first, ...second].map(({ to: id }) => id),
+      ids,
+    );
+    if (offset % 6 === 0) {
+      assert.ok([...first, ...second].every(({ command }) => command === "send-exact"));
+    } else {
+      assert.ok(
+        [...first, ...second].every(({ command, exact }) => command === "last" && exact === true),
+      );
+    }
+  }
 });
 
 nodeTest("remote batch envelopes keep malformed items from aborting their neighbors", () => {
@@ -643,6 +744,49 @@ nodeTest("remote batch envelopes keep malformed items from aborting their neighb
   assert.match(
     text(at(JSON.parse(invalid.stdout), "error")),
     /Expected 1\.\.16 batch request items/u,
+  );
+});
+
+nodeTest("remote CLI deduplicates resolved IDs even without a sender-side preflight", async (t) => {
+  const devices = standInDevices(t);
+  const remote = new RemoteDevices({ device: "home", otherDevices: ["peer"] }, false);
+  const recipient = new IntercomClient();
+  t.after(() => recipient.disconnect());
+  const name = "raw-batch-target";
+  const id = "raw-batch-session-id";
+  let sends = 0;
+  let reads = 0;
+  recipient.on("message", () => {
+    sends += 1;
+  });
+  recipient.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+    reads += 1;
+    recipient.respondLast(requestId, {
+      session: { id, name, cwd: root, model: "fixture" },
+      entryId: "answer",
+      text: "reply",
+      offset: 0,
+      totalLength: 5,
+    });
+  });
+  await recipient.connect({ name, cwd: root, model: "fixture" }, id);
+  const targets = [
+    { kind: "remote" as const, origin: "home", device: "peer", name },
+    { kind: "remote" as const, origin: "home", device: "peer", name: id, exact: true as const },
+  ];
+  const sent = await remote.sendBatch(fixtureClient, targets, { options: { text: "Once" } });
+  const read = await remote.lastBatch(targets, {});
+  assert.ok(sent[0]?.ok === true && sent[0].value.delivered);
+  assert.ok(read[0]?.ok === true && !("error" in read[0].value) && read[0].value.text === "reply");
+  for (const duplicate of [sent[1], read[1]]) {
+    assert.ok(duplicate?.ok === false && duplicate.error instanceof Error);
+    assert.match(duplicate.error.message, /Duplicate batch target/u);
+  }
+  await recipient.listSessions(); // Socket barrier for any delivery before the batch replies.
+  assert.deepEqual([sends, reads], [1, 1]);
+  assert.deepEqual(
+    devices.requests("peer").map((request) => at(JSON.parse(request), "command")),
+    ["batch", "batch"],
   );
 });
 

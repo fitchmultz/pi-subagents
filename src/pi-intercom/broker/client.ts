@@ -605,13 +605,13 @@ export class IntercomClient extends EventEmitter {
   }
 
   async last(
-    to: string,
+    target: string | BrokerTarget,
     query: LastMessageQuery = {},
     signal?: AbortSignal,
   ): Promise<LastMessageResult> {
     return await this.lastRequests.last(
       this.requireActiveSocket(),
-      to,
+      target,
       query,
       {
         lastMessages: this.registration?.lastMessages === true,

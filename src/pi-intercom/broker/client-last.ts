@@ -22,6 +22,7 @@ import {
 } from "../types.ts";
 import { writeMessage } from "./framing.ts";
 import { PendingRequests } from "./connection.ts";
+import type { BrokerTarget } from "./targets.ts";
 
 /** A peer's read of this session or, for a main, of its exited `parked` child. */
 export function lastRequest(msg: UnknownRecord): {
@@ -75,12 +76,12 @@ export class LastMessageRequests {
 
   async last(
     socket: net.Socket,
-    to: string,
+    target: string | BrokerTarget,
     query: LastMessageQuery,
     supported: ReadCapabilities,
     signal?: AbortSignal,
   ): Promise<LastMessageResult> {
-    const result = await this.request(socket, to, query, supported, signal);
+    const result = await this.request(socket, target, query, supported, signal);
     return isLastMessageResult(result) ? result : { error: "Invalid last-message response" };
   }
   async receipt(
@@ -94,7 +95,7 @@ export class LastMessageRequests {
   }
   private async request(
     socket: net.Socket,
-    to: string,
+    target: string | BrokerTarget,
     query: unknown,
     supported: ReadCapabilities,
     signal?: AbortSignal,
@@ -111,6 +112,7 @@ export class LastMessageRequests {
     if (isReceiptQuery(query) && !supported.receiptReads) {
       return Promise.reject(new Error("publication_unavailable"));
     }
+    const { to, exact } = typeof target === "string" ? { to: target } : target;
     let abort: Disposable | undefined;
     return await new Promise<NativeReadResult>((resolve, reject) => {
       const requestId = randomUUID();
@@ -121,7 +123,12 @@ export class LastMessageRequests {
         () => new Error(LAST_MESSAGE_TIMEOUT_ERROR),
       );
       try {
-        writeMessage(socket, { type: "last_request", requestId, to, query });
+        writeMessage(socket, {
+          type: "last_request",
+          requestId,
+          ...(exact ? { toId: to } : { to }),
+          query,
+        });
         if (signal !== undefined) {
           abort = addAbortListener(signal, () => {
             const pending = this.pending.take(requestId);

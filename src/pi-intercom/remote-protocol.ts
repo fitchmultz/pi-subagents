@@ -21,6 +21,7 @@ interface RemoteLastItem {
   readonly command: "last";
   readonly device?: string;
   readonly to: string;
+  readonly exact?: true;
   readonly query: LastMessageQuery;
 }
 

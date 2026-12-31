@@ -25,7 +25,7 @@ import {
   safeLabel,
 } from "../validation.ts";
 import { frameSizeError, reachable, serializeFrame, writeFrame } from "./framing.ts";
-import { findSessions } from "./targets.ts";
+import { findSessions, parseBrokerTarget, type BrokerTarget } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
 export type NativeReadResult = LastMessageResult | ReceiptResult;
@@ -208,19 +208,20 @@ function matchesLastPage(
 
 function lastRequest(message: UnknownRecord): {
   readonly requestId: string;
-  readonly to: string;
+  readonly target: BrokerTarget;
   readonly query: NativeReadQuery;
 } {
-  const { requestId, to, query } = message;
+  const { requestId, query } = message;
+  const target = parseBrokerTarget(message);
   if (
     !safeLabel(requestId) ||
     requestId.length > 256 ||
-    typeof to !== "string" ||
+    target === undefined ||
     !isNativeReadQuery(query)
   ) {
     throw new Error("Invalid last message request");
   }
-  return { requestId, to, query };
+  return { requestId, target, query };
 }
 
 function respondLast(socket: net.Socket, requestId: string, result: NativeReadResult): void {
@@ -252,7 +253,8 @@ export class LastMessageRelay {
     candidates = this.sessions,
   ): void {
     const message = lastRequest(input);
-    const targets = findSessions(candidates, message.to, fromId);
+    const { to, exact } = message.target;
+    const targets = findSessions(candidates, to, fromId, exact);
     const from = this.sessions.get(fromId);
     if (!reachable(from)) {
       return;
@@ -260,7 +262,7 @@ export class LastMessageRelay {
     const [recipient] = targets;
     const via = targets.length === 1 && recipient ? reader(recipient.info.id) : undefined;
     const error =
-      unavailable(targets, message.to, this.pending.size, { query: message.query, via }) ??
+      unavailable(targets, to, this.pending.size, { query: message.query, via }) ??
       (recipient && this.forward(from.info, message, recipient, via));
     if (error !== undefined) {
       respondLast(from.socket, message.requestId, { error });
