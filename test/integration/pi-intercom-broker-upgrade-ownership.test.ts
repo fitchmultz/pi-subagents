@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -32,7 +33,7 @@ import {
   observeClaimRead,
   release,
   stopReplacement,
-} from "./pi-intercom-broker-upgrade-fixture.ts";
+} from "../support/pi-intercom-broker-upgrade-fixture.ts";
 
 function observeContendedClaim(marker: string): string {
   return `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';

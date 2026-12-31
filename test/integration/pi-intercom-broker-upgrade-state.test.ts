@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +10,7 @@ import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { ensureBrokerReady } from "../../src/pi-intercom/broker/spawn.ts";
-import { assertDefined, json, numberValue } from "../support/assertions.ts";
+import { json, numberValue } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import {
@@ -26,7 +27,7 @@ import {
   parkedPair,
   release,
   stopReplacement,
-} from "./pi-intercom-broker-upgrade-fixture.ts";
+} from "../support/pi-intercom-broker-upgrade-fixture.ts";
 
 nodeTest("zombie incumbent death after snapshot preserves parked mail", async (t) => {
   isolateUpgrade(t);

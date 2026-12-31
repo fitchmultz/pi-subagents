@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -28,7 +29,7 @@ import {
   parkedPair,
   release,
   stopReplacement,
-} from "./pi-intercom-broker-upgrade-fixture.ts";
+} from "../support/pi-intercom-broker-upgrade-fixture.ts";
 
 for (const role of ["observing", "initiating"]) {
   nodeTest(`${role} upgrade recovers after delayed publication_ack rollback`, async (t) => {

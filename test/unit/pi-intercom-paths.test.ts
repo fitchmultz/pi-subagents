@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { record } from "../support/assertions.ts";
+import { setTestEnv } from "../support/cleanup.ts";
 import {
   agentObservationSocketPath,
   getBrokerRuntimeDir,
@@ -22,15 +23,20 @@ import {
 import { waitForBroker } from "../../src/pi-intercom/broker/spawn.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 
+function sessionRoot(t: TestContext, root: string): void {
+  setTestEnv(t, {
+    HOME: root,
+    PI_CODING_AGENT_DIR: `${root}/agent`,
+    TMPDIR: `${root}/tmp`,
+    PI_INTERCOM_RUNTIME_DIR: undefined,
+  });
+}
+
 nodeTest("default socket is pure, UID-scoped and independent of all session directories", (t) => {
-  t.mock.property(process, "env", { ...process.env });
   t.mock.property(process, "platform", "linux");
-  delete process.env["PI_INTERCOM_RUNTIME_DIR"];
   const uid = t.mock.property(process, "getuid", () => 501);
   for (const root of ["/first", "/second"]) {
-    process.env["HOME"] = root;
-    process.env["PI_CODING_AGENT_DIR"] = `${root}/agent`;
-    process.env["TMPDIR"] = `${root}/tmp`;
+    sessionRoot(t, root);
     assert.equal(getBrokerSocketPath(), "/tmp/pi-intercom-501/broker.sock");
   }
   uid.mock.mockImplementation(() => 502);
@@ -38,22 +44,17 @@ nodeTest("default socket is pure, UID-scoped and independent of all session dire
 });
 
 nodeTest("Android defaults to its shared Termux prefix rather than session HOME or TMPDIR", (t) => {
-  t.mock.property(process, "env", { ...process.env });
   t.mock.property(process, "platform", "android");
   t.mock.property(process, "getuid", () => 10442);
-  delete process.env["PI_INTERCOM_RUNTIME_DIR"];
-  process.env["PREFIX"] = "/data/data/com.termux/files/usr";
+  setTestEnv(t, { PREFIX: "/data/data/com.termux/files/usr" });
   for (const root of ["/first", "/second"]) {
-    process.env["HOME"] = root;
-    process.env["PI_CODING_AGENT_DIR"] = `${root}/agent`;
-    process.env["TMPDIR"] = `${root}/tmp`;
+    sessionRoot(t, root);
     assert.equal(
       getBrokerSocketPath(),
       "/data/data/com.termux/files/usr/tmp/pi-intercom-10442/broker.sock",
     );
   }
-  delete process.env["PREFIX"];
-  process.env["TMPDIR"] = "/native-android-tmp";
+  setTestEnv(t, { PREFIX: undefined, TMPDIR: "/native-android-tmp" });
   assert.equal(getBrokerSocketPath(), "/native-android-tmp/pi-intercom-10442/broker.sock");
 });
 
@@ -93,10 +94,7 @@ function isolatedRuntime(t: TestContext): string {
     join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"),
   );
   t.after(() => root.remove());
-  t.mock.property(process, "env", {
-    ...process.env,
-    PI_INTERCOM_RUNTIME_DIR: join(root.path, "ic"),
-  });
+  setTestEnv(t, { PI_INTERCOM_RUNTIME_DIR: join(root.path, "ic") });
   return root.path;
 }
 

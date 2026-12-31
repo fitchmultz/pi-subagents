@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
@@ -20,7 +21,7 @@ import {
   isolateUpgrade,
   release,
   stopReplacement,
-} from "./pi-intercom-broker-upgrade-fixture.ts";
+} from "../support/pi-intercom-broker-upgrade-fixture.ts";
 
 for (const [cause, expected] of [
   ["timeout", /broker status timed out/i],
