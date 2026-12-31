@@ -56,8 +56,11 @@ function repository(host: string, path: string): string | undefined {
 
 // Git's scp-like syntax and transport URLs identify the same hosted repository.
 function parseScpOrigin(address: string): string | undefined {
-  const scp = /^(?:[^/@:]+@)?([\w.-]+):([^/:].*)$/u.exec(address);
-  if (scp?.[1] === undefined || scp[2] === undefined || /^[A-Za-z]:\\/u.test(address)) {
+  if (/^[A-Za-z]:[\\/]/u.test(address)) {
+    return;
+  }
+  const scp = /^(?:[^/@:]+@)?([\w.-]+):((?!\/\/)[^:].*)$/u.exec(address);
+  if (scp?.[1] === undefined || scp[2] === undefined) {
     return;
   }
   return repository(sshHost(scp[1]), scp[2]);

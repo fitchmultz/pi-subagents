@@ -346,6 +346,8 @@ nodeTest(
       "alto::<binding>::https://git.workos.cloud/org/repo.git",
       "helper::one::two::ssh://git@git.workos.cloud/org/repo.git",
       "helper::git@git.workos.cloud:org/repo.git",
+      "git@git.workos.cloud:/org/repo.git",
+      "helper::git@git.workos.cloud:/org/repo.git",
     ]) {
       setOrigin(repo, origin);
       assert.equal(await lookupRepositoryIdentity(repo), originHash("git.workos.cloud/org/repo"));
@@ -363,6 +365,10 @@ nodeTest(
     setOrigin(noOrigin, "helper::file:///tmp/example.git");
     assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
     setOrigin(noOrigin, "helper::/tmp/example.git");
+    assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
+    setOrigin(noOrigin, "C:/Users/dev/example.git");
+    assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
+    setOrigin(noOrigin, "helper::C:/Users/dev/example.git");
     assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
 
     const unrelated = path.join(root, "unrelated");
