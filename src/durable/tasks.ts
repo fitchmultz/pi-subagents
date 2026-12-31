@@ -694,10 +694,8 @@ export function tasks(
             if (queued !== undefined) {
               return queued;
             }
-            return waitForSettlement(p, stop, submissionId, {
-              secondary: run.secondary,
-              usageStart,
-            });
+            // The settled phase owns waits and excludes already-consumed keys.
+            return settledNext(submissionId, { usageStart });
           }
           const key = `secondary:${message.operationId}`;
           const admitted = await child.admit(tx, {
@@ -720,10 +718,7 @@ export function tasks(
           if (queued !== undefined) {
             return queued;
           }
-          return waitForSettlement(p, stop, submissionId, {
-            secondary: run.secondary,
-            usageStart,
-          });
+          return settledNext(submissionId, { usageStart });
         }, context);
       },
       settled: async ({ input, state }, runtime, context) => {

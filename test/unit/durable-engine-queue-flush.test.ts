@@ -56,6 +56,7 @@ nodeTest(
         assert.equal(h.admissions.at(-1)?.draft.content, "steer");
         assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
         assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:steer:3");
+        await h.step(reporter);
         const waiting = await h.step(reporter);
         assert.equal(waiting["status"], "sleeping");
         assert.deepEqual(
@@ -71,6 +72,53 @@ nodeTest(
         1,
       );
     }
+  },
+);
+
+nodeTest(
+  "resuming a yielded run flushes backlog without rearming a consumed settlement",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const reporter = numberValue(run["reporterId"]);
+    const child = numberValue(run["conversationId"]);
+    const send = (message: string, id: number) =>
+      h.call("intercom", { action: "send", to: child, message }, id);
+    assert.equal((await send("first", 2))["status"], "queued");
+    assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "flush");
+    assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "settled");
+    const sleeping = await h.step(reporter);
+    assert.equal(sleeping["status"], "sleeping");
+    assert.deepEqual(
+      records(sleeping["signals"]).map((item) => item["key"]),
+      ["settled", "stop", "secondary:2"],
+    );
+    const first = h.admissions.at(-1);
+    assert.equal(first?.draft.content, "Intercom from 1: first");
+    parkYield(h, child, "waiting");
+    assert.equal((await send("later", 3))["status"], "queued");
+    const queued = h.submissions.get(first.id);
+    assert.equal(queued?.status, "queued");
+    // Cancel the queued steer without settling the live primary, then continue the yield.
+    h.inbox(child).items = [];
+    h.submissions.set(first.id, { ...queued, status: "unanswered", reason: "aborted" });
+    h.signals.set(`${reporter}:secondary:2`, { status: "unanswered", reason: "aborted" });
+    const live = h.doc(h.live, child).run;
+    assert.ok(live);
+    delete live.yield;
+    assert.equal(record((await h.wake(reporter))["checkpoint"])["phase"], "flush");
+    assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "settled");
+    const waiting = await h.step(reporter);
+    assert.equal(waiting["status"], "sleeping");
+    assert.deepEqual(
+      records(waiting["signals"]).map((item) => item["key"]),
+      ["settled", "stop", "secondary:3"],
+    );
+    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: later");
+    h.hostToolBoundary(child);
+    h.settleRun(child, { answer: "done" });
+    assert.equal((await h.step(reporter))["status"], "terminal");
+    assert.equal((await h.runs("inspect", 1))["status"], "answered");
   },
 );
 
@@ -125,6 +173,7 @@ nodeTest(
     assert.equal(h.submissions.get(primary.id)?.status, "placed");
     assert.deepEqual(prompt.notify, { taskId: reporter, key: "settled" });
     parkYield(h, to, "Draft answer");
+    await h.step(reporter);
     assert.equal((await h.step(reporter))["status"], "sleeping");
     const childInput = () =>
       h.admissions.findLast((item) => item.conversationId === to)?.draft.content;
@@ -237,8 +286,8 @@ nodeTest("queued guidance cannot bypass messages while the reporter catches up",
   assert.equal((await h.runs("continue", 4, { prompt: "guidance" }, 7))["status"], "queued");
   assert.equal(h.admissions.length, 1);
   h.settle(primary.id, "answered");
-  assert.equal((await h.step(reporter))["status"], "sleeping");
-  await h.step(reporter);
+  assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "settled");
+  assert.equal((await h.step(reporter))["status"], "terminal");
   const settled = await h.runs("inspect", 4);
   const successor = await h.runs("inspect", numberValue(settled["successor"]));
   const followup = numberValue(successor["reporterId"]);
@@ -267,6 +316,7 @@ nodeTest(
     await h.step(reporter);
     assert.equal((await send("fourth", 5))["status"], "queued");
     assert.equal(h.admissions.length, 2);
+    await h.step(reporter);
     await h.step(reporter);
     await h.step(reporter);
     assert.equal((await h.step(reporter))["status"], "sleeping");
@@ -298,6 +348,7 @@ nodeTest(
     await h.call("intercom", { action: "send", to: child, message: "second keep" }, 3);
     assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "flush");
     assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "flush");
+    await h.step(reporter);
     assert.equal((await h.step(reporter))["status"], "sleeping");
     const primary = h.admissions[0];
     const firstKeep = h.admissions[1];
@@ -534,6 +585,7 @@ nodeTest(
     assert.equal(record(resumed["checkpoint"])["phase"], "flush");
     assert.equal(h.submissions.get(replacementInput.id)?.status, "placed");
     assert.equal(h.doc(h.live, child).run?.inputs.includes(replacementInput.id), true);
+    await h.step(replacementReporter);
     assert.equal((await h.step(replacementReporter))["status"], "sleeping");
     const message = h.admissions.at(-1);
     assert.ok(message);
@@ -832,6 +884,7 @@ nodeTest(
     assert.equal(resumed["status"], "running");
     assert.equal(record(resumed["checkpoint"])["phase"], "flush");
     assert.equal(h.submissions.get(replacementInput.id)?.status, "placed");
+    await h.step(replacementReporter);
     assert.equal((await h.step(replacementReporter))["status"], "sleeping");
     const message = h.admissions.at(-1);
     assert.ok(message);

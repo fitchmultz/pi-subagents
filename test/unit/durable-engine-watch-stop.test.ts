@@ -86,6 +86,7 @@ nodeTest("reporters wait only for outstanding submission and stop signals", asyn
   await h.step(reporter);
   await h.step(reporter);
   await h.step(reporter);
+  await h.step(reporter);
   async function settle(index: number) {
     const item = h.admissions[index];
     assert.ok(item?.draft.notify);
@@ -170,13 +171,11 @@ for (const outcome of ["tool boundary", "queued stop", "accept", "restore"] as c
       assert.equal(h.submissions.get(hostFollowup)?.status, "placed");
       assert.equal(h.submissions.get(input.id)?.status, "unanswered");
     } else {
-      const messages = ["first later wake", "second later wake"];
-      for (const [index, message] of messages.entries()) {
-        assert.equal(
-          (await h.call("intercom", { action: "send", to, message }, index + 10))["status"],
-          "queued",
-        );
-      }
+      const first = { action: "send", to, message: "first later wake" };
+      const second = { ...first, message: "second later wake" };
+      const receipt = await h.call("intercom", first, 10);
+      assert.equal(receipt["status"], "queued");
+      assert.equal((await h.call("intercom", second, 11))["status"], "queued");
       const pendingWatch = h.step(wakeReporter);
       h.hostToolBoundary(to);
       const woke = await resolvesWithin(pendingWatch, "wake reporter missed tool boundary");
@@ -189,12 +188,14 @@ for (const outcome of ["tool boundary", "queued stop", "accept", "restore"] as c
       assert.equal(h.submissions.get(hostFollowup)?.status, "queued");
       assert.deepEqual(h.inbox(to).items, [followUp]);
       await h.step(wakeReporter);
+      await h.step(wakeReporter);
       assert.equal((await h.step(wakeReporter))["status"], "sleeping");
       const sent = h.admissions.slice(-2);
       assert.deepEqual(
         sent.map(({ draft }) => draft.content),
-        messages.map((message) => `Intercom from 1: ${message}`),
+        [first, second].map(({ message }) => `Intercom from 1: ${message}`),
       );
+      assert.deepEqual(await h.call("intercom", first, 10), receipt);
       assert.deepEqual(h.inbox(to).items, [
         followUp,
         ...sent.map(({ id }) => ({ id, mode: "steer", onAbort: "keep" })),
