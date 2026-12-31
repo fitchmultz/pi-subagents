@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { text, textAt } from "../support/assertions.ts";
-import { deferCleanup } from "../support/cleanup.ts";
+import { deferCleanup, setTestEnv } from "../support/cleanup.ts";
 import { waitForValue } from "../support/native-readiness.ts";
 import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 import { harnessTempDir } from "../support/intercom-harness-fixtures.ts";
@@ -84,7 +84,10 @@ nodeTest(
     first.reject(new Error("wake transport lost"));
     await waitForValue(() => (peer.queue.length === 2 ? true : undefined), 2000);
     assert.equal(calls.length, 2);
-    assert.match(text(peer.queue.take()?.text), /first[\s\S]*second/u);
+    const batch = peer.queue.take();
+    assert.ok(batch);
+    assert.match(batch.text, /first[\s\S]*second/u);
+    batch.commit();
     assert.equal(peer.queue.hasPending, false);
   },
 );
@@ -115,6 +118,8 @@ nodeTest(
       { cwd: repo, stdio: "ignore" },
     );
     const next = harnessTempDir(t);
+    // Outside a checkout the native metadata probe returns without launching Git.
+    execFileSync("git", ["init", "--initial-branch=new-branch"], { cwd: next, stdio: "ignore" });
     const bin = harnessTempDir(t);
     const peer = makePeer(t, "presence-cwd", async () => ({ ok: false }), repo);
     await peer.ensureConnected();
@@ -139,8 +144,7 @@ setInterval(() => {
 `,
       { mode: 0o700 },
     );
-    t.mock.property(process, "env", {
-      ...process.env,
+    setTestEnv(t, {
       PATH: `${bin}${path.delimiter}${process.env["PATH"] ?? ""}`,
     });
     try {
