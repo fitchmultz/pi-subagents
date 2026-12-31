@@ -901,8 +901,10 @@ A process is never killed merely to recover broker startup.
 Startup distinguishes absent, live and uncertain ownership. An unreadable or
 invalid PID record is uncertain, not permission to launch another broker.
 A startup claim stays owned while its process is live, regardless of age.
-Only a proven exited or replaced owner permits reclaiming it. Claims carry
-the same native process identity and Android clock as broker PID records.
+Only a proven exited or replaced owner permits reclaiming it. On Android, a
+confirmed prior-boot ID rules out the owner of a broker PID record or startup
+claim before probing the PID, even without a saved birth identity. Permission
+denied alone leaves ownership uncertain.
 Incomparable identities remain blocking; a timestamp alone cannot prove PID reuse.
 Each broker keeps the claim's file descriptor open and releases only the same
 device/inode, leaving a replacement claim untouched. Shutdown likewise removes

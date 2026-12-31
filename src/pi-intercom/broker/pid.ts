@@ -1,6 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
-import { isLinuxProcessReplaced, readLinuxProcess } from "../../shared/linux-process.ts";
+import {
+  isLinuxProcessReplaced,
+  isPreviousAndroidBoot,
+  readLinuxProcess,
+} from "../../shared/linux-process.ts";
 import { brokerPackageVersion, isBrokerVersion } from "./version.ts";
 import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 import {
@@ -37,8 +41,18 @@ export function brokerPidRecord(): string {
   }version ${brokerPackageVersion()}\n`;
 }
 
+function parseBrokerPid(line: string): number | undefined {
+  const pid = Number(line);
+  return /^[1-9]\d*$/.test(line) && Number.isSafeInteger(pid) ? pid : undefined;
+}
+
 export function isBrokerPidReused(pid: number, record: string, published?: number): boolean {
-  return isBrokerProcessReplaced(pid, record.slice(record.indexOf("\n") + 1), published);
+  const separator = record.indexOf("\n");
+  return (
+    separator >= 0 &&
+    parseBrokerPid(record.slice(0, separator)) !== undefined &&
+    isBrokerProcessReplaced(pid, record.slice(separator + 1), published)
+  );
 }
 
 /** Publication is the observed file mtime, not an untrusted wall-clock field in the record. */
@@ -46,8 +60,8 @@ export function isBrokerProcessReplaced(pid: number, record: string, published?:
   if (process.platform === "linux") {
     return linuxRecordReplaced(pid, record, readLinuxProcess(pid));
   }
-  const [identity = "", savedClock = ""] = record.trim().split("\n");
-  return isChildProcessReplaced(pid, identity, published, parseClock(savedClock));
+  const { identity, clock } = decodeBrokerProcess(record);
+  return isChildProcessReplaced(pid, identity, published, clock);
 }
 
 function linuxRecordReplaced(
@@ -65,14 +79,42 @@ function linuxRecordReplaced(
   );
 }
 
-function parseClock(savedClock: string) {
+function parseClock(savedClock: string | undefined) {
   const matched = /^clock ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}) (time:\[\d+\]) (\d+)$/.exec(
-    savedClock,
+    savedClock ?? "",
   );
   const [, boot, namespace, at] = matched ?? [];
   return boot !== undefined && namespace !== undefined && at !== undefined
     ? { boot, namespace, at }
     : undefined;
+}
+
+const VERSION_LINE = /^version (\S+)$/;
+
+function decodeBrokerProcess(payload: string) {
+  const lines = payload.replace(/\n$/, "").split("\n");
+  const [first = ""] = lines;
+  const clockOnly = /^clock\b/.test(first);
+  const clockIndex = clockOnly ? 0 : 1;
+  const trailer = lines[clockIndex + 1];
+  // A birth is optional, with a PGID at the end when present. Older writers omitted the version.
+  const clockLayout =
+    lines.length <= clockIndex + 2 &&
+    (clockOnly || (!/^version\b/.test(first) && /(?:^| )[1-9]\d*$/.test(first))) &&
+    (trailer === undefined || VERSION_LINE.test(trailer));
+  const versions = lines.filter((line) => /^version\b/.test(line));
+  return {
+    identity: clockOnly ? "" : first,
+    clock: clockLayout ? parseClock(lines[clockIndex]) : undefined,
+    version: versions.length === 1 ? VERSION_LINE.exec(versions[0] ?? "")?.[1] : undefined,
+  };
+}
+
+export function isBrokerFromPreviousBoot(payload: string): boolean {
+  return (
+    process.platform === "android" &&
+    isPreviousAndroidBoot(decodeBrokerProcess(payload).clock?.boot)
+  );
 }
 
 type BrokerOwner =
@@ -88,6 +130,14 @@ type BrokerOwner =
     }
   | { readonly kind: "uncertain"; readonly reason: string };
 
+interface BrokerRecord {
+  readonly kind: "record";
+  readonly pid: number;
+  readonly payload: string;
+  readonly published: number;
+  readonly evidence: ReturnType<typeof decodeBrokerProcess>;
+}
+
 function readPidFile(path: string): { raw: string; published: number } {
   const fd = openSync(path, "r");
   try {
@@ -97,14 +147,7 @@ function readPidFile(path: string): { raw: string; published: number } {
   }
 }
 
-function brokerOwnerRecord(pidPath: string):
-  | Exclude<BrokerOwner, { kind: "live" }>
-  | {
-      readonly kind: "record";
-      readonly pid: number;
-      readonly raw: string;
-      readonly published: number;
-    } {
+function brokerOwnerRecord(pidPath: string): Exclude<BrokerOwner, { kind: "live" }> | BrokerRecord {
   let raw: string;
   let published: number;
   try {
@@ -114,10 +157,15 @@ function brokerOwnerRecord(pidPath: string):
       ? { kind: "absent" }
       : { kind: "uncertain", reason: `Cannot read broker PID record: ${errorMessage(error)}` };
   }
-  const [first = ""] = raw.trim().split("\n");
-  const pid = Number(first);
-  if (!/^[1-9]\d*$/.test(first) || !Number.isSafeInteger(pid)) {
+  const separator = raw.indexOf("\n");
+  const pid = parseBrokerPid(separator < 0 ? raw.trim() : raw.slice(0, separator));
+  if (pid === undefined) {
     return { kind: "uncertain", reason: "Broker PID record is invalid" };
+  }
+  const payload = separator < 0 ? "" : raw.slice(separator + 1);
+  const evidence = decodeBrokerProcess(payload);
+  if (isPreviousAndroidBoot(evidence.clock?.boot)) {
+    return { kind: "absent" };
   }
   try {
     process.kill(pid, 0);
@@ -126,7 +174,7 @@ function brokerOwnerRecord(pidPath: string):
       ? { kind: "absent" }
       : { kind: "uncertain", reason: `Cannot establish broker PID ${pid}: ${errorMessage(error)}` };
   }
-  return { kind: "record", pid, raw, published };
+  return { kind: "record", pid, payload, published, evidence };
 }
 
 export function readBrokerOwner(pidPath: string): BrokerOwner {
@@ -134,26 +182,27 @@ export function readBrokerOwner(pidPath: string): BrokerOwner {
   if (record.kind !== "record") {
     return record;
   }
-  const { pid, raw, published } = record;
+  const { pid, published, evidence } = record;
   if (process.platform === "linux") {
-    return linuxBrokerOwner(pid, raw, published);
+    return linuxBrokerOwner(record);
   }
   const status = readChildProcessStatus(pid);
-  if (status?.zombie === true || isBrokerPidReused(pid, raw, published)) {
-    return { kind: "absent" };
-  }
-  return liveOwner(raw, pid, published, status?.identity);
-}
-
-function linuxBrokerOwner(pid: number, raw: string, published: number): BrokerOwner {
-  const current = readLinuxProcess(pid);
   if (
-    current?.zombie === true ||
-    linuxRecordReplaced(pid, raw.slice(raw.indexOf("\n") + 1), current)
+    status?.zombie === true ||
+    isChildProcessReplaced(pid, evidence.identity, published, evidence.clock)
   ) {
     return { kind: "absent" };
   }
-  return liveOwner(raw, pid, published, current?.identity);
+  return liveOwner(record, status?.identity);
+}
+
+function linuxBrokerOwner(record: BrokerRecord): BrokerOwner {
+  const { pid, payload } = record;
+  const current = readLinuxProcess(pid);
+  if (current?.zombie === true || linuxRecordReplaced(pid, payload, current)) {
+    return { kind: "absent" };
+  }
+  return liveOwner(record, current?.identity);
 }
 
 export async function observeBrokerOwner(
@@ -165,39 +214,29 @@ export async function observeBrokerOwner(
   if (record.kind !== "record") {
     return record;
   }
-  const { pid, raw, published } = record;
+  const { pid, published, evidence } = record;
   if (process.platform === "linux") {
-    return linuxBrokerOwner(pid, raw, published);
+    return linuxBrokerOwner(record);
   }
   const status = await observeChildProcessStatus(pid, signal);
-  const [identity = "", savedClock = ""] = raw
-    .slice(raw.indexOf("\n") + 1)
-    .trim()
-    .split("\n");
   if (
     status?.zombie === true ||
-    (await observeChildProcessReplaced(pid, identity, {
+    (await observeChildProcessReplaced(pid, evidence.identity, {
       mode: "require-monotonic-or-utc-proof",
       signal,
       published,
-      clock: parseClock(savedClock),
+      clock: evidence.clock,
     }))
   ) {
     return { kind: "absent" };
   }
-  return liveOwner(raw, pid, published, status?.identity);
+  return liveOwner(record, status?.identity);
 }
 
-function liveOwner(
-  raw: string,
-  pid: number,
-  published: number,
-  observed: string | undefined,
-): BrokerOwner {
-  const [, identity = "", savedClock = ""] = raw.split("\n");
-  const versions = raw.split("\n").filter((line) => /^version\b/.test(line));
-  const version = versions[0]?.match(/^version (.+)$/)?.[1];
-  if (versions.length !== 1 || !isBrokerVersion(version)) {
+function liveOwner(record: BrokerRecord, observed: string | undefined): BrokerOwner {
+  const { pid, published, evidence } = record;
+  const { identity, clock, version } = evidence;
+  if (!isBrokerVersion(version)) {
     return { kind: "uncertain", reason: "Invalid broker version record" };
   }
   return {
@@ -205,7 +244,7 @@ function liveOwner(
     pid,
     identity,
     published,
-    clock: parseClock(savedClock),
+    clock,
     hasNativeIdentity: identity !== "" && observed === identity,
     version,
   };
