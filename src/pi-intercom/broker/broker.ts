@@ -45,7 +45,6 @@ import {
   type SessionInfo,
   type Message,
   type BrokerMessage,
-  type SendResult,
 } from "../types.ts";
 
 import { errorMessage, isRecord, type UnknownRecord } from "../../shared/unknown.ts";
@@ -101,24 +100,6 @@ function assertSessionInfoFitsFrame(info: SessionInfo): void {
   if (error) {
     throw error;
   }
-}
-
-function deliveryAcknowledgement(receipt: SendResult): BrokerMessage {
-  if (!receipt.accepted) {
-    return {
-      type: "delivery_failed",
-      messageId: receipt.id,
-      reason: receipt.reason ?? "Delivery failed",
-    };
-  }
-  if (receipt.queued === true) {
-    return {
-      type: "delivery_queued",
-      messageId: receipt.id,
-      reason: receipt.reason ?? "Message queued",
-    };
-  }
-  return { type: "delivered", messageId: receipt.id };
 }
 
 interface UpgradeControl {
@@ -714,8 +695,7 @@ class IntercomBroker {
         return;
       }
       this.touchActivity(currentId, true);
-      const receipt = this.sendToSession(target.info.id, fromSession.info, message);
-      writeMessage(socket, deliveryAcknowledgement(receipt));
+      writeFrame(socket, this.sendToSession(target, fromSession.info, message));
       return;
     }
     writeMessage(socket, {
@@ -796,19 +776,18 @@ class IntercomBroker {
     session.info = nextInfo;
   }
 
-  private sendToSession(toId: string, from: SessionInfo, message: Message): SendResult {
-    const target = this.sessions.get(toId);
-    const reason = this.deliverMessage(toId, from, message);
+  private sendToSession(target: ParkablePeer, from: SessionInfo, message: Message) {
+    const messageId = message.id;
+    const reason = this.deliverMessage(target.info.id, from, message);
     if (reason !== null) {
-      return { id: message.id, accepted: false, delivered: false, reason };
+      return serializeFrame({ type: "delivery_failed", messageId, reason } satisfies BrokerMessage);
     }
-    const queued = target?.parked !== undefined;
-    return {
-      id: message.id,
-      accepted: true,
-      delivered: !queued,
-      ...(queued ? { queued, reason: this.parking.queueReason(target, message.id) } : {}),
-    };
+    if (target.parked !== undefined) {
+      return this.parking.queueAcknowledgement(target, messageId);
+    }
+    const receipt = { type: "delivered", messageId } satisfies BrokerMessage;
+    const frame = serializeFrame({ ...receipt, recipient: target.info.id } satisfies BrokerMessage);
+    return frameSizeError(frame.size) === null ? frame : serializeFrame(receipt);
   }
 
   /** Update liveness/intercom-activity timestamps for a connected session. */
