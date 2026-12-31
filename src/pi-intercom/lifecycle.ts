@@ -164,25 +164,17 @@ export class IntercomLifecycle {
     return this.git;
   }
   updateGitContext(next: SessionGitContext): boolean {
-    if (
-      this.git?.cwd === next.cwd &&
-      this.git.projectId === next.projectId &&
-      this.git.repoKey === next.repoKey &&
-      this.git.gitRepo === next.gitRepo &&
-      this.git.gitBranch === next.gitBranch &&
-      this.git.gitPending === next.gitPending
-    ) {
-      return false;
-    }
-    this.git = {
-      cwd: next.cwd,
-      projectId: next.projectId,
-      ...(next.repoKey !== undefined ? { repoKey: next.repoKey } : {}),
-      ...(next.gitRepo !== undefined ? { gitRepo: next.gitRepo } : {}),
-      ...(next.gitBranch !== undefined ? { gitBranch: next.gitBranch } : {}),
-      ...(next.gitPending === true ? { gitPending: next.gitPending } : {}),
-    };
-    return true;
+    const previous = this.git;
+    // Even identical presence can describe a different on-disk checkout.
+    this.git = next;
+    return (
+      previous?.cwd !== next.cwd ||
+      previous.projectId !== next.projectId ||
+      previous.repoKey !== next.repoKey ||
+      previous.gitRepo !== next.gitRepo ||
+      previous.gitBranch !== next.gitBranch ||
+      previous.gitPending !== next.gitPending
+    );
   }
   registerContextEvents(sync: () => void): void {
     this.pi.events.on("pi-intercom:context-query", (request) => this.contextRequest(request));

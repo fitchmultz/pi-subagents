@@ -46,11 +46,13 @@ export function isolateRuntimeDir(t: TestContext): string {
   return runtimeDir;
 }
 
-export async function startIsolatedBroker(t: TestContext): Promise<{
+export async function startIsolatedBroker(
+  t: TestContext,
+  runtimeDir = isolateRuntimeDir(t),
+): Promise<{
   readonly runtimeDir: string;
   readonly child: ChildProcess;
 }> {
-  const runtimeDir = isolateRuntimeDir(t);
   const child = spawn(process.execPath, [BROKER_ENTRY], {
     env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtimeDir },
     stdio: ["ignore", "pipe", "pipe"],
@@ -85,7 +87,13 @@ export function installCountingWrapper(
   const failure =
     failOnce === undefined
       ? ""
-      : `if rm ${JSON.stringify(failOnce)} 2>/dev/null; then exit 1; fi\n`;
+      : `if [ -f ${JSON.stringify(failOnce)} ]; then
+  IFS= read -r command < ${JSON.stringify(failOnce)}
+  if [ -z "$command" ] || [ "$command" = "$3" ]; then
+    rm ${JSON.stringify(failOnce)}
+    exit 128
+  fi
+fi\n`;
   const logFile = path.join(dir, `${binary}-calls.log`);
   const fakeBin = path.join(dir, `bin-${binary}`);
   fs.mkdirSync(fakeBin, { recursive: true });

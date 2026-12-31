@@ -16,7 +16,6 @@ import type { NativeReadQuery, NativeReadResult } from "./broker/last.ts";
 import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
 import {
-  type GitConfigSnapshot,
   nativePeerId,
   type NativeGitHeadSnapshot,
   readNativeGitHeadSnapshot,
@@ -74,22 +73,6 @@ type AttemptState =
       readonly controller: AbortController;
     };
 
-function sameConfigStamp(
-  left: GitConfigSnapshot | undefined,
-  right: GitConfigSnapshot | undefined,
-): boolean {
-  if (left === undefined && right === undefined) {
-    return true;
-  }
-  return (
-    left !== undefined &&
-    right !== undefined &&
-    left.file === right.file &&
-    left.stamp !== undefined &&
-    left.stamp === right.stamp
-  );
-}
-
 function importBroker() {
   return Promise.all([import("./broker/client.ts"), import("./broker/spawn.ts")]);
 }
@@ -113,7 +96,6 @@ export class IntercomConnection {
     readonly promise: Promise<void>;
   } | null = null;
   private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
-  private lastSettledGitHead: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
   private gitRefreshPending = false;
   private readonly reporter: BackgroundReporter;
   constructor(
@@ -205,7 +187,6 @@ export class IntercomConnection {
     this.parkEpoch += 1;
     this.parked = null;
     this.gitHeadCache = null;
-    this.lastSettledGitHead = null;
     this.gitRefreshPending = false;
     this.clearTimers();
     this.scheduleStartup(ctx, generation);
@@ -363,18 +344,6 @@ export class IntercomConnection {
       this.hooks.gitMoved?.();
     }
   }
-  private recordGitHead(
-    cwd: string,
-    context: SessionGitContext | undefined,
-    headSnapshot: NativeGitHeadSnapshot | null,
-  ): void {
-    this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
-    if (headSnapshot !== null) {
-      this.lastSettledGitHead = this.gitHeadCache;
-    } else if (context?.gitRepo === undefined || this.lastSettledGitHead?.cwd !== cwd) {
-      this.lastSettledGitHead = null;
-    }
-  }
   private async runGitRefresh(
     ctx: ExtensionContext,
     cwd: string,
@@ -392,10 +361,9 @@ export class IntercomConnection {
         snapshot,
         controller.signal,
         this.lifecycle.gitContext,
-        this.lastSettledGitHead?.cwd === cwd ? this.lastSettledGitHead : undefined,
       );
       if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
-        this.recordGitHead(cwd, context, headSnapshot);
+        this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
         this.publishGitContext(context);
       }
     } catch {
@@ -415,13 +383,10 @@ export class IntercomConnection {
       return cached.headPath === snapshot.headPath;
     }
     return (
-      cached.headPath === snapshot.headPath &&
+      cached.checkout === snapshot.checkout &&
       cached.headContent === snapshot.headContent &&
-      cached.resolvedCwd === snapshot.resolvedCwd &&
-      cached.gitDirIdentity === snapshot.gitDirIdentity &&
-      cached.gitCommonDir === snapshot.gitCommonDir &&
-      sameConfigStamp(cached.config, snapshot.config) &&
-      sameConfigStamp(cached.worktreeConfig, snapshot.worktreeConfig)
+      cached.config === snapshot.config &&
+      cached.worktreeConfig === snapshot.worktreeConfig
     );
   }
   private startGitRefresh(force = true): Promise<void> {
@@ -667,7 +632,7 @@ export class IntercomConnection {
     if (!this.lifecycle.live(ctx, generation)) {
       throw new Error("Intercom runtime no longer active");
     }
-    this.recordGitHead(registration.cwd, this.lifecycle.gitContext, headSnapshot);
+    this.gitHeadCache = headSnapshot === null ? null : { cwd: registration.cwd, ...headSnapshot };
     const peerId = nativePeerId(sessionId);
     const next = await connectOrSpawnBroker(
       this.config.brokerCommand,
@@ -759,7 +724,6 @@ export class IntercomConnection {
     this.cancelWakes();
     this.abortGitRefresh();
     this.gitHeadCache = null;
-    this.lastSettledGitHead = null;
     this.gitRefreshPending = false;
     const acquisition = this.acquisition;
     const task =

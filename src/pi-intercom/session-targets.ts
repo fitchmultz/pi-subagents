@@ -20,6 +20,8 @@ export interface ProjectSessionIdentity extends TargetIdentity {
   readonly repoKey?: string | undefined;
 }
 
+const gitCheckout = Symbol("gitCheckout");
+
 export interface SessionGitContext {
   readonly cwd: string;
   readonly projectId: string;
@@ -27,6 +29,7 @@ export interface SessionGitContext {
   readonly gitRepo?: string | undefined;
   readonly gitBranch?: string | undefined;
   readonly gitPending?: true;
+  readonly [gitCheckout]?: string;
 }
 
 export const MIN_SESSION_TARGET_PREFIX_LENGTH = 8;
@@ -441,13 +444,20 @@ async function resolveDotGit(
   if (uid !== undefined && metadata.uid !== uid) {
     throw new Error("Different gitdir owner");
   }
-  return { gitDir, gitDirIdentity: `${metadata.dev}:${metadata.ino}` };
+  return { gitDir, gitDirIdentity: gitDirectoryStamp(metadata) };
 }
 
-async function resolveNativeGitCommonDir(gitDir: string): Promise<string> {
+function gitDirectoryStamp({ dev, ino, birthtimeMs }: Stats): string {
+  return `${dev}:${ino}:${birthtimeMs}`;
+}
+
+async function resolveNativeGitCommonDir(
+  gitDir: string,
+  gitDirIdentity: string,
+): Promise<{ readonly gitCommonDir: string; readonly commonIdentity: string }> {
   const raw = await gitFile(path.join(gitDir, "commondir"));
   if (raw === undefined) {
-    return gitDir;
+    return { gitCommonDir: gitDir, commonIdentity: gitDirIdentity };
   }
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed.includes("\n") || trimmed.includes("\r")) {
@@ -462,7 +472,7 @@ async function resolveNativeGitCommonDir(gitDir: string): Promise<string> {
   if (uid !== undefined && metadata.uid !== uid) {
     throw new Error("Different commondir owner");
   }
-  return commonDir;
+  return { gitCommonDir: commonDir, commonIdentity: gitDirectoryStamp(metadata) };
 }
 
 async function findNativeGitDirectory(cwd: string): Promise<
@@ -470,6 +480,7 @@ async function findNativeGitDirectory(cwd: string): Promise<
       readonly resolvedCwd: string;
       readonly gitDir: string;
       readonly gitDirIdentity: string;
+      readonly bareCandidate?: true;
     }
   | undefined
 > {
@@ -485,9 +496,15 @@ async function findNativeGitDirectory(cwd: string): Promise<
     if (entry !== undefined) {
       return { resolvedCwd, ...(await resolveDotGit(dir, dotGit, entry)) };
     }
-    // A bare repository can itself be nested in a checkout.
+    // Git still verifies bare candidates; HEAD alone cannot prove repository discovery.
     if ((await gitEntry(path.join(dir, "HEAD"))) !== undefined) {
-      throw new Error("Possible bare repository");
+      const metadata = dir === resolvedCwd ? start : await stat(dir);
+      return {
+        resolvedCwd,
+        gitDir: dir,
+        gitDirIdentity: gitDirectoryStamp(metadata),
+        bareCandidate: true,
+      };
     }
     const parent = path.dirname(dir);
     if (dir === parent || (await stat(parent)).dev !== start.dev) {
@@ -497,21 +514,17 @@ async function findNativeGitDirectory(cwd: string): Promise<
   }
 }
 
-export interface GitConfigSnapshot {
-  readonly file: string;
-  readonly stamp: string | undefined;
+interface GitCheckoutHead {
+  readonly headPath: string;
+  readonly headContent: string | undefined;
+  readonly checkout: string;
+  readonly gitCommonDir: string;
+  readonly config: string | undefined;
+  readonly worktreeConfig: string | undefined;
 }
 
 export type NativeGitHeadSnapshot =
-  | {
-      readonly headPath: string;
-      readonly headContent: string;
-      readonly resolvedCwd?: string;
-      readonly gitDirIdentity?: string;
-      readonly gitCommonDir?: string;
-      readonly config?: GitConfigSnapshot;
-      readonly worktreeConfig?: GitConfigSnapshot;
-    }
+  | GitCheckoutHead
   | { readonly headPath: null; readonly headContent: null };
 
 function hasGitEnvOverride(): boolean {
@@ -524,19 +537,19 @@ function hasGitEnvOverride(): boolean {
   );
 }
 
-async function readGitConfigSnapshot(file: string): Promise<GitConfigSnapshot> {
+async function gitConfigStamp(file: string): Promise<string | undefined> {
   try {
     const { dev, ino, mtimeNs, size } = await stat(file, { bigint: true });
-    return { file, stamp: `${dev}:${ino}:${mtimeNs}:${size}` };
+    return `${dev}:${ino}:${mtimeNs}:${size}`;
   } catch (error) {
     const missing = hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
-    return { file, stamp: missing ? "missing" : undefined };
+    return missing ? "missing" : undefined;
   }
 }
 
 /**
- * Inspect `.git/HEAD` natively in Node without spawning `git`.
- * Returns `null` when the directory needs a full `git` probe (bare repo, unreadable, etc.).
+ * Inspect checkout identity and cache inputs without spawning Git. Bare and reftable
+ * repositories carry checkout identity but always let Git resolve the branch.
  */
 export async function readNativeGitHeadSnapshot(
   cwd: string,
@@ -549,29 +562,27 @@ export async function readNativeGitHeadSnapshot(
     if (found === undefined) {
       return { headPath: null, headContent: null };
     }
-    const { resolvedCwd, gitDir, gitDirIdentity } = found;
+    const { resolvedCwd, gitDir, gitDirIdentity, bareCandidate } = found;
     const headPath = path.join(gitDir, "HEAD");
-    const [headContent, gitCommonDir] = await Promise.all([
-      gitFile(headPath),
-      resolveNativeGitCommonDir(gitDir),
+    const [rawHead, { gitCommonDir, commonIdentity }] = await Promise.all([
+      bareCandidate === true ? undefined : gitFile(headPath).catch(() => undefined),
+      resolveNativeGitCommonDir(gitDir, gitDirIdentity),
     ]);
-    if (headContent === undefined || headContent.trim() === REFTABLE_HEAD_STUB) {
-      return null;
-    }
-    const [config, worktreeConfig] = await Promise.all([
-      readGitConfigSnapshot(path.join(gitCommonDir, "config")),
-      gitDir === gitCommonDir
-        ? Promise.resolve(undefined)
-        : readGitConfigSnapshot(path.join(gitDir, "config.worktree")),
-    ]);
+    const headContent = rawHead?.trim() === REFTABLE_HEAD_STUB ? undefined : rawHead;
+    const [config, worktreeConfig] =
+      headContent === undefined
+        ? []
+        : await Promise.all([
+            gitConfigStamp(path.join(gitCommonDir, "config")),
+            gitConfigStamp(path.join(gitDir, "config.worktree")),
+          ]);
     return {
       headPath,
       headContent,
-      resolvedCwd,
-      gitDirIdentity,
+      checkout: JSON.stringify([resolvedCwd, gitDir, gitDirIdentity, gitCommonDir, commonIdentity]),
       gitCommonDir,
       config,
-      ...(worktreeConfig !== undefined ? { worktreeConfig } : {}),
+      worktreeConfig,
     };
   } catch {
     return null;
@@ -598,93 +609,35 @@ function buildGitContext(
   };
 }
 
-function sameCheckoutHead(
-  head: Extract<NativeGitHeadSnapshot, { readonly headPath: string }>,
-  previousHead: NativeGitHeadSnapshot | null | undefined,
-): boolean {
-  if (previousHead === undefined || previousHead === null || previousHead.headPath === null) {
-    return true;
-  }
-  return (
-    previousHead.headPath === head.headPath &&
-    (previousHead.resolvedCwd === undefined ||
-      head.resolvedCwd === undefined ||
-      previousHead.resolvedCwd === head.resolvedCwd) &&
-    (previousHead.gitDirIdentity === undefined ||
-      head.gitDirIdentity === undefined ||
-      previousHead.gitDirIdentity === head.gitDirIdentity)
-  );
+function withCheckout(context: SessionGitContext, checkout: string | undefined): SessionGitContext {
+  // Carry evidence on the context across registrations, but never copy it into presence.
+  return checkout === undefined
+    ? context
+    : Object.defineProperty(context, gitCheckout, { value: checkout });
 }
 
-function sameCheckout(
+function previousAtCheckout(
   cwd: string,
-  head: NativeGitHeadSnapshot | null,
+  head: GitCheckoutHead | null,
   previous: SessionGitContext | undefined,
-  previousHead: NativeGitHeadSnapshot | null | undefined,
-): previous is SessionGitContext {
-  if (previous === undefined || previous.cwd !== cwd) {
-    return false;
-  }
-  if (head === null) {
-    return (
-      previousHead === undefined ||
-      previousHead === null ||
-      previousHead.headPath === null ||
-      hasGitEnvOverride()
-    );
-  }
-  if (head.headPath === null) {
-    return false;
-  }
-  if (
-    head.gitCommonDir !== undefined &&
-    previous.projectId !== projectIdFromGitCommonDirectory(cwd, head.gitCommonDir)
-  ) {
-    return false;
-  }
-  return sameCheckoutHead(head, previousHead);
-}
-
-function settledHeadSnapshot(
-  head: NativeGitHeadSnapshot | null,
-  gitDirectory: string | undefined,
-  gitBranch: string | undefined,
-  repoSettled: boolean,
-): NativeGitHeadSnapshot | null {
-  if (head === null || head.headPath === null || !repoSettled || gitBranch === undefined) {
-    return null;
-  }
-  if (head.gitCommonDir !== undefined && head.gitCommonDir !== gitDirectory) {
-    return null;
-  }
-  if (head.config?.stamp === undefined) {
-    return null;
-  }
-  if (head.worktreeConfig !== undefined && head.worktreeConfig.stamp === undefined) {
-    return null;
-  }
-  return head;
-}
-
-async function gitContextIdentity(
-  cwd: string,
-  gitDirectory: string | undefined,
-  previous: SessionGitContext | undefined,
-  preservePrevious: boolean,
-  signal?: AbortSignal,
 ) {
-  if (gitDirectory === undefined) {
-    return { key: undefined, settled: false };
-  }
-  const repo = await repositoryIdentity(cwd, signal);
-  if (repo.settled) {
-    return repo;
-  }
-  const previousKey =
-    preservePrevious && previous?.projectId === projectIdFromGitCommonDirectory(cwd, gitDirectory)
-      ? previous.repoKey
-      : undefined;
-  return { key: previousKey, settled: false };
+  return previous?.cwd === cwd && head !== null && previous[gitCheckout] === head.checkout
+    ? previous
+    : undefined;
+}
+
+function settledGitHead(
+  head: GitCheckoutHead | null,
+  branch: string | undefined,
+  originSettled: boolean,
+) {
+  return originSettled &&
+    branch !== undefined &&
+    head?.headContent !== undefined &&
+    head.config !== undefined &&
+    head.worktreeConfig !== undefined
+    ? head
+    : null;
 }
 
 export async function resolveSessionGitContext(
@@ -706,28 +659,35 @@ export async function resolveGitHeadContext(
   head: NativeGitHeadSnapshot | null,
   signal?: AbortSignal,
   previous?: SessionGitContext,
-  previousHead?: NativeGitHeadSnapshot | null,
 ): Promise<{
   readonly context: SessionGitContext;
   readonly headSnapshot: NativeGitHeadSnapshot | null;
 }> {
+  signal?.throwIfAborted();
   if (head?.headPath === null) {
     return { context: buildGitContext(cwd, undefined, undefined), headSnapshot: head };
   }
-  signal?.throwIfAborted();
   const { gitDirectory, gitBranch, failed } = await resolveGitRepoAndBranch(cwd, signal);
   signal?.throwIfAborted();
-  const preservePrevious = sameCheckout(cwd, head, previous, previousHead);
   if (failed === true) {
-    const context = preservePrevious ? previous : buildGitContext(cwd, undefined, undefined);
-    return { context: { ...context, gitPending: true }, headSnapshot: null };
+    const context =
+      previousAtCheckout(cwd, head, previous) ?? buildGitContext(cwd, undefined, undefined);
+    return {
+      context: withCheckout({ ...context, gitPending: true }, context[gitCheckout]),
+      headSnapshot: null,
+    };
   }
-  const repo = await gitContextIdentity(cwd, gitDirectory, previous, preservePrevious, signal);
+  if (gitDirectory === undefined) {
+    return { context: buildGitContext(cwd, undefined, undefined), headSnapshot: null };
+  }
+  const verified = head?.gitCommonDir === gitDirectory ? head : null;
+  const repo = await repositoryIdentity(cwd, signal);
   signal?.throwIfAborted();
+  const key = repo.settled ? repo.key : previousAtCheckout(cwd, verified, previous)?.repoKey;
   return {
-    context: buildGitContext(cwd, gitDirectory, gitBranch, repo.key),
-    // A failed probe must be retried even if HEAD hasn't changed.
-    headSnapshot: settledHeadSnapshot(head, gitDirectory, gitBranch, repo.settled),
+    context: withCheckout(buildGitContext(cwd, gitDirectory, gitBranch, key), verified?.checkout),
+    // Checkout evidence survives a partial failure, but only settled probes can skip Git.
+    headSnapshot: settledGitHead(verified, gitBranch, repo.settled),
   };
 }
 

@@ -3,7 +3,15 @@ import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -893,6 +901,73 @@ exec ${shellQuote(realGit)} "$@"
     assert.equal(removedDir.gitPending, undefined);
   },
 );
+
+for (const layout of ["files", "linked", "bare", "reftable"] as const) {
+  nodeTest(
+    `direct Git context retries the same ${layout} checkout without carrying identity to its replacement`,
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const { root, repo } = gitFixture(t);
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const git = (...args: string[]) => execFileSync(realGit, args, { stdio: "ignore" });
+      let cwd = repo;
+      if (layout === "linked") {
+        const worktree = path.join(root, "linked");
+        git("-C", repo, "worktree", "add", "-qb", "linked", worktree);
+        cwd = path.join(root, "alias");
+        symlinkSync(repo, cwd, "dir");
+      } else if (layout === "bare") {
+        cwd = path.join(root, "bare");
+        git("clone", "-q", "--bare", repo, cwd);
+        git("-C", cwd, "remote", "set-url", "origin", "https://example.com/team/one.git");
+      } else if (layout === "reftable") {
+        cwd = path.join(root, layout);
+        try {
+          git("init", "-qb", "main", "--ref-format=reftable", cwd);
+        } catch {
+          t.skip("git on this host does not support --ref-format=reftable");
+          return;
+        }
+        git("-C", cwd, "remote", "add", "origin", "https://example.com/team/one.git");
+      }
+      const previous = await resolveSessionGitContext(cwd);
+      assert.equal(previous.gitBranch, "main");
+      assert.equal(previous.repoKey, originHash("example.com/team/one"));
+
+      const shim = path.join(root, "bin");
+      mkdirSync(shim);
+      writeFileSync(
+        path.join(shim, "git"),
+        `#!/bin/sh\n[ "$3" != rev-parse ] || exit 1\nexec ${shellQuote(realGit)} "$@"\n`,
+        { mode: 0o755 },
+      );
+      t.after(setTestEnv({ PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}` }));
+      const pending = await resolveSessionGitContext(cwd, undefined, previous);
+      assert.deepEqual(pending, { ...previous, gitPending: true });
+      if (layout === "linked") {
+        rmSync(cwd);
+        symlinkSync(path.join(root, "linked"), cwd, "dir");
+      } else if (layout === "bare") {
+        renameSync(cwd, path.join(root, "old.git"));
+        git("init", "-qb", "main", "--bare", cwd);
+      } else {
+        renameSync(path.join(cwd, ".git"), path.join(root, "old.git"));
+        git(
+          "init",
+          "-qb",
+          "main",
+          ...(layout === "reftable" ? ["--ref-format=reftable"] : []),
+          cwd,
+        );
+      }
+      const replaced = await resolveSessionGitContext(cwd, undefined, pending);
+      assert.equal(replaced.gitPending, true);
+      assert.notEqual(replaced.projectId, previous.projectId);
+      assert.equal(replaced.repoKey, undefined);
+      assert.equal(replaced.gitBranch, undefined);
+    },
+  );
+}
 
 nodeTest("device project listings match only canonical origin, preserving disambiguation", () => {
   const repoKey = "a".repeat(64);

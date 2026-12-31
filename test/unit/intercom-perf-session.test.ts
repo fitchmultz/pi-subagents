@@ -74,6 +74,7 @@ async function connectGitSession(t: TestContext, repo: string) {
     await pending.promise;
   };
   return {
+    connection,
     lifecycle,
     row,
     refresh,
@@ -696,6 +697,69 @@ nodeDescribe("Intercom session and presence performance", () => {
   );
 
   nodeIt(
+    "resyncs a main worktree origin edited through config --worktree",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-main-config-");
+      const repo = initGitRepo(root, "repo");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const git = (...args: string[]) => execFileSync(realGit, ["-C", repo, ...args]);
+      git("config", "extensions.worktreeConfig", "true");
+      git("config", "--worktree", "remote.origin.url", "https://github.com/demo/first.git");
+      const calls = installCountingWrapper(t, root, "git");
+      const { row, sync, client } = await connectGitSession(t, repo);
+      assert.match(row.repoKey ?? "", /^[a-f0-9]{64}$/u);
+      git("config", "--worktree", "remote.origin.url", "https://github.com/demo/second.git");
+      await sync();
+      const updated = (await client.listSessions()).find((peer) => peer.id === row.id);
+      assert.ok(updated);
+      assert.match(updated.repoKey ?? "", /^[a-f0-9]{64}$/u);
+      assert.notEqual(updated.repoKey, row.repoKey);
+      assert.equal(calls(), 4);
+      await sync();
+      assert.equal(calls(), 4, "no Git subprocesses when the checkout and config are unchanged");
+    },
+  );
+
+  nodeIt(
+    "a broker reconnect does not reregister the origin of a replaced checkout",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const { child, runtimeDir } = await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-reconnect-");
+      const repo = initGitRepo(root, "repo");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(realGit, ["-C", repo, "remote", "add", "origin", "https://github.com/demo/a"]);
+      const fail = path.join(root, "fail");
+      installCountingWrapper(t, root, "git", fail);
+      const { row, connection, sync } = await connectGitSession(t, repo);
+      assert.match(row.repoKey ?? "", /^[a-f0-9]{64}$/u);
+      const exit = once(child, "exit");
+      child.kill("SIGKILL");
+      await exit;
+      await waitFor(() => connection.active === null, "initial broker disconnected");
+      connection.clearTimers();
+      await startIsolatedBroker(t, runtimeDir);
+
+      fs.renameSync(path.join(repo, ".git"), path.join(root, "old.git"));
+      execFileSync(realGit, ["init", "-q", "-b", "main", repo]);
+      fs.writeFileSync(fail, "rev-parse");
+      const client = await connection.ensure();
+      const reconnectedRow = (await client.listSessions()).find((peer) => peer.id === row.id);
+      assert.ok(reconnectedRow, "reconnect registers the same exact peer ID");
+      assert.notEqual(reconnectedRow.projectId, row.projectId);
+      assert.equal(reconnectedRow.repoKey, undefined);
+      await sync();
+      const recovered = (await client.listSessions()).find((peer) => peer.id === row.id);
+      assert.ok(recovered);
+      assert.equal(recovered.projectId, row.projectId, "the replacement uses the same Git path");
+      assert.equal(recovered.gitBranch, "main");
+      assert.equal(recovered.repoKey, undefined);
+    },
+  );
+
+  nodeIt(
     "retries a failed registration or branch probe without losing prior same-checkout identity",
     { skip: process.platform === "win32" },
     async (t) => {
@@ -811,6 +875,52 @@ nodeDescribe("Intercom session and presence performance", () => {
       const betaKey = git()?.repoKey;
       assert.match(betaKey ?? "", /^[0-9a-f]{64}$/u);
       assert.notEqual(betaKey, alphaKey);
+    },
+  );
+
+  nodeIt(
+    "remembers the newly discovered checkout when its origin probe fails",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-origin-retry-");
+      const first = initGitRepo(root, "first");
+      const second = initGitRepo(root, "second", "other");
+      const link = path.join(root, "cwd");
+      fs.symlinkSync(first, link, "dir");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      execFileSync(realGit, ["-C", first, "remote", "add", "origin", "https://github.com/demo/a"]);
+      execFileSync(realGit, ["-C", second, "remote", "add", "origin", "https://github.com/demo/b"]);
+      const fail = path.join(root, "fail");
+      installCountingWrapper(t, root, "git", fail);
+      const { client, row, sync } = await connectGitSession(t, link);
+      assert.match(row.repoKey ?? "", /^[a-f0-9]{64}$/u);
+      const current = async () => {
+        const peer = (await client.listSessions()).find(({ id }) => id === row.id);
+        assert.ok(peer);
+        return peer;
+      };
+      fs.unlinkSync(link);
+      fs.symlinkSync(second, link, "dir");
+      fs.writeFileSync(fail, "config");
+      await sync();
+      assert.equal(fs.existsSync(fail), false, "origin probe reached Git");
+      const secondRow = await current();
+      assert.notEqual(secondRow.projectId, row.projectId);
+      assert.equal(secondRow.gitBranch, "other");
+      assert.equal(secondRow.repoKey, undefined);
+      fs.writeFileSync(fail, "rev-parse");
+      await sync();
+      assert.equal(fs.existsSync(fail), false, "checkout retry reached Git");
+      const pending = await current();
+      assert.equal(pending.projectId, secondRow.projectId);
+      assert.equal(pending.gitBranch, secondRow.gitBranch);
+      assert.equal(pending.repoKey, undefined);
+      await sync();
+      const recovered = await current();
+      assert.equal(recovered.projectId, secondRow.projectId);
+      assert.match(recovered.repoKey ?? "", /^[a-f0-9]{64}$/u);
+      assert.notEqual(recovered.repoKey, row.repoKey);
     },
   );
 
@@ -991,7 +1101,7 @@ nodeDescribe("Intercom session and presence performance", () => {
       const snapshot = await readNativeGitHeadSnapshot(symlinkInA);
       assert.ok(snapshot !== null);
       assert.equal(snapshot.headPath, path.join(fs.realpathSync(repoB), ".git", "HEAD"));
-      assert.equal(snapshot.headContent.trim(), "ref: refs/heads/branch-b");
+      assert.equal(snapshot.headContent?.trim(), "ref: refs/heads/branch-b");
     },
   );
 
@@ -1226,8 +1336,6 @@ rl.on("line", (line) => {
         return;
       }
 
-      assert.equal(await readNativeGitHeadSnapshot(repo), null);
-
       await startIsolatedBroker(t);
       let piRef: ExtensionAPI | undefined;
       const native = await createNativeSessionFixture({
@@ -1269,11 +1377,7 @@ rl.on("line", (line) => {
       execFileSync("git", ["-C", repo, "checkout", "-q", "-b", "reftable-feature"], {
         stdio: "ignore",
       });
-      connection.refreshGitContext();
-      await waitFor(
-        () => lifecycle.gitContext?.gitBranch === "reftable-feature",
-        "reftable branch switch updates via git rev-parse instead of stale .invalid stub",
-      );
+      await connection.syncGitContextIfCwdChanged(native.context);
       assert.equal(lifecycle.gitContext.gitBranch, "reftable-feature");
     },
   );
