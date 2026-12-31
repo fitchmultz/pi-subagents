@@ -28,8 +28,15 @@ import {
   executeIntercom,
 } from "../support/native-intercom-replay.ts";
 
-const { root, agentDir, fauxAssistantMessage, fauxToolCall, fixtureClient, makeSession } =
-  await createNativeIntercomReplay();
+const {
+  root,
+  agentDir,
+  fauxAssistantMessage,
+  fauxToolCall,
+  fixtureClient,
+  makeSession,
+  makeJoiningSession,
+} = await createNativeIntercomReplay();
 
 function trackedProject(cwd: string, file: string) {
   execFileSync("git", ["init", "-q", "-b", "main", cwd]);
@@ -64,7 +71,16 @@ nodeTest(
     ]);
     const running = busy.session.prompt("Change tracked.ts");
     await waitFor(() => busy.faux.state.callCount === 1, "existing lead working");
-    const fresh = await makeSession(t, "fresh-lead", { cwd, waitForRegistration: false });
+    const witness = await connectWitness(t, cwd, "cold-witness");
+    witness.updatePresence({ leadPaths: [] });
+    const busyId = nativePeerId(busy.session.sessionManager.getSessionId());
+    await waitFor(async () => {
+      const row = (await witness.projectLeads(true))?.find((peer) => peer.id === busyId);
+      const paths = row && "leadPaths" in row ? row.leadPaths : undefined;
+      return Array.isArray(paths) && paths.includes("tracked.ts");
+    }, "busy lead published its verified tracked path");
+    await witness.disconnect();
+    const fresh = await makeJoiningSession(t, "fresh-lead", { cwd });
     let seen = "";
     fresh.faux.setResponses([
       ({ messages }) => {

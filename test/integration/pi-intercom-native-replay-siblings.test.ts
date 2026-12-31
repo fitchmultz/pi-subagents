@@ -16,12 +16,11 @@ import {
   createNativeIntercomReplay,
   repo,
   gate,
-  holdRegistration,
   executeIntercom,
   observedSession,
 } from "../support/native-intercom-replay.ts";
 
-const { root, fauxAssistantMessage, fauxToolCall, makeSession } =
+const { root, fauxAssistantMessage, fauxToolCall, makeSession, makeJoiningSession } =
   await createNativeIntercomReplay();
 
 nodeTest("a sibling becoming active after an empty turn appears on the next turn", async (t) => {
@@ -157,18 +156,7 @@ nodeTest("native siblings share active assignments only on natural requests", as
       ),
     "reviewer is already busy in the broker",
   );
-  const { waitForHeld, flushHeld } = holdRegistration(t, "test-parser");
-  const second = await makeSession(t, "test-parser", {
-    lineage,
-    waitForRegistration: false,
-    fixtureFirst: true,
-    configure(pi) {
-      pi.on("before_agent_start", () => {
-        setImmediate(flushHeld);
-      });
-    },
-  });
-  await waitForHeld();
+  const second = await makeJoiningSession(t, "test-parser", { lineage });
   const release = gate(t);
   let joining = "";
   second.faux.setResponses([

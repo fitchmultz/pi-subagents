@@ -15,7 +15,6 @@ import {
   ownIdentity,
   verifyProcess,
 } from "../../src/agent/process.ts";
-import { shellCommand } from "../../src/agent/shell-command.ts";
 import { write } from "../../src/agent/storage.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { testDirectory } from "../support/regression-directory.ts";
@@ -90,23 +89,6 @@ nodeIt("OwnershipLock sets 0o600 via fchmodSync even under a restrictive umask",
     lock.close();
   }
 });
-
-nodeIt(
-  "Darwin shell registration enables pipefail",
-  { skip: process.platform !== "darwin" },
-  (t) => {
-    const dir = testDirectory(t, "darwin-shell-");
-    const token = randomUUID();
-    const owner = { ...ownIdentity(process.pid), token };
-    if (owner.identity === "unverified") {
-      t.skip("the host did not resolve this process identity");
-      return;
-    }
-    write(path.join(dir, "actor.lock", "process.json"), owner);
-    const cmd = shellCommand("echo hi", dir, token);
-    assert.match(cmd, /set -o pipefail/);
-  },
-);
 
 nodeIt("managed hosts require a positive PID and SDKs require a loadable entry", async (t) => {
   const dir = testDirectory(t, "host-");

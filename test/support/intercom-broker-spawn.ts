@@ -108,8 +108,14 @@ interface Incumbent {
   readonly dispose: () => Promise<void>;
 }
 
-export async function startIncumbent(version = "0.0.1"): Promise<Incumbent> {
-  const child = fork(new URL("../fixtures/broker-birth-owner.ts", import.meta.url), [], {
+export async function startIncumbent(): Promise<Incumbent> {
+  const owner = await startBrokerOwner();
+  return { ...owner, record: owner.record.replace(/^version .*$/m, "version 0.0.1") };
+}
+
+export async function startBrokerOwner(claimPath?: string): Promise<Incumbent> {
+  const args = claimPath === undefined ? [] : [claimPath];
+  const child = fork(new URL("../fixtures/broker-birth-owner.ts", import.meta.url), args, {
     detached: true,
     execArgv: [],
     stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -121,7 +127,7 @@ export async function startIncumbent(version = "0.0.1"): Promise<Incumbent> {
     assert.ok(typeof record === "string" && child.pid !== undefined);
     return {
       pid: child.pid,
-      record: record.replace(/^version .*$/m, `version ${version}`),
+      record,
       exited,
       async dispose(): Promise<void> {
         if (child.exitCode === null && child.signalCode === null) {

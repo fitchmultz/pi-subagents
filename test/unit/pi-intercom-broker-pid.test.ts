@@ -13,7 +13,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deferCleanup } from "../support/cleanup.ts";
 import { test as nodeTest } from "node:test";
-import { fork } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { Worker } from "node:worker_threads";
 import {
@@ -28,10 +27,15 @@ import {
   compareVersions,
   isBrokerVersion,
 } from "../../src/pi-intercom/broker/version.ts";
-import { acquireSpawnClaim } from "../../src/pi-intercom/broker/spawn-claim.ts";
+import { acquireSpawnClaim, isSpawnClaimActive } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { stopUnhealthyBrokerBeforeSpawn } from "../../src/pi-intercom/broker/spawn.ts";
+import { readClaimOrderedOwner } from "../../src/pi-intercom/broker/upgrade.ts";
 import { assertRecord } from "../support/assertions.ts";
-import { fixtureRuntime, startIncumbent } from "../support/intercom-broker-spawn.ts";
+import {
+  fixtureRuntime,
+  startBrokerOwner,
+  startIncumbent,
+} from "../support/intercom-broker-spawn.ts";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const pidDir = fixtureRuntime();
@@ -330,77 +334,68 @@ nodeTest(
 nodeTest(
   "macOS broker records use native births and publication bounds for PID and claim liveness",
   { skip: process.platform !== "darwin" },
-  async () => {
+  async (t) => {
     fs.mkdirSync(pidDir, { recursive: true });
-    const child = fork(path.join(projectRoot, "test/fixtures/broker-birth-owner.ts"), [], {
-      detached: true,
-      execArgv: [],
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    });
-    const exited = once(child, "exit");
-    try {
-      const payload: readonly unknown[] = await once(child, "message");
-      const record = payload[0];
-      assert.ok(typeof record === "string" && child.pid !== undefined);
-      assert.match(record, new RegExp(`^${child.pid}\\n[A-Z][a-z]{2} `));
-      assertLegacyLinuxLayout(record);
-      const pidPath = path.join(pidDir, "broker.pid");
-      writeFileSync(pidPath, record);
-      await assert.rejects(stopUnhealthyBrokerBeforeSpawn(), /refusing to spawn a second broker/);
-      assert.equal(isBrokerPidReused(child.pid, record), false, "no publication proves nothing");
-      assert.equal(isBrokerPidReused(child.pid, record, Date.now() + 86400000), false);
-      const claimPath = path.join(pidDir, "broker.spawn.lock");
-      const identity = record.slice(record.indexOf("\n") + 1);
-      writeFileSync(claimPath, `${child.pid}\n0\n${identity}`);
-      assert.equal(acquireSpawnClaim(claimPath), undefined, "old embedded timestamp is not proof");
-      // These stale record mtimes predate the real detached process birth. This exercises
-      // the native proof boundary without pretending to force the OS to recycle a PID.
-      fs.utimesSync(pidPath, 1, 1);
-      fs.utimesSync(claimPath, 1, 1);
-      await stopUnhealthyBrokerBeforeSpawn();
-      const release = acquireSpawnClaim(claimPath);
-      assert.ok(release !== undefined, "native later birth permits reclaim");
-      release();
-      process.kill(child.pid, 0);
-      assert.equal(readFileSync(pidPath, "utf8"), record, "no process or PID record is removed");
-    } finally {
-      child.disconnect();
-      await exited;
-      rmSync(pidDir, { recursive: true, force: true });
-    }
+    deferCleanup(t, () => rmSync(pidDir, { recursive: true, force: true }));
+    const child = await startBrokerOwner();
+    deferCleanup(t, child.dispose);
+    const { record } = child;
+    assert.match(record, new RegExp(`^${child.pid}\\n[A-Z][a-z]{2} `));
+    assertLegacyLinuxLayout(record);
+    const pidPath = path.join(pidDir, "broker.pid");
+    writeFileSync(pidPath, record);
+    await assert.rejects(stopUnhealthyBrokerBeforeSpawn(), /refusing to spawn a second broker/);
+    assert.equal(isBrokerPidReused(child.pid, record), false, "no publication proves nothing");
+    assert.equal(isBrokerPidReused(child.pid, record, Date.now() + 86400000), false);
+    const claimPath = path.join(pidDir, "broker.spawn.lock");
+    const identity = record.slice(record.indexOf("\n") + 1);
+    writeFileSync(claimPath, `${child.pid}\n0\n${identity}`);
+    assert.equal(acquireSpawnClaim(claimPath), undefined, "old embedded timestamp is not proof");
+    // These stale record mtimes predate the real detached process birth. This exercises
+    // the native proof boundary without pretending to force the OS to recycle a PID.
+    fs.utimesSync(pidPath, 1, 1);
+    fs.utimesSync(claimPath, 1, 1);
+    await stopUnhealthyBrokerBeforeSpawn();
+    const release = acquireSpawnClaim(claimPath);
+    assert.ok(release !== undefined, "native later birth permits reclaim");
+    release();
+    process.kill(child.pid, 0);
+    assert.equal(readFileSync(pidPath, "utf8"), record, "no process or PID record is removed");
   },
 );
 
 nodeTest(
-  "dead native claim owner is reclaimed and release preserves a replacement inode",
-  async () => {
+  "a candidate exiting during lookup loses ownership and its claim can be replaced safely",
+  async (t) => {
     fs.mkdirSync(pidDir, { recursive: true });
+    deferCleanup(t, () => rmSync(pidDir, { recursive: true, force: true }));
     const claimPath = path.join(pidDir, "broker.spawn.lock");
-    const child = fork(path.join(projectRoot, "test/fixtures/broker-birth-owner.ts"), [claimPath], {
-      detached: true,
-      execArgv: [],
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    });
-    const exited = once(child, "exit");
-    try {
-      await once(child, "message");
-      assert.equal(Number.parseInt(readFileSync(claimPath, "utf8"), 10), child.pid);
-      assert.equal(acquireSpawnClaim(claimPath), undefined, "published live native owner blocks");
-      child.disconnect();
-      await exited;
-      const release = acquireSpawnClaim(claimPath);
-      assert.ok(release !== undefined, "proven exited owner is reclaimable");
-      fs.unlinkSync(claimPath);
-      writeFileSync(claimPath, "replacement claim\n");
-      release();
-      assert.equal(readFileSync(claimPath, "utf8"), "replacement claim\n");
-    } finally {
-      if (child.connected) {
-        child.disconnect();
-      }
-      await exited;
-      rmSync(pidDir, { recursive: true, force: true });
+    const child = await startBrokerOwner(claimPath);
+    deferCleanup(t, child.dispose);
+    writeFileSync(path.join(pidDir, "broker.pid"), child.record);
+    assert.equal(Number.parseInt(readFileSync(claimPath, "utf8"), 10), child.pid);
+    assert.equal(acquireSpawnClaim(claimPath), undefined, "published live native owner blocks");
+    const before = await readClaimOrderedOwner();
+    assert.ok(before.claiming && before.owner.kind === "live" && before.owner.pid === child.pid);
+
+    // Keep the parent on this turn until the OS sees the exit. Yielding earlier
+    // would let libuv reap the candidate before the ownership lookup starts.
+    process.kill(child.pid, "SIGTERM");
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = performance.now() + 5000;
+    while (isSpawnClaimActive(claimPath)) {
+      assert.ok(performance.now() < deadline, "candidate claim did not lapse");
+      Atomics.wait(pause, 0, 0, 5);
     }
+    assert.deepEqual(await readClaimOrderedOwner(), { claiming: false, owner: { kind: "absent" } });
+    await child.exited;
+
+    const release = acquireSpawnClaim(claimPath);
+    assert.ok(release !== undefined, "proven exited owner is reclaimable");
+    fs.unlinkSync(claimPath);
+    writeFileSync(claimPath, "replacement claim\n");
+    release();
+    assert.equal(readFileSync(claimPath, "utf8"), "replacement claim\n");
   },
 );
 
