@@ -337,3 +337,100 @@ nodeTest("parking releases the closed socket without replacing the indexed peer"
   assert.equal(peer.socket, undefined);
   assert.equal(sessions.get(peer.info.id), peer);
 });
+
+nodeTest("last and receipt timeouts cancel once only on writable capable sockets", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requests = new LastMessageRequests(50);
+
+  // 1. Timeout sends one last_cancel; late abort does not duplicate it.
+  {
+    const { socket, frames } = transport(t);
+    const controller = new AbortController();
+    const read = requests.last(
+      socket,
+      "peer",
+      {},
+      { lastMessages: true, lastCancel: true, receiptReads: true },
+      controller.signal,
+    );
+    t.mock.timers.tick(50);
+    await assert.rejects(read, { message: "Last-message read timed out" });
+    controller.abort();
+    assert.deepEqual(
+      frames.map((frame) => frame["type"]),
+      ["last_request", "last_cancel"],
+    );
+    assert.equal(frames[1]?.["requestId"], frames[0]?.["requestId"]);
+  }
+
+  // 2. Receipt timeout also sends one last_cancel when capable.
+  {
+    const { socket, frames } = transport(t);
+    const receipt = requests.receipt(
+      socket,
+      "peer",
+      { rootSessionId: "root-1", messageId: "msg-1" },
+      { lastMessages: true, lastCancel: true, receiptReads: true },
+    );
+    t.mock.timers.tick(50);
+    await assert.rejects(receipt, { message: "Last-message read timed out" });
+    assert.deepEqual(
+      frames.map((frame) => frame["type"]),
+      ["last_request", "last_cancel"],
+    );
+    assert.equal(frames[1]?.["requestId"], frames[0]?.["requestId"]);
+  }
+
+  // 3. Explicit abort sends one last_cancel; ticking past the deadline does not duplicate it.
+  {
+    const { socket, frames } = transport(t);
+    const controller = new AbortController();
+    const read = requests.last(
+      socket,
+      "peer",
+      {},
+      { lastMessages: true, lastCancel: true, receiptReads: true },
+      controller.signal,
+    );
+    controller.abort();
+    await assert.rejects(read, { message: "Last-message read cancelled" });
+    t.mock.timers.tick(50);
+    assert.deepEqual(
+      frames.map((frame) => frame["type"]),
+      ["last_request", "last_cancel"],
+    );
+  }
+
+  // 4. Legacy brokers without lastCancel receive no last_cancel frame on timeout.
+  {
+    const { socket, frames } = transport(t);
+    const read = requests.last(socket, "peer", {}, { lastMessages: true, receiptReads: false });
+    t.mock.timers.tick(50);
+    await assert.rejects(read, { message: "Last-message read timed out" });
+    assert.deepEqual(
+      frames.map((frame) => frame["type"]),
+      ["last_request"],
+    );
+  }
+
+  // 5. A destroyed socket skips last_cancel on timeout without writing after close.
+  {
+    const { socket, frames } = transport(t);
+    const errors: unknown[] = [];
+    socket.on("error", (error) => errors.push(error));
+    const read = requests.last(
+      socket,
+      "peer",
+      {},
+      { lastMessages: true, lastCancel: true, receiptReads: true },
+    );
+    socket.destroy();
+    t.mock.timers.tick(50);
+    await assert.rejects(read, { message: "Last-message read timed out" });
+    assert.deepEqual(
+      frames.map((frame) => frame["type"]),
+      ["last_request"],
+    );
+    assert.deepEqual(errors, []);
+  }
+});

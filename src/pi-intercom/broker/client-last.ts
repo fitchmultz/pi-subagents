@@ -20,7 +20,7 @@ import {
   type ReceiptResult,
   type SessionInfo,
 } from "../types.ts";
-import { writeMessage } from "./framing.ts";
+import { writableSocket, writeMessage } from "./framing.ts";
 import { PendingRequests } from "./connection.ts";
 import type { BrokerTarget } from "./targets.ts";
 
@@ -122,12 +122,19 @@ export class LastMessageRequests {
     let abort: Disposable | undefined;
     return await new Promise<NativeReadResult>((resolve, reject) => {
       const requestId = randomUUID();
-      this.pending.set(
-        requestId,
-        { resolve, reject },
-        this.timeoutMs,
-        () => new Error(LAST_MESSAGE_TIMEOUT_ERROR),
-      );
+      const cancel = () => {
+        if (supported.lastCancel === true && writableSocket(socket)) {
+          try {
+            writeMessage(socket, { type: "last_cancel", requestId });
+          } catch {
+            // A closed socket releases this request at the broker.
+          }
+        }
+      };
+      this.pending.set(requestId, { resolve, reject }, this.timeoutMs, () => {
+        cancel();
+        return new Error(LAST_MESSAGE_TIMEOUT_ERROR);
+      });
       try {
         writeMessage(socket, {
           type: "last_request",
@@ -141,13 +148,7 @@ export class LastMessageRequests {
             if (!pending) {
               return;
             }
-            if (supported.lastCancel === true) {
-              try {
-                writeMessage(socket, { type: "last_cancel", requestId });
-              } catch {
-                // A closed socket releases this request at the broker.
-              }
-            }
+            cancel();
             pending.reject(new Error("Last-message read cancelled"));
           });
         }

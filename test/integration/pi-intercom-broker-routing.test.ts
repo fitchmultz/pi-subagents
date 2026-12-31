@@ -6,6 +6,7 @@ import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest } from "node:test";
+import { connectIntercom } from "../../src/intercom-client.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import {
   createMessageReader,
@@ -160,11 +161,16 @@ nodeTest(
               if (typeof frame["to"] !== "string") {
                 throw new Error("Invalid last message request");
               }
+              if (frame["to"] === "hold-timeout") {
+                return;
+              }
               writeMessage(peer, {
                 type: "last_response",
                 requestId: frame["requestId"],
                 result: { error: "Session not found" },
               });
+            } else if (frame["type"] === "last_cancel") {
+              throw new Error("Unknown client message type: last_cancel");
             }
           },
           (error) => peer.destroy(error),
@@ -172,7 +178,7 @@ nodeTest(
       );
     });
     let available = 1;
-    const client = new IntercomClient({}, () => available);
+    const client = new IntercomClient({ listTimeoutMs: 80 }, () => available);
     client.on("error", () => undefined);
     deferCleanup(t, async () => {
       await client.disconnect();
@@ -207,7 +213,15 @@ nodeTest(
     available = 1;
     client.releaseMessageSlots(1);
     assert.deepEqual(await client.last("peer"), { error: "Session not found" });
-    assert.deepEqual(requests, ["register", "last_request", "last_request"]);
+    await assert.rejects(client.last("hold-timeout"), { message: "Last-message read timed out" });
+    assert.deepEqual(await client.last("peer"), { error: "Session not found" });
+    assert.deepEqual(requests, [
+      "register",
+      "last_request",
+      "last_request",
+      "last_request",
+      "last_request",
+    ]);
     assert.equal(client.isConnected(), true);
   },
 );
@@ -416,6 +430,134 @@ nodeTest(
     await assert.rejects(brief.last(owner.sessionId), {
       message: "Last-message read timed out",
     });
+  },
+);
+
+nodeTest(
+  "local last and receipt read timeouts cancel at the broker and release global slots",
+  { timeout: 15000 },
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const configDir = path.join(text(process.env["PI_CODING_AGENT_DIR"]), "intercom");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ listTimeoutMs: 5000 }));
+
+    const reader = new IntercomClient({ listTimeoutMs: 5000 });
+    const filler = new IntercomClient({ listTimeoutMs: 5000 });
+    const unrelated = new IntercomClient({ listTimeoutMs: 5000 });
+    reader.on("error", () => undefined);
+    filler.on("error", () => undefined);
+    unrelated.on("error", () => undefined);
+    deferCleanup(t, async () => {
+      await Promise.all([reader.disconnect(), filler.disconnect(), unrelated.disconnect()]);
+    });
+
+    interface ObservedRead {
+      readonly requestId: string;
+      readonly query:
+        | LastMessageQuery
+        | { readonly rootSessionId: string; readonly messageId: string };
+    }
+    const arrived = new Map<string, ObservedRead>();
+    const waiters = new Map<string, PromiseWithResolvers<ObservedRead>>();
+    const readKey = (query: ObservedRead["query"]): string =>
+      "messageId" in query ? query.messageId : text(query.entryId);
+    reader.on("last_request", (request: ObservedRead) => {
+      const key = readKey(request.query);
+      arrived.set(key, request);
+      waiters.get(key)?.resolve(request);
+    });
+    const atReader = (key: string): Promise<ObservedRead> => {
+      const existing = arrived.get(key);
+      if (existing !== undefined) {
+        return Promise.resolve(existing);
+      }
+      let waiter = waiters.get(key);
+      if (waiter === undefined) {
+        waiter = Promise.withResolvers<ObservedRead>();
+        waiters.set(key, waiter);
+      }
+      return waiter.promise;
+    };
+
+    const readerIdentity = {
+      name: "slot-reader",
+      cwd: "/reader",
+      model: "fixture",
+      rootSessionId: "root-slot-reader",
+    };
+    await reader.connect(readerIdentity, "slot-reader");
+    assertDefined(reader.sessionId);
+    const readerSession = { ...readerIdentity, id: reader.sessionId };
+    const replyLast = (request: ObservedRead): void => {
+      const entryId = "entryId" in request.query ? text(request.query.entryId) : "unexpected";
+      reader.respondLast(request.requestId, {
+        session: readerSession,
+        entryId,
+        offset: 0,
+        text: "ok",
+        totalLength: 2,
+      });
+    };
+
+    await filler.connect({ name: "slot-filler", cwd: "/filler", model: "fixture" });
+    await unrelated.connect({ name: "slot-unrelated", cwd: "/other", model: "fixture" });
+    const short = await connectIntercom({
+      spawn: false,
+      session: { name: "short-sdk", cwd: "/sdk", model: "non-model" },
+      listTimeoutMs: 120,
+    });
+    deferCleanup(t, () => short.disconnect());
+
+    const timedOutLast = short.last(
+      { to: reader.sessionId, exact: true },
+      { entryId: "stale-last" },
+    );
+    const staleLast = await atReader("stale-last");
+    await assert.rejects(timedOutLast, { message: "Last-message read timed out" });
+
+    const timedOutReceipt = short.receipt(reader.sessionId, {
+      rootSessionId: readerIdentity.rootSessionId,
+      messageId: "stale-receipt",
+    });
+    const staleReceipt = await atReader("stale-receipt");
+    await assert.rejects(timedOutReceipt, { message: "Last-message read timed out" });
+
+    // Barrier on the requester socket confirms the broker processed both cancellations.
+    await short.listSessions();
+
+    // Fill 127 active slots; slot 128 must still be available to an unrelated peer.
+    const heldKeys = Array.from({ length: 127 }, (_, index) => `held-${index}`);
+    const heldReads = heldKeys.map((entryId) =>
+      filler.last({ to: reader.sessionId ?? "", exact: true }, { entryId }),
+    );
+    const heldRequests = await Promise.all(heldKeys.map((key) => atReader(key)));
+
+    const probe = unrelated.last({ to: reader.sessionId, exact: true }, { entryId: "slot-128" });
+    const probeRequest = await atReader("slot-128");
+
+    // All 128 slots are now genuinely occupied by live reads; a 129th must be refused.
+    assert.deepEqual(
+      await unrelated.last({ to: reader.sessionId, exact: true }, { entryId: "slot-129" }),
+      { error: "Too many pending last-message reads; retry after they settle." },
+    );
+    assert.equal(arrived.has("slot-129"), false);
+
+    // Late replies to cancelled timed-out reads are ignored without affecting live reads.
+    replyLast(staleLast);
+    reader.respondLast(staleReceipt.requestId, { error: "receipt_not_found" });
+    replyLast(probeRequest);
+    for (const request of heldRequests) {
+      replyLast(request);
+    }
+
+    assert.equal(record(await probe)["entryId"], "slot-128");
+    const settled = await Promise.all(heldReads);
+    assert.deepEqual(
+      settled.map((result) => record(result)["entryId"]),
+      heldKeys,
+    );
   },
 );
 
