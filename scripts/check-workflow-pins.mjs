@@ -456,7 +456,7 @@ function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
   if (
     isRecord(inputs) &&
     typeof inputs["repository"] === "string" &&
-    inputs["repository"].toLowerCase() === sharedOwner
+    inputs["repository"].trim().toLowerCase() === sharedOwner
   ) {
     checkAutomationRefValue(
       inputs["ref"],

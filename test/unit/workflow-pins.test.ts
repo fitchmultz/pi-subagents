@@ -35,7 +35,7 @@ jobs:
           ref: \${{ needs.plan.outputs.automation-ref }}
       - uses: Actions/Checkout@${checkout}
         with:
-          repository: FitchMultz/.GitHub
+          repository: " FitchMultz/.GitHub "
           ref: ${downstreamSha}
 `,
     );
