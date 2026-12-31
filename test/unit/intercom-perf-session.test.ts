@@ -70,9 +70,7 @@ async function connectGitSession(t: TestContext, repo: string) {
   assert.ok(row);
   const refresh = async (force = false) => {
     connection.refreshGitContext({ force });
-    const pending = connection["gitRefresh"];
-    assert.ok(pending);
-    await pending.promise;
+    await connection.syncGitContextIfCwdChanged(native.context);
   };
   return {
     connection,

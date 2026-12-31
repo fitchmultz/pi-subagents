@@ -15,15 +15,8 @@ import {
 import type { NativeReadQuery, NativeReadResult } from "./broker/last.ts";
 import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
-import {
-  GIT_QUERY_TIMEOUT_MS,
-  incompleteGitLookup,
-  nativePeerId,
-  type NativeGitHeadSnapshot,
-  readNativeGitHeadSnapshot,
-  resolveGitHeadContext,
-  type SessionGitContext,
-} from "./session-targets.ts";
+import { nativePeerId, type SessionGitContext } from "./session-targets.ts";
+import { projectPresence, ProjectGitRefresh } from "./project-presence.ts";
 import type { WakeResult } from "../shared/parking.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
@@ -92,14 +85,15 @@ export class IntercomConnection {
   private readonly config: IntercomConfig;
   private readonly hooks: ConnectionHooks;
   private readonly wakes = new Map<string, AbortController>();
-  private gitRefresh: {
-    readonly cwd: string;
-    readonly controller: AbortController;
-    readonly promise: Promise<void>;
-  } | null = null;
-  private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
+  private readonly gitRefresh = new ProjectGitRefresh({
+    cwd: () => {
+      const ctx = this.client?.isConnected() === true ? this.lifecycle.live() : null;
+      return ctx === null ? undefined : this.lifecycle.currentCwd(ctx);
+    },
+    context: () => this.lifecycle.gitContext,
+    publish: (git) => this.publishGitContext(git),
+  });
   private gitRefreshPending = false;
-  private gitRetry: NodeJS.Timeout | undefined;
   private readonly reporter: BackgroundReporter;
   constructor(
     lifecycle: Lifecycle,
@@ -189,7 +183,7 @@ export class IntercomConnection {
     this.attempt = 0;
     this.parkEpoch += 1;
     this.parked = null;
-    this.gitHeadCache = null;
+    this.gitRefresh.reset();
     this.gitRefreshPending = false;
     this.clearTimers();
     this.scheduleStartup(ctx, generation);
@@ -331,13 +325,7 @@ export class IntercomConnection {
     if (!this.lifecycle.updateGitContext(git)) {
       return;
     }
-    this.sendPresence({
-      cwd: git.cwd,
-      projectId: git.projectId,
-      repoKey: git.repoKey ?? null,
-      gitRepo: git.gitRepo ?? null,
-      gitBranch: git.gitBranch ?? null,
-    });
+    this.sendPresence(projectPresence(git.cwd, git));
     if (
       previous?.cwd !== git.cwd ||
       previous.projectId !== git.projectId ||
@@ -347,75 +335,8 @@ export class IntercomConnection {
       this.hooks.gitMoved?.();
     }
   }
-  private async runGitRefresh(
-    ctx: ExtensionContext,
-    cwd: string,
-    controller: AbortController,
-    force: boolean,
-    retry: boolean,
-  ): Promise<void> {
-    const generation = this.lifecycle.generation;
-    try {
-      const snapshot = await readNativeGitHeadSnapshot(cwd, this.gitHeadCache);
-      if (controller.signal.aborted || (!force && this.unchangedGitHead(cwd, snapshot))) {
-        return;
-      }
-      const { context, headSnapshot } = await resolveGitHeadContext(
-        cwd,
-        snapshot,
-        controller.signal,
-        this.lifecycle.gitContext,
-      );
-      if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
-        this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
-        this.publishGitContext(context);
-        if (retry && context[incompleteGitLookup] === true) {
-          this.scheduleGitRetry(ctx, generation);
-        }
-      }
-    } catch {
-      /* Git context refresh is best-effort and never interrupts session work. */
-    } finally {
-      if (this.gitRefresh?.controller === controller) {
-        this.gitRefresh = null;
-      }
-    }
-  }
-  private unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null): boolean {
-    const cached = this.gitHeadCache;
-    if (snapshot === null || cached?.cwd !== cwd) {
-      return false;
-    }
-    if (cached.headPath === null || snapshot.headPath === null) {
-      return cached.headPath === snapshot.headPath;
-    }
-    return (
-      cached.checkout === snapshot.checkout &&
-      cached.headContent === snapshot.headContent &&
-      cached.config === snapshot.config &&
-      cached.worktreeConfig === snapshot.worktreeConfig &&
-      snapshot.originFiles.every(
-        ({ stamp }, index) => stamp !== undefined && stamp === cached.originFiles[index]?.stamp,
-      )
-    );
-  }
-  private clearGitRetry(): void {
-    clearTimeout(this.gitRetry);
-    this.gitRetry = undefined;
-  }
-  private scheduleGitRetry(ctx: ExtensionContext, generation: number): void {
-    this.gitRetry ??= setTimeout(() => {
-      this.gitRetry = undefined;
-      if (this.lifecycle.live(ctx, generation)) {
-        this.startGitRefresh(false, false).catch(() => {
-          /* Keep the next natural refresh available if the one idle retry fails. */
-        });
-      }
-    }, GIT_QUERY_TIMEOUT_MS).unref();
-  }
-  private startGitRefresh(force = true, retry = true): Promise<void> {
-    const ctx = this.lifecycle.live();
-    if (!ctx) {
+  private startGitRefresh(force: boolean): Promise<void> {
+    if (!this.lifecycle.live()) {
       return Promise.resolve();
     }
     if (this.client?.isConnected() !== true) {
@@ -423,39 +344,15 @@ export class IntercomConnection {
       return Promise.resolve();
     }
     this.gitRefreshPending = false;
-    const cwd = this.lifecycle.currentCwd(ctx);
-    // A scheduled cwd event and the next request can observe the same move.
-    // Replacing the in-flight lookup would release its waiter with the old cwd.
-    if (this.gitRefresh?.cwd === cwd && this.lifecycle.gitContext?.cwd !== cwd) {
-      return this.gitRefresh.promise;
-    }
-    this.clearGitRetry();
-    this.gitRefresh?.controller.abort();
-    const controller = new AbortController();
-    const promise = this.runGitRefresh(
-      ctx,
-      cwd,
-      controller,
-      force || this.gitRefresh !== null,
-      retry,
-    );
-    this.gitRefresh = { cwd, controller, promise };
-    return promise;
+    return this.gitRefresh.refresh(force);
   }
   private abortGitRefresh(): void {
-    this.clearGitRetry();
-    if (this.gitRefresh !== null) {
-      this.gitRefresh.controller.abort();
-      this.gitRefresh = null;
+    if (this.gitRefresh.cancel()) {
       this.gitRefreshPending = true;
     }
   }
   syncGitContextIfCwdChanged(ctx: ExtensionContext): Promise<void> {
-    const cwd = this.lifecycle.currentCwd(ctx);
-    if (this.gitRefresh?.cwd === cwd) {
-      return this.gitRefresh.promise;
-    }
-    return this.startGitRefresh(false);
+    return this.lifecycle.live(ctx) ? this.startGitRefresh(false) : Promise.resolve();
   }
   private liveSession(id: string, ctx: ExtensionContext): SessionInfo {
     const git = this.lifecycle.gitContext;
@@ -664,7 +561,7 @@ export class IntercomConnection {
     if (!this.lifecycle.live(ctx, generation)) {
       throw new Error("Intercom runtime no longer active");
     }
-    this.gitHeadCache = headSnapshot === null ? null : { cwd: registration.cwd, ...headSnapshot };
+    this.gitRefresh.seed(registration.cwd, headSnapshot);
     const peerId = nativePeerId(sessionId);
     const next = await connectOrSpawnBroker(
       this.config.brokerCommand,
@@ -692,8 +589,8 @@ export class IntercomConnection {
       this.syncIdentity(ctx.sessionManager.getSessionId());
       if (this.gitRefreshPending) {
         await this.startGitRefresh(true);
-      } else if (this.lifecycle.gitContext?.[incompleteGitLookup] === true) {
-        this.scheduleGitRetry(ctx, generation);
+      } else {
+        this.gitRefresh.retryIncomplete(registration.cwd);
       }
       signal.throwIfAborted();
       if (this.client !== next || !next.isConnected()) {
@@ -756,8 +653,7 @@ export class IntercomConnection {
   async shutdown(): Promise<void> {
     this.clearTimers();
     this.cancelWakes();
-    this.abortGitRefresh();
-    this.gitHeadCache = null;
+    this.gitRefresh.reset();
     this.gitRefreshPending = false;
     const acquisition = this.acquisition;
     const task =
