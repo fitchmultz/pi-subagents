@@ -248,13 +248,18 @@ export function registerProjectLeads(
     return { leadPaths: paths, leadSignals: { ...signals, repo }, leadDevices: leadDevices() };
   }
   function publish(): void {
+    const active = running || children;
+    if (!active) {
+      // A withdrawn lead stops receiving roster invalidations.
+      clearRead();
+    }
     const client = connection.projectClient;
     if (!client) {
       return;
     }
     client.off("project_changed", peerJoined);
     const project = currentProject();
-    if (project === undefined || !(running || children)) {
+    if (project === undefined || !active) {
       const payload = JSON.stringify({ leadPaths: null });
       if (
         published?.client === client &&
@@ -292,6 +297,7 @@ export function registerProjectLeads(
     }
     if (needsPaths(request) && rows.some((row) => !("leadMatch" in row))) {
       await verify();
+      signal.throwIfAborted();
       rows = (await client.projectLeads(true, undefined, options)) ?? rows;
     }
     // Concurrent starts can be resolving the same index. Never hold a broker
