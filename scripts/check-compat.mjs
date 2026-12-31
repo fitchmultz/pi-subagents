@@ -7,7 +7,7 @@ import { installProcessCancellation, runDetached } from "./process-cancellation.
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/check-compat.mjs [--phase smoke|tests|base|integration [--shard i/N]]\n\nRun selected-host full CI and native package checks with actual editor receipts.\nShards are supported in the tests and integration phases.\nAn owned temporary editor checkout is removed after checks; supplied sources stay read-only.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT optionally supplies a clean frozen Git checkout.\nExamples:\n  npm run check:compat\n  PI_EDITOR_RECEIPT_TEST_ROOT=/path/to/pi-apply-edits npm run check:compat\nExit codes: 0 passed; 1 invalid input, unavailable source or failed checks.",
+    "Usage: node scripts/check-compat.mjs [--phase smoke|tests [--shard i/N]]\n\nRun selected-host full CI and native package checks with actual editor receipts.\nThe tests phase supports --shard.\nAn owned temporary editor checkout is removed after checks; supplied sources stay read-only.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT optionally supplies a clean frozen Git checkout.\nExamples:\n  npm run check:compat\n  PI_EDITOR_RECEIPT_TEST_ROOT=/path/to/pi-apply-edits npm run check:compat\nExit codes: 0 passed; 1 invalid input, unavailable source or failed checks.",
   );
   process.exit(0);
 }
@@ -16,16 +16,13 @@ const phase = phaseArgs[1];
 if (phaseArgs.length > 0) {
   assert.equal(phaseArgs[0], "--phase", "Expected --phase; use --help");
   assert.ok(
-    phase === "smoke" || phase === "tests" || phase === "base" || phase === "integration",
-    `Invalid --phase "${phase ?? ""}"; expected smoke, tests, base or integration`,
+    phase === "smoke" || phase === "tests",
+    `Invalid --phase "${phase ?? ""}"; expected smoke or tests`,
   );
   if (phaseArgs.length > 2) {
     assert.equal(phaseArgs[2], "--shard", "Expected --shard i/N; use --help");
     assert.equal(phaseArgs.length, 4, "Unexpected arguments; use --help");
-    assert.ok(
-      phase === "tests" || phase === "integration",
-      "--shard requires --phase tests or integration",
-    );
+    assert.equal(phase, "tests", "--shard requires --phase tests");
     const shard = phaseArgs[3] ?? "";
     assert.match(shard, /^[1-9]\d*\/[1-9]\d*$/, "Expected --shard i/N with positive integers");
     const [index, total] = shard.split("/").map(Number);
@@ -33,7 +30,7 @@ if (phaseArgs.length > 0) {
       index !== undefined && total !== undefined && index <= total,
       "Expected --shard i/N with 1 <= i <= N",
     );
-    for (const suite of phase === "tests" ? ["unit", "integration"] : ["integration"]) {
+    for (const suite of ["unit", "integration"]) {
       const count = readdirSync(new URL(`../test/${suite}/`, import.meta.url)).filter((name) =>
         name.endsWith(".test.ts"),
       ).length;

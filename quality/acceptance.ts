@@ -15,15 +15,7 @@ const STATIC_GATES = [
   "check:quality",
 ];
 const SMOKE_GATES = ["smoke:package", "smoke:install"];
-const UNIT_GATE = "test:unit";
-const INTEGRATION_GATE = "test:integration";
-const TEST_GATES = [UNIT_GATE, INTEGRATION_GATE];
-const RUNTIME_PHASES = new Map([
-  ["smoke", SMOKE_GATES],
-  ["tests", TEST_GATES],
-  ["base", [...SMOKE_GATES, UNIT_GATE]],
-  ["integration", [INTEGRATION_GATE]],
-]);
+const TEST_GATES = ["test:unit", "test:integration"];
 
 const {
   positionals,
@@ -37,20 +29,16 @@ assert.ok(
   positionals.length <= 1 && ["static", "runtime", "all"].includes(mode),
   "Expected all, static or runtime",
 );
-const runtimeGates =
-  phase === undefined ? [...SMOKE_GATES, ...TEST_GATES] : RUNTIME_PHASES.get(phase);
 assert.ok(
-  runtimeGates !== undefined && (phase === undefined || mode === "runtime"),
-  "Only runtime supports --phase smoke, tests, base or integration",
+  phase === undefined || (mode === "runtime" && (phase === "smoke" || phase === "tests")),
+  "Only runtime supports --phase smoke or tests",
 );
-assert.ok(
-  shard === undefined || phase === "tests" || phase === "integration",
-  "--shard requires --phase tests or integration",
-);
+assert.ok(shard === undefined || phase === "tests", "--shard requires --phase tests");
 
 const gates = [
   ...(mode === "runtime" ? [] : STATIC_GATES),
-  ...(mode === "static" ? [] : runtimeGates),
+  ...(mode === "static" || phase === "tests" ? [] : SMOKE_GATES),
+  ...(mode === "static" || phase === "smoke" ? [] : TEST_GATES),
 ];
 for (const gate of gates) {
   const args = shard === undefined ? [] : ["--", "--shard", shard];

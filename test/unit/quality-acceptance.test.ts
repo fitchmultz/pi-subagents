@@ -79,10 +79,5 @@ if (args[0] === process.env.FAIL_GATE) process.exitCode = 7;
       runtime,
     );
     assert.deepEqual(invoke(shard, "test:unit"), ["test:unit -- --shard 2/3"]);
-
-    assert.deepEqual(invoke(["runtime", "--phase", "base"]), [...smoke, "test:unit"]);
-    assert.deepEqual(invoke(["runtime", "--phase", "integration", "--shard", "2/3"]), [
-      "test:integration -- --shard 2/3",
-    ]);
   },
 );
