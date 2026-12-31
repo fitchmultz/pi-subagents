@@ -190,16 +190,10 @@ class Actor {
         // Optional observers cannot affect delegated execution or the saved result.
       }
     };
-    const execute = async () => {
-      const reason = await this.executeRun(launch, actor, observe).catch((error: unknown) =>
-        this.observeBrokenRun(launch, error),
-      );
-      this.work = { kind: "idle" };
-      actor.observation.working(false);
-      observe({ kind: "release", reason });
-    };
-    const task = Promise.resolve().then(execute);
-    this.work = { kind: "running", launch, task };
+    const task = Promise.resolve().then(() => this.executeRun(launch, actor, observe));
+    // A failure publishing the result remains observed after the work slot returns to idle.
+    const observed = task.catch((error: unknown) => this.observeBrokenRun(launch, error));
+    this.work = { kind: "running", launch, task: observed };
     actor.observation.working(true);
     observe({ kind: "bind" });
   }
@@ -222,12 +216,11 @@ class Actor {
     saveResult(this.base, settled);
   }
   /** A run whose own save failed still ends with a terminal result and a recorded fault. */
-  private observeBrokenRun(launch: Launch, error: unknown): Result["status"] {
+  private observeBrokenRun(launch: Launch, error: unknown): void {
     this.errors.push(errorText(error));
     process.exitCode = 1;
     this.captureFault(() => this.requestExitWhenIdle());
     this.captureFault(() => saveTerminalResult(this.base, launch, this.stopping, errorText(error)));
-    return this.stopping ? "stopped" : "failed";
   }
   private preparePrompt(session: AgentSession, launch: Launch): void {
     if (launch.provider !== this.initial.provider || launch.model !== this.initial.model) {
@@ -348,11 +341,7 @@ class Actor {
       signal.throwIfAborted();
     }
   }
-  private async executeRun(
-    launch: Launch,
-    actor: LiveActor,
-    observe: ObserveRun,
-  ): Promise<Result["status"]> {
+  private async executeRun(launch: Launch, actor: LiveActor, observe: ObserveRun): Promise<void> {
     const { session, context } = actor;
     const work = this.work;
     if (work.kind !== "running") {
@@ -376,6 +365,7 @@ class Actor {
       refreshUsage: () => telemetry?.refresh(),
     });
     let handled = false;
+    let reason: Result["status"] | undefined;
     try {
       try {
         this.preparePrompt(session, launch);
@@ -430,10 +420,14 @@ class Actor {
       tracking.dispose();
       telemetry = undefined;
       this.publishRunResult(settled);
-      return settled.result.status;
+      reason = settled.result.status;
     } finally {
       stopWatching();
       tracking.dispose();
+      // The shutdown wake can be consumed as soon as this frame returns.
+      this.work = { kind: "idle" };
+      actor.observation.working(false);
+      observe({ kind: "release", reason: reason ?? (this.stopping ? "stopped" : "failed") });
     }
   }
   private admitPending(): void {
