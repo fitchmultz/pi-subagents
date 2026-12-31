@@ -152,7 +152,12 @@ export async function admitPendingMessage(
   if (message.keep) {
     recordLocalAdmission(group, message.operationId, run.conversationId, submissionId);
   }
-  trackSecondary(run, { submissionId, key, keep: message.keep });
+  trackSecondary(run, {
+    submissionId,
+    key,
+    keep: message.keep,
+    ...(message.sibling === undefined ? {} : { sibling: message.sibling }),
+  });
 }
 
 export async function secondaryRecords(tx: Tx, run: Run): Promise<SecondaryRecord[]> {
@@ -242,11 +247,9 @@ export function background(conversationId: number): TaskOptions {
 }
 
 export function pending(group: Group, runId: number): PendingMessage[] {
-  return (group.pendingMessages[runId] ?? []).map(({ operationId, content, keep }) => ({
-    operationId,
-    content,
-    keep,
-  }));
+  return (group.pendingMessages[runId] ?? []).map(
+    ({ beforePrimary: _beforePrimary, ...message }) => message,
+  );
 }
 
 function truncateNoticeText(value: string): {

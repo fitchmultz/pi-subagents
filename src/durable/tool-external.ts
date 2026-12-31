@@ -5,7 +5,7 @@ import {
   type AcceptedRequest,
 } from "./intercom-sent.ts";
 import { humanLabel } from "./peer-contract.ts";
-import { normalizeLine, safeLabel, sendContentProblem } from "./state.ts";
+import { isJsonRecord, normalizeLine, safeLabel, sendContentProblem } from "./state.ts";
 import { reply, validatedClaim, type Engine, type Intercom } from "./tool-core.ts";
 import type {
   DurableContext,
@@ -25,10 +25,6 @@ export function externalTransport({
   externalTransport: directTransport,
 }: SubagentsDurableOptions): ExternalTransport | undefined {
   return hostAdapters?.()?.externalTransport ?? directTransport;
-}
-
-function isJsonRecord(value: Json | undefined): value is { [key: string]: Json } {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function finiteNumberField(record: { [key: string]: Json }, key: string): number | undefined {

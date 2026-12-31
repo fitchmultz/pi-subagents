@@ -79,7 +79,9 @@ export function hooks(
       if (child === undefined) {
         const parts: string[] = [];
         if (offered.has(plan.toolNames.delegate)) {
-          parts.push(`Delegate with ${plan.toolNames.delegate}. Results arrive automatically.`);
+          parts.push(
+            `Delegate with ${plan.toolNames.delegate}. Each child's final reply arrives automatically as its report.`,
+          );
         }
         const hasRuns = offered.has(plan.toolNames.agentRuns);
         const hasIntercom = offered.has(plan.toolNames.intercom);
@@ -94,10 +96,10 @@ export function hooks(
         }
         return parts.length === 0 ? undefined : parts.join(" ");
       }
-      if (!offered.has(plan.toolNames.intercom)) {
-        return;
-      }
-      return `You are ${child.name}, a ${child.readOnly ? "read-only " : ""}child. Report your result in your answer. Use ${plan.toolNames.intercom} for peer messages.`;
+      const role = `You are ${child.name}, a ${child.readOnly ? "read-only " : ""}child. Your final reply is your report and reaches your parent automatically, even if you sent updates.`;
+      return offered.has(plan.toolNames.intercom)
+        ? `${role} Use ${plan.toolNames.intercom} for peer messages.`
+        : role;
     },
     { tag: true },
   );

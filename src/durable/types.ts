@@ -150,6 +150,7 @@ export type Entry = {
   conversationId: number;
   kind: string;
   byTaskId?: number;
+  data?: Json;
   model?: readonly {
     role: string;
     content: string | readonly { type: string; text?: string }[];
@@ -403,6 +404,7 @@ export interface SubagentsDurablePrimitives {
   readonly InboxDoc: Doc<{ items: InboxItem[] }>;
   readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
+  readonly SystemEntry?: EntryToken;
   readonly CompactionEntry?: EntryToken;
   readonly ToolTask: TaskToken;
   readonly GenerationTask: TaskToken;

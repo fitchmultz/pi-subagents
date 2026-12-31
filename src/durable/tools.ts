@@ -20,6 +20,7 @@ import {
   requireRun,
   safeLabel,
   sendContentProblem,
+  trackSecondary,
   type Group,
   type Run,
 } from "./state.ts";
@@ -207,7 +208,7 @@ async function routeChild(
   request: RouteRequest,
   route?: Awaited<ReturnType<typeof childRoute>>,
 ): Promise<ToolExecutionResult | SyncedResult | undefined> {
-  const { taskId, content, args, recipientName } = request;
+  const { taskId, content, args, recipientName, sibling } = request;
   const disposition = route ?? (await childRoute(engine, tx, group, run, request));
   if (disposition === "restart") {
     return restart(engine, tx, group, run, request);
@@ -222,7 +223,12 @@ async function routeChild(
     return;
   }
   const queue = group.pendingMessages[run.runId];
-  const message = { operationId: taskId, content, keep: args === undefined };
+  const message = {
+    operationId: taskId,
+    content,
+    keep: args === undefined,
+    ...(sibling === undefined ? {} : { sibling }),
+  };
   if (queue === undefined) {
     group.pendingMessages[run.runId] = [message];
   } else {
@@ -788,6 +794,10 @@ async function intercom(
           const content = `Intercom from ${api.conversationId}: ${args.message}`;
           if (target.latestRunId !== undefined) {
             const run = requireRun(group, target.latestRunId);
+            const provenance =
+              member === undefined || api.conversationId === conversationId
+                ? {}
+                : { sibling: true as const };
             const routed = await routeIntercomChild(
               engine,
               tx,
@@ -799,6 +809,7 @@ async function intercom(
                 content,
                 fromChild: member !== undefined,
                 recipientName,
+                ...provenance,
               },
               preparedRunId,
             );
@@ -815,8 +826,7 @@ async function intercom(
               requestId: localSendRequestId(api.taskId),
               notify: { taskId: run.reporterId, key },
             });
-            run.secondary ??= [];
-            run.secondary.push({ submissionId, key, keep: true });
+            trackSecondary(run, { submissionId, key, keep: true, ...provenance });
             return remember(group, api.taskId, args.action, {
               conversationId,
               submissionId,

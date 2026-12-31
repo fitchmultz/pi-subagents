@@ -1,4 +1,9 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type {
+  CompactionEntry,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt } from "../shared/unknown.ts";
 import { completionDisposition, type CompletionDisposition } from "./completion-disposition.ts";
@@ -32,19 +37,29 @@ interface ChildReport {
 }
 
 // Mirror Posthorse's chainsAncestry contract without loading another extension.
-function resetsReports(entry: SessionEntry): boolean {
-  if (entry.type !== "compaction") {
-    return false;
+export function posthorseRecoveryReason({
+  details,
+  summary,
+}: CompactionEntry): "threshold" | "overflow" | "rollover" | undefined {
+  if (
+    !isRecord(details) ||
+    details["posthorse"] !== 1 ||
+    !summary.trimStart().startsWith("Automatic context rollover recovery record.")
+  ) {
+    return;
   }
-  const { details, summary } = entry;
-  return !(
-    isRecord(details) &&
-    details["posthorse"] === 1 &&
-    (details["reason"] === "threshold" ||
-      details["reason"] === "overflow" ||
-      details["reason"] === "rollover") &&
-    summary.trimStart().startsWith("Automatic context rollover recovery record.")
-  );
+  switch (details["reason"]) {
+    case "threshold":
+    case "overflow":
+    case "rollover":
+      return details["reason"];
+    default:
+      return;
+  }
+}
+
+function resetsReports(entry: SessionEntry): boolean {
+  return entry.type === "compaction" && posthorseRecoveryReason(entry) === undefined;
 }
 
 function removedMessages(chain: readonly SessionEntry[]): Set<string> {
