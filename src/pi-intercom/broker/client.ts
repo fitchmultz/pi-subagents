@@ -586,8 +586,8 @@ export class IntercomClient extends EventEmitter {
   }
 
   /** A resolution hint lets the broker omit unrelated rows on a unique match. */
-  listSessions(resolveTarget?: string): Promise<SessionInfo[]> {
-    return this.requestSessions(resolveTarget);
+  listSessions(resolveTarget?: string, options?: ListOptions): Promise<SessionInfo[]> {
+    return this.requestSessions(resolveTarget, undefined, false, options);
   }
 
   listSiblings(): Promise<readonly SessionInfo[]> {

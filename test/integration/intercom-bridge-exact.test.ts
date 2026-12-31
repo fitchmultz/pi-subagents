@@ -134,6 +134,35 @@ nodeTest(
     const listed = (await api("list")).body;
     const peer = records(listed["sessions"]).find((row) => row["name"] === "original");
     assert.equal(peer?.["id"], id);
+    await t.test("cancelling HTTPS discovery leaves an admitted history read intact", async () => {
+      const heldPage = relay.hold("last_response");
+      const reading = api("last", { to: id, exact: true });
+      const page = await Promise.race([
+        heldPage,
+        reading.then(({ status }) => assert.fail(`History returned ${status} before cancellation`)),
+      ]);
+
+      const heldList = relay.hold("list");
+      const controller = new AbortController();
+      const listing = assert.rejects(api("list", undefined, { signal: controller.signal }), {
+        name: "AbortError",
+      });
+      await Promise.race([
+        heldList,
+        listing.then(() => assert.fail("List cancelled before admission")),
+      ]);
+      const offset = bridge.output().length;
+      controller.abort();
+      await listing;
+      await bridge.wait(/"event":"request"[^\n]*"result":"client_aborted"/u, offset);
+
+      if (!page.destination.destroyed) {
+        writeMessage(page.destination, page.packet);
+      }
+      const { body, status } = await reading;
+      assert.equal(status, 200, JSON.stringify(body));
+      assert.equal(record(body["session"])["id"], id);
+    });
     const input = (route: string, to: string, exact?: unknown) => ({
       to,
       exact,

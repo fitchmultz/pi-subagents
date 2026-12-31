@@ -410,7 +410,9 @@ export class Session {
     this.guard(signal);
     let peers: SessionInfo[];
     try {
-      peers = await this.brokerRequest(signal, (client) => wait(client.listSessions(), signal));
+      peers = await this.brokerRequest(signal, (client) =>
+        client.listSessions(undefined, { signal }),
+      );
     } catch (error) {
       cancelled(signal);
       if (hasErrorCode(error, "list_timeout")) {
