@@ -4,7 +4,7 @@ declare module "@earendil-works/pi-roam/v1" {
   import type { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
   import type { DurableExtension } from "@fitchmultz/pi-subagents/durable";
   import type { Schema, Static } from "@earendil-works/pi-schema";
-  export { arr, bool, lit, obj, opt, union, type Static } from "@earendil-works/pi-schema";
+  export { arr, bool, equal, lit, obj, opt, union, type Static } from "@earendil-works/pi-schema";
   export type SessionId = string & { readonly session: unique symbol };
   export type WorkspaceId = string & { readonly workspace: unique symbol };
   export type PluginName = string & { readonly plugin: unique symbol };

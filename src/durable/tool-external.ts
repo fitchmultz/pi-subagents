@@ -1,4 +1,3 @@
-import { equal } from "@earendil-works/pi-schema";
 import {
   appendNestedSend,
   nestedSendBoundary,
@@ -265,7 +264,12 @@ function batchLastRow(
   return { ...row, to, ok: false, error: typeof error === "string" ? error : fallback };
 }
 
-function batchRows(action: "send" | "last", to: string[], value: Json | undefined) {
+function batchRows(
+  equal: Engine["equal"],
+  action: "send" | "last",
+  to: string[],
+  value: Json | undefined,
+) {
   const rows = value !== undefined && isJsonRecord(value) ? value["results"] : undefined;
   const found = new Map<string, Record<string, Json> | null>();
   if (Array.isArray(rows)) {
@@ -442,7 +446,7 @@ async function externalSend(
     () => prepareSend(engine.options, args, base, to, context),
     reference !== undefined,
   );
-  const rows = Array.isArray(to) ? batchRows("send", to, receipt) : undefined;
+  const rows = Array.isArray(to) ? batchRows(engine.equal, "send", to, receipt) : undefined;
   if (reference !== undefined && after !== undefined) {
     const requests = acceptedRequests(args, to, receipt, rows);
     if (requests.length > 0) {
@@ -493,7 +497,7 @@ export async function externalIntercom(
           { ...source, operationId: api.taskId, to, ...lastOptions(args) },
           context,
         );
-        return batchReply("last", batchRows("last", to, value));
+        return batchReply("last", batchRows(engine.equal, "last", to, value));
       }
       result = await adapter?.last?.({ ...lastInput(args), ...source }, context);
       break;

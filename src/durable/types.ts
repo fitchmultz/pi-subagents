@@ -3,7 +3,7 @@ import type { Attachment } from "../pi-intercom/types.ts";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
 type Described = { readonly description?: string };
-export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
+export type SchemaPrimitives = Pick<typeof schema, "equal" | "obj" | "opt" | "union"> & {
   arr: <T>(item: schema.Schema<T>) => schema.Schema<T[]>;
   bool: (options?: Described) => schema.Schema<boolean>;
   int: (bounds?: { minimum?: number; maximum?: number } & Described) => schema.Schema<number>;

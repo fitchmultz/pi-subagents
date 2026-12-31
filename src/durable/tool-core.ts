@@ -157,6 +157,7 @@ export type Control = Static<Schemas["runsSchema"]> & { placement?: Placement };
 export type Intercom = Static<Schemas["intercomSchema"]>;
 export type Engine = {
   p: SubagentsDurablePrimitives;
+  equal: SchemaPrimitives["equal"];
   docs: Documents;
   tasks: Tasks;
   plan: SubagentsCompositionPlan;
