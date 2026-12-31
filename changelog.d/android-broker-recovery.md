@@ -1,0 +1,1 @@
+- On Android, Intercom can start when a stale broker record or startup claim is confirmed to be from a previous boot, even if the saved PID is inaccessible. Child runs confirmed to have been interrupted by a reboot now show as interrupted instead of pending (PSA-313).
