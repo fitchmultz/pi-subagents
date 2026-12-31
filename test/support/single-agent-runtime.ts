@@ -78,8 +78,9 @@ export async function nativeFixture(): Promise<
   child.once("error", (error) => {
     failure = error;
   });
-  const closed = new Promise<void>((resolve) => {
-    child.once("close", () => resolve());
+  // With parent-initiated IPC disconnect, Node can emit exit without close.
+  const exited = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
   });
   let ready = false;
   resources.defer(async () => {
@@ -88,7 +89,9 @@ export async function nativeFixture(): Promise<
     } else if (ready && child.connected) {
       child.disconnect();
     }
-    await closed;
+    if (child.pid !== undefined) {
+      await exited;
+    }
     if (ready) {
       assert.equal(child.exitCode, 0, output);
       assert.equal(child.signalCode, null, output);
