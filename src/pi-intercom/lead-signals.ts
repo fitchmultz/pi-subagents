@@ -54,11 +54,27 @@ function repository(host: string, path: string): string | undefined {
   return key(`${host}/${host === "github.com" ? slug.toLowerCase() : slug}`);
 }
 
+function unwrapRemoteHelper(origin: string): string | undefined {
+  if (!/^[\w.+-]+::/u.test(origin)) {
+    return origin;
+  }
+  const url = /^(?:[\w.+-]+::)(?:.*::)?((?:https?|ssh|git):\/\/.+)$/iu.exec(origin)?.[1];
+  if (url !== undefined) {
+    return url;
+  }
+  const tail = origin.slice(origin.lastIndexOf("::") + 2);
+  return /^(?:[^/@:]+@)?[\w.-]+:[^/:].*$/u.test(tail) && !/^[A-Za-z]:\\/u.test(tail)
+    ? tail
+    : undefined;
+}
+
 export function originKey(origin: string): string | undefined {
-  const transport = /^(?:[\w.+-]+::)(?:.*::)?((?:https?|ssh|git):\/\/.+)$/iu.exec(origin)?.[1];
-  const address = transport ?? origin;
+  const address = unwrapRemoteHelper(origin.trim());
+  if (address === undefined || address === "") {
+    return;
+  }
   // Git's scp-like syntax and transport URLs identify the same hosted repository.
-  const scp = /^(?:[^/@:]+@)?([\w.-]+):([^/].*)$/u.exec(address);
+  const scp = /^(?:[^/@:]+@)?([\w.-]+):([^/:].*)$/u.exec(address);
   if (scp?.[1] !== undefined && scp[2] !== undefined && !/^[A-Za-z]:\\/u.test(address)) {
     return repository(sshHost(scp[1]), scp[2]);
   }

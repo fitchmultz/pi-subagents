@@ -67,8 +67,8 @@ async function connectGitSession(t: TestContext, repo: string) {
   assert.ok(client);
   const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
   assert.ok(row);
-  const refresh = async () => {
-    connection.refreshGitContext({ force: false });
+  const refresh = async (force = false) => {
+    connection.refreshGitContext({ force });
     const pending = connection["gitRefresh"];
     assert.ok(pending);
     await pending.promise;
@@ -672,14 +672,12 @@ nodeDescribe("Intercom session and presence performance", () => {
       await sync();
       assert.equal(gitCalls(), 4, "a config-only edit does not trigger a routine HEAD refresh");
       assert.equal(await repoKey(), row.repoKey);
-      execFileSync(realGit, ["-C", repo, "switch", "-q", "main"]);
-      await sync();
+      await refresh(true);
       const changed = await repoKey();
       assert.match(changed ?? "", /^[0-9a-f]{64}$/u);
       assert.notEqual(changed, row.repoKey);
       execFileSync(realGit, ["-C", repo, "remote", "remove", "origin"]);
-      execFileSync(realGit, ["-C", repo, "switch", "-q", "feat/switch"]);
-      await sync();
+      await refresh(true);
       assert.equal(await repoKey(), undefined);
       execFileSync(realGit, [
         "-C",
@@ -689,8 +687,7 @@ nodeDescribe("Intercom session and presence performance", () => {
         "origin",
         "https://github.com/demo/alpha.git",
       ]);
-      execFileSync(realGit, ["-C", repo, "switch", "-q", "main"]);
-      await sync();
+      await refresh(true);
       assert.equal(await repoKey(), row.repoKey);
     },
   );

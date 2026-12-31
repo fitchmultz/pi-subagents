@@ -363,7 +363,7 @@ export class IntercomConnection {
     const generation = this.lifecycle.generation;
     try {
       const snapshot = await this.readGitHead(cwd, force);
-      if (controller.signal.aborted || this.unchangedGitHead(cwd, snapshot)) {
+      if (controller.signal.aborted || (!force && this.unchangedGitHead(cwd, snapshot))) {
         return;
       }
       const { context, headSnapshot } = await resolveGitHeadContext(
