@@ -13,7 +13,7 @@ import type {
 // A native namespace has private ID brands and generic factories. Keep those
 // brands in the caller's return type, and bind the common ABI only at this edge.
 export type DurableModule = {
-  [K in keyof SubagentsDurablePrimitives]: NonNullable<SubagentsDurablePrimitives[K]> extends (
+  [K in keyof SubagentsDurablePrimitives]: SubagentsDurablePrimitives[K] extends (
     ...args: never[]
   ) => unknown
     ? (...args: never[]) => unknown
@@ -35,9 +35,15 @@ export function isHost(value: unknown): value is SubagentsDurablePrimitives {
   ];
   return (
     methods.every((key) => typeof Reflect.get(value, key) === "function") &&
-    ["AgentDoc", "LiveDoc", "InboxDoc", "AssistantEntry", "ToolTask", "SubmissionSettled"].every(
-      (key) => key in value,
-    )
+    [
+      "AgentDoc",
+      "LiveDoc",
+      "InboxDoc",
+      "AssistantEntry",
+      "ToolTask",
+      "GenerationTask",
+      "SubmissionSettled",
+    ].every((key) => key in value)
   );
 }
 

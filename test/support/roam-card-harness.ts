@@ -152,6 +152,7 @@ const stubModules: Record<string, string> = {
     export const UsageDoc = { definition: { kind: "usage", initial: () => ({ models: {}, tools: {} }) } };
     export const AssistantEntry = { kind: "assistant" };
     export const ToolTask = { name: "tool" };
+    export const GenerationTask = { definition: { name: "pi.generation" } };
     export const SubmissionSettled = { name: "settled", version: 1, key: (k) => ({ signal: "settled", key: k }) };
   `,
   "@earendil-works/pi-roam/v1/worker/harness": `

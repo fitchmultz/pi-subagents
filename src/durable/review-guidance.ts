@@ -80,45 +80,38 @@ export function reviewGuidanceTasks(
       member.reviewGuidance = { runId, taskId };
     }
   }
-  const { GenerationTask, hookTask } = p;
-  if (GenerationTask === undefined || hookTask === undefined) {
-    return { tasks: [task], hooks: [], schedule };
-  }
-  const boundary = p.defineTask<number, { phase: "wait" } | { phase: "done" }>({
-    name: `${NAME}.review-boundary`,
-    version: 1,
-    initial: () => ({ phase: "wait" }),
-    phases: {
-      wait: ({ input }, runtime, context) =>
-        runtime.commit(
-          () => ({
-            status: "waiting",
-            checkpoint: { phase: "done" },
-            on: [input],
-            policy: "allSettled",
-          }),
-          context,
-        ),
-      done: (_task, runtime, context) => runtime.commit(() => completed(), context),
-    },
-    abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
-  });
-  const hook = p.hook(GenerationTask, {
-    async afterTools(_assistant, _results, api, context) {
+  const hook = p.hook(p.GenerationTask, {
+    async afterResponse({ stopReason }, api, context) {
+      // Both 1.12 GenerationTask implementations pass TaskRuntime, whose wait is
+      // cancelled with this invocation, despite HookApi's narrower surface.
+      if (
+        !["stop", "length", "toolUse"].includes(stopReason) ||
+        typeof api.waitForTask !== "function"
+      ) {
+        return;
+      }
       const member = (await api.snapshot(docs.member, api.conversationId, context))?.child;
-      const guidance = member?.reviewGuidance;
-      if (member === undefined || guidance === undefined || guidance.runId !== member.latestRunId) {
+      if (member === undefined) {
+        return;
+      }
+      const guidance = member.reviewGuidance;
+      if (guidance === undefined || guidance.runId !== member.latestRunId) {
         return;
       }
       const group = await api.snapshot(docs.group, member.parentId, context);
       const run = group?.runs[guidance.runId];
       const live = (await api.snapshot(p.LiveDoc, api.conversationId, context))?.run;
-      if (live?.taskId !== api.taskId || run?.status !== "running" || !isRunActive(live, run)) {
+      if (
+        live?.taskId !== api.taskId ||
+        live.yield !== undefined ||
+        run?.status !== "running" ||
+        !isRunActive(live, run)
+      ) {
         return;
       }
-      // A fast round can reach its boundary before the standalone task drains its FIFO.
-      return { tasks: [hookTask(boundary, guidance.taskId)] };
+      // The guidance task only waits on a parked generation, never this response.
+      await api.waitForTask(guidance.taskId, context);
     },
   });
-  return { tasks: [task, boundary], hooks: [hook], schedule };
+  return { tasks: [task], hooks: [hook], schedule };
 }

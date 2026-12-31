@@ -123,6 +123,7 @@ function createMemory(
     InboxDoc: inboxToken,
     AgentDoc: agentToken,
     ToolTask: { definition: { name: "pi.tool" } },
+    GenerationTask: { definition: { name: "pi.generation" } },
     AssistantEntry: { kind: "pi.assistant" },
     CompactionEntry: { kind: "pi.compaction" },
     SubmissionSettled: signal("pi.submission-settled"),

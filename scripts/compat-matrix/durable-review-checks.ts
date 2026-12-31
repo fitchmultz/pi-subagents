@@ -44,7 +44,7 @@ export async function checkReviewGuidance(
     await runCheck(checks, `durable: queued guidance during review (${scenario})`, async () => {
       const keep = scenario === "kept input";
       const guidance = Array.from(
-        { length: scenario === "continued primary" ? 8 : 2 },
+        { length: scenario === "continued primary" || scenario === "without tools" ? 8 : 2 },
         (_, index) => `queued review guidance ${index + 1}`,
       );
       const queuedText = guidance.join("\n---\n");
@@ -154,6 +154,7 @@ export async function checkReviewGuidance(
       });
       const opened = await openDurableHarness(host, {
         extensions: [extension],
+        extensionOptions: scenario === "stop" ? {} : { harness: undefined },
         steeringMode: "all",
         responses: createRoutedResponder(async (request) => {
           const prompt = latestUserText(request);
@@ -178,9 +179,7 @@ export async function checkReviewGuidance(
           }
           if (allUserText(request).includes(primary)) {
             if (scenario === "without tools") {
-              if (prompt === decision) {
-                await finishChild.promise;
-              } else {
+              if (prompt !== decision) {
                 received ??= allUserText(request);
               }
               return makeTextMessage(helpers, "done");
@@ -267,15 +266,6 @@ export async function checkReviewGuidance(
           "delivered",
         );
         if (scenario === "without tools") {
-          await pollUntil(
-            async () => {
-              const inbox = JSON.stringify(await snapshot("InboxDoc"));
-              return guidance.every((prompt) => inbox.includes(prompt));
-            },
-            "guidance steered while the resumed answer was in flight",
-            5_000,
-          );
-          finishChild.resolve(undefined);
           await pollUntil(() => received !== undefined, "guidance after the final boundary", 5_000);
           assert.equal(received?.endsWith(queuedText), true, received);
           assert.equal(toolRan, false);

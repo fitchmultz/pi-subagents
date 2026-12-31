@@ -298,12 +298,11 @@ export type HookHandlers = {
     api: HookApi,
     context: DurableContext,
   ) => Promise<{ block: string } | undefined>;
-  afterTools?: (
-    assistant: number,
-    results: readonly number[],
-    api: HookApi & { readonly taskId: number },
+  afterResponse?: (
+    message: { readonly stopReason: string },
+    api: HookApi & { readonly taskId: number } & Partial<Pick<GenerationHarness, "waitForTask">>,
     context: DurableContext,
-  ) => Promise<{ tasks: readonly object[] } | undefined>;
+  ) => Promise<void>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
 export type PromptSection<
@@ -384,7 +383,6 @@ export interface SubagentsDurablePrimitives {
   }) => SignalToken<T>;
   defineTask: <I, S extends Phase>(definition: TaskDefinition<I, S>) => Task<I, S>;
   hook: (task: TaskToken, handlers: HookHandlers) => HookRegistration;
-  hookTask?: <I, S extends Phase>(task: Task<I, S>, input: NoInfer<I>) => object;
   section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
@@ -394,7 +392,7 @@ export interface SubagentsDurablePrimitives {
   readonly AssistantEntry: EntryToken;
   readonly CompactionEntry?: EntryToken;
   readonly ToolTask: TaskToken;
-  readonly GenerationTask?: TaskToken;
+  readonly GenerationTask: TaskToken;
   readonly SubmissionSettled: SignalToken<Submission>;
 }
 type ExternalDeviceInput = { device?: string; conversationId?: number };

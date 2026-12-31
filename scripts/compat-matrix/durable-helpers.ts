@@ -366,8 +366,8 @@ export async function openDurableHarness(
     }
 
     const rawSubagentsExt = host.createSubagentsDurableExtension(host.durable, {
-      ...options.extensionOptions,
       harness: () => (closed ? undefined : harness),
+      ...options.extensionOptions,
     });
     const subagentsExt =
       options.beforeReporterPhase === undefined
