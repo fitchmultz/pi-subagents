@@ -87,7 +87,9 @@ function responses(host: DurableHost, localTarget?: () => number) {
     NESTED: () => external,
     LOCAL: () => ({ action: "send", to: localTarget?.(), message: "Local-1 Check" }),
     REFUSED: () => ({ ...external, to: ["away@phone"], message: "Refused-1 Check" }),
+    UNIX: () => ({ action: "send", external: true, to: "pi-fixtureaa", message: "Unix-2 Check" }),
     LEGACY: () => ({ action: "send", external: true, to: "legacy", message: "Legacy-2 Check" }),
+    EMPTY: () => ({ action: "send", external: true, to: "empty", message: "Empty-2 Check" }),
   };
   return createRoutedResponder((ctx) => {
     const action = latestUserText(ctx);
@@ -214,9 +216,22 @@ async function checkReplay(host: DurableHost, sqliteFile: string, cutAtMarker: b
     extensionOptions: {
       externalTransport: {
         async send({ to }) {
-          assert.equal(to, "legacy");
           newSends++;
-          return { receipt: "ok", device: "desk", transport: "unix-socket" };
+          switch (to) {
+            case "pi-fixtureaa":
+              return {
+                device: "fixture",
+                transport: "unix-socket",
+                accepted: true,
+                delivered: true,
+              };
+            case "legacy":
+              return { receipt: "ok" };
+            case "empty":
+              return { accepted: true, delivered: true, transport: "" };
+            default:
+              throw new Error(`Unexpected scalar recipient ${to}`);
+          }
         },
         async sendBatch({ to }) {
           newSends++;
@@ -248,18 +263,27 @@ async function checkReplay(host: DurableHost, sqliteFile: string, cutAtMarker: b
     await submitAndWait(host, second.root, "DIRECT");
     await submitAndWait(host, second.root, "REFUSED");
     assertSame(newSends, 2);
-    assertDeepSame(onlyMarker(await allConversationEntries(host, second.root)), marker);
-    await submitAndWait(host, second.root, "LEGACY");
-    const finished = await allConversationEntries(host, second.root);
-    const legacy = onlyMarker(finished.filter((entry) => entry["id"] !== marker["id"]));
-    assertSame(newSends, 3);
-    const legacyAnchor = finished.at(finished.indexOf(legacy) - 1);
-    assert.equal(legacyAnchor?.["kind"], "pi.assistant");
-    assert.deepEqual(legacy["data"], {
-      reference: "Legacy-2",
-      after: legacyAnchor["id"],
-      requests: [{ to: "legacy", transport: "unix-socket" }],
-    });
+    let entries = await allConversationEntries(host, second.root);
+    assertDeepSame(onlyMarker(entries), marker);
+    const scalarCases = [
+      ["UNIX", "Unix-2", { to: "pi-fixtureaa", device: "fixture", transport: "unix-socket" }],
+      ["LEGACY", "Legacy-2", { to: "legacy", transport: "external" }],
+      ["EMPTY", "Empty-2", { to: "empty", transport: "external" }],
+    ] as const;
+    const scalarMarkers: unknown[] = [];
+    const expectedMarkers: unknown[] = [];
+    for (const [action, reference, request] of scalarCases) {
+      const start = entries.length;
+      await submitAndWait(host, second.root, action);
+      entries = await allConversationEntries(host, second.root);
+      const sent = onlyMarker(entries.slice(start));
+      const anchor = entries.at(entries.indexOf(sent) - 1);
+      assert.equal(anchor?.["kind"], "pi.assistant");
+      scalarMarkers.push(sent["data"]);
+      expectedMarkers.push({ reference, after: anchor["id"], requests: [request] });
+    }
+    assertSame(newSends, 5);
+    assertDeepSame(scalarMarkers, expectedMarkers);
   } finally {
     await second.close();
   }

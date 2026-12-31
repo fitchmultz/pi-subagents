@@ -379,12 +379,13 @@ function acceptedRequest(to: string, args: Intercom, row?: Record<string, Json>)
   const reportedDevice = row?.["device"];
   const transport = row?.["transport"];
   const resolved = typeof recipient === "string" && recipient !== "";
-  const device = resolved && typeof reportedDevice === "string" ? reportedDevice : args.device;
+  const device =
+    typeof reportedDevice === "string" && reportedDevice !== "" ? reportedDevice : args.device;
   return {
     to,
     ...(resolved ? { recipient } : {}),
     ...(device === undefined ? {} : { device }),
-    ...(typeof transport === "string" ? { transport } : {}),
+    transport: typeof transport === "string" && transport !== "" ? transport : "external",
     ...(args.exact === true ? { exact: true } : {}),
   };
 }
