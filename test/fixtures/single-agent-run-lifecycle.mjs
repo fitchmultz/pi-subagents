@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { mock } from "node:test";
+import { isRecord } from "../../src/shared/unknown.ts";
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function observeRunLifecycle(pi) {
@@ -16,6 +18,21 @@ export default function observeRunLifecycle(pi) {
   pi.events.on("pi-subagents:run-lifecycle", record);
   pi.on("session_start", (_event, ctx) => {
     record({ native: "session_start", sessionId: ctx.sessionManager.getSessionId() });
+    pi.events.on("pi-subagents:run-lifecycle", (event) => {
+      const fault = path.join(root, "fail-run-journal-boundary");
+      if (isRecord(event) && event["kind"] === "bind" && fs.existsSync(fault)) {
+        fs.unlinkSync(fault);
+        // Fail the actual child's first journal snapshot after acquisition, before any prompt.
+        mock.method(
+          ctx.sessionManager,
+          "getEntries",
+          () => {
+            throw new Error("Synthetic journal boundary failure");
+          },
+          { times: 1 },
+        );
+      }
+    });
   });
   pi.on("agent_start", () => record({ native: "agent_start" }));
   pi.on("input", (event) => {

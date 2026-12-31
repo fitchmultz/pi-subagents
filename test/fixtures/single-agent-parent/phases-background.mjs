@@ -285,6 +285,9 @@ export async function background(fixture) {
           ),
       ["", "BACKGROUND_INTERIM", ...(guided ? ["CHILD_LITERAL_RESULT:BACKGROUND_GUIDED"] : [])],
     );
+    if (phase === "background-job") {
+      await released(id);
+    }
     if (guided) {
       const main = identity(id);
       const handled = runDetails(
@@ -396,5 +399,29 @@ export async function background(fixture) {
     await withoutBackgroundWork();
   } else {
     fs.writeFileSync(path.join(root, "background-work-unsupported"), "");
+  }
+  if (phase === "background-job") {
+    fs.writeFileSync(path.join(root, "fail-run-journal-boundary"), "");
+    const failed = runDetails(
+      await settled(
+        await call(
+          "delegate",
+          { model: "single-agent-fixture/literal-model", prompt: "UNREACHED_JOURNAL_BOUNDARY" },
+          "fail-journal-boundary",
+        ),
+      ),
+    );
+    assert.equal(failed.result?.status, "failed");
+    assert.match(failed.result.error ?? "", /Synthetic journal boundary failure/);
+    const bound = identity(failed.id);
+    assert.deepEqual(lifecycle().slice(-3), [
+      { native: "session_start", sessionId: bound.sessionId },
+      { ...bound, kind: "bind" },
+      { ...bound, kind: "release", reason: "failed" },
+    ]);
+    await until(
+      () => fs.readdirSync(runDir(failed.id)).some((entry) => /^exit-.+\.json$/.test(entry)),
+      "the child exits after the failed journal capture",
+    );
   }
 }

@@ -342,31 +342,32 @@ class Actor {
     }
   }
   private async executeRun(launch: Launch, actor: LiveActor, observe: ObserveRun): Promise<void> {
-    const { session, context } = actor;
-    const work = this.work;
-    if (work.kind !== "running") {
-      throw new Error("Delegated run lost its admission.");
-    }
-    const journalBoundary = () =>
-      new Set(getDeferredEntries(session.sessionManager).map((entry) => entry.id));
-    // Keep pre-prompt compaction billable, but advance past any independent wake
-    // that settles before the delegated prompt starts.
-    let boundary = journalBoundary();
-    let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
-    const tracking = new DisposableStack();
-    const onSettled = () => {
-      if (work.baseline === undefined && work.finalizing !== true) {
-        boundary = journalBoundary();
-      }
-    };
-    const stopWatching = actor.turns.watch({
-      onStarted: () => work.wait?.foregroundStarted(),
-      onSettled,
-      refreshUsage: () => telemetry?.refresh(),
-    });
-    let handled = false;
     let reason: Result["status"] | undefined;
     try {
+      const { session, context } = actor;
+      const work = this.work;
+      if (work.kind !== "running") {
+        throw new Error("Delegated run lost its admission.");
+      }
+      const journalBoundary = () =>
+        new Set(getDeferredEntries(session.sessionManager).map((entry) => entry.id));
+      // Keep pre-prompt compaction billable, but advance past any independent wake
+      // that settles before the delegated prompt starts.
+      let boundary = journalBoundary();
+      let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
+      using tracking = new DisposableStack();
+      using _turns = {
+        [Symbol.dispose]: actor.turns.watch({
+          onStarted: () => work.wait?.foregroundStarted(),
+          onSettled: () => {
+            if (work.baseline === undefined && work.finalizing !== true) {
+              boundary = journalBoundary();
+            }
+          },
+          refreshUsage: () => telemetry?.refresh(),
+        }),
+      };
+      let handled = false;
       try {
         this.preparePrompt(session, launch);
         const disposition = await this.submitPrompt(actor, launch, () => {
@@ -422,12 +423,13 @@ class Actor {
       this.publishRunResult(settled);
       reason = settled.result.status;
     } finally {
-      stopWatching();
-      tracking.dispose();
       // The shutdown wake can be consumed as soon as this frame returns.
       this.work = { kind: "idle" };
-      actor.observation.working(false);
-      observe({ kind: "release", reason: reason ?? (this.stopping ? "stopped" : "failed") });
+      try {
+        actor.observation.working(false);
+      } finally {
+        observe({ kind: "release", reason: reason ?? (this.stopping ? "stopped" : "failed") });
+      }
     }
   }
   private admitPending(): void {
