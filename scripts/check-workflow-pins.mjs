@@ -194,7 +194,19 @@ function hasWorkflowCallInput(workflow, name) {
     return false;
   }
   const inputs = call["inputs"];
-  return isRecord(inputs) && Object.hasOwn(inputs, name);
+  return actionInput(inputs, name) !== undefined;
+}
+
+/**
+ * Only Actions input names are case-insensitive, not arbitrary YAML keys.
+ * @param {unknown} inputs
+ * @param {string} name
+ */
+function actionInput(inputs, name) {
+  if (!isRecord(inputs)) {
+    return;
+  }
+  return Object.entries(inputs).find(([key]) => key.toLowerCase() === name)?.[1];
 }
 
 /**
@@ -453,13 +465,10 @@ function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
     return;
   }
   const inputs = step["with"];
-  if (
-    isRecord(inputs) &&
-    typeof inputs["repository"] === "string" &&
-    inputs["repository"].trim().toLowerCase() === sharedOwner
-  ) {
+  const repository = actionInput(inputs, "repository");
+  if (typeof repository === "string" && repository.trim().toLowerCase() === sharedOwner) {
     checkAutomationRefValue(
-      inputs["ref"],
+      actionInput(inputs, "ref"),
       `${stepLocation}.with.ref`,
       context,
       false,
@@ -522,8 +531,8 @@ function checkJobUses(job, location, context, errors, sharedPins) {
       sharedPins.push({ sha, location: `${location}.uses` });
     }
   }
-  const inputs = job["with"];
-  if (!isRecord(inputs) || !Object.hasOwn(inputs, "automation-ref")) {
+  const automationRef = actionInput(job["with"], "automation-ref");
+  if (automationRef === undefined) {
     return;
   }
   if (isShared && noOverrideWorkflow.test(uses)) {
@@ -534,7 +543,7 @@ function checkJobUses(job, location, context, errors, sharedPins) {
   }
   if (isShared || isSafeLocalReference(uses)) {
     checkAutomationRefValue(
-      inputs["automation-ref"],
+      automationRef,
       `${location}.with.automation-ref`,
       context,
       uses.startsWith(`${sharedOwnerPrefix}.github/workflows/resolve-hosts.yml@`),

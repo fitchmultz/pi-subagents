@@ -25,6 +25,10 @@ jobs:
     uses: FitchMultz/.GitHub/.github/workflows/${planPath}@${planSha}
   bump:
     uses: FitchMultz/.GitHub/.github/workflows/npm-release-bump.yml@${downstreamSha}
+  checks:
+    uses: ./.github/workflows/pi-compatibility.yml
+    with:
+      AUTOMATION-REF: ${downstreamSha}
   checkout:
     needs: plan
     runs-on: ubuntu-latest
@@ -35,8 +39,8 @@ jobs:
           ref: \${{ needs.plan.outputs.automation-ref }}
       - uses: Actions/Checkout@${checkout}
         with:
-          repository: " FitchMultz/.GitHub "
-          ref: ${downstreamSha}
+          Repository: " FitchMultz/.GitHub "
+          Ref: ${downstreamSha}
 `,
     );
     return spawnSync(process.execPath, [script], { cwd: fixture.path, encoding: "utf8" });
@@ -48,6 +52,7 @@ jobs:
   const drifted = check("Npm-release-plan.yml", sha, "b".repeat(40));
   assert.equal(drifted.status, 1, drifted.stderr);
   assert.match(drifted.stderr, /jobs\.bump\.uses: .*pin must match/u);
+  assert.match(drifted.stderr, /jobs\.checks\.with\.automation-ref: .*pin must match/u);
   assert.match(drifted.stderr, /jobs\.checkout\.steps\[1\]\.with\.ref: .*pin must match/u);
   assert.match(drifted.stderr, /jobs\.checkout\.steps\[0\]\.with\.ref: .*resolved automation-ref/u);
 
