@@ -106,6 +106,10 @@ const stubModules: Record<string, string> = {
   "@earendil-works/pi-roam/v1/harness": `
     import * as schema from "@earendil-works/pi-schema";
     export const ConversationKey = schema.str({ minLength: 1 });
+    export const ModelChoice = schema.obj({
+      provider: schema.str(), model: schema.str(), thinking: schema.str(),
+      persistence: schema.opt(schema.str()), renewPersistentDeadline: schema.opt(schema.bool()),
+    });
     export const LocationInput = schema.obj({
       machine: schema.str({ minLength: 1 }),
       folder: schema.str({ pattern: "^/" }),
@@ -280,25 +284,7 @@ export async function createRoamCardHarness(t: TestContext): Promise<RoamCardHar
   const compiler = compilerInvocation();
   const compiled = spawnSync(
     compiler.command,
-    [
-      ...compiler.args,
-      "--ignoreConfig",
-      "--noCheck",
-      "--jsx",
-      "react-jsx",
-      "--module",
-      "nodenext",
-      "--moduleResolution",
-      "nodenext",
-      "--target",
-      "esnext",
-      "--rewriteRelativeImportExtensions",
-      "--rootDir",
-      repoRoot,
-      "--outDir",
-      outDir,
-      join(repoRoot, "roam/web.tsx"),
-    ],
+    [...compiler.args, "--project", "tsconfig.roam.json", "--noEmit", "false", "--outDir", outDir],
     { cwd: repoRoot, encoding: "utf8" },
   );
   assert.equal(compiled.status, 0, compiled.stderr.length > 0 ? compiled.stderr : compiled.stdout);

@@ -59,7 +59,7 @@ const exportedChatModels: unknown = Reflect.get(workerProviders, "ChatModels");
 const ChatModels = isChatModels(exportedChatModels) ? exportedChatModels : chatModelsToken;
 
 type HeldProvider = InterfaceHeld<typeof ModelProvider>;
-type ProviderRow = ListedProvider & { readonly fileKey?: string };
+type ProviderRow = ListedProvider & { readonly fileKey?: string | undefined };
 type CatalogHarness = OpenHarness & { readonly models?: ModelCatalog };
 type SavedModel = { model: ModelReference; children: ConversationId[] };
 type ChildModels = {

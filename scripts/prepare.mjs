@@ -3,7 +3,7 @@
  * Purpose: Build generated dist output for GitHub/source installs even when Pi invokes npm install --omit=dev.
  * Responsibilities: Build with native Android tsgo or the local compiler; otherwise install only the pinned
  * `typescript` into a throwaway prefix, build with it, and delete the prefix. Strictly scoped to
- * install-time lifecycles, this invokes scripts/build.mjs with `--no-check` because
+ * no-dev install lifecycles, this invokes scripts/build.mjs with `--no-check` because
  * `npm install --omit=dev` omits host peer devDependencies and `@types/node`; `npm run build` and
  * CI type-check fully via tsconfig.build.json and tsconfig.client.json.
  * Scope: Package install lifecycle only; runtime behavior remains owned by scripts/build.mjs.
@@ -25,7 +25,7 @@ const tscBin = (/** @type {string} */ root) =>
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/prepare.mjs\n\nBuild source installs using the local compiler or a temporary pinned TypeScript install.\nInvokes scripts/build.mjs --no-check because install lifecycles omit host peer devDependencies;\nnpm run build and CI type-check fully. Temporary compilers are removed on success or failure.\nExample: npm run prepare\nExit codes: 0 build passed; 1 compiler setup or build failed.",
+    "Usage: node scripts/prepare.mjs\n\nBuild source installs using the local compiler or a temporary pinned TypeScript install.\nOnly installs without dev dependencies use scripts/build.mjs --no-check;\nnpm run build and CI type-check fully. Temporary compilers are removed on success or failure.\nExample: npm run prepare\nExit codes: 0 build passed; 1 compiler setup or build failed.",
   );
   process.exit(0);
 }
@@ -63,10 +63,18 @@ async function cleanupPrefix(/** @type {string} */ prefix, /** @type {boolean} *
   }
 }
 
+const localCompiler = existsSync(tscBin(cwd));
+const omitDev =
+  process.env["npm_config_omit"]?.split(/\s+/u).includes("dev") === true ||
+  (process.env["NODE_ENV"] === "production" && !localCompiler);
+
 async function main(/** @type {AbortSignal} */ signal) {
-  if (process.platform === "android" || existsSync(tscBin(cwd))) {
-    await runNode([buildScript, "--no-check"], signal);
+  if (process.platform === "android" || localCompiler) {
+    await runNode(omitDev ? [buildScript, "--no-check"] : [buildScript], signal);
     return;
+  }
+  if (!omitDev) {
+    throw new Error("Missing TypeScript development dependency. Run npm ci.");
   }
   const npmExecPath = process.env["npm_execpath"];
   if (npmExecPath === undefined || npmExecPath === "") {

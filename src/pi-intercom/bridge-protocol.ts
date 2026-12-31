@@ -111,7 +111,13 @@ let audit: { readonly file: AuditFile; lost: number } | undefined;
 
 /** Sends every later audit event to a private, size-rotated file instead of stdout. */
 export function auditTo(path: string, protectedPaths: readonly string[] = []): void {
-  audit = { file: new AuditFile(path, protectedPaths), lost: 0 };
+  const file = new AuditFile(path, protectedPaths);
+  if (audit === undefined) {
+    process.once("exit", () => audit?.file[Symbol.dispose]());
+  } else {
+    audit.file[Symbol.dispose]();
+  }
+  audit = { file, lost: 0 };
 }
 
 /** Revalidates the active audit file against protected configuration, TLS, and wake paths. */

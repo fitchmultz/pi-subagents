@@ -1,39 +1,17 @@
 {
-  "$schema": "https://fitchhub.com/standards/waivers.schema.json",
+  "$schema": "https://fitchhub.com/standards/agent-baseline/v1.9/waivers.schema.json",
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     }
   ],
-  "waivers": [
-    {
-      "id": "skip-lib-check-genai-dom",
-      "rule": "oxlint-oxfmt/tsconfig-skip-lib-check",
-      "scope": "tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "expiresOn": "2027-06-30",
-      "reason": "Transitive @earendil-works/pi-ai -> @google/genai@3.6.1 node.d.ts references DOM globals (RequestInfo, ErrorEvent, HeadersInit) absent from this Node.js extension's ES2025 lib; adding DOM lib would pollute 400+ Node files.",
-      "compensatingCheck": "npm run typecheck:declarations checks all handwritten types/*.d.ts with skipLibCheck:false, and npm run smoke:package checks packed emitted dist declarations (intercom-client and durable) with --skipLibCheck false --exactOptionalPropertyTypes.",
-      "removalCommand": "test -x node_modules/.bin/tsc || exit 2; out=$(node scripts/typescript.mjs --noEmit --skipLibCheck false 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; elif printf '%s\\n' \"$out\" | grep -q '@google/genai/dist/node/node.d.ts'; then exit 1; else exit 2; fi"
-    },
-    {
-      "id": "first-party-release-workflow-main",
-      "rule": "agent-baseline/ci-release-workflow-sha-pin",
-      "scope": ".github/workflows",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "expiresOn": "2027-06-30",
-      "reason": "Fleet coordination keeps first-party fitchmultz/.github reusable release workflows on @main so release-coverage.mjs automationRef receipts match pi-compatibility.yml@main across fleet repositories.",
-      "compensatingCheck": "scripts/check-workflow-pins.mjs enforces 40-char commit SHA pins on all third-party actions and digest pins on container images; .github/scripts/release-coverage.mjs validates exact automationRef and source commit SHAs."
-    }
-  ],
+  "waivers": [],
   "sizeOverrides": []
 }

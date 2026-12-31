@@ -59,6 +59,8 @@ export interface ActiveLead {
 }
 
 export interface ParkablePeer {
+  /** Only bounded hook consumers opt in. Private to the current connection. */
+  messageSlots?: number;
   /** Private to active lead queries, never ordinary presence or mail. */
   lead?: ActiveLead | undefined;
   readonly lastMessages: boolean;

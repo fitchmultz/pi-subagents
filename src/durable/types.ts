@@ -99,6 +99,15 @@ type InputFields = {
     | string
     | readonly (
         | { type: "text"; text: string }
+        | {
+            type: "audio" | "image" | "video" | "document";
+            mimeType: string;
+            blobRef: `sha256-${string}`;
+            sha256: string;
+            size: number;
+            data?: never;
+            source?: never;
+          }
         | { type: "image" | "audio"; data: string; mimeType: string }
         | ({ type: "video" | "document"; mimeType: string } & (
             | { data: string }
@@ -357,7 +366,6 @@ export type LiveRun = {
 export type InboxItem = {
   readonly id: number;
   readonly mode: string;
-  readonly entry?: { readonly head?: unknown };
   readonly reserved?: unknown;
 };
 export type DurableUsageBucket = {

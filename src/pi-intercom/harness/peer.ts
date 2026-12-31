@@ -36,7 +36,7 @@ import {
   MAX_EXTERNAL_PEER_NAME_LENGTH,
   sliceLastPage,
 } from "./delivery.ts";
-import { InboundQueue } from "./inbound-queue.ts";
+import { InboundQueue, MAX_QUEUED_INBOUND } from "./inbound-queue.ts";
 import { executeExternalIntercomTool, type ExternalToolPeer } from "./peer-tools.ts";
 import {
   externalPeerId,
@@ -110,6 +110,7 @@ export class ExternalPeer {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private pendingInbound = 0;
+  private readonly pendingMail = new Set<string>();
   private inboundDelivery = Promise.resolve();
   private activeOperations = 0;
   private closed = false;
@@ -345,10 +346,13 @@ export class ExternalPeer {
   }
 
   private createClient(): IntercomClient {
-    const next = new IntercomClient({
-      sendTimeoutMs: this.config.sendTimeoutMs,
-      listTimeoutMs: this.config.listTimeoutMs,
-    });
+    const next = new IntercomClient(
+      {
+        sendTimeoutMs: this.config.sendTimeoutMs,
+        listTimeoutMs: this.config.listTimeoutMs,
+      },
+      () => MAX_QUEUED_INBOUND - this.pendingMail.size,
+    );
     next.on("message", (from: SessionInfo, message: Message) => {
       this.handleIncomingMessage(from, message);
     });
@@ -507,19 +511,31 @@ export class ExternalPeer {
   }
 
   private handleIncomingMessage(from: SessionInfo, message: Message): void {
-    if (this.closed || !this.inboundQueue.remember(message.id)) {
+    if (this.closed) {
       return;
     }
+    if (this.pendingMail.has(message.id) || !this.inboundQueue.remember(message.id)) {
+      this.client?.releaseMessageSlots(1);
+      return;
+    }
+    this.pendingMail.add(message.id);
     this.pendingInbound += 1;
     this.inboundDelivery = this.inboundDelivery
       .then(() => this.deliverIncomingMessage(from, message))
       .catch(() => {
         // Malformed messages cannot strand later deliveries or their pending count.
         this.inboundQueue.forget(message.id);
+        this.releaseMail(message.id);
       })
       .finally(() => {
         this.pendingInbound -= 1;
       });
+  }
+
+  private releaseMail(id: string): void {
+    if (this.pendingMail.delete(id) && !this.closed) {
+      this.client?.releaseMessageSlots(1);
+    }
   }
 
   private async deliverIncomingMessage(from: SessionInfo, message: Message): Promise<void> {
@@ -535,13 +551,19 @@ export class ExternalPeer {
         isAgentNotice: false,
       });
       if (delivery.ok) {
+        this.releaseMail(message.id);
         return;
       }
     } catch {
       // The hook queue is the fallback when the native wake transport rejects.
     }
-    if (!this.isClosed()) {
-      this.inboundQueue.enqueue(message.id, formatted);
+    // Keep ownership in the serialized delivery until the hook queue accepts it.
+    const callbacks = { onDrain: () => this.releaseMail(message.id) };
+    while (
+      !this.isClosed() &&
+      this.inboundQueue.enqueue(message.id, formatted, callbacks) === "full"
+    ) {
+      await this.inboundQueue.waitForCapacity();
     }
   }
 
@@ -597,10 +619,15 @@ export class ExternalPeer {
         callbacks.release();
         return;
       }
-      this.inboundQueue.enqueue(key, formatted.text, {
+      const result = this.inboundQueue.enqueue(key, formatted.text, {
         onDrain: () => this.commitAgentNotice(key, callbacks),
         onEvict: callbacks.release,
       });
+      if (result === "full") {
+        // The completion scanner owns retries for notices that have not been admitted.
+        this.inboundQueue.forget(key);
+        callbacks.release();
+      }
     } finally {
       this.pendingInbound -= 1;
     }
@@ -889,12 +916,18 @@ export class ExternalPeer {
     this.clearReconnectTimer();
     this.cancelWakes();
     this.inboundQueue.clear();
+    this.pendingMail.clear();
     this.unrecordedNotices.clear();
     this.gitRefresh.reset();
     const connecting = this.connecting;
     this.connecting = null;
     const agentsLoading = this.agentsLoading;
-    await Promise.allSettled([connecting, agentsLoading, this.agents?.close()]);
+    await Promise.allSettled([
+      connecting,
+      agentsLoading,
+      this.agents?.close(),
+      this.inboundDelivery,
+    ]);
     if (this.client) {
       await this.client.disconnect().catch(() => {
         // Ignore broker disconnect errors on shutdown.

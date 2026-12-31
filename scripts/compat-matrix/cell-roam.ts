@@ -143,10 +143,10 @@ async function buildFacets(roamRoot: string, targetRoot: string, context: unknow
   return "Chord built server, worker, and web";
 }
 
+// This package owns its dependencies and compiler projects above roam/. Retire when
+// the standalone plugin checker recognizes the containing package.
 const EXPECTED_ROAM_PLUGIN_CHECK_WARNINGS: ReadonlySet<string> = new Set([
-  "warning package.json: devDependencies has no @earendil-works/pi-roam: its types and tests come from it",
   "warning roam/package.json: devDependencies has no @earendil-works/pi-roam: its types and tests come from it",
-  "warning tsconfig.json: missing: extend \"@earendil-works/pi-roam/tsconfig.plugin.json\": Pi Roam's compiler options, which other plugins' contracts are checked with",
   "warning roam/tsconfig.json: missing: extend \"@earendil-works/pi-roam/tsconfig.plugin.json\": Pi Roam's compiler options, which other plugins' contracts are checked with",
 ]);
 

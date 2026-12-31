@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "noEmitOnError": true,
+    "skipLibCheck": false,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": "."
+  },
+  "include": ["roam/web.tsx", "types/pi-roam-*.d.ts"]
+}

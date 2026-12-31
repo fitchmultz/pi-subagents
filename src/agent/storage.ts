@@ -18,6 +18,7 @@ import {
   type Result,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
+import { syncParentDirectory } from "../shared/sync-directory.ts";
 import { availableSDKRoot, runtimeEntry, tryAvailableSDKRoot } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
@@ -124,6 +125,10 @@ function writeAtomic(
       }
     }
   }
+  // Flush the final link count too: exclusive readers require a single link.
+  if (durable) {
+    syncParentDirectory(file);
+  }
 }
 
 /** The actor ownership lock spans the flush. Other conversations can sync concurrently. */
@@ -157,6 +162,13 @@ export async function writeActorRecord(
         // Ignore temp cleanup failures once committed or after an earlier error.
       }
     }
+  }
+  if (fs.constants.O_DIRECTORY > 0) {
+    await using directory = await fs.promises.open(
+      path.dirname(file),
+      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY,
+    );
+    await directory.sync();
   }
 }
 

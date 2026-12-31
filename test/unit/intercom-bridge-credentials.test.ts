@@ -109,6 +109,31 @@ syncBuiltinESMExports();`,
   await failPublish("renew-server");
   assert.deepEqual(readdirSync(dir).sort(), files);
   assert.deepEqual(readJson(configPath), config);
+
+  // Once the config is visible, even a failed directory flush must leave the new pair usable.
+  writeFileSync(
+    fault,
+    `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  rename(from, to);
+  if (to === ${JSON.stringify(configPath)}) {
+    fs.fsyncSync = () => { throw new Error("fixture directory flush failed"); };
+    syncBuiltinESMExports();
+  }
+};
+syncBuiltinESMExports();`,
+  );
+  await assert.rejects(
+    exec(process.execPath, ["--import", fault, tool, "renew-server", dir]),
+    /fixture directory flush failed/,
+  );
+  const updated = record(readJson(configPath));
+  for (const field of ["cert", "key"]) {
+    assert.notEqual(updated[field], record(config)[field]);
+    assert.ok(existsSync(text(updated[field])));
+  }
 });
 
 nodeTest(

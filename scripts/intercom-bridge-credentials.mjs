@@ -2,8 +2,12 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes, X509Certificate } from "node:crypto";
 import {
+  closeSync,
+  constants,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -11,7 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { resolve, join } from "node:path";
+import { dirname, resolve, join } from "node:path";
 import { parseArgs } from "node:util";
 
 /**
@@ -95,10 +99,29 @@ function privatePath(/** @type {string} */ path, /** @type {boolean} */ director
   }
 }
 
+// This operator script also runs directly from an unbuilt checkout.
+function flush(/** @type {string} */ path, directory = false) {
+  const fd = openSync(
+    path,
+    constants.O_RDONLY | (directory ? constants.O_DIRECTORY : constants.O_NOFOLLOW),
+  );
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function atomicConfig(/** @type {string} */ path, /** @type {unknown} */ config) {
   const temp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
   try {
-    writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, {
+      mode: 0o600,
+      flag: "wx",
+      flush: true,
+    });
+    // New credential filenames must be durable before the config can point at them.
+    flush(dirname(path), true);
     renameSync(temp, path);
   } catch (error) {
     try {
@@ -127,6 +150,8 @@ function publishIssuedCredential(
     }
     throw error;
   }
+  // A post-rename sync failure must never remove files the visible config references.
+  flush(dirname(path), true);
 }
 
 function releaseLock(/** @type {string} */ lock, /** @type {boolean} */ failed) {
@@ -153,6 +178,7 @@ function openssl(...args) {
 function key(/** @type {string} */ path) {
   openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path);
   privatePath(path);
+  flush(path);
 }
 
 function issueCertificate(
@@ -193,6 +219,7 @@ function issueCertificate(
       certPath,
     );
     const cert = new X509Certificate(readFileSync(certPath));
+    flush(certPath);
     return {
       cert: certPath,
       key: keyPath,
@@ -347,6 +374,7 @@ try {
       "-out",
       join(dir, "ca.crt"),
     );
+    flush(join(dir, "ca.crt"));
     const server = issueCertificate(dir, "server", "localhost", { server: true, days: 365 });
     config = {
       port,
@@ -366,6 +394,7 @@ try {
     }
     config.clients = config.clients.filter((client) => !sameName(client, name));
     atomicConfig(configPath, config);
+    flush(dir, true);
     console.log(
       JSON.stringify({ revoked: name, config: configPath, next: "Send SIGHUP to the helper PID." }),
     );
@@ -403,6 +432,8 @@ try {
     if (action === "init") {
       atomicConfig(configPath, config);
       committed = true;
+      flush(dir, true);
+      flush(dirname(dir), true);
     } else {
       publishIssuedCredential(configPath, config, credential);
     }

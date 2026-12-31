@@ -6,7 +6,7 @@ The supported `./intercom-client` and `./durable` exports expose `development` t
 
 ## Local checks and fork qualification
 
-Use a dedicated worktree and the committed npm lockfile (`npm ci`). Follow [Agentic Engineering Baseline v1.8](https://fitchhub.com/standards/agent-baseline/v1.8.md) and [Strict Oxlint and Oxfmt v6.4](https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md) (pinned in `.fitchhub/standards-record.json`). Run narrow owner-boundary tests locally via `scripts/run-tests.mjs`; full `npm run ci` (including package/install smokes and full integration suites) runs in hosted CI.
+Use a dedicated worktree and the committed npm lockfile (`npm ci --ignore-scripts`, then `npm run build`). Follow [Agentic Engineering Baseline v1.9](https://fitchhub.com/standards/agent-baseline/v1.9.md) and [Strict Oxlint and Oxfmt v6.5](https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md) (pinned in `.fitchhub/standards-record.json`). Run narrow owner-boundary tests locally via `scripts/run-tests.mjs`; full `npm run ci` (including package/install smokes and full integration suites) runs in hosted CI.
 
 `npm run check:shell` requires ShellCheck and actionlint on `PATH` (on macOS, `brew install shellcheck actionlint`). Static CI and `scripts/linux-smoke.sh` install [checksum-verified Linux binaries](../.github/scripts/install-linux-linters.mjs) in `node_modules/.bin` after npm setup. The Docker smoke checks committed `HEAD`; run `bash scripts/linux-smoke.sh --help` for archive and image requirements.
 
@@ -14,7 +14,7 @@ Bare `@earendil-works/*` and `typebox` imports resolve to the lockfile's officia
 
 Native Intercom replay and its restart processes use `PI_PACKAGE_DIR`, which the fork runner and hosted checks set to the selected coding-agent package. For a direct replay, point it at a built package directory or leave it unset to use the checkout's SDK.
 
-`npm run build` runs `tsconfig.build.json` type-checked by default and stages into a process-owned directory before replacing `dist`, preserving the last complete `.previous` tree if a build fails without promoting stale backups across concurrent publishers. Only install-time `scripts/prepare.mjs` passes `--no-check` so source installs without host peer dependencies can emit `dist`.
+`npm run build` runs `tsconfig.build.json` type-checked by default and stages into a process-owned directory before replacing `dist`, preserving the last complete `.previous` tree if a build fails without promoting stale backups across concurrent publishers. Only source installs without dev dependencies use `--no-check`. Qualification compares the entire resulting `dist` tree with the checked build. Package smoke tests check both default and development exports from an isolated npm consumer without repository path aliases.
 
 ### 6-cell compatibility matrix
 
@@ -69,6 +69,6 @@ overflow retries, steering order, and settlement.
 
 ## Standards and workflow gates
 
-- `npm run check:size` (`scripts/check-size.sh`): enforces Baseline v1.8 raw-byte and physical-line ceilings across tracked sources, honoring finite `sizeOverrides` in `.fitchhub/standards-record.json`.
+- `npm run check:size` (`scripts/check-size.sh`): enforces Baseline v1.9 raw-byte and physical-line ceilings across tracked sources, honoring finite `sizeOverrides` in `.fitchhub/standards-record.json`.
 - `npm run check:waivers` (`scripts/check-waivers.mjs --probe`): validates `.fitchhub/standards-record.json` and fails on invalid records, expired waivers, orphaned scopes, or resolved standing waivers.
 - `npm run check:workflow-pins` (`scripts/check-workflow-pins.mjs`): enforces commit-SHA pinning on external GitHub Actions and validates first-party reusable workflow callers against policy.

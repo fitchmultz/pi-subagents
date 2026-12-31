@@ -1,5 +1,5 @@
 const MAX_SEEN_IDS = 512;
-const MAX_QUEUED_INBOUND = 64;
+export const MAX_QUEUED_INBOUND = 64;
 
 interface QueuedInbound extends InboundQueueCallbacks {
   readonly id: string;
@@ -22,6 +22,7 @@ export class InboundQueue {
   private readonly seenIds = new Set<string>();
   private outstanding = 0;
   private clearEpoch = 0;
+  private capacity: PromiseWithResolvers<void> | undefined;
 
   get hasPending(): boolean {
     return this.items.length > 0 || this.outstanding > 0;
@@ -49,13 +50,10 @@ export class InboundQueue {
     this.seenIds.delete(messageId);
   }
 
-  enqueue(id: string, text: string, callbacks?: InboundQueueCallbacks): void {
-    if (this.items.length >= MAX_QUEUED_INBOUND) {
-      const evicted = this.items.shift();
-      if (evicted !== undefined) {
-        this.seenIds.delete(evicted.id);
-        evicted.onEvict?.();
-      }
+  enqueue(id: string, text: string, callbacks?: InboundQueueCallbacks): "queued" | "full" {
+    // A batch can still roll back until the hook or native wake commits it.
+    if (this.items.length + this.outstanding >= MAX_QUEUED_INBOUND) {
+      return "full";
     }
     this.items.push({
       id,
@@ -63,6 +61,20 @@ export class InboundQueue {
       onDrain: callbacks?.onDrain,
       onEvict: callbacks?.onEvict,
     });
+    return "queued";
+  }
+
+  waitForCapacity(): Promise<void> {
+    if (this.items.length + this.outstanding < MAX_QUEUED_INBOUND) {
+      return Promise.resolve();
+    }
+    this.capacity ??= Promise.withResolvers();
+    return this.capacity.promise;
+  }
+
+  private releaseCapacity(): void {
+    this.capacity?.resolve();
+    this.capacity = undefined;
   }
 
   take(): PendingInboundBatch | undefined {
@@ -71,7 +83,7 @@ export class InboundQueue {
     }
     const epoch = this.clearEpoch;
     const taken = this.items.splice(0, this.items.length);
-    this.outstanding += 1;
+    this.outstanding += taken.length;
     let settled = false;
     return {
       text: taken.map((item) => item.text).join("\n\n---\n\n"),
@@ -80,7 +92,8 @@ export class InboundQueue {
           return;
         }
         settled = true;
-        this.outstanding -= 1;
+        this.outstanding -= taken.length;
+        this.releaseCapacity();
         for (const item of taken) {
           item.onDrain?.();
         }
@@ -90,8 +103,9 @@ export class InboundQueue {
           return;
         }
         settled = true;
-        this.outstanding -= 1;
+        this.outstanding -= taken.length;
         if (this.clearEpoch !== epoch) {
+          this.releaseCapacity();
           for (const item of taken) {
             this.seenIds.delete(item.id);
             item.onEvict?.();
@@ -99,19 +113,13 @@ export class InboundQueue {
           return;
         }
         this.items.unshift(...taken);
-        while (this.items.length > MAX_QUEUED_INBOUND) {
-          const evicted = this.items.shift();
-          if (evicted !== undefined) {
-            this.seenIds.delete(evicted.id);
-            evicted.onEvict?.();
-          }
-        }
       },
     };
   }
 
   clear(): void {
     this.clearEpoch += 1;
+    this.releaseCapacity();
     const remaining = this.items.splice(0, this.items.length);
     for (const item of remaining) {
       this.seenIds.delete(item.id);

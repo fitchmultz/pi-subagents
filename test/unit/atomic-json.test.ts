@@ -80,7 +80,7 @@ nodeIt("live activity and telemetry replace snapshots atomically without fsync",
   assert.deepEqual(fs.readdirSync(dir).sort(), ["activity.json", "telemetry.json"]);
 });
 
-nodeIt("durable records fsync the written inode before publication", (t) => {
+nodeIt("durable records sync the inode before publication and the directory afterward", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-durable-json-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fsync = fs.fsyncSync;
@@ -89,6 +89,15 @@ nodeIt("durable records fsync the written inode before publication", (t) => {
   t.mock.method(fs, "fsyncSync", (fd: number) => {
     fsync(fd);
     const stat = fs.fstatSync(fd);
+    if (stat.isDirectory()) {
+      assert.equal(stat.ino, fs.statSync(dir).ino);
+      const published = files[directories.length];
+      assert.ok(published !== undefined);
+      assert.equal(fs.statSync(published).ino, synced.at(-1));
+      assert.equal(fs.statSync(published).nlink, 1);
+      directories.push(stat.ino);
+      return;
+    }
     assert.ok(stat.size > 0);
     assert.equal(
       files.some((file) => fs.statSync(file, { throwIfNoEntry: false })?.ino === stat.ino),
@@ -96,10 +105,12 @@ nodeIt("durable records fsync the written inode before publication", (t) => {
     );
     synced.push(stat.ino);
   });
+  const directories: number[] = [];
   syncMocks(t);
   write(path.join(dir, "record.json"), { ok: true });
   write(path.join(dir, "launch.json"), { prompt: "start" }, true);
   write(path.join(dir, "result.json"), { status: "completed" });
+  assert.equal(directories.length, fs.constants.O_DIRECTORY > 0 ? files.length : 0);
   assert.deepEqual(
     synced,
     files.map((file) => fs.statSync(file).ino),

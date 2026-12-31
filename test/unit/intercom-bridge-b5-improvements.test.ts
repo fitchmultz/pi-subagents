@@ -373,7 +373,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
           import { AuditFile } from "./src/pi-intercom/bridge-audit.ts";
 
           process.umask(0o277);
-          const audit = new AuditFile(${JSON.stringify(umaskAudit)});
+          using audit = new AuditFile(${JSON.stringify(umaskAudit)});
           assert.equal(audit.write('{"event":"ok"}\\n'), true);
           assert.equal(statSync(${JSON.stringify(umaskAudit)}).mode & 0o777, 0o600);
           console.log("ok");
@@ -435,7 +435,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
       // Rechecking an already-open AuditFile suspends writes on alias without modifying the file,
       // and resumes cleanly once a subsequent reload supplies safe protected paths.
       const liveAuditPath = join(dir, "live.jsonl");
-      const liveAudit = new AuditFile(liveAuditPath, [protectedSecret]);
+      using liveAudit = new AuditFile(liveAuditPath, [protectedSecret]);
       assert.equal(liveAudit.write('{"event":"ready"}\n'), true);
       const beforeDirectAlias = readFileSync(liveAuditPath);
       assert.throws(() => liveAudit.assertNotAliased([liveAuditPath]), /must not alias/);
@@ -460,7 +460,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
       // suspending writes so subsequent writes across the 8 MiB threshold leave both files byte-identical.
       const thresholdAuditPath = join(dir, "threshold.jsonl");
       const thresholdBackupPath = `${thresholdAuditPath}.1`;
-      const thresholdAudit = new AuditFile(thresholdAuditPath, [protectedSecret]);
+      using thresholdAudit = new AuditFile(thresholdAuditPath, [protectedSecret]);
       assert.equal(thresholdAudit.write(`${"a".repeat(AUDIT_GENERATION_BYTES - 10)}\n`), true);
       writeFileSync(thresholdBackupPath, "PROTECTED-BACKUP-8MIB", { mode: 0o600 });
       const beforeThresholdAudit = readFileSync(thresholdAuditPath);
@@ -526,7 +526,7 @@ nodeDescribe("Batch B5 intercom-bridge improvements", () => {
       const rotGuardBackup = `${rotGuardPath}.1`;
       const rotGuardSecret = join(dir, "rot-guard-secret.key");
       writeFileSync(rotGuardSecret, "KEEP-ROT-SECRET", { mode: 0o600 });
-      const rotGuard = new AuditFile(rotGuardPath, [rotGuardSecret]);
+      using rotGuard = new AuditFile(rotGuardPath, [rotGuardSecret]);
       assert.equal(rotGuard.write(`${"a".repeat(AUDIT_GENERATION_BYTES - 10)}\n`), true);
       linkSync(rotGuardSecret, rotGuardBackup);
       assert.equal(rotGuard.write("trigger-rotation-past-limit\n"), true);

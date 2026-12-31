@@ -11,6 +11,14 @@ on:
         default: ""
   workflow_call:
     inputs:
+      editor-ref:
+        description: Revision of the editor fixture used to check release coverage
+        type: string
+        default: ""
+      automation-ref:
+        description: Exact automation commit resolved earlier in this run; empty uses this workflow's pinned SHA
+        type: string
+        default: ""
       source-ref:
         description: Exact candidate commit; blank uses the caller commit
         type: string
@@ -65,7 +73,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
           tree=$(git rev-parse 'HEAD^{tree}')
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          echo 'lanes=[{"os":"ubuntu-latest","host":"official"},{"os":"ubuntu-latest","host":"fork"},{"os":"macos-latest","host":"fork"}]' >> "$GITHUB_OUTPUT"
+          echo 'lanes=[{"os":"ubuntu-latest","host":"official","node":"26"},{"os":"ubuntu-latest","host":"fork","node":"26"},{"os":"macos-latest","host":"fork","node":"26"}]' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ">=26.13.1 <27"
@@ -83,8 +91,9 @@ jobs:
           if-no-files-found: error
 
   resolve:
-    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
+    uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@63f87eb29a342d2751a7579a45035077687bc426
     with:
+      automation-ref: ${{ inputs.automation-ref }}
       official-version: ${{ inputs.official-version }}
       fork-ref: ${{ inputs.fork-ref }}
 
@@ -98,7 +107,7 @@ jobs:
         with:
           path: editor
           repository: fitchmultz/pi-apply-edits
-          ref: main
+          ref: ${{ inputs.editor-ref || 'main' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -345,6 +354,7 @@ jobs:
           set -euo pipefail
           jq -n '{testedSha:env.TESTED_SHA, testedTree:env.TESTED_TREE, prHead:env.PR_HEAD, prBase:env.PR_BASE,
             officialVersion:env.OFFICIAL_VERSION, forkRef:env.FORK_REF, editorRef:env.EDITOR_REF,
+            extra:{editorRef:env.EDITOR_REF},
             automationRef:env.AUTOMATION_REF, lanes:(env.LANES|fromjson)}' > qualification-receipt.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

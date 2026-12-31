@@ -1,6 +1,5 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { eventAgentDir } from "../shared/tool-host.ts";
 
 export function getPiAgentDir(): string {
   const configured = process.env["PI_CODING_AGENT_DIR"]?.trim();
@@ -15,10 +14,16 @@ export function getPiAgentDir(): string {
     : resolve(configured);
 }
 
-export function resolveAgentDir(ctx?: { readonly cwd: string }, event?: object): string {
-  const profile: unknown = ctx === undefined ? undefined : Reflect.get(ctx, "agentDir");
-  if (typeof profile === "string" && profile.trim() !== "") {
-    return resolve(profile);
+function agentDir(source: object | undefined): string | undefined {
+  if (source !== undefined && "agentDir" in source) {
+    const value = source.agentDir;
+    if (typeof value === "string" && value.trim() !== "") {
+      return value;
+    }
   }
-  return resolve(eventAgentDir(event) ?? getPiAgentDir());
+  return;
+}
+
+export function resolveAgentDir(ctx?: { readonly cwd: string }, event?: object): string {
+  return resolve(agentDir(ctx) ?? agentDir(event) ?? getPiAgentDir());
 }

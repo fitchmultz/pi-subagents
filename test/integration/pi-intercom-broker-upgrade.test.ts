@@ -133,7 +133,8 @@ async function brokerGate(t: TestContext, name: string) {
   });
   return {
     marker,
-    pause: `fs.writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+    pause: `fs.writeFileSync(${JSON.stringify(`${marker}.tmp`)}, String(process.pid));
+      fs.renameSync(${JSON.stringify(`${marker}.tmp`)}, ${JSON.stringify(marker)});
       fs.readFileSync(${JSON.stringify(fifo)});`,
     reached: () => waitFor(() => existsSync(marker), name),
     resume: () => {

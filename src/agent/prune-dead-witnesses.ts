@@ -82,41 +82,52 @@ function pruneOwner(root: string, owner: string, apply: boolean) {
 
 const usage =
   "Usage: node prune-dead-witnesses.js (--dry-run | --apply) --root <agent-runs directory>";
-const { values } = parseArgs({
-  options: {
-    root: { type: "string" },
-    "dry-run": { type: "boolean" },
-    apply: { type: "boolean" },
-    help: { type: "boolean", short: "h" },
-  },
-});
-const apply = values.apply === true;
-if (values.help === true) {
-  console.log(usage);
-} else if (
-  values.root === undefined ||
-  values.root === "" ||
-  (values["dry-run"] === true) === apply
-) {
-  throw new Error(usage);
-} else {
-  const root = resolve(values.root);
-  let shells = 0;
-  let snapshots = 0;
-  for (const owner of directories(root)) {
-    try {
-      const counts = pruneOwner(root, owner, apply);
-      shells += counts.shells;
-      snapshots += counts.snapshots;
-    } catch (error) {
-      console.error(
-        `Skipped ${join(root, owner)}:`,
-        error instanceof Error ? error.message : error,
-      );
-      process.exitCode = 1;
+function main(): void {
+  const { values } = parseArgs({
+    options: {
+      root: { type: "string" },
+      "dry-run": { type: "boolean" },
+      apply: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  const apply = values.apply === true;
+  if (values.help === true) {
+    console.log(usage);
+  } else if (
+    values.root === undefined ||
+    values.root === "" ||
+    (values["dry-run"] === true) === apply
+  ) {
+    console.error(usage);
+    process.exitCode = 1;
+  } else {
+    const root = resolve(values.root);
+    let shells = 0;
+    let snapshots = 0;
+    for (const owner of directories(root)) {
+      try {
+        const counts = pruneOwner(root, owner, apply);
+        shells += counts.shells;
+        snapshots += counts.snapshots;
+      } catch (error) {
+        console.error(
+          `Skipped ${join(root, owner)}:`,
+          error instanceof Error ? error.message : error,
+        );
+        process.exitCode = 1;
+      }
     }
+    const verb = apply ? "Pruned" : "Would prune";
+    console.log(`${verb} ${shells} dead shell witnesses.`);
+    console.log(`${verb} ${snapshots} parking snapshots.`);
   }
-  const verb = apply ? "Pruned" : "Would prune";
-  console.log(`${verb} ${shells} dead shell witnesses.`);
-  console.log(`${verb} ${snapshots} parking snapshots.`);
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error);
+  console.error(usage);
+  process.exitCode = 1;
 }

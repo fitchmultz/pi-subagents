@@ -195,6 +195,7 @@ export function createMessageReader(
   onMessage: (msg: unknown) => void,
   onError: (error: Readonly<Error>) => void,
   limit = MAX_FRAME_SIZE_BYTES,
+  paused?: () => boolean,
 ): (data: Buffer) => void {
   const buffer = new MessageBuffer();
   let state: FrameState = { kind: "header" };
@@ -211,6 +212,9 @@ export function createMessageReader(
     buffer.append(data);
 
     while (buffer.length >= (state.kind === "payload" ? state.length : 4)) {
+      if (paused?.() === true) {
+        return;
+      }
       if (state.kind === "header") {
         const length = buffer.read(4).readUInt32BE(0);
         if (length > limit) {

@@ -4,11 +4,17 @@ import { join } from "node:path";
 import { parse } from "yaml";
 
 const workflowDir = ".github/workflows";
-const recordPath = ".fitchhub/standards-record.json";
-const waiverId = "first-party-release-workflow-main";
+const sharedOwner = "fitchmultz/.github";
+const sharedOwnerPrefix = `${sharedOwner}/`;
 
+const commitSha = /^[0-9a-f]{40}$/u;
 const actionPin = /^[^/\s@]+\/[^/\s@]+(?:\/[^/\s@]+)*@[0-9a-f]{40}$/u;
-const fleetWorkflow = /^fitchmultz\/\.github\/\.github\/workflows\/[^/\s@]+\.ya?ml@main$/u;
+const sharedOwnerPin = /^fitchmultz\/\.github\/[^/\s@]+(?:\/[^/\s@]+)*@([0-9a-f]{40})$/u;
+const noOverrideWorkflow =
+  /^fitchmultz\/\.github\/\.github\/workflows\/npm-release-(?:plan|bump)\.ya?ml@/u;
+const checkoutAction = /^actions\/checkout@/u;
+const needsAutomationRef = /^\$\{\{\s*needs\.([A-Za-z_][\w-]*)\.outputs\.automation-ref\s*\}\}$/u;
+const inputsAutomationRef = /^\$\{\{\s*inputs\.automation-ref\s*\}\}$/u;
 const imagePin = /^[^\s@$"'{}]+@sha256:[0-9a-f]{64}$/u;
 
 // Check the committed image literals and ${VAR:-default} assignments, not runtime overrides.
@@ -99,6 +105,15 @@ const valueOptions = new Set([
 ]);
 
 /**
+ * @typedef {{ sha: string, location: string }} SharedPin
+ * @typedef {{
+ *   jobs: Record<string, unknown>,
+ *   job: Record<string, unknown>,
+ *   hasAutomationRefInput: boolean,
+ * }} JobContext
+ */
+
+/**
  * @param {unknown} value
  * @returns {value is Record<string, unknown>}
  */
@@ -115,92 +130,6 @@ function isArray(value) {
 }
 
 /**
- * @param {unknown} value
- * @returns {value is string}
- */
-function isIsoDate(value) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) {
-    return false;
-  }
-  const date = new Date(value);
-  return !Number.isNaN(date.valueOf()) && date.toISOString().startsWith(value);
-}
-
-/** @param {unknown} value */
-function isNonEmptyString(value) {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-/**
- * @param {Record<string, unknown>} waiver
- * @param {string} today
- */
-function isCurrentWaiver(waiver, today) {
-  const approvedAt = waiver["approvedAt"];
-  const expiresOn = waiver["expiresOn"];
-  const removalCommand = waiver["removalCommand"];
-  return (
-    isIsoDate(approvedAt) &&
-    approvedAt <= today &&
-    (expiresOn === undefined || (isIsoDate(expiresOn) && expiresOn >= today)) &&
-    (removalCommand === undefined || isNonEmptyString(removalCommand)) &&
-    (expiresOn !== undefined || removalCommand !== undefined)
-  );
-}
-
-/**
- * @param {unknown} scope
- * @param {string} file
- */
-function coversWorkflow(scope, file) {
-  if (typeof scope !== "string") {
-    return false;
-  }
-  const normalized = scope.replace(/\/+$/u, "");
-  return normalized === "." || file === normalized || file.startsWith(`${normalized}/`);
-}
-
-/**
- * @param {unknown} record
- * @param {string} file
- */
-function hasReleaseWaiver(record, file) {
-  if (!isRecord(record) || !isArray(record["waivers"])) {
-    return false;
-  }
-  const today = new Date().toISOString().slice(0, 10);
-  return record["waivers"].some(
-    (waiver) =>
-      isRecord(waiver) &&
-      waiver["id"] === waiverId &&
-      waiver["rule"] === "agent-baseline/ci-release-workflow-sha-pin" &&
-      coversWorkflow(waiver["scope"], file) &&
-      isNonEmptyString(waiver["approvedBy"]) &&
-      isNonEmptyString(waiver["reason"]) &&
-      isNonEmptyString(waiver["compensatingCheck"]) &&
-      isCurrentWaiver(waiver, today),
-  );
-}
-
-/**
- * @param {Record<string, unknown>} workflow
- * @param {Record<string, unknown>} job
- */
-function isReadOnly(workflow, job) {
-  const secrets = job["secrets"];
-  if (secrets !== undefined && (!isRecord(secrets) || Object.keys(secrets).length > 0)) {
-    return false;
-  }
-  const permissions = job["permissions"] ?? workflow["permissions"];
-  // If neither declares permissions, GitHub can inherit write access from repo settings.
-  return (
-    permissions === "read-all" ||
-    (isRecord(permissions) &&
-      Object.values(permissions).every((value) => value === "read" || value === "none"))
-  );
-}
-
-/**
  * @param {unknown} image
  * @param {string} location
  * @param {string[]} errors
@@ -213,6 +142,15 @@ function checkImage(image, location, errors) {
   }
 }
 
+/** @param {string} reference */
+function isSafeLocalReference(reference) {
+  if (!reference.startsWith("./")) {
+    return false;
+  }
+  const parts = reference.slice(2).split("/");
+  return parts.length > 0 && !parts.includes("..") && !parts.includes("");
+}
+
 /**
  * @param {unknown} reference
  * @param {string} location
@@ -221,12 +159,84 @@ function checkImage(image, location, errors) {
 function checkAction(reference, location, errors) {
   if (
     typeof reference !== "string" ||
-    (!reference.startsWith("./") && !actionPin.test(reference))
+    (!isSafeLocalReference(reference) && !actionPin.test(reference))
   ) {
     errors.push(
       `${location}: pin ${JSON.stringify(reference)} to a 40-character lowercase commit SHA.`,
     );
   }
+}
+
+/** @param {string} reference */
+function sharedPinSha(reference) {
+  return sharedOwnerPin.exec(reference)?.[1];
+}
+
+/**
+ * @param {Record<string, unknown>} workflow
+ * @param {string} name
+ */
+function hasWorkflowCallInput(workflow, name) {
+  const trigger = workflow["on"];
+  if (!isRecord(trigger)) {
+    return false;
+  }
+  const call = trigger["workflow_call"];
+  if (!isRecord(call)) {
+    return false;
+  }
+  const inputs = call["inputs"];
+  return isRecord(inputs) && Object.hasOwn(inputs, name);
+}
+
+/**
+ * @param {JobContext} context
+ * @param {string} id
+ */
+function resolvesAutomation({ jobs, job }, id) {
+  const needs = job["needs"];
+  if (needs !== id && !(isArray(needs) && needs.includes(id))) {
+    return false;
+  }
+  const source = jobs[id];
+  const uses = isRecord(source) ? source["uses"] : undefined;
+  return (
+    typeof uses === "string" &&
+    /^fitchmultz\/\.github\/\.github\/workflows\/(?:resolve-hosts|npm-release-plan)\.yml@[0-9a-f]{40}$/u.test(
+      uses,
+    )
+  );
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} location
+ * @param {JobContext} context
+ * @param {boolean} allowWorkflowInput
+ * @param {string[]} errors
+ * @param {SharedPin[]} sharedPins
+ */
+function checkAutomationRefValue(value, location, context, allowWorkflowInput, errors, sharedPins) {
+  if (typeof value !== "string") {
+    errors.push(
+      `${location}: pin ${sharedOwner} ref to an aligned 40-character lowercase commit SHA or resolved automation-ref output (no moving ref).`,
+    );
+    return;
+  }
+  if (commitSha.test(value)) {
+    sharedPins.push({ sha: value, location });
+    return;
+  }
+  const fromNeeds = needsAutomationRef.exec(value)?.[1];
+  if (fromNeeds !== undefined && resolvesAutomation(context, fromNeeds)) {
+    return;
+  }
+  if (allowWorkflowInput && context.hasAutomationRefInput && inputsAutomationRef.test(value)) {
+    return;
+  }
+  errors.push(
+    `${location}: pin ${sharedOwner} ref (${JSON.stringify(value)}) to an aligned 40-character lowercase commit SHA or resolved automation-ref output (no moving ref).`,
+  );
 }
 
 /** @param {string} token */
@@ -412,11 +422,48 @@ function checkShellImages(source, file, errors) {
 }
 
 /**
+ * @param {Record<string, unknown>} step
+ * @param {string} stepLocation
+ * @param {JobContext} context
+ * @param {string[]} errors
+ * @param {SharedPin[]} sharedPins
+ */
+function checkSharedStep(step, stepLocation, context, errors, sharedPins) {
+  const action = step["uses"];
+  if (typeof action !== "string") {
+    return;
+  }
+  if (action.startsWith(sharedOwnerPrefix)) {
+    const sha = sharedPinSha(action);
+    if (sha !== undefined) {
+      sharedPins.push({ sha, location: `${stepLocation}.uses` });
+    }
+    return;
+  }
+  if (!checkoutAction.test(action)) {
+    return;
+  }
+  const inputs = step["with"];
+  if (isRecord(inputs) && inputs["repository"] === sharedOwner) {
+    checkAutomationRefValue(
+      inputs["ref"],
+      `${stepLocation}.with.ref`,
+      context,
+      false,
+      errors,
+      sharedPins,
+    );
+  }
+}
+
+/**
  * @param {unknown} steps
  * @param {string} location
+ * @param {JobContext} context
  * @param {string[]} errors
+ * @param {SharedPin[]} sharedPins
  */
-function checkSteps(steps, location, errors) {
+function checkSteps(steps, location, context, errors, sharedPins) {
   if (!isArray(steps)) {
     return;
   }
@@ -431,6 +478,7 @@ function checkSteps(steps, location, errors) {
     } else if (action !== undefined) {
       checkAction(action, `${stepLocation}.uses`, errors);
     }
+    checkSharedStep(step, stepLocation, context, errors, sharedPins);
     if (typeof step["run"] === "string") {
       checkShellImages(step["run"], `${stepLocation}.run`, errors);
     }
@@ -438,29 +486,71 @@ function checkSteps(steps, location, errors) {
 }
 
 /**
+ * @param {Record<string, unknown>} job
+ * @param {string} location
+ * @param {JobContext} context
+ * @param {string[]} errors
+ * @param {SharedPin[]} sharedPins
+ */
+function checkJobUses(job, location, context, errors, sharedPins) {
+  const uses = job["uses"];
+  if (uses === undefined) {
+    return;
+  }
+  checkAction(uses, `${location}.uses`, errors);
+  if (typeof uses !== "string") {
+    return;
+  }
+  const isShared = uses.startsWith(sharedOwnerPrefix);
+  if (isShared) {
+    const sha = sharedPinSha(uses);
+    if (sha !== undefined) {
+      sharedPins.push({ sha, location: `${location}.uses` });
+    }
+  }
+  const inputs = job["with"];
+  if (!isRecord(inputs) || !Object.hasOwn(inputs, "automation-ref")) {
+    return;
+  }
+  if (isShared && noOverrideWorkflow.test(uses)) {
+    errors.push(
+      `${location}.with.automation-ref: do not override automation-ref on plan or bump calls.`,
+    );
+    return;
+  }
+  if (isShared || isSafeLocalReference(uses)) {
+    checkAutomationRefValue(
+      inputs["automation-ref"],
+      `${location}.with.automation-ref`,
+      context,
+      uses.startsWith(`${sharedOwnerPrefix}.github/workflows/resolve-hosts.yml@`),
+      errors,
+      sharedPins,
+    );
+  }
+}
+
+/**
  * @param {unknown} workflow
  * @param {string} file
  * @param {string[]} errors
- * @param {{file: string, description: string}[]} waiverCallers
+ * @param {SharedPin[]} sharedPins
  */
-function checkWorkflow(workflow, file, errors, waiverCallers) {
+function checkWorkflow(workflow, file, errors, sharedPins) {
   if (!isRecord(workflow) || !isRecord(workflow["jobs"])) {
     errors.push(`${file}: expected a workflow with a jobs mapping.`);
     return;
   }
-  for (const [id, job] of Object.entries(workflow["jobs"])) {
+  const jobs = workflow["jobs"];
+  const hasAutomationRefInput = hasWorkflowCallInput(workflow, "automation-ref");
+  for (const [id, job] of Object.entries(jobs)) {
     if (!isRecord(job)) {
       continue;
     }
     const location = `${file}:jobs.${id}`;
-    const uses = job["uses"];
-    if (typeof uses === "string" && fleetWorkflow.test(uses)) {
-      if (!isReadOnly(workflow, job)) {
-        waiverCallers.push({ file, description: `${location}.uses (${uses})` });
-      }
-    } else if (uses !== undefined) {
-      checkAction(uses, `${location}.uses`, errors);
-    }
+    /** @type {JobContext} */
+    const context = { jobs, job, hasAutomationRefInput };
+    checkJobUses(job, location, context, errors, sharedPins);
 
     if (job["container"] !== undefined) {
       const container = job["container"];
@@ -479,43 +569,48 @@ function checkWorkflow(workflow, file, errors, waiverCallers) {
         );
       }
     }
-    checkSteps(job["steps"], location, errors);
+    checkSteps(job["steps"], location, context, errors, sharedPins);
+  }
+}
+
+/**
+ * @param {readonly SharedPin[]} sharedPins
+ * @param {string[]} errors
+ */
+function checkSharedAlignment(sharedPins, errors) {
+  const first = sharedPins[0];
+  for (const pin of sharedPins) {
+    if (first !== undefined && pin.sha !== first.sha) {
+      errors.push(
+        `${pin.location}: ${sharedOwner} pin must match ${first.location} (${first.sha}).`,
+      );
+    }
   }
 }
 
 function main() {
   /** @type {string[]} */
   const errors = [];
-  /** @type {{file: string, description: string}[]} */
-  const waiverCallers = [];
+  /** @type {SharedPin[]} */
+  const sharedPins = [];
   for (const name of readdirSync(workflowDir).sort()) {
     if (/\.ya?ml$/u.test(name)) {
       const file = `${workflowDir}/${name}`;
       const source = readFileSync(file, "utf8");
       try {
-        checkWorkflow(parse(source), file, errors, waiverCallers);
+        checkWorkflow(parse(source), file, errors, sharedPins);
       } catch (error) {
         errors.push(`${file}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
+  checkSharedAlignment(sharedPins, errors);
   const scripts = readdirSync("scripts", { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".sh"))
     .map((entry) => join(entry.parentPath, entry.name))
     .sort();
   for (const file of scripts) {
     checkShellImages(readFileSync(file, "utf8"), file, errors);
-  }
-  if (waiverCallers.length > 0) {
-    /** @type {unknown} */
-    const record = JSON.parse(readFileSync(recordPath, "utf8"));
-    for (const { file, description } of waiverCallers) {
-      if (!hasReleaseWaiver(record, file)) {
-        errors.push(
-          `${description}: pin the workflow to a commit SHA or restore active waiver ${waiverId} in ${recordPath}.`,
-        );
-      }
-    }
   }
   for (const error of errors) {
     console.error(error);

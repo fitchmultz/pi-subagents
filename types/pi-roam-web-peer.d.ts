@@ -168,12 +168,15 @@ declare module "@earendil-works/pi-roam/v1/web/sessions" {
     | { readonly kind: "failed"; readonly reason: string; readonly detail?: string | undefined }
     | { readonly kind: "stopped"; readonly reason?: string | undefined }
     | { readonly kind: "idle" };
-  export type SubagentRow = {
+  type SubagentRow = {
     readonly conversation: ConversationKey;
     readonly name: string;
     readonly run: SubagentRunState;
     readonly lastActivityAt: number;
     readonly forked: boolean;
+  };
+  export type SessionAgent<R extends readonly ["subagents"]> = {
+    readonly data: { readonly [K in R[number]]: { readonly rows: readonly SubagentRow[] } };
   };
   export function useSessionAgent(
     session: SessionId,
@@ -182,11 +185,7 @@ declare module "@earendil-works/pi-roam/v1/web/sessions" {
     | { readonly kind: "loading" | "unavailable" | "failed" }
     | {
         readonly kind: "ready";
-        readonly held: {
-          readonly data: {
-            readonly subagents: { readonly rows: readonly SubagentRow[] };
-          };
-        };
+        readonly held: SessionAgent<readonly ["subagents"]>;
       };
   export type PaneConversation =
     | { readonly kind: "main"; readonly conversation: ConversationKey }

@@ -276,7 +276,7 @@ nodeDescribe("Lane F bridge, mailbox, storage, and remote improvements", () => {
       const auditPath = join(dir, "audit.jsonl");
       const prevPath = `${auditPath}.1`;
       writeFileSync(prevPath, "previous-generation-sentinel\n", { mode: 0o600 });
-      const audit = new AuditFile(auditPath);
+      using audit = new AuditFile(auditPath);
 
       // Fill close to rotation threshold, then remove write/search perms so rename fails
       // with EACCES — must preserve PATH.1 and fall back to appending to the open descriptor.
@@ -302,8 +302,8 @@ nodeDescribe("Lane F bridge, mailbox, storage, and remote improvements", () => {
       // Two concurrent AuditFile writers sharing a path: partial writeSync + ENOSPC on writerA
       // must NOT truncate writerB's appended record, and writerA's next record starts on its own valid JSONL line.
       const sharedPath = join(dir, "shared-partial.jsonl");
-      const writerA = new AuditFile(sharedPath);
-      const writerB = new AuditFile(sharedPath);
+      using writerA = new AuditFile(sharedPath);
+      using writerB = new AuditFile(sharedPath);
       assert.equal(writerA.write('{"event":"first"}\n'), true);
       const originalWriteSync = fs.writeSync;
       let writerACalls = 0;

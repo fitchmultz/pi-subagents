@@ -180,7 +180,13 @@ try {
   if (phase === "base") {
     const consumer = join(root, "git-consumer");
     stageSource(resolve(sourceArg), consumer);
-    run("npm", ["install", "--omit=dev"], { cwd: consumer, env });
+    run("npm", ["ci", "--omit=dev", "--legacy-peer-deps", "--ignore-scripts"], {
+      cwd: consumer,
+      env,
+    });
+    // Run only our Git install lifecycle. Compare every emitted file, including declarations.
+    run("npm", ["run", "prepare", "--omit=dev"], { cwd: consumer, env });
+    run("diff", ["-r", join(development, "dist"), join(consumer, "dist")], { cwd: consumer, env });
     assert.equal(
       existsSync(join(consumer, "node_modules/typescript")),
       false,

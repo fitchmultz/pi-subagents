@@ -29,7 +29,8 @@ import {
 } from "../../src/pi-intercom/harness/paths.ts";
 import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
 import { externalPeerId } from "../../src/pi-intercom/harness/types.ts";
-import { json, readJson, record, text } from "../support/assertions.ts";
+import { json, readJson, record, text, textAt } from "../support/assertions.ts";
+import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 import { waitFor } from "../support/pi-intercom-harnesses.ts";
 
 nodeTest("a failed end callback precedes the socket error and is not a delivery", async () => {
@@ -429,6 +430,71 @@ nodeTest(
     assert.ok(server !== undefined);
     server.emit("error", new Error("synthetic daemon server error"));
     await waitFor(() => (server.listening ? undefined : true), 2000);
+  },
+);
+
+nodeTest(
+  "hook backpressure survives rollback and reconnect without losing accepted mail",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const cwd = text(process.env["HOME"]);
+    const peer = (id: string) => {
+      const entry = new ExternalPeer(
+        id,
+        loadConfig(() => undefined),
+        {
+          harness: "claude",
+          wakeStatusNote: () => "fixture",
+          deliverWake: async () => ({ ok: false }),
+          readLastMessage: () => assert.fail("unexpected history request"),
+        },
+        { cwd },
+      );
+      t.after(() => entry.close());
+      return entry;
+    };
+    const target = peer("hook-target");
+    const source = peer("hook-source");
+    const receiver = await target.ensureConnected();
+    assert.ok(receiver instanceof IntercomClient);
+    const sender = new IntercomClient();
+    t.after(() => sender.disconnect());
+    await sender.connect({ cwd, model: "fixture" }, "regular-sender");
+    const messages = Array.from({ length: 64 }, (_, i) => `mail-${i}!`);
+    for (const body of messages) {
+      assert.equal((await sender.send(target.peerId, { text: body })).accepted, true);
+    }
+    await waitFor(() => (target.queue.length === messages.length ? true : undefined), 3000);
+    const first = target.queue.take();
+    assert.ok(first);
+    assert.deepEqual(first.text.match(/mail-\d+!/gu), messages);
+    const retry = () =>
+      source.executeTool(
+        { action: "send", to: target.peerId, exact: true, message: "retry!" },
+        undefined,
+      );
+    const refused = await retry();
+    assert.equal(refused.isError, true);
+    assert.equal(refused.details?.["accepted"], false);
+    assert.equal(refused.details["deliveryUnknown"], false);
+    assert.match(textAt(refused.content), /queue is full[\s\S]*Retry after/u);
+    first.rollback();
+    await receiver.disconnect();
+    const reconnected = await target.ensureConnected();
+    await reconnected.listSessions();
+    assert.equal((await retry()).isError, true);
+    const second = target.queue.take();
+    assert.ok(second);
+    assert.equal(second.text, first.text);
+    second.commit();
+    await reconnected.listSessions();
+    assert.notEqual((await retry()).isError, true);
+    await waitFor(() => (target.queue.length === 1 ? true : undefined), 3000);
+    const last = target.queue.take();
+    assert.ok(last);
+    assert.deepEqual(last.text.match(/mail-\d+!|retry!/gu), ["retry!"]);
+    last.commit();
   },
 );
 

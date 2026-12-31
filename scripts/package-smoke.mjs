@@ -27,7 +27,7 @@ import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/package-smoke.mjs [tarball]\n\nPack and install the single-entry package without development dependencies, or test an existing tarball unchanged. Verify host SDK identity, TypeBox-free detached validation, and execute a real native actor using a credential-free local provider. No publication or paid model calls.\nExit codes: 0 passed; 1 packaging, native execution or cleanup failed.",
+    "Usage: node scripts/package-smoke.mjs [tarball]\n\nPack and install the single-entry package, or test an existing tarball unchanged. Check both public type exports with an external strict consumer. Verify host SDK identity, TypeBox-free detached validation, and execute a real native actor using a credential-free local provider. No publication or paid model calls.\nExit codes: 0 passed; 1 packaging, native execution or cleanup failed.",
   );
   process.exit(0);
 }
@@ -39,8 +39,13 @@ assert.ok(isRecord(packageJson));
 assert.ok(typeof packageJson["name"] === "string" && typeof packageJson["version"] === "string");
 assert.ok(isRecord(packageJson["devDependencies"]));
 const packageName = packageJson["name"];
-const piPin = packageJson["devDependencies"]["@earendil-works/pi-coding-agent"];
-assert.ok(typeof piPin === "string");
+const devDependencies = packageJson["devDependencies"];
+function pinnedDependency(/** @type {string} */ name) {
+  const version = devDependencies[name];
+  assert.ok(typeof version === "string", `Missing development pin for ${name}`);
+  return version;
+}
+const piPin = pinnedDependency("@earendil-works/pi-coding-agent");
 const tarball = process.argv[2] ?? process.env["PI_COMPAT_TARBALL"];
 const candidate = tarball === undefined ? undefined : resolve(tarball);
 const root = mkdtempSync(join(tmpdir(), "ps-package-"));
@@ -149,6 +154,12 @@ function verifyManifest(/** @type {unknown} */ manifest) {
   assert.equal(manifest["pi"]["skills"], undefined);
   assert.equal(manifest["pi"]["agents"], undefined);
   assert.equal(manifest["pi"]["prompts"], undefined);
+  assert.ok(isRecord(manifest["exports"]));
+  assert.deepEqual(
+    Object.keys(manifest["exports"]).sort(),
+    ["./durable", "./intercom-client", "./package.json"],
+    "All public code exports must be covered by the packed consumer fixtures",
+  );
 }
 
 async function installProduction(
@@ -231,45 +242,105 @@ async function verifyRemoteCommand(/** @type {string} */ packageRoot) {
   assert.deepEqual({ ...reply, now: 0 }, { version: 1, now: 0, sessions: [] });
 }
 
-async function verifyDeclarations(/** @type {string} */ consumerDir) {
-  const contract = join(consumerDir, "public-client.test-d.ts");
-  const consumer = join(consumerDir, "intercom-client-consumer.test-d.mts");
-  const durableConsumer = join(consumerDir, "durable-consumer.test-d.mts");
-  cpSync(new URL("../test/fixtures/intercom-client-contract.test-d.ts", import.meta.url), contract);
-  cpSync(
-    new URL("../test/fixtures/intercom-client-consumer.test-d.mts", import.meta.url),
-    consumer,
+const clientFixture = "intercom-client-consumer.test-d.mts";
+
+function copyFixture(/** @type {string} */ filename, /** @type {string} */ destination) {
+  cpSync(new URL(`../test/fixtures/${filename}`, import.meta.url), join(destination, filename));
+}
+
+async function verifyDeclarations(/** @type {string} */ filename) {
+  const consumerDir = join(root, "types");
+  mkdirSync(consumerDir);
+  writeFileSync(
+    join(consumerDir, "package.json"),
+    JSON.stringify({ private: true, type: "module" }),
   );
-  cpSync(new URL("../test/fixtures/durable-consumer.test-d.mts", import.meta.url), durableConsumer);
-  const compiler = compilerInvocation();
   await run(
-    compiler.command,
+    "npm",
     [
-      ...compiler.args,
-      "--ignoreConfig",
-      "--noEmit",
-      "--strict",
-      "--skipLibCheck",
-      "false",
-      "--exactOptionalPropertyTypes",
-      "--noUncheckedIndexedAccess",
-      "--target",
-      "ES2025",
-      "--module",
-      "NodeNext",
-      "--moduleResolution",
-      "NodeNext",
-      "--types",
-      "node",
-      "--typeRoots",
-      fileURLToPath(new URL("../node_modules/@types", import.meta.url)),
-      contract,
-      consumer,
-      durableConsumer,
+      "install",
+      "--ignore-scripts",
+      "--strict-peer-deps",
+      "--no-audit",
+      "--no-fund",
+      join(packDir, filename),
+      `@types/node@${pinnedDependency("@types/node")}`,
     ],
     consumerDir,
   );
-  return consumer;
+  const fixtures = [
+    "package-consumer.tsconfig.json",
+    "intercom-client-contract.test-d.ts",
+    clientFixture,
+    "durable-consumer.test-d.mts",
+  ];
+  for (const fixture of fixtures) {
+    copyFixture(fixture, consumerDir);
+  }
+  const compiler = compilerInvocation();
+  const installed = realpathSync(join(consumerDir, "node_modules", packageName));
+  for (const condition of ["default", "development"]) {
+    const development = condition === "development";
+    if (development) {
+      await run(
+        "npm",
+        [
+          "install",
+          "--ignore-scripts",
+          "--strict-peer-deps",
+          "--no-audit",
+          "--no-fund",
+          `@types/semver@${pinnedDependency("@types/semver")}`,
+        ],
+        consumerDir,
+      );
+    }
+    const listing = await run(
+      compiler.command,
+      [
+        ...compiler.args,
+        "--project",
+        "package-consumer.tsconfig.json",
+        "--listFiles",
+        ...(development
+          ? ["--customConditions", "development", "--allowImportingTsExtensions"]
+          : []),
+      ],
+      consumerDir,
+    );
+    const files = new Set(
+      listing
+        .trim()
+        .split(/\r?\n/u)
+        .map((file) => resolve(file)),
+    );
+    const directory = development ? "src" : "dist";
+    const extension = development ? "ts" : "d.ts";
+    for (const entry of ["durable/index", "intercom-client"]) {
+      const target = join(installed, directory, `${entry}.${extension}`);
+      assert.ok(files.has(target), `${condition} consumer did not check ${target}`);
+    }
+    console.log(`[package-smoke] strict ${condition} types passed for both public code exports`);
+  }
+}
+
+async function verifyRuntimeExports(/** @type {string} */ consumerDir) {
+  await run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import assert from "node:assert/strict";
+import { connectIntercom } from "@fitchmultz/pi-subagents/intercom-client";
+import { SUBAGENTS_PEER_PROTOCOL, createSubagentsDurableExtension, loadSubagentsDurableExtension } from "@fitchmultz/pi-subagents/durable";
+assert.equal(typeof connectIntercom, "function");
+assert.equal(SUBAGENTS_PEER_PROTOCOL, "fitchmultz.subagents/v1");
+assert.equal(typeof createSubagentsDurableExtension, "function");
+assert.equal(typeof loadSubagentsDurableExtension, "function");`,
+    ],
+    consumerDir,
+    { ...process.env, PI_INTERCOM_RUNTIME_DIR: join(root, "ic") },
+  );
 }
 
 async function verifyHostSdk(
@@ -304,7 +375,10 @@ async function verifyRuntime(
   /** @type {unknown} */
   const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
   verifyManifest(manifest);
-  const consumer = await verifyDeclarations(consumerDir);
+  await verifyRuntimeExports(consumerDir);
+  if (packageRoot !== consumerDir) {
+    copyFixture(clientFixture, consumerDir);
+  }
   await verifyRemoteCommand(packageRoot);
   // compat-host verifies this specifier resolves to the selected native graph.
   const sdk = await import("@earendil-works/pi-coding-agent");
@@ -337,7 +411,9 @@ async function verifyRuntime(
       [
         fileURLToPath(new URL("./native-package-smoke.mjs", import.meta.url)),
         packageRoot,
-        ...(packageRoot === consumerDir ? ["--cli-only"] : [consumerDir, consumer]),
+        ...(packageRoot === consumerDir
+          ? ["--cli-only"]
+          : [consumerDir, join(consumerDir, clientFixture)]),
       ],
       root,
       {
@@ -550,6 +626,7 @@ try {
     assert.notEqual(path, "dist/extension/index.js", "retired orchestration entry must not ship");
     assert.notEqual(path, "install.mjs", "no legacy installer");
   }
+  await verifyDeclarations(pack.filename);
   for (const packageRoot of await installProduction(pack)) {
     // Qualify both the npm node_modules location and standalone git-style production graph.
     await verifyRuntime(packageRoot);

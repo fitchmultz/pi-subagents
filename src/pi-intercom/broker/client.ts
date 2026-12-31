@@ -65,6 +65,7 @@ type ClientPhase =
   | { readonly kind: "connecting" | "closing"; readonly task: Promise<void> };
 /** Everything one accepted registration negotiated; absent until `registered` arrives. */
 interface Registration {
+  readonly hookWindow: boolean;
   readonly projectLeads: boolean;
   readonly siblingChanges: boolean;
   readonly brokerVersion: string | null;
@@ -172,8 +173,11 @@ export class IntercomClient extends EventEmitter {
   private readonly sendTimeoutMs: number;
   private readonly listTimeoutMs: number;
 
-  constructor(options: IntercomClientOptions = {}) {
+  private readonly availableSlots: (() => number) | undefined;
+
+  constructor(options: IntercomClientOptions = {}, availableSlots?: () => number) {
     super();
+    this.availableSlots = availableSlots;
     this.sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
     this.listTimeoutMs = options.listTimeoutMs ?? DEFAULT_LIST_TIMEOUT_MS;
     this.lastRequests = new LastMessageRequests(this.listTimeoutMs);
@@ -312,6 +316,7 @@ export class IntercomClient extends EventEmitter {
         {
           type: "register",
           session: { ...registerSession, lastReader: this.listenerCount("last_request") > 0 },
+          hookWindow: this.availableSlots?.(),
           requestedId,
           lastMessages: true,
           parking: true,
@@ -462,6 +467,7 @@ export class IntercomClient extends EventEmitter {
     this.siblingSnapshot = undefined;
     this.projectChanged = true;
     this.registration = {
+      hookWindow: typeof msg["hookWindow"] === "number",
       projectLeads: msg["projectLeads"] === 1,
       siblingChanges: msg["siblingChanges"] === 1,
       brokerVersion: isBrokerVersion(msg["brokerVersion"]) ? msg["brokerVersion"] : null,
@@ -476,6 +482,27 @@ export class IntercomClient extends EventEmitter {
       wakeResults: msg["wakeResults"] === 1,
     };
     this.connection?.confirmRegistration();
+    if (this.availableSlots !== undefined) {
+      // A hook from the old connection may have committed during registration.
+      const available = this.availableSlots();
+      const granted = msg["hookWindow"];
+      if (typeof granted === "number") {
+        if (available > granted) {
+          this.releaseMessageSlots(available - granted);
+        }
+      } else if (available === 0) {
+        this.connection?.socket.pause();
+      }
+    }
+  }
+
+  /** Hook peers return capacity only after native wake or a committed hook response. */
+  releaseMessageSlots(count: number): void {
+    if (this.registration?.hookWindow === true) {
+      this.updatePresence({ messageSlots: count });
+    } else if (this.registration?.hookWindow === false) {
+      this.connection?.resumeMessages();
+    }
   }
 
   private receiveLastRequest(msg: UnknownRecord): void {
@@ -493,6 +520,10 @@ export class IntercomClient extends EventEmitter {
     }
     // A running older broker passes the relay registration through unchanged.
     this.emit("message", messageSender(from), message);
+    if (this.registration?.hookWindow === false && this.availableSlots?.() === 0) {
+      // Older brokers cannot refuse a send. Backpressure their socket instead.
+      this.connection?.socket.pause();
+    }
   }
 
   private receiveDelivery(msg: UnknownRecord): void {
@@ -831,6 +862,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   updatePresence(updates: {
+    readonly messageSlots?: number;
     readonly leadPaths?: readonly string[] | "pending" | null;
     readonly leadSignals?: LeadSignals;
     readonly leadDevices?: readonly string[];
