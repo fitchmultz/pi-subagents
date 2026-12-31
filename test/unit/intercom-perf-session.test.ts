@@ -67,8 +67,8 @@ async function connectGitSession(t: TestContext, repo: string) {
   assert.ok(client);
   const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
   assert.ok(row);
-  const refresh = async () => {
-    connection.refreshGitContext({ force: false });
+  const refresh = async (force = false) => {
+    connection.refreshGitContext({ force });
     const pending = connection["gitRefresh"];
     assert.ok(pending);
     await pending.promise;
@@ -624,7 +624,7 @@ nodeDescribe("Intercom session and presence performance", () => {
   );
 
   nodeIt(
-    "skips unchanged Git probes and republishes origin edits without a HEAD change",
+    "skips Git probes on unchanged HEAD and republishes current origin on a branch switch",
     { skip: process.platform === "win32" },
     async (t) => {
       await startIsolatedBroker(t);
@@ -654,10 +654,10 @@ nodeDescribe("Intercom session and presence performance", () => {
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/switch"]);
       await refresh();
       assert.equal(lifecycle.gitContext.gitBranch, "feat/switch");
-      assert.equal(gitCalls(), 3, "branch switch without repeating the origin probe");
+      assert.equal(gitCalls(), 4, "branch switch probes both branch and origin");
 
       await refresh();
-      assert.equal(gitCalls(), 3, "unchanged HEAD after switch");
+      assert.equal(gitCalls(), 4, "unchanged HEAD after switch");
       const repoKey = async () =>
         (await client.listSessions()).find((session) => session.id === client.sessionId)?.repoKey;
       assert.match(row.repoKey ?? "", /^[0-9a-f]{64}$/u);
@@ -670,11 +670,14 @@ nodeDescribe("Intercom session and presence performance", () => {
         "git@github.com-work:DEMO/Beta.git",
       ]);
       await sync();
+      assert.equal(gitCalls(), 4, "a config-only edit does not trigger a routine HEAD refresh");
+      assert.equal(await repoKey(), row.repoKey);
+      await refresh(true);
       const changed = await repoKey();
       assert.match(changed ?? "", /^[0-9a-f]{64}$/u);
       assert.notEqual(changed, row.repoKey);
       execFileSync(realGit, ["-C", repo, "remote", "remove", "origin"]);
-      await sync();
+      await refresh(true);
       assert.equal(await repoKey(), undefined);
       execFileSync(realGit, [
         "-C",
@@ -684,7 +687,7 @@ nodeDescribe("Intercom session and presence performance", () => {
         "origin",
         "https://github.com/demo/alpha.git",
       ]);
-      await sync();
+      await refresh(true);
       assert.equal(await repoKey(), row.repoKey);
     },
   );
@@ -722,11 +725,11 @@ nodeDescribe("Intercom session and presence performance", () => {
       await refresh();
       assert.equal(calls(), 4);
       await refresh();
-      assert.equal(calls(), 5);
+      assert.equal(calls(), 6);
       assert.equal(lifecycle.gitContext.gitBranch, "feature");
       assert.equal(lifecycle.gitContext.projectId, projectId);
       await refresh();
-      assert.equal(calls(), 5);
+      assert.equal(calls(), 6);
     },
   );
 

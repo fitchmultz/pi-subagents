@@ -4,6 +4,8 @@ import { getPiAgentDir } from "./agent-dir.ts";
 import { isAddressName, isRecord, isUnknownArray, normalizeLabel } from "./validation.ts";
 import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 
+export const MAX_TIMER_MS = 2_147_483_647;
+
 export interface IntercomConfig {
   /** Broker command used to spawn the broker process (for example, Node or Bun). */
   readonly brokerCommand: string;
@@ -31,8 +33,8 @@ const defaults = {
   brokerArgs: [],
   confirmSend: false,
   status: undefined,
-  sendTimeoutMs: 8000,
-  listTimeoutMs: 5000,
+  sendTimeoutMs: 8_000,
+  listTimeoutMs: 5_000,
   device: undefined,
   otherDevices: [],
   passiveDevices: [],
@@ -95,11 +97,10 @@ function configuredTimeout(
     return defaults[key];
   }
   const value = parsed[key];
-  const min = 500;
-  if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
-    throw new Error(`"${key}" must be a finite number >= ${min}`);
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`"${key}" must be a positive integer`);
   }
-  return Math.min(value, 600_000);
+  return Math.min(value, MAX_TIMER_MS);
 }
 function configuredDevice(parsed: Readonly<Record<string, unknown>>): string | undefined {
   if (!Object.hasOwn(parsed, "device")) {
@@ -148,10 +149,9 @@ export function loadConfig(
 export function readIntercomConfig(
   configPath: string,
   report: (message: string) => void = console.error,
-  fd?: number,
 ): IntercomConfig {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(fd ?? configPath, "utf-8"));
+    const parsed: unknown = JSON.parse(readFileSync(configPath, "utf-8"));
     if (!isRecord(parsed)) {
       throw new Error("Config must be a JSON object");
     }

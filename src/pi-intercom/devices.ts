@@ -4,15 +4,14 @@ import { SendError, sendPacket } from "./broker/client-send.ts";
 import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
 import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
-import { intercomConfigPath, type IntercomConfig } from "./config.ts";
+import { intercomConfigPath, MAX_TIMER_MS, type IntercomConfig } from "./config.ts";
 import { resolveListedTarget } from "./connected-target.ts";
-import {
-  MAX_REMOTE_BATCH_ITEMS,
-  type RemoteBatch,
-  type RemoteBatchItem,
-  type RemoteLast,
-  type RemoteMessage,
-  type RemoteRequest,
+import type {
+  RemoteBatch,
+  RemoteBatchItem,
+  RemoteLast,
+  RemoteMessage,
+  RemoteRequest,
 } from "./remote-protocol.ts";
 import { shellQuote } from "./shell-quote.ts";
 import { RecoveryError } from "./tool-results.ts";
@@ -267,14 +266,15 @@ function run(
     const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
     const timeout = AbortSignal.timeout(SSH_TIMEOUT_MS);
     const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const replyFrames = "requests" in request ? request.requests.length : 1;
     const child = execFile(
       "ssh",
       [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
       {
         encoding: "utf8",
         signal: abort,
-        maxBuffer:
-          (("requests" in request ? request.requests.length : 1) + 1) * MAX_FRAME_SIZE_BYTES,
+        // Each result can occupy a broker frame; leave room for the SSH reply envelope.
+        maxBuffer: (replyFrames + 1) * MAX_FRAME_SIZE_BYTES,
       },
       (error, stdout, stderr) => {
         abort.removeEventListener("abort", endInput);
@@ -492,7 +492,7 @@ async function listPeer(
   timeoutMs: number,
   signal?: AbortSignal,
 ) {
-  const timeout = AbortSignal.timeout(Math.min(Math.trunc(timeoutMs), 2_147_483_647));
+  const timeout = AbortSignal.timeout(Math.min(Math.trunc(timeoutMs), MAX_TIMER_MS));
   const exit = await run(
     device,
     request,
@@ -512,17 +512,6 @@ function batchDevice(targets: readonly DeviceAddress[]): string {
     throw new Error("Expected targets for one remote device.");
   }
   return device;
-}
-
-async function batchChunks<T, R>(
-  targets: readonly T[],
-  dispatch: (chunk: readonly T[]) => Promise<readonly R[]>,
-): Promise<R[]> {
-  const results: R[] = [];
-  for (let offset = 0; offset < targets.length; offset += MAX_REMOTE_BATCH_ITEMS) {
-    results.push(...(await dispatch(targets.slice(offset, offset + MAX_REMOTE_BATCH_ITEMS))));
-  }
-  return results;
 }
 
 function batchResult<T>(read: () => T): DeviceBatchResult<T> {
@@ -804,33 +793,16 @@ export class RemoteDevices {
     const { options, signal } = message;
     const device = batchDevice(targets);
     const requests = targets.map((target) => ({ target, messageId: randomUUID() }));
-    const cancelled = (messageId: string): DeviceBatchResult<SendResult> => ({
-      ok: false,
-      error: notSent(messageId, new Error("Cancelled")),
-    });
-    if (signal?.aborted === true) {
-      return requests.map(({ messageId }) => cancelled(messageId));
+    const from =
+      signal?.aborted === true
+        ? undefined
+        : await this.resolveSender(sender, requests[0]?.messageId ?? randomUUID(), message.from);
+    if (from === undefined || signal?.aborted === true) {
+      return requests.map(({ messageId }) => ({
+        ok: false,
+        error: notSent(messageId, new Error("Cancelled")),
+      }));
     }
-    const from = await this.resolveSender(
-      sender,
-      requests[0]?.messageId ?? randomUUID(),
-      message.from,
-    );
-    return await batchChunks(requests, async (chunk) => {
-      if (signal?.aborted === true) {
-        return chunk.map(({ messageId }) => cancelled(messageId));
-      }
-      return await this.sendChunk(authorization.self, device, chunk, from, options, signal);
-    });
-  }
-  private async sendChunk(
-    origin: string,
-    device: string,
-    requests: readonly { readonly target: DeviceTarget; readonly messageId: string }[],
-    from: Pick<SessionInfo, "id" | "name" | "cwd">,
-    options: Options,
-    signal?: AbortSignal,
-  ): Promise<readonly DeviceBatchResult<SendResult>[]> {
     const items: RemoteBatchItem[] = [];
     const prepared = requests.map(({ target, messageId }) =>
       batchResult(() => {
@@ -847,21 +819,16 @@ export class RemoteDevices {
         return { index, messageId };
       }),
     );
-    const host = items.length === 0 ? undefined : await this.batch(origin, device, items, signal);
+    if (items.length === 0) {
+      return prepared.filter((item) => !item.ok);
+    }
+    const { exit, forItem } = await this.batch(authorization.self, device, items, signal);
     return prepared.map((item) => {
       if (!item.ok) {
         return item;
       }
-      if (host === undefined) {
-        return {
-          ok: false,
-          error: notSent(item.value.messageId, new Error("No valid send requests.")),
-        };
-      }
       const { index, messageId } = item.value;
-      return batchResult(() =>
-        sendReply(device, messageId, host.forItem(index), host.exit, signal, true),
-      );
+      return batchResult(() => sendReply(device, messageId, forItem(index), exit, signal, true));
     });
   }
   async lastBatch(
@@ -874,22 +841,20 @@ export class RemoteDevices {
       throw new Error(authorization.refusal);
     }
     const device = batchDevice(targets);
-    return await batchChunks(targets, async (chunk) => {
-      const items = chunk.map((target): RemoteBatchItem => ({
-        command: "last",
-        device: target.device,
-        to: target.name,
-        ...(target.exact === true ? { exact: true } : {}),
-        query,
-      }));
-      try {
-        const { exit, forItem } = await this.batch(authorization.self, device, items, signal);
-        return chunk.map((target, index) =>
-          batchResult(() => lastReply(target, forItem(index), exit)),
-        );
-      } catch (error) {
-        return chunk.map(() => ({ ok: false, error }) as const);
-      }
-    });
+    const items = targets.map((target): RemoteBatchItem => ({
+      command: "last",
+      device: target.device,
+      to: target.name,
+      ...(target.exact === true ? { exact: true } : {}),
+      query,
+    }));
+    try {
+      const { exit, forItem } = await this.batch(authorization.self, device, items, signal);
+      return targets.map((target, index) =>
+        batchResult(() => lastReply(target, forItem(index), exit)),
+      );
+    } catch (error) {
+      return targets.map(() => ({ ok: false, error }) as const);
+    }
   }
 }
