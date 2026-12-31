@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -10,6 +11,11 @@ import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
 import { LastMessageRelay } from "../../src/pi-intercom/broker/last.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
+import {
+  isBrokerPidReused,
+  observeBrokerOwner,
+  readBrokerOwner,
+} from "../../src/pi-intercom/broker/pid.ts";
 import { acquireSpawnClaim, isSpawnClaimActive } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { PUBLISH_LIVENESS_STALE_MS } from "../../src/pi-intercom/devices.ts";
 import { json, text } from "../support/assertions.ts";
@@ -36,6 +42,83 @@ nodeTest("oversized spawn claims stay uncertain even with a dead PID prefix", (t
   assert.equal(isSpawnClaimActive(file), true);
   assert.equal(acquireSpawnClaim(file), undefined);
   assert.equal(readFileSync(file, "utf8"), oversized);
+});
+
+nodeTest("Android broker ownership retires prior boots even for hidden, reused PIDs", async (t) => {
+  const directory = mkdtempSync(join(text(process.env["HOME"]), "claims-"));
+  const pidFile = join(directory, "broker.pid");
+  const claimFile = join(directory, "broker.spawn.lock");
+  const pid = 2000000000;
+  const boot = "11111111-2222-4333-8444-555555555555";
+  const previous = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  let localBoot: string | undefined;
+  const realRead = fs.readFileSync;
+  t.mock.property(process, "platform", "android");
+  t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] !== "/proc/sys/kernel/random/boot_id") {
+      return realRead(...args);
+    }
+    if (localBoot === undefined) {
+      throw Object.assign(new Error("boot ID unavailable"), { code: "ENOENT" });
+    }
+    return `${localBoot}\n`;
+  });
+  const kill = t.mock.method(process, "kill", () => {
+    throw Object.assign(new Error("PID not visible"), { code: "EPERM" });
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  // The unavailable-boot control must run before the valid kernel UUID is memoized.
+  for (const [label, current, saved, retired] of [
+    ["unavailable boot", undefined, previous, false],
+    ["same boot", boot, boot, false],
+    ["malformed saved boot", boot, "not-a-uuid", false],
+    ["previous boot", boot, previous, true],
+  ] as const) {
+    localBoot = current;
+    for (const birth of [`Fri Dec 4 12:10:00 2026 ${pid}\n`, ""]) {
+      const context = `${label}, ${birth === "" ? "clock only" : "birth and clock"}`;
+      const payload = `${birth}clock ${saved} time:[42] 100\nversion 1.2.3\n`;
+      const record = `${pid}\n${payload}`;
+      const claim = `${pid}\n1\n${payload}`;
+      writeFileSync(pidFile, record);
+      writeFileSync(claimFile, claim);
+
+      const probes = kill.mock.callCount();
+      const read = readBrokerOwner(pidFile).kind;
+      const observed = (await observeBrokerOwner(pidFile)).kind;
+      const active = isSpawnClaimActive(claimFile);
+      const release = acquireSpawnClaim(claimFile);
+      try {
+        const owner = retired ? "absent" : "uncertain";
+        assert.deepEqual(
+          [read, observed, active, release !== undefined],
+          [owner, owner, !retired, retired],
+          context,
+        );
+        const actual = readFileSync(claimFile, "utf8");
+        if (retired) {
+          assert.equal(actual.split("\n")[0], String(process.pid), context);
+          assert.equal(isBrokerPidReused(pid, record), true, context);
+          // An interrupted Android exchange can leave the candidate under the incumbent's filename.
+          assert.equal(isBrokerPidReused(pid + 1, record), false, context);
+          assert.equal(kill.mock.callCount(), probes, context);
+        } else {
+          assert.equal(actual, claim, context);
+        }
+      } finally {
+        release?.();
+      }
+    }
+  }
+  assert.ok(
+    kill.mock.calls.every(({ arguments: [target, signal] }) => target === pid && signal === 0),
+  );
 });
 
 nodeTest(

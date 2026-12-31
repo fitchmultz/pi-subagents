@@ -16,6 +16,7 @@ import { notifications } from "../../src/agent/notifications.ts";
 import { enqueue, inventoryLaunch, write } from "../../src/agent/storage.ts";
 import { readResult } from "../../src/agent/usage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { readBootId } from "../../src/shared/linux-process.ts";
 import { renderInspection, renderInventory, renderReceipt } from "../../src/agent/view.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, record, records, text, textAt } from "../support/assertions.ts";
@@ -527,6 +528,76 @@ nodeTest(
     assert.equal(second.retainedActors.size, 0, "the cached interruption retires the death probe");
 
     assert.equal(settledRuns.get(cacheKey)?.get(id)?.endedAt, 1_000_000);
+  },
+);
+
+nodeTest(
+  "the completion scan reports admitted previous-boot Android runs before probing reused PIDs",
+  (t) => {
+    const { base, launch } = fixture(t, "owner-android-reboot");
+    const currentBoot = readBootId() ?? "11111111-2222-4333-8444-555555555555";
+    const previousClock = {
+      boot: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      namespace: "time:[42]",
+      at: "1000",
+    };
+    for (const { id, pid, identity, clock } of [
+      { id: launch.id, pid: 501, identity: "unverified", clock: previousClock },
+      {
+        id: "with-birth",
+        pid: 502,
+        identity: "Mon Jan 01 00:00:00 2024 502",
+        clock: previousClock,
+      },
+      {
+        id: "same-boot",
+        pid: 503,
+        identity: "unverified",
+        clock: { ...previousClock, boot: currentBoot },
+      },
+    ]) {
+      const dir = path.join(base, id);
+      write(path.join(dir, "launch.json"), {
+        ...launch,
+        id,
+        rootId: id,
+        sessionFile: path.join(dir, "child.jsonl"),
+      });
+      write(path.join(dir, "actor.lock", "process.json"), { pid, identity, clock, token: id });
+      write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: 1 });
+    }
+
+    t.mock.property(process, "platform", "android");
+    const readFile = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) =>
+      args[0] === "/proc/sys/kernel/random/boot_id" ? `${currentBoot}\n` : readFile(...args),
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    const pidProbe = t.mock.method(process, "kill", () => {
+      throw Object.assign(new Error("Permission denied"), { code: "EPERM" });
+    });
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    const receipts = { where: "memory" as const, completions: () => new Map<string, string>() };
+    const scan = watches.scan(receipts, base, launch.owner);
+
+    assert.deepEqual(
+      pidProbe.mock.calls.map(({ arguments: args }) => args),
+      [[503, 0]],
+    );
+    assert.deepEqual(scan.awaitedRunIds, new Set(["same-boot"]));
+    assert.equal(scan.remoteActors.length, 0);
+    assert.deepEqual(
+      new Map(scan.notices.map(({ id, message }) => [id, record(message.details)["status"]])),
+      new Map([
+        [launch.id, "interrupted"],
+        ["with-birth", "interrupted"],
+      ]),
+    );
   },
 );
 

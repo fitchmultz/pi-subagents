@@ -10,6 +10,7 @@ import {
   type Completion,
 } from "./completion-notice.ts";
 import { allocateCompletionBudgets, type WaveBudget } from "./completion-budget.ts";
+import { isPreviousAndroidBoot } from "../shared/linux-process.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import {
   activeLaunches,
@@ -241,7 +242,7 @@ function observedActor(scan: Scan, claim: ActorIdentity): ActorObservation | "ch
     scan.retainedActors.set(key, at);
     return at;
   }
-  if (isPidDead(claim.pid)) {
+  if (isPreviousAndroidBoot(claim.clock?.boot) || isPidDead(claim.pid)) {
     const at = Date.now();
     scan.retainedActors.set(key, at);
     return at;

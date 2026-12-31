@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { hasErrorCode } from "../../shared/unknown.ts";
 import { isChildProcessZombie } from "../../shared/post-exit-stdio-guard.ts";
-import { brokerPidRecord, isBrokerProcessReplaced } from "./pid.ts";
+import { brokerPidRecord, isBrokerFromPreviousBoot, isBrokerProcessReplaced } from "./pid.ts";
 
 type OwnerState = "live" | "exited" | "uncertain";
 
@@ -53,13 +53,15 @@ function ownerState(fd: number): OwnerState {
     if (!/^[1-9]\d*$/.test(first) || !Number.isSafeInteger(pid)) {
       return "uncertain";
     }
+    const payload = lines.slice(2).join("\n");
+    if (isBrokerFromPreviousBoot(payload)) {
+      return "exited";
+    }
     process.kill(pid, 0);
     if (isChildProcessZombie(pid)) {
       return "exited";
     }
-    return isBrokerProcessReplaced(pid, lines.slice(2).join("\n"), fstatSync(fd).mtimeMs)
-      ? "exited"
-      : "live";
+    return isBrokerProcessReplaced(pid, payload, fstatSync(fd).mtimeMs) ? "exited" : "live";
   } catch (error) {
     return hasErrorCode(error, "ESRCH") ? "exited" : "uncertain";
   }
