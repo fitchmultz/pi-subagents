@@ -96,17 +96,25 @@ export class IntercomOutbound {
   }
   private sent(
     to: string,
-    recipient: string,
+    recipient: string | undefined,
     options: ReturnType<typeof sendOptions>,
     result: SendResult,
     requestId: string,
   ): ToolResultLike {
-    const outcome = toolText(formatSendReceipt(to, result), {
+    const address = this.owners.devices.destination(to);
+    const requested =
+      address?.kind === "remote"
+        ? `${address.name}@${address.device}`
+        : (address?.name ?? to.trim());
+    const resolved = recipient === undefined ? {} : { recipient };
+    const receipt = formatSendReceipt(to, result, recipient === requested ? undefined : recipient);
+    const outcome = toolText(receipt, {
       messageId: result.id,
       accepted: result.accepted,
       delivered: result.delivered,
       queued: result.queued === true,
       reasonCode: result.queued === true ? "message_queued" : "message_accepted",
+      ...resolved,
     });
     const { lifecycle, connection, reporter } = this.owners;
     try {
@@ -116,7 +124,7 @@ export class IntercomOutbound {
         messageId: result.id,
         timestamp: Date.now(),
         requestId,
-        recipient,
+        ...resolved,
       });
     } catch (error) {
       reporter.report(

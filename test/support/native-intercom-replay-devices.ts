@@ -10,6 +10,7 @@ import { repo, executeIntercom, type NativeIntercomReplay } from "./native-inter
 interface StandInDevices {
   readonly fixture: string;
   readonly legacyCli: string;
+  readonly legacySendReceipt: (recipient?: string) => void;
   readonly quietRuntime: string;
   readonly farRuntime: string;
   readonly boots: () => string[];
@@ -125,9 +126,26 @@ exit 255
       rmSync(fixture, { recursive: true, force: true });
     });
     const callsLog = path.join(fixture, "calls.log");
+    const legacyCli = path.join(fixture, "old-home", installed, "remote-cli.js");
     return {
       fixture,
-      legacyCli: path.join(fixture, "old-home", installed, "remote-cli.js"),
+      legacyCli,
+      legacySendReceipt(recipient?: string) {
+        mkdirSync(path.dirname(legacyCli), { recursive: true });
+        const source = pathToFileURL(path.join(repo, "src/pi-intercom/remote-cli.ts")).href;
+        writeFileSync(
+          legacyCli,
+          `
+          const write = process.stdout.write.bind(process.stdout);
+          process.stdout.write = (chunk) => {
+            const reply = JSON.parse(String(chunk));
+            reply.recipient = ${recipient === undefined ? "undefined" : JSON.stringify(recipient)};
+            return write(JSON.stringify(reply) + "\\n");
+          };
+          void import(${JSON.stringify(source)});
+          `,
+        );
+      },
       quietRuntime,
       farRuntime,
       boots: () => {

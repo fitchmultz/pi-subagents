@@ -83,10 +83,11 @@ export function missingLocalTarget(to: string): ToolResultLike {
   );
 }
 
-export function formatSendReceipt(to: string, result: SendResult): string {
+export function formatSendReceipt(to: string, result: SendResult, recipient?: string): string {
+  const resolved = recipient === undefined ? "" : `\nRecipient: ${recipient}`;
   if (result.queued === true) {
-    return `Message queued for ${to} (${result.reason ?? "queued"})`;
+    return `Message queued for ${to} (${result.reason ?? "queued"})${resolved}`;
   }
   const id = result.id.length > 8 ? result.id.slice(0, 8) : result.id;
-  return `Message sent to ${to} (${id})`;
+  return `Message sent to ${to} (${id})${resolved}`;
 }

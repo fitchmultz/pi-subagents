@@ -21,7 +21,11 @@ interface SendBatch {
   readonly signal: AbortSignal | undefined;
   readonly from: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
   readonly isReply: (to: string) => boolean;
-  readonly accepted: (to: string, result: SendResult, recipient: string) => ToolResultLike;
+  readonly accepted: (
+    to: string,
+    result: SendResult,
+    recipient: string | undefined,
+  ) => ToolResultLike;
   readonly confirm?:
     | ((targets: readonly string[]) => Promise<ToolResultLike | undefined>)
     | undefined;
@@ -33,7 +37,7 @@ export async function executeSendBatch(
   batch: SendBatch,
 ): Promise<ToolResultLike> {
   const { active, devices, options, signal, from, isReply, accepted } = batch;
-  const receipt = (to: string, recipient: string, result: SendResult) => {
+  const receipt = (to: string, recipient: string | undefined, result: SendResult) => {
     if (!result.accepted) {
       return deliveryFailure(to, result);
     }
