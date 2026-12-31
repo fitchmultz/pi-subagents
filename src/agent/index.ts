@@ -110,6 +110,15 @@ interface InflightAttachment {
   published: boolean;
 }
 
+const POSTHORSE_STEERING_BUDGET = "pi-posthorse:steering-budget";
+type TurnSteeringBudget =
+  | { readonly remainingTokens: number | undefined }
+  | { readonly signal: AbortSignal | undefined };
+
+function nonnegativeTokenEstimate(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 class AgentRuntime {
   private readonly runtime = randomUUID();
   private attachment: AttachmentState = { kind: "detached" };
@@ -128,6 +137,8 @@ class AgentRuntime {
   private toolHost = false;
   private disposed = false;
   private releaseEpoch = 0;
+  private steeringBudgetSession: string | undefined;
+  private turnSteeringBudget: TurnSteeringBudget | undefined;
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
   private readonly uiObserver: typeof Observer | undefined;
@@ -668,8 +679,59 @@ class AgentRuntime {
     }
     return reply;
   }
+  private receiveSteeringBudget(payload: unknown): void {
+    if (!isRecord(payload) || typeof payload["sessionId"] !== "string") {
+      return;
+    }
+    const { type, sessionId, remainingTokens } = payload;
+    if (type === "ready") {
+      this.steeringBudgetSession = sessionId;
+      return;
+    }
+    if (
+      type !== "turn_end" ||
+      sessionId !== this.steeringBudgetSession ||
+      this.toolHost ||
+      this.stopping ||
+      sessionId !== this.ctx?.sessionManager.getSessionId()
+    ) {
+      return;
+    }
+    const tokens = nonnegativeTokenEstimate(remainingTokens);
+    const boundary = this.turnSteeringBudget;
+    if (boundary === undefined) {
+      this.turnSteeringBudget = { remainingTokens: tokens };
+    } else if ("signal" in boundary) {
+      this.turnSteeringBudget = undefined;
+      if (boundary.signal?.aborted !== true) {
+        this.completion?.endCompactionIfComplete("turn_end", tokens);
+      }
+    }
+  }
+  private finishCompactionAtTurnEnd(context: ExtensionContext): void {
+    const boundary = this.turnSteeringBudget;
+    if (!this.toolHost && this.steeringBudgetSession === context.sessionManager.getSessionId()) {
+      if (boundary === undefined) {
+        // Both handlers run before Pi polls steering. Wait for Posthorse's decision if it runs last.
+        this.turnSteeringBudget = { signal: context.signal };
+        return;
+      }
+      if ("remainingTokens" in boundary) {
+        this.turnSteeringBudget = undefined;
+        this.completion?.endCompactionIfComplete("turn_end", boundary.remainingTokens);
+      }
+      return;
+    }
+    this.completion?.endCompactionIfComplete("turn_end");
+  }
   register(): void {
     if (!this.child) {
+      this.pi.events.on(POSTHORSE_STEERING_BUDGET, (payload) =>
+        this.receiveSteeringBudget(payload),
+      );
+      this.pi.on("turn_start", () => {
+        this.turnSteeringBudget = undefined;
+      });
       this.compactCards?.registerCompactMessages(this.pi, [
         "agent-completion",
         "agent-watchdog",
@@ -800,7 +862,16 @@ class AgentRuntime {
         request.reply(this.parked?.history(request.peer) ?? Promise.resolve(undefined));
       }
     });
-    this.pi.on("session_start", (event, context) => this.start(context, event));
+    this.pi.on("session_start", (event, context) => {
+      this.turnSteeringBudget = undefined;
+      if (
+        isToolHostEvent(event) ||
+        this.steeringBudgetSession !== context.sessionManager.getSessionId()
+      ) {
+        this.steeringBudgetSession = undefined;
+      }
+      return this.start(context, event);
+    });
     this.pi.on("turn_end", (event, context) => {
       this.standby.close();
       const pending = context.hasPendingMessages() || event.context.pendingMessages.length > 0;
@@ -815,10 +886,13 @@ class AgentRuntime {
       }
       if (event.outcome === "completed" && context.signal?.aborted !== true) {
         // Release completed compaction after usage lands and before the loop polls steering.
-        this.completion?.endCompactionIfComplete("turn_end");
+        this.finishCompactionAtTurnEnd(context);
       }
     });
-    this.pi.on("agent_settled", () => this.completion?.settled());
+    this.pi.on("agent_settled", () => {
+      this.turnSteeringBudget = undefined;
+      this.completion?.settled();
+    });
     this.pi.on("session_shutdown", (event) => this.dispose(event));
     const current = (): SubagentBackgroundWorkInput | undefined => {
       if (

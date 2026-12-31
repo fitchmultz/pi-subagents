@@ -303,6 +303,8 @@ export async function openDurableHarness(
       | ((task: Record<string, unknown>, runtime: Record<string, unknown>) => Promise<void>)
       | undefined;
     readonly withCodingTools?: boolean | undefined;
+    readonly extensions?: readonly unknown[];
+    readonly steeringMode?: "all";
     readonly workspaceDir?: string | undefined;
     readonly responses: readonly unknown[];
     readonly beforeCommit?: ((batches: unknown) => Promise<void> | void) | undefined;
@@ -364,8 +366,8 @@ export async function openDurableHarness(
     }
 
     const rawSubagentsExt = host.createSubagentsDurableExtension(host.durable, {
-      ...options.extensionOptions,
       harness: () => (closed ? undefined : harness),
+      ...options.extensionOptions,
     });
     const subagentsExt =
       options.beforeReporterPhase === undefined
@@ -376,6 +378,9 @@ export async function openDurableHarness(
             options.beforeReporterPhase,
           );
     callMethod(registry, "install", subagentsExt);
+    for (const extension of options.extensions ?? []) {
+      callMethod(registry, "install", extension);
+    }
 
     if (options.sqliteFile !== undefined) {
       const openSqlite = assertFunction(
@@ -422,6 +427,9 @@ export async function openDurableHarness(
         {
           models,
           registry,
+          ...(options.steeringMode === undefined
+            ? {}
+            : { settings: { steeringMode: options.steeringMode } }),
           ...(envFactory === undefined ? {} : { env: envFactory }),
           onReport: (report: unknown) => {
             reports.push(report);

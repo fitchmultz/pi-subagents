@@ -424,6 +424,7 @@ declare module "@earendil-works/pi-roam/v1/worker" {
   export const UsageDoc: Worker["UsageDoc"];
   export const AssistantEntry: Worker["AssistantEntry"];
   export const ToolTask: Worker["ToolTask"];
+  export const GenerationTask: Worker["GenerationTask"];
   export const SubmissionSettled: Worker["SubmissionSettled"];
 }
 

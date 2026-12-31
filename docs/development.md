@@ -47,6 +47,19 @@ Use these checks together to cover the matrix:
 - Every test or smoke broker must set a short, fixture-owned `PI_INTERCOM_RUNTIME_DIR` and clean up owned processes and temp paths on failure or signal cancellation; never start or delete `/tmp/pi-intercom-<uid>`.
 - Production-only installs must resolve the selected host's SDK and TypeBox rather than shadowing them with devDependencies; `npm run smoke:package` exercises the packed entry through the real Pi loader and a native child session.
 
+## Posthorse steering budget
+
+In native coding-agent sessions, Posthorse and pi-subagents use the synchronous Pi event
+`pi-posthorse:steering-budget`. Posthorse announces `{ type: "ready", sessionId }` at `session_start`,
+then emits `{ type: "turn_end", sessionId, remainingTokens? }` once per completed, non-aborted turn
+after deciding whether to draft a rollover. Both extensions register before startup, and their
+relative load order does not matter.
+
+`remainingTokens` is a nonnegative whole-token estimate for an eager threshold draft, net of the
+compaction reserve and pending input. Pi-subagents uses it for that boundary's existing report wave
+only. A missing estimate, or a session without the announcement, uses ordinary Pi usage. The
+contract does not change overflow recovery, report size limits, or steering mode.
+
 ## Standards and workflow gates
 
 - `npm run check:size` (`scripts/check-size.sh`): enforces Baseline v1.8 raw-byte and physical-line ceilings across tracked sources, honoring finite `sizeOverrides` in `.fitchhub/standards-record.json`.

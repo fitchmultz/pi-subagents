@@ -315,6 +315,7 @@ export function trackSecondary(run: Run, secondary: Secondary): void {
 export type Member = {
   parentId: number;
   latestRunId: number;
+  reviewGuidance?: { runId: number; taskId: number };
   name: string;
   label?: string;
   readOnly: boolean;

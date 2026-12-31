@@ -43,7 +43,11 @@ nodeTest("Roam facets register switches, settings, and child host sync", async (
           assert.ok(isRecord(task) && isRecord(task["definition"]));
           return task["definition"]["name"];
         }),
-        ["fitchmultz.subagents.anchor", "fitchmultz.subagents.reporter"],
+        [
+          "fitchmultz.subagents.anchor",
+          "fitchmultz.subagents.reporter",
+          "fitchmultz.subagents.review-guidance",
+        ],
       );
 
       const names = [

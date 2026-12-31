@@ -35,9 +35,15 @@ export function isHost(value: unknown): value is SubagentsDurablePrimitives {
   ];
   return (
     methods.every((key) => typeof Reflect.get(value, key) === "function") &&
-    ["AgentDoc", "LiveDoc", "InboxDoc", "AssistantEntry", "ToolTask", "SubmissionSettled"].every(
-      (key) => key in value,
-    )
+    [
+      "AgentDoc",
+      "LiveDoc",
+      "InboxDoc",
+      "AssistantEntry",
+      "ToolTask",
+      "GenerationTask",
+      "SubmissionSettled",
+    ].every((key) => key in value)
   );
 }
 
@@ -89,11 +95,13 @@ export function createSubagentsDurableExtensionWithPrimitives(
   const docs = documents(p);
   const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, options);
   const engine = { p, equal: schema.equal, docs, tasks: definitions, plan, options };
+  const policies = hooks(p, docs, plan, options);
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),
     tools: registrations(engine, schema),
-    tasks: [definitions.anchor, definitions.reporter],
-    ...hooks(p, docs, plan, options),
+    tasks: [definitions.anchor, definitions.reporter, ...definitions.reviewGuidance.tasks],
+    sections: policies.sections,
+    hooks: [...policies.hooks, ...definitions.reviewGuidance.hooks],
   });
 }

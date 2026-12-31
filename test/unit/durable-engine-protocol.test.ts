@@ -529,6 +529,7 @@ nodeTest("B7a-11: isHost requires AgentDoc", () => {
     InboxDoc: {},
     AssistantEntry: {},
     ToolTask: {},
+    GenerationTask: {},
     SubmissionSettled: {},
   };
   assert.equal(isHost(host), false);

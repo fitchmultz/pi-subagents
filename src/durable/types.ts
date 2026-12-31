@@ -258,6 +258,7 @@ export type Phase = { phase: string };
 export type Next<S> =
   | { status: "running"; checkpoint: S }
   | { status: "terminal"; outcome: { status: "completed"; result: Json } | { status: "aborted" } }
+  | { status: "waiting"; checkpoint: S; on: number[]; policy: "allSettled" }
   | { status: "sleeping"; checkpoint: S; signals: SignalKey<unknown>[] };
 export interface TaskRuntime<S> extends Invocation {
   readonly signal?: AbortSignal;
@@ -297,6 +298,11 @@ export type HookHandlers = {
     api: HookApi,
     context: DurableContext,
   ) => Promise<{ block: string } | undefined>;
+  afterResponse?: (
+    message: { readonly stopReason: string },
+    api: HookApi & { readonly taskId: number } & Partial<Pick<GenerationHarness, "waitForTask">>,
+    context: DurableContext,
+  ) => Promise<void>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
 export type PromptSection<
@@ -386,6 +392,7 @@ export interface SubagentsDurablePrimitives {
   readonly AssistantEntry: EntryToken;
   readonly CompactionEntry?: EntryToken;
   readonly ToolTask: TaskToken;
+  readonly GenerationTask: TaskToken;
   readonly SubmissionSettled: SignalToken<Submission>;
 }
 type ExternalDeviceInput = { device?: string; conversationId?: number };

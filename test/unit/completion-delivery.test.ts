@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
   SessionManager,
   type SessionBeforeCompactEvent,
@@ -744,6 +744,140 @@ nodeTest(
     );
   },
 );
+
+nodeTest("eager rollover spends the fresh steering budget in either extension order", async (t) => {
+  for (const producerFirst of [true, false]) {
+    await t.test(producerFirst ? "producer first" : "subagents first", async (subtest) => {
+      const { agentDir, sessionManager, finish } = reports(subtest);
+      const sessionId = sessionManager.getSessionId();
+      const channel = "pi-posthorse:steering-budget";
+      const first = "first\n".padEnd(40 * KiB, "1");
+      const second = "second\n".padEnd(20 * KiB, "2");
+      const third = "third\n".padEnd(20 * KiB, "3");
+      const outputs = [first, second, third];
+      const requests: { compactions: string[]; wholeReports: boolean[] }[] = [];
+      const native = await createNativeSessionFixture({
+        cwd: process.cwd(),
+        agentDir,
+        sessionManager,
+        settings: {
+          steeringMode: "all",
+          compaction: { enabled: true, reserveTokens: 80_000, keepRecentTokens: 1 },
+        },
+        configure(pi) {
+          if (!producerFirst) {
+            agents(pi);
+          }
+          pi.on("session_start", () => pi.events.emit(channel, { type: "ready", sessionId }));
+          pi.on("session_before_compact", ({ preparation }) => {
+            finish(first);
+            return {
+              compaction: {
+                summary: "First rollover.",
+                firstKeptEntryId: preparation.firstKeptEntryId,
+                tokensBefore: preparation.tokensBefore,
+              },
+            };
+          });
+          pi.on("turn_end", (event, ctx) => {
+            if (event.outcome !== "completed" || ctx.signal?.aborted === true) {
+              return;
+            }
+            if (event.toolResults.some((result) => result.toolName === "grow")) {
+              assert.ok((ctx.getContextUsage()?.tokens ?? 0) > 48_000);
+              pi.events.emit(channel, { type: "turn_end", sessionId, remainingTokens: 32_000 });
+              return {
+                entries: [
+                  ...event.entries,
+                  { type: "compaction", firstKeptEntryId: null, summary: "Eager rollover." },
+                ],
+              };
+            }
+            pi.events.emit(channel, { type: "turn_end", sessionId });
+            return;
+          });
+          if (producerFirst) {
+            agents(pi);
+          }
+          for (const name of ["prime", "grow"]) {
+            pi.registerTool({
+              name,
+              label: name,
+              description: "Grow the native context to the compaction threshold.",
+              parameters: { type: "object", properties: {} },
+              execute: async () => {
+                if (name === "grow") {
+                  finish(second);
+                  finish(third);
+                }
+                const content = [
+                  { type: "text" as const, text: "x".repeat(name === "grow" ? 210_000 : 100_000) },
+                ];
+                return { content, details: {} };
+              },
+            });
+          }
+        },
+      });
+      const { session, faux } = native;
+      subtest.after(async () => {
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        await native.dispose();
+      });
+      const tool = (name: string) =>
+        fauxAssistantMessage(fauxToolCall(name, {}), {
+          stopReason: "toolUse",
+        });
+      const capture = ({ messages }: TranscriptContext) => {
+        requests.push({
+          compactions: sessionManager
+            .getBranch()
+            .flatMap((entry) => (entry.type === "compaction" ? [entry.summary] : [])),
+          wholeReports: outputs.map((output) =>
+            messages.some((message) => {
+              if (message.role !== "user") {
+                return false;
+              }
+              return typeof message.content === "string"
+                ? message.content.includes(output)
+                : message.content.some(
+                    (block) => block.type === "text" && block.text.includes(output),
+                  );
+            }),
+          ),
+        });
+        return fauxAssistantMessage("Finished.");
+      };
+      faux.setResponses([tool("prime"), tool("grow"), capture, capture, capture]);
+      await session.prompt("Continue the tool loop. ".repeat(4_500));
+      const receipts = () =>
+        sessionManager
+          .getBranch()
+          .flatMap((entry) =>
+            entry.type === "custom_message" && entry.customType === "agent-completion"
+              ? [entry]
+              : [],
+          );
+      await subtest.waitFor(() => assert.equal(receipts().length, 3));
+      await session.waitForIdle();
+      assert.deepEqual(
+        requests[0],
+        {
+          compactions: ["First rollover.", "Eager rollover."],
+          wholeReports: [true, true, false],
+        },
+        "only the two whole reports that fit",
+      );
+      assert.deepEqual(
+        receipts().map((entry) => record(entry.details)["id"]),
+        ["report-1", "report-2", "report-3"],
+      );
+      assert.ok(
+        receipts().every((entry) => record(record(entry.details)["page"])["truncated"] === false),
+      );
+    });
+  }
+});
 
 nodeTest("overflow retries defer and cancelled compaction preserves the wave debit", async (t) => {
   const { base, owner, agentDir, finish, sessionManager } = reports(t);
