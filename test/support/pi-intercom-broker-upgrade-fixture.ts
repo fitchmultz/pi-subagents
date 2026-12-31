@@ -166,7 +166,7 @@ export function configuredUpgrade(
   args: string[],
   preload = "",
   timeout = 12_000,
-): ReturnType<typeof runNode> {
+): Promise<{ stdout: string; stderr: string }> {
   configureBrokerArgs(args);
   const flags = preload === "" ? [] : preloadFlags(preload);
   const upgrade = runNode(process.execPath, [...flags, entry, "--upgrade"], {
