@@ -1,16 +1,18 @@
 import * as fs from "node:fs";
 import {
   SettingsManager,
+  shouldCompact,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { readOutputBytes } from "../shared/output-page.ts";
+import { projectedTokens, type SteeringBudget } from "./steering-budget.ts";
 
 const CHILD_INLINE_MAX_BYTES = 96 * 1024;
 const MIN_SINGLE_REPORT_BYTES = 32 * 1024;
 const MIN_OMISSION_BYTES = 256;
 // Estimate four bytes per token and leave half the room for the parent's reply and tools.
-export const WAVE_BYTES_PER_TOKEN = 2;
+const WAVE_BYTES_PER_TOKEN = 2;
 
 type CompactionBudgetSettings = Readonly<ReturnType<SettingsManager["getCompactionSettings"]>>;
 
@@ -55,8 +57,79 @@ export function computeWaveBudget(
 }
 
 export interface WaveBudget {
-  readonly availableBytes: number;
-  readonly unconsumedBytes: number;
+  readonly availableBytes: number | "defer";
+  readonly hasReports: boolean;
+}
+
+function projectedUsage(
+  boundary: Extract<SteeringBudget["current"], { kind: "live" | "ordinary" | "changed" }>,
+  context: ExtensionContext,
+) {
+  const usage = context.getContextUsage();
+  if (usage === undefined || boundary.kind === "live") {
+    return usage;
+  }
+  if (boundary.kind === "changed") {
+    return usage.tokens === null
+      ? {
+          ...usage,
+          tokens: projectedTokens(context.sessionManager.buildSessionProjection().messages),
+        }
+      : usage;
+  }
+  const { preview } = boundary;
+  if (preview === undefined) {
+    return usage;
+  }
+  if (preview.kind === "replace") {
+    return { ...usage, tokens: preview.tokens };
+  }
+  if (usage.tokens === null) {
+    return usage;
+  }
+  return { ...usage, tokens: Math.max(0, usage.tokens + preview.delta) };
+}
+
+export function steeringBytes(
+  boundary: SteeringBudget["current"],
+  context: ExtensionContext,
+  unconsumedBytes: number,
+  settings: ReturnType<typeof createCompactionBudgetReader>,
+): WaveBudget["availableBytes"] {
+  switch (boundary.kind) {
+    case "waiting":
+    case "proposed":
+      return "defer";
+    case "draft": {
+      if (boundary.signal?.aborted === true) {
+        return "defer";
+      }
+      // Posthorse already charged pending input. Only later admissions spend this estimate.
+      if (boundary.remainingTokens === undefined) {
+        return Math.max(0, CHILD_INLINE_MAX_BYTES - unconsumedBytes);
+      }
+      const spent = Math.max(0, unconsumedBytes - boundary.pendingBytes);
+      return Math.max(0, boundary.remainingTokens * WAVE_BYTES_PER_TOKEN - spent);
+    }
+    case "live":
+    case "changed":
+    case "ordinary": {
+      const usage = projectedUsage(boundary, context);
+      const compaction = settings(context.model);
+      // Pi checks its own threshold after turn_end. Don't spend the progress
+      // floor on the outgoing window while that check is still ahead of us.
+      if (
+        boundary.kind === "ordinary" &&
+        (boundary.signal?.aborted === true ||
+          (usage !== undefined &&
+            usage.tokens !== null &&
+            shouldCompact(usage.tokens, usage.contextWindow, compaction)))
+      ) {
+        return "defer";
+      }
+      return computeWaveBudget(usage, unconsumedBytes, compaction);
+    }
+  }
 }
 
 /** Keep reports whole, deferring only a suffix. Unpaced hosts have no next-turn hook. */
@@ -66,10 +139,13 @@ export function allocateCompletionBudgets(sizes: readonly number[], budget?: Wav
   }
   const allocations: number[] = [];
   let remaining = budget?.availableBytes ?? Infinity;
+  if (remaining === "defer") {
+    return [];
+  }
   for (const size of sizes) {
     const desired = Math.min(size, CHILD_INLINE_MAX_BYTES);
     if (desired > remaining) {
-      if (allocations.length === 0 && budget?.unconsumedBytes === 0) {
+      if (allocations.length === 0 && budget?.hasReports === false) {
         allocations.push(Math.min(desired, Math.max(remaining, MIN_SINGLE_REPORT_BYTES)));
       }
       break;

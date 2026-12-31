@@ -1,0 +1,245 @@
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
+import {
+  estimateTokens,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type TurnEndEvent,
+} from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../shared/unknown.ts";
+
+const channel = "pi-posthorse:steering-budget";
+type Messages = TurnEndEvent["context"]["contextMessages"];
+type Preview =
+  | { readonly kind: "replace"; readonly tokens: number }
+  | { readonly kind: "tail"; readonly delta: number };
+
+type Decision =
+  | { readonly kind: "ordinary" }
+  | {
+      readonly kind: "draft";
+      readonly remainingTokens: number | undefined;
+      readonly matches?: (summary: string, firstKeptEntryId: string | null) => boolean;
+    };
+
+interface Turn {
+  readonly messageEntryId: string;
+  readonly pendingBytes: number;
+  readonly signal: AbortSignal | undefined;
+  readonly preview: Preview | undefined;
+}
+
+type Boundary =
+  | { readonly kind: "live" }
+  | { readonly kind: "changed" }
+  | { readonly kind: "proposed"; readonly decision: Decision }
+  | { readonly kind: "waiting"; readonly turn: Turn }
+  | (Turn & Decision);
+
+function decision(payload: Record<string, unknown>): Decision {
+  const { remainingTokens, boundary, matches } = payload;
+  // Before tagged resets, only priced threshold drafts published a token count.
+  const tokens =
+    typeof remainingTokens === "number" &&
+    Number.isSafeInteger(remainingTokens) &&
+    remainingTokens >= 0
+      ? remainingTokens
+      : undefined;
+  if (tokens === undefined && boundary !== "explicit" && boundary !== "threshold") {
+    return { kind: "ordinary" };
+  }
+  if (typeof matches !== "function") {
+    return { kind: "draft", remainingTokens: tokens };
+  }
+  return {
+    kind: "draft",
+    remainingTokens: tokens,
+    matches: (summary, anchor) => Reflect.apply(matches, undefined, [summary, anchor]) === true,
+  };
+}
+
+export function projectedTokens(messages: Messages): number {
+  const system = getCurrentSystemMessage(messages);
+  return messages.reduce(
+    (total, message) => total + (message.role === "system" ? 0 : estimateTokens(message)),
+    system === undefined ? 0 : estimateTokens(system),
+  );
+}
+
+/** A current assistant measurement still covers everything before its tool results. */
+function preview(event: TurnEndEvent): Preview | undefined {
+  const entries = event.entries.filter(({ type }) => type !== "custom");
+  if (entries.length === 0) {
+    return;
+  }
+  const { contextMessages, contextEntries } = event.context;
+  if (
+    entries.some(
+      (entry) =>
+        entry.type === "compaction" ||
+        (entry.type === "context_edit" && !event.toolResultEntryIds.includes(entry.targetId)),
+    )
+  ) {
+    return { kind: "replace", tokens: projectedTokens(contextMessages) };
+  }
+  const assistant = contextEntries.findLastIndex(
+    (entry) => entry.sourceEntry.id === event.messageEntryId,
+  );
+  const before = event.toolResults.reduce((sum, message) => sum + estimateTokens(message), 0);
+  const after = contextEntries
+    .slice(assistant + 1)
+    .flatMap((entry) => entry.messages)
+    .reduce((sum, message) => sum + estimateTokens(message), 0);
+  return { kind: "tail", delta: after - before };
+}
+
+function currentProposal(event: TurnEndEvent, proposal: Decision): Decision {
+  if (proposal.kind === "draft" && proposal.matches !== undefined) {
+    const draft = event.entries.findLast((entry) => entry.type !== "custom");
+    if (draft?.type !== "compaction" || !proposal.matches(draft.summary, draft.firstKeptEntryId)) {
+      return { kind: "ordinary" };
+    }
+  }
+  return proposal;
+}
+
+function pendingReports(event: TurnEndEvent): number {
+  let bytes = 0;
+  for (const message of event.context.pendingMessages) {
+    if (
+      message.role === "custom" &&
+      message.customType === "agent-completion" &&
+      typeof message.content === "string"
+    ) {
+      bytes += Buffer.byteLength(message.content);
+    }
+  }
+  return bytes;
+}
+
+/** One session's rendezvous between Pi's turn_end and Posthorse's synchronous decision. */
+export class SteeringBudget {
+  private unsubscribe: (() => void) | undefined;
+  private publisherFollows = false;
+  private boundary: Boundary = { kind: "live" };
+
+  start(pi: ExtensionAPI, manager: ExtensionContext["sessionManager"], finish: () => void): void {
+    this.close();
+    const sessionId = manager.getSessionId();
+    // An earlier publisher also proposes its turn_end decision first. Only a
+    // later publisher needs to announce itself after this subscription.
+    this.unsubscribe = pi.events.on(channel, (payload) => {
+      if (!isRecord(payload) || payload["sessionId"] !== sessionId) {
+        return;
+      }
+      const { type, messageEntryId, owns } = payload;
+      if (type === "ready") {
+        if (
+          owns === undefined ||
+          (typeof owns === "function" && Reflect.apply(owns, undefined, [manager]) === true)
+        ) {
+          this.publisherFollows = true;
+        }
+      } else if (type === "turn_end") {
+        if (this.boundary.kind === "waiting") {
+          this.accept(payload, this.boundary.turn, finish);
+        } else if (
+          this.boundary.kind === "live" &&
+          (messageEntryId === undefined ||
+            (typeof messageEntryId === "string" && manager.getEntry(messageEntryId) !== undefined))
+        ) {
+          this.boundary = { kind: "proposed", decision: decision(payload) };
+        }
+      }
+    });
+  }
+
+  private accept(payload: Record<string, unknown>, turn: Turn, finish: () => void): void {
+    const { messageEntryId, withPreview } = payload;
+    if (
+      turn.signal?.aborted === true ||
+      (messageEntryId !== undefined && messageEntryId !== turn.messageEntryId)
+    ) {
+      return;
+    }
+    const proposal = decision(payload);
+    // An identified producer with no preview saw no projecting drafts. An
+    // intervening handler may have withdrawn the proposal we saw earlier.
+    let view = messageEntryId === undefined ? turn.preview : undefined;
+    if (proposal.kind === "ordinary" && typeof withPreview === "function") {
+      // A handler between the two extensions may have changed the preview.
+      // The producer lends Pi's event only for this synchronous calculation.
+      const price = (event: TurnEndEvent): void => {
+        if (event.messageEntryId === turn.messageEntryId) {
+          view = preview(event);
+        }
+      };
+      Reflect.apply(withPreview, undefined, [price]);
+    }
+    this.boundary = { ...turn, ...proposal, preview: view };
+    finish();
+  }
+
+  endTurn(event: TurnEndEvent, context: ExtensionContext): boolean {
+    const turn = {
+      messageEntryId: event.messageEntryId,
+      pendingBytes: pendingReports(event),
+      signal: context.signal,
+    };
+    if (this.boundary.kind === "proposed") {
+      const proposal = currentProposal(event, this.boundary.decision);
+      this.boundary = {
+        ...turn,
+        ...proposal,
+        preview: proposal.kind === "ordinary" ? preview(event) : undefined,
+      };
+      return true;
+    }
+    const input = { ...turn, preview: preview(event) };
+    if (!this.publisherFollows) {
+      this.boundary = { kind: "ordinary", ...input };
+      return true;
+    }
+    this.boundary = { kind: "waiting", turn: input };
+    return false;
+  }
+
+  get current(): Boundary {
+    return this.boundary;
+  }
+
+  startTurn(context: ExtensionContext): void {
+    // Usage remains unknown until Pi gets a response in the new window.
+    if (this.boundary.kind !== "draft") {
+      this.boundary =
+        this.boundary.kind === "ordinary" && this.boundary.preview?.kind === "replace"
+          ? { kind: "changed" }
+          : { kind: "live" };
+      return;
+    }
+    const { sessionManager } = context;
+    let entry = sessionManager.getLeafEntry();
+    while (entry?.type === "custom" && entry.parentId !== null) {
+      entry = sessionManager.getEntry(entry.parentId);
+    }
+    if (
+      entry?.type !== "compaction" ||
+      this.boundary.matches?.(
+        entry.summary,
+        entry.firstKeptEntryId === entry.id ? null : entry.firstKeptEntryId,
+      ) === false
+    ) {
+      this.boundary = { kind: "changed" };
+    }
+  }
+
+  clear(): void {
+    this.boundary = { kind: "live" };
+  }
+
+  close(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.publisherFollows = false;
+    this.clear();
+  }
+}

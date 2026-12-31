@@ -218,7 +218,7 @@ nodeTest(
       endedAt: 200,
     });
     const tightScan = notifications(emptyReceipts(), baseDirCase, ownerDirCase, {
-      waveBudget: { availableBytes: 0, unconsumedBytes: 0 },
+      waveBudget: { availableBytes: 0, hasReports: false },
     });
     assert.deepEqual(
       tightScan.notices.map((n) => n.id),
@@ -341,7 +341,7 @@ nodeTest(
     settle(owner, false);
     const second = notifications(emptyReceipts(), base, owner, {
       dirtyRunIds: new Set(),
-      waveBudget: { availableBytes: 25 * 1024, unconsumedBytes: 0 },
+      waveBudget: { availableBytes: 25 * 1024, hasReports: false },
     });
     assert.equal(
       settledRuns.get(cacheKey)?.has(stale.launch.id),
@@ -605,7 +605,7 @@ nodeTest(
       makeCompletedRun(base, owner, `err-${i}`, { error: longError, endedAt: 100 + i });
     }
     const scan = notifications(emptyReceipts(), base, owner, {
-      waveBudget: { availableBytes: 5000, unconsumedBytes: 0 },
+      waveBudget: { availableBytes: 5000, hasReports: false },
     });
     assert.equal(scan.notices.length, 2, "only two ~2.1 KiB headers fit in a 5000-byte wave");
     assert.equal(scan.deferredCount, 3);

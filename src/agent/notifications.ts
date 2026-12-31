@@ -635,13 +635,16 @@ function buildWaveNotices(
   let cursor = 0;
   let spent = 0;
   let remainingAvailable = waveBudget?.availableBytes ?? Infinity;
+  if (remainingAvailable === "defer") {
+    return { notices, deferredCount: prepared.length };
+  }
   for (const item of prepared) {
     const currentBudget: WaveBudget | undefined =
       waveBudget === undefined
         ? undefined
         : {
             availableBytes: remainingAvailable,
-            unconsumedBytes: waveBudget.unconsumedBytes + spent,
+            hasReports: waveBudget.hasReports || spent > 0,
           };
     const [allocated] = allocateCompletionBudgets([item.totalBytes], currentBudget);
     if (allocated === undefined) {

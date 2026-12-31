@@ -15,11 +15,8 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
-import {
-  computeWaveBudget,
-  createCompactionBudgetReader,
-  WAVE_BYTES_PER_TOKEN,
-} from "./completion-budget.ts";
+import { createCompactionBudgetReader, steeringBytes } from "./completion-budget.ts";
+import { SteeringBudget } from "./steering-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { invalidateInventoryMembership, runDirectory } from "./storage.ts";
@@ -49,13 +46,16 @@ export class CompletionCoordinator {
   private activeChildrenCount = 0;
   private stalledChildrenCount = 0;
   private unconsumedBytes = 0;
+  private hasReports = false;
   private deferred = false;
+  private waitingForBudget = false;
   private deferredPhase?: DeferredPhase | undefined;
   private flush?: NodeJS.Immediate | undefined;
   private flushRecheck?: NodeJS.Timeout | undefined;
   private treeAbort?: (() => void) | undefined;
   private treeRecheck?: NodeJS.Timeout | undefined;
   private readonly pi: ExtensionAPI;
+  private readonly steering: SteeringBudget;
   private readonly compactionSettings: ReturnType<typeof createCompactionBudgetReader>;
   private readonly reporter: BackgroundReporter;
   private readonly loadObserver: () => Promise<ObserverFactory>;
@@ -64,8 +64,10 @@ export class CompletionCoordinator {
     pi: ExtensionAPI,
     reporter: BackgroundReporter,
     loadObserver: () => Promise<ObserverFactory>,
+    steering = new SteeringBudget(),
   ) {
     this.pi = pi;
+    this.steering = steering;
     this.compactionSettings = createCompactionBudgetReader(pi);
     this.reporter = reporter;
     this.watchdog = new ChildWatchdog(() => this.scan("expiry"), reporter);
@@ -139,7 +141,7 @@ export class CompletionCoordinator {
       this.syncChildrenActivity(this.binding);
     }
   };
-  readonly scan = (check?: WatchdogCheck, remainingTokens?: number): void => {
+  readonly scan = (check?: WatchdogCheck): void => {
     this.schedule.cancelPoll();
     const binding = this.binding;
     if (binding === undefined) {
@@ -148,7 +150,7 @@ export class CompletionCoordinator {
     const { base } = binding;
     const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
-    const reconciled = this.reconcile(binding, check, remainingTokens);
+    const reconciled = this.reconcile(binding, check);
     if (this.binding !== binding) {
       return;
     }
@@ -159,41 +161,32 @@ export class CompletionCoordinator {
     this.observer?.scan();
     this.refreshProbe();
   };
-  private reconcile(
-    binding: AttachmentBinding,
-    check: WatchdogCheck | undefined,
-    remainingTokens: number | undefined,
-  ): boolean {
+  private reconcile(binding: AttachmentBinding, check: WatchdogCheck | undefined): boolean {
     const { base, context, owner } = binding;
     const interactive = context.mode === "tui";
     let reconciled = true;
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { compactionSettings, unconsumedBytes } = this;
+      const { compactionSettings, unconsumedBytes, steering } = this;
       const deferNotices = this.deliveryDeferred(context);
       const result = this.watches.scan(
         context,
         base,
         owner,
         {
-          unconsumedBytes,
+          hasReports: this.hasReports,
           // Pi projects the entire branch to estimate usage. Most scans have no reports.
           get availableBytes() {
-            // Posthorse has already counted pending input against its new projection.
-            if (remainingTokens !== undefined) {
-              return remainingTokens * WAVE_BYTES_PER_TOKEN;
-            }
-            return computeWaveBudget(
-              context.getContextUsage(),
-              unconsumedBytes,
-              compactionSettings(context.model),
-            );
+            return steeringBytes(steering.current, context, unconsumedBytes, compactionSettings);
           },
         },
         deferNotices,
       );
       this.deferred = result.deferredCount > 0;
+      this.waitingForBudget =
+        this.deferred &&
+        (steering.current.kind === "proposed" || steering.current.kind === "waiting");
       const { watchPaths, outcome, active } = result;
       this.probeRequired = result.awaitedRunIds.size > 0 || outcome.kind === "partial";
       this.inputs = watchPaths;
@@ -301,6 +294,7 @@ export class CompletionCoordinator {
       (bytes) => {
         if (this.binding === binding) {
           this.unconsumedBytes += bytes;
+          this.hasReports = true;
         }
       },
       () => this.binding === binding,
@@ -391,24 +385,39 @@ export class CompletionCoordinator {
       this.endTreeDeferredPhase();
     }
   }
-  endCompactionIfComplete(
-    at: "agent_start" | "turn_end" = "agent_start",
-    remainingTokens?: number,
-  ): void {
-    if (this.deferredPhase !== "compacted" && this.deferredPhase !== "failed") {
+  private resetWave(pendingBytes = 0): void {
+    this.unconsumedBytes = pendingBytes;
+    this.hasReports = pendingBytes > 0;
+  }
+  private rebaseWave(boundary: SteeringBudget["current"]): void {
+    if (boundary.kind === "draft" || this.deferredPhase === "compacted") {
+      this.resetWave("pendingBytes" in boundary ? boundary.pendingBytes : 0);
+    } else if (boundary.kind === "ordinary" && this.deferredPhase !== "failed") {
+      // Consumption releases the debit, not a second progress floor during this run.
+      this.unconsumedBytes = boundary.pendingBytes;
+      this.hasReports ||= boundary.pendingBytes > 0;
+    }
+  }
+  endCompactionIfComplete(at: "agent_start" | "turn_end" = "agent_start"): void {
+    if (
+      this.binding === undefined ||
+      this.deferredPhase === "compaction" ||
+      this.deferredPhase === "tree"
+    ) {
       return;
     }
-    if (at === "turn_end" && this.binding === undefined) {
+    const boundary = this.steering.current;
+    if (at === "turn_end") {
+      this.rebaseWave(boundary);
+    }
+    if (this.deferredPhase === undefined && boundary.kind !== "draft" && !this.waitingForBudget) {
       return;
     }
     const compacted = this.deferredPhase === "compacted";
     this.clearDeferredPhase();
     if (at === "turn_end") {
-      if (compacted) {
-        this.unconsumedBytes = 0;
-      }
       this.schedule.cancelWake();
-      this.scan(undefined, remainingTokens);
+      this.scan();
       return;
     }
     if (compacted) {
@@ -464,14 +473,14 @@ export class CompletionCoordinator {
     this.watches.invalidate();
   }
   consumed(): void {
-    this.unconsumedBytes = 0;
+    this.resetWave();
     this.refreshProbe();
     if (this.deferred) {
       this.wake();
     }
   }
   readonly settled = (): void => {
-    this.unconsumedBytes = 0;
+    this.resetWave();
     this.clearDeferredPhase();
     if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
       return;
@@ -484,8 +493,9 @@ export class CompletionCoordinator {
     this.activeLaunches = [];
     this.activeChildrenCount = 0;
     this.stalledChildrenCount = 0;
-    this.unconsumedBytes = 0;
+    this.resetWave();
     this.deferred = false;
+    this.waitingForBudget = false;
     this.clearDeferredPhase();
     this.watchdog.close();
     this.schedule.cancel();
