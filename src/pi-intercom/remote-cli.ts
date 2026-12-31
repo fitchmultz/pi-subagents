@@ -158,8 +158,7 @@ async function last(
     return { version: 1, error: "No Pi session is connected there" };
   }
   try {
-    const resolved =
-      selected ?? (exact === true ? to : await resolveConnectedTarget(client, to, suffix));
+    const resolved = selected ?? (exact === true ? to : await resolveCliTarget(client, to, suffix));
     if (resolved === null) {
       return { version: 1, error: "Session not found" };
     }
@@ -171,8 +170,21 @@ async function last(
     await client.disconnect();
   }
 }
-async function listedTargets(client: IntercomClient): Promise<SessionInfo[]> {
-  return (await client.listSessions()).filter(({ model }) => model !== REMOTE_CLI_MODEL);
+
+async function listedTargets(client: IntercomClient, target?: string): Promise<SessionInfo[]> {
+  return (await client.listSessions(target)).filter(({ model }) => model !== REMOTE_CLI_MODEL);
+}
+
+function resolveCliTarget(
+  client: IntercomClient,
+  to: string,
+  suffix: string,
+): Promise<string | null> {
+  return resolveConnectedTarget(
+    { listSessions: (target) => listedTargets(client, target) },
+    to,
+    suffix,
+  );
 }
 
 async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
@@ -280,7 +292,7 @@ async function validateReturnAddress(
 async function recipient(client: IntercomClient, request: RemoteMessage): Promise<string | null> {
   const { to, device } = request;
   if (request.command !== "send-exact") {
-    return await resolveConnectedTarget(client, to, `@${device}`);
+    return await resolveCliTarget(client, to, `@${device}`);
   }
   // Check visibility on old brokers too, before dispatch. Do not resolve an
   // exact address through the convenience name or prefix matcher.
