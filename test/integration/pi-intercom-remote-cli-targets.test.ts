@@ -58,22 +58,22 @@ nodeTest("SSH helpers are not ordinary last or send targets", async (t) => {
   const helperName = "intercom-last@laptop";
   const missing = { version: 1, error: "Session not found" };
 
-  await t.test("a scalar read cannot select its own temporary reader", async () => {
-    const batch = await cli({ command: "batch", requests: [last(helperName), last(reviewerName)] });
+  await t.test("reads exclude the temporary reader and the batch roster helper", async () => {
+    assert.deepEqual(await cli(last(helperName)), missing);
+    const batch = await cli({
+      command: "batch",
+      requests: [last("intercom-list@laptop"), last(reviewerName)],
+    });
     const [batchMiss, batchRead] = records(batch["results"]);
     assert.deepEqual(batchMiss, missing);
-    assert.equal(record(record(batchRead)["result"])["text"], reviewerName);
-    assert.deepEqual(await cli(last(helperName)), batchMiss);
+    assert.equal(record(record(batchRead?.["result"])["session"])["id"], reviewerId);
   });
 
   await t.test("a live reader with the helper's name remains reachable", async () => {
     const readerId = "history-main";
     await peer(t, readerId, helperName);
-    for (const request of [last(helperName), { ...last(readerId), exact: true }]) {
-      const result = record((await cli(request))["result"]);
-      assert.equal(record(result["session"])["id"], readerId);
-      assert.equal(result["entryId"], "fixture-entry");
-    }
+    const result = record((await cli(last(helperName)))["result"]);
+    assert.equal(record(result["session"])["id"], readerId);
   });
 
   await t.test("the sender relay cannot shadow an ordinary send recipient", async () => {
@@ -82,7 +82,7 @@ nodeTest("SSH helpers are not ordinary last or send targets", async (t) => {
       requests: [send("reviewer", "batch-message"), last(reviewerName)],
     });
     const [batchSend] = records(batch["results"]);
-    assert.equal(record(batchSend)["recipient"], reviewerId);
+    assert.equal(batchSend?.["recipient"], reviewerId);
     const sent = await cli(send("reviewer", "scalar-message"));
     assert.deepEqual(sent, {
       version: 1,

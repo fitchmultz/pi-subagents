@@ -145,6 +145,63 @@ function requestUrl(input: string | URL | Request): string {
   return input instanceof URL ? input.href : input.url;
 }
 
+nodeTest("failed wake rearm does not supersede an in-flight rejection", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "pib-wake-rearm-"));
+  const clock = useFakeTimers({
+    now: 1_800_000_000_000,
+    toFake: ["Date", "setTimeout", "clearTimeout"],
+  });
+  const fp = "a".repeat(64);
+  const mailbox = new Mailbox(stateDir, fp, true);
+  const deliveries = new WakeDeliveries(
+    stateDir,
+    () => true,
+    () => ({
+      mailbox,
+      release: () => mailbox.close(),
+    }),
+  );
+  const response = Promise.withResolvers<Response>();
+  const fetchMock = t.mock.method(globalThis, "fetch", () => response.promise);
+  const logs: string[] = [];
+  const stdoutMock = captureAuditLogs(t, logs);
+  const quota = join(stateDir, "wake-quota.sqlite");
+  const identity = {
+    fingerprint256: fp,
+    name: "bot",
+    cwd: stateDir,
+    wake: { envFile: join(stateDir, "wake.env"), url: "https://example.com/wake", key: "k" },
+  };
+  try {
+    deliveries.session(identity, Date.now() + 3_600_000);
+    assert.equal(
+      mailbox.add({
+        from: { id: "sender", name: "sender", cwd: stateDir, model: "test" },
+        message: { id: "pending", timestamp: Date.now(), content: { text: "please review?" } },
+      }),
+      "stored",
+    );
+    deliveries.changed("mailbox-commit");
+    await clock.tickAsync(2_001);
+    assert.equal(fetchMock.mock.callCount(), 1, "the webhook is already in flight");
+    chmodSync(quota, 0o644);
+    assert.throws(() => deliveries.rearm(), /mode 0600/);
+    chmodSync(quota, 0o600);
+    response.resolve(new Response("{}", { status: 413 }));
+    await clock.tickAsync(1);
+    assert.match(logs.join(""), /"result":"http_rejected"[^\n]*"disposition":"retired"/u);
+    assert.deepEqual(mailbox.pendingNotifications().messages, []);
+  } finally {
+    chmodSync(quota, 0o600);
+    response.resolve(new Response(null, { status: 202 }));
+    await deliveries.stop();
+    fetchMock.mock.restore();
+    stdoutMock.mock.restore();
+    clock.restore();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 nodeTest(
   "stalled 2xx wake body cancel still logs accepted without global storage backoff",
   async (t) => {

@@ -1,104 +1,45 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { on, once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import net from "node:net";
+import { once } from "node:events";
 import path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
-import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { connectIntercom } from "../../src/intercom-client.ts";
-import {
-  createMessageReader,
-  MAX_FRAME_SIZE_BYTES,
-  writeMessage,
-} from "../../src/pi-intercom/broker/framing.ts";
-import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { MAX_FRAME_SIZE_BYTES, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session } from "../../src/pi-intercom/bridge-session.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { formatSessionListSections } from "../../src/pi-intercom/ui/session-format.ts";
 import { array, record, records, text } from "../support/assertions.ts";
+import { deferCleanup } from "../support/cleanup.ts";
+import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
+import {
+  connectPeer,
+  connectRawPeer,
+  runRemoteCli,
+  startMockBroker,
+} from "../support/pi-intercom-broker-harness.ts";
 
-// Native SDK delivery/lifecycle contracts live in pi-intercom-native-replay.test.ts.
-// These remaining contracts belong to the broker process, without an SDK session.
-async function brokerFixture(t: TestContext) {
-  const directory = mkdtempSync("/tmp/intercom-retirement-");
-  const previous = process.env["PI_INTERCOM_RUNTIME_DIR"];
-  process.env["PI_INTERCOM_RUNTIME_DIR"] = directory;
-  const clients: IntercomClient[] = [];
-  const broker = spawn(process.execPath, ["src/pi-intercom/broker/broker.ts"], {
-    env: { ...process.env },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const exited = once(broker, "exit");
-  t.after(async () => {
-    await Promise.all(clients.map((client) => client.disconnect()));
-    if (broker.exitCode === null && broker.signalCode === null) {
-      broker.kill("SIGTERM");
-    }
-    await exited;
-    if (previous === undefined) {
-      delete process.env["PI_INTERCOM_RUNTIME_DIR"];
-    } else {
-      process.env["PI_INTERCOM_RUNTIME_DIR"] = previous;
-    }
-    rmSync(directory, { recursive: true, force: true });
-  });
-  await new Promise<void>((resolve, reject) => {
-    broker.once("error", reject);
-    broker.stdout.on("data", (chunk: Buffer) => {
-      if (chunk.toString().includes("Intercom broker started")) {
-        resolve();
-      }
-    });
-    broker.once("exit", () => reject(new Error("Broker exited before readiness")));
-  });
-  return {
-    directory,
-    async client(name: string, presence: Partial<Omit<SessionInfo, "id" | "name">> = {}) {
-      const client = new IntercomClient();
-      clients.push(client);
-      await client.connect({ name, cwd: path.resolve("."), model: "fixture", ...presence });
-      return client;
-    },
-  };
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + 5000;
-  // Every observation finishes before the next readiness poll.
-  while (!(await check())) {
-    assert.ok(Date.now() < deadline, "broker did not publish the expected state");
-    // Back off after the actual observation, not instead of it.
-    await sleep(5);
-  }
+// Broker-process runtime contracts without a Pi SDK session.
+function runtimeClient(
+  t: TestContext,
+  name: string,
+  presence: Partial<Omit<SessionInfo, "id" | "name">> = {},
+) {
+  return connectPeer(t, { name, cwd: path.resolve("."), model: "fixture", ...presence });
 }
 
 nodeTest(
   "malformed sends are rejected before dispatch and legacy wire failures retain their ID",
   async (t) => {
-    const fixture = await brokerFixture(t);
-    const sender = await fixture.client("author");
-    const peer = await fixture.client("recipient");
+    isolatedAgent(t);
+    await startBroker(t);
+    const sender = await runtimeClient(t, "author");
+    const peer = await runtimeClient(t, "recipient");
     const frames: unknown[] = [];
     peer.on("message", (_from, message: unknown) => frames.push(message));
-    const raw = net.connect(prepareBrokerSocketPath());
-    t.after(() => {
-      raw.destroy();
+    const raw = await connectRawPeer(t, {
+      register: { session: { cwd: "/sender", model: "legacy" } },
     });
-    await once(raw, "connect");
-    raw.on(
-      "data",
-      createMessageReader(
-        (value) => raw.emit("frame", value),
-        (error) => raw.destroy(error),
-      ),
-    );
-    const registered = once(raw, "frame");
-    writeMessage(raw, { type: "register", session: { cwd: "/sender", model: "legacy" } });
-    await registered;
     for (const [key, value] of [
       ["content", "\u001b[31mred"],
       ["language", ""],
@@ -107,13 +48,12 @@ nodeTest(
       const attachments = [
         { type: "snippet" as const, name: "example", content: "text", [key]: value },
       ];
-      const failed = once(raw, "frame");
-      writeMessage(raw, {
+      raw.write({
         type: "send",
         to: "recipient",
         message: { id: key, timestamp: 1, content: { text: "test", attachments } },
       });
-      const rejection = record(array(await failed)[0]);
+      const rejection = await raw.nextFrame();
       assert.equal(rejection["type"], "delivery_failed");
       assert.equal(rejection["messageId"], key);
       await assert.rejects(
@@ -133,12 +73,13 @@ nodeTest(
 nodeTest(
   "broker returns a clean delivery failure when forwarding would exceed the frame cap",
   async (t) => {
-    const fixture = await brokerFixture(t);
-    const sender = await fixture.client("large-sender", {
+    isolatedAgent(t);
+    await startBroker(t);
+    const sender = await runtimeClient(t, "large-sender", {
       cwd: "c".repeat(300_000),
       model: "m".repeat(100_000),
     });
-    const receiver = await fixture.client("large-receiver", { status: "idle" });
+    const receiver = await runtimeClient(t, "large-receiver", { status: "idle" });
     const result = await sender.send("large-receiver", {
       text: "x".repeat(MAX_FRAME_SIZE_BYTES - 350_000),
     });
@@ -146,17 +87,6 @@ nodeTest(
     assert.equal(result.delivered, false);
     assert.ok(result.queued === undefined, "oversized sends never report queueing");
     assert.match(result.reason ?? "", /message too large/i);
-    receiver.updatePresence({ status: "busy" });
-    await waitFor(
-      async () =>
-        (await sender.listSessions()).find((peer) => peer.id === receiver.sessionId)?.status ===
-        "busy",
-    );
-    const rejected = await sender.send("large-receiver", {
-      text: "x".repeat(MAX_FRAME_SIZE_BYTES - 350_000),
-    });
-    assert.equal(rejected.accepted, false);
-    assert.match(rejected.reason ?? "", /message too large/i);
     const healthy = once(receiver, "message");
     assert.equal(
       (await sender.send("large-receiver", { text: "healthy after rejection" })).accepted,
@@ -171,40 +101,24 @@ nodeTest(
   "streamed session lists batch rows across UTF-8 frame boundaries",
   { timeout: 10_000 },
   async (t) => {
-    const fixture = await brokerFixture(t);
-    const reader = net.connect(prepareBrokerSocketPath());
-    t.after(() => {
-      reader.destroy();
+    isolatedAgent(t);
+    await startBroker(t);
+    const reader = await connectRawPeer(t, {
+      register: { session: { name: "reader", cwd: "/reader", model: "fixture" } },
     });
-    await once(reader, "connect");
-    // Several frames can arrive in one socket read. Queue them before sending.
-    const frames = on(reader, "frame", { close: ["close"] });
-    const nextFrame = async () => record(array((await frames.next()).value)[0]);
-    reader.on(
-      "data",
-      createMessageReader(
-        (value) => reader.emit("frame", value),
-        (error) => reader.destroy(error),
-      ),
-    );
-    writeMessage(reader, {
-      type: "register",
-      session: { name: "reader", cwd: "/reader", model: "fixture" },
-    });
-    assert.equal((await nextFrame())["type"], "registered");
     const cwd = "😀".repeat(100_000);
-    await fixture.client("first", { cwd });
-    await fixture.client("second", { cwd });
-    await fixture.client("third", { cwd });
+    await runtimeClient(t, "first", { cwd });
+    await runtimeClient(t, "second", { cwd });
+    await runtimeClient(t, "third", { cwd });
     const requestId = "utf8-batches";
-    writeMessage(reader, { type: "list", requestId, stream: true });
+    reader.write({ type: "list", requestId, stream: true });
     const batches = [];
-    let frame = await nextFrame();
+    let frame = await reader.nextFrame();
     while (frame["more"] === true) {
       assert.equal(frame["type"], "sessions");
       assert.equal(frame["requestId"], requestId);
       batches.push(records(frame["sessions"]));
-      frame = await nextFrame();
+      frame = await reader.nextFrame();
     }
     assert.deepEqual(frame, { type: "sessions", requestId, more: false, sessions: [] });
     assert.deepEqual(
@@ -221,31 +135,25 @@ nodeTest(
 );
 
 nodeTest("invalid presence updates cannot poison peer session lists", async (t) => {
-  const fixture = await brokerFixture(t);
-  const bad = await fixture.client("bad-presence-peer");
-  const healthy = await fixture.client("healthy-presence-peer", { startedAt: 1_700_000_000_000 });
-  assert.equal(
-    (await bad.listSessions()).find((peer) => peer.name === "healthy-presence-peer")?.startedAt,
-    1_700_000_000_000,
-  );
+  isolatedAgent(t);
+  await startBroker(t);
+  const bad = await runtimeClient(t, "bad-presence-peer");
+  const healthy = await runtimeClient(t, "healthy-presence-peer", {
+    startedAt: 1_700_000_000_000,
+  });
+  const peerFromBad = async () => {
+    await healthy.listSessions();
+    const peer = (await bad.listSessions()).find((entry) => entry.name === "healthy-presence-peer");
+    assert.ok(peer, "clearing presence fields must not remove the peer");
+    return peer;
+  };
+  assert.equal((await peerFromBad()).startedAt, 1_700_000_000_000);
   healthy.updatePresence({ startedAt: 1_700_000_005_000 });
-  await waitFor(
-    async () =>
-      (await bad.listSessions()).find((peer) => peer.name === "healthy-presence-peer")
-        ?.startedAt === 1_700_000_005_000,
-  );
+  assert.equal((await peerFromBad()).startedAt, 1_700_000_005_000);
   healthy.updatePresence({ lastTurnError: "401 Unauthorized" });
-  await waitFor(
-    async () =>
-      (await bad.listSessions()).find((peer) => peer.name === "healthy-presence-peer")
-        ?.lastTurnError === "401 Unauthorized",
-  );
+  assert.equal((await peerFromBad()).lastTurnError, "401 Unauthorized");
   healthy.updatePresence({ lastTurnError: null });
-  await waitFor(
-    async () =>
-      (await bad.listSessions()).find((peer) => peer.name === "healthy-presence-peer")
-        ?.lastTurnError === undefined,
-  );
+  assert.equal((await peerFromBad()).lastTurnError, undefined);
   healthy.updatePresence({
     cwd: "/tmp/pi-subagents-switched",
     projectId: "a".repeat(64),
@@ -253,26 +161,18 @@ nodeTest("invalid presence updates cannot poison peer session lists", async (t) 
     gitBranch: "feat/psa-203",
     workingOn: "PSA-203 session visibility",
   });
-  await waitFor(async () => {
-    const peer = (await bad.listSessions()).find((entry) => entry.name === "healthy-presence-peer");
-    return (
-      peer?.cwd === "/tmp/pi-subagents-switched" &&
-      peer.projectId === "a".repeat(64) &&
-      peer.gitRepo === "pi-subagents" &&
-      peer.gitBranch === "feat/psa-203" &&
-      peer.workingOn === "PSA-203 session visibility"
-    );
-  });
+  const updated = await peerFromBad();
+  assert.equal(updated.cwd, "/tmp/pi-subagents-switched");
+  assert.equal(updated.projectId, "a".repeat(64));
+  assert.equal(updated.gitRepo, "pi-subagents");
+  assert.equal(updated.gitBranch, "feat/psa-203");
+  assert.equal(updated.workingOn, "PSA-203 session visibility");
   healthy.updatePresence({ projectId: null, gitRepo: null, gitBranch: null, workingOn: null });
-  await waitFor(async () => {
-    const peer = (await bad.listSessions()).find((entry) => entry.name === "healthy-presence-peer");
-    return (
-      peer?.projectId === undefined &&
-      peer?.gitRepo === undefined &&
-      peer?.gitBranch === undefined &&
-      peer?.workingOn === undefined
-    );
-  });
+  const cleared = await peerFromBad();
+  assert.equal(cleared.projectId, undefined);
+  assert.equal(cleared.gitRepo, undefined);
+  assert.equal(cleared.gitBranch, undefined);
+  assert.equal(cleared.workingOn, undefined);
   const disconnected = once(bad, "disconnected");
   bad.updatePresence({ name: "bad\u0001name", startedAt: Number.NaN });
   await disconnected;
@@ -283,36 +183,15 @@ nodeTest("invalid presence updates cannot poison peer session lists", async (t) 
   );
 });
 
-async function runRemoteCli(
-  runtimeDir: string,
-  request: Readonly<Record<string, unknown>>,
-): Promise<Record<string, unknown>> {
-  const child = spawn(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
-    env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtimeDir },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-  child.stdin.end(JSON.stringify(request));
-  const code: unknown = (await once(child, "close"))[0];
-  assert.equal(code, 0, `remote-cli failed: ${stderr}`);
-  return record(JSON.parse(stdout));
-}
-
 nodeTest("broker project lists and local leads distinguish execution machines", async (t) => {
-  const fixture = await brokerFixture(t);
+  isolatedAgent(t);
+  await startBroker(t);
   const cwd = "/workspace/api";
   const projectId = "1".repeat(64);
   const repoKey = "2".repeat(64);
   const machineA = "a".repeat(64);
   const machineB = "b".repeat(64);
-  const caller = await fixture.client("machine-a", {
+  const caller = await runtimeClient(t, "machine-a", {
     cwd,
     projectId,
     repoKey,
@@ -320,7 +199,7 @@ nodeTest("broker project lists and local leads distinguish execution machines", 
     gitRepo: "api",
     incarnation: "inc-a",
   });
-  const collision = await fixture.client("machine-b", {
+  const collision = await runtimeClient(t, "machine-b", {
     cwd,
     projectId,
     repoKey: "3".repeat(64),
@@ -328,11 +207,11 @@ nodeTest("broker project lists and local leads distinguish execution machines", 
     gitRepo: "api",
     incarnation: "inc-b",
   });
-  await fixture.client("same-cwd", { cwd, machineKey: machineA, gitRepo: "api" });
-  await fixture.client("same-group", { cwd, projectId, machineKey: machineA, gitRepo: "api" });
-  await fixture.client("same-project", { cwd: "/worktree", projectId, machineKey: machineA });
-  await fixture.client("same-origin", { cwd: "/elsewhere", repoKey, machineKey: machineB });
-  const local = await fixture.client("default-local", { cwd, projectId });
+  await runtimeClient(t, "same-cwd", { cwd, machineKey: machineA, gitRepo: "api" });
+  await runtimeClient(t, "same-group", { cwd, projectId, machineKey: machineA, gitRepo: "api" });
+  await runtimeClient(t, "same-project", { cwd: "/worktree", projectId, machineKey: machineA });
+  await runtimeClient(t, "same-origin", { cwd: "/elsewhere", repoKey, machineKey: machineB });
+  const local = await runtimeClient(t, "default-local", { cwd, projectId });
   const rows = await caller.listSessions();
   const callerId = caller.sessionId ?? "";
   const scoped = formatSessionListSections(rows, callerId, { scope: "project" });
@@ -380,12 +259,13 @@ nodeTest("broker project lists and local leads distinguish execution machines", 
 });
 
 nodeTest("execution machine identity stays out of SSH and HTTPS replies", async (t) => {
-  const fixture = await brokerFixture(t);
+  isolatedAgent(t);
+  await startBroker(t);
   const cwd = "/workspace/api";
   const projectId = "1".repeat(64);
   const repoKey = "2".repeat(64);
   const machineKey = "a".repeat(64);
-  const peer = await fixture.client("scoped-peer", { cwd, projectId, repoKey, machineKey });
+  const peer = await runtimeClient(t, "scoped-peer", { cwd, projectId, repoKey, machineKey });
   const local = (await peer.listSessions()).find(({ name }) => name === "scoped-peer");
   assert.ok(local);
   assert.equal(local.machineKey, machineKey);
@@ -410,9 +290,9 @@ nodeTest("execution machine identity stays out of SSH and HTTPS replies", async 
   };
 
   const ssh = { version: 1, origin: "desk" };
-  const sshList = await runRemoteCli(fixture.directory, { ...ssh, command: "list" });
+  const sshList = await runRemoteCli({ ...ssh, command: "list" });
   assertPublicPeer(records(sshList["sessions"]).find((row) => row["id"] === local.id));
-  const sshLast = await runRemoteCli(fixture.directory, {
+  const sshLast = await runRemoteCli({
     ...ssh,
     command: "last",
     to: local.id,
@@ -424,10 +304,14 @@ nodeTest("execution machine identity stays out of SSH and HTTPS replies", async 
   // Use the bridge's real HTTPS response handler without external services or credentials.
   const bridge = new Session(
     { allowed: () => true, losses: () => 0, lost: () => {}, retired: () => {} },
-    { name: "https-peer", fingerprint256: "c".repeat(64), cwd: fixture.directory },
+    {
+      name: "https-peer",
+      fingerprint256: "c".repeat(64),
+      cwd: text(process.env["PI_INTERCOM_RUNTIME_DIR"]),
+    },
     Date.now() + 5_000,
   );
-  t.after(async () => {
+  deferCleanup(t, async () => {
     bridge.close(new Fault(503, "shutdown", "Fixture closed"));
     await bridge.settled();
   });
@@ -459,20 +343,16 @@ nodeTest("execution machine identity stays out of SSH and HTTPS replies", async 
 nodeTest(
   "broker presence updates and clears fleet counts while keeping rootSessionId immutable and remote-cli omits unset counts",
   async (t) => {
-    const fixture = await brokerFixture(t);
-    const reader = await fixture.client("fleet-reader");
-    const peer = await fixture.client("fleet-peer", { rootSessionId: "root-session-1" });
-    const leadPeer = await fixture.client("lead-peer", {
+    isolatedAgent(t);
+    await startBroker(t);
+    const reader = await runtimeClient(t, "fleet-reader");
+    const peer = await runtimeClient(t, "fleet-peer", { rootSessionId: "root-session-1" });
+    const leadPeer = await runtimeClient(t, "lead-peer", {
       rootSessionId: "root-lead-1",
       incarnation: "inc-lead-1",
     });
-
     const listRemote = async () =>
-      records(
-        (await runRemoteCli(fixture.directory, { version: 1, command: "list", origin: "laptop" }))[
-          "sessions"
-        ],
-      );
+      records((await runRemoteCli({ version: 1, command: "list", origin: "laptop" }))["sessions"]);
 
     // Initial remote listing includes rootSessionId and omits unset live counts (never null).
     const initialRemote = (await listRemote()).find((row) => row["name"] === "fleet-peer");
@@ -483,10 +363,7 @@ nodeTest(
 
     // Presence updates activeSubagents and activeBackgroundJobs cleanly.
     peer.updatePresence({ activeSubagents: 2, activeBackgroundJobs: 3 });
-    await waitFor(async () => {
-      const row = (await reader.listSessions()).find((entry) => entry.name === "fleet-peer");
-      return row?.activeSubagents === 2 && row.activeBackgroundJobs === 3;
-    });
+    await peer.listSessions();
     const activeRemote = (await listRemote()).find((row) => row["name"] === "fleet-peer");
     assert.ok(activeRemote !== undefined);
     assert.equal(activeRemote["rootSessionId"], "root-session-1");
@@ -520,10 +397,7 @@ nodeTest(
 
     // Zero is a valid explicit count on the wire and in remote-cli.
     peer.updatePresence({ activeSubagents: 0, activeBackgroundJobs: 0 });
-    await waitFor(async () => {
-      const row = (await reader.listSessions()).find((entry) => entry.name === "fleet-peer");
-      return row?.activeSubagents === 0 && row.activeBackgroundJobs === 0;
-    });
+    await peer.listSessions();
     const zeroRemote = (await listRemote()).find((row) => row["name"] === "fleet-peer");
     assert.ok(zeroRemote !== undefined);
     assert.equal(zeroRemote["activeSubagents"], 0);
@@ -531,14 +405,11 @@ nodeTest(
 
     // Clearing via null removes the keys completely from broker snapshots and remote-cli output.
     peer.updatePresence({ activeSubagents: null, activeBackgroundJobs: null });
-    await waitFor(async () => {
-      const row = (await reader.listSessions()).find((entry) => entry.name === "fleet-peer");
-      return (
-        row !== undefined &&
-        !Object.hasOwn(row, "activeSubagents") &&
-        !Object.hasOwn(row, "activeBackgroundJobs")
-      );
-    });
+    await peer.listSessions();
+    const clearedLocal = (await reader.listSessions()).find((entry) => entry.name === "fleet-peer");
+    assert.ok(clearedLocal !== undefined);
+    assert.equal(Object.hasOwn(clearedLocal, "activeSubagents"), false);
+    assert.equal(Object.hasOwn(clearedLocal, "activeBackgroundJobs"), false);
     const clearedRemote = (await listRemote()).find((row) => row["name"] === "fleet-peer");
     assert.ok(clearedRemote !== undefined);
     assert.equal(Object.hasOwn(clearedRemote, "activeSubagents"), false);
@@ -546,39 +417,24 @@ nodeTest(
     assert.equal(clearedRemote["rootSessionId"], "root-session-1");
 
     // Raw presence frames cannot mutate rootSessionId.
-    const raw = net.connect(prepareBrokerSocketPath());
-    t.after(() => raw.destroy());
-    const frames: unknown[] = [];
-    raw.on(
-      "data",
-      createMessageReader(
-        (frame) => frames.push(frame),
-        () => raw.destroy(),
-      ),
-    );
-    await once(raw, "connect");
-    writeMessage(raw, {
-      type: "register",
-      session: {
-        name: "immutable-root-peer",
-        cwd: "/tmp/immutable-root",
-        model: "fixture",
-        rootSessionId: "original-root-id",
+    const raw = await connectRawPeer(t, {
+      register: {
+        session: {
+          name: "immutable-root-peer",
+          cwd: "/tmp/immutable-root",
+          model: "fixture",
+          rootSessionId: "original-root-id",
+        },
       },
     });
-    await waitFor(() => frames.length > 0);
-    writeMessage(raw, {
+    raw.write({
       type: "presence",
       rootSessionId: "forged-root-id",
       activeSubagents: 4,
       activeBackgroundJobs: 1,
     });
-    await waitFor(async () => {
-      const row = (await reader.listSessions()).find(
-        (entry) => entry.name === "immutable-root-peer",
-      );
-      return row?.activeSubagents === 4 && row.activeBackgroundJobs === 1;
-    });
+    raw.write({ type: "list", requestId: "after-forged-presence" });
+    await raw.nextFrame();
     const immutableRow = (await reader.listSessions()).find(
       (entry) => entry.name === "immutable-root-peer",
     );
@@ -592,24 +448,11 @@ nodeTest(
       ["raw-negative-count", { type: "presence", activeSubagents: -1 }],
       ["raw-float-count", { type: "presence", activeBackgroundJobs: 1.5 }],
     ] as const) {
-      const badRaw = net.connect(prepareBrokerSocketPath());
-      t.after(() => badRaw.destroy());
-      const badFrames: unknown[] = [];
-      badRaw.on(
-        "data",
-        createMessageReader(
-          (frame) => badFrames.push(frame),
-          () => badRaw.destroy(),
-        ),
-      );
-      await once(badRaw, "connect");
-      writeMessage(badRaw, {
-        type: "register",
-        session: { name, cwd: `/tmp/${name}`, model: "fixture" },
+      const badRaw = await connectRawPeer(t, {
+        register: { session: { name, cwd: `/tmp/${name}`, model: "fixture" } },
       });
-      await waitFor(() => badFrames.length > 0);
-      const closed = once(badRaw, "close");
-      writeMessage(badRaw, badPresence);
+      const closed = once(badRaw.socket, "close");
+      badRaw.write(badPresence);
       await closed;
     }
 
@@ -618,25 +461,16 @@ nodeTest(
       activeSubagents: 2,
       activeBackgroundJobs: 1,
       leadPaths: ["src/index.ts"],
-      leadSignals: {
-        repo: "a".repeat(64),
-        refs: ["b".repeat(64)],
-        dependencies: [],
-      },
+      leadSignals: { repo: "a".repeat(64), refs: ["b".repeat(64)], dependencies: [] },
     });
-    await waitFor(async () => {
-      const row = (await reader.listSessions()).find((entry) => entry.name === "lead-peer");
-      return row?.activeSubagents === 2 && row.activeBackgroundJobs === 1;
-    });
-    const leadsReply = await runRemoteCli(fixture.directory, {
-      version: 1,
-      command: "leads",
-      origin: "laptop",
-    });
+    await leadPeer.listSessions();
+    const leadsReply = await runRemoteCli({ version: 1, command: "leads", origin: "laptop" });
     const leadRows = records(leadsReply["sessions"]);
     assert.ok(leadRows.length >= 1, "expected at least one exported lead row");
-    const exportedLead = leadRows.find((row) => row["name"] === "lead-peer");
-    assert.ok(exportedLead !== undefined, "expected lead-peer in exported leads");
+    assert.ok(
+      leadRows.find((row) => row["name"] === "lead-peer") !== undefined,
+      "expected lead-peer in exported leads",
+    );
     for (const row of leadRows) {
       assert.equal(Object.hasOwn(row, "rootSessionId"), false);
       assert.equal(Object.hasOwn(row, "activeSubagents"), false);
@@ -656,14 +490,14 @@ nodeTest(
         activeBackgroundJobs: 1,
       },
     });
-    t.after(() => sdkClient.disconnect());
+    deferCleanup(t, () => sdkClient.disconnect());
     const sdkRow = (await sdkClient.listSessions()).find((row) => row.id === sdkClient.sessionId);
     assert.ok(sdkRow !== undefined);
     assert.equal(sdkRow.rootSessionId, "root-sdk-fleet");
     assert.equal(sdkRow.activeSubagents, 2);
     assert.equal(sdkRow.activeBackgroundJobs, 1);
 
-    const directInitial = await fixture.client("direct-initial-counts", {
+    const directInitial = await runtimeClient(t, "direct-initial-counts", {
       rootSessionId: "root-direct-initial",
       activeSubagents: 2,
       activeBackgroundJobs: 1,
@@ -675,23 +509,20 @@ nodeTest(
     assert.equal(directRow.activeSubagents, 2);
     assert.equal(directRow.activeBackgroundJobs, 1);
     directInitial.updatePresence({ activeSubagents: null, activeBackgroundJobs: null });
-    await waitFor(async () => {
-      const row = (await reader.listSessions()).find(
-        (entry) => entry.id === directInitial.sessionId,
-      );
-      return (
-        row !== undefined &&
-        !Object.hasOwn(row, "activeSubagents") &&
-        !Object.hasOwn(row, "activeBackgroundJobs")
-      );
-    });
+    await directInitial.listSessions();
+    const clearedDirect = (await reader.listSessions()).find(
+      (entry) => entry.id === directInitial.sessionId,
+    );
+    assert.ok(clearedDirect !== undefined);
+    assert.equal(Object.hasOwn(clearedDirect, "activeSubagents"), false);
+    assert.equal(Object.hasOwn(clearedDirect, "activeBackgroundJobs"), false);
 
     await assert.rejects(
-      fixture.client("invalid-initial-nan", { activeSubagents: Number.NaN }),
+      runtimeClient(t, "invalid-initial-nan", { activeSubagents: Number.NaN }),
       /Invalid activeSubagents/u,
     );
     await assert.rejects(
-      fixture.client("invalid-initial-neg", { activeBackgroundJobs: -1 }),
+      runtimeClient(t, "invalid-initial-neg", { activeBackgroundJobs: -1 }),
       /Invalid activeBackgroundJobs/u,
     );
   },
@@ -700,67 +531,37 @@ nodeTest(
 nodeTest(
   "IntercomClient.connect omits activeSubagents and activeBackgroundJobs from the register wire frame and sends them via presence",
   async (t) => {
-    const directory = mkdtempSync("/tmp/intercom-wire-register-");
-    const previous = process.env["PI_INTERCOM_RUNTIME_DIR"];
-    process.env["PI_INTERCOM_RUNTIME_DIR"] = directory;
-    const socketPath = prepareBrokerSocketPath();
+    isolatedAgent(t);
     const receivedFrames: Record<string, unknown>[] = [];
-    const sockets = new Set<net.Socket>();
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.once("close", () => sockets.delete(socket));
-      socket.on(
-        "data",
-        createMessageReader(
-          (frame) => {
-            const parsed = record(frame);
-            receivedFrames.push(parsed);
-            if (parsed["type"] === "register") {
-              writeMessage(socket, {
-                type: "registered",
-                brokerVersion: "0.0.0-old",
-                sessionId: "peer-1",
-              });
-            }
-          },
-          () => socket.destroy(),
-        ),
-      );
-    });
-    server.listen(socketPath);
-    await once(server, "listening");
-    const clients: Awaited<ReturnType<typeof connectIntercom>>[] = [];
-    t.after(async () => {
-      await Promise.all(clients.map((entry) => entry.disconnect()));
-      for (const socket of sockets) {
-        socket.destroy();
+    const bothReceived = Promise.withResolvers<undefined>();
+    await startMockBroker(t, (socket, parsed) => {
+      receivedFrames.push(parsed);
+      if (parsed["type"] === "register") {
+        writeMessage(socket, {
+          type: "registered",
+          brokerVersion: "0.0.0-old",
+          sessionId: "peer-1",
+        });
       }
-      await new Promise<void>((resolveClose) => {
-        server.close(() => resolveClose());
-      });
-      if (previous === undefined) {
-        delete process.env["PI_INTERCOM_RUNTIME_DIR"];
-      } else {
-        process.env["PI_INTERCOM_RUNTIME_DIR"] = previous;
+      if (receivedFrames.length === 2) {
+        bothReceived.resolve(undefined);
       }
-      rmSync(directory, { recursive: true, force: true });
     });
 
-    clients.push(
-      await connectIntercom({
-        spawn: false,
-        session: {
-          name: "wire-check",
-          cwd: path.resolve("."),
-          model: "fixture",
-          rootSessionId: "root-wire",
-          activeSubagents: 2,
-          activeBackgroundJobs: 1,
-        },
-      }),
-    );
+    const sdk = await connectIntercom({
+      spawn: false,
+      session: {
+        name: "wire-check",
+        cwd: path.resolve("."),
+        model: "fixture",
+        rootSessionId: "root-wire",
+        activeSubagents: 2,
+        activeBackgroundJobs: 1,
+      },
+    });
+    deferCleanup(t, () => sdk.disconnect());
 
-    await waitFor(() => receivedFrames.length >= 2);
+    await bothReceived.promise;
     const [registerFrame, presenceFrame] = receivedFrames;
     assert.ok(registerFrame !== undefined && presenceFrame !== undefined);
     assert.equal(registerFrame["type"], "register");

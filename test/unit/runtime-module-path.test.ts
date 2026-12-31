@@ -1,3 +1,4 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -219,14 +220,13 @@ assert.equal(spawn.getBrokerSpawnOptions().cwd, live);
   assert.equal(stableManagedGitPath(loopEntry, true), loopEntry);
 });
 
-for (const [directory, ext] of [
-  ["src", ".ts"],
-  ["dist", ".js"],
-] as const) {
-  const root = resolve("fixture checkout", directory);
-  for (const suffix of ["", "?piReload=1", "#hash", "?piReload=1#hash"]) {
-    const label = suffix === "" ? "a plain file URL" : suffix;
-    nodeTest(`resolves ${ext} runtime entries with ${label}`, () => {
+nodeTest("resolves .ts and .js runtime entries across plain, query, and hash URLs", () => {
+  for (const [directory, ext] of [
+    ["src", ".ts"],
+    ["dist", ".js"],
+  ] as const) {
+    const root = resolve("fixture checkout", directory);
+    for (const suffix of ["", "?piReload=1", "#hash", "?piReload=1#hash"]) {
       for (const [moduleStem, relativeStem, targetStem] of paths) {
         const moduleUrl = pathToFileURL(join(root, `${moduleStem}${ext}`)).href + suffix;
         assert.equal(
@@ -234,6 +234,6 @@ for (const [directory, ext] of [
           join(root, `${targetStem}${ext}`),
         );
       }
-    });
+    }
   }
-}
+});

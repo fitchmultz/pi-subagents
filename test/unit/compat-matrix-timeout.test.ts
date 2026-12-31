@@ -86,6 +86,39 @@ function forceKillTree(leaderPid: number | undefined, grandchildPid: number | un
   }
 }
 
+function processTree(dir: string, leaderIgnoresSigterm = false) {
+  const leader = join(dir, "leader.ready");
+  const grandchild = join(dir, "grandchild.pid");
+  const leaderScript = join(dir, "cell.mjs");
+  const grandchildScript = join(dir, "grandchild.mjs");
+  const publish = (argument: number) => `
+writeFileSync(process.argv[${argument}] + ".tmp", String(process.pid));
+renameSync(process.argv[${argument}] + ".tmp", process.argv[${argument}]);
+setInterval(() => {}, 1000);`;
+  writeFileSync(
+    grandchildScript,
+    `import { renameSync, writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+${publish(2)}`,
+  );
+  writeFileSync(
+    leaderScript,
+    `import { spawn } from "node:child_process";
+import { renameSync, writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {${leaderIgnoresSigterm ? "" : " process.exit(0); "}});
+spawn(process.execPath, [process.argv[2], process.argv[3]], { stdio: "ignore" });
+${publish(4)}`,
+  );
+  return { args: [leaderScript, grandchildScript, grandchild, leader], leader, grandchild };
+}
+
+async function publishedPid(file: string, signal: AbortSignal): Promise<number> {
+  await waitForFile(file, signal);
+  const pid = Number(readFileSync(file, "utf8"));
+  assert.ok(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid);
+  return pid;
+}
+
 nodeTest("path containment distinguishes dot-prefixed children from parent traversal", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ps-cell-path-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -295,9 +328,7 @@ setInterval(() => {}, 1000);`;
     let pid: number | undefined;
     let stopping = false;
     try {
-      await waitForFile(marker, AbortSignal.timeout(3000));
-      pid = Number(readFileSync(marker, "utf8"));
-      assert.ok(Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid);
+      pid = await publishedPid(marker, AbortSignal.timeout(3000));
       stopping = true;
       await processes.stop();
       assert.equal(await waitForDead(pid), true, "detached child must be discovered through ps");
@@ -378,28 +409,7 @@ nodeTest(
   async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "ps-cell-timeout-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const pidFile = join(dir, "grandchild.pid");
-    const readyFile = join(dir, "leader.ready");
-    const grandchildScript = join(dir, "grandchild.mjs");
-    const script = join(dir, "cell.mjs");
-    writeFileSync(
-      grandchildScript,
-      `import { renameSync, writeFileSync } from "node:fs";
-process.on("SIGTERM", () => {});
-setInterval(() => {}, 1000);
-writeFileSync(\`\${process.argv[2]}.tmp\`, \`\${process.pid}\\n\`);
-renameSync(\`\${process.argv[2]}.tmp\`, process.argv[2]);`,
-    );
-    writeFileSync(
-      script,
-      `import { spawn } from "node:child_process";
-import { renameSync, writeFileSync } from "node:fs";
-process.on("SIGTERM", () => process.exit(0));
-spawn(process.execPath, [process.argv[2], process.argv[3]], { stdio: "ignore" });
-writeFileSync(\`\${process.argv[4]}.tmp\`, \`\${process.pid}\\n\`);
-renameSync(\`\${process.argv[4]}.tmp\`, process.argv[4]);
-setInterval(() => {}, 1000);`,
-    );
+    const tree = processTree(dir);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const readinessAbort = new AbortController();
     const readinessTimeout = realSetTimeout(() => {
@@ -407,7 +417,7 @@ setInterval(() => {}, 1000);`,
     }, 10_000);
     let childReady = false;
     const childTimeoutMs = 400;
-    const pending = runNodeChild([script, grandchildScript, pidFile, readyFile], {
+    const pending = runNodeChild(tree.args, {
       cwd: dir,
       env: process.env,
       timeoutMs: childTimeoutMs,
@@ -433,12 +443,8 @@ setInterval(() => {}, 1000);`,
     let grandchildPid: number | undefined;
     let timeoutTicked = false;
     try {
-      await waitForFile(readyFile, readinessSignal);
-      leaderPid = Number(readFileSync(readyFile, "utf8"));
-      assert.ok(Number.isSafeInteger(leaderPid) && leaderPid > 0);
-      await waitForFile(pidFile, readinessSignal);
-      grandchildPid = Number(readFileSync(pidFile, "utf8"));
-      assert.ok(Number.isSafeInteger(grandchildPid) && grandchildPid > 0);
+      leaderPid = await publishedPid(tree.leader, readinessSignal);
+      grandchildPid = await publishedPid(tree.grandchild, readinessSignal);
       childReady = true;
       t.mock.timers.tick(childTimeoutMs);
       timeoutTicked = true;
@@ -524,29 +530,8 @@ for (const scenario of [
     async (t) => {
       const dir = mkdtempSync(join(tmpdir(), "ps-cell-cancel-"));
       t.after(() => rmSync(dir, { recursive: true, force: true }));
-      const pidFile = join(dir, "grandchild.pid");
-      const readyFile = join(dir, "leader.ready");
-      const grandchildScript = join(dir, "grandchild.mjs");
-      const cellScript = join(dir, "cell.mjs");
+      const tree = processTree(dir, scenario.leaderIgnoresSigterm);
       const supervisorScript = join(dir, "supervisor.mjs");
-      writeFileSync(
-        grandchildScript,
-        `import { renameSync, writeFileSync } from "node:fs";
-process.on("SIGTERM", () => {});
-setInterval(() => {}, 1000);
-writeFileSync(\`\${process.argv[2]}.tmp\`, \`\${process.pid}\\n\`);
-renameSync(\`\${process.argv[2]}.tmp\`, process.argv[2]);`,
-      );
-      writeFileSync(
-        cellScript,
-        `import { spawn } from "node:child_process";
-import { renameSync, writeFileSync } from "node:fs";
-process.on("SIGTERM", () => {${scenario.leaderIgnoresSigterm ? "" : " process.exit(0); "}});
-spawn(process.execPath, [process.argv[2], process.argv[3]], { stdio: "ignore" });
-writeFileSync(\`\${process.argv[4]}.tmp\`, \`\${process.pid}\\n\`);
-renameSync(\`\${process.argv[4]}.tmp\`, process.argv[4]);
-setInterval(() => {}, 1000);`,
-      );
       writeFileSync(
         supervisorScript,
         `import { installSupervisorSignalHandlers, runNodeChild } from ${JSON.stringify(COMMON_MODULE_URL)};
@@ -562,11 +547,11 @@ try {
   signals.exitIfSignaled();
 }`,
       );
-      const supervisor = spawn(
-        process.execPath,
-        [supervisorScript, cellScript, grandchildScript, pidFile, readyFile],
-        { cwd: dir, env: process.env, stdio: ["ignore", "pipe", "pipe"] },
-      );
+      const supervisor = spawn(process.execPath, [supervisorScript, ...tree.args], {
+        cwd: dir,
+        env: process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       const earlyExit = new AbortController();
       const onEarlyExit = (code: number | null, sig: NodeJS.Signals | null) => {
         earlyExit.abort(
@@ -578,12 +563,8 @@ try {
       let leaderPid: number | undefined;
       let grandchildPid: number | undefined;
       try {
-        await waitForFile(readyFile, readySignal);
-        leaderPid = Number(readFileSync(readyFile, "utf8").trim());
-        assert.ok(Number.isSafeInteger(leaderPid) && leaderPid > 0);
-        await waitForFile(pidFile, readySignal);
-        grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
-        assert.ok(Number.isSafeInteger(grandchildPid) && grandchildPid > 0);
+        leaderPid = await publishedPid(tree.leader, readySignal);
+        grandchildPid = await publishedPid(tree.grandchild, readySignal);
         supervisor.off("exit", onEarlyExit);
         assert.equal(
           isProcessExited(leaderPid),

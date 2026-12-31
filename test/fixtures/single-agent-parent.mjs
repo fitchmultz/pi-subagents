@@ -249,7 +249,6 @@ try {
     await coldContinue(fixture);
   } else if (
     [
-      "queue-drop",
       "queue-drop-sessionless",
       "queue-drop-two",
       "queue-retain",

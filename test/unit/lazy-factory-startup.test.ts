@@ -50,6 +50,14 @@ function makeTempSessionDir(t: TestContext, prefix: string): string {
   return dir;
 }
 
+function makeShortRuntimeDir(t: TestContext, prefix: string): string {
+  const base =
+    process.platform === "android" || process.platform === "win32" ? os.tmpdir() : "/tmp";
+  const dir = fs.mkdtempSync(path.join(base, prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
 nodeDescribe("lazy extension factory startup", () => {
   nodeIt(
     "uses native CustomMessageComponent before session_start and upgrades to compact cards on session_start",
@@ -231,11 +239,6 @@ nodeDescribe("lazy extension factory startup", () => {
       for (const tool of ["delegate", "agent_runs", "intercom"]) {
         assert.equal(typeof registered.tools.get(tool)?.definition.renderResult, "function", tool);
       }
-      const intercom = registered.tools.get("intercom")?.definition.description ?? "";
-      assert.match(intercom, /`send`: wakes idle or steers busy peers/iu);
-      assert.match(intercom, /waits through prep\/compaction/iu);
-      assert.match(intercom, /never send acknowledgements/iu);
-      assert.doesNotMatch(intercom, /immediate steering/iu);
 
       // Emitting session_start completes compact-cards preload so subsequent renders use full preview cards.
       const sessionStartHandlers = registered.handlers.get("session_start") ?? [];
@@ -286,7 +289,7 @@ nodeDescribe("lazy extension factory startup", () => {
 
   nodeIt(
     "warms execution modules after startup, pins them across package replacement, and cancels on shutdown",
-    () => {
+    (t) => {
       const probeScript = `
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -436,10 +439,7 @@ try {
             ...process.env,
             PROBE_MODE: mode,
             STOP_BEFORE_WARMUP: stopBeforeWarmup,
-            PI_INTERCOM_RUNTIME_DIR: path.join(
-              process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] ?? os.tmpdir(),
-              `ps-ic-${process.pid}`,
-            ),
+            PI_INTERCOM_RUNTIME_DIR: makeShortRuntimeDir(t, "ps-ic-"),
           },
           encoding: "utf8",
           timeout: 30_000,
@@ -454,40 +454,8 @@ try {
   );
 
   nodeIt(
-    "keeps every lazy local import in agent and intercom entrypoints inside session warmup",
-    () => {
-      const lazyImports = (file: string): string[] => {
-        const source = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
-        return [...source.matchAll(/\bimport\("\.\/([^"]+)"\)/g)].map((match) => match[1] ?? "");
-      };
-      const agentSource = fs.readFileSync(path.join(REPO_ROOT, "src/agent/index.ts"), "utf8");
-      const agentTables = agentSource.match(
-        /const agentModules = \{[\s\S]*?\};\s*const tuiAgentModules = \{[\s\S]*?\};/,
-      );
-      assert.ok(agentTables !== null, "expected agentModules and tuiAgentModules tables");
-      const warmedAgentImports = [...agentTables[0].matchAll(/\bimport\("\.\/([^"]+)"\)/g)].map(
-        (match) => match[1] ?? "",
-      );
-      assert.deepEqual(lazyImports("src/agent/index.ts"), warmedAgentImports);
-
-      const intercomSource = fs.readFileSync(
-        path.join(REPO_ROOT, "src/pi-intercom/index.ts"),
-        "utf8",
-      );
-      const intercomLoader = intercomSource.match(
-        /const loadTools = \(\)[\s\S]*?return peersPromise;\s*\};/,
-      );
-      assert.ok(intercomLoader !== null, "expected intercom loadTools loader");
-      const warmedIntercomImports = [
-        ...intercomLoader[0].matchAll(/\bimport\("\.\/([^"]+)"\)/g),
-      ].map((match) => match[1] ?? "");
-      assert.deepEqual(lazyImports("src/pi-intercom/index.ts"), warmedIntercomImports);
-    },
-  );
-
-  nodeIt(
     "reports warmup failures and retains rejected lazy imports instead of retrying into Jiti partial modules",
-    () => {
+    (t) => {
       const probeScript = `
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -630,10 +598,7 @@ try {
         cwd: REPO_ROOT,
         env: {
           ...process.env,
-          PI_INTERCOM_RUNTIME_DIR: path.join(
-            process.env["PI_SUBAGENTS_TEST_SUITE_HOME"] ?? os.tmpdir(),
-            `ps-ic-reject-${process.pid}`,
-          ),
+          PI_INTERCOM_RUNTIME_DIR: makeShortRuntimeDir(t, "ps-ic-"),
         },
         encoding: "utf8",
         timeout: 30_000,

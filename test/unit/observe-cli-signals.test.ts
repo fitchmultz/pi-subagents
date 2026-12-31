@@ -25,7 +25,6 @@ interface FakeTerminalHarness {
     isRaw: boolean;
     setRawMode: (enabled: boolean) => void;
   };
-  readonly rawHistory: boolean[];
   readonly output: () => string;
   readonly clearOutput: () => void;
   readonly isRaw: () => boolean;
@@ -38,7 +37,6 @@ async function attachFakeTerminal(t: TestContext): Promise<FakeTerminalHarness> 
   await setImmediate();
   const originalStdin = Object.getOwnPropertyDescriptor(process, "stdin");
   assert.ok(originalStdin);
-  const rawHistory: boolean[] = [];
   let raw = false;
   let captured = "";
   let restored = false;
@@ -51,7 +49,6 @@ async function attachFakeTerminal(t: TestContext): Promise<FakeTerminalHarness> 
       rawModeHook?.(enabled);
       raw = enabled;
       stdin.isRaw = enabled;
-      rawHistory.push(enabled);
     },
   });
 
@@ -79,7 +76,6 @@ async function attachFakeTerminal(t: TestContext): Promise<FakeTerminalHarness> 
 
   return {
     stdin,
-    rawHistory,
     output: () => captured,
     clearOutput: () => {
       captured = "";
@@ -90,6 +86,17 @@ async function attachFakeTerminal(t: TestContext): Promise<FakeTerminalHarness> 
     },
     restore,
   };
+}
+
+function trackRun(run: Promise<number>): {
+  readonly promise: Promise<number>;
+  readonly isSettled: () => boolean;
+} {
+  let settled = false;
+  const promise = run.finally(() => {
+    settled = true;
+  });
+  return { promise, isSettled: () => settled };
 }
 
 function signalCounts(): Readonly<Record<string, number>> {
@@ -157,13 +164,6 @@ async function captureRenderedFrame(
   } else {
     process.env["NO_COLOR"] = noColorValue;
   }
-  t.after(() => {
-    if (previous === undefined) {
-      delete process.env["NO_COLOR"];
-    } else {
-      process.env["NO_COLOR"] = previous;
-    }
-  });
 
   const terminal = await attachFakeTerminal(t);
   let settled = false;
@@ -193,41 +193,54 @@ async function captureRenderedFrame(
 }
 
 nodeTest(
-  "observe-cli honors NO_COLOR per no-color.org by omitting ANSI style escapes when non-empty",
+  "observe-cli honors NO_COLOR per no-color.org across workbench and Reading scrollbar",
   { timeout: 20_000 },
   async (t) => {
-    const withDefaultColor = await captureRenderedFrame(t, undefined);
+    const sentinel = "NO_COLOR_READING_SENTINEL";
+    const body = Array.from({ length: 40 }, (_, index) => `${sentinel} line ${index + 1}`).join(
+      "\n",
+    );
+    seedSettledRun(t, TEST_OWNER, "no-color-reading-run", body);
+
+    const ready = (output: string): boolean => output.includes(sentinel) && output.includes("┃");
+    const withDefaultColor = await captureRenderedFrame(
+      t,
+      undefined,
+      ["no-color-reading-run"],
+      ready,
+    );
     assert.match(
       withDefaultColor,
       ANSI_STYLE_SGR_RE,
       "unset NO_COLOR should render ANSI color/style SGR codes",
     );
 
-    const withEmptyNoColor = await captureRenderedFrame(t, "");
+    const withEmptyNoColor = await captureRenderedFrame(t, "", ["no-color-reading-run"], ready);
     assert.match(
       withEmptyNoColor,
       ANSI_STYLE_SGR_RE,
       "empty NO_COLOR should keep colors enabled per no-color.org",
     );
 
-    const withNoColor = await captureRenderedFrame(t, "1");
+    const withNoColor = await captureRenderedFrame(t, "1", ["no-color-reading-run"], ready);
+    assert.ok(withNoColor.includes(sentinel), "non-empty run transcript must render");
+    assert.ok(withNoColor.includes("┃"), "Reading ScrollView scrollbar thumb must render");
     assert.doesNotMatch(
       withNoColor,
       ANSI_STYLE_SGR_RE,
-      "non-empty NO_COLOR must omit all ANSI color and style SGR codes",
+      "non-empty NO_COLOR must omit all ANSI SGR codes including Reading scrollbar styles",
     );
   },
 );
 
 nodeTest(
-  "waitForKeypress restores terminal state on SIGHUP and handles SIGTSTP/SIGCONT cleanly",
-  { timeout: 10_000 },
+  "waitForKeypress restores terminal on SIGHUP and handles SIGTSTP, SIGCONT, SIGINT, and kill errors",
+  { timeout: 15_000 },
   async (t) => {
     const baseline = signalCounts();
     const terminal = await attachFakeTerminal(t);
 
     try {
-      // SIGHUP exits cleanly and restores raw mode + listeners.
       const hupRun = runAgyObserveCli(["--wait-on-empty"]);
       assert.equal(terminal.isRaw(), true);
       process.emit("SIGHUP");
@@ -240,46 +253,90 @@ nodeTest(
         return;
       }
 
-      // SIGTSTP restores terminal state before suspending; SIGCONT re-enters raw mode.
+      let killMode: "noop" | "throw" = "noop";
       const events: string[] = [];
       t.mock.method(process, "kill", (pid: number, signal?: string | number): true => {
         if (signal === "SIGTSTP") {
           events.push(
-            `kill:${pid}:${signal}:raw=${String(terminal.isRaw())}:paused=${String(terminal.stdin.isPaused())}`,
+            `kill:${pid}:${signal}:raw=${String(terminal.isRaw())}:paused=${String(terminal.stdin.isPaused())}:tstpListeners=${String(process.listenerCount("SIGTSTP"))}`,
           );
+          if (killMode === "throw") {
+            throw new Error("kill EPERM");
+          }
         }
         return true;
       });
 
-      const suspendRun = runAgyObserveCli(["--wait-on-empty"]);
-      let settled = false;
+      const waitRun = trackRun(runAgyObserveCli(["--wait-on-empty"]));
       try {
         assert.equal(terminal.isRaw(), true);
         assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
 
+        let tstpCountDuringRestore = -1;
+        let nestedEmitted = false;
+        terminal.setRawModeHook((enabled) => {
+          if (!enabled && !nestedEmitted) {
+            nestedEmitted = true;
+            tstpCountDuringRestore = process.listenerCount("SIGTSTP");
+            // Nested SIGTSTP while restoring must be ignored instead of re-entering or suspending early.
+            process.emit("SIGTSTP");
+          }
+        });
+
         process.emit("SIGTSTP");
-        assert.deepEqual(events, [`kill:${process.pid}:SIGTSTP:raw=false:paused=true`]);
+        terminal.setRawModeHook(undefined);
+        assert.equal(
+          tstpCountDuringRestore,
+          (baseline["SIGTSTP"] ?? 0) + 1,
+          "SIGTSTP listener must remain attached until onSuspend finishes restoring terminal",
+        );
+        assert.deepEqual(events, [
+          `kill:${process.pid}:SIGTSTP:raw=false:paused=true:tstpListeners=${String(baseline["SIGTSTP"] ?? 0)}`,
+        ]);
         assert.equal(terminal.isRaw(), false);
         assert.equal(terminal.stdin.isPaused(), true);
         assert.equal(process.listenerCount("SIGTSTP"), baseline["SIGTSTP"]);
         assert.equal(process.listenerCount("SIGCONT"), (baseline["SIGCONT"] ?? 0) + 1);
 
+        // SIGINT while suspended must be ignored.
+        process.emit("SIGINT");
+        await setImmediate();
+        assert.equal(
+          waitRun.isSettled(),
+          false,
+          "SIGINT while suspended must not terminate waitForKeypress",
+        );
+        assert.equal(terminal.isRaw(), false);
+
+        // SIGCONT re-enters raw mode cleanly.
         process.emit("SIGCONT");
+        assert.equal(waitRun.isSettled(), false);
         assert.equal(terminal.isRaw(), true);
         assert.equal(terminal.stdin.isPaused(), false);
         assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
         assert.equal(process.listenerCount("SIGCONT"), baseline["SIGCONT"]);
 
-        process.emit("SIGHUP");
-        assert.equal(await suspendRun, 0);
-        settled = true;
+        // Failed process.kill("SIGTSTP") must call onResume() before rethrowing.
+        killMode = "throw";
+        assert.throws(() => {
+          process.emit("SIGTSTP");
+        }, /kill EPERM/);
+        assert.equal(terminal.isRaw(), true, "failed SIGTSTP re-raise must resume raw mode");
+        assert.equal(terminal.stdin.isPaused(), false, "failed SIGTSTP re-raise must resume stdin");
+        assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
+        assert.equal(process.listenerCount("SIGCONT"), baseline["SIGCONT"]);
+
+        // SIGINT after resume terminates cleanly.
+        process.emit("SIGINT");
+        assert.equal(await waitRun.promise, 0);
         assert.equal(terminal.isRaw(), false);
         assert.equal(terminal.stdin.isPaused(), true);
         assert.deepEqual(signalCounts(), baseline);
       } finally {
-        if (!settled) {
+        terminal.setRawModeHook(undefined);
+        if (!waitRun.isSettled()) {
           process.emit("SIGHUP");
-          await suspendRun;
+          await waitRun.promise;
         }
       }
     } finally {
@@ -289,16 +346,14 @@ nodeTest(
 );
 
 nodeTest(
-  "openObserverScreen restores terminal on SIGHUP and suspends/redraws across SIGTSTP/SIGCONT",
+  "openObserverScreen restores terminal on SIGHUP and handles SIGTSTP, Ctrl+Z, SIGCONT, SIGINT, and kill errors",
   { timeout: 15_000 },
   async (t) => {
     const baseline = signalCounts();
     const terminal = await attachFakeTerminal(t);
 
     try {
-      // SIGHUP exits alt screen, shows cursor, restores raw mode, and cleans up signal listeners.
-      const hupRun = runAgyObserveCli(["--owner", TEST_OWNER]);
-      let hupSettled = false;
+      const hupRun = trackRun(runAgyObserveCli(["--owner", TEST_OWNER]));
       try {
         await waitFor(
           () => terminal.output().includes(ENTER_ALT_SCREEN) && terminal.isRaw(),
@@ -306,16 +361,15 @@ nodeTest(
         );
         terminal.clearOutput();
         process.emit("SIGHUP");
-        assert.equal(await hupRun, 0);
-        hupSettled = true;
+        assert.equal(await hupRun.promise, 0);
         assert.equal(terminal.isRaw(), false);
         assert.ok(terminal.output().includes(EXIT_ALT_SCREEN), "SIGHUP must exit alternate screen");
         assert.ok(terminal.output().includes(SHOW_CURSOR), "SIGHUP must restore cursor visibility");
         assert.deepEqual(signalCounts(), baseline);
       } finally {
-        if (!hupSettled) {
+        if (!hupRun.isSettled()) {
           process.emit("SIGHUP");
-          await hupRun;
+          await hupRun.promise;
         }
       }
 
@@ -323,19 +377,22 @@ nodeTest(
         return;
       }
 
+      let killMode: "noop" | "throw" = "noop";
       const events: string[] = [];
       t.mock.method(process, "kill", (pid: number, signal?: string | number): true => {
         if (signal === "SIGTSTP") {
           events.push(
             `kill:${pid}:${signal}:raw=${String(terminal.isRaw())}:exitedAlt=${String(terminal.output().includes(EXIT_ALT_SCREEN))}`,
           );
+          if (killMode === "throw") {
+            throw new Error("kill EPERM");
+          }
         }
         return true;
       });
 
       terminal.clearOutput();
-      const suspendRun = runAgyObserveCli(["--owner", TEST_OWNER]);
-      let suspendSettled = false;
+      const screenRun = trackRun(runAgyObserveCli(["--owner", TEST_OWNER]));
       try {
         await waitFor(
           () =>
@@ -359,6 +416,15 @@ nodeTest(
           "SIGTSTP must preserve screen without dumping rendered document to primary scrollback",
         );
 
+        // SIGINT while suspended must be ignored.
+        process.emit("SIGINT");
+        await setImmediate();
+        assert.equal(
+          screenRun.isSettled(),
+          false,
+          "SIGINT while suspended must not close observer screen",
+        );
+
         // SIGCONT re-enters alt screen, re-enables raw mode, and redraws the screen.
         terminal.clearOutput();
         process.emit("SIGCONT");
@@ -367,6 +433,7 @@ nodeTest(
             terminal.output().includes(ENTER_ALT_SCREEN) && terminal.output().includes("Agents"),
           "observer screen redraw after SIGCONT",
         );
+        assert.equal(screenRun.isSettled(), false);
         assert.equal(terminal.isRaw(), true);
         assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
 
@@ -386,50 +453,34 @@ nodeTest(
         );
         assert.equal(terminal.isRaw(), true);
 
-        // Clean exit via SIGHUP leaves zero leaked signal listeners.
-        process.emit("SIGHUP");
-        assert.equal(await suspendRun, 0);
-        suspendSettled = true;
+        // Failed process.kill("SIGTSTP") must restore the TUI instead of leaving it wedged.
+        terminal.clearOutput();
+        killMode = "throw";
+        assert.throws(() => {
+          process.emit("SIGTSTP");
+        }, /kill EPERM/);
+        assert.equal(terminal.isRaw(), true, "failed SIGTSTP re-raise must restart TUI raw mode");
+        assert.ok(
+          terminal.output().includes(ENTER_ALT_SCREEN),
+          "failed SIGTSTP re-raise must re-enter alternate screen",
+        );
+        assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
+        assert.equal(process.listenerCount("SIGCONT"), baseline["SIGCONT"]);
+
+        // SIGINT after resume closes cleanly with zero leaked signal listeners.
+        process.emit("SIGINT");
+        assert.equal(await screenRun.promise, 0);
         assert.equal(terminal.isRaw(), false);
         assert.deepEqual(signalCounts(), baseline);
       } finally {
-        if (!suspendSettled) {
+        if (!screenRun.isSettled()) {
           process.emit("SIGHUP");
-          await suspendRun;
+          await screenRun.promise;
         }
       }
     } finally {
       terminal.restore();
     }
-  },
-);
-
-nodeTest(
-  "observe-cli NO_COLOR omits ANSI style escapes for a non-empty run with Reading scrollbar",
-  { timeout: 20_000 },
-  async (t) => {
-    const sentinel = "NO_COLOR_READING_SENTINEL";
-    const body = Array.from({ length: 40 }, (_, index) => `${sentinel} line ${index + 1}`).join(
-      "\n",
-    );
-    seedSettledRun(t, TEST_OWNER, "no-color-reading-run", body);
-
-    const ready = (output: string): boolean => output.includes(sentinel) && output.includes("┃");
-    const withColor = await captureRenderedFrame(t, undefined, ["no-color-reading-run"], ready);
-    assert.match(
-      withColor,
-      ANSI_STYLE_SGR_RE,
-      "unset NO_COLOR should render ANSI color/style SGR codes for a non-empty run",
-    );
-
-    const withNoColor = await captureRenderedFrame(t, "1", ["no-color-reading-run"], ready);
-    assert.ok(withNoColor.includes(sentinel), "non-empty run transcript must render");
-    assert.ok(withNoColor.includes("┃"), "Reading ScrollView scrollbar thumb must render");
-    assert.doesNotMatch(
-      withNoColor,
-      ANSI_STYLE_SGR_RE,
-      "non-empty NO_COLOR must omit all ANSI SGR codes including Reading scrollbar styles",
-    );
   },
 );
 
@@ -475,172 +526,6 @@ nodeTest(
       await assert.rejects(runAgyObserveCli(["--owner", TEST_OWNER]), /ENOTTY/);
       terminal.setRawModeHook(undefined);
       assert.deepEqual(signalCounts(), baseline);
-    } finally {
-      terminal.restore();
-    }
-  },
-);
-
-nodeTest(
-  "SIGTSTP restores terminal before detaching handler, resumes on kill error, and ignores SIGINT while suspended",
-  { timeout: 15_000 },
-  async (t) => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const baseline = signalCounts();
-    const terminal = await attachFakeTerminal(t);
-
-    try {
-      let killMode: "noop" | "throw" = "noop";
-      const killEvents: string[] = [];
-      t.mock.method(process, "kill", (pid: number, signal?: string | number): true => {
-        if (signal === "SIGTSTP") {
-          killEvents.push(
-            `kill:${pid}:raw=${String(terminal.isRaw())}:tstpListeners=${String(process.listenerCount("SIGTSTP"))}`,
-          );
-          if (killMode === "throw") {
-            throw new Error("kill EPERM");
-          }
-        }
-        return true;
-      });
-
-      const trackRun = (
-        run: Promise<number>,
-      ): { readonly promise: Promise<number>; readonly isSettled: () => boolean } => {
-        let settled = false;
-        const promise = run.finally(() => {
-          settled = true;
-        });
-        return { promise, isSettled: () => settled };
-      };
-
-      // 1. waitForKeypress: ordering during restore, SIGINT ignored while suspended, resume on kill error.
-      const waitRun = trackRun(runAgyObserveCli(["--wait-on-empty"]));
-      try {
-        assert.equal(terminal.isRaw(), true);
-        let tstpCountDuringRestore = -1;
-        let nestedEmitted = false;
-        terminal.setRawModeHook((enabled) => {
-          if (!enabled && !nestedEmitted) {
-            nestedEmitted = true;
-            tstpCountDuringRestore = process.listenerCount("SIGTSTP");
-            // Nested SIGTSTP while restoring must be ignored instead of re-entering or suspending early.
-            process.emit("SIGTSTP");
-          }
-        });
-
-        process.emit("SIGTSTP");
-        terminal.setRawModeHook(undefined);
-        assert.equal(
-          tstpCountDuringRestore,
-          (baseline["SIGTSTP"] ?? 0) + 1,
-          "SIGTSTP listener must remain attached until onSuspend finishes restoring terminal",
-        );
-        assert.deepEqual(killEvents, [
-          `kill:${process.pid}:raw=false:tstpListeners=${String(baseline["SIGTSTP"] ?? 0)}`,
-        ]);
-
-        // SIGINT while suspended must be ignored.
-        process.emit("SIGINT");
-        await setImmediate();
-        assert.equal(
-          waitRun.isSettled(),
-          false,
-          "SIGINT while suspended must not terminate waitForKeypress",
-        );
-        assert.equal(terminal.isRaw(), false);
-
-        // SIGCONT resumes raw mode cleanly.
-        process.emit("SIGCONT");
-        assert.equal(waitRun.isSettled(), false);
-        assert.equal(terminal.isRaw(), true);
-        assert.equal(terminal.stdin.isPaused(), false);
-
-        // Failed process.kill("SIGTSTP") must call onResume() before rethrowing.
-        killMode = "throw";
-        assert.throws(() => {
-          process.emit("SIGTSTP");
-        }, /kill EPERM/);
-        assert.equal(terminal.isRaw(), true, "failed SIGTSTP re-raise must resume raw mode");
-        assert.equal(terminal.stdin.isPaused(), false, "failed SIGTSTP re-raise must resume stdin");
-        assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
-        assert.equal(process.listenerCount("SIGCONT"), baseline["SIGCONT"]);
-
-        // SIGINT after resume terminates cleanly.
-        process.emit("SIGINT");
-        assert.equal(await waitRun.promise, 0);
-        assert.equal(terminal.isRaw(), false);
-        assert.deepEqual(signalCounts(), baseline);
-      } finally {
-        terminal.setRawModeHook(undefined);
-        if (!waitRun.isSettled()) {
-          process.emit("SIGHUP");
-          await waitRun.promise;
-        }
-      }
-
-      // 2. openObserverScreen: SIGINT ignored while suspended and TUI resumes on failed kill("SIGTSTP").
-      killMode = "noop";
-      killEvents.length = 0;
-      terminal.clearOutput();
-      const screenRun = trackRun(runAgyObserveCli(["--owner", TEST_OWNER]));
-      try {
-        await waitFor(
-          () =>
-            terminal.output().includes(ENTER_ALT_SCREEN) && terminal.output().includes("Agents"),
-          "observer screen startup for SIGINT/kill-error test",
-        );
-
-        // Suspend and send SIGINT while suspended.
-        terminal.clearOutput();
-        process.emit("SIGTSTP");
-        assert.equal(terminal.isRaw(), false);
-        process.emit("SIGINT");
-        await setImmediate();
-        assert.equal(
-          screenRun.isSettled(),
-          false,
-          "SIGINT while suspended must not close observer screen",
-        );
-
-        // Resume with SIGCONT and verify redraw.
-        terminal.clearOutput();
-        process.emit("SIGCONT");
-        await waitFor(
-          () =>
-            terminal.output().includes(ENTER_ALT_SCREEN) && terminal.output().includes("Agents"),
-          "observer screen redraw after SIGCONT following ignored SIGINT",
-        );
-        assert.equal(screenRun.isSettled(), false);
-        assert.equal(terminal.isRaw(), true);
-
-        // Failed process.kill("SIGTSTP") must restore the TUI instead of leaving it wedged.
-        terminal.clearOutput();
-        killMode = "throw";
-        assert.throws(() => {
-          process.emit("SIGTSTP");
-        }, /kill EPERM/);
-        assert.equal(terminal.isRaw(), true, "failed SIGTSTP re-raise must restart TUI raw mode");
-        assert.ok(
-          terminal.output().includes(ENTER_ALT_SCREEN),
-          "failed SIGTSTP re-raise must re-enter alternate screen",
-        );
-        assert.equal(process.listenerCount("SIGTSTP"), (baseline["SIGTSTP"] ?? 0) + 1);
-        assert.equal(process.listenerCount("SIGCONT"), baseline["SIGCONT"]);
-
-        // SIGINT after resume closes cleanly.
-        process.emit("SIGINT");
-        assert.equal(await screenRun.promise, 0);
-        assert.equal(terminal.isRaw(), false);
-        assert.deepEqual(signalCounts(), baseline);
-      } finally {
-        if (!screenRun.isSettled()) {
-          process.emit("SIGHUP");
-          await screenRun.promise;
-        }
-      }
     } finally {
       terminal.restore();
     }

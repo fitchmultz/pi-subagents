@@ -1,12 +1,20 @@
+import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest } from "node:test";
-import { alive, observeAlive, ownIdentity, signalProcess } from "../../src/agent/process.ts";
+import {
+  alive,
+  observeAlive,
+  ownIdentity,
+  signalProcess,
+  verifyProcess,
+} from "../../src/agent/process.ts";
 import {
   isChildProcessReplaced,
+  isChildProcessZombie,
   observeChildProcessReplaced,
   observeChildProcessStatus,
   observeProcessExits,
@@ -14,6 +22,7 @@ import {
   readChildProcessStatus,
   readProcessClock,
 } from "../../src/shared/post-exit-stdio-guard.ts";
+import * as path from "node:path";
 
 nodeTest("Darwin never signals a PID whose repeated local birth masks a replacement", (t) => {
   t.mock.property(process, "platform", "darwin");
@@ -453,5 +462,155 @@ nodeTest(
       true,
     );
     assert.equal(procOpenCalls, 2);
+  },
+);
+
+nodeTest("Windows actor liveness never uses ps or signals an unverified PID", async (t) => {
+  t.mock.property(process, "platform", "win32");
+  const execSync = t.mock.method(childProcess, "execFileSync", () => assert.fail("no Windows ps"));
+  const exec = t.mock.method(childProcess, "execFile", () => assert.fail("no Windows ps"));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const pid = 12345;
+  const kill = t.mock.method(process, "kill", (target: number, signal: number | string) => {
+    assert.equal(target, pid);
+    assert.equal(signal, 0);
+    return true;
+  });
+  const identity = { ...ownIdentity(pid), token: "windows-actor", published: undefined };
+  assert.equal(identity.identity, "unverified");
+  assert.equal(isChildProcessZombie(pid), false);
+  assert.deepEqual(await observeAlive([identity]), [true]);
+  const posixBirth = "Fri Dec 4 12:10:00 2026 12345";
+  assert.equal(isChildProcessReplaced(pid, posixBirth, 0), false);
+  assert.equal(
+    await observeChildProcessReplaced(pid, posixBirth, {
+      mode: "allow-local-birth-match",
+      published: 0,
+    }),
+    false,
+  );
+  assert.throws(() => signalProcess(identity, "SIGTERM"), /no signal sent/);
+  assert.equal(kill.mock.callCount(), 2);
+  assert.equal(execSync.mock.callCount(), 0);
+  assert.equal(exec.mock.callCount(), 0);
+});
+
+nodeTest(
+  "routine liveness reads births without blocking and reaches signal-time verdicts",
+  { skip: process.platform === "android" && "Android replacement needs a native clock bound" },
+  async (t) => {
+    const sleeper = () => spawn("/bin/sleep", ["600"], { detached: true, stdio: "ignore" });
+    const children = Array.from({ length: 5 }, sleeper);
+    t.after(() => {
+      for (const { pid } of children) {
+        // A failed spawn has no PID; never signal the runner's own group.
+        if (pid === undefined || pid <= 0) {
+          continue;
+        }
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Already reaped.
+        }
+      }
+    });
+    await Promise.all(children.map((child) => once(child, "spawn")));
+    const claims = children.map((child) => {
+      assert.ok(child.pid !== undefined);
+      const claim = { ...ownIdentity(child.pid), published: Date.now() };
+      assert.notEqual(claim.identity, "unverified", "detached sleepers lead their groups");
+      return claim;
+    });
+    const [first, second, third, dead, reused] = claims;
+    assert.ok(
+      first !== undefined &&
+        second !== undefined &&
+        third !== undefined &&
+        dead !== undefined &&
+        reused !== undefined,
+      "expected five distinct ownership claims",
+    );
+    const exited = new Promise((resolve) => {
+      children[3]?.once("exit", resolve);
+    });
+    process.kill(-dead.pid, "SIGKILL");
+    await exited;
+    const earlier =
+      process.platform === "linux"
+        ? reused.identity.replace(/\d+$/, (ticks) => String(BigInt(ticks) + 1n))
+        : reused.identity.replace(/\d{4} (\d+)$/, "2000 $1");
+    const cases = [
+      [first, true],
+      [second, true],
+      [third, true],
+      [dead, false],
+      // A different birth recorded before this PID's birth proves replacement.
+      [{ ...reused, identity: earlier, published: 0 }, false],
+      // An incomparable legacy birth stays possibly owned.
+      [{ ...reused, identity: "legacy-birth" }, true],
+    ] as const;
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    const batched = t.mock.method(childProcess, "execFile");
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    const ps = (calls: ReadonlyArray<{ arguments: readonly unknown[] }>) =>
+      calls.filter(
+        (call) =>
+          typeof call.arguments[0] === "string" && path.basename(call.arguments[0]) === "ps",
+      ).length;
+    const verdicts = await observeAlive(cases.map(([claim]) => claim));
+    assert.deepEqual(
+      verdicts,
+      cases.map(([, expected]) => expected),
+    );
+    assert.equal(ps(blocking.mock.calls), 0, "routine observation never waits on a sync ps");
+    assert.equal(
+      ps(batched.mock.calls),
+      process.platform === "linux" ? 0 : 1,
+      "one UTC snapshot for all comparable live claims, or native Linux birth reads",
+    );
+    assert.equal(alive(dead), false);
+    assert.equal(verifyProcess({ ...dead, token: "dead-shell" }), false);
+    assert.equal(ps(blocking.mock.calls), 0, "a reaped PID needs no synchronous ps lookup");
+    assert.deepEqual(
+      cases.map(([claim]) => alive(claim)),
+      verdicts,
+      "the synchronous owner reaches the same verdicts",
+    );
+  },
+);
+
+nodeTest(
+  "alive treats a Linux process reaped between signal-0 probe and procfs lookup as exited",
+  (t) => {
+    const pid = 987654;
+    t.mock.property(process, "platform", "linux");
+    let probes = 0;
+    t.mock.method(process, "kill", (target: number, signal?: number | string) => {
+      assert.equal(target, pid);
+      assert.equal(signal, 0);
+      probes += 1;
+      if (probes === 1) {
+        return true;
+      }
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    });
+    assert.equal(
+      alive({
+        pid,
+        token: "reaped-between-probes",
+        identity: "linux-v1 00000000-0000-0000-0000-000000000000 pid:[1] time:[1] 1",
+        published: undefined,
+      }),
+      false,
+    );
+    assert.equal(probes, 2);
   },
 );

@@ -69,7 +69,7 @@ nodeTest(
     const entryId = text(first.output["entryId"]);
     assert.equal(record(first.output["session"])["id"], id);
     const next = { to: id, entryId, offset: numberValue(first.details["nextOffset"]), limit: 1 };
-    assert.equal((await last(next)).output["text"], "B");
+    assert.equal((await last({ ...next, exact: true })).output["text"], "B");
 
     assert.equal((await writer.runtime.fork(entryId, { position: "at" })).cancelled, false);
     const fork = writer.runtime.session;
@@ -84,34 +84,24 @@ nodeTest(
       );
     }, "the old ID is now only the replacement's display name");
 
-    const unpinned = await last(next);
-    assert.equal(record(unpinned.output["session"])["id"], replacement.id);
-    assert.equal(unpinned.output["entryId"], entryId);
-    assert.equal(unpinned.output["text"], "B");
-    await t.test("scalar exact rejects a departed ID and reads a live ID", async () => {
-      const departed = await last({ ...next, exact: true });
-      assert.equal(departed.isError, true);
-      assert.equal(departed.output["error"], "Session not found");
-      const page = await last({ ...next, to: replacement.id, exact: true });
-      assert.equal(record(page.output["session"])["id"], replacement.id);
-      assert.equal(page.output["text"], "B");
+    const departed = await last({ ...next, exact: true });
+    assert.equal(departed.isError, true);
+    assert.equal(departed.output["error"], "Session not found");
+
+    const byName = await last({ ...next, exact: false });
+    assert.equal(record(byName.output["session"])["id"], replacement.id);
+    assert.equal(byName.output["entryId"], entryId);
+    assert.equal(byName.output["text"], "B");
+
+    const batch = await last({
+      to: [id, replacement.id],
+      exact: true,
+      offset: next.offset,
+      limit: next.limit,
     });
-    await t.test("batch exact does not retarget the departed ID", async () => {
-      const batch = await last({
-        to: [id, replacement.id],
-        exact: true,
-        offset: next.offset,
-        limit: 1,
-      });
-      const [departed, live] = records(batch.output["results"]);
-      assert.deepEqual(departed, { to: id, ok: false, error: "Session not found" });
-      assert.equal(record(live?.["session"])["id"], replacement.id);
-      assert.equal(live?.["text"], "B");
-    });
-    await t.test("explicit false retains name fallback", async () => {
-      const page = await last({ ...next, exact: false });
-      assert.deepEqual(page.output, unpinned.output);
-      assert.deepEqual(page.details, unpinned.details);
-    });
+    const [missing, live] = records(batch.output["results"]);
+    assert.deepEqual(missing, { to: id, ok: false, error: "Session not found" });
+    assert.equal(record(live?.["session"])["id"], replacement.id);
+    assert.equal(live?.["text"], "B");
   },
 );

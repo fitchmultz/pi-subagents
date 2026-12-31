@@ -1,10 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { hash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -25,8 +22,16 @@ import intercom from "../../src/pi-intercom/index.ts";
 import type { ToolResultLike } from "../../src/pi-intercom/runtime-types.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
-import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
-import { installCountingWrapper } from "../support/intercom-perf.ts";
+import { deferCleanup } from "../support/cleanup.ts";
+import {
+  currentGitPath,
+  initGitRepo,
+  installGitCounter,
+  makeGitTempDir,
+  originHash,
+  prependGitShim,
+  runRealGit,
+} from "../support/git-probe-fixtures.ts";
 import { registeredSession, waitFor, waitForValue } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
@@ -35,7 +40,7 @@ const config = loadConfig(() => undefined);
 const bridgeId = `remote-${"a".repeat(64)}`;
 
 function projectKey(project: string): string {
-  return hash("sha256", `github.com/fixture/${project}`, "hex");
+  return originHash(`github.com/fixture/${project}`);
 }
 
 function origin(project: string): string {
@@ -43,38 +48,20 @@ function origin(project: string): string {
 }
 
 function checkout(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "ic-git-"));
-  deferCleanup(t, () => removeTempDir(root));
-  const cwd = join(root, "checkout");
-  const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-  execFileSync(git, ["init", "-q", "-b", "main", cwd]);
-  execFileSync(git, [
-    "-C",
-    cwd,
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.test",
-    "commit",
-    "--allow-empty",
-    "-qm",
-    "fixture",
-  ]);
+  const root = makeGitTempDir(t, "ic-git-");
+  const cwd = initGitRepo(join(root, "checkout"));
   const include = join(root, "origin.config");
   const writeInclude = (name: string) =>
     writeFileSync(include, `[remote "origin"]\n\turl = ${origin(name)}\n`);
   writeInclude("alpha");
-  execFileSync(git, ["-C", cwd, "config", "--local", "include.path", include]);
+  runRealGit(cwd, ["config", "--local", "include.path", include]);
   const setOrigin = (name: string) => {
-    execFileSync(git, ["-C", cwd, "config", "--local", "--unset", "include.path"]);
-    execFileSync(git, ["-C", cwd, "config", "--local", "remote.origin.url", origin(name)]);
-    assert.equal(
-      execFileSync(git, ["-C", cwd, "remote", "get-url", "origin"], { encoding: "utf8" }).trim(),
-      origin(name),
-    );
+    runRealGit(cwd, ["config", "--local", "--unset", "include.path"]);
+    runRealGit(cwd, ["config", "--local", "remote.origin.url", origin(name)]);
+    assert.equal(runRealGit(cwd, ["remote", "get-url", "origin"]), origin(name));
   };
   const failOnce = join(root, "fail-next");
-  const calls = installCountingWrapper(t, root, "git", failOnce);
+  const calls = installGitCounter(t, root, failOnce);
   return { root, cwd, writeInclude, setOrigin, calls, failNext: () => writeFileSync(failOnce, "") };
 }
 
@@ -280,36 +267,28 @@ nodeTest(
 
 /** Block the next Git process until it is released or its peer cancels it. */
 function holdGit(t: TestContext, root: string) {
-  const dir = mkdtempSync(join(root, "gate-"));
-  const path = process.env["PATH"];
-  const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-  const arm = join(dir, "arm");
-  const ready = join(dir, "ready");
-  const release = join(dir, "release");
-  const probes = join(dir, "probes");
+  const targetGit = currentGitPath();
+  const stateDir = makeGitTempDir(t, "ic-gate-");
+  const arm = join(stateDir, "arm");
+  const ready = join(stateDir, "ready");
+  const release = join(stateDir, "release");
+  const probes = join(stateDir, "probes");
   writeFileSync(arm, "");
-  writeFileSync(
-    join(dir, "git"),
+  prependGitShim(
+    t,
+    root,
     `#!${process.execPath}
 const fs = require("node:fs");
 if (process.argv[4] === "rev-parse") fs.appendFileSync(${JSON.stringify(probes)}, "1");
 const run = () => process.exit(require("node:child_process")
-  .spawnSync(${JSON.stringify(git)}, process.argv.slice(2), {stdio: "inherit"}).status ?? 1);
-try { fs.renameSync(${JSON.stringify(arm)}, ${JSON.stringify(join(dir, "claimed"))}); }
+  .spawnSync(${JSON.stringify(targetGit)}, process.argv.slice(2), {stdio: "inherit"}).status ?? 1);
+try { fs.renameSync(${JSON.stringify(arm)}, ${JSON.stringify(join(stateDir, "claimed"))}); }
 catch (error) { if (error.code !== "ENOENT") throw error; run(); }
 fs.writeFileSync(${JSON.stringify(ready)}, String(process.pid));
 setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) run(); }, 5);
 `,
-    { mode: 0o700 },
+    "gate",
   );
-  process.env["PATH"] = `${dir}${delimiter}${path ?? ""}`;
-  deferCleanup(t, () => {
-    if (path === undefined) {
-      delete process.env["PATH"];
-    } else {
-      process.env["PATH"] = path;
-    }
-  });
   return {
     ready: () =>
       waitForValue(() => {

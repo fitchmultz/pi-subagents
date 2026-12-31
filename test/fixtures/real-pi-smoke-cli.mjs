@@ -217,12 +217,11 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
         ),
       });
       if (scenario === "startup-failure") {
+        // Parent's broker startup wait fails before PID publication.
         await delay(600);
-      } // Parent's broker startup wait fails before PID publication.
-      if (scenario === "failure" || scenario === "startup-failure") {
         process.exit(19);
       }
-      if (["timeout", "startup-timeout", "SIGINT", "SIGTERM"].includes(scenario)) {
+      if (scenario === "timeout" || scenario === "SIGTERM") {
         await new Promise(() => {
           // Deliberately never settle: the smoke controller must cancel or time out this parent.
         });

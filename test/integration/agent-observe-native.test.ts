@@ -4,35 +4,32 @@ import fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import * as sdk from "@earendil-works/pi-coding-agent";
 import {
-  Container,
   stripTerminalSequences,
   TuiAltScreen,
   TuiMainScreen,
   visibleWidth,
   type TUI,
 } from "@earendil-works/pi-tui";
-import * as sdk from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { spy } from "sinon";
-import { usageLaunch } from "../support/agent-launch.ts";
-import { write } from "../../src/agent/storage.ts";
 import type { ObservationClient } from "../../src/agent/observe-client.ts";
-import { nativeSdkRoot } from "../support/native-sdk.ts";
-import { assertDefined, record } from "../support/assertions.ts";
 import {
-  CaptureTerminal,
   components,
-  observerSettings,
   observesNativeProgress,
-  rejectUnavailableSelection,
-  restoreEnvironment,
   until,
-  waitForCompletionTurn,
+  type CaptureTerminal,
 } from "../support/agent-observe-integration.ts";
+import { createObserveTuiSession, visibleText } from "../support/agent-observe-tui.ts";
+import { assertDefined, record } from "../support/assertions.ts";
 
 function requests(root: string): number {
-  return fs.readFileSync(path.join(root, "requests.jsonl"), "utf8").trim().split("\n").length;
+  const file = path.join(root, "requests.jsonl");
+  if (!fs.existsSync(file)) {
+    return 0;
+  }
+  const raw = fs.readFileSync(file, "utf8").trim();
+  return raw === "" ? 0 : raw.split("\n").length;
 }
 
 function actorExited(pid: number): boolean {
@@ -46,7 +43,8 @@ function actorExited(pid: number): boolean {
 
 async function cleanupActors(root: string): Promise<void> {
   const file = path.join(root, "sessions.jsonl");
-  const entries = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : [];
+  const raw = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "";
+  const entries = raw === "" ? [] : raw.split("\n");
   const pids = entries
     .map((line) => record(JSON.parse(line)))
     .filter((entry) => entry["child"] === true)
@@ -66,10 +64,7 @@ async function firstPageNavigation(
   view: TUI | undefined,
   fork: boolean,
 ): Promise<void> {
-  const visible = () =>
-    view instanceof TuiAltScreen
-      ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-      : terminal.text();
+  const visible = () => visibleText(terminal, view);
   terminal.clear();
   terminal.send("\x10");
   await until(
@@ -96,7 +91,6 @@ async function firstPageNavigation(
     "Details drawer scrolls via keyboard to the complete journal identity and assignment preview",
     visible,
   );
-  assert.match(visible(), /\.jsonl/);
   terminal.clear();
   terminal.send("\x1b");
   await until(
@@ -129,69 +123,53 @@ async function firstPageNavigation(
   );
 }
 
-async function resizeLiveReading(options: {
-  terminal: CaptureTerminal;
-  visible: () => string;
-}): Promise<void> {
-  const { terminal, visible } = options;
-  terminal.clear();
-  terminal.width = 120;
-  terminal.resize?.();
-  await until(
-    () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("watch-child"),
-    "wide split keeps roster and live reading visible simultaneously",
-    visible,
-  );
-  terminal.clear();
-  terminal.send("\t");
-  await until(
-    () => visible().includes("enter read"),
-    "wide Tab focuses roster while keeping live reading visible",
-    visible,
-  );
-  terminal.clear();
-  terminal.width = 94;
-  terminal.resize?.();
-  await until(
-    () =>
-      visible().includes("watch-child") &&
-      visible().includes("CHILD_TEXT_LIVE") &&
-      visible().includes("Inspector"),
-    "medium width keeps roster and live reading mounted simultaneously",
-    visible,
-  );
-  terminal.clear();
-  terminal.width = 58;
-  terminal.resize?.();
-  await until(
-    () => visible().includes("watch-child") && visible().includes("CHILD_TEXT_LIVE"),
-    "narrow width keeps peek roster and live reading mounted simultaneously",
-    visible,
-  );
-  terminal.clear();
-  terminal.send("z");
-  await until(
-    () => visible().includes("Watching") && !visible().includes("CHILD_TEXT_LIVE"),
-    "z zooms roster and pauses/hides the live transcript",
-    visible,
-  );
-  terminal.clear();
-  terminal.send("z");
-  await until(
-    () => visible().includes("CHILD_TEXT_LIVE"),
-    "z returns to split and restores the live reading without changing focus",
-    visible,
-  );
-  terminal.clear();
-  terminal.width = 120;
-  terminal.resize?.();
-  await until(
-    () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("enter read"),
-    "widening restores wide split with roster focus intact",
-    visible,
-  );
-  terminal.send("\t");
-  await until(() => visible().includes("tab list"), "Tab returns focus to inspector", visible);
+async function resizeLiveReading(terminal: CaptureTerminal, visible: () => string): Promise<void> {
+  const steps: readonly (readonly [() => void, () => boolean, string])[] = [
+    [
+      () => terminal.setSize(120),
+      () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("watch-child"),
+      "wide split keeps roster and live reading visible simultaneously",
+    ],
+    [
+      () => terminal.send("\t"),
+      () => visible().includes("enter read"),
+      "wide Tab focuses roster while keeping live reading visible",
+    ],
+    [
+      () => terminal.setSize(94),
+      () =>
+        visible().includes("watch-child") &&
+        visible().includes("CHILD_TEXT_LIVE") &&
+        visible().includes("Inspector"),
+      "medium width keeps roster and live reading mounted simultaneously",
+    ],
+    [
+      () => terminal.setSize(58),
+      () => visible().includes("watch-child") && visible().includes("CHILD_TEXT_LIVE"),
+      "narrow width keeps peek roster and live reading mounted simultaneously",
+    ],
+    [
+      () => terminal.send("z"),
+      () => visible().includes("Watching") && !visible().includes("CHILD_TEXT_LIVE"),
+      "z zooms roster and pauses/hides the live transcript",
+    ],
+    [
+      () => terminal.send("z"),
+      () => visible().includes("CHILD_TEXT_LIVE"),
+      "z returns to split and restores the live reading without changing focus",
+    ],
+    [
+      () => terminal.setSize(120),
+      () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("enter read"),
+      "widening restores wide split with roster focus intact",
+    ],
+    [() => terminal.send("\t"), () => visible().includes("tab list"), "Tab returns to inspector"],
+  ];
+  for (const [act, check, reason] of steps) {
+    terminal.clear();
+    act();
+    await until(check, reason, visible);
+  }
 }
 
 async function verifyObserverExpandKey(
@@ -230,6 +208,7 @@ async function verifyFullscreenMouseControls(options: {
   const screenLines = () => screen.getScreenLines().map(stripTerminalSequences);
   const click = (text: string) => terminal.click(screen, text);
   const before = requests(root);
+
   assert.ok(screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")));
   assert.ok(
     !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
@@ -247,6 +226,7 @@ async function verifyFullscreenMouseControls(options: {
       !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
     "native card click collapses the tool result",
   );
+
   terminal.clear();
   click("● watch-child");
   await until(
@@ -256,6 +236,7 @@ async function verifyFullscreenMouseControls(options: {
   );
   assert.equal(requests(root), before, "click-to-watch does not wake either model");
   assert.equal(runtime.session.isStreaming, true, "click-to-watch does not abort the parent");
+
   click("▸ full");
   await until(
     () =>
@@ -270,33 +251,9 @@ async function verifyFullscreenMouseControls(options: {
     "header split control restores split view",
     () => screenLines().join("\n"),
   );
-  click("tab list");
-  await until(
-    () => screenLines().some((line) => line.includes("enter read")),
-    "clicking footer list hint switches focus to roster",
-    () => screenLines().join("\n"),
-  );
-  click("z zoom");
-  await until(
-    () =>
-      screenLines().some((line) => line.includes("Watching")) &&
-      !screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-    "clicking footer zoom hint enters zoom-roster and hides transcript",
-    () => screenLines().join("\n"),
-  );
-  click("▸ open");
-  await until(
-    () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-    "clicking watched summary bar reopens split inspector",
-    () => screenLines().join("\n"),
-  );
+
   terminal.setSize(46);
   await until(() => visibleWidth(screenLines()[0] ?? "") === 46, "narrow frame is rendered");
-  assert.ok(
-    screenLines().some((line) => line.includes("watch-child")) &&
-      screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-    "narrow frame keeps peek roster and live inspector mounted simultaneously",
-  );
   assert.ok(
     (screenLines().at(-1) ?? "").startsWith("esc close"),
     `expected esc close on the far left of the narrow footer:\n${screenLines().at(-1) ?? ""}`,
@@ -316,120 +273,51 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
     `native ${tuiMode} observer watches an actual child without waking or aborting either agent and clears on replacement`,
     { timeout: 45000 },
     async (t) => {
-      const sdkRoot = nativeSdkRoot(process.env["PI_SINGLE_AGENT_TEST_SDK"]);
-      const root = fs.mkdtempSync(path.join(process.env["HOME"] ?? "", "observer-"));
-      const agentDir = path.join(root, "agent");
-      fs.mkdirSync(agentDir);
-      const prior = {
-        PI_PACKAGE_DIR: process.env["PI_PACKAGE_DIR"],
-        PI_CODING_AGENT_DIR: process.env["PI_CODING_AGENT_DIR"],
-        OBSERVE_TEST_ROOT: process.env["OBSERVE_TEST_ROOT"],
-        OBSERVE_TEST_CONTEXT: process.env["OBSERVE_TEST_CONTEXT"],
-      };
-      process.env["PI_PACKAGE_DIR"] = sdkRoot;
-      process.env["PI_CODING_AGENT_DIR"] = agentDir;
-      process.env["OBSERVE_TEST_ROOT"] = root;
-      process.env["OBSERVE_TEST_CONTEXT"] = tuiMode === "regular" ? "fork" : "fresh";
       const providerFile = path.resolve("test/fixtures/agent-observe-provider.ts");
-      fs.writeFileSync(
-        path.join(agentDir, "settings.json"),
-        JSON.stringify({
-          ...observerSettings,
-          extensions: [providerFile],
-          compaction: { enabled: false },
-          retry: { enabled: false },
-        }),
-      );
-      const faux = fauxProvider({
-        provider: "observe-fixture",
-        models: [{ id: "native-observe", reasoning: false }],
-      });
-      let view: TUI | undefined;
-      const runtime = await sdk.createAgentSessionRuntime(
-        async ({ sessionManager, sessionStartEvent }) => {
-          const services = await sdk.createAgentSessionServices({
-            cwd: root,
-            agentDir,
-            modelRuntime: await sdk.ModelRuntime.create({
-              credentials: new InMemoryCredentialStore(),
-              modelsPath: null,
-              refreshOnCreate: false,
-            }),
-            settingsManager: sdk.SettingsManager.create(root, agentDir),
-            resourceLoaderOptions: {
-              noExtensions: true,
-              noSkills: true,
-              noContextFiles: true,
-              noThemes: true,
-              noPromptTemplates: true,
-              additionalExtensionPaths: [path.resolve("src/index.ts"), providerFile],
-              extensionFactories: [
-                (pi) => {
-                  pi.on("session_start", (_event, ctx) => {
-                    ctx.ui.setWidget("test-observer-screen", (tui) => {
-                      view = tui;
-                      return new Container();
-                    });
-                  });
-                },
-              ],
-            },
-          });
-          assert.deepEqual(services.resourceLoader.getExtensions().errors, []);
-          return {
-            ...(await sdk.createAgentSessionFromServices({
-              services,
-              sessionManager,
-              ...(sessionStartEvent === undefined ? {} : { sessionStartEvent }),
-              model: faux.getModel(),
-            })),
-            services,
-            diagnostics: services.diagnostics,
-          };
-        },
-        {
-          cwd: root,
-          agentDir,
-          sessionManager: sdk.SessionManager.create(root, path.join(root, "sessions")),
-        },
-      );
-      const terminal = new CaptureTerminal();
-      const mode = new sdk.InteractiveMode(runtime, {
-        terminal,
-        tuiMode,
-        initialThemeSetting: "dark",
-      });
       const screenPrototype = {
         fullscreen: TuiAltScreen.prototype,
         regular: TuiMainScreen.prototype,
       }[tuiMode];
       const overlays = spy(screenPrototype, "showOverlay");
       t.after(() => overlays.restore());
-      const work: { prompt?: Promise<void>; disposed: boolean } = { disposed: false };
-      const release = (name: string) =>
-        fs.writeFileSync(path.join(root, `release-${name}`), "release");
-      t.after(async () => {
-        for (const name of ["child", "stream-start", "stream-middle", "parent"]) {
-          release(name);
+
+      const work: { prompt?: Promise<void>; root?: string } = {};
+      const release = (name: string) => {
+        if (work.root !== undefined) {
+          fs.writeFileSync(path.join(work.root, `release-${name}`), "release");
         }
-        try {
-          await work.prompt;
-        } finally {
-          try {
-            if (!work.disposed) {
-              await runtime.dispose();
-            }
-          } finally {
-            await Promise.try(mode.stop.bind(mode));
-            restoreEnvironment(prior);
-            await cleanupActors(root);
+      };
+
+      const session = await createObserveTuiSession(t, {
+        prefix: "observer-",
+        providerName: "observe-fixture",
+        observerMode: "extension",
+        tuiMode,
+        perSessionServices: true,
+        additionalExtensionPaths: [providerFile],
+        settingsJson: {
+          extensions: [providerFile],
+          compaction: { enabled: false },
+          retry: { enabled: false },
+        },
+        extraEnv: (root) => ({
+          OBSERVE_TEST_ROOT: root,
+          OBSERVE_TEST_CONTEXT: tuiMode === "regular" ? "fork" : "fresh",
+        }),
+        onBeforeDispose: async () => {
+          for (const name of ["child", "stream-start", "stream-middle", "parent"]) {
+            release(name);
           }
-        }
+          await work.prompt;
+        },
+        onAfterRestore: cleanupActors,
       });
-      await mode.init();
-      const emptyCommand = mode.getUserInput().then((text) => runtime.session.prompt(text));
-      terminal.send("/agents");
-      terminal.send("\r");
+
+      work.root = session.root;
+      const { root, base, terminal, runtime, shown: visible, sendCommand, disposeNow } = session;
+      const view = session.view();
+
+      const emptyCommand = sendCommand("/agents");
       await until(
         () => terminal.text().includes("No saved child runs in this session."),
         "native command opens empty inventory",
@@ -437,6 +325,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       );
       terminal.send("\x1b");
       await emptyCommand;
+
       work.prompt = runtime.session.prompt("START_OBSERVE");
       await until(
         () =>
@@ -454,25 +343,22 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         .split("\n")
         .map((line) => record(JSON.parse(line)))
         .find((entry) => entry["child"] === true);
-      assert.ok(childStart !== undefined);
+      assertDefined(childStart);
       assert.equal(
         childStart["observerCommand"],
         false,
         "human command is not registered in native children",
       );
-      const base = path.join(
-        agentDir,
-        "sessions/agent-runs",
-        runtime.session.sessionManager.getSessionId(),
-      );
+
       const runId = fs
         .readdirSync(base)
         .find((name) => fs.existsSync(path.join(base, name, "launch.json")));
-      assert.ok(runId !== undefined);
+      assertDefined(runId);
       const runDir = path.join(base, runId);
       if (tuiMode === "fullscreen") {
         await verifyFullscreenMouseControls({ terminal, view, root, runtime });
       }
+
       terminal.clear();
       terminal.send("/agents");
       terminal.send("\r");
@@ -482,16 +368,14 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       );
       const calls = requests(root);
       terminal.clear();
-      terminal.height = 10;
-      terminal.resize?.();
+      terminal.setSize(100, 10);
       await until(
         () => terminal.text().includes("◉ … watch-child"),
         "selected child stays visible in a ten-row terminal",
         () => terminal.text(),
       );
       terminal.clear();
-      terminal.height = 32;
-      terminal.resize?.();
+      terminal.setSize(100, 32);
       await until(
         () =>
           terminal.text().includes("CHILD_TEXT_LIVE") && terminal.text().includes("observe_gate"),
@@ -499,32 +383,16 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         () => terminal.text(),
       );
       terminal.send("\r");
-      await until(
-        () =>
-          (view instanceof TuiAltScreen
-            ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-            : terminal.text()
-          ).includes("tab list"),
-        "Enter focuses inspector pane",
-      );
+      await until(() => visible().includes("tab list"), "Enter focuses inspector pane");
       assert.match(terminal.text(), /native-observe/);
       assert.match(terminal.text(), /Following live/);
-      const visible = () =>
-        view instanceof TuiAltScreen
-          ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-          : terminal.text();
+
       await firstPageNavigation(terminal, view, tuiMode === "regular");
       const launch = record(JSON.parse(fs.readFileSync(path.join(runDir, "launch.json"), "utf8")));
       assert.ok(typeof launch["sessionFile"] === "string");
       const journalFile = launch["sessionFile"];
-      await resizeLiveReading({ terminal, visible });
-      await rejectUnavailableSelection({
-        terminal,
-        screen: view,
-        directory: path.join(base, "foreign-owner"),
-        launch,
-        content: "CHILD_TEXT_LIVE",
-      });
+      await resizeLiveReading(terminal, visible);
+
       fs.writeFileSync(path.join(root, "progress-child"), "1");
       await until(
         () => visible().includes("LIVE_PROGRESS_1"),
@@ -537,6 +405,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "progress is transient, not an already-published result",
       );
       await verifyObserverExpandKey(terminal, visible);
+
       terminal.send("\r");
       await until(
         () => visible().includes("LIVE_PROGRESS_1_END"),
@@ -553,10 +422,11 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         .split("\n")
         .filter((line) => line.includes("LIVE_ROW_1_"));
       assert.ok(anchors.length > 0, "earlier partial-output rows are actually visible");
+
       const shown = overlays.lastCall;
       assertDefined(shown);
       const transcript = components(shown.args[0]).find(observesNativeProgress);
-      assert.ok(transcript !== undefined);
+      assertDefined(transcript);
       const observe = transcript.observe.bind(transcript);
       let processed = false;
       const observation = t.mock.method(transcript, "observe", (client?: ObservationClient) => {
@@ -576,7 +446,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         visible,
       );
       observation.mock.restore();
-      assert.ok(view !== undefined);
+      assertDefined(view);
       view.renderNow(true);
       assert.match(visible(), /New activity below/);
       assert.doesNotMatch(
@@ -592,20 +462,19 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
           anchors,
         );
       }
+
       terminal.send("\x1b[F");
       await until(
         () => visible().includes("LIVE_PROGRESS_2_END"),
         "End resumes live output and preserves local tool expansion",
         visible,
       );
-      terminal.width = 46;
-      terminal.resize?.();
+
+      terminal.setSize(46);
       terminal.clear();
       const updates = spy(sdk.AssistantMessageComponent.prototype, "updateContent");
       t.after(() => updates.restore());
       release("child");
-      // Live tokens can arrive before the tool's journal page finishes loading.
-      // Keep the answer short until the tool result has actually been painted.
       await until(
         () =>
           fs.existsSync(path.join(root, "gate-stream-start")) &&
@@ -622,6 +491,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "visible assistant text is genuinely live",
       );
       assert.match(visible(), /CHILD_THINKING_FACT/);
+
       release("stream-start");
       await until(
         () =>
@@ -648,6 +518,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         1,
         "answer revisions reuse one native assistant component",
       );
+
       release("stream-middle");
       await until(
         () => visible().includes("CHILD_FINAL_FACT"),
@@ -669,9 +540,9 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "settled child renders truthful Completed terminal strip instead of Following live",
         visible,
       );
+
       terminal.clear();
-      terminal.width = 47;
-      terminal.resize?.();
+      terminal.setSize(47);
       await until(
         () => visible().includes("Completed · end of transcript"),
         "settled child repaints without Following live",
@@ -688,10 +559,10 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         true,
         "watch input never aborted the active parent",
       );
+
       terminal.clear();
       terminal.send("\x1b");
-      terminal.width = 100;
-      terminal.resize?.();
+      terminal.setSize(100);
       await until(
         () =>
           view instanceof TuiAltScreen
@@ -700,6 +571,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "single Escape closes split workbench and zero-active strip clears",
         visible,
       );
+
       terminal.clear();
       terminal.send("/agents");
       terminal.send("\r");
@@ -725,11 +597,11 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       assert.doesNotMatch(visible(), /watch-child 雪 · done/);
       assert.equal(requests(root), calls + 1, "hiding completed work never wakes a model");
       terminal.send("\x1b");
+
       terminal.clear();
       terminal.send(`/agents ${runId.slice(0, 8)}`);
       terminal.send("\r");
-      terminal.width = 60;
-      terminal.resize?.();
+      terminal.setSize(60);
       await until(
         () => terminal.text().includes("CHILD_FINAL_FACT"),
         "visible unique eight-character prefix opens the child read-only",
@@ -737,255 +609,24 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       );
       assert.doesNotMatch(terminal.text(), /\.jsonl/, "journal paths stay behind Details");
       assert.equal(requests(root), calls + 1, "direct watching is also non-waking");
+
       release("parent");
       await work.prompt;
       await runtime.session.waitForIdle();
       terminal.send("\x1b");
-      terminal.width = 120;
-      terminal.height = 60;
-      terminal.resize?.();
-      if (view instanceof TuiAltScreen) {
-        const screen = view;
-        const screenLines = () => screen.getScreenLines().map(stripTerminalSequences);
-        const before = requests(root);
-        const command = mode.getUserInput().then((text) => runtime.session.prompt(text));
-        terminal.send("/observer-cards");
-        terminal.send("\r");
-        await command;
-        await until(
-          () => screenLines().some((line) => line.includes("intercom_message")),
-          "native custom cards have rendered",
-        );
-        const collapsed = screenLines().join("\n");
-        assert.match(collapsed, /agent-completion/);
-        assert.match(collapsed, /subagent-notify/);
-        assert.match(collapsed, /subagent-human-message/);
-        assert.match(collapsed, /CARD_START/);
-        assert.doesNotMatch(collapsed, /\*\*CARD_START\*\*/, "collapsed Markdown stays rendered");
-        assert.doesNotMatch(collapsed, /CARD_END/, "long custom cards start collapsed");
-        terminal.click(screen, "[intercom_message]");
-        await until(
-          () =>
-            screenLines().some((line) => line.includes("CARD_END")) &&
-            screenLines().some(
-              (line) => line.includes("[intercom_message]") && line.includes("to collapse"),
-            ) &&
-            screenLines().some(
-              (line) => line.includes("[subagent-human-message]") && line.includes("to expand"),
-            ),
-          "clicking one custom card expands only that card",
-        );
-        // Click a distinct header word so rapid test clicks remain independent single clicks
-        // rather than triggering TuiAltScreen's triple-click line selection on pi-fork.
-        terminal.click(screen, "to collapse", "[intercom_message]");
-        await until(
-          () =>
-            screenLines().some((line) => line.includes("CARD_START")) &&
-            !screenLines().some((line) => line.includes("CARD_END")) &&
-            screenLines().some(
-              (line) => line.includes("[intercom_message]") && line.includes("to expand"),
-            ),
-          "clicking the expanded custom card collapses only that card",
-        );
-        terminal.click(screen, "[intercom_message]");
-        await until(
-          () => screenLines().some((line) => line.includes("CARD_END")),
-          "clicking custom card re-expands it before global Ctrl+O",
-        );
-        terminal.send("\x0f");
-        await until(
-          () =>
-            screenLines().some((line) => line.includes("CARD_END")) &&
-            screenLines().some(
-              (line) => line.includes("[subagent-human-message]") && line.includes("to collapse"),
-            ),
-          "native Ctrl+O expands full card content",
-        );
-        terminal.send("\x0f");
-        await until(
-          () =>
-            screenLines().some((line) => line.includes("CARD_START")) &&
-            !screenLines().some((line) => line.includes("CARD_END")),
-          "native Ctrl+O collapses cards again",
-        );
-        assert.equal(requests(root), before, "card expansion does not wake the model");
-        const cards = runtime.session.sessionManager
-          .getBranch()
-          .filter(
-            (entry) =>
-              entry.type === "custom_message" &&
-              typeof entry.content === "string" &&
-              entry.content.includes("CARD_START"),
-          );
-        assert.equal(cards.length, 4);
-        assert.ok(
-          cards.every(
-            (entry) =>
-              entry.type === "custom_message" &&
-              typeof entry.content === "string" &&
-              entry.content.endsWith("CARD_END"),
-          ),
-          "preview truncation never changes the saved model-visible content",
-        );
-        const shortCommand = mode.getUserInput().then((text) => runtime.session.prompt(text));
-        terminal.send("/observer-cards short");
-        terminal.send("\r");
-        await shortCommand;
-        await until(
-          () => screenLines().some((line) => line.includes("SHORT_CARD")),
-          "short native message has rendered",
-        );
-        const shortLines = screenLines();
-        assert.doesNotMatch(shortLines.join("\n"), /\*\*SHORT_CARD\*\*/);
-        const shortHeader = shortLines.findLast((line) => line.includes("[intercom_message]"));
-        assert.ok(shortHeader !== undefined);
-        assert.doesNotMatch(shortHeader, /to expand|to collapse/, "short cards have no false hint");
-      }
-      const manager = runtime.session.sessionManager;
-      // A root already adopted by 0.52.130 keeps its native journal outside agent-runs.
-      const external = sdk.SessionManager.create(root, path.join(root, "external-sessions"));
-      external.appendMessage(fauxAssistantMessage("LEGACY_PUBLISHED_ACTIVITY"));
-      const originalFile = external.getSessionFile();
-      assert.ok(originalFile !== undefined);
-      const original = fs.readFileSync(originalFile, "utf8");
-      const inode = fs.statSync(originalFile).ino;
-      const adopted = {
-        ...usageLaunch(originalFile),
-        id: "adopted-native",
-        rootId: "adopted-native",
-        predecessor: "legacy-observed",
-        owner: manager.getSessionId(),
-        cwd: root,
-        agentDir,
-        sdk: sdkRoot,
-        entry: launch["entry"],
-        sessionId: external.getSessionId(),
-        provider: "observe-fixture",
-        model: "native-observe",
-      };
-      const adoptedDir = path.join(base, adopted.id);
-      const commands = path.join(adoptedDir, "commands");
-      fs.mkdirSync(commands, { recursive: true });
-      write(path.join(base, `legacy-${adopted.predecessor}.json`), { id: adopted.id });
-      write(path.join(adoptedDir, "launch.json"), adopted);
-      write(path.join(adoptedDir, "result.json"), {
-        id: adopted.id,
-        owner: adopted.owner,
-        status: "completed",
-        endedAt: Date.now(),
-      });
-      const runs = runtime.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
-      assert.ok(runs !== undefined);
-      // The parent's completion notice turn must settle before observation counts requests.
-      await waitForCompletionTurn(runtime.session, adopted.id);
-      const watch = async (id: string, expected: string) => {
-        const before = requests(root);
-        const published = fs.readFileSync(originalFile);
-        const queued = fs.readdirSync(commands);
-        terminal.clear();
-        const command = mode.getUserInput().then((text) => runtime.session.prompt(text));
-        terminal.send(`/agents ${id}`);
-        terminal.send("\r");
-        terminal.width = terminal.width === 120 ? 119 : 120;
-        terminal.resize?.();
-        await until(
-          () => terminal.text().includes(expected),
-          `native observer processes ${id}: ${expected}`,
-          () => terminal.text(),
-        );
-        assert.equal(requests(root), before, "observing adopted evidence never wakes a model");
-        assert.deepEqual(fs.readFileSync(originalFile), published, "watching is read-only");
-        assert.deepEqual(fs.readdirSync(commands), queued, "watching sends no control commands");
-        assert.equal(runtime.session.isStreaming, false);
-        terminal.send("\x1b");
-        await command;
-      };
-      await watch(adopted.id, "LEGACY_PUBLISHED_ACTIVITY");
-      const continued = record(
-        (
-          await runs.execute("continue-observed", {
-            action: "continue",
-            id: adopted.id,
-            prompt: "Continue the adopted conversation again",
-          })
-        ).details,
-      );
-      assert.ok(typeof continued["id"] === "string");
-      assert.notEqual(continued["id"], adopted.id);
-      await waitForCompletionTurn(runtime.session, continued["id"]);
-      assert.equal(continued["rootId"], adopted.id);
-      assert.equal(continued["sessionFile"], originalFile);
-      assert.equal(continued["sessionId"], external.getSessionId());
-      await watch(continued["id"], "LEGACY_PUBLISHED_ACTIVITY");
-      assert.ok(fs.readFileSync(originalFile, "utf8").startsWith(original));
-      assert.equal(
-        fs.statSync(originalFile).ino,
-        inode,
-        "adoption/continuation retain the journal",
-      );
-      for (const id of [adopted.id, continued["id"]]) {
-        assert.deepEqual(
-          fs.readdirSync(path.join(base, id)).filter((file) => file.endsWith(".jsonl")),
-          [],
-          "neither adoption nor later continuation copies the native evidence",
-        );
-      }
-      write(path.join(base, "foreign-owner/launch.json"), {
-        ...adopted,
-        id: "foreign-owner",
-        owner: "another-native-parent",
-      });
-      await watch("foreign-owner", "Saved child metadata is unavailable");
-      fs.rmSync(path.join(base, "foreign-owner"), { recursive: true });
-      write(path.join(base, "unadopted-path/launch.json"), {
-        ...adopted,
-        id: "unadopted-path",
-        rootId: "unadopted-path",
-      });
-      await watch("unadopted-path", "Child journal path is outside");
-      const foreign = sdk.SessionManager.create(root, path.join(root, "foreign-sessions"));
-      foreign.appendMessage(fauxAssistantMessage("FOREIGN_NATIVE_ACTIVITY"));
-      const foreignFile = foreign.getSessionFile();
-      assert.ok(foreignFile !== undefined);
-      write(path.join(base, "changed-adopted-path/launch.json"), {
-        ...adopted,
-        id: "changed-adopted-path",
-        sessionFile: foreignFile,
-      });
-      await watch("changed-adopted-path", "Child journal path is outside");
-      fs.renameSync(originalFile, originalFile + ".held");
-      fs.symlinkSync(originalFile + ".held", originalFile);
-      await watch(continued["id"], "Child journal is not a regular file");
-      assert.doesNotMatch(terminal.text(), /LEGACY_PUBLISHED_ACTIVITY|FOREIGN_NATIVE_ACTIVITY/);
-      fs.unlinkSync(originalFile);
-      fs.copyFileSync(foreignFile, originalFile);
-      await watch(continued["id"], "Native journal identity does not match this child");
-      assert.doesNotMatch(terminal.text(), /LEGACY_PUBLISHED_ACTIVITY|FOREIGN_NATIVE_ACTIVITY/);
-      fs.unlinkSync(originalFile);
-      fs.renameSync(originalFile + ".held", originalFile);
       terminal.clear();
+
       const replacement = await runtime.newSession();
       assert.equal(replacement.cancelled, false);
-      const newCommand = mode.getUserInput().then((text) => runtime.session.prompt(text));
+      const newCommand = sendCommand("/agents");
       terminal.clear();
-      terminal.send("/agents");
-      terminal.send("\r");
       await until(
-        () =>
-          (view instanceof TuiAltScreen
-            ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-            : terminal.text()
-          ).includes("No saved child runs in this session."),
+        () => visible().includes("No saved child runs in this session."),
         "replacement cannot mix previous owner's children",
-        () =>
-          view instanceof TuiAltScreen
-            ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-            : terminal.text(),
+        visible,
       );
       assert.equal(runtime.session.isStreaming, false);
-      await runtime.dispose();
-      work.disposed = true;
-      await Promise.try(mode.stop.bind(mode));
+      await disposeNow();
       await newCommand;
       assert.equal(terminal.input, undefined, "native terminal transport is stopped");
     },

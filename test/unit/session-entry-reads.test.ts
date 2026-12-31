@@ -1,6 +1,9 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { test as nodeTest } from "node:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -16,6 +19,30 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { sliceUtf16Page } from "../../src/shared/utf16-page.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+async function createJournalFixture(
+  t: TestContext,
+  deliveryMode: "queue" | "steer" | "trigger" = "queue",
+) {
+  const sessionManager = SessionManager.inMemory();
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    sessionManager,
+  });
+  t.after(native.dispose);
+  const sessionId = sessionManager.getSessionId();
+  const lifecycle = {
+    generation: 1,
+    currentSessionId: sessionId,
+    live: () => native.context,
+    accepts: () => true,
+    markActivity: () => undefined,
+    deliveryMode: () => deliveryMode,
+  };
+  const journal = new InboundJournal(native.pi, lifecycle);
+  return { sessionManager, native, sessionId, lifecycle, journal };
+}
 
 nodeTest("UTF-16 pages never split surrogate pairs and report returned offsets", () => {
   const text = "a😀b";
@@ -44,21 +71,13 @@ nodeTest(
   "inbound restore filters non-delivery entries and drain cancels replay before reconciliation",
   { timeout: 3500 },
   async (t) => {
-    const manager = SessionManager.inMemory();
-    const native = await createNativeSessionFixture({
-      cwd: process.cwd(),
-      agentDir: getPiAgentDir(),
+    const {
       sessionManager: manager,
-    });
-    t.after(native.dispose);
-    const sessionId = manager.getSessionId();
-    const lifecycle = {
-      generation: 1,
-      currentSessionId: sessionId,
-      live: () => native.context,
-      deliveryMode: () => "queue" as const,
-    };
-    const journal = new InboundJournal(native.pi, lifecycle);
+      native,
+      sessionId,
+      lifecycle,
+      journal,
+    } = await createJournalFixture(t, "queue");
     for (let i = 0; i < 8192; i++) {
       manager.appendCustomEntry("unrelated-extension", { i });
     }
@@ -116,16 +135,7 @@ nodeTest(
 nodeTest(
   "InboundJournal tracks live native ownership and explicit queue-ownership across reload",
   async (t) => {
-    const sessionManager = SessionManager.inMemory();
-    const native = await createNativeSessionFixture({
-      cwd: process.cwd(),
-      agentDir: getPiAgentDir(),
-      sessionManager,
-    });
-    t.after(native.dispose);
-    const sessionId = sessionManager.getSessionId();
-    const lifecycle = { generation: 1, currentSessionId: sessionId, live: () => native.context };
-    const journal = new InboundJournal(native.pi, lifecycle);
+    const { sessionManager, native, sessionId, journal } = await createJournalFixture(t);
     const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
     const entry = (id: string) => ({
       from,
@@ -205,16 +215,7 @@ nodeTest(
 );
 
 nodeTest("InboundJournal promotes legacy native records on reload", async (t) => {
-  const sessionManager = SessionManager.inMemory();
-  const native = await createNativeSessionFixture({
-    cwd: process.cwd(),
-    agentDir: getPiAgentDir(),
-    sessionManager,
-  });
-  t.after(native.dispose);
-  const sessionId = sessionManager.getSessionId();
-  const lifecycle = { generation: 1, currentSessionId: sessionId, live: () => native.context };
-  const journal = new InboundJournal(native.pi, lifecycle);
+  const { sessionManager, native, sessionId, journal } = await createJournalFixture(t);
   const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
   const entry = (id: string) => ({
     from,
@@ -223,38 +224,24 @@ nodeTest("InboundJournal promotes legacy native records on reload", async (t) =>
     stage: "native" as const,
     receivedAt: 1,
   });
-  const seed = (id: string) => {
+  for (const id of ["legacy-entry", "legacy-checkpoint"]) {
     sessionManager.appendCustomEntry("intercom_delivery", { sessionId, entry: entry(id) });
-  };
-  seed("legacy-entry");
-  seed("legacy-checkpoint");
+  }
   sessionManager.appendCustomEntry("intercom_delivery", {
     sessionId,
     messageId: "legacy-checkpoint",
     stage: "native",
   });
-  for (const id of ["legacy-entry", "legacy-checkpoint"]) {
-    journal.reset();
-    Array.from(journal.restore(native.context, 1, true));
-    assert.equal(journal.pendingKind(id), "queue-owned");
-  }
+  journal.reset();
+  Array.from(journal.restore(native.context, 1, true));
+  assert.equal(journal.pendingKind("legacy-entry"), "queue-owned");
+  assert.equal(journal.pendingKind("legacy-checkpoint"), "queue-owned");
 });
 
 nodeTest(
   "failed journal appends and cancelled restores leave committed inbound state intact",
   async (t) => {
-    const sessionManager = SessionManager.inMemory();
-    const native = await createNativeSessionFixture({
-      cwd: process.cwd(),
-      agentDir: getPiAgentDir(),
-      sessionManager,
-    });
-    t.after(native.dispose);
-    const sessionId = sessionManager.getSessionId();
-    const journal = new InboundJournal(native.pi, {
-      currentSessionId: sessionId,
-      live: () => native.context,
-    });
+    const { sessionManager, native, sessionId, journal } = await createJournalFixture(t);
     const entry = (id: string) => ({
       from: { id: "peer", cwd: "/tmp", model: "fixture" },
       message: { id, timestamp: 1, content: { text: id } },
@@ -296,20 +283,7 @@ nodeTest(
 );
 
 nodeTest("failed native delivery retries the handoff on the fallback schedule", async (t) => {
-  const sessionManager = SessionManager.inMemory();
-  const native = await createNativeSessionFixture({
-    cwd: process.cwd(),
-    agentDir: getPiAgentDir(),
-    sessionManager,
-  });
-  t.after(native.dispose);
-  const lifecycle = {
-    generation: 1,
-    currentSessionId: sessionManager.getSessionId(),
-    live: () => native.context,
-    deliveryMode: () => "trigger" as const,
-  };
-  const journal = new InboundJournal(native.pi, lifecycle);
+  const { native, lifecycle, journal } = await createJournalFixture(t, "trigger");
   const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, {
     reporter: new BackgroundReporter(() => null),
     syncStatus: () => undefined,
@@ -339,22 +313,7 @@ nodeTest("failed native delivery retries the handoff on the fallback schedule", 
 });
 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
-  const sessionManager = SessionManager.inMemory();
-  const native = await createNativeSessionFixture({
-    cwd: process.cwd(),
-    agentDir: getPiAgentDir(),
-    sessionManager,
-  });
-  t.after(native.dispose);
-  const lifecycle = {
-    generation: 1,
-    currentSessionId: sessionManager.getSessionId(),
-    live: () => native.context,
-    accepts: () => true,
-    markActivity: () => undefined,
-    deliveryMode: () => "steer" as const,
-  };
-  const journal = new InboundJournal(native.pi, lifecycle);
+  const { sessionManager, native, lifecycle, journal } = await createJournalFixture(t, "steer");
   const hooks = { syncStatus: () => undefined, reporter: new BackgroundReporter(lifecycle.live) };
   const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, hooks);
   const inbound = new IntercomInbound(lifecycle, { delivery, journal, connection: hooks });
@@ -538,7 +497,7 @@ nodeTest(
 );
 
 nodeTest(
-  "Intercom suffix reconciliation skips getEntry image hydration across toolResult screenshots",
+  "Intercom reconciliation skips unchanged-leaf scans and avoids getEntry hydration across screenshots",
   async (t) => {
     const sessionManager = SessionManager.inMemory();
     sessionManager.appendMessage({ role: "user", timestamp: 1, content: "start" });
@@ -572,6 +531,16 @@ nodeTest(
       },
       "queued",
     );
+
+    const getBranch = t.mock.method(sessionManager, "getBranch");
+    const getEntries = t.mock.method(sessionManager, "getEntries");
+    const getEntry = t.mock.method(sessionManager, "getEntry");
+    journal.reconcileConsumed(ctx);
+    assert.equal(getBranch.mock.callCount(), 0);
+    assert.equal(getEntries.mock.callCount(), 0);
+    assert.equal(getEntry.mock.callCount(), 0);
+    assert.equal(journal.size, 1);
+
     sessionManager.appendMessage({
       role: "toolResult",
       toolCallId: "call-1",
@@ -583,65 +552,21 @@ nodeTest(
     sessionManager.appendCustomMessageEntry("intercom_message", "ping", false, {
       message: { id: "msg-1" },
     });
-    const getEntry = t.mock.method(sessionManager, "getEntry");
     journal.reconcileConsumed(ctx);
     assert.equal(getEntry.mock.callCount(), 0);
     assert.equal(journal.size, 0);
   },
 );
 
-nodeTest(
-  "Intercom reconciliation avoids scanning branch or entries when the leaf is unchanged",
-  async (t) => {
-    const sessionManager = SessionManager.inMemory();
-    sessionManager.appendMessage({ role: "user", timestamp: 1, content: "start" });
-    let journal!: InboundJournal;
-    const native = await createNativeSessionFixture({
-      cwd: process.cwd(),
-      agentDir: getPiAgentDir(),
-      sessionManager,
-      configure: (pi) => {
-        journal = new InboundJournal(
-          pi,
-          new IntercomLifecycle(
-            pi,
-            loadConfig(() => undefined),
-          ),
-        );
-      },
-      bindExtensions: true,
-    });
-    t.after(native.dispose);
-    const ctx = native.context;
-    journal.reconcileConsumed(ctx);
-    journal.remember(
-      {
-        from: { id: "peer-id", name: "peer", cwd: process.cwd(), model: "faux" },
-        message: {
-          id: "msg-unchanged-leaf",
-          content: { text: "ping" },
-          timestamp: 2,
-        },
-      },
-      "queued",
-    );
-    const getBranch = t.mock.method(sessionManager, "getBranch");
-    const getEntries = t.mock.method(sessionManager, "getEntries");
-    const getEntry = t.mock.method(sessionManager, "getEntry");
-    journal.reconcileConsumed(ctx);
-    assert.equal(getBranch.mock.callCount(), 0);
-    assert.equal(getEntries.mock.callCount(), 0);
-    assert.equal(getEntry.mock.callCount(), 0);
-    assert.equal(journal.size, 1);
-  },
-);
-
-nodeTest("BackgroundReporter does not invoke context() during TUI shutdown reports", () => {
+nodeTest("BackgroundReporter does not invoke context() during TUI shutdown reports", (t) => {
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-bg-report-"));
+  t.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));
   let contextCalls = 0;
   const reporter = new BackgroundReporter(() => {
     contextCalls += 1;
     return null;
   });
+  reporter.start(agentDir);
   reporter.shutdown();
   assert.equal(contextCalls, 1);
   reporter.report("owner-shutdown", "shutdown diagnostic");

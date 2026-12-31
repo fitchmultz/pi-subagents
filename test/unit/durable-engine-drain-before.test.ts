@@ -220,9 +220,8 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "a queued beforePrimary keep watch resumes the inbox after host failure under keep",
-  async () => {
+for (const mode of ["running", "stopping", "legacy stopping"] as const) {
+  nodeTest(`a queued keep resumes after host failure while ${mode}`, async () => {
     const h = memory();
     const first = await h.call("delegate", { task: "original" }, 1);
     const child = numberValue(first["conversationId"]);
@@ -234,71 +233,7 @@ nodeTest(
       "queued",
     );
     assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "flush");
-    const primary = h.admissions[0];
-    assert.ok(primary);
-    h.settle(primary.id, "finished");
-    const next = await h.runs(
-      "continue",
-      numberValue(first["runId"]),
-      { prompt: "next", readOnly: true },
-      3,
-    );
-    const nextReporter = numberValue(next["reporterId"]);
-    const hostId = await h.hostAdmit(child, "host live");
-    assert.equal(h.submissions.get(hostId)?.status, "placed");
-    const watching = await h.step(nextReporter);
-    assert.equal(watching["status"], "running");
-    assert.equal(record(watching["checkpoint"])["phase"], "watch");
-    const before = h.admissions.findLast(
-      (item) =>
-        item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
-    );
-    assert.ok(before);
-    assert.equal(h.submissions.get(before.id)?.status, "queued");
-    assert.deepEqual(h.inbox(child).items, [{ id: before.id, mode: "steer", onAbort: "keep" }]);
-    h.settleRun(child, { reason: "model_error" });
-    const woke = await h.step(nextReporter);
-    assert.equal(woke["status"], "running");
-    assert.equal(record(woke["checkpoint"])["phase"], "dispatch");
-    h.failures.continuePlacesInbox = true;
-    const resumed = await h.step(nextReporter);
-    assert.equal(resumed["status"], "sleeping");
-    assert.equal(record(resumed["checkpoint"])["phase"], "dispatch");
-    assert.deepEqual(
-      records(resumed["signals"]).map((item) => item["key"]),
-      ["before:2", "stop"],
-    );
-    assert.equal(h.submissions.get(before.id)?.status, "placed");
-    assert.equal(h.doc(h.live, child).run?.inputs.includes(before.id), true);
-    h.settleRun(child, { answer: "before answer" });
-    const admitted = await h.step(nextReporter);
-    assert.equal(admitted["status"], "sleeping");
-    assert.equal(record(admitted["checkpoint"])["phase"], "settled");
-    const nextPrimary = h.admissions.findLast(
-      (item) => item.conversationId === child && item.draft.content === "next",
-    );
-    assert.ok(nextPrimary);
-    assert.equal(h.submissions.get(nextPrimary.id)?.status, "placed");
-  },
-);
-
-nodeTest(
-  "drainBefore watches a queued kept before and resumes it after host failure under keep",
-  async () => {
-    const h = memory();
-    const first = await h.call("delegate", { task: "original" }, 1);
-    const child = numberValue(first["conversationId"]);
-    const reporter = numberValue(first["reporterId"]);
-    assert.equal(
-      (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 2))[
-        "status"
-      ],
-      "queued",
-    );
-    assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "flush");
-    const primary = h.admissions[0];
-    assert.ok(primary);
-    h.settle(primary.id, "finished");
+    h.settle(numberValue(h.admissions[0]?.id), "finished");
     const next = await h.runs(
       "continue",
       numberValue(first["runId"]),
@@ -309,89 +244,67 @@ nodeTest(
     const nextReporter = numberValue(next["reporterId"]);
     const hostId = await h.hostAdmit(child, "host live");
     assert.equal(h.submissions.get(hostId)?.status, "placed");
-    assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "watch");
+    const watching = await h.step(nextReporter);
+    assert.equal(watching["status"], "running");
+    const checkpoint = record(watching["checkpoint"]);
+    assert.equal(checkpoint["phase"], "watch");
     const before = h.admissions.findLast(
       (item) =>
         item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
     );
     assert.ok(before);
     assert.equal(h.submissions.get(before.id)?.status, "queued");
-    assert.equal((await h.runs("stop", nextId, {}, 4))["status"], "stopping");
-    const stoppedDispatch = await h.step(nextReporter);
-    assert.equal(stoppedDispatch["status"], "running");
-    assert.equal(record(stoppedDispatch["checkpoint"])["phase"], "dispatch");
-    const draining = await h.step(nextReporter);
-    assert.equal(draining["status"], "running");
-    assert.equal(record(draining["checkpoint"])["phase"], "watch");
-    assert.equal(record(draining["checkpoint"])["draining"], true);
+    assert.deepEqual(h.inbox(child).items, [{ id: before.id, mode: "steer", onAbort: "keep" }]);
+
+    if (mode === "legacy stopping") {
+      // Older journals omitted keep on the beforePrimary checkpoint.
+      delete record(checkpoint["before"])["keep"];
+    }
+    const phase = mode === "running" ? "dispatch" : "drainBefore";
+    if (mode !== "running") {
+      assert.equal((await h.runs("stop", nextId, {}, 4))["status"], "stopping");
+      assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "dispatch");
+      const draining = await h.step(nextReporter);
+      assert.equal(draining["status"], "running");
+      const drainingCheckpoint = record(draining["checkpoint"]);
+      assert.equal(drainingCheckpoint["phase"], "watch");
+      assert.equal(drainingCheckpoint["draining"], true);
+      assert.equal(h.submissions.get(before.id)?.status, "queued");
+      assert.ok(h.inbox(child).items.some((item) => item.id === before.id));
+    }
+
     h.settleRun(child, { reason: "model_error" });
     const woke = await h.step(nextReporter);
     assert.equal(woke["status"], "running");
-    assert.equal(record(woke["checkpoint"])["phase"], "drainBefore");
+    assert.equal(record(woke["checkpoint"])["phase"], phase);
     h.failures.continuePlacesInbox = true;
     const resumed = await h.step(nextReporter);
     assert.equal(resumed["status"], "sleeping");
-    assert.equal(record(resumed["checkpoint"])["phase"], "drainBefore");
+    assert.equal(record(resumed["checkpoint"])["phase"], phase);
     assert.equal(h.submissions.get(before.id)?.status, "placed");
     assert.equal(h.doc(h.live, child).run?.inputs.includes(before.id), true);
-    h.settleRun(child, { answer: "delivered" });
-    const done = await h.step(nextReporter);
-    assert.equal(done["status"], "terminal");
-    const finished = await h.runs("inspect", nextId);
-    assert.equal(finished["status"], "aborted");
-  },
-);
 
-nodeTest("legacy before checkpoints without keep default to kept through drainBefore", async () => {
-  const h = memory();
-  const first = await h.call("delegate", { task: "original" }, 1);
-  const child = numberValue(first["conversationId"]);
-  const reporter = numberValue(first["reporterId"]);
-  assert.equal(
-    (await h.call("intercom", { action: "send", to: child, message: "before keep" }, 2))["status"],
-    "queued",
-  );
-  assert.equal(record((await h.step(reporter))["checkpoint"])["phase"], "flush");
-  const primary = h.admissions[0];
-  assert.ok(primary);
-  h.settle(primary.id, "finished");
-  const next = await h.runs(
-    "continue",
-    numberValue(first["runId"]),
-    { prompt: "next", readOnly: true },
-    3,
-  );
-  const nextReporter = numberValue(next["reporterId"]);
-  const hostId = await h.hostAdmit(child, "host live");
-  assert.equal(h.submissions.get(hostId)?.status, "placed");
-  assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "watch");
-  const before = h.admissions.findLast(
-    (item) =>
-      item.conversationId === child && item.draft.content === "Intercom from 1: before keep",
-  );
-  assert.ok(before);
-  const stored = h.tasks.get(nextReporter);
-  assert.ok(stored);
-  const legacyBefore = record(record(record(stored.state)["checkpoint"])["before"]);
-  delete legacyBefore["keep"];
-  assert.equal(legacyBefore["keep"], undefined);
-  assert.equal(h.submissions.get(before.id)?.status, "queued");
-  assert.equal((await h.runs("stop", numberValue(next["runId"]), {}, 4))["status"], "stopping");
-  assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "dispatch");
-  const draining = await h.step(nextReporter);
-  assert.equal(draining["status"], "running");
-  assert.equal(record(draining["checkpoint"])["phase"], "watch");
-  assert.equal(record(draining["checkpoint"])["draining"], true);
-  assert.equal(h.submissions.get(before.id)?.status, "queued");
-  assert.ok(h.inbox(child).items.some((item) => item.id === before.id));
-  h.settleRun(child, { reason: "model_error" });
-  assert.equal(record((await h.step(nextReporter))["checkpoint"])["phase"], "drainBefore");
-  h.failures.continuePlacesInbox = true;
-  assert.equal((await h.step(nextReporter))["status"], "sleeping");
-  assert.equal(h.submissions.get(before.id)?.status, "placed");
-  h.settleRun(child, { answer: "delivered" });
-  assert.equal((await h.step(nextReporter))["status"], "terminal");
-});
+    if (mode === "running") {
+      assert.deepEqual(
+        records(resumed["signals"]).map((item) => item["key"]),
+        ["before:2", "stop"],
+      );
+      h.settleRun(child, { answer: "before answer" });
+      const admitted = await h.step(nextReporter);
+      assert.equal(admitted["status"], "sleeping");
+      assert.equal(record(admitted["checkpoint"])["phase"], "settled");
+      const primary = h.admissions.findLast(
+        (item) => item.conversationId === child && item.draft.content === "next",
+      );
+      assert.ok(primary);
+      assert.equal(h.submissions.get(primary.id)?.status, "placed");
+    } else {
+      h.settleRun(child, { answer: "delivered" });
+      assert.equal((await h.step(nextReporter))["status"], "terminal");
+      assert.equal((await h.runs("inspect", nextId))["status"], "aborted");
+    }
+  });
+}
 
 nodeTest("stopBeforeDispatch withdraws a queued unkept beforePrimary submission", async () => {
   const h = memory();
