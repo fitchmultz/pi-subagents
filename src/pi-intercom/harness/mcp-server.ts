@@ -15,8 +15,9 @@ import { childToolHelp, INSPECT_MAX_BYTES, intercomToolHelp } from "../../agent/
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
 import { hasErrorCode } from "../../shared/unknown.ts";
+import { isLastMessageResult } from "../broker/last.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
-import { errorMessage, isRecord } from "../validation.ts";
+import { errorMessage, isRecord, isUnknownArray } from "../validation.ts";
 import { BoundedLineBuffer } from "./line-buffer.ts";
 
 const SUPPORTED_MCP_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -184,15 +185,11 @@ function packageVersion(): string {
   }
 }
 
-function negotiateProtocolVersion(params: Readonly<Record<string, unknown>>): string {
-  const requested = params["protocolVersion"];
-  if (
-    typeof requested === "string" &&
-    SUPPORTED_MCP_PROTOCOLS.some((version) => version === requested)
-  ) {
-    return requested;
-  }
-  return DEFAULT_MCP_PROTOCOL;
+function negotiateProtocolVersion(params: Readonly<Record<string, unknown>>) {
+  return (
+    SUPPORTED_MCP_PROTOCOLS.find((version) => version === params["protocolVersion"]) ??
+    DEFAULT_MCP_PROTOCOL
+  );
 }
 
 function stripNullOptionals(
@@ -309,10 +306,72 @@ function parseJsonRpcId(value: unknown): JsonRpcId | undefined {
   return;
 }
 
+function lastMcpDetails(details: Readonly<Record<string, unknown>>) {
+  const { error, reasonCode, recipient } = details;
+  if (!isLastMessageResult(details) || "error" in details) {
+    return {
+      error: error === true ? true : undefined,
+      reasonCode: typeof reasonCode === "string" ? reasonCode : undefined,
+    };
+  }
+  const { session, entryId, text, offset, totalLength, nextOffset, latestTurnError } = details;
+  return {
+    // History displays the reader's identity and status, not its full presence metadata.
+    session: { id: session.id, name: session.name, status: session.status },
+    recipient: typeof recipient === "string" ? recipient : undefined,
+    entryId,
+    text,
+    offset,
+    totalLength,
+    nextOffset,
+    latestTurnError:
+      latestTurnError === undefined
+        ? undefined
+        : { entryId: latestTurnError.entryId, error: latestTurnError.error },
+  };
+}
+
+function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike) {
+  if (call.tool !== "intercom" || result.details === undefined) {
+    return;
+  }
+  const { action } = call.value;
+  if (action !== "send" && action !== "last") {
+    return;
+  }
+  const { details } = result;
+  const rows =
+    typeof call.value.to !== "string" && isUnknownArray(details["results"])
+      ? details["results"].filter(isRecord)
+      : undefined;
+  // Clients that prefer structured results still need recovery guidance and row errors.
+  const summary =
+    action === "send" ||
+    result.isError === true ||
+    rows?.some((row) => row["isError"] === true) === true
+      ? result.content.map(({ text }) => text).join("\n")
+      : undefined;
+  if (action === "send") {
+    return { ...details, summary };
+  }
+  if (rows === undefined) {
+    return { ...lastMcpDetails(details), summary };
+  }
+  return {
+    results: rows.map(({ to, isError, details: row }) => ({
+      to,
+      isError,
+      details: isRecord(row) ? lastMcpDetails(row) : {},
+    })),
+    summary,
+  };
+}
+
 export class ExternalMcpServer<TContext> {
   private readonly dispatcher: ExternalMcpDispatcher<TContext>;
   private readonly version = packageVersion();
   private readonly inflight = new Map<string | number, AbortController>();
+  private protocolVersion: (typeof SUPPORTED_MCP_PROTOCOLS)[number] = DEFAULT_MCP_PROTOCOL;
 
   constructor(dispatcher: ExternalMcpDispatcher<TContext>) {
     this.dispatcher = dispatcher;
@@ -356,6 +415,9 @@ export class ExternalMcpServer<TContext> {
       if (!controller.signal.aborted) {
         writeResult(id, {
           content: result.content,
+          ...(this.protocolVersion >= "2025-06-18"
+            ? { structuredContent: intercomMcpContent(parsed, result) }
+            : {}),
           ...(result.isError === true ? { isError: true } : {}),
         });
       }
@@ -380,8 +442,9 @@ export class ExternalMcpServer<TContext> {
   ): Promise<void> {
     switch (method) {
       case "initialize":
+        this.protocolVersion = negotiateProtocolVersion(params);
         writeResult(id, {
-          protocolVersion: negotiateProtocolVersion(params),
+          protocolVersion: this.protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: SERVER_NAME, version: this.version },
         });

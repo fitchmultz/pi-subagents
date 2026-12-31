@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { addAbortListener, once } from "node:events";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
-import { BROKER_REGISTRATION_TIMEOUT_MS } from "../broker/connection.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import { harnessControlSocketPath } from "../broker/paths.ts";
 import { MAX_TIMER_MS } from "../config.ts";
+import { sendFailure } from "../outbound-results.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import { isRecord } from "../validation.ts";
@@ -84,7 +84,7 @@ export interface WaitInboundResponse {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
-const MCP_TOOL_TIMEOUT_MS = 120_000;
+export const MCP_TOOL_TIMEOUT_MS = 120_000;
 const SPAWN_WAIT_MS = 5000;
 const SPAWN_RETRY_MS = 50;
 const MAX_HUB_REPLY_BYTES = 16 * 1024 * 1024;
@@ -94,9 +94,44 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
-function combineTimeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+async function readHubReply(
+  socket: net.Socket,
+  acceptBudget?: (line: string) => boolean,
+): Promise<string | undefined> {
+  let budgetFrame = acceptBudget;
+  const buffer = new BoundedLineBuffer(MAX_HUB_REPLY_BYTES);
+  for await (const chunk of socket) {
+    if (!Buffer.isBuffer(chunk)) {
+      return;
+    }
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start);
+      if (!buffer.append(chunk.subarray(start, newline === -1 ? chunk.length : newline))) {
+        return;
+      }
+      if (newline === -1) {
+        break;
+      }
+      const line = buffer.take();
+      if (line === undefined || budgetFrame?.(line) !== true) {
+        return line;
+      }
+      budgetFrame = undefined;
+      start = newline + 1;
+    }
+  }
+  const line = buffer.take()?.trim();
+  return line === "" ? undefined : line;
+}
+
+function readToolBudget(line: string, timeoutMs: number): number | undefined {
+  const budget = line.startsWith('{"toolTimeoutMs":')
+    ? parseResponseLine(line)?.["toolTimeoutMs"]
+    : undefined;
+  return typeof budget === "number" && Number.isInteger(budget) && budget > timeoutMs
+    ? Math.min(budget, MAX_TIMER_MS)
+    : undefined;
 }
 
 export async function readLineFromSocket(
@@ -104,38 +139,44 @@ export async function readLineFromSocket(
   payload: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  acceptToolBudget = false,
 ): Promise<{ readonly connected: boolean; readonly line?: string | undefined }> {
-  const combined = combineTimeoutSignal(timeoutMs, signal);
-  if (combined.aborted) {
+  if (signal?.aborted === true) {
     return { connected: false };
   }
+  const startedAt = performance.now();
+  const initial = AbortSignal.timeout(timeoutMs);
+  const timeout = acceptToolBudget ? new AbortController() : undefined;
+  let deadline = timeout && addAbortListener(initial, () => timeout.abort());
+  const timer = timeout?.signal ?? initial;
+  const combined = signal ? AbortSignal.any([signal, timer]) : timer;
+  const acceptBudget =
+    timeout &&
+    ((line: string) => {
+      const budget = readToolBudget(line, timeoutMs);
+      if (budget === undefined) {
+        return false;
+      }
+      deadline?.[Symbol.dispose]();
+      const remaining = Math.max(1, budget - Math.floor(performance.now() - startedAt));
+      deadline = addAbortListener(AbortSignal.timeout(remaining), () => timeout.abort());
+      return true;
+    });
   const socket = net.createConnection({ path: socketPath, signal: combined });
   socket.on("error", () => {
     // Errors surface through once()/async iteration; ignore late errors during destroy.
   });
   let connected = false;
-  const buffer = new BoundedLineBuffer(MAX_HUB_REPLY_BYTES);
   try {
     await once(socket, "connect", { signal: combined });
     connected = true;
     socket.write(`${payload}\n`);
-    for await (const chunk of socket) {
-      if (!Buffer.isBuffer(chunk)) {
-        return { connected };
-      }
-      const newline = chunk.indexOf(10);
-      if (!buffer.append(newline === -1 ? chunk : chunk.subarray(0, newline))) {
-        return { connected };
-      }
-      if (newline !== -1) {
-        return { connected: true, line: buffer.take() };
-      }
-    }
-    const line = buffer.take()?.trim();
-    return { connected: true, line: line === "" ? undefined : line };
+    const line = await readHubReply(socket, acceptBudget);
+    return line === undefined ? { connected } : { connected, line };
   } catch {
     return { connected };
   } finally {
+    deadline?.[Symbol.dispose]();
     socket.destroy();
   }
 }
@@ -367,38 +408,58 @@ export function parseJsonRecord(raw: string): Readonly<Record<string, unknown>> 
   return parseResponseLine(raw);
 }
 
-export function parseHubToolResult(
+function hubToolResult(
   response: Readonly<Record<string, unknown>> | undefined,
-): ToolResultLike {
-  if (!response || !isRecord(response["result"]) || !Array.isArray(response["result"]["content"])) {
-    return toolError("pi-intercom harness hub daemon did not return a valid tool response.");
+): ToolResultLike | undefined {
+  const result = response?.["result"];
+  if (!isRecord(result) || !Array.isArray(result["content"])) {
+    return;
   }
-  const content = response["result"]["content"]
+  const content = result["content"]
     .filter(
       (item): item is Readonly<Record<string, unknown>> =>
         isRecord(item) && item["type"] === "text" && typeof item["text"] === "string",
     )
     .map((item) => ({ type: "text" as const, text: String(item["text"]) }));
+  if (content.length === 0) {
+    return;
+  }
   return {
-    content: content.length > 0 ? content : [{ type: "text", text: "" }],
-    ...(response["result"]["isError"] === true ? { isError: true } : {}),
+    content,
+    ...(result["isError"] === true ? { isError: true } : {}),
+    ...(isRecord(result["details"]) ? { details: result["details"] } : {}),
   };
 }
 
-export async function sendHubRequest(
+const INVALID_TOOL_RESPONSE =
+  "pi-intercom harness hub daemon did not return a valid tool response.";
+
+export function parseHubToolResult(
+  response: Readonly<Record<string, unknown>> | undefined,
+): ToolResultLike {
+  return hubToolResult(response) ?? toolError(INVALID_TOOL_RESPONSE);
+}
+
+async function exchangeHubRequest(
   request: HubRequest,
   options: {
     readonly spawn?: boolean | undefined;
     readonly timeoutMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   } = {},
-): Promise<Readonly<Record<string, unknown>> | undefined> {
+  acceptToolBudget = false,
+): Promise<{
+  readonly connected: boolean;
+  readonly response?: Readonly<Record<string, unknown>> | undefined;
+}> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const serialized = JSON.stringify(request);
+  const serialized = JSON.stringify(
+    acceptToolBudget ? { ...request, reportToolBudget: true } : request,
+  );
   if (Buffer.byteLength(serialized) > MAX_FRAME_SIZE_BYTES) {
     const message = `Harness hub request exceeds the ${MAX_FRAME_SIZE_BYTES}-byte limit.`;
     if (request.type === "tool") {
-      return { result: toolError(message) };
+      return { connected: false, response: { result: toolError(message) } };
     }
     throw new Error(message);
   }
@@ -407,39 +468,48 @@ export async function sendHubRequest(
     serialized,
     timeoutMs,
     options.signal,
+    acceptToolBudget,
   );
   if (!attempt.connected && options.spawn === true && options.signal?.aborted !== true) {
     const socketPath = await ensureHarnessDaemonRunning();
-    attempt = await readLineFromSocket(socketPath, serialized, timeoutMs, options.signal);
+    attempt = await readLineFromSocket(
+      socketPath,
+      serialized,
+      timeoutMs,
+      options.signal,
+      acceptToolBudget,
+    );
   }
-  return parseResponseLine(attempt.line);
+  return { connected: attempt.connected, response: parseResponseLine(attempt.line) };
+}
+
+export async function sendHubRequest(
+  request: HubRequest,
+  options?: Parameters<typeof exchangeHubRequest>[1],
+): Promise<Readonly<Record<string, unknown>> | undefined> {
+  return (await exchangeHubRequest(request, options)).response;
 }
 
 export async function sendHubToolRequest(
   request: Extract<HubRequest, { type: "tool" }>,
   signal: AbortSignal,
 ): Promise<ToolResultLike> {
-  let timeoutMs = MCP_TOOL_TIMEOUT_MS;
-  const { args } = request;
+  const { connected, response } = await exchangeHubRequest(
+    request,
+    { spawn: true, timeoutMs: MCP_TOOL_TIMEOUT_MS, signal },
+    request.tool === "intercom",
+  );
+  const result = hubToolResult(response);
   if (
-    !signal.aborted &&
+    result === undefined &&
+    connected &&
     request.tool === "intercom" &&
-    isRecord(args) &&
-    args["action"] === "list" &&
-    args["device"] === "all"
+    isRecord(request.args) &&
+    request.args["action"] === "send"
   ) {
-    // The running hub owns the SSH budget, even when the adapter uses a different profile.
-    const hub = await sendHubRequest({ type: "ping" }, { spawn: true, signal });
-    const listTimeoutMs = hub?.["listTimeoutMs"];
-    if (typeof listTimeoutMs === "number" && Number.isInteger(listTimeoutMs) && listTimeoutMs > 0) {
-      // Allow for the hub to join its local broker before starting the parallel SSH lists.
-      timeoutMs = Math.min(
-        MAX_TIMER_MS,
-        Math.max(timeoutMs, listTimeoutMs + SPAWN_WAIT_MS + BROKER_REGISTRATION_TIMEOUT_MS),
-      );
-    }
+    return sendFailure(new Error(INVALID_TOOL_RESPONSE), { kind: "unconfirmed" });
   }
-  return parseHubToolResult(await sendHubRequest(request, { spawn: true, timeoutMs, signal }));
+  return result ?? toolError(INVALID_TOOL_RESPONSE);
 }
 
 export async function waitHubInbound(options: {

@@ -51,10 +51,11 @@ export function formatLastPage(
     result.latestTurnError === undefined
       ? ""
       : `\nLatest turn failed (${result.latestTurnError.entryId}): ${result.latestTurnError.error}`;
+  const recipient = device === undefined ? result.session.id : `${result.session.id}@${device}`;
   const next =
     result.nextOffset === undefined
       ? ""
-      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: device === undefined ? result.session.id : `${result.session.id}@${device}`, exact: true, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
+      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: recipient, exact: true, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
   return {
     content: [
       { type: "text", text: result.text },
@@ -63,7 +64,7 @@ export function formatLastPage(
         text: `Session: ${identity}\nStatus: ${result.session.status ?? "unknown"}${failure}\n${page}${end}${next}`,
       },
     ],
-    details: { ...result },
+    details: { ...result, recipient },
   };
 }
 

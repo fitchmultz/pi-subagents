@@ -1025,6 +1025,7 @@ nodeTest(
     });
     const codexListText = mcpText(codexListResp);
     assert.match(codexListText, /pi-coordinator/);
+    assert.equal(record(codexListResp["result"])["structuredContent"], undefined);
     assert.match(
       codexListText,
       /Claude Reviewer.*tool: mcp__pi-intercom__intercom.*working_on:Auditing OAuth tokens/,
@@ -1045,6 +1046,9 @@ nodeTest(
       _meta: { "claudecode/toolUseId": "toolu_claude_claim_1" },
     });
     assert.match(mcpText(codexLastFromClaude), /Codex finalized schema patch\./);
+    const claudePage = record(record(codexLastFromClaude["result"])["structuredContent"]);
+    assert.equal(record(claudePage["session"])["id"], codexId);
+    assert.equal(claudePage["text"], "Codex finalized schema patch.");
 
     const agyLastFromCodex = await codexMcp.call("tools/call", {
       name: "intercom",
@@ -1052,6 +1056,22 @@ nodeTest(
       _meta: { threadId: codexThreadId, sessionId: codexThreadId },
     });
     assert.match(mcpText(agyLastFromCodex), /Agy finalized report\./);
+    assert.equal(
+      record(record(record(agyLastFromCodex["result"])["structuredContent"])["session"])["id"],
+      agyId,
+    );
+    const lastFromAgy = await agyMcp.call("tools/call", {
+      name: "intercom",
+      arguments: { action: "last", to: [claudeId, codexId], exact: true },
+      _meta: { "antigravity.google/conversation_id": agyConvId },
+    });
+    const agyResults = records(
+      record(record(lastFromAgy["result"])["structuredContent"])["results"],
+    );
+    assert.deepEqual(
+      agyResults.map((row) => record(record(row["details"])["session"])["id"]),
+      [claudeId, codexId],
+    );
 
     // 7. Busy steering: Pi -> Claude (drained on PostToolBatch) & Claude -> Codex (busy drained on PostToolUse).
     assert.equal((await piPeer.send(claudeId, { text: "Check refresh rotation" })).accepted, true);
@@ -1188,12 +1208,12 @@ nodeTest(
     piPeer.on("message", (_from: SessionInfo, message: Message) => {
       piInbox.push(message);
     });
-    await codexMcp.call("tools/call", {
+    const codexPiReceipt = await codexMcp.call("tools/call", {
       name: "intercom",
       arguments: { action: "send", to: "pi-coordinator", message: "Hello from Codex" },
       _meta: { threadId: codexThreadId, sessionId: codexThreadId },
     });
-    await claudeMcp.call("tools/call", {
+    const claudePiReceipt = await claudeMcp.call("tools/call", {
       name: "intercom",
       arguments: { action: "send", to: "pi-coordinator", message: "Hello from Claude" },
       _meta: { "claudecode/toolUseId": "toolu_claude_claim_1" },
@@ -1204,6 +1224,17 @@ nodeTest(
         ? true
         : undefined,
     );
+    for (const [receipt, from] of [
+      [codexPiReceipt, "Codex"],
+      [claudePiReceipt, "Claude"],
+    ] as const) {
+      const details = record(record(receipt["result"])["structuredContent"]);
+      assert.equal(details["recipient"], "pi-coord-4way-0001");
+      assert.equal(
+        details["messageId"],
+        piInbox.find((item) => item.content.text === `Hello from ${from}`)?.id,
+      );
+    }
 
     // 10. Claude /clear identity transition: PreToolUse with new session_id routes MCP call accurately
     // even when MCP server still holds the startup CLAUDE_CODE_SESSION_ID env var.

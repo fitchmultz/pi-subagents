@@ -75,7 +75,7 @@ const PRIVATE_SSH_OPTIONS = [
   "-o",
   "TCPKeepAlive=no",
 ];
-const SSH_TIMEOUT_MS = 30_000;
+export const SSH_TIMEOUT_MS = 30_000;
 export const PUBLISH_LIVENESS_STALE_MS = 60_000;
 export const PUBLISH_PROBE_TIMEOUT_MS = 5000;
 
