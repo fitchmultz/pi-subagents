@@ -296,19 +296,40 @@ function holdProjectLists(t: TestContext, count: number) {
   };
 }
 
-async function activeLeadFixture(t: TestContext, cwd: string): Promise<IntercomClient> {
-  execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+async function connectLeadWitness(
+  t: TestContext,
+  cwd: string,
+  name = "slow-overlap",
+  leadPaths?: readonly string[] | "pending",
+): Promise<IntercomClient> {
   const witness = new IntercomClient();
   t.after(() => witness.disconnect());
   await witness.connect({
     ...(await resolveSessionGitContext(cwd)),
-    name: "slow-overlap",
+    name,
     model: "fixture",
     incarnation: randomUUID(),
   });
-  witness.updatePresence({ leadPaths: ["theirs.ts"] });
-  await witness.listSessions();
+  if (leadPaths !== undefined) {
+    witness.updatePresence({ leadPaths });
+    await witness.listSessions();
+  }
   return witness;
+}
+
+async function activeLeadFixture(
+  t: TestContext,
+  cwd: string,
+  leadPaths: readonly string[] | "pending" = ["theirs.ts"],
+): Promise<IntercomClient> {
+  execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+  return await connectLeadWitness(t, cwd, "slow-overlap", leadPaths);
+}
+
+function statusCheckTurn() {
+  return fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+    stopReason: "toolUse",
+  });
 }
 
 function leadContext({ messages }: TranscriptContext): string {
@@ -555,34 +576,20 @@ nodeTest(
   "native project leads show known peer names while peer paths stay pending and add paths on the next turn",
   async (t) => {
     const cwd = path.join(root, "pending-peer-paths");
-    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
-    const witness = new IntercomClient();
-    t.after(() => witness.disconnect());
-    await witness.connect({
-      ...(await resolveSessionGitContext(cwd)),
-      name: "ready-peer",
-      model: "fixture",
-      incarnation: randomUUID(),
-    });
-    witness.updatePresence({ leadPaths: "pending" });
-    await witness.projectLeads(true);
+    const witness = await activeLeadFixture(t, cwd, "pending");
     const reader = await makeSession(t, "pending-reader", { cwd });
-    const check = () =>
-      fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
-        stopReason: "toolUse",
-      });
     const requests: string[] = [];
     reader.faux.setResponses([
       async (context) => {
         requests.push(leadContext(context));
         witness.updatePresence({ leadPaths: ["theirs.ts"] });
-        await witness.projectLeads(true);
+        await witness.listSessions();
         await executeIntercom(reader, { action: "list" });
-        return check();
+        return statusCheckTurn();
       },
       (context) => {
         requests.push(leadContext(context));
-        return check();
+        return statusCheckTurn();
       },
       (context) => {
         requests.push(leadContext(context));
@@ -591,10 +598,55 @@ nodeTest(
     ]);
     await reader.session.prompt("Begin.");
     assert.equal(requests.length, 3);
-    assert.match(requests[0] ?? "", /ready-peer/u);
+    assert.match(requests[0] ?? "", /slow-overlap/u);
     assert.doesNotMatch(requests[0] ?? "", /theirs\.ts/u);
-    assert.match(requests[1] ?? "", /ready-peer.*theirs\.ts/u);
+    assert.match(requests[1] ?? "", /slow-overlap.*theirs\.ts/u);
     assert.equal(requests[2]?.match(/theirs\.ts/g)?.length, 1);
+    assert.deepEqual(reader.errors, []);
+  },
+);
+
+nodeTest(
+  "an invalidation while peer paths are pending clears the stale roster when refresh lags",
+  async (t) => {
+    const cwd = path.join(root, "invalidated-pending-refresh");
+    const witness = await activeLeadFixture(t, cwd, "pending");
+    const reader = await makeSession(t, "invalidated-reader", {
+      cwd,
+      config: { listTimeoutMs: 2_000 },
+    });
+    const held = holdProjectLists(t, 2);
+    const firstSubmitted = Promise.withResolvers<string>();
+    const secondSubmitted = Promise.withResolvers<string>();
+    const continueTurn = gate(t);
+    reader.faux.setResponses([
+      async (context) => {
+        firstSubmitted.resolve(leadContext(context));
+        await continueTurn.promise;
+        return statusCheckTurn();
+      },
+      (context) => {
+        secondSubmitted.resolve(leadContext(context));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    const run = reader.session.prompt("Begin.");
+    (await held.release(0))();
+    await executeIntercom(reader, { action: "list" });
+    witness.updatePresence({ leadPaths: null });
+    await witness.listSessions();
+    const releaseRefresh = await held.release(1);
+    const first = await firstSubmitted.promise;
+    releaseRefresh();
+    await executeIntercom(reader, { action: "list" });
+    witness.updatePresence({ name: "fresh-overlap", leadPaths: ["now.ts"] });
+    await witness.listSessions();
+    await executeIntercom(reader, { action: "list" });
+    continueTurn.resolve();
+    await run;
+    assert.doesNotMatch(first, /slow-overlap/u);
+    assert.match(await secondSubmitted.promise, /fresh-overlap.*now\.ts/u);
+    assert.doesNotMatch(await secondSubmitted.promise, /slow-overlap/u);
     assert.deepEqual(reader.errors, []);
   },
 );
@@ -631,35 +683,12 @@ exec ${shellQuote(git)} "$@"
         writeFileSync(resume, "");
         process.env["PATH"] = previousPath;
       });
-      const gitContext = await resolveSessionGitContext(cwd);
-      const witness = new IntercomClient();
-      t.after(() => witness.disconnect());
-      await witness.connect({
-        ...gitContext,
-        name: "pending-peer",
-        model: "fixture",
-        incarnation: randomUUID(),
-      });
-      witness.updatePresence({ leadPaths: "pending" });
-      let kept: IntercomClient | undefined;
+      const witness = await connectLeadWitness(t, cwd, "pending-peer", "pending");
       if (outcome === "withdrawn") {
-        kept = new IntercomClient();
-        t.after(() => kept?.disconnect());
-        await kept.connect({
-          ...gitContext,
-          name: "kept-peer",
-          model: "fixture",
-          incarnation: randomUUID(),
-        });
-        kept.updatePresence({ leadPaths: ["kept.ts"] });
+        await connectLeadWitness(t, cwd, "kept-peer", ["kept.ts"]);
       }
-      await witness.projectLeads(true);
       const reader = await makeSession(t, `own-pending-reader-${outcome}`, { cwd });
       const requests: string[] = [];
-      const check = () =>
-        fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
-          stopReason: "toolUse",
-        });
       reader.faux.setResponses(
         outcome === "resolved"
           ? [
@@ -677,7 +706,7 @@ exec ${shellQuote(git)} "$@"
                   "reader published its tracked path after ls-files resumed",
                 );
                 await executeIntercom(reader, { action: "list" });
-                return check();
+                return statusCheckTurn();
               },
               (context) => {
                 requests.push(leadContext(context));
@@ -723,43 +752,16 @@ nodeTest(
   async (t) => {
     const cwd = path.join(root, "aborted-pending-turn");
     execFileSync("git", ["init", "-q", "-b", "main", cwd]);
-    const witness = new IntercomClient();
-    t.after(() => witness.disconnect());
-    await witness.connect({
-      ...(await resolveSessionGitContext(cwd)),
-      name: "aborted-pending-peer",
-      model: "fixture",
-      incarnation: randomUUID(),
-    });
+    const witness = await connectLeadWitness(t, cwd, "aborted-pending-peer");
     const reader = await makeSession(t, "aborted-pending-reader", { cwd });
-    const secondListSent = gate(t);
-    let projectListWrites = 0;
-    const originalWrite: unknown = Reflect.get(net.Socket.prototype, "write");
-    assert.ok(typeof originalWrite === "function");
-    t.mock.method(
-      net.Socket.prototype,
-      "write",
-      function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
-        const chunk = args[0];
-        if (
-          Buffer.isBuffer(chunk) &&
-          chunk.subarray(4).toString().includes('"projectLeads":true') &&
-          ++projectListWrites === 2
-        ) {
-          secondListSent.resolve();
-        }
-        return Reflect.apply(originalWrite, this, args) === true;
-      },
-    );
+    const held = holdProjectLists(t, 2);
     const nextRequest = Promise.withResolvers<string>();
     reader.faux.setResponses([
       async () => {
         witness.updatePresence({ leadPaths: "pending" });
         await witness.listSessions();
         await executeIntercom(reader, { action: "list" });
-        return fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
-          stopReason: "toolUse",
-        });
+        return statusCheckTurn();
       },
       (context) => {
         nextRequest.resolve(leadContext(context));
@@ -767,7 +769,8 @@ nodeTest(
       },
     ]);
     const run = reader.session.prompt("Begin.");
-    await secondListSent.promise;
+    (await held.release(0))();
+    (await held.release(1))();
     await executeIntercom(reader, { action: "list" });
     await reader.session.abort();
     await run;

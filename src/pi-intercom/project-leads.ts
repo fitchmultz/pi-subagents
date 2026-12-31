@@ -353,14 +353,17 @@ export function registerProjectLeads(
     force: boolean,
     signal: AbortSignal,
     deadline: number,
-    record: (rows: SessionInfo[]) => void,
+    rowsState: {
+      readonly record: (rows: SessionInfo[]) => void;
+      readonly invalidate: () => void;
+    },
   ): Promise<void> {
     const options = { signal };
     let rows = await client.projectLeads(force, undefined, options);
     if (rows === undefined || signal.aborted) {
       return;
     }
-    record(rows);
+    rowsState.record(rows);
     if (rows.length === 0) {
       return;
     }
@@ -375,20 +378,31 @@ export function registerProjectLeads(
     const timer = setTimeout(() => wait.abort(), remaining);
     timer.unref();
     const stop = AbortSignal.any([signal, wait.signal]);
+    const onInvalidated = () => rowsState.invalidate();
+    const watchInvalidation = () => {
+      client.off("project_changed", onInvalidated);
+      client.once("project_changed", onInvalidated);
+    };
+    watchInvalidation();
     try {
       while (rows.length > 0 && (verification.isPending() || rows.some(pending))) {
         await verification.wait(client, stop);
         if (stop.aborted) {
           break;
         }
+        if (client.hasProjectLeadChanges) {
+          rowsState.invalidate();
+        }
         const updated = await client.projectLeads(verification.takeFlush(), undefined, options);
         if (!updated) {
           break;
         }
         rows = updated;
-        record(rows);
+        rowsState.record(rows);
+        watchInvalidation();
       }
     } finally {
+      client.off("project_changed", onInvalidated);
       clearTimeout(timer);
     }
   }
@@ -432,6 +446,17 @@ export function registerProjectLeads(
     return refresh;
   }
 
+  function canCommitRead(owner: LeadRead, ctx: ExtensionContext, generation: number): boolean {
+    return (
+      read === owner &&
+      !scopeChanged(owner) &&
+      (running || children) &&
+      !owner.controller.signal.aborted &&
+      lifecycle.live(ctx, generation) !== null &&
+      lifecycle.currentCwd(ctx) === owner.cwd
+    );
+  }
+
   async function collect(
     owner: LeadRead,
     ctx: ExtensionContext,
@@ -445,11 +470,6 @@ export function registerProjectLeads(
       !signal.aborted &&
       lifecycle.live(ctx, generation) !== null &&
       lifecycle.currentCwd(ctx) === owner.cwd;
-    const record = (rows: SessionInfo[]) => {
-      if (read === owner && live() && !scopeChanged(owner) && (running || children)) {
-        owner.rows = rows;
-      }
-    };
     await connection.prepareProject();
     const client = connection.projectClient;
     if (!client || !live()) {
@@ -471,10 +491,24 @@ export function registerProjectLeads(
     };
     const refresh = refreshProject(owner.scope, start);
     if (project === undefined) {
-      record([]);
+      if (!signal.aborted && canCommitRead(owner, ctx, generation)) {
+        owner.rows = [];
+      }
       return;
     }
-    await roster(client, refreshDue() || refresh, signal, deadline, record);
+    const rowsState = {
+      record(rows: SessionInfo[]) {
+        if (!signal.aborted && canCommitRead(owner, ctx, generation)) {
+          owner.rows = rows;
+        }
+      },
+      invalidate() {
+        if (read === owner) {
+          delete owner.rows;
+        }
+      },
+    };
+    await roster(client, refreshDue() || refresh, signal, deadline, rowsState);
   }
 
   function discardStaleRead(cwd: string): void {
@@ -543,16 +577,9 @@ export function registerProjectLeads(
     if (signal.aborted) {
       return;
     }
-    let cancel: Disposable | undefined;
-    const wait = new Promise<void>((resolve) => {
-      cancel = addAbortListener(signal, () => resolve());
-      void task.then(resolve).catch(resolve);
-    });
-    try {
-      await settleWithin(() => wait, remaining);
-    } finally {
-      cancel?.[Symbol.dispose]();
-    }
+    const { promise: aborted, resolve } = Promise.withResolvers<undefined>();
+    using _cancel = addAbortListener(signal, () => resolve(undefined));
+    await settleWithin(() => Promise.race([task, aborted]), remaining);
   }
 
   async function observe(
@@ -565,14 +592,9 @@ export function registerProjectLeads(
     const signal = ctx.signal;
     await waitForTask(task, deadline, signal);
     if (
-      read !== owner ||
       owner.rows === undefined ||
-      scopeChanged(owner) ||
-      !(running || children) ||
       signal?.aborted === true ||
-      owner.controller.signal.aborted ||
-      lifecycle.live(ctx, generation) === null ||
-      lifecycle.currentCwd(ctx) !== owner.cwd
+      !canCommitRead(owner, ctx, generation)
     ) {
       return;
     }
