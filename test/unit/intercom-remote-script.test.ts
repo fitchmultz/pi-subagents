@@ -47,6 +47,19 @@ function run(args: readonly string[], env: Readonly<NodeJS.ProcessEnv>): Promise
   });
 }
 
+nodeTest("remote helper rejects deadlines that cannot be represented by a Node timer", async () => {
+  for (const timeout of ["0", "", "1.5", "2147483648"]) {
+    const result = await run(["list"], { ...cleanEnv(), INTERCOM_BRIDGE_TIMEOUT_MS: timeout });
+    assert.equal(result.code, 2);
+    assert.match(text(record(json(result.stderr)["error"])["message"]), /1 to 2147483647/u);
+  }
+  const accepted = await run(["list"], {
+    ...cleanEnv(),
+    INTERCOM_BRIDGE_TIMEOUT_MS: "2147483647",
+  });
+  assert.equal(record(json(accepted.stderr)["error"])["code"], "local_error");
+});
+
 nodeTest("local TLS validation failures are known-config errors", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pib-remote-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -157,12 +170,14 @@ nodeTest("deliveryUnknown is true only for mutating requests after handoff", asy
   assert.equal(bundleError["code"], "transport_error");
   assert.equal(bundleError["message"], "Bridge returned invalid JSON.");
 
-  const listed = await run(["list"], env);
-  assert.equal(listed.code, 1);
-  const listError = record(json(listed.stderr)["error"]);
-  assert.equal(listError["code"], "transport_error");
-  assert.equal(listError["deliveryUnknown"], false);
-  assert.equal(Object.hasOwn(listError, "delivery"), false);
+  for (const args of [["list"], ["last", "--to", "peer", "--limit", "4"]]) {
+    const listed = await run(args, env);
+    assert.equal(listed.code, 1);
+    const listError = record(json(listed.stderr)["error"]);
+    assert.equal(listError["code"], "transport_error");
+    assert.equal(listError["deliveryUnknown"], false);
+    assert.equal(Object.hasOwn(listError, "delivery"), false);
+  }
 
   for (const args of [
     ["send", "--to", "peer", "--message", "hello"],

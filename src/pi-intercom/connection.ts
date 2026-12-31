@@ -19,9 +19,11 @@ import { asError } from "./validation.ts";
 import {
   nativePeerId,
   type NativeGitHeadSnapshot,
+  readGitConfigSnapshot,
   readNativeGitHeadSnapshot,
   resolveGitHeadContext,
   type SessionGitContext,
+  type SettledGitHeadSnapshot,
 } from "./session-targets.ts";
 import type { WakeResult } from "../shared/parking.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
@@ -96,7 +98,7 @@ export class IntercomConnection {
     readonly controller: AbortController;
     readonly promise: Promise<void>;
   } | null = null;
-  private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
+  private gitHeadCache: (SettledGitHeadSnapshot & { readonly cwd: string }) | null = null;
   private gitRefreshPending = false;
   private readonly reporter: BackgroundReporter;
   constructor(
@@ -257,6 +259,7 @@ export class IntercomConnection {
       workingOn: this.lifecycle.workingOn ?? null,
       workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt ?? null,
       ...(git !== undefined ? { cwd: git.cwd, projectId: git.projectId } : {}),
+      repoKey: git?.repoKey ?? null,
       gitRepo: git?.gitRepo ?? null,
       gitBranch: git?.gitBranch ?? null,
     };
@@ -326,10 +329,16 @@ export class IntercomConnection {
     this.sendPresence({
       cwd: git.cwd,
       projectId: git.projectId,
+      repoKey: git.repoKey ?? null,
       gitRepo: git.gitRepo ?? null,
       gitBranch: git.gitBranch ?? null,
     });
-    if (previous?.cwd !== git.cwd || previous.projectId !== git.projectId) {
+    if (
+      previous?.cwd !== git.cwd ||
+      previous.projectId !== git.projectId ||
+      previous.repoKey !== git.repoKey ||
+      previous.gitPending !== git.gitPending
+    ) {
       this.hooks.gitMoved?.();
     }
   }
@@ -356,13 +365,14 @@ export class IntercomConnection {
     const generation = this.lifecycle.generation;
     try {
       const snapshot = await this.readGitHead(cwd, force);
-      if (controller.signal.aborted || this.unchangedGitHead(cwd, snapshot)) {
+      if (controller.signal.aborted || (await this.unchangedGitHead(cwd, snapshot))) {
         return;
       }
       const { context, headSnapshot } = await resolveGitHeadContext(
         cwd,
         snapshot,
         controller.signal,
+        this.lifecycle.gitContext,
       );
       if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
         this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
@@ -376,13 +386,19 @@ export class IntercomConnection {
       }
     }
   }
-  private unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null): boolean {
+  private async unchangedGitHead(cwd: string, snapshot: NativeGitHeadSnapshot | null) {
     const cached = this.gitHeadCache;
+    if (
+      snapshot === null ||
+      cached?.cwd !== cwd ||
+      cached.headPath !== snapshot.headPath ||
+      cached.headContent !== snapshot.headContent
+    ) {
+      return false;
+    }
     return (
-      snapshot !== null &&
-      cached?.cwd === cwd &&
-      cached.headPath === snapshot.headPath &&
-      cached.headContent === snapshot.headContent
+      cached.config === undefined ||
+      (await readGitConfigSnapshot(cached.config.file)).stamp === cached.config.stamp
     );
   }
   private startGitRefresh(force = true): Promise<void> {
@@ -416,13 +432,10 @@ export class IntercomConnection {
   }
   syncGitContextIfCwdChanged(ctx: ExtensionContext): Promise<void> {
     const cwd = this.lifecycle.currentCwd(ctx);
-    if (this.lifecycle.gitContext?.cwd === cwd) {
-      return Promise.resolve();
-    }
     if (this.gitRefresh?.cwd === cwd) {
       return this.gitRefresh.promise;
     }
-    return this.startGitRefresh();
+    return this.startGitRefresh(false);
   }
   private liveSession(id: string, ctx: ExtensionContext): SessionInfo {
     const git = this.lifecycle.gitContext;

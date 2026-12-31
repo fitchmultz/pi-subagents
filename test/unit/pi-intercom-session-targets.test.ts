@@ -322,6 +322,8 @@ nodeTest(
       "https://github.com/Demo/Core.git",
       "https://github.com/demo/core",
       "git@github.com:demo/core",
+      "git@github.com-work:Demo/Core.git",
+      "ssh://git@github.com-personal:22/Demo/Core.git",
       "ssh://git@github.com/Demo/Core.git",
       "ssh://git@GITHUB.COM:22/Demo/Core.git",
       "git://github.com:9418/Demo/Core.git",
@@ -335,8 +337,18 @@ nodeTest(
     }
     setOrigin(repo, "ssh://git@github.com:2222/Demo/Core.git");
     assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com:2222/Demo/Core"));
+    setOrigin(repo, "git@github.com-evil.com:Demo/Core.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("github.com-evil.com/Demo/Core"));
     setOrigin(repo, "https://github.com/demo/other.git");
     assert.notEqual(await lookupRepositoryIdentity(repo), originHash("github.com/demo/core"));
+    for (const origin of [
+      "https://git.workos.cloud/org/repo.git",
+      "alto::<binding>::https://git.workos.cloud/org/repo.git",
+      "helper::one::two::ssh://git@git.workos.cloud/org/repo.git",
+    ]) {
+      setOrigin(repo, origin);
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("git.workos.cloud/org/repo"));
+    }
 
     const noOrigin = path.join(root, "no-origin");
     initGitRepo(noOrigin);
@@ -380,7 +392,7 @@ nodeTest(
 );
 
 nodeTest(
-  "lookupRepositoryIdentity honors GIT_CONFIG_GLOBAL and included insteadOf rules",
+  "lookupRepositoryIdentity ignores transport rewrites but falls back for an unparseable origin",
   async (t) => {
     const { root, repo } = gitFixture(t);
     const baseline = originHash("example.com/team/one");
@@ -399,10 +411,16 @@ nodeTest(
         includedConfig,
         '[url "https://example.org/rewritten/"]\n  insteadOf = https://example.com/team/\n',
       );
-      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.org/rewritten/one"));
+      assert.equal(await lookupRepositoryIdentity(repo), baseline);
       writeFileSync(
         globalConfig,
         '[url "https://example.net/other/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      assert.equal(await lookupRepositoryIdentity(repo), baseline);
+      setOrigin(repo, "local-alias/one.git");
+      writeFileSync(
+        globalConfig,
+        '[url "https://example.net/other/"]\n  insteadOf = local-alias/\n',
       );
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.net/other/one"));
     } finally {
@@ -411,21 +429,42 @@ nodeTest(
   },
 );
 
+nodeTest("repository identity uses Git's first configured fetch URL", async (t) => {
+  const { repo } = gitFixture(t);
+  execFileSync("git", [
+    "-C",
+    repo,
+    "config",
+    "--add",
+    "remote.origin.url",
+    "https://mirror.example/other.git",
+  ]);
+  const fetchUrl = execFileSync("git", ["-C", repo, "remote", "get-url", "origin"], {
+    encoding: "utf8",
+  }).trim();
+  assert.equal(fetchUrl, "https://example.com/team/one.git");
+  const expected = originHash("example.com/team/one");
+  assert.equal(await lookupRepositoryIdentity(repo), expected);
+  assert.equal((await resolveSessionGitContext(repo)).repoKey, expected);
+});
+
 nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);
   const localInclude = path.join(root, "local-included.gitconfig");
   const standaloneGitConfig = path.join(root, "standalone.gitconfig");
   writeFileSync(localInclude, "");
   writeFileSync(standaloneGitConfig, "[user]\n  name = Standalone\n");
+  execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
   execFileSync("git", ["-C", repo, "config", "--local", "include.path", localInclude], {
     stdio: "ignore",
   });
+  setOrigin(repo, "https://example.com/team/one.git");
   const restoreEnv = setTestEnv({ GIT_CONFIG: standaloneGitConfig });
   try {
     assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
     writeFileSync(
       localInclude,
-      '[url "https://example.dev/local-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      '[remote "origin"]\n  url = https://example.dev/local-rewrite/one.git\n',
     );
     assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/local-rewrite/one"));
   } finally {
@@ -441,11 +480,20 @@ nodeTest("lookupRepositoryIdentity ignores edits to a removed local include", as
   const includeFile = path.join(root, "removed-include.gitconfig");
   writeFileSync(
     includeFile,
-    '[url "https://example.dev/removed-one/"]\n  insteadOf = https://example.com/team/\n',
+    '[remote "origin"]\n  url = https://example.dev/removed-one/one.git\n',
   );
+  execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
   execFileSync("git", ["-C", repo, "config", "--local", "include.path", includeFile], {
     stdio: "ignore",
   });
+  execFileSync("git", [
+    "-C",
+    repo,
+    "config",
+    "--add",
+    "remote.origin.url",
+    "https://example.com/team/one.git",
+  ]);
   assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/removed-one/one"));
   execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
     stdio: "ignore",
@@ -454,7 +502,7 @@ nodeTest("lookupRepositoryIdentity ignores edits to a removed local include", as
   assert.equal(withoutInclude, originHash("example.com/team/one"));
   writeFileSync(
     includeFile,
-    '[url "https://example.dev/removed-two/"]\n  insteadOf = https://example.com/team/\n',
+    '[remote "origin"]\n  url = https://example.dev/removed-two/one.git\n',
   );
   assert.equal(await lookupRepositoryIdentity(repo), withoutInclude);
 });
@@ -472,9 +520,10 @@ nodeTest(
     });
     try {
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
+      execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
       writeFileSync(
         envInclude,
-        '[url "https://example.test/env-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+        '[remote "origin"]\n  url = https://example.test/env-rewrite/one.git\n',
       );
       assert.equal(
         await lookupRepositoryIdentity(repo),
@@ -505,9 +554,10 @@ nodeTest(
     });
     try {
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
+      execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
       writeFileSync(
         homeConfig,
-        '[url "https://example.com/home-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+        '[remote "origin"]\n  url = https://example.com/home-rewrite/one.git\n',
       );
       assert.equal(
         await lookupRepositoryIdentity(repo),
@@ -516,7 +566,7 @@ nodeTest(
       writeFileSync(homeConfig, "");
       writeFileSync(
         xdgConfig,
-        '[url "https://example.com/xdg-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+        '[remote "origin"]\n  url = https://example.com/xdg-rewrite/one.git\n',
       );
       assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/xdg-rewrite/one"));
     } finally {
@@ -527,10 +577,11 @@ nodeTest(
 
 nodeTest("lookupRepositoryIdentity honors GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYSTEM", async (t) => {
   const { root, repo } = gitFixture(t);
+  execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
   const systemConfig = path.join(root, "system.gitconfig");
   writeFileSync(
     systemConfig,
-    '[url "https://example.edu/system-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+    '[remote "origin"]\n  url = https://example.edu/system-rewrite/one.git\n',
   );
   const restoreEnv = setTestEnv({
     GIT_CONFIG_SYSTEM: systemConfig,
@@ -542,7 +593,7 @@ nodeTest("lookupRepositoryIdentity honors GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYS
       originHash("example.edu/system-rewrite/one"),
     );
     process.env["GIT_CONFIG_NOSYSTEM"] = "1";
-    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
+    assert.equal(await lookupRepositoryIdentity(repo), undefined);
   } finally {
     restoreEnv();
   }
@@ -556,11 +607,9 @@ nodeTest(
     const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
     const systemA = path.join(root, "system-a.gitconfig");
     const systemB = path.join(root, "system-b.gitconfig");
-    writeFileSync(systemA, "");
-    writeFileSync(
-      systemB,
-      '[url "https://example.dev/second-git/"]\n  insteadOf = https://example.com/team/\n',
-    );
+    execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
+    writeFileSync(systemA, '[remote "origin"]\n  url = https://example.com/team/one.git\n');
+    writeFileSync(systemB, '[remote "origin"]\n  url = https://example.dev/second-git/one.git\n');
     const makeGitShim = (name: string, systemConfig: string): string => {
       const dir = path.join(root, name);
       mkdirSync(dir);
@@ -620,6 +669,85 @@ nodeTest(
     }
   },
 );
+
+nodeTest(
+  "checkout identity retries timed-out Git and shares its origin across worktrees",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const worktree = path.join(root, "linked");
+    execFileSync("git", ["-C", repo, "worktree", "add", "-qb", "linked", worktree]);
+    const shim = path.join(root, "bin");
+    const log = path.join(root, "calls");
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    mkdirSync(shim);
+    writeFileSync(
+      path.join(shim, "git"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> ${shellQuote(log)}
+if [ "$3" = "$STALL_GIT" ]; then
+  printf 'https://example.org/partial.git\\n'
+  exec /bin/sleep 5
+fi
+exec ${shellQuote(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const restore = setTestEnv({
+      PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}`,
+      STALL_GIT: "config",
+    });
+    t.after(restore);
+    assert.equal((await resolveSessionGitContext(repo)).repoKey, undefined);
+    delete process.env["STALL_GIT"];
+    const good = await resolveSessionGitContext(repo);
+    assert.equal(good.repoKey, originHash("example.com/team/one"));
+    const linked = await resolveSessionGitContext(worktree);
+    assert.equal(linked.projectId, good.projectId);
+    assert.equal(linked.repoKey, good.repoKey);
+    assert.equal(
+      readFileSync(log, "utf8").match(/ config --null --get-all remote\.origin\.url/gu)?.length,
+      2,
+    );
+    process.env["STALL_GIT"] = "rev-parse";
+    assert.deepEqual(await resolveSessionGitContext(repo, undefined, good), {
+      ...good,
+      gitPending: true,
+    });
+    assert.equal((await resolveSessionGitContext(repo)).gitPending, true);
+    await assert.rejects(
+      trackedRequestPaths(repo, ["README.md"]),
+      /Failed to locate the Git checkout/,
+    );
+    delete process.env["STALL_GIT"];
+    assert.deepEqual(await trackedRequestPaths(repo, ["README.md"]), ["README.md"]);
+  },
+);
+
+nodeTest("device project listings match only canonical origin, preserving disambiguation", () => {
+  const repoKey = "a".repeat(64);
+  const projectId = "b".repeat(64);
+  const row = { cwd: "/checkout", model: "fixture", gitRepo: "backend", projectId };
+  const peers = [
+    { ...row, id: "abcdef01234", name: "wrong-origin", repoKey: "c".repeat(64) },
+    { ...row, id: "abcdef01235", name: "right-origin", projectId: "d".repeat(64), repoKey },
+    { ...row, id: "other-peer", name: "no-origin" },
+  ] as const;
+  const listings = [{ device: "desk", sessions: peers, now: 42 }];
+  const filtered = formatDeviceListings(listings, "", { scope: "project", repoKey });
+  assert.match(filtered, /right-origin@desk \(abcdef01235@desk\)/u);
+  assert.doesNotMatch(filtered, /wrong-origin|no-origin/u);
+  const noKey = formatDeviceListings(listings, "", { scope: "project" });
+  assert.match(noKey, /0 of 3.*no Git origin identity/u);
+  assert.doesNotMatch(noKey, /no Pi session is connected/u);
+  const clone = { ...peers[1], id: "clone", cwd: "/different", projectId };
+  assert.deepEqual(
+    filterProjectSessions([...peers, clone], "abcdef01235").map(({ id }) => id),
+    [...peers.map(({ id }) => id), "clone"],
+  );
+});
 
 nodeTest("path verification rediscovers nested repositories under an unchanged cwd", async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-tracked-"));
@@ -1106,8 +1234,7 @@ nodeTest(
       { device: "phone", failure: "unreachable (connect to host phone port 22: timed out)" },
       { device: "old-box", failure: "not listed: its pi-subagents has no cross-device command" },
     ];
-    const footer =
-      "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.";
+    const footer = "**Other devices:** send and last use the targets above, which end in @device.";
     assert.equal(
       formatDeviceListings(listings),
       [

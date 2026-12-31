@@ -1,8 +1,10 @@
 import "../support/isolated-home.ts";
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   writeFileSync,
@@ -16,6 +18,7 @@ import { join } from "node:path";
 import { connect as connectTls, type ConnectionOptions } from "node:tls";
 import { X509Certificate } from "node:crypto";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import type { lastRequest } from "../../src/pi-intercom/broker/client-last.ts";
 import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { hasErrorCode, errorMessage, type UnknownRecord } from "../../src/shared/unknown.ts";
 import {
@@ -78,6 +81,9 @@ nodeTest(
     process.env["TMPDIR"] = root;
     const credentials = join(root, "credentials");
     const project = join(root, "future-project");
+    const intercomDir = join(root, "agent", "intercom");
+    mkdirSync(intercomDir, { recursive: true });
+    writeFileSync(join(intercomDir, "config.json"), JSON.stringify({ listTimeoutMs: 750 }));
     const tools = join(repo, "scripts/intercom-bridge-credentials.mjs");
     const runTool = async (...args: readonly string[]) =>
       json((await exec(process.execPath, [tools, ...args], { env })).stdout);
@@ -174,7 +180,7 @@ nodeTest(
       assert.doesNotMatch(activeBridge.output(), /deprecated_config_field/);
       assert.ok(!activeBridge.output().includes("LEGACY_LAUNCH_SENTINEL_NOT_FOR_LOGS"));
 
-      await t.test("mutual authentication, least privilege and real remote CLI", async () => {
+      await t.test("mutual authentication, least privilege and real remote CLI", async (http) => {
         const invalidConfig = join(root, "invalid-config.json");
         writeFileSync(invalidConfig, JSON.stringify({ ...config, unknownPolicy: true }), {
           mode: 0o600,
@@ -311,6 +317,150 @@ nodeTest(
           INTERCOM_BRIDGE_CERT: credential.cert,
           INTERCOM_BRIDGE_KEY: credential.key,
         };
+        await http.test(
+          "last uses the authenticated main roster and returns a native page",
+          async () => {
+            const answer = "A😀BC";
+            const peerId = text(peer.sessionId);
+            peer.on("last_request", (request: ReturnType<typeof lastRequest>) => {
+              const query = request.query;
+              assert.ok(!("messageId" in query));
+              const { entryId, offset, limit } = query;
+              assert.equal(entryId, "native-entry");
+              assert.equal(request.from.id, remoteId);
+              assert.equal(offset, 1);
+              assert.equal(limit, 2);
+              peer.respondLast(request.requestId, {
+                session: { id: peerId, cwd: root, model: "fixture", name: "known-peer" },
+                entryId: "native-entry",
+                text: answer.slice(1, 3),
+                offset: 1,
+                totalLength: 5,
+                nextOffset: 3,
+              });
+            });
+            const input = { to: " known-peer ", entryId: "native-entry", offset: 1, limit: 2 };
+            const found = await api("last", input);
+            assert.equal(found.status, 200);
+            const page = ["session", "entryId", "text", "offset", "totalLength", "nextOffset"];
+            assert.deepEqual(
+              page.slice(1).map((key) => found.body[key]),
+              ["native-entry", "😀", 1, 5, 3],
+            );
+            assert.equal(record(found.body["session"])["id"], peerId);
+            const helper = json(
+              (
+                await exec(
+                  process.execPath,
+                  [
+                    join(repo, "scripts/intercom-remote.mjs"),
+                    "last",
+                    "--to",
+                    peerId,
+                    "--entry-id",
+                    "native-entry",
+                    "--offset",
+                    "1",
+                    "--limit",
+                    "2",
+                  ],
+                  { env: cliEnv },
+                )
+              ).stdout,
+            );
+            assert.deepEqual(
+              page.map((key) => helper[key]),
+              page.map((key) => found.body[key]),
+            );
+            for (const [to, status, code] of [
+              [remoteId, 400, "self_target"],
+              ["missing-target", 404, "peer_offline"],
+            ] as const) {
+              const failure = await api("last", { to });
+              assert.equal(failure.status, status);
+              assert.equal(record(failure.body["error"])["code"], code);
+            }
+            for (const extra of [
+              { origin: "override" },
+              { entryId: " " },
+              { entryId: "x".repeat(513) },
+              { offset: Number.MAX_SAFE_INTEGER + 1 },
+              { limit: 16385 },
+            ]) {
+              assert.equal((await api("last", { ...input, ...extra })).status, 400);
+            }
+            peer.removeAllListeners("last_request");
+            intruder.updatePresence({ name: "known-peer" });
+            await intruder.listSessions();
+            const ambiguous = await api("last", { to: "known-peer" });
+            assert.equal(ambiguous.status, 409);
+            assert.equal(record(ambiguous.body["error"])["code"], "ambiguous_target");
+            intruder.updatePresence({ name: "wrong-replier" });
+            await intruder.listSessions();
+
+            let unanswered = 0;
+            const hold = () => {
+              unanswered++;
+            };
+            peer.on("last_request", hold);
+            const forwarded = once(peer, "last_request");
+            const abort = new AbortController();
+            const beforeAbort = activeBridge.output().length;
+            const closed = assert.rejects(api("last", input, { signal: abort.signal }));
+            await forwarded;
+            abort.abort();
+            await closed;
+            await activeBridge.wait(
+              /"event":"request"[^\n]*"result":"client_aborted"/u,
+              beforeAbort,
+            );
+            const timeout = await api("last", input);
+            assert.equal(timeout.status, 504);
+            assert.equal(record(timeout.body["error"])["code"], "list_timeout");
+            assert.equal(unanswered, 2);
+
+            const release = new AbortController();
+            const backlog = Array.from({ length: 127 }, () =>
+              intruder.last(peerId, input, release.signal).catch(() => undefined),
+            );
+            try {
+              await waitFor(() => unanswered === 129, "127 forwarded reads occupying relay slots");
+              for (let i = 0; i < 3; i++) {
+                const controller = new AbortController();
+                const abortAt = activeBridge.output().length;
+                const observed = once(peer, "last_request", { signal: controller.signal });
+                const request = api("last", input, { signal: controller.signal });
+                try {
+                  assert.equal(
+                    await Promise.race([
+                      observed.then(() => "forwarded"),
+                      request.then(({ body }) => body["error"]),
+                    ]),
+                    "forwarded",
+                    "each abandoned HTTP read frees its relay slot",
+                  );
+                } finally {
+                  controller.abort();
+                  await Promise.allSettled([observed, request]);
+                }
+                await activeBridge.wait(
+                  /"event":"request"[^\n]*"result":"client_aborted"/u,
+                  abortAt,
+                );
+              }
+              assert.equal(unanswered, 132);
+            } finally {
+              release.abort();
+              await Promise.all(backlog);
+            }
+            peer.off("last_request", hold);
+            assert.equal((await api("register", {})).body["sessionId"], remoteId);
+            assert.doesNotMatch(
+              activeBridge.output().slice(beforeAbort),
+              /"event":"session_closed"/u,
+            );
+          },
+        );
         const result = json(
           (
             await exec(process.execPath, [join(repo, "scripts/intercom-remote.mjs"), "list"], {
@@ -643,9 +793,11 @@ nodeTest(
       await t.test("an unanswered broker session list returns the list deadline", async () => {
         activeBroker.child.kill("SIGSTOP");
         try {
+          const started = performance.now();
           const late = await api("list");
           assert.equal(late.status, 504);
           assert.equal(record(late.body["error"])["code"], "list_timeout");
+          assert.ok(performance.now() - started < 4000, "bridge uses the configured 750ms timeout");
         } finally {
           activeBroker.child.kill("SIGCONT");
         }

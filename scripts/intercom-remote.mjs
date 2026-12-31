@@ -5,16 +5,18 @@ import { createSecureContext } from "node:tls";
 import { parseArgs } from "node:util";
 
 function help() {
-  console.log(`Usage: node intercom-remote.mjs <register|list|inbox|send|ack> [options] [IDs...]
+  console.log(`Usage: node intercom-remote.mjs <register|list|inbox|send|last|ack> [options] [IDs...]
 
 Environment: INTERCOM_BRIDGE_CA, INTERCOM_BRIDGE_CERT, INTERCOM_BRIDGE_KEY
 (owned private regular key, mode 0600), INTERCOM_BRIDGE_URL (HTTPS origin;
-default https://127.0.0.1:9443).
+default https://127.0.0.1:9443), INTERCOM_BRIDGE_TIMEOUT_MS (default 25000).
 
 send --to PEER --message TEXT [--id ID]
   Exact peer IDs or existing unambiguous resolver names. Every send is immediate
   steering (wakes dormant/idle peers; delivers at the next tool boundary when busy).
   --id is preserved unchanged.
+last --to PEER [--entry-id ID] [--offset UTF16] [--limit 1..16384]
+  Read a page of a peer's latest completed response without starting a turn.
 inbox [--after CURSOR] [--limit 1..256] [--wait-ms 0..10000]
 ack ID [ID...] (at most 256)
   ACK transfers durable intake ownership.
@@ -32,6 +34,7 @@ const actions = {
   ack: [],
   inbox: ["after", "limit", "wait-ms"],
   send: ["to", "message", "id"],
+  last: ["to", "entry-id", "offset", "limit"],
 };
 function messageId(/** @type {string | undefined} */ id) {
   const controls = /[\u0000-\u001f\u007f-\u009f]/;
@@ -54,6 +57,36 @@ function requireSendOptions(/** @type {Record<string, string | boolean | undefin
   return { to, message };
 }
 
+function lastBody(/** @type {Record<string, string | boolean | undefined>} */ options) {
+  const to = options["to"];
+  const entryId = options["entry-id"];
+  if (typeof to !== "string" || to.trim() === "") {
+    throw new Error("--to is required.");
+  }
+  return {
+    to,
+    entryId: typeof entryId === "string" ? messageId(entryId) : undefined,
+    offset: lastNumber(options["offset"], "offset", 0, Number.MAX_SAFE_INTEGER),
+    limit: lastNumber(options["limit"], "limit", 1, 16384),
+  };
+}
+
+function lastNumber(
+  /** @type {string | boolean | undefined} */ raw,
+  /** @type {string} */ name,
+  /** @type {number} */ min,
+  /** @type {number} */ max,
+) {
+  if (raw === undefined) {
+    return;
+  }
+  const value = typeof raw === "string" && /^\d+$/u.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`--${name} must be a safe integer in ${min}..${max}.`);
+  }
+  return value;
+}
+
 function requestBody(
   /** @type {string} */ action,
   /** @type {Record<string, string | boolean | undefined>} */ options,
@@ -72,6 +105,9 @@ function requestBody(
       throw new Error("ack requires 1..256 message IDs.");
     }
     return { ids: ids.map(messageId) };
+  }
+  if (action === "last") {
+    return lastBody(options);
   }
   return {};
 }
@@ -126,6 +162,7 @@ function inboxQuery(/** @type {Record<string, string | boolean | undefined>} */ 
 /** @type {string} */ let action = "";
 /** @type {URL | undefined} */ let origin;
 /** @type {string} */ let query = "";
+let timeoutMs = 25_000;
 try {
   const parsed = parseArgs({
     allowPositionals: true,
@@ -135,6 +172,8 @@ try {
       to: { type: "string" },
       message: { type: "string" },
       id: { type: "string" },
+      "entry-id": { type: "string" },
+      offset: { type: "string" },
       after: { type: "string" },
       "wait-ms": { type: "string" },
       limit: { type: "string" },
@@ -169,6 +208,13 @@ try {
   }
   body = requestBody(action, options, parsed.positionals.slice(1));
   query = action === "inbox" ? inboxQuery(options) : "";
+  const timeout = process.env["INTERCOM_BRIDGE_TIMEOUT_MS"];
+  if (timeout !== undefined) {
+    timeoutMs = Number(timeout);
+    if (!/^\d+$/u.test(timeout) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+      throw new Error("INTERCOM_BRIDGE_TIMEOUT_MS must be an integer from 1 to 2147483647.");
+    }
+  }
   const bridgeUrl = process.env["INTERCOM_BRIDGE_URL"];
   origin = new URL(
     bridgeUrl !== undefined && bridgeUrl !== "" ? bridgeUrl : "https://127.0.0.1:9443",
@@ -278,7 +324,7 @@ try {
             : "Bridge request deadline exceeded.",
         ),
       );
-    }, 15000);
+    }, timeoutMs);
     req.once("close", () => clearTimeout(timer));
     req.once("error", reject);
     req.end(get ? undefined : payload);

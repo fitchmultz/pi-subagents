@@ -99,7 +99,7 @@ function configuredTimeout(
   if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
     throw new Error(`"${key}" must be a finite number >= ${min}`);
   }
-  return value;
+  return Math.min(value, 600_000);
 }
 function configuredDevice(parsed: Readonly<Record<string, unknown>>): string | undefined {
   if (!Object.hasOwn(parsed, "device")) {
@@ -142,9 +142,16 @@ export function loadConfig(
   report: (message: string) => void = console.error,
   agentDir: string = getPiAgentDir(),
 ): IntercomConfig {
-  const configPath = intercomConfigPath(agentDir);
+  return readIntercomConfig(intercomConfigPath(agentDir), report);
+}
+
+export function readIntercomConfig(
+  configPath: string,
+  report: (message: string) => void = console.error,
+  fd?: number,
+): IntercomConfig {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(configPath, "utf-8"));
+    const parsed: unknown = JSON.parse(readFileSync(fd ?? configPath, "utf-8"));
     if (!isRecord(parsed)) {
       throw new Error("Config must be a JSON object");
     }

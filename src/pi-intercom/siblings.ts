@@ -9,6 +9,7 @@ import { sessionBusyState } from "./ui/session-format.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 
 const TYPE = "intercom-siblings";
+const TURN_POLL_INTERVAL_MS = 250;
 
 export function registerSiblings(
   pi: ExtensionAPI,
@@ -16,8 +17,10 @@ export function registerSiblings(
   connection: IntercomConnection,
 ): void {
   let last: SiblingRoster | undefined;
+  let nextTurnPoll = 0;
 
   function restore(branch: readonly SessionEntry[]): void {
+    nextTurnPoll = 0;
     last = undefined;
     for (const entry of retainedBranchEntries(branch)) {
       if (entry.type === "custom_message" && entry.customType === TYPE) {
@@ -60,6 +63,7 @@ export function registerSiblings(
   }
 
   pi.on("before_agent_start", async (_event, ctx) => {
+    nextTurnPoll = 0;
     const message = await snapshot(ctx);
     return message ? { message } : undefined;
   });
@@ -72,11 +76,22 @@ export function registerSiblings(
     if (event.toolResults.length === 0 && !event.continue && !ctx.hasPendingMessages()) {
       return;
     }
+    if (performance.now() < nextTurnPoll) {
+      return;
+    }
     const message = await snapshot(ctx);
     if (message) {
       last = applySiblingCue(last, message.content);
       return { entries: [...event.entries, { type: "custom_message", ...message }] };
     }
+    // Coalesce empty polls, but check known active siblings on the next
+    // boundary so cleared claims or departures do not leave stale context.
+    if (last === undefined || last.size === 0) {
+      nextTurnPoll = performance.now() + TURN_POLL_INTERVAL_MS;
+    }
     return;
+  });
+  pi.on("session_shutdown", () => {
+    nextTurnPoll = 0;
   });
 }

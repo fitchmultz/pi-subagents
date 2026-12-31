@@ -27,7 +27,7 @@ export interface IntercomToolParams {
   readonly scope?: IntercomSessionScope;
   readonly children?: boolean;
   readonly device?: string;
-  readonly to?: string;
+  readonly to?: string | readonly string[];
   /** MCP replies carry their own routing intent across peer restarts. */
   readonly exact?: true;
   readonly message?: string;

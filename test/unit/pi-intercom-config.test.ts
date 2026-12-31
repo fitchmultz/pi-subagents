@@ -48,6 +48,13 @@ nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t
   assert.equal(config.publishLeads, false);
 });
 
+nodeTest("broker deadlines are capped below Node's timer limit", (t) => {
+  configFile(t, { sendTimeoutMs: Number.MAX_SAFE_INTEGER, listTimeoutMs: 2_147_483_648 });
+  const { sendTimeoutMs, listTimeoutMs } = loadConfig();
+  assert.equal(sendTimeoutMs, 600_000);
+  assert.equal(listTimeoutMs, 600_000);
+});
+
 nodeTest("device aliases load, and a name that ssh would read as an option is refused", (t) => {
   const file = configFile(t, {
     device: "Desk",

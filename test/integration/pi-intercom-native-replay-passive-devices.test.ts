@@ -4,7 +4,8 @@ import { ChildProcess } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { channel as diagnosticChannel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -21,6 +22,47 @@ import { createReplayDevices } from "../support/native-intercom-replay-devices.t
 const fixture = await createNativeIntercomReplay();
 const { root, agentDir, launchBroker } = fixture;
 const { standInDevices } = createReplayDevices(fixture);
+
+nodeTest(
+  "device leads reuse stable config and reload changes inside a filesystem clock tick",
+  (t) => {
+    const configPath = path.join(agentDir, "intercom/config.json");
+    mkdirSync(path.dirname(configPath), { recursive: true });
+    t.after(() => rmSync(configPath, { force: true }));
+    const warnings = t.mock.method(console, "error", () => undefined);
+    const discovery = new DeviceLeads(new Map());
+    t.after(() => discovery.stop());
+    let now = 0n;
+    t.mock.method(process.hrtime, "bigint", () => now);
+    t.mock.method(Date, "now", () => 9_000_000_000_000);
+    discovery.changed();
+    assert.equal(warnings.mock.callCount(), 0, "missing config is allowed");
+    writeFileSync(configPath, '{"first-invalid",}');
+    const stat = fs.statSync;
+    const fstat = fs.fstatSync;
+    const sample = stat(configPath, { bigint: true });
+    const { mtimeNs, ctimeNs } = sample;
+    const pathStat = t.mock.method(fs, "statSync", () => sample);
+    const fdStat = t.mock.method(fs, "fstatSync", (fd: number) =>
+      Object.assign(fstat(fd, { bigint: true }), { mtimeNs, ctimeNs }),
+    );
+    syncBuiltinESMExports();
+    try {
+      discovery.changed();
+      writeFileSync(configPath, '{"other-invalid",}');
+      discovery.changed();
+      assert.equal(warnings.mock.callCount(), 2, "same-stamp bytes must be reread");
+      now += 20_000_000n;
+      discovery.changed();
+      discovery.changed();
+      assert.equal(warnings.mock.callCount(), 3, "verified stable bytes are reused");
+    } finally {
+      pathStat.mock.restore();
+      fdStat.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
 function publicationFixture(t: TestContext) {
   const original = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);

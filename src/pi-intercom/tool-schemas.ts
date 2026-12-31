@@ -7,15 +7,18 @@ export const intercomSchema = Type.Object(
     action: StringEnum(["list", "send", "status", "last", "claim"] as const),
     scope: Type.Optional(
       StringEnum(["project", "all"] as const, {
-        description: "list/status: all (default) or project; omit with device",
+        description: "list/status: all (default) or project",
       }),
     ),
     children: Type.Optional(Type.Boolean({ description: "list: print child rows" })),
-    device: Type.Optional(
-      Type.String({ description: "list: remote alias or all; omit scope and children" }),
-    ),
+    device: Type.Optional(Type.String({ description: "list: remote alias or all; omit children" })),
     to: Type.Optional(
-      Type.String({ minLength: 1, description: "send/last: target; list: filter" }),
+      Type.Union(
+        [Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })],
+        {
+          description: "send/last: target or targets; list: a single filter",
+        },
+      ),
     ),
     message: Type.Optional(
       Type.String({ description: "send text, or claim note (≤256 chars; empty clears)" }),

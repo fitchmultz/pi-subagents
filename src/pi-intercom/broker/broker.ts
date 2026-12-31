@@ -107,9 +107,7 @@ function siblingChanged(previous: SessionInfo, next: SessionInfo): boolean {
     previous.parentSessionId !== undefined &&
     (previous.name !== next.name ||
       previous.status !== next.status ||
-      previous.workingOn !== next.workingOn ||
-      previous.activeSubagents !== next.activeSubagents ||
-      previous.activeBackgroundJobs !== next.activeBackgroundJobs)
+      previous.workingOn !== next.workingOn)
   );
 }
 
@@ -384,6 +382,9 @@ class IntercomBroker {
       case "last_response":
         this.lastMessages.respond(currentId, msg);
         break;
+      case "last_cancel":
+        this.lastMessages.cancel(currentId, msg);
+        break;
       case "presence":
         this.presence(msg, currentId);
         break;
@@ -480,6 +481,7 @@ class IntercomBroker {
       brokerRoot: this.build.root,
       projectLeads: 1,
       lastMessages: true,
+      lastCancel: 1,
       parking: msg["parking"] === true,
       ...this.parking.capabilities(msg),
       receiptReads: 1,
@@ -743,6 +745,7 @@ class IntercomBroker {
       "lastReader",
       "model",
       "projectId",
+      "repoKey",
       "startedAt",
       "lastIntercomActivity",
       "lastTurnError",
@@ -762,6 +765,7 @@ class IntercomBroker {
       "applicationGuard",
       "lastTurnError",
       "projectId",
+      "repoKey",
       "gitRepo",
       "gitBranch",
       "workingOn",

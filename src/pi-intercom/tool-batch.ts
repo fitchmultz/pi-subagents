@@ -1,0 +1,158 @@
+import type { DeviceAddress, DeviceBatchResult, RemoteDevices } from "./devices.ts";
+import type { ToolResultLike } from "./runtime-types.ts";
+import { toolError, toolText, uniqueTargets } from "./tool-arguments.ts";
+import type { IntercomTransport } from "./transport.ts";
+
+export type TargetPlan<T> =
+  | { readonly result: ToolResultLike }
+  | { readonly local: string; readonly run: () => Promise<ToolResultLike> }
+  | { readonly remote: T };
+interface Planned<T> {
+  readonly to: string;
+  readonly plan: TargetPlan<T>;
+}
+interface RemoteItem<T> {
+  readonly to: string;
+  readonly target: T;
+}
+
+interface BatchRouting<T> {
+  readonly active: Pick<IntercomTransport, "listSessions">;
+  readonly devices: Pick<RemoteDevices, "destination">;
+  readonly resolve: (targets: readonly T[]) => Promise<readonly DeviceBatchResult<T>[]>;
+  readonly failed: (error: unknown) => ToolResultLike;
+  readonly dispatch: (group: readonly RemoteItem<T>[]) => Promise<readonly ToolResultLike[]>;
+  readonly confirm?:
+    | ((sendable: readonly string[]) => Promise<ToolResultLike | undefined>)
+    | undefined;
+}
+
+function uniquePlans<T extends DeviceAddress>(planned: readonly Planned<T>[]): Planned<T>[] {
+  const seen = new Set<string>();
+  return planned.filter(({ plan }) => {
+    if ("result" in plan) {
+      return true;
+    }
+    const key =
+      "local" in plan
+        ? `local\0${plan.local}`
+        : `remote\0${plan.remote.device.toLowerCase()}\0${plan.remote.exact === true ? plan.remote.name : plan.remote.name.toLowerCase()}`;
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+function remoteGroups<T extends DeviceAddress>(planned: readonly Planned<T>[]) {
+  const groups = new Map<string, RemoteItem<T>[]>();
+  for (const { to, plan } of planned) {
+    if (!("remote" in plan)) {
+      continue;
+    }
+    const device = plan.remote.device.toLowerCase();
+    const group = groups.get(device) ?? [];
+    group.push({ to, target: plan.remote });
+    groups.set(device, group);
+  }
+  return groups;
+}
+
+async function resolveRemotePlans<T extends DeviceAddress>(
+  planned: readonly Planned<T>[],
+  routing: BatchRouting<T>,
+): Promise<readonly Planned<T>[]> {
+  const resolved = new Map<string, TargetPlan<T>>();
+  await Promise.all(
+    Array.from(remoteGroups(planned).values(), async (group) => {
+      if (group.length < 2) {
+        return;
+      }
+      try {
+        const replies = await routing.resolve(group.map(({ target }) => target));
+        for (const [index, { to }] of group.entries()) {
+          const reply = replies[index];
+          resolved.set(
+            to,
+            reply?.ok === true ? { remote: reply.value } : { result: routing.failed(reply?.error) },
+          );
+        }
+      } catch (error) {
+        for (const { to } of group) {
+          resolved.set(to, { result: routing.failed(error) });
+        }
+      }
+    }),
+  );
+  return planned.map(({ to, plan }) => ({ to, plan: resolved.get(to) ?? plan }));
+}
+
+async function dispatchLocal<T>(
+  { to, plan }: Planned<T>,
+  results: Map<string, ToolResultLike>,
+): Promise<void> {
+  if ("result" in plan) {
+    results.set(to, plan.result);
+  } else if ("local" in plan) {
+    results.set(to, await plan.run());
+  }
+}
+
+export async function dispatchToolBatch<T extends DeviceAddress>(
+  targets: readonly string[],
+  plan: (
+    to: string,
+    lookup: Pick<IntercomTransport, "listSessions">,
+  ) => TargetPlan<T> | Promise<TargetPlan<T>>,
+  routing: BatchRouting<T>,
+): Promise<ToolResultLike> {
+  const { active, devices, confirm, dispatch } = routing;
+  const names = uniqueTargets(targets);
+  const multipleLocal = names.filter((to) => devices.destination(to)?.kind !== "remote").length > 1;
+  let snapshot: ReturnType<IntercomTransport["listSessions"]> | undefined;
+  const lookup = multipleLocal
+    ? {
+        listSessions() {
+          snapshot ??= active.listSessions();
+          return snapshot;
+        },
+      }
+    : active;
+  const initial = uniquePlans(
+    await Promise.all(names.map(async (to) => ({ to, plan: await plan(to, lookup) }))),
+  );
+  const planned = uniquePlans(await resolveRemotePlans(initial, routing));
+  const sendable = planned.filter(({ plan: item }) => !("result" in item));
+  if (confirm !== undefined && sendable.length > 0) {
+    const refusal = await confirm(sendable.map(({ to }) => to));
+    if (refusal !== undefined) {
+      return refusal;
+    }
+  }
+  const results = new Map<string, ToolResultLike>();
+  const remote = Array.from(remoteGroups(planned).values(), async (group) => {
+    const replies = await dispatch(group);
+    for (const [index, { to }] of group.entries()) {
+      const reply = replies[index];
+      if (reply !== undefined) {
+        results.set(to, reply);
+      }
+    }
+  });
+  await Promise.all([...remote, ...planned.map((target) => dispatchLocal(target, results))]);
+  const receipts = planned.map(({ to }) => {
+    const result = results.get(to) ?? toolError("No result returned.");
+    return {
+      to,
+      isError: result.isError === true,
+      text: result.content.map((part) => part.text).join("\n"),
+      details: result.details ?? {},
+    };
+  });
+  const text = receipts.map((receipt) => `**${receipt.to}**\n${receipt.text}`).join("\n\n");
+  const details = { results: receipts.map(({ text: _text, ...receipt }) => receipt) };
+  return receipts.every(({ isError }) => isError)
+    ? toolError(text, details)
+    : toolText(text, details);
+}

@@ -9,6 +9,7 @@ import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 import { formatAttachments } from "./message-format.ts";
 import type { SendProgress } from "./tool-results.ts";
+import { executeSendBatch } from "./outbound-batch.ts";
 import {
   deliveryFailure,
   formatSendReceipt,
@@ -25,7 +26,9 @@ type Lifecycle = Readonly<
   Pick<IntercomLifecycle, "currentCwd" | "gitContext" | "identity" | "markActivity">
 >;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
-type Devices = Readonly<Pick<RemoteDevices, "address" | "destination" | "send">>;
+type Devices = Readonly<
+  Pick<RemoteDevices, "address" | "destination" | "resolveBatch" | "send" | "sendBatch">
+>;
 
 interface Dispatch {
   readonly to: string;
@@ -62,9 +65,6 @@ export class IntercomOutbound {
       timestamp: Date.now(),
     });
   }
-  destination(to: string): ReturnType<Devices["destination"]> {
-    return this.owners.devices.destination(to);
-  }
   private async confirm(
     params: IntercomToolParams,
     ctx: ExtensionContext,
@@ -74,9 +74,11 @@ export class IntercomOutbound {
       return true;
     }
     const attachmentText = formatAttachments(params.attachments ?? []);
+    const to = params.to;
+    const recipients = typeof to === "string" || to === undefined ? (to ?? "") : to.join('", "');
     return await ctx.ui.confirm(
       "Send Message",
-      `Send to "${params.to ?? ""}":\n\n${params.message ?? ""}${attachmentText}`,
+      `Send to "${recipients}":\n\n${params.message ?? ""}${attachmentText}`,
       signal ? { signal } : undefined,
     );
   }
@@ -123,6 +125,9 @@ export class IntercomOutbound {
     if (to === undefined) {
       return toolError("Missing 'to' or 'message' parameter");
     }
+    if (typeof to !== "string") {
+      return await this.sendBatch(active, to, params, call);
+    }
     let target: Dispatch["target"] | null;
     try {
       call.signal?.throwIfAborted();
@@ -145,6 +150,38 @@ export class IntercomOutbound {
         : sendFailure(error, { kind: "not-sent" });
     }
     return await this.dispatch(active, params, { to, target, ctx: call.ctx, signal: call.signal });
+  }
+  private async sendBatch(
+    active: IntercomTransport,
+    targets: readonly string[],
+    params: IntercomToolParams,
+    { ctx, signal }: { readonly ctx: ExtensionContext; readonly signal: AbortSignal | undefined },
+  ): Promise<ToolResultLike> {
+    const options = sendOptions(params);
+    return await executeSendBatch(targets, {
+      active,
+      devices: this.owners.devices,
+      options,
+      signal,
+      from: this.senderInfo(active, ctx),
+      isReply: (to) => this.owners.journal.isReply(ctx, to),
+      accepted: (to, result) => this.sent(to, options, result),
+      confirm: async (sendable) => {
+        try {
+          if (
+            signal?.aborted === true ||
+            !(await this.confirm({ ...params, to: sendable }, ctx, signal))
+          ) {
+            return sendCancelled();
+          }
+          return;
+        } catch (error) {
+          return signal?.aborted === true
+            ? sendCancelled()
+            : sendFailure(error, { kind: "not-sent" });
+        }
+      },
+    });
   }
   private senderInfo(active: IntercomTransport, ctx: ExtensionContext) {
     if (active.sessionId === null) {

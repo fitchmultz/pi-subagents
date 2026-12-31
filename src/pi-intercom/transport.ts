@@ -26,6 +26,7 @@ const PRESENCE_FIELDS = [
   "status",
   "model",
   "projectId",
+  "repoKey",
   "startedAt",
   "lastIntercomActivity",
   "lastTurnError",
@@ -40,6 +41,7 @@ const PRESENCE_FIELDS = [
 
 const NULLABLE_PRESENCE_FIELDS: ReadonlySet<(typeof PRESENCE_FIELDS)[number]> = new Set([
   "projectId",
+  "repoKey",
   "lastTurnError",
   "gitRepo",
   "gitBranch",

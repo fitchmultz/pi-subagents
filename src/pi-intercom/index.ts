@@ -169,8 +169,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
           },
           config,
         );
-        const inspection = new IntercomInspection(journal, devices);
-        return new IntercomTools({ connection, outbound, inspection });
+        const inspection = new IntercomInspection(
+          journal,
+          devices,
+          () => lifecycle.gitContext?.repoKey,
+        );
+        return new IntercomTools({ connection, devices, outbound, inspection });
       },
     );
     return toolsPromise;

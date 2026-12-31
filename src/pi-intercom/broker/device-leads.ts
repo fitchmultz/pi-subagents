@@ -1,4 +1,5 @@
-import { loadConfig } from "../config.ts";
+import { intercomConfigPath, readIntercomConfig } from "../config.ts";
+import { closeSync, fstatSync, openSync, statSync, type BigIntStats } from "node:fs";
 import { setImmediate as yieldToBroker } from "node:timers/promises";
 import type { Socket } from "node:net";
 import {
@@ -10,7 +11,7 @@ import {
 import { isLeadSignals, LEAD_REFRESH_MS, overlap, type LeadSignals } from "../lead-signals.ts";
 import { normalizeSessionInfo, type SessionInfo } from "../types.ts";
 import { isAddressName } from "../validation.ts";
-import type { UnknownRecord } from "../../shared/unknown.ts";
+import { hasErrorCode, type UnknownRecord } from "../../shared/unknown.ts";
 import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import { reachable, writableSocket, type ParkablePeer } from "./parked.ts";
 import { exportLeads } from "./project-leads.ts";
@@ -64,9 +65,57 @@ function lead(row: SessionInfo): RemoteLead[] {
   return [{ id: row.id, name: row.name, signals: row.leadSignals }];
 }
 
+function stampOf({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats): string {
+  return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+}
+
+function configStamp(path: string): string | undefined {
+  try {
+    return stampOf(statSync(path, { bigint: true }));
+  } catch (error) {
+    return hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR") ? "missing" : undefined;
+  }
+}
+
+function readDeviceConfig(path: string, stamp: string | undefined) {
+  if (stamp === "missing" || stamp === undefined) {
+    return { config: readIntercomConfig(path), verified: configStamp(path) === "missing" };
+  }
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const before = stampOf(fstatSync(fd, { bigint: true }));
+      const config = readIntercomConfig(path, undefined, fd);
+      if (
+        before === stamp &&
+        stampOf(fstatSync(fd, { bigint: true })) === stamp &&
+        configStamp(path) === stamp
+      ) {
+        return { config, verified: true };
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // The file may have moved between stat and open. Read the current path below.
+  }
+  return { config: readIntercomConfig(path), verified: false };
+}
+
+// Allow coarse filesystem timestamps to tick before treating an unchanged stamp as stable.
+const CONFIG_STAMP_SETTLE_NS = 10_000_000n;
+
 /** Shared across requesting mains. No polling or SSH on the session's prompt path. */
 export class DeviceLeads {
-  private config = loadConfig();
+  private config = readIntercomConfig(intercomConfigPath());
+  private configObservation?:
+    | {
+        readonly path: string;
+        readonly stamp: string;
+        readonly since: bigint;
+        readonly stable: boolean;
+      }
+    | undefined;
   private readonly cache = new Map<string, Snapshot>();
   private readonly incoming = new Map<string, Publication>();
   private readonly outgoing = new Map<string, ReturnType<typeof publishDeviceLeads>>();
@@ -107,11 +156,32 @@ export class DeviceLeads {
     this.schedulePublication(false, origin);
   }
 
+  private updatedConfig() {
+    const path = intercomConfigPath();
+    const stamp = configStamp(path);
+    const observed = this.configObservation;
+    const same = observed !== undefined && observed.path === path && observed.stamp === stamp;
+    if (same && observed.stable) {
+      return;
+    }
+    const now = process.hrtime.bigint();
+    const since = same ? observed.since : now;
+    const { config: next, verified } = readDeviceConfig(path, stamp);
+    this.configObservation =
+      verified && stamp !== undefined
+        ? { path, stamp, since, stable: now - since >= CONFIG_STAMP_SETTLE_NS }
+        : undefined;
+    return next;
+  }
+
   /** A running broker follows profile edits without keeping old streams or
    * letting a queued lookup contact an alias that was just removed. */
   private reload(): void {
+    const next = this.updatedConfig();
+    if (next === undefined) {
+      return;
+    }
     const previous = this.config;
-    const next = loadConfig();
     this.config = next;
     for (const target of previous.otherDevices) {
       const removed = next.device !== previous.device || !next.otherDevices.includes(target);

@@ -24,6 +24,7 @@ intercom({ action: "list", children: true });
 intercom({ action: "list", scope: "project" });
 intercom({ action: "list", to: "reviewer" });
 intercom({ action: "list", device: "all" });
+intercom({ action: "list", device: "all", scope: "project" });
 intercom({ action: "claim", message: "PSA-203 session visibility" });
 intercom({ action: "claim", message: "" });
 intercom({ action: "status" });
@@ -32,6 +33,8 @@ intercom({ action: "status" });
 Default discovery includes every eligible connected session under the same OS
 user, across cwd, Git worktrees, projects, HOME settings, and Pi agent directories.
 `scope:"project"` is an optional convenience filter, not an authority boundary.
+Across devices it matches the same `repoKey`, a hash of the normalized Git
+origin, rather than local paths, branch names, or SSH configuration.
 The list does not enumerate all OS processes or disconnected native sessions.
 With `device`, `list` prints the main sessions of the owner's
 [other devices](#main-sessions-on-other-devices) instead.
@@ -52,7 +55,7 @@ With `device`, `list` prints the main sessions of the owner's
    see rows for their active siblings. Use `list` with `children: true` to
    include idle children, or `to` to find a particular peer.
 
-A local row marked `no last reader` accepts messages but cannot answer `last`.
+A row marked `no last reader` accepts messages but cannot answer `last`.
 Presence field `lastReader` is true or false when known; older peers may omit
 it. An idle `/cwd` change refreshes the peer's directory, project and branch
 when the directory owner publishes the change.
@@ -238,9 +241,11 @@ hard-coded, and a hint does not prove a reply exists.
 
 ```js
 intercom({ action: "list", device: "all" });
+intercom({ action: "list", device: "all", scope: "project" });
 intercom({ action: "list", device: "laptop" });
 intercom({ action: "list", device: "laptop", to: "review" });
 intercom({ action: "send", to: "api-fix@laptop", message: "The schema change is merged." });
+intercom({ action: "last", to: "api-fix@laptop", limit: 1024 });
 ```
 
 A main session can list other devices' mains and send to several of them in
@@ -259,7 +264,7 @@ one block per device and no session of this device:
 
 **old-box:** not listed: its pi-subagents has no cross-device command; update pi-subagents there
 
-**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.
+**Other devices:** send and last use the targets above, which end in @device.
 ```
 
 - A row has the fields of a local main row. Its name and its ID end in `@device`.
@@ -268,9 +273,14 @@ one block per device and no session of this device:
   sessions and transient command peers are left out.
 - `to` keeps the sessions whose name or ID contains that text, as in a local
   list. A text copied from a row can keep its `@device` ending: it matches that
-  row on that device. `scope` and `children` cannot be combined with `device`.
-- The name and the ID of a row are targets for `send`. `last` reads
-  only the sessions of this device.
+  row on that device. `children: true` applies only to local lists.
+- With `scope: "project"`, only rows with the same canonical Git origin
+  (`repoKey`) are included. Checkout paths and repository names on another
+  device are not used to infer a match. Use `scope: "all"` (the default)
+  to see other projects and sessions without a Git origin.
+- A list of all devices gives each device up to `listTimeoutMs` (default
+  5000 ms); an explicit device keeps the 30-second SSH deadline.
+- The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
 - Without `device` and without a `name@device` target, the tool contacts no
@@ -283,6 +293,7 @@ one block per device and no session of this device:
 | `unreachable (…)`                                          | `ssh` could not connect or log in. The text in parentheses is the last line that `ssh` printed.      |
 | `not listed: its pi-subagents has no cross-device command` | The device answered. This package is not installed there, or its version is older than this command. |
 | `not listed: node is not on the PATH of its SSH commands`  | The device answered. Its shell did not find `node` for a command that `ssh` runs without a terminal. |
+| `not listed: timed out after 5000 ms`                      | With `device: "all"`, this device exceeded `listTimeoutMs`. Other device results still appear.       |
 | `not listed: …`                                            | Any other failure, with the last line of its error text.                                             |
 
 ### Send to a main on another device
@@ -333,6 +344,22 @@ Failed `send` tool calls that include structured recovery
 actions append a second line with concrete guidance matching
 `details.nextActions`.
 
+### Read a reply on another device
+
+Use the same `name@device` or `id@device` with `last`. It reads the completed
+response without waking the peer. Follow the exact qualified ID and `entryId`
+in the next-page call to keep reading the same response.
+
+- `Session not found` means the peer is no longer connected or visible. Run
+  `list` for that device and use a listed address.
+- An ambiguous or too-short target returns qualified alternatives. Choose one
+  of those exact targets.
+- `Recipient does not support last-message reads` means that peer needs a
+  history reader. `No Pi session is connected there` means no broker is available.
+- `Unsupported command "last"` or `Unsupported command "batch"` means the
+  remote package needs an update. An SSH failure or a timed-out history read
+  returns an error for that read; it does not send or wake the peer.
+
 ### Device names
 
 Device names come from `intercom/config.json` under `PI_CODING_AGENT_DIR`
@@ -360,8 +387,12 @@ A session reads the file when it starts or reloads.
 
 ### How a device is reached
 
-For each list of a device and each send, the tool runs one `ssh`
-command. With `all`, the list commands run at the same time.
+A list or single-target `send` or `last` uses one `ssh` command. An array of
+targets is grouped by device. For each device with multiple targets, one list
+request resolves names and IDs before dispatch. The remaining distinct
+targets are sent in batches of up to 16 per command.
+With `device: "all"`, list commands run concurrently, each with its own
+`listTimeoutMs` deadline.
 
 ```sh
 ssh -o BatchMode=yes -o ConnectTimeout=10 <device> '<command>'
@@ -372,7 +403,7 @@ It uses the first installed `dist/pi-intercom/remote-cli.js` under the home
 directory, or exits with status 44 if none is installed. Lists and lead
 lookups can return an empty result without starting Node when there is no
 broker socket. Publications require a separate `publish-leads.js` entry point.
-Ordinary requests have a 30-second deadline. A send that times out after the
+Other requests have a 30-second SSH deadline. A send that times out after the
 request was handed over has unknown delivery status.
 
 The other device needs:
@@ -399,6 +430,7 @@ the last line on stdout. The replies are wrapped here for reading:
       "name": "api-fix",
       "cwd": "/work/api",
       "model": "model-b",
+      "repoKey": "8691baba5aecc2be96f9dd9a58a9f86fd75642cd01b85d26c93dd41f517e809d",
       "workingOn": "refresh token rotation",
       "workingOnUpdatedAt": 1794350600543,
       "status": "idle",
@@ -410,13 +442,14 @@ the last line on stdout. The replies are wrapped here for reading:
 ```
 
 Listings may include `lastReader` to indicate whether the peer supports reply
-reads. The Roam bridge can request a page without waking the peer:
+reads. An Intercom client can request a page without waking the peer:
 
 ```json
 {
   "version": 1,
   "command": "last",
   "origin": "desk",
+  "device": "laptop",
   "to": "api-fix",
   "query": { "offset": 0, "limit": 1024 }
 }
@@ -425,7 +458,7 @@ reads. The Roam bridge can request a page without waking the peer:
 The reply contains `version: 1` and the broker page under `result`, or a
 top-level `error` with exit status 1. Pass the returned `entryId` in `query`
 to keep reading the same reply. The page limit is 16,384 UTF-16 units.
-The coding-agent Intercom tool still reads replies locally.
+The optional `device` qualifies alternatives returned for an ambiguous target.
 
 A send carries the sending main as its own broker lists it, the
 target without its `@device` ending, and the message:
@@ -454,13 +487,19 @@ A reply to an exact address from an inbound message uses the same request with
 `"command": "send-exact"`. Only the matching visible peer ID can receive it.
 Older helpers reject that command rather than treating the ID as a name.
 
+An array of targets uses `"command": "batch"`. Its `requests` array contains
+up to 16 `send`, `send-exact`, or `last` items without their individual
+`version` and `origin` fields. The reply has a `results` array in request order,
+using the normal success or error envelope for each item.
+Resolved `last` items carry `"exact": true` and use only the stated peer ID.
+
 A failure is `{ "version": 1, "error": "…" }` with exit status 1. A package
 that lacks a command answers `Unsupported command "<command>".`
 
 The command joins the running broker of its device as a main, does its work,
-and leaves. It never starts a broker: without a running broker it answers a list
-with an empty list and a message with "no Pi session is connected there". No
-listener, service or port is added on any device.
+and leaves. It never starts a broker: without a running broker, a list is empty,
+and `send` and `last` return "No Pi session is connected there". No listener,
+service or port is added on any device.
 
 - For a list, the main is named `intercom-list@<origin>`.
 - Each send opens its own broker connection with a unique ID. The recipient
@@ -475,9 +514,10 @@ listener, service or port is added on any device.
   bridge mailboxes.
 
 For each listed main, these fields leave its device, inside the SSH connection:
-ID, name, cwd, model, project ID, `gitRepo`, `gitBranch`, `workingOn`, status,
-`startedAt`, `lastSeen`, `lastIntercomActivity`
-and `lastTurnError`.
+ID, name, cwd, model, project ID, `repoKey`, `gitRepo`, `gitBranch`, `workingOn`,
+`workingOnUpdatedAt`, `rootSessionId`, `activeSubagents`, `activeBackgroundJobs`,
+status, `startedAt`, `lastSeen`, `lastIntercomActivity`, `lastTurnError`, and
+`lastReader`, when available.
 
 ### Forward a notice with a return address
 
@@ -508,10 +548,16 @@ keep native sender labeling during cross-device sends.
 
 ```js
 intercom({ action: "send", to: "reviewer", message: "Check refresh-token rotation." });
+intercom({
+  action: "send",
+  to: ["reviewer", "api-fix@laptop"],
+  message: "Check refresh-token rotation.",
+});
 ```
 
-Use one `send` per message. You can send to different peers on the same remote
-device in parallel. Each call has its own receipt or error.
+Use one `send` per message. To send the same message to several peers, pass an
+array in `to`; it can mix local and qualified remote targets. Each distinct
+recipient has a receipt or error under `details.results` in first-target order.
 
 To reply, copy the address after `Reply via intercom send to` into `to`: the
 exact local peer ID or `peerId@device` for a remote sender. External agents
@@ -558,14 +604,24 @@ failure before resending. A later active message requests another wake.
 
 ```js
 intercom({ action: "last", to: "reviewer" });
+intercom({ action: "last", to: ["reviewer", "api-fix@laptop"] });
 // Follow the returned entryId/nextOffset for large responses:
 intercom({ action: "last", to: "<exact-peer-id>", entryId: "<entry-id>", offset: 16384 });
 ```
 
-Use `entryId`, `offset` and `limit` only with `last`. It reads this device only:
-the configured local suffix is optional; for another device run the call there.
+Use `entryId`, `offset` and `limit` only with `last`. Qualify a remote recipient
+with `@device`; the configured local suffix is optional. Only mains can read
+across devices.
 An offset past the end returns an empty page at the end, the total length and
 the valid offset range, including for empty history.
+
+Both `send` and `last` accept an array of targets. Intercom removes duplicate
+recipients by session ID and preserves the order of the first occurrence.
+Remote groups with multiple targets use one SSH connection to resolve them,
+then one per batch of up to 16 recipients. Read
+`details.results` for each recipient's result. When reading multiple targets, `offset` and `limit`
+apply to each; pass `entryId` only for one target. If a send batch loses its
+reply after handoff, check each recipient before retrying.
 
 The native owner reads the last completed assistant response with visible text
 on its active branch. An explicit `entryId` reads the exact completed response,

@@ -1,14 +1,17 @@
-import { formatTargetOptions, resolveSessionTarget } from "./session-targets.ts";
+import {
+  formatTargetOptions,
+  resolveSessionTarget,
+  type TargetIdentity,
+} from "./session-targets.ts";
 import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
 
 /** `at` is the `@device` ending that another device uses for this one's targets. */
-export async function resolveConnectedTarget(
-  active: IntercomTransport,
+export function resolveListedTarget(
+  sessions: readonly TargetIdentity[],
   name: string,
   at = "",
-): Promise<string | null> {
-  const sessions = await active.listSessions(name.trim());
+): string | null {
   const resolution = resolveSessionTarget(sessions, name);
   if (resolution.status === "found" && resolution.target) {
     return resolution.target.id;
@@ -26,4 +29,12 @@ export async function resolveConnectedTarget(
     );
   }
   return null;
+}
+
+export async function resolveConnectedTarget(
+  active: Pick<IntercomTransport, "listSessions">,
+  name: string,
+  at?: string,
+): Promise<string | null> {
+  return resolveListedTarget(await active.listSessions(name.trim()), name, at);
 }

@@ -964,7 +964,7 @@ nodeTest(
 );
 
 nodeTest(
-  "executeExternalIntercomTool validates remote last, missing to, and long claim before connecting",
+  "executeExternalIntercomTool validates missing last target and long claim before connecting",
   async () => {
     let connectCalls = 0;
     const config = {
@@ -984,14 +984,6 @@ nodeTest(
       markActivity: () => undefined,
       syncPresence: () => undefined,
     };
-
-    const remoteLast = await executeExternalIntercomTool(
-      peer,
-      { action: "last", to: "alpha@remote-box" },
-      undefined,
-    );
-    assert.equal(remoteLast.isError, true);
-    assert.match(text(remoteLast.content[0]?.text), /local-only/);
 
     const missingTo = await executeExternalIntercomTool(peer, { action: "last" }, undefined);
     assert.equal(missingTo.isError, true);

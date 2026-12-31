@@ -7,7 +7,6 @@ import { MAX_FRAME_SIZE_BYTES, serializeFrame, writeFrame, writeMessage } from "
 import { SendError, prepareSend } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
 import {
-  BROKER_CONNECT_TIMEOUT_MS,
   BROKER_REGISTRATION_TIMEOUT_MS,
   BrokerConnection,
   connectBrokerSocket,
@@ -66,6 +65,7 @@ interface Registration {
   readonly sessionId: string;
   readonly guardedDelivery: boolean;
   readonly lastMessages: boolean;
+  readonly lastCancel: boolean;
   readonly receiptReads: boolean;
   readonly parking: boolean;
   readonly wakeResults: boolean;
@@ -448,6 +448,7 @@ export class IntercomClient extends EventEmitter {
       guardedDelivery: msg["guardedDelivery"] === 1,
       lastMessages: msg["lastMessages"] === true,
       receiptReads: msg["receiptReads"] === 1,
+      lastCancel: msg["lastCancel"] === 1,
       parking: msg["parking"] === true,
       wakeResults: msg["wakeResults"] === 1,
     };
@@ -585,13 +586,17 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
-  async projectLeads(force: boolean, publishTo?: string): Promise<SessionInfo[] | undefined> {
+  async projectLeads(
+    force: boolean,
+    publishTo?: string,
+    timeoutMs?: number,
+  ): Promise<SessionInfo[] | undefined> {
     if (!this.supportsProjectLeads || !(force || this.projectChanged)) {
       return;
     }
     this.projectChanged = false;
     try {
-      return await this.requestSessions(undefined, { publishTo });
+      return await this.requestSessions(undefined, { publishTo }, false, timeoutMs);
     } catch {
       // Keep the change for the next natural boundary, without polling here.
       this.projectChanged = true;
@@ -599,11 +604,22 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
-  async last(to: string, query: LastMessageQuery = {}): Promise<LastMessageResult> {
-    return await this.lastRequests.last(this.requireActiveSocket(), to, query, {
-      lastMessages: this.registration?.lastMessages === true,
-      receiptReads: this.registration?.receiptReads === true,
-    });
+  async last(
+    target: string | BrokerTarget,
+    query: LastMessageQuery = {},
+    signal?: AbortSignal,
+  ): Promise<LastMessageResult> {
+    return await this.lastRequests.last(
+      this.requireActiveSocket(),
+      target,
+      query,
+      {
+        lastMessages: this.registration?.lastMessages === true,
+        lastCancel: this.registration?.lastCancel === true,
+        receiptReads: this.registration?.receiptReads === true,
+      },
+      signal,
+    );
   }
   async receipt(to: string, query: ReceiptQuery): Promise<ReceiptResult> {
     return await this.lastRequests.receipt(this.requireActiveSocket(), to, query, {
@@ -626,6 +642,7 @@ export class IntercomClient extends EventEmitter {
     resolveTarget?: string,
     leads?: { readonly publishTo: string | undefined },
     siblings = false,
+    timeoutMs = this.listTimeoutMs,
   ): Promise<SessionInfo[]> {
     let socket: net.Socket;
     try {
@@ -644,9 +661,7 @@ export class IntercomClient extends EventEmitter {
           sessions: [],
           siblings,
         },
-        leads !== undefined
-          ? Math.min(BROKER_CONNECT_TIMEOUT_MS, this.listTimeoutMs)
-          : this.listTimeoutMs,
+        timeoutMs,
         () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
       );
       try {
@@ -726,6 +741,7 @@ export class IntercomClient extends EventEmitter {
     readonly status?: string | undefined;
     readonly model?: string | undefined;
     readonly projectId?: string | null | undefined;
+    readonly repoKey?: string | null | undefined;
     readonly startedAt?: number | undefined;
     readonly lastIntercomActivity?: number | undefined;
     readonly lastTurnError?: string | null | undefined;

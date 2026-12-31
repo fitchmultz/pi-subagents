@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { hash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
@@ -7,7 +7,7 @@ import { hasErrorCode } from "../shared/unknown.ts";
 import { originKey } from "./lead-signals.ts";
 import { safeLabel } from "./validation.ts";
 
-export const GIT_QUERY_TIMEOUT_MS = 500;
+export const GIT_QUERY_TIMEOUT_MS = 2_000;
 
 export interface TargetIdentity {
   readonly id: string;
@@ -17,13 +17,16 @@ export interface TargetIdentity {
 export interface ProjectSessionIdentity extends TargetIdentity {
   readonly cwd: string;
   readonly projectId?: string | undefined;
+  readonly repoKey?: string | undefined;
 }
 
 export interface SessionGitContext {
   readonly cwd: string;
   readonly projectId: string;
+  readonly repoKey?: string | undefined;
   readonly gitRepo?: string | undefined;
   readonly gitBranch?: string | undefined;
+  readonly gitPending?: true;
 }
 
 export const MIN_SESSION_TARGET_PREFIX_LENGTH = 8;
@@ -55,15 +58,17 @@ async function canonicalPath(target: string): Promise<string> {
 }
 
 function sanitizedGitEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C" };
   delete env["GIT_DIR"];
   delete env["GIT_COMMON_DIR"];
   delete env["GIT_WORK_TREE"];
+  // Legacy GIT_CONFIG overrides only `git config`, not this checkout's actual config.
+  delete env["GIT_CONFIG"];
   return env;
 }
 
 interface GitOutput {
-  readonly ok: boolean;
+  readonly kind: "ok" | "none" | "timeout" | "error";
   readonly lines: readonly string[];
 }
 
@@ -78,12 +83,47 @@ function lsFilesMaxBuffer(files: ReadonlySet<string>): number {
   return Math.max(GIT_LS_FILES_BASE_BYTES, bytes * 4);
 }
 
-function runGitLines(
+function gitNoResult(command: string | undefined, code: unknown, stderr: string): boolean {
+  switch (command ?? "") {
+    case "config":
+      return code === 1 && stderr === "";
+    case "symbolic-ref":
+      return code === 1;
+    case "remote":
+      return code === 2 && stderr.startsWith("error: No such remote");
+    case "rev-parse":
+      return code === 128 && stderr.startsWith("fatal: not a git repository");
+    default:
+      return false;
+  }
+}
+
+function gitOutput(
+  command: string | undefined,
+  error: ExecFileException | null,
+  stdout: string,
+  stderr: string,
+): GitOutput {
+  if (error?.killed === true || typeof error?.signal === "string") {
+    return { kind: "timeout", lines: [] };
+  }
+  if (stdout.includes("\0")) {
+    return { kind: "error", lines: [] };
+  }
+  const stripped = stdout.replace(/\r?\n$/, "");
+  const lines = stripped === "" ? [] : stripped.split(/\r?\n/);
+  if (error === null) {
+    return { kind: lines.length === 0 ? "none" : "ok", lines };
+  }
+  return { kind: gitNoResult(command, error.code, stderr) ? "none" : "error", lines };
+}
+
+function execGit(
   cwd: string,
   args: readonly string[],
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
   maxBuffer = GIT_OUTPUT_BYTES,
-): Promise<GitOutput> {
+): Promise<{ error: ExecFileException | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFile(
       "git",
@@ -96,17 +136,45 @@ function runGitLines(
         timeout: GIT_QUERY_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
       },
-      (error, stdout) => {
-        if (stdout.includes("\0")) {
-          resolve({ ok: false, lines: [] });
-          return;
-        }
-        const stripped = stdout.replace(/\r?\n$/, "");
-        const lines = stripped === "" ? [] : stripped.split(/\r?\n/);
-        resolve({ ok: error === null, lines });
-      },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr }),
     );
   });
+}
+
+async function runGitLines(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+  maxBuffer?: number,
+): Promise<GitOutput> {
+  const { error, stdout, stderr } = await execGit(cwd, args, signal, maxBuffer);
+  return gitOutput(args[0], error, stdout, stderr);
+}
+
+async function rawOriginUrl(cwd: string, signal?: AbortSignal) {
+  const { error, stdout, stderr } = await execGit(
+    cwd,
+    ["config", "--null", "--get-all", "remote.origin.url"],
+    signal,
+  );
+  if (error?.killed === true || typeof error?.signal === "string") {
+    return { kind: "timeout" } as const;
+  }
+  if (error !== null) {
+    return { kind: gitNoResult("config", error.code, stderr) ? "none" : "error" } as const;
+  }
+  const origin = stdout.split("\0")[0]?.trim();
+  return origin !== undefined && stdout.includes("\0")
+    ? ({ kind: "ok", origin } as const)
+    : ({ kind: "error" } as const);
+}
+
+function gitValue(result: GitOutput): string | undefined {
+  if (result.kind !== "ok" || result.lines.length !== 1) {
+    return undefined;
+  }
+  const value = result.lines[0]?.trim();
+  return value !== undefined && value !== "" ? value : undefined;
 }
 
 async function runGit(
@@ -114,18 +182,29 @@ async function runGit(
   args: readonly string[],
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const result = await runGitLines(cwd, args, signal);
-  if (!result.ok || result.lines.length !== 1) {
-    return undefined;
-  }
-  const value = result.lines[0]?.trim();
-  return value !== undefined && value !== "" ? value : undefined;
+  return gitValue(await runGitLines(cwd, args, signal));
 }
 
-/** Resolve the canonical origin identity for a checkout. Git applies all config rules natively. */
+/** Resolve the canonical origin, independent of local transport rewrites. */
 export async function lookupRepositoryIdentity(cwd: string): Promise<string | undefined> {
-  const origin = await runGit(await canonicalPath(cwd), ["remote", "get-url", "origin"]);
-  return origin === undefined ? undefined : originKey(origin);
+  return (await repositoryIdentity(await canonicalPath(cwd))).key;
+}
+
+async function repositoryIdentity(cwd: string, signal?: AbortSignal) {
+  const raw = await rawOriginUrl(cwd, signal);
+  if (raw.kind !== "ok") {
+    return { key: undefined, settled: raw.kind === "none" };
+  }
+  const key = originKey(raw.origin);
+  if (key !== undefined) {
+    return { key, settled: true };
+  }
+  const result = await runGitLines(cwd, ["remote", "get-url", "origin"], signal);
+  const origin = gitValue(result);
+  return {
+    key: origin === undefined ? undefined : originKey(origin),
+    settled: result.kind === "ok" || result.kind === "none",
+  };
 }
 
 /** Exact index matches only. A directory mention must never publish its contents. */
@@ -133,10 +212,14 @@ export async function trackedRequestPaths(
   cwd: string,
   candidates: readonly string[],
 ): Promise<string[]> {
-  const [root, current] = await Promise.all([
-    runGit(cwd, ["rev-parse", "--show-toplevel"]),
+  const [topLevel, current] = await Promise.all([
+    runGitLines(cwd, ["rev-parse", "--show-toplevel"]),
     canonicalPath(cwd),
   ]);
+  if (topLevel.kind === "timeout" || topLevel.kind === "error") {
+    throw new Error("Failed to locate the Git checkout for tracked request paths.");
+  }
+  const root = gitValue(topLevel);
   if (root === undefined) {
     return [];
   }
@@ -171,7 +254,7 @@ export async function trackedRequestPaths(
     undefined,
     lsFilesMaxBuffer(files),
   );
-  if (!result.ok) {
+  if (result.kind === "timeout" || result.kind === "error") {
     throw new Error("Failed to verify tracked request paths with git ls-files.");
   }
   return result.lines.filter((file) => files.has(file));
@@ -200,15 +283,17 @@ async function trackedPathCandidate(file: string): Promise<boolean> {
 async function resolveGitCommonDirectory(
   cwd: string,
   signal?: AbortSignal,
-): Promise<string | undefined> {
-  const gitDirectory = await runGit(
+): Promise<{ readonly gitDirectory?: string; readonly timedOut?: boolean }> {
+  const result = await runGitLines(
     cwd,
     ["rev-parse", "--path-format=absolute", "--git-common-dir"],
     signal,
   );
-  return gitDirectory === undefined
-    ? undefined
-    : await canonicalPath(path.resolve(cwd, gitDirectory));
+  const gitDirectory = gitValue(result);
+  if (gitDirectory === undefined) {
+    return { timedOut: result.kind === "timeout" };
+  }
+  return { gitDirectory: await canonicalPath(path.resolve(cwd, gitDirectory)) };
 }
 
 function repoNameFromGitCommonDirectory(gitDirectory: string): string | undefined {
@@ -219,10 +304,12 @@ function repoNameFromGitCommonDirectory(gitDirectory: string): string | undefine
 }
 
 async function resolveGitBranch(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
-  const branch =
-    (await runGit(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal)) ??
-    (await runGit(cwd, ["rev-parse", "--short", "HEAD"], signal));
-  return branch !== undefined && safeLabel(branch) ? branch : undefined;
+  const symbolic = await runGitLines(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"], signal);
+  return safeBranch(
+    symbolic.kind === "none"
+      ? await runGit(cwd, ["rev-parse", "--short", "HEAD"], signal)
+      : gitValue(symbolic),
+  );
 }
 
 function projectIdFromGitCommonDirectory(cwd: string, gitDirectory: string | undefined): string {
@@ -254,13 +341,17 @@ async function resolveGitRepoAndBranch(
 ): Promise<{
   readonly gitDirectory?: string | undefined;
   readonly gitBranch?: string | undefined;
+  readonly timedOut?: boolean;
 }> {
   const combined = await runGitLines(
     cwd,
     ["rev-parse", "--path-format=absolute", "--git-common-dir", "--abbrev-ref", "HEAD"],
     signal,
   );
-  const parsed = combined.ok ? parseCombinedGitLines(combined.lines) : undefined;
+  if (combined.kind === "timeout") {
+    return { timedOut: true };
+  }
+  const parsed = combined.kind === "ok" ? parseCombinedGitLines(combined.lines) : undefined;
   if (parsed !== undefined) {
     const gitDirectory = await canonicalPath(path.resolve(cwd, parsed.rawDir));
     const gitBranch =
@@ -273,15 +364,16 @@ async function resolveGitRepoAndBranch(
     return {};
   }
   // Unborn HEAD (fresh git init before first commit) exits non-zero on `--abbrev-ref HEAD`.
-  const gitDirectory = await resolveGitCommonDirectory(cwd, signal);
+  const { gitDirectory, timedOut } = await resolveGitCommonDirectory(cwd, signal);
   if (gitDirectory === undefined) {
-    return {};
+    return { timedOut: timedOut === true };
   }
   return { gitDirectory, gitBranch: await resolveGitBranch(cwd, signal) };
 }
 
 export async function resolveSessionProjectId(cwd: string): Promise<string> {
-  return projectIdFromGitCommonDirectory(cwd, await resolveGitCommonDirectory(cwd));
+  const { gitDirectory } = await resolveGitCommonDirectory(cwd);
+  return projectIdFromGitCommonDirectory(cwd, gitDirectory);
 }
 
 const REFTABLE_HEAD_STUB = "ref: refs/heads/.invalid";
@@ -363,6 +455,21 @@ export type NativeGitHeadSnapshot =
   | { readonly headPath: string; readonly headContent: string }
   | { readonly headPath: null; readonly headContent: null };
 
+type GitConfigSnapshot = { readonly file: string; readonly stamp: string | undefined };
+export type SettledGitHeadSnapshot = NativeGitHeadSnapshot & {
+  readonly config?: GitConfigSnapshot;
+};
+
+export async function readGitConfigSnapshot(file: string): Promise<GitConfigSnapshot> {
+  try {
+    const { mtimeNs, size, ino } = await stat(file, { bigint: true });
+    return { file, stamp: `${mtimeNs}:${size}:${ino}` };
+  } catch (error) {
+    const missing = hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
+    return { file, stamp: missing ? "missing" : undefined };
+  }
+}
+
 /**
  * Inspect `.git/HEAD` natively in Node without spawning `git`.
  * Returns `null` when the directory needs a full `git` probe (bare repo, unreadable, etc.).
@@ -399,6 +506,7 @@ function buildGitContext(
   cwd: string,
   gitDirectory: string | undefined,
   gitBranch: string | undefined,
+  repoKey?: string,
 ): SessionGitContext {
   const projectId = projectIdFromGitCommonDirectory(cwd, gitDirectory);
   if (gitDirectory === undefined) {
@@ -408,19 +516,63 @@ function buildGitContext(
   return {
     cwd,
     projectId,
+    ...(repoKey === undefined ? {} : { repoKey }),
     ...(gitRepo !== undefined ? { gitRepo } : {}),
     ...(gitBranch !== undefined ? { gitBranch } : {}),
   };
 }
 
+// All linked worktrees share Git's origin config. Keep negative results only
+// for completed probes, and share in-flight probes across concurrent callers.
+const repositoryKeys = new Map<
+  string,
+  { readonly stamp: string; readonly lookup: ReturnType<typeof repositoryIdentity> }
+>();
+
+async function cachedRepositoryIdentity(config: GitConfigSnapshot, cwd: string) {
+  const { file, stamp } = config;
+  const cached = repositoryKeys.get(file);
+  if (cached !== undefined && cached.stamp === stamp) {
+    return await cached.lookup;
+  }
+  const lookup = repositoryIdentity(cwd);
+  if (stamp !== undefined) {
+    repositoryKeys.set(file, { stamp, lookup });
+  }
+  const outcome = await lookup;
+  if (!outcome.settled && repositoryKeys.get(file)?.lookup === lookup) {
+    repositoryKeys.delete(file);
+  }
+  return outcome;
+}
+
+async function gitContextIdentity(
+  cwd: string,
+  gitDirectory: string | undefined,
+  previous: SessionGitContext | undefined,
+) {
+  if (gitDirectory === undefined) {
+    return { key: undefined, settled: false, config: undefined };
+  }
+  const config = await readGitConfigSnapshot(path.join(gitDirectory, "config"));
+  const repo = await cachedRepositoryIdentity(config, cwd);
+  const previousKey =
+    previous?.projectId === projectIdFromGitCommonDirectory(cwd, gitDirectory)
+      ? previous.repoKey
+      : undefined;
+  return { ...repo, config, key: repo.settled ? repo.key : previousKey };
+}
+
 export async function resolveSessionGitContext(
   cwd: string,
   signal?: AbortSignal,
+  previous?: SessionGitContext,
 ): Promise<SessionGitContext> {
   const { context } = await resolveGitHeadContext(
     cwd,
     await readNativeGitHeadSnapshot(cwd),
     signal,
+    previous,
   );
   return context;
 }
@@ -429,19 +581,30 @@ export async function resolveGitHeadContext(
   cwd: string,
   head: NativeGitHeadSnapshot | null,
   signal?: AbortSignal,
+  previous?: SessionGitContext,
 ): Promise<{
   readonly context: SessionGitContext;
-  readonly headSnapshot: NativeGitHeadSnapshot | null;
+  readonly headSnapshot: SettledGitHeadSnapshot | null;
 }> {
   if (head?.headPath === null) {
     return { context: buildGitContext(cwd, undefined, undefined), headSnapshot: head };
   }
   signal?.throwIfAborted();
-  const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
+  const { gitDirectory, gitBranch, timedOut } = await resolveGitRepoAndBranch(cwd, signal);
+  signal?.throwIfAborted();
+  if (timedOut === true) {
+    const context = previous?.cwd === cwd ? previous : buildGitContext(cwd, undefined, undefined);
+    return { context: { ...context, gitPending: true }, headSnapshot: null };
+  }
+  const repo = await gitContextIdentity(cwd, gitDirectory, previous);
+  signal?.throwIfAborted();
   return {
-    context: buildGitContext(cwd, gitDirectory, gitBranch),
+    context: buildGitContext(cwd, gitDirectory, gitBranch, repo.key),
     // A failed probe must be retried even if HEAD hasn't changed.
-    headSnapshot: gitDirectory !== undefined && gitBranch !== undefined ? head : null,
+    headSnapshot:
+      head !== null && repo.settled && gitBranch !== undefined && repo.config?.stamp !== undefined
+        ? { ...head, config: repo.config }
+        : null,
   };
 }
 
@@ -555,12 +718,13 @@ export function filterProjectSessions<T extends ProjectSessionIdentity>(
     (session) =>
       session.id === currentSessionId ||
       session.cwd === current.cwd ||
-      (current.projectId !== undefined &&
-        current.projectId !== "" &&
-        session.projectId !== undefined &&
-        session.projectId !== "" &&
-        session.projectId === current.projectId),
+      sameIdentity(session.projectId, current.projectId) ||
+      sameIdentity(session.repoKey, current.repoKey),
   );
+}
+
+function sameIdentity(left: string | undefined, right: string | undefined): boolean {
+  return left !== undefined && left !== "" && left === right;
 }
 
 function matchedTargets<T extends TargetIdentity>(matches: readonly T[]): TargetResolution<T> {

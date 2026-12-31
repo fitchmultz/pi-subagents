@@ -246,6 +246,8 @@ nodeTest(
     const presence: number[] = [];
     const leadPaths: unknown[] = [];
     let connections = 0;
+    let slowList = true;
+    let holdList = false;
     let activePeer: net.Socket | undefined;
     const server = net.createServer((socket) => {
       activePeer = socket;
@@ -281,11 +283,22 @@ nodeTest(
                 leadPaths.push(message["leadPaths"]);
               }
             } else if (message["type"] === "list") {
-              writeMessage(socket, {
-                type: "sessions",
-                requestId: message["requestId"],
-                sessions: [],
-              });
+              if (holdList) {
+                holdList = false;
+                return;
+              }
+              const reply = () =>
+                writeMessage(socket, {
+                  type: "sessions",
+                  requestId: message["requestId"],
+                  sessions: [],
+                });
+              if (slowList) {
+                slowList = false;
+                setTimeout(reply, 650).unref();
+              } else {
+                reply();
+              }
             } else if (message["type"] === "unregister") {
               socket.end();
             }
@@ -297,7 +310,7 @@ nodeTest(
     await new Promise<void>((resolve) => {
       server.listen(prepareBrokerSocketPath(), resolve);
     });
-    const client = new IntercomClient({ sendTimeoutMs: 75 });
+    const client = new IntercomClient({ sendTimeoutMs: 75, listTimeoutMs: 1600 });
     client.on("error", () => undefined);
     client.on("reconnect", () => client.updatePresence({ status: "must not reach old broker" }));
     deferCleanup(t, async () => {
@@ -328,6 +341,9 @@ nodeTest(
     assert.deepEqual(presence, [2]);
     assert.equal(serialized, 1);
     assert.equal(await client.projectLeads(false), undefined);
+    holdList = true;
+    assert.equal(await client.projectLeads(true, undefined, 50), undefined);
+    assert.deepEqual(await client.projectLeads(false), [], "a timeout leaves the roster dirty");
     assert.equal(
       await client.park(),
       false,

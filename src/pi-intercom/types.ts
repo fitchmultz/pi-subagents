@@ -37,6 +37,7 @@ export interface SessionInfo {
   /** Omitted by peers predating reader discovery. */
   readonly lastReader?: boolean | undefined;
   /** Opaque same-repository/worktree identity used for ambient peer awareness. */
+  readonly repoKey?: string | undefined;
   readonly projectId?: string | undefined;
   readonly gitRepo?: string | undefined;
   readonly gitBranch?: string | undefined;
@@ -214,6 +215,7 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
     optionalWorkingOn(value["workingOn"]) &&
     validSessionLineage(value) &&
     optionalProjectId(value["projectId"]) &&
+    optionalProjectId(value["repoKey"]) &&
     validCapabilities(value) &&
     validSessionHealth(value)
   );
@@ -335,6 +337,7 @@ export type BrokerMessage =
       readonly brokerRoot?: string | undefined;
       readonly sessionId: string;
       readonly lastMessages?: true;
+      readonly lastCancel?: 1;
       readonly receiptReads?: 1;
       readonly guardedDelivery?: 1;
     }

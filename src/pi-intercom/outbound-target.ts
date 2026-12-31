@@ -10,7 +10,7 @@ export function targetsSelf(target: SendTarget, sessionId: string | null): boole
 }
 
 export async function resolveSendTarget(
-  active: IntercomTransport,
+  active: Pick<IntercomTransport, "listSessions">,
   devices: Readonly<Pick<RemoteDevices, "address">>,
   to: string,
   isReply: (address: string) => boolean,
