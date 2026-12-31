@@ -148,6 +148,11 @@ and its duration when available, such as `thinking 1m 12s` or `tool: bash 45s`.
 Inspection also shows the last turn's age and up to three recent tool outcomes.
 The `Output file:` line appears once the file exists or the run has a result.
 
+The `pi-subagents:children-count` event reports `{ activeCount }` for live children
+and includes `stalledCount` when one or more are retrying after a confirmed model
+transport timeout without having resumed progress. It updates on recovery even
+if the active count stays the same. Check-in timing is unchanged.
+
 Only a main may delegate. Children cannot bypass the restriction through a hidden
 tool or programmatic invocation of `delegate` or `agent_runs`.
 Main Antigravity (`agy`) sessions receive `delegate` and `agent_runs` alongside
