@@ -278,8 +278,11 @@ one block per device and no session of this device:
   (`repoKey`) are included. Checkout paths and repository names on another
   device are not used to infer a match. Use `scope: "all"` (the default)
   to see other projects and sessions without a Git origin.
-- A list of all devices gives each device up to `listTimeoutMs` (default
-  5000 ms); an explicit device keeps the 30-second SSH deadline.
+- A list of all devices (including `scope: "project"`) publishes progress as
+  devices respond while slower peers are still pending (reporting them in
+  `details.pendingDevices`) and returns bounded final results in configured
+  order, giving each device up to `listTimeoutMs` (default 5000 ms); an explicit
+  device keeps the 30-second SSH deadline.
 - The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
@@ -387,12 +390,17 @@ A session reads the file when it starts or reloads.
 
 ### How a device is reached
 
-A list or single-target `send` or `last` uses one `ssh` command. An array of
-targets is grouped by device. For each device with multiple targets, one list
-request resolves names and IDs before dispatch. The remaining distinct
-targets are dispatched in one batch command per device.
-With `device: "all"`, list commands run concurrently, each with its own
-`listTimeoutMs` deadline.
+A list, an unconfirmed single-target `send`, or a single-target `last` uses
+one `ssh` command. When UI confirmation is enabled, `send` resolves and pins
+every recipient (including a single target on a remote device) through an
+on-demand SSH list preflight before prompting so dispatch never silently
+retargets another session. An array of targets is grouped by device: remote
+hosts with multiple targets (and any remote target before UI send confirmation)
+resolve through one on-demand SSH list preflight, and distinct resolved targets
+are dispatched in one batch command per host.
+With `device: "all"`, list commands run concurrently, publish progress as
+devices respond, and return bounded final results in configured order within
+each device's `listTimeoutMs` deadline.
 
 ```sh
 ssh -o BatchMode=yes -o ConnectTimeout=10 <device> '<command>'
@@ -556,8 +564,12 @@ intercom({
 ```
 
 Use one `send` per message. To send the same message to several peers, pass an
-array in `to`; it can mix local and qualified remote targets. Each distinct
-recipient has a receipt or error under `details.results` in first-target order.
+array in `to`; it can mix local and qualified remote targets. Before any UI
+confirmation prompt, Intercom resolves every recipient (including a single
+target on a remote device) and pins each target to its exact peer ID so a send
+never silently retargets another session. Each distinct recipient has a receipt
+or error under `details.results` in first-target order, and partial or mixed
+outcomes stay per-recipient instead of failing the whole batch.
 
 To reply, copy the address after `Reply via intercom send to` into `to`: the
 exact local peer ID or `peerId@device` for a remote sender. External agents
@@ -585,12 +597,13 @@ recipient journal persistence, model consumption, reply, or task completion. A
 lost transport response can leave delivery uncertain. Check with the recipient
 before retrying. If a target disappears, use `list` again.
 
-When a local transport send loses its acknowledgement, the tool error retains the
-original `messageId` and reports `deliveryUnknown:true`. It omits `accepted` and
-`delivered` because neither outcome is confirmed. Local validation failures before
-dispatch report `deliveryUnknown:false`, `accepted:false`, and `delivered:false`.
-Neither path retries the message automatically. Cancelling while choosing the
-target or confirming a send leaves it unsent.
+When a send loses its acknowledgement after handoff, the error retains any
+original `messageId` and reports `deliveryUnknown: true`, omitting `accepted`
+and `delivered` because delivery is uncertain. Validation, resolution, or
+refusal failures before or at broker admission report `deliveryUnknown: false`,
+`accepted: false`, and `delivered: false` so confirmed failures stay distinct
+from uncertain sends. Neither path retries the message automatically.
+Cancelling while choosing targets or confirming a send leaves it unsent.
 
 Keep messages self-contained. Leave out secrets and unrelated private context.
 Use plain text without ANSI escapes; give each attachment a nonempty name and
@@ -617,11 +630,12 @@ the valid offset range, including for empty history.
 
 Both `send` and `last` accept an array of targets. Intercom removes duplicate
 recipients by session ID and preserves the order of the first occurrence.
-Remote groups with multiple targets use one SSH connection to resolve them,
-then one SSH connection to dispatch the whole group. Read
-`details.results` for each recipient's result. When reading multiple targets, `offset` and `limit`
-apply to each; pass `entryId` only for one target. If a send batch loses its
-reply after handoff, check each recipient before retrying.
+Remote groups resolve through one on-demand SSH list preflight (for devices
+with multiple targets, and for any remote target before UI send confirmation)
+and dispatch in one batch per host. Read `details.results` for each
+recipient's result. When reading multiple targets, `offset` and `limit` apply
+to each; pass `entryId` only for one target. If a send batch loses its reply
+after handoff, check each uncertain recipient before retrying.
 
 The native owner reads the last completed assistant response with visible text
 on its active branch. An explicit `entryId` reads the exact completed response,

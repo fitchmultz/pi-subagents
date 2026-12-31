@@ -539,7 +539,9 @@ repository, optional `working_on` claims with claim age (set or cleared via
 `claim` without waking peers), duplicate-name `target:<target>` tags,
 `last_intercom_activity` and `last_seen` health ages, and `last_turn_error`
 when the latest assistant turn failed, locally and across devices.
-With `device: "all"`, each device has its own `listTimeoutMs` deadline.
+With `device: "all"`, lookups publish progress as devices respond and return
+bounded final results in configured order within each device's `listTimeoutMs`
+deadline.
 Adding `scope: "project"` matches `repoKey`, the hash of the normalized Git
 origin. Use `last` with `name@device` for a remote reply without waking the
 peer. Unpinned reads warn when a newer assistant turn failed after or without
@@ -551,6 +553,9 @@ automatically. Coordination still uses ordinary Intercom messages.
 
 Use one [`send`](intercom.md#sending-messages) per message. `send` and `last`
 accept an array in `to` and return per-target outcomes in `details.results`.
+Before UI confirmation, `send` resolves and pins all recipients (including a
+single target on a remote device) so dispatch never silently retargets another
+session, and distinguishes confirmed failures from uncertain deliveries.
 Use a single target when pinning a `last` page by `entryId`. Reply to the
 exact address in the incoming message, not the display name.
 `send` uses local visibility rules for `name@this-device`, without SSH.
@@ -817,9 +822,9 @@ The `./durable` subpath export provides a Durable-native engine for `@earendil-w
   - Signal: `fitchmultz.subagents.stop`.
   - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes) and the `fitchmultz_subagents` prompt section.
 - **`locationPolicy`:** `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` rejects explicit `cwd` arguments. `"host-adapter"` requires either `options.moveLocation(tx, conversationId, cwd)` or `options.hostLocation`. The transactional callback takes precedence. Otherwise `prepare` resolves the target before the transaction, and the reporter calls `apply` before admitting any input or applying continuation settings. A worker restart can repeat `apply` with the same target.
-- **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport` and `modelThinkingLevel`. Omitted values fall back to the corresponding static options. `modelThinkingLevel(provider, modelId)` supplies the default effort when switching models without an explicit effort or suffix. A refused external send is a tool error; an accepted but queued message is reported as queued.
-- **External Intercom:** set `external: true` to use the host transport instead of this conversation group. Hosts can provide `list`, `last`, `status`, `claim`, and `sendMessage` alongside the required `send`. List and status accept `scope` or `device`; omit `scope` and `children` with `device`. List can include child rows. Last accepts a pinned `entryId`. Rich sends with `device`, `exact`, or `attachments` require `sendMessage`.
-- **External transport memoization:** before calling `adapter.sendMessage(...)` or the legacy `adapter.send(...)`, the tool writes `external.intent` with `api.memo`, then stores the returned value under `external.receipt`. On replay, a saved `external.receipt` returns immediately without re-sending; an `external.intent` without a receipt returns an error result (`{ status: "uncertain", operationId }`) instead of risking duplicate delivery.
+- **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport` and `modelThinkingLevel`. Omitted values fall back to the corresponding static options. `modelThinkingLevel(provider, modelId)` supplies the default effort when switching models without an explicit effort or suffix. Confirmed external send refusals report as failed, unconfirmed deliveries (`deliveryUnknown: true` or lost responses) report as uncertain without automatic server-side retry, and accepted queued messages report as queued.
+- **External Intercom:** set `external: true` to use the host transport instead of this conversation group; group-local messaging, scalar `send`, and legacy receipts stay intact. Hosts can provide optional `list`, `last`, `lastBatch`, `status`, `claim`, `sendMessage`, and `sendBatch` alongside the required `send`. `list` can combine `scope` with `device` and cannot combine `children` with `device` (local lists can still include child rows); `status` accepts `scope` or `device`. `send` and `last` accept a single target string or an array of target strings, with `entryId` allowed only for a single `last` target. Rich scalar sends with `device`, `exact`, or `attachments` require `sendMessage`. Multi-target external `send` and `last` require the host's optional `sendBatch(input, context)` and `lastBatch(input, context)` methods (older hosts without them continue working for scalar calls without faking batches via repeated scalar writes): batched inputs match scalar `sendMessage`/`last` with `to: string[]` instead of `string`, omit `messageId` and `entryId`, and receive `operationId` and `conversationId` from Durable. Both batch methods return JSON `{ results: [{ to, ... }] }` in request order after deduplication, with no raw `Error` objects: each row keeps its original `to` target plus the scalar receipt fields (`id`, `accepted`, `delivered`, `queued`, `error`, and optional `deliveryUnknown: true` when unconfirmed on both scalar and batched sends; `ok` and scalar page/error fields on `last`). The tool retains that JSON shape, keeps partial or mixed batch results per recipient instead of failing the whole call, and distinguishes uncertain deliveries from confirmed failures.
+- **External transport memoization:** before calling `adapter.sendBatch(...)`, `adapter.sendMessage(...)`, or the legacy `adapter.send(...)`, the tool writes `external.intent` with `api.memo`, then stores the returned value under `external.receipt`. On replay, a saved `external.receipt` returns immediately without re-sending (preserving both legacy and batch receipts); an `external.intent` without a receipt returns an uncertain result (`{ status: "uncertain", operationId }`) rather than repeating the write with the same `operationId` or retrying automatically.
 
 ### Pi Roam plugin (`fitchmultz.subagents`)
 
@@ -828,7 +833,7 @@ The package ships a Chord plugin under `roam/` (`package.json` declares `"chord"
 - **Tools:** registered under the `fitchmultz__subagents__tools` namespace as `fitchmultz__subagents__tools__delegate` (main-scoped), `fitchmultz__subagents__tools__agent_runs` (main-scoped), and `fitchmultz__subagents__tools__intercom`.
 - **Coexistence:** the distinct plugin name, non-reserved namespace, and prefixed tool names avoid collisions with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins so both can stay enabled.
 - **Location policy:** omit `cwd` to inherit the session location for a new child or keep a child's current location on continuation. Hosts with worker `moveLocation` accept absolute paths and paths relative to the parent's folder on the same machine. They also expand `~`, `~/…`, and `~\…` when the working machine's execution environment can resolve its home folder. Official Roam 1.12.0 requires omitting `cwd`.
-- **Optional bridge:** `fitchmultz.subagents.bridge` supplies external Intercom transport and configured model thinking levels when available. Local messaging works without the bridge. `intercom({ action: "status" })` reports current transport availability.
+- **Optional bridge:** `fitchmultz.subagents.bridge` supplies external Intercom transport and configured model thinking levels when available. Local messaging works without the bridge, and `intercom({ action: "status" })` reports current transport availability. Bridges implementing `sendBatch` and `lastBatch` enable multi-target `external: true` `send` and `last` alongside `scope` with `device` on `list` (without `children`), while older bridges keep scalar sends and legacy receipts working.
 
 ### Tool-only host capability handshake
 
