@@ -1,6 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  SessionEntry,
+  SessionMessageEntry,
+} from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { isExplicitCompactionDetails } from "../pi-intercom/lifecycle.ts";
@@ -47,6 +51,72 @@ function isSiblingNotification(
   );
 }
 
+function isReportHousekeeping(
+  entry: SessionEntry,
+  automaticCompactions: ReadonlySet<string> | undefined,
+): boolean {
+  switch (entry.type) {
+    case "message":
+      return entry.message.role === "system" && entry.message.content === "";
+    case "custom_message":
+      return entry.customType === "intercom-siblings" && !entry.display;
+    case "custom":
+    case "usage":
+    case "label":
+    case "session_info":
+      return true;
+    case "compaction": {
+      const reason = posthorseRecoveryReason(entry);
+      return (
+        reason === "threshold" ||
+        reason === "overflow" ||
+        (automaticCompactions?.has(entry.id) === true &&
+          !isExplicitCompactionDetails(entry.details))
+      );
+    }
+    case "branch_summary":
+    case "context_edit":
+    case "model_change":
+    case "thinking_level_change":
+      return false;
+  }
+}
+
+type SiblingTail =
+  | { readonly kind: "terminal" | "wake" | "reply" }
+  | { readonly kind: "retry"; readonly targetId: string };
+
+function scanTailMessage(
+  { id, message }: SessionMessageEntry,
+  tail: SiblingTail,
+  terminalId: string,
+): SiblingTail | { readonly kind: "report"; readonly message: AssistantMessage } | undefined {
+  if (message.role !== "assistant") {
+    return;
+  }
+  if (tail.kind === "retry") {
+    return id === tail.targetId &&
+      message.stopReason === "error" &&
+      !message.content.some((block) => block.type === "toolCall")
+      ? { kind: "wake" }
+      : undefined;
+  }
+  if (id === terminalId) {
+    return { kind: "wake" };
+  }
+  if (tail.kind !== "reply") {
+    return;
+  }
+  switch (stopReply(message)) {
+    case "visible":
+      return { kind: "report", message };
+    case "silent":
+      return { kind: "wake" };
+    case undefined:
+      return;
+  }
+}
+
 /** Walk only the active suffix. Every silent reply must have answered a sibling notification. */
 function reportBeforeSiblingWakes(
   branch: readonly SessionEntry[],
@@ -55,99 +125,41 @@ function reportBeforeSiblingWakes(
   { owner, sessionId }: Launch,
 ): AssistantMessage | undefined {
   const self = nativePeerId(sessionId);
-  let sawTerminal = false;
-  let siblingWake = false;
-  let retryTarget: string | undefined;
+  let tail: SiblingTail = { kind: "terminal" };
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
     if (entry === undefined || baseline.has(entry.id)) {
       break;
     }
-    switch (entry.type) {
-      case "message": {
-        if (entry.message.role === "system" && entry.message.content === "") {
-          break;
-        }
-        if (entry.message.role !== "assistant") {
-          return;
-        }
-        if (retryTarget !== undefined) {
-          if (
-            entry.id !== retryTarget ||
-            entry.message.stopReason !== "error" ||
-            entry.message.content.some((block) => block.type === "toolCall")
-          ) {
-            return;
-          }
-          retryTarget = undefined;
-          break;
-        }
-        if (entry.id === terminalId) {
-          sawTerminal = true;
-          break;
-        }
-        if (!siblingWake) {
-          return;
-        }
-        const reply = stopReply(entry.message);
-        if (reply === "visible") {
-          return entry.message;
-        }
-        if (reply !== "silent") {
-          return;
-        }
-        siblingWake = false;
-        break;
-      }
-      case "custom_message": {
-        if (entry.customType === "intercom-siblings" && !entry.display) {
-          break;
-        }
-        if (
-          retryTarget !== undefined ||
-          !sawTerminal ||
-          !isSiblingNotification(entry, owner, self)
-        ) {
-          return;
-        }
-        siblingWake = true;
-        break;
-      }
-      case "custom":
-      case "usage":
-      case "label":
-      case "session_info":
-        break;
-      case "compaction": {
-        const reason = posthorseRecoveryReason(entry);
-        if (
-          reason === "threshold" ||
-          reason === "overflow" ||
-          (automaticCompactions?.has(entry.id) && !isExplicitCompactionDetails(entry.details))
-        ) {
-          break;
-        }
-        return;
-      }
-      case "context_edit":
-        // Native retry leaves the failed attempt in history and omits it before the next reply.
-        // Pair the edit within that reply's tail, before reaching its sibling input.
-        if (
-          !sawTerminal ||
-          siblingWake ||
-          retryTarget !== undefined ||
-          entry.replacement !== null
-        ) {
-          return;
-        }
-        retryTarget = entry.targetId;
-        break;
-      case "branch_summary":
-      case "model_change":
-      case "thinking_level_change":
-      default:
-        return;
+    if (isReportHousekeeping(entry, automaticCompactions)) {
+      continue;
     }
+    if (entry.type === "message") {
+      const next = scanTailMessage(entry, tail, terminalId);
+      if (next === undefined) {
+        return;
+      }
+      if (next.kind === "report") {
+        return next.message;
+      }
+      tail = next;
+      continue;
+    }
+    if (entry.type === "custom_message") {
+      if (
+        (tail.kind !== "wake" && tail.kind !== "reply") ||
+        !isSiblingNotification(entry, owner, self)
+      ) {
+        return;
+      }
+      tail = { kind: "reply" };
+      continue;
+    }
+    // The failed attempt must belong to this reply, before reaching its sibling input.
+    if (entry.type !== "context_edit" || tail.kind !== "wake" || entry.replacement !== null) {
+      return;
+    }
+    tail = { kind: "retry", targetId: entry.targetId };
   }
   return;
 }

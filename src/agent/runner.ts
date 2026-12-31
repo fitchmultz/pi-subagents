@@ -393,8 +393,8 @@ class Actor {
             const tracker = trackRunActivity(this.base, launch, session);
             tracking.defer(tracker.close);
             tracking.defer(
-              context.pi.on("session_compact", ({ reason }) => {
-                if (reason === "manual") {
+              context.pi.on("session_compact", ({ reason: compactionReason }) => {
+                if (compactionReason === "manual") {
                   return;
                 }
                 const manager = session.sessionManager;
