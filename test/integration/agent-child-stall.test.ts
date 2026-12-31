@@ -125,7 +125,7 @@ await test("reports confirmed child stalls and recovery through the native count
     const identity = ownIdentity(actor.pid);
     assert.notEqual(identity.identity, "unverified");
     const a = await child("a", 6, identity);
-    const b = await child("b", 5, identity);
+    const b = await child("b", 7, identity);
     coordinator.start(binding);
     await expectCount(2);
     await waitFor(
@@ -140,6 +140,8 @@ await test("reports confirmed child stalls and recovery through the native count
     const bodyTimeout = "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)";
     const headerTimeout =
       "Unexpected HTTP client error: Error: Google Interactions response headers timed out after 350ms";
+    const connectTimeout =
+      "fetch failed: Connect Timeout Error (attempted address: generativelanguage.googleapis.com:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)";
     b.reply(1, failure(bodyTimeout));
     await expectCount(2, 2);
     assert.equal(fs.readFileSync(a.marker, "utf8"), "");
@@ -149,6 +151,8 @@ await test("reports confirmed child stalls and recovery through the native count
       headerTimeout,
       "WebSocket connect timeout after 350ms: This operation was aborted (20)",
       incompleteRecovery(headerTimeout),
+      connectTimeout,
+      incompleteRecovery(`Unable to make request: TypeError: ${connectTimeout}`),
     ];
     for (const [index, error] of deadlines.entries()) {
       b.reply(index + 2, failure(error));
@@ -162,7 +166,7 @@ await test("reports confirmed child stalls and recovery through the native count
         markerDuringOutput ??= fs.existsSync(b.marker);
       }
     });
-    b.reply(5, ok);
+    b.reply(7, ok);
     await b.done;
     unsubscribe();
     assert.equal(markerDuringOutput, false);
