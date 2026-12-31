@@ -9,6 +9,7 @@ import {
   NAME,
   requireRun,
   trackSecondary,
+  type BeforeSubmission,
   type Documents,
   type Placement,
   type PendingMessage,
@@ -32,7 +33,6 @@ import {
   settledCheckpoint,
   settledNext,
   startRun,
-  type BeforeSubmission,
   type FinishRun,
   type MoveCheckpoint,
   type NoticeDraft,
@@ -61,11 +61,11 @@ import {
 import {
   abortOwnedChild,
   abortedBeforeStop,
-  admittedBeforeInput,
   hasOwnedParkedYield,
   isAbortedYield,
   lateStop,
   markParkedYield,
+  resolveBeforeSubmission,
   stoppingReporter,
 } from "./stop.ts";
 import { beginRunUsage, readRunUsage } from "./usage.ts";
@@ -113,7 +113,11 @@ async function preserveQueuedBefore(
   run: Run,
   before: BeforeSubmission | undefined,
 ): Promise<void> {
-  if (before === undefined || before.keep === false) {
+  if (
+    before === undefined ||
+    before.keep === false ||
+    run.secondary?.some((entry) => entry.submissionId === before.submissionId) === true
+  ) {
     return;
   }
   const record = await tx.submission(before.submissionId);
@@ -121,10 +125,7 @@ async function preserveQueuedBefore(
     return;
   }
   const inbox = await tx.doc(p.InboxDoc, run.conversationId);
-  if (
-    inbox.items.some((item) => item.id === before.submissionId) &&
-    !(run.secondary ?? []).some((entry) => entry.submissionId === before.submissionId)
-  ) {
+  if (inbox.items.some((item) => item.id === before.submissionId)) {
     trackSecondary(run, {
       submissionId: before.submissionId,
       key: before.key,
@@ -252,6 +253,7 @@ export function tasks(
       }
     }
     await handOff(tx, group, run, keptEntries, kept, true, at);
+    delete run.beforeSubmission;
     return completed({ status: "aborted" });
   }
   async function place(
@@ -300,6 +302,7 @@ export function tasks(
       delete group.pendingMessages[run.runId];
     }
     run.status = "aborted";
+    delete run.beforeSubmission;
     await parent.admit(tx, notice(at, run, run.status));
     if (!fenced && (keptEntries || kept.length > 0)) {
       await handOff(tx, group, run, keptEntries, kept, true, at);
@@ -461,6 +464,7 @@ export function tasks(
     }
     delete run.drainingBefore;
     delete run.secondary;
+    delete run.beforeSubmission;
   };
   async function failClosed(
     tx: Tx,
@@ -471,20 +475,10 @@ export function tasks(
     at: number,
     secondary?: SecondaryRecord[],
   ) {
-    if (run.submissionId === undefined) {
-      const inbox = (await tx.doc(p.InboxDoc, run.conversationId)).items;
-      const before = await admittedBeforeInput(
-        tx,
-        run,
-        inbox.map((item) => item.id),
-      );
-      if (
-        before?.keep === true &&
-        run.secondary?.some((item) => item.submissionId === before.submissionId) !== true
-      ) {
-        trackSecondary(run, before);
-      }
-    }
+    const before = await resolveBeforeSubmission(tx, run, async () =>
+      (await tx.doc(p.InboxDoc, run.conversationId)).items.map((item) => item.id),
+    );
+    await preserveQueuedBefore(p, tx, run, before);
     if (run.pendingPlacement !== undefined) {
       interruptedPlacement(
         group,
@@ -557,6 +551,7 @@ export function tasks(
             }
             if (result.status === "failed") {
               run.status = "failed";
+              delete run.beforeSubmission;
               run.reason = result.detail;
               await parent.admit(
                 tx,
@@ -604,8 +599,10 @@ export function tasks(
               usageStart: state.checkpoint.usageStart,
             });
             if (waiting !== undefined) {
+              run.beforeSubmission = storedBefore;
               return waiting;
             }
+            run.beforeSubmission = null;
           }
           const pred = run.predecessor === undefined ? undefined : group.runs[run.predecessor];
           const usageStart =
@@ -652,6 +649,7 @@ export function tasks(
             taskId: runtime.taskId,
           });
           run.submissionId = submissionId;
+          delete run.beforeSubmission;
           run.status = "running";
           if (queue !== undefined && queue.length > 0) {
             return flushNext(submissionId, undefined, usageStart);
@@ -694,6 +692,7 @@ export function tasks(
             (input.adopt === true && messages.length > 0) || (await hasKeptEntries(p, tx, run));
           await handOff(tx, group, run, adopt, messages, true, runtime.now());
           delete run.drainingBefore;
+          delete run.beforeSubmission;
           return completed({ status: "aborted" });
         }, context);
       },
@@ -971,6 +970,7 @@ export function tasks(
           delete run.secondary;
         }
         delete run.drainingBefore;
+        delete run.beforeSubmission;
         return aborted;
       }, context);
     },

@@ -322,7 +322,7 @@ nodeTest(
   },
 );
 
-nodeTest("a reporter closed before dispatch owns neither the host task nor its queue", async () => {
+nodeTest("a reporter closed before dispatch leaves host work untouched", async (t) => {
   const h = memory();
   const run = await h.call("delegate", { task: "never admitted" }, 1);
   const child = numberValue(run["conversationId"]);
@@ -330,13 +330,15 @@ nodeTest("a reporter closed before dispatch owns neither the host task nor its q
   const followUp = await h.hostAdmit(child, "later", { whenBusy: "followUp" });
   h.failures.taskId = numberValue(run["reporterId"]);
   h.failures.result = "closed";
+  const reads = t.mock.method(h.submissions, "get");
   await assert.rejects(h.runs("stop", 1), /closed/);
+  assert.equal(reads.mock.callCount(), 0);
   assert.equal((await h.runs("inspect", 1))["status"], "failed");
   finishHostWork(h, child, host, followUp);
 });
 
 for (const mode of ["closed queued", "closed placed", "unbound placed"]) {
-  nodeTest(`Stop during guidance before the primary prompt: ${mode}`, async () => {
+  nodeTest(`Stop during guidance before the primary prompt: ${mode}`, async (t) => {
     const h = memory(mode === "unbound placed" ? { harness: () => undefined } : {});
     const first = await h.call("delegate", { task: "original" }, 1);
     const child = numberValue(first["conversationId"]);
@@ -364,7 +366,11 @@ for (const mode of ["closed queued", "closed placed", "unbound placed"]) {
     }
     h.failures.taskId = reporter;
     h.failures.result = "closed";
+    const reads = t.mock.method(h.submissions, "get");
     await assert.rejects(h.runs("stop", 3), /closed/);
+    for (const call of reads.mock.calls) {
+      assert.equal(call.arguments[0], id, "Stop read an unrelated submission");
+    }
     assert.equal((await h.runs("inspect", 3))["status"], "failed");
     assert.equal(h.submissions.get(id)?.status, "unanswered");
     assert.equal(record(h.submissions.get(id))["reason"], "aborted");

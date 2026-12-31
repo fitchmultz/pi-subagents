@@ -4,6 +4,7 @@ import {
   pageBytes,
   runLineage,
   utf8,
+  type BeforeSubmission,
   type Group,
   type Member,
   type PendingMessage,
@@ -38,7 +39,6 @@ export type Report = {
   placement?: Placement;
   adopt?: true;
 };
-export type BeforeSubmission = { submissionId: number; key: string; keep?: boolean };
 export type MoveCheckpoint = { phase: "move"; attempted?: true };
 export type LiveBaseline = {
   taskId?: number;
@@ -464,6 +464,7 @@ export async function startRun(
   if (predecessor !== undefined) {
     transferPending(group, predecessor, runId, message);
     run.predecessor = predecessor.runId;
+    run.beforeSubmission = null;
     predecessor.successor = runId;
   }
   group.runs[runId] = run;
@@ -505,6 +506,7 @@ export async function admitBeforeMessage(args: {
     delete group.pendingMessages[input.runId];
   }
   const before: BeforeSubmission = { submissionId, key, keep: earlier.keep };
+  run.beforeSubmission = before;
   const live = (await tx.doc(p.LiveDoc, input.conversationId)).run;
   const inbox = (await tx.doc(p.InboxDoc, input.conversationId)).items;
   const checkpoint = {

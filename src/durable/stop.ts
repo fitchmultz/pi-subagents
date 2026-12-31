@@ -1,6 +1,5 @@
 import {
   reporterWatchBaseline,
-  type BeforeSubmission,
   type Report,
   type ReporterState,
   type WatchBaseline,
@@ -10,10 +9,10 @@ import {
   active,
   isLatest,
   NAME,
+  type BeforeSubmission,
   type Documents,
   type Group,
   type Run,
-  type Secondary,
 } from "./state.ts";
 import type {
   DurableContext,
@@ -88,16 +87,13 @@ function ownsLiveGeneration(
   );
 }
 
-export async function admittedBeforeInput(
+async function findLegacyBeforeSubmission(
   tx: Tx,
   run: Run,
   ids: Iterable<number>,
-): Promise<Secondary | undefined> {
-  if (run.submissionId !== undefined) {
-    return undefined;
-  }
-  // Before-primary receipts also survive a closed reporter. The native notification
-  // and idempotency key identify its admission without reading the task checkpoint.
+): Promise<BeforeSubmission | undefined> {
+  // A terminal native task no longer has its checkpoint. Recover only old
+  // admissions by matching their durable notification and idempotency key.
   const prefix = "before:";
   for (const id of ids) {
     const record = await tx.submission(id);
@@ -120,6 +116,24 @@ export async function admittedBeforeInput(
   return undefined;
 }
 
+export async function resolveBeforeSubmission(
+  tx: Tx,
+  run: Run,
+  legacyIds: () => Iterable<number> | Promise<Iterable<number>>,
+): Promise<BeforeSubmission | undefined> {
+  if (
+    run.beforeSubmission !== undefined ||
+    run.predecessor === undefined ||
+    run.submissionId !== undefined ||
+    run.pendingPlacement !== undefined
+  ) {
+    return run.beforeSubmission ?? undefined;
+  }
+  const before = await findLegacyBeforeSubmission(tx, run, await legacyIds());
+  run.beforeSubmission = before ?? null;
+  return before;
+}
+
 async function ownedInputs(
   p: Pick<SubagentsDurablePrimitives, "LiveDoc" | "InboxDoc">,
   tx: Tx,
@@ -129,8 +143,8 @@ async function ownedInputs(
   const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
   const inbox = await tx.doc(p.InboxDoc, run.conversationId);
   const owned = withdrawalIds(run, extraOwned);
-  if (run.submissionId === undefined && extraOwned.length === 0) {
-    const before = await admittedBeforeInput(tx, run, [
+  if (extraOwned.length === 0) {
+    const before = await resolveBeforeSubmission(tx, run, () => [
       ...(live?.inputs ?? []),
       ...inbox.items.map((item) => item.id),
     ]);
