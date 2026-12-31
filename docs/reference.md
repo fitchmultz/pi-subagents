@@ -379,6 +379,27 @@ Official Pi has neither API. Its children have no `background_command`, and a
 run ends at the child's first idle: a child that ends its turn with a codemode
 background script pending completes with the text it wrote before the result.
 
+### Child run lifecycle events
+
+Extensions loaded in the child can subscribe to `pi.events.on("pi-subagents:run-lifecycle", handler)`.
+Events have `version: 1`, the native `sessionId`, the delegated `childRunId`, the
+conversation's `rootId`, the parent session ID as `owner`, an optional `predecessor`
+run ID, and `at` (Unix milliseconds).
+
+- `kind: "bind"` is emitted when the child acquires a delegated run, after native
+  `session_start` and before submitting the prompt. It does not imply a native
+  foreground run started.
+- `kind: "wait"` means the child is idle with background work still pending.
+  `kind: "resume"` means a native foreground turn actually began after that wait.
+  These can repeat within one delegated run. Fitch Pi reports waits at the
+  existing background-work checks.
+- `kind: "release"` ends the association. Its `reason` is `completed`, `stopped`,
+  or `failed`. A waiting run can release without resuming. Forced process exits
+  can leave a bind without a release.
+
+These synchronous, best-effort events carry metadata only. They are not journaled
+or replayed. Use the saved run and native journal for durable facts.
+
 ### Packages on wake
 
 By default a parked child restores its saved `packages`, even if Pi has since

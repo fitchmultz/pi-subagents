@@ -140,6 +140,7 @@ export function backgroundCommands(sdk: WorkerSDK): ExtensionFactory | undefined
 // The background_command monitor delivers once a second; a shorter wait learns nothing sooner.
 const POLL_MS = 1000;
 type WaitPhase = "waiting" | "ended" | "finished";
+type WaitObserver = (kind: "wait" | "resume") => void;
 /**
  * Keeps one run open while its session can still wake without new input: the run ends at the
  * first moment the session is idle, is not settling and lists no background work.
@@ -148,17 +149,32 @@ export class BackgroundWait {
   private readonly wake = new Wake();
   private readonly prompts: Promise<void>[] = [];
   private phase: WaitPhase = "waiting";
+  private backgroundOnly = false;
   /** The durable record, or undefined when the run waits on nothing. */
   private recorded?: Waiting | undefined;
   private reportedFailure = false;
   private readonly session: Reporting;
   private readonly file: string;
   private readonly onError?: ((error: unknown) => void) | undefined;
+  private readonly observe?: WaitObserver | undefined;
   /** `file` states what the run waits on while it waits; inventory and inspection read it. */
-  constructor(session: Reporting, file: string, onError?: (error: unknown) => void) {
+  constructor(
+    session: Reporting,
+    file: string,
+    onError?: (error: unknown) => void,
+    observe?: WaitObserver,
+  ) {
     this.session = session;
     this.file = file;
     this.onError = onError;
+    this.observe = observe;
+  }
+  /** Only an actual native start ends a wait by resuming foreground work. */
+  foregroundStarted(): void {
+    if (this.phase === "waiting" && this.backgroundOnly) {
+      this.backgroundOnly = false;
+      this.observe?.("resume");
+    }
   }
   /**
    * Guidance for the waiting session. It enters as a prompt of this run: a message queued on
@@ -211,6 +227,10 @@ export class BackgroundWait {
       return true;
     }
     this.record(this.session.isIdle ? work : []);
+    if (idle && !this.backgroundOnly) {
+      this.backgroundOnly = true;
+      this.observe?.("wait");
+    }
     return false;
   }
   private record(work: readonly BackgroundWork[]): void {
