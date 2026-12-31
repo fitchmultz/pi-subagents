@@ -16,10 +16,12 @@ interface RemoteItem<T> {
   readonly target: T;
 }
 
+type ResolveRemote<T> = (targets: readonly T[]) => Promise<readonly DeviceBatchResult<T>[]>;
+
 interface BatchRouting<T> {
   readonly active: Pick<IntercomTransport, "listSessions">;
   readonly devices: Pick<RemoteDevices, "destination">;
-  readonly resolve: (targets: readonly T[]) => Promise<readonly DeviceBatchResult<T>[]>;
+  readonly resolve: ResolveRemote<T> | undefined;
   readonly failed: (error: unknown) => ToolResultLike;
   readonly dispatch: (group: readonly RemoteItem<T>[]) => Promise<readonly ToolResultLike[]>;
   readonly confirm?:
@@ -55,26 +57,27 @@ function remoteGroups<T extends DeviceAddress>(planned: readonly Planned<T>[]) {
 
 async function resolveRemotePlans<T extends DeviceAddress>(
   planned: readonly Planned<T>[],
-  routing: BatchRouting<T>,
+  resolve: ResolveRemote<T>,
+  { confirm, failed }: BatchRouting<T>,
 ): Promise<readonly Planned<T>[]> {
   const resolved = new Map<string, TargetPlan<T>>();
   await Promise.all(
     Array.from(remoteGroups(planned).values(), async (group) => {
-      if (group.length < 2 && routing.confirm === undefined) {
+      if (group.length < 2 && confirm === undefined) {
         return;
       }
       try {
-        const replies = await routing.resolve(group.map(({ target }) => target));
+        const replies = await resolve(group.map(({ target }) => target));
         for (const [index, { to }] of group.entries()) {
           const reply = replies[index];
           resolved.set(
             to,
-            reply?.ok === true ? { remote: reply.value } : { result: routing.failed(reply?.error) },
+            reply?.ok === true ? { remote: reply.value } : { result: failed(reply?.error) },
           );
         }
       } catch (error) {
         for (const { to } of group) {
-          resolved.set(to, { result: routing.failed(error) });
+          resolved.set(to, { result: failed(error) });
         }
       }
     }),
@@ -101,7 +104,7 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
   ) => TargetPlan<T> | Promise<TargetPlan<T>>,
   routing: BatchRouting<T>,
 ): Promise<ToolResultLike> {
-  const { active, devices, confirm, dispatch } = routing;
+  const { active, devices, resolve, confirm, dispatch } = routing;
   // Case can distinguish full IDs even when it doesn't distinguish names.
   const names = [...new Set(targets.map((to) => to.trim()))];
   const multipleLocal = names.filter((to) => devices.destination(to)?.kind !== "remote").length > 1;
@@ -117,7 +120,10 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
   const initial = uniquePlans(
     await Promise.all(names.map(async (to) => ({ to, plan: await plan(to, lookup) }))),
   );
-  let planned = uniquePlans(await resolveRemotePlans(initial, routing));
+  let planned =
+    resolve === undefined
+      ? initial
+      : uniquePlans(await resolveRemotePlans(initial, resolve, routing));
   const sendable = planned.filter(({ plan: item }) => !("result" in item));
   if (sendable.length > 0) {
     if (confirm !== undefined) {

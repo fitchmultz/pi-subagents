@@ -143,7 +143,8 @@ export async function executeLastTool(
   return await dispatchToolBatch(to, plan, {
     active,
     devices,
-    resolve: (group) => devices.resolveBatch(group, signal),
+    // The remote batch validates exact IDs against its broker before reading.
+    resolve: exact === true ? undefined : (group) => devices.resolveBatch(group, signal),
     failed: (error) => lastFailure(error, true),
     async dispatch(group) {
       try {

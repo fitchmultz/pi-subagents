@@ -412,10 +412,10 @@ A list, an unconfirmed single-target `send`, or a single-target `last` uses
 one `ssh` command. When UI confirmation is enabled, `send` resolves and pins
 every recipient (including a single target on a remote device) through an
 on-demand SSH list preflight before prompting so dispatch never silently
-retargets another session. An array of targets is grouped by device: remote
-hosts with multiple targets (and any remote target before UI send confirmation)
-resolve through one on-demand SSH list preflight, and distinct resolved targets
-are dispatched in one batch command per host.
+retargets another session. Intercom dispatches array targets in one batch per
+remote device. A batch with multiple targets uses one SSH list preflight.
+For `last` with `exact: true`, the remote device validates the IDs in the
+batch itself.
 With `device: "all"`, list commands run concurrently, publish progress as
 devices respond, and return bounded final results in configured order within
 each device's `listTimeoutMs` deadline.
@@ -692,12 +692,10 @@ the valid offset range, including for empty history.
 
 Both `send` and `last` accept an array of targets. Intercom removes duplicate
 recipients by session ID and preserves the order of the first occurrence.
-Remote groups resolve through one on-demand SSH list preflight (for devices
-with multiple targets, and for any remote target before UI send confirmation)
-and dispatch in one batch per host. Read `details.results` for each
-recipient's result. When reading multiple targets, `offset` and `limit` apply
-to each; pass `entryId` only for one target. If a send batch loses its reply
-after handoff, check each uncertain recipient before retrying.
+Read `details.results` for each recipient's result. When reading multiple
+targets, `offset` and `limit` apply to each; pass `entryId` only for one target.
+If a send batch loses its reply after handoff, check each uncertain recipient
+before retrying.
 
 The native owner reads the last completed assistant response with visible text
 on its active branch. An explicit `entryId` reads the exact completed response,
