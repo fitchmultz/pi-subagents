@@ -493,6 +493,52 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "uses the first fetch URL after a reset and resolves SCP-like shorthand in Git",
+  async (t) => {
+    const { repo } = gitFixture(t);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+    const fetch = () => git("ls-remote", "--get-url", "--", "origin");
+    git("config", "--add", "remote.origin.url", "");
+    git("config", "--add", "remote.origin.url", "work:team/repo.git");
+    git("config", "--add", "remote.origin.url", "https://mirror.example/team/repo.git");
+    for (const host of ["one.example", "two.example"]) {
+      const key = `url.https://${host}/.insteadOf`;
+      git("config", key, "work:");
+      assert.equal(fetch(), `https://${host}/team/repo.git`);
+      assert.equal(await lookupRepositoryIdentity(repo), originHash(`${host}/team/repo`));
+      git("config", "--unset", key);
+    }
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("work/team/repo"));
+
+    git("config", "--add", "remote.origin.url", "");
+    git("config", "url.https://unconfigured.example/.insteadOf", "origin");
+    assert.equal(fetch(), "https://unconfigured.example/");
+    assert.equal(await lookupRepositoryIdentity(repo), undefined);
+    git("config", "--add", "remote.origin.url", "https://canonical.example/team/repo.git");
+    git("config", "url.https://transport.example/.insteadOf", "https://canonical.example/");
+    assert.equal(fetch(), "https://transport.example/team/repo.git");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("canonical.example/team/repo"));
+  },
+);
+
+nodeTest("an unborn bare checkout exposes its symbolic branch and configured origin", async (t) => {
+  const { root } = gitFixture(t);
+  const bare = path.join(root, "unborn.git");
+  execFileSync("git", ["init", "--quiet", "--bare", "--initial-branch=ready", bare]);
+  execFileSync("git", [
+    "-C",
+    bare,
+    "config",
+    "remote.origin.url",
+    "https://bare.example/team/repo",
+  ]);
+  const context = await resolveSessionGitContext(bare);
+  assert.equal(context.gitBranch, "ready");
+  assert.equal(context.repoKey, originHash("bare.example/team/repo"));
+});
+
 nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);
   const localInclude = path.join(root, "local-included.gitconfig");

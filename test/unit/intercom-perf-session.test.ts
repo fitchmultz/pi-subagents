@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { hash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -647,19 +647,24 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(row.gitBranch, "main");
       assert.equal(row.gitRepo, "alpha");
       assert.equal(row.projectId, lifecycle.gitContext?.projectId);
-      assert.equal(gitCalls(), 2, "initial branch and origin probes");
+      const combined =
+        spawnSync(realGit, ["-C", repo, "var", "-z", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"], {
+          stdio: "ignore",
+        }).status === 0;
+      const initial = 2 + (combined ? 1 : 3);
+      assert.equal(gitCalls(), initial, "initial branch, origin and config root probes");
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
 
       await refresh();
-      assert.equal(gitCalls(), 2, "unchanged HEAD and config");
+      assert.equal(gitCalls(), initial, "unchanged HEAD and config");
 
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/switch"]);
       await refresh();
       assert.equal(lifecycle.gitContext.gitBranch, "feat/switch");
-      assert.equal(gitCalls(), 4, "branch switch probes both branch and origin");
+      assert.equal(gitCalls(), initial + 2, "branch switch probes both branch and origin");
 
       await refresh();
-      assert.equal(gitCalls(), 4, "unchanged HEAD and config after switch");
+      assert.equal(gitCalls(), initial + 2, "unchanged HEAD and config after switch");
       const repoKey = async () =>
         (await client.listSessions()).find((session) => session.id === client.sessionId)?.repoKey;
       assert.match(row.repoKey ?? "", /^[0-9a-f]{64}$/u);
@@ -711,17 +716,131 @@ nodeDescribe("Intercom session and presence performance", () => {
       const calls = installCountingWrapper(t, root, "git");
       const { row, sync, client } = await connectGitSession(t, repo);
       assert.match(row.repoKey ?? "", /^[a-f0-9]{64}$/u);
+      const initial = calls();
       git("config", "--worktree", "remote.origin.url", "https://github.com/demo/second.git");
       await sync();
       const updated = (await client.listSessions()).find((peer) => peer.id === row.id);
       assert.ok(updated);
       assert.match(updated.repoKey ?? "", /^[a-f0-9]{64}$/u);
       assert.notEqual(updated.repoKey, row.repoKey);
-      assert.equal(calls(), 4);
+      assert.equal(calls(), initial + 2, "known config roots need no new discovery probe");
       await sync();
-      assert.equal(calls(), 4, "no Git subprocesses when the checkout and config are unchanged");
+      assert.equal(
+        calls(),
+        initial + 2,
+        "no Git subprocesses when the checkout and config are unchanged",
+      );
     },
   );
+
+  for (const [scope, startsAbsent, addsInclude] of [
+    ["home", true, true],
+    ["xdg", false, false],
+    ["global override", true, false],
+    ["system override", false, true],
+    ["Git-reported system", true, true],
+  ] as const) {
+    nodeIt(
+      `refreshes a warm origin after an initially ${startsAbsent ? "absent" : "irrelevant"} ${scope} config changes`,
+      { skip: process.platform === "win32" },
+      async (t) => {
+        await startIsolatedBroker(t);
+        const root = makeTempDir(t, "git-config-root-");
+        const home = path.join(root, "home");
+        const xdg = path.join(root, "xdg");
+        const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+        const system = path.join(root, "system.gitconfig");
+        const global = path.join(root, "global.gitconfig");
+        const files = {
+          home: path.join(home, ".gitconfig"),
+          xdg: path.join(xdg, "git", "config"),
+          "global override": global,
+          "system override": system,
+          "Git-reported system": system,
+        };
+        const config = files[scope];
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          HOME: home,
+          XDG_CONFIG_HOME: xdg,
+          GIT_CONFIG_NOSYSTEM: "1",
+        };
+        delete env["GIT_CONFIG_GLOBAL"];
+        delete env["GIT_CONFIG_SYSTEM"];
+        if (scope === "global override") {
+          env["GIT_CONFIG_GLOBAL"] = global;
+        } else if (scope === "system override" || scope === "Git-reported system") {
+          delete env["GIT_CONFIG_NOSYSTEM"];
+          env["GIT_CONFIG_SYSTEM"] = system;
+        }
+        const oracleEnv = { ...env };
+        if (scope === "Git-reported system") {
+          // Exercise a system root unknown to Node without modifying Git's installed config.
+          delete env["GIT_CONFIG_SYSTEM"];
+          const bin = path.join(root, "bin");
+          fs.mkdirSync(bin);
+          fs.writeFileSync(
+            path.join(bin, "git"),
+            `#!/bin/sh\nexport GIT_CONFIG_SYSTEM=${JSON.stringify(system)}\nexec ${JSON.stringify(git)} "$@"\n`,
+            { mode: 0o755 },
+          );
+          env["PATH"] = `${bin}${path.delimiter}${env["PATH"] ?? ""}`;
+        }
+        t.mock.property(process, "env", env);
+        fs.mkdirSync(home);
+        fs.mkdirSync(path.dirname(files.xdg), { recursive: true });
+        if (!startsAbsent) {
+          fs.writeFileSync(config, "[core]\n  quotePath = true\n");
+        }
+
+        const repo = initGitRepo(root, "repo");
+        const cwd = path.join(repo, "nested");
+        fs.mkdirSync(cwd);
+        const raw = addsInclude ? "https://original.example/team/repo.git" : "project/repo.git";
+        execFileSync(git, ["-C", cwd, "config", "remote.origin.url", raw], { env: oracleEnv });
+        const calls = installCountingWrapper(t, root, "git");
+        const { row, sync, client } = await connectGitSession(t, cwd);
+        const listed = async () => (await client.listSessions()).find(({ id }) => id === row.id);
+        assert.equal(
+          row.repoKey,
+          addsInclude ? hash("sha256", "original.example/team/repo", "hex") : undefined,
+        );
+        const initial = calls();
+        await sync();
+        assert.equal(calls(), initial, "unchanged checkout does not spawn Git");
+
+        const url = "https://updated.example/team/repo.git";
+        if (addsInclude) {
+          fs.writeFileSync(
+            path.join(path.dirname(config), "origin.inc"),
+            `[remote "origin"]\n  url = ${url}\n`,
+          );
+          fs.writeFileSync(config, "[include]\n  path = origin.inc\n");
+        } else {
+          fs.writeFileSync(
+            config,
+            '[url "https://updated.example/team/"]\n  insteadOf = project/\n',
+          );
+        }
+        assert.equal(
+          execFileSync(git, ["-C", cwd, "ls-remote", "--get-url", "--", "origin"], {
+            env: oracleEnv,
+            encoding: "utf8",
+          }).trim(),
+          url,
+        );
+        await sync();
+        assert.equal((await listed())?.repoKey, hash("sha256", "updated.example/team/repo", "hex"));
+        const updated = calls();
+        assert.ok(updated > initial, "a non-forced sync re-reads changed Git config");
+        await sync();
+        assert.equal(calls(), updated, "unchanged roots stay warm after the edit");
+        fs.rmSync(config);
+        await sync();
+        assert.equal((await listed())?.repoKey, row.repoKey);
+      },
+    );
+  }
 
   for (const setting of ["include.path", "includeIf.onbranch:main.path"]) {
     nodeIt(
@@ -939,7 +1058,8 @@ exec ${JSON.stringify(git)} "$@"
       assert.equal(row.gitBranch, undefined);
       assert.equal(calls(), 1);
       await refresh();
-      assert.equal(calls(), 3);
+      const firstRecovery = calls();
+      assert.ok(firstRecovery >= 3);
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
       const projectId = lifecycle.gitContext.projectId;
       const repoKey = lifecycle.gitContext.repoKey;
@@ -949,7 +1069,7 @@ exec ${JSON.stringify(git)} "$@"
       execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feature"]);
       fs.writeFileSync(failOnce, "");
       await refresh();
-      assert.equal(calls(), 4);
+      assert.equal(calls(), firstRecovery + 1);
       assert.equal(lifecycle.gitContext.projectId, projectId);
       assert.equal(lifecycle.gitContext.repoKey, repoKey);
       assert.equal(lifecycle.gitContext.gitRepo, "alpha");
@@ -961,7 +1081,9 @@ exec ${JSON.stringify(git)} "$@"
       assert.equal(duringTransient.repoKey, repoKey);
 
       await refresh();
-      assert.equal(calls(), 6);
+      // Both retries rediscover roots because the failed checkout probe could not cache them.
+      const after = firstRecovery * 2;
+      assert.equal(calls(), after);
       assert.equal(lifecycle.gitContext.gitBranch, "feature");
       assert.equal(lifecycle.gitContext.projectId, projectId);
       assert.equal(lifecycle.gitContext.repoKey, repoKey);
@@ -972,7 +1094,7 @@ exec ${JSON.stringify(git)} "$@"
       assert.equal(afterRecovery.projectId, projectId);
       assert.equal(afterRecovery.repoKey, repoKey);
       await refresh();
-      assert.equal(calls(), 6);
+      assert.equal(calls(), after);
     },
   );
 
