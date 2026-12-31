@@ -51,14 +51,21 @@ Use these checks together to cover the matrix:
 
 In native coding-agent sessions, Posthorse and pi-subagents use the synchronous Pi event
 `pi-posthorse:steering-budget`. Posthorse announces `{ type: "ready", sessionId }` at `session_start`,
-then emits `{ type: "turn_end", sessionId, remainingTokens? }` once per completed, non-aborted turn
-after deciding whether to draft a rollover. Both extensions register before startup, and their
-relative load order does not matter.
+then emits `{ type: "turn_end", sessionId, boundary?, remainingTokens? }` once per completed,
+non-aborted turn. The subscription belongs to one session. On a shared SDK bus, startup `owns`
+and the assistant's `messageEntryId` distinguish sessions even when their headers were copied.
+Either extension can run first. A later publisher can lend its latest preview synchronously via
+`withPreview`; the receiver keeps only the resulting measurements.
 
-`remainingTokens` is a nonnegative whole-token estimate for an eager threshold draft, net of the
-compaction reserve and pending input. Pi-subagents uses it for that boundary's existing report wave
-only. A missing estimate, or a session without the announcement, uses ordinary Pi usage. The
-contract does not change overflow recovery, report size limits, or steering mode.
+`boundary` identifies an explicit or threshold rollover. `remainingTokens` is net of reserve
+and pending input. Each subsequent scan spends only newly dispatched bytes. A tagged draft with
+unknown room uses the ordinary unknown-capacity fallback, never the outgoing usage. Pi reports
+unknown usage just after compaction, so `matches` checks the committed summary and retention
+anchor before carrying the estimate forward. A changed projection supersedes the draft.
+
+Ordinary turns retain provider measurements for unchanged input and update the cost of any
+edited tail. Already consumed reports no longer count as pending. Pi still owns compaction,
+overflow retries, steering order, and settlement.
 
 ## Standards and workflow gates
 

@@ -6,6 +6,7 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSession,
+  type EventBus,
   type ExtensionAPI,
   type ExtensionContext,
   type Extension,
@@ -24,6 +25,7 @@ export interface NativeSessionFixture {
 export interface NativeSessionOptions {
   readonly cwd: string;
   readonly agentDir: string;
+  readonly eventBus?: EventBus;
   readonly configure?: ExtensionFactory;
   readonly sessionManager?: SessionManager;
   readonly mode?: ExtensionContext["mode"];
@@ -52,6 +54,7 @@ export async function createNativeSessionFixture(
   const loader = new DefaultResourceLoader({
     cwd: options.cwd,
     agentDir: options.agentDir,
+    ...(options.eventBus === undefined ? {} : { eventBus: options.eventBus }),
     settingsManager,
     noExtensions: true,
     noSkills: true,
