@@ -4,7 +4,7 @@ import { SendError, sendPacket } from "./broker/client-send.ts";
 import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
 import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
-import { intercomConfigPath, MAX_TIMER_MS, type IntercomConfig } from "./config.ts";
+import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import { resolveListedTarget } from "./connected-target.ts";
 import type {
   RemoteBatch,
@@ -263,33 +263,46 @@ function run(
 ): Promise<Exit> {
   return new Promise((resolve) => {
     let requested = false;
-    const readOnly = request.command === "leads" || request.command === "list";
+    const isList = request.command === "list";
+    const readOnly = request.command === "leads" || isList;
     const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
-    const timeout = AbortSignal.timeout(SSH_TIMEOUT_MS);
-    const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    // Lists already carry their per-peer deadline.
+    const timeout = (isList ? signal : undefined) ?? AbortSignal.timeout(SSH_TIMEOUT_MS);
+    const abort = !isList && signal ? AbortSignal.any([signal, timeout]) : timeout;
     const replyFrames = "requests" in request ? request.requests.length : 1;
     const child = execFile(
       "ssh",
       [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
       {
         encoding: "utf8",
-        signal: abort,
+        ...(isList ? { killSignal: "SIGKILL" } : { signal: abort }),
         // Each result can occupy a broker frame; leave room for the SSH reply envelope.
         maxBuffer: (replyFrames + 1) * MAX_FRAME_SIZE_BYTES,
       },
       (error, stdout, stderr) => {
-        abort.removeEventListener("abort", endInput);
+        abort.removeEventListener("abort", onAbort);
         resolve({ error, stdout, stderr, requested });
       },
     );
     const endInput = () => child.stdin?.end();
+    const onAbort = () => {
+      if (isList) {
+        // execFile's AbortSignal sends SIGTERM and calls back before the SSH process exits.
+        child.kill("SIGKILL");
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } else {
+        endInput();
+      }
+    };
     child.stdin?.on("error", () => {
       // ssh can exit before it reads the request; its exit status says why.
     });
     if (abort.aborted) {
-      endInput();
+      onAbort();
     } else {
-      abort.addEventListener("abort", endInput, { once: true });
+      abort.addEventListener("abort", onAbort, { once: true });
     }
     child.stdout?.once("data", () => {
       if (abort.aborted) {
@@ -490,18 +503,20 @@ type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices"> & {
 async function listPeer(
   device: string,
   request: RemoteRequest,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
   signal?: AbortSignal,
-) {
-  const timeout = AbortSignal.timeout(Math.min(Math.trunc(timeoutMs), MAX_TIMER_MS));
-  const exit = await run(
-    device,
-    request,
-    signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
-  );
-  return timeout.aborted
-    ? { device, failure: `not listed: timed out after ${timeoutMs} ms` }
-    : listing(device, exit);
+): Promise<DeviceListing> {
+  const timeout = AbortSignal.timeout(timeoutMs ?? SSH_TIMEOUT_MS);
+  const abort = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+  const result = abort.aborted ? undefined : listing(device, await run(device, request, abort));
+  if (result !== undefined && ("sessions" in result || !abort.aborted)) {
+    return result;
+  }
+  if (abort.reason !== timeout.reason) {
+    return { device, failure: "not listed: cancelled" };
+  }
+  const reason = timeoutMs === undefined ? "ssh timed out" : `timed out after ${timeoutMs} ms`;
+  return { device, failure: `not listed: ${reason}` };
 }
 
 function batchDevice(targets: readonly DeviceAddress[]): string {
@@ -603,6 +618,7 @@ export class RemoteDevices {
   async list(
     selector: string,
     signal?: AbortSignal,
+    onUpdate?: (listings: readonly DeviceListing[], pending: readonly string[]) => void,
   ): Promise<{ readonly listings: readonly DeviceListing[] } | { readonly refusal: string }> {
     const self = this.config.device;
     const wanted = selector.toLowerCase();
@@ -622,20 +638,35 @@ export class RemoteDevices {
           refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
         };
       }
-      return { listings: [listing(device, await run(device, request, signal))] };
+      return { listings: [await listPeer(device, request, undefined, signal)] };
     }
     const perPeerMs = this.config.listTimeoutMs ?? 5000;
-    const results = await Promise.allSettled(
-      others.map((device) => listPeer(device, request, perPeerMs, signal)),
-    );
-    return {
-      listings: others.map((device, index) => {
-        const result = results[index];
-        return result?.status === "fulfilled"
-          ? result.value
-          : { device, failure: `not listed: ${errorMessage(result?.reason)}` };
+    const completed = new Map<number, DeviceListing>();
+    const listings = await Promise.all(
+      others.map(async (device, index) => {
+        const result = await listPeer(device, request, perPeerMs, signal).catch(
+          (error: unknown) => ({ device, failure: `not listed: ${errorMessage(error)}` }),
+        );
+        if (onUpdate !== undefined) {
+          completed.set(index, result);
+          if (completed.size < others.length) {
+            const rows: DeviceListing[] = [];
+            const pending: string[] = [];
+            for (const [position, alias] of others.entries()) {
+              const row = completed.get(position);
+              if (row === undefined) {
+                pending.push(alias);
+              } else {
+                rows.push(row);
+              }
+            }
+            onUpdate(rows, pending);
+          }
+        }
+        return result;
       }),
-    };
+    );
+    return { listings };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
   destination(to: string): Omit<DeviceTarget, "origin"> | LocalDeviceTarget | undefined {

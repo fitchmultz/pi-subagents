@@ -12,7 +12,7 @@ import {
   type SessionListView,
   type DeviceListView,
 } from "./ui/session-format.ts";
-import type { RemoteDevices } from "./devices.ts";
+import type { DeviceListing, RemoteDevices } from "./devices.ts";
 import { toolError, toolText } from "./tool-arguments.ts";
 import { errorMessage } from "./validation.ts";
 import { formatMessageBody } from "./message-format.ts";
@@ -24,23 +24,39 @@ export async function listDeviceSessions(
   device: string,
   view: DeviceListView,
   signal: AbortSignal | undefined,
+  onUpdate?: (result: ToolResultLike) => void,
 ): Promise<ToolResultLike> {
-  const result = await devices.list(device, signal);
-  if ("refusal" in result) {
-    return toolError(result.refusal);
-  }
-  const listings = result.listings.map((listing) =>
-    "sessions" in listing
-      ? { ...listing, sessions: listing.sessions.map(withReaderStatus) }
-      : listing,
+  const format = (
+    rows: readonly DeviceListing[],
+    pending: readonly string[] = [],
+  ): ToolResultLike => {
+    const listings = rows.map((listing) =>
+      "sessions" in listing
+        ? { ...listing, sessions: listing.sessions.map(withReaderStatus) }
+        : listing,
+    );
+    const text = formatDeviceListings(listings, view.query, view);
+    return toolText(
+      pending.length === 0
+        ? text
+        : `**Devices:** ${listings.length} of ${listings.length + pending.length} finished (${pending.length} pending).\n\n${text}\n\n**Waiting for:** ${pending.join(", ")}`,
+      {
+        sessionCount: rows.reduce(
+          (count, listing) =>
+            count +
+            ("sessions" in listing ? deviceSessionsForScope(listing.sessions, view).length : 0),
+          0,
+        ),
+        ...(pending.length > 0 ? { pendingDevices: pending } : {}),
+      },
+    );
+  };
+  const result = await devices.list(
+    device,
+    signal,
+    onUpdate === undefined ? undefined : (rows, pending) => onUpdate(format(rows, pending)),
   );
-  return toolText(formatDeviceListings(listings, view.query, view), {
-    sessionCount: result.listings.reduce(
-      (count, listing) =>
-        count + ("sessions" in listing ? deviceSessionsForScope(listing.sessions, view).length : 0),
-      0,
-    ),
-  });
+  return "refusal" in result ? toolError(result.refusal) : format(result.listings);
 }
 
 export class IntercomInspection {
@@ -71,12 +87,14 @@ export class IntercomInspection {
     device: string,
     view: DeviceListView,
     signal: AbortSignal | undefined,
+    onUpdate?: (result: ToolResultLike) => void,
   ): Promise<ToolResultLike> {
     return await listDeviceSessions(
       this.devices,
       device,
       { ...view, repoKey: this.repoKey() },
       signal,
+      onUpdate,
     );
   }
   async status(

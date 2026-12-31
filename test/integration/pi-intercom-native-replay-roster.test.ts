@@ -1,0 +1,217 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { hash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { test as nodeTest } from "node:test";
+import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { ProcessTerminal, TuiMainScreen, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
+import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { renderCompactResult } from "../../src/shared/compact-cards.ts";
+import { createNativeIntercomReplay } from "../support/native-intercom-replay.ts";
+import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
+import { waitFor } from "../support/native-readiness.ts";
+import { record, textAt } from "../support/assertions.ts";
+
+const fixture = await createNativeIntercomReplay();
+const { root, fauxAssistantMessage, fauxToolCall, makeSession } = fixture;
+const { standInDevices } = createReplayDevices(fixture);
+
+function gatedPid(dir: string): number | undefined {
+  const marker = path.join(dir, "gated.pid");
+  if (!existsSync(marker)) {
+    return undefined;
+  }
+  const pid = Number(readFileSync(marker, "utf8"));
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+function gone(pid: number | undefined): boolean {
+  if (pid === undefined) {
+    return true;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    assert.ok(error instanceof Error && "code" in error && error.code === "ESRCH");
+    return true;
+  }
+}
+
+function stopGate(pid: number | undefined): void {
+  if (pid !== undefined && !gone(pid)) {
+    process.kill(pid, "SIGKILL");
+  }
+}
+
+nodeTest("native roster streams the complete scoped snapshot while a peer is gated", async (t) => {
+  const devices = standInDevices(t);
+  const cwd = path.join(root, "project-roster");
+  for (const args of [
+    ["init", "-q", "-b", "main", cwd],
+    ["-C", cwd, "remote", "add", "origin", "git@example.com:team/roster.git"],
+  ]) {
+    const result = spawnSync("git", args, { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const owner = await makeSession(t, "roster-owner", {
+    config: { device: "home", otherDevices: ["gated", "peer", "down", "quiet"] },
+    cwd,
+  });
+  const matched = new IntercomClient();
+  const unrelated = new IntercomClient();
+  t.after(() => matched.disconnect());
+  t.after(() => unrelated.disconnect());
+  await matched.connect({ name: "matching-clone", cwd: "/a/remote/path", model: "fixture" });
+  await unrelated.connect({ name: "unrelated", cwd, model: "fixture" });
+  matched.updatePresence({ repoKey: hash("sha256", "example.com/team/roster", "hex") });
+  await matched.listSessions();
+
+  initTheme("dark", false);
+  const params = { action: "list", scope: "project", device: "all" } as const;
+  const call = fauxToolCall("intercom", params);
+  const row = new ToolExecutionComponent(
+    "intercom",
+    call.id,
+    params,
+    {},
+    { renderResult: renderCompactResult },
+    new TuiMainScreen(new ProcessTerminal()),
+    cwd,
+  );
+  const snapshots: string[] = [];
+  const collapsed: string[] = [];
+  const finals: string[] = [];
+  const unsubscribe = owner.session.subscribe((event) => {
+    if (event.type === "tool_execution_update" && event.toolCallId === call.id) {
+      const partial = record(event.partialResult);
+      const text = textAt(partial["content"]);
+      snapshots.push(text);
+      row.updateResult(
+        { content: [{ type: "text", text }], details: partial["details"], isError: false },
+        true,
+      );
+      collapsed.push(row.render(120).map(stripTerminalSequences).join("\n"));
+    }
+    if (event.type === "tool_execution_end" && event.toolCallId === call.id) {
+      finals.push(textAt(record(event.result)["content"]));
+    }
+  });
+  t.after(unsubscribe);
+  owner.faux.setResponses([
+    fauxAssistantMessage([call], { stopReason: "toolUse" }),
+    fauxAssistantMessage("Roster received."),
+  ]);
+
+  const release = path.join(devices.fixture, "gated.release");
+  const turn = owner.session.prompt("List my project sessions on other devices.");
+  try {
+    await waitFor(() => gatedPid(devices.fixture) !== undefined, "gated SSH ready");
+    await waitFor(
+      () => snapshots.length === 3,
+      "a scoped roster update before the gate opens",
+      2_000,
+    );
+    const latest = snapshots.at(-1) ?? "";
+    assert.match(latest, /3 of 4 finished \(1 pending\)/u);
+    assert.match(latest, /matching-clone@peer/u);
+    assert.match(latest, /\*\*down:\*\* unreachable/u);
+    assert.match(latest, /Main sessions on quiet \(0\)/u);
+    assert.match(latest, /\*\*Waiting for:\*\* gated$/u);
+    assert.doesNotMatch(latest, /unrelated@peer|matching-clone@gated|\*\*gated:\*\*/u);
+    assert.ok(
+      collapsed.some(
+        (frame) => frame.includes("pending") && frame.includes("Main sessions on peer"),
+      ),
+      `Compact renderer hid the available device: ${collapsed.join("\n")}`,
+    );
+    assert.equal(finals.length, 0);
+  } finally {
+    writeFileSync(release, "");
+    await turn;
+  }
+
+  const [result] = finals;
+  assert.ok(result !== undefined);
+  assert.match(
+    result,
+    /matching-clone@gated[\s\S]*matching-clone@peer[\s\S]*\*\*down:\*\* unreachable[\s\S]*Main sessions on quiet \(0\)/u,
+  );
+  assert.doesNotMatch(result, /pending|unrelated@/u);
+  assert.deepEqual(
+    owner.session.sessionManager
+      .getEntries()
+      .flatMap((entry) =>
+        entry.type === "message" &&
+        entry.message.role === "toolResult" &&
+        entry.message.toolCallId === call.id
+          ? [textAt(entry.message.content)]
+          : [],
+      ),
+    [result],
+    "only the final roster is recorded in the native journal",
+  );
+  assert.equal(snapshots.length, 3, "no redundant update after the last of four devices finishes");
+  assert.equal(existsSync(devices.quietRuntime), false);
+  assert.ok(
+    !devices.boots().includes(devices.quietRuntime),
+    "cold empty peer starts no Node process",
+  );
+});
+
+nodeTest("all-device SSH uses the configured deadline even beyond thirty seconds", async (t) => {
+  const devices = standInDevices(t);
+  const remote = new RemoteDevices(
+    { device: "home", otherDevices: ["gated"], listTimeoutMs: 45_000 },
+    false,
+  );
+  const thirtySeconds = new AbortController();
+  const configured = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", (ms: number) =>
+    ms === 30_000 ? thirtySeconds.signal : configured.signal,
+  );
+  const result = remote.list("all");
+  const release = path.join(devices.fixture, "gated.release");
+  try {
+    await waitFor(() => gatedPid(devices.fixture) !== undefined, "gated SSH ready");
+    thirtySeconds.abort(new DOMException("Thirty seconds elapsed", "TimeoutError"));
+    writeFileSync(release, "");
+    const roster = await result;
+    assert.ok("listings" in roster);
+    const [gated] = roster.listings;
+    assert.ok(gated !== undefined && "sessions" in gated, JSON.stringify(roster));
+    assert.deepEqual(
+      timeout.mock.calls.map((call) => call.arguments),
+      [[45_000]],
+    );
+  } finally {
+    stopGate(gatedPid(devices.fixture));
+    await waitFor(() => gone(gatedPid(devices.fixture)), "gated SSH cleanup");
+  }
+});
+
+nodeTest("caller cancellation terminates a stalled list SSH that ignores SIGTERM", async (t) => {
+  const devices = standInDevices(t);
+  const remote = new RemoteDevices({ device: "home", otherDevices: ["gated"] }, false);
+  const controller = new AbortController();
+  const result = remote.list("all", controller.signal);
+  try {
+    await waitFor(() => gatedPid(devices.fixture) !== undefined, "gated SSH ready");
+    const pid = gatedPid(devices.fixture);
+    assert.ok(pid !== undefined);
+    assert.equal(process.kill(pid, 0), true);
+    controller.abort();
+    const roster = await result;
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.deepEqual(roster, {
+      listings: [{ device: "gated", failure: "not listed: cancelled" }],
+    });
+  } finally {
+    controller.abort();
+    stopGate(gatedPid(devices.fixture));
+    await waitFor(() => gone(gatedPid(devices.fixture)), "gated SSH cleanup");
+  }
+});

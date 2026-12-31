@@ -3,6 +3,11 @@ import { intercomToolHelp } from "../agent/tool-help.ts";
 import type { IntercomTools } from "./tools.ts";
 import { intercomSchema } from "./tool-schemas.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
+import type { ToolResultLike } from "./runtime-types.ts";
+
+function publishable(result: ToolResultLike) {
+  return { ...result, content: [...result.content], details: result.details };
+}
 
 export function registerIntercomTools(
   pi: ExtensionAPI,
@@ -16,9 +21,15 @@ export function registerIntercomTools(
     description: intercomToolHelp,
     parameters: intercomSchema,
     ...(compactCards !== undefined ? { renderResult: compactCards.renderCompactResult } : {}),
-    async execute(...[, params, signal, , ctx]) {
-      const result = await tools.execute(params, signal, ctx);
-      return { ...result, content: [...result.content], details: result.details };
+    async execute(...[, params, signal, onUpdate, ctx]) {
+      return publishable(
+        await tools.execute(
+          params,
+          signal,
+          ctx,
+          onUpdate === undefined ? undefined : (result) => onUpdate(publishable(result)),
+        ),
+      );
     },
   });
 }
