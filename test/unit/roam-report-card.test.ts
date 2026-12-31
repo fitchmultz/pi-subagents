@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import type { InputNotice } from "../../src/durable/types.ts";
 import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
+import { memory } from "../support/durable-engine-memory.ts";
 import { collectElements, createRoamCardHarness } from "../support/roam-card-harness.ts";
 
 nodeTest("Roam report cards carry child usage and live status into transcript cards", async (t) => {
@@ -392,60 +393,270 @@ nodeTest("Roam report cards carry child usage and live status into transcript ca
     );
   });
 
-  await t.test("Intercom cards show each delivery or read outcome for a mixed batch", () => {
+  const batchCards = () => {
     const card = cardMod["intercomCard"];
     assert.ok(
       isRecord(card) &&
-        typeof card["detail"] === "function" &&
-        typeof card["description"] === "function",
+        typeof card["callDetail"] === "function" &&
+        typeof card["describe"] === "function" &&
+        typeof card["description"] === "function" &&
+        typeof card["failure"] === "function",
     );
-    const call = {
-      name: "fitchmultz__subagents__tools__intercom",
-      status: "done",
-      args: { kind: "object", value: {} },
+    const facet = harness.webMod["default"];
+    assert.ok(typeof facet === "function");
+    let catalogs: unknown;
+    Reflect.apply(facet, undefined, [
+      {},
+      {
+        capturePage: () => undefined,
+        contribute(_registry: unknown, value: unknown) {
+          catalogs = value;
+        },
+      },
+    ]);
+    assert.ok(isUnknownArray(catalogs));
+    const translations = catalogs;
+    function copy(locale: string, key: string, ...params: unknown[]): string {
+      const catalog = translations.find((item) => isRecord(item) && item["locale"] === locale);
+      assert.ok(isRecord(catalog) && isRecord(catalog["messages"]));
+      const term = catalog["messages"][key];
+      const line: unknown =
+        typeof term === "function" ? Reflect.apply(term, undefined, params) : term;
+      assert.equal(typeof line, "string");
+      return String(line);
+    }
+    const { callDetail, describe, description, failure: describeFailure } = card;
+    return {
+      copy,
+      headline: (locale: string, call: unknown) => {
+        const label: unknown = Reflect.apply(describe, undefined, [call]);
+        assert.ok(isRecord(label) && isRecord(label["verb"]));
+        const { key, params } = label["verb"];
+        assert.ok(typeof key === "string" && isUnknownArray(params));
+        return copy(locale, key, ...params);
+      },
+      elements: (call: unknown) =>
+        collectElements(Reflect.apply(callDetail, undefined, [{ call }])),
+      description: (call: unknown): unknown => Reflect.apply(description, undefined, [call]),
+      failure: (call: unknown): unknown => Reflect.apply(describeFailure, undefined, [call]),
     };
-    const cases = [
-      {
-        action: "send",
-        results: [
-          { to: "Away@desk", status: "sent" },
-          { to: "Taken@phone", status: "failed", reason: "Recipient no longer present" },
-          { to: "Wait@desk", status: "queued" },
-          { to: "Lost@phone", status: "uncertain", reason: "Connection reset" },
-        ],
-        visible: ["Recipient no longer present", "Connection reset"],
+  };
+  const intercomCall = (value: object) =>
+    ({
+      name: "fitchmultz__subagents__tools__intercom",
+      args: { kind: "object", value },
+    }) as const;
+  const liveReceipt = (
+    call: ReturnType<typeof intercomCall>,
+    receipt: Awaited<ReturnType<ReturnType<typeof memory>["execution"]>>,
+  ) => ({
+    ...call,
+    status: receipt.isError === true ? "error" : "done",
+    details: receipt.details,
+    output: receipt.rawOutput,
+  });
+
+  await t.test("Intercom shows mixed deliveries and one localized no-retry advisory", async () => {
+    const { elements, headline, description, copy } = batchCards();
+    const args = {
+      action: "send",
+      external: true,
+      to: ["Away@desk", "AlsoAway@desk", "Taken@phone", "Wait@desk", "Lost@phone", "Missing"],
+      message: "Private message",
+    };
+    const h = memory({
+      externalTransport: {
+        send: async () => assert.fail("Expected batch send"),
+        sendBatch: async ({ to }) => {
+          assert.deepEqual(to, args.to);
+          return {
+            results: [
+              { to: "Away@desk", recipient: "pi-EXACT@desk", accepted: true, delivered: true },
+              { to: "AlsoAway@desk", recipient: "pi-EXACT@desk", accepted: true, delivered: true },
+              { to: "Taken@phone", accepted: false, reason: "Recipient no longer present" },
+              { to: "Wait@desk", accepted: true, delivered: false, queued: true },
+              { to: "Lost@phone", deliveryUnknown: true, error: "Connection reset" },
+            ],
+          };
+        },
       },
-      {
+    });
+    const call = intercomCall(args);
+    const receipt = await h.execution("intercom", args);
+    const lines = elements(liveReceipt(call, receipt)).map((element) => element.props["children"]);
+    for (const text of [...args.to, "Recipient no longer present", "Connection reset"]) {
+      assert.ok(lines.includes(text), text);
+    }
+    assert.equal(lines.filter((line) => line === "uncertainGuidance").length, 1);
+    assert.equal(lines.filter((line) => line === "resolvedRecipient").length, 2);
+    assert.equal(copy("en", "resolvedRecipient", "pi-EXACT@desk"), "Recipient: pi-EXACT@desk");
+    assert.match(copy("en", "uncertainGuidance"), /Do not retry automatically/u);
+    assert.match(copy("de", "uncertainGuidance"), /Nicht automatisch erneut senden/u);
+    // The script's call list retains the subject, not details, replies, or output.
+    const history = { ...call, status: "done", subject: receipt.subject() };
+    assert.equal(headline("en", history), "Message results for 6 peers · Partial success");
+    assert.equal(headline("de", history), "Zustellstatus für 6 Agenten · Teilweise erfolgreich");
+    assert.deepEqual(description(history), {
+      namespace: "fitchmultz.subagents",
+      key: "result",
+      params: ["", "partial"],
+    });
+    assert.equal(elements(history).length, 0);
+  });
+
+  await t.test(
+    "Intercom reply pages keep both forms of continuation and never draw blank replies",
+    async () => {
+      const { elements, headline, copy } = batchCards();
+      const args = {
         action: "last",
-        results: [
-          {
-            to: "Away@desk",
-            status: "read",
-            text: "Reply page",
-            offset: 0,
-            length: 20,
-            nextOffset: 10,
-            truncated: true,
-          },
-          { to: "Taken@phone", status: "failed", error: "No reply" },
-        ],
-        visible: ["Reply page", "truncation", "No reply"],
-      },
-    ];
-    for (const { action, results, visible } of cases) {
-      const item = {
-        ...call,
-        details: { action, count: results.length, status: "partial", results },
+        external: true,
+        to: ["Away@desk", "Paged@desk", "Empty@desk", "Taken@phone"],
+        offset: 1,
       };
-      const elements = collectElements(Reflect.apply(card["detail"], undefined, [{ call: item }]));
-      const lines = new Set(elements.map((element) => element.props["children"]));
-      for (const line of visible) {
+      const h = memory({
+        externalTransport: {
+          send: async () => assert.fail("Expected batch read"),
+          lastBatch: async () => ({
+            results: [
+              { to: "Away@desk", ok: true, text: "🪴", offset: 1, nextOffset: 3 },
+              { to: "Paged@desk", ok: true, text: "Reply page", nextOffset: 10, totalLength: 20 },
+              { to: "Empty@desk", ok: true, text: "" },
+              { to: "Taken@phone", ok: false, error: "No reply" },
+            ],
+          }),
+        },
+      });
+      const call = intercomCall(args);
+      const receipt = await h.execution("intercom", args);
+      const lines = new Set(
+        elements(liveReceipt(call, receipt)).map((element) => element.props["children"]),
+      );
+      for (const line of [
+        ...args.to,
+        "🪴",
+        "Reply page",
+        "truncation",
+        "truncationAt",
+        "No reply",
+      ]) {
         assert.ok(lines.has(line), line);
       }
-      for (const { to } of results) {
-        assert.ok(lines.has(to), to);
+      assert.ok(!lines.has(""));
+      assert.equal(copy("en", "truncationAt", 3), "More available at offset 3.");
+      assert.equal(copy("de", "truncationAt", 3), "Weitere Inhalte ab Position 3.");
+      const history = { ...call, status: "done", subject: receipt.subject() };
+      assert.equal(headline("en", history), "Reply results for 4 peers · Partial success");
+      assert.equal(headline("de", history), "Antwortstatus für 4 Agenten · Teilweise erfolgreich");
+    },
+  );
+
+  await t.test("Intercom one-peer batches retain their name and delivery status", async () => {
+    const { elements, headline, failure: failureWord } = batchCards();
+    const args = {
+      action: "send",
+      external: true,
+      to: ["One@desk"],
+      message: "Private body ".repeat(20),
+    };
+    const call = intercomCall(args);
+    const h = memory({
+      externalTransport: {
+        send: async () => ({
+          deliveryUnknown: true,
+          reason: "Connection dropped after submission",
+        }),
+        sendBatch: async ({ operationId }) => {
+          if (operationId === 12) {
+            return { results: [{ to: "One@desk", accepted: false, reason: "Peer refused" }] };
+          }
+          if (operationId === 13) {
+            throw new Error("Transport closed after dispatch");
+          }
+          return {
+            results: [{ to: "One@desk", accepted: true, delivered: false, queued: true }],
+          };
+        },
+      },
+    });
+    for (const [id, en, de] of [
+      [11, "Message queued", "Nachricht in der Warteschlange"],
+      [12, "Failed", "Fehlgeschlagen"],
+      [13, "Delivery uncertain", "Zustellung ungewiss"],
+    ] as const) {
+      const receipt = await h.execution("intercom", args, id);
+      const live = liveReceipt(call, receipt);
+      assert.equal(headline("en", live), `Message results for One@desk · ${en}`);
+      assert.equal(headline("de", live), `Zustellstatus für One@desk · ${de}`);
+      const history = {
+        ...call,
+        status: live.status,
+        args: {
+          kind: "cut",
+          // Codemode leaves the last three characters of its 200-character preview for dots.
+          text: `${JSON.stringify(args).slice(0, 197)}...`,
+        },
+        subject: receipt.isError === true ? { action: "send", count: 1 } : receipt.subject(),
+        ...(receipt.isError === true ? { error: receipt.rawOutput } : {}),
+      };
+      assert.equal(headline("en", history), `Message results for One@desk · ${en}`);
+      if (id !== 11) {
+        assert.ok(failureWord(history) !== undefined);
       }
     }
+    const scalar = { ...args, to: "One@desk" };
+    const receipt = await h.execution("intercom", scalar, 14);
+    const detail = elements(liveReceipt(intercomCall(scalar), receipt)).map(
+      (el) => el.props["children"],
+    );
+    assert.deepEqual(
+      detail.filter((line) => typeof line === "string"),
+      ["uncertain", "Connection dropped after submission", "uncertainGuidance"],
+    );
+  });
+
+  await t.test("Intercom live wording ends on failure or interruption", async () => {
+    const { headline, elements } = batchCards();
+    const h = memory({
+      externalTransport: {
+        send: async () => assert.fail("Expected batch operation"),
+      },
+    });
+    const args = { action: "last", external: true, to: ["Away@desk", "Taken@phone"] };
+    const last = intercomCall(args);
+    assert.equal(headline("en", { ...last, status: "running" }), "Reading replies from 2 peers");
+    assert.equal(
+      headline("de", { ...last, status: "running" }),
+      "Antworten von 2 Agenten werden gelesen",
+    );
+    assert.equal(
+      headline("en", { ...intercomCall({ ...args, to: ["Away@desk"] }), status: "running" }),
+      "Reading a reply from Away@desk",
+    );
+    await assert.rejects(h.execution("intercom", args), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const failed = { ...last, status: "error", error: error.message };
+      assert.equal(headline("en", failed), "Reply results for 2 peers · Failed");
+      assert.ok(elements(failed).some((line) => line.props["children"] === error.message));
+      return true;
+    });
+    const empty = { ...args, to: [] };
+    await assert.rejects(h.execution("intercom", empty), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      const failed = { ...intercomCall(empty), status: "error", error: error.message };
+      assert.equal(headline("en", failed), "No peers to read replies from");
+      assert.equal(headline("de", failed), "Keine Agenten für die Antwortabfrage");
+      return true;
+    });
+    const send = intercomCall({ ...args, action: "send", message: "Private message" });
+    assert.equal(
+      headline("de", { ...send, status: "running" }),
+      "Nachricht an 2 Agenten wird gesendet",
+    );
+    assert.equal(
+      headline("en", { ...send, status: "interrupted" }),
+      "Message results for 2 peers · Interrupted",
+    );
   });
 
   const runsCard = cardMod["runsCard"];

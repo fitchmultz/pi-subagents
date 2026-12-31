@@ -3,6 +3,7 @@ import type { PaneConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import type { CardArgs, ItemCall, Label } from "@earendil-works/pi-roam/v1/web/transcript";
 import { humanLabel, roamTools } from "../src/durable/peer-contract.ts";
 import { normalizeLine } from "../src/durable/state.ts";
+import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 import { isConversationKey } from "./report-entry.ts";
 import { messages } from "./messages.ts";
 
@@ -76,15 +77,7 @@ function scanContainerEnd(text: string, start: number): number {
     }
     pos++;
   }
-  if (stack.length !== 0) {
-    return -1;
-  }
-  try {
-    JSON.parse(text.slice(start, pos));
-    return pos;
-  } catch {
-    return -1;
-  }
+  return stack.length === 0 ? pos : -1;
 }
 
 type ScannedValue = { end: number; store: boolean; value?: unknown };
@@ -115,7 +108,7 @@ function scanKeywordOrNumber(text: string, start: number): ScannedValue | undefi
   return Number.isFinite(parsed) ? { end, store: true, value: parsed } : undefined;
 }
 
-function scanValue(text: string, start: number): ScannedValue | undefined {
+function scanValue(text: string, start: number, key: string): ScannedValue | undefined {
   const ch = text[start];
   if (ch === '"') {
     const end = scanStringEnd(text, start);
@@ -130,13 +123,23 @@ function scanValue(text: string, start: number): ScannedValue | undefined {
   }
   if (ch === "{" || ch === "[") {
     const end = scanContainerEnd(text, start);
-    return end === -1 ? undefined : { end, store: false };
+    if (end === -1) {
+      return;
+    }
+    try {
+      const value: unknown = JSON.parse(text.slice(start, end));
+      const store =
+        key === "to" && isUnknownArray(value) && value.every((part) => typeof part === "string");
+      return { end, store, value };
+    } catch {
+      return;
+    }
   }
   return scanKeywordOrNumber(text, start);
 }
 
-// A settled script may retain only a prefix. Read complete scalar fields from
-// the start, skipping balanced containers, never text inside a task or message.
+// A settled script may retain only a prefix. Read complete scalars and recipient
+// lists from the start, never text inside a task or message.
 function readFields(text: string): Readonly<Record<string, unknown>> {
   const fields: Record<string, unknown> = {};
   let pos = skipSpace(text, 0);
@@ -169,7 +172,7 @@ function readFields(text: string): Readonly<Record<string, unknown>> {
     if (pos >= text.length) {
       break;
     }
-    const scanned = scanValue(text, pos);
+    const scanned = scanValue(text, pos, key);
     if (scanned === undefined) {
       break;
     }
@@ -198,13 +201,19 @@ function displayName(value: unknown) {
     : undefined;
 }
 
+function isMessageAction(action: string): action is "send" | "last" {
+  return action === "send" || action === "last";
+}
+
 function fallbackName(tool: string, action: string, args: Readonly<Record<string, unknown>>) {
   if (tool === roamTools.delegate) {
     return displayName(args["name"]) ?? displayName(humanLabel(undefined, string(args["task"])));
   }
-  return tool === roamTools.intercom && (action === "send" || action === "last")
-    ? displayName(args["to"])
-    : undefined;
+  if (tool === roamTools.intercom && isMessageAction(action)) {
+    const to = args["to"];
+    return displayName(isUnknownArray(to) && new Set(to).size === 1 ? to[0] : to);
+  }
+  return;
 }
 
 function retained(call: ItemCall) {
@@ -238,28 +247,26 @@ function metadata(kept: ReturnType<typeof retained>, args: Readonly<Record<strin
   };
 }
 
-function parsedReceipt(raw: string | undefined): object | undefined {
+function parsedReceipt(raw: string | undefined) {
   if (raw?.trimStart().startsWith("{") !== true) {
     return;
   }
   try {
     const parsed: unknown = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? parsed
-      : undefined;
+    return isRecord(parsed) ? parsed : undefined;
   } catch {
     // A cut receipt isn't a complete status or message to show in the card.
     return;
   }
 }
 
-function receiptField(raw: string | undefined, key: "status" | "reason") {
+function uncertainReceipt(raw: string | undefined): boolean {
   const receipt = parsedReceipt(raw);
-  return receipt !== undefined && key in receipt ? string(Reflect.get(receipt, key)) : undefined;
-}
-
-function receiptStatus(call: ItemCall) {
-  return receiptField(call.output, "status") ?? receiptField(call.error, "status");
+  const rows = receipt?.["results"];
+  return (
+    receipt?.["status"] === "uncertain" ||
+    (isUnknownArray(rows) && rows.some((row) => isRecord(row) && row["deliveryUnknown"] === true))
+  );
 }
 
 function callStatus(
@@ -274,11 +281,13 @@ function callStatus(
   }
   if (
     intercom &&
-    action === "send" &&
+    isMessageAction(action) &&
     (call.status === "error" ||
       (call.status !== "cancelled" && call.status !== "interrupted" && call.error !== undefined))
   ) {
-    return receiptStatus(call) === "uncertain" ? "uncertain" : "failed";
+    return action === "send" && (uncertainReceipt(call.output) || uncertainReceipt(call.error))
+      ? "uncertain"
+      : "failed";
   }
   return;
 }
@@ -304,7 +313,7 @@ function retainedCount(
     return count;
   }
   const targets = args["to"];
-  if (intercom && (action === "send" || action === "last") && Array.isArray(targets)) {
+  if (intercom && isMessageAction(action) && Array.isArray(targets)) {
     return new Set(targets).size;
   }
   // Direct labels can lack a receipt. Complete arguments still show the batch.
@@ -361,46 +370,77 @@ function cancelledVerb(action: string, name: string) {
   return messages.message("cancelled");
 }
 
-function batchVerb({ action, intercom, count }: Presentation, cancelled: boolean, live: boolean) {
-  if (!intercom || count === undefined || (action !== "send" && action !== "last")) {
+function batchVerb(
+  { action, intercom, count, label, status }: Presentation,
+  call: ItemCall,
+  live: boolean,
+) {
+  if (!intercom || count === undefined || !isMessageAction(action)) {
     return;
   }
-  return cancelled
+  return call.status === "cancelled"
     ? messages.message("cancelled")
-    : messages.message(action === "send" ? "batchSend" : "batchLast", count, live);
+    : messages.message(
+        action === "send" ? "batchSend" : "batchLast",
+        count,
+        count === 1 ? (label ?? "") : "",
+        live,
+        call.status === "interrupted" ? "interrupted" : (sendState(status) ?? ""),
+      );
+}
+
+function messageVerb(
+  action: "send" | "last",
+  name: string,
+  status: string | undefined,
+  phase: ItemCall["status"],
+  live: boolean,
+) {
+  if (phase === "interrupted") {
+    return messages.message("interrupted");
+  }
+  if (action === "last") {
+    return status === "failed"
+      ? messages.message("failedLast", name)
+      : messages.message("last", name, live);
+  }
+  switch (status) {
+    case "uncertain":
+      return messages.message("uncertainMessage", name);
+    case "failed":
+      return messages.message("failedMessage", name);
+    case "queued":
+      return messages.message("queuedMessage", name);
+    case undefined:
+    default:
+      return messages.message("send", name, live);
+  }
 }
 
 export function words(call: ItemCall, running = false): Label {
-  // Roam calls describe even on failed, interrupted, and parked steps. Its own
-  // status marker says how the attempt ended; only a done or cancelled call is terminal.
-  const live =
-    running ||
-    (call.status !== "done" && call.status !== "cancelled") ||
-    (call.status !== "cancelled" && call.error !== undefined);
   const data = presentation(call);
   const { action, label, status, intercom, clearing } = data;
+  const live =
+    intercom && isMessageAction(action)
+      ? status === undefined &&
+        (call.status === "pending" || call.status === "running" || call.status === "parked")
+      : running ||
+        (call.status !== "done" && call.status !== "cancelled") ||
+        (call.status !== "cancelled" && call.error !== undefined);
   const name = label ?? "";
   const verb = () => {
     if (call.status === "cancelled") {
       return cancelledVerb(action, name);
-    }
-    if (action === "send" && status === "uncertain") {
-      return messages.message("uncertainMessage", name);
-    }
-    if (action === "send" && status === "failed") {
-      return messages.message("failedMessage", name);
-    }
-    if (!live && action === "send" && status === "queued") {
-      return messages.message("queuedMessage", name);
     }
     switch (action) {
       case "delegate":
         return messages.message("delegate", name, live);
       case "inspect":
       case "stop":
+        return messages.message(action, name, live);
       case "send":
       case "last":
-        return messages.message(action, name, live);
+        return messageVerb(action, name, status, call.status, live);
       case "handled":
         return data.count === undefined
           ? messages.message("handled", name, live)
@@ -419,8 +459,7 @@ export function words(call: ItemCall, running = false): Label {
         return messages.message(intercom ? "communicate" : "manage", live);
     }
   };
-  const message =
-    batchVerb(data, call.status === "cancelled", live && status === undefined) ?? verb();
+  const message = batchVerb(data, call, live) ?? verb();
   return {
     kind: "agent",
     verb: message,
@@ -437,8 +476,16 @@ export function failed(call: ItemCall): boolean {
 }
 
 export function failure(call: ItemCall): MessageData | undefined {
-  const { action, status } = presentation(call);
-  return action === "send" && status === "uncertain" ? messages.message("uncertain") : undefined;
+  const { action, intercom, status } = presentation(call);
+  if (intercom && isMessageAction(action)) {
+    if (status === "uncertain") {
+      return messages.message("uncertain");
+    }
+    if (status === "failed") {
+      return messages.message("failedBadge");
+    }
+  }
+  return;
 }
 
 export function refusalReason(call: ItemCall): string | undefined {
@@ -454,9 +501,18 @@ export function refusalReason(call: ItemCall): string | undefined {
   );
 }
 
-function countDescription(action: string, intercom: boolean, count: number) {
-  if (action === "handled" || (intercom && (action === "send" || action === "last"))) {
-    return ""; // The headline already includes the count.
+function countDescription(
+  call: ItemCall,
+  { action, intercom, status }: Presentation,
+  count: number,
+) {
+  if (intercom && isMessageAction(action)) {
+    return call.details === undefined && status !== undefined
+      ? messages.message("result", "", sendState(status) ?? status)
+      : "";
+  }
+  if (action === "handled") {
+    return "";
   }
   const runs = action === "unhandled" ? "unhandled" : "runs";
   return messages.message(intercom ? "peers" : runs, count);
@@ -473,9 +529,10 @@ export function description(call: ItemCall): MessageData | "" | undefined {
   if (call.status !== "done") {
     return;
   }
-  const { action, label, count, status, intercom, forked, readOnly, model } = presentation(call);
+  const data = presentation(call);
+  const { action, label, count, status, forked, readOnly, model } = data;
   if (count !== undefined) {
-    return countDescription(action, intercom, count);
+    return countDescription(call, data, count);
   }
   if (action === "delegate") {
     return messages.message("delegation", forked, readOnly, model ?? "");
