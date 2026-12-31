@@ -767,7 +767,7 @@ exec ${shellQuote(realGit)} "$@"
     assert.equal(linked.projectId, good.projectId);
     assert.equal(linked.repoKey, good.repoKey);
     assert.equal(
-      readFileSync(log, "utf8").match(/ config --null --get-all remote\.origin\.url/gu)?.length,
+      readFileSync(log, "utf8").match(/ config --null --show-origin --get-regexp /gu)?.length,
       3,
     );
     process.env["STALL_GIT"] = "rev-parse";

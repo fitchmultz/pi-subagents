@@ -16,6 +16,8 @@ import type { NativeReadQuery, NativeReadResult } from "./broker/last.ts";
 import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
 import {
+  GIT_QUERY_TIMEOUT_MS,
+  incompleteGitLookup,
   nativePeerId,
   type NativeGitHeadSnapshot,
   readNativeGitHeadSnapshot,
@@ -97,6 +99,7 @@ export class IntercomConnection {
   } | null = null;
   private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
   private gitRefreshPending = false;
+  private gitRetry: NodeJS.Timeout | undefined;
   private readonly reporter: BackgroundReporter;
   constructor(
     lifecycle: Lifecycle,
@@ -349,10 +352,11 @@ export class IntercomConnection {
     cwd: string,
     controller: AbortController,
     force: boolean,
+    retry: boolean,
   ): Promise<void> {
     const generation = this.lifecycle.generation;
     try {
-      const snapshot = await readNativeGitHeadSnapshot(cwd);
+      const snapshot = await readNativeGitHeadSnapshot(cwd, this.gitHeadCache);
       if (controller.signal.aborted || (!force && this.unchangedGitHead(cwd, snapshot))) {
         return;
       }
@@ -365,6 +369,9 @@ export class IntercomConnection {
       if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
         this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
         this.publishGitContext(context);
+        if (retry && context[incompleteGitLookup] === true) {
+          this.scheduleGitRetry(ctx, generation);
+        }
       }
     } catch {
       /* Git context refresh is best-effort and never interrupts session work. */
@@ -386,10 +393,27 @@ export class IntercomConnection {
       cached.checkout === snapshot.checkout &&
       cached.headContent === snapshot.headContent &&
       cached.config === snapshot.config &&
-      cached.worktreeConfig === snapshot.worktreeConfig
+      cached.worktreeConfig === snapshot.worktreeConfig &&
+      snapshot.originFiles.every(
+        ({ stamp }, index) => stamp !== undefined && stamp === cached.originFiles[index]?.stamp,
+      )
     );
   }
-  private startGitRefresh(force = true): Promise<void> {
+  private clearGitRetry(): void {
+    clearTimeout(this.gitRetry);
+    this.gitRetry = undefined;
+  }
+  private scheduleGitRetry(ctx: ExtensionContext, generation: number): void {
+    this.gitRetry ??= setTimeout(() => {
+      this.gitRetry = undefined;
+      if (this.lifecycle.live(ctx, generation)) {
+        this.startGitRefresh(false, false).catch(() => {
+          /* Keep the next natural refresh available if the one idle retry fails. */
+        });
+      }
+    }, GIT_QUERY_TIMEOUT_MS).unref();
+  }
+  private startGitRefresh(force = true, retry = true): Promise<void> {
     const ctx = this.lifecycle.live();
     if (!ctx) {
       return Promise.resolve();
@@ -405,13 +429,21 @@ export class IntercomConnection {
     if (this.gitRefresh?.cwd === cwd && this.lifecycle.gitContext?.cwd !== cwd) {
       return this.gitRefresh.promise;
     }
+    this.clearGitRetry();
     this.gitRefresh?.controller.abort();
     const controller = new AbortController();
-    const promise = this.runGitRefresh(ctx, cwd, controller, force || this.gitRefresh !== null);
+    const promise = this.runGitRefresh(
+      ctx,
+      cwd,
+      controller,
+      force || this.gitRefresh !== null,
+      retry,
+    );
     this.gitRefresh = { cwd, controller, promise };
     return promise;
   }
   private abortGitRefresh(): void {
+    this.clearGitRetry();
     if (this.gitRefresh !== null) {
       this.gitRefresh.controller.abort();
       this.gitRefresh = null;
@@ -660,6 +692,8 @@ export class IntercomConnection {
       this.syncIdentity(ctx.sessionManager.getSessionId());
       if (this.gitRefreshPending) {
         await this.startGitRefresh(true);
+      } else if (this.lifecycle.gitContext?.[incompleteGitLookup] === true) {
+        this.scheduleGitRetry(ctx, generation);
       }
       signal.throwIfAborted();
       if (this.client !== next || !next.isConnected()) {

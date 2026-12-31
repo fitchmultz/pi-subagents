@@ -21,6 +21,7 @@ export interface ProjectSessionIdentity extends TargetIdentity {
 }
 
 const gitCheckout = Symbol("gitCheckout");
+export const incompleteGitLookup = Symbol("incompleteGitLookup");
 
 export interface SessionGitContext {
   readonly cwd: string;
@@ -30,6 +31,7 @@ export interface SessionGitContext {
   readonly gitBranch?: string | undefined;
   readonly gitPending?: true;
   readonly [gitCheckout]?: string;
+  readonly [incompleteGitLookup]?: true;
 }
 
 export const MIN_SESSION_TARGET_PREFIX_LENGTH = 8;
@@ -161,24 +163,50 @@ async function runGitLines(
   return gitOutput(args[0], error, stdout, stderr);
 }
 
-async function rawOriginUrl(cwd: string, signal?: AbortSignal) {
+const INCLUDE_KEY = "include(\\.path|if\\..*\\.path)";
+
+interface GitConfigRecord {
+  readonly file?: string | undefined;
+  readonly key: string;
+  readonly value: string;
+}
+
+function gitConfigRecords(stdout: string): GitConfigRecord[] | undefined {
+  const fields = stdout.split("\0");
+  if (fields.pop() !== "" || fields.length % 2 !== 0) {
+    return;
+  }
+  const records: GitConfigRecord[] = [];
+  for (let i = 0; i < fields.length; i += 2) {
+    const origin = fields[i] ?? "";
+    const record = fields[i + 1] ?? "";
+    const separator = record.indexOf("\n");
+    records.push({
+      file: origin.startsWith("file:") ? origin.slice(5) : undefined,
+      key: separator < 0 ? record : record.slice(0, separator),
+      value: separator < 0 ? "" : record.slice(separator + 1),
+    });
+  }
+  return records;
+}
+
+async function originConfig(cwd: string, signal?: AbortSignal) {
   const { error, stdout, stderr } = await execGit(
     cwd,
-    ["config", "--null", "--get-all", "remote.origin.url"],
+    [
+      "config",
+      "--null",
+      "--show-origin",
+      "--get-regexp",
+      `^(remote\\.origin\\.url|${INCLUDE_KEY})$`,
+    ],
     signal,
-    // Additional mirror URLs must not suppress the first fetch URL.
     Number.POSITIVE_INFINITY,
   );
-  if (error?.killed === true || typeof error?.signal === "string") {
-    return { kind: "timeout" } as const;
-  }
   if (error !== null) {
-    return { kind: gitNoResult("config", error.code, stderr) ? "none" : "error" } as const;
+    return gitNoResult("config", error.code, stderr) ? [] : undefined;
   }
-  const end = stdout.indexOf("\0");
-  return end === -1
-    ? ({ kind: "error" } as const)
-    : ({ kind: "ok", origin: stdout.slice(0, end).trim() } as const);
+  return gitConfigRecords(stdout);
 }
 
 function gitValue(result: GitOutput): string | undefined {
@@ -203,19 +231,21 @@ export async function lookupRepositoryIdentity(cwd: string): Promise<string | un
 }
 
 async function repositoryIdentity(cwd: string, signal?: AbortSignal) {
-  const raw = await rawOriginUrl(cwd, signal);
-  if (raw.kind !== "ok") {
-    return { key: undefined, settled: raw.kind === "none" };
+  const records = await originConfig(cwd, signal);
+  const raw = records?.find(({ key }) => key === "remote.origin.url")?.value;
+  if (raw === undefined) {
+    return { key: undefined, settled: records !== undefined, records };
   }
-  const key = originKey(raw.origin);
+  const key = originKey(raw);
   if (key !== undefined) {
-    return { key, settled: true };
+    return { key, settled: true, records };
   }
   const result = await runGitLines(cwd, ["remote", "get-url", "origin"], signal);
   const origin = gitValue(result);
   return {
     key: origin === undefined ? undefined : originKey(origin),
     settled: result.kind === "ok" || result.kind === "none",
+    records,
   };
 }
 
@@ -480,6 +510,7 @@ async function resolveNativeGitCommonDir(
 async function findNativeGitDirectory(cwd: string): Promise<
   | {
       readonly resolvedCwd: string;
+      readonly root: string;
       readonly gitDir: string;
       readonly gitDirIdentity: string;
       readonly bareCandidate?: true;
@@ -496,13 +527,14 @@ async function findNativeGitDirectory(cwd: string): Promise<
     const dotGit = path.join(dir, ".git");
     const entry = await gitEntry(dotGit);
     if (entry !== undefined) {
-      return { resolvedCwd, ...(await resolveDotGit(dir, dotGit, entry)) };
+      return { resolvedCwd, root: dir, ...(await resolveDotGit(dir, dotGit, entry)) };
     }
     // Git still verifies bare candidates; HEAD alone cannot prove repository discovery.
     if ((await gitEntry(path.join(dir, "HEAD"))) !== undefined) {
       const metadata = dir === resolvedCwd ? start : await stat(dir);
       return {
         resolvedCwd,
+        root: dir,
         gitDir: dir,
         gitDirIdentity: gitDirectoryStamp(metadata),
         bareCandidate: true,
@@ -521,8 +553,15 @@ interface GitCheckoutHead {
   readonly headContent: string | undefined;
   readonly checkout: string;
   readonly gitCommonDir: string;
+  readonly root: string;
   readonly config: string | undefined;
   readonly worktreeConfig: string | undefined;
+  readonly originFiles: readonly GitConfigStamp[];
+}
+
+interface GitConfigStamp {
+  readonly file: string;
+  readonly stamp: string | undefined;
 }
 
 export type NativeGitHeadSnapshot =
@@ -541,8 +580,8 @@ function hasGitEnvOverride(): boolean {
 
 async function gitConfigStamp(file: string): Promise<string | undefined> {
   try {
-    const { dev, ino, mtimeNs, size } = await stat(file, { bigint: true });
-    return `${dev}:${ino}:${mtimeNs}:${size}`;
+    const { dev, ino, mtimeNs, ctimeNs, size } = await stat(file, { bigint: true });
+    return `${dev}:${ino}:${mtimeNs}:${ctimeNs}:${size}`;
   } catch (error) {
     const missing = hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR");
     return missing ? "missing" : undefined;
@@ -555,6 +594,7 @@ async function gitConfigStamp(file: string): Promise<string | undefined> {
  */
 export async function readNativeGitHeadSnapshot(
   cwd: string,
+  cached?: NativeGitHeadSnapshot | null,
 ): Promise<NativeGitHeadSnapshot | null> {
   if (hasGitEnvOverride()) {
     return null;
@@ -564,27 +604,39 @@ export async function readNativeGitHeadSnapshot(
     if (found === undefined) {
       return { headPath: null, headContent: null };
     }
-    const { resolvedCwd, gitDir, gitDirIdentity, bareCandidate } = found;
+    const { resolvedCwd, root, gitDir, gitDirIdentity, bareCandidate } = found;
     const headPath = path.join(gitDir, "HEAD");
     const [rawHead, { gitCommonDir, commonIdentity }] = await Promise.all([
       bareCandidate === true ? undefined : gitFile(headPath).catch(() => undefined),
       resolveNativeGitCommonDir(gitDir, gitDirIdentity),
     ]);
     const headContent = rawHead?.trim() === REFTABLE_HEAD_STUB ? undefined : rawHead;
-    const [config, worktreeConfig] =
+    const checkout = JSON.stringify([
+      resolvedCwd,
+      gitDir,
+      gitDirIdentity,
+      gitCommonDir,
+      commonIdentity,
+    ]);
+    const dependencies =
+      cached && cached.headPath !== null && cached.checkout === checkout ? cached.originFiles : [];
+    const [config, worktreeConfig, origins] =
       headContent === undefined
         ? []
         : await Promise.all([
             gitConfigStamp(path.join(gitCommonDir, "config")),
             gitConfigStamp(path.join(gitDir, "config.worktree")),
+            dependencies.length === 0 ? [] : stampConfigFiles(dependencies.map(({ file }) => file)),
           ]);
     return {
       headPath,
       headContent,
-      checkout: JSON.stringify([resolvedCwd, gitDir, gitDirIdentity, gitCommonDir, commonIdentity]),
+      checkout,
       gitCommonDir,
+      root,
       config,
       worktreeConfig,
+      originFiles: origins ?? [],
     };
   } catch {
     return null;
@@ -611,11 +663,19 @@ function buildGitContext(
   };
 }
 
-function withCheckout(context: SessionGitContext, checkout: string | undefined): SessionGitContext {
+function withCheckout(
+  context: SessionGitContext,
+  checkout: string | undefined,
+  retry: boolean,
+): SessionGitContext {
   // Carry evidence on the context across registrations, but never copy it into presence.
-  return checkout === undefined
-    ? context
-    : Object.defineProperty(context, gitCheckout, { value: checkout });
+  if (checkout !== undefined) {
+    Object.defineProperty(context, gitCheckout, { value: checkout });
+  }
+  if (retry) {
+    Object.defineProperty(context, incompleteGitLookup, { value: true });
+  }
+  return context;
 }
 
 function previousAtCheckout(
@@ -640,6 +700,62 @@ function settledGitHead(
     head.worktreeConfig !== undefined
     ? head
     : null;
+}
+
+async function stampConfigFiles(files: Iterable<string>): Promise<GitConfigStamp[]> {
+  return await Promise.all(
+    Array.from(files, async (file) => ({ file, stamp: await gitConfigStamp(file) })),
+  );
+}
+
+function configFilePath(base: string, file: string): string {
+  // Preserve `..` until the filesystem resolves any symlink in the path.
+  return path.isAbsolute(file) ? file : `${base}${path.sep}${file}`;
+}
+
+async function withOriginFiles(
+  cwd: string,
+  head: GitCheckoutHead | null,
+  records: readonly GitConfigRecord[] | undefined,
+  signal?: AbortSignal,
+): Promise<GitCheckoutHead | null> {
+  if (!head || !records) {
+    return null;
+  }
+  const files = new Set<string>();
+  const addOwner = (file: string | undefined) => {
+    const owner = file === undefined ? undefined : configFilePath(head.root, file);
+    if (owner !== undefined) {
+      files.add(owner);
+    }
+    return owner;
+  };
+  for (const record of records) {
+    addOwner(record.file);
+  }
+  if (records.some(({ key }) => key !== "remote.origin.url")) {
+    // Ask Git to expand the paths (including ~ and %(prefix)), without interpreting includeIf.
+    const included = await execGit(
+      cwd,
+      ["config", "--null", "--show-origin", "--type=path", "--get-regexp", `^${INCLUDE_KEY}$`],
+      signal,
+      Number.POSITIVE_INFINITY,
+    );
+    const includes = included.error === null ? gitConfigRecords(included.stdout) : undefined;
+    if (!includes) {
+      return null;
+    }
+    for (const { file, value } of includes) {
+      const owner = addOwner(file);
+      if (value !== "" && (owner !== undefined || path.isAbsolute(value))) {
+        files.add(configFilePath(owner === undefined ? head.root : path.dirname(owner), value));
+      }
+    }
+  }
+  files.delete(path.join(head.gitCommonDir, "config"));
+  files.delete(path.join(path.dirname(head.headPath), "config.worktree"));
+  const originFiles = await stampConfigFiles(files);
+  return originFiles.some(({ stamp }) => stamp === undefined) ? null : { ...head, originFiles };
 }
 
 export async function resolveSessionGitContext(
@@ -675,7 +791,7 @@ export async function resolveGitHeadContext(
     const context =
       previousAtCheckout(cwd, head, previous) ?? buildGitContext(cwd, undefined, undefined);
     return {
-      context: withCheckout({ ...context, gitPending: true }, context[gitCheckout]),
+      context: withCheckout({ ...context, gitPending: true }, context[gitCheckout], true),
       headSnapshot: null,
     };
   }
@@ -686,10 +802,21 @@ export async function resolveGitHeadContext(
   const repo = await repositoryIdentity(cwd, signal);
   signal?.throwIfAborted();
   const key = repo.settled ? repo.key : previousAtCheckout(cwd, verified, previous)?.repoKey;
+  const cachedHead = await withOriginFiles(
+    cwd,
+    settledGitHead(verified, gitBranch, repo.settled),
+    repo.records,
+    signal,
+  );
+  signal?.throwIfAborted();
   return {
-    context: withCheckout(buildGitContext(cwd, gitDirectory, gitBranch, key), verified?.checkout),
+    context: withCheckout(
+      buildGitContext(cwd, gitDirectory, gitBranch, key),
+      verified?.checkout,
+      !repo.settled,
+    ),
     // Checkout evidence survives a partial failure, but only settled probes can skip Git.
-    headSnapshot: settledGitHead(verified, gitBranch, repo.settled),
+    headSnapshot: cachedHead,
   };
 }
 

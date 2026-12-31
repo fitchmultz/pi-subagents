@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -721,6 +722,89 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(calls(), 4, "no Git subprocesses when the checkout and config are unchanged");
     },
   );
+
+  for (const setting of ["include.path", "includeIf.onbranch:main.path"]) {
+    nodeIt(
+      `republishes an origin edited through ${setting} without another prompt`,
+      { skip: process.platform === "win32" },
+      async (t) => {
+        await startIsolatedBroker(t);
+        const root = makeTempDir(t, "git-include-");
+        const repo = initGitRepo(root, "repo");
+        const cwd = path.join(repo, "subdir");
+        fs.mkdirSync(cwd);
+        const relative = setting === "include.path";
+        execFileSync("git", [
+          "-C",
+          repo,
+          "config",
+          setting,
+          relative ? "origin.conf" : "~/origin.conf",
+        ]);
+        const include = path.join(relative ? path.join(repo, ".git") : os.homedir(), "origin.conf");
+        fs.writeFileSync(include, '[remote "origin"]\n\turl = https://github.com/demo/first.git\n');
+        const calls = installCountingWrapper(t, root, "git");
+        const { row, sync, client } = await connectGitSession(t, cwd);
+        assert.equal(row.repoKey, hash("sha256", "github.com/demo/first", "hex"));
+        const initial = calls();
+        await sync();
+        assert.equal(calls(), initial, "unchanged includes do not spawn Git on routine sync");
+
+        fs.writeFileSync(
+          include,
+          '[remote "origin"]\n\turl = https://github.com/demo/second.git\n',
+        );
+        await sync();
+        const listed = async () => (await client.listSessions()).find(({ id }) => id === row.id);
+        const edited = await listed();
+        assert.equal(edited?.repoKey, hash("sha256", "github.com/demo/second", "hex"));
+        fs.rmSync(include);
+        await sync();
+        assert.equal((await listed())?.repoKey, undefined);
+        fs.writeFileSync(include, '[remote "origin"]\n\turl = https://github.com/demo/first.git\n');
+        await sync();
+        assert.equal((await listed())?.repoKey, row.repoKey);
+      },
+    );
+  }
+
+  for (const failed of ["rev-parse", "config"]) {
+    nodeIt(
+      `idle Git registration recovers after one failed ${failed} probe`,
+      { skip: process.platform === "win32" },
+      async (t) => {
+        await startIsolatedBroker(t);
+        const root = makeTempDir(t, "idle-git-");
+        const repo = initGitRepo(root, "repo");
+        execFileSync("git", [
+          "-C",
+          repo,
+          "config",
+          "remote.origin.url",
+          "https://github.com/demo/repo.git",
+        ]);
+        const fail = path.join(root, "fail");
+        installCountingWrapper(t, root, "git", fail);
+        fs.writeFileSync(fail, failed);
+        const observer = new IntercomClient();
+        registerDisconnect(t, observer);
+        await observer.connect({ name: "observer", cwd: root, model: "fixture" });
+        const { connection, lifecycle } = await connectionFixture(t, repo);
+        const client = await connection.ensure();
+        assert.equal(fs.existsSync(fail), false, "registration hit the failed Git command");
+        assert.equal(lifecycle.gitContext?.repoKey, undefined, "first lookup had no origin");
+        await waitFor(
+          async () =>
+            (await observer.listSessions()).some(
+              ({ id, repoKey }) =>
+                id === client.sessionId &&
+                repoKey === hash("sha256", "github.com/demo/repo", "hex"),
+            ),
+          "the idle peer publishes recovered Git identity without its own request",
+        );
+      },
+    );
+  }
 
   nodeIt(
     "a broker reconnect does not reregister the origin of a replaced checkout",
