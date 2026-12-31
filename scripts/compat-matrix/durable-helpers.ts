@@ -363,10 +363,10 @@ export async function openDurableHarness(
       callMethod(registry, "install", createCodemodeExtension({ sandbox, models: false }));
     }
 
-    const rawSubagentsExt = host.createSubagentsDurableExtension(
-      host.durable,
-      options.extensionOptions ?? {},
-    );
+    const rawSubagentsExt = host.createSubagentsDurableExtension(host.durable, {
+      ...options.extensionOptions,
+      harness: () => (closed ? undefined : harness),
+    });
     const subagentsExt =
       options.beforeReporterPhase === undefined
         ? rawSubagentsExt

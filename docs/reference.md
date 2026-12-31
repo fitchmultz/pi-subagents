@@ -821,7 +821,9 @@ The `./durable` subpath export provides a Durable-native engine for `@earendil-w
 
 In both Durable and Roam, child reports, guidance, and Intercom messages steer a busy recipient. This includes messages accepted while a child was waking or resuming. They never use the follow-up queue.
 
-Stop cancels a turn the child started. If a message joined a turn the host had already started, Stop cancels the child’s request without stopping that turn or clearing the host’s queue. It cannot retract text the model already received.
+Stop targets the turn the child started. If that turn finished or never started, Stop leaves later work and queued prompts alone. If the child joined a turn the host started, Stop cancels only the child’s request. It cannot retract text the model already received.
+
+Roam connects Stop to the current session automatically. In standalone Durable, pass `harness: () => harness` to either factory, returning the `Harness` running this extension. Task IDs are local to that session. Without this binding, Stop reports an error when it needs to interrupt a live child task.
 
 - **Entry points:** `createSubagentsDurableExtension(durable, options?)` binds an injected `@earendil-works/pi-durable` (or compatible) host module synchronously and returns a Durable extension named `fitchmultz.subagents`. `loadSubagentsDurableExtension(options?)` dynamically imports `@earendil-works/pi-durable` for standalone Durable hosts and forwards to the factory; it rejects `host: "roam"` because Roam must inject its worker namespace directly.
 - **Peer capabilities and composition negotiation:** `SUBAGENTS_PEER_PROTOCOL` (`"fitchmultz.subagents/v1"`), `validateSubagentsPeerCapabilities(value)`, and `negotiateSubagentsComposition(input)` validate and resolve `host` (`"coding-agent"`, `"durable"`, or `"roam"`), `toolNames`, optional `namespace`, `direct`, `mainToolScope`, `locationPolicy`, `externalTransport`, and `toolHostOnly`. Validation rejects duplicate tool names, reserved Roam namespace prefixes (`pi__`, `earendil__`, `mcp__`), Roam tool names that omit the negotiated `<namespace>__` prefix, and `locationPolicy: "agent-cwd"` on Roam.

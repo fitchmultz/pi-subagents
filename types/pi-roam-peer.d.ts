@@ -499,6 +499,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
   import type { Schema } from "@earendil-works/pi-schema";
   import type {
     Cursor,
+    GenerationHarness,
     Reader,
     ReasoningPersistence,
     ThinkingLevel,
@@ -556,7 +557,7 @@ declare module "@earendil-works/pi-roam/v1/worker/harness" {
           readonly agent?: Reference<AgentContract> | undefined;
         }
       | undefined;
-    readonly durable: {
+    readonly durable: GenerationHarness & {
       commit: <T>(change: (tx: OpenTx) => Promise<T>, context: Context) => Promise<T>;
       snapshot: Reader["snapshot"];
       root: (context: Context) => Promise<{

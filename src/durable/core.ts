@@ -65,6 +65,7 @@ export function createSubagentsDurableExtensionWithPrimitives(
     prepareModels: _prepareModels,
     hostAdapters: _adapters,
     externalTransport,
+    harness: _harness,
     inputDraft: _inputDraft,
     host = "durable",
     ...peer

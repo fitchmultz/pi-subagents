@@ -31,11 +31,18 @@ type BrandedExtension = DurableExtension & { readonly __brand: "consumer-host" }
 type BrandedHost = Omit<DurableModule, "defineExtension"> & {
   defineExtension: (extension: DurableExtension) => BrandedExtension;
 };
+type BrandedTaskId = number & { readonly __brand: "consumer-task" };
+type BrandedContext = DurableContext & { readonly __brand: "consumer-context" };
+type BrandedHarness = {
+  abortTask: (id: BrandedTaskId, context: BrandedContext) => Promise<"marked" | "terminal">;
+  waitForTask: (id: BrandedTaskId, context: BrandedContext) => Promise<{ id: BrandedTaskId }>;
+};
 
 export async function consumeDurableContract(
   host: BrandedHost,
   context: DurableContext,
   rawCapabilities: unknown,
+  harness: BrandedHarness,
 ): Promise<{
   readonly extension: BrandedExtension;
   readonly standalone: DurableExtension;
@@ -93,6 +100,7 @@ export async function consumeDurableContract(
   };
   const options: SubagentsDurableOptions = {
     host: "durable",
+    harness: () => harness,
     namespace,
     direct: true,
     mainToolScope: "main",
@@ -112,6 +120,7 @@ export async function consumeDurableContract(
   const extension: BrandedExtension = createSubagentsDurableExtension(host, options);
   const standalone: DurableExtension = await loadSubagentsDurableExtension({
     host: "durable",
+    harness: () => harness,
     direct: true,
   });
   const defaultStandalone: DurableExtension = await loadSubagentsDurableExtension();

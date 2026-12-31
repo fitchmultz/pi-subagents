@@ -9,6 +9,7 @@ import type {
   DurableExtension,
   Entry,
   EntryQuery,
+  GenerationHarness,
   Json,
   LiveRun,
   SignalResult,
@@ -99,6 +100,7 @@ function createMemory(
     deferAbort?: boolean;
     entries?: () => never;
     beforeCommit?: () => Promise<void>;
+    afterCommit?: () => void;
     queueWithoutRun?: boolean;
     continuePlacesInbox?: boolean;
     watchDoc?: (call: number, kind: string) => void;
@@ -150,6 +152,32 @@ function createMemory(
     section: (key: string, render: object, opts: object) => ({ key, render, ...opts }),
     hook: (task: TaskToken, handlers: object) => ({ task: task.definition.name, handlers }),
   };
+  // Native abort marks a task; only its terminal receipt guarantees settlement.
+  const marked = new Map<number, number>();
+  const harness: GenerationHarness = {
+    async abortTask(id) {
+      assert.equal(inside, false);
+      const child = owners.keys().find((key) => liveState(key).run?.taskId === id);
+      if (child === undefined) {
+        return "terminal";
+      }
+      marked.set(id, child);
+      aborted.push(child);
+      return "marked";
+    },
+    async waitForTask(id) {
+      assert.equal(inside, false);
+      const child = marked.get(id);
+      marked.delete(id);
+      if (
+        child !== undefined &&
+        liveState(child).run?.taskId === id &&
+        failures.deferAbort !== true
+      ) {
+        settleRun(child, {});
+      }
+    },
+  };
   const extension = createSubagentsDurableExtensionWithPrimitives(
     primitives,
     {
@@ -161,7 +189,7 @@ function createMemory(
           : result.errors.map((error) => `${error.path}: ${error.message}`).join("; ");
       },
     },
-    options,
+    { harness: () => harness, ...options },
   );
   function doc(token: typeof live, id: number): FakeLiveState;
   function doc(token: typeof inboxToken, id: number): FakeInboxState;
@@ -346,7 +374,7 @@ function createMemory(
       const nextSubmission = nextItem === undefined ? undefined : submissions.get(nextItem.id);
       if (nextItem !== undefined && nextSubmission?.status === "queued") {
         submissions.set(nextItem.id, { ...nextSubmission, status: "placed" });
-        state.run = { first: nextItem.id, inputs: [nextItem.id], taskId: 42 };
+        state.run = { first: nextItem.id, inputs: [nextItem.id], taskId: ++next };
       }
     }
     if (answer === undefined) {
@@ -420,7 +448,7 @@ function createMemory(
         state.run = {
           first: first.id,
           inputs: selected.map((item) => item.id),
-          taskId: 42,
+          taskId: ++next,
         };
       }
     } else {
@@ -570,6 +598,10 @@ function createMemory(
         }
         written = true;
         const state = liveState(conversationId);
+        const identity = {
+          ...(draft.requestId === undefined ? {} : { requestId: draft.requestId }),
+          ...(draft.notify === undefined ? {} : { notify: draft.notify }),
+        };
         if (draft.type === "input" && draft.whenIdle === "reject") {
           assert.notEqual(state.run, undefined, "conversation idle");
         }
@@ -577,8 +609,14 @@ function createMemory(
           assert.equal(state.run, undefined, "conversation busy");
           const id = ++next;
           const placed = failures.continuePlacesInbox === true ? placeContinueInbox() : [];
-          state.run = { first: placed[0] ?? id, inputs: [...placed, id], taskId: 42 };
-          submissions.set(id, { conversationId, id, type: "continue", status: "placed" });
+          state.run = { first: placed[0] ?? id, inputs: [...placed, id], taskId: ++next };
+          submissions.set(id, {
+            conversationId,
+            id,
+            type: "continue",
+            status: "placed",
+            ...identity,
+          });
           rememberRequestId(draft, id);
           return id;
         }
@@ -593,44 +631,12 @@ function createMemory(
           });
         }
         if (failures.queueWithoutRun !== true || status === "placed") {
-          state.run ??= { first: id, inputs: [id], taskId: 42 };
+          state.run ??= { first: id, inputs: [id], taskId: ++next };
         }
         admissions.push({ conversationId, draft, id });
-        submissions.set(id, { conversationId, id, type: draft.type, status });
+        submissions.set(id, { conversationId, id, type: draft.type, status, ...identity });
         rememberRequestId(draft, id);
         return id;
-      },
-      abort: () => {
-        assert.equal(inside, false);
-        aborted.push(conversationId);
-        if (failures.deferAbort === true) {
-          return;
-        }
-        const state = liveState(conversationId);
-        const inbox = inboxState(conversationId);
-        for (const submission of submissions.values()) {
-          if (submission.conversationId !== conversationId) {
-            continue;
-          }
-          const status = submission.status;
-          if (status !== "placed" && status !== "queued") {
-            continue;
-          }
-          const queuedIndex = inbox.items.findIndex((item) => item.id === submission.id);
-          const kept = queuedIndex >= 0 && inbox.items[queuedIndex]?.onAbort === "keep";
-          if (status === "queued" && kept) {
-            continue;
-          }
-          if (queuedIndex >= 0) {
-            inbox.items.splice(queuedIndex, 1);
-          }
-          if (state.run?.taskId !== undefined) {
-            clearMemos(numberValue(state.run.taskId));
-          }
-          settle(submission.id);
-        }
-        delete state.run;
-        notifyWatchers();
       },
     };
   }
@@ -701,6 +707,9 @@ function createMemory(
         if (committed !== undefined) {
           task.state = record(committed);
         }
+        const after = failures.afterCommit;
+        delete failures.afterCommit;
+        after?.();
       },
     };
     await invoke(handler, task, runtime, context);
@@ -778,12 +787,18 @@ function createMemory(
     notifyWatchers();
   }
   function hostToolBoundary(conversationId: number) {
+    const run = liveState(conversationId).run;
+    assert.ok(run);
+    clearMemos(numberValue(run.taskId));
+    run.taskId = ++next;
     // Under the default one-at-a-time settings, only the first unreserved steer joins the run.
     const steer = inboxState(conversationId).items.find(
       (item) => item.mode === "steer" && item.reserved === undefined,
     );
     if (steer !== undefined) {
       placeSteer(conversationId, steer.id);
+    } else {
+      notifyWatchers();
     }
   }
   function reserveHostSteer(conversationId: number, id: number) {
