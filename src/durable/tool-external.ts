@@ -1,3 +1,4 @@
+import { equal } from "@earendil-works/pi-schema";
 import { humanLabel } from "./peer-contract.ts";
 import { normalizeLine, safeLabel, sendContentProblem } from "./state.ts";
 import { reply, validatedClaim, type Engine, type Intercom } from "./tool-core.ts";
@@ -184,28 +185,95 @@ function batchTargets(to: string[]): string[] {
   return [...new Set(to)];
 }
 
+function batchSendStatus(row: Record<string, Json>) {
+  if (row["deliveryUnknown"] === true) {
+    return "uncertain";
+  }
+  const refused = row["ok"] === false || typeof row["error"] === "string";
+  const accepted = row["accepted"];
+  const delivered = row["delivered"];
+  const queued = row["queued"] === true;
+  if (accepted === true) {
+    if (refused || (delivered === true && queued)) {
+      return "uncertain";
+    }
+    if (queued) {
+      return "queued";
+    }
+    return delivered === false ? "uncertain" : "sent";
+  }
+  if (delivered === true || queued) {
+    return "uncertain";
+  }
+  return accepted === false || refused ? "failed" : "uncertain";
+}
+
+function batchSendRow(
+  to: string,
+  row: Record<string, Json> | null | undefined,
+): Record<string, Json> {
+  if (row !== null && row !== undefined) {
+    const status = batchSendStatus(row);
+    if (status === "failed") {
+      return { ...row, accepted: false };
+    }
+    if (status !== "uncertain") {
+      return row;
+    }
+  }
+  const conflict = row === null ? { reason: "The transport returned conflicting receipts." } : {};
+  return {
+    ...row,
+    ...conflict,
+    to,
+    accepted: false,
+    delivered: false,
+    ...(row?.["queued"] === true ? { queued: false } : {}),
+    deliveryUnknown: true,
+    guidance: UNCERTAIN_GUIDANCE,
+  };
+}
+
+function batchLastRow(
+  to: string,
+  row: Record<string, Json> | null | undefined,
+): Record<string, Json> {
+  if (row?.["ok"] === true && !lastFailed(row)) {
+    return row;
+  }
+  const fallback =
+    row === null
+      ? "The transport returned conflicting reply receipts."
+      : "The transport returned no confirmed reply.";
+  const error = row?.["error"];
+  return { ...row, to, ok: false, error: typeof error === "string" ? error : fallback };
+}
+
 function batchRows(action: "send" | "last", to: string[], value: Json | undefined) {
   const rows = value !== undefined && isJsonRecord(value) ? value["results"] : undefined;
-  const found = new Map<string, Record<string, Json>>();
+  const found = new Map<string, Record<string, Json> | null>();
   if (Array.isArray(rows)) {
     for (const row of rows) {
       if (isJsonRecord(row) && typeof row["to"] === "string") {
-        found.set(row["to"], row);
+        const target = row["to"];
+        const first = found.get(target);
+        if (first === undefined) {
+          found.set(target, row);
+        } else if (first !== null && !equal(first, row)) {
+          found.set(target, null);
+        }
       }
     }
   }
-  const missing: Record<string, Json> =
-    action === "send"
-      ? { deliveryUnknown: true, guidance: UNCERTAIN_GUIDANCE }
-      : { ok: false, error: "The transport returned no reply receipt." };
-  return to.map((target) => found.get(target) ?? { ...missing, to: target });
+  const normalize = action === "send" ? batchSendRow : batchLastRow;
+  return to.map((target) => normalize(target, found.get(target)));
 }
 
 function batchReply(action: "send" | "last", to: string[], value: Json | undefined) {
   const results = batchRows(action, to, value);
   const detailed =
     action === "send"
-      ? results.map((row) => ({ ...row, status: sendStatus(row) }))
+      ? results.map((row) => ({ ...row, status: batchSendStatus(row) }))
       : results.map((row) => ({
           ...row,
           ...lastPage(row),

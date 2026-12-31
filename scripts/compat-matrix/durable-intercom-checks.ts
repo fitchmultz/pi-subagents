@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { join } from "node:path";
-import type { ExternalTransport } from "../../src/durable/types.ts";
+import type { DurableContext, ExternalTransport } from "../../src/durable/types.ts";
 import { recordAt } from "../../src/shared/unknown.ts";
 import {
   assertArray,
@@ -30,7 +30,17 @@ import {
   waitForHarnessQuiet,
 } from "./durable-helpers.ts";
 
-const to = ["Peer@desk", "Away@phone", "Lost@laptop", "Parked@desk"];
+type SendBatch = NonNullable<ExternalTransport["sendBatch"]>;
+const to = [
+  "Peer@desk",
+  "Away@phone",
+  "Lost@laptop",
+  "Parked@desk",
+  "Blank@phone",
+  "Offline@phone",
+  "Conflict@desk",
+  "Missing@desk",
+];
 const receipts = {
   results: [
     { to: "Peer@desk", id: "sent", recipient: "pi-EXACT@desk", accepted: true, delivered: true },
@@ -43,12 +53,18 @@ const receipts = {
       deliveryUnknown: true as const,
     },
     { to: "Parked@desk", id: "parked", accepted: true, delivered: false, queued: true },
+    // Simulate an untyped adapter returning malformed or conflicting acknowledgements.
+    { to: "Blank@phone" },
+    { to: "Offline@phone", error: "offline" },
+    { to: "Conflict@desk", accepted: false, delivered: false, reason: "offline" },
+    { to: "Conflict@desk", accepted: true, delivered: true, id: "conflict" },
   ],
 };
 const pages = {
   results: [
     { to: "Peer@desk", ok: true, entryId: "opaque-123", text: "🪴", offset: 1, nextOffset: 3 },
     { to: "Away@phone", ok: false, error: "No reply" },
+    { to: "Lost@laptop", text: "unconfirmed page" },
   ],
 };
 
@@ -57,7 +73,7 @@ function externalResponses(host: DurableHost) {
   const inputs: Record<string, Record<string, unknown>> = {
     SEND: { action: "send", to: [...to, to[0]], exact: true, message: "Check your build" },
     LIST: { action: "list", scope: "project", device: "all" },
-    LAST: { action: "last", to: to.slice(0, 2), offset: 1, limit: 2 },
+    LAST: { action: "last", to: to.slice(0, 3), offset: 1, limit: 2 },
   };
   return createRoutedResponder((ctx) => {
     const action = latestUserText(ctx);
@@ -84,7 +100,31 @@ async function checkReads(host: DurableHost, root: unknown) {
   await submitAndWait(host, root, "LAST");
   const last = await latestIntercom(host, root);
   assert.equal(last["isError"], false);
-  assert.deepEqual(parseToolResultMessageJson(last, "batch last"), pages);
+  const result = parseToolResultMessageJson(last, "batch last");
+  const rows = assertArray(result["results"], "batch last rows");
+  assert.deepEqual(rows.slice(0, 2), pages.results.slice(0, 2));
+  assert.equal(getProp(rows[2], "ok"), false);
+}
+
+function checkReplayedReceipts(result: Record<string, unknown>) {
+  const rows = assertArray(result["results"], "batch receipts");
+  assert.deepEqual(
+    rows.map((row) => getProp(row, "to")),
+    to,
+  );
+  for (const index of [0, 1, 3]) {
+    assert.deepEqual(rows[index], receipts.results[index]);
+  }
+  assert.equal(getProp(rows[2], "id"), "unknown");
+  for (const index of [4, 6, 7, 2]) {
+    const row = rows[index];
+    assert.equal(getProp(row, "accepted"), false);
+    assert.equal(getProp(row, "deliveryUnknown"), true);
+    assert.match(String(getProp(row, "guidance")), /Do not retry automatically/);
+  }
+  assert.equal(getProp(rows[5], "accepted"), false);
+  assert.equal(getProp(rows[5], "deliveryUnknown"), undefined);
+  assert.equal(getProp(rows[5], "error"), "offline");
 }
 
 async function checkReopen(host: DurableHost, sqliteFile: string, haveReceipt: boolean) {
@@ -112,14 +152,14 @@ async function checkReopen(host: DurableHost, sqliteFile: string, haveReceipt: b
           const { operationId, ...options } = assertRecord(input, "batch last input");
           assert.equal(typeof operationId, "number");
           assert.deepEqual(options, {
-            to: to.slice(0, 2),
+            to: to.slice(0, 3),
             offset: 1,
             limit: 2,
             conversationId: getProp(replayed.root, "id"),
           });
           return pages;
         },
-      } satisfies ExternalTransport,
+      },
     },
   });
   try {
@@ -133,7 +173,7 @@ async function checkReopen(host: DurableHost, sqliteFile: string, haveReceipt: b
     const result = parseToolResultMessageJson(send, "replayed Intercom send");
     if (haveReceipt) {
       assert.equal(send["isError"], false);
-      assert.deepEqual(result, receipts);
+      checkReplayedReceipts(result);
       await checkReads(host, replayed.root);
     } else {
       assert.equal(send["isError"], true);
@@ -162,7 +202,7 @@ async function checkReplayWindow(host: DurableHost, sqliteFile: string, haveRece
     extensionOptions: {
       externalTransport: {
         send: async () => assert.fail("Batch fell back to scalar send"),
-        sendBatch: async (input, { abortSignal }) => {
+        sendBatch: async (input: Parameters<SendBatch>[0], { abortSignal }: DurableContext) => {
           receiverEffects++;
           assert.deepEqual(input, {
             operationId: getProp(intent, "operationId"),
@@ -180,7 +220,7 @@ async function checkReplayWindow(host: DurableHost, sqliteFile: string, haveRece
           }
           return receipts;
         },
-      } satisfies ExternalTransport,
+      },
     },
     onCommit(batches) {
       for (const write of flattenStorageWrites(batches)) {

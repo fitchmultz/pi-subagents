@@ -417,7 +417,14 @@ export type ExternalTransport = {
   sendBatch?: (
     input: ExternalSendInput & ExternalBatchInput,
     context: DurableContext,
-  ) => Promise<{ results: (ExternalBatchRow & { deliveryUnknown?: true })[] }>;
+  ) => Promise<{
+    results: (ExternalBatchRow & {
+      accepted: boolean;
+      delivered?: boolean;
+      queued?: boolean;
+      deliveryUnknown?: true;
+    })[];
+  }>;
   send: (
     input: { operationId: number; conversationId: number; to: string; message: string },
     context: DurableContext,

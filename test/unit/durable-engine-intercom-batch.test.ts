@@ -2,7 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import type { SubagentsHostAdapters } from "../../src/durable/index.ts";
-import { records } from "../support/assertions.ts";
+import { records, text } from "../support/assertions.ts";
 import { memory } from "../support/durable-engine-memory.ts";
 
 nodeTest(
@@ -57,7 +57,12 @@ nodeTest(
     const h = memory({ hostAdapters: () => live });
     const send = () => h.execution("intercom", args, 50, 64);
     const result = await send();
-    assert.deepEqual(result.output, receipts);
+    const rows = records(result.output["results"]);
+    const uncertain = rows[3];
+    assert.ok(uncertain);
+    assert.match(text(uncertain["guidance"]), /Do not retry automatically/);
+    const { guidance: _guidance, ...rawUncertain } = uncertain;
+    assert.deepEqual([...rows.slice(0, 3), rawUncertain], receipts.results);
     assert.notEqual(result.isError, true);
     assert.deepEqual(
       records(result.details["results"]).map((row) => row["status"]),
@@ -68,7 +73,7 @@ nodeTest(
     assert.deepEqual(h.memos.get("50:external.receipt"), receipts);
     live = undefined;
     const replay = await send();
-    assert.deepEqual(replay.output, receipts);
+    assert.deepEqual(replay.output, result.output);
     assert.deepEqual(replay.details, result.details);
     assert.deepEqual(calls, [
       {
@@ -80,6 +85,42 @@ nodeTest(
         conversationId: 64,
       },
     ]);
+  },
+);
+
+nodeTest(
+  "batch send retains identical acknowledgements and treats conflicting ones as uncertain",
+  async () => {
+    const sent = { to: "same@desk", accepted: true, id: "sent", delivered: true };
+    const conflicting = { to: "conflict@desk", accepted: true, id: "earlier", delivered: true };
+    const h = memory({
+      externalTransport: {
+        send: async () => assert.fail("Batch dispatched with the scalar adapter"),
+        sendBatch: async () => ({
+          results: [
+            sent,
+            conflicting,
+            { to: "same@desk", delivered: true, accepted: true, id: "sent" },
+            { ...conflicting, accepted: false, delivered: false, reason: "offline" },
+            { to: "not-queued@desk", accepted: true, delivered: false },
+          ],
+        }),
+      },
+    });
+    const result = await h.execution("intercom", {
+      action: "send",
+      external: true,
+      to: ["conflict@desk", "same@desk", "not-queued@desk"],
+      message: "Check",
+    });
+    assert.notEqual(result.isError, true);
+    const [conflict, same, pending] = records(result.output["results"]);
+    assert.deepEqual(same, sent);
+    for (const row of [conflict, pending]) {
+      assert.equal(row?.["accepted"], false);
+      assert.equal(row["deliveryUnknown"], true);
+      assert.match(text(row["guidance"]), /Do not retry automatically/);
+    }
   },
 );
 
