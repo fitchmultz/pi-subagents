@@ -9,6 +9,7 @@ import { connectIntercom } from "../../src/intercom-client.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record, records, text, numberValue } from "../support/assertions.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { createMessageReader } from "../../src/pi-intercom/broker/framing.ts";
 import {
   createNativeIntercomReplay,
   gate,
@@ -624,6 +625,88 @@ for (const batch of [false, true]) {
     },
   );
 }
+
+nodeTest("native last cannot read a peer that took the name after lookup", async (t) => {
+  const reader = await makeSession(t, "last-late-reader");
+  const name = "last-late-peer";
+  const late = new IntercomClient();
+  t.after(() => late.disconnect());
+  const page = "A real page from the late peer.";
+  const reads: string[] = [];
+  late.on("last_request", ({ requestId }: { readonly requestId: string }) => {
+    reads.push(requestId);
+    late.respondLast(requestId, {
+      session: { id: "last-late-id", name, cwd: root, model: "fixture" },
+      entryId: "late-page",
+      text: page,
+      offset: 0,
+      totalLength: page.length,
+    });
+  });
+  // Hold the real roster reply before the SDK uses it to choose a target.
+  const held = Promise.withResolvers<() => void>();
+  const write: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.ok(typeof write === "function");
+  const lookup = t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (
+        Buffer.isBuffer(chunk) &&
+        chunk.subarray(4).toString().includes(`"resolveTarget":"${name}"`)
+      ) {
+        const requestId = text(at(JSON.parse(chunk.subarray(4).toString()), "requestId"));
+        const emit = this.emit.bind(this);
+        const chunks: Buffer[] = [];
+        const inspect = createMessageReader((frame) => {
+          if (at(frame, "requestId") === requestId && at(frame, "more") !== true) {
+            assert.deepEqual(at(frame, "sessions"), []);
+            held.resolve(() => {
+              capture.mock.restore();
+              for (const data of chunks) {
+                emit("data", data);
+              }
+            });
+          }
+        }, held.reject);
+        const capture = t.mock.method(
+          this,
+          "emit",
+          (event: string | symbol, ...values: unknown[]) => {
+            const data = values[0];
+            if (event === "data" && Buffer.isBuffer(data)) {
+              chunks.push(data);
+              inspect(data);
+              return true;
+            }
+            return emit(event, ...values);
+          },
+        );
+      }
+      return Reflect.apply(write, this, args) === true;
+    },
+  );
+  const pending = executeIntercom(reader, { action: "last", to: name });
+  const release = await Promise.race([
+    held.promise,
+    pending.then(() => assert.fail("last returned before the empty roster was observed")),
+  ]);
+  lookup.mock.restore();
+  try {
+    await late.connect({ name, cwd: root, model: "fixture" }, "last-late-id");
+    assert.ok((await reader.sender.listSessions(name)).some((row) => row.id === "last-late-id"));
+  } finally {
+    release();
+  }
+  const missed = await pending;
+  assert.equal(missed.isError, true, JSON.stringify(missed.content));
+  assert.equal(missed.content[0]?.text, "Session not found");
+  assert.deepEqual(reads, []);
+  const read = await executeIntercom(reader, { action: "last", to: name });
+  assert.equal(at(read, "details", "text"), page, JSON.stringify(read));
+  assert.equal(reads.length, 1);
+});
 
 nodeTest("last reports the end and valid range past empty and non-empty histories", async (t) => {
   const reader = await makeSession(t, "last-eof");

@@ -160,8 +160,10 @@ async function last(
   try {
     const resolved =
       selected ?? (exact === true ? to : await resolveConnectedTarget(client, to, suffix));
-    const target = resolved === null ? to : ({ to: resolved, exact: true } as const);
-    const result = await client.last(target, query);
+    if (resolved === null) {
+      return { version: 1, error: "Session not found" };
+    }
+    const result = await client.last({ to: resolved, exact: true }, query);
     return "error" in result
       ? { version: 1, error: result.error }
       : { version: 1, result: { ...result, session: withoutMachineKey(result.session) } };

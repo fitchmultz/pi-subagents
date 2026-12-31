@@ -106,13 +106,16 @@ export async function executeLastTool(
         exact === true
           ? targetName
           : await resolveConnectedTarget(lookup, targetName, address?.suffix);
-      const target = resolved === null ? targetName : ({ to: resolved, exact: true } as const);
+      if (resolved === null) {
+        signal?.throwIfAborted();
+        return { result: toolError("Session not found") };
+      }
       return {
-        local: resolved ?? targetName,
+        local: resolved,
         run: async () => {
           try {
             signal?.throwIfAborted();
-            return render(await active.last(target, query, signal));
+            return render(await active.last({ to: resolved, exact: true }, query, signal));
           } catch (error) {
             return lastFailure(error);
           }

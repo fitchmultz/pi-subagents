@@ -741,46 +741,74 @@ nodeTest("external tools abort local sends during resolution", async (t) => {
   assert.equal(sends.mock.callCount(), 0);
 });
 
-nodeTest("an external scalar send cannot follow a name that appeared after lookup", async (t) => {
-  const cwd = isolatedAgent(t);
-  const { peer } = createManagedClaudePeer(
-    { ...loadConfig(() => undefined), device: "here" },
-    "late-local-send",
-    { cwd },
-  );
-  deferCleanup(t, () => peer.close());
-  const active = await peer.ensureConnected();
-  const target = new IntercomClient();
-  deferCleanup(t, () => target.disconnect());
-  const name = "late-local-peer";
-  const id = "late-local-id";
-  const received: string[] = [];
-  target.on("message", (_from, message: unknown) =>
-    received.push(text(record(record(message)["content"])["text"])),
-  );
-  const list = active.listSessions.bind(active);
-  const lookup = t.mock.method(active, "listSessions", async (filter?: string) => {
-    assert.equal(filter, name);
-    const snapshot = await list(filter);
-    assert.deepEqual(snapshot, []);
-    await target.connect({ name, cwd, model: "fixture" }, id);
-    assert.ok((await list(filter)).some((row) => row.id === id));
-    return snapshot;
-  });
-  const send = (message: string) =>
-    peer.executeTool({ action: "send", to: name, message }, undefined);
-  const missed = await send("The recipient was absent from the lookup.");
-  assert.equal(missed.isError, true, JSON.stringify(missed));
-  assert.equal(missed.details?.["accepted"], false);
-  assert.equal(missed.details["deliveryUnknown"], false);
-  assert.equal(lookup.mock.callCount(), 1);
-  lookup.mock.restore();
+for (const action of ["send", "last"] as const) {
+  nodeTest(
+    `an external scalar ${action} cannot follow a name that appeared after lookup`,
+    async (t) => {
+      const cwd = isolatedAgent(t);
+      const { peer } = createManagedClaudePeer(
+        { ...loadConfig(() => undefined), device: "here" },
+        `late-local-${action}`,
+        { cwd },
+      );
+      deferCleanup(t, () => peer.close());
+      const active = await peer.ensureConnected();
+      const target = new IntercomClient();
+      deferCleanup(t, () => target.disconnect());
+      const name = "late-local-peer";
+      const id = "late-local-id";
+      const received: string[] = [];
+      target.on("message", (_from, message: unknown) =>
+        received.push(text(record(record(message)["content"])["text"])),
+      );
+      const page = "A real page from the late peer.";
+      const reads: string[] = [];
+      target.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+        reads.push(requestId);
+        target.respondLast(requestId, {
+          session: { id, name, cwd, model: "fixture" },
+          entryId: "late-page",
+          text: page,
+          offset: 0,
+          totalLength: page.length,
+        });
+      });
+      const list = active.listSessions.bind(active);
+      const lookup = t.mock.method(active, "listSessions", async (filter?: string) => {
+        assert.equal(filter, name);
+        const snapshot = await list(filter);
+        assert.deepEqual(snapshot, []);
+        await target.connect({ name, cwd, model: "fixture" }, id);
+        assert.ok((await list(filter)).some((row) => row.id === id));
+        return snapshot;
+      });
+      const run = (message: string) =>
+        peer.executeTool(
+          { action, to: name, ...(action === "send" ? { message } : {}) },
+          undefined,
+        );
+      const missed = await run("The recipient was absent from the lookup.");
+      assert.equal(missed.isError, true, JSON.stringify(missed));
+      assert.equal(lookup.mock.callCount(), 1);
+      lookup.mock.restore();
 
-  const sent = await send("The recipient is now known.");
-  assert.equal(sent.details?.["recipient"], id);
-  await waitFor(() => (received.length > 0 ? received : undefined));
-  assert.deepEqual(received, ["The recipient is now known."]);
-});
+      if (action === "last") {
+        assert.equal(missed.content[0]?.text, "Session not found");
+        assert.deepEqual(reads, []);
+        const read = await run("The recipient is now known.");
+        assert.equal(read.details?.["text"], page);
+        assert.equal(reads.length, 1);
+        return;
+      }
+      assert.equal(missed.details?.["accepted"], false);
+      assert.equal(missed.details["deliveryUnknown"], false);
+      const sent = await run("The recipient is now known.");
+      assert.equal(sent.details?.["recipient"], id);
+      await waitFor(() => (received.length > 0 ? received : undefined));
+      assert.deepEqual(received, ["The recipient is now known."]);
+    },
+  );
+}
 
 nodeTest(
   "external local send and last batches resolve all recipients from one broker list",

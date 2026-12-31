@@ -61,19 +61,21 @@ const {
 } = fixture;
 const { standInDevices, farDevice } = createReplayDevices(fixture);
 
-for (const action of ["last", "batch", "send"]) {
-  nodeTest(`remote CLI ${action} does not retarget after reading the broker roster`, async (t) => {
-    const lookup = `race-${action}`;
+for (const scenario of ["last", "last-missing", "batch", "send"]) {
+  const action = scenario === "last-missing" ? "last" : scenario;
+  const found = scenario === "last" || scenario === "batch";
+  nodeTest(`remote CLI ${scenario} does not retarget after lookup`, async (t) => {
+    const lookup = `race-${scenario}`;
     const originalId = `original-${lookup}`;
     const original = new IntercomClient();
     const replacement = new IntercomClient();
     for (const client of [original, replacement]) {
       t.after(() => client.disconnect());
     }
-    if (action !== "send") {
+    if (found) {
       await original.connect({ name: lookup, cwd: root, model: "fixture" }, originalId);
     }
-    const name = action === "send" ? lookup : originalId;
+    const name = found ? originalId : lookup;
     const replacementId = `replacement-${lookup}`;
     const reads: string[] = [];
     const received: unknown[] = [];
@@ -102,7 +104,7 @@ for (const action of ["last", "batch", "send"]) {
         if (target === ${JSON.stringify(lookup)}) {
           await new Promise((release) => {
             process.once("message", release);
-            process.send("listed");
+            process.send(rows.some((row) => row.name === target));
           });
           process.disconnect();
         }
@@ -140,8 +142,8 @@ for (const action of ["last", "batch", "send"]) {
     const listed = once(child, "message", { signal: AbortSignal.timeout(5000) });
     child.stdin.end(JSON.stringify({ version: 1, origin: "home", ...request }));
     const notices: readonly unknown[] = await listed;
-    assert.equal(notices[0], "listed");
-    if (action !== "send") {
+    assert.equal(notices[0], found);
+    if (found) {
       await original.disconnect();
     }
     await replacement.connect({ name, cwd: root, model: "fixture" }, replacementId);
