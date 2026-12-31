@@ -139,10 +139,11 @@ nodeTest("overlapping remote sends keep one sender and deliver independently", a
 });
 
 nodeTest(
-  "an older last-message broker keeps its socket when asked for an exact read",
+  "an older broker keeps its socket across unsupported reads and a full hook window",
   async (t) => {
     isolatedAgent(t);
     let connection: net.Socket | undefined;
+    const requests: unknown[] = [];
     const server = net.createServer((peer) => {
       connection = peer;
       peer.on("error", () => undefined);
@@ -151,6 +152,7 @@ nodeTest(
         createMessageReader(
           (input) => {
             const frame = record(input);
+            requests.push(frame["type"]);
             if (frame["type"] === "register") {
               writeMessage(peer, { type: "registered", sessionId: "reader", lastMessages: true });
             } else if (frame["type"] === "last_request") {
@@ -169,7 +171,8 @@ nodeTest(
         ),
       );
     });
-    const client = new IntercomClient();
+    let available = 1;
+    const client = new IntercomClient({}, () => available);
     client.on("error", () => undefined);
     deferCleanup(t, async () => {
       await client.disconnect();
@@ -186,6 +189,25 @@ nodeTest(
       /does not support exact-ID last/,
     );
     assert.deepEqual(await client.last("peer"), { error: "Session not found" });
+    assert.ok(connection);
+    const received = once(client, "message");
+    available = 0;
+    writeMessage(connection, {
+      type: "message",
+      from: { id: "peer", cwd: "/peer", model: "fixture" },
+      message: { id: "held", timestamp: 1, content: { text: "pending" } },
+    });
+    await received;
+    await assert.rejects(client.send("peer", { text: "do not write", messageId: "blocked" }), {
+      message: /Local hook queue is full/,
+      outcome: { kind: "not-sent", messageId: "blocked" },
+    });
+    await assert.rejects(client.listSessions(), /Local hook queue is full/);
+    await assert.rejects(client.last("peer"), /Local hook queue is full/);
+    available = 1;
+    client.releaseMessageSlots(1);
+    assert.deepEqual(await client.last("peer"), { error: "Session not found" });
+    assert.deepEqual(requests, ["register", "last_request", "last_request"]);
     assert.equal(client.isConnected(), true);
   },
 );

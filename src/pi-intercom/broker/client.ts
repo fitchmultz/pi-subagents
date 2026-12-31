@@ -243,6 +243,14 @@ export class IntercomClient extends EventEmitter {
     return connection.socket;
   }
 
+  private requireRequestSocket(): net.Socket {
+    const socket = this.requireActiveSocket();
+    if (this.availableSlots !== undefined && socket.isPaused()) {
+      throw new Error("Local hook queue is full. Retry after pending messages drain.");
+    }
+    return socket;
+  }
+
   async connect(
     session: Omit<SessionInfo, "id">,
     requestedId?: string,
@@ -599,7 +607,7 @@ export class IntercomClient extends EventEmitter {
 
   park(on = true): Promise<boolean> {
     return this.parking.request(
-      () => this.requireActiveSocket(),
+      () => this.requireRequestSocket(),
       on,
       this.registration?.parking === true,
       this.sendTimeoutMs,
@@ -714,7 +722,7 @@ export class IntercomClient extends EventEmitter {
     signal?: AbortSignal,
   ): Promise<LastMessageResult> {
     return await this.lastRequests.last(
-      this.requireActiveSocket(),
+      this.requireRequestSocket(),
       target,
       query,
       {
@@ -726,7 +734,7 @@ export class IntercomClient extends EventEmitter {
     );
   }
   async receipt(to: string, query: ReceiptQuery): Promise<ReceiptResult> {
-    return await this.lastRequests.receipt(this.requireActiveSocket(), to, query, {
+    return await this.lastRequests.receipt(this.requireRequestSocket(), to, query, {
       lastMessages: this.registration?.lastMessages === true,
       receiptReads: this.registration?.receiptReads === true,
     });
@@ -749,7 +757,7 @@ export class IntercomClient extends EventEmitter {
     { timeoutMs = this.listTimeoutMs, signal }: ListOptions = {},
   ): Promise<SessionInfo[]> {
     signal?.throwIfAborted();
-    const socket = this.requireActiveSocket();
+    const socket = this.requireRequestSocket();
     const requestId = randomUUID();
     const abort =
       signal &&
@@ -792,7 +800,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   private requireSendSocket(options: SendOptions): net.Socket {
-    const socket = this.requireActiveSocket();
+    const socket = this.requireRequestSocket();
     if (options.guard && this.registration?.guardedDelivery !== true) {
       throw new Error("This broker does not support guarded delivery; no message sent.");
     }
