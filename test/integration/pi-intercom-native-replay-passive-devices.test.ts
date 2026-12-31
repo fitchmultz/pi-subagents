@@ -1114,6 +1114,54 @@ nodeTest(
   },
 );
 
+for (const transport of ["lookup", "publication"]) {
+  nodeTest(
+    `broker shutdown reaps a live private lead ${transport}`,
+    { timeout: 10_000 },
+    async (t) => {
+      const f = publicationFixture(t);
+      const endpoint = path.join(text(process.env["PI_INTERCOM_RUNTIME_DIR"]), "observe-ssh.sock");
+      const pidFile = path.join(f.devices.fixture, "ssh.pid");
+      await using observer = net.createServer().listen(endpoint);
+      await once(observer, "listening", { signal: t.signal });
+      writeFileSync(
+        path.join(f.devices.fixture, "bin", "ssh"),
+        `#!${process.execPath}
+const { writeFileSync } = require("node:fs");
+const { createConnection } = require("node:net");
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const socket = createConnection(${JSON.stringify(endpoint)});
+socket.resume();
+`,
+        { mode: 0o700 },
+      );
+      const connected = once(observer, "connection", { signal: t.signal });
+      const { client, child } = transport === "lookup" ? await f.receiver() : await f.sender();
+      if (transport === "lookup") {
+        client.updatePresence(f.watch);
+        assert.deepEqual(await client.projectLeads(true), []);
+      } else {
+        client.updatePresence(f.work);
+      }
+      const socket: unknown = (await connected)[0];
+      assert.ok(socket instanceof net.Socket);
+      const ssh = Number(readFileSync(pidFile, "utf8"));
+      assert.ok(Number.isSafeInteger(ssh) && ssh > 1 && ssh !== child.pid);
+      const sshClosed = once(socket, "close", { signal: t.signal });
+      try {
+        process.kill(ssh, 0);
+        const brokerClosed = once(child, "close", { signal: t.signal });
+        child.kill("SIGTERM");
+        assert.deepEqual(await brokerClosed, [0, null]);
+        assert.throws(() => process.kill(ssh, 0), { code: "ESRCH" });
+      } finally {
+        socket.end();
+        await sshClosed;
+      }
+    },
+  );
+}
+
 nodeTest(
   "passive device leads include asymmetric mains and withdraw parked publishers",
   async (t) => {
@@ -1213,6 +1261,7 @@ nodeTest(
     await using server = net.createServer().listen(path.join(f.devices.farRuntime, "broker.sock"));
     await once(server, "listening");
     const connected = once(server, "connection", { signal: AbortSignal.timeout(5000) });
+    const children = observeDeviceProcesses(t);
     leads.changed();
     const socket: unknown = (await connected)[0];
     assert.ok(socket instanceof net.Socket);
@@ -1222,9 +1271,12 @@ nodeTest(
         "data",
         createMessageReader((value) => {
           const frame = record(value);
-          if (frame["row"] === undefined) {
-            writeMessage(socket, { type: "published" });
+          if (frame["pong"] === true) {
             committed.resolve(text(frame["origin"]));
+          } else if (frame["row"] === undefined) {
+            writeMessage(socket, { type: "published" });
+            // Stop only after the publisher has consumed the ACK.
+            writeMessage(socket, { type: "ping" });
           }
         }, committed.reject),
       );
@@ -1244,6 +1296,8 @@ nodeTest(
       );
       leads.changed();
       await closed;
+      assert.equal(children.length, 1);
+      await children[0];
     } finally {
       socket.destroy();
     }

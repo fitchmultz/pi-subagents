@@ -631,6 +631,11 @@ nodeTest(
         (await sender.send("ordinary-name", { ...options, messageId: "guarded-name" })).accepted,
         false,
       );
+      assert.equal(
+        (await sender.send(peerId.slice(0, 8), { ...options, messageId: "guarded-prefix" }))
+          .accepted,
+        false,
+      );
       const duplicate = await connect("duplicate-context");
       assert.notEqual(duplicate.sessionId, peerId);
       assert.equal(
@@ -920,6 +925,7 @@ nodeTest(
       const child = await connect("child-p");
       const sender = await connect("sibling-p");
       const childId = text(child.sessionId);
+      const childPrefix = childId.slice(0, 8);
       for (const client of [main, sender]) {
         client.on("session_left", (id: string) =>
           assert.notEqual(id, childId, "parking is no departure"),
@@ -981,7 +987,7 @@ nodeTest(
       assert.equal(oversized.accepted, false, JSON.stringify({ ...oversized, frame }));
       await child.disconnect();
       const woke = once(main, "wake");
-      assert.equal((await sender.send(childId, { text: "work" })).queued, true);
+      assert.equal((await sender.send(childPrefix, { text: "work" })).queued, true);
       await woke;
       await main.listSessions(); // Socket barrier: any second wake would precede this reply.
       assert.deepEqual(wakes, [childId], "exit alone never wakes the child before new input");
@@ -1000,6 +1006,7 @@ nodeTest(
         record(await sender.last({ to: childId, exact: true }))["text"],
         "from captured history",
       );
+      assert.equal(record(await sender.last(childPrefix))["text"], "from captured history");
       // Only the exited child's own runtime owns its receipts: the broker refuses, never relays.
       assert.deepEqual(
         await sender.receipt(childId, { rootSessionId: "main-p", messageId: "m-1" }),

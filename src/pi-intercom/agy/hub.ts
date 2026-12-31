@@ -7,6 +7,7 @@ import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import {
   isSocketLive,
+  type HookDispatchOutcome,
   writeHookResponse,
   writeJsonLineAndEnd,
 } from "../harness/daemon-protocol.ts";
@@ -474,14 +475,31 @@ export class AgyBridgeHub {
     return peer;
   }
 
-  private settleHookRetirements(convId: string, peer: AgyPeer, payload: AgyHookInput): void {
+  private settleHookRetirements(peer: AgyPeer, payload: AgyHookInput): void {
     if (payload.hookEventName === "Stop" && payload.fullyIdle === false) {
       return;
     }
     if (payload.hookEventName === "Stop" || payload.fullyIdle === true) {
       this.retireIdlePeers(this.activeMainId);
-    } else if (convId !== this.activeMainId && peer.canRetireWhenIdle) {
-      this.retirePeer(convId);
+    } else if (peer.conversationId !== this.activeMainId && peer.canRetireWhenIdle) {
+      this.retirePeer(peer.conversationId);
+    }
+  }
+
+  private async finishHookRequest(
+    socket: net.Socket,
+    peer: AgyPeer,
+    payload: AgyHookInput,
+    outcome: HookDispatchOutcome,
+  ): Promise<void> {
+    const hasBatch = outcome.batch !== undefined;
+    if (hasBatch) {
+      await writeHookResponse(socket, outcome);
+    }
+    this.settleHookRetirements(peer, payload);
+    if (!hasBatch) {
+      // With nothing to commit, reflect retirement before the hook observes its reply.
+      writeJsonLineAndEnd(socket, outcome.response);
     }
   }
 
@@ -526,8 +544,7 @@ export class AgyBridgeHub {
         // Reconnect timer will retry if broker startup is temporarily unavailable.
       });
     }
-    await writeHookResponse(socket, outcome);
-    this.settleHookRetirements(convId, peer, payload);
+    await this.finishHookRequest(socket, peer, payload, outcome);
   }
 
   private handleTitleUpdate(request: ControlTitleRequest): void {

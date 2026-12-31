@@ -224,7 +224,7 @@ nodeDescribe("Lane F bridge, mailbox, storage, and remote improvements", () => {
       assert.equal(s1.closing, true, "disconnected session closes on not-sent error");
       isConnMock.mock.restore();
 
-      // 3. Unconfirmed SendError: 504 send_unconfirmed, deliveryUnknown: true, session closes.
+      // 3. An acknowledgement timeout is unconfirmed but does not close the session.
       const s2 = makeSession();
       t.after(async () => {
         s2.close(new Fault(503, "shutdown", "done"));
@@ -246,7 +246,7 @@ nodeDescribe("Lane F bridge, mailbox, storage, and remote improvements", () => {
           return true;
         },
       );
-      assert.equal(s2.closing, true);
+      assert.equal(s2.closing, false);
 
       // 4. Aborted signal rethrows abort error.
       const s3 = makeSession();

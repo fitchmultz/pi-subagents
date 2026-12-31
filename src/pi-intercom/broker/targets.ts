@@ -1,5 +1,5 @@
 import type { SessionInfo } from "../types.ts";
-import { nativePeerId } from "../session-targets.ts";
+import { nativePeerId, resolveSessionAddress } from "../session-targets.ts";
 import { safeLabel } from "../validation.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 
@@ -50,7 +50,7 @@ export function assertMainParent(
   }
 }
 
-/** Preserve exact-ID precedence and case-insensitive duplicate-name ambiguity. */
+/** Preserve literal ID precedence before resolving convenience targets among visible peers. */
 export function findSessions<T extends { readonly info: SessionInfo }>(
   sessions: ReadonlyMap<string, T>,
   nameOrId: string,
@@ -68,18 +68,18 @@ export function findSessions<T extends { readonly info: SessionInfo }>(
   if (exact) {
     return [];
   }
-  const lowerName = nameOrId.toLowerCase();
-  const ids: T[] = [];
-  const names: T[] = [];
+  const visible = [];
   for (const session of sessions.values()) {
-    if (!canSeeSession(from.info, session.info)) {
-      continue;
-    }
-    if (session.info.id.toLowerCase() === lowerName) {
-      ids.push(session);
-    } else if (!from.info.nativeSender && session.info.name?.toLowerCase() === lowerName) {
-      names.push(session);
+    if (canSeeSession(from.info, session.info)) {
+      const { id, name } = session.info;
+      visible.push({ id, name, session });
     }
   }
-  return ids.length > 0 ? ids : names;
+  if (from.info.nativeSender) {
+    // A resolved relay ID must not become another peer's alias if the recipient leaves.
+    const lowerId = nameOrId.toLowerCase();
+    return visible.filter(({ id }) => id.toLowerCase() === lowerId).map(({ session }) => session);
+  }
+  const { status, matches } = resolveSessionAddress(visible, nameOrId);
+  return status === "found" || status === "ambiguous" ? matches.map(({ session }) => session) : [];
 }

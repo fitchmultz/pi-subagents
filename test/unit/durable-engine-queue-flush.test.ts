@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import { groupDefinition } from "../../src/durable/state.ts";
 import { numberValue, record, records, text } from "../support/assertions.ts";
 import { memory, parkYield, resolvesWithin } from "../support/durable-engine-memory.ts";
 
@@ -27,6 +28,8 @@ nodeTest(
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: first");
       assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
       assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:send:2");
+      const receipts = record(h.doc({ definition: groupDefinition }, 1)["receipts"]);
+      assert.equal(record(receipts["2"])["submissionId"], h.admissions.at(-1)?.id);
       if (stopped) {
         await h.runs("stop", 1, {}, 5);
         await h.step(reporter);
@@ -161,6 +164,11 @@ nodeTest(
       assert.equal(draft.whenBusy, "steer");
       assert.equal(h.submissions.get(earlier.id)?.status, "placed");
       assert.deepEqual(draft.notify, { taskId: reporter, key });
+      const receipts = record(h.doc({ definition: groupDefinition }, 1)["receipts"]);
+      assert.equal(
+        record(receipts[String(message.id)])["submissionId"],
+        message.kind === "send" ? earlier.id : undefined,
+      );
       h.settle(earlier.id, "earlier answer");
     }
     await h.step(reporter);

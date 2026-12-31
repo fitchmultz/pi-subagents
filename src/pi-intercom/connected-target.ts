@@ -1,6 +1,6 @@
 import {
   formatTargetOptions,
-  resolveSessionTarget,
+  resolveSessionAddress,
   type TargetIdentity,
 } from "./session-targets.ts";
 import { RecoveryError } from "./tool-results.ts";
@@ -12,7 +12,7 @@ export function resolveListedTarget(
   name: string,
   at = "",
 ): string | null {
-  const resolution = resolveSessionTarget(sessions, name);
+  const resolution = resolveSessionAddress(sessions, name);
   if (resolution.status === "found" && resolution.target) {
     return resolution.target.id;
   }
@@ -35,6 +35,11 @@ export async function resolveConnectedTarget(
   active: Pick<IntercomTransport, "listSessions">,
   name: string,
   at?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
-  return resolveListedTarget(await active.listSessions(name.trim()), name, at);
+  const sessions = await active.listSessions(
+    name.trim(),
+    signal === undefined ? undefined : { signal },
+  );
+  return resolveListedTarget(sessions, name, at);
 }

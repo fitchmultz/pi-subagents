@@ -79,9 +79,9 @@ export class IntercomOutbound {
   private async pinForConfirmation(
     target: SendTarget,
     signal: AbortSignal | undefined,
-  ): Promise<SendTarget | null> {
+  ): Promise<SendTarget> {
     if (target.kind === "local") {
-      return target.exact === true ? target : null;
+      return target;
     }
     const [resolved] = await this.owners.devices.resolveBatch([target], signal);
     if (resolved === undefined) {
@@ -146,8 +146,15 @@ export class IntercomOutbound {
     let target: Dispatch["target"] | null;
     try {
       call.signal?.throwIfAborted();
-      target = await resolveSendTarget(active, this.owners.devices, to, (address) =>
-        this.owners.journal.isReply(call.ctx, address),
+      target = await resolveSendTarget(
+        active,
+        this.owners.devices,
+        to,
+        {
+          exact: params.exact,
+          isReply: (address) => this.owners.journal.isReply(call.ctx, address),
+        },
+        call.signal,
       );
       call.signal?.throwIfAborted();
       if (target === null) {
@@ -158,9 +165,6 @@ export class IntercomOutbound {
       }
       if (this.config.confirmSend && call.ctx.hasUI) {
         target = await this.pinForConfirmation(target, call.signal);
-        if (target === null) {
-          return missingLocalTarget(to);
-        }
         call.signal?.throwIfAborted();
         if (!(await this.confirm(params, call.ctx, call.signal))) {
           return sendCancelled();
@@ -199,7 +203,7 @@ export class IntercomOutbound {
       options,
       signal,
       from: this.senderInfo(active, ctx),
-      isReply: (to) => this.owners.journal.isReply(ctx, to),
+      intent: { exact: params.exact, isReply: (to) => this.owners.journal.isReply(ctx, to) },
       accepted: (to, result, recipient) => this.sent(to, recipient, options, result, requestId),
       confirm: this.config.confirmSend && ctx.hasUI ? confirm : undefined,
       begin: () => {
@@ -233,7 +237,7 @@ export class IntercomOutbound {
       progress = { kind: "unconfirmed" };
       const result =
         target.kind === "local"
-          ? { ...(await active.send({ ...target, exact: true }, options)), recipient: target.to }
+          ? { ...(await active.send(target, options, signal)), recipient: target.to }
           : await this.owners.devices.send(active, target, { options, signal, from });
       progress = { kind: "acknowledged", result };
       return result.accepted

@@ -32,7 +32,7 @@ export function reviewGuidanceTasks(
             const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
             if (live !== undefined && isRunActive(live, run)) {
               if (live.yield === undefined) {
-                await admitPendingMessage(child, tx, run, message);
+                await admitPendingMessage(child, tx, group, run, message);
                 queue.shift();
                 if (queue.length > 0) {
                   return {

@@ -5,9 +5,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
+import { connectIntercom } from "../../src/intercom-client.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record, records, text, numberValue } from "../support/assertions.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { createMessageReader } from "../../src/pi-intercom/broker/framing.ts";
 import {
   createNativeIntercomReplay,
   gate,
@@ -37,6 +39,12 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
     reader.sender,
     original.session.sessionManager.getSessionId(),
   );
+  const client = await connectIntercom({
+    spawn: false,
+    session: { name: "page-client", cwd: root, model: "fixture" },
+  });
+  t.after(() => client.disconnect());
+  const exactWriter = { to: writer.id, exact: true } as const;
   const nextPages = [];
   for (const suffix of ["", "@peer"]) {
     const first = await executeIntercom(reader, {
@@ -61,6 +69,10 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
   }
 
   const entryId = text(original.session.sessionManager.getLeafId());
+  const query = { entryId, offset: 3, limit: 1 };
+  const clientPage = await client.last(exactWriter, query);
+  assert.equal(at(clientPage, "session", "id"), writer.id);
+  assert.equal(at(clientPage, "text"), "B");
   assert.equal((await original.runtime.fork(entryId, { position: "at" })).cancelled, false);
   const fork = original.runtime.session;
   fork.setSessionName(writer.id);
@@ -75,6 +87,10 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
     );
   }, "the original left and its fork now uses the old ID as a name");
 
+  assert.deepEqual(await client.last(exactWriter, query), { error: "Session not found" });
+  const byName = await client.last(writer.id, query);
+  assert.equal(at(byName, "session", "id"), replacement.id);
+  assert.equal(at(byName, "text"), "B");
   for (const next of nextPages) {
     const manual = await executeIntercom(reader, {
       action: "last",
@@ -610,6 +626,88 @@ for (const batch of [false, true]) {
   );
 }
 
+nodeTest("native last cannot read a peer that took the name after lookup", async (t) => {
+  const reader = await makeSession(t, "last-late-reader");
+  const name = "last-late-peer";
+  const late = new IntercomClient();
+  t.after(() => late.disconnect());
+  const page = "A real page from the late peer.";
+  const reads: string[] = [];
+  late.on("last_request", ({ requestId }: { readonly requestId: string }) => {
+    reads.push(requestId);
+    late.respondLast(requestId, {
+      session: { id: "last-late-id", name, cwd: root, model: "fixture" },
+      entryId: "late-page",
+      text: page,
+      offset: 0,
+      totalLength: page.length,
+    });
+  });
+  // Hold the real roster reply before the SDK uses it to choose a target.
+  const held = Promise.withResolvers<() => void>();
+  const write: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.ok(typeof write === "function");
+  const lookup = t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (
+        Buffer.isBuffer(chunk) &&
+        chunk.subarray(4).toString().includes(`"resolveTarget":"${name}"`)
+      ) {
+        const requestId = text(at(JSON.parse(chunk.subarray(4).toString()), "requestId"));
+        const emit = this.emit.bind(this);
+        const chunks: Buffer[] = [];
+        const inspect = createMessageReader((frame) => {
+          if (at(frame, "requestId") === requestId && at(frame, "more") !== true) {
+            assert.deepEqual(at(frame, "sessions"), []);
+            held.resolve(() => {
+              capture.mock.restore();
+              for (const data of chunks) {
+                emit("data", data);
+              }
+            });
+          }
+        }, held.reject);
+        const capture = t.mock.method(
+          this,
+          "emit",
+          (event: string | symbol, ...values: unknown[]) => {
+            const data = values[0];
+            if (event === "data" && Buffer.isBuffer(data)) {
+              chunks.push(data);
+              inspect(data);
+              return true;
+            }
+            return emit(event, ...values);
+          },
+        );
+      }
+      return Reflect.apply(write, this, args) === true;
+    },
+  );
+  const pending = executeIntercom(reader, { action: "last", to: name });
+  const release = await Promise.race([
+    held.promise,
+    pending.then(() => assert.fail("last returned before the empty roster was observed")),
+  ]);
+  lookup.mock.restore();
+  try {
+    await late.connect({ name, cwd: root, model: "fixture" }, "last-late-id");
+    assert.ok((await reader.sender.listSessions(name)).some((row) => row.id === "last-late-id"));
+  } finally {
+    release();
+  }
+  const missed = await pending;
+  assert.equal(missed.isError, true, JSON.stringify(missed.content));
+  assert.equal(missed.content[0]?.text, "Session not found");
+  assert.deepEqual(reads, []);
+  const read = await executeIntercom(reader, { action: "last", to: name });
+  assert.equal(at(read, "details", "text"), page, JSON.stringify(read));
+  assert.equal(reads.length, 1);
+});
+
 nodeTest("last reports the end and valid range past empty and non-empty histories", async (t) => {
   const reader = await makeSession(t, "last-eof");
   const peer = await makeSession(t, "last-owner");
@@ -700,6 +798,127 @@ nodeTest("send batches confirm only distinct, resolved recipients", async (t) =>
   );
   const id = text(at(outcomes[0], "details", "messageId"));
   await waitFor(() => worker.visible(id).length === 1, "the confirmed delivery");
+});
+
+nodeTest("native send and last use literal full IDs from the broker roster", async (t) => {
+  const caller = await makeSession(t, "case-id-caller");
+  const registration = { cwd: root, model: "fixture" };
+  const upper = new IntercomClient();
+  const lower = new IntercomClient();
+  t.after(async () => {
+    await lower.disconnect();
+    await upper.disconnect();
+  });
+  await upper.connect(registration, "CasePeer-ID");
+  await lower.connect(registration, "casepeer-id");
+  lower.on("last_request", ({ requestId }: { requestId: string }) => {
+    lower.respondLast(requestId, {
+      session: { ...registration, id: "casepeer-id" },
+      entryId: "case-entry",
+      text: "lower peer history",
+      offset: 0,
+      totalLength: 18,
+    });
+  });
+  const delivered: string[] = [];
+  upper.on("message", (_from, message: unknown) => {
+    delivered.push(text(at(message, "content", "text")));
+  });
+  const sent = await executeIntercom(caller, {
+    action: "send",
+    to: "CasePeer-ID",
+    message: "upper peer message",
+  });
+  const read = await executeIntercom(caller, { action: "last", to: "casepeer-id" });
+  assert.deepEqual(
+    [at(sent, "details", "recipient"), read.content[0]?.text],
+    ["CasePeer-ID", "lower peer history"],
+  );
+  for (const params of [{ action: "send", message: "ambiguous" }, { action: "last" }]) {
+    const result = await executeIntercom(caller, { ...params, to: "CASEPEER-ID" });
+    assert.equal(result.isError, true);
+    assert.match(text(result.content[0]?.text), /matches multiple sessions/u);
+  }
+  await upper.listSessions();
+  assert.deepEqual(delivered, ["upper peer message"]);
+});
+
+nodeTest("native sends can pin a receipt ID after another peer takes it as a name", async (t) => {
+  const caller = await makeSession(t, "receipt-sender");
+  const original = new IntercomClient();
+  const replacement = new IntercomClient();
+  for (const peer of [original, replacement]) {
+    t.after(() => peer.disconnect());
+  }
+  const parent = caller.session.sessionManager.getSessionId();
+  const registration = {
+    name: "receipt-name",
+    cwd: root,
+    model: "fixture",
+    parentSessionId: parent,
+    rootSessionId: parent,
+  };
+  await original.connect(registration, "Receipt-Peer");
+  const send = (to: string | readonly string[], message: string, exact?: true) =>
+    executeIntercom(caller, { action: "send", to, message, ...(exact === true ? { exact } : {}) });
+  const receipt = await send("receipt-name", "Use the name before copying the receipt.");
+  assert.equal(receipt.isError, false);
+  const target = text(at(receipt, "details", "recipient"));
+  assert.equal(target, "Receipt-Peer");
+  assert.ok(text(receipt.content[0]?.text).endsWith(`\nRecipient: ${target}`));
+
+  await replacement.connect({ name: target, cwd: root, model: "fixture" }, "receipt-replacement");
+  const redirected: string[] = [];
+  replacement.on("message", (_from, message: unknown) =>
+    redirected.push(text(at(message, "content", "text"))),
+  );
+  const direct = await send(target, "Send directly to the original.", true);
+  assert.equal(direct.isError, false, direct.content[0]?.text);
+  assert.equal(at(direct, "details", "recipient"), target);
+  const liveBatch = await send([target, target.toLowerCase()], "Match full IDs by case.", true);
+  assert.deepEqual(
+    records(at(liveBatch, "details", "results")).map(({ to, isError }) => [to, isError]),
+    [
+      [target, false],
+      [target.toLowerCase(), true],
+    ],
+  );
+  assert.equal(await original.park(), true);
+  await original.disconnect();
+  const queued = await send(target, "Hold this for the original peer.", true);
+  assert.equal(at(queued, "details", "queued"), true);
+  assert.equal(at(queued, "details", "recipient"), target);
+  const resumed = once(original, "message");
+  await original.connect(registration, target);
+  assert.equal(at((await resumed)[1], "id"), at(queued, "details", "messageId"));
+  await original.disconnect();
+  await waitFor(async () => {
+    const peers = await caller.sender.listSessions();
+    return !peers.some((peer) => peer.id === target) && peers.some((peer) => peer.name === target);
+  }, "the original ID remains only as a name");
+
+  const scalar = await send(target, "Do not send this to the replacement.", true);
+  assert.equal(scalar.isError, true);
+  assert.equal(at(scalar, "details", "accepted"), false);
+  assert.equal(at(scalar, "details", "deliveryUnknown"), false);
+  const batch = await send(
+    [target, "receipt-replacement"],
+    "Send to the explicitly named replacement only.",
+    true,
+  );
+  assert.deepEqual(
+    records(at(batch, "details", "results")).map(({ to, isError }) => [to, isError]),
+    [
+      [target, true],
+      ["receipt-replacement", false],
+    ],
+  );
+  assert.equal((await send(target, "Allow ordinary name reuse.")).isError, false);
+  await waitFor(() => redirected.length >= 2, "the two intended replacement deliveries");
+  assert.deepEqual(redirected, [
+    "Send to the explicitly named replacement only.",
+    "Allow ordinary name reuse.",
+  ]);
 });
 
 nodeTest("native send resolves this device's qualified targets on the local broker", async (t) => {
@@ -820,7 +1039,7 @@ nodeTest(
       },
       {
         params: { action: "send", to: "not-connected", message: "Missing target" },
-        expected: /not delivered/,
+        expected: /was not sent: connected session not found/,
         reason: "delivery_failed",
       },
       {

@@ -40,6 +40,7 @@ nodeTest(
     assert.ok(sent);
     assert.equal(sent.conversationId, child);
     assert.equal(sent.draft.content, "Intercom from 1: keep one");
+    assert.equal(sent.draft.requestId, "fitchmultz.subagents:send:2");
     assert.equal(sent.draft.onAbort, "withdraw");
     assert.equal(sent.draft.notify?.taskId, final["reporterId"]);
     await h.step(numberValue(final["reporterId"]));

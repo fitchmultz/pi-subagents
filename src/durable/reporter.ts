@@ -1,3 +1,4 @@
+import { localSendRequestId, recordLocalAdmission } from "./intercom-sent.ts";
 import {
   agentLineage,
   NAME,
@@ -37,6 +38,7 @@ export type Report = {
   conversationId: number;
   prompt: string;
   message: boolean;
+  sendTaskId?: number;
   placement?: Placement;
   adopt?: true;
 };
@@ -131,6 +133,7 @@ export const aborted = { status: "terminal", outcome: { status: "aborted" } } as
 export async function admitPendingMessage(
   child: ConversationHandle,
   tx: Tx,
+  group: Group,
   run: Run,
   message: PendingMessage,
 ): Promise<void> {
@@ -141,9 +144,14 @@ export async function admitPendingMessage(
     whenBusy: "steer",
     whenIdle: "reject",
     onAbort: message.keep ? "keep" : "withdraw",
-    requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,
+    requestId: message.keep
+      ? localSendRequestId(message.operationId)
+      : `${NAME}:steer:${message.operationId}`,
     notify: { taskId: run.reporterId, key },
   });
+  if (message.keep) {
+    recordLocalAdmission(group, message.operationId, run.conversationId, submissionId);
+  }
   trackSecondary(run, { submissionId, key, keep: message.keep });
 }
 
@@ -516,11 +524,16 @@ export async function admitBeforeMessage(args: {
   const submissionId = await child.admit(tx, {
     type: "input",
     content: earlier.content,
-    requestId: `${NAME}:${earlier.keep ? "send" : "steer"}:${earlier.operationId}`,
+    requestId: earlier.keep
+      ? localSendRequestId(earlier.operationId)
+      : `${NAME}:steer:${earlier.operationId}`,
     notify: { taskId, key },
     whenBusy: "steer",
     onAbort: earlier.keep ? "keep" : "withdraw",
   });
+  if (earlier.keep) {
+    recordLocalAdmission(group, earlier.operationId, run.conversationId, submissionId);
+  }
   queue.splice(index, 1);
   if (queue.length === 0) {
     delete group.pendingMessages[input.runId];
@@ -732,6 +745,9 @@ export async function handoff(
       startedAt,
       prompt: first.content,
       message: first.keep,
+      ...(first.keep && group.receipts[first.operationId]?.["conversationId"] === run.conversationId
+        ? { sendTaskId: first.operationId }
+        : {}),
     },
     run,
   );
@@ -784,10 +800,11 @@ export async function adoptKept(
 export async function admitPrimary(args: {
   tx: Tx;
   child: ConversationHandle;
+  group: Group;
   input: Report;
   taskId: number;
 }): Promise<number> {
-  const { tx, child, input, taskId } = args;
+  const { tx, child, group, input, taskId } = args;
   if (input.adopt === true) {
     return child.admit(tx, {
       type: "continue",
@@ -795,13 +812,19 @@ export async function admitPrimary(args: {
       notify: { taskId, key: "settled" },
     });
   }
-  return child.admit(tx, {
+  const { sendTaskId } = input;
+  const submissionId = await child.admit(tx, {
     type: "input",
     content: input.prompt,
-    requestId: `${NAME}:input:${taskId}`,
+    requestId:
+      sendTaskId === undefined ? `${NAME}:input:${taskId}` : localSendRequestId(sendTaskId),
     notify: { taskId, key: "settled" },
     whenBusy: "steer",
     // Once admitted, this is the tracked run's own input, even for an Intercom wake.
     onAbort: "withdraw",
   });
+  if (sendTaskId !== undefined) {
+    recordLocalAdmission(group, sendTaskId, input.conversationId, submissionId);
+  }
+  return submissionId;
 }

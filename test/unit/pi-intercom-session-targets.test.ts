@@ -493,6 +493,118 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "uses the first fetch URL after a reset and resolves SCP-like shorthand in Git",
+  async (t) => {
+    const { repo } = gitFixture(t);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+    git("config", "--add", "remote.origin.url", "");
+    git("config", "--add", "remote.origin.url", "work:team/repo.git");
+    git("config", "--add", "remote.origin.url", "https://mirror.example/team/repo.git");
+    for (const host of ["one.example", "two.example"]) {
+      const key = `url.https://${host}/.insteadOf`;
+      git("config", key, "work:");
+      assert.equal(await lookupRepositoryIdentity(repo), originHash(`${host}/team/repo`));
+      git("config", "--unset", key);
+    }
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("work/team/repo"));
+
+    git("config", "--add", "remote.origin.url", "");
+    git("config", "url.https://unconfigured.example/.insteadOf", "origin");
+    assert.equal(await lookupRepositoryIdentity(repo), undefined);
+    git("config", "--add", "remote.origin.url", "https://canonical.example/team/repo.git");
+    git("config", "url.https://transport.example/.insteadOf", "https://canonical.example/");
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("canonical.example/team/repo"));
+  },
+);
+
+nodeTest(
+  "asks Git to expand the selected fetch record without putting its value in argv",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const git = (...args: string[]) =>
+      execFileSync(realGit, ["-C", repo, ...args], { encoding: "utf8" }).trim();
+    const value = "work:team/private-repo.git";
+    git("config", "url.https://selected.example/.insteadOf", "work:");
+    const config = path.join(repo, ".git", "config");
+    const original = path.join(root, "original.conf");
+    writeFileSync(original, readFileSync(config));
+    git("config", "--add", "remote.origin.url", "");
+    git("config", "--add", "remote.origin.url", value);
+    const bin = path.join(root, "bin");
+    const argv = path.join(root, "argv");
+    mkdirSync(bin);
+    // Put the original fetch URL back just as Git is asked to expand the
+    // selected record. Older Git similarly sees that URL first after a reset.
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+set -e
+case " $* " in
+  *" ls-remote --get-url "*)
+    printf '%s\\n' "$@" > ${shellQuote(argv)}
+    /bin/mv ${shellQuote(original)} ${shellQuote(config)}
+    ;;
+esac
+exec ${shellQuote(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    t.after(setTestEnv({ PATH: `${bin}${path.delimiter}${process.env["PATH"] ?? ""}` }));
+    const expanded = await lookupRepositoryIdentity(repo);
+    assert.equal(git("ls-remote", "--get-url", "--", "origin"), "https://example.com/team/one.git");
+    assert.doesNotMatch(readFileSync(argv, "utf8"), /work:team\/private-repo\.git/u);
+    assert.equal(expanded, originHash("selected.example/team/private-repo"));
+  },
+);
+
+nodeTest("expands helper shorthand without rewriting qualified helper identity", async (t) => {
+  const { repo } = gitFixture(t);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+  const raw = "helper::work:team/repo.git";
+  git("config", "remote.origin.url", raw);
+  for (const host of ["first.example", "second.example"]) {
+    const key = `url.https://${host}/.insteadOf`;
+    git("config", key, "helper::work:");
+    assert.equal(git("ls-remote", "--get-url", "--", "origin"), `https://${host}/team/repo.git`);
+    assert.equal(await lookupRepositoryIdentity(repo), originHash(`${host}/team/repo`));
+    git("config", "--unset", key);
+  }
+  assert.equal(await lookupRepositoryIdentity(repo), originHash("work/team/repo"));
+  for (const [origin, identity] of [
+    ["helper::git@git.example:team/repo.git", "git.example/team/repo"],
+    ["helper::ssh://git@[2001:db8::a:2]/team/repo.git", "[2001:db8::a:2]/team/repo"],
+  ] as const) {
+    git("config", "remote.origin.url", origin);
+    const replacement = "https://transport.example/other.git";
+    const key = `url.${replacement}.insteadOf`;
+    git("config", key, origin);
+    assert.equal(git("ls-remote", "--get-url", "--", "origin"), replacement);
+    assert.equal(await lookupRepositoryIdentity(repo), originHash(identity));
+    git("config", "--unset", key);
+  }
+});
+
+nodeTest("an unborn bare checkout exposes its symbolic branch and configured origin", async (t) => {
+  const { root } = gitFixture(t);
+  const bare = path.join(root, "unborn.git");
+  execFileSync("git", ["init", "--quiet", "--bare", "--initial-branch=ready", bare]);
+  execFileSync("git", [
+    "-C",
+    bare,
+    "config",
+    "remote.origin.url",
+    "https://bare.example/team/repo",
+  ]);
+  const context = await resolveSessionGitContext(bare);
+  assert.equal(context.gitBranch, "ready");
+  assert.equal(context.repoKey, originHash("bare.example/team/repo"));
+});
+
 nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);
   const localInclude = path.join(root, "local-included.gitconfig");
@@ -1044,6 +1156,92 @@ for (const layout of ["files", "linked", "bare", "reftable"] as const) {
       assert.equal(replaced.gitBranch, undefined);
     },
   );
+}
+
+for (const layout of ["files", "linked"] as const) {
+  for (const probe of ["branch", "origin"] as const) {
+    nodeTest(
+      `does not preserve a replaced ${layout} checkout when its ${probe} probe fails`,
+      { skip: process.platform === "win32" },
+      async (t) => {
+        const { root, repo } = gitFixture(t);
+        const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+        let cwd = repo;
+        let corruptConfig: string;
+        let swap: string[];
+        if (layout === "linked") {
+          const first = path.join(root, "first");
+          const second = path.join(root, "second");
+          cwd = path.join(root, "active");
+          execFileSync(git, ["-C", repo, "config", "extensions.worktreeConfig", "true"]);
+          execFileSync(git, ["-C", repo, "worktree", "add", "-qb", "first", first]);
+          execFileSync(git, ["-C", repo, "worktree", "add", "-qb", "second", second]);
+          const admin = execFileSync(git, ["-C", second, "rev-parse", "--absolute-git-dir"], {
+            encoding: "utf8",
+          }).trim();
+          corruptConfig = path.join(admin, "config.worktree");
+          symlinkSync(first, cwd, "dir");
+          swap = [
+            `/bin/rm ${shellQuote(cwd)}`,
+            `/bin/ln -s ${shellQuote(second)} ${shellQuote(cwd)}`,
+          ];
+        } else {
+          const second = path.join(root, "second");
+          initGitRepo(second, "https://example.com/team/two.git");
+          corruptConfig = path.join(repo, ".git", "config");
+          swap = [
+            `/bin/mv ${shellQuote(path.join(repo, ".git"))} ${shellQuote(path.join(root, "old.git"))}`,
+            `/bin/mv ${shellQuote(path.join(second, ".git"))} ${shellQuote(path.join(repo, ".git"))}`,
+          ];
+        }
+        const previous = await resolveSessionGitContext(cwd);
+        assert.equal(previous.repoKey, originHash("example.com/team/one"));
+        const shim = path.join(root, "bin");
+        const arm = path.join(root, "armed");
+        const stderr = path.join(root, "stderr");
+        const backup = path.join(root, "good.conf");
+        mkdirSync(shim);
+        writeFileSync(arm, "");
+        const command = probe === "branch" ? 'test "$3" = rev-parse' : 'test "$6" = --get-regexp';
+        writeFileSync(
+          path.join(shim, "git"),
+          `#!/bin/sh
+set -e
+if ${command} && [ -f ${shellQuote(arm)} ]; then
+  /bin/rm ${shellQuote(arm)}
+  ${swap.join("\n  ")}
+  if [ -f ${shellQuote(corruptConfig)} ]; then
+    /bin/mv ${shellQuote(corruptConfig)} ${shellQuote(backup)}
+  fi
+  printf '[broken\\n' > ${shellQuote(corruptConfig)}
+  exec ${shellQuote(git)} "$@" 2> ${shellQuote(stderr)}
+fi
+exec ${shellQuote(git)} "$@"
+`,
+          { mode: 0o755 },
+        );
+        t.after(setTestEnv({ PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}` }));
+        const head = await readNativeGitHeadSnapshot(cwd);
+        const result = await resolveGitHeadContext(cwd, head, undefined, previous);
+        assert.match(readFileSync(stderr, "utf8"), /bad config line/u);
+        assert.equal(result.context.repoKey, undefined);
+        assert.notEqual(result.context.projectId, previous.projectId);
+        assert.equal(result.context.gitBranch, undefined);
+        assert.equal(result.context[incompleteGitLookup], true);
+        assert.equal(result.headSnapshot, null);
+        rmSync(corruptConfig);
+        if (layout === "files") {
+          renameSync(backup, corruptConfig);
+        }
+        const recovered = await resolveSessionGitContext(cwd, undefined, result.context);
+        assert.equal(
+          recovered.repoKey,
+          originHash(layout === "linked" ? "example.com/team/one" : "example.com/team/two"),
+        );
+        assert.equal(recovered.gitBranch, layout === "linked" ? "second" : "main");
+      },
+    );
+  }
 }
 
 nodeTest("device project listings match only canonical origin, preserving disambiguation", () => {

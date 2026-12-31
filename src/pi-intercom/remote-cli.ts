@@ -2,6 +2,7 @@ import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
+import { loadConfig } from "./config.ts";
 import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
@@ -10,6 +11,7 @@ import {
   isLastMessageQuery,
   isMessage,
   LAST_MESSAGE_PAGE_LIMIT,
+  withoutMachineKey,
   type LastMessageResult,
   type SendResult,
   type SessionInfo,
@@ -63,7 +65,8 @@ async function joinBroker(
   if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
     return undefined;
   }
-  const client = new IntercomClient();
+  const { sendTimeoutMs, listTimeoutMs } = loadConfig();
+  const client = new IntercomClient({ sendTimeoutMs, listTimeoutMs });
   client.on("error", () => {
     // The pending request rejects with the same failure.
   });
@@ -155,17 +158,33 @@ async function last(
     return { version: 1, error: "No Pi session is connected there" };
   }
   try {
-    const resolved =
-      selected ?? (exact === true ? to : await resolveConnectedTarget(client, to, suffix));
-    const target = resolved === null ? to : ({ to: resolved, exact: true } as const);
-    const result = await client.last(target, query);
-    return "error" in result ? { version: 1, error: result.error } : { version: 1, result };
+    const resolved = selected ?? (exact === true ? to : await resolveCliTarget(client, to, suffix));
+    if (resolved === null) {
+      return { version: 1, error: "Session not found" };
+    }
+    const result = await client.last({ to: resolved, exact: true }, query);
+    return "error" in result
+      ? { version: 1, error: result.error }
+      : { version: 1, result: { ...result, session: withoutMachineKey(result.session) } };
   } finally {
     await client.disconnect();
   }
 }
-async function listedTargets(client: IntercomClient): Promise<SessionInfo[]> {
-  return (await client.listSessions()).filter(({ model }) => model !== REMOTE_CLI_MODEL);
+
+async function listedTargets(client: IntercomClient, target?: string): Promise<SessionInfo[]> {
+  return (await client.listSessions(target)).filter(({ model }) => model !== REMOTE_CLI_MODEL);
+}
+
+function resolveCliTarget(
+  client: IntercomClient,
+  to: string,
+  suffix: string,
+): Promise<string | null> {
+  return resolveConnectedTarget(
+    { listSessions: (target) => listedTargets(client, target) },
+    to,
+    suffix,
+  );
 }
 
 async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
@@ -273,7 +292,7 @@ async function validateReturnAddress(
 async function recipient(client: IntercomClient, request: RemoteMessage): Promise<string | null> {
   const { to, device } = request;
   if (request.command !== "send-exact") {
-    return await resolveConnectedTarget(client, to, `@${device}`);
+    return await resolveCliTarget(client, to, `@${device}`);
   }
   // Check visibility on old brokers too, before dispatch. Do not resolve an
   // exact address through the convenience name or prefix matcher.

@@ -279,19 +279,31 @@ export function sent(
   }
   return { status, ...(targetLabel === undefined ? {} : { targetLabel }) };
 }
+function sendOperation(group: Group, { recipientName, ...receipt }: Receipt) {
+  const runId = receipt["runId"] === undefined ? undefined : Number(receipt["runId"]);
+  const status = String(receipt["status"]);
+  if (status === "queued") {
+    delete receipt["submissionId"];
+  }
+  const name =
+    status === "pending" && runId !== undefined
+      ? group.receipts[runId]?.["recipientName"]
+      : recipientName;
+  return reply(receipt, {
+    action: "send",
+    ...sent(group, Number(receipt["conversationId"]), status, runId),
+    ...(name === undefined ? {} : { recipientName: name }),
+  });
+}
 function operation(group: Group, action: Operation, value: Receipt) {
+  if (action === "send") {
+    return sendOperation(group, value);
+  }
   if (action === "handled" && Array.isArray(value["ids"])) {
     return reply(value, { action, status: "handled", count: value["ids"].length });
   }
   if (action === "claim") {
     return reply(value, { action, status: value["workingOn"] === "" ? "cleared" : "updated" });
-  }
-  if (action === "send") {
-    const runId = value["runId"] === undefined ? undefined : Number(value["runId"]);
-    return reply(value, {
-      action,
-      ...sent(group, Number(value["conversationId"]), String(value["status"]), runId),
-    });
   }
   const run = requireRun(group, Number(value["runId"]));
   const status = value["status"] ?? run.status;
@@ -356,13 +368,17 @@ export function replay(
   taskId: number,
   args: Delegate | Control | Intercom,
 ): ToolExecutionResult | undefined {
+  const run = group.runs[taskId];
+  // An admitted wake still replays the original pending run creation.
+  if (run !== undefined && "action" in args && args.action === "send") {
+    return creation(group, run, args, true);
+  }
   const receipt = group.receipts[taskId];
   if (receipt !== undefined && "action" in args) {
     return operation(group, args.action, { ...receipt });
   }
   // A run stores its creation receipt already. Return the original fields even
   // when a later reporter or continuation has changed its mutable state.
-  const run = group.runs[taskId];
   if (run === undefined) {
     return;
   }
@@ -556,6 +572,7 @@ export type RouteRequest = {
   readonly content: string;
   readonly args?: Resume;
   readonly fromChild?: boolean;
+  readonly recipientName?: string | null;
 };
 export function changesSettings(args: Control | undefined): boolean {
   if (args === undefined) {
@@ -610,6 +627,7 @@ export async function restart(
       startedAt: at,
       prompt,
       message: args === undefined,
+      ...(args === undefined ? { sendTaskId: taskId } : {}),
       ...(args?.placement === undefined ? {} : { placement: args.placement }),
     },
     run,

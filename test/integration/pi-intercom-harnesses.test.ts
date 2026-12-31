@@ -741,6 +741,75 @@ nodeTest("external tools abort local sends during resolution", async (t) => {
   assert.equal(sends.mock.callCount(), 0);
 });
 
+for (const action of ["send", "last"] as const) {
+  nodeTest(
+    `an external scalar ${action} cannot follow a name that appeared after lookup`,
+    async (t) => {
+      const cwd = isolatedAgent(t);
+      const { peer } = createManagedClaudePeer(
+        { ...loadConfig(() => undefined), device: "here" },
+        `late-local-${action}`,
+        { cwd },
+      );
+      deferCleanup(t, () => peer.close());
+      const active = await peer.ensureConnected();
+      const target = new IntercomClient();
+      deferCleanup(t, () => target.disconnect());
+      const name = "late-local-peer";
+      const id = "late-local-id";
+      const received: string[] = [];
+      target.on("message", (_from, message: unknown) =>
+        received.push(text(record(record(message)["content"])["text"])),
+      );
+      const page = "A real page from the late peer.";
+      const reads: string[] = [];
+      target.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+        reads.push(requestId);
+        target.respondLast(requestId, {
+          session: { id, name, cwd, model: "fixture" },
+          entryId: "late-page",
+          text: page,
+          offset: 0,
+          totalLength: page.length,
+        });
+      });
+      const list = active.listSessions.bind(active);
+      const lookup = t.mock.method(active, "listSessions", async (filter?: string) => {
+        assert.equal(filter, name);
+        const snapshot = await list(filter);
+        assert.deepEqual(snapshot, []);
+        await target.connect({ name, cwd, model: "fixture" }, id);
+        assert.ok((await list(filter)).some((row) => row.id === id));
+        return snapshot;
+      });
+      const run = (message: string) =>
+        peer.executeTool(
+          { action, to: name, ...(action === "send" ? { message } : {}) },
+          undefined,
+        );
+      const missed = await run("The recipient was absent from the lookup.");
+      assert.equal(missed.isError, true, JSON.stringify(missed));
+      assert.equal(lookup.mock.callCount(), 1);
+      lookup.mock.restore();
+
+      if (action === "last") {
+        assert.equal(missed.content[0]?.text, "Session not found");
+        assert.deepEqual(reads, []);
+        const read = await run("The recipient is now known.");
+        assert.equal(read.details?.["text"], page);
+        assert.equal(reads.length, 1);
+        return;
+      }
+      assert.equal(missed.details?.["accepted"], false);
+      assert.equal(missed.details["deliveryUnknown"], false);
+      const sent = await run("The recipient is now known.");
+      assert.equal(sent.details?.["recipient"], id);
+      await waitFor(() => (received.length > 0 ? received : undefined));
+      assert.deepEqual(received, ["The recipient is now known."]);
+    },
+  );
+}
+
 nodeTest(
   "external local send and last batches resolve all recipients from one broker list",
   async (t) => {
@@ -768,7 +837,8 @@ nodeTest(
     }
     const lookups = t.mock.method(active, "listSessions");
     const to = [...names, `${names[0]}-id@here`];
-    const sent = await peer.executeTool({ action: "send", to, message: "One snapshot" }, undefined);
+    const { signal } = new AbortController();
+    const sent = await peer.executeTool({ action: "send", to, message: "One snapshot" }, signal);
     assert.deepEqual(
       records(sent.details?.["results"]).map(({ to: name, isError, details }) => [
         name,
@@ -780,7 +850,7 @@ nodeTest(
     await Promise.all(delivered);
     assert.deepEqual(
       lookups.mock.calls.map(({ arguments: args }) => args),
-      [[]],
+      [[undefined, { signal }]],
     );
     lookups.mock.resetCalls();
 
@@ -790,16 +860,16 @@ nodeTest(
       names,
     );
     assert.deepEqual(
-      lookups.mock.calls.map(({ arguments: args }) => args),
-      [[]],
+      lookups.mock.calls.map(({ arguments: [target] }) => target),
+      [undefined],
     );
     lookups.mock.resetCalls();
 
     const single = await peer.executeTool({ action: "last", to: [names[0]] }, undefined);
     assert.equal(single.isError, false);
     assert.deepEqual(
-      lookups.mock.calls.map(({ arguments: args }) => args),
-      [[names[0]]],
+      lookups.mock.calls.map(({ arguments: [target] }) => target),
+      [names[0]],
     );
   },
 );
@@ -956,6 +1026,7 @@ nodeTest(
     });
     const codexListText = mcpText(codexListResp);
     assert.match(codexListText, /pi-coordinator/);
+    assert.equal(record(codexListResp["result"])["structuredContent"], undefined);
     assert.match(
       codexListText,
       /Claude Reviewer.*tool: mcp__pi-intercom__intercom.*working_on:Auditing OAuth tokens/,
@@ -976,6 +1047,9 @@ nodeTest(
       _meta: { "claudecode/toolUseId": "toolu_claude_claim_1" },
     });
     assert.match(mcpText(codexLastFromClaude), /Codex finalized schema patch\./);
+    const claudePage = record(record(codexLastFromClaude["result"])["structuredContent"]);
+    assert.equal(record(claudePage["session"])["id"], codexId);
+    assert.equal(claudePage["text"], "Codex finalized schema patch.");
 
     const agyLastFromCodex = await codexMcp.call("tools/call", {
       name: "intercom",
@@ -983,6 +1057,22 @@ nodeTest(
       _meta: { threadId: codexThreadId, sessionId: codexThreadId },
     });
     assert.match(mcpText(agyLastFromCodex), /Agy finalized report\./);
+    assert.equal(
+      record(record(record(agyLastFromCodex["result"])["structuredContent"])["session"])["id"],
+      agyId,
+    );
+    const lastFromAgy = await agyMcp.call("tools/call", {
+      name: "intercom",
+      arguments: { action: "last", to: [claudeId, codexId], exact: true },
+      _meta: { "antigravity.google/conversation_id": agyConvId },
+    });
+    const agyResults = records(
+      record(record(lastFromAgy["result"])["structuredContent"])["results"],
+    );
+    assert.deepEqual(
+      agyResults.map((row) => record(record(row["details"])["session"])["id"]),
+      [claudeId, codexId],
+    );
 
     // 7. Busy steering: Pi -> Claude (drained on PostToolBatch) & Claude -> Codex (busy drained on PostToolUse).
     assert.equal((await piPeer.send(claudeId, { text: "Check refresh rotation" })).accepted, true);
@@ -1119,12 +1209,12 @@ nodeTest(
     piPeer.on("message", (_from: SessionInfo, message: Message) => {
       piInbox.push(message);
     });
-    await codexMcp.call("tools/call", {
+    const codexPiReceipt = await codexMcp.call("tools/call", {
       name: "intercom",
       arguments: { action: "send", to: "pi-coordinator", message: "Hello from Codex" },
       _meta: { threadId: codexThreadId, sessionId: codexThreadId },
     });
-    await claudeMcp.call("tools/call", {
+    const claudePiReceipt = await claudeMcp.call("tools/call", {
       name: "intercom",
       arguments: { action: "send", to: "pi-coordinator", message: "Hello from Claude" },
       _meta: { "claudecode/toolUseId": "toolu_claude_claim_1" },
@@ -1135,6 +1225,17 @@ nodeTest(
         ? true
         : undefined,
     );
+    for (const [receipt, from] of [
+      [codexPiReceipt, "Codex"],
+      [claudePiReceipt, "Claude"],
+    ] as const) {
+      const details = record(record(receipt["result"])["structuredContent"]);
+      assert.equal(details["recipient"], "pi-coord-4way-0001");
+      assert.equal(
+        details["messageId"],
+        piInbox.find((item) => item.content.text === `Hello from ${from}`)?.id,
+      );
+    }
 
     // 10. Claude /clear identity transition: PreToolUse with new session_id routes MCP call accurately
     // even when MCP server still holds the startup CLAUDE_CODE_SESSION_ID env var.

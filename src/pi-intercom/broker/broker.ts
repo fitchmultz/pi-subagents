@@ -724,6 +724,7 @@ class IntercomBroker {
       "lastReader",
       "model",
       "projectId",
+      "machineKey",
       "repoKey",
       "startedAt",
       "lastIntercomActivity",
@@ -744,6 +745,7 @@ class IntercomBroker {
       "applicationGuard",
       "lastTurnError",
       "projectId",
+      "machineKey",
       "repoKey",
       "gitRepo",
       "gitBranch",
@@ -852,14 +854,13 @@ class IntercomBroker {
       return;
     }
     this.stopping = true;
-    this.deviceLeads.stop();
+    const flushed = [this.deviceLeads[Symbol.asyncDispose]()];
     if (this.shutdownTimer) {
       clearTimeout(this.shutdownTimer);
       this.shutdownTimer = null;
     }
     this.clearOrphanTimer();
     console.log("Broker shutting down");
-    const flushed: Promise<void>[] = [];
     for (const socket of this.sockets) {
       if (!socket.writable || socket.writableEnded) {
         continue;

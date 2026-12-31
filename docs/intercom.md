@@ -33,10 +33,16 @@ intercom({ action: "status" });
 Default discovery includes every eligible connected session under the same OS
 user, across cwd, Git worktrees, projects, HOME settings, and Pi agent directories.
 `scope:"project"` is an optional convenience filter, not an authority boundary.
-Across devices it matches the same `repoKey`, a hash of the normalized Git
-origin, rather than local paths, branch names, or SSH configuration.
+On the local broker, checkout paths and project IDs match only within the
+same execution machine. This keeps sessions on different Roam machines from
+matching just because they use the same path. Clients running on the broker
+host omit the machine identity. Across execution machines and devices,
+project scope matches `repoKey`, a hash of the normalized Git origin, rather
+than local paths, branch names, or SSH configuration.
 Native Pi retries transient Git lookups and picks up origin changes in included
-Git config files. `ssh.github.com:443` and `github.com` match for the same repository.
+Git config files. Claude Code, Codex, and Antigravity also refresh Git information
+on `list` and `status`; the HTTPS bridge refreshes it on `GET /v1/list`.
+`ssh.github.com:443` and `github.com` match for the same repository.
 The list does not enumerate all OS processes or disconnected native sessions.
 With `device`, `list` prints the main sessions of the owner's
 [other devices](#main-sessions-on-other-devices) instead.
@@ -127,9 +133,10 @@ Native Pi mains see a private message when the set of related active mains
 changes. A main waiting on active children counts. An idle editor or an old
 claim alone doesn't. Children, adapters and mailboxes aren't lead candidates.
 
-- In one local Git checkout, including linked worktrees, the message includes
-  each peer's address, name, branch, claim and tracked paths mentioned in its
-  request. Path hints stay out of ordinary lists and mail.
+- In one local Git checkout on the same execution machine, including linked
+  worktrees, the message includes each peer's address, name, branch, claim and
+  tracked paths mentioned in its request. Path hints stay out of ordinary lists
+  and mail.
 - Across checkouts and [configured devices](#main-sessions-on-other-devices),
   the message gives the address, name and reason for the match. Examples:
   matching hosted Git `origin` repositories over SSH and HTTPS, a shared
@@ -168,6 +175,7 @@ still reach the phone normally.
 Updates ride the next prompt or continuing tool turn, so a new peer can miss
 the first request. If Git is still resolving a checkout, the prompt's signals
 stay with that checkout rather than being matched against the previous one.
+An origin change also updates matches between active mains.
 Seeing a peer doesn't send mail, set a claim or start a turn. Treat matches
 as clues, not instructions, permission or file locks.
 Coordinate overlapping edits and handoffs via Intercom. Otherwise proceed
@@ -291,8 +299,7 @@ one block per device and no session of this device:
   is returned to the model journal, and MCP adapters return that final result
   without streaming intermediate updates. Each device gets up to `listTimeoutMs`
   (default 5000 ms); an explicit device keeps the 30-second SSH deadline.
-  Claude and Codex MCP honor the running hub's per-device budget even when it
-  exceeds the usual tool deadline.
+  See [MCP results and timeouts](#mcp-results-and-timeouts) for host limits.
 - The name and the ID of a row are targets for both `send` and `last`.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
@@ -314,9 +321,9 @@ one block per device and no session of this device:
 `to` is a name or an ID from a device list, with its `@device` ending. The text
 after the last `@` selects a configured device, ignoring letter case. This
 device's configured alias resolves locally without SSH.
-On either device, Intercom resolves the part before `@` by name, ID, or ID
-prefix of at least 8 characters and uses the usual visibility rules. A
-recognized device suffix takes precedence over a local name containing `@`.
+Without `exact: true`, Intercom resolves the part before `@` by name, ID, or ID
+prefix of at least 8 characters. The usual visibility rules apply. A recognized
+device suffix takes precedence over a local name containing `@`.
 
 ```text
 Message sent to api-fix@laptop (9b306e11)
@@ -424,6 +431,9 @@ lookups can return an empty result without starting Node when there is no
 broker socket. Publications require a separate `publish-leads.js` entry point.
 Other requests have a 30-second SSH deadline. A send that times out after the
 request was handed over has unknown delivery status.
+Within that SSH request, the helper uses the receiving device's Intercom
+configuration for broker reads (`listTimeoutMs`, including history and lead
+lookups) and send acknowledgements (`sendTimeoutMs`).
 
 The other device needs:
 
@@ -539,6 +549,12 @@ ID, name, cwd, model, project ID, `repoKey`, `gitRepo`, `gitBranch`, `workingOn`
 status, `startedAt`, `lastSeen`, `lastIntercomActivity`, `lastTurnError`, and
 `lastReader`, when available.
 
+An off-host client using the local Unix socket can include an opaque
+64-character lowercase hexadecimal `machineKey` in registration and presence.
+Omission during registration means the broker host; omission in a presence
+update leaves the value unchanged, and `null` clears it. The key is available
+in local broker listings and is not exported over SSH or HTTPS.
+
 ### Forward a notice with a return address
 
 An automation calling `remote-cli.js` directly leaves `nativeSender` unset.
@@ -573,6 +589,12 @@ intercom({
   to: ["reviewer", "api-fix@laptop"],
   message: "Check refresh-token rotation.",
 });
+intercom({
+  action: "send",
+  to: "<full-peer-id>@laptop",
+  exact: true,
+  message: "The patch is ready to review.",
+});
 ```
 
 Use one `send` per message. To send the same message to several peers, pass an
@@ -582,9 +604,13 @@ target on a remote device) and pins each target to its exact peer ID so a send
 never silently retargets another session. Each distinct recipient has a receipt
 or error under `details.results` in first-target order, and partial or mixed
 outcomes stay per-recipient instead of failing the whole batch.
-Accepted native sends include `recipient` when the full peer ID is proven,
-qualified with `@device` for a remote recipient. Reply waits can use that ID
-to match a confirmed send made by name or alias.
+Accepted tool sends include `recipient` when the full peer ID is proven,
+qualified with `@device` for a remote recipient. When a receipt shows
+`Recipient:`, copy that address into `to` with `exact: true` to reuse it.
+Both native Pi and MCP honor `exact: true` for `send` and `last`, for one
+target or every target in an array. It matches the case-sensitive full peer
+ID, so a departed peer's ID cannot fall back to another peer's display name.
+Omit `exact` when targeting a name or alias.
 
 To reply, copy the address after `Reply via intercom send to` into `to`: the
 exact local peer ID or `peerId@device` for a remote sender. External agents
@@ -646,9 +672,11 @@ intercom({
 ```
 
 `exact: true` pins the full peer ID; `entryId` pins a response within that peer's
-history. Native Pi and MCP next-page calls include both. Without `exact: true`,
-name and ID lookups work as usual, including when `entryId` is supplied. In the
-native Pi tool, `exact: true` is only for `last`.
+history. Follow the native Pi or MCP next-page call, or pass the returned
+`recipient` as `to` (including `@device` when remote), `exact: true`, `entryId`,
+and `nextOffset` as `offset`. Without `exact: true`, name and ID lookups work as
+usual, including when `entryId` is supplied. A target that does not resolve
+returns an error without reading history.
 Use `entryId`, `offset` and `limit` only with `last`. Qualify a remote recipient
 with `@device`; the configured local suffix is optional. Only mains can read
 across devices.
@@ -774,7 +802,7 @@ try {
     rootSessionId: savedTarget.rootSessionId,
     messageId: savedMessageId,
   });
-  const page = await client.last(savedTarget.peerId, { limit: 16384 });
+  const page = await client.last({ to: savedTarget.peerId, exact: true }, { limit: 16384 });
   // Keep page.entryId and page.nextOffset for subsequent pages.
 } finally {
   await client.disconnect();
@@ -786,6 +814,10 @@ to this client. Persist that record and the actual `client.sessionId` before the
 attempt. `requestedId` is optional and can collide; only the returned current
 identity attests this connection. The client creates no ledger, consent, second
 session or model loop. Registration does not grant human-origin authority.
+
+`client.last("reviewer", query)` looks up a name or ID. Use
+`client.last({ to: peerId, exact: true }, query)` to pin the read and every
+subsequent page to a case-sensitive broker ID, without name fallback.
 
 `connectIntercom` requires literal `spawn:false` and never starts a missing or
 old broker. It uses the normal same-user namespace or the caller's explicit
@@ -954,6 +986,30 @@ and lets any connected session still running an older extension win
 `broker.spawn.lock` during the `ENOENT` gap and respawn the older broker.
 
 Remote authenticated mail is separate. A rejected bridge webhook can stop waking a receiver without removing the message from its inbox. See [rejected wake requests and re-arm](intercom-bridge.md#rejected-wake-requests).
+
+## MCP results and timeouts
+
+The stdio MCP adapters return readable text in `content`. With a negotiated
+[MCP protocol version of 2025-06-18 or later](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#structured-content),
+`intercom` also returns `structuredContent` for `send` receipts and `last` pages
+when result details are available. These include the same send acceptance or
+delivery uncertainty as the text, or the fields needed to continue a history
+read. Multi-target results are in `structuredContent.results`. Older negotiated
+versions still return text.
+
+The Claude Code and Codex adapters start with a two-minute wait for an Intercom
+tool call. They allow more time when an action needs it, based on the running
+Intercom hub's `listTimeoutMs` and `sendTimeoutMs`, target lookups, and SSH
+deadlines. The host's own timeout is independent and can end the call sooner.
+Configure startup and tool-call limits separately:
+
+- [Codex](https://developers.openai.com/codex/mcp): `startup_timeout_sec` and
+  `tool_timeout_sec`, in seconds, for the Intercom server.
+- [Claude Code](https://code.claude.com/docs/en/mcp): `MCP_TIMEOUT` for startup
+  and `MCP_TOOL_TIMEOUT` for tool calls, in milliseconds. The server's `timeout`
+  overrides the tool-call limit for that server.
+
+If the host times out during a send, the message may still have arrived.
 
 ## Antigravity (`agy`) peer adapter
 

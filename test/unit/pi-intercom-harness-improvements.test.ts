@@ -12,7 +12,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { json, readJson, record, text, textAt } from "../support/assertions.ts";
+import { json, readJson, record, records, text, textAt } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import { waitForValue } from "../support/native-readiness.ts";
 import { isolatedAgent, preloadFlags, startBroker } from "../support/pi-intercom-broker.ts";
@@ -99,6 +99,47 @@ function child(t: TestContext, args: string[]) {
     await closed;
   });
   return { proc, closed };
+}
+
+function clockedMcp(t: TestContext, directory: string, harness: string) {
+  const clock = path.join(directory, `${harness}-clock`);
+  const ticked = `${clock}-ticked`;
+  fs.writeFileSync(clock, "0");
+  const proc = child(t, [
+    ...preloadFlags(`
+import { readFileSync, watchFile, writeFileSync } from "node:fs";
+delete process.env.PI_CODING_AGENT_DIR;
+const clock = ${JSON.stringify(clock)};
+const deadlines = new Map();
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) => {
+  if (ms < 120_000) return timeout(ms);
+  const controller = new AbortController();
+  deadlines.set(controller, ms);
+  return controller.signal;
+};
+watchFile(clock, { interval: 5, persistent: false }, () => {
+  const elapsed = Number(readFileSync(clock));
+  for (const [controller, ms] of deadlines) {
+    if (elapsed >= ms) controller.abort(new DOMException("Elapsed", "TimeoutError"));
+  }
+  setImmediate(() => writeFileSync(${JSON.stringify(ticked)}, String(elapsed)));
+});
+`),
+    script(harness, "mcp-server"),
+  ]);
+  return {
+    ...proc,
+    tick: async (elapsed: number) => {
+      fs.writeFileSync(`${clock}.next`, String(elapsed));
+      fs.renameSync(`${clock}.next`, clock);
+      await waitForValue(() =>
+        fs.existsSync(ticked) && fs.readFileSync(ticked, "utf8") === String(elapsed)
+          ? true
+          : undefined,
+      );
+    },
+  };
 }
 
 async function controlServer(
@@ -264,32 +305,7 @@ if (device === "slow") setInterval(() => {}, 1000);
         peerDeadline = new AbortController();
         fs.rmSync(fast, { force: true });
         fs.rmSync(slow, { force: true });
-        const clock = path.join(directory, `${harness}-clock`);
-        const ticked = `${clock}-ticked`;
-        fs.writeFileSync(clock, "0");
-        const { proc, closed } = child(test, [
-          ...preloadFlags(`
-import { readFileSync, watchFile, writeFileSync } from "node:fs";
-${harness === "codex" ? "delete process.env.PI_CODING_AGENT_DIR;" : ""}
-const clock = ${JSON.stringify(clock)};
-const deadlines = new Map();
-const timeout = AbortSignal.timeout.bind(AbortSignal);
-AbortSignal.timeout = (ms) => {
-  if (ms < 120_000) return timeout(ms);
-  const controller = new AbortController();
-  deadlines.set(controller, ms);
-  return controller.signal;
-};
-watchFile(clock, { interval: 5, persistent: false }, () => {
-  const elapsed = Number(readFileSync(clock));
-  for (const [controller, ms] of deadlines) {
-    if (elapsed >= ms) controller.abort(new DOMException("Elapsed", "TimeoutError"));
-  }
-  writeFileSync(${JSON.stringify(ticked)}, String(elapsed));
-});
-`),
-          script(harness, "mcp-server"),
-        ]);
+        const { proc, closed, tick } = clockedMcp(test, directory, harness);
         const lines = createInterface({ input: proc.stdout });
         const responses = new Map<unknown, Record<string, unknown>>();
         lines.on("line", (line) => {
@@ -315,10 +331,7 @@ watchFile(clock, { interval: 5, persistent: false }, () => {
         await observedPid(slow);
         const fastPid = await observedPid(fast);
         await waitForValue(() => (isPidDead(fastPid) ? true : undefined));
-        fs.writeFileSync(`${clock}.next`, "120000");
-        fs.renameSync(`${clock}.next`, clock);
-        await waitForValue(() => (fs.existsSync(ticked) ? true : undefined));
-        assert.equal(fs.readFileSync(ticked, "utf8"), "120000");
+        await tick(120_000);
         peerDeadline.abort(new DOMException("Elapsed", "TimeoutError"));
         const roster = await result(2);
         assert.match(roster, /Healthy@fast/u);
@@ -339,6 +352,285 @@ watchFile(clock, { interval: 5, persistent: false }, () => {
         fs.rmSync(slow);
       });
     }
+  },
+);
+
+nodeTest(
+  "stdio MCP keeps the all-device list budget across a hub update",
+  { timeout: 12_000 },
+  async (t) => {
+    const cases = [
+      { announcement: undefined, elapsed: 162_000 },
+      { announcement: 160_000, elapsed: 162_000 },
+      { announcement: 165_000, elapsed: 162_000 },
+      { announcement: 185_000, elapsed: 172_000 },
+    ];
+    for (const harness of ["claude", "codex"]) {
+      for (const { announcement, elapsed } of cases) {
+        await t.test(`${harness}: ${announcement ?? "retained hub"}`, async (test) => {
+          isolatedAgent(test);
+          const ready = Promise.withResolvers<net.Socket>();
+          const requests: unknown[] = [];
+          await controlServer(test, harnessControlSocketPath(), (socket, request) => {
+            requests.push(request["type"]);
+            if (request["type"] === "ping") {
+              socket.end('{"ok":true,"listTimeoutMs":150000}\n');
+            } else if (request["type"] === "tool") {
+              if (announcement !== undefined) {
+                socket.write(`${JSON.stringify({ toolTimeoutMs: announcement })}\n`);
+              }
+              ready.resolve(socket);
+            } else {
+              socket.end("{}\n");
+            }
+          });
+          const { proc, closed, tick } = clockedMcp(test, fixture(test), harness);
+          const lines = createInterface({ input: proc.stdout });
+          const response = once(lines, "line");
+          proc.stdin.write(
+            rpc("tools/call", 1, {
+              name: "intercom",
+              arguments: { action: "list", device: "all" },
+            }),
+          );
+
+          const socket = await ready.promise;
+          // Past the timer that would apply if the adapter used the wrong budget.
+          await tick(elapsed);
+          const content = [{ type: "text", text: "Available peer: Fixture@remote" }];
+          socket.end(`${JSON.stringify({ result: { content } })}\n`);
+          assert.deepEqual(json(text((await response)[0]))["result"], { content });
+          proc.stdin.end();
+          assert.deepEqual(await closed, [0, null]);
+          assert.deepEqual(requests, ["ping", "tool", "mcp_detach"]);
+        });
+      }
+    }
+  },
+);
+
+nodeTest(
+  "Claude and Codex MCP retain local batch acknowledgements and pages beyond 120 seconds",
+  { timeout: 18_000 },
+  async (t) => {
+    isolatedAgent(t);
+    const configPath = intercomConfigPath();
+    const directory = path.dirname(configPath);
+    fs.mkdirSync(directory);
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ listTimeoutMs: 150_000, sendTimeoutMs: 155_000 }),
+    );
+    const previousCodex = process.env["PI_INTERCOM_CODEX_EXE"];
+    process.env["PI_INTERCOM_CODEX_EXE"] = path.join(directory, "no-codex");
+    deferCleanup(t, () => {
+      if (previousCodex === undefined) {
+        delete process.env["PI_INTERCOM_CODEX_EXE"];
+      } else {
+        process.env["PI_INTERCOM_CODEX_EXE"] = previousCodex;
+      }
+    });
+    const release = path.join(directory, "release-send");
+    await startBroker(
+      t,
+      undefined,
+      preloadFlags(`
+import { existsSync } from "node:fs";
+import { Socket } from "node:net";
+const write = Socket.prototype.write;
+Socket.prototype.write = function (data, ...args) {
+  if (Buffer.isBuffer(data) && data.subarray(4).toString().startsWith('{"type":"delivered"')) {
+    const pending = setInterval(() => {
+      if (!existsSync(${JSON.stringify(release)})) return;
+      clearInterval(pending);
+      write.call(this, data, ...args);
+    }, 5);
+    pending.unref();
+    return true;
+  }
+  return write.call(this, data, ...args);
+};
+`),
+    );
+    const hub = new ExternalHarnessHub();
+    deferCleanup(t, () => hub.close());
+    assert.notEqual(await hub.start(), null);
+    const peers = ["receipt-peer-first", "receipt-peer-second"];
+    const recipients: IntercomClient[] = [];
+    for (const [index, id] of peers.entries()) {
+      const client = new IntercomClient();
+      // Announce history availability at registration. Each read waits for the test to reply.
+      client.on("last_request", () => {});
+      deferCleanup(t, () => client.disconnect());
+      await client.connect({ cwd, model: "fixture", name: `Worker ${index}` }, id);
+      recipients.push(client);
+    }
+    const targets = ["Worker 0", "Worker 1", "missing-fixture"];
+
+    for (const harness of ["claude", "codex"]) {
+      await t.test(harness, async (test) => {
+        const { proc, closed, tick } = clockedMcp(test, directory, harness);
+        const lines = createInterface({ input: proc.stdout });
+        const call = async (id: number, args: unknown) => {
+          const response = once(lines, "line");
+          proc.stdin.write(
+            rpc("tools/call", id, {
+              name: "intercom",
+              arguments: args,
+              _meta: { "claudecode/sessionId": "receipt-claude", threadId: "receipt-codex" },
+            }),
+          );
+          const message = json(text((await response)[0]));
+          assert.equal(message["id"], id);
+          return record(message["result"]);
+        };
+        const roster = await call(1, { action: "list" });
+        assert.match(textAt(roster["content"]), /Worker 0/u);
+        assert.equal(roster["structuredContent"], undefined);
+
+        fs.rmSync(release, { force: true });
+        const inbox = recipients.map((recipient) => once(recipient, "message"));
+        const sending = call(2, { action: "send", to: targets, message: "Receipt fixture" });
+        const delivered = await Promise.all(inbox);
+        await tick(240_000);
+        fs.writeFileSync(release, "");
+        const sent = await sending;
+        assert.match(textAt(sent["content"]), /Message sent to Worker 0/u);
+        const sends = records(record(sent["structuredContent"])["results"]);
+        assert.deepEqual(
+          sends.map((row) => [row["to"], row["isError"]]),
+          [
+            [targets[0], false],
+            [targets[1], false],
+            [targets[2], true],
+          ],
+        );
+        for (const [index, received] of delivered.entries()) {
+          const receipt = record(sends[index]?.["details"]);
+          assert.equal(receipt["recipient"], peers[index]);
+          assert.equal(receipt["messageId"], record(received[1])["id"]);
+          assert.equal(receipt["delivered"], true);
+        }
+        assert.equal(record(sends[2]?.["details"])["deliveryUnknown"], false);
+
+        const requests = recipients.map((recipient) => once(recipient, "last_request"));
+        const reading = call(3, { action: "last", to: targets.slice(0, 2), limit: 4 });
+        const reads = await Promise.all(requests);
+        await tick(241_000);
+        for (const [index, client] of recipients.entries()) {
+          client.respondLast(text(record(reads[index]?.[0])["requestId"]), {
+            session: { id: peers[index], name: targets[index], cwd, model: "fixture" },
+            entryId: `entry-${index}`,
+            text: "Page",
+            offset: 0,
+            nextOffset: 4,
+            totalLength: 9,
+          });
+        }
+        const read = await reading;
+        assert.match(textAt(read["content"]), /Page/u);
+        const pages = records(record(read["structuredContent"])["results"]);
+        assert.deepEqual(
+          pages.map((row) => {
+            const page = record(row["details"]);
+            const session = record(page["session"]);
+            assert.equal(session["cwd"], undefined);
+            assert.equal(session["model"], undefined);
+            return [
+              row["to"],
+              row["isError"],
+              session["id"],
+              page["recipient"],
+              page["entryId"],
+              page["nextOffset"],
+            ];
+          }),
+          targets
+            .slice(0, 2)
+            .map((target, index) => [
+              target,
+              false,
+              peers[index],
+              peers[index],
+              `entry-${index}`,
+              4,
+            ]),
+        );
+
+        // The recipient accepted the send, but the acknowledgement misses the outer deadline.
+        fs.rmSync(release);
+        const seen: Message[] = [];
+        const recipient = recipients[0];
+        assert.ok(recipient !== undefined);
+        const observe = (_from: SessionInfo, message: Message) => {
+          seen.push(message);
+        };
+        recipient.on("message", observe);
+        const sendingWithoutReceipt = call(4, {
+          action: "send",
+          to: targets[0],
+          message: "Do not replay",
+        });
+        assert.equal((await waitForValue(() => seen[0])).content.text, "Do not replay");
+        await tick(400_000);
+        const missingReceipt = await sendingWithoutReceipt;
+        assert.equal(missingReceipt["isError"], true);
+        assert.match(
+          textAt(missingReceipt["content"]),
+          /Delivery unknown. Check the recipient before retrying/u,
+        );
+        assert.equal(record(missingReceipt["structuredContent"])["deliveryUnknown"], true);
+        fs.writeFileSync(release, "");
+        assert.match(textAt((await call(5, { action: "list" }))["content"]), /Worker 0/u);
+        await recipient.listSessions();
+        recipient.off("message", observe);
+        assert.deepEqual(
+          seen.map((item) => item.content.text),
+          ["Do not replay"],
+        );
+
+        proc.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+      });
+    }
+  },
+);
+
+nodeTest(
+  "legacy stdio MCP keeps readable send results without structuredContent",
+  { timeout: 7000 },
+  async (t) => {
+    const content = [{ type: "text", text: "Message sent to Peer (receipt-)" }];
+    let attempts = 0;
+    await controlServer(t, harnessControlSocketPath(), (socket, request) => {
+      if (request["type"] !== "tool") {
+        socket.end("{}\n");
+        return;
+      }
+      attempts += 1;
+      socket.end(
+        `${JSON.stringify({ result: { content, details: { messageId: "receipt-fixture" } } })}\n`,
+      );
+    });
+    const { proc, closed } = child(t, [script("claude", "mcp-server")]);
+    const lines = createInterface({ input: proc.stdout });
+    const initialized = once(lines, "line");
+    proc.stdin.write(rpc("initialize", 1, { protocolVersion: "2025-03-26" }));
+    assert.equal(
+      record(json(text((await initialized)[0]))["result"])["protocolVersion"],
+      "2025-03-26",
+    );
+    const response = once(lines, "line");
+    proc.stdin.write(
+      rpc("tools/call", 2, {
+        name: "intercom",
+        arguments: { action: "send", to: "Peer", message: "Fixture" },
+      }),
+    );
+    assert.deepEqual(json(text((await response)[0]))["result"], { content });
+    proc.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+    assert.equal(attempts, 1);
   },
 );
 

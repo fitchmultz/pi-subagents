@@ -39,6 +39,8 @@ export interface SessionInfo {
   /** Opaque same-repository/worktree identity used for ambient peer awareness. */
   readonly repoKey?: string | undefined;
   readonly projectId?: string | undefined;
+  /** Local broker scope for a peer executing off the broker's host. */
+  readonly machineKey?: string | undefined;
   readonly gitRepo?: string | undefined;
   readonly gitBranch?: string | undefined;
   readonly workingOn?: string | undefined;
@@ -215,6 +217,7 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
     optionalWorkingOn(value["workingOn"]) &&
     validSessionLineage(value) &&
     optionalProjectId(value["projectId"]) &&
+    optionalProjectId(value["machineKey"]) &&
     optionalProjectId(value["repoKey"]) &&
     validCapabilities(value) &&
     validSessionHealth(value)
@@ -247,6 +250,15 @@ export function normalizeSessionInfo(value: unknown): SessionInfo | null {
   }
   const id = value["id"];
   return isSessionRegistration(value) ? { ...value, id } : null;
+}
+
+/** Execution machine identity is meaningful only inside the local broker's roster. */
+export function withoutMachineKey(session: SessionInfo): Omit<SessionInfo, "machineKey"> {
+  if (session.machineKey === undefined) {
+    return session;
+  }
+  const { machineKey: _local, ...rest } = session;
+  return rest;
 }
 
 /** Keep relay connection metadata out of delivered messages and their receipts. */

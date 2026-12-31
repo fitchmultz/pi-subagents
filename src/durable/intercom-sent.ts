@@ -1,3 +1,4 @@
+import { NAME, type Group } from "./state.ts";
 import type { Cursor, ToolExecutionApi, Tx } from "./types.ts";
 
 const KIND = "fitchmultz.subagents.intercom.sent";
@@ -5,11 +6,32 @@ const KIND = "fitchmultz.subagents.intercom.sent";
 export type AcceptedRequest = {
   to: string;
   conversationId?: number;
+  recipientName?: string | null;
   recipient?: string;
   device?: string;
   transport?: string;
   exact?: true;
 };
+
+export function localSendRequestId(taskId: number): string {
+  return `${NAME}:send:${taskId}`;
+}
+
+export function recordLocalAdmission(
+  group: Group,
+  taskId: number,
+  conversationId: number,
+  submissionId: number,
+): void {
+  const receipt = group.receipts[taskId];
+  if (receipt?.["conversationId"] === conversationId) {
+    // Keep the original queued result; the submission now proves it reached Durable.
+    receipt["submissionId"] = submissionId;
+    if (receipt["status"] === "pending") {
+      receipt["status"] = "sent";
+    }
+  }
+}
 
 export function nestedSendReference(
   api: ToolExecutionApi,

@@ -13,7 +13,11 @@ export async function consume(
   const client: IntercomClient = await connectIntercom(options);
   try {
     await client.listSessions();
-    await client.last(guard.peerId, { entryId: "pinned", offset: 0, limit: 10 });
+    await client.last("reviewer");
+    await client.last(
+      { to: guard.peerId, exact: true },
+      { entryId: "pinned", offset: 0, limit: 10 },
+    );
     const send = { text: "original", guard } as const;
     // @ts-expect-error A caller must record an immutable original message ID before sending.
     await client.send(guard.peerId, send);

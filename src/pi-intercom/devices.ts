@@ -1,11 +1,14 @@
-import { execFile, spawn, type ExecFileException } from "node:child_process";
+import { execFile, spawn, type ChildProcess, type ExecFileException } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
+import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
 import { SendError, sendPacket } from "./broker/client-send.ts";
 import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
 import { isLastMessageResult } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import { resolveListedTarget } from "./connected-target.ts";
+import { BoundedLineBuffer } from "./harness/line-buffer.ts";
 import type {
   RemoteBatch,
   RemoteBatchItem,
@@ -74,25 +77,52 @@ const PRIVATE_SSH_OPTIONS = [
   "-o",
   "TCPKeepAlive=no",
 ];
-const SSH_TIMEOUT_MS = 30_000;
+const DETACH_PRIVATE_SSH = process.platform !== "win32";
+export const SSH_TIMEOUT_MS = 30_000;
 export const PUBLISH_LIVENESS_STALE_MS = 60_000;
 export const PUBLISH_PROBE_TIMEOUT_MS = 5000;
+
+function privateSshStop(child: ChildProcess): () => void {
+  if (!DETACH_PRIVATE_SSH) {
+    return () => {
+      child.kill();
+    };
+  }
+  let stopping = false;
+  return () => {
+    if (stopping || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    stopping = true;
+    // libuv can reap several children before delivering their exit callbacks.
+    // Let those callbacks finish before using the leader's numeric group ID.
+    setImmediate(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        trySignalChildTree(child, "SIGKILL");
+      }
+    });
+  };
+}
 
 /** One stream per destination, only while there is work to publish. EOF withdraws
  * the snapshot even when the sending broker is killed without running cleanup. */
 export function publishDeviceLeads(
   device: string,
   origin: string,
-  closed: (published: boolean, withdrawn: boolean) => void,
+  onClose: (published: boolean, withdrawn: boolean) => void,
 ): {
+  readonly closed: Promise<void>;
   readonly update: (frames: readonly string[]) => void;
   readonly withdraw: (frame: string) => void;
   readonly probe: () => void;
   readonly stop: () => void;
 } {
   const ssh = spawn("ssh", [...PRIVATE_SSH_OPTIONS, device, readCommand(true)], {
+    detached: DETACH_PRIVATE_SSH,
     stdio: ["pipe", "pipe", "ignore"],
   });
+  const stopSsh = privateSshStop(ssh);
+  const closed: PromiseWithResolvers<void> = Promise.withResolvers();
   let lastHeardAt: number | undefined;
   let deadline: NodeJS.Timeout | undefined;
   let publishDeadlineAt: number | undefined;
@@ -105,7 +135,8 @@ export function publishDeviceLeads(
     deadline = undefined;
     publishDeadlineAt = undefined;
     ssh.stdin.end();
-    ssh.kill();
+    ssh.stdout.destroy();
+    stopSsh();
   }
   function probe() {
     if (
@@ -166,9 +197,11 @@ export function publishDeviceLeads(
   );
   ssh.once("close", () => {
     clearTimeout(deadline);
-    closed(lastHeardAt !== undefined, withdrawing);
+    closed.resolve();
+    onClose(lastHeardAt !== undefined, withdrawing);
   });
   return {
+    closed: closed.promise,
     update(frames: readonly string[]): void {
       const wasWithdrawing = withdrawing;
       withdrawing = false;
@@ -256,68 +289,119 @@ interface Exit {
   readonly interruption: "timeout" | "cancelled" | undefined;
 }
 type Reply = Readonly<Record<string, unknown>>;
+type SshOutput = Pick<Exit, "error" | "stdout" | "stderr">;
 
-function run(
+function stopSshRequest(child: ChildProcess, stop: () => void): void {
+  stop();
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
+function startSshRequest(
+  args: readonly string[],
+  maxBuffer: number,
+  privateTransport: boolean,
+): {
+  readonly child: ChildProcess;
+  readonly output: Promise<SshOutput>;
+  readonly stop: () => void;
+} {
+  const output = Promise.withResolvers<SshOutput>();
+  if (!privateTransport || !DETACH_PRIVATE_SSH) {
+    const child = execFile(
+      "ssh",
+      args,
+      { encoding: "utf8", killSignal: "SIGKILL", maxBuffer },
+      (error, stdout, stderr) => output.resolve({ error, stdout, stderr }),
+    );
+    const stop = () => {
+      child.kill("SIGKILL");
+    };
+    return { child, output: output.promise, stop };
+  }
+
+  // execFile does not support detached. Only private transports own a group:
+  // a normal ControlPersist connection can leave a shared proxy in the original group.
+  const child = spawn("ssh", args, { detached: true, stdio: "pipe" });
+  const stop = privateSshStop(child);
+  const stdout = new BoundedLineBuffer(maxBuffer);
+  const stderr = new BoundedLineBuffer(maxBuffer);
+  let error: ExecFileException | null = null;
+  child.on("error", (cause) => {
+    error ??= cause;
+  });
+  for (const [stream, buffer] of [
+    [child.stdout, stdout],
+    [child.stderr, stderr],
+  ] as const) {
+    stream.on("data", (chunk: Buffer) => {
+      if (!buffer.append(chunk)) {
+        error ??= new Error("ssh output exceeded its limit");
+        stopSshRequest(child, stop);
+      }
+    });
+  }
+  child.once("close", (code, signal) => {
+    if (error === null && code !== 0) {
+      error = new Error("ssh failed");
+      if (code !== null) {
+        error.code = code;
+      }
+      if (signal !== null) {
+        error.signal = signal;
+      }
+    }
+    output.resolve({ error, stdout: stdout.take() ?? "", stderr: stderr.take() ?? "" });
+  });
+  return { child, output: output.promise, stop };
+}
+
+async function run(
   device: string,
   request: RemoteRequest | RemoteBatch,
   signal?: AbortSignal,
   timeoutMs = SSH_TIMEOUT_MS,
 ): Promise<Exit> {
-  return new Promise((resolve) => {
-    let requested = false;
-    const isList = request.command === "list";
-    const readOnly = request.command === "leads" || isList;
-    const options = request.command === "leads" ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const abort = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
-    const replyFrames = "requests" in request ? request.requests.length : 1;
-    const child = execFile(
-      "ssh",
-      [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
-      {
-        encoding: "utf8",
-        ...(isList ? { killSignal: "SIGKILL" } : { signal: abort }),
-        // Each result can occupy a broker frame; leave room for the SSH reply envelope.
-        maxBuffer: (replyFrames + 1) * MAX_FRAME_SIZE_BYTES,
-      },
-      (error, stdout, stderr) => {
-        abort.removeEventListener("abort", onAbort);
-        let interruption: Exit["interruption"];
-        if (abort.aborted) {
-          interruption = abort.reason === timeout.reason ? "timeout" : "cancelled";
-        }
-        resolve({ error, stdout, stderr, requested, interruption });
-      },
-    );
-    const endInput = () => child.stdin?.end();
-    const onAbort = () => {
-      if (isList) {
-        // execFile's AbortSignal sends SIGTERM and calls back before the SSH process exits.
-        child.kill("SIGKILL");
-        child.stdin?.destroy();
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-      } else {
-        endInput();
-      }
-    };
-    child.stdin?.on("error", () => {
-      // ssh can exit before it reads the request; its exit status says why.
-    });
-    if (abort.aborted) {
-      onAbort();
-    } else {
-      abort.addEventListener("abort", onAbort, { once: true });
-    }
-    child.stdout?.once("data", () => {
-      if (abort.aborted) {
-        endInput();
-        return;
-      }
+  if (signal?.aborted === true) {
+    return { error: null, stdout: "", stderr: "", requested: false, interruption: "cancelled" };
+  }
+  let requested = false;
+  let interruption: Exit["interruption"];
+  const privateTransport = request.command === "leads";
+  const readOnly = privateTransport || request.command === "list";
+  const options = privateTransport ? PRIVATE_SSH_OPTIONS : SSH_OPTIONS;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const abort = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+  const replyFrames = "requests" in request ? request.requests.length : 1;
+  const { child, output, stop } = startSshRequest(
+    [...options, device, readOnly ? readCommand(false) : REMOTE_COMMAND],
+    // Each result can occupy a broker frame; leave room for the SSH reply envelope.
+    (replyFrames + 1) * MAX_FRAME_SIZE_BYTES,
+    privateTransport,
+  );
+  // execFile's abort callback can run while SSH is still alive. Own cancellation
+  // and wait for close, releasing pipes even if SSH has already exited.
+  const cancellation = addAbortListener(abort, () => {
+    interruption = abort.reason === timeout.reason ? "timeout" : "cancelled";
+    stopSshRequest(child, stop);
+  });
+  child.stdin?.on("error", () => {
+    // ssh can exit before it reads the request; its exit status says why.
+  });
+  child.stdout?.once("data", () => {
+    if (!abort.aborted && child.stdin !== null && !child.stdin.destroyed) {
       requested = true;
-      child.stdin?.end(JSON.stringify(request));
+      child.stdin.end(JSON.stringify(request));
+    }
+  });
+  await new Promise<void>((closed) => {
+    child.once("close", () => {
+      cancellation[Symbol.dispose]();
+      closed();
     });
   });
+  return { ...(await output), requested, interruption };
 }
 
 function lastLine(text: string): string {
@@ -333,7 +417,7 @@ function replyOf({ stdout }: Exit): Reply | undefined {
   }
 }
 
-function noReply({ error, stderr, requested }: Exit): {
+function noReply({ error, stderr, requested, interruption }: Exit): {
   readonly reason: string;
   readonly unreachable: boolean;
   readonly ran: boolean;
@@ -348,15 +432,19 @@ function noReply({ error, stderr, requested }: Exit): {
   if (error?.code === SSH_FAILED) {
     return { reason: words === "" ? "ssh failed" : words, unreachable: true, ran: requested };
   }
-  return { reason: words === "" ? stopped(error) : words, unreachable: false, ran: requested };
+  return {
+    reason: words === "" ? stopped(error, interruption) : words,
+    unreachable: false,
+    ran: requested,
+  };
 }
 
-function stopped(error: ExecFileException | null): string {
-  if (
-    error?.name === "TimeoutError" ||
-    (isRecord(error?.cause) && error.cause["name"] === "TimeoutError")
-  ) {
+function stopped(error: ExecFileException | null, interruption: Exit["interruption"]): string {
+  if (interruption === "timeout") {
     return "ssh timed out";
+  }
+  if (interruption === "cancelled") {
+    return "The operation was aborted";
   }
   if (typeof error?.signal === "string") {
     return `ssh was stopped by ${error.signal}`;
@@ -422,10 +510,9 @@ function unanswered(
   device: string,
   messageId: string,
   exit: Exit,
-  signal?: AbortSignal,
 ): Extract<Exchange, { kind: "not-sent" | "unknown" }> {
   const { reason, unreachable, ran } = noReply(exit);
-  if (signal?.aborted === true) {
+  if (exit.interruption === "cancelled") {
     return ran
       ? { kind: "unknown", error: unknown(messageId, "Cancelled") }
       : { kind: "not-sent", error: notSent(messageId, new Error("Cancelled")) };
@@ -553,11 +640,9 @@ function sendReply(
   id: string,
   reply: Reply | undefined,
   exit: Exit,
-  signal?: AbortSignal,
 ): RemoteSendResult {
   const { device } = target;
-  const result =
-    reply === undefined ? unanswered(device, id, exit, signal) : exchange(device, id, reply);
+  const result = reply === undefined ? unanswered(device, id, exit) : exchange(device, id, reply);
   if (result.kind === "not-sent" || result.kind === "unknown") {
     throw result.error;
   }
@@ -787,7 +872,7 @@ export class RemoteDevices {
       message: { ...options, messageId },
     };
     const exit = await run(target.device, request, signal);
-    return sendReply(target, messageId, replyOf(exit), exit, signal);
+    return sendReply(target, messageId, replyOf(exit), exit);
   }
   async last(
     target: DeviceAddress,
@@ -882,7 +967,7 @@ export class RemoteDevices {
         return item;
       }
       const { index, messageId, target } = item.value;
-      return batchResult(() => sendReply(target, messageId, forItem(index), exit, signal));
+      return batchResult(() => sendReply(target, messageId, forItem(index), exit));
     });
   }
   async lastBatch(

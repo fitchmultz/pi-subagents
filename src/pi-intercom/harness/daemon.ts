@@ -14,7 +14,8 @@ import {
 } from "../broker/paths.ts";
 import { acquireSpawnClaim } from "../broker/spawn-claim.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
-import type { ToolResultLike } from "../runtime-types.ts";
+import { RemoteDevices } from "../devices.ts";
+import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import {
@@ -32,6 +33,7 @@ import {
 } from "./daemon-peers.ts";
 import {
   isSocketLive,
+  MCP_TOOL_TIMEOUT_MS,
   optionalNonEmptyString,
   optionalPositivePid,
   writeJsonLineAndEnd,
@@ -52,6 +54,7 @@ import {
   removeOwnedEndpoint,
 } from "./paths.ts";
 import type { ExternalPeer } from "./peer.ts";
+import { externalIntercomToolTimeout } from "./tool-budget.ts";
 import { isValidExternalSessionId, type OwnedEndpoint } from "./types.ts";
 
 const CODEX_TITLE_EVENTS: ReadonlySet<string> = new Set([
@@ -115,6 +118,7 @@ function updateOwner(entry: ManagedPeer, pid: number | undefined): void {
 
 export class ExternalHarnessHub {
   private readonly config: IntercomConfig;
+  private readonly devices: RemoteDevices;
   private readonly autoShutdownOnIdle: boolean;
   private readonly peers = new Map<string, ManagedPeer>();
   private readonly claudeToolUses = new Map<string, ClaudeToolCorrelation>();
@@ -142,6 +146,7 @@ export class ExternalHarnessHub {
       loadConfig(() => {
         // Silence config warnings in detached daemon mode.
       });
+    this.devices = new RemoteDevices(this.config, false);
     this.autoShutdownOnIdle = options.autoShutdownOnIdle ?? false;
   }
 
@@ -455,7 +460,21 @@ export class ExternalHarnessHub {
         const onClose = () => controller.abort();
         socket.once("close", onClose);
         try {
-          const result = await this.handleToolRequest(parsed, controller.signal);
+          const reportBudget =
+            parsed["reportToolBudget"] === true
+              ? (params: IntercomToolParams) => {
+                  const toolTimeoutMs = externalIntercomToolTimeout(
+                    params,
+                    this.config,
+                    this.devices,
+                  );
+                  if (toolTimeoutMs > MCP_TOOL_TIMEOUT_MS) {
+                    // Announce a long budget on the same socket before starting the operation.
+                    socket.write(`${JSON.stringify({ toolTimeoutMs })}\n`);
+                  }
+                }
+              : undefined;
+          const result = await this.handleToolRequest(parsed, controller.signal, reportBudget);
           writeJsonLineAndEnd(socket, { result });
         } finally {
           socket.off("close", onClose);
@@ -797,6 +816,7 @@ export class ExternalHarnessHub {
     tool: "intercom" | "delegate" | "agent_runs",
     args: unknown,
     signal: AbortSignal | undefined,
+    reportBudget: ((params: IntercomToolParams) => void) | undefined,
   ): Promise<ToolResultLike> {
     const parsed = parseExternalToolCall({ name: tool, arguments: args });
     if (!parsed.ok) {
@@ -806,6 +826,7 @@ export class ExternalHarnessHub {
     }
     switch (parsed.tool) {
       case "intercom":
+        reportBudget?.(parsed.value);
         return peer.executeTool(parsed.value, signal);
       case "delegate":
         return peer.executeDelegate(parsed.value, signal);
@@ -817,6 +838,7 @@ export class ExternalHarnessHub {
   private async handleToolRequest(
     request: Readonly<Record<string, unknown>>,
     signal: AbortSignal | undefined,
+    reportBudget: ((params: IntercomToolParams) => void) | undefined,
   ): Promise<ToolResultLike> {
     if (this.closed) {
       return toolError("The harness hub is shutting down.");
@@ -835,7 +857,7 @@ export class ExternalHarnessHub {
         ownerPid: optionalPositivePid(rawContext, "ownerPid"),
       });
       return "peer" in resolved
-        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal)
+        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal, reportBudget)
         : resolved;
     }
     if (request["harness"] === "codex") {
@@ -850,7 +872,7 @@ export class ExternalHarnessHub {
         ownerPid: optionalPositivePid(rawContext, "ownerPid"),
       });
       return "peer" in resolved
-        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal)
+        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal, reportBudget)
         : resolved;
     }
     return toolError(`Unsupported harness: ${String(request["harness"])}`);

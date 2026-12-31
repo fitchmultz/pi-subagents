@@ -54,36 +54,41 @@ function repository(host: string, path: string): string | undefined {
   return key(`${host}/${host === "github.com" ? slug.toLowerCase() : slug}`);
 }
 
-// Git's scp-like syntax and transport URLs identify the same hosted repository.
-function parseScpOrigin(address: string): string | undefined {
-  if (/^[A-Za-z]:[\\/]/u.test(address)) {
-    return;
+const SCP_ORIGIN = /^(?:([^/@:]+)@)?([\w.-]+):((?!\/\/)[^:].*)$/u;
+
+function originAddress(origin: string): string {
+  const raw = origin.trim();
+  if (!/^[\w.+-]+::/u.test(raw)) {
+    return raw;
   }
-  const scp = /^(?:[^/@:]+@)?([\w.-]+):((?!\/\/)[^:].*)$/u.exec(address);
-  if (scp?.[1] === undefined || scp[2] === undefined) {
-    return;
+  return (
+    /^(?:[\w.+-]+::)(?:.*::)?((?:https?|ssh|git):\/\/.+)$/iu.exec(raw)?.[1] ??
+    raw.slice(raw.lastIndexOf("::") + 2)
+  );
+}
+
+function parseOriginKey(address: string, configured: boolean): string | undefined {
+  // Git's scp-like syntax and transport URLs identify the same hosted repository.
+  const scp = /^[A-Za-z]:[\\/]/u.test(address) ? null : SCP_ORIGIN.exec(address);
+  if (scp?.[2] !== undefined && scp[3] !== undefined) {
+    // Have Git expand undotted, userless SCP aliases before choosing an identity.
+    if (configured && scp[1] === undefined && !scp[2].includes(".")) {
+      return;
+    }
+    return repository(sshHost(scp[2]), scp[3]);
   }
-  return repository(sshHost(scp[1]), scp[2]);
+  return transportOriginKey(address);
 }
 
 export function originKey(origin: string): string | undefined {
-  const trimmed = origin.trim();
-  if (trimmed === "") {
-    return;
-  }
-  const helper = /^[\w.+-]+::/u.test(trimmed);
-  const address = helper
-    ? /^(?:[\w.+-]+::)(?:.*::)?((?:https?|ssh|git):\/\/.+)$/iu.exec(trimmed)?.[1]
-    : trimmed;
-  if (address === undefined) {
-    return parseScpOrigin(trimmed.slice(trimmed.lastIndexOf("::") + 2));
-  }
-  if (!helper) {
-    const scpKey = parseScpOrigin(address);
-    if (scpKey !== undefined) {
-      return scpKey;
-    }
-  }
+  return parseOriginKey(originAddress(origin), false);
+}
+
+export function configuredOriginKey(origin: string): string | undefined {
+  return parseOriginKey(originAddress(origin), true);
+}
+
+function transportOriginKey(address: string): string | undefined {
   const url = URL.parse(address);
   if (!url || !["https:", "http:", "ssh:", "git:"].includes(url.protocol)) {
     return;

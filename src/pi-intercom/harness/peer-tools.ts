@@ -155,10 +155,7 @@ async function dispatchExternalSend(
 ) {
   const options = sendOptions(call.params);
   return target.kind === "local"
-    ? {
-        ...(await active.send(target, options)),
-        ...(target.exact === true ? { recipient: target.to } : {}),
-      }
+    ? { ...(await active.send(target, options, call.signal)), recipient: target.to }
     : await peer.devices.send(active, target, {
         options,
         signal: call.signal,
@@ -180,13 +177,19 @@ async function executeSend(
       options: sendOptions(params),
       signal,
       from: peer.senderInfo?.(),
-      isReply: () => params.exact === true,
+      intent: { exact: params.exact },
       accepted: (name, result, recipient) => sentResult(peer, name, result, recipient),
     });
   }
   let progress: SendProgress = { kind: "not-sent" };
   try {
-    const target = await resolveSendTarget(active, peer.devices, to, () => params.exact === true);
+    const target = await resolveSendTarget(
+      active,
+      peer.devices,
+      to,
+      { exact: params.exact },
+      signal,
+    );
     signal?.throwIfAborted();
     if (target === null) {
       return missingLocalTarget(to);

@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { IntercomClient, SendError } from "./broker/client.ts";
+import { BROKER_RECONNECT_CODE, IntercomClient, SendError } from "./broker/client.ts";
 import type { BrokerTarget } from "./broker/targets.ts";
-import { resolveSessionGitContext, type SessionGitContext } from "./session-targets.ts";
+import { projectPresence, ProjectGitRefresh } from "./project-presence.ts";
+import type { SessionGitContext } from "./session-targets.ts";
+import { PresenceDeduper } from "./transport.ts";
 import { loadConfig as loadIntercomConfig, type IntercomConfig } from "./config.ts";
 import { LAST_MESSAGE_TIMEOUT_ERROR } from "./broker/last.ts";
-import type { Message, SendResult, SessionInfo } from "./types.ts";
+import { withoutMachineKey, type Message, type SendResult, type SessionInfo } from "./types.ts";
 import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
 import { Fault, cancelled, log, wait } from "./bridge-protocol.ts";
@@ -58,6 +60,15 @@ export class Session {
   private readonly expires: number;
   private client: IntercomClient;
   private gitContext?: SessionGitContext;
+  private readonly gitPresence = new PresenceDeduper();
+  private readonly gitRefresh = new ProjectGitRefresh({
+    cwd: () => (this.closeReason === undefined ? this.identity.cwd : undefined),
+    context: () => this.gitContext,
+    publish: (git) => {
+      this.gitContext = git;
+      this.syncGitPresence();
+    },
+  });
   private readonly retiringClients = new Set<Promise<void>>();
   private readonly requests = new Set<AbortController>();
   private readonly inbox: Mailbox;
@@ -195,20 +206,18 @@ export class Session {
   }
 
   private async establish(client: IntercomClient): Promise<void> {
-    const git = await resolveSessionGitContext(this.identity.cwd, undefined, this.gitContext);
+    await this.gitRefresh.refresh();
     this.guard();
-    this.gitContext = git;
-    const { gitPending: _gitPending, ...gitPresence } = git;
-    await client.connect(
-      {
-        name: this.identity.name,
-        model: REMOTE_BRIDGE_MODEL,
-        ...(this.inbox.persistent ? { durableMailbox: true } : {}),
-        ...gitPresence,
-        status: "idle",
-      },
-      this.selfId,
-    );
+    const { gitPending: _gitPending, ...gitPresence } = { ...this.gitContext };
+    const registration: Omit<SessionInfo, "id"> = {
+      name: this.identity.name,
+      model: REMOTE_BRIDGE_MODEL,
+      ...(this.inbox.persistent ? { durableMailbox: true } : {}),
+      cwd: this.identity.cwd,
+      ...gitPresence,
+      status: "idle",
+    };
+    await client.connect(registration, this.selfId);
     this.guard();
     if (this.client !== client) {
       await this.establish(this.client);
@@ -223,6 +232,8 @@ export class Session {
       this.close(fault);
       throw fault;
     }
+    this.gitPresence.seed(registration);
+    this.syncGitPresence();
     this.presence();
     log("registered", this.fields());
   }
@@ -306,6 +317,7 @@ export class Session {
       }
     });
     this.phase = { kind: "retiring", reason: fault, task };
+    this.gitRefresh.reset();
     clearTimeout(this.lease);
     this.flushEmptyPolls();
     for (const controller of this.requests) {
@@ -346,7 +358,7 @@ export class Session {
   private storeReceive(from: SessionInfo, message: Message): void {
     let result: "stored" | "duplicate" | "lost";
     try {
-      result = this.inbox.add({ from, message });
+      result = this.inbox.add({ from: withoutMachineKey(from), message });
     } catch {
       log("inbox_overflow", {
         ...this.fields(),
@@ -388,6 +400,16 @@ export class Session {
     }
     this.client.updatePresence(this.inbox.presence());
   }
+  private syncGitPresence(): void {
+    const git = this.gitContext;
+    if (git === undefined || this.closeReason || !this.client.isConnected()) {
+      return;
+    }
+    const delta = this.gitPresence.delta(projectPresence(git.cwd, git));
+    if (delta !== null) {
+      this.client.updatePresence(delta);
+    }
+  }
   private async brokerRequest<T>(
     signal: AbortSignal,
     request: (client: IntercomClient) => Promise<T>,
@@ -399,7 +421,13 @@ export class Session {
     } catch (error) {
       // Only the ordered reconnect frame replaces this client. All accepted sends
       // precede that barrier; a socket failure with unknown delivery never retries.
-      if (this.client === client) {
+      if (
+        this.client === client ||
+        signal.aborted ||
+        (error instanceof SendError &&
+          error.outcome.kind === "unconfirmed" &&
+          !hasErrorCode(error.cause, BROKER_RECONNECT_CODE))
+      ) {
         throw error;
       }
       await this.connect(signal);
@@ -456,7 +484,9 @@ export class Session {
     if ("error" in result && result.error === LAST_MESSAGE_TIMEOUT_ERROR) {
       throw timedOut();
     }
-    return { ...result };
+    return "error" in result
+      ? { ...result }
+      : { ...result, session: withoutMachineKey(result.session) };
   }
   async send(
     target: string | BrokerTarget,
@@ -475,9 +505,7 @@ export class Session {
     try {
       result = await this.brokerRequest(signal, (client) => {
         this.guard(signal);
-        // Cancellation retires the session and fails pending sends. Let the
-        // transport classify the outcome before translating the cancellation.
-        return client.send(target, { text: message, ...options, messageId: id });
+        return client.send(target, { text: message, ...options, messageId: id }, signal);
       });
     } catch (error) {
       if (!(error instanceof SendError)) {
@@ -506,7 +534,8 @@ export class Session {
               "send_unconfirmed",
               "Broker acknowledgement was not received; delivery is unknown. Do not automatically retry.",
             );
-      this.close(fault);
+      // An expired acknowledgement only leaves this send unconfirmed. The
+      // socket's error/disconnect handlers own transport-wide retirement.
       throw unconfirmed(fault, id);
     }
     this.guard(signal, result.accepted ? id : undefined);
@@ -606,6 +635,7 @@ export class Session {
       case "POST /v1/register":
         return { sessionId: this.client.sessionId, name: this.identity.name };
       case "GET /v1/list":
+        await this.gitRefresh.wait(context.signal);
         return {
           sessionId: this.client.sessionId,
           sessions: bridgeSessionList(await this.peers(context.signal)),

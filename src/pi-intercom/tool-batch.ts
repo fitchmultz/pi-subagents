@@ -106,10 +106,10 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
   const names = [...new Set(targets.map((to) => to.trim()))];
   const multipleLocal = names.filter((to) => devices.destination(to)?.kind !== "remote").length > 1;
   let snapshot: ReturnType<IntercomTransport["listSessions"]> | undefined;
-  const lookup = multipleLocal
+  const lookup: BatchRouting<T>["active"] = multipleLocal
     ? {
-        listSessions() {
-          snapshot ??= active.listSessions();
+        listSessions(_target, options) {
+          snapshot ??= active.listSessions(undefined, options);
           return snapshot;
         },
       }

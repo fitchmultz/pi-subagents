@@ -6,13 +6,15 @@ import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
-import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { connectIntercom } from "../../src/intercom-client.ts";
+import { IntercomClient, SendError } from "../../src/pi-intercom/broker/client.ts";
 import {
   createMessageReader,
   MAX_FRAME_SIZE_BYTES,
   writeMessage,
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { waitFor, waitForValue } from "../support/native-readiness.ts";
 import { assertDefined, record, text } from "../support/assertions.ts";
@@ -74,6 +76,186 @@ async function rawSender(t: TestContext) {
   };
   return { id, write, frame, send };
 }
+
+async function observeSocket<T>(t: TestContext, connect: () => Promise<T>) {
+  const mock = t.mock.method(net, "connect");
+  const client = await connect().finally(() => mock.mock.restore());
+  const socket = mock.mock.calls[0]?.result;
+  assert.ok(socket instanceof net.Socket);
+  return { client, socket };
+}
+
+const receiptRoot = "receipt-order-receiver";
+const receiptPeer = nativePeerId(receiptRoot);
+const receiptGuard = {
+  rootSessionId: receiptRoot,
+  peerId: receiptPeer,
+  incarnation: "initial",
+  applicationGuard: "consent",
+};
+
+async function receiptRecipient(t: TestContext) {
+  const recipient = new IntercomClient();
+  deferCleanup(t, () => recipient.disconnect());
+  await recipient.connect(
+    {
+      cwd: ".",
+      model: "m",
+      rootSessionId: receiptRoot,
+      incarnation: receiptGuard.incarnation,
+      applicationGuard: receiptGuard.applicationGuard,
+      guardedDelivery: 1,
+    },
+    receiptPeer,
+  );
+  return recipient;
+}
+
+nodeTest(
+  "delayed delivery failures cannot resolve a same-ID retry that reached the recipient",
+  { timeout: 10_000 },
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const { client: sender, socket } = await observeSocket(t, () =>
+      connectIntercom({ spawn: false, session: { cwd: ".", model: "m" }, sendTimeoutMs: 140 }),
+    );
+    deferCleanup(t, () => {
+      socket.resume();
+      return sender.disconnect();
+    });
+    const send = (messageId: string) =>
+      sender.send(receiptPeer, { text: messageId, messageId, guard: receiptGuard });
+    // Keep the broker's real responses queued at the sender while its deadlines expire.
+    socket.pause();
+    const repeatedId = "repeat";
+    const unconfirmed = (messageId: string) =>
+      assert.rejects(send(messageId), (error: unknown) => {
+        assert.ok(error instanceof SendError);
+        assert.equal(error.message, "Send timeout");
+        assert.deepEqual(error.outcome, { kind: "unconfirmed", messageId });
+        return true;
+      });
+    await unconfirmed(repeatedId);
+    await Promise.all([unconfirmed(repeatedId), unconfirmed("drain-without-pending")]);
+
+    const recipient = await receiptRecipient(t);
+    const arrivals: string[] = [];
+    const delivered = Promise.withResolvers<undefined>();
+    recipient.on("message", (_from: SessionInfo, message: Message) => {
+      arrivals.push(message.id);
+      if (message.id === repeatedId) {
+        delivered.resolve(undefined);
+      }
+    });
+    const other = send("independent");
+    const retry = send(repeatedId);
+    const receipts = Promise.all([other, retry]);
+    await assert.rejects(send(repeatedId), /already has a pending send/u);
+    await Promise.race([receipts, delivered.promise]);
+    assert.deepEqual(
+      arrivals,
+      ["independent", repeatedId],
+      "both sends reached the real recipient",
+    );
+    socket.resume();
+    assert.deepEqual(await receipts, [
+      { id: "independent", accepted: true, delivered: true },
+      { id: repeatedId, accepted: true, delivered: true },
+    ]);
+    const drained = once(recipient, "message");
+    assert.deepEqual(await send("drain-without-pending"), {
+      id: "drain-without-pending",
+      accepted: true,
+      delivered: true,
+    });
+    await drained;
+    assert.deepEqual(arrivals, ["independent", repeatedId, "drain-without-pending"]);
+  },
+);
+
+nodeTest(
+  "only handed-off aborted sends leave receipts to drain on their socket",
+  { timeout: 10_000 },
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const recipient = await receiptRecipient(t);
+    const sender = new IntercomClient({ sendTimeoutMs: 1000 });
+    sender.on("error", (error: Error) => assert.fail(error.message));
+    const session = { cwd: ".", model: "m" };
+    const { socket } = await observeSocket(t, () => sender.connect(session));
+    deferCleanup(t, () => {
+      socket.resume();
+      return sender.disconnect();
+    });
+    const send = (messageId: string, signal?: AbortSignal, guard = receiptGuard) =>
+      sender.send(receiptPeer, { text: messageId, messageId, guard }, signal);
+
+    const admitAndAbort = async (messageId: string, guard = receiptGuard) => {
+      socket.pause();
+      const controller = new AbortController();
+      const received = once(recipient, "message");
+      const rejected = assert.rejects(
+        send(messageId, controller.signal, guard),
+        (error: unknown) => {
+          assert.ok(error instanceof SendError);
+          assert.equal(error.message, "fixture abort");
+          assert.deepEqual(error.outcome, { kind: "unconfirmed", messageId });
+          return true;
+        },
+      );
+      await Promise.race([received, rejected]);
+      assert.equal(record((await received)[1])["id"], messageId);
+      controller.abort(new Error("fixture abort"));
+      await rejected;
+    };
+
+    socket.pause();
+    const earlier = once(recipient, "message");
+    const independent = send("independent-before-abort");
+    await Promise.race([earlier, independent]);
+    assert.equal(record((await earlier)[1])["id"], "independent-before-abort");
+    await admitAndAbort("aborted");
+    const current = { ...receiptGuard, applicationGuard: "new-consent" };
+    recipient.updatePresence({ applicationGuard: current.applicationGuard });
+    await recipient.listSessions();
+    const retry = send("aborted");
+    const witness = once(recipient, "message");
+    const receipts = Promise.all([independent, retry, send("witness", undefined, current)]);
+    await Promise.race([witness, receipts]);
+    socket.resume();
+    assert.deepEqual(await receipts, [
+      { id: "independent-before-abort", accepted: true, delivered: true },
+      { id: "aborted", accepted: false, delivered: false, reason: "Guarded target changed" },
+      { id: "witness", accepted: true, delivered: true },
+    ]);
+
+    await assert.rejects(
+      send("before-write", AbortSignal.abort(new Error("already aborted")), current),
+      /already aborted/u,
+    );
+    t.mock.method(
+      socket,
+      "write",
+      () => {
+        throw new Error("not handed off");
+      },
+      { times: 1 },
+    );
+    await assert.rejects(send("before-write", undefined, current), /not handed off/u);
+    const written = once(recipient, "message");
+    assert.equal((await send("before-write", undefined, current)).delivered, true);
+    assert.equal(record((await written)[1])["id"], "before-write");
+
+    await admitAndAbort("old-socket", current);
+    const disconnected = once(sender, "disconnected");
+    socket.destroy();
+    await disconnected;
+    await sender.connect(session);
+    assert.equal((await send("old-socket", undefined, current)).delivered, true);
+  },
+);
 
 nodeTest("Unix alias receipts identify the peer that sends the reply", async (t) => {
   isolatedAgent(t);

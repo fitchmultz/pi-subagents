@@ -51,10 +51,11 @@ export function formatLastPage(
     result.latestTurnError === undefined
       ? ""
       : `\nLatest turn failed (${result.latestTurnError.entryId}): ${result.latestTurnError.error}`;
+  const recipient = device === undefined ? result.session.id : `${result.session.id}@${device}`;
   const next =
     result.nextOffset === undefined
       ? ""
-      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: device === undefined ? result.session.id : `${result.session.id}@${device}`, exact: true, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
+      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: recipient, exact: true, entryId: result.entryId, offset: result.nextOffset, ...(limit !== undefined ? { limit } : {}) })})`;
   return {
     content: [
       { type: "text", text: result.text },
@@ -63,7 +64,7 @@ export function formatLastPage(
         text: `Session: ${identity}\nStatus: ${result.session.status ?? "unknown"}${failure}\n${page}${end}${next}`,
       },
     ],
-    details: { ...result },
+    details: { ...result, recipient },
   };
 }
 
@@ -101,18 +102,21 @@ export async function executeLastTool(
     }
     try {
       signal?.throwIfAborted();
-      const targetName = address?.name ?? name;
+      const targetName = address?.name ?? name.trim();
       const resolved =
         exact === true
           ? targetName
           : await resolveConnectedTarget(lookup, targetName, address?.suffix);
-      const target = resolved === null ? targetName : ({ to: resolved, exact: true } as const);
+      if (resolved === null) {
+        signal?.throwIfAborted();
+        return { result: toolError("Session not found") };
+      }
       return {
-        local: resolved ?? targetName,
+        local: resolved,
         run: async () => {
           try {
             signal?.throwIfAborted();
-            return render(await active.last(target, query, signal));
+            return render(await active.last({ to: resolved, exact: true }, query, signal));
           } catch (error) {
             return lastFailure(error);
           }
@@ -172,6 +176,13 @@ interface ToolOwners {
   readonly devices: LastDevices;
   readonly inspection: Readonly<Pick<IntercomInspection, "list" | "listDevices" | "status">>;
 }
+
+function actionCancelled(action: IntercomToolParams["action"]): ToolResultLike {
+  return action === "send"
+    ? sendCancelled()
+    : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
+}
+
 export class IntercomTools {
   private readonly owners: ToolOwners;
   constructor(owners: ToolOwners) {
@@ -212,25 +223,28 @@ export class IntercomTools {
     ctx: ExtensionContext,
     onUpdate?: (result: ToolResultLike) => void,
   ): Promise<ToolResultLike> {
-    if (params.exact === true && params.action !== "last") {
-      return toolError("'exact' is only valid for action='last'.");
-    }
     const invalid = validateIntercomArguments(params);
     if (invalid) {
       return invalid;
     }
-    if (signal?.aborted === true) {
-      return params.action === "send"
-        ? sendCancelled()
-        : toolError("Intercom action cancelled.", { reasonCode: "cancelled" });
-    }
     let active: IntercomTransport;
     try {
+      signal?.throwIfAborted();
       active = await this.owners.connection.ensure();
     } catch (error) {
-      return toolError(`Intercom not connected: ${errorMessage(error)}`);
+      return signal?.aborted === true
+        ? actionCancelled(params.action)
+        : toolError(`Intercom not connected: ${errorMessage(error)}`);
     }
-    await this.owners.connection.syncGitContextIfCwdChanged(ctx);
+    try {
+      await this.owners.connection.syncGitContextIfCwdChanged(ctx, signal);
+      signal?.throwIfAborted();
+    } catch (error) {
+      if (signal?.aborted === true) {
+        return actionCancelled(params.action);
+      }
+      throw error;
+    }
     this.owners.connection.syncIdentity(ctx.sessionManager.getSessionId());
 
     switch (params.action) {

@@ -13,7 +13,8 @@ import { RemoteDevices } from "../devices.ts";
 import { readLastMessage } from "../last-message.ts";
 import { normalizeLine, previewText } from "../message-format.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
-import { resolveSessionGitContext, type SessionGitContext } from "../session-targets.ts";
+import { projectPresence, ProjectGitRefresh } from "../project-presence.ts";
+import type { SessionGitContext } from "../session-targets.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "../transport.ts";
 import {
   isLastMessageQuery,
@@ -127,7 +128,14 @@ export class ExternalPeer {
   private cachedError?: { readonly entryId: string; readonly error: string } | undefined;
 
   private gitContext?: SessionGitContext | undefined;
-  private gitRefresh: AbortController | null = null;
+  private readonly gitRefresh = new ProjectGitRefresh({
+    cwd: () => (this.closed ? undefined : this.cwd),
+    context: () => this.gitContext,
+    publish: (git) => {
+      this.gitContext = git;
+      this.syncPresence();
+    },
+  });
 
   constructor(
     sessionId: string,
@@ -282,17 +290,6 @@ export class ExternalPeer {
     this.lastIntercomActivity = Date.now();
   }
 
-  private gitPresence() {
-    const git = this.gitContext?.cwd === this.cwd ? this.gitContext : undefined;
-    return {
-      cwd: this.cwd,
-      projectId: git?.projectId ?? null,
-      repoKey: git?.repoKey ?? null,
-      gitRepo: git?.gitRepo ?? null,
-      gitBranch: git?.gitBranch ?? null,
-    };
-  }
-
   syncPresence(): void {
     if (this.closed || !this.client || !this.client.isConnected()) {
       return;
@@ -308,47 +305,12 @@ export class ExternalPeer {
       workingOn: this.workingOn ?? null,
       workingOnUpdatedAt: this.workingOnUpdatedAt ?? null,
       lastTurnError: this.cachedError?.error ?? null,
-      ...this.gitPresence(),
+      ...projectPresence(this.cwd, this.gitContext),
     };
     const delta = this.presence.delta(patch);
     if (delta !== null) {
       this.client.updatePresence(delta);
     }
-  }
-
-  private refreshGitContext(): void {
-    if (this.closed) {
-      return;
-    }
-    const cwd = this.cwd;
-    this.gitRefresh?.abort();
-    const controller = new AbortController();
-    this.gitRefresh = controller;
-    void resolveSessionGitContext(cwd, controller.signal, this.gitContext)
-      .then((git) => {
-        if (this.closed || this.gitRefresh !== controller) {
-          return;
-        }
-        const prev = this.gitContext;
-        const changed =
-          git.cwd !== prev?.cwd ||
-          git.projectId !== prev.projectId ||
-          git.repoKey !== prev.repoKey ||
-          git.gitRepo !== prev.gitRepo ||
-          git.gitBranch !== prev.gitBranch;
-        this.gitContext = git;
-        if (changed) {
-          this.syncPresence();
-        }
-      })
-      .catch(() => {
-        // Git context is best-effort.
-      })
-      .finally(() => {
-        if (this.gitRefresh === controller) {
-          this.gitRefresh = null;
-        }
-      });
   }
 
   private clearReconnectTimer(): void {
@@ -521,13 +483,9 @@ export class ExternalPeer {
   }
 
   private async connectOnce(): Promise<IntercomTransport> {
-    const cwd = this.cwd;
-    const gitContext = await resolveSessionGitContext(cwd, undefined, this.gitContext);
+    await this.gitRefresh.refresh();
     if (this.isClosed()) {
       throw new Error(`${this.label} intercom peer is closed.`);
-    }
-    if (this.cwd === cwd) {
-      this.gitContext = gitContext;
     }
     const registration = this.registration();
     const next = await this.connectOrSpawn(registration);
@@ -765,8 +723,12 @@ export class ExternalPeer {
     if (nextCwd !== undefined && nextCwd !== this.cwd) {
       this.cwd = nextCwd;
       this.gitContext = undefined;
-      this.refreshGitContext();
       changed = true;
+    }
+    if (nextCwd !== undefined) {
+      this.gitRefresh.refresh().catch(() => {
+        // Metadata updates do not wait on Git.
+      });
     }
     const nextTranscript = nonEmpty(update.transcriptPath);
     if (nextTranscript !== undefined) {
@@ -869,7 +831,13 @@ export class ExternalPeer {
     this.activeOperations += 1;
     try {
       const toolPeer: ExternalToolPeer = {
-        ensureConnected: () => this.ensureConnected(),
+        ensureConnected: async () => {
+          const active = await this.ensureConnected();
+          if (params.action === "list" || params.action === "status") {
+            await this.gitRefresh.wait(signal);
+          }
+          return active;
+        },
         devices: this.devices,
         wakeStatusNote: () => this.adapter.wakeStatusNote(this.sessionId),
         queuedInboundCount: () => this.inboundQueue.length,
@@ -922,8 +890,7 @@ export class ExternalPeer {
     this.cancelWakes();
     this.inboundQueue.clear();
     this.unrecordedNotices.clear();
-    this.gitRefresh?.abort();
-    this.gitRefresh = null;
+    this.gitRefresh.reset();
     const connecting = this.connecting;
     this.connecting = null;
     const agentsLoading = this.agentsLoading;

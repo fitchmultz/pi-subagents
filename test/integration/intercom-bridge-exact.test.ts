@@ -15,11 +15,11 @@ import {
 import { getBrokerRuntimeDir, getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import type { UnknownRecord } from "../../src/shared/unknown.ts";
-import { json, readJson, record, records, text } from "../support/assertions.ts";
+import { json, numberValue, readJson, record, records, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
 import { nextMessage, repo } from "../support/intercom-bridge-integration.ts";
-import { startBroker } from "../support/pi-intercom-broker.ts";
+import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 
 // Let the real broker receive requests normally, but gate one frame to place a peer
 // change or transport failure exactly between two otherwise adjacent operations.
@@ -82,6 +82,7 @@ nodeTest(
   "HTTPS pins a listed identity through selection and broker dispatch",
   { timeout: 20000 },
   async (t) => {
+    isolatedAgent(t);
     const cwd = text(process.env["HOME"]);
     const keys = join(cwd, "keys");
     const { stdout } = await exec(process.execPath, [
@@ -106,17 +107,37 @@ nodeTest(
       PI_INTERCOM_RUNTIME_DIR: relay.runtime,
     });
     deferCleanup(t, () => stop(bridge.child));
-    const { api } = await bridgeApi(bridge, credential);
+    const { api, url } = await bridgeApi(bridge, credential);
+    const cliEnv = {
+      ...process.env,
+      INTERCOM_BRIDGE_URL: url,
+      INTERCOM_BRIDGE_CA: credential.ca,
+      INTERCOM_BRIDGE_CERT: credential.cert,
+      INTERCOM_BRIDGE_KEY: credential.key,
+    };
+    const cli = async (...args: readonly string[]) =>
+      json(
+        (
+          await exec(process.execPath, [join(repo, "scripts/intercom-remote.mjs"), ...args], {
+            env: cliEnv,
+          })
+        ).stdout,
+      );
     const register = async (id: string, name: string) => {
       const client = new IntercomClient();
       deferCleanup(t, () => client.disconnect());
-      client.on("last_request", ({ requestId }: ReturnType<typeof lastRequest>) => {
+      client.on("last_request", ({ requestId, query }: ReturnType<typeof lastRequest>) => {
+        assert.ok(!("messageId" in query));
+        const { offset = 0, limit = name.length } = query;
+        const page = name.slice(offset, offset + limit);
+        const nextOffset = offset + page.length;
         client.respondLast(requestId, {
           session: { id, name, cwd, model: "fixture" },
           entryId: "fixture-entry",
-          text: name,
-          offset: 0,
+          text: page,
+          offset,
           totalLength: name.length,
+          ...(nextOffset < name.length ? { nextOffset } : {}),
         });
       });
       await client.connect({ name, cwd, model: "fixture" }, id);
@@ -192,6 +213,25 @@ nodeTest(
 
     // The late broker fallback would select this peer by name.
     const replacement = await register(`${id}-replacement`, id);
+    const first = await cli("last", "--to", "original", "--limit", "3");
+    const firstId = text(record(first["session"])["id"]);
+    assert.equal(firstId, id);
+    assert.equal(first["text"], "ori");
+    const continuation = [
+      "last",
+      "--to",
+      firstId,
+      "--entry-id",
+      text(first["entryId"]),
+      "--offset",
+      String(numberValue(first["nextOffset"])),
+    ];
+    await t.test("CLI continues a history page on the exact peer ID", async () => {
+      const next = await cli(...continuation, "--exact");
+      assert.equal(record(next["session"])["id"], id);
+      assert.equal(next["entryId"], first["entryId"]);
+      assert.equal(next["text"], "ginal");
+    });
     for (const [route, frame, exact] of [
       ["send", "send", true],
       ["last", "last_request", true],
@@ -226,6 +266,46 @@ nodeTest(
         "peer_offline",
       );
     }
+    const replacementId = text(replacement.sessionId);
+    await t.test(
+      "CLI exact continuation cannot read a replacement with the same entry ID",
+      async () => {
+        const fallback = await cli(...continuation);
+        assert.equal(record(fallback["session"])["id"], replacementId);
+        assert.equal(fallback["entryId"], first["entryId"]);
+        assert.equal(fallback["text"], "ker01");
+        await assert.rejects(cli(...continuation, "--exact"), /"code": "peer_offline"/u);
+      },
+    );
+    await t.test(
+      "CLI exact send refuses a stale ID while ordinary names still resolve",
+      async () => {
+        const ordinaryIncoming = nextMessage(replacement);
+        const ordinary = await cli("send", "--to", id, "--message", "name lookup");
+        assert.equal(ordinary["recipient"], replacementId);
+        assert.equal((await ordinaryIncoming).message.content.text, "name lookup");
+        await assert.rejects(
+          cli("send", "--to", id, "--exact", "--message", "stale ID"),
+          /"code": "peer_offline"/u,
+        );
+
+        const pinnedIncoming = nextMessage(replacement);
+        const pinned = await cli(
+          "send",
+          "--to",
+          replacementId,
+          "--exact",
+          "--message",
+          "full ID",
+          "--id",
+          " pinned message ",
+        );
+        assert.equal(pinned["accepted"], true);
+        assert.equal(pinned["recipient"], replacementId);
+        assert.equal(pinned["id"], " pinned message ");
+        assert.equal((await pinnedIncoming).message.id, pinned["id"]);
+      },
+    );
     const alias = await register(nativePeerId(id), "native");
     const aliasId = text(alias.sessionId);
     for (const route of ["send", "last"]) {
@@ -242,6 +322,31 @@ nodeTest(
         "peer_offline",
       );
     }
+
+    await t.test("HTTPS chooses literal IDs and still rejects wrong-case ambiguity", async () => {
+      await register("CasePeer-ID", "mixed case");
+      await register("casepeer-id", "lowercase");
+      const send = await api("send", input("send", "CasePeer-ID"));
+      const last = await api("last", input("last", "casepeer-id"));
+      assert.deepEqual(
+        [send.status, send.body["recipient"], last.status, last.body["text"]],
+        [200, "CasePeer-ID", 200, "lowercase"],
+      );
+      for (const route of ["send", "last"]) {
+        const ambiguous = await api(route, input(route, "CASEPEER-ID"));
+        assert.equal(ambiguous.status, 409);
+        assert.equal(record(ambiguous.body["error"])["code"], "ambiguous_target");
+      }
+    });
+    await t.test("HTTPS chooses a literal ID before the raw native alias", async () => {
+      await register(id, "literal");
+      const send = await api("send", input("send", id));
+      const last = await api("last", input("last", id));
+      assert.deepEqual(
+        [send.status, send.body["recipient"], last.status, last.body["text"]],
+        [200, id, 200, "literal"],
+      );
+    });
 
     for (const mode of ["broker_disconnected", "broker_unavailable", "shutting_down"]) {
       await t.test(`keeps delivery uncertain after ${mode}`, async () => {

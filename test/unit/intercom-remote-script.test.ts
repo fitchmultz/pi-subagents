@@ -60,6 +60,19 @@ nodeTest("remote helper rejects deadlines that cannot be represented by a Node t
   assert.equal(record(json(accepted.stderr)["error"])["code"], "local_error");
 });
 
+nodeTest("remote helper validates --exact with other action options", async () => {
+  for (const [args, expected] of [
+    [["list", "--exact"], /Unexpected arguments for this action/u],
+    [["last", "--to", "peer", "--exact", "--exact"], /--exact must not be repeated/u],
+  ] as const) {
+    const result = await run(args, cleanEnv());
+    assert.equal(result.code, 2);
+    const error = record(json(result.stderr)["error"]);
+    assert.equal(error["code"], "invalid_arguments");
+    assert.match(text(error["message"]), expected);
+  }
+});
+
 nodeTest("local TLS validation failures are known-config errors", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pib-remote-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

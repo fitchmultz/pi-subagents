@@ -87,11 +87,12 @@ class RequestProgress {
   promote(): void {
     this.scope = this.target;
   }
-  cancel(fault: Readonly<Fault>): void {
-    if (!this.cancellation.signal.aborted) {
-      this.cancellation.abort(fault);
+  cancel(fault: Readonly<Fault>, scope = this.scope): void {
+    if (this.cancellation.signal.aborted) {
+      return;
     }
-    if (this.scope === "request") {
+    this.cancellation.abort(fault);
+    if (scope === "request") {
       this.controller?.abort(fault);
     } else {
       this.session?.close(fault);
@@ -107,6 +108,7 @@ class RequestProgress {
             "request_timeout",
             "HTTP operation deadline exceeded; delivery may be unknown.",
           ),
+          "request",
         ),
       Math.min(MAX_TIMEOUT_MS, Math.max(1, ms - (performance.now() - this.started))),
     );

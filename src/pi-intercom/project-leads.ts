@@ -79,14 +79,18 @@ interface RequestPaths {
   tracked?: string[];
 }
 
+interface LeadProject {
+  readonly project: string | undefined;
+  readonly repoKey: string | undefined;
+}
+
 interface LeadRead {
   readonly controller: AbortController;
   readonly cwd: string;
   readonly workKey: string | undefined;
   task?: Promise<void>;
-  scope?: {
+  scope?: LeadProject & {
     readonly client: Client;
-    readonly project: string | undefined;
     readonly branch: string | undefined;
     readonly claim: string | undefined;
   };
@@ -107,7 +111,7 @@ export function registerProjectLeads(
   let running = false;
   let children = false;
   let request: RequestPaths | undefined;
-  let observedProject: string | undefined;
+  let observedProject: LeadProject | undefined;
   let last: string | undefined;
   let published:
     | { readonly client: Client; readonly project: string | undefined; readonly payload: string }
@@ -361,9 +365,20 @@ export function registerProjectLeads(
       scope !== undefined &&
       (scope.client !== connection.projectClient ||
         scope.project !== currentProject() ||
+        scope.repoKey !== lifecycle.gitContext?.repoKey ||
         scope.branch !== lifecycle.gitContext?.gitBranch ||
         scope.claim !== lifecycle.workingOn)
     );
+  }
+
+  function refreshProject({ project, repoKey }: LeadProject, start: boolean): boolean {
+    const refresh =
+      start || project !== observedProject?.project || repoKey !== observedProject?.repoKey;
+    observedProject = { project, repoKey };
+    if (refresh) {
+      publish();
+    }
+    return refresh;
   }
 
   async function collect(
@@ -371,6 +386,7 @@ export function registerProjectLeads(
     ctx: ExtensionContext,
     start: boolean,
     signal: AbortSignal,
+    confirmedClient: Client | undefined,
   ): Promise<void> {
     const generation = lifecycle.generation;
     const live = () =>
@@ -382,48 +398,81 @@ export function registerProjectLeads(
     if (!client || !live()) {
       return;
     }
-    await connection.syncGitContextIfCwdChanged(ctx);
+    if (client !== confirmedClient) {
+      await connection.syncGitContextIfCwdChanged(ctx);
+    }
     if (!live() || client !== connection.projectClient || !(running || children)) {
       return;
     }
-    const project = currentProject();
+    const { projectId: project, repoKey, gitBranch: branch } = lifecycle.gitContext ?? {};
     owner.scope = {
       client,
       project,
-      branch: lifecycle.gitContext?.gitBranch,
+      repoKey,
+      branch,
       claim: lifecycle.workingOn,
     };
-    const refresh = start || project !== observedProject;
-    observedProject = project;
-    if (refresh) {
-      publish();
-    }
+    const refresh = refreshProject(owner.scope, start);
     const rows = project === undefined ? [] : await roster(client, refreshDue() || refresh, signal);
     if (rows !== undefined && live() && !scopeChanged(owner)) {
       owner.rows = rows;
     }
   }
 
-  async function snapshot(ctx: ExtensionContext, start: boolean) {
-    const cwd = lifecycle.currentCwd(ctx);
-    const workKey = request?.workKey;
-    if (read && (read.cwd !== cwd || read.workKey !== workKey || scopeChanged(read))) {
+  function discardStaleRead(cwd: string): void {
+    if (read && (read.cwd !== cwd || read.workKey !== request?.workKey || scopeChanged(read))) {
       clearRead();
     }
-    if (read?.task) {
-      // Each prompt can observe retained work. Continuing tool turns do not wait again.
-      return start ? await observe(read, read.task) : undefined;
+  }
+
+  function confirmRetainedScope(ctx: ExtensionContext, cwd: string) {
+    const scope = read?.scope;
+    if (!scope || !(read?.task || read?.rows)) {
+      return;
+    }
+    const generation = lifecycle.generation;
+    // An ordinary tool can edit Git without going through Intercom. Check the
+    // checkout before showing a roster that another boundary already requested.
+    return settleWithin(async () => {
+      await connection.syncGitContextIfCwdChanged(ctx);
+      return lifecycle.live(ctx, generation) !== null &&
+        lifecycle.currentCwd(ctx) === cwd &&
+        ctx.signal?.aborted !== true
+        ? scope.client
+        : null;
+    }, PROMPT_OBSERVATION_MS);
+  }
+
+  async function snapshot(ctx: ExtensionContext, start: boolean) {
+    const cwd = lifecycle.currentCwd(ctx);
+    discardStaleRead(cwd);
+    const retained = read;
+    const retainedTask = retained?.task;
+    // Continuing turns never wait again for an unfinished roster.
+    if (!start && retainedTask) {
+      return;
+    }
+    const deadline = performance.now() + PROMPT_OBSERVATION_MS;
+    const confirmation = confirmRetainedScope(ctx, cwd);
+    const confirmedClient = confirmation && (await confirmation);
+    if (confirmedClient === null) {
+      return;
+    }
+    discardStaleRead(cwd);
+    const pendingTask = read === retained ? retainedTask : read?.task;
+    if (read && pendingTask) {
+      return start ? await observe(read, pendingTask, deadline) : undefined;
     }
     const ready = read?.scope?.client.hasProjectLeadChanges === false ? read.rows : undefined;
-    const { owner, task } = startRead(ctx, start, cwd, workKey);
+    const { owner, task } = startRead(ctx, start, cwd, confirmedClient);
     if (ready !== undefined) {
       return notice(ready);
     }
-    return await observe(owner, task);
+    return await observe(owner, task, deadline);
   }
 
-  async function observe(owner: LeadRead, task: Promise<void>) {
-    await settleWithin(() => task, PROMPT_OBSERVATION_MS);
+  async function observe(owner: LeadRead, task: Promise<void>, deadline: number) {
+    await settleWithin(() => task, Math.max(0, deadline - performance.now()));
     if (read !== owner || owner.rows === undefined || scopeChanged(owner)) {
       return;
     }
@@ -436,14 +485,14 @@ export function registerProjectLeads(
     ctx: ExtensionContext,
     start: boolean,
     cwd: string,
-    workKey: string | undefined,
+    confirmedClient: Client | undefined,
   ) {
-    const owner: LeadRead = { controller: new AbortController(), cwd, workKey };
+    const owner: LeadRead = { controller: new AbortController(), cwd, workKey: request?.workKey };
     read = owner;
     const run = ctx.signal;
     const abort = owner.controller.signal;
     const signal = run ? AbortSignal.any([run, abort]) : abort;
-    const task = collect(owner, ctx, start, signal)
+    const task = collect(owner, ctx, start, signal, confirmedClient)
       .catch(() => undefined)
       .finally(() => {
         delete owner.task;
