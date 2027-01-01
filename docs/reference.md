@@ -206,6 +206,12 @@ If a report exceeds the 96 KiB cap or the context available on a fresh turn,
 it keeps its opening and conclusion, with a command between them to read just
 the missing bytes.
 
+Escape does not start a new turn to recover a cleared child report. The saved
+report joins the next turn started by a prompt or another notification. On
+official Pi, if Escape lands during an asynchronous end-of-turn hook, the
+host cannot tell which reports were removed. A cleared report can arrive in
+a follow-up turn instead of the first request after Escape.
+
 In the coding agent and the shared Durable and Roam integration, a finished
 reply survives later turns within the same assignment that only receive
 sibling updates and end silently. New requests, new work, Stop, and errors
@@ -226,7 +232,9 @@ Only new reports on this main's active branch count. Notices from older versions
 don't populate the list.
 The journal retains decisions through restart, reload, automatic Posthorse rollovers
 and `/rollover`. A fresh context (`/new-context`) or native compaction starts a
-new set. A fork does not inherit another main's reports.
+new set. An automatic native threshold compaction includes reports and their decisions
+in that new set only if the reports are retained for their first model request.
+A fork does not inherit another main's reports.
 
 For `inspect`, `offset` counts UTF-8 bytes from zero. Optional `endOffset` stops
 before that byte, so reading a missing middle never repeats the conclusion.

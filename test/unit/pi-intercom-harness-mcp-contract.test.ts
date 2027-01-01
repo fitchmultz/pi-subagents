@@ -45,7 +45,7 @@ async function startHub(t: TestContext, brokerFlags?: string[]): Promise<void> {
   assert.notEqual(await hub.start(), null);
 }
 
-function clockedMcp(t: TestContext, directory: string, harness: string, budget?: number) {
+function clockedMcp(t: TestContext, directory: string, harness: string) {
   const clock = path.join(directory, `${harness}-clock`);
   const ticked = `${clock}-ticked`;
   const admitted = `${clock}-admitted`;
@@ -55,20 +55,14 @@ function clockedMcp(t: TestContext, directory: string, harness: string, budget?:
 import { readFileSync, watchFile, writeFileSync } from "node:fs";
 delete process.env.PI_CODING_AGENT_DIR;
 const clock = ${JSON.stringify(clock)};
-${
-  budget === undefined
-    ? ""
-    : `
 const parse = JSON.parse;
 JSON.parse = (input, ...args) => {
   const result = parse(input, ...args);
-  if (String(input) === ${JSON.stringify(JSON.stringify({ toolTimeoutMs: budget }))}) {
+  if (typeof result?.toolTimeoutMs === "number") {
     setImmediate(() => writeFileSync(${JSON.stringify(admitted)}, ""));
   }
   return result;
 };
-`
-}
 const deadlines = new Map();
 const timeout = AbortSignal.timeout.bind(AbortSignal);
 AbortSignal.timeout = (ms) => {
@@ -90,9 +84,8 @@ watchFile(clock, { interval: 5, persistent: false }, () => {
   return {
     ...proc,
     waitForBudget: async () => {
-      if (budget !== undefined) {
-        await waitForValue(() => (fs.existsSync(admitted) ? true : undefined));
-      }
+      await waitForValue(() => (fs.existsSync(admitted) ? true : undefined));
+      fs.rmSync(admitted);
     },
     tick: async (elapsed: number) => {
       fs.writeFileSync(`${clock}.next`, String(elapsed));
@@ -315,7 +308,6 @@ nodeTest(
             test,
             harnessTempDir(test),
             harness,
-            announcement,
           );
           const lines = createInterface({ input: proc.stdout });
           const response = once(lines, "line");
@@ -323,7 +315,9 @@ nodeTest(
 
           const socket = await ready.promise;
           // Both the budget frame and the old deadline must be processed before the reply.
-          await waitForBudget();
+          if (announcement !== undefined) {
+            await waitForBudget();
+          }
           await tick(elapsed);
           const content = [{ type: "text", text: "Available peer: Fixture@remote" }];
           socket.end(`${JSON.stringify({ result: { content } })}\n`);
@@ -377,7 +371,7 @@ Socket.prototype.write = function (data, ...args) {
 
     for (const harness of harnesses) {
       await t.test(harness, async (test) => {
-        const { proc, closed, tick } = clockedMcp(test, directory, harness);
+        const { proc, closed, tick, waitForBudget } = clockedMcp(test, directory, harness);
         const lines = createInterface({ input: proc.stdout });
         const call = async (id: number, args: unknown) => {
           const response = once(lines, "line");
@@ -387,6 +381,7 @@ Socket.prototype.write = function (data, ...args) {
           return record(message["result"]);
         };
         const roster = await call(1, { action: "list" });
+        await waitForBudget();
         assert.match(textAt(roster["content"]), /Worker 0/u);
         assert.equal(roster["structuredContent"], undefined);
 
@@ -394,6 +389,8 @@ Socket.prototype.write = function (data, ...args) {
         const inbox = recipients.map((recipient) => once(recipient, "message"));
         const sending = call(2, { action: "send", to: targets, message: "Receipt fixture" });
         const delivered = await Promise.all(inbox);
+        // The hub can reach the peers before the MCP client reads its new deadline.
+        await waitForBudget();
         await tick(240_000);
         fs.writeFileSync(release, "");
         const sent = await sending;
@@ -418,6 +415,7 @@ Socket.prototype.write = function (data, ...args) {
         const requests = recipients.map((recipient) => once(recipient, "last_request"));
         const reading = call(3, { action: "last", to: targets.slice(0, 2), limit: 4 });
         const reads = await Promise.all(requests);
+        await waitForBudget();
         await tick(241_000);
         for (const [index, client] of recipients.entries()) {
           client.respondLast(text(record(reads[index]?.[0])["requestId"]), {

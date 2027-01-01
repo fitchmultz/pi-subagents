@@ -7,10 +7,19 @@ import {
   type ExtensionContext,
   type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
+import { confirmsReportConsumption } from "./reports.ts";
 
 const channel = "pi-posthorse:steering-budget";
 type Messages = readonly AgentMessage[];
+type ContextModel = ExtensionContext["model"];
+// Official Pi only takes the message; Fitch Pi can also price provider-specific media.
+const estimateForModel: (
+  message: AgentMessage,
+  hiddenDeclarations?: ReadonlySet<string>,
+  model?: ContextModel,
+) => number = estimateTokens;
 type Preview =
   | { readonly kind: "replace"; readonly tokens: number }
   | { readonly kind: "tail"; readonly delta: number };
@@ -27,8 +36,15 @@ interface Turn {
   readonly messageEntryId: string;
   readonly continuing: boolean;
   readonly pendingBytes: number;
+  readonly pendingTokens: number;
+  readonly model: ContextModel;
   readonly signal: AbortSignal | undefined;
   readonly preview: Preview | undefined;
+}
+
+export interface CommittedAdmission {
+  readonly pricedBytes: number;
+  readonly pending: Messages;
 }
 
 interface CommittedCompaction {
@@ -69,16 +85,23 @@ function decision(payload: Record<string, unknown>): Decision {
   };
 }
 
-export function projectedTokens(messages: Messages): number {
+export function contextBudgetModel(
+  context: ExtensionContext & { readonly getContextModel?: () => ContextModel },
+): ContextModel {
+  return context.getContextModel?.() ?? context.model;
+}
+
+export function projectedTokens(messages: Messages, model?: ContextModel): number {
   const system = getCurrentSystemMessage(messages);
   return messages.reduce(
-    (total, message) => total + (message.role === "system" ? 0 : estimateTokens(message)),
-    system === undefined ? 0 : estimateTokens(system),
+    (total, message) =>
+      total + (message.role === "system" ? 0 : estimateForModel(message, undefined, model)),
+    system === undefined ? 0 : estimateForModel(system, undefined, model),
   );
 }
 
 /** A current assistant measurement still covers everything before its tool results. */
-function preview(event: TurnEndEvent): Preview | undefined {
+function preview(event: TurnEndEvent, model: ContextModel): Preview | undefined {
   const entries = event.entries.filter(({ type }) => type !== "custom");
   if (entries.length === 0) {
     return;
@@ -91,16 +114,19 @@ function preview(event: TurnEndEvent): Preview | undefined {
         (entry.type === "context_edit" && !event.toolResultEntryIds.includes(entry.targetId)),
     )
   ) {
-    return { kind: "replace", tokens: projectedTokens(contextMessages) };
+    return { kind: "replace", tokens: projectedTokens(contextMessages, model) };
   }
   const assistant = contextEntries.findLastIndex(
     (entry) => entry.sourceEntry.id === event.messageEntryId,
   );
-  const before = event.toolResults.reduce((sum, message) => sum + estimateTokens(message), 0);
+  const before = event.toolResults.reduce(
+    (sum, message) => sum + estimateForModel(message, undefined, model),
+    0,
+  );
   const after = contextEntries
     .slice(assistant + 1)
     .flatMap((entry) => entry.messages)
-    .reduce((sum, message) => sum + estimateTokens(message), 0);
+    .reduce((sum, message) => sum + estimateForModel(message, undefined, model), 0);
   return { kind: "tail", delta: after - before };
 }
 
@@ -114,18 +140,43 @@ function currentProposal(event: TurnEndEvent, proposal: Decision): Decision {
   return proposal;
 }
 
+function isCompletionReport(
+  message: AgentMessage,
+): message is Extract<AgentMessage, { readonly role: "custom" }> & { readonly content: string } {
+  return (
+    message.role === "custom" &&
+    message.customType === "agent-completion" &&
+    typeof message.content === "string"
+  );
+}
+
 function pendingReports(messages: Messages): number {
   let bytes = 0;
   for (const message of messages) {
-    if (
-      message.role === "custom" &&
-      message.customType === "agent-completion" &&
-      typeof message.content === "string"
-    ) {
+    if (isCompletionReport(message)) {
       bytes += Buffer.byteLength(message.content);
     }
   }
   return bytes;
+}
+
+function pendingInputTokens(messages: Messages, model: ContextModel): number {
+  return projectedTokens(
+    messages.filter((message) => !isCompletionReport(message)),
+    model,
+  );
+}
+
+function unconsumedJournaledReports(context: ExtensionContext): number {
+  const { entries } = context.sessionManager.buildSessionProjection();
+  // An edit can omit the reply from replay without undoing its input receipt.
+  const consumed = entries.findLastIndex(
+    ({ sourceEntry }) =>
+      sourceEntry.type === "message" && confirmsReportConsumption(sourceEntry.message),
+  );
+  return entries
+    .slice(consumed + 1)
+    .reduce((bytes, { messages }) => bytes + pendingReports(messages), 0);
 }
 
 function compactionLeaf({ sessionManager }: ExtensionContext) {
@@ -137,15 +188,7 @@ function compactionLeaf({ sessionManager }: ExtensionContext) {
 }
 
 function latestCompaction({ sessionManager }: ExtensionContext) {
-  // Fitch Pi can read branch metadata without loading disk-backed media. Official Pi ignores
-  // the second argument and already keeps the branch in memory.
-  const source: {
-    readonly getBranch: (
-      fromId?: string,
-      options?: { images: "defer" },
-    ) => ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
-  } = sessionManager;
-  return getLatestCompactionEntry(source.getBranch(undefined, { images: "defer" }));
+  return getLatestCompactionEntry(getDeferredBranch(sessionManager));
 }
 
 /** One session's rendezvous between Pi's turn_end and Posthorse's synchronous decision. */
@@ -213,7 +256,7 @@ export class SteeringBudget {
       // The producer lends Pi's event only for this synchronous calculation.
       const price = (event: TurnEndEvent): void => {
         if (event.messageEntryId === turn.messageEntryId) {
-          view = preview(event);
+          view = preview(event, turn.model);
         }
       };
       Reflect.apply(withPreview, undefined, [price]);
@@ -224,10 +267,13 @@ export class SteeringBudget {
 
   endTurn(event: TurnEndEvent, context: ExtensionContext, pending: boolean): boolean {
     this.pendingMessages = event.context.pendingMessages;
+    const model = contextBudgetModel(context);
     const turn = {
       messageEntryId: event.messageEntryId,
       continuing: pending || event.continue || event.toolResults.length > 0,
       pendingBytes: pendingReports(this.pendingMessages),
+      pendingTokens: pendingInputTokens(this.pendingMessages, model),
+      model,
       signal: context.signal,
     };
     if (this.boundary.kind === "proposed") {
@@ -235,11 +281,11 @@ export class SteeringBudget {
       this.boundary = {
         ...turn,
         ...proposal,
-        preview: proposal.kind === "ordinary" ? preview(event) : undefined,
+        preview: proposal.kind === "ordinary" ? preview(event, model) : undefined,
       };
       return true;
     }
-    const input = { ...turn, preview: preview(event) };
+    const input = { ...turn, preview: preview(event, model) };
     if (!this.publisherFollows) {
       this.boundary = { kind: "ordinary", ...input };
       return true;
@@ -256,7 +302,8 @@ export class SteeringBudget {
     context: ExtensionContext,
     pending: Messages | undefined,
     price: (pending: Messages) => number | undefined,
-  ): number | undefined {
+    checkJournaled = false,
+  ): CommittedAdmission | undefined {
     const { signal } = context;
     // A low-level run already owns the next request. Otherwise wait for Pi to
     // start it, so a terminal cut cannot create a continuation by steering.
@@ -268,15 +315,16 @@ export class SteeringBudget {
       return;
     }
     const input = pending ?? this.pendingMessages;
-    const pendingBytes = pendingReports(input);
+    const journaledBytes = checkJournaled ? unconsumedJournaledReports(context) : 0;
+    const pricedBytes = journaledBytes + pendingReports(input);
     this.boundary = {
       kind: "committed",
       entryId: entry.id,
       remainingTokens: price(input),
-      pendingBytes,
+      pendingBytes: pricedBytes,
       signal,
     };
-    return pendingBytes;
+    return { pricedBytes, pending: input };
   }
 
   startTurn(context: ExtensionContext): void {

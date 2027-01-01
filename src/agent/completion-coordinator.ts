@@ -14,6 +14,8 @@ import { stalledMarker } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { deliver } from "./notifications.ts";
+import { ownedCompletion } from "./receipts.ts";
+import { confirmsReportConsumption } from "./reports.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
 import {
@@ -21,7 +23,7 @@ import {
   createCompactionBudgetReader,
   steeringBytes,
 } from "./completion-budget.ts";
-import { SteeringBudget } from "./steering-budget.ts";
+import { SteeringBudget, type CommittedAdmission } from "./steering-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { invalidateInventoryMembership, runDirectory } from "./storage.ts";
@@ -29,10 +31,26 @@ import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
 type WatchdogCheck = "expiry" | "boundary";
-type DeferredPhase = "compaction" | "compacted" | "threshold-compacted" | "failed" | "tree";
-// Fitch Pi can preview the full input at these hooks. Official Pi exposes no such field.
+type BeforeRequestGate = { readonly kind: "before-request" };
+type AssistantReply = Extract<AgentMessage, { readonly role: "assistant" }>;
+type DeferredPhase =
+  | "compaction"
+  | "compacted"
+  | "threshold-compacted"
+  | "failed"
+  | "tree"
+  | BeforeRequestGate;
+// Fitch Pi can defer threshold-rollover admission to the real next provider request,
+// or expose optional pending-input previews on earlier fork builds.
+interface RolloverAdmission {
+  readonly pendingMessages: readonly AgentMessage[];
+  readonly remainingTokens: number | undefined;
+}
 interface PendingSteeringPreview {
   readonly pendingMessages?: readonly AgentMessage[];
+}
+interface RolloverAdmissionEvent extends PendingSteeringPreview {
+  readonly beforeRequest?: (handler: (admission: RolloverAdmission) => void) => void;
 }
 
 /** Reconciles completion delivery and inventory for the current attachment. */
@@ -56,6 +74,10 @@ export class CompletionCoordinator {
   private stalledRuns = new Set<string>();
   private activeChildrenCount = 0;
   private stalledChildrenCount = 0;
+  private readonly queuedReports = new Map<string, number>();
+  private assistantDebitReceipt:
+    | { readonly message: AssistantReply; readonly after: string | null }
+    | undefined;
   private unconsumedBytes = 0;
   private hasReports = false;
   private deferred = false;
@@ -190,6 +212,7 @@ export class CompletionCoordinator {
     let failure: string | undefined;
     let observerRunIds: ReadonlySet<string> | undefined;
     try {
+      this.releaseJournaledReportDebit(context.sessionManager);
       const { compactionSettings, unconsumedBytes, steering } = this;
       const deferNotices = this.deliveryDeferred(context);
       const result = this.watches.scan(
@@ -292,8 +315,9 @@ export class CompletionCoordinator {
     if (this.deferredPhase === undefined) {
       return false;
     }
-    // A cancelled tree navigation emits no completion event; the next idle reconcile clears it.
-    if (this.deferredPhase === "tree" && context.isIdle()) {
+    // A cancelled tree navigation or failed pre-prompt run emits no completion event;
+    // the next idle reconcile clears the stale deferral.
+    if ((this.deferredPhase === "tree" || this.awaitingBeforeRequest) && context.isIdle()) {
       this.clearDeferredPhase();
       return false;
     }
@@ -323,8 +347,12 @@ export class CompletionCoordinator {
       this.pi,
       context,
       notices,
-      (bytes) => {
+      (bytes, id, triggerTurn) => {
         if (this.binding === binding) {
+          // Idle batch prefixes append directly; the SDK does not send extension message_end.
+          if (triggerTurn) {
+            this.queuedReports.set(id, bytes);
+          }
           this.unconsumedBytes += bytes;
           this.hasReports = true;
         }
@@ -372,7 +400,7 @@ export class CompletionCoordinator {
     this.scheduleTreeRecheck();
   }
   endDeferredPhase(
-    event: (SessionCompactEvent & PendingSteeringPreview) | SessionCompactFailedEvent,
+    event: (SessionCompactEvent & RolloverAdmissionEvent) | SessionCompactFailedEvent,
     context: ExtensionContext,
   ): void {
     if (event.willRetry) {
@@ -387,6 +415,16 @@ export class CompletionCoordinator {
     if (this.deferredPhase === "compaction") {
       if (event.type === "session_compact_failed") {
         this.deferredPhase = "failed";
+      } else if (event.reason === "threshold" && typeof event.beforeRequest === "function") {
+        const binding = this.binding;
+        const gate: BeforeRequestGate = { kind: "before-request" };
+        this.cancelFlush();
+        this.steering.clear();
+        this.deferredPhase = gate;
+        event.beforeRequest((admission) => {
+          this.admitBeforeRequest(gate, binding, admission);
+        });
+        return;
       } else {
         this.deferredPhase = event.reason === "threshold" ? "threshold-compacted" : "compacted";
         if (
@@ -429,59 +467,181 @@ export class CompletionCoordinator {
     }
   }
   startAgent(event: AgentStartEvent & PendingSteeringPreview, context: ExtensionContext): void {
+    if (this.awaitingBeforeRequest) {
+      return;
+    }
     if (this.deferredPhase === "threshold-compacted" && context.signal !== undefined) {
       const pending = event.pendingMessages;
       if (pending !== undefined) {
         this.admitAfterCompaction(context, pending);
       }
-      // The common SDK emits the incoming message before it is journaled or
-      // steering is selected. Fall back to that message when there is no preview.
+      // Official Pi emits the starting message before journaling it; endInput admits once visible.
       return;
     }
     this.endCompactionIfComplete();
   }
+  startAssistant(): void {
+    if (this.awaitingBeforeRequest) {
+      // A provider request began without invoking our gate (e.g. a prior failed pre-prompt run).
+      this.clearDeferredPhase();
+      this.wake();
+    }
+  }
   endInput(context: ExtensionContext, message: AgentMessage): void {
+    if (
+      this.binding !== undefined &&
+      message.role === "custom" &&
+      message.customType === "agent-completion" &&
+      ownedCompletion(message.details, this.binding.owner)
+    ) {
+      this.queuedReports.delete(message.details.id);
+    }
     if (this.deferredPhase === "threshold-compacted") {
       this.admitAfterCompaction(context, [message]);
     }
   }
+  endAssistant(message: AssistantReply): void {
+    const manager = this.binding?.context.sessionManager;
+    if (
+      manager !== undefined &&
+      this.unconsumedBytes > this.queuedReportBytes() &&
+      confirmsReportConsumption(message)
+    ) {
+      // The SDK appends this exact object after all message_end handlers.
+      this.assistantDebitReceipt = { message, after: manager.getLeafId() };
+    }
+  }
+  private releaseJournaledReportDebit(manager: ExtensionContext["sessionManager"]): void {
+    const receipt = this.assistantDebitReceipt;
+    if (receipt === undefined) {
+      return;
+    }
+    let entry = manager.getLeafEntry();
+    while (entry !== undefined && entry.id !== receipt.after) {
+      if (entry.type === "message" && entry.message === receipt.message) {
+        this.assistantDebitReceipt = undefined;
+        this.unconsumedBytes = this.queuedReportBytes();
+        return;
+      }
+      entry = entry.parentId === null ? undefined : manager.getEntry(entry.parentId);
+    }
+  }
+  private admitBeforeRequest(
+    gate: BeforeRequestGate,
+    binding: AttachmentBinding,
+    admission: RolloverAdmission,
+  ): void {
+    if (this.deferredPhase !== gate || this.binding !== binding) {
+      return;
+    }
+    const { remainingTokens } = admission;
+    if (remainingTokens === undefined) {
+      // Unknown target context window: stay deferred until turn_end or settlement
+      // observes provider usage rather than spending an unbounded byte ceiling.
+      this.deferredPhase = "compacted";
+      return;
+    }
+    const committed = this.steering.commitCompaction(
+      binding.context,
+      admission.pendingMessages,
+      () => remainingTokens,
+      this.unconsumedBytes > 0,
+    );
+    if (committed === undefined) {
+      return;
+    }
+    this.finishCompactionAdmission(binding.owner, committed);
+  }
   private admitAfterCompaction(
     context: ExtensionContext,
-    messages: readonly AgentMessage[] | undefined,
+    messages?: readonly AgentMessage[],
   ): boolean {
-    const pending = this.steering.commitCompaction(context, messages, (input) =>
-      committedWaveTokens(context, input, this.compactionSettings),
-    );
-    if (pending === undefined) {
+    const binding = this.binding;
+    if (binding === undefined) {
       return false;
     }
+    const committed = this.steering.commitCompaction(
+      context,
+      messages,
+      (input) => committedWaveTokens(context, input, this.compactionSettings),
+      this.unconsumedBytes > 0,
+    );
+    if (committed === undefined) {
+      return false;
+    }
+    this.finishCompactionAdmission(binding.owner, committed);
+    return true;
+  }
+  private finishCompactionAdmission(owner: string, committed: CommittedAdmission): void {
+    const unpricedQueued = this.unpricedQueuedReportBytes(owner, committed.pending);
     this.clearDeferredPhase();
-    this.resetWave(pending);
+    this.assistantDebitReceipt = undefined;
+    this.unconsumedBytes = committed.pricedBytes + unpricedQueued;
+    this.hasReports ||= this.unconsumedBytes > 0;
     this.schedule.cancelWake();
     this.scan();
-    return true;
+  }
+  private get awaitingBeforeRequest(): boolean {
+    return typeof this.deferredPhase === "object";
+  }
+  private queuedReportBytes(): number {
+    let bytes = 0;
+    for (const size of this.queuedReports.values()) {
+      bytes += size;
+    }
+    return bytes;
+  }
+  private unpricedQueuedReportBytes(owner: string, pending: readonly AgentMessage[]): number {
+    if (this.queuedReports.size === 0) {
+      return 0;
+    }
+    const priced = new Set<string>();
+    for (const message of pending) {
+      if (
+        message.role === "custom" &&
+        message.customType === "agent-completion" &&
+        ownedCompletion(message.details, owner)
+      ) {
+        priced.add(message.details.id);
+      }
+    }
+    let bytes = 0;
+    for (const [id, size] of this.queuedReports) {
+      if (!priced.has(id)) {
+        bytes += size;
+      }
+    }
+    return bytes;
   }
   private get compacted(): boolean {
     return this.deferredPhase === "compacted" || this.deferredPhase === "threshold-compacted";
   }
-  private resetWave(pendingBytes = 0): void {
-    this.unconsumedBytes = pendingBytes;
-    this.hasReports = pendingBytes > 0;
+  private resetWave(): void {
+    this.queuedReports.clear();
+    this.assistantDebitReceipt = undefined;
+    this.unconsumedBytes = 0;
+    this.hasReports = false;
   }
   private rebaseWave(boundary: SteeringBudget["current"]): void {
-    if (boundary.kind === "draft" || this.compacted) {
-      this.resetWave("pendingBytes" in boundary ? boundary.pendingBytes : 0);
-    } else if (boundary.kind === "ordinary" && this.deferredPhase !== "failed") {
-      // Consumption releases the debit, not a second progress floor during this run.
-      this.unconsumedBytes = boundary.pendingBytes;
-      this.hasReports ||= boundary.pendingBytes > 0;
+    if (
+      boundary.kind === "draft" ||
+      this.compacted ||
+      (boundary.kind === "ordinary" && this.deferredPhase !== "failed")
+    ) {
+      this.assistantDebitReceipt = undefined;
+      // One-at-a-time previews can omit reports still behind earlier input.
+      const selected = "pendingBytes" in boundary ? boundary.pendingBytes : 0;
+      this.unconsumedBytes = Math.max(selected, this.queuedReportBytes());
+      // Consuming a report or cutting context doesn't grant another floor in the same run.
+      this.hasReports ||= this.unconsumedBytes > 0;
     }
   }
   endCompactionIfComplete(at: "agent_start" | "turn_end" = "agent_start"): void {
     if (
       this.binding === undefined ||
       this.deferredPhase === "compaction" ||
-      this.deferredPhase === "tree"
+      this.deferredPhase === "tree" ||
+      (at === "agent_start" && this.awaitingBeforeRequest)
     ) {
       return;
     }

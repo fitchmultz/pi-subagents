@@ -7,7 +7,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { readOutputBytes } from "../shared/output-page.ts";
-import { projectedTokens, type SteeringBudget } from "./steering-budget.ts";
+import { contextBudgetModel, projectedTokens, type SteeringBudget } from "./steering-budget.ts";
 
 const CHILD_INLINE_MAX_BYTES = 96 * 1024;
 const MIN_SINGLE_REPORT_BYTES = 32 * 1024;
@@ -69,11 +69,9 @@ export function committedWaveTokens(
     return;
   }
   const { messages } = context.sessionManager.buildSessionProjection();
-  const tokens = projectedTokens([...messages, ...pending]);
-  return remainingWaveTokens(
-    { tokens, contextWindow: usage.contextWindow },
-    settings(context.model),
-  );
+  const model = contextBudgetModel(context);
+  const tokens = projectedTokens([...messages, ...pending], model);
+  return remainingWaveTokens({ tokens, contextWindow: usage.contextWindow }, settings(model));
 }
 
 export interface WaveBudget {
@@ -93,21 +91,22 @@ function projectedUsage(
     return usage.tokens === null
       ? {
           ...usage,
-          tokens: projectedTokens(context.sessionManager.buildSessionProjection().messages),
+          tokens: projectedTokens(
+            context.sessionManager.buildSessionProjection().messages,
+            contextBudgetModel(context),
+          ),
         }
       : usage;
   }
-  const { preview } = boundary;
-  if (preview === undefined) {
-    return usage;
-  }
-  if (preview.kind === "replace") {
-    return { ...usage, tokens: preview.tokens };
+  const { preview, pendingTokens } = boundary;
+  if (preview?.kind === "replace") {
+    return { ...usage, tokens: preview.tokens + pendingTokens };
   }
   if (usage.tokens === null) {
     return usage;
   }
-  return { ...usage, tokens: Math.max(0, usage.tokens + preview.delta) };
+  const delta = (preview?.delta ?? 0) + pendingTokens;
+  return delta === 0 ? usage : { ...usage, tokens: Math.max(0, usage.tokens + delta) };
 }
 
 export function steeringBytes(
@@ -125,10 +124,14 @@ export function steeringBytes(
       if (boundary.signal?.aborted === true) {
         return "defer";
       }
-      // Pending input was already charged. Only later admissions spend this estimate.
       if (boundary.remainingTokens === undefined) {
-        return Math.max(0, CHILD_INLINE_MAX_BYTES - unconsumedBytes);
+        const pendingTokens = boundary.kind === "draft" ? boundary.pendingTokens : 0;
+        return Math.max(
+          0,
+          CHILD_INLINE_MAX_BYTES - unconsumedBytes - pendingTokens * WAVE_BYTES_PER_TOKEN,
+        );
       }
+      // A priced cut already counts eligible input. Charge only the rest of the debit.
       const spent = Math.max(0, unconsumedBytes - boundary.pendingBytes);
       return Math.max(0, boundary.remainingTokens * WAVE_BYTES_PER_TOKEN - spent);
     }
@@ -136,7 +139,7 @@ export function steeringBytes(
     case "changed":
     case "ordinary": {
       const usage = projectedUsage(boundary, context);
-      const compaction = settings(context.model);
+      const compaction = settings(contextBudgetModel(context));
       // Pi checks its own threshold after turn_end. Don't spend the progress
       // floor on the outgoing window while that check is still ahead of us.
       if (
@@ -148,7 +151,15 @@ export function steeringBytes(
       ) {
         return "defer";
       }
-      return computeWaveBudget(usage, unconsumedBytes, compaction);
+      const pendingTokens =
+        boundary.kind === "ordinary" && (usage === undefined || usage.tokens === null)
+          ? boundary.pendingTokens
+          : 0;
+      return computeWaveBudget(
+        usage,
+        unconsumedBytes + pendingTokens * WAVE_BYTES_PER_TOKEN,
+        compaction,
+      );
     }
   }
 }
