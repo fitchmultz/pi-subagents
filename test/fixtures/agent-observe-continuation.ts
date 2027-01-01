@@ -1,39 +1,45 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { createFauxCore, createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import * as ai from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+const { contentText, createFauxCore, createProvider, fauxAssistantMessage } = ai;
+const projectsSenders = typeof Reflect.get(ai, "projectUserMessage") === "function";
+
 function userText(message: AgentMessage | undefined): string | undefined {
-  if (message?.role !== "user") {
-    return;
-  }
-  return typeof message.content === "string"
-    ? message.content
-    : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+  return message?.role === "user" ? contentText(message.content, "") : undefined;
 }
 
 export default function fixture(pi: ExtensionAPI): void {
-  const child = process.env["PI_INTERCOM_PARENT_SESSION_ID"] !== undefined;
+  const parent = process.env["PI_INTERCOM_PARENT_SESSION_ID"];
   const core = createFauxCore({
     provider: "observe-continuation",
     models: [{ id: "native-observe", reasoning: false }],
   });
   core.setResponses(
     Array.from({ length: 10 }, () => (context) => {
-      const last = userText(context.messages.at(-1));
-      if (child) {
-        if (context.messages.some((message) => userText(message) === "UNRELATED_ASSIGNMENT")) {
-          return fauxAssistantMessage("UNRELATED_FAILURE_REPORT", {
-            stopReason: "error",
-            errorMessage: "Unrelated work did not complete",
-          });
-        }
-        return context.messages.some((message) => userText(message) === "RETRY_ASSIGNMENT")
-          ? fauxAssistantMessage("RETRY_SUCCEEDED")
-          : fauxAssistantMessage("FIRST_ATTEMPT_REPORT", {
+      if (parent !== undefined) {
+        const parentPrompt = (prompt: string): string =>
+          projectsSenders ? `[parent:${parent}] ${prompt} [/parent]` : prompt;
+        const assignment =
+          userText(context.messages.findLast((message) => message.role === "user")) ?? "";
+        switch (assignment) {
+          case parentPrompt("FIRST_ASSIGNMENT"):
+            return fauxAssistantMessage("FIRST_ATTEMPT_REPORT", {
               stopReason: "error",
               errorMessage: "First attempt did not complete",
             });
+          case parentPrompt("UNRELATED_ASSIGNMENT"):
+            return fauxAssistantMessage("UNRELATED_FAILURE_REPORT", {
+              stopReason: "error",
+              errorMessage: "Unrelated work did not complete",
+            });
+          case parentPrompt("RETRY_ASSIGNMENT"):
+            return fauxAssistantMessage("RETRY_SUCCEEDED");
+          default:
+            throw new Error(`Unexpected delegated prompt: ${JSON.stringify(assignment)}`);
+        }
       }
+      const last = userText(context.messages.at(-1));
       const retryId = last?.match(/^retry (\S+)$/u)?.[1];
       if (last === "launch") {
         return fauxAssistantMessage(

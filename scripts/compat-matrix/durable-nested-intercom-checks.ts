@@ -17,7 +17,9 @@ import {
   runCheck,
 } from "./common.ts";
 import {
+  actorInputText,
   allConversationEntries,
+  assertStoredActorInput,
   createRoutedResponder,
   type DurableHost,
   findToolResults,
@@ -31,6 +33,7 @@ import {
   messageText,
   openDurableHarness,
   parseToolResultMessageJson,
+  storedUserMessage,
   submitAndWait,
   waitForHarnessQuiet,
 } from "./durable-helpers.ts";
@@ -404,12 +407,14 @@ async function checkLocal(host: DurableHost) {
 async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
   const ctx = host.backgroundContext;
   const helpers = getFauxHelpers(host);
+  const question = "Followup-1 Child asks";
   const wakeText = "Followup-1 Main reply";
   const queuedText = "Followup-2 Queued reply";
   const wakeAnswer = "FIRST_REPLY_ANSWERED";
   let rootId = 0;
   let childId = 0;
   const send = (to: number, text: string) => ({ action: "send", to, message: text });
+  const fromMain = (text: string) => `Intercom from ${rootId}: ${text}`;
   const replyResponses = createRoutedResponder((request) => {
     if (lastNonSystemMessage(request)?.["role"] === "toolResult") {
       return makeTextMessage(helpers, "Complete");
@@ -418,8 +423,8 @@ async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
     if (user === "Launch") {
       return makeToolCallMessage(helpers, [["delegate", { name: "reviewer", task: "Ask main" }]]);
     }
-    if (user === "Ask main") {
-      return makeToolCallMessage(helpers, [["intercom", send(rootId, "Followup-1 Child asks")]]);
+    if (user === actorInputText(host, "Ask main", "parent", rootId)) {
+      return makeToolCallMessage(helpers, [["intercom", send(rootId, question)]]);
     }
     if (user === "Reply") {
       return makeToolCallMessage(helpers, [["intercom", send(childId, wakeText)]]);
@@ -430,7 +435,8 @@ async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
         ["codemode", { code: `await tools.intercom(${args})` }],
       ]);
     }
-    return makeTextMessage(helpers, user.endsWith(wakeText) ? wakeAnswer : "Ready");
+    const woke = user === actorInputText(host, fromMain(wakeText), "parent", rootId);
+    return makeTextMessage(helpers, woke ? wakeAnswer : "Ready");
   });
   const common = { sqliteFile, responses: replyResponses, withCodingTools: true };
   const cut = Promise.withResolvers<undefined>();
@@ -439,7 +445,7 @@ async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
   const first = await openDurableHarness(host, {
     ...common,
     async beforeReporterPhase(task) {
-      if (String(recordAt(task, "input")?.["prompt"]).endsWith(wakeText)) {
+      if (recordAt(task, "input")?.["prompt"] === fromMain(wakeText)) {
         await dispatchGate.promise;
       }
     },
@@ -464,9 +470,12 @@ async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
       parseToolResultMessageJson(delegate, "delegate")["conversationId"],
       "child",
     );
-    assert.ok(
-      entries.some((entry) => JSON.stringify(entry["model"]).includes("Followup-1 Child asks")),
-    );
+    const questionInput = `Intercom from ${childId}: ${question}`;
+    const questions = entries
+      .map(storedUserMessage)
+      .filter((msg) => messageText(msg) === questionInput);
+    assert.equal(questions.length, 1);
+    assertStoredActorInput(host, questions[0], questionInput, "agent", "reviewer");
     await submitAndWait(host, first.root, "Reply");
     await Promise.race([
       cut.promise,
@@ -550,10 +559,17 @@ async function checkLocalHandoff(host: DurableHost, sqliteFile: string) {
           assertSame(receipt["submissionId"], admission["id"]);
           const origin = await callAsyncMethod(tx, "task", taskId);
           assertSame(getProp(origin, "conversationId"), rootId);
-          const matches = childEntries.filter((entry) =>
-            JSON.stringify(entry["model"]).includes(text),
+          const matches = childEntries.filter(
+            (entry) => messageText(storedUserMessage(entry)) === fromMain(text),
           );
           assert.equal(matches.length, 1, `${text} must be delivered once`);
+          assertStoredActorInput(
+            host,
+            storedUserMessage(matches[0]),
+            fromMain(text),
+            "parent",
+            rootId,
+          );
           assertSame(matches[0]?.["id"], admission["entry"]);
           if (taskId === queuedTask) {
             assert.equal(

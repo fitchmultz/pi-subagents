@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
+import { contentText } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { successorSchema } from "../../src/agent/contracts.ts";
 import { branchReports } from "../../src/agent/reports.ts";
@@ -77,17 +78,30 @@ nodeTest(
     assert.equal(retry.sessionFile, first.sessionFile);
     assert.equal(retry.sessionId, first.sessionId);
     await until(
-      () => readCanonicalResult(base, retry)?.status === "completed",
-      "native retry was saved on the same journal",
+      () => readCanonicalResult(base, retry) !== undefined,
+      "native retry published a terminal result",
     );
+    const retryResult = readCanonicalResult(base, retry);
+    assertDefined(retryResult);
+    assert.equal(retryResult.status, "completed", retryResult.error);
     await waitForCompletionTurn(runtime.session, retry.id);
     const manager = SessionManager.open(first.sessionFile);
     const firstEntry = readCanonicalResult(base, first)?.terminalEntryId;
-    const retryEntry = readCanonicalResult(base, retry)?.terminalEntryId;
+    const retryEntry = retryResult.terminalEntryId;
     assertDefined(firstEntry);
     assert.equal(retry.predecessorJournalPrefix, undefined, "an exact receipt needs no watermark");
     assertDefined(retryEntry);
-    assert.ok(manager.getBranch(retryEntry).some((entry) => entry.id === firstEntry));
+    const branch = manager.getBranch(retryEntry);
+    assert.ok(branch.some((entry) => entry.id === firstEntry));
+    assert.deepEqual(
+      branch.flatMap((entry) =>
+        entry.type === "message" && entry.message.role === "user"
+          ? [contentText(entry.message.content, "")]
+          : [],
+      ),
+      ["FIRST_ASSIGNMENT", "RETRY_ASSIGNMENT"],
+      "the continued branch saves each assignment once without model-only attribution",
+    );
     const journal = fs.readFileSync(first.sessionFile);
 
     const history = sendCommand(`/agents ${firstId}`);

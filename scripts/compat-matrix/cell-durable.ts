@@ -21,8 +21,10 @@ import {
   writeReportFile,
 } from "./common.ts";
 import {
+  actorInputText,
   allConversationEntries,
   allUserText,
+  assertStoredActorInput,
   createRoutedResponder,
   type DurableHost,
   findTerminalToolTaskId,
@@ -40,6 +42,7 @@ import {
   messageText,
   openDurableHarness,
   parseToolResultMessageJson,
+  storedUserMessage,
   submitAndWait,
   waitForHarnessQuiet,
 } from "./durable-helpers.ts";
@@ -61,6 +64,7 @@ async function checkDelegationForkAndCompletion(
     async () => {
       const helpers = getFauxHelpers(host);
       let completionNotices = 0;
+      let parentId: number;
       const responses = createRoutedResponder((ctx) => {
         const last = lastNonSystemMessage(ctx);
         const lastRole = last?.["role"];
@@ -71,10 +75,10 @@ async function checkDelegationForkAndCompletion(
         if (lastRole === "toolResult") {
           return makeTextMessage(helpers, "PARENT_SAW_TOOL_RESULT");
         }
-        if (userText === "CHILD_DETACHED_TASK") {
+        if (userText === actorInputText(host, "CHILD_DETACHED_TASK", "parent", parentId)) {
           return makeTextMessage(helpers, "EXACT_CHILD_ANSWER_42");
         }
-        if (userText === "CHILD_FORK_TASK") {
+        if (userText === actorInputText(host, "CHILD_FORK_TASK", "parent", parentId)) {
           const sawSecret = allUsers.includes("PARENT_FORK_FACT_99");
           return makeTextMessage(helpers, sawSecret ? "FORK_ISOLATED_OK" : "FORK_MISSING_FACT");
         }
@@ -104,6 +108,7 @@ async function checkDelegationForkAndCompletion(
 
       const opened = await openDurableHarness(host, { responses });
       try {
+        parentId = assertNumber(getProp(opened.root, "id"), "parent conversation");
         await submitAndWait(host, opened.root, "SEED_FORK PARENT_FORK_FACT_99");
         await submitAndWait(host, opened.root, "LAUNCH_DETACHED");
         await waitForHarnessQuiet(host, opened.harness, "detached child & notice quiet");
@@ -123,8 +128,20 @@ async function checkDelegationForkAndCompletion(
         );
         assert.ok(childConv !== undefined, "child conversation must persist in Harness");
         const childEntries = await allConversationEntries(host, childConv);
+        assertStoredActorInput(
+          host,
+          storedUserMessage(childEntries[0]),
+          "CHILD_DETACHED_TASK",
+          "parent",
+          parentId,
+        );
         assert.ok(
-          childEntries.some((entry) => JSON.stringify(entry).includes("EXACT_CHILD_ANSWER_42")),
+          childEntries.some(
+            (entry) =>
+              entry["kind"] === "pi.assistant" &&
+              Array.isArray(entry["model"]) &&
+              messageText(entry["model"][0]) === "EXACT_CHILD_ANSWER_42",
+          ),
           "child transcript must contain exact answer",
         );
 
@@ -269,6 +286,7 @@ async function checkCallIdCollisionAndNativeReplay(
       const helpers = getFauxHelpers(host);
       const tempDir = createShortTempDir("ps-6cell-dur-cid-");
       const dbPath = join(tempDir, "cid-replay.sqlite");
+      let parentId: number | undefined;
 
       const makeResponses = (): readonly unknown[] =>
         createRoutedResponder((ctx) => {
@@ -277,10 +295,10 @@ async function checkCallIdCollisionAndNativeReplay(
           if (last?.["role"] === "toolResult") {
             return makeTextMessage(helpers, "PARENT_TOOL_ACK");
           }
-          if (userText === "DUP_CALL_CHILD_A") {
+          if (userText === actorInputText(host, "DUP_CALL_CHILD_A", "parent", parentId)) {
             return makeTextMessage(helpers, "CHILD_A_OK");
           }
-          if (userText === "DUP_CALL_CHILD_B") {
+          if (userText === actorInputText(host, "DUP_CALL_CHILD_B", "parent", parentId)) {
             return makeTextMessage(helpers, "CHILD_B_OK");
           }
           if (userText === "START_DUP_A") {
@@ -308,7 +326,6 @@ async function checkCallIdCollisionAndNativeReplay(
         });
 
       try {
-        const parentRef: { id: number | undefined } = { id: undefined };
         let sawChildCreateCommit = false;
         let interruptedDelegateTaskId: number | undefined;
         let preCloseDupAConvId: number | undefined;
@@ -332,22 +349,22 @@ async function checkCallIdCollisionAndNativeReplay(
             }
           },
           onCommit: (batches) => {
-            if (parentRef.id === undefined) {
+            if (parentId === undefined) {
               return;
             }
             if (preCloseDupAConvId === undefined) {
-              preCloseDupAConvId = extractCommittedChildConvId(batches, parentRef.id, "dup-a");
+              preCloseDupAConvId = extractCommittedChildConvId(batches, parentId, "dup-a");
             }
             if (preCloseDupARunId === undefined) {
               preCloseDupARunId = extractCommittedRunId(batches, "dup-a");
             }
-            if (!sawChildCreateCommit && hasChildConversationCreate(batches, parentRef.id)) {
+            if (!sawChildCreateCommit && hasChildConversationCreate(batches, parentId)) {
               sawChildCreateCommit = true;
             }
           },
         });
         try {
-          parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
+          parentId = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
           await callAsyncMethod(
             opened1.root,
             "submit",
@@ -526,13 +543,14 @@ async function checkReadOnlyAndContinuationUpgrade(
       let roChildStep = 0;
       let unlockedStep = 0;
       let delegatedRunId = 0;
+      let parentId: number;
 
       try {
         const responses = createRoutedResponder((ctx) => {
           const last = lastNonSystemMessage(ctx);
           const userText = latestUserText(ctx);
 
-          if (userText === "RO_UNLOCK_AND_WRITE") {
+          if (userText === actorInputText(host, "RO_UNLOCK_AND_WRITE", "parent", parentId)) {
             unlockedStep += 1;
             if (unlockedStep === 1) {
               return makeToolCallMessage(helpers, [
@@ -545,7 +563,7 @@ async function checkReadOnlyAndContinuationUpgrade(
             }
             return makeTextMessage(helpers, "UNLOCKED_WRITE_DONE");
           }
-          if (userText === "RO_TRY_DIRECT_AND_NESTED") {
+          if (userText === actorInputText(host, "RO_TRY_DIRECT_AND_NESTED", "parent", parentId)) {
             roChildStep += 1;
             if (roChildStep === 1) {
               return makeToolCallMessage(helpers, [
@@ -600,6 +618,7 @@ async function checkReadOnlyAndContinuationUpgrade(
           responses,
         });
         try {
+          parentId = assertNumber(getProp(opened.root, "id"), "parent conversation");
           await submitAndWait(host, opened.root, "START_READONLY_CHILD");
           await waitForHarnessQuiet(host, opened.harness, "readOnly child quiet");
           const entries = await allConversationEntries(host, opened.root);
@@ -689,6 +708,7 @@ async function checkCrashBeforeReporterDispatch(
 
       let sawChildAnswer = false;
       let parentNoticesBeforeClose = 0;
+      let parentId: number | undefined;
       let releaseCrash: (() => void) | undefined;
       const reporterIntercepted = new Promise<void>((resolve) => {
         releaseCrash = resolve;
@@ -701,7 +721,7 @@ async function checkCrashBeforeReporterDispatch(
           if (last?.["role"] === "toolResult") {
             return makeTextMessage(helpers, "PARENT_DISPATCH_LAUNCHED");
           }
-          if (userText === "REPORTER_CHILD_TASK") {
+          if (userText === actorInputText(host, "REPORTER_CHILD_TASK", "parent", parentId)) {
             return makeTextMessage(helpers, "REPORTER_CRASH_ANSWER_77");
           }
           if (userText.includes("REPORTER_CRASH_ANSWER_77")) {
@@ -721,15 +741,14 @@ async function checkCrashBeforeReporterDispatch(
         });
 
       try {
-        const parentRef: { id: number | undefined } = { id: undefined };
         const opened1 = await openDurableHarness(host, {
           sqliteFile: dbPath,
           responses: makeResponses("crash"),
           beforeCommit: (batches) => {
             if (
-              parentRef.id !== undefined &&
+              parentId !== undefined &&
               sawChildAnswer &&
-              hasParentSubmissionWrite(batches, parentRef.id)
+              hasParentSubmissionWrite(batches, parentId)
             ) {
               releaseCrash?.();
               throw new Error("SIMULATED_CRASH_BEFORE_REPORTER_DISPATCH");
@@ -737,16 +756,16 @@ async function checkCrashBeforeReporterDispatch(
           },
           onCommit: (batches) => {
             if (
-              parentRef.id !== undefined &&
+              parentId !== undefined &&
               !sawChildAnswer &&
-              hasChildAssistantAnswerWrite(batches, "REPORTER_CRASH_ANSWER_77", parentRef.id)
+              hasChildAssistantAnswerWrite(batches, "REPORTER_CRASH_ANSWER_77", parentId)
             ) {
               sawChildAnswer = true;
             }
           },
         });
         try {
-          parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
+          parentId = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
           await callAsyncMethod(
             opened1.root,
             "submit",
