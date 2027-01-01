@@ -44,7 +44,10 @@ export const intercomSchema = Type.Object(
       ),
     ),
     entryId: Type.Optional(
-      Type.String({ minLength: 1, description: "last with a single target string: response ID" }),
+      Type.String({
+        minLength: 1,
+        description: "last: response ID for one target (prefer a string)",
+      }),
     ),
     offset: Type.Optional(Type.Integer({ minimum: 0, description: "last: UTF-16 offset" })),
     limit: Type.Optional(

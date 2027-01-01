@@ -89,11 +89,13 @@ nodeDescribe("intercomSchema strict property validation", () => {
   });
 
   nodeIt(
-    "allows batch send and last while rejecting invalid targets and pinned history arrays",
+    "allows batch send and last, rejects invalid targets, and allows history pins for one recipient",
     () => {
       for (const request of [
         { action: "send", to: ["one", "two@remote"], message: "check" },
         { action: "last", to: ["one", "two"], exact: true, offset: 0, limit: 4 },
+        { action: "last", to: ["one"], entryId: "pinned" },
+        { action: "last", to: [" one ", "one"], exact: true, entryId: "pinned" },
       ]) {
         assertValid(intercomValidator, request);
         const parsed = parseExternalToolCall({ name: "intercom", arguments: request });
@@ -105,10 +107,9 @@ nodeDescribe("intercomSchema strict property validation", () => {
       for (const params of [
         { action: "last", to: [], offset: 0 },
         { action: "last", to: ["one", " \n"] },
-        { action: "last", to: ["one"], entryId: "pinned" },
         { action: "last", to: ["one", "two"], entryId: "pinned" },
         { action: "last", to: ["one", "ONE"], exact: true, entryId: "pinned" },
-        { action: "last", to: [" one ", "one"], entryId: "pinned" },
+        { action: "last", to: ["one", "ONE"], entryId: "pinned" },
         { action: "list", to: ["one"] },
         { action: "status", to: ["one"] },
         { action: "claim", to: ["one"], message: "claim" },

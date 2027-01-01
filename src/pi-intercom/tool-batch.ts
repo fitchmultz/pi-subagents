@@ -157,6 +157,7 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
 
 export function formatToolBatch(
   results: Iterable<readonly [string, ToolResultLike | undefined]>,
+  heading?: string,
 ): ToolResultLike {
   const receipts = Array.from(results, ([to, value]) => {
     const result = value ?? toolError("No result returned.");
@@ -167,7 +168,11 @@ export function formatToolBatch(
       details: result.details ?? {},
     };
   });
-  const text = receipts.map((receipt) => `**${receipt.to}**\n${receipt.text}`).join("\n\n");
+  const sections = receipts.map((receipt) => `**${receipt.to}**\n${receipt.text}`);
+  if (heading !== undefined) {
+    sections.unshift(heading);
+  }
+  const text = sections.join("\n\n");
   const details = { results: receipts.map(({ text: _text, ...receipt }) => receipt) };
   return receipts.every(({ isError }) => isError)
     ? toolError(text, details)

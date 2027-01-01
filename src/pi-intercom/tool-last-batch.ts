@@ -60,7 +60,7 @@ export async function executeLastBatch(
       : AbortSignal.any([signal, stop.signal]);
   const results = new Map<string, ToolResultLike>();
   const duplicates = new Set<string>();
-  const pending = () => results.size + duplicates.size < names.length;
+  const pending = () => names.length - results.size - duplicates.size;
   let winnerFound = false;
 
   function settle(to: string, result: ToolResultLike): boolean {
@@ -68,9 +68,11 @@ export async function executeLastBatch(
       return false;
     }
     results.set(to, result);
-    if (pending() && onUpdate !== undefined) {
-      // Pi replaces the previous partial result, so include every page published so far.
-      onUpdate({ ...formatToolBatch(results), isError: false });
+    const waiting = pending();
+    if (waiting > 0 && onUpdate !== undefined) {
+      // Pi replaces the previous update. Put the latest row in the collapsed preview and retain the rest.
+      const summary = `${results.size} finished, ${waiting} waiting`;
+      onUpdate({ ...formatToolBatch([...results].reverse(), summary), isError: false });
     }
     return true;
   }
@@ -88,7 +90,7 @@ export async function executeLastBatch(
       winnerFound = true;
       // Keep synchronous bursts, including all outcomes from an older device's aggregate reply.
       queueMicrotask(() => {
-        if (pending() && signal?.aborted !== true) {
+        if (pending() > 0 && signal?.aborted !== true) {
           stop.abort();
         }
       });

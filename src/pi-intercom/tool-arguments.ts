@@ -90,7 +90,10 @@ function lastCall(
   to: string | readonly string[],
   { exact, entryId, offset, limit }: IntercomToolParams,
 ): string {
-  const target = entryId !== undefined && typeof to !== "string" ? "<peer>" : to;
+  let target = to;
+  if (entryId !== undefined && typeof to !== "string") {
+    target = hasMultipleTargets(to) ? "<peer>" : (to[0]?.trim() ?? "<peer>");
+  }
   return `intercom(${JSON.stringify({ action: "last", to: target, exact, entryId, offset, limit })})`;
 }
 
@@ -104,6 +107,15 @@ function validTargets(to: IntercomToolParams["to"]): boolean {
     : to !== undefined && to.length > 0 && to.every(validTarget);
 }
 
+function hasMultipleTargets(to: IntercomToolParams["to"]): boolean {
+  if (to === undefined || typeof to === "string") {
+    return false;
+  }
+  // Without looking up aliases, only identical spelling can guarantee one case-sensitive ID.
+  const first = to[0]?.trim();
+  return to.some((target) => target.trim() !== first);
+}
+
 function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
   const { to, entryId } = params;
   if (params.action === "last") {
@@ -114,8 +126,10 @@ function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefin
           : "'to' must be a nonempty name or ID without control characters",
       );
     }
-    if (entryId !== undefined && Array.isArray(to)) {
-      return toolError("'entryId' belongs to one session. Pass one target as a string.");
+    if (entryId !== undefined && hasMultipleTargets(to)) {
+      return toolError(
+        "'entryId' belongs to one session. Pass one target, preferably as a string.",
+      );
     }
     return;
   }

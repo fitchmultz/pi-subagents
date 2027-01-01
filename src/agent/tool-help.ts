@@ -12,7 +12,7 @@ export const intercomToolHelp =
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
   "Only mains reach other groups or devices. Reuse full peer IDs in reply addresses or `Recipient` receipts with `exact: true`, or copy the complete reply call. " +
   "Acceptance ≠ delivery or completion. Check uncertain delivery before retrying. " +
-  "`last`: read a peer's last reply without waking it (skip `no last reader`). Use `name@device` for remote `send` or `last`. Both accept a target array and report each result. Set `firstReply: true` on `last` batches to stop at the first readable reply. Pin `entryId` only with a single target string. " +
+  "`last`: read a peer's last reply without waking it (skip `no last reader`). Use `name@device` for remote `send` or `last`. Both accept a target array and report each result. Set `firstReply: true` on `last` batches to stop at the first readable reply. Pin `entryId` only for one target (prefer a string). " +
   "`claim`: set/clear `workingOn`. `status`: connection and queue.";
 
 export const childToolHelp = {

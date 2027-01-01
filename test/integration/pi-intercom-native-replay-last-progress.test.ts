@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
+import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { ProcessTerminal, stripTerminalSequences, TuiMainScreen } from "@earendil-works/pi-tui";
+import { renderCompactResult } from "../../src/shared/compact-cards.ts";
 import { record, records, textAt } from "../support/assertions.ts";
 import {
   at,
@@ -27,8 +30,20 @@ function startBatch(
     readonly offset?: number;
   },
 ) {
-  const call = fauxToolCall("intercom", { action: "last", ...params, to: [...params.to] });
+  const args = { action: "last", ...params, to: [...params.to] };
+  const call = fauxToolCall("intercom", args);
+  initTheme("dark", false);
+  const row = new ToolExecutionComponent(
+    "intercom",
+    call.id,
+    args,
+    {},
+    { renderResult: renderCompactResult },
+    new TuiMainScreen(new ProcessTerminal()),
+    root,
+  );
   const updates: string[] = [];
+  const previews: string[] = [];
   const finals: Record<string, unknown>[] = [];
   t.after(
     owner.session.subscribe((event) => {
@@ -39,7 +54,14 @@ function startBatch(
         return;
       }
       if (event.type === "tool_execution_update") {
-        updates.push(textAt(record(event.partialResult)["content"]));
+        const partial = record(event.partialResult);
+        const text = textAt(partial["content"]);
+        updates.push(text);
+        row.updateResult(
+          { content: [{ type: "text", text }], details: partial["details"], isError: false },
+          true,
+        );
+        previews.push(row.render(120).map(stripTerminalSequences).join("\n"));
       } else {
         finals.push(record(event.result));
       }
@@ -49,7 +71,7 @@ function startBatch(
     fauxAssistantMessage([call], { stopReason: "toolUse" }),
     fauxAssistantMessage("History received."),
   ]);
-  return { updates, finals, turn: owner.session.prompt("Read the latest replies.") };
+  return { updates, previews, finals, turn: owner.session.prompt("Read the latest replies.") };
 }
 
 nodeTest(
@@ -72,7 +94,7 @@ nodeTest(
       "local-history-id",
     ];
     const lookupStarted = path.join(devices.fixture, "gated.pid");
-    const { updates, finals, turn } = startBatch(t, owner, { to });
+    const { updates, previews, finals, turn } = startBatch(t, owner, { to });
     try {
       await waitFor(
         () =>
@@ -84,6 +106,16 @@ nodeTest(
         2_000,
       );
       assert.doesNotMatch(updates.at(-1) ?? "", /@gated|local-history-id\*\*/u);
+      const [first, second] = previews;
+      assert.ok(first !== undefined && second !== undefined);
+      assert.match(first, /1 finished, \d+ waiting/u);
+      assert.match(second, /2 finished, 2 waiting/u);
+      const local = "Reply from local-history.";
+      const remote = "Reply from remote-history.";
+      const [earlier, latest] = first.includes(local) ? [local, remote] : [remote, local];
+      assert.ok(first.includes(earlier), first);
+      assert.ok(second.includes(latest), second);
+      assert.ok(!second.includes(earlier), second);
       assert.deepEqual(finals, []);
     } finally {
       writeFileSync(path.join(devices.fixture, "gated.release"), "");

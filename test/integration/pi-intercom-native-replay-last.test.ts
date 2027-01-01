@@ -64,6 +64,11 @@ nodeTest("generated last pages never follow the original peer's ID as a name", a
     const page = await executeIntercom(reader, next);
     assert.equal(at(page, "details", "session", "id"), writer.id);
     assert.equal(page.content[0]?.text, "B");
+    const address = `${writer.id}${suffix}`;
+    const batch = await executeIntercom(reader, { ...next, to: [` ${address} `, address] });
+    assert.deepEqual(batch.details, {
+      results: [{ to: address, isError: false, details: page.details }],
+    });
     nextPages.push(next);
   }
 
