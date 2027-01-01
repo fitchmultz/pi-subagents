@@ -34,7 +34,7 @@ function fixture(t: TestContext): string {
   return dir.path;
 }
 
-nodeIt("fast native turns coalesce into atomic live snapshots without fsync", async (t) => {
+nodeIt("fast native turns publish usage and coalesce activity without fsync", async (t) => {
   const base = fixture(t);
   const manager = SessionManager.create(base, base);
   const journal = manager.getSessionFile();
@@ -43,6 +43,8 @@ nodeIt("fast native turns coalesce into atomic live snapshots without fsync", as
   const dir = runDirectory(base, launch.id);
   const activity = path.join(dir, "activity.json");
   const telemetry = path.join(dir, "telemetry.json");
+  const readTelemetry = () => runTelemetry(base, launch, undefined);
+  const atProbe: ReturnType<typeof readTelemetry>[] = [];
   const native = await createNativeSessionFixture({
     agentDir: base,
     cwd: base,
@@ -53,13 +55,15 @@ nodeIt("fast native turns coalesce into atomic live snapshots without fsync", as
         label: "Probe",
         description: "Read a local fixture.",
         parameters: obj({}),
-        execute: () =>
-          Promise.resolve({
+        execute: () => {
+          atProbe.push(readTelemetry());
+          return Promise.resolve({
             content: [
               { type: "text", text: fs.readFileSync(path.join(base, "probe.txt"), "utf8") },
             ],
             details: undefined,
-          }),
+          });
+        },
       });
     },
   });
@@ -72,20 +76,40 @@ nodeIt("fast native turns coalesce into atomic live snapshots without fsync", as
   });
   const rename = fs.renameSync;
   const publications: { file: string; temp: string; ino: number }[] = [];
+  const atPublication: ReturnType<typeof readTelemetry>[] = [];
   t.mock.method(fs, "renameSync", (temp: string, file: string) => {
     rename(temp, file);
     publications.push({ file, temp, ino: fs.statSync(file).ino });
+    if (file === telemetry) {
+      atPublication.push(readTelemetry());
+    }
   });
+  const open = t.mock.method(fs, "openSync");
+  const journalReads = () =>
+    open.mock.calls.filter(({ arguments: [file, flags] }) => file === journal && flags === "r")
+      .length;
   syncMocks(t);
   const live = new UsageIndex().watch(base, launch, new Set());
   t.after(live.close);
   const tracker = trackRunActivity(base, launch, native.session, live.refresh);
   t.after(tracker.close);
+  let readsAtFinalTurnEnd: number | undefined;
+  t.after(
+    native.session.subscribe((event) => {
+      if (event.type === "turn_end" && event.toolResults.length === 0) {
+        readsAtFinalTurnEnd = journalReads();
+      }
+    }),
+  );
   fs.writeFileSync(path.join(base, "probe.txt"), "fixture");
-  const reads = 16;
+  const toolTurns = 16;
+  const probesPerTurn = 3;
   native.faux.setResponses([
-    ...Array.from({ length: reads }, () =>
-      fauxAssistantMessage([fauxToolCall("probe", {})], { stopReason: "toolUse" }),
+    ...Array.from({ length: toolTurns }, () =>
+      fauxAssistantMessage(
+        Array.from({ length: probesPerTurn }, () => fauxToolCall("probe", {})),
+        { stopReason: "toolUse" },
+      ),
     ),
     fauxAssistantMessage("Done."),
   ]);
@@ -96,24 +120,37 @@ nodeIt("fast native turns coalesce into atomic live snapshots without fsync", as
     latest.recentTools.map(({ name }) => name),
     ["probe", "probe", "probe"],
   );
-  assert.deepEqual(runTelemetry(base, launch, undefined), {
-    turns: reads + 1,
+  const expectedSnapshots = Array.from({ length: toolTurns + 2 }, (_, turns) => ({
+    turns,
     compactions: 0,
     costUsd: 0,
-  });
-  const counts = [activity, telemetry].map((file) => {
+  }));
+  assert.deepEqual(
+    atProbe,
+    expectedSnapshots
+      .slice(1, -1)
+      .flatMap((current) => Array.from({ length: probesPerTurn }, () => current)),
+    "every probe runs and sees its published assistant turn",
+  );
+  assert.deepEqual(atPublication, expectedSnapshots, "each turn gets exactly one atomic snapshot");
+  assert.deepEqual(readTelemetry(), expectedSnapshots.at(-1));
+  assert.ok(readsAtFinalTurnEnd !== undefined && readsAtFinalTurnEnd > 0);
+  assert.equal(
+    journalReads(),
+    readsAtFinalTurnEnd,
+    "settling a current snapshot does not reopen the journal",
+  );
+  assert.equal(publications.filter(({ file }) => file === activity).length, 2);
+  for (const file of [activity, telemetry]) {
     const updates = publications.filter((entry) => entry.file === file);
     const temps = updates.map(({ temp }) => temp);
-    assert.ok(temps.length >= 2);
     assert.ok(temps.every((temp) => temp.startsWith(`${file}.`) && temp.endsWith(".tmp")));
     assert.equal(new Set(temps).size, temps.length);
     for (const [i, update] of updates.entries()) {
       assert.equal(synced.has(update.ino), false, `${file} must not fsync`);
       assert.notEqual(update.ino, updates[i - 1]?.ino);
     }
-    return updates.length;
-  });
-  assert.deepEqual(counts, [2, 2]);
+  }
   assert.deepEqual(fs.readdirSync(dir).sort(), ["activity.json", "telemetry.json"]);
 });
 
