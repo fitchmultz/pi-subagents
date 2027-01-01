@@ -1,5 +1,44 @@
-import type { DeviceListing } from "./devices.ts";
-import { errorMessage } from "./validation.ts";
+import { parseRosterRecovery, type RosterRecovery } from "./roster.ts";
+import { normalizeSessionInfo, type SessionInfo } from "./types.ts";
+import { errorMessage, finiteNumber, isUnknownArray } from "./validation.ts";
+
+export type DeviceListing =
+  | {
+      readonly device: string;
+      readonly sessions: readonly SessionInfo[];
+      readonly now: number;
+      readonly recovery?: RosterRecovery;
+      readonly idle?: true;
+    }
+  | { readonly device: string; readonly failure: string };
+
+export function parseDeviceListing(
+  device: string,
+  reply: Readonly<Record<string, unknown>>,
+  allowRecovery: boolean,
+): DeviceListing | undefined {
+  const { now, sessions: rows, recovery: hint, idle } = reply;
+  if (!finiteNumber(now) || !isUnknownArray(rows)) {
+    return;
+  }
+  const sessions = rows.map(normalizeSessionInfo);
+  if (!sessions.every((session) => session !== null)) {
+    return;
+  }
+  const recovery = parseRosterRecovery(hint);
+  if (hint !== undefined && (!allowRecovery || recovery === undefined)) {
+    return { device, failure: "not listed: invalid roster recovery" };
+  }
+  if (recovery !== undefined) {
+    return { device, sessions, now, recovery };
+  }
+  return {
+    device,
+    sessions,
+    now,
+    ...(allowRecovery && sessions.length === 0 && idle === true ? { idle: true } : {}),
+  };
+}
 
 export interface DeviceListResult {
   readonly listings: readonly DeviceListing[];

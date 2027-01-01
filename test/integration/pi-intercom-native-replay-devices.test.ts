@@ -119,7 +119,7 @@ nodeTest(
       record(readJson(path.join(devices.fixture, `reply-${device}.json`)));
     // No broker runs for `quiet`: the command answers with an empty list and starts none.
     const { now, ...quietReply } = reply("quiet");
-    assert.deepEqual(quietReply, { version: 1, sessions: [] });
+    assert.deepEqual(quietReply, { version: 1, sessions: [], idle: true });
     assert.ok(numberValue(now) <= listedAt && numberValue(now) > listedAt - 60_000);
     assert.equal(existsSync(devices.quietRuntime), false, "the command starts no broker");
     assert.ok(!devices.boots().includes(devices.quietRuntime), "an idle device must not boot Node");
@@ -181,7 +181,10 @@ nodeTest(
         (device) => `-o BatchMode=yes -o ConnectTimeout=10 ${device}`,
       ),
     );
-    assert.deepEqual(devices.requests("peer"), ['{"version":1,"command":"list","origin":"home"}']);
+    assert.deepEqual(
+      devices.requests("peer").map((line) => record(JSON.parse(line))),
+      [{ version: 1, command: "list", origin: "home", recovery: 1 }],
+    );
 
     const one = await list(main, { device: "peer", to: "FIXTURE-HOST" });
     assert.match(
@@ -196,7 +199,7 @@ nodeTest(
     const roster = String(output.mock.calls[0]?.arguments[0]);
     assert.match(roster, /home · online/u);
     assert.match(roster, /peer · online[^]*bridge-bot/u);
-    assert.match(roster, /quiet · online · 0 peers/u);
+    assert.match(roster, /quiet · idle · no broker/u);
     assert.match(roster, /down · unavailable · unreachable/u);
     assert.equal(devices.calls().length, 11, "the command queries each configured alias once");
     assert.equal(main.faux.state.callCount, 0);
@@ -205,12 +208,16 @@ nodeTest(
   },
 );
 
-nodeTest("lead lookups skip Node only for missing broker sockets", async (t) => {
+nodeTest("lead lookups skip Node only when the shell can verify a cold broker", async (t) => {
   const devices = standInDevices(t);
   const lookup = () => listDeviceLeads("quiet", "home", AbortSignal.timeout(5000));
   assert.deepEqual(await lookup(), []);
   assert.deepEqual(devices.boots(), []);
-  mkdirSync(devices.quietRuntime);
+  mkdirSync(devices.quietRuntime, { recursive: true });
+  const owner = path.join(devices.quietRuntime, "broker.pid");
+  writeFileSync(owner, "incomplete PID record");
+  assert.equal(await lookup(), undefined);
+  rmSync(owner);
   const socket = path.join(devices.quietRuntime, "broker.sock");
   const server = net.createServer().listen(`${socket}.tmp`);
   await once(server, "listening");
@@ -219,8 +226,8 @@ nodeTest("lead lookups skip Node only for missing broker sockets", async (t) => 
   assert.deepEqual(await lookup(), []);
   assert.deepEqual(
     devices.boots(),
-    [devices.quietRuntime],
-    "a stale socket still goes through remote-cli",
+    [devices.quietRuntime, devices.quietRuntime],
+    "an uncertain owner and a stale socket both go through remote-cli",
   );
   rmSync(devices.quietRuntime, { recursive: true });
 });
@@ -262,6 +269,13 @@ nodeTest(
     for (const shell of shells) {
       assert.match(probe(shell), /"sessions":\[\]/u);
       assert.equal(probe(shell, { PI_INTERCOM_RUNTIME_DIR: "relative" }), "found");
+    }
+    for (const metadata of ["broker.spawn.lock", "broker.pid", "broker.transition"]) {
+      writeFileSync(path.join(dir, metadata), "");
+      for (const shell of shells) {
+        assert.equal(probe(shell), "found", metadata);
+      }
+      rmSync(path.join(dir, metadata));
     }
     await using server = net.createServer().listen(path.join(dir, "broker.sock"));
     await once(server, "listening");

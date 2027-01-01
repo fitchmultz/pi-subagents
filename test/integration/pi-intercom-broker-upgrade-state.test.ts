@@ -134,14 +134,12 @@ nodeTest(
     assert.equal(await ensureBrokerReady(process.execPath, []), true);
     const replacementPid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
     stopReplacement(t, replacementPid);
-    const returned = new IntercomClient();
-    deferCleanup(t, () => returned.disconnect());
-    returned.on("error", () => undefined);
-    await returned.connect(
-      { ...base, name: "returned-child", parentSessionId: root },
-      "returned-child",
+    await waitFor(
+      () => observer.isConnected() && observer.brokerVersion === currentVersion,
+      "the original observer is connected to the successor despite the incumbent clock skew",
     );
-    const ids = (await returned.listSessions()).map((session) => session.id);
+    assert.equal(observer.sessionId, "observer-child");
+    const ids = (await observer.listSessions()).map((session) => session.id);
     assert.equal(ids.includes("orphan-child"), false);
   },
 );

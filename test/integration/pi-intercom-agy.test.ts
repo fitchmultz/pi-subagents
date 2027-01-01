@@ -298,6 +298,19 @@ nodeTest("MCP send and last select literal IDs that differ only in case", async 
   const last = await mcp.tool("intercom", { action: "last", to: "casepeer-id" }, meta);
   assert.match(mcpText(send), /^Message sent to CasePeer-ID\b/u);
   assert.match(mcpText(last), /lowercase history/u);
+  const pinned = await mcp.tool(
+    "intercom",
+    { action: "last", to: [" casepeer-id ", "casepeer-id"], entryId: "case-entry" },
+    meta,
+  );
+  assert.match(mcpText(pinned), /lowercase history/u);
+  const ambiguousPin = await mcp.tool(
+    "intercom",
+    { action: "last", to: ["casepeer-id", "CasePeer-ID"], entryId: "case-entry" },
+    meta,
+  );
+  assert.equal(record(ambiguousPin["result"])["isError"], true);
+  assert.match(mcpText(ambiguousPin), /entryId.*belongs to one session/u);
   await upper.listSessions();
   assert.deepEqual(received, ["upper peer message"]);
 });

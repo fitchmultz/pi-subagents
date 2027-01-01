@@ -15,6 +15,7 @@ import {
   childToolHelp,
   INSPECT_MAX_BYTES,
   intercomFirstMatchHelp,
+  intercomFirstReplyHelp,
   intercomToolHelp,
 } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
@@ -22,6 +23,7 @@ import { stringEnum } from "../../shared/schema.ts";
 import { hasErrorCode } from "../../shared/unknown.ts";
 import { isLastMessageResult } from "../broker/last.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
+import type { ReportToolProgress } from "./peer-tools.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../validation.ts";
 import { BoundedLineBuffer } from "./line-buffer.ts";
 
@@ -46,6 +48,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all; omit children" })),
   firstMatch: opt(bool({ description: intercomFirstMatchHelp })),
+  firstReply: opt(bool({ description: intercomFirstReplyHelp })),
   to: opt(
     union([str({ minLength: 1 }), arr(str({ minLength: 1 }), { minItems: 1 })], {
       description: "send/last: target or targets; list: a single filter",
@@ -63,7 +66,9 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
       }),
     ),
   ),
-  entryId: opt(str({ minLength: 1, description: "last: response ID" })),
+  entryId: opt(
+    str({ minLength: 1, description: "last: response ID for one target (prefer a string)" }),
+  ),
   offset: opt(int({ minimum: 0, description: "last: UTF-16 offset" })),
   limit: opt(
     int({ minimum: 1, maximum: 16384, description: "last: UTF-16 page size (max 16384)" }),
@@ -178,6 +183,7 @@ export interface ExternalMcpDispatcher<TContext> {
     call: ValidExternalToolCall,
     context: TContext,
     signal: AbortSignal,
+    onProgress?: ReportToolProgress,
   ) => Promise<ToolResultLike>;
 }
 
@@ -232,34 +238,45 @@ function validateWith<T>(
   return { ok: true, value: validated.value };
 }
 
+function parseIntercomCall(raw: unknown): ParsedExternalToolCall {
+  const checked = validateWith(
+    "intercom",
+    intercomValidator,
+    stripNullOptionals(raw, INTERCOM_REQUIRED_KEYS),
+  );
+  if (!checked.ok) {
+    return { ok: false, kind: "invalid", message: checked.message };
+  }
+  const { exact, firstReply, ...rest } = checked.value;
+  if (exact === true && rest.action !== "send" && rest.action !== "last") {
+    return {
+      ok: false,
+      kind: "invalid",
+      message: "'exact' is only valid for 'send' or 'last'.",
+    };
+  }
+  if (firstReply !== undefined && (rest.action !== "last" || !Array.isArray(rest.to))) {
+    return {
+      ok: false,
+      kind: "invalid",
+      message: "'firstReply' requires action='last' and a target array for 'to'.",
+    };
+  }
+  const value = {
+    ...rest,
+    ...(exact === true ? { exact: true as const } : {}),
+    ...(firstReply !== undefined ? { firstReply } : {}),
+  };
+  return { ok: true, tool: "intercom", value };
+}
+
 export function parseExternalToolCall(
   params: Readonly<Record<string, unknown>>,
 ): ParsedExternalToolCall {
   const name = typeof params["name"] === "string" ? params["name"] : "";
   switch (name) {
-    case "intercom": {
-      const checked = validateWith(
-        "intercom",
-        intercomValidator,
-        stripNullOptionals(params["arguments"], INTERCOM_REQUIRED_KEYS),
-      );
-      if (!checked.ok) {
-        return { ok: false, kind: "invalid", message: checked.message };
-      }
-      const { exact, ...rest } = checked.value;
-      if (exact === true && rest.action !== "send" && rest.action !== "last") {
-        return {
-          ok: false,
-          kind: "invalid",
-          message: "'exact' is only valid for 'send' or 'last'.",
-        };
-      }
-      return {
-        ok: true,
-        tool: "intercom",
-        value: exact === true ? { ...rest, exact: true } : rest,
-      };
-    }
+    case "intercom":
+      return parseIntercomCall(params["arguments"]);
     case "delegate": {
       const checked = validateWith(
         "delegate",
@@ -313,6 +330,9 @@ function parseJsonRpcId(value: unknown): JsonRpcId | undefined {
 }
 
 function lastMcpDetails(details: Readonly<Record<string, unknown>>) {
+  if (details["skipped"] === true) {
+    return { skipped: true as const };
+  }
   const { error, reasonCode, recipient } = details;
   if (!isLastMessageResult(details) || "error" in details) {
     return {
@@ -337,17 +357,37 @@ function lastMcpDetails(details: Readonly<Record<string, unknown>>) {
   };
 }
 
+function rowNeedsSummary(row: Readonly<Record<string, unknown>>): boolean {
+  return (
+    row["isError"] === true || (isRecord(row["details"]) && row["details"]["skipped"] === true)
+  );
+}
+
+function rosterMcpContent(result: ToolResultLike, details: Readonly<Record<string, unknown>>) {
+  const { recovery, recoveringDevices, idleDevices, skippedDevices, sessionCount } = details;
+  if (
+    [recovery, recoveringDevices, idleDevices, skippedDevices].some((value) => value !== undefined)
+  ) {
+    return {
+      recovery,
+      recoveringDevices,
+      idleDevices,
+      skippedDevices,
+      sessionCount,
+      summary: result.content.map(({ text }) => text).join("\n"),
+    };
+  }
+  return;
+}
+
 function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike) {
   if (call.tool !== "intercom" || result.details === undefined) {
     return;
   }
   const { action } = call.value;
   const { details } = result;
-  if (action === "list" && isUnknownArray(details["skippedDevices"])) {
-    return {
-      skippedDevices: details["skippedDevices"],
-      summary: result.content.map(({ text }) => text).join("\n"),
-    };
+  if (action === "list" || action === "status") {
+    return rosterMcpContent(result, details);
   }
   if (action !== "send" && action !== "last") {
     return;
@@ -356,11 +396,9 @@ function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike)
     typeof call.value.to !== "string" && isUnknownArray(details["results"])
       ? details["results"].filter(isRecord)
       : undefined;
-  // Clients that prefer structured results still need recovery guidance and row errors.
+  // Clients that prefer structured results still need recovery guidance, row errors, and skip notices.
   const summary =
-    action === "send" ||
-    result.isError === true ||
-    rows?.some((row) => row["isError"] === true) === true
+    action === "send" || result.isError === true || rows?.some(rowNeedsSummary) === true
       ? result.content.map(({ text }) => text).join("\n")
       : undefined;
   if (action === "send") {
@@ -383,6 +421,7 @@ export class ExternalMcpServer<TContext> {
   private readonly dispatcher: ExternalMcpDispatcher<TContext>;
   private readonly version = packageVersion();
   private readonly inflight = new Map<string | number, AbortController>();
+  private readonly progressTokens = new Map<string | number, AbortSignal>();
   private protocolVersion: (typeof SUPPORTED_MCP_PROTOCOLS)[number] = DEFAULT_MCP_PROTOCOL;
 
   constructor(dispatcher: ExternalMcpDispatcher<TContext>) {
@@ -398,6 +437,44 @@ export class ExternalMcpServer<TContext> {
       return;
     }
     this.inflight.get(id)?.abort();
+  }
+
+  private beginProgress(
+    call: ValidExternalToolCall,
+    params: Readonly<Record<string, unknown>>,
+    signal: AbortSignal,
+  ) {
+    if (call.tool !== "intercom" || call.value.action !== "last" || !Array.isArray(call.value.to)) {
+      return;
+    }
+    const metadata = params["_meta"];
+    const token = isRecord(metadata) ? metadata["progressToken"] : undefined;
+    if (typeof token !== "string" && !(typeof token === "number" && Number.isInteger(token))) {
+      return;
+    }
+    if (this.progressTokens.get(token)?.aborted === false) {
+      return;
+    }
+    this.progressTokens.set(token, signal);
+    let completed = 0;
+    const report: ReportToolProgress = ({ progress, message }) => {
+      if (!signal.aborted && this.progressTokens.get(token) === signal && progress > completed) {
+        completed = progress;
+        writeJsonRpc({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { progressToken: token, progress, message },
+        });
+      }
+    };
+    return {
+      report,
+      finish: () => {
+        if (this.progressTokens.get(token) === signal) {
+          this.progressTokens.delete(token);
+        }
+      },
+    };
   }
 
   private async handleToolCall(
@@ -421,9 +498,15 @@ export class ExternalMcpServer<TContext> {
     if (key !== null) {
       this.inflight.set(key, controller);
     }
+    const progress = this.beginProgress(parsed, params, controller.signal);
     try {
       const context = this.dispatcher.extractContext(params);
-      const result = await this.dispatcher.execute(parsed, context, controller.signal);
+      const result = await this.dispatcher.execute(
+        parsed,
+        context,
+        controller.signal,
+        progress?.report,
+      );
       if (!controller.signal.aborted) {
         writeResult(id, {
           content: result.content,
@@ -441,6 +524,7 @@ export class ExternalMcpServer<TContext> {
         });
       }
     } finally {
+      progress?.finish();
       if (key !== null && this.inflight.get(key) === controller) {
         this.inflight.delete(key);
       }
@@ -514,6 +598,7 @@ export class ExternalMcpServer<TContext> {
       controller.abort();
     }
     this.inflight.clear();
+    this.progressTokens.clear();
   }
 }
 

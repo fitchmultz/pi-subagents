@@ -10,6 +10,7 @@ export type IntercomTransport = Readonly<
     | "isConnected"
     | "sessionId"
     | "listSessions"
+    | "discoverSessions"
     | "updatePresence"
     | "brokerVersion"
     | "brokerCommit"

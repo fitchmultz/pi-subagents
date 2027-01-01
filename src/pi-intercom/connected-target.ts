@@ -5,6 +5,45 @@ import {
 } from "./session-targets.ts";
 import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
+import { BROKER_RECOVERING, type RosterRecovery } from "./roster.ts";
+
+type TargetLookup = Pick<IntercomTransport, "listSessions">;
+
+/** A partial roster proves presence only for a case-sensitive literal ID. */
+function confirmedTarget<T extends TargetIdentity>(sessions: readonly T[], name?: string): T {
+  const match = sessions.find(({ id }) => id === name);
+  if (match === undefined) {
+    throw new Error(BROKER_RECOVERING);
+  }
+  return match;
+}
+
+export function resolveRosterTarget(
+  roster: { readonly sessions: readonly TargetIdentity[]; readonly recovery?: RosterRecovery },
+  name: string,
+  at: string,
+  exact: boolean,
+): string | null {
+  if (roster.recovery !== undefined) {
+    return confirmedTarget(roster.sessions, name).id;
+  }
+  return exact
+    ? (roster.sessions.find(({ id }) => id === name)?.id ?? null)
+    : resolveListedTarget(roster.sessions, name, at);
+}
+
+/** Share one discovery snapshot without treating partial rows as a complete lookup. */
+export function batchTargetLookup(
+  active: Pick<IntercomTransport, "discoverSessions">,
+): TargetLookup {
+  let snapshot: ReturnType<IntercomTransport["discoverSessions"]> | undefined;
+  return {
+    async listSessions(target, options) {
+      const { sessions, recovery } = await (snapshot ??= active.discoverSessions(options));
+      return recovery === undefined ? sessions : [confirmedTarget(sessions, target)];
+    },
+  };
+}
 
 /** `at` is the `@device` ending that another device uses for this one's targets. */
 export function resolveListedTarget(
@@ -32,7 +71,7 @@ export function resolveListedTarget(
 }
 
 export async function resolveConnectedTarget(
-  active: Pick<IntercomTransport, "listSessions">,
+  active: TargetLookup,
   name: string,
   at?: string,
   signal?: AbortSignal,

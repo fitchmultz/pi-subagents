@@ -4,12 +4,15 @@ export { INSPECT_MAX_BYTES } from "../shared/inspect-limit.ts";
 export const intercomFirstMatchHelp =
   'With list and device:"all", stop once a device has matching peers. Omit or set false to list every device.';
 
+export const intercomFirstReplyHelp =
+  'With action:"last" and a target array, return on the first page with reply text and mark unfinished reads as skipped. Omit or set false to read every target.';
+
 export const intercomToolHelp =
   'Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. `scope: "project"` also works across devices using the Git origin. ' +
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
   "Only mains reach other groups or devices. Reuse full peer IDs in reply addresses or `Recipient` receipts with `exact: true`, or copy the complete reply call. " +
   "Acceptance ≠ delivery or completion. Check uncertain delivery before retrying. " +
-  "`last`: read a peer's last reply without waking it (skip `no last reader`). Use `name@device` for remote `send` or `last`. Both accept a target array and report each result. Pin `entryId` only for one target. " +
+  "`last`: read a peer's last reply without waking it (skip `no last reader`). Use `name@device` for remote `send` or `last`. Both accept a target array and report each result. Set `firstReply: true` on `last` batches to stop at the first readable reply. Pin `entryId` only for one target (prefer a string). " +
   "`claim`: set/clear `workingOn`. `status`: connection and queue.";
 
 export const childToolHelp = {

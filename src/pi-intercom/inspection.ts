@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomTransport } from "./transport.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
+import type { RosterRecovery } from "./roster.ts";
 import type { IntercomSessionScope, ToolResultLike } from "./runtime-types.ts";
 import {
   deviceRoster,
@@ -8,17 +9,45 @@ import {
   formatBrokerStatus,
   formatDeviceListings,
   formatSessionListSections,
+  rosterRecoveryForView,
   sessionsForScope,
   withReaderStatus,
   type SessionListView,
   type DeviceListView,
 } from "./ui/session-format.ts";
-import type { DeviceListing, RemoteDevices } from "./devices.ts";
+import type { DeviceListing } from "./device-list.ts";
+import type { RemoteDevices } from "./devices.ts";
 import { intercomCancelled, toolError, toolText } from "./tool-arguments.ts";
 import { errorMessage } from "./validation.ts";
 import { formatMessageBody } from "./message-format.ts";
 type Journal = Readonly<Pick<InboundJournal, "entries" | "pendingKind" | "reconcileConsumed">>;
 type Devices = Readonly<Pick<RemoteDevices, "list">>;
+
+export async function readLocalRoster(
+  active: IntercomTransport,
+  view: SessionListView,
+  signal: AbortSignal | undefined,
+): Promise<{
+  readonly id: string;
+  readonly text: string;
+  readonly details: { readonly sessionCount: number; readonly recovery?: RosterRecovery };
+}> {
+  const id = active.sessionId;
+  if (id === null || id === "") {
+    throw new Error("Current intercom session id is unavailable.");
+  }
+  const roster = await active.discoverSessions(signal === undefined ? undefined : { signal });
+  const sessions = roster.sessions.map(withReaderStatus);
+  const recovery = rosterRecoveryForView(roster.recovery, view);
+  return {
+    id,
+    text: formatSessionListSections(sessions, id, view, recovery),
+    details: {
+      sessionCount: sessionsForScope(sessions, id, view.scope ?? "all").length,
+      ...(recovery === undefined ? {} : { recovery }),
+    },
+  };
+}
 
 export async function listDeviceSessions(
   devices: Devices,
@@ -38,6 +67,14 @@ export async function listDeviceSessions(
         : listing,
     );
     const text = formatDeviceListings(listings, view.query, view);
+    const recovering = listings.flatMap((listing) => {
+      const recovery =
+        "sessions" in listing ? rosterRecoveryForView(listing.recovery, view) : undefined;
+      return recovery === undefined ? [] : [[listing.device, recovery] as const];
+    });
+    const idleDevices = listings
+      .filter((listing) => "sessions" in listing && listing.idle === true)
+      .map((listing) => listing.device);
     const summary =
       skippedDevices === undefined
         ? text
@@ -55,6 +92,8 @@ export async function listDeviceSessions(
         ),
         ...(pending.length > 0 ? { pendingDevices: pending } : {}),
         ...(skippedDevices === undefined ? {} : { skippedDevices }),
+        ...(recovering.length > 0 ? { recoveringDevices: Object.fromEntries(recovering) } : {}),
+        ...(idleDevices.length > 0 ? { idleDevices } : {}),
       },
     );
   };
@@ -83,18 +122,18 @@ export class IntercomInspection {
     this.devices = devices;
     this.repoKey = repoKey;
   }
-  async list(active: IntercomTransport, view: SessionListView): Promise<ToolResultLike> {
+  async list(
+    active: IntercomTransport,
+    view: SessionListView,
+    signal: AbortSignal | undefined,
+  ): Promise<ToolResultLike> {
     try {
-      const id = active.sessionId;
-      if (id === null || id === "") {
-        throw new Error("Current intercom session id is unavailable.");
-      }
-      const all = await active.listSessions();
-      return toolText(formatSessionListSections(all, id, view), {
-        sessionCount: sessionsForScope(all, id, view.scope ?? "all").length,
-      });
+      const { text, details } = await readLocalRoster(active, view, signal);
+      return toolText(text, details);
     } catch (error) {
-      return toolError(`Failed to list sessions: ${errorMessage(error)}`);
+      return signal?.aborted === true
+        ? intercomCancelled()
+        : toolError(`Failed to list sessions: ${errorMessage(error)}`);
     }
   }
   /** The mains of the owner's other devices: `device` is one alias or "all". */
@@ -116,13 +155,10 @@ export class IntercomInspection {
     active: IntercomTransport,
     scope: IntercomSessionScope,
     ctx: ExtensionContext,
+    signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
     try {
-      const id = active.sessionId;
-      if (id === null || id === "") {
-        throw new Error("Current intercom session id is unavailable.");
-      }
-      const all = await active.listSessions();
+      const { id, text: roster, details } = await readLocalRoster(active, { scope }, signal);
       this.journal.reconcileConsumed(ctx);
       const pending = this.journal.entries();
       const lines = pending.map((entry) => {
@@ -141,10 +177,13 @@ export class IntercomInspection {
           ? `\n\nPending inbound messages: ${pending.length}\n${lines.join("\n\n")}`
           : "\n\nPending inbound messages: 0";
       return toolText(
-        `**Intercom Status:**\nConnected: Yes\n${formatBrokerStatus(active)}\nSession ID: ${id}\nConnected sessions in scope: ${sessionsForScope(all, id, scope).length}\n\n${formatSessionListSections(all, id, { scope })}${text}`,
+        `**Intercom Status:**\nConnected: Yes\n${formatBrokerStatus(active)}\nSession ID: ${id}\nConnected sessions in scope: ${details.sessionCount}\n\n${roster}${text}`,
+        details.recovery === undefined ? undefined : details,
       );
     } catch (error) {
-      return toolError(`Failed to get status: ${errorMessage(error)}`);
+      return signal?.aborted === true
+        ? intercomCancelled()
+        : toolError(`Failed to get status: ${errorMessage(error)}`);
     }
   }
 }

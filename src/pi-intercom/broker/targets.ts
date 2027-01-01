@@ -18,7 +18,9 @@ export function parseBrokerTarget({ to, toId, exact }: UnknownRecord): BrokerTar
   return;
 }
 
-export function canSeeSession(from: SessionInfo, target: SessionInfo): boolean {
+export type SessionScope = Pick<SessionInfo, "id" | "rootSessionId" | "parentSessionId">;
+
+export function canSeeSession(from: SessionScope, target: SessionScope): boolean {
   return (
     (from.rootSessionId ?? from.id) === (target.rootSessionId ?? target.id) ||
     (from.parentSessionId === undefined && target.parentSessionId === undefined)

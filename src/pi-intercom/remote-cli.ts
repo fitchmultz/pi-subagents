@@ -1,14 +1,12 @@
 import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
-import { IntercomClient } from "./broker/client.ts";
-import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
-import { loadConfig } from "./config.ts";
-import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
+import type { IntercomClient } from "./broker/client.ts";
+import { resolveConnectedTarget, resolveRosterTarget } from "./connected-target.ts";
+import { joinBroker, joinSendBroker } from "./remote-client.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
 import {
-  isLastMessageQuery,
   isMessage,
   LAST_MESSAGE_PAGE_LIMIT,
   withoutMachineKey,
@@ -16,9 +14,10 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
+import { parseLastQuery, type RemoteMessage, type RemoteRequest } from "./remote-protocol.ts";
+import type { RosterRecovery, SessionRoster } from "./roster.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
-import { errorMessage, hasErrorCode, isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
 export type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
 export type RemoteSession = Pick<
@@ -48,6 +47,8 @@ export type RemoteReply =
       readonly version: 1;
       readonly now: number;
       readonly sessions: readonly RemoteSession[];
+      readonly recovery?: RosterRecovery;
+      readonly idle?: true;
     }
   | { readonly version: 1; readonly receipt: SendResult; readonly recipient?: string }
   | { readonly version: 1; readonly result: LastMessageResult }
@@ -58,31 +59,6 @@ export type RemoteReply =
       readonly deliveryUnknown?: true;
       readonly receipt?: SendResult;
     };
-
-async function joinBroker(
-  session: Pick<SessionInfo, "name" | "cwd" | "relaySenderId" | "nativeSender" | "originPeer">,
-): Promise<IntercomClient | undefined> {
-  if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
-    return undefined;
-  }
-  const { sendTimeoutMs, listTimeoutMs } = loadConfig();
-  const client = new IntercomClient({ sendTimeoutMs, listTimeoutMs });
-  client.on("error", () => {
-    // The pending request rejects with the same failure.
-  });
-  try {
-    // Each command gets its own broker-assigned connection ID, even for the same sender.
-    await client.connect({ ...session, model: REMOTE_CLI_MODEL });
-  } catch (error) {
-    await client.disconnect();
-    // A socket file without a listener is left by a broker that has exited.
-    if (hasErrorCode(error, "ECONNREFUSED") || hasErrorCode(error, "ENOENT")) {
-      return undefined;
-    }
-    throw error;
-  }
-  return client;
-}
 
 function listed(session: SessionInfo): RemoteSession {
   return {
@@ -123,24 +99,13 @@ function print(reply: RemoteReply | BatchReply): void {
   process.stdout.write(`${JSON.stringify(reply)}\n`);
 }
 
-function lastQuery(query: unknown) {
-  if (!isRecord(query) || !isLastMessageQuery(query)) {
-    return;
-  }
-  return {
-    ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
-    ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
-    ...(typeof query["limit"] === "number" ? { limit: query["limit"] } : {}),
-  };
-}
-
 async function last(
   request: RemoteRequest,
   input: Input,
   select?: BatchRecipient,
 ): Promise<RemoteReply> {
   const { to, device, exact } = input;
-  const query = lastQuery(input["query"]);
+  const query = parseLastQuery(input["query"]);
   if (
     !safeLabel(to) ||
     query === undefined ||
@@ -188,12 +153,13 @@ function resolveCliTarget(
 }
 
 async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
+  const discovery = request.command === "list" && input["recovery"] === 1;
   const client = await joinBroker({
     name: `intercom-list@${request.origin}`,
     cwd: process.cwd(),
   });
   if (client === undefined) {
-    return { version: 1, now: Date.now(), sessions: [] };
+    return { version: 1, now: Date.now(), sessions: [], ...(discovery ? { idle: true } : {}) };
   }
   try {
     if (request.command === "leads") {
@@ -205,11 +171,14 @@ async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> 
         ? { version: 1, error: "Could not read project leads" }
         : { version: 1, now: Date.now(), sessions };
     }
-    const sessions = await listedTargets(client);
+    const { sessions, recovery } = discovery
+      ? await client.discoverSessions()
+      : { sessions: await client.listSessions(), recovery: undefined };
     return {
       version: 1,
       now: Date.now(),
-      sessions: sessions.map(listed),
+      sessions: sessions.filter(({ model }) => model !== REMOTE_CLI_MODEL).map(listed),
+      ...(recovery === undefined ? {} : { recovery }),
     };
   } finally {
     await client.disconnect();
@@ -277,7 +246,7 @@ async function validateReturnAddress(
   if (returnAddress === undefined) {
     return;
   }
-  const { target } = resolveSessionTarget(await client.listSessions(), returnAddress);
+  const { target } = resolveSessionTarget(await client.listSessions(returnAddress), returnAddress);
   if (
     target?.model !== REMOTE_BRIDGE_MODEL ||
     target.durableMailbox !== true ||
@@ -311,7 +280,7 @@ async function deliver(
   const { origin, device, from, to } = request;
   const selected = await select?.(to, `@${device}`, request.command === "send-exact", "send");
   const identity = hash("sha256", `${origin}\0${from.id}`, "hex").slice(0, 32);
-  const client = await joinBroker({
+  const client = await joinSendBroker({
     name: `${from.name}@${origin}`,
     cwd: from.cwd,
     relaySenderId: `remote-${identity}`,
@@ -389,26 +358,37 @@ async function batchItem(
   }
 }
 
-function batchRecipient(origin: string): BatchRecipient {
-  let snapshot: Promise<readonly SessionInfo[]> | undefined;
+function batchRecipient(origin: string, hasAliasRead: boolean): BatchRecipient {
+  let snapshot: Promise<SessionRoster> | undefined;
   const seen = new Set<string>();
   async function listTargets() {
     const client = await joinBroker({ name: `intercom-list@${origin}`, cwd: process.cwd() });
     if (client === undefined) {
-      return [];
+      return { sessions: [] };
     }
     try {
-      return await listedTargets(client);
+      const roster = await client.discoverSessions();
+      return {
+        ...roster,
+        sessions: roster.sessions.filter(({ model }) => model !== REMOTE_CLI_MODEL),
+      };
     } finally {
       await client.disconnect();
     }
   }
   return async (to, suffix, exact, operation) => {
-    const sessions = await (snapshot ??= listTargets());
-    const id = exact
-      ? sessions.find((session) => session.id === to)?.id
-      : resolveListedTarget(sessions, to, suffix);
-    if (id === null || id === undefined) {
+    const exactRead = exact && operation === "last";
+    // Exact reads can route directly. When alias reads share the batch, resolve
+    // against one roster first so the first spelling of a peer still wins.
+    let id: string | null = to;
+    if (!exactRead || hasAliasRead) {
+      snapshot ??= listTargets();
+      const roster = exactRead ? await snapshot.catch(() => undefined) : await snapshot;
+      if (roster !== undefined) {
+        id = resolveRosterTarget(roster, to, suffix, exact);
+      }
+    }
+    if (id === null) {
       throw new Error("Session not found");
     }
     const key = `${operation}\0${id}`;
@@ -425,7 +405,10 @@ async function batch(request: RemoteRequest, input: Input): Promise<BatchReply> 
   if (!isUnknownArray(requests) || requests.length === 0) {
     throw new Error("Expected a non-empty array of batch request items.");
   }
-  const select = requests.length > 1 ? batchRecipient(request.origin) : undefined;
+  const hasAliasRead = requests.some(
+    (item) => isRecord(item) && item["command"] === "last" && item["exact"] !== true,
+  );
+  const select = requests.length > 1 ? batchRecipient(request.origin, hasAliasRead) : undefined;
   return {
     version: 1,
     results: await Promise.all(requests.map((item) => batchItem(request, item, select))),

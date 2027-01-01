@@ -5,16 +5,33 @@ import { finiteNumber } from "../validation.ts";
 import { createMessageReader, intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import type { BrokerPublication, candidatePaths } from "./pid.ts";
 import type { ParkablePeer } from "./parked.ts";
+import type { RecoveryRoster } from "./recovery.ts";
+import type { StandbyCandidate } from "./standby-candidate.ts";
 import { waitForOwnerExit, type takeoverOwner } from "./spawn.ts";
+import { markBrokerTransition } from "./transition.ts";
 import { brokerPackageBuild } from "./version.ts";
 
 function orphanTimestamp(value: unknown): value is number {
   return finiteNumber(value) && value >= 0;
 }
 
+function unknownRecovery(frame: Record<string, unknown>, until: number): number | undefined {
+  if (frame["rosterRecovery"] !== 1) {
+    return until;
+  }
+  const previous = frame["unknownUntil"];
+  return typeof previous === "number" && Number.isSafeInteger(previous)
+    ? Math.min(until, previous)
+    : undefined;
+}
+
 /** Keep each frame within its original admission bound, including full-sized deliveries. */
-export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): void {
-  for (const peer of peers) {
+export function sendHandoff(
+  socket: net.Socket,
+  peers: ReadonlyMap<string, ParkablePeer>,
+  recovery: RecoveryRoster | undefined,
+): void {
+  for (const peer of peers.values()) {
     const parked = peer.parked;
     if (!parked) {
       continue;
@@ -41,7 +58,15 @@ export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): v
       writeMessage(socket, { type: "message", from, message });
     }
   }
-  writeMessage(socket, { type: "upgrade_prepared" });
+  if (recovery !== undefined) {
+    for (const peer of recovery.snapshot(peers.values())) {
+      writeMessage(socket, { type: "upgrade_expected", ...peer });
+    }
+  }
+  writeMessage(socket, {
+    type: "upgrade_prepared",
+    ...(recovery !== undefined && { rosterRecovery: 1, unknownUntil: recovery.unknownDeadline() }),
+  });
 }
 
 function retainedDelivery(frame: Record<string, unknown>) {
@@ -106,13 +131,18 @@ function importer(peers: Map<string, ParkablePeer>) {
 
 export async function prepareHandoff(
   peers: Map<string, ParkablePeer>,
+  recovery: RecoveryRoster,
+  standby: StandbyCandidate,
+  generation: string,
   candidate: ReturnType<typeof candidatePaths> & { readonly upgrade: boolean },
   publication: BrokerPublication,
   previous: Awaited<ReturnType<typeof takeoverOwner>>,
-): Promise<void> {
+): Promise<number> {
   const socket = net.connect(publication.socketPath);
   const receive = importer(peers);
   let failure: Error | undefined;
+  let until: number | undefined;
+  let unknownUntil: number | undefined;
   try {
     const result = await new Promise<"incomplete" | "prepared" | "finished">((resolve) => {
       let prepared = false;
@@ -125,6 +155,9 @@ export async function prepareHandoff(
           ...brokerPackageBuild(),
           pid: process.pid,
           ...candidate,
+          rosterRecovery: 1,
+          standby: generation,
+          standbyLead: 1,
         }),
       );
       socket.once("error", (error) => {
@@ -138,7 +171,12 @@ export async function prepareHandoff(
             if (!isRecord(frame)) {
               throw new Error("Invalid broker upgrade response");
             }
+            if (!prepared && standby.control(socket, frame)) {
+              return;
+            }
             if (frame["type"] === "upgrade_prepared") {
+              until = markBrokerTransition();
+              unknownUntil = unknownRecovery(frame, until);
               prepared = true;
               socket.setTimeout(5000);
               writeMessage(socket, { type: "ready_to_commit" });
@@ -151,6 +189,8 @@ export async function prepareHandoff(
               writeMessage(socket, { type: "publication_ack" });
             } else if (frame["type"] === "upgrade_finished" && publication.isPublished()) {
               resolve("finished");
+            } else if (frame["type"] === "upgrade_expected" && !prepared) {
+              recovery.import(frame);
             } else {
               receive(frame);
             }
@@ -159,15 +199,19 @@ export async function prepareHandoff(
         ),
       );
     });
-    if (result === "finished") {
-      return;
+    if (
+      until === undefined ||
+      (result !== "finished" &&
+        (result !== "prepared" || !(await waitForOwnerExit(previous, 1000))))
+    ) {
+      throw failure ?? new Error("Broker closed before committing upgrade");
     }
-    if (result === "prepared" && (await waitForOwnerExit(previous, 1000))) {
+    if (result !== "finished") {
       // The only other copy of the frozen snapshot died. We still own the spawn claim.
       publication.publish(previous.pid);
-      return;
     }
-    throw failure ?? new Error("Broker closed before committing upgrade");
+    recovery.start(until, unknownUntil);
+    return until;
   } finally {
     socket.destroy();
   }

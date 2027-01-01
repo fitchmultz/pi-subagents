@@ -161,17 +161,29 @@ node dist/pi-intercom/activate.js --json [--commit <sha>] [--no-bridge] [--stric
 
 `--check` reads the live broker status and, on macOS, the LaunchAgent and the
 job loaded by launchd. It never upgrades, reloads, stages or prunes. Omit
-`--check` to pin the bridge and upgrade a running broker in place. A missing
-broker stays stopped. `--no-bridge` skips only the bridge. The commit defaults
-to the installed Git revision. A check can compare against another commit;
-activation refuses to label a known checkout with a different SHA. `--strict`
-requires a verifiable commit for a running broker and reports launchd
-inspection errors separately from a missing job.
+`--check` to pin the bridge and activate a running broker. A missing broker
+stays stopped. `--no-bridge` skips only the bridge. The commit defaults to the
+installed Git revision. A check can ask about another revision, but only the
+actual installed revision can qualify for runtime equivalence. Activation
+refuses to label a known checkout with a different SHA. `--strict` requires a
+verifiable running broker commit and reports launchd inspection errors
+separately from a missing job.
+
+A same-version broker can keep running across a Git update when the installed
+broker loads identical code and dependencies under the same runtime. A broker
+started without verifiable startup evidence, for example by an older release
+or a custom launcher, follows the normal in-place upgrade path. Use
+`broker.js --upgrade` to explicitly request the exact installed commit.
+Rollout login metadata and PATH changes that still resolve the same native
+tools do not require a restart. Script wrappers can interpret PATH themselves,
+so activation still checks that context for them.
 
 The command writes one JSON object with `bridge` and `broker` receipts. Each
 has `status` (`ok` for a matching check, `updated`, `unchanged`, `skipped` or
 `failed`) and `detail`. A running component reports `pid`, `version` and
-`commit` when available. The bridge distinguishes the plist pin from
+`commit` when available. A broker kept for runtime equivalence retains its real
+running `commit` and separately reports the installed SHA as `equivalent_to`.
+The bridge distinguishes the plist pin from
 `loaded_commit` and `loaded_version`. A failed step, including a build mismatch,
 sets exit status 1; otherwise the command exits 0.
 
@@ -192,11 +204,20 @@ retries. A lost response is **UNKNOWN**, not proof that a message was unsent.
 | Route               | Input                                      | Result                                                     |
 | ------------------- | ------------------------------------------ | ---------------------------------------------------------- |
 | `POST /v1/register` | `{}`                                       | credential-derived `sessionId`, `name`                     |
-| `GET /v1/list`      | none                                       | `sessionId`, peers with exact IDs/unambiguous targets      |
+| `GET /v1/list`      | optional `?recovery=1` for discovery       | `sessionId`, `sessions`, and optional `recovery`           |
 | `POST /v1/send`     | `{to,exact?,message,messageId?}`           | real broker send receipt with the resolved `recipient` ID  |
 | `POST /v1/last`     | `{to,exact?,entryId?,offset?,limit?}`      | last response and paging metadata at the top level         |
 | `GET /v1/inbox`     | `after`, `limit=1..256`, `waitMs=0..10000` | complete envelopes, `nextCursor`, `hasMore`, loss metadata |
 | `POST /v1/ack`      | `{ids}` (at most 256)                      | `acked`; durable intake ownership transferred              |
+
+`GET /v1/list?recovery=1` can return confirmed peers while the broker roster is
+incomplete. `recovery.until` is the reconnect deadline in Unix milliseconds;
+`recovery.reconnecting` is the visible count when known. Missing count does
+not mean zero. During recovery, list targets are full IDs. Use these with
+`exact: true`, and do not use a partial list to infer absence or alias
+uniqueness. A list without the opt-in fails while the roster is incomplete.
+Older bridges reject the query parameter; an explicit old-server `invalid_input`
+response allows a read-only retry at `/v1/list` with the remaining deadline.
 
 By default, `to` uses the existing resolver; ambiguity never selects a peer.
 To send to or read the peer selected from a list, pass its `id` as `to` and

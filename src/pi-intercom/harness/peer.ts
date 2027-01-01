@@ -37,7 +37,11 @@ import {
   sliceLastPage,
 } from "./delivery.ts";
 import { InboundQueue, MAX_QUEUED_INBOUND } from "./inbound-queue.ts";
-import { executeExternalIntercomTool, type ExternalToolPeer } from "./peer-tools.ts";
+import {
+  executeExternalIntercomTool,
+  type ExternalToolPeer,
+  type ReportToolProgress,
+} from "./peer-tools.ts";
 import {
   externalPeerId,
   harnessDisplayLabel,
@@ -372,6 +376,11 @@ export class ExternalPeer {
     next.on("wake_registered", (requestId: string) => {
       if (this.client === next) {
         this.wakes.get(requestId)?.abort();
+      }
+    });
+    next.on("wakes_interrupted", () => {
+      if (this.client === next) {
+        this.cancelWakes();
       }
     });
     next.on("disconnected", (_error: Error, planned: boolean) => {
@@ -854,6 +863,7 @@ export class ExternalPeer {
   async executeTool(
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
+    onProgress?: ReportToolProgress,
   ): Promise<ToolResultLike> {
     this.activeOperations += 1;
     try {
@@ -877,7 +887,7 @@ export class ExternalPeer {
         syncPresence: () => this.syncPresence(),
         senderInfo: () => this.sessionSnapshot(),
       };
-      return await executeExternalIntercomTool(toolPeer, params, signal);
+      return await executeExternalIntercomTool(toolPeer, params, signal, onProgress);
     } finally {
       this.activeOperations -= 1;
     }

@@ -6,6 +6,7 @@ import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { BROKER_REGISTRATION_TIMEOUT_MS } from "../../src/pi-intercom/broker/connection.ts";
 import { createMessageReader } from "../../src/pi-intercom/broker/framing.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { record, text } from "../support/assertions.ts";
@@ -19,6 +20,77 @@ import {
 const fixture = await createNativeIntercomReplay();
 const { agentDir } = fixture;
 const publicationFixture = createPassiveReplayFixtures(fixture);
+
+for (const outcome of ["expiry", "empty publication", "new publication"] as const) {
+  nodeTest(`a planned lead EOF retains the committed snapshot until ${outcome}`, async (t) => {
+    const f = publicationFixture(t);
+    const { leads, reader } = await f.localDevice({
+      device: "far",
+      otherDevices: ["mobile"],
+      passiveDevices: ["mobile"],
+    });
+    const endpoint = path.join(text(process.env["PI_INTERCOM_RUNTIME_DIR"]), "handoff-leads.sock");
+    await using server = await listenLeadSocket(endpoint);
+    const peers: net.Socket[] = [];
+    const open = async () => {
+      const accepted = once(server, "connection");
+      const client = net.connect(endpoint);
+      peers.push(client);
+      const socket: unknown = (await accepted)[0];
+      assert.ok(socket instanceof net.Socket);
+      peers.push(socket);
+      return { client, socket };
+    };
+    const header = { version: 1, type: "publish-leads", origin: "mobile" };
+    const marker = { ...header, pong: true, handoffMs: 2 * BROKER_REGISTRATION_TIMEOUT_MS };
+    const row = (id: string) => ({
+      ...header,
+      row: { id, cwd: ".", model: "fixture", leadSignals: f.work.leadSignals },
+    });
+    const ids = () => leads.matches(f.reader).map((peer) => peer.id);
+    const noticed = () => once(reader, "data", { signal: AbortSignal.timeout(5_000) });
+    try {
+      const incumbent = await open();
+      const published = Promise.withResolvers<unknown>();
+      incumbent.client.on("data", createMessageReader(published.resolve, published.reject));
+      const initial = noticed();
+      leads.receive(incumbent.socket, row("committed"));
+      leads.receive(incumbent.socket, header);
+      const [, ack] = await Promise.all([initial, published.promise]);
+      assert.deepEqual(ack, { type: "published", leadHandoff: 1 });
+      assert.deepEqual(ids(), ["committed@mobile"]);
+
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+      leads.receive(incumbent.socket, marker);
+      const ended = once(incumbent.socket, "close", { signal: AbortSignal.timeout(5_000) });
+      incumbent.client.end();
+      await ended;
+      assert.deepEqual(ids(), ["committed@mobile"]);
+
+      t.mock.timers.tick(BROKER_REGISTRATION_TIMEOUT_MS - 1);
+      const next = await open();
+      if (outcome !== "empty publication") {
+        leads.receive(next.socket, row("successor"));
+        leads.receive(next.socket, marker);
+        assert.deepEqual(ids(), ["committed@mobile"], "no hold or visibility for uncommitted rows");
+      }
+      const changed = noticed();
+      if (outcome === "expiry") {
+        t.mock.timers.tick(1);
+      } else {
+        leads.receive(next.socket, header);
+      }
+      await changed;
+      t.mock.timers.tick(BROKER_REGISTRATION_TIMEOUT_MS);
+      assert.deepEqual(ids(), outcome === "new publication" ? ["successor@mobile"] : []);
+      assert.deepEqual(f.devices.calls(), []);
+    } finally {
+      for (const socket of peers) {
+        socket.destroy();
+      }
+    }
+  });
+}
 
 nodeTest(
   "passive device leads stay silent after clean push withdrawal across turns and clock jumps",

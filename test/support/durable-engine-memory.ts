@@ -47,11 +47,12 @@ export interface MemoryOptions {
   readonly withUsageDoc?: boolean;
   readonly parent?: Pick<AgentChange, "model" | "thinkingLevel">;
   readonly models?: ToolExecutionApi["models"];
+  readonly toolDetails?: ToolExecutionApi["details"];
 }
 
 function createMemory(
   options: SubagentsDurableOptions = {},
-  { withUsageDoc = false, parent = {}, models }: MemoryOptions = {},
+  { withUsageDoc = false, parent = {}, models, toolDetails }: MemoryOptions = {},
 ) {
   let next = 100;
   let now = 1000;
@@ -659,6 +660,7 @@ function createMemory(
       now: () => now,
       callId: "same-provider-id",
       models,
+      ...(toolDetails === undefined ? {} : { details: toolDetails }),
       conversation,
       commit,
       agent: () => agent,

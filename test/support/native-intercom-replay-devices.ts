@@ -1,5 +1,13 @@
 import { once } from "node:events";
-import { existsSync, chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -24,7 +32,10 @@ type DeviceSessionOptions = Pick<
 >;
 
 export function createReplayDevices({ root, launchBroker, makeSession }: NativeIntercomReplay): {
-  readonly standInDevices: (t: TestContext) => StandInDevices;
+  readonly standInDevices: (
+    t: TestContext,
+    options?: { readonly framedReads: true },
+  ) => StandInDevices;
   readonly farDevice: (
     t: TestContext,
     devices: StandInDevices,
@@ -36,20 +47,25 @@ export function createReplayDevices({ root, launchBroker, makeSession }: NativeI
    * A stand-in `ssh` on PATH: it records each call, then runs the remote command line itself, in a
    * real shell, with the caller's stdin and stdout as its pipes.
    */
-  function standInDevices(t: TestContext) {
+  function standInDevices(t: TestContext, options?: { readonly framedReads: true }) {
     const fixture = path.join(root, "devices");
     const bin = path.join(fixture, "bin");
+    const calls = path.join(fixture, "calls");
     const installed = ".pi/agent/git/github.com/fitchmultz/pi-subagents/dist/pi-intercom";
     const cli = path.join(fixture, "home", installed);
     // Short, like every socket directory. `quiet` is never created, so no broker can run in it.
     const quietRuntime = path.join(text(process.env["PI_INTERCOM_RUNTIME_DIR"]), "quiet");
     const farRuntime = path.join(text(process.env["PI_INTERCOM_RUNTIME_DIR"]), "far");
-    for (const directory of [bin, cli, path.join(fixture, "old-home")]) {
+    for (const directory of [bin, calls, cli, path.join(fixture, "old-home")]) {
       mkdirSync(directory, { recursive: true });
     }
     writeFileSync(path.join(cli, "package.json"), JSON.stringify({ type: "module" }));
     // The installed command of a device: this checkout's source, at the installed path.
-    for (const entry of ["remote-cli", "publish-leads"]) {
+    for (const entry of [
+      "remote-cli",
+      "publish-leads",
+      ...(options?.framedReads === true ? ["read-batch"] : []),
+    ]) {
       writeFileSync(
         path.join(cli, `${entry}.js`),
         `import ${JSON.stringify(pathToFileURL(path.join(repo, `src/pi-intercom/${entry}.ts`)).href)};\n`,
@@ -63,7 +79,9 @@ export function createReplayDevices({ root, launchBroker, makeSession }: NativeI
       // that is lost while the command runs: `drop` once the device has the request, and
       // `fade` after the first line of its answer.
       ssh: `#!/usr/bin/env bash
-printf '%s\\n' "$*" >> '${fixture}/calls.log'
+# A long printf can use several writes. Publish one complete record per SSH process.
+call=$(mktemp -d '${calls}/call.XXXXXXXX') || exit
+printf '%s\\n' "$*" > "$call/pending" && mv "$call/pending" "$call/args" || exit
 device="\${@: -2:1}"
 command="\${@: -1}"
 export HOME='${fixture}/home'
@@ -125,7 +143,6 @@ exit 255
       process.env["PATH"] = previous;
       rmSync(fixture, { recursive: true, force: true });
     });
-    const callsLog = path.join(fixture, "calls.log");
     const legacyCli = path.join(fixture, "old-home", installed, "remote-cli.js");
     return {
       fixture,
@@ -152,7 +169,11 @@ exit 255
         const log = path.join(fixture, "boots.log");
         return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
       },
-      calls: () => (existsSync(callsLog) ? readFileSync(callsLog, "utf8").trim().split("\n") : []),
+      calls: () =>
+        readdirSync(calls).flatMap((call) => {
+          const file = path.join(calls, call, "args");
+          return existsSync(file) ? [readFileSync(file, "utf8").trimEnd()] : [];
+        }),
       /** The requests that `device` was sent, oldest first. */
       requests: (device: string) => {
         const file = path.join(fixture, `request-${device}.json`);

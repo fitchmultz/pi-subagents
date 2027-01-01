@@ -8,7 +8,7 @@ import net from "node:net";
 import { test as nodeTest, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
-import { waitFor } from "../support/native-readiness.ts";
+import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record } from "../support/assertions.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
@@ -443,6 +443,7 @@ for (const completion of ["settled", "aborted", "replaced"] as const) {
     await executeIntercom(reader, { action: "list" });
     if (completion === "replaced") {
       await reader.runtime.newSession();
+      await registeredSession(reader.sender, reader.runtime.session.sessionManager.getSessionId());
     }
     await reader.runtime.session.prompt("Begin.");
     if (completion === "settled") {

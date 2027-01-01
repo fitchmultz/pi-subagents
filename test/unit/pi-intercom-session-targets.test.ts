@@ -416,6 +416,7 @@ nodeTest(
       { device: "desk", now, sessions: [] },
       { device: "phone", failure: "unreachable (connect to host phone port 22: timed out)" },
       { device: "old-box", failure: "not listed: its pi-subagents has no cross-device command" },
+      { device: "idle-box", now, sessions: [], idle: true as const },
     ];
     const footer = "**Other devices:** send and last use the targets above, which end in @device.";
     assert.equal(
@@ -427,11 +428,13 @@ nodeTest(
         "• web-build@laptop (pi-bbbbb@laptop) (fixture) [tool:bash, target:pi-bbbbb@laptop]",
         "• Web-Build@laptop (pi-ccccc@laptop) (fixture) [tool:bash, target:pi-ccccc@laptop]",
         "",
-        "**Main sessions on desk (0):** no Pi session is connected there.",
+        "**Main sessions on desk (0):** no sessions listed.",
         "",
         "**phone:** unreachable (connect to host phone port 22: timed out)",
         "",
         "**old-box:** not listed: its pi-subagents has no cross-device command",
+        "",
+        "**Main sessions on idle-box (0):** no Pi session is connected there.",
         "",
         footer,
       ].join("\n"),
@@ -442,7 +445,7 @@ nodeTest(
         '**Main sessions on laptop matching "API" (1 of 3):**',
         "• api-fix@laptop (pi-aaaaa@laptop) — /work/api (fixture) [idle, last_intercom_activity:2m ago, last_seen:2h ago]",
         "",
-        "**Main sessions on desk (0):** no Pi session is connected there.",
+        "**Main sessions on desk (0):** no sessions listed.",
         "",
         footer,
       ].join("\n"),

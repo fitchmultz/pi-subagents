@@ -514,6 +514,7 @@ nodeTest(
       await client.connect({ name, cwd, model: "fixture" }, `${name}-id`);
       delivered.push(once(client, "message"));
     }
+    const snapshots = t.mock.method(active, "discoverSessions");
     const lookups = t.mock.method(active, "listSessions");
     const to = [...names, `${names[0]}-id@here`];
     const { signal } = new AbortController();
@@ -527,25 +528,20 @@ nodeTest(
       names.map((name) => [name, false, `${name}-id`]),
     );
     await Promise.all(delivered);
-    assert.deepEqual(
-      lookups.mock.calls.map(({ arguments: args }) => args),
-      [[undefined, { signal }]],
-    );
-    lookups.mock.resetCalls();
+    assert.equal(snapshots.mock.callCount(), 1);
+    assert.equal(snapshots.mock.calls[0]?.arguments[0]?.signal, signal);
 
     const read = await peer.executeTool({ action: "last", to }, undefined);
     assert.deepEqual(
       records(read.details?.["results"]).map(({ details }) => record(details)["text"]),
       names,
     );
-    assert.deepEqual(
-      lookups.mock.calls.map(({ arguments: [target] }) => target),
-      [undefined],
-    );
-    lookups.mock.resetCalls();
+    assert.equal(snapshots.mock.callCount(), 2);
+    assert.equal(lookups.mock.callCount(), 0);
 
     const single = await peer.executeTool({ action: "last", to: [names[0]] }, undefined);
     assert.equal(single.isError, false);
+    assert.equal(snapshots.mock.callCount(), 2);
     assert.deepEqual(
       lookups.mock.calls.map(({ arguments: [target] }) => target),
       [names[0]],

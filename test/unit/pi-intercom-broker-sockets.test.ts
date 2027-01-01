@@ -6,6 +6,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { lastRequest, LastMessageRequests } from "../../src/pi-intercom/broker/client-last.ts";
+import { registrationFrame } from "../../src/pi-intercom/broker/client-registration.ts";
 import { BrokerConnection, PendingRequests } from "../../src/pi-intercom/broker/connection.ts";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
@@ -223,7 +224,7 @@ nodeTest("device lead snapshots discard ending publishers before ping or acknowl
   });
   devices.receive(socket, publish);
   assert.equal(devices.matches(reader)[0]?.id, "remote@away");
-  assert.deepEqual(frames, [{ type: "published" }]);
+  assert.deepEqual(frames, [{ type: "published", leadHandoff: 1 }]);
   const invalid = transport(t);
   devices.receive(invalid.socket, { ...publish, row: { id: "incomplete" } });
   assert.equal(invalid.socket.destroyed, true);
@@ -234,7 +235,7 @@ nodeTest("device lead snapshots discard ending publishers before ping or acknowl
   assert.deepEqual(devices.matches(reader), []);
   devices.receive(socket, { ...publish, ping: true });
   devices.receive(socket, publish);
-  assert.deepEqual(frames, [{ type: "published" }]);
+  assert.deepEqual(frames, [{ type: "published", leadHandoff: 1 }]);
 });
 
 nodeTest("non-stream lists and empty stream trailers obey the frame limit", () => {
@@ -278,7 +279,10 @@ nodeTest("intentional connection close absorbs late socket errors", async (t) =>
     error: (error) => errors.push(error),
     closed: (error, expected) => closed.push({ message: error.message, expected }),
   });
-  const registration = connection.start({ type: "register" }, 1000);
+  const registration = connection.start(
+    registrationFrame({ cwd: ".", model: "fixture" }, undefined, false, undefined, {}),
+    1000,
+  );
   connection.confirmRegistration();
   assert.equal(await registration, "registered");
   const closing = connection.disconnect();

@@ -1,7 +1,9 @@
 import { addAbortListener } from "node:events";
 import net from "node:net";
 import { errorMessage } from "../../shared/unknown.ts";
-import { getBrokerSocketPath, isOwnedBrokerSocket } from "./paths.ts";
+import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
+import type { RegistrationFrame } from "./client-registration.ts";
+import { isOwnedBrokerSocket } from "./paths.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 
 export const BROKER_REGISTRATION_TIMEOUT_MS = 10000;
@@ -41,9 +43,11 @@ function connectionCancelled(): Error {
   return new Error("Intercom connection cancelled");
 }
 
-export async function connectBrokerSocket(signal?: AbortSignal): Promise<net.Socket> {
+export async function connectOwnedBrokerSocket(
+  socketPath: string,
+  signal?: AbortSignal,
+): Promise<net.Socket> {
   signal?.throwIfAborted();
-  const socketPath = getBrokerSocketPath();
   if (!isOwnedBrokerSocket(socketPath)) {
     throw new Error(`Intercom broker socket is unavailable: ${socketPath}`);
   }
@@ -137,7 +141,7 @@ export class BrokerConnection {
   }
 
   start(
-    registration: unknown,
+    registration: RegistrationFrame,
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<"registered" | "reconnect"> {
@@ -149,7 +153,16 @@ export class BrokerConnection {
       );
       timer.unref();
       const abort =
-        signal && addAbortListener(signal, () => this.beginDisconnect(connectionCancelled()));
+        signal &&
+        addAbortListener(signal, () => {
+          const error = connectionCancelled();
+          if (registration.session.model === REMOTE_CLI_MODEL) {
+            // A one-shot read deadline cannot wait for a broker paused during handoff.
+            this.failRegistration(error);
+          } else {
+            this.beginDisconnect(error);
+          }
+        });
       this.phase = { kind: "registering", resolve, reject, timer, abort };
       try {
         writeMessage(this.socket, registration);
@@ -165,6 +178,14 @@ export class BrokerConnection {
       this.phase = { kind: "active" };
       pending.resolve("registered");
     }
+  }
+
+  /** The candidate's first authoritative frame completes the standby handshake. */
+  promote(): void {
+    if (this.phase.kind !== "acquired") {
+      throw new Error("Standby connection cannot be promoted");
+    }
+    this.phase = { kind: "active" };
   }
 
   redirectRegistration(): void {

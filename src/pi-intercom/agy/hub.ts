@@ -3,6 +3,7 @@ import net from "node:net";
 import { basename, dirname } from "node:path";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
+import type { ReportToolProgress } from "../harness/peer-tools.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import {
@@ -616,12 +617,13 @@ export class AgyBridgeHub {
     params: IntercomToolParams,
     context: AgyToolCallContext,
     signal: AbortSignal | undefined,
+    onProgress?: ReportToolProgress,
   ): Promise<ToolResultLike> {
     const resolved = this.resolveMainPeerForTool("intercom", context);
     if (!(resolved instanceof AgyPeer)) {
       return resolved;
     }
-    return await resolved.executeTool(params, signal);
+    return await resolved.executeTool(params, signal, onProgress);
   }
 
   async executeDelegate(

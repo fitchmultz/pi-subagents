@@ -28,6 +28,7 @@ export interface IntercomToolParams {
   readonly children?: boolean;
   readonly device?: string;
   readonly firstMatch?: boolean;
+  readonly firstReply?: boolean;
   readonly to?: string | readonly string[];
   /** Last reads and MCP replies can target only the supplied peer IDs. */
   readonly exact?: true;

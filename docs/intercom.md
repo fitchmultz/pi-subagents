@@ -159,8 +159,11 @@ There is no idle poll.
 To reduce lookups on a phone, set `"publishLeads": true` on the
 phone and `"passiveDevices": ["phone"]` on its peers. Keep both sides in
 `otherDevices`. The phone shares changes over SSH while it has active work.
-Unchanged leads stay visible until withdrawn or disconnected. After a minute
-of silence, a turn on either side checks the existing stream and closes it if
+Unchanged leads stay visible until withdrawn or disconnected. During a planned
+broker upgrade, a compatible publisher can ask its peer to keep the last
+confirmed leads for the remaining handoff window. A new snapshot, including
+an empty one, replaces them immediately. After a minute of silence, a turn
+on either side checks the existing stream and closes it if
 there's no answer within five seconds. The private SSH connections disable `ControlMaster` persistence and periodic
 keepalives. Failed publications back off on later turns or edits, up to five
 minutes. A device requesting leads can reconnect its own stream. Without a
@@ -284,6 +287,11 @@ one block per device and no session of this device:
 
 - A row has the fields of a local main row. Its name and its ID end in `@device`.
   Ages are measured on the clock of the listed device.
+- During a broker upgrade, `list` and `status` distinguish confirmed peers
+  from peers still reconnecting. Use a confirmed full ID with `exact: true`.
+  A partial list can answer a positive search, but it cannot establish that
+  a name is unique or a missing peer is gone. A device marked idle has no
+  running broker. An unavailable device did not provide a reliable answer.
 - Pi main sessions and authenticated bridge mailboxes are listed. Child
   sessions and transient command peers are left out.
 - `to` keeps the sessions whose name or ID contains that text, as in a local
@@ -433,11 +441,12 @@ each device's `listTimeoutMs` deadline.
 ssh -o BatchMode=yes -o ConnectTimeout=10 <device> '<command>'
 ```
 
-The remote command prints an empty line before the tool writes the request.
-It uses the first installed `dist/pi-intercom/remote-cli.js` under the home
-directory, or exits with status 44 if none is installed. Lists and lead
-lookups can return an empty result without starting Node when there is no
-broker socket. Publications require a separate `publish-leads.js` entry point.
+The remote command signals readiness before the tool writes the request.
+It selects the first installed `dist/pi-intercom/remote-cli.js` under the home
+directory, or exits with status 44 if none is installed. The ordinary CLI
+uses an empty readiness line. Exact history batches use the adjacent
+`read-batch.js` if available, still on one SSH connection. Publications
+require a separate `publish-leads.js` entry point.
 Other requests have a 30-second SSH deadline. A send that times out after the
 request was handed over has unknown delivery status.
 Within that SSH request, the helper uses the receiving device's Intercom
@@ -532,13 +541,25 @@ An array of targets uses `"command": "batch"`. Its non-empty `requests` array co
 using the normal success or error envelope for each item.
 Resolved `last` items carry `"exact": true` and use only the stated peer ID.
 
+For exact history batches, the remote command announces `intercom-read-v1` on
+its own line. `read-batch.js` reads one length-prefixed JSON batch and writes a frame
+`{ "version": 1, "index": 0, "reply": … }` per result as it becomes available.
+Each length is a four-byte big-endian byte count; `index` is zero-based.
+Keep stdin open until the last result. Closing it cancels this batch's
+outstanding reads. A broken channel leaves completed pages intact and
+fails the missing reads. Older batch helpers return the whole device's
+results together. Sends always use the ordinary CLI.
+
 A failure is `{ "version": 1, "error": "…" }` with exit status 1. A package
 that lacks a command answers `Unsupported command "<command>".`
 
 The command joins the running broker of its device as a main, does its work,
-and leaves. It never starts a broker: without a running broker, a list is empty,
-and `send` and `last` return "No Pi session is connected there". No listener,
-service or port is added on any device.
+and leaves. It never starts a broker. Discovery requests add `"recovery": 1`.
+An idle device returns an empty list with `"idle": true`. A partial list
+includes `recovery.until` (Unix milliseconds) and, when known, the visible
+`recovery.reconnecting` count. The command checks for an owner, startup claim,
+and handoff before reporting an idle device. A missing socket alone is not
+enough. No listener, service, or port is added on any device.
 
 - For a list, the main is named `intercom-list@<origin>`.
 - Each send opens its own broker connection with a unique ID. The recipient
@@ -677,6 +698,8 @@ Unix `delivered` and `delivery_queued` acknowledgements can include the canonica
 ```js
 intercom({ action: "last", to: "reviewer" });
 intercom({ action: "last", to: ["reviewer", "api-fix@laptop"] });
+// When either reviewer's reply is enough:
+intercom({ action: "last", to: ["reviewer", "api-fix@laptop"], firstReply: true });
 // Follow the returned entryId/nextOffset for large responses:
 intercom({
   action: "last",
@@ -686,6 +709,17 @@ intercom({
   offset: 16384,
 });
 ```
+
+By default, `last` waits for every requested peer. Native Pi shows completed
+pages as they arrive. Roam shows a count and previews the latest readable
+reply while other reads are still running. Only the final result enters the
+model's history, in request order.
+
+For a target array, `firstReply: true` returns as soon as a page has visible
+reply text. Errors, empty histories, and pages past the end do not stop the
+search. The result keeps all answers and errors received so far, marks
+unfinished reads as skipped, and cancels those reads. If no page qualifies,
+you get every outcome. A later unpinned read asks for the latest reply again.
 
 `exact: true` pins the full peer ID; `entryId` pins a response within that peer's
 history. Follow the native Pi or MCP next-page call, or pass the returned
@@ -902,6 +936,7 @@ Default files on macOS/Linux:
 - `/tmp/pi-intercom-<uid>/broker.sock`
 - `/tmp/pi-intercom-<uid>/broker.pid`
 - `/tmp/pi-intercom-<uid>/broker.spawn.lock`
+- `/tmp/pi-intercom-<uid>/broker.transition` during a handoff
 
 Native Android/Termux uses `$PREFIX/tmp/pi-intercom-<uid>` instead of `/tmp`.
 This is shared across the app's sessions, not derived from a session's HOME,
@@ -910,9 +945,9 @@ temporary directory. The separate read-only child observation endpoints use
 the same runtime-root policy.
 
 The runtime directory is owned by the OS user, nonsymlink, and mode 0700; the
-socket is mode 0600. The broker starts on first use and exits after five seconds
-without connected sessions, unless a parked child still holds admitted input; that
-input waits for its main to return and wake the child. Concurrent publication uses
+socket is mode 0600. The broker starts on first use. The five-second idle
+shutdown waits for pending registrations to recover or expire. A parked child
+with admitted input waits for its main to return and wake it. Concurrent publication uses
 the shared spawn lock, held by the broker process before it checks or changes
 endpoint files. Starters only launch detached candidates and wait for a healthy
 endpoint. A delayed candidate must acquire the same claim before publishing, even
@@ -986,18 +1021,32 @@ a same-version rollout. Neither path downgrades a newer version. Incumbents
 predating commit-aware handoff enforce their original strictly-newer rule;
 use a newer package version for the first in-place upgrade.
 
-In-place upgrades bind a candidate socket (`c<pid>`) and stage a PID
-record (`broker.pid.<pid>.tmp`) under `broker.spawn.lock`, ask the incumbent to
-freeze admissions (`prepare_upgrade`), stream parked children and queued mail
-over the local socket, atomically `rename` `c<pid>` onto `broker.sock` and
-`broker.pid.<pid>.tmp` onto `broker.pid` (rolling back via hardlink backups if
-commit fails), and only then broadcast `{ type: "reconnect" }` so native, `agy`,
-and bridge clients cut over in 0 ms without backoff. A plain stop-then-restart
-with a shutdown disk dump is deliberately avoided: unlinking `broker.sock`
-before a replacement listener is bound causes `bridge-session.ts` to fail active
-`/v1/inbox` long-polls and in-flight requests with `503 broker_disconnected`,
-and lets any connected session still running an older extension win
-`broker.spawn.lock` during the `ENOENT` gap and respawn the older broker.
+[Package activation](intercom-bridge.md#check-or-activate-an-installed-build) can leave a same-version
+broker in place when the installed revision is verified and the loaded broker
+code, dependencies, and runtime match. The running commit is still the one
+that started the process. When the evidence is missing, activation uses the
+normal upgrade path.
+
+During an in-place upgrade, the candidate binds `c<pid>` and stages
+`broker.pid.<pid>.tmp` under the startup claim. The incumbent keeps serving
+while compatible clients connect to the candidate with one-use tickets.
+These connections cannot receive mail or issue requests yet. If no eligible
+client can switch, the incumbent can abandon the attempt before publication.
+
+The incumbent then pauses admissions and transfers parked children, queued
+mail, and expected peer identities. It publishes the listener and PID in
+order, with rollback if publication fails. Staged clients switch after a
+final frame on the old connection. Unwritten calls can wait within their
+original deadlines. An unconfirmed send is never replayed merely because
+a broker changed. Older clients reconnect, as do peers that missed staging.
+
+An expected peer is not an addressable route until it reconnects. For up
+to ten seconds the successor reports incomplete discovery rather than
+silently dropping these peers. With an older predecessor the count can be
+unknown. A local streaming `list` with `recovery: 1` gets a broker generation
+and an increasing snapshot revision on the final frame. Compare revisions
+only within a generation. Older callers get a retryable error rather than
+an incomplete roster they could mistake for a complete one.
 
 Remote authenticated mail is separate. A rejected bridge webhook can stop waking a receiver without removing the message from its inbox. See [rejected wake requests and re-arm](intercom-bridge.md#rejected-wake-requests).
 
@@ -1010,6 +1059,10 @@ when result details are available. These include the same send acceptance or
 delivery uncertainty as the text, or the fields needed to continue a history
 read. Multi-target results are in `structuredContent.results`. Older negotiated
 versions still return text.
+
+For a `last` batch, pass a unique `_meta.progressToken` on the tool call to
+receive `notifications/progress` with a completion count and a reply preview
+when available. Without a token, the adapter sends only the final result.
 
 The Claude Code and Codex adapters start with a two-minute wait for an Intercom
 tool call. They allow more time when an action needs it, based on the running

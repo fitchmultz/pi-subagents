@@ -15,6 +15,11 @@ import type { DeviceLeads } from "./device-leads.ts";
 
 type Peers = ReadonlyMap<string, ParkablePeer>;
 
+type LeadPresence = {
+  readonly info: Pick<SessionInfo, "gitRepo" | "projectId" | "machineKey">;
+  readonly lead?: Pick<ActiveLead, "signals"> | undefined;
+};
+
 function isMain(info: SessionInfo): boolean {
   return (
     info.incarnation !== undefined &&
@@ -48,7 +53,7 @@ function signals(info: SessionInfo, request?: LeadSignals): LeadSignals | undefi
     : { repo: request.repo, refs, dependencies, hints: extra.hints };
 }
 
-function match(a: ParkablePeer, b: ParkablePeer): string | undefined {
+function match(a: LeadPresence, b: LeadPresence): string | undefined {
   if (!a.lead || !b.lead) {
     return;
   }
@@ -62,6 +67,12 @@ function match(a: ParkablePeer, b: ParkablePeer): string | undefined {
     return "local";
   }
   return a.lead.signals && b.lead.signals ? overlap(a.lead.signals, b.lead.signals) : undefined;
+}
+
+export function matchesRecoveringLead(from: ParkablePeer, peer: LeadPresence): boolean {
+  return isRemoteReader(from.info)
+    ? peer.lead?.signals !== undefined
+    : match(from, peer) !== undefined;
 }
 
 function referencesChanged(previous: SessionInfo, next: SessionInfo): boolean {
@@ -141,9 +152,15 @@ export function projectLeads(
   return rows;
 }
 
-function published(info: SessionInfo, msg: UnknownRecord): ActiveLead | undefined {
+export function publishedProjectLead(
+  info: SessionInfo,
+  msg: UnknownRecord,
+): ActiveLead | undefined {
   const paths = msg["leadPaths"];
-  if (paths !== "pending" && !(isUnknownArray(paths) && paths.every(safeLabel))) {
+  if (
+    !isMain(info) ||
+    (paths !== "pending" && !(isUnknownArray(paths) && paths.every(safeLabel)))
+  ) {
     return;
   }
   const request = isLeadSignals(msg["leadSignals"]) ? msg["leadSignals"] : undefined;
@@ -166,7 +183,7 @@ export function updateProjectLead(
   const previous = peer.info;
   let lead = peer.lead;
   if (msg["leadPaths"] !== undefined) {
-    lead = published(next, msg);
+    lead = publishedProjectLead(next, msg);
   } else if (previous.projectId !== next.projectId || previous.machineKey !== next.machineKey) {
     lead = undefined;
   } else if (lead && referencesChanged(previous, next)) {

@@ -4,6 +4,7 @@ import {
   type CodexToolContext,
 } from "../harness/daemon-protocol.ts";
 import { runExternalStdioMcpServer, type ValidExternalToolCall } from "../harness/mcp-server.ts";
+import type { ReportToolProgress } from "../harness/peer-tools.ts";
 import { resolveHarnessOwnerPid } from "../harness/process-owner.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
@@ -57,6 +58,7 @@ async function dispatchCodexTool(
   call: ValidExternalToolCall,
   context: CodexToolContext,
   signal: AbortSignal,
+  onProgress?: ReportToolProgress,
 ): Promise<ToolResultLike> {
   return await sendHubToolRequest(
     {
@@ -67,6 +69,7 @@ async function dispatchCodexTool(
       context,
     },
     signal,
+    onProgress,
   );
 }
 

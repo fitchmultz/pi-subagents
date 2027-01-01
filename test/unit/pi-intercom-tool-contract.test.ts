@@ -89,11 +89,13 @@ nodeDescribe("intercomSchema strict property validation", () => {
   });
 
   nodeIt(
-    "allows batch send and last while rejecting invalid targets and multi-target pinned history",
+    "allows batch send and last, rejects invalid targets, and allows history pins for one recipient",
     () => {
       for (const request of [
         { action: "send", to: ["one", "two@remote"], message: "check" },
         { action: "last", to: ["one", "two"], exact: true, offset: 0, limit: 4 },
+        { action: "last", to: ["one"], entryId: "pinned" },
+        { action: "last", to: [" one ", "one"], exact: true, entryId: "pinned" },
       ]) {
         assertValid(intercomValidator, request);
         const parsed = parseExternalToolCall({ name: "intercom", arguments: request });
@@ -107,6 +109,7 @@ nodeDescribe("intercomSchema strict property validation", () => {
         { action: "last", to: ["one", " \n"] },
         { action: "last", to: ["one", "two"], entryId: "pinned" },
         { action: "last", to: ["one", "ONE"], exact: true, entryId: "pinned" },
+        { action: "last", to: ["one", "ONE"], entryId: "pinned" },
         { action: "list", to: ["one"] },
         { action: "status", to: ["one"] },
         { action: "claim", to: ["one"], message: "claim" },
@@ -116,10 +119,6 @@ nodeDescribe("intercomSchema strict property validation", () => {
       assert.equal(
         parseExternalToolCall({ name: "intercom", arguments: { action: "list", exact: true } }).ok,
         false,
-      );
-      assert.equal(
-        validateIntercomArguments({ action: "last", to: [" one ", "one"], entryId: "pinned" }),
-        undefined,
       );
       assert.equal(
         validateIntercomArguments({
@@ -132,6 +131,24 @@ nodeDescribe("intercomSchema strict property validation", () => {
       );
     },
   );
+
+  nodeIt("allows firstReply only for last with a target array", () => {
+    for (const firstReply of [true, false]) {
+      const valid = { action: "last", to: ["one"], firstReply } as const;
+      assertValid(intercomValidator, valid);
+      assert.equal(validateIntercomArguments(valid), undefined);
+      for (const invalid of [
+        { action: "last", to: "one", firstReply },
+        { action: "send", to: ["one", "two"], message: "check", firstReply },
+        { action: "list", firstReply },
+      ] as const) {
+        assert.match(
+          textAt(validateIntercomArguments(invalid)?.content),
+          /firstReply.*last.*array/,
+        );
+      }
+    }
+  });
 
   nodeIt("rejects unexpected properties on the root schema and attachment items", () => {
     const rootExtra = { action: "list", extraField: true };

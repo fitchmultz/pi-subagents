@@ -1,6 +1,7 @@
+import { COMPACT_PREVIEW_LINES } from "../../shared/compact-card-preview.ts";
 import type { RemoteDevices } from "../devices.ts";
-import { listDeviceSessions } from "../inspection.ts";
-import { normalizeLine } from "../message-format.ts";
+import { listDeviceSessions, readLocalRoster } from "../inspection.ts";
+import { normalizeLine, previewText } from "../message-format.ts";
 import { executeSendBatch } from "../outbound-batch.ts";
 import {
   acceptedSendReceipt,
@@ -15,13 +16,8 @@ import { failureDetails, type SendProgress } from "../tool-results.ts";
 import { executeLastTool } from "../tools.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { SendResult, SessionInfo } from "../types.ts";
-import {
-  formatBrokerStatus,
-  formatSessionListSections,
-  sessionsForScope,
-  withReaderStatus,
-} from "../ui/session-format.ts";
-import { errorMessage } from "../validation.ts";
+import { formatBrokerStatus } from "../ui/session-format.ts";
+import { errorMessage, isUnknownArray } from "../validation.ts";
 
 export interface ExternalToolPeer {
   readonly ensureConnected: () => Promise<IntercomTransport>;
@@ -55,15 +51,9 @@ async function executeList(
     );
   }
   try {
-    const id = active.sessionId;
-    if (id === null || id === "") {
-      throw new Error("Current intercom session id is unavailable.");
-    }
-    const all = (await active.listSessions()).map(withReaderStatus);
     const view = { scope: params.scope, query, children: params.children };
-    return toolText(formatSessionListSections(all, id, view), {
-      sessionCount: sessionsForScope(all, id, params.scope ?? "all").length,
-    });
+    const { text, details } = await readLocalRoster(active, view, signal);
+    return toolText(text, details);
   } catch (error) {
     return toolError(`Failed to list sessions: ${errorMessage(error)}`);
   }
@@ -73,14 +63,10 @@ async function executeStatus(
   peer: ExternalToolPeer,
   active: IntercomTransport,
   params: IntercomToolParams,
+  signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
   try {
-    const id = active.sessionId;
-    if (id === null || id === "") {
-      throw new Error("Current intercom session id is unavailable.");
-    }
-    const scope = params.scope ?? "all";
-    const all = (await active.listSessions()).map(withReaderStatus);
+    const { id, text, details } = await readLocalRoster(active, { scope: params.scope }, signal);
     return toolText(
       [
         "**Intercom Status:**",
@@ -89,10 +75,11 @@ async function executeStatus(
         `Session ID: ${id}`,
         peer.wakeStatusNote(),
         `Queued inbound messages: ${peer.queuedInboundCount()}`,
-        `Connected sessions in scope: ${sessionsForScope(all, id, scope).length}`,
+        `Connected sessions in scope: ${details.sessionCount}`,
         "",
-        formatSessionListSections(all, id, { scope }),
+        text,
       ].join("\n"),
+      details.recovery === undefined ? undefined : details,
     );
   } catch (error) {
     return toolError(`Failed to get status: ${errorMessage(error)}`);
@@ -211,6 +198,7 @@ export async function executeExternalIntercomTool(
   peer: ExternalToolPeer,
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
+  onProgress?: ReportToolProgress,
 ): Promise<ToolResultLike> {
   const invalid = validateIntercomArguments(params);
   if (invalid) {
@@ -230,12 +218,39 @@ export async function executeExternalIntercomTool(
     case "list":
       return await executeList(peer, active, params, signal);
     case "status":
-      return await executeStatus(peer, active, params);
+      return await executeStatus(peer, active, params, signal);
     case "last":
-      return await executeLastTool(active, peer.devices, params, signal);
+      return await executeLastTool(
+        active,
+        peer.devices,
+        params,
+        signal,
+        onProgress === undefined ? undefined : (result) => reportLastPreview(result, onProgress),
+      );
     case "send":
       return await executeSend(peer, active, params, signal);
     case "claim":
       return executeClaim(peer, params);
+  }
+}
+
+export interface ToolProgress {
+  readonly progress: number;
+  readonly message: string;
+}
+
+export type ReportToolProgress = (update: ToolProgress) => void;
+
+function reportLastPreview(result: ToolResultLike, report: ReportToolProgress): void {
+  const rows = result.details?.["results"];
+  const text = result.content[0]?.text;
+  if (isUnknownArray(rows) && text !== undefined) {
+    // Reuse the native compact preview: counts and the latest row, never the whole snapshot.
+    const message = text
+      .split("\n", COMPACT_PREVIEW_LINES)
+      .map((line) => previewText(line) ?? "")
+      .join("\n")
+      .trimEnd();
+    report({ progress: rows.length, message });
   }
 }

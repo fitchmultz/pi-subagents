@@ -30,18 +30,20 @@ export function acceptBrokerConnection(
   let sessionId: string | null = null;
   socket.on("timeout", () => socket.destroy());
   socket.once("resume", () => socket.setTimeout(5000));
-  socket.on(
-    "data",
-    createMessageReader(
-      (message) =>
-        handleMessage(socket, message, sessionId, (id) => {
-          sessionId = id;
-        }),
-      (error) => {
-        socket.destroy(error);
-      },
-    ),
+  const read = createMessageReader(
+    (message) =>
+      handleMessage(socket, message, sessionId, (id) => {
+        sessionId = id;
+      }),
+    (error) => {
+      socket.destroy(error);
+    },
+    undefined,
+    () => socket.isPaused(),
   );
+  socket.on("data", read);
+  // A fence can pause this connection partway through a multi-frame read.
+  socket.on("resume", () => read(Buffer.alloc(0)));
   socket.on("close", () => {
     if (sessionId !== null) {
       disconnected(sessionId, socket);

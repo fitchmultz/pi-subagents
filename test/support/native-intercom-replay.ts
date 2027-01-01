@@ -193,7 +193,9 @@ export async function failureOf(call: Promise<unknown>): Promise<{
 }
 
 /** Owns the native SDK sessions and private broker for one process-isolated replay suite. */
-export async function createNativeIntercomReplay(): Promise<NativeIntercomReplay> {
+export async function createNativeIntercomReplay({
+  detachedBroker = false,
+}: { readonly detachedBroker?: boolean } = {}): Promise<NativeIntercomReplay> {
   // isolated-home.ts sets this before the suite loads the fixture.
   const runtimeDir = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
   const evidenceDir = process.env["PI_INTERCOM_TEST_EVIDENCE_DIR"];
@@ -237,6 +239,7 @@ export async function createNativeIntercomReplay(): Promise<NativeIntercomReplay
   ) {
     const child = spawn(process.execPath, [path.join(repo, "src/pi-intercom/broker/broker.ts")], {
       cwd: root,
+      detached: detachedBroker,
       env: {
         PATH: process.env["PATH"],
         HOME: process.env["HOME"],

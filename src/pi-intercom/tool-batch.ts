@@ -1,3 +1,4 @@
+import { batchTargetLookup } from "./connected-target.ts";
 import type { DeviceAddress, DeviceBatchResult, RemoteDevices } from "./devices.ts";
 import type { ToolResultLike } from "./runtime-types.ts";
 import { toolError, toolText } from "./tool-arguments.ts";
@@ -19,7 +20,7 @@ interface RemoteItem<T> {
 type ResolveRemote<T> = (targets: readonly T[]) => Promise<readonly DeviceBatchResult<T>[]>;
 
 interface BatchRouting<T> {
-  readonly active: Pick<IntercomTransport, "listSessions">;
+  readonly active: Pick<IntercomTransport, "listSessions" | "discoverSessions">;
   readonly devices: Pick<RemoteDevices, "destination">;
   readonly resolve: ResolveRemote<T> | undefined;
   readonly failed: (error: unknown) => ToolResultLike;
@@ -108,15 +109,7 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
   // Case can distinguish full IDs even when it doesn't distinguish names.
   const names = [...new Set(targets.map((to) => to.trim()))];
   const multipleLocal = names.filter((to) => devices.destination(to)?.kind !== "remote").length > 1;
-  let snapshot: ReturnType<IntercomTransport["listSessions"]> | undefined;
-  const lookup: BatchRouting<T>["active"] = multipleLocal
-    ? {
-        listSessions(_target, options) {
-          snapshot ??= active.listSessions(undefined, options);
-          return snapshot;
-        },
-      }
-    : active;
+  const lookup = multipleLocal ? batchTargetLookup(active) : active;
   const initial = uniquePlans(
     await Promise.all(names.map(async (to) => ({ to, plan: await plan(to, lookup) }))),
   );
@@ -152,8 +145,15 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
     }
   });
   await Promise.all([...remote, ...planned.map((target) => dispatchLocal(target, results))]);
-  const receipts = planned.map(({ to }) => {
-    const result = results.get(to) ?? toolError("No result returned.");
+  return formatToolBatch(planned.map(({ to }) => [to, results.get(to)]));
+}
+
+export function formatToolBatch(
+  results: Iterable<readonly [string, ToolResultLike | undefined]>,
+  heading?: string,
+): ToolResultLike {
+  const receipts = Array.from(results, ([to, value]) => {
+    const result = value ?? toolError("No result returned.");
     return {
       to,
       isError: result.isError === true,
@@ -161,7 +161,11 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
       details: result.details ?? {},
     };
   });
-  const text = receipts.map((receipt) => `**${receipt.to}**\n${receipt.text}`).join("\n\n");
+  const sections = receipts.map((receipt) => `**${receipt.to}**\n${receipt.text}`);
+  if (heading !== undefined) {
+    sections.unshift(heading);
+  }
+  const text = sections.join("\n\n");
   const details = { results: receipts.map(({ text: _text, ...receipt }) => receipt) };
   return receipts.every(({ isError }) => isError)
     ? toolError(text, details)

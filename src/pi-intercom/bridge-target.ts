@@ -4,8 +4,9 @@ import { withoutMachineKey, type SessionInfo } from "./types.ts";
 
 export function bridgeSessionList(
   peers: readonly SessionInfo[],
+  partial: boolean,
 ): readonly (Omit<SessionInfo, "machineKey"> & { readonly target: string })[] {
-  const target = sessionTargetFormatter(peers);
+  const target = partial ? (peer: SessionInfo) => peer.id : sessionTargetFormatter(peers);
   return peers.map((entry) => ({
     ...withoutMachineKey(entry),
     target: target(entry),

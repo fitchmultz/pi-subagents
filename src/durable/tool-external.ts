@@ -1,3 +1,5 @@
+import { hasVisibleText } from "../shared/intercom-text.ts";
+import { sliceUtf16Page } from "../shared/utf16-page.ts";
 import {
   appendNestedSend,
   nestedSendBoundary,
@@ -9,6 +11,7 @@ import { isJsonRecord, normalizeLine, safeLabel, sendContentProblem } from "./st
 import { reply, validatedClaim, type Engine, type Intercom } from "./tool-core.ts";
 import type {
   DurableContext,
+  ExternalLastBatchRow,
   ExternalTransport,
   Json,
   SubagentsDurableOptions,
@@ -19,6 +22,7 @@ import type {
 const FAILED_GUIDANCE = "Delivery failed. Check the refusal reason and recipient before retrying.";
 const UNCERTAIN_GUIDANCE =
   "Delivery uncertain: the message may have been sent. Do not retry automatically; check the recipient or delivery status first.";
+const SKIPPED_AFTER_FIRST_REPLY = "Skipped after first reply.";
 
 export function externalTransport({
   hostAdapters,
@@ -256,19 +260,44 @@ function batchSendRow(
   };
 }
 
+function isSkippedLastRow(row: Record<string, Json>): boolean {
+  return row["ok"] === false && row["skipped"] === true;
+}
+
+function batchLastStatus(row: Record<string, Json>) {
+  if (isSkippedLastRow(row)) {
+    return "skipped";
+  }
+  return lastFailed(row) ? "failed" : "read";
+}
+
 function batchLastRow(
   to: string,
   row: Record<string, Json> | null | undefined,
 ): Record<string, Json> {
-  if (row?.["ok"] === true && !lastFailed(row)) {
-    return row;
+  if (row !== null && row !== undefined) {
+    if (isSkippedLastRow(row)) {
+      const error = row["error"];
+      return {
+        ...row,
+        to,
+        ok: false,
+        skipped: true,
+        error: typeof error === "string" && error !== "" ? error : SKIPPED_AFTER_FIRST_REPLY,
+      };
+    }
+    if (row["ok"] === true && row["skipped"] !== true && !lastFailed(row)) {
+      return row;
+    }
   }
   const fallback =
     row === null
       ? "The transport returned conflicting reply receipts."
       : "The transport returned no confirmed reply.";
   const error = row?.["error"];
-  return { ...row, to, ok: false, error: typeof error === "string" ? error : fallback };
+  const rest = row === null || row === undefined ? {} : { ...row };
+  delete rest["skipped"];
+  return { ...rest, to, ok: false, error: typeof error === "string" ? error : fallback };
 }
 
 function batchRows(
@@ -296,6 +325,26 @@ function batchRows(
   return to.map((target) => normalize(target, found.get(target)));
 }
 
+function batchOverallStatus(
+  action: "send" | "last",
+  states: ReadonlySet<string>,
+  good: boolean,
+): string {
+  if (action === "last") {
+    if (!good) {
+      return "failed";
+    }
+    return states.has("failed") ? "partial" : "read";
+  }
+  if (states.has("uncertain")) {
+    return good ? "partial" : "uncertain";
+  }
+  if (states.has("failed")) {
+    return good ? "partial" : "failed";
+  }
+  return states.has("sent") ? "sent" : "queued";
+}
+
 function batchReply(action: "send" | "last", results: Record<string, Json>[]) {
   const detailed =
     action === "send"
@@ -303,20 +352,12 @@ function batchReply(action: "send" | "last", results: Record<string, Json>[]) {
       : results.map((row) => ({
           ...row,
           ...lastPage(row),
-          status: lastFailed(row) ? "failed" : "read",
+          status: batchLastStatus(row),
         }));
   const states = new Set(detailed.map((row) => row.status));
   const good = states.has("sent") || states.has("queued") || states.has("read");
-  let status = states.has("sent") ? "sent" : "queued";
-  if (action === "last") {
-    status = "read";
-  }
-  if (states.has("failed")) {
-    status = good ? "partial" : "failed";
-  }
-  if (states.has("uncertain")) {
-    status = good ? "partial" : "uncertain";
-  }
+  const status = batchOverallStatus(action, states, good);
+  const skipped = detailed.filter((row) => row.status === "skipped").length;
   return {
     ...reply(
       { results },
@@ -324,6 +365,7 @@ function batchReply(action: "send" | "last", results: Record<string, Json>[]) {
         action,
         status,
         count: results.length,
+        ...(skipped === 0 ? {} : { skipped }),
         results: detailed,
         ...(states.has("uncertain") ? { guidance: UNCERTAIN_GUIDANCE } : {}),
       },
@@ -469,6 +511,84 @@ async function externalSend(
     : batchReply("send", rows);
 }
 
+function previewLastRow(row: ExternalLastBatchRow) {
+  if (row.skipped === true || lastFailed(row) || typeof row["text"] !== "string") {
+    return;
+  }
+  const full = row["text"].trim();
+  const { text, endOffset } = sliceUtf16Page(full, 0, 512);
+  if (!hasVisibleText(text)) {
+    return;
+  }
+  return {
+    to: row.to,
+    ...(row.recipient === undefined ? {} : { recipient: row.recipient }),
+    text: endOffset < full.length ? `${text.toWellFormed()}…` : text.toWellFormed(),
+  };
+}
+
+function lastBatchProgress(to: string[], api: ToolExecutionApi, context: DurableContext) {
+  const details = api.details?.bind(api);
+  if (details === undefined) {
+    return;
+  }
+  const remaining = new Set(to);
+  let latest: ReturnType<typeof previewLastRow>;
+  const update = (row: ExternalLastBatchRow) => {
+    if (context.abortSignal?.aborted === true || !remaining.delete(row.to)) {
+      return;
+    }
+    latest = previewLastRow(row) ?? latest;
+    // The SDK coalesces live details. Never wait for the UI before returning the batch.
+    void details(
+      {
+        action: "last",
+        progress: {
+          completed: to.length - remaining.size,
+          total: to.length,
+          ...(latest === undefined ? {} : { latest }),
+        },
+      },
+      context,
+    ).catch(() => {
+      // A closed or unavailable live slot doesn't change the read's result.
+    });
+  };
+  return { update, finish: () => remaining.clear() };
+}
+
+async function externalLastBatch(
+  engine: Engine,
+  adapter: ExternalTransport | undefined,
+  args: Intercom,
+  targets: string[],
+  api: ToolExecutionApi,
+  context: DurableContext,
+): Promise<ToolExecutionResult> {
+  if (adapter?.lastBatch === undefined) {
+    throw new Error("External recipient arrays require lastBatch support; use a single target");
+  }
+  const to = batchTargets(targets);
+  const firstReply = args.firstReply === true && adapter.lastBatchFirstReply === true;
+  const input = {
+    conversationId: api.conversationId,
+    operationId: api.taskId,
+    to,
+    ...lastOptions(args),
+    ...(firstReply ? { firstReply: true } : {}),
+  };
+  const progress = firstReply ? undefined : lastBatchProgress(to, api, context);
+  try {
+    const value =
+      progress === undefined
+        ? await adapter.lastBatch(input, context)
+        : await adapter.lastBatch(input, context, progress.update);
+    return batchReply("last", batchRows(engine.equal, "last", to, value));
+  } finally {
+    progress?.finish();
+  }
+}
+
 export async function externalIntercom(
   engine: Engine,
   args: Intercom,
@@ -489,17 +609,7 @@ export async function externalIntercom(
       break;
     case "last":
       if (Array.isArray(args.to)) {
-        if (adapter?.lastBatch === undefined) {
-          throw new Error(
-            "External recipient arrays require lastBatch support; use a single target",
-          );
-        }
-        const to = batchTargets(args.to);
-        const value = await adapter.lastBatch(
-          { ...source, operationId: api.taskId, to, ...lastOptions(args) },
-          context,
-        );
-        return batchReply("last", batchRows(engine.equal, "last", to, value));
+        return externalLastBatch(engine, adapter, args, args.to, api, context);
       }
       result = await adapter?.last?.({ ...lastInput(args), ...source }, context);
       break;

@@ -3,8 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sessionBusyState, type SessionInfo } from "../types.ts";
 import type { IntercomSessionScope } from "../runtime-types.ts";
-import type { DeviceListing } from "../devices.ts";
+import type { DeviceListing } from "../device-list.ts";
 import type { IntercomTransport } from "../transport.ts";
+import type { RosterRecovery } from "../roster.ts";
 import { normalizeLine } from "../message-format.ts";
 import { shellQuote } from "../shell-quote.ts";
 import {
@@ -306,6 +307,7 @@ interface BlockView {
   readonly scope: IntercomSessionScope;
   readonly query: string;
   readonly childRows: boolean;
+  readonly partial: boolean;
   readonly now: number;
   readonly render: (peers: readonly SessionInfo[]) => readonly string[];
 }
@@ -337,7 +339,7 @@ function renderExpandedChildren(
   const foldedLine =
     foldedCount > 0
       ? [
-          `… ${foldedCount} idle child${foldedCount === 1 ? "" : "ren"} unseen >10m folded (still addressable by ID/name; pass \`to\` to show)`,
+          `… ${foldedCount} idle child${foldedCount === 1 ? "" : "ren"} unseen >10m folded (${view.partial ? "use exact IDs" : "still addressable by ID/name"}; pass \`to\` to show)`,
         ]
       : [];
   return [heading, ...view.render(byProjectGroupThenName(active)), ...foldedLine];
@@ -366,7 +368,7 @@ function childBlock(children: readonly SessionInfo[], view: BlockView): readonly
     ];
   }
   return [
-    `${heading} rows not printed; each is a valid target by name or ID. Print them with \`${call}\`, or only the matching ones with \`to\`.`,
+    `${heading} rows not printed.${view.partial ? "" : " Each is a valid target by name or ID."} Print them with \`${call}\`, or only the matching ones with \`to\`.`,
   ];
 }
 
@@ -382,6 +384,7 @@ export function formatSessionListSections(
   allSessions: readonly SessionInfo[],
   id: string,
   view: SessionListView = {},
+  recovery?: RosterRecovery,
 ): string {
   const current = allSessions.find((session) => session.id === id);
   if (!current) {
@@ -392,10 +395,10 @@ export function formatSessionListSections(
   const hidden = allSessions.length - scoped.length;
   const others = scoped.filter((session) => session.id !== id);
   const now = Date.now();
-  const options = {
+  const options: Omit<RowOptions, "self" | "grouped"> = {
     current,
     conflicts: sessionNameConflicts(allSessions),
-    target: sessionTargetFormatter(allSessions),
+    target: recovery === undefined ? sessionTargetFormatter(allSessions) : (session) => session.id,
     now,
   };
   const blockView: BlockView = {
@@ -403,6 +406,7 @@ export function formatSessionListSections(
     scope,
     query: (view.query ?? "").trim(),
     childRows: view.children === true,
+    partial: recovery !== undefined,
     now,
     render: (peers) => renderGroupedPeers(peers, options),
   };
@@ -412,8 +416,11 @@ export function formatSessionListSections(
   );
   const children = childBlock(others.filter(isChild), blockView);
   return [
+    recovery === undefined
+      ? []
+      : [`${formatRosterRecovery(recovery)} Use full session IDs with \`exact: true\`.`],
     ["**Current session:**", row(current, { ...options, self: true })],
-    [...mains, ...(others.length === 0 ? [noPeers(hidden)] : [])],
+    [...mains, ...(others.length === 0 && recovery === undefined ? [noPeers(hidden)] : [])],
     children,
     hiddenHint(hidden),
   ]
@@ -430,6 +437,22 @@ function withoutDevice(query: string, device: string): string {
 export interface DeviceListView extends Pick<SessionListView, "scope" | "query"> {
   readonly firstMatch?: boolean | undefined;
   readonly repoKey?: string | undefined;
+}
+
+export function rosterRecoveryForView(
+  recovery: RosterRecovery | undefined,
+  view?: SessionListView,
+): RosterRecovery | undefined {
+  return recovery !== undefined &&
+    (view?.scope === "project" || (view?.query ?? "").trim() !== "" || view?.children === true)
+    ? { until: recovery.until }
+    : recovery;
+}
+
+export function formatRosterRecovery({ reconnecting }: RosterRecovery): string {
+  return reconnecting === undefined
+    ? "Roster incomplete while Intercom reconnects."
+    : `Roster incomplete: ${reconnecting} ${reconnecting === 1 ? "peer is" : "peers are"} reconnecting.`;
 }
 
 export function deviceSessionsForScope(
@@ -458,12 +481,16 @@ function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListVie
   if ("failure" in listing) {
     return `**${listing.device}:** ${listing.failure}`;
   }
-  const { device, sessions, now } = listing;
-  if (sessions.length === 0) {
+  const { device, sessions, now, idle } = listing;
+  const recovery = rosterRecoveryForView(listing.recovery, { ...view, query });
+  if (idle === true) {
     return `**Main sessions on ${device} (0):** no Pi session is connected there.`;
   }
+  if (sessions.length === 0 && recovery === undefined) {
+    return `**Main sessions on ${device} (0):** no sessions listed.`;
+  }
   const { scoped, peers } = deviceRoster(listing, view, query);
-  if (scoped.length === 0) {
+  if (scoped.length === 0 && recovery === undefined) {
     const reason =
       view?.repoKey === undefined || view.repoKey === ""
         ? "the current session has no Git origin identity."
@@ -472,7 +499,10 @@ function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListVie
   }
   const options: Omit<RowOptions, "self" | "grouped"> = {
     conflicts: sessionNameConflicts(sessions),
-    target: view?.firstMatch === true ? (session) => session.id : sessionTargetFormatter(sessions),
+    target:
+      view?.firstMatch === true || recovery !== undefined
+        ? (session) => session.id
+        : sessionTargetFormatter(sessions),
     now,
     device,
   };
@@ -482,6 +512,9 @@ function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListVie
       : `matching ${JSON.stringify(query)} (${peers.length} of ${scoped.length})`;
   return [
     `**Main sessions on ${device} ${count}:**`,
+    ...(recovery === undefined
+      ? []
+      : [`${formatRosterRecovery(recovery)} Use full IDs@device with \`exact: true\`.`]),
     ...renderGroupedPeers(byProjectGroupThenName(peers), options),
   ].join("\n");
 }

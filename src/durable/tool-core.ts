@@ -135,6 +135,12 @@ function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: Schem
         description: 'With external list and device:"all", stop once a device has matching peers.',
       }),
     ),
+    firstReply: opt(
+      bool({
+        description:
+          "With external last and a target array, return on the first page with reply text and mark unfinished reads as skipped. Omit or set false to read every target.",
+      }),
+    ),
     exact: opt(
       bool({ description: "External send or last: require the canonical session ID when true." }),
     ),
@@ -214,6 +220,7 @@ export function subject(action: string, details: unknown): Record<string, unknow
     "readOnly",
     "total",
     "count",
+    "skipped",
     "model",
   ]) {
     const value: unknown = Reflect.get(details, key);

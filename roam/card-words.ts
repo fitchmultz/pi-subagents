@@ -231,6 +231,7 @@ type Presentation = {
   status: string | undefined;
   conversation: PaneConversation["conversation"] | undefined;
   count: number | undefined;
+  skipped: number | undefined;
   forked: boolean;
   readOnly: boolean;
   model: string | undefined;
@@ -323,6 +324,16 @@ function retainedCount(
   return;
 }
 
+function skippedCount(value: unknown, total: number | undefined) {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    total !== undefined &&
+    value <= total
+    ? value
+    : undefined;
+}
+
 export function presentation(call: ItemCall): Presentation {
   const args = argumentsOf(call.args);
   const kept = retained(call);
@@ -335,13 +346,15 @@ export function presentation(call: ItemCall): Presentation {
     string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, action, args);
   const conversation = kept("conversation");
   const status = callStatus(kept, intercom, action, call);
+  const count = retainedCount(kept, args, intercom, action);
   return {
     action,
     label,
     intercom,
     status,
     conversation: isConversationKey(conversation) ? conversation : undefined,
-    count: retainedCount(kept, args, intercom, action),
+    count,
+    skipped: intercom && action === "last" ? skippedCount(kept("skipped"), count) : undefined,
     ...metadata(kept, args),
     clearing:
       status === "cleared" ||
@@ -371,12 +384,15 @@ function cancelledVerb(action: string, name: string) {
 }
 
 function batchVerb(
-  { action, intercom, count, label, status }: Presentation,
+  { action, intercom, count, label, status, skipped }: Presentation,
   call: ItemCall,
   live: boolean,
 ) {
   if (!intercom || count === undefined || !isMessageAction(action)) {
     return;
+  }
+  if (call.status === "done" && skipped !== undefined) {
+    return messages.message("batchLastSkipped", count, skipped);
   }
   return call.status === "cancelled"
     ? messages.message("cancelled")
@@ -503,10 +519,13 @@ export function refusalReason(call: ItemCall): string | undefined {
 
 function countDescription(
   call: ItemCall,
-  { action, intercom, status }: Presentation,
+  { action, intercom, status, skipped }: Presentation,
   count: number,
 ) {
   if (intercom && isMessageAction(action)) {
+    if (skipped !== undefined && call.details === undefined) {
+      return messages.message("batchLastSkipped", count, skipped);
+    }
     return call.details === undefined && status !== undefined
       ? messages.message("result", "", sendState(status) ?? status)
       : "";

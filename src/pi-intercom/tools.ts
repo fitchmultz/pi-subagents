@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomTransport } from "./transport.ts";
 import { resolveConnectedTarget } from "./connected-target.ts";
 import type { IntercomConnection } from "./connection.ts";
-import type { DeviceAddress, RemoteDevices } from "./devices.ts";
+import type { RemoteDevices } from "./devices.ts";
 import type { IntercomOutbound } from "./outbound.ts";
 import type { IntercomInspection } from "./inspection.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
@@ -13,29 +13,11 @@ import {
   toolError,
   toolText,
 } from "./tool-arguments.ts";
-import { dispatchToolBatch, type TargetPlan } from "./tool-batch.ts";
+import { executeLastBatch } from "./tool-last-batch.ts";
 import { RecoveryError } from "./tool-results.ts";
 import { normalizeLine } from "./message-format.ts";
 import { errorMessage } from "./validation.ts";
 import type { LastMessageQuery, LastMessageResult } from "./types.ts";
-import { withReaderStatus } from "./ui/session-format.ts";
-
-/** Render availability without rewriting the status stored in presence or used for routing. */
-function listingView(active: IntercomTransport): IntercomTransport {
-  return {
-    sessionId: active.sessionId,
-    brokerVersion: active.brokerVersion,
-    brokerCommit: active.brokerCommit,
-    brokerRoot: active.brokerRoot,
-    send: active.send.bind(active),
-    last: active.last.bind(active),
-    isConnected: active.isConnected.bind(active),
-    updatePresence: active.updatePresence.bind(active),
-    async listSessions() {
-      return (await active.listSessions()).map(withReaderStatus);
-    },
-  };
-}
 
 export function formatLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
@@ -89,6 +71,7 @@ export async function executeLastTool(
   devices: LastDevices,
   params: IntercomToolParams,
   signal?: AbortSignal,
+  onUpdate?: (result: ToolResultLike) => void,
 ): Promise<ToolResultLike> {
   const { to, exact, entryId, offset, limit } = params;
   if (to === undefined) {
@@ -97,78 +80,36 @@ export async function executeLastTool(
   const query: LastMessageQuery = { entryId, offset, limit };
   const render = (result: LastMessageResult, device?: string) =>
     "error" in result ? toolError(result.error) : formatLastPage(result, offset, limit, device);
-  async function plan(
-    name: string,
-    lookup: Pick<IntercomTransport, "listSessions">,
-  ): Promise<TargetPlan<DeviceAddress>> {
-    const address = devices.destination(name);
+  if (typeof to !== "string") {
+    return await executeLastBatch(to, {
+      active,
+      devices,
+      query,
+      exact: exact === true,
+      firstReply: params.firstReply === true,
+      signal,
+      onUpdate,
+      render,
+      failed: lastFailure,
+    });
+  }
+  const address = devices.destination(to);
+  try {
+    signal?.throwIfAborted();
     if (address?.kind === "remote") {
-      return { remote: exact === true ? { ...address, exact } : address };
+      const target = exact === true ? { ...address, exact } : address;
+      return render(await devices.last(target, query, signal), target.device);
     }
-    try {
-      signal?.throwIfAborted();
-      const targetName = address?.name ?? name.trim();
-      const resolved =
-        exact === true
-          ? targetName
-          : await resolveConnectedTarget(lookup, targetName, address?.suffix);
-      if (resolved === null) {
-        signal?.throwIfAborted();
-        return { result: toolError("Session not found") };
-      }
-      return {
-        local: resolved,
-        run: async () => {
-          try {
-            signal?.throwIfAborted();
-            return render(await active.last({ to: resolved, exact: true }, query, signal));
-          } catch (error) {
-            return lastFailure(error);
-          }
-        },
-      };
-    } catch (error) {
-      return { result: lastFailure(error) };
-    }
+    const name = address?.name ?? to.trim();
+    const id =
+      exact === true ? name : await resolveConnectedTarget(active, name, address?.suffix, signal);
+    signal?.throwIfAborted();
+    return id === null
+      ? toolError("Session not found")
+      : render(await active.last({ to: id, exact: true }, query, signal));
+  } catch (error) {
+    return lastFailure(error, address?.kind === "remote");
   }
-  if (typeof to === "string") {
-    const target = await plan(to, active);
-    if ("result" in target) {
-      return target.result;
-    }
-    if ("local" in target) {
-      return await target.run();
-    }
-    try {
-      return render(await devices.last(target.remote, query, signal), target.remote.device);
-    } catch (error) {
-      return lastFailure(error, true);
-    }
-  }
-  return await dispatchToolBatch(to, plan, {
-    active,
-    devices,
-    // The remote batch validates exact IDs against its broker before reading.
-    resolve: exact === true ? undefined : (group) => devices.resolveBatch(group, signal),
-    failed: (error) => lastFailure(error, true),
-    async dispatch(group) {
-      try {
-        const results = await devices.lastBatch(
-          group.map(({ target }) => target),
-          query,
-          signal,
-        );
-        return group.map(({ target }, index) => {
-          const result = results[index];
-          return result?.ok === true
-            ? render(result.value, target.device)
-            : lastFailure(result?.error, true);
-        });
-      } catch (error) {
-        return group.map(() => lastFailure(error, true));
-      }
-    },
-  });
 }
 
 interface ToolOwners {
@@ -215,11 +156,11 @@ export class IntercomTools {
         onUpdate,
       );
     }
-    return await this.owners.inspection.list(listingView(active), {
-      scope: params.scope,
-      query,
-      children: params.children,
-    });
+    return await this.owners.inspection.list(
+      active,
+      { scope: params.scope, query, children: params.children },
+      signal,
+    );
   }
   async execute(
     params: IntercomToolParams,
@@ -255,9 +196,9 @@ export class IntercomTools {
       case "list":
         return await this.list(active, params, signal, onUpdate);
       case "status":
-        return await this.owners.inspection.status(listingView(active), params.scope ?? "all", ctx);
+        return await this.owners.inspection.status(active, params.scope ?? "all", ctx, signal);
       case "last":
-        return await executeLastTool(active, this.owners.devices, params, signal);
+        return await executeLastTool(active, this.owners.devices, params, signal, onUpdate);
       case "send":
         return await this.owners.outbound.send(active, params, { ctx, signal });
       case "claim":

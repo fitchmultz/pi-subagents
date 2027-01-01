@@ -1,6 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { intercomFirstMatchHelp } from "../agent/tool-help.ts";
+import { intercomFirstMatchHelp, intercomFirstReplyHelp } from "../agent/tool-help.ts";
 import { LAST_MESSAGE_PAGE_LIMIT } from "./types.ts";
 
 export const intercomSchema = Type.Object(
@@ -14,6 +14,7 @@ export const intercomSchema = Type.Object(
     children: Type.Optional(Type.Boolean({ description: "list: print child rows" })),
     device: Type.Optional(Type.String({ description: "list: remote alias or all; omit children" })),
     firstMatch: Type.Optional(Type.Boolean({ description: intercomFirstMatchHelp })),
+    firstReply: Type.Optional(Type.Boolean({ description: intercomFirstReplyHelp })),
     to: Type.Optional(
       Type.Union(
         [Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })],
@@ -42,7 +43,12 @@ export const intercomSchema = Type.Object(
         { description: "send: plain text (no ANSI)" },
       ),
     ),
-    entryId: Type.Optional(Type.String({ minLength: 1, description: "last: response ID" })),
+    entryId: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description: "last: response ID for one target (prefer a string)",
+      }),
+    ),
     offset: Type.Optional(Type.Integer({ minimum: 0, description: "last: UTF-16 offset" })),
     limit: Type.Optional(
       Type.Integer({
