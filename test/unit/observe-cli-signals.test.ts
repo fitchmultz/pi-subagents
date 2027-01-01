@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { Launch } from "../../src/agent/contracts.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { runAgyObserveCli } from "../../src/pi-intercom/agy/observe-cli.ts";
@@ -191,6 +192,58 @@ async function captureRenderedFrame(
     }
   }
 }
+
+nodeTest("standalone cold observer defaults to a live child beyond the first batch", async (t) => {
+  for (let index = 0; index < 50; index++) {
+    seedSettledRun(t, TEST_OWNER, `archive-${index}`, "COLD_ARCHIVE_JOURNAL");
+  }
+  const id = "zz-standalone-cold";
+  seedSettledRun(t, TEST_OWNER, id, "COLD_STANDALONE_JOURNAL");
+  const dir = path.join(ownerDirectory(path.resolve(getPiAgentDir()), TEST_OWNER), id);
+  fs.rmSync(path.join(dir, "result.json"));
+  write(path.join(dir, "actor.lock/process.json"), { ...ownIdentity(), token: id });
+  for (const args of [[], [id]]) {
+    const output = await captureRenderedFrame(
+      t,
+      "1",
+      args,
+      (frame) => frame.includes("◉ Active 1") && frame.includes("COLD_STANDALONE_JOURNAL"),
+    );
+    assert.doesNotMatch(
+      output,
+      /COLD_ARCHIVE_JOURNAL/u,
+      "cold open did not hydrate a stale reading",
+    );
+  }
+});
+
+nodeTest(
+  "standalone history drains and shows all saved rows without a recovery tick",
+  async (t) => {
+    for (let index = 0; index < 102; index += 1) {
+      seedSettledRun(t, TEST_OWNER, `archive-${index}`, "Saved reply");
+    }
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const terminal = await attachFakeTerminal(t);
+    const running = trackRun(runAgyObserveCli(["--owner", TEST_OWNER]));
+    try {
+      await waitFor(
+        () => terminal.output().includes(ENTER_ALT_SCREEN) && terminal.isRaw(),
+        "standalone terminal and initial frame",
+      );
+      await waitFor(() => terminal.output().includes("[1/102]"), "full archive in the inspector");
+      terminal.stdin.write("q");
+      assert.equal(await running.promise, 0);
+      assert.equal(terminal.isRaw(), false);
+    } finally {
+      if (!running.isSettled()) {
+        process.emit("SIGHUP");
+        await running.promise;
+      }
+      terminal.restore();
+    }
+  },
+);
 
 nodeTest(
   "observe-cli honors NO_COLOR per no-color.org across workbench and Reading scrollbar",

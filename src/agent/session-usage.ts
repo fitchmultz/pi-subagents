@@ -44,8 +44,8 @@ export interface SessionUsageQuery {
   readonly base: string;
   readonly owner: string;
   readonly sessionManager?: ExtensionContext["sessionManager"] | undefined;
-  /** Only the observer caches listings. Activity may reuse them; inventory and recovery relist. */
-  readonly directoryListings?: "reuse" | "refresh";
+  /** Observer listing invalidations. Omitted for uncached, explicit queries. */
+  readonly refreshDirectories?: "all" | ReadonlySet<string>;
 }
 
 const MAX_CACHED_OWNERS = 16;
@@ -55,22 +55,43 @@ interface OwnerCache {
   readonly journals: ChildJournalCache;
   readonly rootIds: Map<string, string>;
   readonly adoptedJournals: Map<string, string>;
-  directories?: ReturnType<typeof inventoryFiles<readonly string[]>> | undefined;
 }
 
 const ownerCaches = new Map<string, OwnerCache>();
+const directoryFacts = new WeakMap<
+  object,
+  Map<string, { stamp: string; value: readonly string[] }>
+>();
+const readRunDirectories = inventoryFiles(directoryFacts);
 
-function runDirectoryReader(ownerCache: OwnerCache, mode: SessionUsageQuery["directoryListings"]) {
-  if (mode === undefined) {
+function runDirectoryReader(
+  base: string,
+  dirs: readonly string[],
+  ownerCache: OwnerCache,
+  refresh: SessionUsageQuery["refreshDirectories"],
+) {
+  if (refresh === undefined) {
     return (dir: string) => fs.readdirSync(dir);
   }
-  if (mode === "refresh") {
-    // Recovery and explicit queries see membership even on filesystems that
-    // give two directory publications the same timestamps.
-    ownerCache.directories = undefined;
+  // Named events and recovery override indistinguishable directory stamps.
+  if (refresh === "all") {
+    directoryFacts.delete(ownerCache);
+  } else if (refresh.size > 0) {
+    const facts = directoryFacts.get(ownerCache);
+    for (const id of dirs) {
+      if (facts !== undefined && refresh.has(id)) {
+        const dir = path.join(base, id);
+        facts.delete(dir);
+        // A named continuation can publish usage in its conversation root.
+        ownerCache.rootIds.delete(dir);
+        const root = resolveCachedRootId(dir, ownerCache);
+        if (root !== undefined) {
+          facts.delete(path.join(base, root));
+        }
+      }
+    }
   }
-  ownerCache.directories ??= inventoryFiles<readonly string[]>();
-  return ownerCache.directories(ownerCache);
+  return readRunDirectories(ownerCache);
 }
 
 function getOwnerCache(base: string): OwnerCache {
@@ -470,7 +491,7 @@ export async function collectSubagentSessionUsage(
 
   const parent = scanParentContext(sessionManager, owner);
   const ownerCache = getOwnerCache(base);
-  const readDirectory = runDirectoryReader(ownerCache, query.directoryListings);
+  const readDirectory = runDirectoryReader(base, dirs, ownerCache, query.refreshDirectories);
   const acc: ScanAccumulator = {
     seenJournals: new Set(),
     seenDirs: new Set(),

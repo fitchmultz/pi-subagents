@@ -68,7 +68,6 @@ export class CompletionCoordinator {
   private observer?: Observer | undefined;
   private observerLoading?: Promise<Observer | undefined> | undefined;
   private observerNeedsInventory = false;
-  private observerBatch?: NodeJS.Timeout | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
   private childrenActive = false;
   private activeLaunches: readonly Launch[] = [];
@@ -158,12 +157,6 @@ export class CompletionCoordinator {
     } else {
       this.schedule.stopProbe();
     }
-    if (this.observer?.hasPendingBatch === true) {
-      this.observerBatch ??= setInterval(() => this.observer?.scan("continue"), 250).unref();
-    } else {
-      clearInterval(this.observerBatch);
-      this.observerBatch = undefined;
-    }
   };
   private readonly recover = (): void => {
     const binding = this.binding;
@@ -176,9 +169,9 @@ export class CompletionCoordinator {
     }
     if (changed) {
       this.wake();
-    } else {
-      this.observer?.recoverActivity();
     }
+    // Named changes can coexist with a dropped usage hint for a different run.
+    this.observer?.recoverActivity(changed);
   };
   /** Synchronous boundaries may run before the OS reports an already saved result. */
   readonly scan = (check?: WatchdogCheck): void => this.scanCurrent(check, true);
@@ -203,7 +196,7 @@ export class CompletionCoordinator {
     this.schedule.afterScan(reconciled, state);
     if (this.observerNeedsInventory) {
       this.observerNeedsInventory = false;
-      this.observer?.scan();
+      this.observer?.scan(observerTrigger ?? "continue");
     } else if (observerTrigger !== undefined) {
       this.observer?.scan(observerTrigger);
     }
@@ -758,8 +751,6 @@ export class CompletionCoordinator {
     this.clearDeferredPhase();
     this.watchdog.close();
     this.schedule.cancel();
-    clearInterval(this.observerBatch);
-    this.observerBatch = undefined;
     this.probeRequired = false;
     this.watches.close(options);
     this.inputs = new Map();

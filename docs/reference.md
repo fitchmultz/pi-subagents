@@ -752,9 +752,10 @@ the saved state before continuing with a new prompt.
 Recovery checks continue while a child is unfinished,
 accounting is pending, or reports await delivery or consumption. Observer
 activity and unavailable watches can also require a recovery probe. `/agents`
-hydrates history in batches from the same membership snapshot, applying new
-hints as they arrive. Hydration and sibling activity do not pause watch or
-stalled-child recovery.
+and the standalone viewer hydrate history in batches from the same membership
+snapshot, yielding for input between batches instead of waiting for a recovery
+timer. New hints still apply as they arrive. Hydration and sibling activity do
+not pause watch or stalled-child recovery.
 
 Actors admit durable commands the same way: a change to their `commands`
 directory, a stop or a deferred run starts a scan. A one-second recovery check
@@ -796,13 +797,12 @@ Interactive main sessions expose an above-editor widget and `/agents`, a read-on
 and the elapsed wall time since the current run launched, including managed restarts.
 After settlement, the duration stays fixed at the run's end time.
 
-The above-editor widget shows up to four rows with circle indicators, status, and
-name. Unavailable runs appear first, followed by waiting runs, then other active
-runs. The header counts all saved runs and flags entries in Attention even when
-they are not in the strip. Rows and the overflow count include only active and
-unavailable runs. The widget clears after a complete, error-free scan
-finds neither, or when the native parent is replaced. It stays visible while saved
-runs are still being checked. It is not a footer-only count.
+The above-editor strip shows the live count and up to four children, with waiting
+children first. In fullscreen, click the heading to open `/agents` or a child
+to inspect its run directly. The strip clears when a complete scan finds no live
+work, even when earlier runs failed or were interrupted. If the scan is incomplete
+or saved data cannot be read, it qualifies the count rather than claiming all
+children are idle. Historical outcomes and read errors are available in `/agents`.
 
 `/agents` keeps the roster and live transcript inspector mounted simultaneously
 across responsive breakpoints: wide (`>= 120` columns, side-by-side split with
@@ -811,24 +811,27 @@ roster), and narrow (`< 72` columns, stacked split with a compact peek roster).
 Roster rows surface status glyphs, run names (disambiguated by short ID on
 duplicates), `provider/model` (preferring live activity metadata when connected),
 `thinking` level badges (or `pers` for persistent runs), live activity status,
-and age/duration/turns/cost.
+and age/duration/turns/cost. Model labels shorten Fireworks resource paths to
+their model or router names; Details retains the original ID. Where space permits,
+the header labels cumulative child spend and tokens `All runs:`. These totals
+include the session's saved child history regardless of the selected tab or search.
 
 The workbench organizes saved runs into three filter tabs:
 
-- **Active** (default when active or unreadable runs exist): groups runs into
-  Needs attention, Running, Waiting, and Finished. The Active count includes
-  only live runs, including those waiting. Unavailable runs remain visible under
-  Needs attention. Runs that settle while `/agents` stays open remain pinned
-  under Finished or Needs attention until you switch tabs or reopen the view.
-- **Attention**: groups unavailable, failed, and interrupted runs. A failed or
-  interrupted attempt leaves Attention once a continuation in its saved lineage
+- **Active** (default when a child is live): counts running and waiting children.
+  Runs that settle while `/agents` stays open remain pinned under Finished until
+  you switch tabs or reopen the view. A previously live run that becomes unreadable
+  remains visible as Unavailable while pinned, without counting as active or finished.
+- **Issues**: groups unavailable, failed, and interrupted runs. A failed or
+  interrupted attempt leaves Issues once a continuation in its saved lineage
   completes successfully; pending, failed, or cancelled retries do not clear it.
-  Defaults to this tab when the Active tab is empty but there are runs needing attention.
-- **All** (default otherwise): lists active runs ahead of settled history
-  (including completed runs) grouped by local settlement date.
+- **All** (default when no child is live): lists live runs first, then settled
+  history grouped by local date, with unavailable runs in their own group.
 
 An incomplete scan shows `checking…` in the top bar (and `Checking saved child runs…`
-on an empty filtered roster) rather than claiming no runs exist. `/agents <run-id>`
+on an empty filtered roster) rather than claiming no runs exist. The workbench
+opens while history loads and selects live work as soon as it finds it, unless
+you already chose a run or filter. `/agents <run-id>`
 (or a unique 8+ character ID prefix) and `/agents <name>` (or a unique name prefix)
 open that run directly in the inspector,
 including completed runs, and an already-open watch stays open through settlement.
@@ -845,15 +848,15 @@ reading positions are retained in an LRU cache across child switches.
 
 Keybindings in `/agents` (displayed hints follow Pi's configured keys):
 
-- **Filter and search:** `Shift+Tab` cycles Active → Attention → All; `1`/`2`/`3`
+- **Filter and search:** `Shift+Tab` cycles Active → Issues → All; `1`/`2`/`3`
   jump directly to a tab; `/` or `Ctrl+F` opens live multi-token search across names,
   IDs, status, model, thinking, errors, cwd, and prompt previews (`Enter`
   applies, `Esc` clears).
 - **Direct child switching:** `Up`/`Down` (`k`/`j`), `PgUp`/`PgDn`, and `Home`/`End`
   (`g`/`G`) navigate the roster (paging moves selection and viewport together);
   `[`/`]` cycle children from either pane and `Left`/`Right` cycle directly from
-  the inspector without modal round-trips; `a` jumps directly to the next attention
-  (unavailable, failed, or interrupted) run.
+  the inspector without modal round-trips; `a` jumps directly to the next run
+  in Issues (unavailable, failed, or interrupted).
 - **Pane focus, zoom, details, and transcript:** `Tab` toggles focus between the
   roster and inspector (`Enter`/`Right` focuses the inspector from the roster;
   `Left` collapses or expands the current roster group). `◉` marks keyboard

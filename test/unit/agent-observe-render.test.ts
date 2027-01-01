@@ -166,7 +166,7 @@ nodeTest(
       bodyHeight: 10,
     });
     const narrowLines = narrow.roster.render(12);
-    assert.equal(narrowLines.length, 2, "single non-attention group in narrow peek omits header");
+    assert.equal(narrowLines.length, 2, "single ordinary group in narrow peek omits header");
     const [narrowSelected = "", narrowUnselected = ""] = narrowLines;
     assert.equal(tui.visibleWidth(narrowSelected), 12);
     assert.equal(tui.visibleWidth(narrowUnselected), 12);

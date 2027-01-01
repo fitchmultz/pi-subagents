@@ -239,14 +239,15 @@ export default function (pi) {
 );
 
 nodeTest("Stop cancels native preflight compaction before any model request", async (t) => {
-  const large = "y".repeat(4000);
   const runner = startCompletionRunner(t, {
     prefix: "stop-compact",
     provider: "stop-compact-test",
-    prompt: `First delegated run ${"x".repeat(4000)}`,
+    // Put the threshold-crossing text in the user turn. Both SDKs can then compact even
+    // when they omit the aborted reply from the estimate.
+    prompt: `First delegated run ${"Context to compact. ".repeat(500)}`,
     settings: {
       retry: { enabled: false },
-      compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
+      compaction: { enabled: true, reserveTokens: 15_384, keepRecentTokens: 1 },
     },
     extension: ({ piAiUrl, controlDir }) => {
       const compactionReady = path.join(controlDir, "compaction-ready");
@@ -260,17 +261,21 @@ const extraCall = ${JSON.stringify(extraCall)};
 export default function (pi) {
   const provider = fauxProvider({
     provider: "stop-compact-test",
-    models: [{ id: "m1", reasoning: false, contextWindow: 512, maxTokens: 128 }],
+    models: [{ id: "m1", reasoning: false, contextWindow: 16_384, maxTokens: 128 }],
   });
   let calls = 0;
   provider.setResponses(Array.from({ length: 4 }, () => () => {
     calls++;
     if (calls > 1) fs.writeFileSync(extraCall, "");
     return calls === 1
-      ? fauxAssistantMessage(${JSON.stringify(large)}, { stopReason: "aborted" })
+      ? fauxAssistantMessage("Aborted.", { stopReason: "aborted" })
       : fauxAssistantMessage("UNEXPECTED");
   }));
   pi.registerProvider(provider.provider);
+  // A single user entry and an aborted response do not provide a legal cut on both SDKs.
+  pi.on("before_agent_start", () => calls === 0
+    ? { message: { customType: "seed", content: "Seed prior context.", display: false } }
+    : undefined);
   pi.on("session_before_compact", async ({ signal }) => {
     fs.writeFileSync(compactionReady, "");
     if (!signal.aborted) {
@@ -290,6 +295,11 @@ export default function (pi) {
   assert.ok(second);
   enqueue(runner.base, second, { action: "run" });
   await runner.waitForFile(runner.controlPath("compaction-ready"), "native preflight compaction");
+  assert.equal(
+    fs.existsSync(runner.controlPath("extra-model-call")),
+    false,
+    "compaction starts before the continuation reaches the model",
+  );
 
   enqueue(runner.base, second, { action: "stop", actorToken: runner.token });
   const stopped = await runner.waitForResult(second.id, 10_000);

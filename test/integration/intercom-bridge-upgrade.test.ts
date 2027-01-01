@@ -242,6 +242,7 @@ for (const phase of ["registering", "registered"] as const) {
       t.after(() => stop(successor.child));
       await successor.wait(/broker started/);
       const observer = new IntercomClient();
+      const removed = once(observer, "session_left");
       await observer.connect({ cwd: repo, model: "observer" });
       t.after(() => observer.disconnect());
       renameSync(path, standby);
@@ -305,7 +306,6 @@ for (const phase of ["registering", "registered"] as const) {
       assert.equal(redirects, phase === "registering" ? 2 : 1);
       const id = `remote-${"ab".repeat(32)}`;
       assert.ok((await observer.listSessions()).some((peer) => peer.id === id));
-      const removed = once(observer, "session_left");
       session.close(closing);
       assert.deepEqual(await removed, [id]);
       await oldFin;

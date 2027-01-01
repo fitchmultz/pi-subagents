@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import type {
   ExtensionAPI,
   MessageRenderer,
@@ -11,6 +10,7 @@ import intercom from "./pi-intercom/index.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./shared/compact-card-preview.ts";
 import type * as CompactCardsMod from "./shared/compact-cards.ts";
 import type { CompactCards } from "./shared/compact-cards.ts";
+import { sanitizeTerminalText } from "./shared/intercom-text.ts";
 import { queryHostCapabilities } from "./shared/tool-host.ts";
 
 function textContent(
@@ -29,7 +29,6 @@ function textContent(
 }
 
 const RGI_EMOJI = /^\p{RGI_Emoji}$/v;
-const NEWLINE = /\r\n|\r|\n/;
 
 let graphemeSegmenter: Intl.Segmenter | undefined;
 
@@ -58,7 +57,7 @@ function wrapPlainLines(text: string, width: number): string[] {
   }
   graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
   const lines: string[] = [];
-  for (const rawLine of stripVTControlCharacters(text).replaceAll("\t", "   ").split(NEWLINE)) {
+  for (const rawLine of sanitizeTerminalText(text).split("\n")) {
     let line = "";
     let columns = 0;
     for (const { segment } of graphemeSegmenter.segment(rawLine)) {
@@ -153,6 +152,45 @@ function createCompactCardsBridge(): {
     };
   };
 
+  const renderIntercomCall: NonNullable<ToolDefinition["renderCall"]> = (args, theme, context) => {
+    if (loaded !== undefined) {
+      return loaded.renderIntercomCall(args, theme, context);
+    }
+    let upgraded: Component | undefined;
+    const resolve = (): Component | undefined => {
+      if (upgraded === undefined && loaded !== undefined) {
+        upgraded = loaded.renderIntercomCall(args, theme, context);
+      }
+      return upgraded;
+    };
+    return {
+      render(width) {
+        const component = resolve();
+        if (component !== undefined) {
+          return component.render(width);
+        }
+        const raw =
+          args !== null && typeof args === "object"
+            ? Object.entries(args)
+                .filter(([, value]) => value !== undefined)
+                .map(([key, value]) => {
+                  const serialized =
+                    typeof value === "string" ? value : JSON.stringify(value, null, 2);
+                  return `  ${key}: ${serialized}`;
+                })
+                .join("\n")
+            : "";
+        return [
+          theme.fg("toolTitle", theme.bold("intercom")),
+          ...(raw === "" ? [] : wrapPlainLines(raw, width).map((line) => theme.fg("muted", line))),
+        ];
+      },
+      invalidate() {
+        resolve()?.invalidate();
+      },
+    };
+  };
+
   const registerCompactMessages: CompactCards["registerCompactMessages"] = (targetPi, types) => {
     for (const type of types) {
       if (!registeredTypes.includes(type)) {
@@ -171,6 +209,7 @@ function createCompactCardsBridge(): {
     compactCards: {
       registerCompactMessages,
       renderCompactResult,
+      renderIntercomCall,
     },
     ensureLoaded,
   };

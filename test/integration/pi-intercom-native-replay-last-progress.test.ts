@@ -5,7 +5,7 @@ import path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { ProcessTerminal, stripTerminalSequences, TuiMainScreen } from "@earendil-works/pi-tui";
-import { renderCompactResult } from "../../src/shared/compact-cards.ts";
+import { renderCompactResult, renderIntercomCall } from "../../src/shared/compact-cards.ts";
 import { record, records, textAt } from "../support/assertions.ts";
 import {
   at,
@@ -38,7 +38,7 @@ function startBatch(
     call.id,
     args,
     {},
-    { renderResult: renderCompactResult },
+    { renderCall: renderIntercomCall, renderResult: renderCompactResult },
     new TuiMainScreen(new ProcessTerminal()),
     root,
   );

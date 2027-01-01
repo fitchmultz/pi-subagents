@@ -20,7 +20,12 @@ export function registerIntercomTools(
     label: "Intercom",
     description: intercomToolHelp,
     parameters: intercomSchema,
-    ...(compactCards !== undefined ? { renderResult: compactCards.renderCompactResult } : {}),
+    ...(compactCards !== undefined
+      ? {
+          renderCall: compactCards.renderIntercomCall,
+          renderResult: compactCards.renderCompactResult,
+        }
+      : {}),
     async execute(...[, params, signal, onUpdate, ctx]) {
       return publishable(
         await tools.execute(

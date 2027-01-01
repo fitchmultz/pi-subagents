@@ -401,7 +401,7 @@ export class ObserverTranscript extends Container {
     const toolCallId = recordAt(entry.value, "message")?.["toolCallId"];
     const [firstPage, call] = await Promise.all([
       this.journal.page(entry, Math.max(0, request.requested), options),
-      typeof toolCallId === "string" && !card.tool
+      typeof toolCallId === "string" && card.needsCallArgs
         ? this.journal.call(toolCallId, card.id, controller.signal)
         : undefined,
     ]);

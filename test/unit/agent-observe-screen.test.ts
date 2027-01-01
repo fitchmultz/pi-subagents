@@ -63,13 +63,14 @@ function mountScreen(
     allRows: () => store.allRows(),
     totalCount: () => store.totalCount(),
     checking: () => store.checking(),
+    inventoryFailed: () => store.inventoryFailed,
     row: (id) => store.row(id),
-    status: () => store.status(),
     error: () => store.error(),
     watch: (id) => {
       watchCalls.push(id);
       return store.watch(id);
     },
+    requestRow: (id) => store.requestRow(id),
     details: (id) => {
       detailsCalls.push(id);
       return store.details(id);
@@ -112,6 +113,109 @@ function clickAt(screen: ObserverScreen, x: number, y: number, width = 120): voi
   mouse(screen, "release", x, width, y);
   mouse(screen, "click", x, width, y);
 }
+
+nodeTest("choosing empty Issues cancels a cold named run before it publishes", async (t) => {
+  const { base, store } = fixture(t);
+  isolateObservationSockets(t, base);
+  for (let i = 0; i < 50; i += 1) {
+    saveSettledRun(base, `archive-${i}`, i + 1, "UNRELATED_ARCHIVE");
+  }
+  const id = "zz-requested";
+  writeSessionJournal(saveActor(base, id, 100), id, "REQUESTED_READING");
+  await store.scanNow();
+  assert.equal(store.row(id), undefined);
+
+  const mounted = mountScreen(t, store, { selected: id });
+  assert.match(mounted.renderText(), /Checking the requested run…/u);
+  mounted.screen.handleInput("2");
+  await store.scanNow("continue");
+  assert.equal(store.row(id)?.live, true, "the requested live run really published");
+  mounted.screen.update();
+  const frame = mounted.renderText();
+  assert.match(frame, /◉ Issues 0/u);
+  assert.match(frame, /No run issues found/u);
+  assert.match(frame, /Select a child run to inspect its transcript/u);
+  assert.doesNotMatch(frame, /zz-requested|REQUESTED_READING|UNRELATED_ARCHIVE/u);
+  assert.deepEqual(mounted.watchCalls, [id], "no unrelated run lookup was attempted");
+});
+
+nodeTest(
+  "an inventory failure replaces partial-scan progress and a cold request recovers",
+  async (t) => {
+    const { base, store } = fixture(t);
+    isolateObservationSockets(t, base);
+    for (let i = 0; i < 100; i += 1) {
+      saveSettledRun(base, `archive-${i}`, i + 1, "UNRELATED_ARCHIVE");
+    }
+    const id = "zz-requested";
+    writeSessionJournal(saveActor(base, id, 200), id, "RECOVERED_READING");
+    await store.scanNow();
+    assert.equal(store.allRows().length, 50);
+    assert.equal(store.totalCount(), 101);
+    assert.equal(store.checking(), true);
+
+    const backup = `${base}-saved`;
+    fs.renameSync(base, backup);
+    const mounted = await (async () => {
+      try {
+        fs.writeFileSync(base, "");
+        await store.scanNow();
+        assert.equal(store.inventoryFailed, true);
+        const reading = mountScreen(t, store, { selected: id });
+        const frame = reading.renderText();
+        assert.match(frame, /ENOTDIR/u);
+        assert.doesNotMatch(frame, /checking|Checking/u);
+        assert.match(frame, /No confirmed active child runs/u);
+        assert.deepEqual(reading.watchCalls, []);
+        return reading;
+      } finally {
+        fs.rmSync(base, { force: true });
+        fs.renameSync(backup, base);
+      }
+    })();
+
+    await store.scanNow();
+    mounted.screen.update();
+    await store.scanNow("continue");
+    mounted.screen.update();
+    await waitUntil(() => mounted.renderText().includes("RECOVERED_READING"), "request recovered");
+    assert.doesNotMatch(mounted.renderText(), /ENOTDIR|UNRELATED_ARCHIVE/u);
+  },
+);
+
+nodeTest(
+  "a resolved cold request reports removal once a real inventory refresh finishes",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const id = "zz-requested";
+    const name = "Requested Child";
+    saveSettledRun(base, "archive", 100, "UNRELATED_ARCHIVE");
+    await store.scanNow();
+    assert.equal(store.checking(), false);
+    const first = store.scanNow();
+    const dir = saveRun(base, id, 200, name);
+    writeSessionJournal(dir, id, "REMOVED_READING");
+    const mounted = mountScreen(t, store, { selected: name });
+    assert.equal(store.row(id), undefined);
+    assert.match(mounted.renderText(), /Checking the requested run…/u);
+    mounted.screen.update();
+    assert.match(mounted.renderText(), /Checking the requested run…/u);
+    assert.doesNotMatch(mounted.renderText(), /requested child run is no longer available/u);
+    fs.rmSync(dir, { recursive: true });
+    store.scan();
+    await first;
+    await store.scanNow("continue");
+    assert.equal(store.checking(), false);
+    assert.equal(store.row(id), undefined);
+    assert.equal(store.row("archive")?.status, "completed");
+
+    mounted.screen.update();
+    const frame = mounted.renderText();
+    assert.match(frame, /requested child run is no longer available/u);
+    assert.doesNotMatch(frame, /Checking the requested run|REMOVED_READING|UNRELATED_ARCHIVE/u);
+    assert.deepEqual(mounted.watchCalls, [name]);
+  },
+);
 
 nodeTest(
   "the workbench releases its detail viewer on settlement and reopens it if the run returns",

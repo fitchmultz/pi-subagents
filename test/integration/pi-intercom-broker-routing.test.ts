@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
-import type { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
@@ -17,6 +17,7 @@ import {
   connectPeer,
   connectRawPeer,
   runRemoteCli,
+  type ConnectPeerOptions,
 } from "../support/pi-intercom-broker-harness.ts";
 
 nodeTest("overlapping remote sends keep one sender and deliver independently", async (t) => {
@@ -279,6 +280,7 @@ nodeTest(
       rootSessionId?: string,
       parentSessionId?: string,
       name = native,
+      beforeConnect?: ConnectPeerOptions["beforeConnect"],
     ) =>
       connectPeer(
         t,
@@ -289,11 +291,16 @@ nodeTest(
           ...(rootSessionId === undefined ? {} : { rootSessionId }),
           ...(parentSessionId === undefined ? {} : { parentSessionId }),
         },
-        { requestedId: nativePeerId(native), onError: "ignore" },
+        { requestedId: nativePeerId(native), onError: "ignore", beforeConnect },
       );
 
     const main = await connect("main-a", "main-a");
-    const child = await connect("child-a", "main-a", "main-a");
+    const left: string[] = [];
+    const child = await connect("child-a", "main-a", "main-a", "child-a", (client) => {
+      client.on("session_left", (id: string) => {
+        left.push(id);
+      });
+    });
     const sibling = await connect("sibling-a", "main-a", "main-a", "worker");
     const otherMain = await connect("main-b", "main-b");
     const otherChild = await connect("child-b", "main-b", "main-b", "worker");
@@ -419,13 +426,14 @@ nodeTest(
       connect("invalid", "main-a", "other-parent"),
       /disconnected|protocol|closed/i,
     );
-    const left: string[] = [];
-    child.on("session_left", (id: string) => {
-      left.push(id);
-    });
+    const previous = left.length;
     await otherChild.disconnect();
     await child.listSessions();
-    assert.deepEqual(left, [], "hidden disconnects must not expose foreign child IDs");
+    assert.deepEqual(
+      left.slice(previous),
+      [],
+      "hidden disconnects must not expose foreign child IDs",
+    );
     const parentLeft = once(child, "session_left");
     await main.disconnect();
     await parentLeft;
@@ -441,7 +449,10 @@ nodeTest(
     await startBroker(t);
     const root = "offline-native-parent";
     const native = nativePeerId(root);
-    const witness = await connectPeer(t, { cwd: ".", model: "fixture", rootSessionId: root });
+    const witness = new IntercomClient();
+    deferCleanup(t, () => witness.disconnect());
+    const observerLeft = once(witness, "session_left");
+    await witness.connect({ cwd: ".", model: "fixture", rootSessionId: root });
     const connect = (requestedId: string, parentSessionId: string) =>
       connectPeer(
         t,
@@ -456,7 +467,6 @@ nodeTest(
     await rejected(native);
     assert.equal(await child.park(), true);
     await child.disconnect();
-    const observerLeft = once(witness, "session_left");
     assert.equal(
       (await observer.listSessions()).some((peer) => peer.id === "parked-child"),
       true,

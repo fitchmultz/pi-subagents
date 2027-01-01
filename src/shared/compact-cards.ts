@@ -5,7 +5,6 @@ import {
   type ExtensionAPI,
   type MessageRenderer,
   type Theme,
-  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
   Box,
@@ -26,6 +25,7 @@ import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
 import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
+import { createCompactResultRenderer, createIntercomCallRenderer } from "./intercom-tool-card.ts";
 import { messageTextSpan, readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
 import { isRecord, isUnknownArray, recordAt } from "./unknown.ts";
@@ -104,82 +104,18 @@ function preview(
   };
 }
 
-export const renderCompactResult: NonNullable<ToolDefinition["renderResult"]> = (
-  result,
-  { expanded, isPartial },
-  theme,
-  context,
-) => {
-  const expandHint = context.keyHint("app.tools.expand", "to expand");
-  if (!expanded && !isPartial && !context.isError) {
-    const receipt = compactAgentReceipt(result.details);
-    if (receipt !== undefined) {
-      return new Text(
-        `${theme.fg("toolOutput", receipt)} ${theme.fg("dim", `· ${expandHint}`)}`,
-        0,
-        0,
-      );
-    }
-    const peers = compactPeerList(result.details, theme, expandHint);
-    if (peers !== undefined) {
-      return peers;
-    }
-  }
-  return preview(
-    new Text(
-      theme.fg(
-        "toolOutput",
-        result.content
-          .filter((block) => block.type === "text")
-          .map((block) => block.text)
-          .join("\n"),
-      ),
-      0,
-      0,
-    ),
-    expanded,
-    theme,
-    // Pi injects keyHint so the hint shows the user's configured keys.
-    { expandHint },
-  );
+const compactCardPrimitives = {
+  Text,
+  truncateToWidth,
+  visibleWidth,
+  truncateToVisualLines,
 };
 
-function compactPeerList(
-  details: unknown,
-  theme: Theme,
-  expandHint: string,
-): Component | undefined {
-  const peerList = recordAt(details, "peerListPreview");
-  const count = peerList?.["count"];
-  const rows = peerList?.["rows"];
-  if (
-    typeof count !== "number" ||
-    !Number.isInteger(count) ||
-    count <= 0 ||
-    !isUnknownArray(rows) ||
-    rows.length === 0 ||
-    !rows.every((row): row is string => typeof row === "string")
-  ) {
-    return undefined;
-  }
-  const lines = [
-    `${count} ${count === 1 ? "peer" : "peers"} listed`,
-    ...rows
-      .slice(0, COMPACT_PREVIEW_LINES - 1)
-      .map((row) => normalizeLine(stripVTControlCharacters(row)) ?? ""),
-  ];
-  return {
-    render(width) {
-      return [
-        ...lines.map((line) => theme.fg("toolOutput", fitPlainLine(line, width))),
-        theme.fg("dim", fitPlainLine(`… ${expandHint}`, width)),
-      ];
-    },
-    invalidate() {
-      // The preview is immutable; lines are fitted at render time.
-    },
-  };
-}
+export const renderIntercomCall = createIntercomCallRenderer(compactCardPrimitives);
+export const renderCompactResult = createCompactResultRenderer(
+  compactCardPrimitives,
+  compactAgentReceipt,
+);
 
 function shortRunId(value: unknown): string | undefined {
   const id = normalizeLine(value);
@@ -610,4 +546,5 @@ export function createCompactMessageRenderers(
 export interface CompactCards {
   readonly registerCompactMessages: (pi: ExtensionAPI, types: readonly string[]) => void;
   readonly renderCompactResult: typeof renderCompactResult;
+  readonly renderIntercomCall: typeof renderIntercomCall;
 }

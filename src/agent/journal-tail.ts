@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { COMPACT_PREVIEW_LINES } from "../shared/compact-card-preview.ts";
 import { NativeJournal, type NativeRecord } from "../shared/native-journal.ts";
 import { nativeProjection } from "../shared/journal-projections.ts";
 import type { Projection } from "../shared/json-projection.ts";
@@ -16,6 +17,29 @@ export function plainText(value: string, length = 512): string {
       return code < 32 || (code >= 127 && code <= 159) ? " " : char;
     })
     .join("");
+}
+function intercomDetailsProjection(keys: readonly (string | number)[]): boolean | number {
+  if (keys.length === 2) {
+    return 64;
+  }
+  if (keys.length === 3) {
+    if (keys[2] === "accepted" || keys[2] === "reasonCode") {
+      return 64;
+    }
+    if (keys[2] === "recipient") {
+      return 256;
+    }
+    return keys[2] === "peerListPreview" ? 64 : false;
+  }
+  if (keys[2] === "peerListPreview") {
+    if (keys.length === 4) {
+      return keys[3] === "count" || keys[3] === "rows" ? 64 : false;
+    }
+    if (keys.length === 5 && keys[3] === "rows" && typeof keys[4] === "number") {
+      return keys[4] < COMPACT_PREVIEW_LINES - 1 ? 256 : false;
+    }
+  }
+  return false;
 }
 const PAGE_CHARS = 32 * 1024;
 const callFields = new Set(["type", "id", "name"]);
@@ -273,6 +297,9 @@ export class ConversationJournal {
       (keys, root) => {
         if (keys[0] === "message" && keys[1] === "errorMessage") {
           return true;
+        }
+        if (keys[0] === "message" && keys[1] === "details") {
+          return intercomDetailsProjection(keys);
         }
         if (contentIndex(keys) !== undefined && keys.length > 2) {
           return 0;

@@ -8,7 +8,7 @@ import { test as nodeTest } from "node:test";
 import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { ProcessTerminal, TuiMainScreen, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
-import { renderCompactResult } from "../../src/shared/compact-cards.ts";
+import { renderCompactResult, renderIntercomCall } from "../../src/shared/compact-cards.ts";
 import { record, textAt } from "../support/assertions.ts";
 import { killIfPresent } from "../support/cleanup.ts";
 import {
@@ -65,7 +65,7 @@ for (const southIsChild of [false, true]) {
         "matching-checkouts",
         params,
         {},
-        { renderResult: renderCompactResult },
+        { renderCall: renderIntercomCall, renderResult: renderCompactResult },
         new TuiMainScreen(new ProcessTerminal()),
         root,
       );
@@ -147,7 +147,7 @@ nodeTest("native roster streams the complete scoped snapshot while a peer is gat
     call.id,
     params,
     {},
-    { renderResult: renderCompactResult },
+    { renderCall: renderIntercomCall, renderResult: renderCompactResult },
     new TuiMainScreen(new ProcessTerminal()),
     cwd,
   );

@@ -92,13 +92,13 @@ await test("cold and warm queries read only journal bytes not covered by a usage
     cost: number,
     expected: readonly [number, number][],
     queryBase = base,
-    directoryListings: "reuse" | "refresh" = "reuse",
+    refreshDirectories: "all" | ReadonlySet<string> = new Set(),
   ) => {
     ranges.length = 0;
     const { sources } = await collectSubagentSessionUsage({
       base: queryBase,
       owner,
-      directoryListings,
+      refreshDirectories,
     });
     assert.equal(sources[0]?.rows[0]?.usage.cost.total, cost);
     assert.deepEqual(ranges, expected);
@@ -118,7 +118,7 @@ await test("cold and warm queries read only journal bytes not covered by a usage
   const coldListings = listedRun();
   assert.equal(coldListings, 1);
   await query(0.25, []);
-  await query(0.25, [], base, "refresh");
+  await query(0.25, [], base, "all");
   assert.equal(listedRun(), coldListings + 1, "authoritative refresh always lists run directories");
   await query(0.75, [[savedEnd, append("t2", 0.5)]]);
   assert.equal(

@@ -11,7 +11,7 @@ import { spy } from "sinon";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
 import { Observer } from "../../src/agent/observe.ts";
-import { isAttentionRow } from "../../src/agent/observe-model.ts";
+import { isIssueRow } from "../../src/agent/observe-model.ts";
 import { savedLaunch, successor, write } from "../../src/agent/storage.ts";
 import { writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
@@ -56,29 +56,29 @@ nodeTest("exact successor scans retire only failures resolved by the saved linea
   settle(firstDir, "failed");
   settle(unrelatedDir, "failed");
   await store.scanNow();
-  const needingAttention = () =>
+  const issueIds = () =>
     store
       .allRows()
-      .filter(isAttentionRow)
+      .filter(isIssueRow)
       .map((row) => row.id)
       .sort();
-  assert.deepEqual(needingAttention(), ["first-failure", "other-failure"]);
+  assert.deepEqual(issueIds(), ["first-failure", "other-failure"]);
 
   const retry = successor(base, first, "retry");
   assert.ok(retry);
   await store.scanNow({ runIds: new Set([retry.id]) });
-  assert.ok(needingAttention().includes(first.id), "a saved retry is not a successful retry");
+  assert.ok(issueIds().includes(first.id), "a saved retry is not a successful retry");
   assert.equal(store.watch(first.id).transcriptEnd?.entryId, "first-terminal");
 
   settle(path.join(base, retry.id), "stopped");
   await store.scanNow({ runIds: new Set([retry.id]) });
-  assert.deepEqual(needingAttention(), ["first-failure", "other-failure"]);
+  assert.deepEqual(issueIds(), ["first-failure", "other-failure"]);
 
   const last = successor(base, retry, "retry again");
   assert.ok(last);
   settle(path.join(base, last.id), "completed");
   await store.scanNow({ runIds: new Set([last.id]) });
-  assert.deepEqual(needingAttention(), ["other-failure"]);
+  assert.deepEqual(issueIds(), ["other-failure"]);
   assert.equal(store.row(first.id)?.status, "failed");
   assert.equal(store.row(first.id)?.completedContinuationId, last.id);
 });
@@ -141,7 +141,7 @@ nodeTest(
         }
         assert.equal(store.allRows().length, ids.length);
         assert.equal(store.row(first)?.status, "interrupted");
-        assert.ok(store.allRows().every((row) => isAttentionRow(row)));
+        assert.ok(store.allRows().every((row) => isIssueRow(row)));
         assert.ok(lookups < ids.length * 30, `${order}: cold hydration used ${lookups} lookups`);
 
         lookups = 0;
@@ -154,7 +154,7 @@ nodeTest(
         settle(last, "completed", now + ids.length + 2);
         await store.scanNow({ runIds: new Set([last]) });
         assert.equal(store.row(first)?.status, "interrupted");
-        assert.equal(store.hasAttention, false);
+        assert.equal(store.allRows().some(isIssueRow), false);
         for (const id of ids.slice(0, -1)) {
           assert.equal(store.row(id)?.completedContinuationId, last);
         }
@@ -164,7 +164,7 @@ nodeTest(
         await store.scanNow({ runIds: new Set([last]), membershipIds: new Set([last]) });
         assert.equal(store.row(last), undefined);
         assert.equal(store.row(first)?.completedContinuationId, undefined);
-        assert.equal(store.hasAttention, true);
+        assert.equal(store.allRows().some(isIssueRow), true);
 
         const nearHead = ids[1];
         assert.ok(nearHead !== undefined);
@@ -182,7 +182,7 @@ nodeTest(
           last,
           "replacement resolves across the unchanged gap",
         );
-        assert.equal(store.hasAttention, false);
+        assert.equal(store.allRows().some(isIssueRow), false);
       } finally {
         lookup.mock.restore();
       }
@@ -211,7 +211,7 @@ nodeTest("a malformed continuation loop does not invent a successful retry", asy
       ["loop-b", "interrupted", undefined],
     ],
   );
-  assert.equal(store.hasAttention, true);
+  assert.equal(store.allRows().some(isIssueRow), true);
 });
 
 nodeTest(
@@ -400,6 +400,7 @@ nodeTest(
       saveSettledRun(base, `saved-${index}`, index + 1, `Saved ${index}`);
     }
     const listings = t.mock.method(fs, "readdirSync");
+    const scheduled = t.mock.method(globalThis, "setImmediate");
     syncBuiltinESMExports();
     t.after(() => {
       listings.mock.restore();
@@ -408,6 +409,12 @@ nodeTest(
     await store.scanNow();
     assert.equal(store.allRows().length, 50);
     assert.ok(store.row("saved-0"));
+    const [firstBatch] = scheduled.mock.calls;
+    assert.equal(
+      firstBatch?.result?.hasRef(),
+      true,
+      "pending history must advance with no other I/O",
+    );
 
     fs.rmSync(path.join(base, "saved-0"), { recursive: true });
     saveSettledRun(base, "new-run", 250, "New run");
@@ -416,11 +423,26 @@ nodeTest(
     await store.scanNow({ runIds: ids, membershipIds: ids });
     assert.equal(store.row("saved-0"), undefined);
     assert.equal(store.row("new-run")?.status, "completed");
-    while (store.hasPendingBatch) {
-      await store.scanNow("continue");
-    }
+    await nextTurn();
+    assert.equal(store.allRows().length, 149, "the first yielded turn loads one bounded batch");
+    assert.equal(store.checking(), true);
+    await nextTurn();
     assert.equal(store.allRows().length, 151);
+    assert.equal(store.checking(), false);
     assert.equal(listings.mock.calls.filter(({ arguments: [dir] }) => dir === base).length, 1);
+    assert.ok(scheduled.mock.calls.every(({ result }) => result?.hasRef() === false));
+
+    const updates = t.mock.fn();
+    const closing = new ObserverStore({ base, owner: "parent", onUpdate: updates });
+    t.after(() => closing.dispose());
+    await closing.scanNow();
+    assert.equal(closing.allRows().length, 50);
+    const pending = scheduled.mock.calls.at(-1)?.result;
+    assert.ok(pending?.hasRef() === true);
+    closing.dispose();
+    assert.equal(pending.hasRef(), false, "disposal cancels the queued native immediate");
+    await nextTurn();
+    assert.equal(updates.mock.callCount(), 1);
   },
 );
 
@@ -522,7 +544,7 @@ nodeTest(
 );
 
 nodeTest(
-  "the strip puts unavailable and waiting workers ahead of newer running workers",
+  "the strip counts only live work, prioritizes waiting, and qualifies unreadable inventory",
   async (t) => {
     const { base, store } = fixture(t);
     write(path.join(base, "broken", "launch.json"), { version: 1 });
@@ -535,18 +557,18 @@ nodeTest(
       saveActor(base, `worker-${i}`, i);
     }
     await store.scanNow();
+    const strip = store.strip();
+    assert.equal(strip.liveness, "unavailable");
+    assert.equal(strip.activeCount, 24);
     assert.deepEqual(
-      store
-        .strip()
-        .slice(0, 4)
-        .map(({ id }) => id),
-      ["broken", "waiting", "worker-25", "worker-24"],
+      strip.rows.map(({ id }) => id),
+      ["waiting", "worker-25", "worker-24", "worker-23"],
     );
   },
 );
 
 nodeTest(
-  "inventory keeps failures, All keeps completions, and only live or unavailable runs reach the strip",
+  "history keeps raw outcomes while the strip shows live work and persistent liveness uncertainty",
   async (t) => {
     const { base, store } = fixture(t);
     const failed = saveRun(base, "failed", 100);
@@ -578,9 +600,18 @@ nodeTest(
       ["live", "failed", "broken"],
     );
     assert.deepEqual(
-      store.strip().map((item) => item.id),
-      ["broken", "live"],
+      store.strip().rows.map((item) => item.id),
+      ["live"],
     );
+    const error = store.error();
+    assert.notEqual(error, "");
+    await store.scanNow({ runIds: new Set(["live"]) });
+    assert.equal(
+      store.strip().liveness,
+      "unavailable",
+      "an unrelated exact refresh cannot clear it",
+    );
+    assert.equal(store.error(), error);
     assert.partialDeepStrictEqual(store.row("failed"), {
       provider: "hosted",
       model: "alpha",
@@ -615,7 +646,7 @@ nodeTest(
     assert.equal(store.details("active")?.row.status, "running");
     assert.equal(store.details("lost")?.row.status, "interrupted");
     await scan;
-    assert.equal(store.ready, true);
+    assert.partialDeepStrictEqual(store.strip(), { liveness: "ready", activeCount: 1 });
     assert.partialDeepStrictEqual(store.row("active"), {
       live: true,
       status: "running",
