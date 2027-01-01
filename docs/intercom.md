@@ -433,11 +433,12 @@ each device's `listTimeoutMs` deadline.
 ssh -o BatchMode=yes -o ConnectTimeout=10 <device> '<command>'
 ```
 
-The remote command prints an empty line before the tool writes the request.
-It uses the first installed `dist/pi-intercom/remote-cli.js` under the home
-directory, or exits with status 44 if none is installed. Lists and lead
-lookups can return an empty result without starting Node when there is no
-broker socket. Publications require a separate `publish-leads.js` entry point.
+The remote command signals readiness before the tool writes the request.
+It selects the first installed `dist/pi-intercom/remote-cli.js` under the home
+directory, or exits with status 44 if none is installed. The ordinary CLI
+uses an empty readiness line. Exact history batches use the adjacent
+`read-batch.js` if available, still on one SSH connection. Publications
+require a separate `publish-leads.js` entry point.
 Other requests have a 30-second SSH deadline. A send that times out after the
 request was handed over has unknown delivery status.
 Within that SSH request, the helper uses the receiving device's Intercom
@@ -531,6 +532,15 @@ An array of targets uses `"command": "batch"`. Its non-empty `requests` array co
 `version` and `origin` fields. The reply has a `results` array in request order,
 using the normal success or error envelope for each item.
 Resolved `last` items carry `"exact": true` and use only the stated peer ID.
+
+For exact history batches, `read-batch.js` announces `intercom-read-v1` on
+its own line. It reads one length-prefixed JSON batch and writes a frame
+`{ "version": 1, "index": 0, "reply": … }` per result as it becomes available.
+Each length is a four-byte big-endian byte count; `index` is zero-based.
+Keep stdin open until the last result. Closing it cancels this batch's
+outstanding reads. A broken channel leaves completed pages intact and
+fails the missing reads. Older batch helpers return the whole device's
+results together. Sends always use the ordinary CLI.
 
 A failure is `{ "version": 1, "error": "…" }` with exit status 1. A package
 that lacks a command answers `Unsupported command "<command>".`
@@ -677,6 +687,8 @@ Unix `delivered` and `delivery_queued` acknowledgements can include the canonica
 ```js
 intercom({ action: "last", to: "reviewer" });
 intercom({ action: "last", to: ["reviewer", "api-fix@laptop"] });
+// When either reviewer's reply is enough:
+intercom({ action: "last", to: ["reviewer", "api-fix@laptop"], firstReply: true });
 // Follow the returned entryId/nextOffset for large responses:
 intercom({
   action: "last",
@@ -686,6 +698,16 @@ intercom({
   offset: 16384,
 });
 ```
+
+By default, `last` waits for every requested peer. Native Pi shows completed
+pages while other reads are still running. Only the final result enters the
+model's history.
+
+For a target array, `firstReply: true` returns as soon as a page has visible
+reply text. Errors, empty histories, and pages past the end do not stop the
+search. The result keeps all answers and errors received so far, marks
+unfinished reads as skipped, and cancels those reads. If no page qualifies,
+you get every outcome. A later unpinned read asks for the latest reply again.
 
 `exact: true` pins the full peer ID; `entryId` pins a response within that peer's
 history. Follow the native Pi or MCP next-page call, or pass the returned
