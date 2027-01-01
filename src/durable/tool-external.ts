@@ -569,16 +569,15 @@ async function externalLastBatch(
     throw new Error("External recipient arrays require lastBatch support; use a single target");
   }
   const to = batchTargets(targets);
+  const firstReply = args.firstReply === true && adapter.lastBatchFirstReply === true;
   const input = {
     conversationId: api.conversationId,
     operationId: api.taskId,
     to,
     ...lastOptions(args),
-    ...(args.firstReply === true && adapter.lastBatchFirstReply === true
-      ? { firstReply: true }
-      : {}),
+    ...(firstReply ? { firstReply: true } : {}),
   };
-  const progress = args.firstReply === true ? undefined : lastBatchProgress(to, api, context);
+  const progress = firstReply ? undefined : lastBatchProgress(to, api, context);
   try {
     const value =
       progress === undefined

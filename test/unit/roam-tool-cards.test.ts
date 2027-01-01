@@ -2,7 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
-import type { ExternalLastBatchRow, Json } from "../../src/durable/index.ts";
+import type { ExternalLastBatchRow, ExternalTransport, Json } from "../../src/durable/index.ts";
 import { records } from "../support/assertions.ts";
 import { memory } from "../support/durable-engine-memory.ts";
 import { collectElements, createRoamCardHarness } from "../support/roam-card-harness.ts";
@@ -390,11 +390,12 @@ nodeTest(
       },
     );
 
-    await t.test("Intercom shows live history before a held read finishes", async () => {
+    await t.test("Intercom previews exhaustive fallback before a held read finishes", async () => {
       const args = {
         action: "last",
         external: true,
         exact: true,
+        firstReply: true,
         to: ["Held@desk", "Ready@desk", "Empty@desk", "Failed@desk"],
       };
       const release = Promise.withResolvers<undefined>();
@@ -410,29 +411,27 @@ nodeTest(
       };
       const empty = { to: "Empty@desk", ok: true, text: "\u200b" };
       const failed = { to: "Failed@desk", ok: false, error: "Offline" };
-      const h = memory(
-        {
-          externalTransport: {
-            send: async () => assert.fail("Expected a history read"),
-            lastBatchFirstReply: true,
-            lastBatch: async ({ firstReply }, _context, onProgress) => {
-              if (firstReply === true) {
-                assert.equal(onProgress, undefined);
-                return { results: [ready] };
-              }
-              assert.ok(onProgress);
-              progress = onProgress;
-              onProgress({ ...ready, to: "ready@desk", text: "Wrong ID case" });
-              onProgress(ready);
-              onProgress({ ...ready, text: "Duplicate row" });
-              onProgress(empty);
-              onProgress(failed);
-              publication.resolve(undefined);
-              await release.promise;
-              return { results: [ready, failed, empty, held] };
-            },
-          },
+      const transport: ExternalTransport = {
+        send: async () => assert.fail("Expected a history read"),
+        lastBatch: async (input, _context, onProgress) => {
+          if (input.firstReply === true) {
+            assert.equal(onProgress, undefined);
+            return { results: [ready] };
+          }
+          assert.equal(Object.hasOwn(input, "firstReply"), false);
+          progress = onProgress;
+          onProgress?.({ ...ready, to: "ready@desk", text: "Wrong ID case" });
+          onProgress?.(ready);
+          onProgress?.({ ...ready, text: "Duplicate row" });
+          onProgress?.(empty);
+          onProgress?.(failed);
+          publication.resolve(undefined);
+          await release.promise;
+          return { results: [ready, failed, empty, held] };
         },
+      };
+      const h = memory(
+        { externalTransport: transport },
         {
           toolDetails: async (details) => {
             published.push(details);
@@ -474,7 +473,8 @@ nodeTest(
       );
       progress?.(held);
       assert.equal(published.length, 3, "late progress after final");
-      await h.execution("intercom", { ...args, firstReply: true });
+      transport.lastBatchFirstReply = true;
+      await h.execution("intercom", args);
       assert.equal(published.length, 3, "firstReply should not publish running details");
     });
 
