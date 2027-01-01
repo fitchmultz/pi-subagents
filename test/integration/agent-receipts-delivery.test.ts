@@ -129,25 +129,25 @@ nodeTest(
   },
 );
 
-for (const { name, late, clear, independent } of [
-  { name: "a user prompt after streaming Stop", late: false, clear: true, independent: false },
+for (const { name, late, clear, freshAfterReload } of [
+  { name: "a user prompt after streaming Stop", late: false, clear: true, freshAfterReload: false },
   {
-    name: "an independent child wake after streaming Stop",
+    name: "a user prompt after a child finishes while stopped and reloaded",
     late: false,
     clear: true,
-    independent: true,
+    freshAfterReload: true,
   },
   {
     name: "a user prompt after Stop in a later turn_end hook",
     late: true,
     clear: true,
-    independent: false,
+    freshAfterReload: false,
   },
   {
     name: "a user prompt after abort without clearing in a later hook",
     late: true,
     clear: false,
-    independent: false,
+    freshAfterReload: false,
   },
 ]) {
   nodeTest(`One receipt per pending report on ${name}, including across reload`, async (t) => {
@@ -178,14 +178,15 @@ for (const { name, late, clear, independent } of [
       finish.resolve(null);
       finishBoundary.resolve(null);
     });
-    const observed: string[][] = [];
+    const observed: { reports: string[]; resumed: boolean }[] = [];
     const observe = ({ messages }: TranscriptContext) => {
-      observed.push(
-        messages.flatMap(({ content }) => {
-          const text = JSON.stringify(content);
-          return [fresh, ...cleared, "Discard with Stop."].filter((id) => text.includes(id));
-        }),
-      );
+      const text = messages.map(({ content }) => JSON.stringify(content));
+      observed.push({
+        reports: text.flatMap((body) =>
+          [...cleared, fresh, "Discard with Stop."].filter((id) => body.includes(id)),
+        ),
+        resumed: text.some((body) => body.includes("Resume now")),
+      });
       return fauxAssistantMessage("Acknowledged.");
     };
     faux.setResponses([
@@ -235,7 +236,8 @@ for (const { name, late, clear, independent } of [
     const inspect = async (id: string) => {
       const tool = session.agent.state.tools.find((item) => item.name === "agent_runs");
       assertDefined(tool);
-      await tool.execute(`inspect-${id}`, { action: "inspect", id });
+      const reply = await tool.execute(`inspect-${id}`, { action: "inspect", id });
+      assert.equal(record(reply.details)["status"], "completed");
       await session.waitForIdle();
     };
     const stoppedReceipts = parent.publishedIds();
@@ -251,24 +253,30 @@ for (const { name, late, clear, independent } of [
       stoppedReceipts,
       "inspection and reload add no receipts",
     );
-    if (independent) {
+    if (freshAfterReload) {
       parent.publish(fresh, 20);
+      // Inspect completes a real coordinator scan for the newly saved result.
       await inspect(fresh);
-    } else {
-      // Reload restores settings, so explicitly keep the existing retained-lane order.
-      session.agent.steeringMode = "all";
-      await session.prompt("Resume now");
+      assert.equal(faux.state.callCount, 1, "a new child report cannot lift Stop");
+      assert.deepEqual(parent.publishedIds(), [], "the fresh report is still undispatched");
     }
+    // Reload restores settings, so explicitly keep the existing retained-lane order.
+    session.agent.steeringMode = "all";
+    await session.prompt("Resume now");
     await session.waitForIdle();
-    const expected = independent ? [fresh, ...cleared] : cleared;
+    const expected = freshAfterReload ? [...cleared, fresh] : cleared;
     if (!late || !clear || settlement.hasExactQueue) {
-      assert.deepEqual(observed, [expected], "the first legitimate request contains the reports");
+      assert.deepEqual(
+        observed,
+        [{ reports: expected, resumed: true }],
+        "the first legitimate request contains the reports in completion order",
+      );
     }
     assert.deepEqual(parent.publishedIds(), expected, "one native receipt per report");
   });
 }
 
-nodeTest("multiple subagent completions steer at consecutive tool boundaries", async (t) => {
+nodeTest("one-at-a-time steering delivers at consecutive tool boundaries", async (t) => {
   const runs = ["mid-loop-first", "mid-loop-second"];
   const parent = await completionParent(t, runs, (pi) => {
     pi.registerTool({
@@ -282,6 +290,7 @@ nodeTest("multiple subagent completions steer at consecutive tool boundaries", a
     });
   });
   const { session, faux } = parent;
+  session.agent.steeringMode = "one-at-a-time";
   const steer = t.mock.method(session.agent, "steer");
   const seenPerTurn: string[][] = [];
   const toolStep = () =>

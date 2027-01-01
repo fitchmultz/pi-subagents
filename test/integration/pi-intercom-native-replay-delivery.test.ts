@@ -331,8 +331,27 @@ nodeTest(
   "native steady receipts do not rescan old history and still survive tree navigation",
   async (t) => {
     const receiver = await makeSession(t, "incremental-receipts");
-    receiver.faux.setResponses(Array.from({ length: 14 }, () => fauxAssistantMessage("Handled")));
+    const requests: string[][] = [];
+    receiver.faux.setResponses(
+      Array.from({ length: 14 }, () => (context) => {
+        requests.push(
+          Array.from(
+            JSON.stringify(context.messages).matchAll(
+              /message:(new-\d+|after-branch|dedup-barrier)\b/gu,
+            ),
+            (match) => text(match[1]),
+          ),
+        );
+        return fauxAssistantMessage("Handled");
+      }),
+    );
     const manager = receiver.session.sessionManager;
+    const rootSessionId = manager.getSessionId();
+    const lookup = async (messageId: string) => {
+      const peer = await registeredSession(fixtureClient, rootSessionId);
+      const result = await fixtureClient.receipt(peer.id, { rootSessionId, messageId });
+      return record(record(result)["receipt"]);
+    };
     const historicalIds = new Set<string>();
     for (let index = 0; index < 1_024; index++) {
       historicalIds.add(
@@ -384,7 +403,7 @@ nodeTest(
       lookups = 0;
     const readAll = manager.getEntries.bind(manager),
       readOne = manager.getEntry.bind(manager);
-    // Count extension reads, not Pi's canonical-context projection on each append.
+    // Observe only extension reads while preserving one manager identity across events.
     const observedManager = new Proxy(manager, {
       get(target, key) {
         if (key === "getEntries") {
@@ -412,11 +431,18 @@ nodeTest(
         };
       },
     });
-    t.mock.getter(receiver.context(), "sessionManager", () => observedManager);
+    const runner = receiver.session.extensionRunner;
+    const createContext = runner.createContext.bind(runner);
+    const observe = (context: ReturnType<typeof createContext>) => {
+      t.mock.getter(context, "sessionManager", () => observedManager);
+      return context;
+    };
+    observe(receiver.context());
+    t.mock.method(runner, "createContext", () => observe(createContext()));
     for (let index = 0; index < 12; index++) {
       const id = `new-${index}`;
       // Observe each native receipt before admitting the next message.
-      await receiver.send(id, { text: `steer ${index}` });
+      await receiver.send(id);
       // Receipt indexing is checked after each ordered send.
       await waitFor(
         () =>
@@ -425,46 +451,60 @@ nodeTest(
           ) && receiver.session.isIdle,
         "native receipt",
       );
+      assert.deepEqual(requests.at(-1), receiver.sends, "one placement per ID in provider context");
     }
+    assert.equal(receiver.faux.state.callCount, 12);
     t.diagnostic(
       `1,024 historical receipts; 12 deliveries; full history reads: ${fullReads}; old entry lookups: ${oldLookups}; total lookups: ${lookups}.`,
     );
     assert.equal(fullReads, 0, "steady inbound reconciliation must not load the old entry list");
     assert.ok(oldLookups <= 1, "the receipt cursor must stop at the already visited boundary");
-    assert.equal(receiver.faux.state.callCount, 12);
+    const originalReceipt = await lookup("new-0");
+    assert.equal(fullReads, 1, "the probe observes a root-wide receipt query");
     t.mock.restoreAll();
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
+    for (const id of receiver.sends) {
+      assert.equal(receiver.visible(id).length, 1, id);
+    }
+    const originalPlacementId = receiver.visible("new-0")[0]?.id;
+    assertDefined(originalPlacementId);
+    assert.equal(originalReceipt["rootSessionId"], rootSessionId);
+    assert.equal(originalReceipt["placementEntryId"], originalPlacementId);
 
     assertDefined(branchPoint);
     await receiver.session.navigateTree(branchPoint, { summarize: false });
-    const priorBranchReceipt = record(provenance(receiver, "new-0")["receipt"]);
-    assert.equal(priorBranchReceipt["rootSessionId"], manager.getSessionId());
-    assert.equal(priorBranchReceipt["placementEntryId"], receiver.visible("new-0")[0]?.id);
+    assert.ok(!manager.getBranch().some((entry) => entry.id === originalPlacementId));
+    assert.deepEqual(await lookup("new-0"), originalReceipt);
     assert.equal(
       receiver.faux.state.callCount,
       12,
       "original-root receipt reads survive branch navigation",
     );
-    await receiver.send("after-branch", { text: "steer on another branch" });
+    await receiver.send("after-branch");
     await waitFor(
       () => receiver.visible("after-branch").length === 1 && receiver.session.isIdle,
       "branched receipt",
     );
+    assert.deepEqual(requests.at(-1), ["after-branch"]);
+    const branchedReceipt = await lookup("after-branch");
+    assert.equal(branchedReceipt["placementEntryId"], receiver.visible("after-branch")[0]?.id);
     await receiver.session.reload();
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
+    assert.deepEqual(await lookup("new-0"), originalReceipt);
+    assert.deepEqual(await lookup("after-branch"), branchedReceipt);
     for (const id of receiver.sends) {
       assert.equal(receiver.visible(id).length, 1, id);
     }
     // Retrying an admitted ID must not duplicate its native receipt, including after reload.
-    await receiver.send("after-branch", {
-      text: "duplicate same-ID payload must not be delivered again",
-    });
-    await receiver.send("dedup-barrier", { text: "ordered receive barrier" });
+    await receiver.send("after-branch", { text: "message:after-branch duplicate payload" });
+    await receiver.send("dedup-barrier");
     await waitFor(
       () => receiver.visible("dedup-barrier").length === 1 && receiver.session.isIdle,
       "later receive processed",
     );
+    assert.deepEqual(requests.at(-1), ["after-branch", "dedup-barrier"]);
     assert.equal(receiver.visible("after-branch").length, 1);
+    assert.deepEqual(await lookup("after-branch"), branchedReceipt);
     assert.equal(receiver.faux.state.callCount, 14);
     assert.deepEqual(receiver.errors, []);
   },
@@ -541,12 +581,15 @@ nodeTest("native rejected input leaves the active intercom run and idle wait int
       return fauxAssistantMessage("Owned intercom work finished");
     },
   ]);
+  const idleOnly = {
+    // Older Pi rejects busy prompts by default; newer Pi otherwise steers them.
+    rejectWhenBusy: true,
+    preflightResult: (disposition: unknown) => {
+      preflight.push(disposition);
+    },
+  };
   const rejected = assert.rejects(
-    receiver.session.prompt(losingInput, {
-      preflightResult: (disposition: unknown) => {
-        preflight.push(disposition);
-      },
-    }),
+    receiver.session.prompt(losingInput, idleOnly),
     /already processing/,
   );
   try {
