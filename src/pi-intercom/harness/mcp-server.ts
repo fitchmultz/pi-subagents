@@ -15,6 +15,7 @@ import {
   childToolHelp,
   INSPECT_MAX_BYTES,
   intercomFirstMatchHelp,
+  intercomFirstReplyHelp,
   intercomToolHelp,
 } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
@@ -35,9 +36,6 @@ const DELEGATE_REQUIRED_KEYS: ReadonlySet<string> = new Set(["prompt"]);
 const DELEGATE_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
 const AGENT_RUNS_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
 const AGENT_RUNS_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
-// Matches intercomFirstReplyHelp in src/agent/tool-help.ts once integrated.
-const INTERCOM_FIRST_REPLY_HELP =
-  'With action:"last" and a target array, return on the first page with reply text and mark unfinished reads as skipped. Omit or set false to read every target.';
 
 export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   action: stringEnum(["list", "send", "status", "last", "claim"] as const),
@@ -49,7 +47,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all; omit children" })),
   firstMatch: opt(bool({ description: intercomFirstMatchHelp })),
-  firstReply: opt(bool({ description: INTERCOM_FIRST_REPLY_HELP })),
+  firstReply: opt(bool({ description: intercomFirstReplyHelp })),
   to: opt(
     union([str({ minLength: 1 }), arr(str({ minLength: 1 }), { minItems: 1 })], {
       description: "send/last: target or targets; list: a single filter",
