@@ -24,6 +24,7 @@ type LeadReader = Pick<ParkablePeer, "lead">;
 interface Snapshot {
   readonly rows: readonly RemoteLead[];
   readonly refreshed: number;
+  readonly failedAt?: number;
   readonly pending: boolean;
   readonly retryMs: number;
 }
@@ -34,10 +35,7 @@ const MAX_BACKOFF_MS = 300_000;
 function currentRows(snapshot: Snapshot | undefined): readonly RemoteLead[] {
   return snapshot && Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS ? snapshot.rows : [];
 }
-function passiveRetryMs(answered: boolean, previousRetryMs: number): number {
-  if (answered) {
-    return Number.POSITIVE_INFINITY;
-  }
+function passiveRetryMs(previousRetryMs: number): number {
   if (previousRetryMs < PASSIVE_RETRY_MS) {
     return PASSIVE_RETRY_MS;
   }
@@ -427,7 +425,7 @@ export class DeviceLeads {
       pending: false,
       retryMs: 0,
     };
-    const age = Date.now() - snapshot.refreshed;
+    const age = Date.now() - (snapshot.failedAt ?? snapshot.refreshed);
     if (!snapshot.pending && age >= snapshot.retryMs) {
       const pending = { ...snapshot, pending: true };
       this.cache.set(device, pending);
@@ -462,17 +460,25 @@ export class DeviceLeads {
     if (this.abort.signal.aborted || this.cache.get(device) !== snapshot) {
       return;
     }
-    const rows = result?.flatMap(lead) ?? [];
-    // A one-way connection still needs the normal refresh cadence while there
-    // are visible leads. Once empty, or after bounded offline retries, stay
-    // silent until the passive device pushes active work.
-    const retryMs =
-      passive && rows.length === 0
-        ? passiveRetryMs(result !== undefined, snapshot.retryMs)
-        : LEAD_REFRESH_MS;
-    this.cache.set(device, { rows, refreshed: Date.now(), pending: false, retryMs });
+    const now = Date.now();
+    if (result === undefined) {
+      // An unavailable pull changes the retry schedule, not what was confirmed.
+      // Keep prior positives only for the rest of their original lifetime.
+      this.cache.set(device, {
+        ...snapshot,
+        rows: currentRows(snapshot),
+        failedAt: now,
+        pending: false,
+        retryMs: passive ? passiveRetryMs(snapshot.retryMs) : LEAD_REFRESH_MS,
+      });
+      return;
+    }
+    const rows = result.flatMap(lead);
+    // A complete empty answer parks a passive device until it pushes active work.
+    const retryMs = passive && rows.length === 0 ? Number.POSITIVE_INFINITY : LEAD_REFRESH_MS;
+    this.cache.set(device, { rows, refreshed: now, pending: false, retryMs });
     if (
-      Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS &&
+      now - snapshot.refreshed < 2 * LEAD_REFRESH_MS &&
       JSON.stringify(snapshot.rows) === JSON.stringify(rows)
     ) {
       return;

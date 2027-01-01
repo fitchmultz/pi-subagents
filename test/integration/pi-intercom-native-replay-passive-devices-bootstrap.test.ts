@@ -7,15 +7,17 @@ import net from "node:net";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
-import { createMessageReader } from "../../src/pi-intercom/broker/framing.ts";
+import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { LEAD_REFRESH_MS } from "../../src/pi-intercom/lead-signals.ts";
 import { waitFor } from "../support/native-readiness.ts";
-import { record } from "../support/assertions.ts";
+import { json, record, text } from "../support/assertions.ts";
 import { createNativeIntercomReplay } from "../support/native-intercom-replay.ts";
 import {
   createPassiveReplayFixtures,
   listenLeadSocket,
   observeDeviceProcesses,
 } from "../support/native-intercom-replay-passive-fixtures.ts";
+import { startMockBroker } from "../support/pi-intercom-broker-harness.ts";
 
 const fixture = await createNativeIntercomReplay();
 const { agentDir } = fixture;
@@ -99,6 +101,76 @@ nodeTest(
     assert.deepEqual(await turn(3_600_000, 4), []);
     assert.deepEqual(await turn(0, 4, { ...f.reader }), []);
     assert.deepEqual(await turn(3_600_000, 4, { ...f.reader }), []);
+  },
+);
+
+nodeTest(
+  "unavailable remote lead pulls retain only the last unexpired confirmed positives",
+  async (t) => {
+    const f = publicationFixture(t);
+    const receiver = f.passiveReceiver();
+    const runtime = text(process.env["PI_INTERCOM_RUNTIME_DIR"]);
+    const confirmed = {
+      id: "fixture-lead",
+      name: "main",
+      cwd: "/remote",
+      model: "fixture",
+      leadSignals: f.work.leadSignals,
+    };
+    let response: "positive" | "recovering" | "empty" = "positive";
+    process.env["PI_INTERCOM_RUNTIME_DIR"] = path.join(runtime, "local");
+    try {
+      await startMockBroker(t, (socket, frame) => {
+        if (frame["type"] === "register") {
+          writeMessage(socket, { type: "registered", sessionId: "probe", projectLeads: 1 });
+        } else if (frame["type"] === "list") {
+          assert.equal(frame["projectLeads"], true);
+          writeMessage(socket, {
+            type: "sessions",
+            requestId: frame["requestId"],
+            sessions: response === "positive" ? [confirmed] : [],
+            ...(response === "recovering"
+              ? { error: "Intercom roster is reconnecting after a broker upgrade; retry shortly." }
+              : {}),
+          });
+        } else if (frame["type"] === "unregister") {
+          socket.end();
+        }
+      });
+    } finally {
+      process.env["PI_INTERCOM_RUNTIME_DIR"] = runtime;
+    }
+    const observe = timedPulls(t);
+    const pull = (elapsed: number, count: number) => observe(receiver, f.reader, elapsed, count);
+    const cached = () => receiver.matches(f.reader).map(({ id }) => id);
+
+    assert.deepEqual(await pull(0, 1), []);
+    assert.deepEqual(cached(), ["fixture-lead@mobile"]);
+    response = "recovering";
+    assert.deepEqual(await pull(LEAD_REFRESH_MS, 2), ["main"]);
+    const reply = json(readFileSync(path.join(f.devices.fixture, "reply-mobile.json"), "utf8"));
+    assert.deepEqual(reply, { version: 1, error: "Could not read project leads" });
+    assert.deepEqual(cached(), ["fixture-lead@mobile"], "an unavailable pull is not a withdrawal");
+    assert.deepEqual(await pull(LEAD_REFRESH_MS - 1, 2), ["main"]);
+    assert.deepEqual(await pull(1, 2), [], "a failed refresh cannot extend the confirmed TTL");
+
+    response = "positive";
+    assert.deepEqual(await pull(LEAD_REFRESH_MS, 3), []);
+    assert.deepEqual(cached(), ["fixture-lead@mobile"]);
+    response = "recovering";
+    assert.deepEqual(await pull(LEAD_REFRESH_MS, 4), ["main"]);
+    const file = path.join(agentDir, "intercom/config.json");
+    const configured = readFileSync(file);
+    writeFileSync(file, JSON.stringify({ device: "far", otherDevices: [] }));
+    assert.deepEqual(cached(), [], "removing the device discards the retained positive");
+    writeFileSync(file, configured);
+    response = "positive";
+    assert.deepEqual(await pull(0, 5), [], "a re-added device starts without a stale lead");
+    assert.deepEqual(cached(), ["fixture-lead@mobile"]);
+    response = "empty";
+    assert.deepEqual(await pull(LEAD_REFRESH_MS, 6), ["main"]);
+    assert.deepEqual(cached(), [], "a complete empty response withdraws the previous lead");
+    assert.deepEqual(await pull(3_600_000, 6), []);
   },
 );
 
