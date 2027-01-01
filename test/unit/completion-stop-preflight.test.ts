@@ -246,7 +246,8 @@ nodeTest("Stop cancels native preflight compaction before any model request", as
     prompt: `First delegated run ${"x".repeat(4000)}`,
     settings: {
       retry: { enabled: false },
-      compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
+      // Cross the threshold without making the faux request exceed the actual window.
+      compaction: { enabled: true, reserveTokens: 15_384, keepRecentTokens: 1 },
     },
     extension: ({ piAiUrl, controlDir }) => {
       const compactionReady = path.join(controlDir, "compaction-ready");
@@ -260,7 +261,7 @@ const extraCall = ${JSON.stringify(extraCall)};
 export default function (pi) {
   const provider = fauxProvider({
     provider: "stop-compact-test",
-    models: [{ id: "m1", reasoning: false, contextWindow: 512, maxTokens: 128 }],
+    models: [{ id: "m1", reasoning: false, contextWindow: 16_384, maxTokens: 128 }],
   });
   let calls = 0;
   provider.setResponses(Array.from({ length: 4 }, () => () => {

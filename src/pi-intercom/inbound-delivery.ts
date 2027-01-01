@@ -56,12 +56,20 @@ type DeliveryPhase = DeliveryWork &
 
 const QUEUE_FALLBACK_DELAYS_MS = [200, 500, 1000, 2000] as const;
 
+// Pi can finish a trigger started by the outgoing extension after reload. The
+// native manager survives reload even though the new owner missed before_agent_start.
+const preparingTriggersKey = Symbol.for("@fitchmultz/pi-subagents/intercom-preparing-triggers");
+const processState: typeof globalThis & {
+  [preparingTriggersKey]?: WeakMap<ExtensionContext["sessionManager"], string>;
+} = globalThis;
+processState[preparingTriggersKey] ??= new WeakMap();
+const preparingTriggers = processState[preparingTriggersKey];
+
 /** Owns cooperative inbound batches, restoration and the flush timer. */
 export class InboundDeliveryOwner {
   private timer: NodeJS.Timeout | null = null;
   private queueBackoffStep = 0;
   private paused = false;
-  private startingId: string | undefined;
   private phase: DeliveryPhase = {
     kind: "active",
     restoration: { kind: "idle" },
@@ -125,7 +133,6 @@ export class InboundDeliveryOwner {
   }
   async start(ctx: ExtensionContext, reason: string, generation: number): Promise<void> {
     this.paused = ctx.signal === undefined && this.lifecycle.lastTurnAborted === true;
-    this.startingId = undefined;
     this.journal.reset();
     const controller = new AbortController();
     const task = Promise.resolve().then(() =>
@@ -190,8 +197,12 @@ export class InboundDeliveryOwner {
   resume(): void {
     this.paused = false;
   }
-  preparing(id: string | undefined): void {
-    this.startingId = id;
+  preparing(ctx: ExtensionContext, id: string | undefined): void {
+    if (id === undefined) {
+      preparingTriggers.delete(ctx.sessionManager);
+    } else {
+      preparingTriggers.set(ctx.sessionManager, id);
+    }
   }
   private scheduleQueueFallback(): void {
     const delayMs =
@@ -313,7 +324,8 @@ export class InboundDeliveryOwner {
       return;
     }
     const mode = this.lifecycle.deliveryMode(ctx);
-    const entries = this.journal.queued(true, mode === "trigger" ? undefined : this.startingId);
+    const startingId = mode === "trigger" ? undefined : preparingTriggers.get(ctx.sessionManager);
+    const entries = this.journal.queued(true, startingId);
     if (mode === "queue") {
       // session_compact fires before the SDK clears busy, and later hooks may still be awaiting.
       if (entries.length > 0) {

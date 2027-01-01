@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { loadNativeAI } from "../support/native-host.ts";
 import { registerForkEvent } from "../../src/shared/fork-events.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -393,17 +394,17 @@ export default async function fixture(
       await holdUntilReleased("usage", ctx.signal);
     }
   });
-  // Pi projects custom messages as user messages. Identify sibling cues before
-  // projection, but read the prompt (including real job wakes) from the request.
-  /** @type {Map<number, string>} */
-  const siblingCues = new Map();
+  // Fixture commands use the native input, including custom job wakes. Publish the
+  // untouched provider context separately so request assertions still see Pi's projection.
+  /** @type {string | undefined} */
+  let inputPrompt;
   pi.on("context", ({ messages }) => {
-    siblingCues.clear();
-    for (const message of messages) {
-      if (message.role === "custom" && message.customType === "intercom-siblings") {
-        siblingCues.set(message.timestamp, contentText(message.content, ""));
-      }
-    }
+    const input = convertToLlm(
+      messages.filter(
+        (message) => message.role !== "custom" || message.customType !== "intercom-siblings",
+      ),
+    ).findLast((message) => message.role === "user");
+    inputPrompt = input === undefined ? undefined : contentText(input.content, "");
   });
   const respond = async (
     /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
@@ -411,12 +412,7 @@ export default async function fixture(
     /** @type {import("@earendil-works/pi-ai").FauxProviderState} */ _state,
     /** @type {import("@earendil-works/pi-ai").Model<string>} */ model,
   ) => {
-    const user = context.messages.findLast(
-      (message) =>
-        message.role === "user" &&
-        siblingCues.get(message.timestamp) !== contentText(message.content, ""),
-    );
-    const prompt = user?.role === "user" ? contentText(user.content, "") : undefined;
+    const prompt = inputPrompt;
     await publishRequest(
       {
         pid: process.pid,

@@ -253,7 +253,7 @@ export class IntercomSessionEvents {
     this.pi.on("before_agent_start", async (event, ctx) => {
       const id =
         event.messageType === "custom" ? inboundIdFromCustomMessage(event.message) : undefined;
-      delivery.preparing(id);
+      delivery.preparing(ctx, id);
       if (id === undefined) {
         return;
       }
@@ -307,6 +307,7 @@ export class IntercomSessionEvents {
       const generation = lifecycle.generation;
       this.syncExplicitContextReset(ctx);
       lifecycle.agentSettled();
+      delivery.preparing(ctx, undefined);
       connection.syncStatus();
       const forceGitRefresh = this.gitMayHaveChanged;
       this.gitMayHaveChanged = false;

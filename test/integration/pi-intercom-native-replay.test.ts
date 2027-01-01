@@ -7,6 +7,7 @@ import { waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record, text } from "../support/assertions.ts";
 import {
   createNativeIntercomReplay,
+  failNativePreparation,
   gate,
   at,
   registeredTool,
@@ -825,13 +826,7 @@ for (const cancel of [false, true]) {
           });
           pi.on("before_agent_start", (event) => {
             if ("prompt" in event && event.prompt === "Fail preparation") {
-              // Fail when the SDK applies the edited options after the handlers,
-              // rather than throwing inside the extension handler itself.
-              Object.defineProperty(event.systemPromptOptions, "selectedTools", {
-                get() {
-                  throw new Error("Failed to prepare draft");
-                },
-              });
+              failNativePreparation(event);
             }
           });
           pi.on("session_before_compact", async () => {

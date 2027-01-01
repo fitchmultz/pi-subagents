@@ -13,6 +13,7 @@ import { array, record, strings, text, numberValue } from "../support/assertions
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import {
   createNativeIntercomReplay,
+  failNativePreparation,
   repo,
   gate,
   property,
@@ -31,19 +32,6 @@ const {
   fauxToolCall,
   makeSession,
 } = await createNativeIntercomReplay();
-
-function brokenDraft(onThrow?: () => void) {
-  return {
-    message: {
-      customType: "broken-preparation",
-      display: false,
-      get content(): string {
-        onThrow?.();
-        throw new Error("Failed to prepare draft");
-      },
-    },
-  };
-}
 
 async function seedQueuedBatch(
   receiver: Awaited<ReturnType<typeof makeSession>>,
@@ -89,20 +77,18 @@ for (const recovery of ["reload", "prompt"] as const) {
         configure(pi) {
           pi.on("before_agent_start", (event) => {
             if ("messageType" in event && event.messageType === "custom" && failPreparation) {
-              return brokenDraft();
+              failNativePreparation(event);
             }
-            return;
           });
         },
       });
-      receiver.faux.setResponses(
-        recovery === "reload"
-          ? [fauxAssistantMessage("Handled retried trigger")]
-          : [
-              fauxAssistantMessage("Prompt handled"),
-              fauxAssistantMessage("Recovered trigger handled"),
-            ],
-      );
+      let request = "";
+      receiver.faux.setResponses([
+        (context) => {
+          request = JSON.stringify(context.messages);
+          return fauxAssistantMessage("Recovered trigger handled");
+        },
+      ]);
       await receiver.send(triggerId);
       await waitFor(
         () => receiver.errors.length > 0 && receiver.session.isIdle,
@@ -127,10 +113,9 @@ for (const recovery of ["reload", "prompt"] as const) {
         failPreparation = false;
         await receiver.session.prompt("Continue");
       }
-      const expectedCalls = recovery === "reload" ? 1 : 2;
       await waitFor(
         () =>
-          receiver.faux.state.callCount === expectedCalls &&
+          receiver.faux.state.callCount === 1 &&
           receiver.visible(triggerId).length === 1 &&
           receiver.session.isIdle,
         `trigger recovered after ${recovery}`,
@@ -140,6 +125,13 @@ for (const recovery of ["reload", "prompt"] as const) {
         "delivered trigger journal",
       );
       assert.equal(receiver.visible(triggerId).length, 1);
+      assert.equal(request.split(`message:${triggerId}`).length, 2);
+      if (recovery === "prompt") {
+        assert.ok(
+          request.includes("Continue"),
+          "the original prompt and recovered mail share a request",
+        );
+      }
     },
   );
 }
@@ -191,7 +183,13 @@ for (const { followerIndex, name, prefix, triggerId } of [
           });
         },
       });
-      receiver.faux.setResponses([fauxAssistantMessage("Handled reloaded trigger")]);
+      let request = "";
+      receiver.faux.setResponses([
+        (context) => {
+          request = JSON.stringify(context.messages);
+          return fauxAssistantMessage("Handled reloaded trigger");
+        },
+      ]);
       await seedQueuedBatch(receiver, `sender-${name}`, prefix, triggerId);
       let reloading: Promise<void> | undefined;
       let hooked = false;
@@ -228,6 +226,7 @@ for (const { followerIndex, name, prefix, triggerId } of [
       for (const id of receiver.sends) {
         assert.equal(receiver.visible(id).length, 1, id);
       }
+      assert.equal(request.split(triggerId).length, 2, "the first request contains one trigger");
       assert.equal(receiver.faux.state.callCount, 1);
       assert.equal(preparations, 1);
       assertNoUnexpectedReloadTriggerErrors(receiver);
@@ -256,7 +255,7 @@ nodeTest(
             preparations++;
             await preparation.promise;
             if (failPreparation) {
-              return brokenDraft(() => failure.resolve());
+              failNativePreparation(event, () => failure.resolve());
             }
           }
           return;

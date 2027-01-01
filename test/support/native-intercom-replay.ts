@@ -8,7 +8,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after as afterAll, before as beforeAll, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  BeforeAgentStartEvent,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
@@ -23,6 +28,16 @@ export function gate(t: TestContext): PromiseWithResolvers<void> {
   const deferred: PromiseWithResolvers<void> = Promise.withResolvers();
   t.after(() => deferred.resolve());
   return deferred;
+}
+
+export function failNativePreparation(event: BeforeAgentStartEvent, onThrow?: () => void): void {
+  // Fail when Pi applies the options after handlers, outside the extension error catcher.
+  Object.defineProperty(event.systemPromptOptions, "selectedTools", {
+    get() {
+      onThrow?.();
+      throw new Error("Failed to prepare draft");
+    },
+  });
 }
 
 export function property(value: unknown, key: string): unknown {

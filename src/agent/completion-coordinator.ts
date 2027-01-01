@@ -9,6 +9,7 @@ import type {
   SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
+import { getDeferredBranch, lastAssistantMessage } from "../shared/session-entries.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { stalledMarker } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
@@ -111,6 +112,11 @@ export class CompletionCoordinator {
   }
 
   start(binding: AttachmentBinding): void {
+    const { context } = binding;
+    // Reattach before polling without turning a saved Stop into an idle wake.
+    this.stopped =
+      context.signal === undefined &&
+      lastAssistantMessage(getDeferredBranch(context.sessionManager))?.stopReason === "aborted";
     this.binding = binding;
     this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
       invalidateInventoryMembership(binding);

@@ -1,6 +1,10 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
+import {
+  getDeferredBranch,
+  getDeferredEntries,
+  lastAssistantMessage,
+} from "../shared/session-entries.ts";
 import type { IntercomConfig } from "./config.ts";
 import { buildPresenceIdentity, WORKER_STARTED_AT, type IntercomLineage } from "./identity.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
@@ -287,15 +291,9 @@ export class IntercomLifecycle {
   syncTurnError(ctx: Pick<ExtensionContext, "sessionManager">): void {
     const branch = getDeferredBranch(ctx.sessionManager);
     this.restoreLeads?.(branch);
-    const latest = branch.findLast(
-      (entry) => entry.type === "message" && entry.message.role === "assistant",
-    );
-    this.turnError =
-      latest?.type === "message" ? getSanitizedAssistantError(latest.message) : undefined;
-    this.turnAborted =
-      latest?.type === "message" &&
-      latest.message.role === "assistant" &&
-      latest.message.stopReason === "aborted";
+    const latest = lastAssistantMessage(branch);
+    this.turnError = getSanitizedAssistantError(latest);
+    this.turnAborted = latest?.stopReason === "aborted";
   }
   recordTurnOutcome(message: unknown): boolean {
     if (!isRecord(message) || message["role"] !== "assistant") {
