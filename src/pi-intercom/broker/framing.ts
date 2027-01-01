@@ -27,7 +27,11 @@ export function sessionListFrames(
   infos: readonly SessionInfo[],
   stream: boolean,
   siblingRevision?: string,
-  discovery?: { readonly generation: string; readonly recovery?: RosterRecovery | undefined },
+  discovery?: {
+    readonly generation: string;
+    readonly revision: number;
+    readonly recovery?: RosterRecovery | undefined;
+  },
 ): string[] {
   if (!stream) {
     return [boundedJson({ type: "sessions", requestId, sessions: infos })];

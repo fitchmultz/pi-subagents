@@ -65,7 +65,9 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
       }),
     ),
   ),
-  entryId: opt(str({ minLength: 1, description: "last: response ID" })),
+  entryId: opt(
+    str({ minLength: 1, description: "last: response ID for one target (prefer a string)" }),
+  ),
   offset: opt(int({ minimum: 0, description: "last: UTF-16 offset" })),
   limit: opt(
     int({ minimum: 1, maximum: 16384, description: "last: UTF-16 page size (max 16384)" }),

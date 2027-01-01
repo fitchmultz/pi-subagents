@@ -35,6 +35,8 @@ interface ListState {
 export class SessionLists {
   private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly state: ListState;
+  // Order completed snapshots from different connections within this broker generation.
+  private revision = 0;
 
   constructor(state: ListState) {
     this.state = state;
@@ -215,7 +217,9 @@ export class SessionLists {
       this.listedRows(session, hint),
       stream,
       undefined,
-      discovery ? { generation: this.state.generation, recovery } : undefined,
+      discovery
+        ? { generation: this.state.generation, revision: ++this.revision, recovery }
+        : undefined,
     );
   }
 }

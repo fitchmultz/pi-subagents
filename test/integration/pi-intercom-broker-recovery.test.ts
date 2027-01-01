@@ -197,7 +197,10 @@ nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t
   await late.disconnect();
   await late.connect(childIdentity, exactLate.to);
   assert.equal(late.sessionId, exactLate.to);
-  assert.equal((await discover(t, scoped)).end["recovery"], undefined);
+  const restored = await discover(t, scoped);
+  assert.equal(restored.end["recovery"], undefined);
+  assert.equal(restored.end["generation"], partial.end["generation"]);
+  assert.ok(numberValue(restored.end["revision"]) > numberValue(partial.end["revision"]));
   assert.match(
     (await sender.send("same-name", { text: "must not deliver" })).reason ?? "",
     /Multiple sessions/,

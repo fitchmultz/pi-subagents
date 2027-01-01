@@ -181,7 +181,10 @@ nodeTest(
         (device) => `-o BatchMode=yes -o ConnectTimeout=10 ${device}`,
       ),
     );
-    assert.deepEqual(devices.requests("peer"), ['{"version":1,"command":"list","origin":"home"}']);
+    assert.deepEqual(
+      devices.requests("peer").map((line) => record(JSON.parse(line))),
+      [{ version: 1, command: "list", origin: "home", recovery: 1 }],
+    );
 
     const one = await list(main, { device: "peer", to: "FIXTURE-HOST" });
     assert.match(
@@ -196,7 +199,7 @@ nodeTest(
     const roster = String(output.mock.calls[0]?.arguments[0]);
     assert.match(roster, /home · online/u);
     assert.match(roster, /peer · online[^]*bridge-bot/u);
-    assert.match(roster, /quiet · online · 0 peers/u);
+    assert.match(roster, /quiet · idle · no broker/u);
     assert.match(roster, /down · unavailable · unreachable/u);
     assert.equal(devices.calls().length, 11, "the command queries each configured alias once");
     assert.equal(main.faux.state.callCount, 0);
