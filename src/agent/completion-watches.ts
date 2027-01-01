@@ -96,6 +96,26 @@ export class CompletionWatches {
     }
   }
 
+  /** A saved result can precede its wake hint at Pi's steering cut. */
+  checkResultPublications(): boolean {
+    for (const id of this.pending.keys()) {
+      if (this.dirtyRunIds.has(id)) {
+        continue;
+      }
+      const result = path.join(runDirectory(this.baseDir, id), "result.json");
+      const observed = this.observed.get(result);
+      if (observed !== undefined && pathStamp(result) !== observed) {
+        this.dirtyRunIds.add(id);
+      }
+    }
+    return (
+      this.dirtyRunIds.size > 0 ||
+      this.membershipHints.size > 0 ||
+      this.ownerMembershipHint ||
+      this.revalidateAll
+    );
+  }
+
   scan(
     source: Parameters<typeof notifications>[0],
     base: string,

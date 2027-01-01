@@ -781,7 +781,10 @@ replacement actor still validates retained command bodies, including their IDs,
 but leaves commands with matching receipts out of its pending queue. Receipt
 files and command bodies stay on disk as evidence.
 
-Child completion notices arrive as steering messages. A busy parent receives them at its next tool boundary.
+Child completion notices arrive as steering messages. At the end of a continuing turn, a saved
+result is eligible for the next model request even if the filesystem hint hasn't arrived. Pi
+keeps its steering order and mode, and reports that exceed the current delivery budget wait
+for a later request.
 Each batch wakes an idle main once. When more reports are
 queued, the last notice in the batch says how many will follow automatically.
 Result notice headers end with `For review.` (and include `Reply unavailable.` if
