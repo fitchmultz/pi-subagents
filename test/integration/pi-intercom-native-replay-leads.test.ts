@@ -15,7 +15,7 @@ import { write as writeRunFile } from "../../src/agent/storage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
-import { waitFor } from "../support/native-readiness.ts";
+import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import { assertDefined, array, record } from "../support/assertions.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
@@ -279,7 +279,10 @@ nodeTest(
     ]);
     await mover.session.prompt("Work in the other project.");
     await mover.runtime.newSession();
-    await mover.runtime.session.prompt("Fresh.");
+    const fresh = mover.runtime.session;
+    // The SDK rebinds extensions before the replacement finishes broker startup.
+    await registeredSession(mover.sender, fresh.sessionManager.getSessionId());
+    await fresh.prompt("Fresh.");
     assert.match(capture[0] ?? "", /waiting-lead/);
     assert.match(capture[0] ?? "", /waiting\.ts/);
     assert.match(capture[1] ?? "", /no other active/i);
