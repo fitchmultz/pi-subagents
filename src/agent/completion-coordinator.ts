@@ -1,12 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type {
-  AgentStartEvent,
-  ExtensionAPI,
-  ExtensionContext,
-  SessionCompactEvent,
-  SessionCompactFailedEvent,
+import {
+  calculateContextTokens,
+  type AgentStartEvent,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type SessionCompactEvent,
+  type SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
@@ -31,6 +32,7 @@ import type { Observer } from "./observe.ts";
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
 type WatchdogCheck = "expiry" | "boundary";
 type BeforeRequestGate = { readonly kind: "before-request" };
+type AssistantReply = Extract<AgentMessage, { readonly role: "assistant" }>;
 type DeferredPhase =
   | "compaction"
   | "compacted"
@@ -73,6 +75,9 @@ export class CompletionCoordinator {
   private activeChildrenCount = 0;
   private stalledChildrenCount = 0;
   private readonly queuedReports = new Map<string, number>();
+  private assistantDebitReceipt:
+    | { readonly message: AssistantReply; readonly after: string | null }
+    | undefined;
   private unconsumedBytes = 0;
   private hasReports = false;
   private deferred = false;
@@ -207,6 +212,7 @@ export class CompletionCoordinator {
     let failure: string | undefined;
     let observerRunIds: ReadonlySet<string> | undefined;
     try {
+      this.releaseJournaledReportDebit(context.sessionManager);
       const { compactionSettings, unconsumedBytes, steering } = this;
       const deferNotices = this.deliveryDeferred(context);
       const result = this.watches.scan(
@@ -341,9 +347,12 @@ export class CompletionCoordinator {
       this.pi,
       context,
       notices,
-      (bytes, id) => {
+      (bytes, id, triggerTurn) => {
         if (this.binding === binding) {
-          this.queuedReports.set(id, bytes);
+          // Idle batch prefixes append directly; the SDK does not send extension message_end.
+          if (triggerTurn) {
+            this.queuedReports.set(id, bytes);
+          }
           this.unconsumedBytes += bytes;
           this.hasReports = true;
         }
@@ -491,19 +500,32 @@ export class CompletionCoordinator {
       this.admitAfterCompaction(context, [message]);
     }
   }
-  endAssistant(message: Extract<AgentMessage, { readonly role: "assistant" }>): void {
-    const queued = this.queuedReportBytes();
+  endAssistant(message: AssistantReply): void {
+    const manager = this.binding?.context.sessionManager;
     if (
-      this.unconsumedBytes <= queued ||
-      message.stopReason === "aborted" ||
-      message.stopReason === "error"
+      manager !== undefined &&
+      this.unconsumedBytes > this.queuedReportBytes() &&
+      message.stopReason !== "aborted" &&
+      message.stopReason !== "error" &&
+      calculateContextTokens(message.usage) > 0
     ) {
+      // The SDK appends this exact object after all message_end handlers.
+      this.assistantDebitReceipt = { message, after: manager.getLeafId() };
+    }
+  }
+  private releaseJournaledReportDebit(manager: ExtensionContext["sessionManager"]): void {
+    const receipt = this.assistantDebitReceipt;
+    if (receipt === undefined) {
       return;
     }
-    const tokens = this.binding?.context.getContextUsage()?.tokens;
-    if (tokens !== null && tokens !== undefined) {
-      // Reports already journaled before this reply are now covered by provider usage.
-      this.unconsumedBytes = queued;
+    let entry = manager.getLeafEntry();
+    while (entry !== undefined && entry.id !== receipt.after) {
+      if (entry.type === "message" && entry.message === receipt.message) {
+        this.assistantDebitReceipt = undefined;
+        this.unconsumedBytes = this.queuedReportBytes();
+        return;
+      }
+      entry = entry.parentId === null ? undefined : manager.getEntry(entry.parentId);
     }
   }
   private admitBeforeRequest(
@@ -525,7 +547,7 @@ export class CompletionCoordinator {
       binding.context,
       admission.pendingMessages,
       () => remainingTokens,
-      this.hasReports,
+      this.unconsumedBytes > 0,
     );
     if (committed === undefined) {
       return;
@@ -544,7 +566,7 @@ export class CompletionCoordinator {
       context,
       messages,
       (input) => committedWaveTokens(context, input, this.compactionSettings),
-      this.hasReports,
+      this.unconsumedBytes > 0,
     );
     if (committed === undefined) {
       return false;
@@ -555,8 +577,9 @@ export class CompletionCoordinator {
   private finishCompactionAdmission(owner: string, committed: CommittedAdmission): void {
     const unpricedQueued = this.unpricedQueuedReportBytes(owner, committed.pending);
     this.clearDeferredPhase();
+    this.assistantDebitReceipt = undefined;
     this.unconsumedBytes = committed.pricedBytes + unpricedQueued;
-    this.hasReports = this.unconsumedBytes > 0;
+    this.hasReports ||= this.unconsumedBytes > 0;
     this.schedule.cancelWake();
     this.scan();
   }
@@ -595,20 +618,24 @@ export class CompletionCoordinator {
   private get compacted(): boolean {
     return this.deferredPhase === "compacted" || this.deferredPhase === "threshold-compacted";
   }
-  private resetWave(pendingBytes = 0, clearQueued = true): void {
-    if (clearQueued) {
-      this.queuedReports.clear();
-    }
-    this.unconsumedBytes = pendingBytes;
-    this.hasReports = pendingBytes > 0;
+  private resetWave(): void {
+    this.queuedReports.clear();
+    this.assistantDebitReceipt = undefined;
+    this.unconsumedBytes = 0;
+    this.hasReports = false;
   }
   private rebaseWave(boundary: SteeringBudget["current"]): void {
-    if (boundary.kind === "draft" || this.compacted) {
-      this.resetWave("pendingBytes" in boundary ? boundary.pendingBytes : 0, false);
-    } else if (boundary.kind === "ordinary" && this.deferredPhase !== "failed") {
-      // Consumption releases the debit, not a second progress floor during this run.
-      this.unconsumedBytes = boundary.pendingBytes;
-      this.hasReports ||= boundary.pendingBytes > 0;
+    if (
+      boundary.kind === "draft" ||
+      this.compacted ||
+      (boundary.kind === "ordinary" && this.deferredPhase !== "failed")
+    ) {
+      this.assistantDebitReceipt = undefined;
+      // One-at-a-time previews can omit reports still behind earlier input.
+      const selected = "pendingBytes" in boundary ? boundary.pendingBytes : 0;
+      this.unconsumedBytes = Math.max(selected, this.queuedReportBytes());
+      // Consuming a report or cutting context doesn't grant another floor in the same run.
+      this.hasReports ||= this.unconsumedBytes > 0;
     }
   }
   endCompactionIfComplete(at: "agent_start" | "turn_end" = "agent_start"): void {

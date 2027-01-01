@@ -71,14 +71,16 @@ Either extension can run first. A later publisher can lend its latest preview sy
 `withPreview`; the receiver keeps only the resulting measurements.
 
 `boundary` identifies an explicit or threshold rollover. `remainingTokens` is net of reserve
-and pending input. Each subsequent scan spends only newly dispatched bytes. A tagged draft with
-unknown room uses the ordinary unknown-capacity fallback, never the outgoing usage. Pi reports
-unknown usage just after compaction, so `matches` checks the committed summary and retention
+and eligible pending input. Each subsequent scan spends only bytes not already priced.
+A tagged draft with unknown room uses the unknown-capacity fallback, debiting eligible
+pending input rather than using outgoing usage. Pi reports unknown usage just after compaction,
+so `matches` checks the committed summary and retention
 anchor before carrying the estimate forward. A changed projection supersedes the draft.
 
 Ordinary turns retain provider measurements for unchanged input, price queued non-report steering
-at `turn_end`, update the cost of any edited tail, and release consumed in-request report debits
-once an assistant reply records usage. For a committed native threshold cut within a foreground run
+at `turn_end` for the active model, and update the cost of any edited tail. Once an assistant
+reply is journaled, its usage releases consumed report debits. Neither that nor another cut grants a second
+progress allowance within the same run. For a committed native threshold cut within a foreground run
 (in-run, pre-prompt, post-run, or routed preflight), Fitch Pi exposes `SessionCompactEvent.beforeRequest`,
 which runs once synchronously at real provider admission after awaited `session_compact`, `turn_start`,
 and request preflight handlers with the remaining eligible unappended steering and model-aware
@@ -86,9 +88,10 @@ and request preflight handlers with the remaining eligible unappended steering a
 that gate without timers, preserves any already journaled or still-queued report debit across
 repeated cuts, and runs a synchronous `verifyPending` scan so ready child reports enter FIFO after
 earlier eligible input; if the run makes no further request, normal settlement wakes from idle.
-Without `beforeRequest` (official Pi), the coordinator falls back to its `turn_end` snapshot for
-in-run cuts and the first visible starting message for new runs. Manual cuts and overflow retries
-retain their existing deferral. Pi still owns steering order and which queued messages enter each
+Without `beforeRequest`, the coordinator uses older Fitch Pi previews when available, or falls
+back to its `turn_end` snapshot for in-run cuts and the first visible starting message for new
+runs on official Pi. Manual cuts and overflow retries retain their existing deferral.
+Pi still owns steering order and which queued messages enter each
 request.
 
 ## Standards and workflow gates

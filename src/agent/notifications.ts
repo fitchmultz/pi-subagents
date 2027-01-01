@@ -140,7 +140,7 @@ export function deliver(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   notices: readonly Completion[],
-  dispatched?: (contentBytes: number, id: string) => void,
+  dispatched?: (contentBytes: number, id: string, triggerTurn: boolean) => void,
   active?: () => boolean,
 ): void {
   const idle = ctx.isIdle();
@@ -148,19 +148,17 @@ export function deliver(
     if (active !== undefined && !active()) {
       break;
     }
+    // Wake once with the whole batch when idle. While busy, steer every notice.
+    const triggerTurn = !idle || index === notices.length - 1;
     hold(notice.owner, notice.id);
     try {
-      pi.sendMessage(notice.message, {
-        // Wake once with the whole batch when idle. While busy, steer every notice.
-        triggerTurn: !idle || index === notices.length - 1,
-        deliverAs: "steer",
-      });
+      pi.sendMessage(notice.message, { triggerTurn, deliverAs: "steer" });
     } catch (error) {
       release(notice.owner, notice.id);
       throw error;
     }
     if (active === undefined || active()) {
-      dispatched?.(noticeContentBytes(notice), notice.id);
+      dispatched?.(noticeContentBytes(notice), notice.id, triggerTurn);
     }
   }
 }
