@@ -7,7 +7,6 @@ import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
 import {
-  isLastMessageQuery,
   isMessage,
   LAST_MESSAGE_PAGE_LIMIT,
   withoutMachineKey,
@@ -15,7 +14,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
+import { parseLastQuery, type RemoteMessage, type RemoteRequest } from "./remote-protocol.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
@@ -97,24 +96,13 @@ function print(reply: RemoteReply | BatchReply): void {
   process.stdout.write(`${JSON.stringify(reply)}\n`);
 }
 
-function lastQuery(query: unknown) {
-  if (!isRecord(query) || !isLastMessageQuery(query)) {
-    return;
-  }
-  return {
-    ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
-    ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
-    ...(typeof query["limit"] === "number" ? { limit: query["limit"] } : {}),
-  };
-}
-
 async function last(
   request: RemoteRequest,
   input: Input,
   select?: BatchRecipient,
 ): Promise<RemoteReply> {
   const { to, device, exact } = input;
-  const query = lastQuery(input["query"]);
+  const query = parseLastQuery(input["query"]);
   if (
     !safeLabel(to) ||
     query === undefined ||

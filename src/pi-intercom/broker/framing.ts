@@ -185,18 +185,19 @@ type FrameState =
   | { readonly kind: "header" }
   | { readonly kind: "payload"; readonly length: number }
   | { readonly kind: "failed" };
+type MessageReader = ((data: Buffer) => void) & { readonly finish: () => void };
 
 /**
  * Create a message reader that handles partial reads.
  * Calls onMessage for each complete message received.
- * Protocol or handler errors end reading and are reported so the caller can close the socket.
+ * Protocol or handler errors end reading. Call finish at the input boundary to report truncation.
  */
 export function createMessageReader(
   onMessage: (msg: unknown) => void,
   onError: (error: Readonly<Error>) => void,
   limit = MAX_FRAME_SIZE_BYTES,
   paused?: () => boolean,
-): (data: Buffer) => void {
+): MessageReader {
   const buffer = new MessageBuffer();
   let state: FrameState = { kind: "header" };
   const fail = (error: Readonly<Error>) => {
@@ -205,7 +206,7 @@ export function createMessageReader(
     onError(error);
   };
 
-  return (data: Buffer) => {
+  function read(data: Buffer): void {
     if (state.kind === "failed") {
       return;
     }
@@ -245,5 +246,12 @@ export function createMessageReader(
         return;
       }
     }
-  };
+  }
+  return Object.assign(read, {
+    finish() {
+      if (state.kind !== "failed" && (state.kind === "payload" || buffer.length > 0)) {
+        fail(new Error("Truncated intercom frame"));
+      }
+    },
+  });
 }

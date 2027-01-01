@@ -1,4 +1,18 @@
-import type { LastMessageQuery, SendOptions } from "./types.ts";
+import { isRecord } from "../shared/unknown.ts";
+import { isLastMessageQuery, type LastMessageQuery, type SendOptions } from "./types.ts";
+
+export const READ_BATCH_READY = "intercom-read-v1\n";
+
+export function parseLastQuery(query: unknown): LastMessageQuery | undefined {
+  if (!isRecord(query) || !isLastMessageQuery(query)) {
+    return;
+  }
+  return {
+    ...(typeof query["entryId"] === "string" ? { entryId: query["entryId"] } : {}),
+    ...(typeof query["offset"] === "number" ? { offset: query["offset"] } : {}),
+    ...(typeof query["limit"] === "number" ? { limit: query["limit"] } : {}),
+  };
+}
 
 export interface RemoteRequest {
   readonly version: 1;

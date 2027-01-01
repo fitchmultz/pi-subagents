@@ -30,6 +30,7 @@ import { findSessions, parseBrokerTarget, type BrokerTarget } from "./targets.ts
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
 export type NativeReadResult = LastMessageResult | ReceiptResult;
 export const LAST_MESSAGE_TIMEOUT_ERROR = "Last-message read timed out";
+export const MAX_PENDING_LAST_READS = 128;
 
 export function isNativeReadQuery(value: unknown): value is NativeReadQuery {
   return isReceiptQuery(value) || isLastMessageQuery(value);
@@ -162,7 +163,7 @@ function unavailable(
   ) {
     return "publication_unavailable";
   }
-  if (pending >= 128) {
+  if (pending >= MAX_PENDING_LAST_READS) {
     return "Too many pending last-message reads; retry after they settle.";
   }
   return undefined;
@@ -184,10 +185,10 @@ function matchesPage(result: NativeReadResult, pending: PendingLast, fromId: str
   return matchesLastPage(result, pending.query, fromId);
 }
 
-function matchesLastPage(
+export function matchesLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
   query: LastMessageQuery,
-  fromId: string,
+  fromId: string | undefined,
 ): boolean {
   const expected = Math.min(query.offset ?? 0, result.totalLength);
   const limit = query.limit ?? LAST_MESSAGE_PAGE_LIMIT;
@@ -199,7 +200,7 @@ function matchesLastPage(
       isSurrogatePairAt(result.text, 0));
   const extended = limit === 1 && result.text.length === 2 && isSurrogatePairAt(result.text, 0);
   return (
-    result.session.id === fromId &&
+    (fromId === undefined || result.session.id === fromId) &&
     offsetMatches &&
     (query.entryId === undefined || result.entryId === query.entryId) &&
     result.text.length <= limit + (extended ? 1 : 0)
