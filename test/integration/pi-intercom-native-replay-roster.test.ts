@@ -25,6 +25,68 @@ const { root, fauxAssistantMessage, fauxToolCall, makeSession } = fixture;
 const { standInDevices } = createReplayDevices(fixture);
 const ROSTER_REPO_KEY = hash("sha256", "example.com/team/roster", "hex");
 
+for (const southIsChild of [false, true]) {
+  nodeTest(
+    `filtered roster previews both matching checkouts ${southIsChild ? "across main and child blocks" : "in the main block"}`,
+    async (t) => {
+      const owner = await makeSession(t, southIsChild ? "mixed-roster-owner" : "main-roster-owner");
+      const parent = owner.session.sessionManager.getSessionId();
+      await connectPeer(
+        t,
+        "/workspace/north/worktrees/release",
+        { name: "Release review" },
+        "aaaa1111-north",
+      );
+      await connectPeer(
+        t,
+        "/workspace/south/worktrees/release",
+        {
+          name: "Release review",
+          ...(southIsChild ? { rootSessionId: parent, parentSessionId: parent } : {}),
+        },
+        "bbbb2222-south",
+      );
+      await connectPeer(t, "/workspace/other/worktrees/release", { name: "Unrelated" });
+      const params = { action: "list", to: "release", children: southIsChild };
+      const result = await executeIntercom(owner, params);
+      const text = textAt(result.content);
+      assert.match(text, /^\*\*Current session:\*\*/u);
+      assert.match(text, /Other main sessions matching "release"/u);
+      if (southIsChild) {
+        assert.match(text, /Child sessions in your group matching "release" \(1 of 1\)/u);
+      }
+      assert.match(text, /\/workspace\/north\/worktrees\/release/u);
+      assert.match(text, /\/workspace\/south\/worktrees\/release/u);
+      assert.doesNotMatch(text, /Unrelated/u);
+
+      initTheme("dark", false);
+      const row = new ToolExecutionComponent(
+        "intercom",
+        "matching-checkouts",
+        params,
+        {},
+        { renderResult: renderCompactResult },
+        new TuiMainScreen(new ProcessTerminal()),
+        root,
+      );
+      row.updateResult(
+        { content: [{ type: "text", text }], details: result.details, isError: false },
+        false,
+      );
+      const collapsed = row.render(52).map(stripTerminalSequences).join("\n");
+      assert.match(collapsed, /2 peers listed/u);
+      assert.match(collapsed, /aaaa1111 · north\/worktrees\/release/u);
+      assert.match(collapsed, /bbbb2222 · south\/worktrees\/release/u);
+      assert.doesNotMatch(collapsed, /Current session:|Unrelated/u);
+      row.setExpanded(true);
+      const expanded = row.render(120).map(stripTerminalSequences).join("\n");
+      assert.match(expanded, /Current session:/u);
+      assert.match(expanded, /\/workspace\/north\/worktrees\/release/u);
+      assert.match(expanded, /\/workspace\/south\/worktrees\/release/u);
+    },
+  );
+}
+
 function gatedPid(dir: string, device = "gated"): number | undefined {
   const marker = path.join(dir, `${device}.pid`);
   if (!existsSync(marker)) {
@@ -300,7 +362,7 @@ nodeTest(
   },
 );
 
-nodeTest("explicit cancellation is a tool error for first-match searches only", async (t) => {
+nodeTest("In-flight device list cancellation is a tool error", async (t) => {
   const devices = standInDevices(t);
   const owner = await makeSession(t, "cancel-first-match", {
     config: { device: "home", otherDevices: ["gated"], listTimeoutMs: 20_000 },
@@ -338,11 +400,16 @@ nodeTest("explicit cancellation is a tool error for first-match searches only", 
       rmSync(path.join(devices.fixture, "gated.pid"), { force: true });
     }
   }
-  assert.deepEqual(await abortInFlight(true), preAborted);
-  const exhaustive = await abortInFlight(false);
-  assert.equal(exhaustive.isError, false);
-  assert.match(textAt(exhaustive.content), /\*\*gated:\*\* not listed: cancelled/u);
-  assert.deepEqual(exhaustive.details, { sessionCount: 0 });
+  for (const firstMatch of [true, false]) {
+    const cancelled = await abortInFlight(firstMatch);
+    assert.equal(cancelled.isError, true);
+    assert.match(textAt(cancelled.content), /cancelled before finishing:\*\* gated/u);
+    assert.deepEqual(cancelled.details, {
+      sessionCount: 0,
+      reasonCode: "cancelled",
+      cancelledDevices: ["gated"],
+    });
+  }
 });
 
 nodeTest("all-device SSH uses the configured deadline even beyond thirty seconds", async (t) => {
@@ -443,8 +510,9 @@ nodeTest("caller cancellation stops list progress and reaps every stalled SSH", 
     assert.ok("listings" in roster);
     assert.deepEqual(
       roster.listings.map((row) => [row.device, "failure" in row ? row.failure : row.sessions]),
-      [...gated.map((device) => [device, "not listed: cancelled"]), ["quiet", []]],
+      [["quiet", []]],
     );
+    assert.deepEqual(roster.cancelledDevices, gated);
     assert.deepEqual(updates, [{ finished: ["quiet"], pending: gated }]);
   } finally {
     controller.abort();

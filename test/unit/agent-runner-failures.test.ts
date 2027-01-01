@@ -2,15 +2,20 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import * as fs from "node:fs";
+import { getCompileCacheDir } from "node:module";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { childEnvironment } from "../../src/agent/actor-spawn.ts";
-import { ownIdentity } from "../../src/agent/process.ts";
+import { preflight } from "../../src/agent/preflight.ts";
+import { actor, alive, ownIdentity } from "../../src/agent/process.ts";
+import { stopChildren } from "../../src/agent/shutdown.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { startRunnerChild } from "../support/agent-runner.ts";
 import { json, text } from "../support/assertions.ts";
+import { waitFor } from "../support/native-readiness.ts";
 
 nodeTest(
   "runner environment falls back to the current SDK when the saved SDK has been pruned",
@@ -226,5 +231,212 @@ export async function createAgentSessionServices(...args) {
       "disposed\n",
       "runner must dispose prepared.services.modelRuntime even if SDK rejects before invoking childRuntime",
     );
+  },
+);
+
+const COMPILE_CACHE_ENV_KEYS = [
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "NODE_COMPILE_CACHE",
+  "NODE_DISABLE_COMPILE_CACHE",
+  "NODE_COMPILE_CACHE_PORTABLE",
+  "NODE_COMPILE_CACHE_READONLY",
+] as const;
+
+function withCompileCacheEnv(
+  t: TestContext,
+  overrides: Readonly<Partial<Record<(typeof COMPILE_CACHE_ENV_KEYS)[number], string>>>,
+): void {
+  const saved = new Map<string, string | undefined>();
+  for (const key of COMPILE_CACHE_ENV_KEYS) {
+    saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    process.env[key] = value;
+  }
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  });
+}
+
+function hasRegularFiles(dir: string): boolean {
+  if (!fs.existsSync(dir)) {
+    return false;
+  }
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isFile() || (entry.isDirectory() && hasRegularFiles(full))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function runCompileCacheChild(
+  t: TestContext,
+  overrides: Readonly<Partial<Record<(typeof COMPILE_CACHE_ENV_KEYS)[number], string>>>,
+): Promise<Record<string, unknown>> {
+  withCompileCacheEnv(t, overrides);
+  let probeFile = "";
+  const { base, owner, launch } = await startRunnerChild(t, {
+    provider: "cache-probe",
+    model: "m1",
+    prompt: "probe",
+    thinking: "off",
+    readOnly: true,
+    waitForCompletion: true,
+    prepare: ({ root, agentDir }) => {
+      probeFile = path.join(root, "compile-cache-probe.json");
+      fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir, "extensions", "probe.js"),
+        `import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import { getCompileCacheDir } from "node:module";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default function (pi) {
+  const model = fauxProvider({ provider: "cache-probe", models: [{ id: "m1", reasoning: false }] });
+  model.setResponses([fauxAssistantMessage("ok")]);
+  pi.registerProvider(model.provider);
+  pi.on("session_start", () => {
+    const sub = spawnSync(process.execPath, ["--input-type=module", "-e", 'import { getCompileCacheDir } from "node:module"; process.stdout.write(JSON.stringify({ dir: getCompileCacheDir() ?? null, env: process.env.NODE_COMPILE_CACHE ?? null }));'], { encoding: "utf8" });
+    if (sub.status !== 0) throw new Error(sub.stderr);
+    const subProbe = JSON.parse(sub.stdout);
+    fs.writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({
+      compileCacheDir: getCompileCacheDir() ?? null,
+      envNodeCompileCache: process.env.NODE_COMPILE_CACHE ?? null,
+      subCompileCacheDir: subProbe.dir,
+      subEnvNodeCompileCache: subProbe.env,
+    }));
+  });
+}
+`,
+      );
+    },
+  });
+  const current = actor(base, launch);
+  assert.ok(current !== undefined);
+  await stopChildren(base, owner, (message) => assert.fail(message));
+  await waitFor(() => !alive(current), "runner exits and flushes compile cache");
+  const shutdown = json(
+    fs.readFileSync(path.join(current.directory, `shutdown-${current.token}.json`), "utf8"),
+  );
+  assert.deepEqual(shutdown["errors"], []);
+  return json(fs.readFileSync(probeFile, "utf8"));
+}
+
+nodeTest(
+  "runner enables native compile cache without env leakage and preserves disabled, preconfigured, and failed-dir semantics",
+  async (t) => {
+    const parentCacheBefore = getCompileCacheDir();
+    const tmpRoot = fs.realpathSync(
+      fs.mkdtempSync(path.join(text(process.env["HOME"]), "runner-cc-")),
+    );
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+    await t.test("default enables compile cache only in worker", async (sub) => {
+      const tmpDir = path.join(tmpRoot, "default");
+      fs.mkdirSync(tmpDir);
+      const probe = await runCompileCacheChild(sub, { TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir });
+      assert.equal(getCompileCacheDir(), parentCacheBefore);
+      assert.equal(process.env["NODE_COMPILE_CACHE"], undefined);
+      assert.equal(probe["envNodeCompileCache"], null);
+      assert.equal(probe["subEnvNodeCompileCache"], null);
+      assert.equal(probe["subCompileCacheDir"], null);
+      const cacheDir = text(probe["compileCacheDir"]);
+      assert.ok(cacheDir.startsWith(`${path.join(tmpDir, "node-compile-cache")}${path.sep}`));
+      assert.equal(hasRegularFiles(cacheDir), true);
+    });
+
+    await t.test("preserves preconfigured NODE_COMPILE_CACHE", async (sub) => {
+      const tmpDir = path.join(tmpRoot, "preconfigured-tmp");
+      const customCache = path.join(tmpRoot, "custom-cache");
+      fs.mkdirSync(tmpDir);
+      const probe = await runCompileCacheChild(sub, {
+        TMPDIR: tmpDir,
+        TEMP: tmpDir,
+        TMP: tmpDir,
+        NODE_COMPILE_CACHE: customCache,
+      });
+      assert.equal(probe["envNodeCompileCache"], customCache);
+      const cacheDir = text(probe["compileCacheDir"]);
+      assert.ok(cacheDir.startsWith(`${customCache}${path.sep}`));
+      assert.equal(fs.existsSync(path.join(tmpDir, "node-compile-cache")), false);
+      assert.equal(hasRegularFiles(cacheDir), true);
+    });
+
+    await t.test("preserves NODE_DISABLE_COMPILE_CACHE", async (sub) => {
+      const tmpDir = path.join(tmpRoot, "disabled");
+      fs.mkdirSync(tmpDir);
+      const probe = await runCompileCacheChild(sub, {
+        TMPDIR: tmpDir,
+        TEMP: tmpDir,
+        TMP: tmpDir,
+        NODE_DISABLE_COMPILE_CACHE: "1",
+      });
+      assert.equal(probe["compileCacheDir"], null);
+      assert.equal(fs.existsSync(path.join(tmpDir, "node-compile-cache")), false);
+    });
+
+    await t.test("continues cleanly when default cache path is blocked", async (sub) => {
+      const tmpDir = path.join(tmpRoot, "blocked");
+      fs.mkdirSync(tmpDir);
+      fs.writeFileSync(path.join(tmpDir, "node-compile-cache"), "not a directory");
+      const probe = await runCompileCacheChild(sub, { TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir });
+      assert.equal(probe["compileCacheDir"], null);
+    });
+
+    await t.test("standalone headless preflight worker enables compile cache", async (sub) => {
+      const tmpDir = path.join(tmpRoot, "preflight");
+      const cwd = path.join(tmpDir, "work");
+      const agentDir = path.join(tmpDir, "agent");
+      const probeFile = path.join(tmpDir, "preflight-probe.json");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+      withCompileCacheEnv(sub, { TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir });
+      fs.writeFileSync(
+        path.join(agentDir, "extensions", "probe.js"),
+        `import * as fs from "node:fs";
+import { getCompileCacheDir } from "node:module";
+import { fauxProvider } from "@earendil-works/pi-ai";
+export default function (pi) {
+  const model = fauxProvider({ provider: "pf-cache", models: [{ id: "m1", reasoning: false }] });
+  pi.registerProvider(model.provider);
+  fs.writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({
+    compileCacheDir: getCompileCacheDir() ?? null,
+    envNodeCompileCache: process.env.NODE_COMPILE_CACHE ?? null,
+  }));
+}
+`,
+      );
+      const selection = await preflight(
+        {
+          cwd,
+          agentDir,
+          sdk: packageRoot(),
+          entry: runtimeEntry(),
+          owner: "pf-cache",
+          trusted: true,
+        },
+        { kind: "headless", input: { model: "pf-cache/m1" } },
+        undefined,
+      );
+      assert.equal(selection.model.provider, "pf-cache");
+      assert.equal(getCompileCacheDir(), parentCacheBefore);
+      assert.equal(process.env["NODE_COMPILE_CACHE"], undefined);
+      const probe = json(fs.readFileSync(probeFile, "utf8"));
+      assert.equal(probe["envNodeCompileCache"], null);
+      const cacheDir = text(probe["compileCacheDir"]);
+      assert.ok(cacheDir.startsWith(`${path.join(tmpDir, "node-compile-cache")}${path.sep}`));
+      assert.equal(hasRegularFiles(cacheDir), true);
+    });
   },
 );

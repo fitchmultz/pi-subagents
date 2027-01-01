@@ -2,7 +2,7 @@ import type { TUI } from "@earendil-works/pi-tui";
 import type { ObservationClient, Watch } from "./observe-client.ts";
 import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
-import { breakpointOf, type ObserverTheme } from "./observe-model.ts";
+import { breakpointOf, type ObserverTheme, type TranscriptEnd } from "./observe-model.ts";
 
 type ReadPosition =
   | { readonly kind: "following" }
@@ -26,6 +26,7 @@ export class Reading {
       width?: number | undefined;
       changed: (kind: "history" | "content") => void;
       loaded: () => void;
+      readEnd?: (() => TranscriptEnd | undefined) | undefined;
     },
   ) {
     this.watch = watch;
@@ -39,6 +40,7 @@ export class Reading {
       file,
       sessionId,
       cwd,
+      readEnd: options.readEnd ?? (() => watch.transcriptEnd),
       changed: (event) => {
         this.freeze();
         if (event.kind === "history") {
@@ -109,9 +111,11 @@ export class Reading {
     if (!this.transcript.resume(client)) {
       return false;
     }
-    if (this.following) {
+    if (this.following || this.transcript.scopeChanged) {
       this.transcript.sync(client);
-      this.scroll.scrollToEnd();
+      if (this.following) {
+        this.scroll.scrollToEnd();
+      }
       return true;
     }
     this.transcript.observe(client);
@@ -123,6 +127,9 @@ export class Reading {
   syncClient(client: ObservationClient | undefined): boolean {
     this.observeScroll();
     if (!this.following) {
+      if (this.transcript.scopeChanged) {
+        return this.transcript.sync(client);
+      }
       this.transcript.observe(client);
       if (this.transcript.hasNewerActivity(client)) {
         this.markPending();
@@ -183,8 +190,12 @@ export class Reading {
     this.scroll.scrollTo(0, { disableFollow: true });
   }
   scrollBy(lines: number): void {
+    const remaining = this.scroll.scrollBy(lines);
+    if (this.following && remaining === lines) {
+      return;
+    }
     this.freezeAndClear();
-    this.scroll.scrollTo(this.scroll.scrollTop + lines, { disableFollow: true });
+    this.scroll.scrollTo(this.scroll.scrollTop, { disableFollow: true });
   }
   page(direction: -1 | 1): void {
     if (direction < 0) {

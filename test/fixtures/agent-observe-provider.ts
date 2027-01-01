@@ -20,19 +20,6 @@ export default function fixture(pi: ExtensionAPI): void {
   }
   const child = process.env["PI_INTERCOM_PARENT_SESSION_ID"] !== undefined;
   if (!child) {
-    pi.on("tool_result", (event) => {
-      if (event.toolName === "delegate") {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `DELEGATE_OUTPUT_START ${"wrapped 雪😀 output ".repeat(100)} DELEGATE_OUTPUT_END`,
-            },
-          ],
-        };
-      }
-      return;
-    });
     pi.registerCommand("observer-cards", {
       description: "Publish isolated renderer fixtures without waking the model",
       handler: (args) => {

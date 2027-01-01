@@ -1,7 +1,7 @@
 import type net from "node:net";
 import { addAbortListener } from "node:events";
 import { randomUUID } from "node:crypto";
-import { errorMessage, type UnknownRecord } from "../../shared/unknown.ts";
+import { errorMessage, hasErrorCode, type UnknownRecord } from "../../shared/unknown.ts";
 import {
   LAST_MESSAGE_TIMEOUT_ERROR,
   isNativeReadQuery,
@@ -23,6 +23,54 @@ import {
 import { writableSocket, writeMessage } from "./framing.ts";
 import { PendingRequests } from "./connection.ts";
 import type { BrokerTarget } from "./targets.ts";
+
+export const BROKER_RECONNECT_CODE = "broker_reconnect";
+export function brokerUpgradeError(): Error {
+  return Object.assign(new Error("Broker upgraded before the request was confirmed"), {
+    code: BROKER_RECONNECT_CODE,
+  });
+}
+export function lastTimeoutError(): Error {
+  return new Error(LAST_MESSAGE_TIMEOUT_ERROR);
+}
+type LastRead = (signal?: AbortSignal) => Promise<LastMessageResult>;
+
+/** Only a transport that confirmed a warm takeover can renew an exact read. */
+export async function readThroughUpgrade(
+  read: LastRead,
+  rejoin: (signal: AbortSignal) => Promise<LastRead | undefined>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<LastMessageResult> {
+  const deadline = performance.now() + timeoutMs;
+  try {
+    return await read(signal);
+  } catch (error) {
+    if (!hasErrorCode(error, BROKER_RECONNECT_CODE)) {
+      throw error;
+    }
+  }
+  signal?.throwIfAborted();
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) {
+    throw lastTimeoutError();
+  }
+  const budget = AbortSignal.timeout(remaining);
+  const attempt = signal === undefined ? budget : AbortSignal.any([signal, budget]);
+  try {
+    const next = await rejoin(attempt);
+    if (next === undefined) {
+      throw brokerUpgradeError();
+    }
+    attempt.throwIfAborted();
+    return await next(attempt);
+  } catch (recoveryError) {
+    if (attempt.aborted && attempt.reason === budget.reason) {
+      throw lastTimeoutError();
+    }
+    throw recoveryError;
+  }
+}
 
 /** A peer's read of this session or, for a main, of its exited `parked` child. */
 export function lastRequest(msg: UnknownRecord): {
@@ -136,7 +184,7 @@ export class LastMessageRequests {
       };
       this.pending.set(requestId, { resolve, reject }, timeoutMs, () => {
         cancel();
-        return new Error(LAST_MESSAGE_TIMEOUT_ERROR);
+        return lastTimeoutError();
       });
       try {
         writeMessage(socket, {

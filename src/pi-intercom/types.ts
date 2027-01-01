@@ -359,6 +359,15 @@ export interface NativeReceipt extends ReceiptQuery {
 }
 export type ReceiptResult = { readonly receipt: NativeReceipt } | { readonly error: string };
 
+export interface RosterVersion {
+  readonly revision: number;
+  readonly delta: boolean;
+}
+
+/** Local roster updates use ranked rows and bare IDs for removals; device rows remain unranked. */
+export type RankedSession = readonly [order: number, row: SessionInfo];
+export type SessionListRow = SessionInfo | RankedSession | string;
+
 export type BrokerMessage =
   | { readonly type: "project_changed" }
   | { readonly type: "siblings_changed" }
@@ -380,7 +389,8 @@ export type BrokerMessage =
       readonly type: "sessions";
       readonly requestId: string;
       readonly siblingRevision?: string | undefined;
-      readonly sessions: readonly SessionInfo[];
+      readonly roster?: RosterVersion | undefined;
+      readonly sessions: readonly SessionListRow[];
       readonly more?: boolean;
       readonly error?: string;
     }

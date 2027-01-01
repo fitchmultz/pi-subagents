@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { enableCompileCache } from "node:module";
 import * as path from "node:path";
 import type { ValidatedTarget } from "./preflight.ts";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -417,6 +418,7 @@ class Actor {
               onBackoff: (backoff) => {
                 work.retryBackoff = backoff?.controller;
                 tracker.setRetrying(backoff?.failed);
+                actor.observation.retrying(backoff !== undefined);
               },
             });
             tracking.defer(context.pi.on("agent_before_settle", recoverTurn));
@@ -520,6 +522,7 @@ class Actor {
           timestamp: Date.now(),
         });
         if (this.work.kind === "running") {
+          // Only preempt our extended wait; abortRetry() cancels Pi's retry and resets its budget.
           this.work.retryBackoff?.abort();
         }
     }
@@ -888,6 +891,7 @@ async function actorClaim() {
   return { base, rootId, token, firstId, control, validated: undefined };
 }
 
+enableCompileCache();
 await Actor.serve();
 // Native disposal and shutdown publication are complete. Extension handles do not own
 // the process lifetime, even if an authorized candidate failed before Actor construction.

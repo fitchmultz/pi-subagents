@@ -1,12 +1,35 @@
 import { homedir } from "node:os";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
-import type { Launch, Result, Waiting } from "./contracts.ts";
+import type { Launch, Result, RunTelemetry, Waiting } from "./contracts.ts";
 import type { RunStatus } from "./run-state.ts";
+import type { JournalPrefix } from "../shared/journal-prefix.ts";
 
 export type ObserverTheme = Pick<Theme, "fg" | "bg" | "bold" | "italic" | "inverse">;
 export type ObserverBreakpoint = "narrow" | "medium" | "wide";
 export type ObserverFilter = "active" | "attention" | "all";
 export type WaitingWork = Waiting;
+
+export interface TranscriptEnd {
+  readonly entryId: string | undefined;
+  readonly before: number;
+  readonly prefix?: JournalPrefix | undefined;
+  readonly settledBefore?: number | undefined;
+}
+
+export function sameTranscriptEnd(
+  a: TranscriptEnd | undefined,
+  b: TranscriptEnd | undefined,
+): boolean {
+  if (a === undefined || b === undefined) {
+    return a === b;
+  }
+  return (
+    a.entryId === b.entryId &&
+    a.before === b.before &&
+    a.settledBefore === b.settledBefore &&
+    a.prefix === b.prefix
+  );
+}
 
 export interface ObserverRow {
   id: string;
@@ -18,6 +41,11 @@ export interface ObserverRow {
   mode?: string | undefined;
   activity?: string | undefined;
   successorId?: string | undefined;
+  predecessorId?: string | undefined;
+  continuedBy?: string | undefined;
+  completedContinuationId?: string | undefined;
+  terminalEntryId?: string | undefined;
+  transcriptEnd?: TranscriptEnd | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   thinking?: string | undefined;
@@ -39,6 +67,36 @@ export interface ObserverRow {
   liveProvider?: string | undefined;
   liveThinking?: string | undefined;
   promptPreview?: string | undefined;
+}
+
+export function rowResultFields(
+  createdAt: number,
+  result: Result | undefined,
+  telemetry: RunTelemetry | undefined,
+): Pick<
+  ObserverRow,
+  "endedAt" | "elapsedMs" | "turns" | "compactions" | "costUsd" | "totalTokens"
+> {
+  const endedAt = result?.endedAt;
+  const contributions = result?.contributions;
+  const hasContributions = contributions !== undefined && contributions.length > 0;
+  return {
+    endedAt,
+    elapsedMs:
+      endedAt === undefined || createdAt <= 0 || endedAt < createdAt
+        ? undefined
+        : endedAt - createdAt,
+    turns: telemetry?.turns,
+    compactions: telemetry?.compactions,
+    costUsd:
+      telemetry?.costUsd ??
+      (hasContributions
+        ? contributions.reduce((sum, entry) => sum + entry.usage.cost.total, 0)
+        : undefined),
+    totalTokens: hasContributions
+      ? contributions.reduce((sum, entry) => sum + entry.usage.totalTokens, 0)
+      : undefined,
+  };
 }
 
 export interface RunDetailsSnapshot {
@@ -102,7 +160,11 @@ export function breakpointOf(width: number): ObserverBreakpoint {
 }
 
 export function isAttentionRow(row: ObserverRow): boolean {
-  return row.status === "unavailable" || row.status === "failed" || row.status === "interrupted";
+  return (
+    row.status === "unavailable" ||
+    ((row.status === "failed" || row.status === "interrupted") &&
+      row.completedContinuationId === undefined)
+  );
 }
 
 export function isActiveRow(row: ObserverRow): boolean {
@@ -131,6 +193,7 @@ export function rowSearchText(row: ObserverRow): string {
     row.id,
     row.status,
     statusGlyph(row).label,
+    row.completedContinuationId,
     (row.waitingCount ?? 0) > 0 ? "waiting" : undefined,
     row.mode,
     nonEmpty(formatModelLabel(row, { compact: false, forceProvider: true })),
@@ -185,46 +248,32 @@ function compareActiveAttention(a: ObserverRow, b: ObserverRow): number {
   return a.status === "unavailable" ? a.id.localeCompare(b.id) : compareSettledNewest(a, b);
 }
 
-type ActiveBucket = "attention" | "running" | "pinned-running" | "waiting";
+type ActiveBucket = "attention" | "running" | "waiting" | "finished";
 
-function classifyActiveRow(
-  row: ObserverRow,
-  pinnedSettledIds: ReadonlySet<string>,
-): ActiveBucket | undefined {
-  const active = isActiveRow(row);
-  if (!active && !pinnedSettledIds.has(row.id)) {
-    return undefined;
-  }
+function classifyActiveRow(row: ObserverRow): ActiveBucket {
   if (row.status === "unavailable") {
     return "attention";
   }
-  if (!active) {
-    return isAttentionRow(row) ? "attention" : "pinned-running";
+  if (!row.live) {
+    return isAttentionRow(row) ? "attention" : "finished";
   }
   return (row.waitingCount ?? 0) > 0 ? "waiting" : "running";
 }
 
-function groupActiveTab(
-  rows: readonly ObserverRow[],
-  pinnedSettledIds: ReadonlySet<string>,
-): readonly ObserverGroup[] {
+function groupActiveTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] {
   const buckets: Readonly<Record<ActiveBucket, ObserverRow[]>> = {
     attention: [],
     running: [],
-    "pinned-running": [],
     waiting: [],
+    finished: [],
   };
   for (const row of rows) {
-    const bucket = classifyActiveRow(row, pinnedSettledIds);
-    if (bucket !== undefined) {
-      buckets[bucket].push(row);
-    }
+    buckets[classifyActiveRow(row)].push(row);
   }
   buckets.attention.sort(compareActiveAttention);
   buckets.running.sort(compareNewest);
-  buckets["pinned-running"].sort(compareSettledNewest);
   buckets.waiting.sort(compareNewest);
-  const combinedRunning = [...buckets.running, ...buckets["pinned-running"]];
+  buckets.finished.sort(compareSettledNewest);
   const groups: ObserverGroup[] = [];
   if (buckets.attention.length > 0) {
     groups.push({
@@ -234,11 +283,14 @@ function groupActiveTab(
       rows: buckets.attention,
     });
   }
-  if (combinedRunning.length > 0) {
-    groups.push({ key: "running", label: "Running", rows: combinedRunning });
+  if (buckets.running.length > 0) {
+    groups.push({ key: "running", label: "Running", rows: buckets.running });
   }
   if (buckets.waiting.length > 0) {
     groups.push({ key: "waiting", label: "Waiting", rows: buckets.waiting });
+  }
+  if (buckets.finished.length > 0) {
+    groups.push({ key: "finished", label: "Finished", rows: buckets.finished });
   }
   return groups;
 }
@@ -407,7 +459,7 @@ export function filterAndGroupRows(options: FilterAndGroupOptions): readonly Obs
   const matched = query.length > 0 ? defaultQueryMatch(candidates, query) : candidates;
   switch (options.tab) {
     case "active":
-      return groupActiveTab(matched, options.pinnedSettledIds);
+      return groupActiveTab(matched);
     case "attention":
       return groupAttentionTab(matched);
     case "all":
@@ -415,15 +467,11 @@ export function filterAndGroupRows(options: FilterAndGroupOptions): readonly Obs
   }
 }
 
-export function tabCounts(
-  rows: readonly ObserverRow[],
-  totalRuns: number,
-  pinnedSettledIds: ReadonlySet<string>,
-): TabCounts {
+export function tabCounts(rows: readonly ObserverRow[], totalRuns: number): TabCounts {
   let active = 0;
   let attention = 0;
   for (const row of rows) {
-    if (isActiveRow(row) || pinnedSettledIds.has(row.id)) {
+    if (row.live) {
       active += 1;
     }
     if (isAttentionRow(row)) {
@@ -695,9 +743,13 @@ export function statusGlyph(row: ObserverRow): StatusGlyph {
     case "completed":
       return { glyph: "✓", color: "success", label: "done" };
     case "failed":
-      return { glyph: "✗", color: "error", label: "failed" };
+      return row.completedContinuationId === undefined
+        ? { glyph: "✗", color: "error", label: "failed" }
+        : { glyph: "✗", color: "dim", label: "failed, then completed" };
     case "interrupted":
-      return { glyph: "✗", color: "warning", label: "interrupted" };
+      return row.completedContinuationId === undefined
+        ? { glyph: "✗", color: "warning", label: "interrupted" }
+        : { glyph: "✗", color: "dim", label: "interrupted, then completed" };
     case "stopped":
       return { glyph: "⊘", color: "muted", label: "cancelled" };
   }

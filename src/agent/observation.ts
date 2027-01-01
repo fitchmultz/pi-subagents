@@ -196,6 +196,13 @@ export class ActorObservation {
       this.state.activityVersion++;
     });
   }
+  /** The actor's backoff after Pi exhausts native retries. */
+  retrying(retrying: boolean): void {
+    this.native(() => {
+      this.state.extendedRetrying = retrying;
+      this.state.activityVersion++;
+    });
+  }
   private busy(): boolean {
     const { session } = this;
     return this.running || session.isStreaming || session.isCompacting || session.isRetrying;

@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import childProcess, { spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -11,11 +12,14 @@ import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { notifications } from "../../src/agent/notifications.ts";
+import { Observer } from "../../src/agent/observe.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
 import { readResult } from "../../src/agent/usage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { readBootId } from "../../src/shared/linux-process.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { isolateObservationSockets } from "../support/agent-observe-model.ts";
 import { record } from "../support/assertions.ts";
 import { flushImmediates } from "../support/completion-delivery.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -317,6 +321,38 @@ nodeTest(
       0,
       "invalidating one settled run does not re-stat unrelated settled runs",
     );
+
+    const { dir: additional } = writeRun(base, owner, "new-run");
+    write(path.join(additional, "result.json"), {
+      id: "new-run",
+      owner,
+      status: "completed",
+      endedAt: 50_000,
+    });
+    stats.mock.resetCalls();
+    watches.invalidate("new-run");
+    const added = watches.scan(receipts, base, owner, undefined, false, false);
+    assert.deepEqual(
+      added.notices.map(({ id }) => id),
+      ["new-run"],
+    );
+    assert.equal(
+      stats.mock.calls.filter(({ arguments: [file] }) => String(file).startsWith(settledPrefix))
+        .length,
+      0,
+      "enrolling another run does not re-stat historical launches or results",
+    );
+    assert.deepEqual(added.observerMembershipIds, new Set(["new-run"]));
+
+    // An unhinted addition doesn't explain away a same-name directory replacement.
+    const replaced = path.join(base, targetId);
+    fs.rmSync(replaced, { recursive: true });
+    writeRun(base, owner, targetId);
+    writeRun(base, owner, "unhinted-run");
+    assert.ok(
+      watches.scan(receipts, base, owner).awaitedRunIds.has(targetId),
+      "an ambiguous owner change revalidates the replaced run even with a cached completion",
+    );
   },
 );
 
@@ -360,6 +396,76 @@ nodeTest("recovery probes follow an unfinished run through pending accounting", 
   t.mock.timers.tick(5000);
   assert.equal(checks.mock.callCount(), 2, "only the late-note watch remains");
 });
+
+nodeTest(
+  "observer hydration and sibling telemetry cannot starve dropped stall hints",
+  async (t) => {
+    const root = createTempDir(t, "watches-hydrating-");
+    isolateObservationSockets(t, root);
+    const base = path.join(root, "runs");
+    const native = await createNativeSessionFixture({ cwd: root, agentDir: root });
+    t.after(native.dispose);
+    const owner = native.session.sessionManager.getSessionId();
+    const context = { ...native.context, mode: "tui" as const };
+    for (let index = 0; index < 102; index += 1) {
+      const id = `saved-${index}`;
+      const { dir } = writeRun(base, owner, id);
+      write(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
+    }
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    const exited = once(child, "exit");
+    t.after(async () => {
+      child.stdin.end();
+      await exited;
+    });
+    await once(child, "spawn");
+    assert.ok(child.pid !== undefined);
+    const live = ownIdentity(child.pid);
+    for (const id of ["live-a", "live-b"]) {
+      const { dir } = writeRun(base, owner, id);
+      write(path.join(dir, "actor.lock", "process.json"), { ...live, token: id });
+      write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
+    }
+    const counts: unknown[] = [];
+    native.pi.events.on("pi-subagents:children-count", (count) => counts.push(count));
+    t.mock.method(native.pi, "sendMessage", () => undefined);
+    const tracked = t.mock.method(fs, "watch");
+    syncBuiltinMock(t, tracked.mock);
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"] });
+    const coordinator = new CompletionCoordinator(
+      native.pi,
+      new BackgroundReporter(() => undefined),
+      async () => (binding, changed) => new Observer(binding.context, binding.base, changed),
+    );
+    t.after(() => coordinator.close());
+    coordinator.start({ base, agentDir: root, host: undefined, owner, context });
+    coordinator.scan();
+    const observer = await coordinator.getObserver();
+    assert.ok(observer);
+    await t.waitFor(() => assert.deepEqual(counts.at(-1), { activeCount: 2 }), { interval: 5 });
+    await flushImmediates();
+    assert.equal(observer.hasPendingBatch, true);
+    assert.ok(tracked.mock.calls.length > 0);
+    for (const { result } of tracked.mock.calls) {
+      result?.removeAllListeners("change");
+    }
+    const stall = path.join(base, "live-a", "model-stalled");
+    const telemetry = path.join(base, "live-b", "telemetry.json");
+    fs.writeFileSync(stall, "");
+    write(telemetry, { turns: 2, compactions: 0, costUsd: 0.01 });
+    t.mock.timers.tick(5000);
+    assert.deepEqual(counts.at(-1), { activeCount: 2, stalledCount: 1 });
+    await flushImmediates();
+
+    fs.unlinkSync(stall);
+    write(telemetry, { turns: 3, compactions: 0, costUsd: 0.02 });
+    t.mock.timers.tick(5000);
+    assert.deepEqual(counts.at(-1), { activeCount: 2 });
+  },
+);
 
 nodeTest(
   "an interrupted local death retains its timestamp and is no longer probed once cached",

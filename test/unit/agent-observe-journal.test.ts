@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ConversationJournal, plainText } from "../../src/agent/journal-tail.ts";
+import { captureJournalPrefix } from "../../src/shared/journal-prefix.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 
 function fixture(t: TestContext) {
@@ -65,6 +66,38 @@ nodeTest(
     const current = reopened.entries()[0];
     assert.ok(current !== undefined);
     assert.equal((await reopened.page(current)).message["content"], "legacy user text");
+  },
+);
+
+nodeTest(
+  "historical append cutoff cannot expose a later continuation or override an exact receipt",
+  (t) => {
+    const { file } = fixture(t);
+    const save = (id: string, parentId: string | null, timestamp: number) =>
+      fs.appendFileSync(
+        file,
+        `${JSON.stringify({
+          type: "message",
+          id,
+          parentId,
+          timestamp: new Date(timestamp).toISOString(),
+          message: { role: "user", content: id },
+        })}\n`,
+      );
+    save("earlier", null, 1);
+    save("terminal", "earlier", 2);
+    const journal = new ConversationJournal(file, "child-session");
+    const fallback = { entryId: undefined, before: 2 };
+    assert.equal(journal.historicalLeaf(fallback), "earlier");
+    assert.equal(journal.historicalLeaf({ entryId: "terminal", before: 2 }), "terminal");
+    save("later", "terminal", 2);
+    journal.native.refresh();
+    assert.equal(journal.historicalLeaf(fallback), "earlier");
+    assert.equal(journal.historicalLeaf({ entryId: "missing", before: 1 }), null);
+    assert.deepEqual(
+      journal.entries(journal.historicalLeaf(fallback)).map(({ value }) => value.id),
+      ["earlier"],
+    );
   },
 );
 
@@ -371,5 +404,72 @@ nodeTest(
     }
     assert.equal(collected.join(""), body);
     assert.equal((collected[0] ?? "").isWellFormed(), true);
+  },
+);
+
+nodeTest(
+  "a verified continuation prefix stops indexing before later attempts despite clock skew",
+  (t) => {
+    const { file } = fixture(t);
+    const publish = (id: string, parentId: string | null, at: number, content: string) =>
+      fs.appendFileSync(
+        file,
+        `${JSON.stringify({
+          type: "message",
+          id,
+          parentId,
+          timestamp: new Date(at).toISOString(),
+          message: { role: "user", content },
+        })}\n`,
+      );
+    publish("original", null, 10, "original context");
+    const prefix = captureJournalPrefix(file);
+    assert.ok(prefix);
+    publish("continued", "original", 1, "later content".repeat(170_000));
+    const end = { entryId: undefined, before: 5, prefix };
+    const historical = new ConversationJournal(file, "child-session", end);
+    assert.equal(historical.native.indexed, true, "a cold historical view stops at the fence");
+    assert.equal(historical.native.records.length, 2);
+    assert.equal(
+      historical.historicalLeaf(end),
+      "original",
+      "the byte boundary beats skewed clocks",
+    );
+
+    const latest = new ConversationJournal(file, "child-session");
+    while (!latest.native.indexed) {
+      latest.native.refresh();
+    }
+    assert.equal(latest.entries().at(-1)?.value.id, "continued", "latest history remains complete");
+    latest.native.limitTo(prefix);
+    latest.native.refresh();
+    assert.equal(
+      latest.historicalLeaf(end),
+      "original",
+      "an already-warm reader also cuts its suffix",
+    );
+
+    const overwrite = () => {
+      fs.writeFileSync(
+        file,
+        `${JSON.stringify({ type: "session", id: "child-session", version: 3 })}\n`,
+      );
+      publish("rewritten", null, 1, "replacement".repeat(200));
+    };
+    overwrite();
+    assert.equal(fs.statSync(file, { bigint: true }).ino.toString(), prefix.ino);
+    const truncated = new ConversationJournal(file, "child-session", end);
+    assert.equal(
+      truncated.native.prefixEnd,
+      undefined,
+      "a regrown inode must match the original tail",
+    );
+    assert.equal(truncated.historicalLeaf(end), "rewritten");
+
+    fs.renameSync(file, path.join(path.dirname(file), "replaced.jsonl"));
+    overwrite();
+    const rotated = new ConversationJournal(file, "child-session", end);
+    assert.equal(rotated.native.prefixEnd, undefined, "a rotated inode cannot inherit a cutoff");
+    assert.equal(rotated.historicalLeaf(end), "rewritten");
   },
 );

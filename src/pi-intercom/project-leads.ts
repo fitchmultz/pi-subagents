@@ -6,7 +6,13 @@ import { isRecord } from "../shared/unknown.ts";
 import { settleWithin } from "./async.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
-import { LEAD_REFRESH_MS, workReferences, type LeadSignals } from "./lead-signals.ts";
+import {
+  equalLeadLists,
+  equalLeadSignals,
+  LEAD_REFRESH_MS,
+  workReferences,
+  type LeadSignals,
+} from "./lead-signals.ts";
 import {
   isExplicitCompactionDetails,
   retainedBranchEntries,
@@ -98,6 +104,26 @@ interface LeadRead {
   rows?: SessionInfo[];
 }
 
+interface LeadPublication {
+  readonly leadPaths: readonly string[] | "pending";
+  readonly leadSignals: LeadSignals;
+  readonly leadDevices: readonly string[];
+}
+
+function equalPublication(a: LeadPublication | null, b: LeadPublication | null): boolean {
+  return (
+    a === b ||
+    (a !== null &&
+      b !== null &&
+      equalLeadSignals(a.leadSignals, b.leadSignals) &&
+      equalLeadLists(a.leadDevices, b.leadDevices) &&
+      (a.leadPaths === b.leadPaths ||
+        (a.leadPaths !== "pending" &&
+          b.leadPaths !== "pending" &&
+          equalLeadLists(a.leadPaths, b.leadPaths))))
+  );
+}
+
 function needsPaths(request: RequestPaths | undefined): boolean {
   return request !== undefined && request.candidates.length > 0 && !request.tracked;
 }
@@ -115,7 +141,11 @@ export function registerProjectLeads(
   let observedProject: LeadProject | undefined;
   let last: string | undefined;
   let published:
-    | { readonly client: Client; readonly project: string | undefined; readonly payload: string }
+    | {
+        readonly client: Client;
+        readonly project: string | undefined;
+        readonly work: LeadPublication | null;
+      }
     | undefined;
   let startGuard: (() => void) | undefined;
   let nextRefresh = 0;
@@ -224,9 +254,19 @@ export function registerProjectLeads(
     await active.lookup;
   }
   function peerJoined(): void {
-    void verify().catch(() => {
-      // A later event or settlement retries pending path verification.
-    });
+    const active = request;
+    const client = connection.projectClient;
+    void verify()
+      .then(async () => {
+        // A failed Git probe rearms the listener in publish(). Reread the broker
+        // before waiting for another change, without consuming the pending cue.
+        if (active === request && needsPaths(active) && client === connection.projectClient) {
+          await client?.rearmProjectWatch();
+        }
+      })
+      .catch(() => {
+        // A later event or settlement retries pending path verification.
+      });
   }
   function requestAtCwd(ctx: ExtensionContext): RequestPaths | undefined {
     if (request && request.cwd !== lifecycle.currentCwd(ctx)) {
@@ -260,7 +300,7 @@ export function registerProjectLeads(
     }
     return active;
   }
-  function publication(current: string) {
+  function publication(current: string): LeadPublication {
     const active = bindRequest(current);
     const paths =
       needsPaths(active) &&
@@ -284,63 +324,43 @@ export function registerProjectLeads(
     }
     client.off("project_changed", peerJoined);
     const project = currentProject();
-    if (project === undefined || !active) {
-      const payload = JSON.stringify({ leadPaths: null });
-      if (
-        published?.client === client &&
-        published.project === project &&
-        published.payload === payload
-      ) {
-        return;
-      }
-      client.updatePresence({ leadPaths: null });
-      published = { client, project, payload };
-      return;
-    }
-    const work = publication(project);
-    if (work.leadPaths === "pending") {
+    const work = project === undefined || !active ? null : publication(project);
+    if (work?.leadPaths === "pending") {
       client.once("project_changed", peerJoined);
     }
-    const payload = JSON.stringify(work);
     if (
       published?.client === client &&
       published.project === project &&
-      published.payload === payload
+      equalPublication(published.work, work)
     ) {
       return;
     }
-    client.updatePresence(work);
-    published = { client, project, payload };
+    client.updatePresence(work ?? { leadPaths: null });
+    published = { client, project, work };
   }
 
   function startVerification(rows: readonly SessionInfo[]) {
     let active = needsPaths(request) && rows.some((row) => !("leadMatch" in row));
-    let flush = false;
     let wake: (() => void) | undefined;
     if (active) {
       const finish = () => {
         active = false;
-        flush = true;
         wake?.();
       };
       void verify().then(finish).catch(finish);
     }
     return {
-      isPending: () => active || flush,
-      takeFlush: () => {
-        const due = flush;
-        flush = false;
-        return due;
-      },
-      async wait(client: Client, stop: AbortSignal): Promise<void> {
-        if (flush || client.hasProjectLeadChanges) {
-          return;
+      isPending: () => active,
+      async wait(client: Client, stop: AbortSignal): Promise<boolean> {
+        if (client.hasProjectLeadChanges) {
+          return false;
         }
         const step = new AbortController();
         const stepSignal = AbortSignal.any([stop, step.signal]);
         wake = () => step.abort();
         try {
           await client.waitForProjectChange(stepSignal);
+          return step.signal.aborted;
         } finally {
           wake = undefined;
         }
@@ -364,7 +384,8 @@ export function registerProjectLeads(
       return;
     }
     let rows = initial;
-    if (!client.hasProjectLeadChanges) {
+    const invalidated = () => client.hasProjectLeadChanges;
+    if (!invalidated()) {
       rowsState.record(rows);
     }
     const verification = startVerification(rows);
@@ -372,8 +393,7 @@ export function registerProjectLeads(
     // request open or wait for a model turn; show names alone if Git stalls.
     const remaining = deadline - performance.now();
     const shouldContinue = () =>
-      client.hasProjectLeadChanges ||
-      (rows.length > 0 && (verification.isPending() || rows.some(pending)));
+      invalidated() || (rows.length > 0 && (verification.isPending() || rows.some(pending)));
     if (remaining <= 0 || !shouldContinue()) {
       return;
     }
@@ -389,19 +409,25 @@ export function registerProjectLeads(
     watchInvalidation();
     try {
       while (shouldContinue()) {
-        await verification.wait(client, stop);
+        const verified = await verification.wait(client, stop);
         if (stop.aborted) {
           break;
         }
-        if (client.hasProjectLeadChanges) {
-          rowsState.invalidate();
+        if (!invalidated()) {
+          // Verifying our paths can finish while we're observing peers. It
+          // updates our publication, not the already confirmed peer rows.
+          if (verified) {
+            continue;
+          }
+          break;
         }
-        const updated = await client.projectLeads(verification.takeFlush(), undefined, options);
+        rowsState.invalidate();
+        const updated = await client.projectLeads(false, undefined, options);
         if (!updated) {
           break;
         }
         rows = updated;
-        if (!client.hasProjectLeadChanges) {
+        if (!invalidated()) {
           rowsState.record(rows);
           watchInvalidation();
         }

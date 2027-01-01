@@ -367,18 +367,45 @@ function sliceForkPrefix(
   };
 }
 
-function collectPrefixRows(
+interface ConversationPrefixTotals {
+  readonly fork: boolean;
+  readonly forkParentEntryId: string | null | undefined;
+  readonly excludedIds: string[];
+  readonly byModel: Map<string, SessionUsageRow>;
+  readonly entryIds: Set<string>;
+  count: number;
+}
+
+// UsageIndex keeps this array identity only while the same validated LF prefix grows.
+const conversationPrefixes = new WeakMap<UsagePrefixView["entries"], ConversationPrefixTotals>();
+
+function aggregateConversationPrefix(
   entries: UsagePrefixView["entries"],
-  startIndex: number,
-): { readonly rows: SessionUsageRow[]; readonly entryIds: string[] } {
-  const byModel = new Map<string, SessionUsageRow>();
-  const seen = new Set<string>();
-  const entryIds: string[] = [];
-  for (let i = startIndex; i < entries.length; i += 1) {
+  fork: boolean,
+  forkParentEntryId: string | null | undefined,
+): ConversationPrefixTotals | undefined {
+  let totals = conversationPrefixes.get(entries);
+  if (totals?.fork !== fork || totals.forkParentEntryId !== forkParentEntryId) {
+    const cut = sliceForkPrefix(entries, forkParentEntryId, fork);
+    if (cut === undefined) {
+      return undefined;
+    }
+    totals = {
+      fork,
+      forkParentEntryId,
+      excludedIds: cut.excludedIds,
+      byModel: new Map(),
+      entryIds: new Set(),
+      count: cut.startIndex,
+    };
+    conversationPrefixes.set(entries, totals);
+  }
+  const { byModel, entryIds } = totals;
+  for (let i = totals.count; i < entries.length; i += 1) {
     const entry = entries[i];
     if (
       entry === undefined ||
-      seen.has(entry.id) ||
+      entryIds.has(entry.id) ||
       entry.billing === undefined ||
       entry.billing === "missing"
     ) {
@@ -388,11 +415,11 @@ function collectPrefixRows(
     if (row === undefined) {
       continue;
     }
-    seen.add(entry.id);
-    entryIds.push(entry.id);
+    entryIds.add(entry.id);
     addRowToMap(byModel, row);
   }
-  return { rows: [...byModel.values()], entryIds };
+  totals.count = entries.length;
+  return totals;
 }
 
 /** Build a non-durable watermarked snapshot from a child runner's already-indexed prefix. */
@@ -404,11 +431,10 @@ export function buildConversationUsageSnapshot(
     return undefined;
   }
   const isFork = launch.context === "fork" || typeof prefix.header["parentSession"] === "string";
-  const cut = sliceForkPrefix(prefix.entries, launch.forkParentEntryId, isFork);
-  if (cut === undefined) {
+  const totals = aggregateConversationPrefix(prefix.entries, isFork, launch.forkParentEntryId);
+  if (totals === undefined) {
     return undefined;
   }
-  const { rows, entryIds } = collectPrefixRows(prefix.entries, cut.startIndex);
   const headerVersion = validHeaderVersion(prefix.header["version"]);
   return {
     rootId: launch.rootId,
@@ -427,9 +453,13 @@ export function buildConversationUsageSnapshot(
       ...(launch.forkParentEntryId === undefined
         ? {}
         : { forkParentEntryId: launch.forkParentEntryId }),
-      excludedIds: cut.excludedIds,
-      entryIds,
-      rows,
+      excludedIds: [...totals.excludedIds],
+      entryIds: [...totals.entryIds],
+      rows: Array.from(totals.byModel.values(), ({ provider, model, usage }) => ({
+        provider,
+        model,
+        usage: cloneUsage(usage),
+      })),
     },
   };
 }

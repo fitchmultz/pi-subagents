@@ -63,6 +63,12 @@ interface Scan extends CacheState {
   inactive: PendingRun["inactive"];
 }
 
+export type InactiveRuns = ReadonlyMap<string, NonNullable<PendingRun["inactive"]>>;
+interface PriorObservations {
+  readonly pending: ReadonlyMap<string, PendingRun> | undefined;
+  readonly inactive: InactiveRuns | undefined;
+}
+
 /** Routine scans may prove death immediately, but never wait on a process birth lookup. */
 function observedActor(scan: Scan, claim: ActorIdentity): ActorObservation | "checking" {
   const receipt = exitReceipt(claim.directory, claim);
@@ -235,10 +241,6 @@ function recordLoadedResult(
   return { id, ...order, loaded };
 }
 function completedRun(scan: Scan, id: string): Completed | { unfinished: Launch } | undefined {
-  const skipped = unchangedSettled(scan, id);
-  if (skipped) {
-    return skipped;
-  }
   const launchFile = path.join(scan.base, id, "launch.json");
   const launch = stamp(launchFile);
   if (launch === undefined) {
@@ -323,7 +325,7 @@ export function scanInventory(
   inputs: Pick<Scan, "base" | "owner" | "observedActors" | "dirtyRunIds">,
   tracker: FailureTracker,
   cacheKey: string,
-  pending: ReadonlyMap<string, PendingRun> | undefined,
+  previous: PriorObservations,
   paths: Map<string, ReadonlySet<string>>,
 ): {
   runs: Completed[];
@@ -332,10 +334,12 @@ export function scanInventory(
   remoteActors: ActorIdentity[];
   retainedActors: Map<string, ActorObservation>;
   pending: Map<string, PendingRun>;
+  inactive: InactiveRuns;
 } {
   const active: Launch[] = [];
   const retainedActors = new Map<string, ActorObservation>();
   const next = new Map<string, PendingRun>();
+  const inactive = new Map<string, NonNullable<PendingRun["inactive"]>>();
   const remoteActors: ActorIdentity[] = [];
   const { base } = inputs;
   const cache = {
@@ -348,7 +352,15 @@ export function scanInventory(
   const awaitedRunIds = new Set<string>();
   const runs: Completed[] = [];
   for (const id of ids) {
-    const observation = observeRun(cache, id, pending);
+    const observation = observeRun(cache, id, previous);
+    if (typeof observation === "string") {
+      inactive.set(id, observation);
+      continue;
+    }
+    if (!("paths" in observation)) {
+      runs.push(observation);
+      continue;
+    }
     const { run, retainedActor, remoteActor, error } = observation;
     if (observation.paths.size > 0) {
       paths.set(id, observation.paths);
@@ -360,9 +372,9 @@ export function scanInventory(
       awaitedRunIds.add(id);
       next.set(id, observation);
     } else if (observation.inactive !== undefined) {
-      // Inactive directories don't keep the owner awake. Explicit boundaries
-      // and recovery still recognize late launches, results and successors.
-      next.set(id, observation);
+      // Inactive directories don't keep the owner awake or need to be loaded.
+      // Explicit boundaries and recovery check for changed canonical markers.
+      inactive.set(id, observation.inactive);
     }
     if (retainedActor) {
       retainedActors.set(...retainedActor);
@@ -383,15 +395,20 @@ export function scanInventory(
   }
   rememberOwner(settledRuns, cacheKey, cache.settled);
   rememberOwner(activeLaunches, cacheKey, cache.nextLaunches);
-  return { runs, awaitedRunIds, remoteActors, active, retainedActors, pending: next };
+  return { runs, awaitedRunIds, remoteActors, active, retainedActors, pending: next, inactive };
 }
 
 function observeRun(
   cache: CacheState & Pick<Scan, "observedActors">,
   id: string,
-  pending: ReadonlyMap<string, PendingRun> | undefined,
-): PendingRun {
-  const prior = cache.dirtyRunIds?.has(id) === false ? pending?.get(id) : undefined;
+  previous: PriorObservations,
+): PendingRun | Completed | NonNullable<PendingRun["inactive"]> {
+  const unchanged = cache.dirtyRunIds?.has(id) === false;
+  const inactive = unchanged ? previous.inactive?.get(id) : undefined;
+  if (inactive !== undefined) {
+    return inactive;
+  }
+  const prior = unchanged ? previous.pending?.get(id) : undefined;
   if (prior !== undefined) {
     const settled = cache.known.get(id);
     if (settled !== undefined) {
@@ -403,6 +420,14 @@ function observeRun(
     }
     return prior;
   }
+  const settled = unchangedSettled(cache, id);
+  if (settled !== undefined) {
+    return settled;
+  }
+  return readRun(cache, id);
+}
+
+function readRun(cache: CacheState & Pick<Scan, "observedActors">, id: string): PendingRun {
   const scan: Scan = {
     ...cache,
     watchPaths: new Set(),

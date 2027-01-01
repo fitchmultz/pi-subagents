@@ -53,6 +53,7 @@ export function registrationFrame(
   lastReader: boolean,
   hookWindow: number | undefined,
   wake: ReturnType<WakeMessages["registration"]>,
+  sessionLeft?: false,
 ): RegistrationFrame {
   const {
     activeSubagents: _activeSubagents,
@@ -63,6 +64,7 @@ export function registrationFrame(
     type: "register",
     session: { ...registerSession, lastReader },
     hookWindow,
+    sessionLeft,
     requestedId,
     lastMessages: true,
     placementUncertainty: 1,

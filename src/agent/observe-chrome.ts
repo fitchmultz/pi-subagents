@@ -1,5 +1,6 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component, Input } from "@earendil-works/pi-tui";
+import { plainText } from "./journal-tail.ts";
 import {
   actionRow,
   actionText,
@@ -78,6 +79,7 @@ export interface InspectorHeaderOptions {
   readonly drawerOpen: boolean;
   readonly zoomed: boolean;
   readonly compactHeight: boolean;
+  readonly focused?: boolean | undefined;
   readonly hasBanner?: boolean | undefined;
   readonly now: number;
   readonly onToggleDetails: () => void;
@@ -499,7 +501,8 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
       : theme.fg("dim", "[filtered]");
   const shortId = theme.fg("dim", row.id.slice(0, 8));
   const activity = theme.fg(activityColor(row), options.activity);
-  const baseLeft = `${posText} ${theme.fg(glyph.color, glyph.glyph)} ${theme.bold(row.name)} ${shortId}`;
+  const focus = options.focused === true ? theme.fg("accent", "◉ ") : "";
+  const baseLeft = `${focus}${posText} ${theme.fg(glyph.color, glyph.glyph)} ${theme.bold(row.name)} ${shortId}`;
   const leftText =
     options.width < 72 && options.hasBanner === true
       ? baseLeft
@@ -530,12 +533,25 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
 }
 
 function buildErrorBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
-  if (row.error !== undefined && row.error.length > 0) {
+  const status = displayStatusLabel(row.status);
+  if (
+    (row.status === "failed" || row.status === "interrupted") &&
+    row.completedContinuationId !== undefined
+  ) {
+    const error = row.error === undefined ? "" : ` · ${row.error}`;
     return new TruncatedText(
-      theme.fg("error", `${displayStatusLabel(row.status)}: ${row.error}`),
+      theme.fg(
+        "dim",
+        `${status} · Completed on retry ${row.completedContinuationId.slice(0, 8)}${error}`,
+      ),
       0,
       0,
     );
+  }
+  if (row.error !== undefined && row.error.length > 0) {
+    const continuation =
+      row.continuedBy === undefined ? "" : ` · Continued as ${row.continuedBy.slice(0, 8)}`;
+    return new TruncatedText(theme.fg("error", `${status}${continuation}: ${row.error}`), 0, 0);
   }
   if (row.status === "unavailable") {
     return new TruncatedText(
@@ -562,7 +578,21 @@ function buildWaitingBanner(theme: ObserverTheme, row: ObserverRow): Component |
 /** Conditional 1-row Attention/Error/Waiting banner; undefined when normal. */
 export function buildStatusBanner(options: StatusBannerOptions): Component | undefined {
   const { theme, row } = options;
-  return buildErrorBanner(theme, row) ?? buildWaitingBanner(theme, row);
+  const status = buildErrorBanner(theme, row) ?? buildWaitingBanner(theme, row);
+  if (status !== undefined) {
+    return status;
+  }
+  if (row.continuedBy !== undefined) {
+    return new TruncatedText(theme.fg("dim", `Continued as ${row.continuedBy.slice(0, 8)}`), 0, 0);
+  }
+  if (row.predecessorId === undefined) {
+    return undefined;
+  }
+  return new TruncatedText(
+    theme.fg("dim", `Continues ${plainText(row.predecessorId, 8)} · includes earlier context`),
+    0,
+    0,
+  );
 }
 
 /** Truthful 1-row Follow / Terminal strip that never claims Following live on settled runs. */
@@ -618,20 +648,18 @@ function escapeHintSpec(options: FooterHintsOptions): HintSpec {
 }
 
 function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
-  const zoomed = options.layoutMode !== "split";
+  const zoomHints: readonly HintSpec[] =
+    options.layoutMode === "split"
+      ? [{ key: "z", label: "zoom", priority: 2, action: () => options.onAction("toggle-zoom") }]
+      : [];
   if (options.width < 72) {
     return [
       { key: "tab", label: "read", priority: 1, action: () => options.onAction("focus-inspector") },
       { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
-      {
-        key: "z",
-        label: zoomed ? "split" : "zoom",
-        priority: 2,
-        action: () => options.onAction("toggle-zoom"),
-      },
-      { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
+      { key: "↑↓", label: "select", priority: 1, action: () => options.onAction("select-down") },
+      ...zoomHints,
+      { key: "i", label: "details", priority: 2, action: () => options.onAction("toggle-details") },
       { key: "/", label: "find", priority: 3, action: () => options.onAction("open-search") },
-      { key: "↑↓", label: "sel", priority: 4, action: () => options.onAction("select-down") },
     ];
   }
   return [
@@ -650,35 +678,40 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
     },
     { key: "/", label: "search", priority: 2, action: () => options.onAction("open-search") },
     { key: "i", label: "details", priority: 1, action: () => options.onAction("toggle-details") },
-    {
-      key: "z",
-      label: zoomed ? "split" : "zoom",
-      priority: 1,
-      action: () => options.onAction("toggle-zoom"),
-    },
+    ...zoomHints,
   ];
 }
 
+function endHintSpec(options: FooterHintsOptions): HintSpec {
+  return {
+    key: "end",
+    label: options.live ? "live" : "latest",
+    priority: 1,
+    action: () => options.onAction("follow-live"),
+  };
+}
+
 function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] {
-  const zoomed = options.layoutMode !== "split";
   const specs: HintSpec[] = [
     { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
-    { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
-    {
+    { key: "⇧tab", label: "filter", priority: 2, action: () => options.onAction("cycle-filter") },
+  ];
+  if (options.layoutMode === "split") {
+    specs.push({
       key: "z",
-      label: zoomed ? "split" : "full",
+      label: "full",
       priority: 2,
       action: () => options.onAction("toggle-zoom"),
-    },
-    { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
-  ];
-  if (!options.following) {
-    specs.push({
-      key: "end",
-      label: "live",
-      priority: 1,
-      action: () => options.onAction("follow-live"),
     });
+  }
+  specs.push({
+    key: "i",
+    label: "details",
+    priority: 2,
+    action: () => options.onAction("toggle-details"),
+  });
+  if (!options.following) {
+    specs.push(endHintSpec(options));
   }
   if (options.rowCount >= 2) {
     specs.push({
@@ -707,12 +740,7 @@ function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
     { key: expand, label: "expand", priority: 2, action: () => options.onAction("expand-tool") },
   );
   if (!options.following) {
-    specs.push({
-      key: "end",
-      label: "live",
-      priority: 1,
-      action: () => options.onAction("follow-live"),
-    });
+    specs.push(endHintSpec(options));
   }
   if (options.live && options.thinkingKey !== undefined && options.thinkingKey.length > 0) {
     specs.push({
@@ -732,13 +760,13 @@ function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
 function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   return [
     {
-      key: "↑↓/pgdn",
+      key: options.width < 72 ? "↑↓" : "↑↓/pgdn",
       label: "scroll",
-      priority: 2,
+      priority: 1,
       action: () => options.onAction("scroll-details-down"),
     },
-    { key: "end", label: "live", priority: 1, action: () => options.onAction("follow-live") },
-    { key: "tab", label: "pane", priority: 1, action: () => options.onAction("focus-roster") },
+    endHintSpec(options),
+    { key: "tab", label: "pane", priority: 2, action: () => options.onAction("focus-roster") },
   ];
 }
 

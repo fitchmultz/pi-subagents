@@ -2,16 +2,19 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { listDeviceLeads } from "../../src/pi-intercom/devices.ts";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { LEAD_REFRESH_MS } from "../../src/pi-intercom/lead-signals.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { readJson, record, records, text } from "../support/assertions.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { isolatedAgent, preloadFlags, startBroker } from "../support/pi-intercom-broker.ts";
+import { connectPeer, connectRawPeer } from "../support/pi-intercom-broker-harness.ts";
 import { createNativeIntercomReplay } from "../support/native-intercom-replay.ts";
 import {
   createPassiveReplayFixtures,
@@ -129,39 +132,98 @@ for (const edit of ["remove pulled", "switch pulled", "remove pushed"] as const)
 }
 
 nodeTest(
-  "passive device leads notify on a matching publication after the cached pull expired",
+  "passive device leads coalesce after an expired pull until each reader reads again",
   async (t) => {
     const f = publicationFixture(t);
-    const { leads, reader, peer } = await f.localDevice({
-      device: "far",
-      otherDevices: ["mobile"],
-      passiveDevices: ["mobile"],
+    const alternateRef = hash("sha256", "MOB-422", "hex");
+    const sender = await f.sender("local", [], []);
+    sender.client.updatePresence({
+      ...f.work,
+      leadSignals: { refs: [...f.work.leadSignals.refs, alternateRef], dependencies: [] },
     });
-    const sender = await f.sender();
-    sender.client.updatePresence(f.work);
     await sender.client.listSessions();
-    const children = observeDeviceProcesses(t);
-    const notices: unknown[] = [];
-    reader.on(
-      "data",
-      createMessageReader(
-        (msg) => notices.push(record(msg)["type"]),
-        () => assert.fail("bad frame"),
+
+    isolatedAgent(t);
+    const profile = path.join(text(process.env["PI_CODING_AGENT_DIR"]), "intercom");
+    mkdirSync(profile);
+    writeFileSync(
+      path.join(profile, "config.json"),
+      JSON.stringify({ device: "far", otherDevices: ["mobile"], passiveDevices: ["mobile"] }),
+    );
+    const expired = path.join(f.devices.fixture, "expire-pull");
+    await startBroker(
+      t,
+      undefined,
+      preloadFlags(
+        `import { existsSync } from "node:fs";
+         Date.now = () => ${Date.now()} + (existsSync(${JSON.stringify(expired)}) ? ${2 * LEAD_REFRESH_MS} : 0);`,
       ),
     );
-    leads.matches(f.reader);
-    await nextTurn();
-    await children[0];
-    await waitFor(() => notices.length === 1, "initial match");
-    const reply = record(readJson(path.join(f.devices.fixture, "reply-mobile.json")));
-    const future = Date.now() + 61_000;
-    t.mock.method(Date, "now", () => future);
-    assert.deepEqual(leads.matches(f.reader), []);
+
+    async function watch(refs: readonly string[]) {
+      const client = await connectPeer(t, {
+        cwd: fixture.root,
+        model: "fixture",
+        incarnation: randomUUID(),
+      });
+      client.updatePresence({ ...f.watch, leadSignals: { refs, dependencies: [] } });
+      await client.listSessions();
+      let count = 0;
+      client.on("project_changed", () => count++);
+      return {
+        client,
+        count: () => count,
+        rows: async (force = false) =>
+          (await client.projectLeads(force))?.map(({ id, name }) => [id, name]),
+      };
+    }
+    // The readers both match the remote lead without matching one another.
+    const unread = await watch(f.work.leadSignals.refs);
+    const read = await watch([alternateRef]);
+    const counts = () => [unread.count(), read.count()];
+    assert.deepEqual(await read.rows(true), []);
+    await waitFor(() => unread.count() > 0 && read.count() > 0, "initial pull invalidations");
+    assert.deepEqual(counts(), [1, 1]);
+    const [row] = records(
+      record(readJson(path.join(f.devices.fixture, "reply-mobile.json")))["sessions"],
+    );
+    assert.ok(row);
+    const id = `${text(row["id"])}@mobile`;
+    assert.deepEqual(await read.rows(), [[id, "main"]]);
+
+    writeFileSync(expired, "");
+    const publisher = await connectRawPeer(t);
     const header = { type: "publish-leads", version: 1, origin: "mobile" };
-    leads.receive(peer.socket, { ...header, row: records(reply["sessions"])[0] });
-    leads.receive(peer.socket, header);
-    await waitFor(() => notices.includes("published"), "snapshot accepted");
-    assert.deepEqual(notices, ["project_changed", "project_changed", "published"]);
+    const acknowledge = async (frame: object) => {
+      publisher.write(frame);
+      assert.deepEqual(await publisher.nextFrame(), { type: "published", leadHandoff: 1 });
+      // An ordinary list drains earlier frames on each reader without acknowledging a lead read.
+      await unread.client.listSessions();
+      await read.client.listSessions();
+    };
+    publisher.write({ ...header, row });
+    await acknowledge({ ...header, ping: true });
+    assert.deepEqual(await read.rows(true), [], "the expired pull and uncommitted row stay hidden");
+    assert.deepEqual(counts(), [1, 1]);
+
+    await acknowledge(header);
+    assert.deepEqual(counts(), [1, 2], "only the reader that consumed the pull is notified again");
+    assert.deepEqual(await read.rows(), [[id, "main"]]);
+
+    const publish = async (name: string) => {
+      publisher.write({ ...header, row: { ...row, name } });
+      await acknowledge(header);
+    };
+    await publish("intermediate");
+    await publish("latest");
+    assert.deepEqual(counts(), [1, 3], "publisher ACKs do not rearm either reader");
+    assert.deepEqual(await unread.rows(), [[id, "latest"]]);
+    assert.deepEqual(await read.rows(), [[id, "latest"]]);
+
+    await publish("next");
+    assert.deepEqual(counts(), [2, 4], "both successful lead reads rearm their own reader");
+    assert.deepEqual(await unread.rows(), [[id, "next"]]);
+    assert.deepEqual(await read.rows(), [[id, "next"]]);
   },
 );
 

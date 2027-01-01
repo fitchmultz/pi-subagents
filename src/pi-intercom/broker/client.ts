@@ -19,17 +19,21 @@ import {
   connectOwnedBrokerSocket,
   PendingRequests,
 } from "./connection.ts";
-import { LastMessageRequests, lastRequest, type ReadCapabilities } from "./client-last.ts";
+import {
+  BROKER_RECONNECT_CODE,
+  brokerUpgradeError,
+  LastMessageRequests,
+  lastRequest,
+  lastTimeoutError,
+  readThroughUpgrade,
+  type ReadCapabilities,
+} from "./client-last.ts";
 import { WakeMessages } from "./client-wake.ts";
-import { isNativeReadResult, LAST_MESSAGE_TIMEOUT_ERROR } from "./last.ts";
+import { isNativeReadResult } from "./last.ts";
 import { getBrokerSocketPath } from "./paths.ts";
 import { parseRegistration, registrationFrame, type Registration } from "./client-registration.ts";
-import {
-  errorMessage,
-  isRecord,
-  isUnknownArray,
-  type UnknownRecord,
-} from "../../shared/unknown.ts";
+import { appendSessions, ClientRosters, parseSessionsFrame } from "./client-rosters.ts";
+import { errorMessage, isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 import {
   messageSender,
   normalizeMessage,
@@ -44,19 +48,20 @@ import {
   type ReceiptResult,
 } from "../types.ts";
 export type { SendResult } from "../types.ts";
-export { SendError };
+export { BROKER_RECONNECT_CODE, SendError };
 
 /** Default delivery-ack timeout for `send` (broker acknowledges quickly). */
 const DEFAULT_SEND_TIMEOUT_MS = 8000;
 /** Default timeout for `listSessions` responses. */
 const DEFAULT_LIST_TIMEOUT_MS = 5000;
-export const BROKER_RECONNECT_CODE = "broker_reconnect";
 
 export interface IntercomClientOptions {
   /** Timeout (ms) for the broker to acknowledge message delivery. */
   readonly sendTimeoutMs?: number;
   /** Timeout (ms) for a session list response. */
   readonly listTimeoutMs?: number;
+  /** @internal Pi's connection uses roster notices instead of raw departure events. */
+  readonly sessionLeft?: false;
 }
 
 interface ListOptions {
@@ -72,10 +77,6 @@ function listTimeoutError(): Error {
   return Object.assign(new Error("List sessions timeout"), { code: "list_timeout" });
 }
 
-function lastTimeoutError(): Error {
-  return new Error(LAST_MESSAGE_TIMEOUT_ERROR);
-}
-
 function sendTimeoutError(): Error {
   return new Error("Send timeout");
 }
@@ -83,24 +84,6 @@ function sendTimeoutError(): Error {
 type ClientPhase =
   | { readonly kind: "idle" | "connected" }
   | { readonly kind: "connecting" | "closing"; readonly task: Promise<void> };
-
-function parseSessionsFrame(brokerMessage: UnknownRecord): {
-  readonly requestId: string;
-  readonly sessions: readonly unknown[];
-  readonly more: boolean;
-  readonly error: string | undefined;
-} {
-  const { requestId, sessions, more, error } = brokerMessage;
-  if (
-    typeof requestId !== "string" ||
-    !isUnknownArray(sessions) ||
-    (more !== undefined && typeof more !== "boolean") ||
-    (error !== undefined && typeof error !== "string")
-  ) {
-    throw new Error("Invalid sessions message");
-  }
-  return { requestId, sessions, more: more === true, error };
-}
 
 export class IntercomClient extends EventEmitter {
   private connection: BrokerConnection | null = null;
@@ -125,11 +108,7 @@ export class IntercomClient extends EventEmitter {
       this.connectionClosed(connection, error, expected, recover),
     drained: () => {
       this.parking.settle(false);
-      this.failPending(
-        Object.assign(new Error("Broker upgraded before the request was confirmed"), {
-          code: BROKER_RECONNECT_CODE,
-        }),
-      );
+      this.failPending(brokerUpgradeError());
       this.emit("wakes_interrupted");
     },
     resume: () => this.flushPresence(),
@@ -149,8 +128,7 @@ export class IntercomClient extends EventEmitter {
     readonly reject: (e: Readonly<Error>) => void;
   }>();
   private readonly abandonedSends = new Map<string, number>();
-  private siblingSnapshot: { revision: string; rows: SessionInfo[] } | undefined;
-  private activeSiblingSnapshot: SessionInfo[] | undefined;
+  private readonly rosters = new ClientRosters();
   private activeSiblingRequest: Promise<SessionInfo[]> | undefined;
   private readonly pendingLists = new PendingRequests<{
     readonly resolve: (roster: SessionRoster) => void;
@@ -158,10 +136,12 @@ export class IntercomClient extends EventEmitter {
     readonly sessions: SessionInfo[];
     readonly siblings: false | "conditional" | "active";
     readonly recovery: 1 | undefined;
+    readonly roster: ReturnType<ClientRosters["begin"]> | undefined;
   }>();
   private phase: ClientPhase = { kind: "idle" };
   private readonly sendTimeoutMs: number;
   private readonly listTimeoutMs: number;
+  private readonly sessionLeft: false | undefined;
 
   private readonly availableSlots: (() => number) | undefined;
 
@@ -170,6 +150,7 @@ export class IntercomClient extends EventEmitter {
     this.availableSlots = availableSlots;
     this.sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
     this.listTimeoutMs = options.listTimeoutMs ?? DEFAULT_LIST_TIMEOUT_MS;
+    this.sessionLeft = options.sessionLeft;
     this.lastRequests = new LastMessageRequests(this.listTimeoutMs);
     // Readers may also be attached or removed after registration.
     this.on("newListener", (event: string | symbol) => {
@@ -260,7 +241,7 @@ export class IntercomClient extends EventEmitter {
     this.connection = null;
     this.registration = undefined;
     this.responseScope = `${randomUUID()}/`;
-    this.activeSiblingSnapshot = undefined;
+    this.rosters.reset();
     this.standby.cancel();
     this.standby.incumbent = undefined;
     this.deferredPresence.clear();
@@ -339,6 +320,7 @@ export class IntercomClient extends EventEmitter {
         this.listenerCount("last_request") > 0,
         this.availableSlots?.(),
         this.wakes.registration(),
+        this.sessionLeft,
       );
       this.standby.incumbent = { path, registration };
       const result = await connection.start(registration, remaining, signal);
@@ -414,17 +396,13 @@ export class IntercomClient extends EventEmitter {
       case "reconnect":
         this.reconnectRequested = true;
         this.standby.cancel();
-        this.activeSiblingSnapshot = undefined;
+        this.rosters.reset();
         this.parking.settle(false);
         this.emit("project_changed");
         this.emit("reconnect");
         // The old broker has frozen admissions. All completed sends and lists on
         // this socket were acknowledged before this frame.
-        this.failPending(
-          Object.assign(new Error("Broker upgraded before accepting the request"), {
-            code: BROKER_RECONNECT_CODE,
-          }),
-        );
+        this.failPending(brokerUpgradeError());
         break;
       case "registered":
         this.receiveRegistration(msg);
@@ -445,7 +423,7 @@ export class IntercomClient extends EventEmitter {
         this.emit("project_changed");
         break;
       case "siblings_changed":
-        this.activeSiblingSnapshot = undefined;
+        this.rosters.active = undefined;
         break;
       case "last_request":
         this.receiveLastRequest(msg);
@@ -490,8 +468,7 @@ export class IntercomClient extends EventEmitter {
     if (this.registration !== undefined) {
       throw new Error("Received duplicate registered message");
     }
-    this.siblingSnapshot = undefined;
-    this.activeSiblingSnapshot = undefined;
+    this.rosters.reset();
     this.projectChanged = true;
     this.registration = parseRegistration(msg);
     this.connection?.confirmRegistration();
@@ -576,7 +553,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   private receiveSessions(brokerMessage: UnknownRecord): void {
-    const { requestId, sessions, more, error } = parseSessionsFrame(brokerMessage);
+    const { requestId, sessions, more, error, roster } = parseSessionsFrame(brokerMessage);
     const pending = this.pendingLists.get(requestId);
     if (!pending) {
       return;
@@ -595,35 +572,24 @@ export class IntercomClient extends EventEmitter {
       pending.reject(new Error("Invalid roster recovery frame"));
       return;
     }
-    for (const row of sessions) {
-      const info = normalizeSessionInfo(row);
-      if (!info) {
-        throw new Error("Invalid session snapshot");
-      }
-      pending.sessions.push(info);
+    if (pending.roster !== undefined) {
+      pending.roster.append(sessions);
+    } else {
+      appendSessions(pending.sessions, sessions, roster);
     }
     if (!more) {
       const rows =
-        pending.siblings === "conditional"
-          ? this.siblingRows(pending.sessions, brokerMessage["siblingRevision"])
-          : pending.sessions;
+        pending.roster?.finish(roster) ??
+        (pending.siblings === "conditional"
+          ? this.rosters.conditionalRows(pending.sessions, brokerMessage["siblingRevision"])
+          : pending.sessions);
       // Commit before decoding the next frame: it can invalidate this very snapshot.
       if (pending.siblings === "active") {
-        this.activeSiblingSnapshot = rows;
+        this.rosters.active = rows;
       }
       this.pendingLists.take(requestId);
       pending.resolve({ sessions: rows, ...(recovery === undefined ? {} : { recovery }) });
     }
-  }
-
-  private siblingRows(rows: SessionInfo[], revision: unknown): SessionInfo[] {
-    if (typeof revision === "string") {
-      if (this.siblingSnapshot?.revision === revision && rows.length === 0) {
-        return this.siblingSnapshot.rows;
-      }
-      this.siblingSnapshot = { revision, rows };
-    }
-    return rows;
   }
 
   async park(on = true): Promise<boolean> {
@@ -704,8 +670,8 @@ export class IntercomClient extends EventEmitter {
       }
       return;
     }
-    if (this.activeSiblingSnapshot !== undefined) {
-      return this.activeSiblingSnapshot;
+    if (this.rosters.active !== undefined) {
+      return this.rosters.active;
     }
     this.activeSiblingRequest ??= this.requestSessions(undefined, undefined, "active")
       .then(({ sessions }) => sessions)
@@ -750,6 +716,13 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
+  /** A failed path lookup waits for the next change without consuming the cue for the prompt. */
+  async rearmProjectWatch(): Promise<void> {
+    if (this.supportsProjectLeads && this.projectChanged) {
+      await this.requestSessions(undefined, { publishTo: undefined }).catch(() => undefined);
+    }
+  }
+
   private readCapabilities(): ReadCapabilities {
     return {
       lastMessages: this.registration?.lastMessages === true,
@@ -761,6 +734,36 @@ export class IntercomClient extends EventEmitter {
   async last(
     target: string | BrokerTarget,
     query: LastMessageQuery = {},
+    signal?: AbortSignal,
+    rejoin?: (signal: AbortSignal) => Promise<IntercomClient | undefined>,
+  ): Promise<LastMessageResult> {
+    if (typeof target === "string" || target.exact !== true) {
+      return await this.requestLast(target, query, signal);
+    }
+    const incumbent = this.standby.incumbent;
+    return await readThroughUpgrade(
+      (attempt) =>
+        this.reconnectRequested && rejoin !== undefined
+          ? Promise.reject(brokerUpgradeError())
+          : this.requestLast(target, query, attempt),
+      async (attempt) => {
+        if (this.standby.fencing) {
+          await this.standby.wait(this.listTimeoutMs, attempt, lastTimeoutError);
+        }
+        const client =
+          this.standby.incumbent === incumbent && this.isConnected()
+            ? this
+            : await rejoin?.(attempt);
+        return client && ((readSignal) => client.requestLast(target, query, readSignal));
+      },
+      this.listTimeoutMs,
+      signal,
+    );
+  }
+
+  private async requestLast(
+    target: string | BrokerTarget,
+    query: LastMessageQuery,
     signal?: AbortSignal,
   ): Promise<LastMessageResult> {
     const timeout = this.standby.fencing
@@ -824,6 +827,10 @@ export class IntercomClient extends EventEmitter {
       : timeoutMs;
     const socket = this.requireRequestSocket();
     const requestId = randomUUID();
+    const roster =
+      siblings === "active"
+        ? this.rosters.begin("sibling")
+        : leads && this.rosters.begin("project");
     const abort =
       signal &&
       addAbortListener(signal, () => {
@@ -839,6 +846,7 @@ export class IntercomClient extends EventEmitter {
             sessions: [],
             siblings,
             recovery,
+            roster,
           },
           timeout,
           listTimeoutError,
@@ -849,12 +857,13 @@ export class IntercomClient extends EventEmitter {
             requestId,
             stream: true,
             resolveTarget,
+            ...(roster && { roster: 1, rosterRevision: roster.revision }),
             ...(recovery === 1 && { recovery }),
             ...(leads && { projectLeads: true, publishTo: leads.publishTo }),
             ...(siblings === "active" && { siblings: true, siblingChanges: 1 }),
             ...(siblings === "conditional" && {
               siblings: true,
-              siblingRevision: this.siblingSnapshot?.revision,
+              siblingRevision: this.rosters.siblingRevision,
             }),
           });
         } catch (error) {

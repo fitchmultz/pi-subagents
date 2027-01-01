@@ -84,7 +84,6 @@ export interface WorkbenchScreenLayout {
   readonly failure: string;
   readonly selected: string;
   readonly collapsedGroups: ReadonlySet<string>;
-  readonly pinnedSettledIds: ReadonlySet<string>;
   readonly rows: readonly ObserverRow[];
   readonly totalCount: number;
   readonly groups: readonly ObserverGroup[];
@@ -101,8 +100,6 @@ export interface WorkbenchScreenLayout {
   readonly onIntent: (intent: ScreenIntent) => void;
   readonly onOpenInspectorFromZoom: () => void;
 }
-
-const EMPTY_PINNED: ReadonlySet<string> = new Set();
 
 export function clientMetadata(
   row: ObserverRow | undefined,
@@ -257,7 +254,6 @@ function appendDetailsDrawer(
     { basis: 1, shrink: 0 },
   );
   pane.addChild(options.detailsDrawer, {
-    basis: drawerHeight,
     maxSize: drawerHeight,
     shrink: 0,
   });
@@ -302,6 +298,7 @@ function buildInspectorPane(
       drawerOpen: options.drawerOpen,
       zoomed: options.layoutMode === "zoom-inspector",
       compactHeight,
+      focused: options.paneFocus === "inspector",
       hasBanner: banner !== undefined,
       now: options.now,
       onToggleDetails: () => options.onIntent({ scope: "global", kind: "toggle-details" }),
@@ -316,7 +313,7 @@ function buildInspectorPane(
   const drawerRoom = paneHeight - (headerRows + (banner !== undefined ? 1 : 0) + 1 + 1);
   const readingMinimum = options.drawerOpen && drawerRoom < 2 ? 0 : 1;
   const fixedRows = headerRows + (banner !== undefined ? 1 : 0) + readingMinimum + 1;
-  const preferredDrawerHeight = Math.min(10, Math.max(4, Math.floor(paneHeight * 0.4)));
+  const preferredDrawerHeight = Math.max(4, Math.floor(paneHeight * 0.4));
   appendDetailsDrawer(pane, options, paneHeight - fixedRows - 1, preferredDrawerHeight);
   pane.addChild(
     options.failure.length > 0
@@ -345,25 +342,29 @@ function appendSplitBody(
   const bp = breakpointOf(options.width);
   if (bp === "wide") {
     const rosterWidth = Math.min(58, Math.max(42, Math.floor(options.width * 0.38)));
+    const gap = 1;
     const inspector = buildInspectorPane(
       options,
-      Math.max(20, options.width - rosterWidth - 1),
+      options.width - rosterWidth - 1 - 2 * gap,
       bodyHeight,
     );
     target.addChild(
-      new HStack([
-        { component: options.roster, basis: rosterWidth, shrink: 0 },
-        {
-          component: buildVerticalDivider({
-            theme: options.theme,
-            height: bodyHeight,
-            focused: options.paneFocus === "inspector" || options.paneFocus === "details",
-          }),
-          basis: 1,
-          shrink: 0,
-        },
-        { component: inspector, basis: 0, grow: 1, minSize: 1 },
-      ]),
+      new HStack(
+        [
+          { component: options.roster, basis: rosterWidth, shrink: 0 },
+          {
+            component: buildVerticalDivider({
+              theme: options.theme,
+              height: bodyHeight,
+              focused: options.paneFocus === "inspector" || options.paneFocus === "details",
+            }),
+            basis: 1,
+            shrink: 0,
+          },
+          { component: inspector, basis: 0, grow: 1, minSize: 1 },
+        ],
+        { gap },
+      ),
       { basis: 0, grow: 1, minSize: 1 },
     );
     return;
@@ -458,11 +459,7 @@ export function composeWorkbenchScreen(
       width: options.width,
       theme: options.theme,
       tab: options.filterTab,
-      counts: tabCounts(
-        options.rows,
-        options.totalCount,
-        options.filterTab === "active" ? options.pinnedSettledIds : EMPTY_PINNED,
-      ),
+      counts: tabCounts(options.rows, options.totalCount),
       usageSummary: options.usageSummary,
       checking: options.checking,
       error: options.storeError,
@@ -509,7 +506,7 @@ export function composeWorkbenchScreen(
       paneFocus: options.paneFocus,
       layoutMode: options.layoutMode,
       rowCount: options.orderedIds.length,
-      live: options.storedRow?.live === true,
+      live: options.storedRow?.live ?? options.client?.connected === true,
       following: options.reading?.following ?? true,
       drawerOpen: options.drawerOpen,
       hasQuery: options.searchQuery.length > 0,

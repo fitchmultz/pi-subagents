@@ -381,14 +381,16 @@ or replay of completed work.
   errors still fail immediately.
 - **Extended provider retries:** When a child hits a retryable provider error
   after exhausting Pi's ordinary `maxRetries` budget, it keeps retrying on Pi's
-  native retry backoff while reporting `retrying` activity. Subsequent requests
-  omit only the failed error entry from model context, keeping the original
-  assignment, raw journal, and completed tool results intact.
+  retry schedule while reporting `retrying` in both `agent_runs` and `/agents`.
+  Subsequent requests omit only the failed error entry from model context,
+  keeping the original assignment, raw journal, and completed tool results intact.
 - **Opt-out, Stop, and terminal errors:** Disabling retries (`retry.enabled: false`
   or `maxRetries: 0`) opts out of both preflight and extended retries. Terminal
   provider errors (such as authentication failures), context overflows, and
-  exhausted persistent deadlines fail without retrying. Queued steering or
-  guidance preempts extended retry so Pi handles the new input directly.
+  exhausted persistent deadlines fail without retrying. Guidance queues during
+  Pi's own retry backoff and can be delivered at the next request without
+  shortening that delay or resetting Pi's retry budget. Guidance preempts extended
+  retry so Pi handles the new input directly.
   Stopping the run aborts preflight or retry backoff cleanly and settles the run
   as `stopped`.
 - **Missing final replies:** With neither a visible final reply nor a preserved
@@ -414,8 +416,10 @@ While a run waits, `list` appends `[waiting on "<description>"]` to its line,
 with the first item and `+N more`, and `inspect` states since when it waits and
 every item with its ID. A job's description is its command preview. `continue`
 on a waiting run starts the child's next turn inside that run; it creates no
-successor, and the run then waits again. A waiting run is a run, so its child
-does not park.
+successor, and the run then waits again. When a background completion wakes
+the child, the waiting label clears when foreground work starts. If Pi rejects
+guidance before it starts a turn, the original assignment stays open for its
+remaining work. A waiting run does not park.
 
 A job that never ends, such as a server or a watcher, keeps its run `running`
 until the child cancels the job or the parent stops the run. `stop` requests
@@ -678,7 +682,8 @@ in US dollars. The totals include compactions on the settled branch after the
 final reply and exclude inherited or predecessor work. While a
 child runs, the tools show the latest snapshot from its published journal
 entries. Runs without recorded telemetry omit these fields. Telemetry does not
-affect child execution.
+affect child execution. Invalid required usage leaves the last valid live
+snapshot in place and does not make the run's settled accounting verified.
 
 JSON receipt text (including `stop`) selects execution and accounting-status
 metadata; it does not automatically serialize per-entry contributions or
@@ -700,7 +705,11 @@ historical pre-Oct-23 parent tool-result or `subagent:` usage receipts are
 deduplicated by verified contribution ID. Settled child runs may write a
 non-durable `conversation-usage.json` sidecar watermark beside their journal to
 accelerate cold queries; read-only queries never write it and fall back to the
-child journal if it is missing or stale. Interactive `/agents` surfaces the same
+child journal if it is missing or stale. The runner extends cumulative totals
+from the validated journal suffix while it remains resident. `/agents` activity
+refreshes may reuse unchanged run directory listings, but still check journals
+for new usage and replacements. Explicit usage and recovery scans relist
+directories. Interactive `/agents` surfaces the same
 session-wide subagent spend rollup in its top bar on both Official Pi and Fitch
 Pi. In Durable and Roam runtimes that expose `UsageDoc`, settled subagent
 completion notices include the run's compact spend and token total.
@@ -731,7 +740,10 @@ individually. Pending-accounting journals outside the owner's directory keep
 their own directory watches.
 Child exits, settlement, and `agent_runs` controls can also trigger reconciliation.
 Change hints trigger fresh reads; canonical results, admissions, and journal
-receipts decide delivery. An unavailable watch falls back to 200 ms polling;
+receipts decide delivery. A named launch refreshes membership without
+rereading settled siblings. Ambiguous hints, a replaced owner directory, and
+re-arming a lost owner watch can still require a full reconciliation. An
+unavailable watch falls back to 200 ms polling;
 transient reconciliation errors retry with backoff. If an admitted actor exits
 without a result, the parent receives one `interrupted` notice unless a successor
 has already taken over. No result is invented and no work is replayed. Inspect
@@ -739,12 +751,20 @@ the saved state before continuing with a new prompt.
 
 Recovery checks continue while a child is unfinished,
 accounting is pending, or reports await delivery or consumption. Observer
-activity and unavailable watches can also require a recovery probe.
+activity and unavailable watches can also require a recovery probe. `/agents`
+hydrates history in batches from the same membership snapshot, applying new
+hints as they arrive. Hydration and sibling activity do not pause watch or
+stalled-child recovery.
 
 Actors admit durable commands the same way: a change to their `commands`
 directory, a stop or a deferred run starts a scan. A one-second recovery check
 rechecks the directory for changes even when a control pipe handles parent death.
 Without a watch, actors poll every 100 ms as before.
+Scans list admission receipts in one pass. Unchanged, already validated commands
+do not need another payload read or an individual regular receipt lookup. A
+replacement actor still validates retained command bodies, including their IDs,
+but leaves commands with matching receipts out of its pending queue. Receipt
+files and command bodies stay on disk as evidence.
 
 Child completion notices arrive as steering messages. A busy parent receives them at its next tool boundary.
 Each batch wakes an idle main once. When more reports are
@@ -778,8 +798,9 @@ After settlement, the duration stays fixed at the run's end time.
 
 The above-editor widget shows up to four rows with circle indicators, status, and
 name. Unavailable runs appear first, followed by waiting runs, then other active
-runs. The header counts all saved runs; rows and the overflow count include only
-active and unavailable runs. The widget clears after a complete, error-free scan
+runs. The header counts all saved runs and flags entries in Attention even when
+they are not in the strip. Rows and the overflow count include only active and
+unavailable runs. The widget clears after a complete, error-free scan
 finds neither, or when the native parent is replaced. It stays visible while saved
 runs are still being checked. It is not a footer-only count.
 
@@ -795,10 +816,14 @@ and age/duration/turns/cost.
 The workbench organizes saved runs into three filter tabs:
 
 - **Active** (default when active or unreadable runs exist): groups runs into
-  Needs attention, Running, and Waiting. Runs that settle while `/agents` stays
-  open remain pinned on Active until you switch tabs or reopen the view.
-- **Attention**: groups unavailable, failed, and interrupted runs. Defaults to
-  this tab when the Active tab is empty but there are runs needing attention.
+  Needs attention, Running, Waiting, and Finished. The Active count includes
+  only live runs, including those waiting. Unavailable runs remain visible under
+  Needs attention. Runs that settle while `/agents` stays open remain pinned
+  under Finished or Needs attention until you switch tabs or reopen the view.
+- **Attention**: groups unavailable, failed, and interrupted runs. A failed or
+  interrupted attempt leaves Attention once a continuation in its saved lineage
+  completes successfully; pending, failed, or cancelled retries do not clear it.
+  Defaults to this tab when the Active tab is empty but there are runs needing attention.
 - **All** (default otherwise): lists active runs ahead of settled history
   (including completed runs) grouped by local settlement date.
 
@@ -807,6 +832,12 @@ on an empty filtered roster) rather than claiming no runs exist. `/agents <run-i
 (or a unique 8+ character ID prefix) and `/agents <name>` (or a unique name prefix)
 open that run directly in the inspector,
 including completed runs, and an already-open watch stays open through settlement.
+Continued attempts share a conversation journal. The newer attempt includes earlier
+conversation context; an older attempt stays in All with its own outcome and ends at
+its saved terminal reply, or at the last published activity before the next attempt
+if no exact terminal entry was saved. A verified journal prefix captured when the
+continuation was saved lets the viewer stop reading there without scanning future
+activity. All identifies older failures with a successful retry.
 Settled runs display a truthful terminal strip (`Completed · end of transcript`,
 `Failed · end of transcript`, `Cancelled · end of transcript`, or
 `Interrupted · end of transcript`) instead of `Following live`. Up to 16 child
@@ -825,7 +856,9 @@ Keybindings in `/agents` (displayed hints follow Pi's configured keys):
   (unavailable, failed, or interrupted) run.
 - **Pane focus, zoom, details, and transcript:** `Tab` toggles focus between the
   roster and inspector (`Enter`/`Right` focuses the inspector from the roster;
-  `Left` collapses or expands the current roster group). `z` toggles full-pane
+  `Left` collapses or expands the current roster group). `◉` marks keyboard
+  focus in the roster or inspector; `○` marks the watched row when the roster is
+  unfocused. `z` toggles full-pane
   zoom on the focused pane (`zoom-roster` pauses transcript hydration and shows a
   pinned watched-child summary bar; `zoom-inspector` expands the transcript full
   width). `i` or `Ctrl+P` (`app.session.togglePath`) toggles an inline **Details**
@@ -835,9 +868,9 @@ Keybindings in `/agents` (displayed hints follow Pi's configured keys):
   (`app.thinking.toggle`) toggles thinking blocks live across active and cached
   readings while preserving scroll anchors. `Enter` or `Ctrl+O`
   (`app.tools.expand`) expands or collapses the selected tool card in the
-  inspector; `Up`/`Down`/`PgUp`/`PgDn`/`Home` read history and `End`/`G` returns
-  to live following. `Esc` unwinds state in order: close Details drawer → exit
-  zoom → clear active search → close `/agents`.
+  inspector; `Up`/`Down`/`PgUp`/`PgDn`/`Home` read history and `End`/`G` jumps
+  to the latest output, resuming follow for live runs. `Esc` unwinds state in
+  order: close Details drawer → exit zoom → clear active search → close `/agents`.
 
 In fullscreen mode, click a named widget row to open that child directly, or click
 the widget header or overflow count to open `/agents`. Inside `/agents`, full-width

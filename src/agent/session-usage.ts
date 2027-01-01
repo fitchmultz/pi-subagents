@@ -18,7 +18,13 @@ import {
   type SessionUsageRow,
   type SessionUsageSource,
 } from "./session-usage-records.ts";
-import { missing, read, runDirectories, verifiedAdoptedJournal } from "./storage.ts";
+import {
+  inventoryFiles,
+  missing,
+  read,
+  runDirectories,
+  verifiedAdoptedJournal,
+} from "./storage.ts";
 
 export {
   buildConversationUsageSnapshot,
@@ -38,6 +44,8 @@ export interface SessionUsageQuery {
   readonly base: string;
   readonly owner: string;
   readonly sessionManager?: ExtensionContext["sessionManager"] | undefined;
+  /** Only the observer caches listings. Activity may reuse them; inventory and recovery relist. */
+  readonly directoryListings?: "reuse" | "refresh";
 }
 
 const MAX_CACHED_OWNERS = 16;
@@ -47,9 +55,23 @@ interface OwnerCache {
   readonly journals: ChildJournalCache;
   readonly rootIds: Map<string, string>;
   readonly adoptedJournals: Map<string, string>;
+  directories?: ReturnType<typeof inventoryFiles<readonly string[]>> | undefined;
 }
 
 const ownerCaches = new Map<string, OwnerCache>();
+
+function runDirectoryReader(ownerCache: OwnerCache, mode: SessionUsageQuery["directoryListings"]) {
+  if (mode === undefined) {
+    return (dir: string) => fs.readdirSync(dir);
+  }
+  if (mode === "refresh") {
+    // Recovery and explicit queries see membership even on filesystems that
+    // give two directory publications the same timestamps.
+    ownerCache.directories = undefined;
+  }
+  ownerCache.directories ??= inventoryFiles<readonly string[]>();
+  return ownerCache.directories(ownerCache);
+}
 
 function getOwnerCache(base: string): OwnerCache {
   const existing = ownerCaches.get(base);
@@ -317,17 +339,23 @@ function discoverRunDirectory(
   id: string,
   owner: string,
   ownerCache: OwnerCache,
+  readDirectory: ReturnType<typeof runDirectoryReader>,
   acc: ScanAccumulator,
 ): void {
   const dir = path.join(base, id);
   acc.seenDirs.add(dir);
-  let entries: string[];
+  let entries: readonly string[] | undefined;
   try {
-    entries = fs.readdirSync(dir);
+    // A directory stamp only proves membership. The journal and actor state
+    // are still checked on every query, including in-place appends and exits.
+    entries = readDirectory(dir, () => fs.readdirSync(dir));
   } catch (error) {
     if (!missing(error)) {
       acc.unreadable += 1;
     }
+    return;
+  }
+  if (entries === undefined) {
     return;
   }
   const hasLaunch = entries.includes("launch.json");
@@ -442,6 +470,7 @@ export async function collectSubagentSessionUsage(
 
   const parent = scanParentContext(sessionManager, owner);
   const ownerCache = getOwnerCache(base);
+  const readDirectory = runDirectoryReader(ownerCache, query.directoryListings);
   const acc: ScanAccumulator = {
     seenJournals: new Set(),
     seenDirs: new Set(),
@@ -455,7 +484,7 @@ export async function collectSubagentSessionUsage(
 
   let lastYield = performance.now();
   for (const id of dirs) {
-    discoverRunDirectory(base, id, owner, ownerCache, acc);
+    discoverRunDirectory(base, id, owner, ownerCache, readDirectory, acc);
     if (performance.now() - lastYield >= YIELD_BUDGET_MS) {
       await yieldToEventLoop();
       lastYield = performance.now();

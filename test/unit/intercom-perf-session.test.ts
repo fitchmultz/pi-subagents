@@ -197,6 +197,7 @@ nodeDescribe("Intercom session and presence performance", () => {
       const fencedChild = makeLivePeer("ttl-child-fenced", "ttl-root");
       for (const { peer } of [mainA, mainB, emptyChild, mailChild, fencedChild]) {
         sessions.set(peer.info.id, peer);
+        parking.index(peer);
       }
 
       // Park emptyChild & mailChild while mains are live; fence fencedChild.
@@ -217,12 +218,14 @@ nodeDescribe("Intercom session and presence performance", () => {
 
       // Disconnecting mainA while mainB is live must NOT start orphan countdown.
       sessions.delete(mainA.peer.info.id);
+      parking.delete(mainA.peer);
       parking.mainDisconnected(mainA.peer.info, mainA.socket);
       clock += 20 * 60_000;
       assert.deepEqual(parking.evictExpiredOrphans(clock), []);
 
       // Disconnecting last live main (mainB) starts orphan countdown on parked empty children.
       sessions.delete(mainB.peer.info.id);
+      parking.delete(mainB.peer);
       parking.mainDisconnected(mainB.peer.info, mainB.socket);
       // Closing fencedChild after last main left also starts its orphan countdown without immediate eviction.
       assert.equal(parking.closed(fencedChild.peer.info.id), true);
@@ -243,18 +246,18 @@ nodeDescribe("Intercom session and presence performance", () => {
 
       // Past 10m TTL with no intervening list: evicting before main reconnect prevents revival.
       clock += 6 * 60_000;
-      const expiredIds = parking
-        .evictExpiredOrphans(clock)
-        .map((peer) => peer.info.id)
-        .sort();
+      const expired = parking.evictExpiredOrphans(clock);
+      const expiredIds = expired.map((peer) => peer.info.id).sort();
       assert.deepEqual(expiredIds, ["ttl-child-empty", "ttl-child-fenced"]);
-      for (const id of expiredIds) {
-        sessions.delete(id);
+      for (const peer of expired) {
+        sessions.delete(peer.info.id);
+        parking.delete(peer);
       }
       assert.equal(parking.nextOrphanExpiryAt(), undefined);
       // Returning main reconnects after expiry: evicted children do not reappear; mailChild wakes.
       const returnedMain = makeLivePeer("ttl-main-returned");
       sessions.set(returnedMain.peer.info.id, returnedMain.peer);
+      parking.index(returnedMain.peer);
       parking.registered(returnedMain.peer.info.id);
       assert.equal(sessions.has("ttl-child-empty"), false);
       assert.equal(sessions.has("ttl-child-fenced"), false);
@@ -319,6 +322,7 @@ nodeDescribe("Intercom session and presence performance", () => {
     });
     for (const peer of [main, orphan, kept, withMain, mail, parkedMain]) {
       sessions.set(peer.info.id, peer);
+      parking.index(peer);
     }
     parking.backfillOrphans(clock);
     assert.equal(orphan.parked?.kind === "parked" ? orphan.parked.orphanedAt : undefined, clock);

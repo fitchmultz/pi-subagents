@@ -1,10 +1,13 @@
 import { sessionBusyState, type SessionInfo } from "../types.ts";
 import { encodeFrame, reachable } from "./framing.ts";
 import type { ParkablePeer } from "./parked.ts";
+import { RosterJournal, type RosterListing } from "./roster-journal.ts";
 
 interface Group {
   readonly members: Map<string, ParkablePeer>;
   readonly watching: Set<string>;
+  readonly active: Map<string, SessionInfo>;
+  readonly changes: RosterJournal<string>;
   revision: number;
 }
 
@@ -24,8 +27,8 @@ function active(peer: ParkablePeer): boolean {
 }
 
 /** Active sibling notices only render id, name and workingOn; keep wire rows compact without fabricating mandatory SessionInfo fields. */
-function activeSibling(peer: ParkablePeer): SessionInfo {
-  const { id, cwd, model, name, workingOn } = peer.info;
+function activeSibling(info: SessionInfo): SessionInfo {
+  const { id, cwd, model, name, workingOn } = info;
   return {
     id,
     cwd,
@@ -43,7 +46,13 @@ export class SiblingGroups {
     const key = root(info);
     let group = this.groups.get(key);
     if (!group) {
-      group = { members: new Map(), watching: new Set(), revision: 0 };
+      group = {
+        members: new Map(),
+        watching: new Set(),
+        active: new Map(),
+        changes: new RosterJournal(),
+        revision: 0,
+      };
       this.groups.set(key, group);
     }
     return group;
@@ -62,6 +71,25 @@ export class SiblingGroups {
     }
   }
 
+  private activeChanged(group: Group, id: string, next?: SessionInfo): void {
+    const before = group.active.get(id);
+    if (
+      before?.name === next?.name &&
+      before?.workingOn === next?.workingOn &&
+      before?.cwd === next?.cwd &&
+      before?.model === next?.model
+    ) {
+      return;
+    }
+    if (next === undefined) {
+      group.active.delete(id);
+    } else {
+      group.active.set(id, next);
+    }
+    group.changes.record(id, group.active.size);
+    this.invalidate(group, id);
+  }
+
   add(peer: ParkablePeer): void {
     const { id, parentSessionId } = peer.info;
     const group = this.group(peer.info);
@@ -69,9 +97,7 @@ export class SiblingGroups {
     group.watching.delete(id);
     if (parentSessionId !== undefined) {
       group.revision++;
-      if (active(peer)) {
-        this.invalidate(group, id);
-      }
+      this.activeChanged(group, id, active(peer) ? activeSibling(peer.info) : undefined);
     }
   }
 
@@ -88,9 +114,7 @@ export class SiblingGroups {
       this.groups.delete(root(info));
     } else if (info.parentSessionId !== undefined) {
       group.revision++;
-      if (active(peer)) {
-        this.invalidate(group, info.id);
-      }
+      this.activeChanged(group, info.id);
     }
   }
 
@@ -100,18 +124,19 @@ export class SiblingGroups {
       return;
     }
     const renamed = info.name !== next.name || info.workingOn !== next.workingOn;
-    if (!renamed && info.status === next.status) {
-      return;
+    const statusChanged = info.status !== next.status;
+    if (renamed || statusChanged) {
+      this.group(info).revision++;
     }
-    const group = this.group(info);
-    group.revision++;
-    if (peer.parked !== undefined) {
-      return;
-    }
-    const busy = sessionBusyState(info) === "busy";
-    const nextBusy = sessionBusyState(next) === "busy";
-    if (busy !== nextBusy || (busy && renamed)) {
-      this.invalidate(group, info.id);
+    if (
+      peer.parked === undefined &&
+      (renamed || statusChanged || info.cwd !== next.cwd || info.model !== next.model)
+    ) {
+      this.activeChanged(
+        this.group(info),
+        info.id,
+        sessionBusyState(next) === "busy" ? activeSibling(next) : undefined,
+      );
     }
   }
 
@@ -122,7 +147,7 @@ export class SiblingGroups {
       wasParked !== (peer.parked !== undefined) &&
       sessionBusyState(info) === "busy"
     ) {
-      this.invalidate(this.group(info), info.id);
+      this.activeChanged(this.group(info), info.id, active(peer) ? activeSibling(info) : undefined);
     }
   }
 
@@ -134,10 +159,26 @@ export class SiblingGroups {
     const rows: SessionInfo[] = [];
     for (const peer of this.group(info).members.values()) {
       if (peer.info.id !== info.id && active(peer)) {
-        rows.push(activeSibling(peer));
+        rows.push(activeSibling(peer.info));
       }
     }
     return rows;
+  }
+
+  roster(info: SessionInfo, revision: number | undefined): RosterListing {
+    const group = this.group(info);
+    const ids = group.changes.since(revision);
+    const version = { revision: group.changes.revision, delta: ids !== undefined };
+    if (ids === undefined) {
+      return { rows: this.activeSiblings(info), version };
+    }
+    const rows: Array<SessionInfo | string> = [];
+    for (const id of new Set(ids)) {
+      if (id !== info.id) {
+        rows.push(group.active.get(id) ?? id);
+      }
+    }
+    return { rows, version };
   }
 
   members(info: SessionInfo): ReadonlyMap<string, ParkablePeer> {

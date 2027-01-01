@@ -411,7 +411,7 @@ nodeTest(
     await waitUntil(() => mounted.renderText().includes("FAIL_A_TEXT"), "failed transcript loads");
     mounted.terminal.height = 8;
     const compactClosed = mounted.renderText();
-    assert.match(compactClosed, /◉ ✗ worker-a/);
+    assert.match(compactClosed, /○ ✗ worker-a/);
     assert.match(compactClosed, /\bInspector\b/);
     assert.match(compactClosed, /banner fail-a/);
     assert.match(compactClosed, /FAIL_A_TEXT/);
@@ -431,7 +431,7 @@ nodeTest(
     mounted.terminal.height = 8;
     const compact = mounted.renderText();
     assert.doesNotMatch(compact, /\bInspector\b/, "orphan outer divider is omitted with no roster");
-    assert.doesNotMatch(compact, /◉ ✗ worker-a/, "roster yields when the body cannot fit it");
+    assert.doesNotMatch(compact, /○ ✗ worker-a/, "roster yields when the body cannot fit it");
     assert.match(compact, /banner fail-a/);
     assert.match(compact, /── Details ─/);
     assert.match(compact, /Inherited parent context \(fork\)/);

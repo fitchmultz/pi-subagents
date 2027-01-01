@@ -16,8 +16,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
 import { test as nodeTest } from "node:test";
-import type { ExtensionAPI, AgentSession } from "@earendil-works/pi-coding-agent";
+import {
+  initTheme,
+  ToolExecutionComponent,
+  type ExtensionAPI,
+  type AgentSession,
+} from "@earendil-works/pi-coding-agent";
+import { ProcessTerminal, TuiMainScreen, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { listDeviceLeads, RemoteDevices } from "../../src/pi-intercom/devices.ts";
+import { renderCompactResult } from "../../src/shared/compact-cards.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import {
   assertDefined,
@@ -33,12 +40,81 @@ import {
   at,
   executeIntercom,
   failureOf,
+  registeredTool,
 } from "../support/native-intercom-replay.ts";
 import { createReplayDevices } from "../support/native-intercom-replay-devices.ts";
+import { connectPeer } from "../support/native-intercom-replay-tools.ts";
 
 const fixture = await createNativeIntercomReplay();
 const { root, agentDir, fauxAssistantMessage, fauxToolCall, launchBroker, makeSession } = fixture;
 const { standInDevices, farDevice } = createReplayDevices(fixture);
+
+nodeTest(
+  "cancelling device discovery keeps completed rows and identifies unfinished devices",
+  async (t) => {
+    const devices = standInDevices(t);
+    const main = await makeSession(t, "list-cancel-owner", {
+      config: { device: "home", otherDevices: ["peer", "stalled"] },
+    });
+    await connectPeer(t, root, { name: "list-cancel-worker" });
+    const tool = registeredTool(main.session, "intercom");
+    const controller = new AbortController();
+    const preview = Promise.withResolvers<undefined>();
+    const params = { action: "list", device: "all", to: "list-cancel" };
+    const call = tool.execute(randomUUID(), params, controller.signal, (update) => {
+      if (record(update.details)["pendingDevices"] !== undefined) {
+        preview.resolve(undefined);
+      }
+    });
+    try {
+      await preview.promise;
+      assert.equal(devices.calls().length, 2);
+    } finally {
+      controller.abort();
+    }
+    const result = await call;
+    const resultText = result.content[0]?.text ?? "";
+    assert.equal(result.isError, true, resultText);
+    const details = record(result.details);
+    assert.equal(details["reasonCode"], "cancelled");
+    assert.deepEqual(details["cancelledDevices"], ["stalled"]);
+    assert.ok(numberValue(details["sessionCount"]) > 0);
+
+    initTheme("dark", false);
+    const card = new ToolExecutionComponent(
+      "intercom",
+      "cancelled-devices",
+      params,
+      {},
+      { renderResult: renderCompactResult },
+      new TuiMainScreen(new ProcessTerminal()),
+      root,
+    );
+    card.updateResult(
+      { content: [{ type: "text", text: resultText }], details: result.details, isError: true },
+      false,
+    );
+    const cardText = () => card.render(68).map(stripTerminalSequences).join("\n");
+    assert.match(cardText(), /cancelled[^\n]*stalled/u);
+    card.setExpanded(true);
+    const expanded = cardText();
+    assert.match(expanded, /list-cancel-owner@peer/u);
+    assert.match(expanded, /list-cancel-worker@peer/u);
+
+    const single = new AbortController();
+    const reading = tool.execute(
+      randomUUID(),
+      { action: "list", device: "stalled" },
+      single.signal,
+    );
+    try {
+      await waitFor(() => devices.calls().length === 3, "single-device SSH is in flight");
+    } finally {
+      single.abort();
+    }
+    assert.deepEqual(record((await reading).details)["cancelledDevices"], ["stalled"]);
+  },
+);
 
 nodeTest(
   "native device list runs one ssh per configured device for a main and prints each outcome",

@@ -13,6 +13,7 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { BROKER_DISCONNECT_TIMEOUT_MS } from "../pi-intercom/broker/connection.ts";
+import { journalPrefixSchema } from "../shared/journal-prefix.ts";
 
 export const STOP_ABORT_TIMEOUT_MS = 3000;
 /** Session/tool abort budget plus BrokerConnection.disconnect's graceful socket close ceiling. */
@@ -29,6 +30,7 @@ export const launchSchema = obj(
     id: str(),
     rootId: str(),
     predecessor: opt(str()),
+    predecessorJournalPrefix: opt(journalPrefixSchema),
     owner: str(),
     cwd: str(),
     explicitCwd: opt(bool()),
@@ -191,6 +193,10 @@ export const resultSchema = obj(
   { open: true },
 );
 export type Result = Static<typeof resultSchema>;
+
+export function terminalEntryId(result: Result | undefined): string | undefined {
+  return result?.terminalEntryId ?? result?.accountingPending?.terminalCandidate;
+}
 
 export type AccountingState =
   | { readonly kind: "unrecorded"; readonly terminalEntryId: string | undefined }

@@ -233,7 +233,7 @@ nodeTest(
       [
         "details narrow",
         { paneFocus: "details", width: 60, drawerOpen: true },
-        "esc close  ↑↓/pgdn",
+        "esc close  ↑↓ scroll",
       ],
       ["search wide", { paneFocus: "search", width: 120, hasQuery: true }, "esc clear · ↑↓ match"],
       ["search narrow", { paneFocus: "search", width: 60, hasQuery: true }, "esc clear  ↑↓ match"],
@@ -268,6 +268,22 @@ nodeTest(
     assert.deepEqual(hit(narrow.component, 9, 60), []);
     assert.deepEqual(hit(narrow.component, 11, 60), ["focus-roster"]);
 
+    for (const paneFocus of ["inspector", "details"] as const) {
+      for (const width of [46, 120]) {
+        for (const [live, label] of [
+          [true, "end live"],
+          [false, "end latest"],
+        ] as const) {
+          const { component, line } = renderHints({ paneFocus, width, live, following: false });
+          const start = line.indexOf(label);
+          assert.ok(start >= 0 && tui.visibleWidth(line) <= width, line);
+          assert.deepEqual(hit(component, tui.visibleWidth(line.slice(0, start)), width), [
+            "follow-live",
+          ]);
+        }
+      }
+    }
+
     const search = renderHints({ paneFocus: "search", width: 120, hasQuery: true });
     assert.deepEqual(hit(search.component, 0, 120), ["clear-search"]);
     assert.deepEqual(hit(search.component, search.line.indexOf("enter apply"), 120), [
@@ -279,6 +295,17 @@ nodeTest(
       /alt\+t thinking/u,
     );
     assert.doesNotMatch(renderHints({ paneFocus: "inspector", width: 120 }).line, /thinking/u);
+
+    for (const width of [46, 72, 120]) {
+      for (const pane of ["roster", "inspector"] as const) {
+        const layoutMode = pane === "roster" ? "zoom-roster" : "zoom-inspector";
+        const { line } = renderHints({ paneFocus: pane, layoutMode, width });
+        assert.equal(line.match(/\bsplit\b/gu)?.length, 1, line);
+        assert.ok(tui.visibleWidth(line) <= width, line);
+      }
+    }
+    assert.match(renderHints({ paneFocus: "roster", width: 46 }).line, /↑↓ select/u);
+    assert.match(renderHints({ paneFocus: "details", width: 36 }).line, /↑↓ scroll/u);
   },
 );
 

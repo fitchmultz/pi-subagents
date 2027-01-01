@@ -306,9 +306,9 @@ nodeTest(
     );
     await until(
       () =>
-        shown().includes("Agents: 1 active · 122 runs") &&
+        shown().includes("Agents: 1 active · Attention 1 · 122 runs") &&
         shown().includes("● active-second · persistent · 2h 5m elapsed · running"),
-      "missing-result predecessor no longer inherits the successor's liveness",
+      "the native strip flags the interrupted predecessor without listing it as active",
       shown,
     );
     assert.doesNotMatch(shown(), /active-first|stopped-history/, "strip lists active work only");
@@ -370,23 +370,31 @@ nodeTest(
     );
 
     terminal.clear();
+    const predecessor = sendCommand(`/agents ${firstId}`);
+    await until(
+      () =>
+        shown().includes("active-first") &&
+        shown().includes(`Interrupted · Completed on retry ${secondId.slice(0, 8)}`),
+      "the original attempt is still inspectable as interrupted and resolved",
+      shown,
+    );
+    terminal.send("\x1b");
+    await predecessor;
+    await until(() => !shown().includes("Agents · read-only"), "predecessor view closes", shown);
+
     const retired = sendCommand("/agents");
     await until(
       () =>
         shown().includes("Active 0") &&
-        shown().includes("◉ Attention 1") &&
-        shown().includes("All 122") &&
-        shown().includes("active-first") &&
-        shown().includes("interrupted"),
-      "completed successor cannot make the interrupted predecessor look active in the workbench",
+        shown().includes("Attention 0") &&
+        shown().includes("◉ All 122"),
+      "the workbench opens on All when nothing is active or needs attention",
       shown,
     );
+    terminal.send("2");
+    await until(() => shown().includes("◉ Attention 0"), "Attention is empty", shown);
     terminal.send("3");
-    await until(
-      () => shown().includes("◉ All 122") && shown().includes("active-first"),
-      "All tab keeps the watched interrupted run selected and revealed",
-      shown,
-    );
+    await until(() => shown().includes("◉ All 122"), "All returns to settled history", shown);
     terminal.send("g");
     await until(
       () => shown().includes("stopped-history") && shown().includes("cancelled"),

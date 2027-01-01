@@ -19,6 +19,15 @@ export default function observeRunLifecycle(pi) {
   pi.on("session_start", (_event, ctx) => {
     record({ native: "session_start", sessionId: ctx.sessionManager.getSessionId() });
     pi.events.on("pi-subagents:run-lifecycle", (event) => {
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      if (
+        isRecord(event) &&
+        event["kind"] === "resume" &&
+        sessionFile !== undefined &&
+        fs.existsSync(path.join(path.dirname(sessionFile), "waiting.json"))
+      ) {
+        fs.writeFileSync(path.join(root, "stale-background-wait"), "");
+      }
       const fault = path.join(root, "fail-run-journal-boundary");
       if (isRecord(event) && event["kind"] === "bind" && fs.existsSync(fault)) {
         fs.unlinkSync(fault);

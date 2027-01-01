@@ -34,8 +34,10 @@ nodeTest("Active puts unavailable runs first and keeps in-view settlements", () 
     row("unreadable", "unavailable", { createdAt: 0 }),
     row("finished", "completed"),
     row("failed", "failed"),
+    row("interrupted", "interrupted", { endedAt: now - 1 }),
     row("waiting-new", "running", { waitingCount: 2, createdAt: 50 }),
     row("running-new", "running", { waitingCount: 0, createdAt: 60 }),
+    row("cancelled", "stopped", { endedAt: now - 1 }),
     row("other", "stopped"),
   ];
   assert.deepEqual(groups(rows, "active"), [
@@ -43,14 +45,15 @@ nodeTest("Active puts unavailable runs first and keeps in-view settlements", () 
     ["Running", "running-new", "running-old"],
     ["Waiting", "waiting-new", "waiting-old"],
   ]);
-  const pinnedSettledIds = new Set(["finished", "failed"]);
+  const pinnedSettledIds = new Set(["finished", "failed", "interrupted", "cancelled"]);
   assert.deepEqual(groups(rows, "active", { pinnedSettledIds }), [
-    ["Needs attention", "unreadable", "failed"],
-    ["Running", "running-new", "running-old", "finished"],
+    ["Needs attention", "unreadable", "interrupted", "failed"],
+    ["Running", "running-new", "running-old"],
     ["Waiting", "waiting-new", "waiting-old"],
+    ["Finished", "cancelled", "finished"],
   ]);
-  assert.deepEqual(tabCounts(rows, 83, pinnedSettledIds), { active: 7, attention: 2, all: 83 });
-  assert.deepEqual(tabCounts(rows, 0, new Set()), { active: 5, attention: 2, all: 8 });
+  assert.deepEqual(tabCounts(rows, 83), { active: 4, attention: 3, all: 83 });
+  assert.deepEqual(tabCounts(rows, 0), { active: 4, attention: 3, all: 10 });
 });
 
 nodeTest("Attention groups unavailable, failed, and interrupted runs newest first", () => {

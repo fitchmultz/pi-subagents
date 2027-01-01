@@ -11,6 +11,24 @@ export interface LeadSignals {
   readonly dependencies: readonly string[];
 }
 
+export function equalLeadLists(left: readonly string[], right: readonly string[]): boolean {
+  return (
+    left === right || (left.length === right.length && left.every((value, i) => value === right[i]))
+  );
+}
+
+export function equalLeadSignals(a: LeadSignals | undefined, b: LeadSignals | undefined): boolean {
+  return (
+    a === b ||
+    (a !== undefined &&
+      b !== undefined &&
+      a.repo === b.repo &&
+      equalLeadLists(a.refs, b.refs) &&
+      equalLeadLists(a.dependencies, b.dependencies) &&
+      equalLeadLists(a.hints ?? [], b.hints ?? []))
+  );
+}
+
 export const LEAD_REFRESH_MS = 30_000;
 
 // SHA-256 hex, two JSON quotes and an array separator. The first item has no comma.

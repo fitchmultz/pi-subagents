@@ -161,7 +161,7 @@ function makeIntercomFixture(model = "google/gemini-4-neon") {
   const forwarded = model === REMOTE_CLI_MODEL;
   const header = forwarded
     ? "**📨 Forwarded by relay-cli** · Reply via intercom send\n\n"
-    : "**📨 From peer-worker-alpha** (id: `pi-1234567890abcdef`, Native session cwd: /tmp/a)\n\n";
+    : "**📨 From peer-worker-alpha** (Native session cwd: /workspaces/coordination/checkouts/warehouse/release) · Reply via intercom send to `pi-1234567890abcdef`\n\n";
   const body = "Verify 32 MiB payload limit on 4K frames.\nSecond line.";
   return {
     ...makeMessage(header + body, "intercom_message"),
@@ -439,23 +439,117 @@ nodeDescribe("compact card summaries and completion markdown boundaries", () => 
     assert.equal(markdown.mock.callCount(), 0);
     const card = render(message({}), baseOptions, theme);
     assert.ok(card);
-    assert.deepEqual(nonBlank(card, 80).slice(1, 5), [
-      "Agent run abc: completed.",
-      "Visible summary",
-      "line of output",
-      "line of output",
-    ]);
+    const rows = nonBlank(card, 80);
+    assert.match(rows[0] ?? "", /^Agent abc · completed · .*to expand/u);
+    assert.deepEqual(rows.slice(1, 4), ["Visible summary", "line of output", "line of output"]);
     assert.ok(markdown.mock.callCount() > 0);
     assert.ok(
       markdown.mock.calls.every(({ result }) => result !== undefined && result.length <= 40),
     );
-    clickHeader(card, "[agent-completion]");
+    clickHeader(card, "Agent abc · completed");
+    assert.ok(nonBlank(card, 80).includes("Agent run abc: completed."));
     assert.ok(nonBlank(card, 80).includes("END"));
     assert.ok(
       markdown.mock.calls.some(({ result }) => result !== undefined && result.length > 6500),
     );
-    clickHeader(card, "[agent-completion]");
+    clickHeader(card, "Agent abc · completed");
     assert.equal(nonBlank(card, 80).includes("END"), false);
+  });
+
+  nodeIt("names failed and stopped agents and separates their error from the report", async () => {
+    const { renderers, theme } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render);
+    const id = "d22dce5c-b170-4dd6-a220-40f0b9dee40b";
+    for (const [status, error, expectedError, color, output] of [
+      ["failed", "Schema missing", "Schema missing.", "error", "Partial report."],
+      ["stopped", "Stopped by request!", "Stopped by request!", "warning", ""],
+    ] as const) {
+      const header = `Agent run ${id}: ${status}. ${error} For review.\n`;
+      const card = render(
+        {
+          ...makeMessage(header + output, "agent-completion"),
+          details: {
+            id,
+            name: "billing-schema",
+            result: { id, status, error },
+            page: textSpan(header, output),
+          },
+        },
+        baseOptions,
+        theme,
+      );
+      assert.ok(card);
+      const rows = nonBlank(card, 80);
+      assert.match(
+        rows[0] ?? "",
+        new RegExp(`^Agent billing-schema · ${status} · .*to expand`, "u"),
+      );
+      assert.equal(rows[1], expectedError);
+      assert.ok(card.render(80).some((line) => line.includes(theme.fg(color, status))));
+      assert.ok(card.render(80).some((line) => line.includes(theme.fg(color, expectedError))));
+      assert.equal(rows.includes("Partial report."), status === "failed");
+      assert.doesNotMatch(rows.join(" "), /For review|d22dce5c/u);
+      clickHeader(card, "Agent billing-schema");
+      assert.ok(nonBlank(card, 100).join(" ").includes(`${error} For review.`));
+    }
+  });
+
+  nodeIt("keeps the run name and truncated status on narrow native completion cards", async () => {
+    const { renderers } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render);
+    const header = "Agent run 12345678: completed.\n";
+    const output = "A report with a saved tail.";
+    const card = new CustomMessageComponent(
+      {
+        ...makeMessage(header + output, "agent-completion"),
+        details: {
+          id: "12345678",
+          name: "retry-worker",
+          result: { status: "completed" },
+          page: { ...textSpan(header, output), truncated: true },
+        },
+      },
+      render,
+    );
+    for (const width of [46, 47, 48, 39]) {
+      assert.match(nonBlank(card, width)[0] ?? "", /retry-worker · completed · truncated$/u);
+    }
+    assert.match(
+      nonBlank(card, 80)[0] ?? "",
+      /Agent retry-worker · completed · truncated · .*to expand/u,
+    );
+    card.setExpanded(true);
+    assert.match(nonBlank(card, 47)[0] ?? "", /retry-worker · completed · truncated$/u);
+    assert.ok(nonBlank(card, 47).includes(header.trim()));
+  });
+
+  nodeIt("shows the diagnostic after leading blank lines on a native completion card", async () => {
+    const { renderers } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render);
+    const error = `${"\n \t".repeat(1500)}Schema missing\n Check the latest migration`;
+    const header = `Agent run 12345678: failed. ${error} For review.\n`;
+    const output = "Partial report.";
+    const card = new CustomMessageComponent(
+      {
+        ...makeMessage(header + output, "agent-completion"),
+        details: {
+          id: "12345678",
+          name: "retry-worker",
+          result: { status: "failed", error },
+          page: textSpan(header, output),
+        },
+      },
+      render,
+    );
+    assert.deepEqual(nonBlank(card, 80).slice(1), [
+      "Schema missing Check the latest migration.",
+      "Partial report.",
+    ]);
+    card.setExpanded(true);
+    assert.ok(nonBlank(card, 80).includes("Check the latest migration For review."));
   });
 
   nodeIt(
@@ -547,7 +641,7 @@ nodeDescribe("compact card summaries and completion markdown boundaries", () => 
               page: textSpan(failedHeader, "Compiled 14 crates."),
             },
           },
-          ["Agent build-worker · failed", "Build exited 101: unresolved import"],
+          ["Agent build-worker · failed", "Build exited 101: unresolved import."],
         ],
         [
           {
@@ -593,6 +687,32 @@ nodeDescribe("compact card summaries and completion markdown boundaries", () => 
     },
   );
 
+  nodeIt("gives narrow inbound headers to the sender before the expand hint", async () => {
+    const { renderer, theme } = await setupRenderer();
+    const message = makeIntercomFixture();
+    const card = renderer(message, baseOptions, theme);
+    assert.ok(card !== undefined);
+    assert.match(nonBlank(card, 80)[0] ?? "", /From peer-worker-alpha.*to expand/u);
+    const narrowHeader = nonBlank(card, 20)[0] ?? "";
+    assert.match(narrowHeader, /^📨 From peer-/u);
+    assert.doesNotMatch(narrowHeader, /to expand/u);
+    assert.equal(clickHeader(card, "peer-", 20).click?.handled, true);
+    assert.match(renderText(card, 100), /Reply via intercom send to\s+pi-1234567890abcdef/u);
+
+    const shortBody = "OK.";
+    const shortCard = renderer(
+      {
+        ...message,
+        content: shortBody,
+        details: { ...message.details, ...textSpan("", shortBody) },
+      },
+      baseOptions,
+      theme,
+    );
+    assert.ok(shortCard !== undefined);
+    assert.equal(nonBlank(shortCard, 30)[0], "📨 From peer-worker-alpha");
+  });
+
   nodeIt(
     "preserves expanded details, official/legacy fallbacks, and click toggle on fork hosts",
     async () => {
@@ -609,7 +729,13 @@ nodeDescribe("compact card summaries and completion markdown boundaries", () => 
       for (const fallbackOptions of [baseOptions, { ...compactOptions, compactView: false }]) {
         const card = intercomRenderer(intercomMsg, fallbackOptions, theme);
         assert.ok(card !== undefined);
-        assert.match(renderText(card, 100), /\[intercom_message\]/);
+        const narrow = renderText(card, 44);
+        assert.match(narrow, /From peer-worker/);
+        assert.match(narrow, /Verify 32 MiB payload limit/);
+        assert.doesNotMatch(narrow, /workspaces|pi-1234567890abcdef/);
+        const full = intercomRenderer(intercomMsg, { ...fallbackOptions, expanded: true }, theme);
+        assert.ok(full !== undefined);
+        assert.match(renderText(full, 100), /Reply via intercom send to\s+pi-1234567890abcdef/);
       }
 
       // Unsupported record without a valid visible textSpan never redisplays nested message.content.text.
@@ -655,7 +781,7 @@ nodeDescribe("compact card summaries and completion markdown boundaries", () => 
         assert.equal(nonBlank(hostComponent, 80).length, 2);
       } else {
         const officialText = renderText(hostComponent);
-        assert.match(officialText, /\[intercom_message\]/);
+        assert.match(officialText, /From peer-worker-alpha/);
         assert.match(officialText, /Verify 32 MiB payload limit/);
       }
     },

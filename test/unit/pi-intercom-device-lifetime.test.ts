@@ -37,7 +37,8 @@ const cases = [
     "cancel",
     async (remote, signal) => {
       assert.deepEqual(await remote.list("peer", signal), {
-        listings: [{ device: "peer", failure: "not listed: cancelled" }],
+        listings: [],
+        cancelledDevices: ["peer"],
       });
     },
   ],

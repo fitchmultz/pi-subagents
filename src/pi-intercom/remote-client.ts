@@ -1,5 +1,6 @@
 import { lstatSync, type BigIntStats } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import { aborted } from "node:util";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { IntercomClient, type IntercomClientOptions } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
@@ -7,7 +8,7 @@ import { brokerTransitionActive } from "./broker/transition.ts";
 import { readClaimOrderedOwner } from "./broker/upgrade.ts";
 import { loadConfig } from "./config.ts";
 import { REMOTE_CLI_MODEL } from "./remote-metadata.ts";
-import type { SessionInfo } from "./types.ts";
+import type { LastMessageQuery, LastMessageResult, SessionInfo } from "./types.ts";
 
 type Session = Pick<SessionInfo, "name" | "cwd" | "relaySenderId" | "nativeSender" | "originPeer">;
 
@@ -149,4 +150,62 @@ export async function joinBroker(
     attempt.throwIfAborted();
     throw error;
   }
+}
+
+/** One read-only command owns one replacement connection, even for streamed batches. */
+export interface RemoteLastReader extends AsyncDisposable {
+  readonly client: IntercomClient;
+  readonly last: (to: string, query: LastMessageQuery) => Promise<LastMessageResult>;
+}
+
+export async function joinLastBroker(
+  session: Session,
+  signal?: AbortSignal,
+): Promise<RemoteLastReader | undefined> {
+  const initial = await joinBroker(session, signal);
+  if (initial === undefined) {
+    return;
+  }
+  const lifetime = new AbortController();
+  const scope = signal === undefined ? lifetime.signal : AbortSignal.any([signal, lifetime.signal]);
+  let current = initial;
+  let replacement:
+    | { readonly from: IntercomClient; readonly task: Promise<IntercomClient | undefined> }
+    | undefined;
+  const readers = new Set([initial]);
+  async function rejoin(
+    from: IntercomClient,
+    attempt: AbortSignal,
+  ): Promise<IntercomClient | undefined> {
+    attempt.throwIfAborted();
+    if (from !== current) {
+      return current;
+    }
+    if (replacement?.from !== from) {
+      const task = joinBroker(session, scope).then((client) => {
+        if (client !== undefined) {
+          readers.add(client);
+          current = client;
+        }
+        return client;
+      });
+      replacement = { from, task };
+    }
+    const { task } = replacement;
+    await Promise.race([task, aborted(attempt, lifetime)]);
+    attempt.throwIfAborted();
+    return await task;
+  }
+  return {
+    client: initial,
+    last(to: string, query: LastMessageQuery): Promise<LastMessageResult> {
+      const from = current;
+      return from.last({ to, exact: true }, query, scope, (attempt) => rejoin(from, attempt));
+    },
+    async [Symbol.asyncDispose](): Promise<void> {
+      lifetime.abort();
+      await Promise.allSettled(replacement === undefined ? [] : [replacement.task]);
+      await Promise.all([...readers].map((client) => client.disconnect()));
+    },
+  };
 }

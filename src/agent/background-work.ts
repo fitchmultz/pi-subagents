@@ -172,6 +172,8 @@ export class BackgroundWait {
   /** Only an actual native start ends a wait by resuming foreground work. */
   foregroundStarted(): void {
     if (this.phase === "waiting" && this.backgroundOnly) {
+      this.record([]);
+      this.wake.raise();
       this.backgroundOnly = false;
       this.observe?.("resume");
     }
@@ -181,13 +183,12 @@ export class BackgroundWait {
    * an idle session would hold job notices back. A wake that starts first takes it as steering.
    */
   guide(prompt: string): void {
-    const prompted = this.session.prompt(prompt, {
-      expandPromptTemplates: false,
-      streamingBehavior: "steer",
-    });
-    prompted.catch(() => {
-      // settled() observes this failure.
-    });
+    const prompted = this.session
+      .prompt(prompt, { expandPromptTemplates: false, streamingBehavior: "steer" })
+      .catch((error: unknown) => {
+        // A rejected submission doesn't settle the assignment or cancel its live work.
+        this.onError?.(error);
+      });
     this.prompts.push(prompted);
     this.record([]);
     this.wake.raise();
@@ -226,7 +227,7 @@ export class BackgroundWait {
     if (this.phase !== "waiting" || (idle && work.length === 0)) {
       return true;
     }
-    this.record(this.session.isIdle ? work : []);
+    this.record(idle ? work : []);
     if (idle && !this.backgroundOnly) {
       this.backgroundOnly = true;
       this.observe?.("wait");

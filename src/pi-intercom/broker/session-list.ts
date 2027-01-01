@@ -1,7 +1,7 @@
 import type net from "node:net";
 import { errorMessage, type UnknownRecord } from "../../shared/unknown.ts";
 import { resolveSessionTarget } from "../session-targets.ts";
-import type { SessionInfo } from "../types.ts";
+import type { RosterVersion, SessionInfo, SessionListRow } from "../types.ts";
 import type { DeviceLeads } from "./device-leads.ts";
 import {
   frameSizeError,
@@ -11,7 +11,7 @@ import {
   writeFrame,
 } from "./framing.ts";
 import type { ParkablePeer, ParkedSessions } from "./parked.ts";
-import { projectLeads } from "./project-leads.ts";
+import { isRemoteReader, projectLeads, ProjectRoster, projectRead } from "./project-leads.ts";
 import { BROKER_RECOVERING, type RecoveryRoster } from "./recovery.ts";
 import type { SiblingGroups } from "./sibling-groups.ts";
 import { canSeeSession } from "./targets.ts";
@@ -32,23 +32,35 @@ interface ListState {
   readonly generation: string;
 }
 
+type RosterKind = "siblings" | "project";
+
 export class SessionLists {
   private readonly lowerSessionIds = new Map<string, Set<string>>();
+  private readonly ordered = new Map<string, number>();
+  private readonly siblingReads = new WeakMap<ParkablePeer, number>();
+  private readonly projectReads = new WeakMap<ParkablePeer, number>();
   private readonly state: ListState;
+  readonly projects: ProjectRoster;
+  private order = 0;
   // Order completed snapshots from different connections within this broker generation.
   private revision = 0;
 
   constructor(state: ListState) {
     this.state = state;
+    this.projects = new ProjectRoster(state.sessions);
   }
 
   index(id: string): void {
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower) ?? new Set<string>();
     this.lowerSessionIds.set(lower, bucket.add(id));
+    if (!this.ordered.has(id)) {
+      this.ordered.set(id, ++this.order);
+    }
   }
 
   delete(id: string): void {
+    this.ordered.delete(id);
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower);
     bucket?.delete(id);
@@ -59,6 +71,7 @@ export class SessionLists {
 
   clear(): void {
     this.lowerSessionIds.clear();
+    this.ordered.clear();
   }
 
   private listed(entry: ParkablePeer): SessionInfo {
@@ -121,23 +134,7 @@ export class SessionLists {
       if (!session) {
         throw new Error("Sender session not found");
       }
-      const watch =
-        msg["siblings"] === true &&
-        msg["siblingChanges"] === 1 &&
-        msg["stream"] === true &&
-        canWatch;
-      if (watch && this.state.recovery.visible(session.info, true) !== undefined) {
-        throw new Error(BROKER_RECOVERING);
-      }
-      const frames = watch
-        ? sessionListFrames(requestId, this.state.groups.activeSiblings(session.info), true)
-        : this.listFrames(session, msg, requestId);
-      for (const frame of frames) {
-        writeFrame(socket, frame);
-      }
-      if (watch) {
-        this.state.groups.watch(session.info);
-      }
+      this.writeList(socket, session, msg, requestId, this.rosterKind(session, msg, canWatch));
     } catch (error) {
       const frame = serializeFrame({
         type: "sessions",
@@ -150,6 +147,102 @@ export class SessionLists {
       } else {
         socket.destroy();
       }
+    }
+  }
+
+  private rosterKind(
+    peer: ParkablePeer,
+    msg: UnknownRecord,
+    canWatch: boolean,
+  ): RosterKind | undefined {
+    if (
+      msg["siblings"] === true &&
+      msg["siblingChanges"] === 1 &&
+      msg["stream"] === true &&
+      canWatch
+    ) {
+      if (this.state.recovery.visible(peer.info, true) !== undefined) {
+        throw new Error(BROKER_RECOVERING);
+      }
+      return "siblings";
+    }
+    if (msg["projectLeads"] === true && msg["siblings"] !== true && !isRemoteReader(peer.info)) {
+      if (this.state.recovery.projectPending(peer)) {
+        throw new Error(BROKER_RECOVERING);
+      }
+      return "project";
+    }
+    return;
+  }
+
+  private writeList(
+    socket: net.Socket,
+    session: ParkablePeer,
+    msg: UnknownRecord,
+    requestId: string,
+    kind: RosterKind | undefined,
+  ): void {
+    const reads = kind === "siblings" ? this.siblingReads : this.projectReads;
+    const delta =
+      kind !== undefined && msg["roster"] === 1 && msg["stream"] === true
+        ? this.rosterQuery(session, kind, requestId, reads.get(session), msg["rosterRevision"])
+        : undefined;
+    let frames = delta?.frames;
+    frames ??=
+      kind === "siblings"
+        ? sessionListFrames(requestId, this.state.groups.activeSiblings(session.info), true)
+        : this.listFrames(session, msg, requestId);
+    for (const frame of frames) {
+      writeFrame(socket, frame);
+    }
+    if (kind === undefined) {
+      return;
+    }
+    if (delta === undefined) {
+      reads.delete(session);
+    } else {
+      reads.set(session, delta.version.revision);
+    }
+    if (kind === "siblings") {
+      this.state.groups.watch(session.info);
+    } else {
+      projectRead(session);
+    }
+  }
+
+  private rosterQuery(
+    session: ParkablePeer,
+    kind: RosterKind,
+    requestId: string,
+    last: number | undefined,
+    supplied: unknown,
+  ): { frames: string[]; version: RosterVersion } | undefined {
+    const since = last === supplied ? last : undefined;
+    const { rows, version } =
+      kind === "siblings"
+        ? this.state.groups.roster(session.info, since)
+        : this.projects.roster(session, since);
+    const payload: SessionListRow[] = rows.map((row) => {
+      if (typeof row === "string") {
+        return row;
+      }
+      const order = this.ordered.get(row.id);
+      if (order === undefined) {
+        throw new Error("Unindexed roster row");
+      }
+      return [order, row];
+    });
+    if (kind === "project" && session.lead !== undefined) {
+      payload.push(...this.state.deviceLeads.matches(session));
+    }
+    try {
+      return {
+        frames: sessionListFrames(requestId, payload, true, undefined, { roster: version }),
+        version,
+      };
+    } catch {
+      // An old-format row at the frame limit can still fit without its rank.
+      return;
     }
   }
 

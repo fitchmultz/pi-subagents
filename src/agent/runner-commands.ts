@@ -22,6 +22,23 @@ interface GuidanceRun {
   readonly wait?: BackgroundWait | undefined;
 }
 
+function receiptNames(directory: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  try {
+    // Listing names alone doesn't prove they are reachable without search permission.
+    fs.accessSync(directory, fs.constants.X_OK);
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      // A Termux publication's symbolic link only counts if its target exists.
+      if (!entry.isSymbolicLink() && entry.name.endsWith(".json")) {
+        names.add(entry.name);
+      }
+    }
+  } catch {
+    // An unlistable directory may still allow individual lookups.
+  }
+  return names;
+}
+
 /** Reads the durable inbox and owns actor-local command admission receipts. */
 export class CommandInbox {
   private readonly base: string;
@@ -46,8 +63,12 @@ export class CommandInbox {
     return path.join(this.dir, "commands");
   }
 
+  private get admissions(): string {
+    return path.join(this.dir, "admissions");
+  }
+
   private admissionPath(id: string): string {
-    return path.join(this.dir, "admissions", `${safeId(id)}.json`);
+    return path.join(this.admissions, `${safeId(id)}.json`);
   }
 
   launch(command: Command): Launch | undefined {
@@ -131,13 +152,14 @@ export class CommandInbox {
     return session.isIdle && work.wait === undefined ? "stale" : "accepted";
   }
 
-  private pendingCommand(file: string): Command | undefined {
+  private pendingCommand(file: string, receipts: ReadonlySet<string>): Command | undefined {
     const identity = fileStamp(file);
     const cached = this.validated.get(file);
+    const checkedId =
+      identity !== undefined && cached?.identity === identity ? cached.id : undefined;
     if (
-      identity !== undefined &&
-      cached?.identity === identity &&
-      fs.existsSync(this.admissionPath(cached.id))
+      checkedId !== undefined &&
+      (receipts.has(`${checkedId}.json`) || fs.existsSync(this.admissionPath(checkedId)))
     ) {
       return;
     }
@@ -148,6 +170,11 @@ export class CommandInbox {
       // A replacement during validation must not inherit the old body's validated identity.
       if (identity !== undefined && fileStamp(file) === identity) {
         this.validated.set(file, { identity, id: command.id });
+      }
+      // A fresh actor still validates bodies. Use the validated ID, not the filename,
+      // to keep admitted payloads out of the pending queue and its sort.
+      if (command.id !== checkedId && receipts.has(`${command.id}.json`)) {
+        return;
       }
     }
     return command;
@@ -164,12 +191,19 @@ export class CommandInbox {
       }
       throw error;
     }
-    return entries
-      .filter((file) => file.endsWith(".json"))
-      .flatMap((file) => {
-        const command = this.pendingCommand(path.join(dir, file));
-        return command ? [command] : [];
-      })
-      .sort((a, b) => a.createdAt - b.createdAt);
+    if (entries.length === 0) {
+      return [];
+    }
+    const receipts = receiptNames(this.admissions);
+    const pending: Command[] = [];
+    for (const file of entries) {
+      if (file.endsWith(".json")) {
+        const command = this.pendingCommand(path.join(dir, file), receipts);
+        if (command) {
+          pending.push(command);
+        }
+      }
+    }
+    return pending.sort((a, b) => a.createdAt - b.createdAt);
   }
 }

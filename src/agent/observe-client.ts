@@ -23,7 +23,12 @@ import { createMessageReader, writeFrame } from "../pi-intercom/broker/framing.t
 import { assertValid } from "../shared/schema.ts";
 import type { ObservationIdentity } from "./observation.ts";
 import type { Launch } from "./contracts.ts";
-export type Watch = { launch: Launch; identity?: ObservationIdentity | undefined };
+import type { TranscriptEnd } from "./observe-model.ts";
+export type Watch = {
+  launch: Launch;
+  identity?: ObservationIdentity | undefined;
+  transcriptEnd?: TranscriptEnd | undefined;
+};
 
 const activitySchema = obj(
   {

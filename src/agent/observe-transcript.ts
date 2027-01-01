@@ -6,6 +6,7 @@ import type { NativeRecord } from "../shared/native-journal.ts";
 import type { ObservationClient, ViewedTool } from "./observe-client.ts";
 import { Card, type CardOptions } from "./observe-card.ts";
 import { actionHints, actionText, Container, Text, TruncatedText } from "./observe-layout.ts";
+import { sameTranscriptEnd, type TranscriptEnd } from "./observe-model.ts";
 
 export interface EntryAnchor {
   id: string;
@@ -83,6 +84,9 @@ export class ObserverTranscript extends Container {
   private readonly file: string;
   private readonly sessionId: string;
   private backingJournal?: ConversationJournal | undefined;
+  private readonly readEnd: (() => TranscriptEnd | undefined) | undefined;
+  private transcriptEnd?: TranscriptEnd | undefined;
+  private historicalLeaf?: string | null | undefined;
   readonly positions: Array<{ id: string; start: number; end: number }> = [];
   private readonly loadingRow = new TruncatedText("Loading published content…");
   private readonly cards = new Map<string, Card>();
@@ -115,21 +119,36 @@ export class ObserverTranscript extends Container {
     hideThinking: boolean;
     changed: (event: TranscriptChange) => void;
     loaded: () => void;
+    readEnd?: (() => TranscriptEnd | undefined) | undefined;
   }) {
     super();
     this.file = options.file;
     this.sessionId = options.sessionId;
+    this.readEnd = options.readEnd;
     this.display = { tui: options.tui, cwd: options.cwd, hideThinking: options.hideThinking };
     this.changed = options.changed;
     this.loaded = options.loaded;
   }
   get journal(): ConversationJournal {
-    this.backingJournal ??= new ConversationJournal(this.file, this.sessionId);
+    this.backingJournal ??= new ConversationJournal(this.file, this.sessionId, this.readEnd?.());
     return this.backingJournal;
+  }
+  get indexed(): boolean {
+    return this.journal.native.indexed || this.anchored;
+  }
+  private get anchored(): boolean {
+    const entryId = this.readEnd?.()?.entryId;
+    return entryId !== undefined && this.journal.native.byId.has(entryId);
+  }
+  get scopeChanged(): boolean {
+    return !sameTranscriptEnd(this.readEnd?.(), this.transcriptEnd);
   }
   hasNewerActivity(client?: ObservationClient): boolean {
     if (this.backingJournal === undefined) {
       return false;
+    }
+    if (this.transcriptEnd !== undefined) {
+      return this.backingJournal.historicalLeaf(this.transcriptEnd) !== this.historicalLeaf;
     }
     const native = this.backingJournal.native;
     if (native.records.length > this.syncedRecords) {
@@ -145,34 +164,39 @@ export class ObserverTranscript extends Container {
     return live.length > 0 && live !== this.syncedLive;
   }
   observe(client?: ObservationClient): void {
-    const active = activeClient(client);
+    const end = this.readEnd?.();
+    const active = end === undefined ? activeClient(client) : undefined;
     const native = this.journal.native;
-    native.refresh();
-    this.waiting = !native.indexed;
+    native.limitTo(end?.entryId === undefined ? end?.prefix : undefined);
+    // An exact historical receipt needs no indexing of later attempts. Keep the
+    // generation check even when new bytes cannot affect this view.
+    native.refresh(this.anchored ? 0 : undefined);
+    this.waiting = !this.indexed;
     if (active && !active.settle((id) => native.byId.has(id))) {
       this.waiting = true;
     }
   }
-  private refresh(client?: ObservationClient): boolean {
-    const active = activeClient(client);
+  sync(client?: ObservationClient): boolean {
+    const end = this.readEnd?.();
+    const active = end === undefined ? activeClient(client) : undefined;
     this.observe(active);
+    const historicalLeaf = end === undefined ? undefined : this.journal.historicalLeaf(end);
+    const leaf = end === undefined ? active?.leaf : historicalLeaf;
     const anchor = this.window.kind === "history" ? this.window.before : "";
-    const revision = `${this.journal.native.records.length}:${active?.revision ?? -1}:${anchor}`;
+    const revision =
+      end === undefined
+        ? `${this.journal.native.records.length}:${active?.revision ?? -1}:${anchor}`
+        : `historical:${historicalLeaf ?? ""}:${anchor}`;
+    this.transcriptEnd = end;
+    this.historicalLeaf = historicalLeaf;
     if (revision === this.revision && active === this.client) {
       return false;
     }
     this.revision = revision;
     this.client = active;
-    return true;
-  }
-  sync(client?: ObservationClient): boolean {
-    const active = activeClient(client);
-    if (!this.refresh(active)) {
-      return false;
-    }
-    const entries = this.journal.entries(active?.leaf);
+    const entries = this.journal.entries(leaf);
     this.entries = entries;
-    this.syncedRecords = this.recordCoverage(active?.leaf);
+    this.syncedRecords = end === undefined ? this.recordCoverage(leaf) : 0;
     this.syncedLive = liveSignature(active);
     const stop = this.boundary(entries);
     const start = Math.max(0, stop - 24);

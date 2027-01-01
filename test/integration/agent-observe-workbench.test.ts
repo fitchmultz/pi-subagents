@@ -241,6 +241,45 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
   );
   terminal.send("a");
   await waitAll(fx, ["FAIL_TRANSCRIPT"], "a cycles back to the failed child");
+
+  terminal.send("\r");
+  await waitAll(fx, ["tab list"], "Enter focuses the failed child's short transcript");
+  terminal.send("\x1b[B");
+  fx.screen.renderNow();
+  assert.match(
+    shown(),
+    /Failed · end of transcript/u,
+    "Down leaves a fully visible failure at end",
+  );
+  assert.match(shown(), /│ ?◉ \[\d+\/\d+\] ✗ fail-run/u, "the inspector marks keyboard focus");
+  assert.match(shown(), /○ ✗ fail-run/u, "the roster still marks the watched row without focus");
+
+  terminal.setSize(196, 61);
+  terminal.send("i");
+  await waitAll(
+    fx,
+    ["Identity & Lineage", "Model:", "Assignment preview:", "Failed · end of transcript"],
+    "a tall Details drawer shows the failed run's metadata without clipping the follow strip",
+  );
+  terminal.setSize(46, 18);
+  await until(
+    () =>
+      visibleWidth(lines()[0] ?? "") === 46 &&
+      shown().includes("Identity & Lineage") &&
+      lines().at(-1)?.includes("↑↓ scroll") === true,
+    "resize the open Details drawer to 46 columns",
+    shown,
+  );
+  for (let page = 0; !shown().includes("Assignment preview:") && page < 12; page++) {
+    terminal.send("\x1b[6~");
+    fx.screen.renderNow();
+  }
+  assert.match(shown(), /Assignment preview:/u, "Details can reach the last section at 46 columns");
+  assert.match(shown(), /Failed · end of transcript/u);
+  terminal.send("\x1b");
+  await waitAll(fx, ["tab list"], "Escape returns focus to the inspector");
+  terminal.send("\t");
+  await waitAll(fx, ["tab read"], "Tab returns focus to the narrow roster");
 }
 
 async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
@@ -456,7 +495,7 @@ async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<v
   assert.ok(worker3Row >= 0, "worker-03 row is visible in wide roster");
   const dividerX = (lines()[worker3Row] ?? "").indexOf("│");
   assert.ok(dividerX > 10, "wide vertical divider locates trailing column of roster row");
-  terminal.clickAt(dividerX - 2, worker3Row);
+  terminal.clickAt(dividerX - 3, worker3Row); // Leave the gutter and roster scrollbar outside the click.
   await waitAll(fx, ["W03_MARKER"], "clicking trailing whitespace of roster row selects child");
 
   terminal.send("\x1b[<64;10;5M");
@@ -539,5 +578,95 @@ nodeTest(
     await verifyDetailsEscThinkingAndMouse(fx);
     await openCommand;
     assert.equal(runtime.session.isStreaming, false, "workbench navigation never wakes a model");
+  },
+);
+
+nodeTest(
+  "the Active roster counts only live work while retaining a finished reading",
+  async (t) => {
+    const session = await createObserveTuiSession(t, {
+      prefix: "observer-finished-",
+      providerName: "observe-finished",
+      observerMode: "manual",
+      prepare: ({ root, base, owner }) => {
+        const identity = { ...ownIdentity(), token: "workbench-actor" };
+        for (const [index, name] of ["working", "waiting", "finishing"].entries()) {
+          publishWorkbenchRun({
+            root,
+            base,
+            owner,
+            identity,
+            spec: {
+              id: name,
+              name,
+              createdAt: Date.now() + index,
+              live: true,
+              messages: [
+                ...Array.from({ length: 45 }, (_, row) => `Record ${row}`),
+                `TAIL_${name}`,
+              ],
+            },
+          });
+        }
+        write(path.join(base, "waiting", "waiting.json"), {
+          since: Date.now(),
+          work: [{ id: "check", description: "Verify build" }],
+        });
+      },
+    });
+    const { terminal, shown, lines, sendCommand } = session;
+    const screen = session.screen();
+    const wait = (parts: readonly string[], reason: string) =>
+      until(() => parts.every((part) => shown().includes(part)), reason, shown);
+    terminal.setSize(136, 30);
+    await wait(["Agents: 3 active"], "initial live roster");
+    const open = sendCommand("/agents finishing");
+    await wait(["Active 3", "Running (2)", "Waiting (1)", "TAIL_finishing"], "mixed live groups");
+    terminal.send("\x1b[H");
+    await wait(["Record 25", "Reading earlier", "end live"], "reading before settlement");
+
+    write(path.join(session.base, "finishing", "result.json"), {
+      id: "finishing",
+      owner: session.owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+    session.reconcile();
+    await wait(
+      ["Active 2", "Running (1)", "Waiting (1)", "Finished (1)", "Record 25", "end latest"],
+      "settlement updates counts and preserves the history position",
+    );
+    assert.doesNotMatch(shown(), /end live/u);
+    terminal.click(screen, "end latest");
+    await wait(
+      ["Completed · end of transcript", "TAIL_finishing"],
+      "footer opens the finished tail",
+    );
+
+    terminal.click(screen, "▾ Finished");
+    await wait(
+      ["▸ Finished (1)", "Active 2", "TAIL_finishing"],
+      "collapsed group keeps the reading",
+    );
+    terminal.click(screen, "▸ Finished");
+    await wait(["▾ Finished (1)"], "finished runs can be shown again");
+    terminal.click(screen, "working");
+    await wait(["TAIL_working", "Following live"], "a live child is still selectable");
+    terminal.send("\t");
+    await wait(["enter read"], "focus the roster before selecting the last row");
+    terminal.send("\x1b[F");
+    await wait(["Completed · end of transcript", "TAIL_finishing"], "roster End selects the pin");
+
+    terminal.setSize(46, 18);
+    await until(
+      () =>
+        visibleWidth(lines()[0] ?? "") === 46 &&
+        shown().includes("Active 2") &&
+        shown().includes("TAIL_finishing"),
+      "the narrow roster retains the count and selected reading",
+      shown,
+    );
+    terminal.send("\x1b");
+    await open;
   },
 );

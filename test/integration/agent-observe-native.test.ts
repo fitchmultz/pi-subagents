@@ -14,11 +14,12 @@ import {
 } from "@earendil-works/pi-tui";
 import { spy } from "sinon";
 import type { ObservationClient } from "../../src/agent/observe-client.ts";
+import { renderCompactResult } from "../../src/shared/compact-cards.ts";
 import {
+  CaptureTerminal,
   components,
   observesNativeProgress,
   until,
-  type CaptureTerminal,
 } from "../support/agent-observe-integration.ts";
 import { createObserveTuiSession, visibleText } from "../support/agent-observe-tui.ts";
 import { assertDefined, record } from "../support/assertions.ts";
@@ -207,24 +208,26 @@ async function verifyFullscreenMouseControls(options: {
   const screen = view;
   const screenLines = () => screen.getScreenLines().map(stripTerminalSequences);
   const click = (text: string) => terminal.click(screen, text);
+  const frame = () => screenLines().join("\n");
   const before = requests(root);
 
-  assert.ok(screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")));
-  assert.ok(
-    !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
-    "one long logical line stays visually collapsed",
-  );
-  click("DELEGATE_OUTPUT_START");
+  const summary = "watch-child 雪 · Launch recorded";
+  const receiptNote = /Completion\s+arrives\s+automatically\./u;
+  const showsSummary = () =>
+    screenLines().some((line) => line.includes(summary) && line.includes("to expand"));
+  await until(showsSummary, "settled delegate card summarizes the launch receipt", frame);
+  assert.doesNotMatch(frame(), receiptNote, "the full launch receipt is collapsed");
+  click(summary);
   await until(
-    () => screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
-    "native card click expands the complete tool result",
+    () => receiptNote.test(frame()) && !showsSummary(),
+    "native card click expands the actual launch receipt",
+    frame,
   );
-  click("DELEGATE_OUTPUT_END");
+  click("automatically.");
   await until(
-    () =>
-      screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")) &&
-      !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
-    "native card click collapses the tool result",
+    () => showsSummary() && !receiptNote.test(frame()),
+    "native card click collapses back to the launch summary",
+    frame,
   );
 
   terminal.clear();
@@ -267,6 +270,47 @@ async function verifyFullscreenMouseControls(options: {
   terminal.setSize(100);
   assert.equal(requests(root), before, "mouse controls do not send or wake a model");
 }
+
+nodeTest("native fullscreen card collapses a generic long logical tool output line", async (t) => {
+  sdk.initTheme("dark", false);
+  const terminal = new CaptureTerminal();
+  const screen = new TuiAltScreen(terminal);
+  t.after(() => screen.stop());
+  const card = new sdk.ToolExecutionComponent(
+    "delegate",
+    "generic-output",
+    {},
+    {},
+    { renderResult: renderCompactResult },
+    screen,
+    process.cwd(),
+  );
+  card.updateResult({
+    content: [
+      { type: "text", text: `OUTPUT_START ${"wrapped 雪😀 output ".repeat(100)} OUTPUT_END` },
+    ],
+    details: {},
+    isError: false,
+  });
+  screen.addChild(card);
+  screen.start();
+
+  const lines = () => screen.getScreenLines().map(stripTerminalSequences);
+  const frame = () => lines().join("\n");
+  const collapsed = () => /OUTPUT_START[\s\S]*more lines.*to expand/u.test(frame());
+  await until(collapsed, "the generic preview renders with an expand hint", frame);
+  assert.equal(lines().filter((line) => line.includes("wrapped 雪😀 output")).length, 4);
+  assert.doesNotMatch(frame(), /OUTPUT_END/u);
+
+  terminal.click(screen, "OUTPUT_START");
+  await until(() => frame().includes("OUTPUT_END"), "click reveals the full long line", frame);
+  terminal.click(screen, "OUTPUT_END");
+  await until(
+    () => collapsed() && !frame().includes("OUTPUT_END"),
+    "click restores the generic visual preview",
+    frame,
+  );
+});
 
 for (const tuiMode of ["fullscreen", "regular"] as const) {
   nodeTest(

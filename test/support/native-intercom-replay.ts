@@ -55,23 +55,28 @@ export function registeredTool(
     id: string,
     params: Readonly<Record<string, unknown>>,
     signal: AbortSignal,
+    onUpdate?: (update: PublishedToolResult) => void,
   ) => Promise<PublishedToolResult>;
 } {
   const tool = session.agent.state.tools.find((candidate) => candidate.name === name);
   assertDefined(tool);
   return {
-    async execute(id, params, signal) {
-      const published: unknown = await tool.execute(id, params, signal);
-      const result = record(published);
-      const isError = result["isError"];
-      assert.ok(isError === undefined || typeof isError === "boolean");
-      const content = records(result["content"]).map((part) => ({
-        type: text(part["type"]),
-        text: text(part["text"]),
-      }));
-      return { content, details: result["details"], isError };
+    async execute(id, params, signal, onUpdate) {
+      return parse(
+        await tool.execute(id, params, signal, onUpdate && ((update) => onUpdate(parse(update)))),
+      );
     },
   };
+  function parse(published: unknown): PublishedToolResult {
+    const result = record(published);
+    const isError = result["isError"];
+    assert.ok(isError === undefined || typeof isError === "boolean");
+    const content = records(result["content"]).map((part) => ({
+      type: text(part["type"]),
+      text: text(part["text"]),
+    }));
+    return { content, details: result["details"], isError };
+  }
 }
 
 export function executeIntercom(

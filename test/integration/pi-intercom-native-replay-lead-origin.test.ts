@@ -8,6 +8,8 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import { isRecord } from "../../src/shared/unknown.ts";
+import { createMessageReader } from "../../src/pi-intercom/broker/framing.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { assertDefined } from "../support/assertions.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
@@ -144,7 +146,20 @@ function holdFirstProjectReply(t: TestContext) {
     },
   );
   return {
-    text: () => Buffer.concat(held).toString(),
+    hasCompleteRoster(name: string) {
+      const state = { found: false, complete: false };
+      const read = createMessageReader(
+        (msg) => {
+          if (isRecord(msg) && msg["type"] === "sessions") {
+            state.found ||= JSON.stringify(msg["sessions"]).includes(name);
+            state.complete ||= msg["more"] === false;
+          }
+        },
+        (error) => assert.fail(error.message),
+      );
+      read(Buffer.concat(held));
+      return state.found && state.complete;
+    },
     take() {
       const chunks = held.splice(0);
       return () => replay?.(chunks);
@@ -175,12 +190,10 @@ for (const inFlight of [false, true]) {
         async (context) => {
           seen.push(notices(context));
           if (held) {
-            await waitFor(() => {
-              const reply = held.text();
-              return (
-                reply.includes("old-origin-lead") && reply.includes('"more":false,"sessions":[]}')
-              );
-            }, "complete old roster from the broker");
+            await waitFor(
+              () => held.hasCompleteRoster("old-origin-lead"),
+              "complete old roster from the broker",
+            );
           }
           const deliverOld = held?.take();
           execFileSync("git", ["-C", cwd, "remote", "set-url", "origin", originUrl("new")]);
@@ -249,10 +262,10 @@ nodeTest(
     reader.faux.setResponses([
       async (context) => {
         seen.push(leadContext(context));
-        await waitFor(() => {
-          const reply = held.text();
-          return reply.includes("old-origin-lead") && reply.includes('"more":false,"sessions":[]}');
-        }, "old-origin roster held past the first model observation");
+        await waitFor(
+          () => held.hasCompleteRoster("old-origin-lead"),
+          "old-origin roster held past the first model observation",
+        );
         deliverOld = held.take();
         return fauxAssistantMessage([fauxToolCall("swap_origin", {})], { stopReason: "toolUse" });
       },

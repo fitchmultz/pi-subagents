@@ -8,6 +8,7 @@ import { test as nodeTest } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { BROKER_REGISTRATION_TIMEOUT_MS } from "../../src/pi-intercom/broker/connection.ts";
 import { createMessageReader } from "../../src/pi-intercom/broker/framing.ts";
+import { projectRead } from "../../src/pi-intercom/broker/project-leads.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { record, text } from "../support/assertions.ts";
 import { createNativeIntercomReplay } from "../support/native-intercom-replay.ts";
@@ -24,7 +25,7 @@ const publicationFixture = createPassiveReplayFixtures(fixture);
 for (const outcome of ["expiry", "empty publication", "new publication"] as const) {
   nodeTest(`a planned lead EOF retains the committed snapshot until ${outcome}`, async (t) => {
     const f = publicationFixture(t);
-    const { leads, reader } = await f.localDevice({
+    const { leads, peer, reader } = await f.localDevice({
       device: "far",
       otherDevices: ["mobile"],
       passiveDevices: ["mobile"],
@@ -47,8 +48,9 @@ for (const outcome of ["expiry", "empty publication", "new publication"] as cons
       ...header,
       row: { id, cwd: ".", model: "fixture", leadSignals: f.work.leadSignals },
     });
-    const ids = () => leads.matches(f.reader).map((peer) => peer.id);
+    const ids = () => leads.matches(f.reader).map((lead) => lead.id);
     const noticed = () => once(reader, "data", { signal: AbortSignal.timeout(5_000) });
+    const writes = t.mock.method(peer.socket, "write");
     try {
       const incumbent = await open();
       const published = Promise.withResolvers<unknown>();
@@ -59,6 +61,8 @@ for (const outcome of ["expiry", "empty publication", "new publication"] as cons
       const [, ack] = await Promise.all([initial, published.promise]);
       assert.deepEqual(ack, { type: "published", leadHandoff: 1 });
       assert.deepEqual(ids(), ["committed@mobile"]);
+      // This fixture bypasses the list router. Mirror the successful project list boundary.
+      projectRead(peer);
 
       t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
       leads.receive(incumbent.socket, marker);
@@ -74,6 +78,7 @@ for (const outcome of ["expiry", "empty publication", "new publication"] as cons
         leads.receive(next.socket, marker);
         assert.deepEqual(ids(), ["committed@mobile"], "no hold or visibility for uncommitted rows");
       }
+      assert.equal(writes.mock.callCount(), 1, "holding the same snapshot does not invalidate it");
       const changed = noticed();
       if (outcome === "expiry") {
         t.mock.timers.tick(1);
@@ -81,8 +86,13 @@ for (const outcome of ["expiry", "empty publication", "new publication"] as cons
         leads.receive(next.socket, header);
       }
       await changed;
+      assert.equal(writes.mock.callCount(), 2, "only the replacement or expiry invalidates");
+      const expected = outcome === "new publication" ? ["successor@mobile"] : [];
+      assert.deepEqual(ids(), expected);
+      projectRead(peer);
       t.mock.timers.tick(BROKER_REGISTRATION_TIMEOUT_MS);
-      assert.deepEqual(ids(), outcome === "new publication" ? ["successor@mobile"] : []);
+      assert.deepEqual(ids(), expected, "the old hold cannot change the resulting snapshot");
+      assert.equal(writes.mock.callCount(), 2, "no further invalidation after the hold is gone");
       assert.deepEqual(f.devices.calls(), []);
     } finally {
       for (const socket of peers) {

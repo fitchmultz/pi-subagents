@@ -9,6 +9,12 @@ import { BROKER_TRANSITION_NAME } from "./broker/transition.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import { resolveRosterTarget } from "./connected-target.ts";
 import {
+  publicationFrames,
+  publishLeadHeader,
+  sameLeadFrames,
+  type LeadFrames,
+} from "./device-lead-wire.ts";
+import {
   DETACH_PRIVATE_SSH,
   lastLine,
   noReply,
@@ -117,6 +123,8 @@ export const SSH_TIMEOUT_MS = 30_000;
 export const PUBLISH_LIVENESS_STALE_MS = 60_000;
 export const PUBLISH_PROBE_TIMEOUT_MS = 5000;
 
+const EMPTY_LEADS: LeadFrames = new Map();
+
 /** One stream per destination, only while there is work to publish. EOF withdraws
  * the snapshot even when the sending broker is killed without running cleanup. */
 export function publishDeviceLeads(
@@ -125,9 +133,9 @@ export function publishDeviceLeads(
   onClose: (published: boolean, withdrawn: boolean) => void,
 ): {
   readonly closed: Promise<void>;
-  readonly update: (frames: readonly string[]) => void;
-  readonly withdraw: (frame: string) => void;
-  readonly handoff: (until: number, frames: readonly string[]) => void;
+  readonly update: (frames: LeadFrames) => void;
+  readonly withdraw: () => void;
+  readonly handoff: (until: number, frames: LeadFrames) => void;
   readonly probe: () => void;
   readonly stop: () => void;
 } {
@@ -137,16 +145,28 @@ export function publishDeviceLeads(
   });
   const stopSsh = privateSshStop(ssh);
   const closed: PromiseWithResolvers<void> = Promise.withResolvers();
+  const header = publishLeadHeader(origin);
+  const commit = JSON.stringify({ ...header, leadPatch: 1 });
   let lastHeardAt: number | undefined;
   let deadline: NodeJS.Timeout | undefined;
   let publishDeadlineAt: number | undefined;
-  let pending: readonly string[] | undefined;
-  let sent: readonly string[] = [];
+  let pending: LeadFrames | undefined;
+  let sent = EMPTY_LEADS;
+  let writing: Generator<string> | undefined;
+  let pongPending = false;
+  let handoffUntil: number | undefined;
   let withdrawing = false;
   let supportsHandoff = false;
+  let supportsPatch = false;
   let closingForHandoff = false;
+  let stopped = false;
   function stop() {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
     pending = undefined;
+    writing = undefined;
     clearTimeout(deadline);
     deadline = undefined;
     publishDeadlineAt = undefined;
@@ -156,6 +176,7 @@ export function publishDeviceLeads(
   }
   function probe() {
     if (
+      !stopped &&
       !withdrawing &&
       !deadline &&
       lastHeardAt !== undefined &&
@@ -163,40 +184,68 @@ export function publishDeviceLeads(
     ) {
       publishDeadlineAt ??= performance.now() + PUBLISH_PROBE_TIMEOUT_MS;
       deadline = setTimeout(stop, PUBLISH_PROBE_TIMEOUT_MS).unref();
-      writeFrame(
-        ssh.stdin,
-        JSON.stringify({ type: "publish-leads", version: 1, origin, ping: true }),
-      );
+      writeFrame(ssh.stdin, JSON.stringify({ ...header, ping: true }));
     }
   }
-  function flush() {
-    if (!pending || deadline) {
+  function writePending(): void {
+    if (stopped || !ssh.stdin.writable || ssh.stdin.writableNeedDrain) {
       return;
     }
+    if (pongPending) {
+      pongPending = false;
+      if (!writeFrame(ssh.stdin, JSON.stringify({ ...header, pong: true }))) {
+        return;
+      }
+    }
+    while (writing) {
+      const frame = writing.next();
+      if (frame.done === true) {
+        writing = undefined;
+      } else if (!writeFrame(ssh.stdin, frame.value)) {
+        return;
+      }
+    }
+    finishHandoff();
+  }
+  function finishHandoff(): void {
+    if (handoffUntil === undefined) {
+      return;
+    }
+    const remaining = handoffUntil - Date.now();
+    handoffUntil = undefined;
+    if (remaining <= 0) {
+      stop();
+      return;
+    }
+    writeFrame(ssh.stdin, JSON.stringify({ ...header, pong: true, handoffMs: remaining }));
+    ssh.stdin.end();
+  }
+  function flush() {
+    if (!pending || deadline || stopped) {
+      return;
+    }
+    writing = publicationFrames(header, commit, supportsPatch ? sent : undefined, pending);
     sent = pending;
     pending = undefined;
     publishDeadlineAt ??= performance.now() + SSH_TIMEOUT_MS;
     const remaining = Math.max(0, publishDeadlineAt - performance.now());
     const timeoutMs = withdrawing ? Math.min(PUBLISH_PROBE_TIMEOUT_MS, remaining) : remaining;
     deadline = setTimeout(stop, timeoutMs).unref();
-    for (const frame of sent) {
-      writeFrame(ssh.stdin, frame);
-    }
+    writePending();
   }
   ssh.on("error", stop);
   ssh.stdin.on("error", stop);
+  ssh.stdin.on("drain", writePending);
   ssh.stdout.on(
     "data",
     createMessageReader((message) => {
-      if (closingForHandoff) {
+      if (closingForHandoff || stopped) {
         return;
       }
       if (isRecord(message) && message["type"] === "ping") {
         lastHeardAt = Date.now();
-        writeFrame(
-          ssh.stdin,
-          JSON.stringify({ type: "publish-leads", version: 1, origin, pong: true }),
-        );
+        pongPending = true;
+        writePending();
         return;
       }
       if (!isRecord(message) || message["type"] !== "published") {
@@ -205,6 +254,7 @@ export function publishDeviceLeads(
       }
       lastHeardAt = Date.now();
       supportsHandoff ||= message["leadHandoff"] === 1;
+      supportsPatch ||= message["leadPatch"] === 1;
       clearTimeout(deadline);
       deadline = undefined;
       publishDeadlineAt = undefined;
@@ -222,7 +272,7 @@ export function publishDeviceLeads(
   });
   return {
     closed: closed.promise,
-    update(frames: readonly string[]): void {
+    update(frames): void {
       const wasWithdrawing = withdrawing;
       withdrawing = false;
       if (wasWithdrawing && deadline) {
@@ -233,7 +283,7 @@ export function publishDeviceLeads(
             : Math.max(0, publishDeadlineAt - performance.now());
         deadline = setTimeout(stop, remaining).unref();
       }
-      if (frames.length === sent.length && frames.every((frame, index) => frame === sent[index])) {
+      if (sameLeadFrames(frames, sent)) {
         pending = undefined;
         probe();
         return;
@@ -241,7 +291,7 @@ export function publishDeviceLeads(
       pending = frames;
       flush();
     },
-    withdraw(frame: string): void {
+    withdraw(): void {
       if (withdrawing) {
         return;
       }
@@ -254,7 +304,7 @@ export function publishDeviceLeads(
             : Math.max(0, publishDeadlineAt - performance.now());
         deadline = setTimeout(stop, Math.min(PUBLISH_PROBE_TIMEOUT_MS, remaining)).unref();
       }
-      pending = [frame];
+      pending = EMPTY_LEADS;
       flush();
     },
     handoff(until, frames): void {
@@ -264,8 +314,7 @@ export function publishDeviceLeads(
         withdrawing ||
         !ssh.stdin.writable ||
         remaining <= 0 ||
-        frames.length !== sent.length ||
-        !frames.every((frame, index) => frame === sent[index])
+        !sameLeadFrames(frames, sent)
       ) {
         stop();
         return;
@@ -276,17 +325,8 @@ export function publishDeviceLeads(
       pending = undefined;
       clearTimeout(deadline);
       deadline = setTimeout(stop, Math.min(PUBLISH_PROBE_TIMEOUT_MS, remaining)).unref();
-      writeFrame(
-        ssh.stdin,
-        JSON.stringify({
-          type: "publish-leads",
-          version: 1,
-          origin,
-          pong: true,
-          handoffMs: remaining,
-        }),
-      );
-      ssh.stdin.end();
+      handoffUntil = until;
+      writePending();
     },
     stop,
     probe,
@@ -526,8 +566,9 @@ async function listPeer(
   timeoutMs: number | undefined,
   signal?: AbortSignal,
 ): Promise<DeviceListing> {
+  const cancelled = { device, failure: "not listed: cancelled", cancelled: true } as const;
   if (signal?.aborted === true) {
-    return { device, failure: "not listed: cancelled" };
+    return cancelled;
   }
   const exit = await run(device, request, signal, timeoutMs);
   const result = listing(device, exit, request.recovery === 1);
@@ -535,7 +576,7 @@ async function listPeer(
     return result;
   }
   if (exit.interruption === "cancelled") {
-    return { device, failure: "not listed: cancelled" };
+    return cancelled;
   }
   const reason = timeoutMs === undefined ? "ssh timed out" : `timed out after ${timeoutMs} ms`;
   return { device, failure: `not listed: ${reason}` };
@@ -664,7 +705,11 @@ export class RemoteDevices {
           refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
         };
       }
-      return { listings: [await listPeer(device, request, undefined, signal)] };
+      return await listDevicesConcurrently(
+        [device],
+        (alias, readSignal) => listPeer(alias, request, undefined, readSignal),
+        signal,
+      );
     }
     const perPeerMs = this.config.listTimeoutMs ?? 5000;
     return await listDevicesConcurrently(

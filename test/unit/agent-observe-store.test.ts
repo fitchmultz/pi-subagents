@@ -8,11 +8,15 @@ import { test as nodeTest } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { spy } from "sinon";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
 import { Observer } from "../../src/agent/observe.ts";
-import { write } from "../../src/agent/storage.ts";
+import { isAttentionRow } from "../../src/agent/observe-model.ts";
+import { savedLaunch, successor, write } from "../../src/agent/storage.ts";
 import { writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+import { assistantUsageEntry, makeUsage } from "../support/usage-journal-fixture.ts";
 import {
   fixture,
   isolateObservationSockets,
@@ -35,6 +39,180 @@ function observationSnapshot(id: string, leafId: string | null = null) {
     activity: { phase: "Working", tools: [] },
   };
 }
+
+nodeTest("exact successor scans retire only failures resolved by the saved lineage", async (t) => {
+  const { base, store } = fixture(t);
+  const firstDir = saveRun(base, "first-failure", now);
+  const unrelatedDir = saveRun(base, "other-failure", now);
+  const first = savedLaunch(base, "first-failure", "parent");
+  const settle = (dir: string, status: "failed" | "stopped" | "completed") =>
+    write(path.join(dir, "result.json"), {
+      id: path.basename(dir),
+      owner: "parent",
+      status,
+      endedAt: now + 20,
+      ...(dir === firstDir ? { terminalEntryId: "first-terminal" } : {}),
+    });
+  settle(firstDir, "failed");
+  settle(unrelatedDir, "failed");
+  await store.scanNow();
+  const needingAttention = () =>
+    store
+      .allRows()
+      .filter(isAttentionRow)
+      .map((row) => row.id)
+      .sort();
+  assert.deepEqual(needingAttention(), ["first-failure", "other-failure"]);
+
+  const retry = successor(base, first, "retry");
+  assert.ok(retry);
+  await store.scanNow({ runIds: new Set([retry.id]) });
+  assert.ok(needingAttention().includes(first.id), "a saved retry is not a successful retry");
+  assert.equal(store.watch(first.id).transcriptEnd?.entryId, "first-terminal");
+
+  settle(path.join(base, retry.id), "stopped");
+  await store.scanNow({ runIds: new Set([retry.id]) });
+  assert.deepEqual(needingAttention(), ["first-failure", "other-failure"]);
+
+  const last = successor(base, retry, "retry again");
+  assert.ok(last);
+  settle(path.join(base, last.id), "completed");
+  await store.scanNow({ runIds: new Set([last.id]) });
+  assert.deepEqual(needingAttention(), ["other-failure"]);
+  assert.equal(store.row(first.id)?.status, "failed");
+  assert.equal(store.row(first.id)?.completedContinuationId, last.id);
+});
+
+nodeTest(
+  "saved continuation chains hydrate across batches and only revisit affected history",
+  async (t) => {
+    for (const order of ["oldest-first", "newest-first"] as const) {
+      const { base, store } = fixture(t);
+      // Include several batches and a partial final batch.
+      const ids = Array.from({ length: 121 }, (_, index) => {
+        const rank = order === "oldest-first" ? index : 120 - index;
+        return `history-${String(rank).padStart(3, "0")}`;
+      });
+      const [first] = ids;
+      const last = ids.at(-1);
+      assert.ok(first !== undefined && last !== undefined);
+      saveRun(base, first, now);
+      const root = savedLaunch(base, first, "parent");
+      const settle = (id: string, status: "failed" | "completed", endedAt: number) =>
+        write(path.join(base, id, "result.json"), { id, owner: root.owner, status, endedAt });
+      for (const [index, id] of ids.entries()) {
+        const next = ids[index + 1];
+        if (index > 0) {
+          write(path.join(base, id, "launch.json"), {
+            ...root,
+            id,
+            predecessor: ids[index - 1],
+            createdAt: now + index,
+          });
+        }
+        if (next !== undefined) {
+          write(path.join(base, id, "successor.json"), { id: next });
+        }
+        if (id !== first) {
+          settle(id, "failed", now + ids.length);
+        }
+      }
+
+      const get: unknown = Object.getOwnPropertyDescriptor(Map.prototype, "get")?.value;
+      assert.ok(typeof get === "function");
+      const attempts = new Set(ids);
+      let lookups = 0;
+      const lookup = t.mock.method(
+        Map.prototype,
+        "get",
+        function (this: Map<unknown, unknown>, key: unknown): unknown {
+          if (typeof key === "string" && attempts.has(key)) {
+            lookups++;
+          }
+          return Reflect.apply(get, this, [key]);
+        },
+      );
+      try {
+        await store.scanNow();
+        assert.equal(store.allRows().length, 50);
+        assert.equal(store.checking(), true);
+        while (store.hasPendingBatch) {
+          await store.scanNow("continue");
+        }
+        assert.equal(store.allRows().length, ids.length);
+        assert.equal(store.row(first)?.status, "interrupted");
+        assert.ok(store.allRows().every((row) => isAttentionRow(row)));
+        assert.ok(lookups < ids.length * 30, `${order}: cold hydration used ${lookups} lookups`);
+
+        lookups = 0;
+        settle(last, "failed", now + ids.length + 1);
+        await store.scanNow({ runIds: new Set([last]) });
+        assert.equal(store.row(last)?.endedAt, now + ids.length + 1);
+        assert.ok(lookups < 50, `${order}: unchanged tail used ${lookups} lookups`);
+
+        lookups = 0;
+        settle(last, "completed", now + ids.length + 2);
+        await store.scanNow({ runIds: new Set([last]) });
+        assert.equal(store.row(first)?.status, "interrupted");
+        assert.equal(store.hasAttention, false);
+        for (const id of ids.slice(0, -1)) {
+          assert.equal(store.row(id)?.completedContinuationId, last);
+        }
+        assert.ok(lookups < ids.length * 30, `${order}: successful tail used ${lookups} lookups`);
+
+        fs.rmSync(path.join(base, last), { recursive: true });
+        await store.scanNow({ runIds: new Set([last]), membershipIds: new Set([last]) });
+        assert.equal(store.row(last), undefined);
+        assert.equal(store.row(first)?.completedContinuationId, undefined);
+        assert.equal(store.hasAttention, true);
+
+        const nearHead = ids[1];
+        assert.ok(nearHead !== undefined);
+        write(path.join(base, last, "launch.json"), {
+          ...root,
+          id: last,
+          predecessor: ids.at(-2),
+          createdAt: now + ids.length - 1,
+        });
+        settle(nearHead, "failed", now + ids.length + 3);
+        settle(last, "completed", now + ids.length + 4);
+        await store.scanNow({ runIds: new Set([nearHead, last]), membershipIds: new Set([last]) });
+        assert.equal(
+          store.row(first)?.completedContinuationId,
+          last,
+          "replacement resolves across the unchanged gap",
+        );
+        assert.equal(store.hasAttention, false);
+      } finally {
+        lookup.mock.restore();
+      }
+    }
+  },
+);
+
+nodeTest("a malformed continuation loop does not invent a successful retry", async (t) => {
+  const { base, store } = fixture(t);
+  saveRun(base, "loop-a", now);
+  const root = savedLaunch(base, "loop-a", "parent");
+  write(path.join(base, "loop-a", "launch.json"), { ...root, predecessor: "loop-b" });
+  write(path.join(base, "loop-a", "successor.json"), { id: "loop-b" });
+  write(path.join(base, "loop-b", "launch.json"), {
+    ...root,
+    id: "loop-b",
+    predecessor: "loop-a",
+  });
+  write(path.join(base, "loop-b", "successor.json"), { id: "loop-a" });
+  await store.scanNow();
+  assert.equal(store.checking(), false);
+  assert.deepEqual(
+    store.allRows().map((row) => [row.id, row.status, row.completedContinuationId]),
+    [
+      ["loop-a", "interrupted", undefined],
+      ["loop-b", "interrupted", undefined],
+    ],
+  );
+  assert.equal(store.hasAttention, true);
+});
 
 nodeTest(
   "opening usage tracking beside an inventory scan collects usage once",
@@ -214,6 +392,38 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "history hydration retains membership while exact additions and removals are applied",
+  async (t) => {
+    const { base, store } = fixture(t);
+    for (let index = 0; index < 151; index += 1) {
+      saveSettledRun(base, `saved-${index}`, index + 1, `Saved ${index}`);
+    }
+    const listings = t.mock.method(fs, "readdirSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      listings.mock.restore();
+      syncBuiltinESMExports();
+    });
+    await store.scanNow();
+    assert.equal(store.allRows().length, 50);
+    assert.ok(store.row("saved-0"));
+
+    fs.rmSync(path.join(base, "saved-0"), { recursive: true });
+    saveSettledRun(base, "new-run", 250, "New run");
+    store.prioritize("new-run");
+    const ids = new Set(["saved-0", "new-run"]);
+    await store.scanNow({ runIds: ids, membershipIds: ids });
+    assert.equal(store.row("saved-0"), undefined);
+    assert.equal(store.row("new-run")?.status, "completed");
+    while (store.hasPendingBatch) {
+      await store.scanNow("continue");
+    }
+    assert.equal(store.allRows().length, 151);
+    assert.equal(listings.mock.calls.filter(({ arguments: [dir] }) => dir === base).length, 1);
+  },
+);
+
 nodeTest("in-flight exact wakes union, and a full wake takes precedence", async (t) => {
   const { base, store } = fixture(t);
   const finish = (id: string) => {
@@ -251,6 +461,65 @@ nodeTest("in-flight exact wakes union, and a full wake takes precedence", async 
   await store.scanNow("continue");
   assert.equal(store.row("three")?.status, "completed");
 });
+
+nodeTest(
+  "an ambiguous owner change refreshes a replaced completed row without rereading its unchanged neighbor",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const owner = "parent";
+    const saveTarget = (name: string, endedAt: number): string => {
+      const directory = saveRun(base, "target", 10, name);
+      write(path.join(directory, "result.json"), {
+        id: "target",
+        owner,
+        status: "completed",
+        endedAt,
+      });
+      return directory;
+    };
+    const target = saveTarget("Old name", 100);
+    const stable = saveSettledRun(base, "stable", 20, "Unchanged neighbor");
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    const receipts = new Map([
+      ["stable", "receipt-stable"],
+      ["target", "receipt-target"],
+    ]);
+    const scan = () => {
+      const result = watches.scan({ where: "file", completions: () => receipts }, base, owner);
+      watches.update(base, result.paths);
+      return result;
+    };
+    scan();
+    scan();
+    await store.scanNow();
+    assert.equal(store.row("target")?.name, "Old name");
+    assert.equal(store.row("target")?.endedAt, 100);
+    assert.equal(store.row("stable")?.status, "completed");
+    const reads = t.mock.method(fs, "openSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      reads.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Reconcile before native callbacks can identify the replacement. The changed
+    // membership includes an unrelated addition, not proof the older name is stable.
+    fs.rmSync(target, { recursive: true });
+    saveTarget("New name", 200);
+    saveSettledRun(base, "unhinted", 30, "Unhinted run");
+    assert.equal(scan().observerRunIds, undefined);
+    await store.scanNow("invalidate");
+    assert.equal(store.row("target")?.name, "New name");
+    assert.equal(store.row("target")?.endedAt, 200);
+    assert.equal(store.row("unhinted")?.status, "completed");
+    assert.equal(
+      reads.mock.calls.filter(({ arguments: [file] }) => String(file).startsWith(stable + path.sep))
+        .length,
+      0,
+    );
+  },
+);
 
 nodeTest(
   "the strip puts unavailable and waiting workers ahead of newer running workers",
@@ -531,8 +800,20 @@ nodeTest(
   async (t) => {
     const { base } = fixture(t);
     isolateObservationSockets(t, base);
-    saveActor(base, "usage-peer", 100);
+    const dir = saveActor(base, "usage-peer", 100);
+    fs.appendFileSync(
+      path.join(dir, "session.jsonl"),
+      `${JSON.stringify(assistantUsageEntry("usage-peer-charge", makeUsage()))}\n`,
+    );
     const incoming = await observationSocket(t, "usage-peer");
+    const listings = t.mock.method(fs, "readdirSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      listings.mock.restore();
+      syncBuiltinESMExports();
+    });
+    const runListings = () =>
+      listings.mock.calls.filter(({ arguments: [directory] }) => directory === dir).length;
     const sessionManager = SessionManager.inMemory(base);
     const getEntries = sessionManager.getEntries.bind(sessionManager);
     let collected = Promise.withResolvers<undefined>();
@@ -541,20 +822,27 @@ nodeTest(
       return getEntries();
     });
     let activity = Promise.withResolvers<undefined>();
+    let published = Promise.withResolvers<undefined>();
     const store = new ObserverStore({
       base,
       owner: "parent",
       sessionManager,
-      onUpdate: () => undefined,
+      onUpdate: () => {
+        if (store.usageSummary() !== "") {
+          published.resolve(undefined);
+        }
+      },
       onActivity: () => activity.resolve(undefined),
     });
     t.after(() => store.dispose());
     store.setUsageTracking(true);
     await store.scanNow();
-    await collected.promise;
+    await published.promise;
     await nextTurn();
     await nextTurn();
     const socket = await incoming.promise;
+    const initialListings = runListings();
+    assert.ok(initialListings > 0);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const send = async (frame: unknown) => {
       activity = Promise.withResolvers<undefined>();
@@ -574,6 +862,7 @@ nodeTest(
     await nextTurn();
     await nextTurn();
     assert.equal(reads.mock.callCount(), 2);
+    assert.equal(runListings(), initialListings, "activity only reuses unchanged membership");
     await ping("Working again");
     store.setUsageTracking(false);
     t.mock.timers.tick(1000);
@@ -581,11 +870,13 @@ nodeTest(
     await nextTurn();
     assert.equal(reads.mock.callCount(), 2);
     collected = Promise.withResolvers<undefined>();
+    published = Promise.withResolvers<undefined>();
     store.setUsageTracking(true);
-    await collected.promise;
+    await published.promise;
     await nextTurn();
     await nextTurn();
     assert.equal(reads.mock.callCount(), 3);
+    assert.ok(runListings() > initialListings, "reopening usage verifies membership");
     await ping("Finishing");
     store.dispose();
     t.mock.timers.tick(1000);

@@ -433,3 +433,47 @@ nodeTest(
     await sibling.listSessions();
   },
 );
+
+nodeTest(
+  "literal and native parent references survive parking and release on last departure",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const root = "offline-native-parent";
+    const native = nativePeerId(root);
+    const witness = await connectPeer(t, { cwd: ".", model: "fixture", rootSessionId: root });
+    const connect = (requestedId: string, parentSessionId: string) =>
+      connectPeer(
+        t,
+        { cwd: ".", model: "fixture", rootSessionId: parentSessionId, parentSessionId },
+        { requestedId, onError: "ignore" },
+      );
+    const observer = await connect("root-observer", root);
+    const child = await connect("parked-child", root);
+    const rejected = (id: string) =>
+      assert.rejects(connect(id, "different-parent"), /disconnected|protocol|closed/i);
+    await rejected(root);
+    await rejected(native);
+    assert.equal(await child.park(), true);
+    await child.disconnect();
+    const observerLeft = once(witness, "session_left");
+    assert.equal(
+      (await observer.listSessions()).some((peer) => peer.id === "parked-child"),
+      true,
+    );
+    await observer.disconnect();
+    assert.deepEqual(await observerLeft, ["root-observer"]);
+    // Disconnecting either client cannot release the parent reference held by the parked child.
+    await rejected(root);
+    await rejected(native);
+    const resumed = await connect("parked-child", root);
+    assert.equal(resumed.sessionId, "parked-child");
+    const resumedLeft = once(witness, "session_left");
+    await resumed.disconnect();
+    assert.deepEqual(await resumedLeft, ["parked-child"]);
+    const literalChild = await connect(root, "different-parent");
+    const nativeChild = await connect(native, "different-parent");
+    assert.equal(literalChild.sessionId, root);
+    assert.equal(nativeChild.sessionId, native);
+  },
+);

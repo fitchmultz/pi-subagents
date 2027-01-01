@@ -1,20 +1,27 @@
 import { createIntercomConfigReader, type IntercomConfig } from "../config.ts";
 import { setImmediate as yieldToBroker } from "node:timers/promises";
 import type { Socket } from "node:net";
+import { publishLeadHeader } from "../device-lead-wire.ts";
 import {
   listDeviceLeads,
   publishDeviceLeads,
   PUBLISH_LIVENESS_STALE_MS,
   PUBLISH_PROBE_TIMEOUT_MS,
 } from "../devices.ts";
-import { isLeadSignals, LEAD_REFRESH_MS, overlap, type LeadSignals } from "../lead-signals.ts";
+import {
+  equalLeadSignals,
+  isLeadSignals,
+  LEAD_REFRESH_MS,
+  overlap,
+  type LeadSignals,
+} from "../lead-signals.ts";
 import { normalizeSessionInfo, type SessionInfo } from "../types.ts";
-import { isAddressName, nonNegativeInteger } from "../validation.ts";
+import { isAddressName, nonNegativeInteger, safeLabel } from "../validation.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 import { BROKER_REGISTRATION_TIMEOUT_MS } from "./connection.ts";
 import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import { reachable, writableSocket, type ParkablePeer } from "./parked.ts";
-import { exportLeads } from "./project-leads.ts";
+import { exportLeads, markProjectChanged } from "./project-leads.ts";
 
 interface RemoteLead {
   readonly id: string;
@@ -22,8 +29,15 @@ interface RemoteLead {
   readonly signals: LeadSignals;
 }
 type LeadReader = Pick<ParkablePeer, "lead">;
+type LeadRows = ReadonlyMap<string, RemoteLead>;
+type Change = readonly [
+  before: RemoteLead | undefined,
+  after: RemoteLead | undefined,
+  reappeared?: true,
+];
+const EMPTY_ROWS: LeadRows = new Map();
 interface Snapshot {
-  readonly rows: readonly RemoteLead[];
+  readonly rows: LeadRows;
   readonly refreshed: number;
   readonly failedAt?: number;
   readonly pending: boolean;
@@ -34,8 +48,10 @@ const HANDOFF_DELAYS = [250, 1000, HANDOFF_BACKOFF_MS];
 const PASSIVE_RETRY_MS = 60_000;
 const MAX_BACKOFF_MS = 300_000;
 const PUBLISHED = { type: "published", leadHandoff: 1 };
-function currentRows(snapshot: Snapshot | undefined): readonly RemoteLead[] {
-  return snapshot && Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS ? snapshot.rows : [];
+function currentRows(snapshot: Snapshot | undefined): LeadRows {
+  return snapshot && Date.now() - snapshot.refreshed < 2 * LEAD_REFRESH_MS
+    ? snapshot.rows
+    : EMPTY_ROWS;
 }
 function passiveRetryMs(previousRetryMs: number): number {
   if (previousRetryMs < PASSIVE_RETRY_MS) {
@@ -45,15 +61,17 @@ function passiveRetryMs(previousRetryMs: number): number {
 }
 interface Publication {
   readonly socket: Socket;
-  rows: readonly RemoteLead[];
-  pending: RemoteLead[];
+  rows: Map<string, RemoteLead>;
+  readonly pending: Map<string, RemoteLead | undefined>;
   committed: boolean;
+  patches: boolean;
+  patching: boolean;
   lastHeardAt: number;
   deadline?: NodeJS.Timeout | undefined;
 }
 
 interface HeldPublication {
-  readonly rows: readonly RemoteLead[];
+  readonly rows: LeadRows;
   readonly until: number;
   readonly timer: NodeJS.Timeout;
 }
@@ -64,11 +82,41 @@ function heard(publication: Publication): void {
   publication.lastHeardAt = Date.now();
 }
 
-function lead(row: SessionInfo): RemoteLead[] {
+function lead(row: SessionInfo): RemoteLead | undefined {
   if (!("leadSignals" in row) || !isLeadSignals(row.leadSignals)) {
-    return [];
+    return;
   }
-  return [{ id: row.id, name: row.name, signals: row.leadSignals }];
+  return { id: row.id, name: row.name, signals: row.leadSignals };
+}
+
+function recordChange(changes: Change[], before?: RemoteLead, after?: RemoteLead): void {
+  if (
+    before !== after &&
+    (before === undefined ||
+      after === undefined ||
+      before.name !== after.name ||
+      !equalLeadSignals(before.signals, after.signals))
+  ) {
+    changes.push([before, after]);
+  }
+}
+
+function snapshotChanges(before: LeadRows, after: LeadRows, expired = false): Change[] {
+  const changes: Change[] = [];
+  for (const [id, row] of before) {
+    const next = after.get(id);
+    if (expired && next !== undefined) {
+      changes.push([row, next, true]);
+    } else {
+      recordChange(changes, row, next);
+    }
+  }
+  for (const [id, row] of after) {
+    if (!before.has(id)) {
+      changes.push([undefined, row]);
+    }
+  }
+  return changes;
 }
 
 function canonicalAlias(
@@ -139,8 +187,8 @@ export class DeviceLeads {
     if (origin === undefined || this.outgoing.size === 0) {
       return;
     }
-    const { frames } = this.publicationFrames(origin);
-    if (frames.length > 1) {
+    const frames = this.publicationFrames(origin);
+    if (frames.size > 0) {
       for (const stream of this.outgoing.values()) {
         stream.handoff(until, frames);
       }
@@ -188,20 +236,15 @@ export class DeviceLeads {
 
   private removeIncoming(device: string): void {
     const live = this.incoming.get(device);
-    // A new stream can still be committing while readers have seen a pulled snapshot.
     const held = this.takeHeldPublication(device);
-    const rows = [
-      ...(this.cache.get(device)?.rows ?? []),
-      ...(live?.rows ?? []),
-      ...(held?.rows ?? []),
-    ];
+    const rows = held?.rows ?? live?.rows ?? this.cache.get(device)?.rows ?? EMPTY_ROWS;
     this.cache.delete(device);
     if (live) {
       clearTimeout(live.deadline);
       this.incoming.delete(device);
       live.socket.destroy();
     }
-    this.notify(device, rows);
+    this.notify(device, snapshotChanges(rows, EMPTY_ROWS));
   }
 
   private waitingForRetry(target: string): boolean {
@@ -252,16 +295,15 @@ export class DeviceLeads {
   }
 
   private publicationFrames(origin: string) {
-    const header = { type: "publish-leads", version: 1, origin };
+    const header = publishLeadHeader(origin);
     const rows = exportLeads(this.peers, intercomMessageSizeBytes({ ...header, row: null }));
-    const commit = JSON.stringify(header);
-    return { commit, frames: [...rows.map((row) => JSON.stringify({ ...header, row })), commit] };
+    return new Map(rows.map((row) => [row.id, JSON.stringify({ ...header, row })]));
   }
 
   private publish(
     device: string,
     origin: string,
-    { commit, frames }: ReturnType<DeviceLeads["publicationFrames"]>,
+    frames: ReturnType<DeviceLeads["publicationFrames"]>,
     retry?: number,
   ): void {
     const current = this.outgoing.get(device);
@@ -269,8 +311,8 @@ export class DeviceLeads {
     this.retries.delete(device);
     const previous = this.backoff.get(device);
     this.backoff.delete(device);
-    if (frames.length === 1) {
-      current?.withdraw(commit);
+    if (frames.size === 0) {
+      current?.withdraw();
       return;
     }
     const stream =
@@ -334,7 +376,8 @@ export class DeviceLeads {
   private expireHeldPublication(device: string): void {
     const held = this.takeHeldPublication(device);
     if (held) {
-      this.notify(device, held.rows);
+      const rows = this.incoming.get(device)?.rows ?? currentRows(this.cache.get(device));
+      this.notify(device, snapshotChanges(held.rows, rows));
     }
   }
 
@@ -343,7 +386,7 @@ export class DeviceLeads {
       !nonNegativeInteger(budget) ||
       budget === 0 ||
       !publication.committed ||
-      publication.rows.length === 0
+      publication.rows.size === 0
     ) {
       return;
     }
@@ -354,8 +397,10 @@ export class DeviceLeads {
       timer: setTimeout(() => this.expireHeldPublication(device), duration).unref(),
     });
     // The closing stream and an uncommitted successor must not extend the hold.
-    publication.rows = [];
-    publication.pending = [];
+    publication.rows = new Map();
+    publication.pending.clear();
+    publication.committed = false;
+    publication.patching = false;
   }
 
   private receiveControl(device: string, socket: Socket, msg: UnknownRecord): boolean {
@@ -369,19 +414,50 @@ export class DeviceLeads {
         this.holdPublication(device, current, msg["handoffMs"]);
       }
       if (msg["ping"] === true) {
-        writeMessage(socket, PUBLISHED);
+        this.acknowledge(current);
       }
     }
     return true;
   }
 
-  /** A row per frame preserves large inventories. Publish only complete snapshots,
-   * and let only the current connection withdraw one on EOF. */
+  private acknowledge(publication: Publication): void {
+    writeMessage(
+      publication.socket,
+      publication.patches ? { ...PUBLISHED, leadPatch: 1 } : PUBLISHED,
+    );
+  }
+
+  private receivePatch(device: string, socket: Socket, msg: UnknownRecord): void {
+    const { patch, remove, row } = msg;
+    const publication = this.incoming.get(device);
+    if (
+      publication?.socket !== socket ||
+      !publication.committed ||
+      !publication.patches ||
+      row !== undefined
+    ) {
+      socket.destroy();
+    } else if (
+      patch === true &&
+      remove === undefined &&
+      !publication.patching &&
+      publication.pending.size === 0
+    ) {
+      publication.patching = true;
+    } else if (patch === undefined && safeLabel(remove) && publication.patching) {
+      publication.pending.set(remove, undefined);
+    } else {
+      socket.destroy();
+    }
+  }
+
+  /** A row per frame preserves large inventories. Only commit complete batches.
+   * A patch is based on a full snapshot acknowledged on this very socket. */
   receive(socket: Socket, msg: UnknownRecord): void {
-    const { origin, row } = msg;
+    const { origin, row, patch, remove } = msg;
     const device =
       msg["version"] === 1 && isAddressName(origin)
-        ? this.acceptedOrigin(socket, origin, row === undefined)
+        ? this.acceptedOrigin(socket, origin, row === undefined && remove === undefined)
         : undefined;
     if (device === undefined) {
       if (writableSocket(socket)) {
@@ -392,27 +468,56 @@ export class DeviceLeads {
     if (this.receiveControl(device, socket, msg)) {
       return;
     }
+    if (patch !== undefined || remove !== undefined) {
+      this.receivePatch(device, socket, msg);
+      return;
+    }
     if (row !== undefined) {
       const normalized = normalizeSessionInfo(row);
-      const [item] = normalized ? lead(normalized) : [];
+      const item = normalized ? lead(normalized) : undefined;
       if (!item) {
         socket.destroy();
         return;
       }
-      this.publication(device, socket).pending.push(item);
+      this.publication(device, socket).pending.set(item.id, item);
       socket.setTimeout(0);
       return;
     }
-    const publication = this.publication(device, socket);
     socket.setTimeout(0);
+    this.commit(device, this.publication(device, socket), msg["leadPatch"] === 1);
+  }
+
+  private commit(device: string, publication: Publication, patches: boolean): void {
     heard(publication);
     const previous = this.takeHeldPublication(device)?.rows ?? publication.rows;
-    publication.rows = publication.pending;
-    publication.pending = [];
+    let changes: Change[];
+    if (publication.patching) {
+      changes = [];
+      for (const [id, item] of publication.pending) {
+        recordChange(changes, publication.rows.get(id), item);
+        if (item === undefined) {
+          publication.rows.delete(id);
+        } else {
+          publication.rows.set(id, item);
+        }
+      }
+    } else {
+      const rows = new Map<string, RemoteLead>();
+      for (const [id, item] of publication.pending) {
+        if (item !== undefined) {
+          rows.set(id, item);
+        }
+      }
+      publication.rows = rows;
+      changes = snapshotChanges(previous, rows);
+    }
+    publication.pending.clear();
     publication.committed = true;
-    if (publication.rows.length === 0) {
+    publication.patching = false;
+    publication.patches ||= patches;
+    if (publication.rows.size === 0) {
       this.cache.set(device, {
-        rows: [],
+        rows: EMPTY_ROWS,
         refreshed: Date.now(),
         pending: false,
         retryMs: Number.POSITIVE_INFINITY,
@@ -420,10 +525,8 @@ export class DeviceLeads {
     } else {
       this.cache.delete(device);
     }
-    if (JSON.stringify(previous) !== JSON.stringify(publication.rows)) {
-      this.notify(device, [...previous, ...publication.rows]);
-    }
-    writeMessage(socket, PUBLISHED);
+    this.notify(device, changes);
+    this.acknowledge(publication);
   }
 
   private publication(origin: string, socket: Socket): Publication {
@@ -433,12 +536,14 @@ export class DeviceLeads {
     }
     clearTimeout(previous?.deadline);
     previous?.socket.destroy();
-    const rows = previous?.rows ?? currentRows(this.cache.get(origin));
+    const rows = previous?.rows ?? new Map(currentRows(this.cache.get(origin)));
     const publication: Publication = {
       socket,
       rows,
-      pending: [],
+      pending: new Map(),
       committed: false,
+      patches: false,
+      patching: false,
       lastHeardAt: Date.now(),
     };
     this.incoming.set(origin, publication);
@@ -446,7 +551,12 @@ export class DeviceLeads {
       clearTimeout(publication.deadline);
       if (this.incoming.get(origin) === publication) {
         this.incoming.delete(origin);
-        this.notify(origin, publication.rows);
+        if (!this.heldPublications.has(origin)) {
+          this.notify(
+            origin,
+            snapshotChanges(publication.rows, currentRows(this.cache.get(origin))),
+          );
+        }
       }
     });
     return publication;
@@ -465,7 +575,7 @@ export class DeviceLeads {
       if (canonicalAlias(local.devices, device) === undefined) {
         continue;
       }
-      for (const row of this.snapshot(device)) {
+      for (const row of this.snapshot(device).values()) {
         const leadMatch = overlap(local.signals, row.signals);
         if (leadMatch !== undefined) {
           const peer = {
@@ -483,7 +593,7 @@ export class DeviceLeads {
     return matches;
   }
 
-  private snapshot(device: string): readonly RemoteLead[] {
+  private snapshot(device: string): LeadRows {
     const held = this.heldPublications.get(device);
     if (held) {
       if (held.until > Date.now()) {
@@ -494,7 +604,7 @@ export class DeviceLeads {
     const live = this.incoming.get(device);
     if (live) {
       if (!reachable(live)) {
-        return [];
+        return EMPTY_ROWS;
       }
       if (!live.deadline && Date.now() - live.lastHeardAt >= PUBLISH_LIVENESS_STALE_MS) {
         writeMessage(live.socket, { type: "ping" });
@@ -504,9 +614,9 @@ export class DeviceLeads {
           }
           // Back off a failed active stream like an unreachable bootstrap, while
           // preserving any parked empty cache across blackholed EOF or uncommitted drops.
-          if (live.rows.length > 0 || !this.cache.has(device)) {
+          if (live.rows.size > 0 || !this.cache.has(device)) {
             this.cache.set(device, {
-              rows: [],
+              rows: EMPTY_ROWS,
               refreshed: Date.now(),
               pending: false,
               retryMs: PUBLISH_LIVENESS_STALE_MS,
@@ -515,10 +625,10 @@ export class DeviceLeads {
           live.socket.destroy();
         }, PUBLISH_PROBE_TIMEOUT_MS).unref();
       }
-      return live.socket.destroyed ? [] : live.rows;
+      return live.socket.destroyed ? EMPTY_ROWS : live.rows;
     }
     const snapshot = this.cache.get(device) ?? {
-      rows: [],
+      rows: EMPTY_ROWS,
       refreshed: 0,
       pending: false,
       retryMs: 0,
@@ -571,20 +681,25 @@ export class DeviceLeads {
       });
       return;
     }
-    const rows = result.flatMap(lead);
-    // A complete empty answer parks a passive device until it pushes active work.
-    const retryMs = passive && rows.length === 0 ? Number.POSITIVE_INFINITY : LEAD_REFRESH_MS;
-    this.cache.set(device, { rows, refreshed: now, pending: false, retryMs });
-    if (
-      now - snapshot.refreshed < 2 * LEAD_REFRESH_MS &&
-      JSON.stringify(snapshot.rows) === JSON.stringify(rows)
-    ) {
-      return;
+    const rows = new Map<string, RemoteLead>();
+    for (const row of result) {
+      const item = lead(row);
+      if (item !== undefined) {
+        rows.set(item.id, item);
+      }
     }
-    this.notify(device, [...snapshot.rows, ...rows]);
+    // A complete empty answer parks a passive device until it pushes active work.
+    const retryMs = passive && rows.size === 0 ? Number.POSITIVE_INFINITY : LEAD_REFRESH_MS;
+    this.cache.set(device, { rows, refreshed: now, pending: false, retryMs });
+    if (!this.incoming.has(device)) {
+      this.notify(
+        device,
+        snapshotChanges(snapshot.rows, rows, now - snapshot.refreshed >= 2 * LEAD_REFRESH_MS),
+      );
+    }
   }
 
-  private notify(device: string, changed: readonly RemoteLead[]): void {
+  private notify(device: string, changed: readonly Change[]): void {
     if (changed.length === 0) {
       return;
     }
@@ -594,9 +709,17 @@ export class DeviceLeads {
         local &&
         canonicalAlias(peer.lead?.devices, device) !== undefined &&
         reachable(peer) &&
-        changed.some((row) => overlap(local, row.signals) !== undefined)
+        changed.some(([before, after, reappeared]) => {
+          const prior = before && overlap(local, before.signals);
+          const next = after && overlap(local, after.signals);
+          return (
+            prior !== next ||
+            (prior !== undefined && before?.name !== after?.name) ||
+            (reappeared === true && next !== undefined)
+          );
+        })
       ) {
-        writeMessage(peer.socket, { type: "project_changed" });
+        markProjectChanged(peer);
       }
     }
   }

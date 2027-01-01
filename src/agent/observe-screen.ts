@@ -242,6 +242,7 @@ export class ObserverScreen extends layout.VStack {
       hideThinking: this.hideThinking,
       initiallyPaused: this.layoutMode === "zoom-roster",
       width: this.lastWidth,
+      readEnd: () => this.options.data.row(watch.launch.id)?.transcriptEnd ?? watch.transcriptEnd,
       changed: () => {
         if (this.reading === reading) {
           this.paint();
@@ -411,7 +412,7 @@ export class ObserverScreen extends layout.VStack {
     const reading = this.activeReading();
     if (
       reading === undefined ||
-      reading.transcript.journal.native.indexed ||
+      reading.transcript.indexed ||
       this.indexer !== undefined ||
       this.closed
     ) {
@@ -423,7 +424,9 @@ export class ObserverScreen extends layout.VStack {
         return;
       }
       try {
-        reading.transcript.journal.native.refresh();
+        if (!reading.transcript.indexed) {
+          reading.transcript.journal.native.refresh();
+        }
         this.index();
       } catch (error) {
         this.failReading(reading.watch.launch.id, error);
@@ -862,7 +865,6 @@ export class ObserverScreen extends layout.VStack {
       failure: this.failure,
       selected: this.selected,
       collapsedGroups: this.collapsedGroups,
-      pinnedSettledIds: this.pinnedSettledIds,
       rows: visible.rows,
       totalCount: data.totalCount ? data.totalCount() : visible.rows.length,
       groups: visible.groups,

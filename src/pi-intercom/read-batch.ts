@@ -1,6 +1,5 @@
 import { addAbortListener } from "node:events";
 import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
-import type { IntercomClient } from "./broker/client.ts";
 import {
   createMessageReader,
   encodeFrame,
@@ -9,7 +8,7 @@ import {
 } from "./broker/framing.ts";
 import { MAX_PENDING_LAST_READS } from "./broker/last.ts";
 import type { RemoteReply } from "./remote-cli.ts";
-import { joinBroker } from "./remote-client.ts";
+import { joinLastBroker, type RemoteLastReader } from "./remote-client.ts";
 import { parseLastQuery } from "./remote-protocol.ts";
 import { withoutMachineKey, type LastMessageQuery } from "./types.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
@@ -60,18 +59,17 @@ function parseBatch(message: unknown): Batch {
 }
 
 async function readItem(
-  client: IntercomClient | undefined,
+  reader: RemoteLastReader | undefined,
   item: BatchItem,
   unavailable: string,
-  signal: AbortSignal,
 ): Promise<RemoteReply> {
-  if ("error" in item || client === undefined) {
+  if ("error" in item || reader === undefined) {
     return { version: 1, error: "error" in item ? item.error : unavailable };
   }
   try {
     // The broker checks exact identity and visibility, including parked children.
     // A complete roster is not needed to reach an already-known healthy peer.
-    const result = await client.last({ to: item.to, exact: true }, item.query, signal);
+    const result = await reader.last(item.to, item.query);
     return "error" in result
       ? { version: 1, error: result.error }
       : { version: 1, result: { ...result, session: withoutMachineKey(result.session) } };
@@ -110,16 +108,13 @@ function replyFrame(index: number, reply: RemoteReply): Buffer {
 }
 
 async function serve(batch: Batch, signal: AbortSignal): Promise<void> {
-  let client: IntercomClient | undefined;
   let unavailable = "No Pi session is connected there";
-  try {
-    client = await joinBroker(
-      { name: `intercom-last@${batch.origin}`, cwd: process.cwd() },
-      signal,
-    );
-  } catch (error) {
+  await using reader = await joinLastBroker(
+    { name: `intercom-last@${batch.origin}`, cwd: process.cwd() },
+    signal,
+  ).catch((error: unknown): undefined => {
     unavailable = errorMessage(error);
-  }
+  });
 
   let next = 0;
   let writing = Promise.resolve();
@@ -130,7 +125,7 @@ async function serve(batch: Batch, signal: AbortSignal): Promise<void> {
       if (item === undefined) {
         return;
       }
-      const reply = await readItem(client, item, unavailable, signal);
+      const reply = await readItem(reader, item, unavailable);
       // Serialize writes and wait before taking more work. A blocked channel
       // holds no more replies than the broker allows simultaneously in flight.
       writing = writing.then(() => {
@@ -140,13 +135,9 @@ async function serve(batch: Batch, signal: AbortSignal): Promise<void> {
       await writing;
     }
   }
-  try {
-    await Promise.all(
-      Array.from({ length: Math.min(batch.items.length, MAX_PENDING_LAST_READS) }, worker),
-    );
-  } finally {
-    await client?.disconnect();
-  }
+  await Promise.all(
+    Array.from({ length: Math.min(batch.items.length, MAX_PENDING_LAST_READS) }, worker),
+  );
 }
 
 const request = Promise.withResolvers<Batch>();
