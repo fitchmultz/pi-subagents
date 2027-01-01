@@ -164,14 +164,18 @@ function artifactWithRuntime(loaded: unknown): string | undefined {
     ];
     const opaqueSsh = ssh?.native === false;
     const opaqueGit = git.some((command) => command?.native === false);
+    const hasOpaqueCommand = commands.some((command) => command?.native === false);
     const environment = Object.entries(process.env)
       .filter(
         ([key, value]) =>
           runtimeEnvironment.test(key) &&
           (opaqueSsh || !sessionEnvironment.has(key)) &&
-          // Broker Git queries read local metadata and never prompt.
+          // Broker Git queries read local metadata without prompting or taking optional locks.
           (opaqueGit || key !== "GIT_TERMINAL_PROMPT") &&
-          (key !== "NODE_OPTIONS" || value !== ""),
+          (hasOpaqueCommand || key !== "GIT_OPTIONAL_LOCKS" || value !== "0") &&
+          (key !== "NODE_OPTIONS" || value !== "") &&
+          // Disabling Node's compile cache does not change loaded code; wrappers may read the flag.
+          (hasOpaqueCommand || key !== "NODE_DISABLE_COMPILE_CACHE"),
       )
       .toSorted(([a], [b]) => a.localeCompare(b, "en"));
     return `v1:${hash(
@@ -181,7 +185,7 @@ function artifactWithRuntime(loaded: unknown): string | undefined {
         getPiAgentDir(),
         getBrokerRuntimeDir(),
         commands,
-        commands.some((command) => command?.native === false) ? path : undefined,
+        hasOpaqueCommand ? path : undefined,
         environment,
       ]),
     )}`;

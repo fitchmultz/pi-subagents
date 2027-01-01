@@ -1,1 +1,2 @@
 - Let in-place Intercom broker upgrades verify a slow successor within the existing upgrade deadline, so a completed handoff no longer reports a premature status timeout.
+- Keep read-only Intercom checks from reporting an equivalent default broker as stale when Node's compile cache or Git's optional locks are disabled.

@@ -175,8 +175,10 @@ started without verifiable startup evidence, for example by an older release
 or a custom launcher, follows the normal in-place upgrade path. Use
 `broker.js --upgrade` to explicitly request the exact installed commit.
 Rollout login metadata and PATH changes that still resolve the same native
-tools do not require a restart. Script wrappers can interpret PATH themselves,
-so activation still checks that context for them.
+tools do not require a restart. With native tools, disabling Node's compile
+cache or setting `GIT_OPTIONAL_LOCKS=0` also leaves equivalence unchanged. The
+broker's Git queries only read metadata. Script wrappers can observe these
+settings and PATH, so activation still checks that context for them.
 
 The command writes one JSON object with `bridge` and `broker` receipts. Each
 has `status` (`ok` for a matching check, `updated`, `unchanged`, `skipped` or
