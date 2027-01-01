@@ -129,6 +129,145 @@ nodeTest(
   },
 );
 
+for (const { name, late, clear, independent } of [
+  { name: "a user prompt after streaming Stop", late: false, clear: true, independent: false },
+  {
+    name: "an independent child wake after streaming Stop",
+    late: false,
+    clear: true,
+    independent: true,
+  },
+  {
+    name: "a user prompt after Stop in a later turn_end hook",
+    late: true,
+    clear: true,
+    independent: false,
+  },
+  {
+    name: "a user prompt after abort without clearing in a later hook",
+    late: true,
+    clear: false,
+    independent: false,
+  },
+]) {
+  nodeTest(`One receipt per pending report on ${name}, including across reload`, async (t) => {
+    const cleared = ["stop-cleared-first", "stop-cleared-second"] as const;
+    const fresh = "stop-independent-child";
+    const atBoundary = Promise.withResolvers<null>();
+    const finishBoundary = Promise.withResolvers<null>();
+    let heldBoundary = false;
+    const settlement = { hasExactQueue: false };
+    const parent = await completionParent(t, [...cleared, fresh], (pi) => {
+      pi.on("agent_settled", (event) => {
+        if (event.aborted) {
+          settlement.hasExactQueue = "pendingCustomMessages" in event;
+        }
+      });
+      pi.on("turn_end", async () => {
+        if (late && !heldBoundary) {
+          heldBoundary = true;
+          atBoundary.resolve(null);
+          await finishBoundary.promise;
+        }
+      });
+    });
+    const { session, faux, pi } = parent;
+    const opened = Promise.withResolvers<null>();
+    const finish = Promise.withResolvers<null>();
+    deferCleanup(t, () => {
+      finish.resolve(null);
+      finishBoundary.resolve(null);
+    });
+    const observed: string[][] = [];
+    const observe = ({ messages }: TranscriptContext) => {
+      observed.push(
+        messages.flatMap(({ content }) => {
+          const text = JSON.stringify(content);
+          return [fresh, ...cleared, "Discard with Stop."].filter((id) => text.includes(id));
+        }),
+      );
+      return fauxAssistantMessage("Acknowledged.");
+    };
+    faux.setResponses([
+      async () => {
+        opened.resolve(null);
+        await finish.promise;
+        return fauxAssistantMessage("Interrupted.");
+      },
+      observe,
+      observe,
+    ]);
+
+    session.agent.steeringMode = "all";
+    const prompt = session.prompt("Work until stopped");
+    await opened.promise;
+    for (const [index, id] of cleared.entries()) {
+      parent.publish(id, 10 + index);
+    }
+    await waitFor(
+      () =>
+        session.agent
+          .peekQueuedMessages()
+          .filter(
+            (message) => message.role === "custom" && message.customType === "agent-completion",
+          ).length === cleared.length,
+      "both child reports in native steering",
+    );
+    if (clear) {
+      pi.sendMessage(
+        { customType: "stop-generic", content: "Discard with Stop.", display: true },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+    }
+    if (late) {
+      finish.resolve(null);
+      await atBoundary.promise;
+    }
+    if (clear) {
+      session.clearQueue();
+    }
+    const stopped = session.abort();
+    finish.resolve(null);
+    finishBoundary.resolve(null);
+    await stopped;
+    await prompt;
+
+    const inspect = async (id: string) => {
+      const tool = session.agent.state.tools.find((item) => item.name === "agent_runs");
+      assertDefined(tool);
+      await tool.execute(`inspect-${id}`, { action: "inspect", id });
+      await session.waitForIdle();
+    };
+    const stoppedReceipts = parent.publishedIds();
+    if (clear) {
+      assert.deepEqual(stoppedReceipts, [], "Stop does not publish cleared reports");
+    }
+    await inspect(cleared[0]);
+    await session.reload();
+    await inspect(cleared[1]);
+    assert.deepEqual(observed, [], "inspection and reload do not wake cleared reports");
+    assert.deepEqual(
+      parent.publishedIds(),
+      stoppedReceipts,
+      "inspection and reload add no receipts",
+    );
+    if (independent) {
+      parent.publish(fresh, 20);
+      await inspect(fresh);
+    } else {
+      // Reload restores settings, so explicitly keep the existing retained-lane order.
+      session.agent.steeringMode = "all";
+      await session.prompt("Resume now");
+    }
+    await session.waitForIdle();
+    const expected = independent ? [fresh, ...cleared] : cleared;
+    if (!late || !clear || settlement.hasExactQueue) {
+      assert.deepEqual(observed, [expected], "the first legitimate request contains the reports");
+    }
+    assert.deepEqual(parent.publishedIds(), expected, "one native receipt per report");
+  });
+}
+
 nodeTest("multiple subagent completions steer at consecutive tool boundaries", async (t) => {
   const runs = ["mid-loop-first", "mid-loop-second"];
   const parent = await completionParent(t, runs, (pi) => {

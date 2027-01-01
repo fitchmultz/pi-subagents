@@ -21,6 +21,7 @@ import type { JournalStat } from "../shared/native-journal.ts";
 import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
 import { runDirectory, writeLiveSnapshot } from "./storage.ts";
+import { hasTokenUsage } from "./usage-tokens.ts";
 
 export type InputModality = "text" | "image" | "audio" | "video" | "document";
 
@@ -293,14 +294,7 @@ function addUsage(first: SessionUsageTotals, second: SessionUsageTotals): Sessio
 }
 
 export function isNonEmptyUsage(usage: Usage): boolean {
-  return (
-    usage.cost.total > 0 ||
-    usage.totalTokens > 0 ||
-    usage.input > 0 ||
-    usage.output > 0 ||
-    usage.cacheRead > 0 ||
-    usage.cacheWrite > 0
-  );
+  return usage.cost.total > 0 || hasTokenUsage(usage);
 }
 
 export function addRowToMap(map: Map<string, SessionUsageRow>, row: SessionUsageRow): void {

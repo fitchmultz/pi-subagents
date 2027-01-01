@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { releasesAttachment, type AttachmentState } from "./attachment.ts";
-import { completionReceipts } from "./receipts.ts";
+import { completionReceipts, ownedCompletion } from "./receipts.ts";
 import {
   interruption,
   notification,
@@ -29,29 +29,24 @@ import { attachmentSchema, type Launch, type Result } from "./contracts.ts";
 import { read, runDirectories, runDirectory } from "./storage.ts";
 import type { ActorIdentity } from "./process.ts";
 
-function isStringSet(value: unknown): value is Set<string> {
-  if (!(value instanceof Set)) {
-    return false;
-  }
-  const entries: Set<unknown> = value;
-  return [...entries].every((entry) => typeof entry === "string");
-}
-
 const ADMISSIONS_KEY = Symbol.for("@fitchmultz/pi-subagents/admissions");
+type NoticeMessage = Completion["message"];
+export type PendingCustomMessage = Readonly<Pick<NoticeMessage, "customType" | "details">>;
+type Admissions = Map<string, NoticeMessage | undefined>;
 
-function queuedAdmissions(): Set<string> {
-  const store: Record<symbol, unknown> = globalThis;
+function queuedAdmissions(): Admissions {
+  const store: typeof globalThis & { [ADMISSIONS_KEY]?: Admissions | Set<string> } = globalThis;
   const existing = store[ADMISSIONS_KEY];
-  if (isStringSet(existing)) {
+  if (existing instanceof Map) {
     return existing;
   }
-  const queued = new Set<string>();
+  const queued: Admissions = new Map(Array.from(existing ?? [], (key) => [key, undefined]));
   store[ADMISSIONS_KEY] = queued;
   return queued;
 }
 const admissions = queuedAdmissions();
-export function hold(owner: string, id: string): void {
-  admissions.add(`${owner}/${id}`);
+export function hold(owner: string, id: string, message?: NoticeMessage): void {
+  admissions.set(`${owner}/${id}`, message);
 }
 export function release(owner: string, id: string): void {
   admissions.delete(`${owner}/${id}`);
@@ -105,20 +100,62 @@ function ownsAdmissions(state: AttachmentState): boolean {
   return current?.attached !== true || releasesAttachment(state, current);
 }
 
-export function settle(owner: string, pending: boolean, state?: AttachmentState): boolean {
+interface AbortedDelivery {
+  readonly pi: ExtensionAPI;
+  readonly context: ExtensionContext;
+  readonly pendingCustomMessages: readonly PendingCustomMessage[];
+}
+
+function deferWithdrawn(owner: string, { pi, context, pendingCustomMessages }: AbortedDelivery) {
+  const retained = new Set(
+    pendingCustomMessages.flatMap((message) =>
+      message.customType === "agent-completion" && ownedCompletion(message.details, owner)
+        ? [message.details.id]
+        : [],
+    ),
+  );
+  let receipts: ReturnType<typeof completionReceipts> | undefined;
+  return (id: string, message: NoticeMessage | undefined): boolean => {
+    if (retained.has(id)) {
+      return true;
+    }
+    if (message === undefined) {
+      return false;
+    }
+    receipts ??= completionReceipts(context.sessionManager, owner);
+    if (receipts.has(id)) {
+      return false;
+    }
+    // Move the already budgeted report to the next genuine run without opening one.
+    pi.sendMessage(message, { deliverAs: "nextTurn", triggerTurn: false });
+    return true;
+  };
+}
+
+export function settle(
+  owner: string,
+  pending: boolean,
+  state?: AttachmentState,
+  aborted?: AbortedDelivery,
+): boolean {
   if (pending) {
     return false;
   }
   let released = false;
+  let owns: boolean | undefined;
   const prefix = `${owner}/`;
-  for (const key of admissions) {
+  const defer = aborted === undefined ? undefined : deferWithdrawn(owner, aborted);
+  for (const [key, message] of admissions) {
     if (key.startsWith(prefix)) {
       // A replacement SDK runtime can start before the old one finishes its turn or quits.
-      if (!released && state !== undefined && !ownsAdmissions(state)) {
+      owns ??= state === undefined || ownsAdmissions(state);
+      if (!owns) {
         return false;
       }
-      admissions.delete(key);
-      released = true;
+      if (defer?.(key.slice(prefix.length), message) !== true) {
+        admissions.delete(key);
+        released = true;
+      }
     }
   }
   return released;
@@ -141,7 +178,7 @@ export function deliver(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   notices: readonly Completion[],
-  dispatched?: (contentBytes: number) => void,
+  dispatched?: (contentBytes: number, id: string, triggerTurn: boolean) => void,
   active?: () => boolean,
 ): void {
   const idle = ctx.isIdle();
@@ -149,19 +186,17 @@ export function deliver(
     if (active !== undefined && !active()) {
       break;
     }
-    hold(notice.owner, notice.id);
+    // Wake once with the whole batch when idle. While busy, steer every notice.
+    const triggerTurn = !idle || index === notices.length - 1;
+    hold(notice.owner, notice.id, notice.message);
     try {
-      pi.sendMessage(notice.message, {
-        // Wake once with the whole batch when idle. While busy, steer every notice.
-        triggerTurn: !idle || index === notices.length - 1,
-        deliverAs: "steer",
-      });
+      pi.sendMessage(notice.message, { triggerTurn, deliverAs: "steer" });
     } catch (error) {
       release(notice.owner, notice.id);
       throw error;
     }
     if (active === undefined || active()) {
-      dispatched?.(noticeContentBytes(notice));
+      dispatched?.(noticeContentBytes(notice), notice.id, triggerTurn);
     }
   }
 }

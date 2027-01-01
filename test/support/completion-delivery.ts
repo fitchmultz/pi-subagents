@@ -82,6 +82,7 @@ export interface AttachedDeliveryOptions {
   readonly configure?: (pi: ExtensionAPI, fixture: ReportFixture) => void | Promise<void>;
   readonly eventBus?: EventBus;
   readonly settings?: Record<string, unknown>;
+  readonly providerOptions?: Parameters<typeof createNativeSessionFixture>[0]["providerOptions"];
 }
 
 export async function createAttachedDeliverySession(
@@ -96,6 +97,7 @@ export async function createAttachedDeliverySession(
     sessionManager,
     ...(options.eventBus === undefined ? {} : { eventBus: options.eventBus }),
     ...(options.settings === undefined ? {} : { settings: options.settings }),
+    ...(options.providerOptions === undefined ? {} : { providerOptions: options.providerOptions }),
     async configure(pi) {
       if (options.configure !== undefined) {
         await options.configure(pi, fixture);
