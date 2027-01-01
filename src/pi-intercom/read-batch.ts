@@ -10,7 +10,7 @@ import {
 import { MAX_PENDING_LAST_READS } from "./broker/last.ts";
 import type { RemoteReply } from "./remote-cli.ts";
 import { joinBroker } from "./remote-client.ts";
-import { parseLastQuery, READ_BATCH_READY } from "./remote-protocol.ts";
+import { parseLastQuery } from "./remote-protocol.ts";
 import { withoutMachineKey, type LastMessageQuery } from "./types.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 
@@ -177,7 +177,7 @@ process.stdin.on("data", (chunk: Buffer) => {
 });
 process.stdout.on("error", stop);
 try {
-  const [, batch] = await Promise.all([write(READ_BATCH_READY, channel.signal), request.promise]);
+  const batch = await request.promise;
   channel.signal.throwIfAborted();
   await serve(batch, channel.signal);
 } catch (error) {

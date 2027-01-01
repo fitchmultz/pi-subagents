@@ -1,14 +1,23 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { lastRequest } from "../../src/pi-intercom/broker/client-last.ts";
 import { MAX_FRAME_SIZE_BYTES, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { readDeviceBatchCommand } from "../../src/pi-intercom/device-ssh.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
+import { shellQuote } from "../../src/pi-intercom/shell-quote.ts";
 import { assertDefined, text } from "../support/assertions.ts";
 import { deferCleanup, setTestEnv } from "../support/cleanup.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -53,6 +62,36 @@ exec /bin/sh -c "$command"
   setTestEnv(t, { PATH: `${bin}:${text(process.env["PATH"])}` });
   return join(installed, "read-batch.js");
 }
+
+await test(
+  "the remote shell announces framed readiness once and preserves legacy and missing-Node routing",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const reader = installs(t);
+    const bin = join(text(process.env["HOME"]), "path-only");
+    const cli = join(reader, "..", "remote-cli.js");
+    mkdirSync(bin);
+    symlinkSync("/bin/sh", join(bin, "sh"));
+    writeFileSync(reader, "");
+    const run = () =>
+      spawnSync("/bin/sh", ["-c", readDeviceBatchCommand([shellQuote(cli)])], {
+        env: { PATH: bin },
+        encoding: "utf8",
+      });
+    const missing = run();
+    assert.equal(missing.status, 127);
+    assert.equal(missing.stdout, "");
+
+    writeFileSync(join(bin, "node"), `#!/bin/sh\nprintf '%s\\n' "$1"\n`, { mode: 0o700 });
+    const framed = run();
+    assert.equal(framed.status, 0);
+    assert.equal(framed.stdout, `intercom-read-v1\n${reader}\n`);
+    unlinkSync(reader);
+    const legacy = run();
+    assert.equal(legacy.status, 0);
+    assert.equal(legacy.stdout, `\n${cli}\n`);
+  },
+);
 
 await test(
   "remote history publishes a healthy pinned page before a stalled peer on one broker connection",
@@ -190,8 +229,6 @@ await test(
       installs(t),
       `
     import assert from "node:assert/strict";
-    process.stdout.write("intercom-");
-    setImmediate(() => process.stdout.write("read-v1\\n"));
     let request = Buffer.alloc(0);
     process.stdin.on("data", (chunk) => {
       request = Buffer.concat([request, chunk]);
@@ -221,6 +258,69 @@ await test(
     assert.match(String(result[1]?.ok === false && result[1].error), /different page/u);
     assert.match(String(result[2]?.ok === false && result[2].error), /different page/u);
     assert.match(String(result[4]?.ok === false && result[4].error), /Truncated intercom frame/u);
+  },
+);
+
+await test(
+  "a complete framed history returns before SSH exit and still closes the request stream",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const home = text(process.env["HOME"]);
+    const eof = join(home, "framed-eof");
+    const release = join(home, "release-ssh");
+    const exited = join(home, "exited-ssh");
+    const reply = encodedFrames({
+      version: 1,
+      index: 0,
+      reply: {
+        version: 1,
+        result: {
+          session: { id: "Slow", cwd: "/fixture", model: "fixture" },
+          entryId: "pinned",
+          offset: 1,
+          text: "a",
+          totalLength: 2,
+        },
+      },
+    });
+    writeFileSync(
+      installs(t),
+      `
+      import { existsSync, writeFileSync } from "node:fs";
+      process.stdin.on("end", () => {
+        writeFileSync(${JSON.stringify(eof)}, "");
+        const gate = setInterval(() => {
+          if (existsSync(${JSON.stringify(release)})) {
+            clearInterval(gate);
+            writeFileSync(${JSON.stringify(exited)}, "");
+          }
+        }, 5);
+      });
+      let input = Buffer.alloc(0);
+      process.stdin.on("data", (chunk) => {
+        input = Buffer.concat([input, chunk]);
+        if (input.length >= 4 && input.length === input.readUInt32BE(0) + 4) {
+          process.stdout.write(Buffer.from(${JSON.stringify(reply.toString("base64"))}, "base64"));
+        }
+      });
+      `,
+    );
+    const deadline = AbortSignal.timeout(3000);
+    try {
+      const [result] = await remote.lastBatch([target("Slow")], pinned, deadline);
+      assert.ok(result?.ok === true && !("error" in result.value));
+      assert.equal(result.value.text, "a");
+      assert.equal(
+        deadline.aborted,
+        false,
+        "the caller waited for SSH instead of the indexed reply",
+      );
+      await waitFor(() => existsSync(eof), "helper observed request EOF");
+      assert.equal(existsSync(exited), false);
+    } finally {
+      writeFileSync(release, "");
+    }
+    await waitFor(() => existsSync(exited), "helper exited after release");
   },
 );
 
@@ -264,12 +364,10 @@ await test("helper EOF cancels only its outstanding broker request", async (t) =
   });
   const first = helper(t);
   const frame = encodedFrames(request);
-  await waitFor(() => first.stdout() === "intercom-read-v1\n", "first helper readiness");
   first.child.stdin.write(frame.subarray(0, 2));
   first.child.stdin.write(frame.subarray(2));
   await waitFor(() => reads.has(1), "first helper broker read");
   const second = helper(t);
-  await waitFor(() => second.stdout() === "intercom-read-v1\n", "second helper readiness");
   second.child.stdin.write(frame);
   await waitFor(() => reads.has(2), "second helper broker read");
   first.child.stdin.end();
@@ -302,7 +400,6 @@ await test("helper rejects oversized input and a second frame without opening an
     [encodedFrames(request, request), /only one request/u],
   ] as const) {
     const run = helper(t);
-    await waitFor(() => run.stdout() === "intercom-read-v1\n", "helper readiness");
     run.child.stdin.write(frame);
     assert.deepEqual(await run.closed, [1, null], run.stderr());
     assert.match(run.stderr(), message);

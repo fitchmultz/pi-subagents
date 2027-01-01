@@ -170,7 +170,8 @@ export function readDeviceBatchCommand(paths: readonly string[]): string {
     `for cli in ${paths.join(" ")}; do test -f "$cli" && break; done`,
     `test -f "$cli" || exit ${NOT_INSTALLED}`,
     `reader="\${cli%/*}/read-batch.js"`,
-    `if [ -f "$reader" ]; then exec node "$reader"; fi`,
+    // Let the framed request travel while Node starts, without promising a mode on hosts without Node.
+    `if [ -f "$reader" ]; then command -v node >/dev/null 2>&1 || exit 127; printf '%s\\n' ${shellQuote(READ_BATCH_READY.trimEnd())} || exit; exec node "$reader"; fi`,
     `echo`,
     `exec node "$cli"`,
   ].join("; ");
@@ -197,7 +198,7 @@ export async function readDeviceBatch(
   let mode: "waiting" | "legacy" | "framed" = "waiting";
   let stopped = false;
   const seen = new Set<number>();
-  const closed = Promise.withResolvers<Exit>();
+  const result = Promise.withResolvers<Exit>();
 
   function stop(cause?: ExecFileException): void {
     error ??= cause ?? null;
@@ -231,8 +232,19 @@ export async function readDeviceBatch(
       }
       seen.add(index);
       receive(index, reply);
-      if (complete() && !ssh.stdin.destroyed) {
-        ssh.stdin.end();
+      if (complete()) {
+        // The indexed replies are authoritative. Leave EOF and bounded SSH cleanup
+        // running; neither the remote exit status nor a mux shutdown can change them.
+        if (!ssh.stdin.destroyed) {
+          ssh.stdin.end();
+        }
+        result.resolve({
+          error: null,
+          requested: true,
+          interruption: undefined,
+          stdout: "",
+          stderr: "",
+        });
       }
     },
     stop,
@@ -303,6 +315,7 @@ export async function readDeviceBatch(
     }
   });
   ssh.once("close", (code, killSignal) => {
+    cancellation[Symbol.dispose]();
     if (error === null && code !== 0) {
       error = new Error("ssh failed");
       if (code !== null) {
@@ -314,7 +327,7 @@ export async function readDeviceBatch(
     } else if (error === null && mode === "framed" && !complete()) {
       error = new Error("Incomplete remote last-message batch");
     }
-    closed.resolve({
+    result.resolve({
       error,
       requested: mode !== "waiting",
       interruption,
@@ -322,9 +335,5 @@ export async function readDeviceBatch(
       stderr: stderr.take() ?? "",
     });
   });
-  try {
-    return await closed.promise;
-  } finally {
-    cancellation[Symbol.dispose]();
-  }
+  return result.promise;
 }
