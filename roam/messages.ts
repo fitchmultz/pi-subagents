@@ -76,6 +76,8 @@ export const messages = subagentsPlugin.messages({
     resolvedRecipient: (recipient: string) => `Recipient: ${recipient}`,
     replyReadProgress: (completed: number, total: number) =>
       `${formatNumber(completed)} of ${formatNumber(total)} reads finished`,
+    batchLastSkipped: (total: number, skipped: number) =>
+      `${formatNumber(total - skipped)} of ${formatNumber(total)} checked · ${formatNumber(skipped)} skipped`,
     replyFrom: (name: string) => `Reply from ${name}`,
     truncation: (offset: number, total: number) =>
       `More available at offset ${formatNumber(offset)} of ${formatNumber(total)}.`,
@@ -184,6 +186,8 @@ export const messages = subagentsPlugin.messages({
     resolvedRecipient: (recipient) => `Empfänger: ${recipient}`,
     replyReadProgress: (completed, total) =>
       `${formatNumber(completed)} von ${formatNumber(total)} Antwortabfragen abgeschlossen`,
+    batchLastSkipped: (total, skipped) =>
+      `${formatNumber(total - skipped)} von ${formatNumber(total)} geprüft · ${formatNumber(skipped)} übersprungen`,
     replyFrom: (name) => `Antwort von ${name}`,
     truncation: (offset, total) =>
       `Weitere Inhalte ab Position ${formatNumber(offset)} von ${formatNumber(total)}.`,

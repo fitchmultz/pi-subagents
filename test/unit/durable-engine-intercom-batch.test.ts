@@ -273,7 +273,7 @@ nodeTest(
       entryId: "err-2",
       error: "later turn failed",
     });
-    assert.deepEqual(early.subject(), { action: "last", status: "read", count: 2 });
+    assert.deepEqual(early.subject(), { action: "last", status: "read", count: 2, skipped: 1 });
 
     // firstReply: false stays exhaustive and omits firstReply on transport input.
     await h.execution(
@@ -397,6 +397,7 @@ nodeTest(
     );
     assert.notEqual(mixed.isError, true);
     assert.equal(mixed.details["status"], "partial");
+    assert.deepEqual(mixed.subject(), { action: "last", status: "partial", count: 3, skipped: 1 });
     assert.deepEqual(
       records(mixed.details["results"]).map((row) => [row["to"], row["status"]]),
       [

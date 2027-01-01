@@ -220,6 +220,7 @@ export function subject(action: string, details: unknown): Record<string, unknow
     "readOnly",
     "total",
     "count",
+    "skipped",
     "model",
   ]) {
     const value: unknown = Reflect.get(details, key);

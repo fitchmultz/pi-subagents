@@ -357,6 +357,7 @@ function batchReply(action: "send" | "last", results: Record<string, Json>[]) {
   const states = new Set(detailed.map((row) => row.status));
   const good = states.has("sent") || states.has("queued") || states.has("read");
   const status = batchOverallStatus(action, states, good);
+  const skipped = detailed.filter((row) => row.status === "skipped").length;
   return {
     ...reply(
       { results },
@@ -364,6 +365,7 @@ function batchReply(action: "send" | "last", results: Record<string, Json>[]) {
         action,
         status,
         count: results.length,
+        ...(skipped === 0 ? {} : { skipped }),
         results: detailed,
         ...(states.has("uncertain") ? { guidance: UNCERTAIN_GUIDANCE } : {}),
       },
