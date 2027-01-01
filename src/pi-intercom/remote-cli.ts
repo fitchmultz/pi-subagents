@@ -1,9 +1,8 @@
 import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
-import { IntercomClient } from "./broker/client.ts";
-import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
-import { loadConfig } from "./config.ts";
+import type { IntercomClient } from "./broker/client.ts";
 import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
+import { joinBroker } from "./remote-client.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
@@ -18,7 +17,7 @@ import {
 } from "./types.ts";
 import type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
-import { errorMessage, hasErrorCode, isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
 export type { RemoteMessage, RemoteRequest } from "./remote-protocol.ts";
 export type RemoteSession = Pick<
@@ -58,31 +57,6 @@ export type RemoteReply =
       readonly deliveryUnknown?: true;
       readonly receipt?: SendResult;
     };
-
-async function joinBroker(
-  session: Pick<SessionInfo, "name" | "cwd" | "relaySenderId" | "nativeSender" | "originPeer">,
-): Promise<IntercomClient | undefined> {
-  if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
-    return undefined;
-  }
-  const { sendTimeoutMs, listTimeoutMs } = loadConfig();
-  const client = new IntercomClient({ sendTimeoutMs, listTimeoutMs });
-  client.on("error", () => {
-    // The pending request rejects with the same failure.
-  });
-  try {
-    // Each command gets its own broker-assigned connection ID, even for the same sender.
-    await client.connect({ ...session, model: REMOTE_CLI_MODEL });
-  } catch (error) {
-    await client.disconnect();
-    // A socket file without a listener is left by a broker that has exited.
-    if (hasErrorCode(error, "ECONNREFUSED") || hasErrorCode(error, "ENOENT")) {
-      return undefined;
-    }
-    throw error;
-  }
-  return client;
-}
 
 function listed(session: SessionInfo): RemoteSession {
   return {
