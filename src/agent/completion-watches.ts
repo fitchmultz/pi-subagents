@@ -74,6 +74,10 @@ export class CompletionWatches {
     this.stallChanged = stallChanged;
   }
 
+  enroll(runId: string): void {
+    this.membershipHints.add(runId);
+  }
+
   invalidate(runId?: string): void {
     if (runId === undefined) {
       this.revalidateAll = true;
@@ -81,7 +85,7 @@ export class CompletionWatches {
       this.dirtyRunIds.add(runId);
       // A local launch signal can precede or outlive the owner directory hint.
       if (!this.ids.has(runId)) {
-        this.membershipHints.add(runId);
+        this.enroll(runId);
       }
       if (this.inactive.has(runId)) {
         this.observerMembershipIds.add(runId);

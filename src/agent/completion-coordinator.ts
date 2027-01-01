@@ -117,14 +117,18 @@ export class CompletionCoordinator {
       context.signal === undefined &&
       lastAssistantMessage(getDeferredBranch(context.sessionManager))?.stopReason === "aborted";
     this.binding = binding;
-    this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
-      invalidateInventoryMembership(binding);
-      this.watches.invalidate(runId);
-      if (runId !== undefined) {
-        this.observer?.prioritize(runId);
-      }
-      this.wake();
-    });
+    this.unsubscribeInventory = subscribeInventory(
+      binding.base,
+      (runId) => {
+        invalidateInventoryMembership(binding);
+        this.watches.invalidate(runId);
+        if (runId !== undefined) {
+          this.observer?.prioritize(runId);
+        }
+        this.wake();
+      },
+      (runId) => this.watches.enroll(runId),
+    );
     this.schedule.pollIn();
   }
 

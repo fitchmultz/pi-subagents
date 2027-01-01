@@ -1,21 +1,30 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import nativeFS, * as fs from "node:fs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { packageRoot } from "../../src/agent/host.ts";
+import { subscribeInventory } from "../../src/agent/inventory-events.ts";
 import { continuationThinkingDiagnostics, prepareLaunch } from "../../src/agent/launch.ts";
-import { runDirectory, savedLaunch, successor, write } from "../../src/agent/storage.ts";
+import {
+  runDirectories,
+  runDirectory,
+  savedLaunch,
+  successor,
+  write,
+} from "../../src/agent/storage.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { record } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 
-nodeTest("a continuation preserves the fork boundary and the run name in its saved launch", () => {
+nodeTest("a continuation preserves the fork boundary and the run name in its saved launch", (t) => {
   using fixture = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "successor-launch-"));
   const base = fixture.path;
   const launch: Launch = {
@@ -27,8 +36,27 @@ nodeTest("a continuation preserves the fork boundary and the run name in its sav
     persistent: false,
   };
   write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+  const enrolled: string[] = [];
+  const unsubscribe = subscribeInventory(
+    base,
+    () => assert.fail("enrollment must not publish an inventory wake"),
+    (id) => {
+      assert.equal(savedLaunch(base, id, launch.owner).predecessor, launch.id);
+      assert.deepEqual(
+        record(
+          JSON.parse(
+            fs.readFileSync(path.join(runDirectory(base, launch.id), "successor.json"), "utf8"),
+          ),
+        ),
+        { id },
+      );
+      enrolled.push(id);
+    },
+  );
+  t.after(unsubscribe);
   const next = successor(base, savedLaunch(base, launch.id, launch.owner), "Follow up");
   assert.ok(next);
+  assert.deepEqual(enrolled, [next.id]);
   const saved = record(
     JSON.parse(fs.readFileSync(path.join(runDirectory(base, next.id), "launch.json"), "utf8")),
   );
@@ -418,6 +446,38 @@ nodeTest(
         launchSyncIdx < directorySyncIdx,
         "launch and command directory entries are durable",
       );
+      const owner = manager.getSessionId();
+      write(path.join(directory, "result.json"), {
+        id: launch.id,
+        owner,
+        status: "completed",
+        endedAt: 1,
+      });
+      let wakes = 0;
+      const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
+        wakes += 1;
+      });
+      t.after(() => watches.close());
+      const scan = () => {
+        const result = watches.scan(
+          { where: "file", completions: () => new Map([[launch.id, "already-reported"]]) },
+          base,
+          owner,
+          undefined,
+          false,
+          false,
+        );
+        watches.update(base, result.paths);
+        return result;
+      };
+      scan();
+      scan();
+      const unsubscribe = subscribeInventory(
+        base,
+        () => assert.fail("an unpublished launch must not trigger an inventory wake"),
+        (id) => watches.enroll(id),
+      );
+      t.after(unsubscribe);
       failOwnerSync = true;
       const rejected = assert.rejects(
         prepare("Failed owner sync"),
@@ -425,6 +485,29 @@ nodeTest(
       );
       try {
         await entered.promise;
+        const added = runDirectories(base).find((id) => id !== launch.id);
+        assert.ok(added !== undefined, "the new run directory exists while its owner sync is held");
+        assert.equal(fs.existsSync(path.join(runDirectory(base, added), "launch.json")), false);
+        await t.waitFor(() =>
+          assert.ok(wakes > 0, "the native owner watch observed the new directory"),
+        );
+        const stats = t.mock.method(nativeFS, "statSync");
+        syncBuiltinESMExports();
+        try {
+          const result = scan();
+          assert.deepEqual(result.invalidated, new Set([added]));
+          assert.equal(result.awaitedRunIds.size, 0, "an unpublished launch is not pending work");
+          assert.equal(
+            stats.mock.calls.filter(({ arguments: [file] }) =>
+              String(file).startsWith(directory + path.sep),
+            ).length,
+            0,
+            "a launch blocked on directory sync must not revalidate settled history",
+          );
+        } finally {
+          stats.mock.restore();
+          syncBuiltinESMExports();
+        }
         const before = durablePaths.filter((file) => file === base).length;
         const results = await Promise.allSettled([
           prepare("Independent launch one"),

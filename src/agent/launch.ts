@@ -16,6 +16,7 @@ import {
 } from "./persistent.ts";
 import { nativeModelThinking, preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { RunnerPreparation } from "./actor-spawn.ts";
+import { enrollInventory } from "./inventory-events.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingActorReset } from "./run-state.ts";
 import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
@@ -309,6 +310,7 @@ async function saveRootLaunch(options: {
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
+  enrollInventory(base, id);
   await syncLaunchParent(base, directory);
   const manager = sdk.SessionManager.create(target.cwd, directory);
   const sessionFile = manager.getSessionFile();
