@@ -24,7 +24,10 @@ type DeviceSessionOptions = Pick<
 >;
 
 export function createReplayDevices({ root, launchBroker, makeSession }: NativeIntercomReplay): {
-  readonly standInDevices: (t: TestContext) => StandInDevices;
+  readonly standInDevices: (
+    t: TestContext,
+    options?: { readonly framedReads: true },
+  ) => StandInDevices;
   readonly farDevice: (
     t: TestContext,
     devices: StandInDevices,
@@ -36,7 +39,7 @@ export function createReplayDevices({ root, launchBroker, makeSession }: NativeI
    * A stand-in `ssh` on PATH: it records each call, then runs the remote command line itself, in a
    * real shell, with the caller's stdin and stdout as its pipes.
    */
-  function standInDevices(t: TestContext) {
+  function standInDevices(t: TestContext, options?: { readonly framedReads: true }) {
     const fixture = path.join(root, "devices");
     const bin = path.join(fixture, "bin");
     const installed = ".pi/agent/git/github.com/fitchmultz/pi-subagents/dist/pi-intercom";
@@ -49,7 +52,11 @@ export function createReplayDevices({ root, launchBroker, makeSession }: NativeI
     }
     writeFileSync(path.join(cli, "package.json"), JSON.stringify({ type: "module" }));
     // The installed command of a device: this checkout's source, at the installed path.
-    for (const entry of ["remote-cli", "publish-leads"]) {
+    for (const entry of [
+      "remote-cli",
+      "publish-leads",
+      ...(options?.framedReads === true ? ["read-batch"] : []),
+    ]) {
       writeFileSync(
         path.join(cli, `${entry}.js`),
         `import ${JSON.stringify(pathToFileURL(path.join(repo, `src/pi-intercom/${entry}.ts`)).href)};\n`,

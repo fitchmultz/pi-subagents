@@ -152,8 +152,14 @@ export async function dispatchToolBatch<T extends DeviceAddress>(
     }
   });
   await Promise.all([...remote, ...planned.map((target) => dispatchLocal(target, results))]);
-  const receipts = planned.map(({ to }) => {
-    const result = results.get(to) ?? toolError("No result returned.");
+  return formatToolBatch(planned.map(({ to }) => [to, results.get(to)]));
+}
+
+export function formatToolBatch(
+  results: Iterable<readonly [string, ToolResultLike | undefined]>,
+): ToolResultLike {
+  const receipts = Array.from(results, ([to, value]) => {
+    const result = value ?? toolError("No result returned.");
     return {
       to,
       isError: result.isError === true,

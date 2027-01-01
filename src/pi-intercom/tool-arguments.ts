@@ -90,10 +90,7 @@ function lastCall(
   to: string | readonly string[],
   { exact, entryId, offset, limit }: IntercomToolParams,
 ): string {
-  const target =
-    entryId !== undefined && typeof to !== "string" && uniqueTargets(to, exact).length > 1
-      ? "<peer>"
-      : to;
+  const target = entryId !== undefined && typeof to !== "string" ? "<peer>" : to;
   return `intercom(${JSON.stringify({ action: "last", to: target, exact, entryId, offset, limit })})`;
 }
 
@@ -107,20 +104,6 @@ function validTargets(to: IntercomToolParams["to"]): boolean {
     : to !== undefined && to.length > 0 && to.every(validTarget);
 }
 
-export function uniqueTargets(to: readonly string[], exact?: true): string[] {
-  const seen = new Set<string>();
-  return to
-    .map((target) => target.trim())
-    .filter((target) => {
-      const key = exact === true ? target : target.toLowerCase();
-      if (seen.has(key)) {
-        return false;
-      }
-      seen.add(key);
-      return true;
-    });
-}
-
 function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
   const { to, entryId } = params;
   if (params.action === "last") {
@@ -131,13 +114,8 @@ function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefin
           : "'to' must be a nonempty name or ID without control characters",
       );
     }
-    if (
-      entryId !== undefined &&
-      to !== undefined &&
-      typeof to !== "string" &&
-      uniqueTargets(to, params.exact).length > 1
-    ) {
-      return toolError("'entryId' belongs to one session. Omit it when reading multiple targets.");
+    if (entryId !== undefined && Array.isArray(to)) {
+      return toolError("'entryId' belongs to one session. Pass one target as a string.");
     }
     return;
   }
@@ -156,6 +134,9 @@ function lastArgumentError(params: IntercomToolParams): ToolResultLike | undefin
 }
 
 export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
+  if (params.firstReply !== undefined && (params.action !== "last" || !Array.isArray(params.to))) {
+    return toolError(`'firstReply' is only valid for action:"last" with a target array.`);
+  }
   if (params.exact === true && params.action !== "send" && params.action !== "last") {
     return toolError("'exact' is only valid for 'send' or 'last'.");
   }
