@@ -4,6 +4,7 @@ import {
   fstatSync,
   openSync,
   readSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +15,7 @@ import { getBrokerRuntimeDir } from "./paths.ts";
 
 export const BROKER_TRANSITION_NAME = "broker.transition";
 
-interface TransitionRecord {
+export interface TransitionRecord {
   readonly until: number;
   readonly pid?: number;
 }
@@ -62,11 +63,13 @@ export function brokerTransitionActive(): boolean {
   return (readBrokerTransition()?.until ?? 0) > Date.now();
 }
 
-/** Only the candidate holding the startup claim writes, before asking to publish. */
-export function markBrokerTransition(): number {
-  const until = Date.now() + BROKER_REGISTRATION_TIMEOUT_MS;
+function writeBrokerTransition(until: number, pid: number): void {
+  const path = transitionPath();
+  // Publish both fields together. A candidate that dies while writing must
+  // leave the incumbent's marker intact.
+  const temp = `${path}.tmp`;
   const fd = openSync(
-    transitionPath(),
+    temp,
     constants.O_WRONLY |
       constants.O_CREAT |
       constants.O_TRUNC |
@@ -75,22 +78,42 @@ export function markBrokerTransition(): number {
     0o600,
   );
   try {
-    writeFileSync(fd, `${until}\n${process.pid}\n`);
-    return until;
+    writeFileSync(fd, `${until}\n${pid}\n`);
   } finally {
     closeSync(fd);
   }
+  renameSync(temp, path);
+}
+
+/** Only the candidate holding the startup claim writes, before asking to publish. */
+export function markBrokerTransition(): number {
+  const until = Date.now() + BROKER_REGISTRATION_TIMEOUT_MS;
+  writeBrokerTransition(until, process.pid);
+  return until;
 }
 
 /** Call only while holding the claim or from the serving incumbent before resuming admits. */
-export function clearBrokerTransition(pid: number): void {
+export function clearBrokerTransition(pid: number, until?: number): void {
   try {
-    if (readBrokerTransition()?.pid === pid) {
+    const marker = readBrokerTransition();
+    if (marker?.pid === pid && (until === undefined || marker.until === until)) {
       unlinkSync(transitionPath());
     }
   } catch (error) {
     if (!hasErrorCode(error, "ENOENT")) {
       throw error;
     }
+  }
+}
+
+/** An aborted handoff can revoke its own record, but not the incumbent's earlier window. */
+export function rollbackBrokerTransition(
+  pid: number,
+  previous: TransitionRecord | undefined,
+): void {
+  if (previous === undefined || previous.until <= Date.now()) {
+    clearBrokerTransition(pid);
+  } else if (readBrokerTransition()?.pid === pid) {
+    writeBrokerTransition(previous.until, previous.pid ?? process.pid);
   }
 }
