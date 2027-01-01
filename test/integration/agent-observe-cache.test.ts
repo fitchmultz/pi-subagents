@@ -459,8 +459,8 @@ nodeTest(
     await until(
       () =>
         shown().includes("Agents · read-only") &&
-        shown().includes("active-second") &&
-        shown().includes("p/selected · persistent · 2h 5m elapsed"),
+        shown().includes("◉ [1/1] … active-second · running") &&
+        shown().includes("selected · persistent · 2h 5m elapsed"),
       "clicking the strip opens the live successor",
       shown,
     );

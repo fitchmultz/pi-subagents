@@ -37,12 +37,18 @@ function toolResult(id: string, text: string) {
   };
 }
 
-function testReading(t: TestContext, store: ObserverStore, id: string): Reading {
+function testReading(
+  t: TestContext,
+  store: ObserverStore,
+  id: string,
+  { compactView }: { compactView?: boolean } = {},
+): Reading {
   initTheme("dark", false);
   const reading = new Reading(store.watch(id), {
     tui: new tui.TuiAltScreen(new VirtualTerminal(), false),
     theme: plainTheme,
     hideThinking: false,
+    compactTimeline: compactView,
     initiallyPaused: true,
     changed: () => undefined,
     loaded: () => undefined,
@@ -89,28 +95,31 @@ nodeTest("Down and PageDown at the end keep following, while PageUp freezes", (t
   assert.equal(reading.following, false);
 });
 
-nodeTest("expansion survives rendering a remounted tool before its content hydrates", async (t) => {
-  const { base, store } = fixture(t);
-  const dir = saveSettledRun(base, "expanded", 100, "first");
-  appendObserverEntry(dir, "result", "m-expanded", toolResult("read", "file contents"));
-  const reading = testReading(t, store, "expanded");
-  const transcript = reading.transcript;
-  reading.resume();
-  await waitUntil(() => transcript.firstLoading === undefined, "tools hydrate");
-  transcript.render(70);
-  assert.equal(transcript.select(0, 100), true);
-  transcript.toggle();
-  transcript.render(70);
-  reading.setHideThinking(true);
-  transcript.render(70);
-  const remounted = transcript.children.find(
-    (child) => child instanceof Card && child.id === "result",
-  );
-  assert.ok(remounted instanceof Card && remounted.loading);
-  assert.equal(remounted.expanded, true);
-  await waitUntil(() => remounted.ready, "remounted expanded tool hydrates");
-  assert.equal(remounted.expanded, true);
-});
+nodeTest(
+  "in full view, expansion survives rendering a remounted tool before it hydrates",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const dir = saveSettledRun(base, "expanded", 100, "first");
+    appendObserverEntry(dir, "result", "m-expanded", toolResult("read", "file contents"));
+    const reading = testReading(t, store, "expanded", { compactView: false });
+    const transcript = reading.transcript;
+    reading.resume();
+    await waitUntil(() => transcript.firstLoading === undefined, "tools hydrate");
+    transcript.render(70);
+    assert.equal(transcript.select(0, 100), true);
+    transcript.toggle();
+    transcript.render(70);
+    reading.setHideThinking(true);
+    transcript.render(70);
+    const remounted = transcript.children.find(
+      (child) => child instanceof Card && child.id === "result",
+    );
+    assert.ok(remounted instanceof Card && remounted.loading);
+    assert.equal(remounted.expanded, true);
+    await waitUntil(() => remounted.ready, "remounted expanded tool hydrates");
+    assert.equal(remounted.expanded, true);
+  },
+);
 
 nodeTest(
   "identical latest and content page requests share their in-flight journal read",
@@ -181,7 +190,7 @@ nodeTest(
 );
 
 nodeTest(
-  "restored scroll anchors select the visible tool in the same frame and reuse unchanged render output",
+  "compact activity disclosures preserve same-frame selection and reuse unchanged render output",
   async (t) => {
     const { base, store } = fixture(t);
     const dir = saveSettledRun(base, "frame", 100, "opening");
@@ -196,9 +205,14 @@ nodeTest(
       "gap",
       toolResult("second-call", "second file\n".repeat(20)),
     );
+    appendObserverEntry(dir, "end", "second", {
+      role: "assistant",
+      content: [{ type: "text", text: "closing\n\n".repeat(8) }],
+    });
     const reading = testReading(t, store, "frame");
     reading.resume();
-    await waitUntil(() => reading.transcript.firstLoading === undefined, "both tools hydrate");
+    const { transcript } = reading;
+    await waitUntil(() => transcript.firstLoading === undefined, "assistant messages hydrate");
     const options = {
       root: reading.scroll,
       width: 70,
@@ -206,26 +220,52 @@ nodeTest(
       requestRender: () => undefined,
       visibleReading: reading,
     };
-    renderWorkbenchFrame({ ...options, anchor: { id: "first", offset: 0 } });
-    const first = reading.transcript.children.find(
-      (child) => child instanceof Card && child.id === "first",
-    );
-    const second = reading.transcript.children.find(
-      (child) => child instanceof Card && child.id === "second",
-    );
+    const linesAt = (id: string, offset = 0) =>
+      renderWorkbenchFrame({ ...options, anchor: { id, offset } })
+        .lines.map(tui.stripTerminalSequences)
+        .join("\n");
+    const toolCard = (id: string) =>
+      transcript.children.find((child) => child instanceof Card && child.id === id);
+    const keyboardToggle = () =>
+      assert.equal(
+        runInspectorIntent({ scope: "inspector", kind: "toggle-tool" }, reading),
+        "paint",
+      );
+
+    assert.match(linesAt("first"), /◉ ▸ Activity · 1 call/u);
+    assert.equal(toolCard("first"), undefined);
+    keyboardToggle();
+    assert.match(linesAt("first"), /◉ ▸ read/u);
+    assert.match(linesAt("second"), /◉ ▸ Activity · 1 call/u);
+    assert.equal(toolCard("second"), undefined);
+    keyboardToggle();
+    assert.match(linesAt("second"), /◉ ▸ read/u);
+    const first = toolCard("first");
+    const second = toolCard("second");
     assert.ok(first instanceof Card && second instanceof Card);
+    assert.equal(first.ready, false, "opening Activity does not load a collapsed tool");
+    assert.equal(second.ready, false);
+
+    linesAt("first");
     assert.equal(first.selected, true);
     assert.equal(second.selected, false);
-    renderWorkbenchFrame({ ...options, anchor: { id: "second", offset: 0 } });
+    linesAt("second");
     assert.equal(first.selected, false);
     assert.equal(second.selected, true);
-    const render = t.mock.method(reading.transcript, "render");
-    renderWorkbenchFrame({ ...options, anchor: { id: "second", offset: 1 } });
+    keyboardToggle();
+    await waitUntil(() => second.ready, "expanded tool loads its saved result");
+    assert.match(linesAt("second", 2), /second file/u);
+    const render = t.mock.method(transcript, "render");
+    linesAt("second", 1);
     assert.equal(
       render.mock.callCount(),
       1,
       "only scrolling reuses the first frame's component output",
     );
+    assert.equal(mouse(second, "click", 0, 70)?.handled, true);
+    assert.equal(second.expanded, false);
+    assert.match(linesAt("second"), /◉ ▸ read/u);
+    assert.doesNotMatch(linesAt("second"), /second file/u);
   },
 );
 

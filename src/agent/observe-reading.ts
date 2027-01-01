@@ -1,5 +1,6 @@
 import type { TUI } from "@earendil-works/pi-tui";
 import type { ObservationClient, Watch } from "./observe-client.ts";
+import type { CompactTimeline } from "./observe-activity.ts";
 import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
 import { breakpointOf, type ObserverTheme, type TranscriptEnd } from "./observe-model.ts";
@@ -15,16 +16,17 @@ export class Reading {
   readonly scroll: InstanceType<typeof ScrollView>;
   private position: ReadPosition = { kind: "following" };
   width = 0;
-  private readonly changed: (kind: "history" | "content") => void;
+  private readonly changed: (kind: "history" | "content" | "disclosure") => void;
   constructor(
     watch: Watch,
     options: {
       tui: TUI;
       theme: ObserverTheme;
       hideThinking: boolean;
+      compactTimeline?: CompactTimeline | undefined;
       initiallyPaused?: boolean | undefined;
       width?: number | undefined;
-      changed: (kind: "history" | "content") => void;
+      changed: (kind: "history" | "content" | "disclosure") => void;
       loaded: () => void;
       readEnd?: (() => TranscriptEnd | undefined) | undefined;
     },
@@ -40,9 +42,18 @@ export class Reading {
       file,
       sessionId,
       cwd,
+      compact: { mode: options.compactTimeline ?? true, theme: options.theme },
       readEnd: options.readEnd ?? (() => watch.transcriptEnd),
       changed: (event) => {
         this.freeze();
+        if (event.kind === "disclosure") {
+          const anchor = this.anchor();
+          if (anchor && "id" in anchor) {
+            this.navigate(anchor);
+          }
+          this.changed("disclosure");
+          return;
+        }
         if (event.kind === "history") {
           this.history(event.direction);
           return;
@@ -191,6 +202,9 @@ export class Reading {
   }
   scrollBy(lines: number): void {
     const remaining = this.scroll.scrollBy(lines);
+    if (remaining === lines) {
+      this.transcript.moveSelection(lines, this.scroll.scrollTop, this.scroll.viewportHeight);
+    }
     if (this.following && remaining === lines) {
       return;
     }

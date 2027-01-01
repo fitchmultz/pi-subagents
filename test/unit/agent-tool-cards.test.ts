@@ -110,6 +110,7 @@ await nodeTest(
       card.updateResult(launchResult);
       const collapsed = lines(card);
       assert.match(collapsed.join("\n"), /Launch recorded.*Read-only/);
+      assert.match(collapsed.join("\n"), /Fork cache/);
       const clickTarget =
         typeof Reflect.get(card, "setCompactView") === "function"
           ? "Delegate index-review"
@@ -200,8 +201,85 @@ await nodeTest(
 );
 
 await nodeTest(
+  "delegate cards show an explicit requested directory and terminal launch outcomes",
+  async (t) => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "agent-tool-outcome-"));
+    initTheme("dark", false);
+    const fx = await createNativeSessionFixture({
+      cwd: root.path,
+      agentDir: root.path,
+      configure: extension,
+      bindExtensions: false,
+    });
+    try {
+      const tool = fx.session.getToolDefinition("delegate");
+      assert.ok(tool);
+      const ui = new TuiAltScreen(new VirtualTerminal(46, 20), false);
+      ui.requestRender = () => undefined;
+      const card = new ToolExecutionComponent(
+        "delegate",
+        "call-terminal",
+        { prompt: args.prompt, cwd: "../review-lane" },
+        options,
+        tool,
+        ui,
+        cwd,
+      );
+      await t.test("keeps the relative directory pending and after a rejection", () => {
+        card.setExpanded(true);
+        const pending = lines(card).join("\n");
+        card.updateResult({
+          content: [{ type: "text", text: "Model unavailable." }],
+          isError: true,
+        });
+        const rejected = lines(card).join("\n");
+        const directory = /Requested directory: \.\.\/review-lane/u;
+        assert.deepEqual(
+          [directory.test(pending), directory.test(rejected)],
+          [true, true],
+          `${pending}\n${rejected}`,
+        );
+        assert.match(rejected, /Model unavailable/);
+      });
+
+      for (const [status, error] of [
+        ["stopped", "Stopped by owner"],
+        ["failed", "Model unavailable"],
+        ["completed", undefined],
+      ] as const) {
+        await t.test(`shows an already ${status} child in the collapsed result`, () => {
+          card.updateResult({
+            ...launchResult,
+            details: {
+              ...receipt,
+              cwd: "/workspace/review-lane",
+              readOnly: false,
+              diagnostics: [],
+              result: { status, error },
+            },
+          });
+          card.setExpanded(false);
+          const collapsed = lines(card).join("\n");
+          assert.ok(collapsed.includes(`Child ${status}`), collapsed);
+          assert.doesNotMatch(collapsed, /Launch recorded|Requested directory/);
+          if (error !== undefined) {
+            assert.ok(collapsed.includes(error), collapsed);
+          }
+          card.setExpanded(true);
+          const expanded = lines(card).join("\n");
+          assert.match(expanded, /Directory: \/workspace\/review-lane/);
+          assert.doesNotMatch(expanded, /Requested directory/);
+        });
+      }
+    } finally {
+      await fx.dispose();
+    }
+  },
+);
+
+await nodeTest(
   "routine handled successes take one line while errors and management details remain visible",
-  async () => {
+  async (t) => {
     using root = mkdtempDisposableSync(join(tmpdir(), "run-tool-cards-"));
     initTheme("dark", false);
     const fx = await createNativeSessionFixture({
@@ -215,20 +293,30 @@ await nodeTest(
       assert.ok(tool);
       const ui = new TuiAltScreen(new VirtualTerminal(46, 20), false);
       ui.requestRender = () => undefined;
-      const render = (action: string, text: string, isError: boolean, details: unknown = {}) => {
-        const card = new ToolExecutionComponent(
+      const createCard = (action: string, targets: Record<string, unknown> = { id }) =>
+        new ToolExecutionComponent(
           "agent_runs",
           `call-${action}`,
-          { action, id },
+          { action, ...targets },
           options,
           tool,
           ui,
           cwd,
         );
+      const render = (action: string, text: string, isError: boolean, details: unknown = {}) => {
+        const card = createCard(action);
         card.updateResult({ content: [{ type: "text", text }], details, isError });
         return card;
       };
-      const handled = render("handled", "Handled 1 child report.", false, { ids: [id] });
+      const handled = createCard("handled");
+      const pendingSingle = lines(handled).join("\n");
+      assert.match(pendingSingle, /Mark reports handled 01234567/);
+      assert.ok(!pendingSingle.includes(id));
+      handled.updateResult({
+        content: [{ type: "text", text: "Handled 1 child report." }],
+        details: { ids: [id] },
+        isError: false,
+      });
       for (const expanded of [false, true]) {
         handled.setExpanded(expanded);
         assert.deepEqual(
@@ -238,10 +326,25 @@ await nodeTest(
           ["Handled 1 child report."],
         );
       }
-      assert.match(
-        lines(render("handled", "No matching child report on this branch.", true)).join("\n"),
-        /No matching child report on this branch/,
-      );
+      await t.test("shows the batch being handled before result and after rejection", () => {
+        const reviewing = createCard("handled", {
+          ids: [id, "abcdefgh-xxxx-xxxx-xxxx-xxxxxxxxxxxx"],
+        });
+        const pending = lines(reviewing).join("\n");
+        reviewing.updateResult({
+          content: [{ type: "text", text: "No matching child report on this branch." }],
+          isError: true,
+        });
+        const rejected = lines(reviewing).join("\n");
+        const operation = /Mark reports handled.*2 report IDs/u;
+        assert.deepEqual(
+          [operation.test(pending), operation.test(rejected)],
+          [true, true],
+          `${pending}\n${rejected}`,
+        );
+        assert.match(rejected, /No matching child report on this branch/);
+        assert.doesNotMatch(rejected, /01234567|abcdefgh/);
+      });
       for (const action of ["list", "unhandled", "inspect", "stop", "continue"]) {
         const card = render(action, "First line\nReason for outcome", false, {
           ...receipt,
@@ -250,6 +353,25 @@ await nodeTest(
         card.setExpanded(true);
         assert.match(lines(card).join("\n"), /First line\s+Reason for outcome/);
       }
+      await t.test("distinguishes explicit fixed thinking, persistent, and inherited mode", () => {
+        for (const [persistent, expected] of [
+          [false, "Fixed thinking"],
+          [true, "Persistent"],
+          [undefined, undefined],
+        ] as const) {
+          const continued = createCard("continue", { id, persistent });
+          continued.setExpanded(true);
+          const text = lines(continued).join("\n");
+          if (expected === undefined) {
+            assert.doesNotMatch(text, /Fixed thinking|Persistent/);
+          } else {
+            assert.ok(text.includes(expected), text);
+          }
+        }
+        const override = createCard("continue", { id, persistent: false, thinking: "low" });
+        override.setExpanded(true);
+        assert.match(lines(override).join("\n"), /Fixed thinking: low/);
+      });
     } finally {
       await fx.dispose();
     }

@@ -173,28 +173,37 @@ async function resizeLiveReading(terminal: CaptureTerminal, visible: () => strin
   }
 }
 
-async function verifyObserverExpandKey(
-  terminal: CaptureTerminal,
-  visible: () => string,
-): Promise<void> {
-  assert.match(
-    visible(),
-    /ctrl\+o to expand/i,
-    "tool cards inside /agents render configured expand key hints",
-  );
-  terminal.send("\x0f");
+async function openRunningTool(terminal: CaptureTerminal, visible: () => string): Promise<void> {
   await until(
-    () => visible().includes("LIVE_PROGRESS_1_END"),
-    "configured app.tools.expand key expands the selected tool card in /agents",
+    () => visible().includes("▸ Activity · 1 call · 1 running"),
+    "the live call starts in a folded Activity group",
     visible,
   );
   terminal.clear();
   terminal.send("\x0f");
   await until(
-    () => /ctrl\+o to expand/i.test(visible()) && !visible().includes("LIVE_PROGRESS_1_END"),
-    "configured app.tools.expand key collapses the selected tool card in /agents",
+    () => visible().includes("▾ Activity") && visible().includes("▸ observe_gate · running"),
+    "configured app.tools.expand key opens the Activity group without expanding the tool",
     visible,
   );
+  terminal.clear();
+  terminal.send("\x1b[B");
+  await until(
+    () => visible().includes("◉ ▸ observe_gate · running"),
+    "Down selects the folded tool in the Activity group",
+    visible,
+  );
+  terminal.clear();
+  terminal.send("\r");
+  terminal.send("\x1b[F");
+  await until(() => visible().includes("Following live"), "End follows the expanded tool", visible);
+}
+
+function visibleProgressRows(frame: string): string[] {
+  return frame.split("\n").flatMap((line) => {
+    const start = line.indexOf("LIVE_ROW_1_");
+    return start < 0 ? [] : [line.slice(start)];
+  });
 }
 
 async function verifyFullscreenMouseControls(options: {
@@ -211,21 +220,23 @@ async function verifyFullscreenMouseControls(options: {
   const frame = () => screenLines().join("\n");
   const before = requests(root);
 
-  const summary = "watch-child 雪 · Launch recorded";
-  const receiptNote = /Completion\s+arrives\s+automatically\./u;
+  const summary = "Delegate watch-child 雪 · OBSERVE_CHILD";
+  const context = "Fresh context";
   const showsSummary = () =>
-    screenLines().some((line) => line.includes(summary) && line.includes("to expand"));
+    frame().includes(summary) &&
+    frame().includes("Launch recorded") &&
+    frame().includes("ctrl+o to expand");
   await until(showsSummary, "settled delegate card summarizes the launch receipt", frame);
-  assert.doesNotMatch(frame(), receiptNote, "the full launch receipt is collapsed");
+  assert.ok(!frame().includes(context), "the full launch context is collapsed");
   click(summary);
   await until(
-    () => receiptNote.test(frame()) && !showsSummary(),
-    "native card click expands the actual launch receipt",
+    () => frame().includes(context) && frame().includes("Launch recorded") && !showsSummary(),
+    "native card click expands the actual launch receipt and its context",
     frame,
   );
-  click("automatically.");
+  click(context);
   await until(
-    () => showsSummary() && !receiptNote.test(frame()),
+    () => showsSummary() && !frame().includes(context),
     "native card click collapses back to the launch summary",
     frame,
   );
@@ -437,9 +448,11 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       const journalFile = launch["sessionFile"];
       await resizeLiveReading(terminal, visible);
 
+      await openRunningTool(terminal, visible);
+      terminal.clear();
       fs.writeFileSync(path.join(root, "progress-child"), "1");
       await until(
-        () => visible().includes("LIVE_PROGRESS_1"),
+        () => visible().includes("LIVE_PROGRESS_1_END"),
         "actual native tool progress appears before its result exists",
         visible,
       );
@@ -448,23 +461,30 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         /LIVE_PROGRESS_1/,
         "progress is transient, not an already-published result",
       );
-      await verifyObserverExpandKey(terminal, visible);
-
-      terminal.send("\r");
+      terminal.clear();
+      terminal.send("\x0f");
       await until(
-        () => visible().includes("LIVE_PROGRESS_1_END"),
+        () =>
+          visible().includes("▸ observe_gate · running") && !visible().includes("LIVE_PROGRESS_1"),
+        "configured app.tools.expand key folds the selected tool output",
+        visible,
+      );
+      terminal.clear();
+      terminal.send("\r");
+      terminal.send("\x1b[F");
+      await until(
+        () => visible().includes("LIVE_PROGRESS_1_END") && visible().includes("Following live"),
         "local expansion reveals the full native partial output",
         visible,
       );
+      terminal.clear();
       terminal.send("\x1b[5~");
       await until(
         () => /Reading earlier|New activity below/.test(visible()),
         "Page Up suspends following",
         visible,
       );
-      const anchors = visible()
-        .split("\n")
-        .filter((line) => line.includes("LIVE_ROW_1_"));
+      const anchors = visibleProgressRows(visible());
       assert.ok(anchors.length > 0, "earlier partial-output rows are actually visible");
 
       const shown = overlays.lastCall;
@@ -499,12 +519,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "incoming progress does not reflow the earlier viewport",
       );
       if (view instanceof TuiAltScreen) {
-        assert.deepEqual(
-          visible()
-            .split("\n")
-            .filter((line) => line.includes("LIVE_ROW_1_")),
-          anchors,
-        );
+        assert.deepEqual(visibleProgressRows(visible()), anchors);
       }
 
       terminal.send("\x1b[F");

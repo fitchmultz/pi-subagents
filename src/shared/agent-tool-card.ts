@@ -44,18 +44,29 @@ function absoluteDirectory(value: unknown): string | undefined {
     : undefined;
 }
 
+function launchDirectoryLabel(value: unknown, showRelative: boolean): string | undefined {
+  const absolute = absoluteDirectory(value);
+  if (absolute !== undefined) {
+    return `Directory: ${absolute}`;
+  }
+  const relative = showRelative ? sanitizeTerminalInline(value) : undefined;
+  return relative === undefined ? undefined : `Requested directory: ${relative}`;
+}
+
 function assignment(value: unknown): string {
   return typeof value === "string" ? sanitizeTerminalText(value).trimEnd() : "";
 }
 
-function settings(args: UnknownRecord): string[] {
+function settings(args: UnknownRecord, fixed = false): string[] {
   const model = modelLabel(selector(args["model"]));
   const thinking = selector(args["thinking"]);
   const fields = model === undefined ? [] : [model];
   if (args["persistent"] === true) {
     fields.push("Persistent");
   } else if (thinking !== undefined) {
-    fields.push(`Thinking: ${thinking}`);
+    fields.push(`${fixed ? "Fixed thinking" : "Thinking"}: ${thinking}`);
+  } else if (fixed) {
+    fields.push("Fixed thinking");
   }
   return fields;
 }
@@ -83,6 +94,29 @@ function inheritedSettings(args: UnknownRecord, details: UnknownRecord): string[
     thinking: selector(args["thinking"]) === undefined && !explicitSuffix ? thinking : undefined,
     persistent: details["persistent"] === true && args["persistent"] !== true,
   });
+}
+
+function launchOutcome(status: unknown): readonly [string, ThemeColor] {
+  switch (status) {
+    case "completed":
+      return ["Child completed", "text"];
+    case "stopped":
+      return ["Child stopped", "warning"];
+    case "failed":
+      return ["Child failed", "error"];
+    default:
+      return ["Launch recorded", "text"];
+  }
+}
+
+function reportsTarget(args: UnknownRecord): string | undefined {
+  const id = sanitizeTerminalInline(args["id"])?.slice(0, 8);
+  const ids = args["ids"];
+  if (isUnknownArray(ids) && ids.length > 0) {
+    const count = `${ids.length} report ID${ids.length === 1 ? "" : "s"}`;
+    return id === undefined ? count : `${id} and ${count}`;
+  }
+  return id;
 }
 
 function appendText(
@@ -201,19 +235,14 @@ export function createAgentToolCards(
     const fields = full
       ? [...settings(args), contextLabel(args), ...(args["readOnly"] === true ? ["Read-only"] : [])]
       : [];
-    const cwd = full ? absoluteDirectory(args["cwd"]) : undefined;
+    const cwd = full
+      ? launchDirectoryLabel(args["cwd"], context.isPartial || context.isError)
+      : undefined;
     return card((layout, width) => {
       const lines = [heading("Delegate", name, firstLine, theme, layout, width)];
       if (full) {
         appendText(lines, fields.join(" · "), "muted", theme, layout, width);
-        appendText(
-          lines,
-          cwd === undefined ? undefined : `Directory: ${cwd}`,
-          "muted",
-          theme,
-          layout,
-          width,
-        );
+        appendText(lines, cwd, "muted", theme, layout, width);
         appendPrompt(lines, prompt, theme, layout, width);
       }
       return lines;
@@ -242,17 +271,28 @@ export function createAgentToolCards(
       ? details["diagnostics"].filter((item): item is string => typeof item === "string")
       : [];
     const earlyResult = recordAt(details, "result");
-    const earlyFailure = earlyResult?.["error"];
-    const failure = earlyResult?.["status"] === "failed";
+    const earlyError = earlyResult?.["error"];
+    const [outcome, color] = launchOutcome(earlyResult?.["status"]);
     const readOnly =
       details["readOnly"] === true && (!options.expanded || args["readOnly"] !== true);
+    const errorPreview = sanitizeTerminalInline(earlyError);
+    const diagnosticPreview = options.expanded
+      ? undefined
+      : (errorPreview ?? sanitizeTerminalInline(diagnostics[0]));
     const expand = context.keyHint("app.tools.expand", "to expand");
     return card((layout, width) => {
-      const outcome = [
-        failure ? "Child failed after launch" : "Launch recorded",
-        ...(readOnly ? ["Read-only"] : []),
-      ].join(" · ");
-      const lines = [theme.fg(failure ? "error" : "text", layout.fit(outcome, width))];
+      const status =
+        readOnly && (options.expanded || errorPreview === undefined)
+          ? `${outcome} · Read-only`
+          : outcome;
+      const fit = layout.fit(
+        diagnosticPreview === undefined ? status : `${status} · ${diagnosticPreview}`,
+        width,
+      );
+      const lines = [
+        theme.fg(color, fit.slice(0, status.length)) +
+          theme.fg(errorPreview === undefined ? "warning" : "error", fit.slice(status.length)),
+      ];
       if (options.expanded) {
         appendText(lines, inherited.join(" · "), "muted", theme, layout, width);
         appendText(
@@ -263,11 +303,11 @@ export function createAgentToolCards(
           layout,
           width,
         );
+        if (typeof earlyError === "string") {
+          appendText(lines, sanitizeTerminalText(earlyError), "error", theme, layout, width);
+        }
         for (const diagnostic of diagnostics) {
           appendText(lines, sanitizeTerminalText(diagnostic), "warning", theme, layout, width);
-        }
-        if (typeof earlyFailure === "string") {
-          appendText(lines, sanitizeTerminalText(earlyFailure), "error", theme, layout, width);
         }
       } else {
         lines.push(
@@ -282,8 +322,14 @@ export function createAgentToolCards(
     const args = argsRecord(value);
     const action = args["action"];
     if (action === "handled") {
-      // The outcome already says what happened and how many reports were handled.
-      return card(() => []);
+      if (!context.isPartial && !context.isError) {
+        // The finished outcome already says what happened and how many reports were handled.
+        return card(() => []);
+      }
+      const target = reportsTarget(args);
+      return card((layout, width) => [
+        heading("Mark reports handled", target, undefined, theme, layout, width),
+      ]);
     }
     const title =
       typeof action === "string" && Object.hasOwn(runActions, action)
@@ -300,7 +346,7 @@ export function createAgentToolCards(
       if (full) {
         const cwd = workingDirectory(args["cwd"], context.cwd);
         const mode = args["readOnly"];
-        const fields = settings(args);
+        const fields = settings(args, action === "continue" && args["persistent"] === false);
         if (typeof mode === "boolean") {
           fields.push(mode ? "Read-only" : "Can edit");
         }

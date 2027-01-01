@@ -23,6 +23,7 @@ import {
 } from "./observe-workbench-layout.ts";
 
 export type { ObserverData };
+export { timelineSettings } from "./observe-activity.ts";
 
 const MAX_SAVED_READINGS = 16;
 const SCRUB_DEBOUNCE_MS = 100;
@@ -289,11 +290,15 @@ export class ObserverScreen extends layout.VStack {
       tui: this.options.tui,
       theme: this.options.theme,
       hideThinking: this.hideThinking,
+      compactTimeline: this.options.compactTimeline,
       initiallyPaused: this.layoutMode === "zoom-roster",
       width: this.lastWidth,
       readEnd: () => this.options.data.row(watch.launch.id)?.transcriptEnd ?? watch.transcriptEnd,
-      changed: () => {
+      changed: (kind) => {
         if (this.reading === reading) {
+          if (kind === "disclosure" && this.paneFocus === "roster") {
+            this.paneFocus = "inspector";
+          }
           this.paint();
         }
       },

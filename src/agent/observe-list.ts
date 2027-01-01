@@ -233,14 +233,11 @@ class SegmentPacker {
     return Math.max(0, this.budget - this.used - sepCost - reserveAfter);
   }
 
-  pushFit(item: Segment): void {
-    if (item.width === 0) {
+  pushFit(item: Segment, reserveAfter = 0): void {
+    if (item.width === 0 || item.width > this.remaining(reserveAfter)) {
       return;
     }
     const extra = this.parts.length === 0 ? item.width : this.sepWidth + item.width;
-    if (this.used + extra > this.budget) {
-      return;
-    }
     this.parts.push(item.text);
     this.used += extra;
   }
@@ -323,6 +320,19 @@ function pushUrgentStatus(
   );
 }
 
+function pushActivity(
+  packer: SegmentPacker,
+  theme: ObserverTheme,
+  activity: string | undefined,
+  reserveAfter = 0,
+): void {
+  if (activity !== undefined) {
+    for (const field of activityFields(activity)) {
+      packer.pushFit(makeSegment(theme.fg("dim", field)), reserveAfter);
+    }
+  }
+}
+
 function renderTwoLine(ctx: RowRenderContext): readonly string[] {
   const { theme, row, width, selected } = ctx;
   const prefix = statusPrefix(ctx);
@@ -358,12 +368,7 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
     packer.pushFit(makeSegment(theme.fg("dim", flags)));
   }
 
-  const activity = secondaryStatusText(row, false);
-  if (activity !== undefined) {
-    for (const field of activityFields(activity)) {
-      packer.pushFit(makeSegment(theme.fg("dim", field)));
-    }
-  }
+  pushActivity(packer, theme, secondaryStatusText(row, false));
 
   const line2 = `${indent}${packer.join(sep)}`;
   return [
@@ -408,12 +413,8 @@ function pushTabularStatus(
   if (pushUrgentStatus(packer, ctx, urgentReserve)) {
     return;
   }
-  const fallback = secondaryStatusText(ctx.row, true);
-  if (fallback === undefined) {
-    return;
-  }
   const reserveAfter = packer.remaining(fullReserve) >= 10 ? fullReserve : badgeReserve;
-  packer.pushTruncated(fallback, (value) => ctx.theme.fg("dim", value), { reserveAfter });
+  pushActivity(packer, ctx.theme, secondaryStatusText(ctx.row, true), reserveAfter);
 }
 
 function renderTabular(ctx: RowRenderContext): readonly string[] {

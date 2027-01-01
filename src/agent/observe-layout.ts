@@ -41,6 +41,7 @@ export const {
   Input,
   KeybindingsManager,
   matchesKey,
+  MouseRegion,
   ProcessTerminal,
   ScrollView,
   setKeybindings,
@@ -54,6 +55,7 @@ export const {
 } = tui;
 export const {
   AssistantMessageComponent,
+  codemodeRenderers,
   ToolExecutionComponent,
   createBashToolDefinition,
   createEditToolDefinition,

@@ -3,10 +3,16 @@ import type { TUI } from "@earendil-works/pi-tui";
 import { recordAt, errorMessage } from "../shared/unknown.ts";
 import { ConversationJournal, plainText, type ConversationPage } from "./journal-tail.ts";
 import type { NativeRecord } from "../shared/native-journal.ts";
+import {
+  Activity,
+  onlyToolCalls,
+  savedToolActivity,
+  type CompactTimeline,
+} from "./observe-activity.ts";
 import type { ObservationClient, ViewedTool } from "./observe-client.ts";
 import { Card, type CardOptions } from "./observe-card.ts";
 import { actionHints, actionText, Container, Text, TruncatedText } from "./observe-layout.ts";
-import { sameTranscriptEnd, type TranscriptEnd } from "./observe-model.ts";
+import { sameTranscriptEnd, type ObserverTheme, type TranscriptEnd } from "./observe-model.ts";
 
 export interface EntryAnchor {
   id: string;
@@ -22,6 +28,7 @@ interface PageRequest {
 type TranscriptChange =
   | { kind: "history"; direction: -1 | 1 }
   | { kind: "content"; id: string; direction: -1 | 1 }
+  | { kind: "disclosure" }
   | { kind: "pending" };
 
 interface Hydration {
@@ -100,7 +107,11 @@ export class ObserverTranscript extends Container {
   private coverage?: { leaf: string; index: number } | undefined;
   private syncedLive = "";
   private selected?: string | undefined;
+  private cursor?: string | undefined;
   private mounted: Card[] = [];
+  private activities = new Map<Card, Activity>();
+  private nextActivity = 0;
+  private readonly compact: { mode: CompactTimeline; theme: ObserverTheme } | undefined;
   waiting = false;
   private revision = "";
   private client?: ObservationClient | undefined;
@@ -117,6 +128,7 @@ export class ObserverTranscript extends Container {
     cwd: string;
     tui: TUI;
     hideThinking: boolean;
+    compact?: { mode: CompactTimeline; theme: ObserverTheme } | undefined;
     changed: (event: TranscriptChange) => void;
     loaded: () => void;
     readEnd?: (() => TranscriptEnd | undefined) | undefined;
@@ -126,6 +138,7 @@ export class ObserverTranscript extends Container {
     this.sessionId = options.sessionId;
     this.readEnd = options.readEnd;
     this.display = { tui: options.tui, cwd: options.cwd, hideThinking: options.hideThinking };
+    this.compact = options.compact?.mode === false ? undefined : options.compact;
     this.changed = options.changed;
     this.loaded = options.loaded;
   }
@@ -224,42 +237,146 @@ export class ObserverTranscript extends Container {
     this.coverage = { leaf, index };
     return index < 0 ? records.length : index + 1;
   }
-  private mountTail(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
+  private mount(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
+    const selected = this.entries.slice(this.start, this.stop);
+    const mounted: Card[] = [];
+    for (const entry of selected.toReversed()) {
+      if (!this.compact || !onlyToolCalls(entry)) {
+        mounted.push(this.card(entry, this.window.kind === "live" && entry === selected.at(-1)));
+      }
+    }
+    this.mounted = mounted.reverse();
     if (this.window.kind === "live") {
       if (client !== undefined) {
         this.live(client);
       } else {
-        for (const card of preservedLive) {
-          this.mounted.push(card);
-          this.addChild(card);
-        }
+        this.mounted.push(...preservedLive);
       }
     }
-    if (this.window.kind === "history") {
-      this.historyRow("↓ Load later activity", 1);
-    }
+    this.project();
+    this.evict();
   }
-  private mount(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
-    const selected = this.entries.slice(this.start, this.stop);
+  private project(): void {
     this.clear();
     if (this.start > 0) {
       this.historyRow("↑ Load earlier activity", -1);
     }
-    this.mounted = [];
-    for (const entry of selected.toReversed()) {
-      this.mounted.unshift(
-        this.card(entry, this.window.kind === "live" && entry === selected.at(-1)),
-      );
+    if (!this.compact) {
+      this.children.push(...this.mounted);
+    } else {
+      this.groupTools(this.compact);
     }
-    const firstLoading = this.firstLoading;
-    for (const card of this.mounted) {
-      if (card === firstLoading) {
-        this.addChild(this.loadingRow);
+    if (this.window.kind === "history") {
+      this.historyRow("↓ Load later activity", 1);
+    }
+    this.showLoading();
+    if (this.compact) {
+      const visible = new Set(this.children);
+      for (const card of this.mounted.toReversed()) {
+        if (card.activity) {
+          if (visible.has(card) && card.expanded) {
+            this.loadExpandedTool(card);
+          } else {
+            this.cancelRead(card);
+          }
+        }
       }
-      this.addChild(card);
     }
-    this.mountTail(client, preservedLive);
-    this.evict();
+  }
+  private groupTools(compact: NonNullable<ObserverTranscript["compact"]>): void {
+    const groups = new Map<Card, Activity>();
+    const claimed = new Set<Activity>();
+    let tools: Card[] = [];
+    const flush = () => {
+      if (tools.length === 0) {
+        return;
+      }
+      let prior: Activity | undefined;
+      for (const card of tools) {
+        const group = this.activities.get(card);
+        if (group !== undefined && !claimed.has(group)) {
+          prior = group;
+          break;
+        }
+      }
+      const group =
+        prior ??
+        new Activity(
+          `activity:${++this.nextActivity}`,
+          compact.mode === "hybrid",
+          compact.theme,
+          () => this.toggleActivity(group),
+        );
+      claimed.add(group);
+      group.members = tools;
+      for (const card of tools) {
+        groups.set(card, group);
+      }
+      this.addChild(group);
+      if (group.expanded) {
+        for (const card of tools) {
+          const activity = card.activity;
+          if (activity?.callId !== undefined) {
+            card.activity = {
+              ...activity,
+              callId: undefined,
+              target: this.journal.callTarget(activity.callId, card.id),
+            };
+          }
+        }
+        this.children.push(...tools);
+      }
+      tools = [];
+    };
+    for (const card of this.mounted) {
+      if (card.activity) {
+        tools.push(card);
+      } else {
+        flush();
+        this.addChild(card);
+      }
+    }
+    flush();
+    this.activities = groups;
+  }
+  private toggleActivity(group: Activity): void {
+    this.disclose(group.id);
+    group.expanded = !group.expanded;
+    this.project();
+    this.version++;
+  }
+  private loadExpandedTool(card: Card): void {
+    const entry = this.journal.native.byId.get(card.id);
+    if (entry && !card.ready) {
+      this.load(entry, card, this.pages.get(card.id) ?? { requested: 0 });
+    }
+  }
+  private cancelRead(card: Card): void {
+    this.jobs.get(card.id)?.controller.abort();
+    this.jobs.delete(card.id);
+  }
+  private disclose(id: string): void {
+    this.cursor = id;
+    this.changed({ kind: "disclosure" });
+  }
+  private newCard(id: string): Card {
+    return new Card(
+      id,
+      this.compact && {
+        theme: this.compact.theme,
+        toggle: (card) => {
+          this.disclose(card.id);
+          card.setExpanded(!card.expanded);
+          if (card.expanded) {
+            this.loadExpandedTool(card);
+          } else {
+            this.cancelRead(card);
+          }
+          this.showLoading();
+          this.version++;
+        },
+      },
+    );
   }
   private updateLiveThinking(hide: boolean, includeLive: boolean): Card[] {
     const preservedLive: Card[] = [];
@@ -271,8 +388,8 @@ export class ObserverTranscript extends Container {
         }
       }
     }
-    for (const id of this.cards.keys()) {
-      if (!id.startsWith("live:") && !id.startsWith("tool:")) {
+    for (const [id, card] of this.cards) {
+      if (!id.startsWith("live:") && !id.startsWith("tool:") && !card.activity) {
         this.cards.delete(id);
       }
     }
@@ -295,7 +412,17 @@ export class ObserverTranscript extends Container {
     this.version++;
   }
   get firstLoading(): Card | undefined {
-    return this.mounted.find((card) => card.loading);
+    return this.children.find(
+      (child): child is Card =>
+        child instanceof Card && child.loading && (!child.activity || child.expanded),
+    );
+  }
+  private showLoading(): void {
+    this.removeChild(this.loadingRow);
+    const next = this.firstLoading;
+    if (next !== undefined) {
+      this.children.splice(this.children.indexOf(next), 0, this.loadingRow);
+    }
   }
   pause(): void {
     this.paused = true;
@@ -315,7 +442,10 @@ export class ObserverTranscript extends Container {
     this.client = active;
     this.observe(active);
     // Match sync(): fill earlier history from the overlap back, without gaps.
-    for (const card of this.mounted.toReversed()) {
+    for (const card of this.children.toReversed()) {
+      if (!(card instanceof Card) || (card.activity && !card.expanded)) {
+        continue;
+      }
       const entry = this.journal.native.byId.get(card.id);
       const request = this.pages.get(card.id) ?? { requested: 0 };
       if (entry && (!card.ready || request.requested !== card.page)) {
@@ -330,16 +460,22 @@ export class ObserverTranscript extends Container {
     if (!card) {
       const call = recordAt(entry.value, "message")?.["toolCallId"];
       const live = typeof call === "string" ? `tool:${call}` : "";
-      card = this.cards.get(live) ?? new Card(id);
+      card = this.cards.get(live) ?? this.newCard(id);
       this.cards.delete(live);
+      if (this.cursor === live) {
+        this.cursor = id;
+      }
       card.id = id;
       card.expanded ||= this.expanded.has(id);
+      card.activity = this.compact ? savedToolActivity(entry) : undefined;
       this.cards.set(id, card);
     }
     if (!card.ready) {
       const request = this.pages.get(id) ?? { requested: latest ? -1 : 0 };
       this.pages.set(id, request);
-      this.load(entry, card, request);
+      if (!card.activity) {
+        this.load(entry, card, request);
+      }
     }
     return card;
   }
@@ -422,11 +558,7 @@ export class ObserverTranscript extends Container {
   }
   private settled(card: Card, navigation?: -1 | 1): void {
     this.jobs.delete(card.id);
-    this.removeChild(this.loadingRow);
-    const next = this.firstLoading;
-    if (next !== undefined) {
-      this.children.splice(this.children.indexOf(next), 0, this.loadingRow);
-    }
+    this.showLoading();
     this.version++;
     if (navigation === undefined) {
       this.loaded();
@@ -503,45 +635,67 @@ export class ObserverTranscript extends Container {
       return;
     }
     const message = client.message;
-    if (message) {
+    if (
+      message &&
+      (!this.compact ||
+        message.blocks.some((block) => block.type !== "toolCall") ||
+        (!message.ended &&
+          client.tools.size === 0 &&
+          !message.blocks.some((block) => block.id !== undefined)))
+    ) {
       const id = `live:${message.key}`;
       let card = this.cards.get(id);
       if (!card) {
-        card = new Card(id);
+        card = this.newCard(id);
         this.cards.set(id, card);
       }
       card.stream(message, this.display.hideThinking);
       this.mounted.push(card);
-      this.addChild(card);
     }
-    this.pendingCalls(client);
+    const streamed = this.pendingCalls(client);
     for (const value of client.tools.values()) {
-      this.liveTool(value);
+      if (!streamed.has(value.id)) {
+        this.liveTool(value);
+      }
     }
   }
-  private pendingCalls(client: ObservationClient): void {
+  private pendingCalls(client: ObservationClient): Set<string> {
+    const streamed = new Set<string>();
     for (const block of client.message?.blocks.filter(Boolean) ?? []) {
       if (
         block.type === "toolCall" &&
         block.id !== undefined &&
         block.name !== undefined &&
-        !client.tools.has(block.id)
+        !streamed.has(block.id)
       ) {
-        this.liveTool({ id: block.id, name: block.name, args: block.args }, true);
+        const running = client.tools.get(block.id);
+        if (!this.compact && running) {
+          continue;
+        }
+        this.liveTool(running ?? { id: block.id, name: block.name, args: block.args }, !running);
+        streamed.add(block.id);
       }
     }
+    return streamed;
   }
   private liveTool(value: ViewedTool, preparing = false): void {
     const id = `tool:${value.id}`;
     let card = this.cards.get(id);
     if (!card) {
-      card = new Card(id);
+      card = this.newCard(id);
       card.expanded = this.expanded.has(id);
       this.cards.set(id, card);
     }
+    if (this.compact) {
+      const name = plainText(value.name);
+      const complete = value.end?.isError === true ? "failed" : "saving";
+      card.activity = {
+        name: name.length > 0 ? name : "tool",
+        status: value.end === undefined ? "running" : complete,
+      };
+    }
     card.updateTool(value, this.display, preparing);
     this.mounted.push(card);
-    this.addChild(card);
   }
   private boundary(entries: NativeRecord[]): number {
     if (this.window.kind === "live") {
@@ -570,7 +724,10 @@ export class ObserverTranscript extends Container {
       direction < 0
         ? this.mounted.at(0)
         : this.mounted.findLast((card) => this.journal.native.byId.has(card.id));
-    const stop = direction < 0 ? this.start + 1 : this.stop + 23;
+    const overlap = this.entries
+      .slice(this.start, this.stop)
+      .findIndex((entry) => entry.value.id === anchor?.id);
+    const stop = direction < 0 ? this.start + Math.max(0, overlap) + 1 : this.stop + 23;
     const before = this.entries[stop]?.value.id;
     this.window = before === undefined ? { kind: "live" } : { kind: "history", before };
     this.stop = this.boundary(this.entries);
@@ -593,17 +750,39 @@ export class ObserverTranscript extends Container {
     }
     const request = { requested: -1 };
     this.pages.set(entry.value.id, request);
-    if (card) {
+    if (
+      card &&
+      (!card.activity || (card.expanded && this.activities.get(card)?.expanded === true))
+    ) {
       this.load(entry, card, request);
     }
   }
+  private targets(line: number, height: number) {
+    return this.positions.filter(({ id, start, end }) => {
+      const card = this.cards.get(id);
+      return (
+        end > line &&
+        start < line + height &&
+        (id.startsWith("activity:") || card?.activity !== undefined || card?.tool !== undefined)
+      );
+    });
+  }
+  moveSelection(direction: number, line: number, height: number): void {
+    if (!this.compact) {
+      return;
+    }
+    const targets = this.targets(line, height);
+    const current = targets.findIndex((item) => item.id === (this.cursor ?? this.selected));
+    const next = targets[current + Math.sign(direction)];
+    if (next) {
+      this.cursor = next.id;
+    }
+  }
   select(line: number, height: number): boolean {
-    const position = this.positions.find(
-      (item) =>
-        item.end > line &&
-        item.start < line + height &&
-        this.cards.get(item.id)?.tool !== undefined,
-    );
+    const targets = this.targets(line, height);
+    const focused = targets.find((item) => item.id === this.cursor);
+    this.cursor = focused?.id;
+    const position = focused ?? targets[0];
     this.selected = position?.id;
     let changed = false;
     for (const card of this.mounted) {
@@ -614,10 +793,22 @@ export class ObserverTranscript extends Container {
         changed = true;
       }
     }
+    for (const child of this.children) {
+      if (child instanceof Activity && child.selected !== (child.id === this.selected)) {
+        child.selected = child.id === this.selected;
+        changed = true;
+      }
+    }
     return changed;
   }
   toggle(): void {
-    this.cards.get(this.selected ?? "")?.toggle();
+    const target = this.cursor ?? this.selected;
+    const group = this.children.find((child) => child instanceof Activity && child.id === target);
+    if (group instanceof Activity) {
+      this.toggleActivity(group);
+    } else {
+      this.cards.get(target ?? "")?.toggle();
+    }
   }
   anchor(line: number): EntryAnchor | undefined {
     const position = this.positions.find((item) => item.start <= line && line < item.end);
@@ -629,7 +820,11 @@ export class ObserverTranscript extends Container {
     );
   }
   line(anchor: EntryAnchor): number {
-    const position = this.positions.find((item) => item.id === anchor.id);
+    const card = this.cards.get(anchor.id);
+    const owner = card && this.activities.get(card);
+    const position =
+      this.positions.find((item) => item.id === anchor.id) ??
+      this.positions.find((item) => item.id === owner?.id);
     if (position === undefined) {
       return anchor.offset;
     }
@@ -643,9 +838,9 @@ export class ObserverTranscript extends Container {
     let start = 0;
     for (const child of this.children) {
       const height = child.render(width).length;
-      if (child instanceof Card) {
+      if (child instanceof Card || child instanceof Activity) {
         this.positions.push({ id: child.id, start, end: start + height });
-        if (!child.loading) {
+        if (child instanceof Card && (!child.loading || child.activity)) {
           if (child.expanded) {
             this.expanded.add(child.id);
           } else {

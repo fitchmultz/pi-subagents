@@ -107,9 +107,15 @@ elsewhere and read less from the cache.
 
 The response acknowledges launch only. It does not claim a model response or
 completion, and no tool waits for child completion: the parent continues other
-work or ends its turn, and the completion notice resumes it. Aborting a parent reply
-with Escape does not stop already-launched children; use `stop` for one run. Switching
-or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous
+work or ends its turn, and the completion notice resumes it. In interactive Pi,
+the launch card shows the child's name and a preview of the assignment. Expand it
+to read the full assignment, model, thinking level (or persistent mode), fresh or
+forked context, and launch directory. The display can shorten model and directory
+labels; agents still receive the run ID and complete launch details.
+
+Aborting a parent reply with Escape does not stop already-launched children; use
+`stop` for one run. Switching or forking sessions in place (`/new`, `/resume`,
+`/fork`) detaches the previous
 session while keeping its active background children running; exiting the parent
 process stops its children, including active work, and preserves their saved conversations.
 
@@ -220,6 +226,8 @@ still govern the outcome. Usage includes the later turns.
 After acting on reports, the main can
 record several at once with `agent_runs({ action: "handled", ids: [...] })` or use
 `id` for one. Full run IDs and unique prefixes of at least eight hex digits work.
+In interactive Pi, a successful acknowledgement is a single line, such as
+`Handled 2 child reports.` The tool still returns the IDs and decision details.
 Repeating a decision is harmless. Starting a new successor handles its predecessor's
 report. Listing, inspecting, or steering leaves the report unhandled.
 Decisions never block work or replay a result.
@@ -808,12 +816,12 @@ children are idle. Historical outcomes and read errors are available in `/agents
 across responsive breakpoints: wide (`>= 120` columns, side-by-side split with
 two-line roster cards), medium (`72–119` columns, stacked split with a tabular
 roster), and narrow (`< 72` columns, stacked split with a compact peek roster).
-Roster rows surface status glyphs, run names (disambiguated by short ID on
-duplicates), `provider/model` (preferring live activity metadata when connected),
-`thinking` level badges (or `pers` for persistent runs), live activity status,
-and age/duration/turns/cost. Model labels shorten Fireworks resource paths to
-their model or router names; Details retains the original ID. Where space permits,
-the header labels cumulative child spend and tokens `All runs:`. These totals
+Roster rows show run names, status, model, thinking level (or persistent mode),
+live activity, and age, turns, and cost as space permits. Duplicate names can
+include a short ID. Model names prefer live information when connected, and
+Fireworks names omit their resource paths. Details retains the full model and
+run IDs. Where space permits, the header labels cumulative child spend and tokens
+`All runs:`. These totals
 include the session's saved child history regardless of the selected tab or search.
 
 The workbench organizes saved runs into three filter tabs:
@@ -846,6 +854,15 @@ Settled runs display a truthful terminal strip (`Completed · end of transcript`
 `Interrupted · end of transcript`) instead of `Following live`. Up to 16 child
 reading positions are retained in an LRU cache across child switches.
 
+Both live and saved readings fold consecutive tool calls under **Activity** by
+default. Open the group to see one row per call, then open a row to read the
+tool's arguments and output. Group headings show how many calls are running or
+failed; conversation text stays visible outside the groups. This is a display
+setting in the agent directory's `settings.json`: `"compactView": "hybrid"`
+shows the tool rows immediately, with each card closed, and `"compactView": false`
+shows the full cards without Activity groups. These settings apply to `/agents`
+on both official Pi and Fitch Pi and do not change the saved transcript.
+
 Keybindings in `/agents` (displayed hints follow Pi's configured keys):
 
 - **Filter and search:** `Shift+Tab` cycles Active → Issues → All; `1`/`2`/`3`
@@ -870,20 +887,21 @@ Keybindings in `/agents` (displayed hints follow Pi's configured keys):
   hiding the follow/terminal strip or hijacking `End`. `Ctrl+T`
   (`app.thinking.toggle`) toggles thinking blocks live across active and cached
   readings while preserving scroll anchors. `Enter` or `Ctrl+O`
-  (`app.tools.expand`) expands or collapses the selected tool card in the
-  inspector; `Up`/`Down`/`PgUp`/`PgDn`/`Home` read history and `End`/`G` jumps
+  (`app.tools.expand`) opens or closes the selected Activity group or tool card.
+  `Up`/`Down` scroll and move between visible groups and calls when the view cannot
+  scroll farther. `PgUp`/`PgDn`/`Home` read history, and `End`/`G` jumps
   to the latest output, resuming follow for live runs. `Esc` unwinds state in
   order: close Details drawer → exit zoom → clear active search → close `/agents`.
 
 In fullscreen mode, click a named widget row to open that child directly, or click
 the widget header or overflow count to open `/agents`. Inside `/agents`, full-width
 roster rows, group headers, filter tabs, the search trigger, inspector header
-controls (`details`, `full`/`split`), the zoomed watched-child bar, and packed
-footer hints are clickable, and mouse wheel scrolls whichever pane sits under the
-pointer. Regular mode retains the keyboard path because Pi leaves mouse input to
-the terminal there. While history loads, one status line appears alongside any
-available messages. Children and print/RPC modes do not install the interactive
-observer.
+controls (`details`, `full`/`split`), Activity headings, tool rows, the zoomed
+watched-child bar, and footer hints are clickable. The mouse wheel scrolls
+whichever pane sits under the pointer. Regular mode retains the keyboard path
+because Pi leaves mouse input to the terminal there. While history loads, one
+status line appears alongside any available messages. Children and print/RPC
+modes do not install the interactive observer.
 
 If native opening migrates an older-format journal, an existing reader rejects its
 changed generation. Reopen the conversation to index the migrated journal.
@@ -895,22 +913,21 @@ journal records and unpublished provider token deltas are not presented as compl
 entries. Agent tools remain the orchestration surface; this does not restore the
 retired workflow UI or remote transcript APIs.
 
-Long `delegate`, `agent_runs`, and `intercom` result cards start with a four-visual-line
-preview, including output that wraps from one long logical line. Pi's native card
-click and configured expand-tools key (`app.tools.expand`, Ctrl+O by default) reveal
-the full output. Child completion, notification, and Intercom message
-cards use the same four-visual-line preview; cards with at most four visual lines
-show no expand hint. On the maintained Pi fork, closed `intercom_message`,
-`agent-completion`, and `agent-watchdog` cards inside an open compact Activity
-group show a sender/agent/status heading and preview line before expanding.
-The heading marks truncated reports. Expanding reveals the delivered report;
-use the command inside it to read any omitted middle.
-Clicking a message card toggles only that card—through the
-per-card header action on official Pi, or through native card click on the
-maintained Pi fork, where the header itself is plain text so left clicks bubble
-to the native card (including under `compactView`). Pressing `app.tools.expand`
-(Ctrl+O by default) toggles the global tools-expanded view across all cards. Full
-saved and model-visible content is unchanged.
+In the main Pi transcript, a child completion card starts with the child's name,
+outcome, and recorded turns, compactions, and spend, followed by the answer.
+Small charges show as fractions of a cent, such as `0.5¢`. Expand the card to read
+the delivered report. A truncated report is marked in the heading and includes
+a way to read omitted output. The run ID and review instructions remain available
+to agents in the original report and tool results.
+
+Long tool results, reports, notifications, and Intercom messages generally start
+with a preview of up to four displayed lines, including wrapped text. On Fitch Pi,
+closed completion, watchdog, and Intercom messages in an open compact Activity
+group instead show a heading and one preview line. In fullscreen mode, click a
+message heading on official Pi or the card on Fitch Pi to toggle that message.
+The configured expand-tools key (`app.tools.expand`, Ctrl+O by default) toggles
+expansion across the main transcript. These previews leave saved and model-visible
+content unchanged.
 
 ## Installation and upgrade
 

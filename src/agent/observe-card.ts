@@ -5,11 +5,15 @@ import {
   createCompactResultRenderer,
   createIntercomCallRenderer,
 } from "../shared/intercom-tool-card.ts";
-import { isRecord } from "../shared/unknown.ts";
+import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
+import type { ToolActivity } from "./observe-activity.ts";
 import type { ViewedBlock, ViewedTool } from "./observe-client.ts";
+import type { ObserverTheme } from "./observe-model.ts";
+import { toolTarget } from "./observe-tool-target.ts";
 import type { ConversationPage } from "./journal-tail.ts";
 import {
   AssistantMessageComponent,
+  codemodeRenderers,
   Container,
   Text,
   ToolExecutionComponent,
@@ -51,22 +55,33 @@ const renderers = Object.entries({
   read: createReadToolDefinition,
   write: createWriteToolDefinition,
 });
+function nativeToolDefinition(name: string, cwd: string) {
+  if (name === "intercom") {
+    return intercomRenderers;
+  }
+  if (name === "codemode") {
+    return codemodeRenderers ?? {};
+  }
+  return renderers.find(([key]) => key === name)?.[1](cwd) ?? {};
+}
+function toolDetails(toolName: string, value: UnknownRecord): UnknownRecord | undefined {
+  if ((toolName === "intercom" || toolName === "codemode") && isRecord(value["details"])) {
+    return value["details"];
+  }
+  return undefined;
+}
 function nativeTool(
   name: string,
   id: string,
   args: unknown,
   options: CardOptions,
 ): InstanceType<typeof ToolExecutionComponent> {
-  const definition =
-    name === "intercom"
-      ? intercomRenderers
-      : (renderers.find(([key]) => key === name)?.[1](options.cwd) ?? {});
   return new ToolExecutionComponent(
     name,
     id,
     args,
     { showImages: false, outputPad: 0 },
-    definition,
+    nativeToolDefinition(name, options.cwd),
     options.tui,
     options.cwd,
   );
@@ -152,6 +167,7 @@ type LiveContent =
       readonly status: InstanceType<typeof Text>;
       arguments: unknown;
       preparing: boolean;
+      argsComplete: boolean;
       progress:
         | { readonly kind: "unseen" }
         | { readonly kind: "shown"; readonly value: unknown; readonly phase: ToolPhase };
@@ -191,16 +207,47 @@ function prefixSelectedTool(contentLines: readonly string[], width: number): rea
 
 type CardContent = CardDisplay | { readonly kind: "unavailable"; readonly previous: CardDisplay };
 
+function activityPreview(
+  { name, status }: ToolActivity,
+  target: string | undefined,
+  theme: ObserverTheme,
+  prefix: string,
+  width: number,
+): string {
+  const state = status === "failed" ? theme.fg("error", status) : theme.fg("warning", status);
+  const suffix = status === "done" ? "" : ` · ${state}`;
+  const available = width - visibleWidth(prefix) - visibleWidth(suffix);
+  if (available <= 0) {
+    return truncateToWidth(`${prefix}${status === "done" ? name : state}`, width);
+  }
+  const title = theme.fg("toolTitle", truncateToWidth(name, available));
+  const targetWidth = available - visibleWidth(title) - 1;
+  const subject =
+    target !== undefined && targetWidth > 0
+      ? ` ${theme.fg("accent", truncateToWidth(target, targetWidth))}`
+      : "";
+  return `${prefix}${title}${subject}${suffix}`;
+}
+
 export class Card implements Component {
   id: string;
+  activity?: ToolActivity | undefined;
   private readonly content = new Container();
   readonly footer = new Container();
   selected = false;
   expanded = false;
   private state: CardContent = { kind: "loading" };
   private cache?: { width: number; lines: readonly string[]; bodyHeight: number } | undefined;
-  constructor(id: string) {
+  private readonly compact?: { theme: ObserverTheme; toggle: (card: Card) => void } | undefined;
+  constructor(
+    id: string,
+    compact?: {
+      theme: ObserverTheme;
+      toggle: (card: Card) => void;
+    },
+  ) {
     this.id = id;
+    this.compact = compact;
   }
   private get display(): CardDisplay {
     return this.state.kind === "unavailable" ? this.state.previous : this.state;
@@ -295,6 +342,7 @@ export class Card implements Component {
             args ?? {},
             options,
           );
+    const details = toolDetails(toolName, message);
     tool.updateResult({
       content: blocks(message["content"])
         .filter((part) => part.type === "text")
@@ -302,9 +350,7 @@ export class Card implements Component {
           part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
         ),
       isError: message["isError"] === true,
-      ...(toolName === "intercom" && isRecord(message["details"])
-        ? { details: message["details"] }
-        : {}),
+      ...(details !== undefined ? { details } : {}),
     });
     tool.setExpanded(this.expanded);
     this.content.addChild(tool);
@@ -332,6 +378,7 @@ export class Card implements Component {
       status,
       arguments: value.args,
       preparing,
+      argsComplete: false,
       progress: { kind: "unseen" },
     };
     this.setLive(live);
@@ -350,6 +397,11 @@ export class Card implements Component {
     if (live.arguments !== value.args) {
       live.component.updateArgs(projected(value.args) ?? {});
       live.arguments = value.args;
+      this.cache = undefined;
+    }
+    if (value.name === "codemode" && !preparing && !live.argsComplete) {
+      live.argsComplete = true;
+      live.component.setArgsComplete();
       this.cache = undefined;
     }
     if (
@@ -378,6 +430,7 @@ export class Card implements Component {
       ],
     };
     if (isRecord(result)) {
+      const details = toolDetails(toolName, result);
       tool.updateResult(
         {
           content: blocks(result["content"])
@@ -386,9 +439,7 @@ export class Card implements Component {
               part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
             ),
           isError,
-          ...(toolName === "intercom" && isRecord(result["details"])
-            ? { details: result["details"] }
-            : {}),
+          ...(details !== undefined ? { details } : {}),
         },
         partial,
       );
@@ -430,6 +481,17 @@ export class Card implements Component {
     this.footer.invalidate();
   }
   render(width: number): readonly string[] {
+    if (this.compact && this.activity && (!this.expanded || !this.tool)) {
+      const prefix = `${this.selected ? "◉ " : "  "}${this.expanded ? "▾" : "▸"} `;
+      const heading = activityPreview(
+        this.activity,
+        this.activityTarget(),
+        this.compact.theme,
+        prefix,
+        width,
+      );
+      return this.expanded ? [heading, ...this.footer.render(width)] : [heading];
+    }
     if (this.cache?.width !== width) {
       const contentLines = this.content.render(width);
       const renderedContent =
@@ -440,6 +502,13 @@ export class Card implements Component {
       this.cache = { width, lines, bodyHeight: contentLines.length };
     }
     return this.cache.lines;
+  }
+  private activityTarget(): string | undefined {
+    const display = this.display;
+    if (display.kind === "live" && display.preview.kind === "tool" && this.id.startsWith("tool:")) {
+      return toolTarget(projected(display.preview.arguments));
+    }
+    return this.activity?.target;
   }
   private matches(
     live: Extract<LiveContent, { kind: "assistant" }>,
@@ -460,14 +529,21 @@ export class Card implements Component {
     }
   }
   toggle(): void {
-    const tool = this.tool;
-    if (tool) {
-      this.expanded = !this.expanded;
-      tool.setExpanded(this.expanded);
-      this.cache = undefined;
+    if (this.compact && this.activity) {
+      this.compact.toggle(this);
+    } else if (this.tool) {
+      this.setExpanded(!this.expanded);
     }
   }
+  setExpanded(expanded: boolean): void {
+    this.expanded = expanded;
+    this.tool?.setExpanded(expanded);
+    this.cache = undefined;
+  }
   handleMouse(event: TuiMouseEvent): ReturnType<NonNullable<Component["handleMouse"]>> {
+    if (this.activity && (!this.expanded || !this.tool)) {
+      return event.y === 0 ? this.handleToolClick(event) : undefined;
+    }
     const body =
       this.cache?.width === event.width
         ? this.cache.bodyHeight
@@ -494,5 +570,12 @@ export class Card implements Component {
       this.cache = undefined;
     }
     return result;
+  }
+  private handleToolClick(event: TuiMouseEvent) {
+    if (event.type === "click" && event.button === "left") {
+      this.toggle();
+      return { handled: true };
+    }
+    return;
   }
 }

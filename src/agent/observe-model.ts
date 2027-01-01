@@ -569,45 +569,104 @@ function truncateWithEllipsis(text: string, maxWidth: number): string {
   return maxWidth === 1 ? text.slice(0, 1) : `${text.slice(0, maxWidth - 1)}…`;
 }
 
-function sharesFirstProviderToken(
-  provider: string,
-  first: string,
-  peerProviders: ReadonlySet<string> | undefined,
-): boolean {
-  if (peerProviders === undefined) {
-    return false;
-  }
-  for (const other of peerProviders) {
-    if (other === provider) {
-      continue;
-    }
-    if (other === first || other.startsWith(`${first}-`) || other.startsWith(`${first}_`)) {
-      return true;
-    }
-  }
-  return false;
+function providerTokens(provider: string): string[] {
+  return provider.split(/[-_]+/u).filter((part) => part.length > 0);
 }
 
-function abbreviateProvider(
-  provider: string,
-  providerBudget: number,
-  peerProviders: ReadonlySet<string> | undefined,
-): string {
-  if (provider.length <= providerBudget) {
-    return provider;
-  }
-  const segments = provider.split(/[-_]+/u).filter((part) => part.length > 0);
-  const first = segments[0] ?? provider;
-  if (segments.length > 1 && sharesFirstProviderToken(provider, first, peerProviders)) {
-    const initials = segments.map((part) => part[0]).join("");
-    if (initials.length <= providerBudget) {
-      return initials;
+interface ProviderSpelling {
+  readonly first: string;
+  readonly initials: string;
+  readonly qualifier: string;
+}
+
+class ProviderHints {
+  private readonly spellings = new Map<string, ProviderSpelling>();
+  private readonly byBudget = new Map<number, ReadonlyMap<string, string>>();
+
+  constructor(providers: ReadonlySet<string>) {
+    // Only providers serving the same leaf share an abbreviation table.
+    const parts = [...providers].map((provider) => ({
+      provider,
+      tokens: providerTokens(provider),
+    }));
+    for (const [first, group] of Map.groupBy(
+      parts,
+      ({ provider, tokens }) => tokens[0] ?? provider,
+    )) {
+      for (const { provider, tokens } of group) {
+        this.spellings.set(provider, {
+          first,
+          initials:
+            group.length > 1 && tokens.length > 1 ? tokens.map((token) => token[0]).join("") : "",
+          qualifier: tokens.length > 1 ? tokens.slice(1).join("-") : provider,
+        });
+      }
     }
   }
-  if (first.length < provider.length && first.length <= providerBudget) {
-    return first;
+
+  label(provider: string, room: number, limit: number): string | undefined {
+    const preferred = room < 1 ? (this.spellings.get(provider)?.initials.length ?? 0) : 0;
+    for (let budget = Math.min(limit, Math.max(2, room, preferred)); budget <= limit; budget++) {
+      const label = this.labels(budget).get(provider);
+      if (label !== undefined) {
+        return label;
+      }
+    }
+    return undefined;
   }
-  return truncateWithEllipsis(first, providerBudget);
+
+  private labels(budget: number): ReadonlyMap<string, string> {
+    const cached = this.byBudget.get(budget);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const labels = new Map<string, string>();
+    for (const [provider, { first, initials }] of this.spellings) {
+      if (provider.length <= budget) {
+        labels.set(provider, provider);
+      } else if (initials !== "" && initials.length <= budget) {
+        labels.set(provider, initials);
+      } else {
+        labels.set(provider, truncateWithEllipsis(first, budget));
+      }
+    }
+    const primary = Map.groupBy(labels, ([, label]) => label);
+    if (primary.size === labels.size) {
+      this.byBudget.set(budget, labels);
+      return labels;
+    }
+    // Resolve only collisions between labels that would actually be displayed.
+    for (const group of primary.values()) {
+      if (group.length < 2) {
+        continue;
+      }
+      for (const [provider] of group) {
+        const qualifier = this.spellings.get(provider)?.qualifier ?? provider;
+        labels.set(provider, truncateWithEllipsis(qualifier, budget));
+      }
+    }
+    for (const group of Map.groupBy(labels, ([, label]) => label).values()) {
+      if (group.length > 1) {
+        for (const [provider] of group) {
+          labels.delete(provider);
+        }
+      }
+    }
+    this.byBudget.set(budget, labels);
+    return labels;
+  }
+}
+
+const providerHintsByPeers = new WeakMap<ReadonlySet<string>, ProviderHints>();
+
+function providerHints(peers: ReadonlySet<string>): ProviderHints {
+  const existing = providerHintsByPeers.get(peers);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const hints = new ProviderHints(peers);
+  providerHintsByPeers.set(peers, hints);
+  return hints;
 }
 
 /** Prefer the model leaf, but keep a provider hint when peers share that leaf. */
@@ -632,24 +691,13 @@ export function formatModelForBudget(row: ObserverRow, opts: FormatModelBudgetOp
   if (limit < 1) {
     return model;
   }
-  const peers = opts.peerProviders;
-  for (let budget = Math.min(limit, Math.max(2, opts.maxWidth - model.length - 1)); ; budget++) {
-    const label = abbreviateProvider(provider, budget, peers);
-    const shared = label.endsWith("…") ? label.slice(0, -1) : label;
-    if (
-      budget >= limit ||
-      peers === undefined ||
-      !peers
-        .values()
-        .some(
-          (peer) =>
-            peer !== provider &&
-            (peer.startsWith(shared) || abbreviateProvider(peer, budget, peers) === label),
-        )
-    ) {
-      return `${label}/${model}`;
-    }
-  }
+  const room = opts.maxWidth - model.length - 1;
+  const hints = opts.peerProviders === undefined ? undefined : providerHints(opts.peerProviders);
+  const minBudget = Math.min(limit, Math.max(2, room));
+  const label =
+    hints?.label(provider, room, limit) ??
+    truncateWithEllipsis(providerTokens(provider)[0] ?? provider, minBudget);
+  return `${label}/${model}`;
 }
 
 const THINKING_COLORS: Readonly<Record<string, ThemeColor>> = {

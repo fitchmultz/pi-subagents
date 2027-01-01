@@ -3,8 +3,9 @@ import { COMPACT_PREVIEW_LINES } from "../shared/compact-card-preview.ts";
 import { NativeJournal, type NativeRecord } from "../shared/native-journal.ts";
 import { nativeProjection } from "../shared/journal-projections.ts";
 import type { Projection } from "../shared/json-projection.ts";
-import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import type { TranscriptEnd } from "./observe-model.ts";
+import { toolTarget, toolTargetFieldLimit } from "./observe-tool-target.ts";
 
 export function plainText(value: string, length = 512): string {
   const points = Array.from(value.slice(0, Math.max(0, length) * 2));
@@ -51,7 +52,14 @@ const metadata: Projection = (keys, root) => {
     keys.length > 3 &&
     !callFields.has(String(keys[3]))
   ) {
-    return false;
+    if (typeof keys[2] !== "number" || keys[3] !== "arguments") {
+      return false;
+    }
+    if (keys.length === 4) {
+      // Keep the container without retaining an unbounded string in its place.
+      return 1;
+    }
+    return keys.length === 5 && toolTargetFieldLimit(keys[4]);
   }
   return nativeProjection(keys, root);
 };
@@ -183,10 +191,32 @@ export interface ConversationPage {
   pages: number;
 }
 
+interface ToolBatch {
+  entry: NativeRecord;
+  calls: ReadonlyMap<string, UnknownRecord>;
+}
+
+function toolCalls(content: unknown): ReadonlyMap<string, UnknownRecord> {
+  const calls = new Map<string, UnknownRecord>();
+  if (isUnknownArray(content)) {
+    for (const part of content) {
+      if (!isRecord(part) || part["type"] !== "toolCall") {
+        continue;
+      }
+      const id = part["id"];
+      if (typeof id === "string" && !calls.has(id)) {
+        calls.set(id, part);
+      }
+    }
+  }
+  return calls;
+}
+
 /** Native indexing owns ancestry and publication; only requested message pages are hydrated. */
 export class ConversationJournal {
   readonly native: NativeJournal;
   private branch?: { length: number; leaf: string | null | undefined; entries: NativeRecord[] };
+  private readonly toolBatches = new WeakMap<NativeRecord, ToolBatch | null>();
   private cut?: {
     before: number | undefined;
     through: number | undefined;
@@ -251,33 +281,55 @@ export class ConversationJournal {
     }
     return this.branch.entries;
   }
-  async call(id: string, result: string, signal?: AbortSignal): Promise<UnknownRecord | undefined> {
-    const contains = (entry: NativeRecord) => {
-      const content = recordAt(entry.value, "message")?.["content"];
-      return (
-        Array.isArray(content) &&
-        content.some(
-          (part: unknown) => isRecord(part) && part["type"] === "toolCall" && part["id"] === id,
-        )
-      );
-    };
-    const entries = this.branch?.entries ?? [];
-    const resultIndex = entries.findIndex((item) => item.value.id === result);
-    if (resultIndex <= 0) {
+  private resultBatch(id: string, result: string): ToolBatch | undefined {
+    const resultEntry = this.native.byId.get(result);
+    const message = recordAt(resultEntry?.value, "message");
+    if (
+      resultEntry?.value.type !== "message" ||
+      message?.["role"] !== "toolResult" ||
+      message["toolCallId"] !== id
+    ) {
       return undefined;
     }
-    let entry: NativeRecord | undefined;
-    for (let index = resultIndex - 1; index >= 0; index -= 1) {
-      const candidate = entries[index];
-      if (candidate !== undefined && contains(candidate)) {
-        entry = candidate;
+    return this.toolBatch(resultEntry);
+  }
+  private toolBatch(result: NativeRecord): ToolBatch | undefined {
+    // Pi publishes an assistant turn, then its tool results before the next turn.
+    // Share the indexed batch across its results and any intervening journal metadata.
+    const traversed: NativeRecord[] = [];
+    let current: NativeRecord | undefined = result;
+    let batch: ToolBatch | null = null;
+    while (current !== undefined) {
+      const cached = this.toolBatches.get(current);
+      if (cached !== undefined) {
+        batch = cached;
         break;
       }
+      traversed.push(current);
+      const currentMessage = recordAt(current.value, "message");
+      if (currentMessage?.["role"] === "assistant") {
+        batch = { entry: current, calls: toolCalls(currentMessage["content"]) };
+        break;
+      }
+      const parentId: NativeRecord["value"]["parentId"] = current.value.parentId;
+      const parent: NativeRecord | undefined =
+        typeof parentId === "string" ? this.native.byId.get(parentId) : undefined;
+      current = parent !== undefined && parent.start < current.start ? parent : undefined;
     }
-    if (entry === undefined) {
+    for (const entry of traversed) {
+      this.toolBatches.set(entry, batch);
+    }
+    return batch ?? undefined;
+  }
+  callTarget(id: string, result: string): string | undefined {
+    return toolTarget(this.resultBatch(id, result)?.calls.get(id)?.["arguments"]);
+  }
+  async call(id: string, result: string, signal?: AbortSignal): Promise<UnknownRecord | undefined> {
+    const batch = this.resultBatch(id, result);
+    if (batch?.calls.has(id) !== true) {
       return undefined;
     }
-    const projected = await this.native.project(entry, toolCallProjection, undefined, signal);
+    const projected = await this.native.project(batch.entry, toolCallProjection, undefined, signal);
     const content = recordAt(projected, "message")?.["content"];
     return Array.isArray(content)
       ? content.find(
