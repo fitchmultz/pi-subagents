@@ -206,6 +206,12 @@ If a report exceeds the 96 KiB cap or the context available on a fresh turn,
 it keeps its opening and conclusion, with a command between them to read just
 the missing bytes.
 
+Escape does not start a new turn to recover a cleared child report. The saved
+report joins the next turn started by a prompt or another notification. On
+official Pi, if Escape lands during an asynchronous end-of-turn hook, the
+host cannot tell which reports were removed. A cleared report can arrive in
+a follow-up turn instead of the first request after Escape.
+
 In the coding agent and the shared Durable and Roam integration, a finished
 reply survives later turns within the same assignment that only receive
 sibling updates and end silently. New requests, new work, Stop, and errors

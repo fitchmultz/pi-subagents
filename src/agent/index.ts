@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import type {
+  AgentSettledEvent,
   ExtensionAPI,
   ExtensionContext,
   SessionShutdownEvent,
@@ -39,7 +40,7 @@ import { registerAgentsCommand } from "./observe-command.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { retainFirstReports } from "./reports.ts";
 import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
-import type { settle } from "./notifications.ts";
+import type { PendingCustomMessage, settle } from "./notifications.ts";
 import type { Observer } from "./observe.ts";
 
 export interface AgentUI {
@@ -680,6 +681,24 @@ class AgentRuntime {
   private readonly finishTurn = (): void => {
     this.completion?.endCompactionIfComplete("turn_end");
   };
+  private readonly finishSettlement = (
+    event: AgentSettledEvent & { readonly pendingCustomMessages?: readonly PendingCustomMessage[] },
+    context: ExtensionContext,
+  ): void => {
+    this.steering?.clear();
+    if (
+      event.aborted &&
+      event.pendingCustomMessages !== undefined &&
+      this.attachment.kind === "attached"
+    ) {
+      this.settleRun?.(this.owner, false, this.attachment, {
+        pi: this.pi,
+        context,
+        pendingCustomMessages: event.pendingCustomMessages,
+      });
+    }
+    this.completion?.settled();
+  };
   register(): void {
     if (!this.child) {
       this.pi.on("turn_start", (_event, ctx) => this.steering?.startTurn(ctx));
@@ -849,15 +868,18 @@ class AgentRuntime {
     this.pi.on("turn_end", (event, context) => {
       this.standby.close();
       const pending = context.hasPendingMessages() || event.context.pendingMessages.length > 0;
-      if (
-        this.attachment.kind === "attached" &&
-        this.settleRun?.(this.owner, pending, this.attachment) === true
-      ) {
-        this.completion?.wake();
+      const stopped = context.signal?.aborted === true;
+      if (!pending && this.attachment.kind === "attached") {
+        // Official Pi exposes a peek, not the exact retained set. Only a fully empty
+        // stopped boundary proves withdrawal, and only for admissions already made.
+        const aborted = stopped ? { pi: this.pi, context, pendingCustomMessages: [] } : undefined;
+        if (this.settleRun?.(this.owner, false, this.attachment, aborted) === true) {
+          this.completion?.wake();
+        }
       }
       if (
+        !stopped &&
         event.outcome === "completed" &&
-        context.signal?.aborted !== true &&
         this.steering?.endTurn(event, context, pending) === true
       ) {
         this.finishTurn();
@@ -866,10 +888,7 @@ class AgentRuntime {
         this.completion?.flushWatchdog();
       }
     });
-    this.pi.on("agent_settled", () => {
-      this.steering?.clear();
-      this.completion?.settled();
-    });
+    this.pi.on("agent_settled", this.finishSettlement);
     this.pi.on("session_shutdown", (event) => {
       this.steering?.close();
       return this.dispose(event);
