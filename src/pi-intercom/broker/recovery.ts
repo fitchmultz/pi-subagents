@@ -1,15 +1,14 @@
 import { isRecord } from "../../shared/unknown.ts";
 import { isLeadSignals } from "../lead-signals.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
-import type { RosterRecovery } from "../roster.ts";
+import { BROKER_RECOVERING, type RosterRecovery } from "../roster.ts";
 import type { SessionInfo } from "../types.ts";
 import { optionalLabel, optionalProjectId, safeLabel } from "../validation.ts";
 import { reachable, type ActiveLead, type ParkablePeer } from "./parked.ts";
 import { matchesRecoveringLead } from "./project-leads.ts";
 import { canSeeSession, type BrokerTarget, type SessionScope } from "./targets.ts";
 
-export const BROKER_RECOVERING =
-  "Intercom roster is reconnecting after a broker upgrade; retry shortly.";
+export { BROKER_RECOVERING } from "../roster.ts";
 
 type ExpectedInfo = SessionScope &
   Pick<SessionInfo, "incarnation" | "gitRepo" | "projectId" | "machineKey">;

@@ -7,7 +7,7 @@ import { isLastMessageResult, matchesLastPage } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
 import { BROKER_TRANSITION_NAME } from "./broker/transition.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
-import { resolveListedTarget } from "./connected-target.ts";
+import { resolveRosterTarget } from "./connected-target.ts";
 import {
   DETACH_PRIVATE_SSH,
   lastLine,
@@ -673,7 +673,12 @@ export class RemoteDevices {
     }
     signal?.throwIfAborted();
     const device = batchDevice(targets);
-    const request = { version: 1, command: "list", origin: authorization.self } as const;
+    const request: RemoteList = {
+      version: 1,
+      command: "list",
+      origin: authorization.self,
+      recovery: 1,
+    };
     const snapshot = await listPeer(device, request, undefined, signal);
     signal?.throwIfAborted();
     if ("failure" in snapshot) {
@@ -682,11 +687,8 @@ export class RemoteDevices {
     return targets.map((target) =>
       batchResult(() => {
         const address = `${target.name}@${device}`;
-        const id =
-          target.exact === true
-            ? snapshot.sessions.find((session) => session.id === target.name)?.id
-            : resolveListedTarget(snapshot.sessions, target.name, `@${device}`);
-        if (id === null || id === undefined) {
+        const id = resolveRosterTarget(snapshot, target.name, `@${device}`, target.exact === true);
+        if (id === null) {
           throw new Error(`Target "${address}": Session not found`);
         }
         return { ...target, name: id, exact: true };

@@ -1,5 +1,5 @@
 import { hasVisibleText } from "../shared/intercom-text.ts";
-import { resolveConnectedTarget } from "./connected-target.ts";
+import { batchTargetLookup, resolveConnectedTarget } from "./connected-target.ts";
 import type { DeviceAddress, DeviceBatchResult, RemoteDevices } from "./devices.ts";
 import type { ToolResultLike } from "./runtime-types.ts";
 import { intercomCancelled, toolError, toolText } from "./tool-arguments.ts";
@@ -8,7 +8,7 @@ import type { IntercomTransport } from "./transport.ts";
 import type { LastMessageQuery, LastMessageResult } from "./types.ts";
 
 interface LastBatch {
-  readonly active: Pick<IntercomTransport, "last" | "listSessions">;
+  readonly active: Pick<IntercomTransport, "last" | "listSessions" | "discoverSessions">;
   readonly devices: Pick<RemoteDevices, "destination" | "resolveBatch" | "lastBatch">;
   readonly query: LastMessageQuery;
   readonly exact: boolean;
@@ -107,17 +107,7 @@ export async function executeLastBatch(
   }
 
   async function readLocal(group: readonly LocalItem[]): Promise<void> {
-    let snapshot: ReturnType<IntercomTransport["listSessions"]> | undefined;
-    const options = readSignal === undefined ? undefined : { signal: readSignal };
-    const lookup: Pick<IntercomTransport, "listSessions"> =
-      group.length > 1
-        ? {
-            listSessions() {
-              snapshot ??= active.listSessions(undefined, options);
-              return snapshot;
-            },
-          }
-        : active;
+    const lookup = group.length > 1 ? batchTargetLookup(active) : active;
     const seen = new Set<string>();
     await Promise.all(
       group.map(async ({ to, name, suffix }) => {

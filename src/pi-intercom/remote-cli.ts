@@ -1,7 +1,7 @@
 import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import type { IntercomClient } from "./broker/client.ts";
-import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
+import { resolveConnectedTarget, resolveRosterTarget } from "./connected-target.ts";
 import { joinBroker, joinSendBroker } from "./remote-client.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
@@ -15,7 +15,7 @@ import {
   type SessionInfo,
 } from "./types.ts";
 import { parseLastQuery, type RemoteMessage, type RemoteRequest } from "./remote-protocol.ts";
-import type { RosterRecovery } from "./roster.ts";
+import type { RosterRecovery, SessionRoster } from "./roster.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
@@ -246,7 +246,7 @@ async function validateReturnAddress(
   if (returnAddress === undefined) {
     return;
   }
-  const { target } = resolveSessionTarget(await client.listSessions(), returnAddress);
+  const { target } = resolveSessionTarget(await client.listSessions(returnAddress), returnAddress);
   if (
     target?.model !== REMOTE_BRIDGE_MODEL ||
     target.durableMailbox !== true ||
@@ -359,15 +359,19 @@ async function batchItem(
 }
 
 function batchRecipient(origin: string, hasAliasRead: boolean): BatchRecipient {
-  let snapshot: Promise<readonly SessionInfo[]> | undefined;
+  let snapshot: Promise<SessionRoster> | undefined;
   const seen = new Set<string>();
   async function listTargets() {
     const client = await joinBroker({ name: `intercom-list@${origin}`, cwd: process.cwd() });
     if (client === undefined) {
-      return [];
+      return { sessions: [] };
     }
     try {
-      return await listedTargets(client);
+      const roster = await client.discoverSessions();
+      return {
+        ...roster,
+        sessions: roster.sessions.filter(({ model }) => model !== REMOTE_CLI_MODEL),
+      };
     } finally {
       await client.disconnect();
     }
@@ -376,17 +380,15 @@ function batchRecipient(origin: string, hasAliasRead: boolean): BatchRecipient {
     const exactRead = exact && operation === "last";
     // Exact reads can route directly. When alias reads share the batch, resolve
     // against one roster first so the first spelling of a peer still wins.
-    let id: string | null | undefined = to;
+    let id: string | null = to;
     if (!exactRead || hasAliasRead) {
       snapshot ??= listTargets();
-      const sessions = exactRead ? await snapshot.catch(() => null) : await snapshot;
-      if (sessions !== null) {
-        id = exact
-          ? sessions.find((session) => session.id === to)?.id
-          : resolveListedTarget(sessions, to, suffix);
+      const roster = exactRead ? await snapshot.catch(() => undefined) : await snapshot;
+      if (roster !== undefined) {
+        id = resolveRosterTarget(roster, to, suffix, exact);
       }
     }
-    if (id === null || id === undefined) {
+    if (id === null) {
       throw new Error("Session not found");
     }
     const key = `${operation}\0${id}`;

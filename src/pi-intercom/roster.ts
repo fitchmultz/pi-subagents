@@ -1,6 +1,9 @@
 import type { SessionInfo } from "./types.ts";
 import { isRecord, nonNegativeInteger } from "./validation.ts";
 
+export const BROKER_RECOVERING =
+  "Intercom roster is reconnecting after a broker upgrade; retry shortly.";
+
 /** A confirmed snapshot is incomplete while these registrations are outstanding. */
 export interface RosterRecovery {
   readonly until: number;
