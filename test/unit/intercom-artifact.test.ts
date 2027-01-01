@@ -8,6 +8,7 @@ import {
   mkdtempDisposableSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   utimesSync,
   writeFileSync,
@@ -21,6 +22,7 @@ import { readBrokerStatus } from "../../src/pi-intercom/broker/spawn.ts";
 import { json, record } from "../support/assertions.ts";
 import { deferCleanup, setTestEnv } from "../support/cleanup.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { connectPeer } from "../support/pi-intercom-broker-harness.ts";
 import { isolateUpgrade, stopReplacement } from "../support/pi-intercom-broker-upgrade-fixture.ts";
 import { preloadFlags, runNode, waitForBrokerOutput } from "../support/pi-intercom-broker.ts";
 
@@ -174,6 +176,44 @@ nodeTest(
     assert.equal(same["equivalent_to"], undefined);
   },
 );
+
+nodeTest("read-only activation keeps a proven broker with native tools", async (t) => {
+  setTestEnv(t, {
+    NODE_COMPILE_CACHE: undefined,
+    NODE_DISABLE_COMPILE_CACHE: undefined,
+    GIT_OPTIONAL_LOCKS: undefined,
+    GIT_CONFIG_GLOBAL: undefined,
+  });
+  const f = await fixture(t, true);
+  // The checks can outlast the broker's idle shutdown on slower devices.
+  const peer = await connectPeer(t, { cwd: f.agent, model: "test" });
+
+  setTestEnv(t, { NODE_DISABLE_COMPILE_CACHE: "1" });
+  const check = await activate(f.after, "--check");
+  assert.equal(check["status"], "ok");
+  assert.equal(check["pid"], f.status.pid);
+  assert.equal(check["commit"], old);
+  assert.equal(check["equivalent_to"], installed);
+
+  setTestEnv(t, { GIT_OPTIONAL_LOCKS: "0" });
+  assert.deepEqual(await activate(f.after, "--check"), check);
+  setTestEnv(t, { GIT_CONFIG_GLOBAL: join(f.agent, "alternate-gitconfig") });
+  await rejectedCheck(f.after, installed);
+  setTestEnv(t, { GIT_OPTIONAL_LOCKS: undefined, GIT_CONFIG_GLOBAL: undefined });
+
+  // Even with the same wrapper selected by both processes, its environment matters.
+  const ssh = join(f.coldBin, "ssh");
+  writeFileSync(ssh, "#!/bin/sh\nexit 59\n", { mode: 0o700 });
+  await rejectedCheck(f.after, installed);
+  setTestEnv(t, { NODE_DISABLE_COMPILE_CACHE: undefined });
+  assert.deepEqual(await activate(f.after, "--check"), check);
+
+  renameSync(ssh, join(f.coldBin, "git"));
+  assert.deepEqual(await activate(f.after, "--check"), check);
+  setTestEnv(t, { GIT_OPTIONAL_LOCKS: "0" });
+  await rejectedCheck(f.after, installed);
+  assert.equal((await peer.listSessions()).length, 1);
+});
 
 nodeTest(
   "worker and SSH login metadata do not hide an equivalent default-profile broker",
