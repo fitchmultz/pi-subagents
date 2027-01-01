@@ -445,7 +445,7 @@ export function compactCompletionSummaryComponent(
         const text = sanitizeTerminalText(bodyPrefix);
         source = MARKDOWN_SYNTAX_HINT_RE.test(text)
           ? new Markdown(text, 0, 0, compactMarkdownTheme(), {
-              color: (line) => theme.fg("text", line),
+              color: (line) => theme.fg("customMessageText", line),
             })
           : (normalizeLine(text) ?? "");
       }
@@ -454,7 +454,7 @@ export function compactCompletionSummaryComponent(
           ? truncateToWidth(source, width, "…")
           : renderCompactMarkdownLine(source, width, theme);
       if (line !== "" && typeof source === "string") {
-        line = theme.fg("text", line);
+        line = theme.fg("customMessageText", line);
       }
       const lines = line === "" ? [] : [line];
       cached = { width, lines };
