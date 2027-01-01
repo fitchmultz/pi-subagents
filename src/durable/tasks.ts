@@ -234,6 +234,7 @@ export function tasks(
       messages.splice(lastBefore + 1, 0, {
         operationId: input.sendTaskId ?? input.runId,
         content: input.prompt,
+        origin: input.origin,
         keep: true,
       });
     }
@@ -658,6 +659,7 @@ export function tasks(
             group,
             input,
             taskId: runtime.taskId,
+            parentId: runtime.conversationId,
           });
           run.submissionId = submissionId;
           delete run.beforeSubmission;

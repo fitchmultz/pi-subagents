@@ -88,11 +88,12 @@ nodeTest(
       assert.deepEqual(requests, [{ ended: 0, receipts: [id], seen: true }]);
       assert.deepEqual(receipts(), [id], "the original run records one receipt without a wake");
       assert.deepEqual(
-        sends.mock.calls.map(({ arguments: [, options] }) => [
+        sends.mock.calls.map(({ arguments: [message, options] }) => [
+          record(message)["origin"],
           options?.deliverAs,
           options?.triggerTurn,
         ]),
-        [["steer", true]],
+        [[{ kind: "agent", name: "Child 1" }, "steer", true]],
       );
     } finally {
       release.resolve(undefined);

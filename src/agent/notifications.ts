@@ -181,13 +181,12 @@ export function deliver(
   dispatched?: (contentBytes: number, id: string, triggerTurn: boolean) => void,
   active?: () => boolean,
 ): void {
-  const idle = ctx.isIdle();
   for (const [index, notice] of notices.entries()) {
     if (active !== undefined && !active()) {
       break;
     }
     // Wake once with the whole batch when idle. While busy, steer every notice.
-    const triggerTurn = !idle || index === notices.length - 1;
+    const triggerTurn = !ctx.isIdle() || index === notices.length - 1;
     hold(notice.owner, notice.id, notice.message);
     try {
       pi.sendMessage(notice.message, { triggerTurn, deliverAs: "steer" });

@@ -40,6 +40,8 @@ nodeTest(
     assert.ok(sent);
     assert.equal(sent.conversationId, child);
     assert.equal(sent.draft.content, "Intercom from 1: keep one");
+    assert.deepEqual(sent.draft.entry, { kind: "pi.user", origin: { kind: "parent", name: "1" } });
+    assert.equal(sent.draft.whenBusy, "steer");
     assert.equal(sent.draft.requestId, "fitchmultz.subagents:send:2");
     assert.equal(sent.draft.onAbort, "withdraw");
     assert.equal(sent.draft.notify?.taskId, final["reporterId"]);

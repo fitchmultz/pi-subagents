@@ -1,4 +1,5 @@
 import { localSendRequestId, recordLocalAdmission } from "./intercom-sent.ts";
+import type { Attributed, MessageOrigin } from "../shared/message-origin.ts";
 import {
   agentLineage,
   NAME,
@@ -37,6 +38,7 @@ export type Report = {
   runId: number;
   conversationId: number;
   prompt: string;
+  origin?: MessageOrigin;
   message: boolean;
   sendTaskId?: number;
   placement?: Placement;
@@ -130,6 +132,12 @@ export const completed = (result: Json = null) =>
   ({ status: "terminal", outcome: { status: "completed", result } }) as const;
 export const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
 
+export function inputEntry(
+  origin: MessageOrigin = { kind: "unknown" },
+): Attributed<{ kind: "pi.user" }> {
+  return { kind: "pi.user", origin };
+}
+
 export async function admitPendingMessage(
   child: ConversationHandle,
   tx: Tx,
@@ -141,6 +149,7 @@ export async function admitPendingMessage(
   const submissionId = await child.admit(tx, {
     type: "input",
     content: message.content,
+    entry: inputEntry(message.origin),
     whenBusy: "steer",
     whenIdle: "reject",
     onAbort: message.keep ? "keep" : "withdraw",
@@ -327,6 +336,11 @@ export function noticeDraft(
     ...(input ?? {
       content: `Subagent ${run.name} (run ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
     }),
+    entry: {
+      kind: "pi.user",
+      ...input?.entry,
+      origin: { kind: "agent", name: run.name },
+    },
     whenBusy: "steer",
     onAbort: "keep",
     requestId: `${NAME}:report:${run.reporterId}`,
@@ -463,6 +477,9 @@ export async function startRun(
     ...report
   } = input;
   const { conversationId, message } = report;
+  const origin =
+    report.origin ??
+    (message ? { kind: "unknown" } : { kind: "parent", name: String(member.parentId) });
   const secondary =
     predecessor === undefined
       ? undefined
@@ -470,7 +487,7 @@ export async function startRun(
   await withdrawPredecessorPrimary(p, tx, predecessor, conversationId);
   const reporterId = await tx.createTask(
     reporter,
-    { runId, ...report },
+    { runId, ...report, origin },
     background(member.parentId),
   );
   const lineage = agentLineage(await tx.doc(p.AgentDoc, conversationId));
@@ -527,6 +544,7 @@ export async function admitBeforeMessage(args: {
   const submissionId = await child.admit(tx, {
     type: "input",
     content: earlier.content,
+    entry: inputEntry(earlier.origin),
     requestId: earlier.keep
       ? localSendRequestId(earlier.operationId)
       : `${NAME}:steer:${earlier.operationId}`,
@@ -748,6 +766,7 @@ export async function handoff(
       startedAt,
       prompt: first.content,
       message: first.keep,
+      ...(first.origin === undefined ? {} : { origin: first.origin }),
       ...(first.keep && group.receipts[first.operationId]?.["conversationId"] === run.conversationId
         ? { sendTaskId: first.operationId }
         : {}),
@@ -806,6 +825,7 @@ export async function admitPrimary(args: {
   group: Group;
   input: Report;
   taskId: number;
+  parentId: number;
 }): Promise<number> {
   const { tx, child, group, input, taskId } = args;
   if (input.adopt === true) {
@@ -819,6 +839,9 @@ export async function admitPrimary(args: {
   const submissionId = await child.admit(tx, {
     type: "input",
     content: input.prompt,
+    entry: inputEntry(
+      input.origin ?? (input.message ? undefined : { kind: "parent", name: String(args.parentId) }),
+    ),
     requestId:
       sendTaskId === undefined ? `${NAME}:input:${taskId}` : localSendRequestId(sendTaskId),
     notify: { taskId, key: "settled" },

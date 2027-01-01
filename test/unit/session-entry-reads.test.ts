@@ -315,17 +315,34 @@ nodeTest("failed native delivery retries the handoff on the fallback schedule", 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
   const { sessionManager, native, lifecycle, journal } = await createJournalFixture(t, "steer");
   const hooks = { syncStatus: () => undefined, reporter: new BackgroundReporter(lifecycle.live) };
-  const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, hooks);
+  const delivery = new InboundDeliveryOwner(
+    native.pi,
+    { ...lifecycle, parentSessionId: "parent" },
+    journal,
+    hooks,
+  );
   const inbound = new IntercomInbound(lifecycle, { delivery, journal, connection: hooks });
-  const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
-  const text = "Continue 🐝\n\n---\n📎 not an attachment";
+  const send = t.mock.method(native.pi, "sendMessage");
+  const from = {
+    id: "pi-e47125968b3b71049fbc4802d1e40a71",
+    name: "reviewer",
+    cwd: "/tmp",
+    model: "test",
+    rootSessionId: "parent",
+  };
+  const text = "[human] Continue 🐝\n\n---\n📎 not an attachment";
   await inbound.receive(native.context, from, {
     id: "new",
     timestamp: 1,
+    human: { ownerSessionId: "child", runId: "claimed", index: 0 },
     guard: { rootSessionId: "child", peerId: "child", incarnation: "one", applicationGuard: "ok" },
     replyHint: { tool: "publish_reply", commandId: "12345678-0000-4000-8000-000000000000" },
     content: { text, attachments: [{ type: "snippet", name: "note", content: "attached text" }] },
   });
+  const draft = send.mock.calls[0]?.arguments[0];
+  assert.deepEqual(Reflect.get(draft ?? {}, "origin"), { kind: "parent", name: "reviewer" });
+  assert.ok(typeof draft?.content === "string");
+  assert.match(draft.content, /\[human\] Continue 🐝/u);
   const [checkpoint, visible] = sessionManager
     .getEntries()
     .filter(

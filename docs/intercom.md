@@ -930,8 +930,9 @@ discarded queued messages, including native journal restoration. A new ID
 is a new input even if its text is identical. This recipient-side deduplication is
 not an end-to-end exactly-once guarantee for arbitrary tool side effects.
 
-Idle recovery preserves admission order within the backlog and wakes
-once on its last item. During a standalone `/compact`, incoming messages
+Idle recovery preserves admission order within the backlog. Stop leaves already
+accepted mail available without starting a recovery-only turn. The next real
+prompt or fresh peer message can resume delivery. During a standalone `/compact`, incoming messages
 remain queued in the journal until compaction finishes or is cancelled. Pi then
 starts a turn automatically unless there is already a run to steer. During
 prompt preparation, Intercom holds mail until `agent_start`, before Pi reads
@@ -940,6 +941,10 @@ the agent, queued mail can still wake the idle session.
 A busy recipient's steer is handed to Pi's native
 queue and consumed at its next tool boundary; no extension probe asks another
 tool to give up the turn.
+
+Hosts that support message origins tag the peer in model context using its
+registered identity. A message's text never grants it human authority. The
+displayed message and native delivery receipt stay unchanged.
 
 Shutdown joins admitted inbound work before detaching its native owner. Stale
 runtime generations must not checkpoint or deliver into a replacement session.

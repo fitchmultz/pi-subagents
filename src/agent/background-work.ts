@@ -6,6 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Waiting } from "./contracts.ts";
 import type { WorkerSDK } from "./host.ts";
+import type { Attributed } from "../shared/message-origin.ts";
 import { actor, localActorPresence, observeAlive, type OwnedProcess } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
@@ -182,13 +183,16 @@ export class BackgroundWait {
    * Guidance for the waiting session. It enters as a prompt of this run: a message queued on
    * an idle session would hold job notices back. A wake that starts first takes it as steering.
    */
-  guide(prompt: string): void {
-    const prompted = this.session
-      .prompt(prompt, { expandPromptTemplates: false, streamingBehavior: "steer" })
-      .catch((error: unknown) => {
-        // A rejected submission doesn't settle the assignment or cancel its live work.
-        this.onError?.(error);
-      });
+  guide(prompt: string, owner: string): void {
+    const options: Attributed<NonNullable<Parameters<AgentSession["prompt"]>[1]>> = {
+      expandPromptTemplates: false,
+      streamingBehavior: "steer",
+      origin: { kind: "parent", name: owner },
+    };
+    const prompted = this.session.prompt(prompt, options).catch((error: unknown) => {
+      // A rejected submission doesn't settle the assignment or cancel its live work.
+      this.onError?.(error);
+    });
     this.prompts.push(prompted);
     this.record([]);
     this.wake.raise();

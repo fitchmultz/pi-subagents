@@ -86,6 +86,7 @@ export class IntercomLifecycle {
   private transportPeer?: TransportState | undefined;
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
+  private turnAborted = false;
   private activeSubagentCount: number | undefined;
   private restoreLeads: ((branch: readonly SessionEntry[]) => void) | undefined;
   private workingOnText: string | undefined;
@@ -109,8 +110,14 @@ export class IntercomLifecycle {
   get currentSessionId(): string | null {
     return this.state.kind === "inactive" ? null : this.state.sessionId;
   }
+  get parentSessionId(): string | undefined {
+    return this.lineage?.parentSessionId;
+  }
   get lastTurnError(): string | undefined {
     return this.turnError;
+  }
+  get lastTurnAborted(): boolean {
+    return this.turnAborted;
   }
   get activeSubagents(): number | undefined {
     return this.activeSubagentCount;
@@ -285,12 +292,17 @@ export class IntercomLifecycle {
     );
     this.turnError =
       latest?.type === "message" ? getSanitizedAssistantError(latest.message) : undefined;
+    this.turnAborted =
+      latest?.type === "message" &&
+      latest.message.role === "assistant" &&
+      latest.message.stopReason === "aborted";
   }
   recordTurnOutcome(message: unknown): boolean {
     if (!isRecord(message) || message["role"] !== "assistant") {
       return false;
     }
     const next = getSanitizedAssistantError(message);
+    this.turnAborted = message["stopReason"] === "aborted";
     if (this.turnError === next) {
       return false;
     }

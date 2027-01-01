@@ -10,13 +10,13 @@ type Lifecycle = Readonly<
   Pick<IntercomLifecycle, "accepts" | "generation" | "deliveryMode" | "live" | "markActivity">
 >;
 type InboundDeliveryHandle = Readonly<
-  Pick<InboundDeliveryOwner, "batching" | "queue" | "restoring" | "send">
+  Pick<InboundDeliveryOwner, "batching" | "queue" | "restoring" | "resume" | "send">
 >;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
 
 interface InboundOwners {
   readonly delivery: InboundDeliveryHandle;
-  readonly journal: Readonly<Pick<InboundJournal, "hasQueued" | "owns">>;
+  readonly journal: Readonly<Pick<InboundJournal, "hasQueued" | "owns" | "unconsumed">>;
   readonly connection: Connection;
 }
 /** Validates origin and chooses admission; state/resources remain in their owners. */
@@ -33,12 +33,18 @@ export class IntercomInbound {
       return;
     }
     const mode = this.lifecycle.deliveryMode(active);
+    if (active.signal?.aborted !== true) {
+      this.owners.delivery.resume();
+    }
     if (this.owners.delivery.batching || mode === "queue") {
       this.owners.delivery.queue(entry);
       return;
     }
     // A reopened session can accept mail before its recovery batch starts.
-    if (this.owners.journal.hasQueued) {
+    if (
+      this.owners.journal.hasQueued ||
+      (mode === "trigger" && this.owners.journal.unconsumed().length > 0)
+    ) {
       this.owners.delivery.queue(entry, 0);
       return;
     }

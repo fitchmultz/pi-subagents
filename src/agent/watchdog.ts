@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
+import type { Attributed } from "../shared/message-origin.ts";
 import { activityLabel, readRunActivity } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
@@ -132,19 +133,18 @@ export class ChildWatchdog {
     const overdueCount = runs.filter(
       ({ id }) => (this.nextDueAt.get(id) ?? Infinity) <= now,
     ).length;
-    pi.sendMessage(
-      {
-        customType: "agent-watchdog",
-        display: true,
-        content: [
-          `Active child check-in (${activeCount} active, ${overdueCount} due)`,
-          ...runs.map(line),
-          "Inspect suspicious runs with `agent_runs`; steer or stop drift. No user update needed if on track; no need to poll.",
-        ].join("\n"),
-        details: { activeCount, overdueCount, runs },
-      },
-      { triggerTurn: true, deliverAs: "steer" },
-    );
+    const message: Attributed<Parameters<ExtensionAPI["sendMessage"]>[0]> = {
+      customType: "agent-watchdog",
+      origin: { kind: "extension", name: "subagents" },
+      display: true,
+      content: [
+        `Active child check-in (${activeCount} active, ${overdueCount} due)`,
+        ...runs.map(line),
+        "Inspect suspicious runs with `agent_runs`; steer or stop drift. No user update needed if on track; no need to poll.",
+      ].join("\n"),
+      details: { activeCount, overdueCount, runs },
+    };
+    pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
     this.markInspected(
       runs.map(({ id }) => id),
       now,
