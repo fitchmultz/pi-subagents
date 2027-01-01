@@ -976,7 +976,10 @@ class AgentRuntime {
       executeRuns: (...args) => this.runs(args[1], args[2], args[4]),
       ...(this.child || this.compactCards === undefined
         ? {}
-        : { renderResult: this.compactCards.renderCompactResult }),
+        : {
+            delegateCard: this.compactCards.agentTools.delegate,
+            runsCard: this.compactCards.agentTools.runs,
+          }),
     });
   }
 }

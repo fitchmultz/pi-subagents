@@ -1,5 +1,6 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { plainText } from "./journal-tail.ts";
+import { activityFields } from "./observe-label.ts";
 import {
   actionRow,
   Container,
@@ -11,7 +12,6 @@ import {
 import {
   conflictingModels,
   duplicateNames,
-  effectiveProvider,
   formatAgeOrDuration,
   formatCost,
   formatModelForBudget,
@@ -59,8 +59,7 @@ interface RowRenderContext {
   readonly now: number;
   readonly width: number;
   readonly duplicateName: boolean;
-  readonly conflictModel: boolean;
-  readonly peerProviders: ReadonlySet<string>;
+  readonly peerProviders: ReadonlySet<string> | undefined;
   readonly mode: RosterMode;
 }
 
@@ -83,17 +82,6 @@ function resolveMode(state: RosterUpdate): RosterMode {
     return "two-line";
   }
   return state.breakpoint === "narrow" ? "peek" : "tabular";
-}
-
-function collectPeerProviders(rows: readonly ObserverRow[]): ReadonlySet<string> {
-  const providers = new Set<string>();
-  for (const row of rows) {
-    const provider = effectiveProvider(row);
-    if (provider !== undefined) {
-      providers.add(provider);
-    }
-  }
-  return providers;
 }
 
 const BG_RESET_SPLIT_RE = /(\u001b\[(?:0|49)?m)/u;
@@ -301,7 +289,6 @@ function pushModelForBudget(
   ctx: RowRenderContext,
   options: {
     readonly compact: boolean;
-    readonly forceProvider: boolean;
     readonly reserveAfter: number;
     readonly cap?: number | undefined;
   },
@@ -311,7 +298,7 @@ function pushModelForBudget(
   const label = formatModelForBudget(ctx.row, {
     maxWidth,
     compact: options.compact,
-    forceProvider: options.forceProvider,
+    forceProvider: ctx.peerProviders !== undefined,
     peerProviders: ctx.peerProviders,
   });
   packer.pushTruncated(label, (value) => ctx.theme.fg("muted", value), options);
@@ -360,7 +347,6 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
   pushUrgentStatus(packer, ctx, urgentReserve);
   pushModelForBudget(packer, ctx, {
     compact: false,
-    forceProvider: ctx.conflictModel,
     reserveAfter: badgeReserve,
   });
   if (badge !== undefined) {
@@ -374,7 +360,9 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
 
   const activity = secondaryStatusText(row, false);
   if (activity !== undefined) {
-    packer.pushTruncated(activity, (value) => theme.fg("dim", value));
+    for (const field of activityFields(activity)) {
+      packer.pushFit(makeSegment(theme.fg("dim", field)));
+    }
   }
 
   const line2 = `${indent}${packer.join(sep)}`;
@@ -429,7 +417,7 @@ function pushTabularStatus(
 }
 
 function renderTabular(ctx: RowRenderContext): readonly string[] {
-  const { theme, width, selected, conflictModel } = ctx;
+  const { theme, width, selected } = ctx;
   const prefix = statusPrefix(ctx);
   const rightBudget = Math.max(0, width - prefix.width - 12);
   const right = buildRightMetrics(ctx, true, width >= 88, rightBudget);
@@ -448,7 +436,6 @@ function renderTabular(ctx: RowRenderContext): readonly string[] {
   const badgeReserve = meta.badge !== undefined ? sepWidth + meta.badge.width : 0;
   pushModelForBudget(packer, ctx, {
     compact: width < 104,
-    forceProvider: conflictModel,
     cap: 24,
     reserveAfter: badgeReserve,
   });
@@ -489,7 +476,7 @@ function pushPeekStatus(packer: SegmentPacker, ctx: RowRenderContext, reserveAft
 }
 
 function renderPeek(ctx: RowRenderContext): readonly string[] {
-  const { theme, row, width, selected, conflictModel } = ctx;
+  const { theme, row, width, selected } = ctx;
   const prefix = statusPrefix(ctx);
   const rightBudget = Math.max(0, width - prefix.width - 10);
   const right = buildRightMetrics(ctx, false, false, rightBudget);
@@ -509,7 +496,6 @@ function renderPeek(ctx: RowRenderContext): readonly string[] {
 
   pushModelForBudget(packer, ctx, {
     compact: true,
-    forceProvider: conflictModel,
     reserveAfter: badgeReserve,
   });
 
@@ -599,8 +585,7 @@ export class RosterList extends ScrollView {
     meta: {
       readonly mode: RosterMode;
       readonly dupNames: ReadonlySet<string>;
-      readonly conflicts: ReadonlySet<string>;
-      readonly peerProviders: ReadonlySet<string>;
+      readonly conflicts: ReadonlyMap<string, ReadonlySet<string>>;
     },
     startLine: number,
   ): number {
@@ -628,8 +613,7 @@ export class RosterList extends ScrollView {
         focused: state.focused,
         now: state.now,
         duplicateName: meta.dupNames.has(row.name),
-        conflictModel: meta.conflicts.has(bare),
-        peerProviders: meta.peerProviders,
+        peerProviders: meta.conflicts.get(bare),
         mode: meta.mode,
       });
       this.body.addChild(
@@ -736,7 +720,6 @@ export class RosterList extends ScrollView {
       mode,
       dupNames: duplicateNames(visibleRows),
       conflicts: conflictingModels(visibleRows),
-      peerProviders: collectPeerProviders(visibleRows),
     };
     let lineCursor = 0;
     for (const group of state.groups) {

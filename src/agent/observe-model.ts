@@ -1,8 +1,11 @@
-import { homedir } from "node:os";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { formatHumanUsd } from "../durable/usage-format.ts";
 import type { Launch, Result, RunTelemetry, Waiting } from "./contracts.ts";
 import type { RunStatus } from "./run-state.ts";
 import type { JournalPrefix } from "../shared/journal-prefix.ts";
+import { fireworksModelLeaf } from "../shared/model-label.ts";
+
+export { shortenCwd } from "../shared/path-label.ts";
 
 export type ObserverTheme = Pick<Theme, "fg" | "bg" | "bold" | "italic" | "inverse">;
 export type ObserverBreakpoint = "narrow" | "medium" | "wide";
@@ -493,8 +496,6 @@ interface ModelId {
   readonly model: string | undefined;
 }
 
-const FIREWORKS_MODEL_PATH = /^accounts\/fireworks\/(?:models|routers|deployments)\/([^/]+)$/u;
-
 function splitModelId(row: ObserverRow): ModelId {
   const rawProvider = effectiveProvider(row);
   const rawModel = effectiveModel(row);
@@ -506,7 +507,7 @@ function splitModelId(row: ObserverRow): ModelId {
     const model = rawModel.startsWith(prefix) ? rawModel.slice(prefix.length) : rawModel;
     return { provider: rawProvider, model };
   }
-  if (FIREWORKS_MODEL_PATH.test(rawModel)) {
+  if (fireworksModelLeaf(rawModel) !== undefined) {
     return { provider: "fireworks", model: rawModel };
   }
   const slash = rawModel.indexOf("/");
@@ -518,7 +519,7 @@ function splitModelId(row: ObserverRow): ModelId {
 
 function displayModelId(row: ObserverRow): ModelId {
   const { provider, model } = splitModelId(row);
-  const leaf = model === undefined ? undefined : FIREWORKS_MODEL_PATH.exec(model)?.[1];
+  const leaf = model === undefined ? undefined : fireworksModelLeaf(model);
   return { provider, model: leaf ?? model };
 }
 
@@ -529,7 +530,9 @@ function joinModelId({ provider, model }: ModelId): string {
   return provider === undefined ? model : `${provider}/${model}`;
 }
 
-export function conflictingModels(rows: readonly ObserverRow[]): ReadonlySet<string> {
+export function conflictingModels(
+  rows: readonly ObserverRow[],
+): ReadonlyMap<string, ReadonlySet<string>> {
   const providersByModel = new Map<string, Set<string>>();
   for (const row of rows) {
     const { provider, model } = displayModelId(row);
@@ -543,13 +546,12 @@ export function conflictingModels(rows: readonly ObserverRow[]): ReadonlySet<str
       providersByModel.set(model, new Set([provider]));
     }
   }
-  const conflicting = new Set<string>();
   for (const [model, providers] of providersByModel) {
-    if (providers.size > 1) {
-      conflicting.add(model);
+    if (providers.size <= 1) {
+      providersByModel.delete(model);
     }
   }
-  return conflicting;
+  return providersByModel;
 }
 
 export function formatModelLabel(row: ObserverRow, opts: FormatModelOptions): string {
@@ -608,7 +610,7 @@ function abbreviateProvider(
   return truncateWithEllipsis(first, providerBudget);
 }
 
-/** Formats provider/model within `maxWidth`, abbreviating provider first so the model ID stays readable. */
+/** Prefer the model leaf, but keep a provider hint when peers share that leaf. */
 export function formatModelForBudget(row: ObserverRow, opts: FormatModelBudgetOptions): string {
   const { provider, model } = displayModelId(row);
   if (model === undefined) {
@@ -624,11 +626,30 @@ export function formatModelForBudget(row: ObserverRow, opts: FormatModelBudgetOp
   if (!opts.forceProvider) {
     return model;
   }
-  const providerBudget = opts.maxWidth - model.length - 1;
-  if (providerBudget < 1) {
+  // Grow the provider hint only as needed to distinguish it. Leave room for
+  // the slash and model, which the roster truncates at the terminal boundary.
+  const limit = opts.maxWidth - 2;
+  if (limit < 1) {
     return model;
   }
-  return `${abbreviateProvider(provider, providerBudget, opts.peerProviders)}/${model}`;
+  const peers = opts.peerProviders;
+  for (let budget = Math.min(limit, Math.max(2, opts.maxWidth - model.length - 1)); ; budget++) {
+    const label = abbreviateProvider(provider, budget, peers);
+    const shared = label.endsWith("…") ? label.slice(0, -1) : label;
+    if (
+      budget >= limit ||
+      peers === undefined ||
+      !peers
+        .values()
+        .some(
+          (peer) =>
+            peer !== provider &&
+            (peer.startsWith(shared) || abbreviateProvider(peer, budget, peers) === label),
+        )
+    ) {
+      return `${label}/${model}`;
+    }
+  }
 }
 
 const THINKING_COLORS: Readonly<Record<string, ThemeColor>> = {
@@ -710,10 +731,7 @@ export function formatAgeOrDuration(row: ObserverRow, now: number): string {
 }
 
 export function formatCost(costUsd: number | undefined): string {
-  if (costUsd === undefined || !Number.isFinite(costUsd) || costUsd <= 0) {
-    return "";
-  }
-  return `$${costUsd.toFixed(2)}`;
+  return costUsd === undefined ? "" : formatHumanUsd(costUsd);
 }
 
 export function displayStatusLabel(status: ObserverRow["status"]): string {
@@ -755,24 +773,4 @@ export function statusGlyph(row: ObserverRow): StatusGlyph {
     case "stopped":
       return { glyph: "⊘", color: "muted", label: "cancelled" };
   }
-}
-
-function normalizeHomePrefix(home: string): string | undefined {
-  const trimmed = home.replace(/[\\/]+$/u, "");
-  return trimmed.length === 0 || /^[A-Za-z]:$/u.test(trimmed) ? undefined : trimmed;
-}
-
-export function shortenCwd(cwd: string | undefined, home: string = homedir()): string {
-  if (cwd === undefined || cwd.length === 0) {
-    return "";
-  }
-  const prefix = normalizeHomePrefix(home);
-  if (prefix === undefined) {
-    return cwd;
-  }
-  if (cwd === prefix) {
-    return "~";
-  }
-  const tail = cwd.startsWith(prefix) ? cwd.slice(prefix.length) : "";
-  return tail.startsWith("/") || tail.startsWith("\\") ? `~${tail}` : cwd;
 }

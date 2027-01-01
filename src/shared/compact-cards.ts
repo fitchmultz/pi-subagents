@@ -17,14 +17,23 @@ import {
   visibleWidth,
   type Component,
 } from "@earendil-works/pi-tui";
-import {
-  completionDisposition,
-  type CompletionDisposition,
-} from "../agent/completion-disposition.ts";
 import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
-import { normalizeLine, previewText } from "../pi-intercom/message-format.ts";
+import { normalizeLine } from "../pi-intercom/message-format.ts";
 import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
+import type { AgentToolCardLayout, createAgentToolCards } from "./agent-tool-card.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
+import {
+  compactCompletionSummaryLine,
+  completionErrorColor,
+  completionOmissionGap,
+  fitPlainLine,
+  formatCompletionHeader,
+  formatTruncatedFooter,
+  hasCompletionBody,
+  readCompletionProjection,
+  type CompletionProjection,
+  type TextGap,
+} from "./completion-card.ts";
 import { createCompactResultRenderer, createIntercomCallRenderer } from "./intercom-tool-card.ts";
 import { messageTextSpan, readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
@@ -58,45 +67,47 @@ function previewPrefix(text: string): string {
   return text.slice(0, end).split("\n", 40).join("\n");
 }
 
-function fitPlainLine(text: string, width: number): string {
-  // Truncation inserts ANSI resets. Apply color only afterward to keep the card background.
-  return stripVTControlCharacters(truncateToWidth(text, width, "…"));
+interface PreviewComponent extends Component {
+  readonly overflows: (width: number) => boolean;
 }
 
 function preview(
   content: Component,
-  expanded: boolean,
   theme: Theme,
-  { expandHint, clipped = false }: { expandHint?: string; clipped?: boolean },
-): Component {
-  if (expanded) {
-    return content;
-  }
-  let cache: { width: number; lines: readonly string[] } | undefined;
+  { expandHint, clipped = false }: { expandHint?: () => string | undefined; clipped?: boolean },
+): PreviewComponent {
+  let cache:
+    | { width: number; visualLines: readonly string[]; skippedCount: number; overflows: boolean }
+    | undefined;
+  const compute = (width: number) => {
+    if (cache?.width !== width) {
+      const { visualLines, skippedCount } = truncateToVisualLines(
+        content.render(width).join("\n"),
+        COMPACT_PREVIEW_LINES,
+        width,
+        0,
+        "start",
+      );
+      cache = { width, visualLines, skippedCount, overflows: clipped || skippedCount > 0 };
+    }
+    return cache;
+  };
   return {
     render(width) {
-      if (cache?.width !== width) {
-        const { visualLines, skippedCount } = truncateToVisualLines(
-          content.render(width).join("\n"),
-          COMPACT_PREVIEW_LINES,
-          width,
-          0,
-          "start",
-        );
-        const hint = theme.fg(
-          "dim",
-          clipped ? "… more" : omittedLinesHint(skippedCount, expandHint),
-        );
-        cache = {
-          width,
-          lines:
-            clipped || skippedCount > 0
-              ? [...visualLines, truncateToWidth(hint, width)]
-              : visualLines,
-        };
+      const { visualLines, skippedCount, overflows } = compute(width);
+      if (!overflows) {
+        return visualLines;
       }
-      return cache.lines;
+      const hintText = expandHint?.();
+      const hint = theme.fg(
+        "dim",
+        clipped
+          ? `… more${hintText === undefined ? "" : ` · ${hintText}`}`
+          : omittedLinesHint(skippedCount, hintText),
+      );
+      return [...visualLines, truncateToWidth(hint, width)];
     },
+    overflows: (width) => compute(width).overflows,
     invalidate() {
       cache = undefined;
       content.invalidate();
@@ -109,6 +120,19 @@ const compactCardPrimitives = {
   truncateToWidth,
   visibleWidth,
   truncateToVisualLines,
+};
+
+export const agentToolCardLayout: AgentToolCardLayout = {
+  wrap: (text, width) => new Text(text, 0, 0).render(width),
+  fit: fitPlainLine,
+  prompt: (text, width, theme) =>
+    new Markdown(
+      text,
+      0,
+      0,
+      { ...getMarkdownTheme(), showLinkUrls: true },
+      { color: (line) => theme.fg("text", line) },
+    ).render(width),
 };
 
 export const renderIntercomCall = createIntercomCallRenderer(compactCardPrimitives);
@@ -187,116 +211,6 @@ function intercomCompactSummary(
   };
 }
 
-function completionStatusColor(status: CompletionDisposition): "success" | "error" | "warning" {
-  if (status === "completed") {
-    return "success";
-  }
-  return status === "failed" ? "error" : "warning";
-}
-
-function completionDiagnostic(
-  result: Record<string, unknown> | undefined,
-  status: CompletionDisposition,
-  theme: Theme,
-): string | undefined {
-  const error = previewText(result?.["error"], 4096);
-  if (error === undefined) {
-    return undefined;
-  }
-  const sentence = /[.!?…]["'’”)]*$/u.test(error) ? error : `${error}.`;
-  return theme.fg(status === "failed" ? "error" : "warning", sentence);
-}
-
-function completionBody(
-  message: Parameters<MessageRenderer>[0],
-  error: string | undefined,
-  theme: Theme,
-): string | undefined {
-  if (error !== undefined) {
-    return error;
-  }
-  const text =
-    readMessageText(message.content, recordAt(message.details, "page")) ?? messageText(message);
-  const output = normalizeLine(previewPrefix(text));
-  return output === undefined ? undefined : theme.fg("customMessageText", output);
-}
-
-function truncatedCue(details: unknown, theme: Theme): string {
-  const page = recordAt(details, "page");
-  const truncated =
-    page?.["truncated"] === true ||
-    (typeof page?.["nextOffset"] === "number" &&
-      typeof page["size"] === "number" &&
-      page["nextOffset"] < page["size"]);
-  return truncated ? theme.fg("dim", " · truncated") : "";
-}
-
-class CompletionSummaryTitle implements Component {
-  private readonly actor: string;
-  private readonly status: CompletionDisposition;
-  private readonly cue: string;
-  private readonly theme: Theme;
-  constructor(theme: Theme, actor: string, status: CompletionDisposition, cue: string) {
-    this.theme = theme;
-    this.actor = actor;
-    this.status = status;
-    this.cue = cue;
-  }
-  invalidate(): void {
-    // Derived from immutable completion props.
-  }
-  render(width: number, hint = ""): readonly string[] {
-    const safeWidth = Math.max(1, Math.floor(width));
-    const status = this.theme.fg(completionStatusColor(this.status), this.status);
-    const tail = `${this.theme.fg("dim", " · ")}${status}${this.cue}`;
-    const actorWidth = safeWidth - visibleWidth(tail);
-    let line: string;
-    if (actorWidth <= 0) {
-      line = truncateToWidth(`${status}${this.cue}`, safeWidth);
-    } else {
-      const hintWidth = visibleWidth(hint);
-      const fitsHint = visibleWidth(this.actor) + hintWidth <= actorWidth;
-      const labelWidth = fitsHint ? actorWidth - hintWidth : actorWidth;
-      const prefixed = `Agent ${this.actor}`;
-      const label =
-        visibleWidth(prefixed) <= labelWidth
-          ? prefixed
-          : truncateToWidth(this.actor, labelWidth, labelWidth === 1 ? "" : "…");
-      line = `${this.theme.fg("customMessageLabel", this.theme.bold(label))}${tail}${fitsHint ? hint : ""}`;
-    }
-    return [line + " ".repeat(Math.max(0, safeWidth - visibleWidth(line)))];
-  }
-}
-
-function completionPresentation(message: Parameters<MessageRenderer>[0], theme: Theme) {
-  const { details } = message;
-  if (!isRecord(details)) {
-    return;
-  }
-  const result = recordAt(details, "result");
-  const status = completionDisposition(result === undefined ? details["status"] : result["status"]);
-  const actor =
-    normalizeLine(details["name"]) ?? shortRunId(details["id"]) ?? shortRunId(result?.["id"]);
-  if (status === undefined || actor === undefined) {
-    return;
-  }
-  const title = new CompletionSummaryTitle(theme, actor, status, truncatedCue(details, theme));
-  return { title, error: completionDiagnostic(result, status, theme) };
-}
-
-function completionCompactSummary(
-  message: Parameters<MessageRenderer>[0],
-  theme: Theme,
-): CompactCardSummary | undefined {
-  const presentation = completionPresentation(message, theme);
-  if (presentation === undefined) {
-    return undefined;
-  }
-  const { title, error } = presentation;
-  const body = completionBody(message, error, theme);
-  return { title, ...(body === undefined ? {} : { body }) };
-}
-
 function watchdogCompactSummary(
   { details }: Parameters<MessageRenderer>[0],
   theme: Theme,
@@ -326,8 +240,6 @@ function compactCardSummary(
   switch (type) {
     case "intercom_message":
       return intercomCompactSummary(message, theme);
-    case "agent-completion":
-      return completionCompactSummary(message, theme);
     case "agent-watchdog":
       return watchdogCompactSummary(message, theme);
     default:
@@ -350,22 +262,30 @@ function renderCompactSummaryCard(
   return box;
 }
 
-function omissionGap(
-  text: string,
-  page: Record<string, unknown>,
-  span: { readonly start: number; readonly end: number },
-): { readonly start: number; readonly end: number } | undefined {
-  if (
-    page["truncated"] !== true ||
-    typeof page["nextOffset"] !== "number" ||
-    typeof page["tailOffset"] !== "number"
-  ) {
-    return undefined;
+function markdownBlock(
+  source: string,
+  theme: Theme,
+  color: "text" | "customMessageText",
+): Markdown {
+  return new Markdown(source, 0, 0, getMarkdownTheme(), {
+    color: (line) => theme.fg(color, line),
+  });
+}
+
+function appendSegmentedMarkdown(
+  container: Container,
+  source: string,
+  gap: TextGap | undefined,
+  markdown: (value: string) => Markdown,
+  theme: Theme,
+): void {
+  if (gap === undefined) {
+    container.addChild(markdown(source));
+    return;
   }
-  const marker = `\n\n[Omitted middle bytes ${page["nextOffset"]}-${page["tailOffset"] - 1} (`;
-  const start = text.indexOf(marker, span.start);
-  const end = start < 0 ? -1 : text.indexOf("]\n\n", start + marker.length);
-  return end >= 0 && end + 3 <= span.end ? { start, end } : undefined;
+  container.addChild(markdown(source.slice(0, gap.start)));
+  container.addChild(new Text(theme.fg("muted", source.slice(gap.start + 2, gap.end + 1)), 0, 1));
+  container.addChild(markdown(source.slice(gap.end + 3)));
 }
 
 function completionExpandedBody(
@@ -378,24 +298,204 @@ function completionExpandedBody(
     return undefined;
   }
   const span = messageTextSpan(text, page) ?? { start: 0, end: text.length };
-  const gap = omissionGap(text, page, span);
+  const gap = completionOmissionGap(text, page, span);
   const suffix = text.slice(span.end).replace(/^\n+/u, "");
   if (gap === undefined && suffix.length === 0) {
     return undefined;
   }
   const container = new Container();
-  if (gap === undefined) {
-    container.addChild(markdown(text.slice(0, span.end)));
-  } else {
-    container.addChild(markdown(text.slice(0, gap.start)));
-    container.addChild(new Text(theme.fg("muted", text.slice(gap.start + 2, gap.end + 1)), 0, 1));
-    container.addChild(markdown(text.slice(gap.end + 3, span.end)));
-  }
+  appendSegmentedMarkdown(container, text.slice(0, span.end), gap, markdown, theme);
   if (suffix.length > 0) {
     container.addChild(new Text("", 0, 0));
     container.addChild(markdown(suffix));
   }
   return container;
+}
+
+function expandKeyHint(
+  options: Parameters<MessageRenderer>[1],
+  theme: Theme,
+  expanded: boolean,
+): string {
+  const label = expanded ? "to collapse" : "to expand";
+  return options.keyText("app.tools.expand") === ""
+    ? theme.fg("muted", label)
+    : options.keyHint("app.tools.expand", label);
+}
+
+function completionHairline(outputPad: number, theme: Theme): Component {
+  let cache: { width: number; lines: readonly string[] } | undefined;
+  return {
+    render(width) {
+      if (cache?.width !== width) {
+        const inner = Math.max(1, width - outputPad * 2);
+        cache = {
+          width,
+          lines: [`${" ".repeat(outputPad)}${theme.fg("borderMuted", "─".repeat(inner))}`],
+        };
+      }
+      return cache.lines;
+    },
+    invalidate() {
+      cache = undefined;
+    },
+  };
+}
+
+function buildCompletionExpanded(
+  data: CompletionProjection,
+  markdown: (source: string) => Markdown,
+  theme: Theme,
+): Component {
+  const container = new Container();
+  let hasContent = false;
+  if (data.fullError !== undefined) {
+    container.addChild(new Text(theme.fg(completionErrorColor(data.status), data.fullError), 0, 0));
+    hasContent = true;
+  }
+  if (data.replyUnavailable) {
+    if (hasContent) {
+      container.addChild(new Spacer(1));
+    }
+    container.addChild(new Text(theme.fg("muted", "Reply unavailable."), 0, 0));
+    if (data.outputFile !== undefined) {
+      container.addChild(new Text(theme.fg("muted", `Output file: ${data.outputFile}`), 0, 0));
+    }
+    return container;
+  }
+  if (data.bodyText.trim() !== "") {
+    if (hasContent) {
+      container.addChild(new Spacer(1));
+    }
+    appendSegmentedMarkdown(container, data.bodyText, data.gap, markdown, theme);
+    hasContent = true;
+  }
+  if (data.suffixText.length > 0) {
+    if (hasContent) {
+      container.addChild(new Spacer(1));
+    }
+    container.addChild(markdown(data.suffixText));
+    hasContent = true;
+  }
+  if (data.truncated && data.gap === undefined) {
+    if (hasContent) {
+      container.addChild(new Spacer(1));
+    }
+    container.addChild(new Text(theme.fg("muted", formatTruncatedFooter(data)), 0, 0));
+  }
+  return container;
+}
+
+function renderCompletionCard(
+  data: CompletionProjection,
+  options: Parameters<MessageRenderer>[1],
+  theme: Theme,
+  state: {
+    readonly compactView: unknown;
+    readonly nativeClick: boolean;
+    readonly isExpanded: () => boolean;
+    readonly toggle: () => void;
+  },
+): Component {
+  const { outputPad } = options;
+  const prefix = previewPrefix(data.bodyText);
+  if (state.compactView === true && !options.expanded) {
+    const root = new Container();
+    const headerBox = new Box(outputPad, 0, (line) => theme.bg("toolPendingBg", line));
+    headerBox.addChild({
+      render: (width) => [formatCompletionHeader(data, theme, width, "").line],
+      invalidate: () => undefined,
+    });
+    root.addChild(headerBox);
+    const body = compactCompletionSummaryLine(data, prefix, theme);
+    if (body !== undefined) {
+      const bodyBox = new Box(outputPad, 0);
+      bodyBox.addChild(new TruncatedText(body, 0, 0));
+      root.addChild(bodyBox);
+    }
+    return root;
+  }
+
+  const markdown = (source: string) => markdownBlock(source, theme, "text");
+  const clipped = prefix.length < data.bodyText.length;
+  const collapsedSource = new Container();
+  if (data.compactError !== undefined) {
+    collapsedSource.addChild(
+      new Text(theme.fg(completionErrorColor(data.status), data.compactError), 0, 0),
+    );
+  }
+  if (data.replyUnavailable) {
+    collapsedSource.addChild(new Text(theme.fg("muted", "Reply unavailable."), 0, 0));
+  } else if (prefix.trim() !== "") {
+    collapsedSource.addChild(markdown(prefix));
+  }
+
+  let headerDroppedHint = false;
+  const collapsed = preview(collapsedSource, theme, {
+    clipped,
+    expandHint: () => (headerDroppedHint ? expandKeyHint(options, theme, false) : undefined),
+  });
+  const alwaysExpandable =
+    clipped ||
+    data.truncated ||
+    data.suffixText.length > 0 ||
+    data.errorClipped ||
+    (data.replyUnavailable && data.outputFile !== undefined);
+
+  let full: Component | undefined;
+  const body: Component = {
+    render(width) {
+      if (!state.isExpanded()) {
+        return collapsed.render(width);
+      }
+      full ??= buildCompletionExpanded(data, markdown, theme);
+      return full.render(width);
+    },
+    invalidate() {
+      collapsed.invalidate();
+      full?.invalidate();
+    },
+  };
+
+  const headerBox = new Box(outputPad, 0, (line) => theme.bg("toolPendingBg", line));
+  const bodyBox = new Box(outputPad, 0);
+  headerBox.addChild(
+    new (class extends Container {
+      override render(width: number): readonly string[] {
+        this.clear();
+        const expanded = state.isExpanded();
+        const probe = formatCompletionHeader(data, theme, width, "", false);
+        const short = !alwaysExpandable && !probe.abbreviated && !collapsed.overflows(width);
+        const hint = short ? "" : expandKeyHint(options, theme, expanded);
+        const header = formatCompletionHeader(data, theme, width, hint, expanded);
+        headerDroppedHint = !short && !expanded && !header.includesHint;
+        if (short || state.nativeClick) {
+          this.addChild(new TruncatedText(header.line, 0, 0));
+        } else {
+          this.addChild(
+            actionText(header.line, () => {
+              state.toggle();
+              headerBox.invalidate();
+              bodyBox.invalidate();
+            }),
+          );
+        }
+        if (header.statsLine !== undefined) {
+          this.addChild(new Text(header.statsLine, 0, 0));
+        }
+        return super.render(width);
+      }
+    })(),
+  );
+
+  const root = new Container();
+  root.addChild(headerBox);
+  if (hasCompletionBody(data)) {
+    bodyBox.addChild(body);
+    root.addChild(bodyBox);
+    root.addChild(completionHairline(outputPad, theme));
+  }
+  return root;
 }
 
 export function createCompactMessageRenderers(
@@ -407,19 +507,7 @@ export function createCompactMessageRenderers(
     renderers.set(type, (message, options, theme) => {
       const { outputPad } = options;
       const compactView: unknown = Reflect.get(options, "compactView");
-      if (compactView === true && !options.expanded) {
-        const summary = compactCardSummary(type, message, theme);
-        if (summary !== undefined) {
-          return renderCompactSummaryCard(summary, outputPad, theme);
-        }
-      }
       const nativeClick = compactView !== undefined;
-      const text = messageText(message);
-      const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
-      const markdown = (source: string) =>
-        new Markdown(source, 0, 0, getMarkdownTheme(), {
-          color: (line) => theme.fg("customMessageText", line),
-        });
       const isExpanded = (): boolean => {
         if (nativeClick) {
           return options.expanded;
@@ -433,33 +521,47 @@ export function createCompactMessageRenderers(
         }
         return options.expanded;
       };
-      const completion =
-        type === "agent-completion" ? completionPresentation(message, theme) : undefined;
+      const toggle = (): void => {
+        expandedByMessage.set(message, {
+          global: options.expanded,
+          expanded: !isExpanded(),
+        });
+      };
+      const text = messageText(message);
+      if (type === "agent-completion") {
+        const projection = readCompletionProjection(message, text);
+        if (projection !== undefined) {
+          return renderCompletionCard(projection, options, theme, {
+            compactView,
+            nativeClick,
+            isExpanded,
+            toggle,
+          });
+        }
+      }
+      if (compactView === true && !options.expanded) {
+        const summary = compactCardSummary(type, message, theme);
+        if (summary !== undefined) {
+          return renderCompactSummaryCard(summary, outputPad, theme);
+        }
+      }
+      const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+      const markdown = (source: string) => markdownBlock(source, theme, "customMessageText");
       const page = type === "agent-completion" ? recordAt(message.details, "page") : undefined;
-      const completionSpan = completion === undefined ? undefined : messageTextSpan(text, page);
       const inboundSpan =
         type === "intercom_message" ? messageTextSpan(text, message.details) : undefined;
       const inbound = inboundSpan === undefined ? undefined : readInboundEntry(message);
       const sender = inbound === undefined ? undefined : intercomSender(inbound);
-      const span = sender === undefined ? completionSpan : inboundSpan;
-      // Keep the report or incoming body first; expansion includes the full header and reply route.
+      const span = sender === undefined ? undefined : inboundSpan;
+      // Keep the incoming body first; expansion includes the full header and reply route.
       const previewSource = span === undefined ? text : text.slice(span.start);
       const prefix = previewPrefix(previewSource);
       const clipped = prefix.length < previewSource.length;
-      const report = markdown(prefix);
-      let summary: Component = report;
-      if (completionSpan !== undefined && completion?.error !== undefined) {
-        const annotated = new Container();
-        annotated.addChild(new Text(completion.error, 0, 0));
-        annotated.addChild(report);
-        summary = annotated;
-      }
-      const collapsed = preview(summary, false, theme, { clipped });
+      const summary = markdown(prefix);
+      const collapsed = preview(summary, theme, { clipped });
       const expandedBody = (): Component =>
         completionExpandedBody(text, page, markdown, theme) ??
-        (clipped || completionSpan !== undefined || previewSource !== text
-          ? markdown(text)
-          : summary);
+        (clipped || previewSource !== text ? markdown(text) : summary);
       let full: Component | undefined;
       const body: Component = {
         render(width) {
@@ -476,27 +578,10 @@ export function createCompactMessageRenderers(
       };
       box.addChild(
         new (class extends Container {
-          private shortAt: { readonly width: number; readonly short: boolean } | undefined;
-          override invalidate(): void {
-            this.shortAt = undefined;
-            super.invalidate();
-          }
-          private isShort(width: number): boolean {
-            if (clipped || (span?.start ?? 0) > 0) {
-              return false;
-            }
-            if (this.shortAt?.width !== width) {
-              this.shortAt = {
-                width,
-                short: summary.render(width).length <= COMPACT_PREVIEW_LINES,
-              };
-            }
-            return this.shortAt.short;
-          }
           override render(width: number): readonly string[] {
             this.clear();
             const expanded = isExpanded();
-            const short = this.isShort(width);
+            const short = !clipped && (span?.start ?? 0) === 0 && !collapsed.overflows(width);
             const hint = short
               ? ""
               : ` · ${options.keyHint("app.tools.expand", expanded ? "to collapse" : "to expand")}`;
@@ -505,27 +590,17 @@ export function createCompactMessageRenderers(
               senderTitle === undefined ? `[${type}]` : fitPlainLine(senderTitle, width);
             const label = theme.fg("customMessageLabel", theme.bold(title));
             if (short) {
-              this.addChild(completion?.title ?? new Text(label, 0, 0));
+              this.addChild(new Text(label, 0, 0));
             } else {
               const fitsHint =
                 senderTitle === undefined || visibleWidth(senderTitle + hint) <= width;
-              const header =
-                completion === undefined
-                  ? `${label}${fitsHint ? hint : ""}`
-                  : completion.title.render(width, hint).join("").trimEnd();
+              const header = `${label}${fitsHint ? hint : ""}`;
               if (nativeClick) {
-                this.addChild(
-                  completion === undefined
-                    ? new Text(header, 0, 0)
-                    : new TruncatedText(header, 0, 0),
-                );
+                this.addChild(new Text(header, 0, 0));
               } else {
                 this.addChild(
                   actionText(header, () => {
-                    expandedByMessage.set(message, {
-                      global: options.expanded,
-                      expanded: !isExpanded(),
-                    });
+                    toggle();
                     body.invalidate();
                   }),
                 );
@@ -547,4 +622,5 @@ export interface CompactCards {
   readonly registerCompactMessages: (pi: ExtensionAPI, types: readonly string[]) => void;
   readonly renderCompactResult: typeof renderCompactResult;
   readonly renderIntercomCall: typeof renderIntercomCall;
+  readonly agentTools: ReturnType<typeof createAgentToolCards>;
 }

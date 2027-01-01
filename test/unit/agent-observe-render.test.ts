@@ -275,6 +275,51 @@ nodeTest(
   },
 );
 
+nodeTest("narrow roster identifies same-model peers without cutting their thinking badges", () => {
+  const rows = [
+    row("run-one", "running", {
+      name: "lane-01-compile-plan",
+      model: "cloudflare-ai-gateway/gpt-6.3-astra",
+      thinking: "xhigh",
+    }),
+    row("run-two", "running", {
+      name: "lane-02-compile-plan",
+      model: "cloudflare-workers/gpt-6.3-astra",
+      thinking: "xhigh",
+    }),
+  ];
+  const { roster, baseState } = makeRoster(rows, "run-one");
+  roster.update({ ...baseState, breakpoint: "narrow", zoomed: false, bodyHeight: 20 });
+  const lines = roster.render(46).map(tui.stripTerminalSequences);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0] ?? "", /lane-01-compile-plan · cag\/gpt… · xhigh/u);
+  assert.match(lines[1] ?? "", /lane-02-compile-plan · cw\/gpt-… · xhigh/u);
+});
+
+nodeTest(
+  "wide two-line roster packs whole tool names and still shows a sub-cent saved cost",
+  () => {
+    const leaf = "compact-versioned-test-model";
+    const rows = [
+      row("live", "running", {
+        provider: "cloudflare-ai-gateway",
+        model: leaf,
+        thinking: "xhigh",
+        activity: "tool · very_long_tool_name · bash",
+      }),
+      row("saved", "completed", { model: leaf, thinking: "off", costUsd: 0.004 }),
+    ];
+    const { roster, baseState } = makeRoster(rows, "live");
+    roster.update({ ...baseState, breakpoint: "wide", zoomed: false, bodyHeight: 28 });
+    // The 136-column split workbench allots 51 columns to the roster.
+    const lines = roster.render(51).map((line) => tui.stripTerminalSequences(line).trimEnd());
+    assert.equal(lines.length, 5);
+    assert.equal(lines[2]?.trimStart(), `${leaf} · xhigh · bash`);
+    assert.match(lines[3] ?? "", /saved.*0\.4¢/u);
+    assert.equal(lines[4]?.trimStart(), leaf);
+  },
+);
+
 nodeTest(
   "RosterList keeps a visible selected row on live updates without overriding wheel-away",
   () => {

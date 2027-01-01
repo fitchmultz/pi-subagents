@@ -127,12 +127,12 @@ export interface AgentToolRegistration {
   readonly child: boolean;
   readonly executeDelegate: ToolDefinition<typeof delegateSchema>["execute"];
   readonly executeRuns: ToolDefinition<typeof runsSchema>["execute"];
-  readonly renderResult?: ToolDefinition["renderResult"];
+  readonly delegateCard?: Pick<ToolDefinition, "renderCall" | "renderResult">;
+  readonly runsCard?: Pick<ToolDefinition, "renderCall" | "renderResult">;
 }
 
 export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistration): void {
-  const { child, executeDelegate, executeRuns, renderResult } = options;
-  const renderer = renderResult !== undefined ? { renderResult } : {};
+  const { child, executeDelegate, executeRuns, delegateCard, runsCard } = options;
   // The hook returns raw input; Pi validates it with delegateSchema before calling executeDelegate.
   const delegateTool: ToolDefinition = {
     name: "delegate",
@@ -142,7 +142,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
     prepareArguments: stripNullModelFields,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     exposure: child ? "hidden" : "direct",
-    ...renderer,
+    ...delegateCard,
     execute: executeDelegate,
   };
   pi.registerTool(delegateTool);
@@ -154,7 +154,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
     prepareArguments: stripNullModelFields,
     outputSchema: runsOutputSchema,
     exposure: child ? "hidden" : "direct",
-    ...renderer,
+    ...runsCard,
     execute: executeRuns,
   };
   pi.registerTool(runsTool);
