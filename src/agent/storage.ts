@@ -18,7 +18,7 @@ import {
   type Result,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
-import { syncParentDirectory } from "../shared/sync-directory.ts";
+import { syncParentDirectory, syncParentDirectoryAsync } from "../shared/sync-directory.ts";
 import { availableSDKRoot, runtimeEntry, tryAvailableSDKRoot } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
@@ -131,11 +131,14 @@ function writeAtomic(
   }
 }
 
-/** The actor ownership lock spans the flush. Other conversations can sync concurrently. */
-export async function writeActorRecord(
+/** Flush an atomic publication without blocking other conversations. */
+export async function writeDurableRecord(
   file: string,
   value: unknown,
-  exclusive = false,
+  {
+    exclusive = false,
+    beforePublish,
+  }: { readonly exclusive?: boolean; readonly beforePublish?: () => void } = {},
 ): Promise<void> {
   const { temp, publish } = publication(file, exclusive);
   const handle = await fs.promises.open(temp, "wx", 0o600);
@@ -153,6 +156,7 @@ export async function writeActorRecord(
       throw error;
     }
     await handle.close();
+    beforePublish?.();
     retained = publish();
   } finally {
     if (!retained) {
@@ -163,13 +167,7 @@ export async function writeActorRecord(
       }
     }
   }
-  if (fs.constants.O_DIRECTORY > 0) {
-    await using directory = await fs.promises.open(
-      path.dirname(file),
-      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY,
-    );
-    await directory.sync();
-  }
+  await syncParentDirectoryAsync(file);
 }
 
 const UUID_DATA = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.data$/;
@@ -655,14 +653,12 @@ export function inventoryReader(scope: object, base: string, owner: string): Inv
   };
 }
 
-export function enqueue(
-  base: string,
-  launch: Launch,
-  input:
-    | { readonly action: "run" }
-    | { readonly action: "steer"; readonly prompt: string; readonly id?: string | undefined }
-    | { readonly action: "stop"; readonly actorToken: string },
-): string {
+type CommandInput =
+  | { readonly action: "run" }
+  | { readonly action: "steer"; readonly prompt: string; readonly id?: string | undefined }
+  | { readonly action: "stop"; readonly actorToken: string };
+
+function commandFor(launch: Launch, input: CommandInput): Command {
   let id: string;
   if (input.action === "run") {
     id = launch.id;
@@ -671,15 +667,34 @@ export function enqueue(
   } else {
     id = randomUUID();
   }
-  const command: Command =
-    input.action === "steer"
-      ? { id, runId: launch.id, action: "steer", prompt: input.prompt, createdAt: Date.now() }
-      : { id, runId: launch.id, ...input, createdAt: Date.now() };
-  write(path.join(conversation(base, launch), "commands", `${id}.json`), command, true);
+  return input.action === "steer"
+    ? { id, runId: launch.id, action: "steer", prompt: input.prompt, createdAt: Date.now() }
+    : { id, runId: launch.id, ...input, createdAt: Date.now() };
+}
+
+function commandFile(base: string, launch: Launch, id: string): string {
+  return path.join(conversation(base, launch), "commands", `${id}.json`);
+}
+
+export function enqueue(base: string, launch: Launch, input: CommandInput): string {
+  const command = commandFor(launch, input);
+  write(commandFile(base, launch, command.id), command, true);
   if (input.action === "steer") {
     notifyInventory(base, launch.id);
   }
-  return id;
+  return command.id;
+}
+
+export async function enqueueInitialRun(
+  base: string,
+  launch: Launch,
+  beforePublish: () => void,
+): Promise<void> {
+  const command = commandFor(launch, { action: "run" });
+  await writeDurableRecord(commandFile(base, launch, command.id), command, {
+    exclusive: true,
+    beforePublish,
+  });
 }
 
 export function list(base: string): string[] {

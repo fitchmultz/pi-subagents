@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { readRunActivity } from "../../src/agent/activity.ts";
+import { readRunActivity, stalledMarker } from "../../src/agent/activity.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { readAdmission, runDirectory, write } from "../../src/agent/storage.ts";
 import {
@@ -34,8 +34,10 @@ async function guideDuringRecovery(
   { base, launch, ownerCtx }: RunnerChild,
   provider: Awaited<ReturnType<typeof startRecoveryProvider>>,
   guidance: string,
-  extendedRecovery: boolean,
+  timeoutDisconnects?: "last" | "all",
 ): Promise<string> {
+  const extendedRecovery = timeoutDisconnects !== undefined;
+  const directory = runDirectory(base, launch.id);
   await waitFor(
     () => provider.requests.at(transitAttempts.length - 1)?.reply === "disconnect",
     "provider to hold the request from Pi's last native retry",
@@ -45,6 +47,10 @@ async function guideDuringRecovery(
     const activity = () => readRunActivity(base, launch, "running");
     const nativeRetry = activity();
     assert.ok(nativeRetry?.phase === "retrying");
+    const marker = path.join(directory, stalledMarker);
+    assert.equal(fs.existsSync(marker), timeoutDisconnects === "all");
+    await using originalMarker =
+      timeoutDisconnects === "all" ? await fs.promises.open(marker, "r") : undefined;
     provider.releaseOutage();
     await waitFor(() => {
       const current = activity();
@@ -60,8 +66,16 @@ async function guideDuringRecovery(
               entry.message.stopReason === "error",
           ).length === disconnects
       );
-    }, "extended recovery after Pi logs the final connection error");
+    }, "extended recovery after Pi logs the final transport timeout");
     assert.equal(provider.requests.length, transitAttempts.length);
+    assert.equal(fs.existsSync(marker), true, "a timeout during extended backoff is still stalled");
+    if (originalMarker !== undefined) {
+      assert.equal(
+        fs.statSync(marker, { bigint: true }).ino,
+        (await originalMarker.stat({ bigint: true })).ino,
+        "extended backoff never clears and recreates the native stall",
+      );
+    }
   }
   const receipt = record(
     (await executeOwnerRuns(ownerCtx, { action: "continue", id: launch.id, prompt: guidance }))
@@ -76,7 +90,6 @@ async function guideDuringRecovery(
       "the guidance to trigger a model request before the extended backoff expires",
     );
   }
-  const directory = runDirectory(base, launch.id);
   await waitFor(
     () => admission(directory, id) !== undefined,
     "admission of the concurrent guidance",
@@ -110,7 +123,16 @@ for (const scenario of [
     outage: disconnects,
     attempts: transitAttempts,
     guidance: "Mention that the saved change passed verification.",
-    extendedRecovery: true,
+    timeoutDisconnects: "last",
+    status: "completed",
+  },
+  {
+    name: "an existing transport stall remains published through extended backoff",
+    retry: true,
+    outage: disconnects,
+    attempts: transitAttempts,
+    guidance: "Mention that the saved change passed verification.",
+    timeoutDisconnects: "all",
     status: "completed",
   },
   {
@@ -132,9 +154,11 @@ for (const scenario of [
 ] as const) {
   await test(scenario.name, async (t) => {
     const guidance = "guidance" in scenario ? scenario.guidance : undefined;
-    const extendedRecovery = "extendedRecovery" in scenario;
+    const timeoutDisconnects =
+      "timeoutDisconnects" in scenario ? scenario.timeoutDisconnects : undefined;
     const provider = await startRecoveryProvider(t, scenario.outage, {
       holdLastDisconnect: guidance !== undefined,
+      timeoutDisconnects,
     });
     const child = await startRunnerChild(t, {
       prompt: brief,
@@ -144,7 +168,8 @@ for (const scenario of [
         retry: {
           enabled: scenario.retry,
           maxRetries: 1,
-          baseDelayMs: extendedRecovery ? extendedBaseDelayMs : 1,
+          baseDelayMs: timeoutDisconnects === undefined ? 1 : extendedBaseDelayMs,
+          ...(timeoutDisconnects === undefined ? {} : { provider: { timeoutMs: 1000 } }),
         },
       },
       prepare: ({ agentDir }) => write(path.join(agentDir, "models.json"), provider.models),
@@ -155,9 +180,10 @@ for (const scenario of [
     const guidanceCommand =
       guidance === undefined
         ? undefined
-        : await guideDuringRecovery(child, provider, guidance, extendedRecovery);
+        : await guideDuringRecovery(child, provider, guidance, timeoutDisconnects);
     const result = await waitForResult(base, launch.id);
     assert.equal(result.id, launch.id);
+    assert.equal(fs.existsSync(path.join(directory, stalledMarker)), false);
     assert.deepEqual(provider.errors, []);
     const replies = provider.requests.map((request) => request.reply);
     assert.deepEqual(replies.slice(0, scenario.attempts.length), scenario.attempts);

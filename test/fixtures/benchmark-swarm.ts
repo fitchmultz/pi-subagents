@@ -24,7 +24,7 @@ const start = performance.now();
 const extension = await import("../../src/index.ts");
 const startup = performance.now() - start;
 assert.equal(typeof extension.default, "function");
-const { write, writeActorRecord, enqueue, savedLaunch } =
+const { write, writeDurableRecord, enqueue, savedLaunch } =
   await import("../../src/agent/storage.ts");
 const { executeOwnerRuns } = await import("../../src/agent/run-controls.ts");
 const { trackedRequestPaths } = await import("../../src/pi-intercom/session-targets.ts");
@@ -57,8 +57,8 @@ const results = await Promise.allSettled(
     write(join(dir, "launch.json"), launch, true);
     enqueue(base, launch, { action: "run" });
     const identity = { pid: process.pid, identity: "unverified", token: launch.id };
-    await writeActorRecord(join(dir, "actor.lock/claim.json"), identity);
-    await writeActorRecord(join(dir, "actor.lock/process.json"), identity, true);
+    await writeDurableRecord(join(dir, "actor.lock/claim.json"), identity);
+    await writeDurableRecord(join(dir, "actor.lock/process.json"), identity, { exclusive: true });
   }),
 );
 const spawn = performance.now() - begin;

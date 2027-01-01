@@ -44,10 +44,19 @@ export class DirectoryWatch {
   private readonly directory: string;
   private readonly relevant: (file: string | null) => boolean;
   private readonly wake: () => void;
-  constructor(directory: string, relevant: (file: string | null) => boolean, wake: () => void) {
+  private readonly onError: () => void;
+  private readonly recursive: boolean;
+  constructor(
+    directory: string,
+    relevant: (file: string | null) => boolean,
+    wake: () => void,
+    { onError = wake, recursive = false }: { onError?: () => void; recursive?: boolean } = {},
+  ) {
     this.directory = directory;
     this.relevant = relevant;
     this.wake = wake;
+    this.onError = onError;
+    this.recursive = recursive;
   }
   ensure(): WatchState {
     const stat = fs.statSync(this.directory, { bigint: true, throwIfNoEntry: false });
@@ -63,7 +72,7 @@ export class DirectoryWatch {
       }
       return checked === this.checked ? "watching" : "changed";
     }
-    // A replaced directory leaves an inode watch silent on Linux.
+    // A replaced directory may leave the watch attached to the old inode.
     this.close();
     if (identity === "") {
       this.state = { kind: "unarmed" };
@@ -83,14 +92,18 @@ export class DirectoryWatch {
   }
   private arm(identity: string, backoffMs: number): WatchState {
     try {
-      const watcher = fs.watch(this.directory, { persistent: false }, (_event, file) => {
-        if (this.state.kind === "armed" && watcher === this.state.watcher) {
-          this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
-          if (this.relevant(file)) {
-            this.wake();
+      const watcher = fs.watch(
+        this.directory,
+        { persistent: false, recursive: this.recursive },
+        (_event, file) => {
+          if (this.state.kind === "armed" && watcher === this.state.watcher) {
+            this.state.backoffMs = INITIAL_WATCH_RETRY_MS;
+            if (this.relevant(file)) {
+              this.wake();
+            }
           }
-        }
-      });
+        },
+      );
       watcher.on("error", () => {
         if (this.state.kind === "armed" && watcher === this.state.watcher) {
           const retryMs = this.state.backoffMs;
@@ -101,7 +114,7 @@ export class DirectoryWatch {
             retryAt: performance.now() + retryMs,
             backoffMs: retryMs,
           };
-          this.wake();
+          this.onError();
         }
       });
       this.state = { kind: "armed", watcher, identity, armedAt: performance.now(), backoffMs };

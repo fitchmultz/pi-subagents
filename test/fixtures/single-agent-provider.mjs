@@ -259,6 +259,13 @@ export default async function fixture(
         // Fail only the final capture, after the actor committed to exit.
         event.invalidate("fixture final capture refused");
       }
+      if (saves === 2 && parkClock === "park-stop") {
+        // The second save is the final capture inside native runtime disposal.
+        fs.writeFileSync(path.join(root, "final-save-held"), "");
+        while (!fs.existsSync(path.join(root, "release-save"))) {
+          await delay(20);
+        }
+      }
       // The journal is much larger than a compact parked snapshot after these saves.
       event.appendEntry("park-fixture-save", {
         boundary: event.boundary,
@@ -366,7 +373,15 @@ export default async function fixture(
   };
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolCallId === "usage-step-0") {
-      fs.writeFileSync(path.join(root, "usage-tool-started"), "");
+      // Capture the first run's snapshot before yielding to its pending activity or watch callbacks.
+      const [telemetry] = fs.globSync("agent/sessions/agent-runs/*/*/telemetry.json", {
+        cwd: root,
+      });
+      writeFileAtomic.sync(
+        path.join(root, "usage-tool-started"),
+        telemetry === undefined ? "null" : fs.readFileSync(path.join(root, telemetry)),
+        { fsync: false },
+      );
       await holdUntilReleased("usage", ctx.signal);
     }
   });

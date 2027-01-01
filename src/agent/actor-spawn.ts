@@ -20,7 +20,7 @@ import {
   type ProcessIdentity,
 } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
-import { fileStamp, conversation, read, safeId, write, writeActorRecord } from "./storage.ts";
+import { fileStamp, conversation, read, safeId, write, writeDurableRecord } from "./storage.ts";
 import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
 import { recordPhase } from "./timing.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -735,7 +735,9 @@ async function publishActorProcess(dir: string, pid: number, token: string): Pro
     ...(clock !== undefined ? { clock } : {}),
   };
   try {
-    await writeActorRecord(path.join(dir, "actor.lock", "process.json"), record, true);
+    await writeDurableRecord(path.join(dir, "actor.lock", "process.json"), record, {
+      exclusive: true,
+    });
   } catch (error) {
     // The child may publish its richer identity (with model/cwd) before this launcher writes.
     if (!hasErrorCode(error, "EEXIST")) {

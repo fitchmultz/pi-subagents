@@ -171,15 +171,17 @@ await test("reports confirmed child stalls and recovery through the native count
     unsubscribe();
     assert.equal(markerDuringOutput, false);
     await expectCount(2, 1);
-    a.reply(2, failure("504 504 Gateway Time-out"));
-    await expectCount(2);
-
-    a.reply(3, failure("Request timed out.: This operation was aborted (20)"));
-    await expectCount(2, 1);
-    a.reply(4, failure(incompleteRecovery('503: {"message":"Service unavailable"}')));
-    await expectCount(2);
-    a.reply(5, failure(incompleteRecovery(bodyTimeout)));
-    await expectCount(2, 1);
+    const failures = [
+      "504 504 Gateway Time-out",
+      "Request timed out.: This operation was aborted (20)",
+      incompleteRecovery('503: {"message":"Service unavailable"}'),
+      incompleteRecovery(bodyTimeout),
+    ];
+    for (const [index, error] of failures.entries()) {
+      a.reply(index + 2, failure(error));
+      await waitFor(() => a.faux.state.callCount === index + 3, `retry after ${error}`);
+      assert.equal(fs.existsSync(a.marker), true, "no model progress during successive errors");
+    }
     coordinator.close();
     assert.deepEqual(counts, expected);
     coordinator.start(binding);

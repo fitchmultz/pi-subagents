@@ -29,7 +29,6 @@ import {
 import { invalidateInventoryMembership, ownerDirectory, read, write } from "../../agent/storage.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { renderInventory, type ToolReply } from "../../agent/view.ts";
-import { pathStamp } from "../../agent/wake.ts";
 import { BackgroundReporter } from "../../shared/background-reporting.ts";
 import type { WakeResult } from "../../shared/parking.ts";
 import { isRecord } from "../../shared/unknown.ts";
@@ -144,9 +143,8 @@ export class ExternalAgentOwner {
   private readonly shutdown = new AbortController();
   private readonly parked: ParkedChildren;
   private readonly heldIds = new Set<string>();
-  private inputs: ReadonlySet<string> = new Set();
+  private inputs: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   private awaitedRunIds: ReadonlySet<string> = new Set();
-  private observed = new Map<string, string>();
   private generation: string | null = null;
   private attaching: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
@@ -171,7 +169,7 @@ export class ExternalAgentOwner {
     this.receipts = new ExternalReceiptLedger(this.base, this.harness);
     this.watches = new CompletionWatches(this.reporter, this.wake);
     this.schedule = new CompletionSchedule(
-      () => this.scan(),
+      () => this.scanCurrent(),
       () => this.recover(),
     );
     this.statusPublisher = new ExternalSubagentsStatusPublisher({
@@ -228,16 +226,8 @@ export class ExternalAgentOwner {
   }
 
   private recover(): void {
-    this.watches.checkRemoteActors();
-    if (this.statusPublisher.hasStaleState()) {
+    if (this.watches.recover() || this.statusPublisher.hasStaleState()) {
       this.wake();
-      return;
-    }
-    for (const [file, seen] of this.observed) {
-      if (pathStamp(file) !== seen) {
-        this.wake();
-        return;
-      }
     }
   }
 
@@ -301,29 +291,38 @@ export class ExternalAgentOwner {
     this.inflightDeliveries.add(delivery);
   }
 
-  readonly scan = (): void => {
+  readonly scan = (): void => this.scanCurrent(true);
+
+  private scanCurrent(verifyPending = false): void {
     this.schedule.cancelPoll();
     if (this.isStopping() || this.generation === null) {
       return;
     }
-    const inputs = () => [...this.inputs, ...this.statusPublisher.extraObservedPaths()];
-    const before = new Map([this.base, ...inputs()].map((file) => [file, pathStamp(file)]));
-    const reconciled = this.reconcile();
-    const after = new Set(inputs());
-    this.observed = new Map([this.base, ...after].map((file) => [file, before.get(file) ?? ""]));
-    this.schedule.afterScan(reconciled, this.watches.update(this.base, after));
+    const reconciled = this.reconcile(verifyPending);
+    this.schedule.afterScan(
+      reconciled,
+      this.watches.update(
+        this.base,
+        this.inputs,
+        undefined,
+        this.statusPublisher.extraObservedPaths(),
+      ),
+    );
     this.refreshProbe();
-  };
+  }
 
-  private reconcile(): boolean {
+  private reconcile(verifyPending: boolean): boolean {
     try {
       const receipts = this.readReceipts();
-      const { notices, awaitedRunIds, watchPaths, outcome } = this.watches.scan(
+      const { notices, awaitedRunIds, paths, outcome } = this.watches.scan(
         receipts ?? receiptsUnavailable,
         this.base,
         this.owner,
+        undefined,
+        false,
+        verifyPending,
       );
-      this.inputs = watchPaths;
+      this.inputs = paths;
       // A retry can extend a wait, never promote a historical repair watch.
       this.awaitedRunIds =
         outcome.kind === "partial"
@@ -519,9 +518,8 @@ export class ExternalAgentOwner {
     this.reporter.shutdown();
     this.schedule.cancel();
     this.statusPublisher.close();
-    this.observed.clear();
     this.watches.close();
-    this.inputs = new Set();
+    this.inputs = new Map();
     this.awaitedRunIds = new Set();
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;

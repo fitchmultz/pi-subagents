@@ -17,7 +17,7 @@ import {
   runDirectory,
   successor,
   write,
-  writeActorRecord,
+  writeDurableRecord,
 } from "../../src/agent/storage.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { testDirectory } from "../support/regression-directory.ts";
@@ -121,7 +121,7 @@ nodeIt(
     t.mock.restoreAll();
     syncBuiltinESMExports();
 
-    // writeActorRecord ignores temp rmSync error once published.
+    // writeDurableRecord ignores temp rmSync error once published.
     const actorFile = path.join(base, "actor-record.json");
     t.mock.method(fs, "rmSync", (target: fs.PathLike, opts?: fs.RmOptions) => {
       if (String(target).startsWith(`${actorFile}.`)) {
@@ -130,7 +130,7 @@ nodeIt(
       rmSync(target, opts);
     });
     syncMocks(t);
-    await writeActorRecord(actorFile, { ok: true }, true);
+    await writeDurableRecord(actorFile, { ok: true }, { exclusive: true });
     assert.equal(fs.existsSync(actorFile), true);
     t.mock.restoreAll();
     syncBuiltinESMExports();

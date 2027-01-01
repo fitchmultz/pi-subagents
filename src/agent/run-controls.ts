@@ -22,6 +22,7 @@ import { stopChildren, stopRun } from "./shutdown.ts";
 import {
   conversation,
   enqueue,
+  enqueueInitialRun,
   inventoryReader,
   latest,
   launchAt,
@@ -86,11 +87,15 @@ export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Prom
   refuseIfAborted(signal, "Delegation cancelled before launch.");
   using preparation = new RunnerPreparation(signal, ownerCtx.standby);
   const launch = await ownerCtx.prepareLaunch(preparation.signal);
-  ownerCtx.assertAttached();
-  refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
-  enqueue(base, launch, { action: "run" });
+  const assertReady = () => {
+    ownerCtx.assertAttached();
+    refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
+  };
+  assertReady();
   preparation.bind(launch);
-  await ensureActor(base, launch, shutdown);
+  await ensureActor(base, launch, shutdown, {
+    publishInitialRun: () => enqueueInitialRun(base, launch, assertReady),
+  });
   ownerCtx.onLaunched?.();
   return renderReceipt(base, launch, ctx, {
     receipt: "launch",

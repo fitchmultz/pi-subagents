@@ -776,6 +776,98 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "active sibling watches project compact rows and pre-encode dirty notices once",
+  async (t) => {
+    isolatedAgent(t);
+    const marker = path.join(text(process.env["HOME"]), "sibling-encodings");
+    await startBroker(
+      t,
+      entry,
+      preloadFlags(`
+        import { appendFileSync } from 'node:fs';
+        const stringify = JSON.stringify;
+        JSON.stringify = function(value, ...args) {
+          if (value?.type === 'siblings_changed') {
+            appendFileSync(${JSON.stringify(marker)}, 'siblings_changed\\n');
+          }
+          return stringify.call(this, value, ...args);
+        };
+      `),
+    );
+    const lineage = {
+      cwd: "/workspace/demo-repo",
+      model: "claude-sonnet-4-6",
+      rootSessionId: "compact-root",
+      parentSessionId: "compact-root",
+      projectId: "a".repeat(64),
+      repoKey: "b".repeat(64),
+      gitRepo: "github.com/example/demo",
+      gitBranch: "feature/compact",
+    };
+    const [observerA, observerB] = await Promise.all([
+      connectPeer(t, { ...lineage, name: "observer-a", status: "thinking" }),
+      connectPeer(t, { ...lineage, name: "observer-b", status: "thinking" }),
+    ]);
+    assert.equal((await observerA.activeSiblings())?.length, 1);
+    assert.equal((await observerB.activeSiblings())?.length, 1);
+
+    const peer = await connectPeer(
+      t,
+      {
+        ...lineage,
+        name: "worker-one",
+        status: "thinking",
+        workingOn: "initial claim",
+      },
+      { requestedId: "worker-one" },
+    );
+    peer.updatePresence({ activeSubagents: 3, lastTurnError: "transient warning" });
+    await peer.listSessions();
+
+    // Drain the invalidation on the observer’s socket before reading its cached sibling list.
+    const fullFromList = (await observerA.listSessions()).find((row) => row.id === "worker-one");
+    const compactRows = await observerA.activeSiblings();
+    const compactPeer = compactRows?.find((row) => row.id === "worker-one");
+    assert.deepEqual(compactPeer, {
+      id: "worker-one",
+      name: "worker-one",
+      workingOn: "initial claim",
+      cwd: "/workspace/demo-repo",
+      model: "claude-sonnet-4-6",
+    });
+
+    const fullFromSiblings = (await observerA.listSiblings()).find(
+      (row) => row.id === "worker-one",
+    );
+    assert.ok(fullFromList);
+    assert.ok(fullFromSiblings);
+    assert.equal(fullFromList.projectId, "a".repeat(64));
+    assert.equal(fullFromList.gitBranch, "feature/compact");
+    assert.equal(fullFromList.workingOn, "initial claim");
+    assert.equal(fullFromSiblings.projectId, "a".repeat(64));
+    assert.equal(fullFromSiblings.rootSessionId, "compact-root");
+
+    peer.updatePresence({ workingOn: null, name: "worker-renamed" });
+    await peer.listSessions();
+    await observerA.listSessions();
+    const updatedPeer = (await observerA.activeSiblings())?.find((row) => row.id === "worker-one");
+    assert.deepEqual(updatedPeer, {
+      id: "worker-one",
+      name: "worker-renamed",
+      cwd: "/workspace/demo-repo",
+      model: "claude-sonnet-4-6",
+    });
+
+    await observerB.activeSiblings();
+    assert.equal(
+      readFileSync(marker, "utf8"),
+      "siblings_changed\n",
+      "siblings_changed frame is encoded once at module load, not per watcher",
+    );
+  },
+);
+
 nodeTest("a silent unregistered socket expires without affecting registered peers", async (t) => {
   isolatedAgent(t);
   await startBroker(

@@ -227,10 +227,14 @@ export type InventoryPhase =
   | { readonly kind: "checking" | "ready" | "disposed" }
   | { readonly kind: "error"; readonly message: string };
 
-export type ScanTrigger = "invalidate" | "continue";
-type ScanPhase =
-  | { readonly kind: "idle" }
-  | { readonly kind: "running"; rescan: boolean; readonly done: Promise<void> };
+/** Exact hints reuse known membership; ambiguous and membership wakes invalidate. */
+export type ScanTrigger = "invalidate" | "continue" | { readonly runIds: ReadonlySet<string> };
+type RunningScan = {
+  readonly kind: "running";
+  next?: "invalidate" | Set<string>;
+  done: Promise<void>;
+};
+type ScanPhase = { readonly kind: "idle" } | RunningScan;
 
 export interface ObserverStoreOptions {
   readonly owner: string;
@@ -251,8 +255,8 @@ export class ObserverStore {
   private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
   private readonly launches = new Map<string, Launch>();
   private readonly finished = new Map<string, Launch>();
+  private members = new Set<string>();
   private pending: string[] = [];
-  private total = 0;
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
   private trackUsage = false;
   private usageText = "";
@@ -314,8 +318,8 @@ export class ObserverStore {
     this.rows.clear();
     this.launches.clear();
     this.finished.clear();
+    this.members.clear();
     this.pending = [];
-    this.total = 0;
     this.trackUsage = false;
     this.usageText = "";
     this.clearUsageTimer();
@@ -400,29 +404,35 @@ export class ObserverStore {
 
   private loadBatch(roots: Roots, trigger: ScanTrigger): Commit[] {
     try {
-      const ids = list(this.base);
-      const present = new Set(ids);
-      for (const id of this.rows.keys()) {
-        if (!present.has(id)) {
-          this.rows.delete(id);
-          this.launches.delete(id);
-          this.finished.delete(id);
-        }
-      }
-      this.total = ids.length;
       const pending = new Set(this.pending);
-      const newIds = ids.filter((id) => !this.rows.has(id) && !pending.has(id));
-      // A directory wake can concern any row, including one from an earlier batch.
-      // Keep outstanding work first and enqueue each loaded unfinished row only once.
-      if (trigger === "invalidate") {
-        for (const id of this.rows.keys()) {
+      let newIds: string[] = [];
+      if (
+        typeof trigger !== "string" &&
+        this.phase.kind !== "error" &&
+        this.members.isSupersetOf(trigger.runIds)
+      ) {
+        for (const id of trigger.runIds) {
           pending.add(id);
         }
+      } else {
+        const ids = list(this.base);
+        this.members = new Set(ids);
+        for (const id of this.rows.keys()) {
+          if (!this.members.has(id)) {
+            this.rows.delete(id);
+            this.launches.delete(id);
+            this.finished.delete(id);
+          } else if (trigger !== "continue") {
+            // Any loaded row may have changed; keep existing batch work ahead of it.
+            pending.add(id);
+          }
+        }
+        newIds = ids.filter((id) => !this.rows.has(id) && !pending.has(id));
       }
       this.pending = [...newIds, ...pending].filter(
-        (id) => present.has(id) && !this.finished.has(id),
+        (id) => this.members.has(id) && !this.finished.has(id),
       );
-      this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
+      this.phase = { kind: this.rows.size < this.members.size ? "checking" : "ready" };
       return this.pending.splice(0, 50).flatMap((id) => this.loadVisible(id, roots) ?? []);
     } catch (error) {
       this.pending = [];
@@ -533,7 +543,7 @@ export class ObserverStore {
     }
   }
 
-  /** One scan at a time; triggers during a scan coalesce into one follow-up. */
+  /** One scan at a time; exact hints union until a full invalidation supersedes them. */
   scan(trigger: ScanTrigger = "invalidate"): void {
     this.scanNow(trigger).catch(() => {
       // scanNow() already records failures through onError.
@@ -545,14 +555,17 @@ export class ObserverStore {
       return Promise.resolve();
     }
     if (this.scanning.kind === "running") {
-      this.scanning.rescan ||= trigger === "invalidate";
+      if (trigger === "invalidate") {
+        this.scanning.next = trigger;
+      } else if (typeof trigger !== "string" && this.scanning.next !== "invalidate") {
+        this.scanning.next ??= new Set();
+        for (const id of trigger.runIds) {
+          this.scanning.next.add(id);
+        }
+      }
       return this.scanning.done;
     }
-    const scanning: { kind: "running"; rescan: boolean; done: Promise<void> } = {
-      kind: "running",
-      rescan: false,
-      done: Promise.resolve(),
-    };
+    const scanning: RunningScan = { kind: "running", done: Promise.resolve() };
     this.scanning = scanning;
     const task = this.update(trigger)
       .catch((error: unknown) => {
@@ -567,8 +580,8 @@ export class ObserverStore {
           return;
         }
         this.scanning = { kind: "idle" };
-        if (scanning.rescan) {
-          this.scan();
+        if (scanning.next !== undefined) {
+          this.scan(typeof scanning.next === "string" ? scanning.next : { runIds: scanning.next });
         }
       });
     scanning.done = task;
@@ -597,7 +610,7 @@ export class ObserverStore {
       }
     }
     if (this.phase.kind !== "error") {
-      this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
+      this.phase = { kind: this.rows.size < this.members.size ? "checking" : "ready" };
     }
     this.refreshActivity();
     this.onUpdate();
@@ -661,11 +674,11 @@ export class ObserverStore {
   }
 
   totalCount(): number {
-    return this.total;
+    return this.members.size;
   }
 
   checking(): boolean {
-    return this.phase.kind === "checking" || this.rows.size < this.total;
+    return this.phase.kind === "checking" || this.rows.size < this.members.size;
   }
 
   error(): string {
@@ -676,7 +689,7 @@ export class ObserverStore {
     const active = [...this.rows.values()].filter((row) => row.live).length;
     const checking = this.checking();
     const error = this.phase.kind === "error" ? " · inventory error" : "";
-    return `Agents: ${active}${checking ? "+" : ""} active${checking ? " (checking…)" : ""} · ${this.total} runs${error} · /agents`;
+    return `Agents: ${active}${checking ? "+" : ""} active${checking ? " (checking…)" : ""} · ${this.members.size} runs${error} · /agents`;
   }
 
   allRows(): ObserverRow[] {

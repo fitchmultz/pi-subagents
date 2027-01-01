@@ -37,6 +37,7 @@ import {
 import {
   attachmentRefusal,
   delegateCancelAfterPreparation,
+  launchBurst,
   launchPreSpawn,
   launchPreparation,
   stopBeforeAdmission,
@@ -202,6 +203,8 @@ try {
     await malformedSibling(fixture);
   } else if (phase === "inspect-siblings") {
     await inspectSiblings(fixture);
+  } else if (phase === "launch-burst") {
+    await launchBurst(fixture);
   } else if (phase.startsWith("launch-preparation-")) {
     await launchPreparation(fixture);
   } else if (phase === "command-polling") {

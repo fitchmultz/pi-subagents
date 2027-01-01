@@ -459,11 +459,17 @@ export function childServiceOptions(
   const jobs = backgroundCommands(sdk);
   const cwdExtension = changeWorkingDirExtension(sdk);
   const extensionFactories: InlineExtension[] = [
-    { name: "codemode", builtin: true, factory: sdk.createCodemodeExtension() },
-    { name: "tool-search", builtin: true, factory: sdk.createToolSearchExtension() },
-    { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
+    { name: "codemode", builtin: true, replaceable: true, factory: sdk.createCodemodeExtension() },
+    {
+      name: "tool-search",
+      builtin: true,
+      replaceable: true,
+      factory: sdk.createToolSearchExtension(),
+    },
+    { name: "mcp", builtin: true, replaceable: true, factory: sdk.createMcpExtension() },
   ];
   if (jobs) {
+    // The child host relies on the native monitor to find and settle detached jobs.
     extensionFactories.push({ name: "background-command", builtin: true, factory: jobs });
   }
   if (cwdExtension) {

@@ -132,35 +132,125 @@ nodeTest("watch resolves exact names before prefixes and accepts non-hex ID pref
   assert.throws(() => store.watch("build"), /Ambiguous child name/u);
 });
 
+nodeTest("a run metadata wake does not walk inventory or read live siblings", async (t) => {
+  const { base, store } = fixture(t);
+  const changed = saveActor(base, "changed", 100);
+  const sibling = saveActor(base, "sibling", 200);
+  await store.scanNow();
+  assert.equal(store.row("changed")?.live, true);
+  assert.equal(store.row("sibling")?.live, true);
+
+  write(path.join(changed, "telemetry.json"), { turns: 7, compactions: 1, costUsd: 0.42 });
+  const opens = spy(fs, "openSync");
+  const listings = spy(fs, "readdirSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    listings.restore();
+    opens.restore();
+    syncBuiltinESMExports();
+  });
+  const wake = { runIds: new Set(["changed"]) };
+  await store.scanNow(wake);
+  assert.equal(store.row("changed")?.turns, 7);
+  assert.deepEqual(
+    opens
+      .getCalls()
+      .flatMap(({ args: [file] }) =>
+        typeof file === "string" && file.startsWith(sibling + path.sep) ? [file] : [],
+      ),
+    [],
+  );
+  assert.equal(listings.getCalls().filter(({ args: [dir] }) => dir === base).length, 0);
+
+  write(path.join(changed, "exit-changed.json"), {
+    pid: process.pid,
+    code: 0,
+    signal: null,
+    at: 300,
+  });
+  await store.scanNow(wake);
+  assert.equal(store.row("changed")?.status, "interrupted");
+  assert.equal(store.row("sibling")?.live, true);
+});
+
 nodeTest(
-  "an inventory wake while draining a batch refreshes already loaded live rows",
+  "exact wakes queue behind outstanding batch work and a full wake still reconciles missed changes",
   async (t) => {
     const { base, store } = fixture(t);
-    for (let i = 0; i < 51; i++) {
-      saveActor(base, `worker-${i}`, i);
+    const ids = Array.from({ length: 51 }, (_, index) => `worker-${index}`);
+    for (const [index, id] of ids.entries()) {
+      saveActor(base, id, index);
     }
     await store.scanNow();
     const loaded = store.allRows();
     assert.equal(loaded.length, 50);
     assert.equal(store.hasPendingBatch, true);
+    const outstanding = ids.find((id) => store.row(id) === undefined);
+    assert.ok(outstanding !== undefined);
     const changed = loaded[0];
     assert.ok(changed?.live === true);
-    write(path.join(base, changed.id, "waiting.json"), {
+    const waiting = path.join(base, changed.id, "waiting.json");
+    write(waiting, {
       since: 400,
       work: [{ id: "build", description: "Running CI" }],
     });
-    await store.scanNow();
-    assert.equal(
-      store.hasPendingBatch,
-      true,
-      "the wake requeues the loaded rows behind outstanding work",
-    );
+    await store.scanNow({
+      runIds: new Set([...loaded.slice(1).map(({ id }) => id), changed.id]),
+    });
+    assert.equal(store.row(outstanding)?.live, true);
+    assert.equal(store.row(changed.id)?.waitingSummary, undefined);
+    assert.equal(store.hasPendingBatch, true);
     await store.scanNow("continue");
     assert.equal(store.row(changed.id)?.waitingSummary, "Running CI");
+    assert.equal(store.hasPendingBatch, false);
+
+    fs.unlinkSync(waiting);
+    await store.scanNow();
+    assert.equal(store.hasPendingBatch, true);
+    await store.scanNow("continue");
+    assert.equal(store.row(changed.id)?.waitingSummary, undefined);
     assert.equal(store.allRows().length, 51);
     assert.equal(store.hasPendingBatch, false, "continuation drains without starting another pass");
   },
 );
+
+nodeTest("in-flight exact wakes union, and a full wake takes precedence", async (t) => {
+  const { base, store } = fixture(t);
+  const finish = (id: string) => {
+    write(path.join(base, id, "result.json"), {
+      id,
+      owner: "parent",
+      status: "completed",
+      endedAt: 300,
+    });
+  };
+  for (const id of ["one", "two", "three"]) {
+    saveActor(base, id, 100);
+  }
+  const one = { runIds: new Set(["one"]) };
+  const two = { runIds: new Set(["two"]) };
+  await store.scanNow(one);
+  assert.equal(store.totalCount(), 3, "an exact hint on a cold store discovers the inventory");
+  assert.equal(store.row("three")?.live, true);
+
+  const exact = store.scanNow(one);
+  finish("one");
+  store.scan(one);
+  finish("two");
+  store.scan(two);
+  await exact;
+  await store.scanNow("continue");
+  assert.equal(store.row("one")?.status, "completed");
+  assert.equal(store.row("two")?.status, "completed");
+
+  const invalidated = store.scanNow(one);
+  finish("three");
+  store.scan();
+  store.scan(two);
+  await invalidated;
+  await store.scanNow("continue");
+  assert.equal(store.row("three")?.status, "completed");
+});
 
 nodeTest(
   "the strip puts unavailable and waiting workers ahead of newer running workers",
@@ -406,7 +496,7 @@ nodeTest(
     assert.equal(store.row(id)?.status, "completed");
     assert.equal(store.row(id)?.costUsd, undefined);
     write(file, { ...result, telemetry: { turns: 4, compactions: 0, costUsd: 0.25 } });
-    await store.scanNow();
+    await store.scanNow({ runIds: new Set([id]) });
     const settled = store.row(id);
     assert.equal(settled?.costUsd, 0.25);
     for (const field of ["rootId", "predecessor", "sessionFile"]) {

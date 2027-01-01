@@ -132,6 +132,7 @@ for (const failure of ["corrupt receipt", "release, disposal, and publication"] 
         quiet: () => true,
         errors,
         signal: new AbortController().signal,
+        dispose: () => runtime.dispose(),
       }),
       "exit-failed",
     );

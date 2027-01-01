@@ -1,7 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import defaultFs from "node:fs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
@@ -354,33 +353,90 @@ nodeTest(
     assert.deepEqual(fs.readdirSync(base), []);
 
     // 3) Successful prepareLaunch fsyncs sessionFile before launch.json is published.
-    const originalFsync = defaultFs.fsyncSync;
-    const syncedInodes: number[] = [];
-    const fsyncSpy = t.mock.method(defaultFs, "fsyncSync", (fd: number) => {
-      originalFsync.call(defaultFs, fd);
-      syncedInodes.push(fs.fstatSync(fd).ino);
+    const durablePaths: string[] = [];
+    const entered = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    let failOwnerSync = false;
+    const { open, writeFile } = fs.promises;
+    const openSpy = t.mock.method(fs.promises, "open", async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        if (args[0] === base && failOwnerSync) {
+          failOwnerSync = false;
+          entered.resolve(undefined);
+          await release.promise;
+          throw new Error("controlled owner sync failure");
+        }
+        await sync();
+        durablePaths.push(String(args[0]));
+      };
+      return handle;
     });
+    const writeSpy = t.mock.method(
+      fs.promises,
+      "writeFile",
+      async (...args: Parameters<typeof writeFile>) => {
+        const [file, , options] = args;
+        assert.ok(typeof file === "string");
+        assert.ok(options !== null && typeof options === "object" && options.flush === true);
+        await writeFile(...args);
+        durablePaths.push(file);
+      },
+    );
     syncBuiltinESMExports();
     t.after(() => {
-      fsyncSpy.mock.restore();
+      openSpy.mock.restore();
+      writeSpy.mock.restore();
       syncBuiltinESMExports();
     });
 
-    const launch = await prepareLaunch({
-      input: { prompt: "Durable session" },
-      context: native.context,
-      owner: manager.getSessionId(),
-      base,
-      agentDir: root,
-      executionCwd: root,
-      thinking: "off",
-    });
-    const sessionIno = fs.statSync(launch.sessionFile).ino;
-    const launchJsonIno = fs.statSync(path.join(runDirectory(base, launch.id), "launch.json")).ino;
-    const sessionSyncIdx = syncedInodes.indexOf(sessionIno);
-    const launchSyncIdx = syncedInodes.indexOf(launchJsonIno);
+    const prepare = (prompt: string) =>
+      prepareLaunch({
+        input: { prompt },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: root,
+        thinking: "off",
+      });
+    const launch = await prepare("Durable session");
+    const directory = runDirectory(base, launch.id);
+    const sessionSyncIdx = durablePaths.indexOf(launch.sessionFile);
+    const launchSyncIdx = durablePaths.findIndex((file) =>
+      file.startsWith(path.join(directory, "launch.json.")),
+    );
     assert.notEqual(sessionSyncIdx, -1, "sessionFile must be fsynced");
     assert.notEqual(launchSyncIdx, -1, "launch.json must be fsynced");
     assert.ok(sessionSyncIdx < launchSyncIdx, "sessionFile must be fsynced before launch.json");
+    if (fs.constants.O_DIRECTORY > 0) {
+      const baseSyncIdx = durablePaths.indexOf(base);
+      const directorySyncIdx = durablePaths.indexOf(directory);
+      assert.ok(baseSyncIdx >= 0 && baseSyncIdx < sessionSyncIdx, "run directory entry is durable");
+      assert.ok(
+        launchSyncIdx < directorySyncIdx,
+        "launch and command directory entries are durable",
+      );
+      failOwnerSync = true;
+      const rejected = assert.rejects(
+        prepare("Failed owner sync"),
+        /controlled owner sync failure/,
+      );
+      try {
+        await entered.promise;
+        const before = durablePaths.filter((file) => file === base).length;
+        const results = await Promise.allSettled([
+          prepare("Independent launch one"),
+          prepare("Independent launch two"),
+        ]);
+        assert.ok(results.every((result) => result.status === "fulfilled"));
+        assert.equal(durablePaths.filter((file) => file === base).length - before, 1);
+      } finally {
+        release.resolve(undefined);
+        await rejected;
+      }
+      await prepare("New launch after failed batch");
+    }
   },
 );

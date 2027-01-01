@@ -1,4 +1,5 @@
 import { hasErrorCode } from "../../../src/shared/unknown.ts";
+import { OwnershipLock } from "../../../src/agent/ownership-lock.ts";
 import { contentText } from "./harness.mjs";
 import { until } from "./process-observation.mjs";
 import {
@@ -20,6 +21,88 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 
 /** @import { Fixture } from "../single-agent-parent.mjs" */
+
+/** @param {Fixture} fixture */
+export async function launchBurst(fixture) {
+  const { delegateTool, runDir, runDetails, requests, settled } = fixture;
+  const model = "single-agent-fixture/literal-model";
+  const base = path.dirname(runDir("unused"));
+  /** @type {PromiseWithResolvers<string>} */
+  const entered = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<void>} */
+  const release = Promise.withResolvers();
+  const open = fs.promises.open;
+  const cancelled = new AbortController();
+  let blocked = false;
+  fs.promises.open = async (file, flags, mode) => {
+    const handle = await open(file, flags, mode);
+    if (
+      typeof file === "string" &&
+      file.startsWith(`${base}${path.sep}`) &&
+      path.basename(file) === "commands" &&
+      typeof flags === "number" &&
+      (flags & fs.constants.O_DIRECTORY) !== 0 &&
+      !blocked
+    ) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        blocked = true;
+        entered.resolve(file);
+        await release.promise;
+        await sync();
+      };
+    }
+    return handle;
+  };
+  syncBuiltinESMExports();
+  const slow = delegateTool().execute(
+    "burst-slow",
+    { prompt: "BURST_SLOW", model },
+    cancelled.signal,
+  );
+  try {
+    const commands = await Promise.race([
+      entered.promise,
+      slow.then(() =>
+        assert.fail("delegation finished without awaiting asynchronous Run directory durability"),
+      ),
+    ]);
+    assert.equal(typeof commands, "string");
+    const directory = path.dirname(commands);
+    const id = path.basename(directory);
+    assert.equal(fs.existsSync(path.join(directory, "launch.json")), true);
+    assert.equal(fs.existsSync(path.join(commands, `${id}.json`)), true);
+    assert.equal(fs.existsSync(path.join(directory, "actor.lock")), false);
+    assert.throws(() => {
+      const lock = new OwnershipLock(directory);
+      lock.close();
+    }, /Agent ownership is changing/);
+    const fast = await delegateTool().execute("burst-fast", { prompt: "BURST_FAST", model });
+    assert.equal(
+      runDetails(await settled(fast)).output?.text,
+      "CHILD_LITERAL_RESULT:BURST_FAST",
+      "an independent launch reaches the native provider and reports while the first cannot start",
+    );
+    assert.deepEqual(
+      requests().map((request) => request.prompt),
+      ["BURST_FAST"],
+    );
+    // The command was published, so a turn abort may not retract it.
+    cancelled.abort();
+    release.resolve();
+    assert.equal(runDetails(await slow).receipt, "launch");
+    assert.equal(runDetails(await settled(id)).output?.text, "CHILD_LITERAL_RESULT:BURST_SLOW");
+    assert.deepEqual(
+      requests().map((request) => request.prompt),
+      ["BURST_FAST", "BURST_SLOW"],
+    );
+  } finally {
+    release.resolve();
+    fs.promises.open = open;
+    syncBuiltinESMExports();
+    await Promise.allSettled([slow]);
+  }
+}
 
 /** @param {Fixture} fixture */
 export async function launchPreparation(fixture) {
@@ -67,10 +150,10 @@ export async function launchPreparation(fixture) {
         childPid: requestFor("HOLD:first").pid,
       }),
     );
-    const writeFile = fs.writeFileSync;
+    const writeFile = fs.promises.writeFile;
     const base = path.dirname(runDir(currentRunId(runId)));
     let faults = 0;
-    fs.writeFileSync = (file, body, options) => {
+    fs.promises.writeFile = async (file, body, options) => {
       let text;
       if (typeof body === "string") {
         text = body;
@@ -94,16 +177,15 @@ export async function launchPreparation(fixture) {
         assert.notEqual(header.id, manager.getSessionId());
         // Fail the real prepared native session write after partial filesystem progress.
         const retained = phase === "launch-preparation-fork-failure" ? text : text.slice(0, 17);
-        writeFile(file, retained, options);
-        writeFile(faultFile, JSON.stringify({ file, retained }));
+        await writeFile(file, retained, options);
+        await writeFile(faultFile, JSON.stringify({ file, retained }));
         if (phase === "launch-preparation-crash") {
           process.kill(process.pid, "SIGKILL");
         }
         throw Object.assign(new Error("CONTROLLED_NATIVE_PREPARATION_EIO"), { code: "EIO" });
       }
-      writeFile(file, body, options);
+      await writeFile(file, body, options);
     };
-    syncBuiltinESMExports();
     try {
       const failed = await call(
         "delegate",
@@ -118,8 +200,7 @@ export async function launchPreparation(fixture) {
       assert.match(JSON.stringify(failed.content), /CONTROLLED_NATIVE_PREPARATION_EIO/);
       assert.equal(faults, 1, "fault reached the actual native session write");
     } finally {
-      fs.writeFileSync = writeFile;
-      syncBuiltinESMExports();
+      fs.promises.writeFile = writeFile;
     }
   }
   const failedDirectory = path.dirname(readValidated(FaultSchema, faultFile).file);
@@ -371,12 +452,6 @@ export async function delegateCancelAfterPreparation(fixture) {
   );
   before.abort();
   await assert.rejects(cancelled, /Delegation cancelled before launch/);
-  const controller = new AbortController();
-  const pending = delegateTool().execute(
-    "cancel-after-preparation",
-    { prompt: "HOLD:cancelprep", model: "single-agent-fixture/literal-model" },
-    controller.signal,
-  );
   const base = path.join(agentDir, "sessions", "agent-runs", manager.getSessionId());
   const launchOf = (/** @type {string} */ prompt) => {
     try {
@@ -391,12 +466,54 @@ export async function delegateCancelAfterPreparation(fixture) {
       return;
     }
   };
+  const model = "single-agent-fixture/literal-model";
+  const beforePublish = new AbortController();
+  const open = fs.promises.open;
+  fs.promises.open = async (file, flags, mode) => {
+    const handle = await open(file, flags, mode);
+    if (
+      typeof file === "string" &&
+      file.startsWith(`${base}${path.sep}`) &&
+      path.basename(path.dirname(file)) === "commands" &&
+      flags === "wx"
+    ) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        await sync();
+        beforePublish.abort();
+      };
+    }
+    return handle;
+  };
+  try {
+    await assert.rejects(
+      delegateTool().execute(
+        "cancel-during-command-sync",
+        { prompt: "CANCEL_BEFORE_LINK", model },
+        beforePublish.signal,
+      ),
+      /Delegation cancelled after preparation; no run was started/,
+    );
+  } finally {
+    fs.promises.open = open;
+  }
+  const rejected = launchOf("CANCEL_BEFORE_LINK");
+  assert.ok(rejected, "launch was prepared");
+  assert.deepEqual(fs.readdirSync(path.join(runDir(rejected.id), "commands")), []);
+  assert.equal(fs.existsSync(path.join(runDir(rejected.id), "actor.lock")), false);
+
+  const controller = new AbortController();
+  const pending = delegateTool().execute(
+    "cancel-after-preparation",
+    { prompt: "HOLD:cancelprep", model },
+    controller.signal,
+  );
   await until(() => launchOf("HOLD:cancelprep") !== undefined, "delegate publishes its launch");
   const found = launchOf("HOLD:cancelprep");
   assert.ok(found !== undefined, "delegate publishes its launch");
   const command = path.join(runDir(found.id), "commands", `${found.id}.json`);
-  await until(() => fs.existsSync(command), "the delegated run command is durable");
-  // The run command is durable: aborting the delegating turn no longer retracts it.
+  await until(() => fs.existsSync(command), "the delegated run command is published");
+  // Publication is irreversible: aborting the delegating turn cannot retract it.
   controller.abort();
   const launched = await pending;
   assert.equal(runDetails(launched).receipt, "launch");

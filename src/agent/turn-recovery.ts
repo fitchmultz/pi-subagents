@@ -64,7 +64,11 @@ export function createTurnRecovery({
   readonly launch: Pick<Launch, "sdk">;
   readonly session: AgentSession;
   readonly signal: AbortSignal;
-  readonly onBackoff: (backoff: AbortController | undefined) => void;
+  readonly onBackoff: (
+    backoff:
+      | { readonly controller: AbortController; readonly failed: AssistantMessage }
+      | undefined,
+  ) => void;
 }): (
   event: AgentBeforeSettleEvent,
   ctx: ExtensionContext,
@@ -112,7 +116,7 @@ export function createTurnRecovery({
     const backoff = new AbortController();
     const waiting = AbortSignal.any([signal, backoff.signal]);
     try {
-      onBackoff(backoff);
+      onBackoff({ controller: backoff, failed });
       await delay(ms, undefined, { signal: waiting });
     } catch (error) {
       if (!waiting.aborted) {

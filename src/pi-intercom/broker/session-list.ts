@@ -130,11 +130,7 @@ export class SessionLists {
         throw new Error(BROKER_RECOVERING);
       }
       const frames = watch
-        ? sessionListFrames(
-            requestId,
-            this.state.groups.activePeers(session.info).map((peer) => peer.info),
-            true,
-          )
+        ? sessionListFrames(requestId, this.state.groups.activeSiblings(session.info), true)
         : this.listFrames(session, msg, requestId);
       for (const frame of frames) {
         writeFrame(socket, frame);

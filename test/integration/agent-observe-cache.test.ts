@@ -478,7 +478,15 @@ nodeTest(
   "observer surfaces newly launched runs immediately when fs.watch is silent or launch.json races actor.lock/process.json",
   { timeout: 30000 },
   async (t) => {
-    const watchStub = stub(fs, "watch").callsFake(() => new SilentWatcher());
+    const watchStub = stub(fs, "watch").callsFake(
+      (_target, _options, listener?: fs.WatchListener<string>) => {
+        const watcher = new SilentWatcher();
+        if (listener !== undefined) {
+          watcher.on("change", listener);
+        }
+        return watcher;
+      },
+    );
     syncBuiltinESMExports();
     t.after(() => {
       watchStub.restore();
@@ -540,20 +548,29 @@ nodeTest(
       1,
       "completion and inventory share one root watch",
     );
-    assert.equal(watchStub.withArgs(path.join(base, run1Id, "actor.lock")).callCount, 1);
     const ownerWatches = watchStub
       .getCalls()
       .filter(
         ({ args: [target] }) =>
           typeof target === "string" && (target === base || target.startsWith(base + path.sep)),
       );
-    assert.ok(
-      ownerWatches.every(
-        ({ args: [target, options] }) =>
-          !String(target).startsWith(scratch) && record(options)["recursive"] !== true,
-      ),
-      "owner watches never descend into scratch directories",
-    );
+    const recursive = process.platform === "darwin";
+    if (recursive) {
+      assert.deepEqual(
+        ownerWatches.map(({ args: [target, options] }) => [target, record(options)["recursive"]]),
+        [[base, true]],
+        "one native watch is anchored at the owner, not its runs or scratch paths",
+      );
+    } else {
+      assert.equal(watchStub.withArgs(path.join(base, run1Id, "actor.lock")).callCount, 1);
+      assert.ok(
+        ownerWatches.every(
+          ({ args: [target, options] }) =>
+            !String(target).startsWith(scratch) && record(options)["recursive"] !== true,
+        ),
+        "per-directory watches never enroll scratch directories",
+      );
+    }
 
     write(path.join(base, run1Id, "result.json"), {
       id: run1Id,
@@ -561,7 +578,12 @@ nodeTest(
       status: "completed",
       endedAt: 1,
     });
-    notifyInventory(base, run1Id);
+    const completionWatch = watchStub.withArgs(recursive ? base : path.join(base, run1Id));
+    completionWatch.firstCall.returnValue.emit(
+      "change",
+      "rename",
+      recursive ? path.join(run1Id, "result.json") : "result.json",
+    );
     await until(
       () => !shown().includes("Agents:") && !shown().includes(run1Row),
       "completing run-1 clears the active strip and stops periodic refresh",

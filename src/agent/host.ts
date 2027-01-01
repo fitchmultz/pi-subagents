@@ -107,7 +107,10 @@ type HostSDK = Omit<
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
   openWorkingSession?: (state: WorkingState) => SDK.SessionManager;
-  createBackgroundCommandExtension?: (options: { hostWaits: boolean }) => SDK.ExtensionFactory;
+  createBackgroundCommandExtension?: (options: {
+    hostWaits: boolean;
+    sessionOwnership?: "shared" | "exclusive";
+  }) => SDK.ExtensionFactory;
   createChangeWorkingDirExtension?: () => SDK.ExtensionFactory;
   resolveRequestModel?: (
     model: Model<Api>,

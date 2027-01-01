@@ -1,5 +1,6 @@
 import { isRecord } from "../shared/unknown.ts";
 import type { Launch, Result } from "./contracts.ts";
+import type { ActorIdentity } from "./process.ts";
 import { fileStamp, inventoryLaunch, launchAt } from "./storage.ts";
 export { fileStamp as stamp } from "./storage.ts";
 
@@ -34,6 +35,21 @@ export type Completed = {
   | { readonly loaded: Loaded | undefined }
   | { readonly interrupted: Launch; readonly loaded?: never }
 );
+
+/** A remote generation was seen alive, or was observed exiting at this time. */
+export type ActorObservation = "live" | number;
+
+/** Canonical facts of an unsettled run, owned by one completion attachment. */
+export interface PendingRun {
+  readonly run: Completed | { readonly unfinished: Launch } | undefined;
+  readonly paths: ReadonlySet<string>;
+  readonly active: Launch | undefined;
+  readonly remoteActor: ActorIdentity | undefined;
+  readonly retainedActor: readonly [string, ActorObservation] | undefined;
+  readonly probePid: boolean;
+  readonly inactive: "superseded" | "empty" | undefined;
+  readonly error?: { readonly cause: unknown } | undefined;
+}
 
 export interface CacheState {
   readonly base: string;

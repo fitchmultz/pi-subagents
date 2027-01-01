@@ -310,6 +310,33 @@ nodeTest("overflow retries defer and cancelled compaction preserves the wave deb
   assert.deepEqual(sent, [first, second, third]);
 });
 
+nodeTest("a failed cut rechecks saved pending results before ongoing steering", async (t) => {
+  const { pi, context, coordinator, binding, sent, appendSent, finish } =
+    await createCoordinatorFixture(t);
+  t.mock.method(context, "isIdle", () => false);
+  t.mock.method(pi, "sendMessage", appendSent);
+  const completed = finish("ready during failed compaction");
+  const result = path.join(path.dirname(completed.file), "result.json");
+  const saved = fs.readFileSync(result);
+  fs.rmSync(result);
+  coordinator.start(binding);
+  coordinator.beginDeferredPhase();
+  coordinator.scan();
+  coordinator.endDeferredPhase(
+    {
+      type: "session_compact_failed",
+      reason: "threshold",
+      aborted: true,
+      willRetry: false,
+      fromExtension: false,
+    },
+    context,
+  );
+  fs.writeFileSync(result, saved);
+  coordinator.endCompactionIfComplete("turn_end");
+  assert.deepEqual(sent, [completed.launch.id]);
+});
+
 nodeTest("tree deferral recovers after abort or cancelled navigation", async (t) => {
   const { pi, context, coordinator, binding, sent, appendSent, finish } =
     await createCoordinatorFixture(t);

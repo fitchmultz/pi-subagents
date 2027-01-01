@@ -400,13 +400,20 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
       },
     },
   });
-  await until(() => watches.withArgs(run).callCount > 0, "pending run watch is armed", 5_000);
+  const watchDir = process.platform === "darwin" ? base : run;
+  await until(() => watches.withArgs(watchDir).callCount > 0, "pending run watch is armed", 5_000);
   fs.chmodSync(base, 0);
   assert.throws(() => fs.statSync(run), { code: "EACCES" });
   await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+  // On Darwin the watch is on the owner itself, which remains stat-able even
+  // when searching its children or listing its entries fails.
+  const unreadable =
+    process.platform === "darwin"
+      ? "Agent completion reconciliation: EACCES:"
+      : `Agent directory watch ${run}: EACCES:`;
   await until(
-    () => notices.some((message) => message.includes(`Agent directory watch ${run}: EACCES:`)),
-    "the watched-directory failure is reported",
+    () => notices.some((message) => message.includes(unreadable)),
+    "the unreadable owner inventory is reported",
     5_000,
   );
   fs.chmodSync(base, 0o700);
@@ -440,18 +447,31 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
   await until(() => delivered().includes(sibling), "a healthy sibling completes despite it", 5_000);
   assert.deepEqual(delivered(), [sibling]);
   await native.session.waitForIdle();
+  const opens = spy(fs, "openSync");
   const scans = spy(fs, "readdirSync");
   syncBuiltinESMExports();
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+    const result = opens.withArgs(path.join(run, "result.json"));
     const history = scans.withArgs(base);
-    const before = history.callCount;
-    assert.ok(before > 0, "settlement reconciled the malformed run");
+    const readsBeforeIdle = result.callCount;
+    const listingsBeforeIdle = history.callCount;
+    assert.ok(readsBeforeIdle > 0, "settlement reread the malformed result");
     t.mock.timers.tick(1_000);
-    assert.equal(history.callCount, before, "an armed repair watch must not poll all saved runs");
+    assert.equal(
+      result.callCount,
+      readsBeforeIdle,
+      "an armed repair watch must not poll the result",
+    );
+    assert.equal(
+      history.callCount,
+      listingsBeforeIdle,
+      "an armed repair watch must not poll all saved runs",
+    );
   } finally {
     t.mock.timers.reset();
+    opens.restore();
     scans.restore();
     syncBuiltinESMExports();
   }

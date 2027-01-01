@@ -41,19 +41,12 @@ await test("CompletionWatches rescans on changed dir and preserves settled cache
 
   const runDir = path.join(base, "run-1");
   fs.mkdirSync(runDir, { recursive: true });
-  const target = new Set([path.join(runDir, "result.json")]);
+  const target = new Map([["run-1", new Set([path.join(runDir, "result.json")])]]);
   assert.equal(watches.update(base, target), "rescan", "newly armed watch requests rescan");
   assert.equal(watches.update(base, target), "hints", "unchanged armed watch uses hints");
 
-  // Mutate directory mtime directly so DirectoryWatch.ensure() observes "changed".
-  fs.writeFileSync(path.join(runDir, "touch.tmp"), "1");
-  const future = new Date(Date.now() + 5000);
-  fs.utimesSync(runDir, future, future);
-  assert.equal(
-    watches.update(base, target),
-    "rescan",
-    "changed directory state triggers rescan instead of hints",
-  );
+  fs.writeFileSync(path.join(runDir, "result.json"), "1");
+  assert.equal(watches.recover(), true, "recovery probes catch a result before its watch hint");
   watches.close();
 
   // B2-06: unwatched polling host keeps settled historical runs cached.
@@ -79,7 +72,7 @@ await test("CompletionWatches rescans on changed dir and preserves settled cache
   };
   const first = watches.scan(settledReceipts, base, owner);
   assert.equal(first.outcome.kind, "complete");
-  assert.equal(watches.update(base, first.watchPaths), "poll");
+  assert.equal(watches.update(base, first.paths), "poll");
 
   const settledLaunch = path.join(settled.dir, "launch.json");
   const opens = t.mock.method(fs, "openSync");
@@ -139,7 +132,7 @@ for (const failure of ["stat", "read"]) {
       path.join(bad.dir, "launch.json"),
       path.join(bad.dir, "result.json"),
     ]) {
-      assert.ok(scan.watchPaths.has(file), `expected to watch ${file}`);
+      assert.equal(scan.paths.get(bad.launch.id)?.has(file), true, `expected to watch ${file}`);
     }
   });
 }
@@ -253,8 +246,10 @@ await test("a vanished settled result leaves retry paths and does not consume wa
   );
   assert.equal(second.outcome.kind, "partial");
   assert.equal(second.outcome.retryRunIds.has(stale.launch.id), true);
-  assert.equal(second.watchPaths.has(path.join(stale.dir, "result.json")), true);
-  assert.equal(second.watchPaths.has(path.join(stale.dir, "launch.json")), true);
+  const repairPaths = second.paths.get(stale.launch.id);
+  assert.ok(repairPaths);
+  assert.ok(repairPaths.has(path.join(stale.dir, "result.json")));
+  assert.ok(repairPaths.has(path.join(stale.dir, "launch.json")));
 });
 
 await test("deferNotices skips statSync/load/formatCompletionOutput while preserving deferredCount", (t) => {
@@ -283,6 +278,35 @@ await test("deferNotices skips statSync/load/formatCompletionOutput while preser
     opens.mock.calls.filter((call) => call.arguments[0] === run.outputFile).length,
     0,
     "output.txt must not be opened while deferred",
+  );
+});
+
+await test("a budgeted wave leaves the deferred suffix output unread", (t) => {
+  const base = usageTempDir(t);
+  const owner = "owner-budget-suffix";
+  const output = "x".repeat(20 * 1024);
+  const last = makeCompletedRun(base, owner, "a-last", { output, endedAt: 300 });
+  makeCompletedRun(base, owner, "b-second", { output, endedAt: 200 });
+  const first = makeCompletedRun(base, owner, "c-first", { output, endedAt: 100 });
+  const stats = t.mock.method(fs, "statSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    stats.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const result = notifications(emptyReceipts(), base, owner, {
+    waveBudget: { availableBytes: 25 * 1024, hasReports: false },
+  });
+  assert.deepEqual(
+    result.notices.map(({ id }) => id),
+    [first.launch.id],
+  );
+  assert.equal(result.deferredCount, 2);
+  assert.equal(
+    stats.mock.calls.some(({ arguments: [file] }) => file === last.outputFile),
+    false,
+    "a deferred tail beyond the first blocked report is never queried",
   );
 });
 
