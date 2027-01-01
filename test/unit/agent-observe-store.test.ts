@@ -84,6 +84,137 @@ nodeTest("exact successor scans retire only failures resolved by the saved linea
 });
 
 nodeTest(
+  "saved continuation chains hydrate across batches and only revisit affected history",
+  async (t) => {
+    for (const order of ["oldest-first", "newest-first"] as const) {
+      const { base, store } = fixture(t);
+      // Include several batches and a partial final batch.
+      const ids = Array.from({ length: 121 }, (_, index) => {
+        const rank = order === "oldest-first" ? index : 120 - index;
+        return `history-${String(rank).padStart(3, "0")}`;
+      });
+      const [first] = ids;
+      const last = ids.at(-1);
+      assert.ok(first !== undefined && last !== undefined);
+      saveRun(base, first, now);
+      const root = savedLaunch(base, first, "parent");
+      const settle = (id: string, status: "failed" | "completed", endedAt: number) =>
+        write(path.join(base, id, "result.json"), { id, owner: root.owner, status, endedAt });
+      for (const [index, id] of ids.entries()) {
+        const next = ids[index + 1];
+        if (index > 0) {
+          write(path.join(base, id, "launch.json"), {
+            ...root,
+            id,
+            predecessor: ids[index - 1],
+            createdAt: now + index,
+          });
+        }
+        if (next !== undefined) {
+          write(path.join(base, id, "successor.json"), { id: next });
+        }
+        if (id !== first) {
+          settle(id, "failed", now + ids.length);
+        }
+      }
+
+      const get: unknown = Object.getOwnPropertyDescriptor(Map.prototype, "get")?.value;
+      assert.ok(typeof get === "function");
+      const attempts = new Set(ids);
+      let lookups = 0;
+      const lookup = t.mock.method(
+        Map.prototype,
+        "get",
+        function (this: Map<unknown, unknown>, key: unknown): unknown {
+          if (typeof key === "string" && attempts.has(key)) {
+            lookups++;
+          }
+          return Reflect.apply(get, this, [key]);
+        },
+      );
+      try {
+        await store.scanNow();
+        assert.equal(store.allRows().length, 50);
+        assert.equal(store.checking(), true);
+        while (store.hasPendingBatch) {
+          await store.scanNow("continue");
+        }
+        assert.equal(store.allRows().length, ids.length);
+        assert.equal(store.row(first)?.status, "interrupted");
+        assert.ok(store.allRows().every((row) => isAttentionRow(row)));
+        assert.ok(lookups < ids.length * 30, `${order}: cold hydration used ${lookups} lookups`);
+
+        lookups = 0;
+        settle(last, "failed", now + ids.length + 1);
+        await store.scanNow({ runIds: new Set([last]) });
+        assert.equal(store.row(last)?.endedAt, now + ids.length + 1);
+        assert.ok(lookups < 50, `${order}: unchanged tail used ${lookups} lookups`);
+
+        lookups = 0;
+        settle(last, "completed", now + ids.length + 2);
+        await store.scanNow({ runIds: new Set([last]) });
+        assert.equal(store.row(first)?.status, "interrupted");
+        assert.equal(store.hasAttention, false);
+        for (const id of ids.slice(0, -1)) {
+          assert.equal(store.row(id)?.completedContinuationId, last);
+        }
+        assert.ok(lookups < ids.length * 30, `${order}: successful tail used ${lookups} lookups`);
+
+        fs.rmSync(path.join(base, last), { recursive: true });
+        await store.scanNow({ runIds: new Set([last]), membershipIds: new Set([last]) });
+        assert.equal(store.row(last), undefined);
+        assert.equal(store.row(first)?.completedContinuationId, undefined);
+        assert.equal(store.hasAttention, true);
+
+        const nearHead = ids[1];
+        assert.ok(nearHead !== undefined);
+        write(path.join(base, last, "launch.json"), {
+          ...root,
+          id: last,
+          predecessor: ids.at(-2),
+          createdAt: now + ids.length - 1,
+        });
+        settle(nearHead, "failed", now + ids.length + 3);
+        settle(last, "completed", now + ids.length + 4);
+        await store.scanNow({ runIds: new Set([nearHead, last]), membershipIds: new Set([last]) });
+        assert.equal(
+          store.row(first)?.completedContinuationId,
+          last,
+          "replacement resolves across the unchanged gap",
+        );
+        assert.equal(store.hasAttention, false);
+      } finally {
+        lookup.mock.restore();
+      }
+    }
+  },
+);
+
+nodeTest("a malformed continuation loop does not invent a successful retry", async (t) => {
+  const { base, store } = fixture(t);
+  saveRun(base, "loop-a", now);
+  const root = savedLaunch(base, "loop-a", "parent");
+  write(path.join(base, "loop-a", "launch.json"), { ...root, predecessor: "loop-b" });
+  write(path.join(base, "loop-a", "successor.json"), { id: "loop-b" });
+  write(path.join(base, "loop-b", "launch.json"), {
+    ...root,
+    id: "loop-b",
+    predecessor: "loop-a",
+  });
+  write(path.join(base, "loop-b", "successor.json"), { id: "loop-a" });
+  await store.scanNow();
+  assert.equal(store.checking(), false);
+  assert.deepEqual(
+    store.allRows().map((row) => [row.id, row.status, row.completedContinuationId]),
+    [
+      ["loop-a", "interrupted", undefined],
+      ["loop-b", "interrupted", undefined],
+    ],
+  );
+  assert.equal(store.hasAttention, true);
+});
+
+nodeTest(
   "opening usage tracking beside an inventory scan collects usage once",
   { timeout: 5000 },
   async (t) => {

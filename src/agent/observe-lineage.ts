@@ -75,23 +75,103 @@ export function lineageChanged(
   return related !== undefined && inputs.some((key) => previous?.[key] !== next?.[key]);
 }
 
+interface LineageProjection {
+  readonly row: ObserverRow;
+  readonly next: { readonly row: ObserverRow; readonly launch: Launch } | undefined;
+}
+
+function completedBy(row: ObserverRow | undefined): string | undefined {
+  return row?.status === "completed" ? row.id : row?.completedContinuationId;
+}
+
 function projectContinuation(
-  row: ObserverRow,
-  next: ObserverRow | undefined,
-  nextLaunch: Launch | undefined,
+  { row, next }: LineageProjection,
+  completedContinuationId: string | undefined,
 ): ObserverRow {
-  const continuedBy = next?.id;
-  const completedContinuationId =
-    next?.status === "completed" ? next.id : next?.completedContinuationId;
+  const continuedBy = next?.row.id;
   const end =
-    next === undefined || nextLaunch === undefined
-      ? undefined
-      : transcriptEnd(row.terminalEntryId, row.endedAt, nextLaunch);
+    next === undefined ? undefined : transcriptEnd(row.terminalEntryId, row.endedAt, next.launch);
   return row.continuedBy === continuedBy &&
     row.completedContinuationId === completedContinuationId &&
     sameTranscriptEnd(row.transcriptEnd, end)
     ? row
     : { ...row, continuedBy, completedContinuationId, transcriptEnd: end };
+}
+
+function inspectLineage(
+  row: ObserverRow,
+  rows: ReadonlyMap<string, ObserverRow>,
+  launch: (id: string) => Launch | undefined,
+): LineageProjection {
+  const next = row.successorId === undefined ? undefined : rows.get(row.successorId);
+  if (next === undefined) {
+    return { row, next: undefined };
+  }
+  const previous = launch(row.id);
+  const nextLaunch = launch(next.id);
+  return {
+    row,
+    next:
+      previous !== undefined && nextLaunch !== undefined && continues(previous, nextLaunch)
+        ? { row: next, launch: nextLaunch }
+        : undefined,
+  };
+}
+
+function collectAffected(
+  changes: ReadonlySet<string>,
+  inspect: (id: string) => LineageProjection | undefined,
+): ReadonlySet<string> {
+  const directlyAffected = new Set<string>(changes);
+  for (const id of changes) {
+    const predecessor = inspect(id)?.row.predecessorId;
+    if (predecessor !== undefined) {
+      directlyAffected.add(predecessor);
+    }
+  }
+
+  const affected = new Set(directlyAffected);
+  const propagated = new Set<string>();
+  for (const id of directlyAffected) {
+    let current = inspect(id);
+    if (
+      current === undefined ||
+      completedBy(current.next?.row) === current.row.completedContinuationId
+    ) {
+      continue;
+    }
+    // Only an inherited completion can affect more distant attempts. Collect its
+    // path before projecting, so changes on either side of an unchanged gap
+    // still finalize in successor-first order.
+    while (current.row.status !== "completed") {
+      const currentId: string = current.row.id;
+      const predecessorId = current.row.predecessorId;
+      if (predecessorId === undefined || propagated.has(currentId)) {
+        break;
+      }
+      propagated.add(currentId);
+      current = inspect(predecessorId);
+      if (current?.next?.row.id !== currentId) {
+        break;
+      }
+      affected.add(predecessorId);
+    }
+  }
+  return affected;
+}
+
+function finalizeLineage(
+  current: LineageProjection,
+  visiting: ReadonlySet<string>,
+  finalized: ReadonlyMap<string, ObserverRow>,
+): ObserverRow {
+  const next = current.next?.row;
+  // A corrupt loop has no settled end to inherit across its back edge.
+  const resolved =
+    next !== undefined && (next.status === "completed" || !visiting.has(next.id))
+      ? (finalized.get(next.id) ?? next)
+      : undefined;
+  return projectContinuation(current, completedBy(resolved));
 }
 
 /** Project just the changed lineages from the active inventory. Never reopen history to do it. */
@@ -101,23 +181,49 @@ export function reconcileLineage(
   launch: (id: string) => Launch | undefined,
   replace: (row: ObserverRow) => void,
 ): void {
-  for (const id of changes) {
-    const seen = new Set<string>();
-    let row = rows.get(id);
-    while (row !== undefined && !seen.has(row.id)) {
-      seen.add(row.id);
-      const { predecessorId, successorId } = row;
-      const previous = launch(row.id);
-      const nextLaunch = successorId === undefined ? undefined : launch(successorId);
-      const next =
-        previous !== undefined && nextLaunch !== undefined && continues(previous, nextLaunch)
-          ? rows.get(nextLaunch.id)
-          : undefined;
-      const projected = projectContinuation(row, next, nextLaunch);
+  const projections = new Map<string, LineageProjection>();
+  const inspect = (id: string): LineageProjection | undefined => {
+    const known = projections.get(id);
+    if (known !== undefined) {
+      return known;
+    }
+    const row = rows.get(id);
+    if (row === undefined) {
+      return undefined;
+    }
+    const projection = inspectLineage(row, rows, launch);
+    projections.set(id, projection);
+    return projection;
+  };
+  const affected = collectAffected(changes, inspect);
+  const finalized = new Map<string, ObserverRow>();
+  const visiting = new Set<string>();
+  const stack: LineageProjection[] = [];
+  for (const id of affected) {
+    let currentId: string | undefined = id;
+    while (
+      currentId !== undefined &&
+      affected.has(currentId) &&
+      !finalized.has(currentId) &&
+      !visiting.has(currentId)
+    ) {
+      const current = projections.get(currentId);
+      if (current === undefined) {
+        break;
+      }
+      visiting.add(currentId);
+      stack.push(current);
+      const next = current.next?.row;
+      currentId = next?.status === "completed" ? undefined : next?.id;
+    }
+    for (let current = stack.pop(); current !== undefined; current = stack.pop()) {
+      const { row } = current;
+      const projected = finalizeLineage(current, visiting, finalized);
       if (projected !== row) {
         replace(projected);
       }
-      row = predecessorId === undefined ? undefined : rows.get(predecessorId);
+      visiting.delete(row.id);
+      finalized.set(row.id, projected);
     }
   }
 }
