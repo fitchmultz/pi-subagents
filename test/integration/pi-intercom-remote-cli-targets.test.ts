@@ -1,8 +1,22 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { dirname } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import type { lastRequest } from "../../src/pi-intercom/broker/client-last.ts";
+import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { brokerPidRecord } from "../../src/pi-intercom/broker/pid.ts";
+import { acquireSpawnClaim } from "../../src/pi-intercom/broker/spawn-claim.ts";
+import {
+  clearBrokerTransition,
+  markBrokerTransition,
+} from "../../src/pi-intercom/broker/transition.ts";
+import { brokerPidPath, brokerSpawnLockPath } from "../../src/pi-intercom/broker/upgrade.ts";
+import { intercomConfigPath } from "../../src/pi-intercom/config.ts";
+import { joinBroker } from "../../src/pi-intercom/remote-client.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import type { UnknownRecord } from "../../src/shared/unknown.ts";
 import { json, record, records, text } from "../support/assertions.ts";
@@ -40,6 +54,7 @@ async function cli(input: UnknownRecord) {
 }
 
 const last = (to: string) => ({ command: "last", to, device: "desktop", query: {} });
+const exactLast = (to: string) => ({ ...last(to), exact: true });
 const send = (name: string, messageId: string) => ({
   command: "send",
   to: `${name}@laptop`,
@@ -76,13 +91,26 @@ nodeTest("SSH helpers are not ordinary last or send targets", async (t) => {
     assert.equal(record(result["session"])["id"], readerId);
   });
 
+  await t.test("exact-only batches use full IDs and deduplicate reads", async () => {
+    const batch = await cli({
+      command: "batch",
+      requests: [exactLast(reviewerId), exactLast(reviewerName), exactLast(reviewerId)],
+    });
+    const [read, miss, duplicateRead] = records(batch["results"]);
+    assert.equal(record(record(read?.["result"])["session"])["id"], reviewerId);
+    assert.deepEqual(miss, missing);
+    assert.match(text(duplicateRead?.["error"]), /Duplicate batch target/u);
+  });
+
   await t.test("the sender relay cannot shadow an ordinary send recipient", async () => {
     const batch = await cli({
       command: "batch",
-      requests: [send("reviewer", "batch-message"), last(reviewerName)],
+      requests: [send("reviewer", "batch-message"), last(reviewerName), exactLast(reviewerId)],
     });
-    const [batchSend] = records(batch["results"]);
+    const [batchSend, aliasRead, duplicateRead] = records(batch["results"]);
     assert.equal(batchSend?.["recipient"], reviewerId);
+    assert.equal(record(record(aliasRead?.["result"])["session"])["id"], reviewerId);
+    assert.match(text(duplicateRead?.["error"]), /Duplicate batch target/u);
     const sent = await cli(send("reviewer", "scalar-message"));
     assert.deepEqual(sent, {
       version: 1,
@@ -108,3 +136,97 @@ nodeTest("SSH helpers are not ordinary last or send targets", async (t) => {
     });
   });
 });
+
+const unavailable = {
+  version: 1,
+  error: "Intercom broker is temporarily unavailable; retry shortly.",
+};
+
+nodeTest(
+  "SSH discovery proves broker absence instead of treating a missing or refused socket as idle",
+  async (t) => {
+    isolatedAgent(t);
+    const path = intercomConfigPath();
+    mkdirSync(dirname(path));
+    writeFileSync(path, '{"listTimeoutMs":100}');
+    const list = () => cli({ command: "list" });
+    assert.deepEqual((await list())["sessions"], []);
+
+    const release = acquireSpawnClaim(brokerSpawnLockPath());
+    assert.ok(release);
+    try {
+      assert.deepEqual(await list(), unavailable);
+      const batch = await cli({ command: "batch", requests: [last("alias"), exactLast("exact")] });
+      assert.deepEqual(batch["results"], [unavailable, unavailable]);
+    } finally {
+      release();
+    }
+
+    markBrokerTransition();
+    try {
+      assert.deepEqual(await cli({ command: "leads" }), unavailable);
+    } finally {
+      clearBrokerTransition(process.pid);
+    }
+
+    const socket = getBrokerSocketPath();
+    {
+      await using server = net.createServer().listen(`${socket}.old`);
+      await once(server, "listening");
+      renameSync(`${socket}.old`, socket);
+    }
+    assert.deepEqual(
+      (await list())["sessions"],
+      [],
+      "an abandoned socket alone does not own routes",
+    );
+    writeFileSync(brokerPidPath(), "incomplete PID record");
+    assert.deepEqual(await list(), unavailable);
+    writeFileSync(brokerPidPath(), brokerPidRecord());
+    assert.deepEqual(await cli(exactLast("unavailable-reader")), unavailable);
+    rmSync(brokerPidPath());
+    assert.deepEqual((await list())["sessions"], []);
+  },
+);
+
+nodeTest(
+  "a read can join again after the same live listener returns, independently of cancellation",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const id = "reader-main";
+    await peer(t, id, "reviewer");
+    const socket = getBrokerSocketPath();
+    const hidden = `${socket}.hidden`;
+    renameSync(socket, hidden);
+    try {
+      assert.deepEqual(await cli({ command: "list" }), unavailable);
+      assert.deepEqual(await cli(send("reviewer", "not-dispatched")), {
+        version: 1,
+        error: "Not sent to desktop: no Pi session is connected there",
+      });
+      markBrokerTransition();
+      const session = { name: "intercom-last@laptop", cwd: "/source" };
+      const cancelled = new AbortController();
+      const pending = joinBroker(session, AbortSignal.timeout(4000));
+      const other = joinBroker(session, cancelled.signal);
+      const reason = new Error("cancel only this read");
+      cancelled.abort(reason);
+      await assert.rejects(other, (error: unknown) => error === reason);
+      renameSync(hidden, socket);
+      const client = await pending;
+      assert.ok(client);
+      try {
+        const result = await client.last({ to: id, exact: true }, {});
+        assert.ok(!("error" in result));
+        assert.equal(result.session.id, id);
+        assert.equal(result.text, "reviewer");
+      } finally {
+        await client.disconnect();
+      }
+    } finally {
+      clearBrokerTransition(process.pid);
+      rmSync(hidden, { force: true });
+    }
+  },
+);

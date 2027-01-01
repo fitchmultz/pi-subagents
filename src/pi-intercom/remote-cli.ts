@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import type { IntercomClient } from "./broker/client.ts";
 import { resolveConnectedTarget, resolveListedTarget } from "./connected-target.ts";
-import { joinBroker } from "./remote-client.ts";
+import { joinBroker, joinSendBroker } from "./remote-client.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
@@ -273,7 +273,7 @@ async function deliver(
   const { origin, device, from, to } = request;
   const selected = await select?.(to, `@${device}`, request.command === "send-exact", "send");
   const identity = hash("sha256", `${origin}\0${from.id}`, "hex").slice(0, 32);
-  const client = await joinBroker({
+  const client = await joinSendBroker({
     name: `${from.name}@${origin}`,
     cwd: from.cwd,
     relaySenderId: `remote-${identity}`,
@@ -351,7 +351,7 @@ async function batchItem(
   }
 }
 
-function batchRecipient(origin: string): BatchRecipient {
+function batchRecipient(origin: string, hasAliasRead: boolean): BatchRecipient {
   let snapshot: Promise<readonly SessionInfo[]> | undefined;
   const seen = new Set<string>();
   async function listTargets() {
@@ -366,10 +366,19 @@ function batchRecipient(origin: string): BatchRecipient {
     }
   }
   return async (to, suffix, exact, operation) => {
-    const sessions = await (snapshot ??= listTargets());
-    const id = exact
-      ? sessions.find((session) => session.id === to)?.id
-      : resolveListedTarget(sessions, to, suffix);
+    const exactRead = exact && operation === "last";
+    // Exact reads can route directly. When alias reads share the batch, resolve
+    // against one roster first so the first spelling of a peer still wins.
+    let id: string | null | undefined = to;
+    if (!exactRead || hasAliasRead) {
+      snapshot ??= listTargets();
+      const sessions = exactRead ? await snapshot.catch(() => null) : await snapshot;
+      if (sessions !== null) {
+        id = exact
+          ? sessions.find((session) => session.id === to)?.id
+          : resolveListedTarget(sessions, to, suffix);
+      }
+    }
     if (id === null || id === undefined) {
       throw new Error("Session not found");
     }
@@ -387,7 +396,10 @@ async function batch(request: RemoteRequest, input: Input): Promise<BatchReply> 
   if (!isUnknownArray(requests) || requests.length === 0) {
     throw new Error("Expected a non-empty array of batch request items.");
   }
-  const select = requests.length > 1 ? batchRecipient(request.origin) : undefined;
+  const hasAliasRead = requests.some(
+    (item) => isRecord(item) && item["command"] === "last" && item["exact"] !== true,
+  );
+  const select = requests.length > 1 ? batchRecipient(request.origin, hasAliasRead) : undefined;
   return {
     version: 1,
     results: await Promise.all(requests.map((item) => batchItem(request, item, select))),

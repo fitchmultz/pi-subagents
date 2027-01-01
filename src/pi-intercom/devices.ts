@@ -5,6 +5,7 @@ import { SendError, sendPacket } from "./broker/client-send.ts";
 import { createMessageReader, MAX_FRAME_SIZE_BYTES, writeFrame } from "./broker/framing.ts";
 import { isLastMessageResult, matchesLastPage } from "./broker/last.ts";
 import { BROKER_SOCKET_NAME, MAX_UNIX_SOCKET_PATH_BYTES } from "./broker/paths.ts";
+import { BROKER_TRANSITION_NAME } from "./broker/transition.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import { resolveListedTarget } from "./connected-target.ts";
 import {
@@ -54,25 +55,47 @@ const REMOTE_COMMAND = [
   ...CLI_PATHS.map((cli) => `test -f ${cli} && exec node ${cli}`),
   `exit ${NOT_INSTALLED}`,
 ].join("; ");
-// The SSH shell can't know Node's platform. Check both the Unix and Android
-// defaults. Leave ambiguous or invalid paths and ownership checks to the CLI.
+// The shell can prove the usual cold case without starting Node. Evidence of
+// an owner or transition, and paths it cannot inspect, are for the CLI.
+const LIST_IDLE_CHECK = [
+  // tcsh expands ![ as history even inside a single-quoted command.
+  [
+    `idle_dir() { dir="$1";`,
+    `case "$dir/" in */../*|*[[:cntrl:]]*) return 1 ;; /*) ;; *) return 1 ;; esac;`,
+    `test -n "$dir" && test "\${#dir}" -le ${MAX_UNIX_SOCKET_PATH_BYTES - BROKER_SOCKET_NAME.length - 1} || return 1;`,
+    `if [ -d "$dir" ]; then test -x "$dir" || return 1;`,
+    `else parent="$dir"; while [ ! -d "$parent" ]; do`,
+    `if [ -e "$parent" ] || [ -L "$parent" ]; then return 1; fi;`,
+    `parent="\${parent%/*}"; parent="\${parent:-/}"; done; test -x "$parent" || return 1; fi;`,
+    `for entry in broker.spawn.lock broker.pid ${BROKER_TRANSITION_NAME} ${BROKER_SOCKET_NAME}; do`,
+    `if [ -e "$dir/$entry" ] || [ -L "$dir/$entry" ]; then return 1; fi; done; }`,
+  ].join(" "),
+  [
+    `idle() { if [ "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then idle_dir "$PI_INTERCOM_RUNTIME_DIR"; return; fi;`,
+    `idle_dir "/tmp/$suffix" || return 1;`,
+    `for root in "\${TMPDIR:-\${TMP:-\${TEMP:-/tmp}}}" "\${PREFIX:+$PREFIX/tmp}"; do`,
+    `if [ -n "$root" ] && [ "$root" != /tmp ]; then idle_dir "$root/$suffix" || return 1; fi; done; }`,
+  ].join(" "),
+  `if [ -z "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then suffix="pi-intercom-\${UID:-$(id -u)}"; fi`,
+  `if LC_ALL=C idle && LC_ALL=C idle; then printf '{"version":1,"now":%s000,"sessions":[]}\\n' "\${EPOCHSECONDS:-$(date +%s)}"; exit 0; fi`,
+];
+
 function readCommand(publish: boolean): string {
-  const missing = publish
-    ? "exit 0"
-    : `printf '{"version":1,"now":%s000,"sessions":[]}\\n' "\${EPOCHSECONDS:-$(date +%s)}"; exit 0`;
   const script = [
     ...(publish ? [] : ["echo"]),
     `for cli in ${CLI_PATHS.join(" ")}; do test -f "$cli" && break; done`,
     `test -f "$cli" || exit ${NOT_INSTALLED}`,
     // An old request/reply CLI reads until EOF. Never give it a live stream.
     ...(publish
-      ? [`cli="\${cli%/*}/publish-leads.js"`, `test -f "$cli" || exit ${NOT_INSTALLED}`]
-      : []),
-    `if [ "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then sock="\${PI_INTERCOM_RUNTIME_DIR:+$PI_INTERCOM_RUNTIME_DIR/${BROKER_SOCKET_NAME}}"`,
-    `else suffix="pi-intercom-\${UID:-$(id -u)}/${BROKER_SOCKET_NAME}"; sock="/tmp/$suffix"`,
-    `for root in "\${TMPDIR:-\${TMP:-\${TEMP:-/tmp}}}" "\${PREFIX:+$PREFIX/tmp}"; do if [ -n "$root" ] && [ -S "$root/$suffix" ]; then sock="$root/$suffix"; break; fi; done; fi`,
-    // tcsh expands ![ as history even inside a single-quoted command.
-    `case "$sock" in */../*|*[[:cntrl:]]*) ;; /*) if [ "\${#sock}" -le ${MAX_UNIX_SOCKET_PATH_BYTES} ] && [ ! -S "$sock" ]; then ${missing}; fi ;; esac`,
+      ? [
+          `cli="\${cli%/*}/publish-leads.js"`,
+          `test -f "$cli" || exit ${NOT_INSTALLED}`,
+          `if [ "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then sock="\${PI_INTERCOM_RUNTIME_DIR:+$PI_INTERCOM_RUNTIME_DIR/${BROKER_SOCKET_NAME}}"`,
+          `else suffix="pi-intercom-\${UID:-$(id -u)}/${BROKER_SOCKET_NAME}"; sock="/tmp/$suffix"`,
+          `for root in "\${TMPDIR:-\${TMP:-\${TEMP:-/tmp}}}" "\${PREFIX:+$PREFIX/tmp}"; do if [ -n "$root" ] && [ -S "$root/$suffix" ]; then sock="$root/$suffix"; break; fi; done; fi`,
+          `case "$sock" in */../*|*[[:cntrl:]]*) ;; /*) if [ "\${#sock}" -le ${MAX_UNIX_SOCKET_PATH_BYTES} ] && [ ! -S "$sock" ]; then exit 0; fi ;; esac`,
+        ]
+      : LIST_IDLE_CHECK),
     `exec node "$cli"`,
   ].join("; ");
   // SSH gives the command to the account's login shell, which need not be POSIX.

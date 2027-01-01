@@ -205,12 +205,16 @@ nodeTest(
   },
 );
 
-nodeTest("lead lookups skip Node only for missing broker sockets", async (t) => {
+nodeTest("lead lookups skip Node only when the shell can verify a cold broker", async (t) => {
   const devices = standInDevices(t);
   const lookup = () => listDeviceLeads("quiet", "home", AbortSignal.timeout(5000));
   assert.deepEqual(await lookup(), []);
   assert.deepEqual(devices.boots(), []);
-  mkdirSync(devices.quietRuntime);
+  mkdirSync(devices.quietRuntime, { recursive: true });
+  const owner = path.join(devices.quietRuntime, "broker.pid");
+  writeFileSync(owner, "incomplete PID record");
+  assert.equal(await lookup(), undefined);
+  rmSync(owner);
   const socket = path.join(devices.quietRuntime, "broker.sock");
   const server = net.createServer().listen(`${socket}.tmp`);
   await once(server, "listening");
@@ -219,8 +223,8 @@ nodeTest("lead lookups skip Node only for missing broker sockets", async (t) => 
   assert.deepEqual(await lookup(), []);
   assert.deepEqual(
     devices.boots(),
-    [devices.quietRuntime],
-    "a stale socket still goes through remote-cli",
+    [devices.quietRuntime, devices.quietRuntime],
+    "an uncertain owner and a stale socket both go through remote-cli",
   );
   rmSync(devices.quietRuntime, { recursive: true });
 });
@@ -262,6 +266,13 @@ nodeTest(
     for (const shell of shells) {
       assert.match(probe(shell), /"sessions":\[\]/u);
       assert.equal(probe(shell, { PI_INTERCOM_RUNTIME_DIR: "relative" }), "found");
+    }
+    for (const metadata of ["broker.spawn.lock", "broker.pid", "broker.transition"]) {
+      writeFileSync(path.join(dir, metadata), "");
+      for (const shell of shells) {
+        assert.equal(probe(shell), "found", metadata);
+      }
+      rmSync(path.join(dir, metadata));
     }
     await using server = net.createServer().listen(path.join(dir, "broker.sock"));
     await once(server, "listening");
