@@ -695,8 +695,10 @@ class AgentRuntime {
         this.completion?.consumed();
         this.completion?.wake();
       });
-      this.pi.on("session_before_compact", () => {
-        this.steering?.clear();
+      this.pi.on("session_before_compact", ({ reason }) => {
+        if (reason !== "threshold") {
+          this.steering?.clear();
+        }
         this.completion?.beginDeferredPhase();
       });
       this.pi.on("session_compact", (event, ctx) => {
@@ -708,9 +710,12 @@ class AgentRuntime {
       this.pi.on("session_before_tree", (event) => {
         this.completion?.beginDeferredPhase("tree", event.signal);
       });
-      this.pi.on("agent_start", () => {
-        this.steering?.clear();
-        this.completion?.endCompactionIfComplete();
+      this.pi.on("agent_start", (_event, ctx) => {
+        this.steering?.startRun(ctx.signal);
+        if (this.completion?.admitAfterCompaction(ctx, "agent_start") !== true) {
+          this.steering?.clear();
+          this.completion?.endCompactionIfComplete();
+        }
         this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());
@@ -762,6 +767,7 @@ class AgentRuntime {
         }
       });
       this.pi.on("agent_end", () => {
+        this.steering?.endRun();
         this.standby.close();
         this.completion?.flushWatchdog();
       });

@@ -4,6 +4,7 @@ import {
   shouldCompact,
   type ExtensionAPI,
   type ExtensionContext,
+  type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { readOutputBytes } from "../shared/output-page.ts";
 import { projectedTokens, type SteeringBudget } from "./steering-budget.ts";
@@ -44,16 +45,35 @@ export function computeWaveBudget(
 ): number {
   let budget = CHILD_INLINE_MAX_BYTES;
   if (usage !== undefined && usage.contextWindow > 0) {
-    const usableTokens = compaction.enabled
-      ? Math.max(0, usage.contextWindow - compaction.reserveTokens)
-      : usage.contextWindow;
-    const remainingTokens = Math.max(
-      0,
-      usableTokens - (usage.tokens ?? compaction.keepRecentTokens),
-    );
-    budget = Math.floor(remainingTokens * WAVE_BYTES_PER_TOKEN);
+    budget = Math.floor(remainingWaveTokens(usage, compaction) * WAVE_BYTES_PER_TOKEN);
   }
   return Math.max(0, budget - unconsumedBytes);
+}
+
+function remainingWaveTokens(
+  usage: { tokens: number | null; contextWindow: number },
+  compaction: CompactionBudgetSettings,
+): number {
+  const reserve = compaction.enabled ? compaction.reserveTokens : 0;
+  const usableTokens = Math.max(0, usage.contextWindow - reserve);
+  return Math.max(0, usableTokens - (usage.tokens ?? compaction.keepRecentTokens));
+}
+
+export function committedWaveTokens(
+  context: ExtensionContext,
+  pending: TurnEndEvent["context"]["pendingMessages"],
+  settings: ReturnType<typeof createCompactionBudgetReader>,
+): number | undefined {
+  const usage = context.getContextUsage();
+  if (usage === undefined || usage.contextWindow <= 0) {
+    return;
+  }
+  const { messages } = context.sessionManager.buildSessionProjection();
+  const tokens = projectedTokens([...messages, ...pending]);
+  return remainingWaveTokens(
+    { tokens, contextWindow: usage.contextWindow },
+    settings(context.model),
+  );
 }
 
 export interface WaveBudget {
@@ -100,11 +120,12 @@ export function steeringBytes(
     case "waiting":
     case "proposed":
       return "defer";
-    case "draft": {
+    case "draft":
+    case "committed": {
       if (boundary.signal?.aborted === true) {
         return "defer";
       }
-      // Posthorse already charged pending input. Only later admissions spend this estimate.
+      // Pending input was already charged. Only later admissions spend this estimate.
       if (boundary.remainingTokens === undefined) {
         return Math.max(0, CHILD_INLINE_MAX_BYTES - unconsumedBytes);
       }

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Queue ready child reports when automatic context rollover commits, so Pi can include them in its next request without waiting for another turn.
+
 ## 0.52.194 - 2026-12-31
 
 <!-- npm-release:unreleased:start -->

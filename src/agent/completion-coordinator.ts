@@ -15,7 +15,11 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
-import { createCompactionBudgetReader, steeringBytes } from "./completion-budget.ts";
+import {
+  committedWaveTokens,
+  createCompactionBudgetReader,
+  steeringBytes,
+} from "./completion-budget.ts";
 import { SteeringBudget } from "./steering-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
@@ -24,7 +28,7 @@ import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
 type WatchdogCheck = "expiry" | "boundary";
-type DeferredPhase = "compaction" | "compacted" | "failed" | "tree";
+type DeferredPhase = "compaction" | "compacted" | "threshold-compacted" | "failed" | "tree";
 
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
@@ -349,8 +353,16 @@ export class CompletionCoordinator {
       return;
     }
     if (this.deferredPhase === "compaction") {
-      this.deferredPhase = event.type === "session_compact" ? "compacted" : "failed";
+      if (event.type === "session_compact_failed") {
+        this.deferredPhase = "failed";
+      } else {
+        this.deferredPhase = event.reason === "threshold" ? "threshold-compacted" : "compacted";
+        if (this.admitAfterCompaction(context, "commit")) {
+          return;
+        }
+      }
     }
+    this.steering.clear();
     const binding = this.binding;
     // Pi clears compaction state only after all session_compact handlers resolve; keep rechecking
     // while another handler awaits async work so deferred notices are not stranded.
@@ -381,12 +393,31 @@ export class CompletionCoordinator {
       this.endTreeDeferredPhase();
     }
   }
+  admitAfterCompaction(context: ExtensionContext, at: "commit" | "agent_start"): boolean {
+    if (this.deferredPhase !== "threshold-compacted") {
+      return false;
+    }
+    const pending = this.steering.commitCompaction(context, at, (messages) =>
+      committedWaveTokens(context, messages, this.compactionSettings),
+    );
+    if (pending === undefined) {
+      return false;
+    }
+    this.clearDeferredPhase();
+    this.resetWave(pending);
+    this.schedule.cancelWake();
+    this.scan();
+    return true;
+  }
+  private get compacted(): boolean {
+    return this.deferredPhase === "compacted" || this.deferredPhase === "threshold-compacted";
+  }
   private resetWave(pendingBytes = 0): void {
     this.unconsumedBytes = pendingBytes;
     this.hasReports = pendingBytes > 0;
   }
   private rebaseWave(boundary: SteeringBudget["current"]): void {
-    if (boundary.kind === "draft" || this.deferredPhase === "compacted") {
+    if (boundary.kind === "draft" || this.compacted) {
       this.resetWave("pendingBytes" in boundary ? boundary.pendingBytes : 0);
     } else if (boundary.kind === "ordinary" && this.deferredPhase !== "failed") {
       // Consumption releases the debit, not a second progress floor during this run.
@@ -412,7 +443,7 @@ export class CompletionCoordinator {
     if (this.deferredPhase === undefined && boundary.kind !== "draft" && !retry) {
       return;
     }
-    const compacted = this.deferredPhase === "compacted";
+    const compacted = this.compacted;
     this.clearDeferredPhase();
     if (at === "turn_end") {
       this.schedule.cancelWake();
