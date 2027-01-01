@@ -9,6 +9,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
+import { confirmsReportConsumption } from "../../src/agent/reports.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { SteeringBudget } from "../../src/agent/steering-budget.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
@@ -22,6 +23,22 @@ import {
 } from "../support/completion-delivery.ts";
 import { keepCheckpointTail } from "../support/completion-rollover.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest("report consumption requires actual token usage, not only cost", () => {
+  const message = fauxAssistantMessage("A reply");
+  const usage = {
+    totalTokens: 0,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+  };
+  assert.equal(confirmsReportConsumption({ ...message, usage }), false);
+  for (const field of ["totalTokens", "input", "output", "cacheRead", "cacheWrite"] as const) {
+    assert.equal(confirmsReportConsumption({ ...message, usage: { ...usage, [field]: 1 } }), true);
+  }
+});
 
 function reportDetails(manager: SessionManager, id: string) {
   return {

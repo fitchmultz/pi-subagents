@@ -1,11 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import {
-  calculateContextTokens,
-  type CompactionEntry,
-  type ExtensionAPI,
-  type ExtensionContext,
-  type SessionCompactEvent,
-  type SessionEntry,
+import type {
+  CompactionEntry,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionCompactEvent,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { isExplicitCompactionDetails } from "../pi-intercom/lifecycle.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
@@ -14,6 +13,7 @@ import { completionDisposition, type CompletionDisposition } from "./completion-
 import { ownedCompletion } from "./receipts.ts";
 import { resolveRunPrefix } from "./storage.ts";
 import type { RunsInput } from "./tool-schemas.ts";
+import { hasTokenUsage } from "./usage-tokens.ts";
 
 export const REPORT_VERSION = 1;
 const HANDLED = "agent-results-handled";
@@ -25,7 +25,7 @@ export function confirmsReportConsumption(message: AgentMessage): boolean {
     message.role === "assistant" &&
     message.stopReason !== "aborted" &&
     message.stopReason !== "error" &&
-    calculateContextTokens(message.usage) > 0
+    hasTokenUsage(message.usage)
   );
 }
 
