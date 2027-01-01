@@ -52,9 +52,15 @@ Use these checks together to cover the matrix:
 
 Completion watches route file hints to the attempts that depend on those paths, including
 continuations sharing a conversation directory. Observer-only activity updates do not refresh
-completion facts. Recovery probes still check watched identities, file changes, and remote actor
-births, and synchronous delivery boundaries reconcile saved results before waiting for watch
-callbacks. Report output is read only as the ordered delivery wave reaches it.
+completion facts. Recovery probes check watched identities, file changes, and remote actor
+births. A scan that sees the owner directory change also checks its watch identity, even when
+the owner is idle and has no recovery probe.
+
+Ordinary wakes reconcile the affected runs. Settlement after a completion turn uses the same
+incremental path when no reports are deferred and no watchdog check is due. Explicit delivery
+scans, the committed in-run threshold rollover, and watchdog checks verify pending runs so an
+already saved result wins even before its watch callback. Report output is read only as the
+ordered delivery wave reaches it.
 
 In native coding-agent sessions, Posthorse and pi-subagents use the synchronous Pi event
 `pi-posthorse:steering-budget`. Posthorse announces `{ type: "ready", sessionId }` at `session_start`,

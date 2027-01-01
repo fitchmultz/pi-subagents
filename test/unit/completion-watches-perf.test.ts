@@ -64,6 +64,70 @@ const emptyReceipts = (where: "file" | "memory" = "file") => ({
 });
 
 nodeTest(
+  "an idle owner scan re-enrolls a replaced directory and receives the next native completion hint",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const root = createTempDir(t, "watches-idle-owner-");
+    const base = path.join(root, "owner");
+    const owner = "idle-owner";
+    fs.mkdirSync(base);
+    let wakes = 0;
+    const watches = createWatches(t, () => {
+      wakes += 1;
+    });
+    const tracked = t.mock.method(fs, "watch");
+    syncBuiltinMock(t, tracked.mock);
+    const scan = (verifyPending: boolean) => {
+      const result = watches.scan(emptyReceipts(), base, owner, undefined, false, verifyPending);
+      const state = watches.update(base, result.paths);
+      return { ...result, state };
+    };
+    assert.equal(scan(true).state, "rescan");
+    assert.equal(scan(false).state, "hints");
+    const first = tracked.mock.calls[0]?.result;
+    assert.ok(first);
+    const close = t.mock.method(first, "close");
+
+    fs.renameSync(base, path.join(root, "retired"));
+    fs.mkdirSync(base);
+    assert.equal(scan(true).state, "hints");
+    assert.equal(close.mock.callCount(), 1, "the empty replacement retires the original inode");
+    const replacement = tracked.mock.calls[1]?.result;
+    assert.ok(replacement, "the explicit scan enrolled the replacement without a recovery probe");
+
+    const marker = "watch-ready";
+    const id = "next";
+    let ready = false;
+    let sawRun = false;
+    replacement.on("change", (_event, file) => {
+      ready ||= file === marker;
+      sawRun ||= file === id;
+    });
+    await t.waitFor(
+      () => {
+        if (!ready) {
+          fs.writeFileSync(path.join(base, marker), "");
+        }
+        assert.ok(ready, "the replacement is sending native events");
+      },
+      { interval: 10 },
+    );
+    assert.equal(scan(false).state, "hints");
+    assert.equal(tracked.mock.callCount(), 2, "a same-inode entry change keeps the watch");
+    const before = wakes;
+    const { dir } = writeRun(base, owner, id);
+    write(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
+    await t.waitFor(() => assert.ok(sawRun && wakes > before, "the new run woke the idle owner"), {
+      interval: 10,
+    });
+    assert.deepEqual(
+      scan(false).notices.map((notice) => notice.id),
+      [id],
+    );
+  },
+);
+
+nodeTest(
   "a lost Darwin owner watch polls indexed inputs and re-arms without absorbing an outside journal",
   { skip: process.platform !== "darwin" },
   (t) => {

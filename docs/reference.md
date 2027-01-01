@@ -716,9 +716,11 @@ outside `actor.lock` and are never unlinked. Contention refuses the operation
 without waiting or reclaiming a live lock; retry after the other operation finishes.
 Closing the connection or process exit releases the OS lock.
 
-Completion delivery and the interactive inventory share non-recursive directory
-watches. The main watches its owner directory and the directories that hold
-unfinished run metadata and pending-accounting journals.
+Completion delivery and the interactive inventory share directory watches.
+On macOS, one native recursive watch stays on the owner's run directory as
+children settle. Other platforms watch the owner and relevant run directories
+individually. Pending-accounting journals outside the owner's directory keep
+their own directory watches.
 Child exits, settlement, and `agent_runs` controls can also trigger reconciliation.
 Change hints trigger fresh reads; canonical results, admissions, and journal
 receipts decide delivery. An unavailable watch falls back to 200 ms polling;

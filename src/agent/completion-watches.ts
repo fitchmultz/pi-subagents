@@ -120,6 +120,11 @@ export class CompletionWatches {
 
   private prepareScan(currentBaseStamp: string | undefined, verifyPending: boolean) {
     if (currentBaseStamp !== this.baseStamp) {
+      // A replacement can leave an idle owner watching the old inode with no
+      // recovery probe. The stamp detects it without checking sibling watches.
+      if (this.watches.has(this.baseDir) && !this.unwatched.has(this.baseDir)) {
+        this.ensure(this.baseDir);
+      }
       this.revalidateAll = true;
     }
     for (const directory of this.unwatched) {
