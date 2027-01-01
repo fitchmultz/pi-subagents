@@ -23,6 +23,12 @@ export interface PackedHintsOptions {
 }
 
 export interface TuiActionHelpers {
+  readonly fitLabel: (
+    primary: string,
+    fields: readonly string[],
+    width: number,
+    separator: string,
+  ) => string;
   readonly actionText: (text: string, action: (column: number) => void) => Tui.Component;
   readonly actionHints: (hints: readonly { text: string; action: () => void }[]) => Tui.Component;
   readonly actionRow: (component: Tui.Component, handlers: ActionRowHandlers) => Tui.Component;
@@ -183,8 +189,28 @@ function createPackedHintsMouseHandler(
   };
 }
 
-/** Builds clickable single-line text, row targets, and packed hint strips from one resolved pi-tui instance. */
+/** Binds rendering helpers to one resolved pi-tui instance. */
 export function createTuiActions(tui: TuiActionPrimitives): TuiActionHelpers {
+  /** Keep metadata fields whole; only the primary label may be shortened. */
+  const fitLabel = (
+    primary: string,
+    fields: readonly string[],
+    width: number,
+    separator: string,
+  ): string => {
+    let text = tui.truncateToWidth(primary, width, "…");
+    let remaining = width - tui.visibleWidth(text);
+    const separatorWidth = tui.visibleWidth(separator);
+    for (const field of fields) {
+      const used = separatorWidth + tui.visibleWidth(field);
+      if (used <= remaining) {
+        text += separator + field;
+        remaining -= used;
+      }
+    }
+    return text;
+  };
+
   const actionText = (text: string, action: (column: number) => void): Tui.Component => {
     const component = new tui.TruncatedText(text, 0, 0);
     let state: "idle" | "pressed" | "cancelled" = "idle";
@@ -252,5 +278,5 @@ export function createTuiActions(tui: TuiActionPrimitives): TuiActionHelpers {
     );
   };
 
-  return { actionText, actionHints, actionRow, packedHints };
+  return { actionText, actionHints, actionRow, fitLabel, packedHints };
 }

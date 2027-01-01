@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth, type Container } from "@earendil-works/pi-tui";
-import { actionText, packedHints } from "../shared/tui-action.ts";
-import { activityFields, FIELD_SEPARATOR, fitLabel } from "./observe-label.ts";
+import { actionText, fitLabel, packedHints } from "../shared/tui-action.ts";
+import { activityFields, FIELD_SEPARATOR } from "./observe-label.ts";
 import type { ObserverRow, ObserverTheme } from "./observe-model.ts";
 
 type StripRow = Pick<ObserverRow, "id" | "name" | "status" | "waitingCount" | "activity" | "mode">;

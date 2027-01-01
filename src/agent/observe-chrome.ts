@@ -1,10 +1,11 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component, Input } from "@earendil-works/pi-tui";
 import { plainText } from "./journal-tail.ts";
-import { activityFields, FIELD_SEPARATOR, fitLabel } from "./observe-label.ts";
+import { activityFields, FIELD_SEPARATOR } from "./observe-label.ts";
 import {
   actionRow,
   actionText,
+  fitLabel,
   HStack,
   packedHints,
   TruncatedText,
