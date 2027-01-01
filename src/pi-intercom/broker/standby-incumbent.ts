@@ -33,7 +33,6 @@ export class StandbyIncumbent {
   private readonly options: StandbyOptions;
   private readonly offers = new Map<string, Offer>();
   private readonly sockets = new Map<Socket, Offer>();
-  private readonly until = Date.now() + BROKER_REGISTRATION_TIMEOUT_MS;
   private timer: NodeJS.Timeout | undefined;
   private phase: "opening" | "offering" | "fencing" | "prepared" = "opening";
 
@@ -108,7 +107,7 @@ export class StandbyIncumbent {
         generation,
         ticket: offer.ticket,
         sessionId: offer.peer.info.id,
-        until: this.until,
+        timeoutMs: BROKER_REGISTRATION_TIMEOUT_MS,
       });
     }
     this.timer = setTimeout(() => this.fence(), 2 * BROKER_CONNECT_TIMEOUT_MS).unref();

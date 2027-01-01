@@ -97,7 +97,7 @@ async function setup(t: TestContext) {
     ticket,
     generation,
     sessionId: "assigned",
-    until: Date.now() + 3000,
+    timeoutMs: 3000,
   });
   assert.deepEqual(await candidate.receive("standby_attach"), {
     type: "standby_attach",

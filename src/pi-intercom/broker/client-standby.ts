@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events";
 import { basename, dirname, join, resolve as absolute } from "node:path";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
-import { asError } from "../validation.ts";
+import { asError, nonNegativeInteger } from "../validation.ts";
 import {
   BROKER_REGISTRATION_TIMEOUT_MS,
   BrokerConnection,
@@ -14,7 +14,7 @@ interface Offer {
   readonly ticket: string;
   readonly generation: string;
   readonly sessionId: string;
-  readonly until: number;
+  readonly timeoutMs: number;
 }
 
 function standbyOffer(
@@ -22,7 +22,7 @@ function standbyOffer(
   sessionId: string,
   incumbentPath: string,
 ): Offer | undefined {
-  const { socketPath, ticket, generation, until } = message;
+  const { socketPath, ticket, generation, timeoutMs } = message;
   const runtime = dirname(absolute(incumbentPath));
   if (
     message["sessionId"] !== sessionId ||
@@ -34,13 +34,12 @@ function standbyOffer(
     ticket === "" ||
     typeof generation !== "string" ||
     generation === "" ||
-    typeof until !== "number" ||
-    !Number.isSafeInteger(until) ||
-    until <= Date.now()
+    !nonNegativeInteger(timeoutMs) ||
+    timeoutMs === 0
   ) {
     return;
   }
-  return { socketPath, ticket, generation, sessionId, until };
+  return { socketPath, ticket, generation, sessionId, timeoutMs };
 }
 
 interface Switch {
@@ -144,7 +143,7 @@ export class ClientStandby {
       controller: new AbortController(),
       timer: setTimeout(
         () => this.expire(active),
-        Math.min(offer.until - Date.now(), BROKER_REGISTRATION_TIMEOUT_MS),
+        Math.min(offer.timeoutMs, BROKER_REGISTRATION_TIMEOUT_MS),
       ),
       released: new AbortController(),
       phase: "staging",

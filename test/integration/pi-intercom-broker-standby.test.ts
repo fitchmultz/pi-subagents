@@ -57,6 +57,8 @@ nodeTest("ready standby routes promote together after old ordered admission", as
   void upgrading.catch(() => undefined);
   const offerA = await waitForType(a, "standby_offer");
   const offerB = await waitForType(b, "standby_offer");
+  assert.equal(offerA["timeoutMs"], 10_000);
+  assert.equal(offerA["until"], undefined);
   const nextA = await attach(t, offerA);
   // A ready standby is not a second route. The incumbent still serves while B has not attached.
   send(b, "standby-main-a", "before-fence");
