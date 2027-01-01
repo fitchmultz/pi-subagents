@@ -1,6 +1,7 @@
 import { isRecord } from "../../shared/unknown.ts";
 import { isLeadSignals } from "../lead-signals.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
+import type { RosterRecovery } from "../roster.ts";
 import type { SessionInfo } from "../types.ts";
 import { optionalLabel, optionalProjectId, safeLabel } from "../validation.ts";
 import { reachable, type ActiveLead, type ParkablePeer } from "./parked.ts";
@@ -9,11 +10,6 @@ import { canSeeSession, type BrokerTarget, type SessionScope } from "./targets.t
 
 export const BROKER_RECOVERING =
   "Intercom roster is reconnecting after a broker upgrade; retry shortly.";
-
-export interface RecoveryHint {
-  readonly until: number;
-  readonly reconnecting?: number;
-}
 
 type ExpectedInfo = SessionScope &
   Pick<SessionInfo, "incarnation" | "gitRepo" | "projectId" | "machineKey">;
@@ -191,7 +187,7 @@ export class RecoveryRoster {
     );
   }
 
-  visible(from: SessionScope, siblings = false): RecoveryHint | undefined {
+  visible(from: SessionScope, siblings = false): RosterRecovery | undefined {
     let until = 0;
     let reconnecting = 0;
     for (const peer of this.expected.values()) {
