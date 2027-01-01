@@ -444,11 +444,41 @@ function batchDetail(details: unknown, t: Copy) {
   );
 }
 
+function lastBatchProgress(details: unknown, t: Copy) {
+  if (!isRecord(details) || details["action"] !== "last" || !isRecord(details["progress"])) {
+    return;
+  }
+  const { completed, total, latest } = details["progress"];
+  if (typeof completed !== "number" || typeof total !== "number") {
+    return;
+  }
+  const text = answerText(latest);
+  const to = isRecord(latest) ? latest["to"] : undefined;
+  const recipient = isRecord(latest) ? latest["recipient"] : undefined;
+  return (
+    <>
+      <div className={styles["running"]}>{t("replyReadProgress", completed, total)}</div>
+      {typeof to === "string" && hasText(text) ? (
+        <div className={styles["copy"]}>
+          <strong>{t("replyFrom", to)}</strong>
+          {typeof recipient === "string" && recipient !== to ? (
+            <div>{t("resolvedRecipient", recipient)}</div>
+          ) : null}
+          <div>{text}</div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 function intercomDetail(
   call: DescribedCall,
   { action, intercom, status }: ReturnType<typeof presentation>,
   t: Copy,
 ) {
+  if (intercom && action === "last" && call.status === "running") {
+    return lastBatchProgress(call.details, t);
+  }
   if (
     !intercom ||
     (action !== "send" && action !== "last") ||

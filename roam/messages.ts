@@ -74,6 +74,9 @@ export const messages = subagentsPlugin.messages({
     uncertainGuidance:
       "The message may have been sent. Do not retry automatically. Check with the recipient or verify delivery first.",
     resolvedRecipient: (recipient: string) => `Recipient: ${recipient}`,
+    replyReadProgress: (completed: number, total: number) =>
+      `${formatNumber(completed)} of ${formatNumber(total)} reads finished`,
+    replyFrom: (name: string) => `Reply from ${name}`,
     truncation: (offset: number, total: number) =>
       `More available at offset ${formatNumber(offset)} of ${formatNumber(total)}.`,
     truncationAt: (offset: number) => `More available at offset ${formatNumber(offset)}.`,
@@ -179,6 +182,9 @@ export const messages = subagentsPlugin.messages({
     uncertainGuidance:
       "Die Nachricht wurde möglicherweise gesendet. Nicht automatisch erneut senden. Prüfe zuerst die Zustellung oder frage beim Empfänger nach.",
     resolvedRecipient: (recipient) => `Empfänger: ${recipient}`,
+    replyReadProgress: (completed, total) =>
+      `${formatNumber(completed)} von ${formatNumber(total)} Antwortabfragen abgeschlossen`,
+    replyFrom: (name) => `Antwort von ${name}`,
     truncation: (offset, total) =>
       `Weitere Inhalte ab Position ${formatNumber(offset)} von ${formatNumber(total)}.`,
     truncationAt: (offset) => `Weitere Inhalte ab Position ${formatNumber(offset)}.`,

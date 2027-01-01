@@ -1,3 +1,5 @@
+import { hasVisibleText } from "../shared/intercom-text.ts";
+import { sliceUtf16Page } from "../shared/utf16-page.ts";
 import {
   appendNestedSend,
   nestedSendBoundary,
@@ -9,6 +11,7 @@ import { isJsonRecord, normalizeLine, safeLabel, sendContentProblem } from "./st
 import { reply, validatedClaim, type Engine, type Intercom } from "./tool-core.ts";
 import type {
   DurableContext,
+  ExternalLastBatchRow,
   ExternalTransport,
   Json,
   SubagentsDurableOptions,
@@ -506,6 +509,52 @@ async function externalSend(
     : batchReply("send", rows);
 }
 
+function previewLastRow(row: ExternalLastBatchRow) {
+  if (row.skipped === true || lastFailed(row) || typeof row["text"] !== "string") {
+    return;
+  }
+  const full = row["text"].trim();
+  const { text, endOffset } = sliceUtf16Page(full, 0, 512);
+  if (!hasVisibleText(text)) {
+    return;
+  }
+  return {
+    to: row.to,
+    ...(row.recipient === undefined ? {} : { recipient: row.recipient }),
+    text: endOffset < full.length ? `${text.toWellFormed()}…` : text.toWellFormed(),
+  };
+}
+
+function lastBatchProgress(to: string[], api: ToolExecutionApi, context: DurableContext) {
+  const details = api.details?.bind(api);
+  if (details === undefined) {
+    return;
+  }
+  const remaining = new Set(to);
+  let latest: ReturnType<typeof previewLastRow>;
+  const update = (row: ExternalLastBatchRow) => {
+    if (context.abortSignal?.aborted === true || !remaining.delete(row.to)) {
+      return;
+    }
+    latest = previewLastRow(row) ?? latest;
+    // The SDK coalesces live details. Never wait for the UI before returning the batch.
+    void details(
+      {
+        action: "last",
+        progress: {
+          completed: to.length - remaining.size,
+          total: to.length,
+          ...(latest === undefined ? {} : { latest }),
+        },
+      },
+      context,
+    ).catch(() => {
+      // A closed or unavailable live slot doesn't change the read's result.
+    });
+  };
+  return { update, finish: () => remaining.clear() };
+}
+
 async function externalLastBatch(
   engine: Engine,
   adapter: ExternalTransport | undefined,
@@ -518,19 +567,25 @@ async function externalLastBatch(
     throw new Error("External recipient arrays require lastBatch support; use a single target");
   }
   const to = batchTargets(targets);
-  const value = await adapter.lastBatch(
-    {
-      conversationId: api.conversationId,
-      operationId: api.taskId,
-      to,
-      ...lastOptions(args),
-      ...(args.firstReply === true && adapter.lastBatchFirstReply === true
-        ? { firstReply: true }
-        : {}),
-    },
-    context,
-  );
-  return batchReply("last", batchRows(engine.equal, "last", to, value));
+  const input = {
+    conversationId: api.conversationId,
+    operationId: api.taskId,
+    to,
+    ...lastOptions(args),
+    ...(args.firstReply === true && adapter.lastBatchFirstReply === true
+      ? { firstReply: true }
+      : {}),
+  };
+  const progress = args.firstReply === true ? undefined : lastBatchProgress(to, api, context);
+  try {
+    const value =
+      progress === undefined
+        ? await adapter.lastBatch(input, context)
+        : await adapter.lastBatch(input, context, progress.update);
+    return batchReply("last", batchRows(engine.equal, "last", to, value));
+  } finally {
+    progress?.finish();
+  }
 }
 
 export async function externalIntercom(

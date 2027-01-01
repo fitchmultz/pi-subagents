@@ -2,6 +2,8 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
 import { isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
+import type { ExternalLastBatchRow, Json } from "../../src/durable/index.ts";
+import { records } from "../support/assertions.ts";
 import { memory } from "../support/durable-engine-memory.ts";
 import { collectElements, createRoamCardHarness } from "../support/roam-card-harness.ts";
 import { captureRoamWebFacet } from "../support/roam-web-copy.ts";
@@ -384,6 +386,94 @@ nodeTest(
         assert.equal(headline("de", history), "Antwortstatus für 2 Agenten · Antwort gelesen");
       },
     );
+
+    await t.test("Intercom shows live history before a held read finishes", async () => {
+      const args = {
+        action: "last",
+        external: true,
+        exact: true,
+        to: ["Held@desk", "Ready@desk", "Empty@desk", "Failed@desk"],
+      };
+      const release = Promise.withResolvers<undefined>();
+      const publication = Promise.withResolvers<undefined>();
+      const published: Json[] = [];
+      let progress: ((row: ExternalLastBatchRow) => void) | undefined;
+      const held = { to: "Held@desk", ok: true, text: "Held reply" };
+      const ready = {
+        to: "Ready@desk",
+        recipient: "Pi-Ready@desk",
+        ok: true,
+        text: "Ready reply",
+      };
+      const empty = { to: "Empty@desk", ok: true, text: "\u200b" };
+      const failed = { to: "Failed@desk", ok: false, error: "Offline" };
+      const h = memory(
+        {
+          externalTransport: {
+            send: async () => assert.fail("Expected a history read"),
+            lastBatchFirstReply: true,
+            lastBatch: async ({ firstReply }, _context, onProgress) => {
+              if (firstReply === true) {
+                assert.equal(onProgress, undefined);
+                return { results: [ready] };
+              }
+              assert.ok(onProgress);
+              progress = onProgress;
+              onProgress({ ...ready, to: "ready@desk", text: "Wrong ID case" });
+              onProgress(ready);
+              onProgress({ ...ready, text: "Duplicate row" });
+              onProgress(empty);
+              onProgress(failed);
+              publication.resolve(undefined);
+              await release.promise;
+              return { results: [ready, failed, empty, held] };
+            },
+          },
+        },
+        {
+          toolDetails: async (details) => {
+            published.push(details);
+            // A slow UI commit must not hold the final tool result.
+            await new Promise<never>(() => {});
+          },
+        },
+      );
+      const call = intercomCall(args);
+      const running = h.execution("intercom", args);
+      await publication.promise;
+      try {
+        assert.equal(published.length, 3);
+        assert.deepEqual(published.at(-1), {
+          action: "last",
+          progress: {
+            completed: 3,
+            total: 4,
+            latest: { to: "Ready@desk", recipient: "Pi-Ready@desk", text: "Ready reply" },
+          },
+        });
+        const live = { ...call, status: "running", details: published.at(-1) };
+        for (const key of ["detail", "callDetail"]) {
+          const lines = renderedTextValues(callMethod(intercom, key, { call: live }));
+          assert.equal(lines.filter((line) => line === "Ready reply").length, 1);
+          assert.ok(lines.includes("replyReadProgress"));
+          assert.ok(lines.includes("replyFrom"));
+          assert.ok(!lines.includes("Held reply"));
+        }
+        assert.equal(copy("en", "replyReadProgress", 3, 4), "3 of 4 reads finished");
+      } finally {
+        release.resolve(undefined);
+      }
+      const final = await running;
+      assert.equal(final.details["progress"], undefined);
+      assert.deepEqual(
+        records(final.output["results"]).map((row) => row["to"]),
+        args.to,
+      );
+      progress?.(held);
+      assert.equal(published.length, 3, "late progress after final");
+      await h.execution("intercom", { ...args, firstReply: true });
+      assert.equal(published.length, 3, "firstReply should not publish running details");
+    });
 
     await t.test("Intercom one-peer batches retain their name and delivery status", async () => {
       const args = {

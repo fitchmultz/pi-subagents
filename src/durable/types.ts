@@ -242,6 +242,7 @@ export interface ToolExecutionApi extends Invocation {
   readonly models?: ModelCatalog;
   readonly env?: { readonly cwd: string } | undefined;
   agent: (context: DurableContext) => Promise<Agent>;
+  details?: (value: Json, context: DurableContext) => Promise<void>;
   commit: <T>(change: (tx: Tx) => Promise<T>, context: DurableContext) => Promise<T>;
   memo: {
     <T extends Json>(key: string, context: DurableContext): Promise<T | undefined>;
@@ -420,6 +421,7 @@ type ExternalSendInput = ExternalDeviceInput & {
 type ExternalBatchInput = { operationId: number; conversationId: number; to: string[] };
 // Echo each requested target in order, even if multiple aliases resolve to the same peer.
 type ExternalBatchRow = { to: string; recipient?: string } & Record<string, Json>;
+export type ExternalLastBatchRow = ExternalBatchRow & { ok: boolean; skipped?: boolean };
 export type ExternalTransport = {
   list?: (
     input: {
@@ -441,7 +443,9 @@ export type ExternalTransport = {
   lastBatch?: (
     input: ExternalLastInput & ExternalBatchInput & { firstReply?: boolean },
     context: DurableContext,
-  ) => Promise<{ results: (ExternalBatchRow & { ok: boolean; skipped?: boolean })[] }>;
+    /** Exhaustive reads may report each settled row once. The final results remain authoritative. */
+    onProgress?: (row: ExternalLastBatchRow) => void,
+  ) => Promise<{ results: ExternalLastBatchRow[] }>;
   claim?: (
     input: { workingOn: string; conversationId?: number },
     context: DurableContext,
