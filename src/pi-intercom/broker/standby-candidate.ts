@@ -169,7 +169,10 @@ export class StandbyCandidate {
     this.sockets.set(socket, ticket);
     socket.setTimeout(0);
     socket.once("close", () => {
-      if (this.entries.delete(ticket) && this.owner && writableSocket(this.owner)) {
+      if (!this.entries.delete(ticket)) {
+        return;
+      }
+      if (this.owner && writableSocket(this.owner)) {
         writeMessage(this.owner, { type: "upgrade_standby_lost", ticket });
       }
       this.settle();
@@ -178,14 +181,6 @@ export class StandbyCandidate {
     if (this.owner && writableSocket(this.owner)) {
       writeMessage(this.owner, { type: "upgrade_standby_ready", ticket });
     }
-  }
-
-  reserved(id: unknown): boolean {
-    return (
-      this.entries.size !== 0 &&
-      typeof id === "string" &&
-      [...this.entries.values()].some((entry) => entry.selected?.info.id === id)
-    );
   }
 
   deferRegistration(socket: Socket, admit: () => void): boolean {

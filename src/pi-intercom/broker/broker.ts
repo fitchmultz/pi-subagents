@@ -546,7 +546,6 @@ class IntercomBroker {
   ): void {
     this.flushExpiredOrphans();
     const registered = registeredSessionInfo(msg);
-    this.assertStandbyClaim(msg["requestedId"], standby);
     this.recovery.assertClaimable(msg["requestedId"], registered);
     const { id, resumed } = this.parking.claim(msg["requestedId"], registered);
     const info: SessionInfo = { ...registered, id };
@@ -603,12 +602,6 @@ class IntercomBroker {
 
   private resumedLead(resumed: ParkablePeer | undefined, info: SessionInfo): ParkablePeer["lead"] {
     return resumed?.lead ? updateProjectLead(this.sessions, resumed, info, {}) : undefined;
-  }
-
-  private assertStandbyClaim(id: unknown, standby: StandbyProof | undefined): void {
-    if (standby === undefined && this.standby.reserved(id)) {
-      throw new Error(BROKER_RECOVERING);
-    }
   }
 
   private rememberStandby(socket: net.Socket, capability: unknown): void {
