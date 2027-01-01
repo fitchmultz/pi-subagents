@@ -15,6 +15,7 @@ import {
 import { delimiter, dirname, join, resolve } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { parseSync, Visitor } from "oxc-parser";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { brokerLaunchArgs } from "../../src/pi-intercom/broker/artifact.ts";
 import { readBrokerStatus } from "../../src/pi-intercom/broker/spawn.ts";
 import { json, record } from "../support/assertions.ts";
@@ -71,13 +72,28 @@ async function rejectedCheck(root: string, expectedCommit: string): Promise<void
   });
 }
 
-async function fixture(t: TestContext, proof: boolean, nextVersion = version) {
-  const agent = isolateUpgrade(t);
+async function fixture(
+  t: TestContext,
+  proof: boolean,
+  nextVersion = version,
+  defaultProfile = false,
+) {
+  isolateUpgrade(t);
   setTestEnv(t, {
     PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
     NODE_NO_WARNINGS: "1",
-    NODE_OPTIONS: "",
+    NODE_OPTIONS: undefined,
     NODE_DEBUG: "",
+  });
+  if (defaultProfile) {
+    setTestEnv(t, { PI_CODING_AGENT_DIR: undefined });
+    mkdirSync(getPiAgentDir(), { recursive: true });
+  }
+  const agent = getPiAgentDir();
+  const coldBin = join(agent, "cold-bin");
+  mkdirSync(coldBin);
+  setTestEnv(t, {
+    PATH: [coldBin, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
   });
   const before = release(t, old, version);
   const after = release(t, installed, nextVersion);
@@ -102,7 +118,7 @@ async function fixture(t: TestContext, proof: boolean, nextVersion = version) {
   assert.equal(status.pid, broker.pid);
   assert.equal(status.commit, old);
   assert.equal(status.artifact !== undefined, proof);
-  return { before, after, broker, agent, status };
+  return { before, after, broker, agent, coldBin, status };
 }
 
 function changedBroker(root: string): void {
@@ -159,6 +175,40 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "worker and SSH login metadata do not hide an equivalent default-profile broker",
+  async (t) => {
+    const f = await fixture(t, true, version, true);
+    const path = process.env["PATH"];
+    assert.ok(path !== undefined);
+    const workerPath = join(f.agent, "worker-bin");
+    mkdirSync(workerPath);
+    setTestEnv(t, { PATH: [workerPath, path].join(delimiter), GIT_TERMINAL_PROMPT: "0" });
+    for (const remote of [false, true]) {
+      if (remote) {
+        setTestEnv(t, {
+          NODE_OPTIONS: "",
+          PI_CODING_AGENT_DIR: f.agent,
+          SSH_CLIENT: "192.0.2.10 44444 22",
+          SSH_CONNECTION: "192.0.2.10 44444 192.0.2.11 22",
+          SSH_TTY: "/dev/pts/4",
+          PATH: [path, workerPath].join(delimiter),
+        });
+      }
+      const check = await activate(f.after, "--check");
+      assert.equal(check["status"], "ok");
+      assert.equal(check["pid"], f.status.pid);
+      assert.equal(check["commit"], old);
+      assert.equal(check["equivalent_to"], installed);
+      const result = await activate(f.after);
+      assert.equal(result["status"], "unchanged");
+      assert.equal(result["pid"], f.status.pid);
+      assert.equal(result["commit"], old);
+      assert.equal(result["equivalent_to"], installed);
+    }
+  },
+);
+
 for (const difference of [
   "code",
   "dependency",
@@ -167,6 +217,11 @@ for (const difference of [
   "stale",
   "launcher",
   "environment",
+  "ssh-path",
+  "git-path",
+  "ssh-agent",
+  "ssh-path-drift",
+  "opaque-ssh-path",
 ]) {
   nodeTest(
     `activation replaces the broker on ${difference} differences or uncertainty`,
@@ -199,6 +254,37 @@ for (const difference of [
       }
       if (difference === "environment") {
         setTestEnv(t, { NODE_DEBUG: "different-runtime-setting" });
+      }
+      if (difference === "ssh-path" || difference === "git-path") {
+        const path = process.env["PATH"];
+        assert.ok(path !== undefined);
+        const alternate = join(f.agent, "alternate-bin");
+        mkdirSync(alternate);
+        writeFileSync(
+          join(alternate, difference === "ssh-path" ? "ssh" : "git"),
+          "#!/bin/sh\nexit 59\n",
+          {
+            mode: 0o700,
+          },
+        );
+        setTestEnv(t, { PATH: [alternate, path].join(delimiter) });
+      }
+      if (difference === "ssh-agent") {
+        setTestEnv(t, { SSH_AUTH_SOCK: join(f.agent, "agent.sock") });
+      }
+      if (difference === "ssh-path-drift" || difference === "opaque-ssh-path") {
+        // Change what the incumbent would resolve on its next on-demand lookup.
+        writeFileSync(join(f.coldBin, "ssh"), "#!/bin/sh\nexec side-helper\n", { mode: 0o700 });
+        const path = process.env["PATH"];
+        assert.ok(path !== undefined);
+        if (difference === "ssh-path-drift") {
+          setTestEnv(t, { PATH: path.split(delimiter).slice(1).join(delimiter) });
+        } else {
+          const helperBin = join(f.agent, "helper-bin");
+          mkdirSync(helperBin);
+          writeFileSync(join(helperBin, "side-helper"), "#!/bin/sh\nexit 58\n", { mode: 0o700 });
+          setTestEnv(t, { PATH: [helperBin, path].join(delimiter) });
+        }
       }
       await rejectedCheck(f.after, installed);
       const activated = await activate(f.after);

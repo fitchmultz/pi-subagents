@@ -16,13 +16,6 @@ function runtimeProof(): void {
   const cwd = process.cwd();
   const searchPath = process.env["PATH"];
   const rootCwd = cwd === root && searchPath?.split(delimiter).every(isAbsolute) === true;
-  const environment = Object.entries(process.env)
-    .filter(([key]) =>
-      /^(?:HOME|LOGNAME|USER|PATH|SHELL|PREFIX|TMP(?:DIR)?|TEMP|TZ|LANG(?:UAGE)?|LC_.+|SSH_.+|GIT_.+|NODE_.+|LD_.+|DYLD_.+|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|PI_INTERCOM_RUNTIME_DIR)$/.test(
-        key,
-      ),
-    )
-    .toSorted(([a], [b]) => a.localeCompare(b, "en"));
   const rows = new Set<string>();
   const scopes = new Set<string>();
   const resolvedFiles = new Set<string>();
@@ -144,7 +137,6 @@ function runtimeProof(): void {
               process.arch,
               process.execArgv,
               rootCwd ? ["package"] : ["cwd", cwd],
-              environment,
               [...rows].sort(),
             ]),
           )}`;
