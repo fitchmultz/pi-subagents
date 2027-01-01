@@ -42,7 +42,7 @@ import { SiblingGroups } from "./sibling-groups.ts";
 import { BROKER_RECOVERING, RecoveryRoster } from "./recovery.ts";
 import { StandbyCandidate, type StandbyProof } from "./standby-candidate.ts";
 import { StandbyIncumbent } from "./standby-incumbent.ts";
-import { BrokerTransition } from "./transition.ts";
+import { BrokerTransition, readBrokerTransition } from "./transition.ts";
 import {
   messageSender,
   normalizeMessage,
