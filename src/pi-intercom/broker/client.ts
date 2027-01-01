@@ -341,7 +341,7 @@ export class IntercomClient extends EventEmitter {
         this.wakes.registration(),
       );
       this.standby.incumbent = { path, registration };
-      const result = await connection.start(registration, remaining, signal);
+      const result = await connection.start(registration, remaining, signal, session.model);
       signal?.throwIfAborted();
       if (this.registrationSettled(result, connection)) {
         this.syncInitialCounts(session);

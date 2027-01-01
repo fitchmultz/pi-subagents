@@ -1,6 +1,7 @@
 import { addAbortListener } from "node:events";
 import net from "node:net";
 import { errorMessage } from "../../shared/unknown.ts";
+import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
 import { isOwnedBrokerSocket } from "./paths.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 
@@ -142,6 +143,7 @@ export class BrokerConnection {
     registration: unknown,
     timeoutMs: number,
     signal?: AbortSignal,
+    model?: string,
   ): Promise<"registered" | "reconnect"> {
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
@@ -150,10 +152,17 @@ export class BrokerConnection {
         timeoutMs,
       );
       timer.unref();
-      // Before registration is confirmed, cancellation must not wait for a
-      // broker that may be holding the socket paused during a handoff.
       const abort =
-        signal && addAbortListener(signal, () => this.failRegistration(connectionCancelled()));
+        signal &&
+        addAbortListener(signal, () => {
+          const error = connectionCancelled();
+          if (model === REMOTE_CLI_MODEL) {
+            // A one-shot read deadline cannot wait for a broker paused during handoff.
+            this.failRegistration(error);
+          } else {
+            this.beginDisconnect(error);
+          }
+        });
       this.phase = { kind: "registering", resolve, reject, timer, abort };
       try {
         writeMessage(this.socket, registration);
