@@ -632,8 +632,15 @@ nodeTest(
         complete: true,
       });
     }
-    publishCacheRun({ root, base, owner, identity, id: "zzprefix-first", complete: true });
-    publishCacheRun({ root, base, owner, identity, id: "zzprefix-second", complete: true });
+    const matchingIds = ["zzprefix-first", "zzprefix-second"];
+    for (const id of matchingIds) {
+      publishCacheRun({ root, base, owner, identity, id, complete: true });
+    }
+    const matchingFiles = matchingIds.flatMap((id) =>
+      ["launch.json", "result.json"].map((file) => path.join(base, id, file)),
+    );
+    // Hold deferred history batches while the real command resolves the prefix.
+    t.mock.timers.enable({ apis: ["setImmediate"] });
     opens?.resetHistory();
     terminal.clear();
     const ambiguous = sendCommand("/agents zzprefix");
@@ -642,14 +649,16 @@ nodeTest(
       "all canonical IDs, not just the first 50 cached rows, participate in prefix resolution",
     );
     assert.equal(
-      opened().filter(
-        (file) =>
-          file.includes("/zzprefix-") &&
-          (file.endsWith("/launch.json") || file.endsWith("/result.json")),
-      ).length,
+      opened().filter((file) => matchingFiles.includes(file)).length,
       0,
       "ambiguity is rejected while both matching rows remain outside the metadata cache",
     );
+    await until(() => {
+      t.mock.timers.tick(0);
+      const historyReads = opened();
+      return matchingFiles.every((file) => historyReads.includes(file));
+    }, "deferred history batches load both matching rows after prefix resolution");
+    t.mock.timers.reset();
     terminal.send("\x1b");
     await ambiguous;
 

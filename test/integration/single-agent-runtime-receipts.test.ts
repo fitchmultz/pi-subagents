@@ -22,6 +22,7 @@ for (const phase of [
   "queue-retain",
   "queue-retain-one",
   "queue-steer",
+  "queue-busy-boundary",
 ]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
     await runNativePhase(phase);

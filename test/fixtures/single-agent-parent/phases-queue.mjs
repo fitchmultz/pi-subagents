@@ -2,9 +2,11 @@ import { contentText, isAssistantEntry } from "./harness.mjs";
 import { until } from "./process-observation.mjs";
 import {
   CompletionNoticeSchema,
+  ResultSchema,
   isCompletionIdentity,
   parseJournalLine,
   parseValidated,
+  readValidated,
 } from "./records.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -12,6 +14,133 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 /** @import { Fixture } from "../single-agent-parent.mjs" */
+
+/** @param {Fixture} fixture */
+export async function busyQueueBoundary({
+  errors,
+  faux,
+  fauxAssistantMessage,
+  fauxToolCall,
+  getAgentAPI,
+  manager,
+  requests,
+  resultEntries,
+  root,
+  runDetails,
+  runDir,
+  sdk,
+  session,
+}) {
+  const api = getAgentAPI();
+  assert.ok(api);
+  session.setSteeringMode("all");
+  const first = "BUSY_STEER_FIRST";
+  const second = "BUSY_STEER_SECOND";
+  const third = "BUSY_STEER_THIRD";
+  const fourth = "BUSY_STEER_FOURTH";
+  const follow = "BUSY_FOLLOW_UP";
+  const prompt = "HOLD:boundary";
+  const child = `CHILD_LITERAL_RESULT:${prompt}`;
+  const expected = [first, second, third, fourth, child];
+  const delegate = "busy-boundary-delegate";
+  const pad = "busy-boundary-read";
+  /** @type {string | undefined} */
+  let savedId;
+  api.on("tool_result", async (event) => {
+    if (event.toolCallId !== pad) {
+      return;
+    }
+    assert.equal(event.isError, false);
+    assert.equal(session.isStreaming, true);
+    const launch = resultEntries(delegate)[0]?.message;
+    assert.ok(launch && !launch.isError);
+    const id = runDetails(launch).id;
+    await until(
+      () => requests().some((request) => request.prompt === prompt),
+      "child is streaming",
+    );
+    const steer = (/** @type {string} */ text) =>
+      api.sendMessage(
+        { customType: "busy-boundary", content: text, display: true },
+        { deliverAs: "steer" },
+      );
+    steer(first);
+    await session.steer(second);
+    await session.followUp(follow);
+    steer(third);
+    await session.steer(fourth);
+
+    const file = path.join(runDir(id), "result.json");
+    const deadline = performance.now() + 15_000;
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    fs.writeFileSync(path.join(root, "release-boundary"), "release");
+    // The actor can publish independently, but this owner must not service a watch
+    // callback or recovery timer between publication and the ordinary tool boundary.
+    while (!fs.existsSync(file)) {
+      assert.ok(performance.now() < deadline, "child publishes a result while read is still open");
+      Atomics.wait(sleeper, 0, 0, 5);
+    }
+    const saved = readValidated(ResultSchema, file);
+    assert.equal(saved.status, "completed");
+    assert.ok(saved.terminalEntryId !== undefined && saved.terminalEntryId.length > 0);
+    assert.ok(fs.readFileSync(path.join(runDir(id), "output.txt"), "utf8").includes(child));
+    savedId = id;
+  });
+
+  /** @type {string[][]} */
+  const observed = [];
+  /** @type {import("@earendil-works/pi-ai").FauxResponseFactory} */
+  const observe = ({ messages }) => {
+    observed.push(
+      messages.flatMap(({ role, content }) =>
+        role === "user"
+          ? [...expected, follow].filter((marker) => JSON.stringify(content).includes(marker))
+          : [],
+      ),
+    );
+    return fauxAssistantMessage("Handled the busy parent input.");
+  };
+  faux.setResponses([
+    fauxAssistantMessage(
+      fauxToolCall(
+        "delegate",
+        { prompt, model: "single-agent-fixture/literal-model" },
+        { id: delegate },
+      ),
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage(fauxToolCall("read", { path: "AGENTS.md" }, { id: pad }), {
+      stopReason: "toolUse",
+    }),
+    observe,
+    observe,
+    observe,
+  ]);
+  await session.prompt("Continue ordinary tool work while a child finishes.");
+  await session.waitForIdle();
+  assert.deepEqual(errors, []);
+  assert.ok(savedId !== undefined, "a real child result preceded the read tool boundary");
+  assert.deepEqual(
+    observed[0],
+    expected,
+    "the next request includes the saved report in FIFO order",
+  );
+  assert.deepEqual(
+    observed,
+    [expected, [...expected, follow]],
+    "follow-up stays in its own request",
+  );
+  const journal = manager.getSessionFile();
+  assert.ok(journal !== undefined);
+  const receipts = sdk.SessionManager.open(journal)
+    .getEntries()
+    .filter((entry) => entry.type === "custom_message" && entry.customType === "agent-completion");
+  assert.deepEqual(
+    receipts.map((entry) => parseValidated(CompletionNoticeSchema, entry).details.id),
+    [savedId],
+    "the child has exactly one physical receipt",
+  );
+}
 
 /** @param {Fixture} fixture */
 export async function queue(fixture) {
