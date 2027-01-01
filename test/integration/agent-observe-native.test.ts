@@ -197,6 +197,13 @@ async function verifyObserverExpandKey(
   );
 }
 
+function visibleProgressRows(frame: string): string[] {
+  return frame.split("\n").flatMap((line) => {
+    const start = line.indexOf("LIVE_ROW_1_");
+    return start < 0 ? [] : [line.slice(start)];
+  });
+}
+
 async function verifyFullscreenMouseControls(options: {
   readonly terminal: CaptureTerminal;
   readonly view: TUI | undefined;
@@ -462,9 +469,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "Page Up suspends following",
         visible,
       );
-      const anchors = visible()
-        .split("\n")
-        .filter((line) => line.includes("LIVE_ROW_1_"));
+      const anchors = visibleProgressRows(visible());
       assert.ok(anchors.length > 0, "earlier partial-output rows are actually visible");
 
       const shown = overlays.lastCall;
@@ -499,12 +504,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "incoming progress does not reflow the earlier viewport",
       );
       if (view instanceof TuiAltScreen) {
-        assert.deepEqual(
-          visible()
-            .split("\n")
-            .filter((line) => line.includes("LIVE_ROW_1_")),
-          anchors,
-        );
+        assert.deepEqual(visibleProgressRows(visible()), anchors);
       }
 
       terminal.send("\x1b[F");

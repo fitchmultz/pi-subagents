@@ -3,17 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { findPackageJSON } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { compile, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
 import { killIfPresent } from "./cleanup.ts";
+import { nativeSdkRoot } from "./native-sdk.ts";
 
 export const repo = fileURLToPath(new URL("../../", import.meta.url));
-const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
-assert.notEqual(manifest, undefined);
-export const sdk = process.env["PI_SINGLE_AGENT_TEST_SDK"] ?? path.dirname(manifest ?? "");
+export const sdk = process.env["PI_SINGLE_AGENT_TEST_SDK"] ?? nativeSdkRoot();
 const brokerValidator = compile(
   obj({ pid: int(), sessionId: str({ minLength: 1 }) }, { open: true }),
 );
