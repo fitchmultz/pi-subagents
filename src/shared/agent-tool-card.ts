@@ -416,17 +416,18 @@ export function createAgentToolCards(
   };
 
   const renderRunsResult: ResultRenderer = (result, options, theme, context) => {
-    const ids = recordAt(result, "details")?.["ids"];
+    const [block] = result.content;
     if (
       !context.isError &&
       !options.isPartial &&
       argsRecord(context.args)["action"] === "handled" &&
-      isUnknownArray(ids) &&
-      ids.length > 0 &&
-      ids.every((id) => typeof id === "string")
+      result.content.length === 1 &&
+      block?.type === "text"
     ) {
-      const outcome = `Handled ${ids.length} child report${ids.length === 1 ? "" : "s"}.`;
-      return card((layout, width) => [theme.fg("dim", layout.fit(outcome, width))]);
+      const outcome = sanitizeTerminalInline(block.text);
+      if (outcome !== undefined) {
+        return card((layout, width) => [theme.fg("dim", layout.fit(outcome, width))]);
+      }
     }
     return renderDefaultResult(result, options, theme, context);
   };

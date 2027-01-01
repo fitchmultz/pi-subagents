@@ -401,20 +401,33 @@ await nodeTest(
       const pendingSingle = lines(handled).join("\n");
       assert.match(pendingSingle, /Mark reports handled 01234567/);
       assert.ok(!pendingSingle.includes(id));
+      const visibleHandledLines = () =>
+        lines(handled)
+          .map((line) => line.trim())
+          .filter(Boolean);
+      for (const [text, acknowledgement] of [
+        ["Handled 1 child report.", "Handled 1 child report."],
+        ["Review acknowledged.\u0007\nReport filed.", "Review acknowledged. Report filed."],
+      ] as const) {
+        handled.updateResult({
+          content: [{ type: "text", text }],
+          details: { ids: [id] },
+          isError: false,
+        });
+        for (const expanded of [false, true]) {
+          handled.setExpanded(expanded);
+          assert.deepEqual(visibleHandledLines(), [acknowledgement]);
+        }
+      }
       handled.updateResult({
-        content: [{ type: "text", text: "Handled 1 child report." }],
+        content: [
+          { type: "text", text: "Review acknowledged." },
+          { type: "text", text: "Report filed." },
+        ],
         details: { ids: [id] },
         isError: false,
       });
-      for (const expanded of [false, true]) {
-        handled.setExpanded(expanded);
-        assert.deepEqual(
-          lines(handled)
-            .map((line) => line.trim())
-            .filter(Boolean),
-          ["Handled 1 child report."],
-        );
-      }
+      assert.deepEqual(visibleHandledLines(), ["Review acknowledged.", "Report filed."]);
       await t.test("shows the batch being handled before result and after rejection", () => {
         const reviewing = createCard("handled", {
           ids: [id, "abcdefgh-xxxx-xxxx-xxxx-xxxxxxxxxxxx"],
