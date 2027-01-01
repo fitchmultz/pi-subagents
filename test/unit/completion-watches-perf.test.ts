@@ -64,6 +64,77 @@ const emptyReceipts = (where: "file" | "memory" = "file") => ({
 });
 
 nodeTest(
+  "a lost Darwin owner watch polls indexed inputs and re-arms without absorbing an outside journal",
+  { skip: process.platform !== "darwin" },
+  (t) => {
+    const root = createTempDir(t, "watches-owner-loss-");
+    const base = path.join(root, "owner");
+    const journalDir = path.join(root, "owner-journal");
+    const journal = path.join(journalDir, "child.jsonl");
+    const owner = "owner";
+    fs.mkdirSync(journalDir);
+    fs.writeFileSync(journal, "");
+    let wakes = 0;
+    const watches = createWatches(t, () => {
+      wakes += 1;
+    });
+    const tracked = t.mock.method(fs, "watch");
+    syncBuiltinMock(t, tracked.mock);
+    t.mock.method(performance, "now", () => 1000);
+    const scan = () => {
+      const result = watches.scan(emptyReceipts(), base, owner, undefined, false, false);
+      const inputs = new Map(result.paths);
+      const pending = inputs.get("first");
+      if (pending !== undefined) {
+        inputs.set("first", new Set([...pending, journal]));
+      }
+      const state = watches.update(base, inputs);
+      return { ...result, state };
+    };
+    assert.equal(scan().state, "poll", "the owner directory does not yet exist");
+    const { dir } = writeRun(base, owner, "first");
+    writeRun(base, owner, "other");
+    assert.equal(scan().state, "rescan", "enrolling the new owner reconciles its inputs");
+    assert.equal(scan().state, "hints");
+    assert.deepEqual(
+      tracked.mock.calls.map(({ arguments: [directory, options] }) => [directory, options]),
+      [
+        [base, { persistent: false, recursive: true }],
+        [journalDir, { persistent: false, recursive: false }],
+      ],
+    );
+    const ownerWatch = tracked.mock.calls[0]?.result;
+    const journalWatch = tracked.mock.calls[1]?.result;
+    assert.ok(ownerWatch);
+    assert.ok(journalWatch);
+    journalWatch.emit("change", "change", "child.jsonl");
+    assert.deepEqual(scan().invalidated, new Set(["first"]));
+
+    const beforeError = wakes;
+    ownerWatch.emit("error", new Error("owner stream failed"));
+    assert.equal(wakes, beforeError + 1);
+    assert.equal(scan().state, "poll");
+    write(path.join(dir, "result.json"), { id: "first", owner, status: "completed", endedAt: 1 });
+    const polled = scan();
+    assert.deepEqual(polled.invalidated, new Set(["first"]));
+    assert.deepEqual(
+      polled.notices.map(({ id }) => id),
+      ["first"],
+    );
+
+    fs.renameSync(base, path.join(root, "retired"));
+    writeRun(base, owner, "replacement");
+    assert.equal(watches.recover(), true, "a new owner identity bypasses the old watch backoff");
+    assert.equal(tracked.mock.calls.length, 3, "recovery re-enrolls only the owner");
+    assert.deepEqual(tracked.mock.calls[2]?.arguments.slice(0, 2), [
+      base,
+      { persistent: false, recursive: true },
+    ]);
+    assert.deepEqual(scan().awaitedRunIds, new Set(["replacement"]));
+  },
+);
+
+nodeTest(
   "completion scans cache active launch payloads and skip settled historical runs unless invalidated",
   (t) => {
     const owner = "owner-scan-perf";

@@ -20,6 +20,16 @@ import { record } from "../support/assertions.ts";
 import { branchCompletionEntries, flushImmediates } from "../support/completion-delivery.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
+const recursiveOwner = process.platform === "darwin";
+
+function watchDirectory(base: string, directory: string): string {
+  return recursiveOwner ? base : directory;
+}
+
+function watchName(base: string, file: string): string {
+  return recursiveOwner ? path.relative(base, file) : path.basename(file);
+}
+
 await test("real staggered result writes do not reconcile idle siblings", async (t) => {
   const dir = fs.mkdtempSync(path.join(tmpdir(), "staggered-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -78,6 +88,12 @@ await test("real staggered result writes do not reconcile idle siblings", async 
     () => Promise.reject(new Error("observer unused")),
   );
   t.after(() => coordinator.close());
+  const tracked = t.mock.method(fs, "watch");
+  syncBuiltinESMExports();
+  t.after(() => {
+    tracked.mock.restore();
+    syncBuiltinESMExports();
+  });
   // Measure actual watch-driven work separately from the intentional recovery sweep.
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.now() });
   let idle = true;
@@ -95,6 +111,18 @@ await test("real staggered result writes do not reconcile idle siblings", async 
   coordinator.scan();
   await t.waitFor(() => assert.equal(alive, ids.length), { interval: 5 });
   await flushImmediates();
+  const ownerWatch = tracked.mock.calls.find(
+    ({ arguments: [directory] }) => directory === base,
+  )?.result;
+  assert.ok(ownerWatch);
+  const ownerClose = t.mock.method(ownerWatch, "close");
+  if (recursiveOwner) {
+    assert.deepEqual(
+      tracked.mock.calls.map(({ arguments: [directory, options] }) => [directory, options]),
+      [[base, { persistent: false, recursive: true }]],
+      "one native owner watch covers every active sibling",
+    );
+  }
 
   const stats = t.mock.method(fs, "statSync");
   const opens = t.mock.method(fs, "openSync");
@@ -142,6 +170,10 @@ await test("real staggered result writes do not reconcile idle siblings", async 
       "result publication does not change owner membership",
     );
   }
+  assert.equal(ownerClose.mock.callCount(), 0, "settling siblings keeps the owner watch alive");
+  if (recursiveOwner) {
+    assert.equal(tracked.mock.callCount(), 1, "settling siblings does not re-enroll the owner");
+  }
 });
 
 await test("a native local launch notice discovers a new run despite a dropped owner watch hint", async (t) => {
@@ -188,10 +220,11 @@ await test("a native local launch notice discovers a new run despite a dropped o
   });
   coordinator.scan();
   await flushImmediates();
-  const ownerWatch = tracked.mock.calls.find(
-    ({ arguments: [watchDir] }) => watchDir === base,
-  )?.result;
+  const enrollment = tracked.mock.calls.find(({ arguments: [watchDir] }) => watchDir === base);
+  assert.ok(enrollment);
+  const ownerWatch = enrollment.result;
   assert.ok(ownerWatch);
+  const [ownerListener] = ownerWatch.listeners("change");
   ownerWatch.removeAllListeners("change");
 
   const id = "new-run";
@@ -201,9 +234,18 @@ await test("a native local launch notice discovers a new run despite a dropped o
   notifyInventory(base, id);
   await flushImmediates();
   assert.ok(
-    tracked.mock.calls.some(({ arguments: [watchDir] }) => watchDir === run),
-    "the in-process launch notice must arm the run watch without a base hint or recovery sweep",
+    stats.mock.calls.some(({ arguments: [file] }) => file === launchFile),
+    "the in-process launch notice discovers the run without a base hint or recovery sweep",
   );
+  if (recursiveOwner) {
+    assert.equal(tracked.mock.callCount(), 1, "discovery does not replace the recursive watch");
+    assert.ok(ownerListener);
+    ownerWatch.on("change", (event, file) => {
+      Reflect.apply(ownerListener, ownerWatch, [event, file]);
+    });
+  } else {
+    assert.ok(tracked.mock.calls.some(({ arguments: [watchDir] }) => watchDir === run));
+  }
   write(path.join(run, "result.json"), { id, owner, status: "completed", endedAt: 1 });
   await t.waitFor(() => assert.equal(branchCompletionEntries(manager).length, 1), { interval: 5 });
   await native.session.waitForIdle();
@@ -253,7 +295,10 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
     stats.mock.restore();
     syncBuiltinESMExports();
   });
-  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+  let wakes = 0;
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
+    wakes += 1;
+  });
   t.after(() => watches.close());
   const receipts = new Map<string, string>();
   const scan = () => {
@@ -306,6 +351,12 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
     status: "completed",
     endedAt: 2,
   });
+  if (recursiveOwner) {
+    const before = wakes;
+    baseWatch.emit("change", "rename", "new/result.json");
+    baseWatch.emit("change", "rename", "superseded/result.json");
+    assert.equal(wakes, before, "results outside the current watch index do not wake the owner");
+  }
   assert.equal(watches.recover(), true);
   assert.deepEqual(
     scan().notices.map(({ id }) => id),
@@ -356,16 +407,29 @@ await test("an ambiguous run hint is scoped, and the recovery probe catches a se
   scan();
   scan();
   const observerWatch = tracked.mock.calls.find(
-    ({ arguments: [dir] }) => dir === path.dirname(telemetry),
+    ({ arguments: [dir] }) => dir === watchDirectory(base, path.dirname(telemetry)),
   )?.result;
   assert.ok(observerWatch);
   write(telemetry, { turns: 1 });
-  observerWatch.emit("change", "change", "telemetry.json");
+  if (recursiveOwner) {
+    for (const file of [
+      "../untouched/telemetry.json",
+      "first/../untouched/telemetry.json",
+      telemetry,
+      "untouched/unindexed.tmp",
+    ]) {
+      observerWatch.emit("change", "change", file);
+    }
+    assert.deepEqual(scan().observerRunIds, new Set(), "untrusted or unindexed names are ignored");
+  }
+  observerWatch.emit("change", "change", watchName(base, telemetry));
   const observerRefresh = scan();
   assert.deepEqual(observerRefresh.invalidated, new Set());
   assert.deepEqual(observerRefresh.observerRunIds, new Set(["untouched"]));
   const firstDir = path.join(base, "first");
-  const watcher = tracked.mock.calls.find(({ arguments: [dir] }) => dir === firstDir)?.result;
+  const watcher = tracked.mock.calls.find(
+    ({ arguments: [dir] }) => dir === watchDirectory(base, firstDir),
+  )?.result;
   assert.ok(watcher, "an actual watch armed for the affected directory");
   write(path.join(firstDir, "result.json"), {
     id: "first",
@@ -374,7 +438,7 @@ await test("an ambiguous run hint is scoped, and the recovery probe catches a se
     endedAt: 10,
   });
   // Still in the publishing stack: native delivery has had no opportunity to run.
-  watcher.emit("change", "rename", null);
+  watcher.emit("change", "rename", recursiveOwner ? path.relative(base, firstDir) : null);
   const first = scan();
   assert.deepEqual(first.invalidated, new Set(["first"]));
   assert.deepEqual(
@@ -465,11 +529,12 @@ await test("nested command and admission hints, and a root-only exit wake, recon
   scan();
   assert.deepEqual(scan().awaitedRunIds, new Set([launch.id]));
   const hint = (directory: string) => {
+    const watched = path.join(root, directory);
     const watcher = tracked.mock.calls.find(
-      ({ arguments: [file] }) => file === path.join(root, directory),
+      ({ arguments: [file] }) => file === watchDirectory(base, watched),
     )?.result;
     assert.ok(watcher, `${directory} is watched before publication`);
-    watcher.emit("change", "rename", `${launch.id}.json`);
+    watcher.emit("change", "rename", watchName(base, path.join(watched, `${launch.id}.json`)));
   };
 
   enqueue(base, launch, { action: "run" });
