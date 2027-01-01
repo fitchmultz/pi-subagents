@@ -5,7 +5,11 @@ import net from "node:net";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { IntercomClient, SendError } from "../../src/pi-intercom/broker/client.ts";
-import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import {
+  createMessageReader,
+  MAX_FRAME_SIZE_BYTES,
+  writeMessage,
+} from "../../src/pi-intercom/broker/framing.ts";
 import {
   getBrokerRuntimeDir,
   prepareBrokerSocketPath,
@@ -97,7 +101,7 @@ async function setup(t: TestContext) {
     ticket,
     generation,
     sessionId: "assigned",
-    timeoutMs: 3000,
+    timeoutMs: 10_000,
   });
   assert.deepEqual(await candidate.receive("standby_attach"), {
     type: "standby_attach",
@@ -116,6 +120,8 @@ nodeTest(
     const disconnects: string[] = [];
     client.on("reconnect", () => disconnects.push("reconnect"));
     client.on("disconnected", () => disconnects.push("disconnected"));
+    const oversizedName = { name: "x".repeat(MAX_FRAME_SIZE_BYTES) };
+    assert.throws(() => client.updatePresence(oversizedName), /Intercom message too large/);
 
     const admitted = client.send(target, { text: "before", messageId: "old-send", guard });
     assert.equal((await incumbent.receive("send"))["toId"], "receiver");
@@ -165,6 +171,7 @@ nodeTest(
     const parked = client.park();
     client.updatePresence({ workingOn: "first", gitBranch: "branch" });
     client.updatePresence({ workingOn: "latest", gitBranch: undefined });
+    assert.throws(() => client.updatePresence(oversizedName), /Intercom message too large/);
     client.releaseMessageSlots(1);
     client.releaseMessageSlots(1);
 
@@ -272,6 +279,56 @@ nodeTest(
 );
 
 nodeTest(
+  "native standby loss before commitment fails over as soon as the incumbent commits",
+  { timeout: 5000 },
+  async (t) => {
+    const { incumbent, client, old, next, readRequest } = await setup(t);
+    const notifications: string[] = [];
+    client.on("reconnect", () => notifications.push("reconnect"));
+    client.on("disconnected", () => notifications.push("disconnected"));
+    writeMessage(next, { type: "standby_ready", ticket, generation });
+    writeMessage(old, { type: "standby_fence", ticket });
+    await incumbent.receive("standby_fenced");
+
+    const candidateClosed = once(next, "close", { signal: t.signal });
+    next.end();
+    await candidateClosed;
+    writeMessage(old, {
+      type: "last_request",
+      requestId: "still-fenced",
+      from: { id: "reader", cwd: getBrokerRuntimeDir(), model: "fixture" },
+      query: {},
+    });
+    client.respondLast(await readRequest(), { error: "the old broker still owns this request" });
+    assert.equal((await incumbent.receive("last_response"))["requestId"], "still-fenced");
+    assert.equal(client.isConnected(), true);
+    assert.deepEqual(notifications, []);
+
+    const unwritten = assert.rejects(
+      client.send(target, { text: "never admitted", messageId: "held-send", guard }),
+      (error: unknown) =>
+        error instanceof SendError &&
+        error.outcome.kind === "not-sent" &&
+        error.message === "Not connected",
+    );
+    const disconnected = once(client, "disconnected", { signal: t.signal });
+    const oldClosed = once(old, "close", { signal: t.signal });
+    let connectedAtCommit = true;
+    client.once("wakes_interrupted", () => {
+      connectedAtCommit = client.isConnected();
+    });
+    writeMessage(old, { type: "standby_commit", ticket });
+    await unwritten;
+    const event: unknown[] = await disconnected;
+    assert.equal(event[1], true);
+    await oldClosed;
+    assert.equal(connectedAtCommit, false);
+    assert.equal(client.isConnected(), false);
+    assert.deepEqual(notifications, ["reconnect", "disconnected"]);
+  },
+);
+
+nodeTest(
   "native warm handoff never releases queued writes to a different promoted identity",
   { timeout: 5000 },
   async (t) => {
@@ -288,9 +345,7 @@ nodeTest(
     const disconnected = once(client, "disconnected");
     const oldClosed = once(old, "close");
     writeMessage(old, { type: "standby_commit", ticket });
-    old.end();
     await candidate.receive("standby_cutover");
-    await oldClosed;
     writeMessage(next, {
       ...registered,
       sessionId: "someone-else",
@@ -300,6 +355,7 @@ nodeTest(
     const lost: unknown[] = await disconnected;
     assert.equal(lost[1], true, "client uses the normal planned reconnect path");
     await rejected;
+    await oldClosed;
     assert.equal(client.isConnected(), false);
     assert.equal(client.sessionId, null);
   },

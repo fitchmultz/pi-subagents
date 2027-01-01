@@ -1,6 +1,8 @@
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
 import { nonNegativeInteger } from "../validation.ts";
-import { MAX_FRAME_SIZE_BYTES, serializeFrame } from "./framing.ts";
+import { frameSizeError, MAX_FRAME_SIZE_BYTES, serializeFrame } from "./framing.ts";
+
+type PresenceFrame = ReturnType<typeof serializeFrame>;
 
 export interface PresencePatch {
   readonly messageSlots?: number;
@@ -29,7 +31,9 @@ export interface PresencePatch {
 
 /** The final roster already includes everything written before the fence. */
 export class DeferredPresence {
-  private readonly patches = new Map<string, unknown>();
+  private pending:
+    | { readonly patches: ReadonlyMap<string, unknown>; readonly frame: PresenceFrame }
+    | undefined;
   private slots = 0;
 
   add({ messageSlots, ...metadata }: PresencePatch): void {
@@ -38,27 +42,38 @@ export class DeferredPresence {
       // A capacity release is its own update at the broker.
       return;
     }
+    const patches = new Map(this.pending?.patches);
     for (const [key, value] of Object.entries(metadata)) {
       if (value !== undefined) {
-        this.patches.set(key, value);
+        patches.set(key, value);
       }
     }
+    if (patches.size === 0) {
+      return;
+    }
+    const frame = presenceFrame(Object.fromEntries(patches));
+    // Report bad presence to its caller, not later from the winning socket's reader.
+    const error = frameSizeError(frame.size);
+    if (error) {
+      throw error;
+    }
+    this.pending = { patches, frame };
   }
 
-  flush(write: (patch: PresencePatch) => void): void {
+  flush(write: (frame: PresenceFrame) => void): void {
     const slots = this.slots;
-    const metadata = this.patches.size === 0 ? undefined : Object.fromEntries(this.patches);
+    const frame = this.pending?.frame;
     this.clear();
     if (slots !== 0) {
-      write({ messageSlots: slots });
+      write(presenceFrame({ messageSlots: slots }));
     }
-    if (metadata !== undefined) {
-      write(metadata);
+    if (frame !== undefined) {
+      write(frame);
     }
   }
 
   clear(): void {
-    this.patches.clear();
+    this.pending = undefined;
     this.slots = 0;
   }
 }
@@ -85,7 +100,7 @@ function boundedPresenceList(values: readonly string[], budget: number): readonl
 
 // Pasted inventories can expand into many fingerprints. Check each publication,
 // including the one that replaces pending paths with verified Git paths.
-export function presenceFrame(updates: PresencePatch): ReturnType<typeof serializeFrame> {
+export function presenceFrame(updates: PresencePatch): PresenceFrame {
   const frame = { type: "presence", ...updates };
   if (frame.leadPaths !== undefined && frame.leadPaths !== null && frame.leadPaths !== "pending") {
     frame.leadPaths = boundedPresenceList(frame.leadPaths, MAX_FRAME_SIZE_BYTES / 2);

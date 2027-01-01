@@ -53,7 +53,6 @@ interface Switch {
   ready: boolean;
   fenced: boolean;
   cutover: boolean;
-  oldError?: Readonly<Error>;
 }
 
 interface Handlers {
@@ -93,6 +92,15 @@ export class ClientStandby {
     return this.active?.phase === "committed";
   }
 
+  get awaitingPromotion(): boolean {
+    return this.promotionSocket !== undefined;
+  }
+
+  private get promotionSocket() {
+    const socket = this.active?.candidate?.socket;
+    return this.drained && socket && writableSocket(socket) ? socket : undefined;
+  }
+
   receive(old: BrokerConnection, message: UnknownRecord, sessionId: string): void {
     if (message["type"] === "standby_offer") {
       const incumbent = this.incumbent;
@@ -116,23 +124,36 @@ export class ClientStandby {
         }
         break;
       case "standby_abort":
-        this.finish(active);
-        this.handlers.resume();
+        if (active.phase !== "committed") {
+          this.finish(active);
+          this.handlers.resume();
+        }
         break;
       case "standby_commit":
-        if (active.phase !== "fencing" || !active.fenced) {
-          throw new Error("Received standby commit before acknowledging the fence");
-        }
-        active.phase = "committed";
-        this.handlers.drained();
-        if (active.candidate && writableSocket(active.candidate.socket)) {
-          writeMessage(active.candidate.socket, {
-            type: "standby_cutover",
-            ticket: active.offer.ticket,
-          });
-          active.cutover = true;
-        }
+        this.commit(active);
         break;
+    }
+  }
+
+  private commit(active: Switch): void {
+    if (active.phase !== "fencing" || !active.fenced) {
+      throw new Error("Received standby commit before acknowledging the fence");
+    }
+    active.phase = "committed";
+    this.handlers.drained();
+    if (this.active !== active) {
+      return; // A listener may have explicitly disconnected.
+    }
+    const socket = this.promotionSocket;
+    if (!socket) {
+      this.failCommitted(active, new Error("Standby candidate disconnected before promotion"));
+      return;
+    }
+    try {
+      writeMessage(socket, { type: "standby_cutover", ticket: active.offer.ticket });
+      active.cutover = true;
+    } catch (error) {
+      this.failCommitted(active, asError(error));
     }
   }
 
@@ -153,9 +174,9 @@ export class ClientStandby {
     };
     active.timer.unref();
     this.active = active;
-    this.attach(active, registration).catch(() => {
+    this.attach(active, registration).catch((error: unknown) => {
       if (this.active === active) {
-        this.candidateLost(active);
+        this.candidateLost(active, asError(error));
       }
     });
   }
@@ -178,7 +199,7 @@ export class ClientStandby {
       error: (error) => this.handlers.error(candidate, error),
       closed: (error, expected) => {
         if (this.active === active) {
-          this.candidateLost(active);
+          this.candidateLost(active, error);
         } else {
           this.handlers.closed(candidate, error, expected);
         }
@@ -229,35 +250,40 @@ export class ClientStandby {
     }
   }
 
-  private candidateLost(active: Switch): void {
+  private candidateLost(active: Switch, error: Readonly<Error>): void {
+    if (active.phase === "committed") {
+      this.failCommitted(active, error);
+      return;
+    }
     active.candidate?.socket.destroy();
     delete active.candidate;
-    if (active.phase === "staging" || active.oldError) {
-      this.expire(active);
+    if (active.phase === "staging") {
+      this.finish(active);
     }
     // After a fence only the incumbent's explicit abort can make it writable again.
   }
 
   private expire(active: Switch): void {
+    if (active.phase === "committed") {
+      this.failCommitted(active, new Error("Standby promotion timed out"));
+      return;
+    }
     this.finish(active);
-    if (active.oldError) {
-      this.handlers.closed(active.old, active.oldError, false, true);
-    } else if (active.phase !== "staging") {
+    if (active.phase === "fencing") {
       active.old.socket.destroy();
-      if (active.phase === "committed") {
-        this.handlers.closed(active.old, new Error("Standby promotion timed out"), false, true);
-      }
     }
   }
 
+  private failCommitted(active: Switch, error: Readonly<Error>): void {
+    this.finish(active);
+    active.old.socket.destroy();
+    this.handlers.closed(active.old, error, false, true);
+  }
+
   /** The old broker may exit after its final frame before candidate promotion arrives. */
-  retainAfterOldClose(old: BrokerConnection, error: Readonly<Error>): boolean {
+  retainAfterOldClose(old: BrokerConnection): boolean {
     const active = this.active;
-    if (active?.old === old && active.cutover && active.candidate) {
-      active.oldError = error;
-      return true;
-    }
-    return false;
+    return active?.old === old && active.cutover && this.awaitingPromotion;
   }
 
   cancel(): void {

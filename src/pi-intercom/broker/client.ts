@@ -2,7 +2,7 @@ import { addAbortListener, EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { parseRosterRecovery, type SessionRoster } from "../roster.ts";
-import { writeFrame, writeMessage } from "./framing.ts";
+import { writableSocket, writeFrame, writeMessage } from "./framing.ts";
 import { ParkRequests } from "./client-parking.ts";
 import {
   assertValidCount,
@@ -215,7 +215,7 @@ export class IntercomClient extends EventEmitter {
       this.registration !== undefined &&
       !this.reconnectRequested &&
       this.phase.kind !== "closing" &&
-      (this.standby.drained || this.connection?.isActive() === true)
+      (this.standby.drained ? this.standby.awaitingPromotion : this.connection?.isActive() === true)
     );
   }
 
@@ -249,7 +249,7 @@ export class IntercomClient extends EventEmitter {
   ): void {
     if (
       this.connection !== connection ||
-      (!expected && this.standby.retainAfterOldClose(connection, error))
+      (!expected && this.standby.retainAfterOldClose(connection))
     ) {
       return;
     }
@@ -973,13 +973,7 @@ export class IntercomClient extends EventEmitter {
       return;
     }
     const socket = this.connection?.socket;
-    if (
-      !socket ||
-      this.registration === undefined ||
-      socket.destroyed ||
-      socket.writableEnded ||
-      !socket.writable
-    ) {
+    if (!socket || this.registration === undefined || !writableSocket(socket)) {
       return;
     }
 
@@ -987,6 +981,11 @@ export class IntercomClient extends EventEmitter {
   }
 
   private flushPresence(): void {
-    this.deferredPresence.flush((patch) => this.updatePresence(patch));
+    const socket = this.connection?.socket;
+    this.deferredPresence.flush((frame) => {
+      if (socket && writableSocket(socket)) {
+        writeFrame(socket, frame);
+      }
+    });
   }
 }
