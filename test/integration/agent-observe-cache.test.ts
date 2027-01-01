@@ -1,17 +1,18 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { TuiAltScreen } from "@earendil-works/pi-tui";
-import { spy, stub } from "sinon";
+import { spy } from "sinon";
 import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
+import subagents from "../../src/index.ts";
+import { trackDirectoryArms } from "../support/agent-directory-watches.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { until, waitForCompletionTurn } from "../support/agent-observe-integration.ts";
 import { createObserveTuiSession, type ObserveTuiSession } from "../support/agent-observe-tui.ts";
@@ -663,34 +664,14 @@ nodeTest(
   },
 );
 
-class SilentWatcher extends EventEmitter implements fs.FSWatcher {
-  close(): void {
-    this.removeAllListeners();
-  }
-  ref(): this {
-    return this;
-  }
-  unref(): this {
-    return this;
-  }
-}
-
 nodeTest(
-  "observer surfaces newly launched runs immediately when fs.watch is silent or launch.json races actor.lock/process.json",
+  "observer surfaces newly launched runs despite silent filesystem hints and late actor publication",
   { timeout: 30000 },
   async (t) => {
-    const watchStub = stub(fs, "watch").callsFake(
-      (_target, _options, listener?: fs.WatchListener<string>) => {
-        const watcher = new SilentWatcher();
-        if (listener !== undefined) {
-          watcher.on("change", listener);
-        }
-        return watcher;
-      },
-    );
+    const streams = spy(fs, "watch");
     syncBuiltinESMExports();
     t.after(() => {
-      watchStub.restore();
+      streams.restore();
       syncBuiltinESMExports();
     });
 
@@ -700,6 +681,7 @@ nodeTest(
         prefix: "observer-silent-watch-",
         providerName: "observe-silent",
         observerMode: "extension",
+        packageFactory: subagents,
       },
     );
 
@@ -723,74 +705,91 @@ nodeTest(
     });
 
     const run1Id = "silent-run-1";
+    const run1 = path.join(base, run1Id);
     const run1Row = "● audit-slice-1 · running";
-    write(path.join(base, run1Id, "launch.json"), makeLaunch(run1Id, "audit-slice-1"), true);
-    write(path.join(base, run1Id, "actor.lock", "process.json"), {
+    const actorLock = path.join(run1, "actor.lock");
+    const actorFile = path.join(actorLock, "process.json");
+    const resultFile = path.join(run1, "result.json");
+    let allowResultHint = false;
+    let resultHint = false;
+    using watches = trackDirectoryArms(base, {
+      allowHint: (directory, file) => {
+        if (!allowResultHint || directory !== run1 || file !== "result.json") {
+          return false;
+        }
+        resultHint = true;
+        return true;
+      },
+    });
+    const { arms } = watches;
+    write(path.join(run1, "launch.json"), makeLaunch(run1Id, "audit-slice-1"), true);
+    write(actorFile, {
       ...ownIdentity(spawnDummy()),
       token: "tok-1",
     });
     notifyInventory(base, run1Id);
     await until(
-      () => watchStub.calledWith(base),
+      () => arms.some(({ directory }) => directory === base),
       "launch notification attaches the inventory watch for this fresh session",
       shown,
     );
     await until(
       () => shown().includes("Agents: 1 active") && shown().includes(run1Row),
-      "in-process wake shows run-1 immediately despite silent fs.watch",
+      "in-process wake shows run-1 immediately despite silent filesystem hints",
       shown,
       3000,
     );
 
-    const scratch = path.join(base, run1Id, "scratch");
+    const scratch = path.join(run1, "scratch");
     write(path.join(scratch, "nested", "result.json"), { scratch: true });
-    assert.equal(
-      watchStub.withArgs(base).callCount,
-      1,
+    assert.deepEqual(
+      arms.filter(({ directory }) => directory === base),
+      [{ directory: base, targets: undefined }],
       "completion and inventory share one root watch",
     );
-    const ownerWatches = watchStub
+    const ownerStreams = streams
       .getCalls()
       .filter(
         ({ args: [target] }) =>
           typeof target === "string" && (target === base || target.startsWith(base + path.sep)),
       );
-    const recursive = process.platform === "darwin";
-    if (recursive) {
-      assert.deepEqual(
-        ownerWatches.map(({ args: [target, options] }) => [target, record(options)["recursive"]]),
-        [[base, true]],
-        "one native watch is anchored at the owner, not its runs or scratch paths",
-      );
-    } else {
-      assert.equal(watchStub.withArgs(path.join(base, run1Id, "actor.lock")).callCount, 1);
-      assert.ok(
-        ownerWatches.every(
-          ({ args: [target, options] }) =>
-            !String(target).startsWith(scratch) && record(options)["recursive"] !== true,
+    const darwin = process.platform === "darwin";
+    const actorArms = arms.filter(({ directory }) => directory === actorLock);
+    assert.equal(actorArms.length, 1, "one watch covers the actor lock");
+    assert.ok(
+      !darwin || actorArms[0]?.targets?.has(actorFile) === true,
+      "Darwin watches the exact process witness",
+    );
+    assert.ok(
+      arms.every(({ directory, targets }) =>
+        [directory, ...(targets ?? [])].every(
+          (target) => target !== scratch && !target.startsWith(scratch + path.sep),
         ),
-        "per-directory watches never enroll scratch directories",
-      );
-    }
+      ),
+      "watches never enroll scratch paths",
+    );
+    assert.ok(
+      darwin
+        ? ownerStreams.length === 0
+        : ownerStreams.length > 0 &&
+            ownerStreams.every(({ args: [, options] }) => record(options)["recursive"] !== true),
+      "the owner never opens a recursive filesystem stream",
+    );
 
-    write(path.join(base, run1Id, "result.json"), {
+    allowResultHint = true;
+    write(resultFile, {
       id: run1Id,
       owner,
       status: "completed",
       endedAt: 1,
     });
-    const completionWatch = watchStub.withArgs(recursive ? base : path.join(base, run1Id));
-    completionWatch.firstCall.returnValue.emit(
-      "change",
-      "rename",
-      recursive ? path.join(run1Id, "result.json") : "result.json",
-    );
     await until(
-      () => !shown().includes("Agents:") && !shown().includes(run1Row),
-      "completing run-1 clears the active strip and stops periodic refresh",
+      () => resultHint && !shown().includes("Agents:") && !shown().includes(run1Row),
+      "the result hint clears the active strip and stops periodic refresh",
       shown,
       3000,
     );
+    allowResultHint = false;
 
     await waitForCompletionTurn(runtime.session, run1Id);
     const opening = sendCommand("/agents");

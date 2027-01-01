@@ -22,6 +22,7 @@ import {
   wakeActor,
 } from "../../src/agent/process.ts";
 import { latest, launchAt, list, successor, write } from "../../src/agent/storage.ts";
+import { DirectoryWatch } from "../../src/agent/wake.ts";
 import { until } from "../support/single-agent-runtime.ts";
 import { fixture, parkedFixture } from "../support/agent-parking-fixture.ts";
 
@@ -386,6 +387,7 @@ nodeTest(
     write(path.join(runDir, "actor.lock/process.json"), current);
     const blocking = t.mock.method(childProcess, "execFileSync");
     const observing = t.mock.method(childProcess, "execFile");
+    const arming = t.mock.method(DirectoryWatch.prototype, "ensure");
     const watching = t.mock.method(fs, "watch");
     syncBuiltinESMExports();
     const controller = new AbortController();
@@ -400,7 +402,8 @@ nodeTest(
       await assert.rejects(pending, { name: "AbortError" });
     }
     assert.equal(blocking.mock.callCount(), 0);
-    assert.ok(watching.mock.calls.some(({ arguments: [directory] }) => directory === runDir));
+    assert.equal(arming.mock.calls[0]?.result, "armed", "the restore watch is available");
+    assert.equal(watching.mock.callCount(), 0, "Darwin restore must not open a directory stream");
     assert.deepEqual(list(base), [launch.id]);
   },
 );

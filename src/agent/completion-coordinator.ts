@@ -117,14 +117,18 @@ export class CompletionCoordinator {
       context.signal === undefined &&
       lastAssistantMessage(getDeferredBranch(context.sessionManager))?.stopReason === "aborted";
     this.binding = binding;
-    this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
-      invalidateInventoryMembership(binding);
-      this.watches.invalidate(runId);
-      if (runId !== undefined) {
-        this.observer?.prioritize(runId);
-      }
-      this.wake();
-    });
+    this.unsubscribeInventory = subscribeInventory(
+      binding.base,
+      (runId) => {
+        invalidateInventoryMembership(binding);
+        this.watches.invalidate(runId);
+        if (runId !== undefined) {
+          this.observer?.prioritize(runId);
+        }
+        this.wake();
+      },
+      (runId) => this.watches.enroll(runId),
+    );
     this.schedule.pollIn();
   }
 
@@ -752,7 +756,7 @@ export class CompletionCoordinator {
     }
     this.scanCurrent("boundary", verifyPending);
   };
-  close(options?: Parameters<CompletionWatches["close"]>[0]): void {
+  close(): void {
     this.binding = undefined;
     this.childrenActive = false;
     this.activeLaunches = [];
@@ -767,7 +771,7 @@ export class CompletionCoordinator {
     this.watchdog.close();
     this.schedule.cancel();
     this.probeRequired = false;
-    this.watches.close(options);
+    this.watches.close();
     this.inputs = new Map();
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;

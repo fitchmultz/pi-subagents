@@ -2,6 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net, { createConnection } from "node:net";
 import { it as nodeIt } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -13,6 +14,7 @@ import {
   readLineFromSocket,
 } from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
+import { waitFor } from "../support/native-readiness.ts";
 
 for (const harness of ["agy", "claude"]) {
   nodeIt(`${harness} concurrent binds publish only one listener`, async (t) => {
@@ -151,6 +153,45 @@ for (const harness of ["agy", "claude"]) {
     await done;
     assert.equal(hub.close(), closing);
   });
+}
+
+for (const retireBeforeArm of [true, false]) {
+  nodeIt(
+    `agy reclaims the control socket when its owner exits ${retireBeforeArm ? "before" : "after"} watch setup`,
+    async (t) => {
+      const owner = new AgyBridgeHub(process.pid);
+      const successor = new AgyBridgeHub(process.pid);
+      t.after(async () => {
+        await Promise.all([owner.close(), successor.close()]);
+      });
+      const socketPath = await owner.start();
+      assert.ok(socketPath !== null);
+      const watch = t.mock.method(fs, "watch");
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+      const connect = t.mock.method(net, "createConnection");
+      let retiring: Promise<void> | undefined;
+      const started = successor.start();
+      if (retireBeforeArm) {
+        // Let the real probe connect successfully, but remove its endpoint before the watch arms.
+        const probe = connect.mock.calls[0]?.result;
+        assert.ok(probe !== undefined);
+        probe.prependOnceListener("connect", () => {
+          retiring = owner.close();
+        });
+      }
+      assert.equal(await started, null);
+      await (retiring ?? owner.close());
+      await waitFor(() => successor.controlSocketPath === socketPath, "agy socket reclaim", 3500);
+      assert.equal((await readLineFromSocket(socketPath, "{}", 2000)).line, "{}");
+      if (process.platform === "darwin") {
+        assert.equal(watch.mock.callCount(), 0, "Darwin socket reclaim must not call fs.watch");
+      }
+    },
+  );
 }
 
 nodeIt("AgyBridgeHub retires non-active peers when they become idle on Stop", async (t) => {

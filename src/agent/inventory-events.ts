@@ -1,6 +1,9 @@
 import * as path from "node:path";
 
-type InventoryListener = (runId?: string) => void;
+const ENROLLED = Symbol.for("@fitchmultz/pi-subagents/inventory-enrolled");
+type InventoryListener = ((runId?: string) => void) & {
+  readonly [ENROLLED]?: (runId: string) => void;
+};
 type ListenerRegistry = Map<string, Set<InventoryListener>>;
 
 const REGISTRY_KEY = Symbol.for("@fitchmultz/pi-subagents/inventory-events");
@@ -17,7 +20,16 @@ function registry(): ListenerRegistry {
 }
 
 /** Subscribes to in-process run lifecycle updates for one owner directory. */
-export function subscribeInventory(base: string, listener: InventoryListener): () => void {
+export function subscribeInventory(
+  base: string,
+  listener: (runId?: string) => void,
+  enrolled?: (runId: string) => void,
+): () => void {
+  // The shared registry can also contain listeners from a previously loaded package.
+  const subscription =
+    enrolled === undefined
+      ? listener
+      : Object.assign((runId?: string) => listener(runId), { [ENROLLED]: enrolled });
   const key = path.resolve(base);
   const listeners = registry();
   let bucket = listeners.get(key);
@@ -25,12 +37,22 @@ export function subscribeInventory(base: string, listener: InventoryListener): (
     bucket = new Set();
     listeners.set(key, bucket);
   }
-  bucket.add(listener);
+  bucket.add(subscription);
   return () => {
-    if (bucket.delete(listener) && bucket.size === 0 && listeners.get(key) === bucket) {
+    if (bucket.delete(subscription) && bucket.size === 0 && listeners.get(key) === bucket) {
       listeners.delete(key);
     }
   };
+}
+
+/** Names a local directory addition without waking consumers before launch publication. */
+export function enrollInventory(base: string, runId: string): void {
+  const bucket = registry().get(path.resolve(base));
+  if (bucket !== undefined) {
+    for (const listener of new Set(bucket)) {
+      listener[ENROLLED]?.(runId);
+    }
+  }
 }
 
 /** Wakes in-process observers for one owner directory without waiting on OS file watches. */

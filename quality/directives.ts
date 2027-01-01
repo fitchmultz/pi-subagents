@@ -72,6 +72,13 @@ const sites: readonly Site[] = [
       '<module>/agentModule = await import(pathToFileURL(path.join(repo, "dist/agent/index.js")).href)',
   },
   {
+    file: "test/fixtures/single-agent-watch-hints.mjs",
+    id: "QX-004",
+    rule: "typescript/no-unsafe-assignment",
+    selector:
+      'installLostWatchHints/{ DirectoryWatch } = createRequire(import.meta.url)("../../dist/agent/wake.js")',
+  },
+  {
     file: "test/fixtures/single-agent-parent.mjs",
     id: "QX-004",
     rule: "typescript/no-unsafe-assignment",

@@ -23,17 +23,24 @@ function writeTool(file: string, content: string) {
   return fauxAssistantMessage([fauxToolCall("write", { path: file, content })]);
 }
 
-function whenFile(file: string, ready: () => void): () => void {
+function whenFile(pi: ExtensionAPI, file: string, ready: () => void): Promise<void> {
+  if (fs.existsSync(file)) {
+    ready();
+    return Promise.resolve();
+  }
+  const armed = Promise.withResolvers<undefined>();
   const close = () => fs.unwatchFile(file, check);
   const check = () => {
+    // The initial ENOENT callback proves the asynchronous baseline is armed.
+    armed.resolve(undefined);
     if (fs.existsSync(file)) {
       close();
       ready();
     }
   };
   fs.watchFile(file, { interval: 25, persistent: false }, check);
-  check();
-  return close;
+  pi.on("session_shutdown", close);
+  return armed.promise;
 }
 
 function preflightResponses(
@@ -127,13 +134,12 @@ function preflightResponses(
 
 function runnerResponses(pi: ExtensionAPI, agentDir: string) {
   let idleWake = false;
-  pi.on("session_start", () => {
-    const close = whenFile(path.join(agentDir, "trigger-idle-wake"), () => {
+  pi.on("session_start", () =>
+    whenFile(pi, path.join(agentDir, "trigger-idle-wake"), () => {
       idleWake = true;
       pi.sendUserMessage("IDLE_WAKE_WRITE");
-    });
-    pi.on("session_shutdown", close);
-  });
+    }),
+  );
   return async (context: TranscriptContext, options?: { readonly reasoning?: string }) => {
     const last = context.messages.at(-1);
     if (last?.role === "toolResult") {
@@ -156,11 +162,12 @@ function runnerResponses(pi: ExtensionAPI, agentDir: string) {
     }
     if (message.includes("MOVED_WRITE")) {
       if (message.includes("HOLD_MOVED_WRITE")) {
-        await new Promise<void>((resolve) => {
-          const close = whenFile(path.join(agentDir, "release-write"), resolve);
-          pi.on("session_shutdown", close);
-          fs.writeFileSync(path.join(agentDir, "moved-request"), "");
+        const release = Promise.withResolvers<undefined>();
+        await whenFile(pi, path.join(agentDir, "release-write"), () => {
+          release.resolve(undefined);
         });
+        fs.writeFileSync(path.join(agentDir, "moved-request"), "");
+        await release.promise;
       }
       return writeTool("moved-worktree.txt", `reasoning=${options?.reasoning ?? "off"}\n`);
     }

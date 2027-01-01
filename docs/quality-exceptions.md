@@ -21,13 +21,15 @@ The Roam plugin lives inside this package. The standalone plugin checker looks f
 
 [`quality/directives.ts`](../quality/directives.ts) (`npm run check:quality`) and [`test/unit/strict-oxlint-policy.test.ts`](../test/unit/strict-oxlint-policy.test.ts) bind each opt-in `QX-*` `oxlint-disable-next-line` directive to its exact file, rule, enclosing owner, and AST operation (kept outside `.fitchhub/standards-record.json`'s `waivers` array per Oxlint & Oxfmt v6.5 Appendix B). Oxlint rejects unused directives. Range, file, and bulk suppressions are forbidden.
 
-## QX-004 Selected-runtime and built-artifact dynamic imports (`typescript/no-unsafe-assignment`)
+## QX-004 Selected-runtime and built-artifact loads (`typescript/no-unsafe-assignment`)
 
-- **Expiry:** Remove a site's directive and policy entry when the computed import disappears or `npm run lint` no longer reports `no-unsafe-assignment` there with the directive removed.
+- **Expiry:** Remove a site's directive and policy entry when the load disappears or `npm run lint` no longer reports `no-unsafe-assignment` there with the directive removed.
 
 Computed `await import(url)` returns `any` in TypeScript. Static specifiers would resolve the checkout's `devDependencies` and TypeScript source instead of the caller-selected Pi host (`src/agent/host.ts`, `src/agent/observe-layout.ts`, `test/support/native-host.ts`), workflow-pinned CI automation (`.github/scripts/ci-host.mjs`), or packed emitted `dist/` modules (`scripts/package-smoke.mjs`, `test/fixtures/single-agent-*.mjs`).
 
-- **Remaining protection:** Each site assigns immediately into the authoritative SDK or module interface while keeping downstream `no-unsafe-call`, `no-unsafe-member-access`, `no-unsafe-argument`, `no-unsafe-return`, and `no-unsafe-type-assertion` rules active, and `quality/directives.ts` rejects moving a directive to any other computed import.
+The single-agent watch fixture uses native `createRequire` to load the compiled ES module. On Fitch Pi the provider extension loader's dynamic import produced a separate class from the running actor's watch class.
+
+- **Remaining protection:** Each site assigns immediately into the authoritative SDK or module interface while keeping downstream `no-unsafe-call`, `no-unsafe-member-access`, `no-unsafe-argument`, `no-unsafe-return`, and `no-unsafe-type-assertion` rules active, and `quality/directives.ts` rejects moving a directive to any other load.
 - **Lost detection and unverified safety assumptions:** Assigning to a typed interface does not prove at compile time that the dynamically loaded module implements that ABI (including class private brands, overloads, generics, or return contracts) or guard against substituted code at `url`. Safety assumes trusted installed/emitted artifacts, validated caller-selected Pi host roots, and the exact CI automation revision selected and recorded by the qualification workflow.
 - **Compensating verification:** `src/agent/host.ts` validates SDK package identity before companion resolution; `test/support/native-host.ts` resolves packages from the selected SDK directory; [`scripts/package-smoke.mjs`](../scripts/package-smoke.mjs) and [`scripts/check-compat.mjs`](../scripts/check-compat.mjs) (`npm run smoke:package`, `npm run check:compat`) verify exact host/SDK identity, detached runtime validation on `@earendil-works/pi-schema` without loading `typebox`, and real emitted `dist/` consumers; hosted CI qualification exercises `.github/scripts/ci-host.mjs` across official Pi and `fitchmultz/pi`. Revisit on module-path, SDK ABI, build-output, automation-revision, or native computed-import typing changes.
 

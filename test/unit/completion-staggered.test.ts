@@ -10,25 +10,17 @@ import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { CompletionSchedule } from "../../src/agent/completion-schedule.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { notifyInventory } from "../../src/agent/inventory-events.ts";
-import { ownIdentity } from "../../src/agent/process.ts";
 import { enqueue, write } from "../../src/agent/storage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
-import { usageLaunch } from "../support/agent-launch.ts";
+import { spawnFixtureActor, usageLaunch } from "../support/agent-launch.ts";
 import { record } from "../support/assertions.ts";
 import { branchCompletionEntries, flushImmediates } from "../support/completion-delivery.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
-const recursiveOwner = process.platform === "darwin";
-
-function watchDirectory(base: string, directory: string): string {
-  return recursiveOwner ? base : directory;
-}
-
-function watchName(base: string, file: string): string {
-  return recursiveOwner ? path.relative(base, file) : path.basename(file);
-}
+const hintWait = { interval: 10, timeout: 5000 };
 
 await test("real staggered result writes do not reconcile idle siblings", async (t) => {
   const dir = fs.mkdtempSync(path.join(tmpdir(), "staggered-"));
@@ -43,18 +35,7 @@ await test("real staggered result writes do not reconcile idle siblings", async 
   t.after(native.dispose);
   const base = path.join(dir, "runs");
   const ids = Array.from({ length: 16 }, (_, index) => `run-${index}`);
-  const actor = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-    detached: true,
-    stdio: ["pipe", "ignore", "ignore"],
-  });
-  const exited = once(actor, "exit");
-  t.after(async () => {
-    actor.stdin.end();
-    await exited;
-  });
-  await once(actor, "spawn");
-  assert.ok(actor.pid !== undefined);
-  const identity = ownIdentity(actor.pid);
+  const actor = await spawnFixtureActor(t);
   for (const id of ids) {
     const run = path.join(base, id);
     write(path.join(run, "launch.json"), {
@@ -63,22 +44,14 @@ await test("real staggered result writes do not reconcile idle siblings", async 
       owner,
       rootId: id,
     });
-    write(path.join(run, "actor.lock", "process.json"), { ...identity, token: id });
+    actor.claim(run, id);
     write(path.join(run, "admissions", `${id}.json`), { id, action: "run", at: 1 });
   }
   const delivered: string[] = [];
-  const watchdogs: unknown[] = [];
   t.mock.method(
     native.pi,
     "sendMessage",
-    (
-      message: Parameters<typeof native.pi.sendMessage>[0],
-      options?: Parameters<typeof native.pi.sendMessage>[1],
-    ) => {
-      if (message.customType === "agent-watchdog") {
-        watchdogs.push([record(message)["origin"], options]);
-        return;
-      }
+    (message: Parameters<typeof native.pi.sendMessage>[0]) => {
       const { id } = record(message.details);
       assert.equal(typeof id, "string");
       delivered.push(String(id));
@@ -103,34 +76,27 @@ await test("real staggered result writes do not reconcile idle siblings", async 
     syncBuiltinESMExports();
   });
   // Measure actual watch-driven work separately from the intentional recovery sweep.
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: Date.now() });
-  let idle = true;
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const polls = t.mock.method(CompletionSchedule.prototype, "pollIn");
   coordinator.start({
     base,
     agentDir: dir,
     host: undefined,
     owner,
-    context: { ...native.context, mode: "print", isIdle: () => idle },
+    context: { ...native.context, mode: "print" },
   });
+  polls.mock.resetCalls(); // Ignore the initial poll that the explicit scan cancels.
   let alive = 0;
   native.pi.events.on("pi-subagents:children-count", (value) => {
     alive = Number(record(value)["activeCount"]);
   });
   coordinator.scan();
-  await t.waitFor(() => assert.equal(alive, ids.length), { interval: 5 });
+  await t.waitFor(() => assert.equal(alive, ids.length), hintWait);
   await flushImmediates();
   const ownerWatch = tracked.mock.calls.find(
     ({ arguments: [directory] }) => directory === base,
   )?.result;
-  assert.ok(ownerWatch);
-  const ownerClose = t.mock.method(ownerWatch, "close");
-  if (recursiveOwner) {
-    assert.deepEqual(
-      tracked.mock.calls.map(({ arguments: [directory, options] }) => [directory, options]),
-      [[base, { persistent: false, recursive: true }]],
-      "one native owner watch covers every active sibling",
-    );
-  }
+  const ownerClose = ownerWatch === undefined ? undefined : t.mock.method(ownerWatch, "close");
 
   const stats = t.mock.method(fs, "statSync");
   const opens = t.mock.method(fs, "openSync");
@@ -146,39 +112,13 @@ await test("real staggered result writes do not reconcile idle siblings", async 
   });
   for (const [index, id] of ids.entries()) {
     const idleDir = path.join(base, ids.at(-1) ?? "");
-    const last = index === ids.length - 1;
-    if (index === ids.length - 2) {
-      idle = false;
-      t.mock.timers.tick(180_000);
-      assert.deepEqual(
-        watchdogs,
-        [
-          [
-            { kind: "extension", name: "subagents" },
-            { triggerTurn: true, deliverAs: "steer" },
-          ],
-        ],
-        "the due watchdog steers without waiting for the busy parent to settle",
-      );
-      idle = true;
-    }
     stats.mock.resetCalls();
     opens.mock.resetCalls();
     lists.mock.resetCalls();
     exists.mock.resetCalls();
     write(path.join(base, id, "result.json"), { id, owner, status: "completed", endedAt: index });
-    if (last) {
-      idle = false;
-      t.mock.timers.tick(180_000);
-      assert.equal(delivered.at(-1), id, "an already saved result wins over a due watchdog");
-      assert.equal(watchdogs.length, 1);
-      // Advancing three minutes also runs intentional recovery sweeps, not watch-driven scans.
-      lists.mock.resetCalls();
-      idle = true;
-      coordinator.settled();
-    }
-    await t.waitFor(() => assert.equal(delivered.length, index + 1), { interval: 5 });
-    if (index < ids.length - 2) {
+    await t.waitFor(() => assert.equal(delivered.length, index + 1), hintWait);
+    if (index < ids.length - 1) {
       coordinator.settled();
     }
     assert.deepEqual(delivered, ids.slice(0, index + 1));
@@ -194,16 +134,33 @@ await test("real staggered result writes do not reconcile idle siblings", async 
       "result publication does not change owner membership",
     );
   }
-  assert.equal(ownerClose.mock.callCount(), 0, "settling siblings keeps the owner watch alive");
-  if (recursiveOwner) {
-    assert.equal(tracked.mock.callCount(), 1, "settling siblings does not re-enroll the owner");
+  assert.equal(polls.mock.callCount(), 0, "watch delivery does not schedule fallback polling");
+  if (process.platform === "darwin") {
+    const directories = new Set([base, ...ids.map((id) => path.join(base, id))]);
+    assert.deepEqual(
+      tracked.mock.calls
+        .map(({ arguments: [file] }) => String(file))
+        .filter((file) => directories.has(file)),
+      [],
+      "Darwin result and membership hints never use directory fs.watch",
+    );
+  } else {
+    assert.equal(ownerClose?.mock.callCount(), 0, "settling siblings keeps the owner watch alive");
+    assert.equal(
+      tracked.mock.calls.filter(({ arguments: [file] }) => file === base).length,
+      1,
+      "settling siblings does not re-enroll the owner",
+    );
   }
 });
 
-await test("a native local launch notice discovers a new run despite a dropped owner watch hint", async (t) => {
+await test("a native local launch notice discovers a new directory without an owner hint", async (t) => {
   const dir = fs.mkdtempSync(path.join(tmpdir(), "completion-local-launch-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const base = path.join(dir, "runs");
+  const id = "new-run";
+  const run = path.join(base, id);
+  const launchFile = path.join(run, "launch.json");
   fs.mkdirSync(base);
   const manager = SessionManager.inMemory(dir);
   const owner = manager.getSessionId();
@@ -214,16 +171,14 @@ await test("a native local launch notice discovers a new run despite a dropped o
   });
   t.after(native.dispose);
   native.faux.setResponses([fauxAssistantMessage("Received.")]);
-  const tracked = t.mock.method(fs, "watch");
   const list = t.mock.method(fs, "readdirSync");
   const stat = fs.statSync;
-  const baseline = stat(base, { bigint: true });
+  const ownerStamp = stat(base, { bigint: true });
   const stats = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) =>
-    args[0] === base ? baseline : stat(...args),
+    args[0] === base && args[1]?.bigint === true ? ownerStamp : stat(...args),
   );
   syncBuiltinESMExports();
   t.after(() => {
-    tracked.mock.restore();
     list.mock.restore();
     stats.mock.restore();
     syncBuiltinESMExports();
@@ -234,7 +189,6 @@ await test("a native local launch notice discovers a new run despite a dropped o
     () => Promise.reject(new Error("observer unused")),
   );
   t.after(() => coordinator.close());
-  t.mock.timers.enable({ apis: ["setInterval"] });
   coordinator.start({
     base,
     agentDir: dir,
@@ -244,41 +198,27 @@ await test("a native local launch notice discovers a new run despite a dropped o
   });
   coordinator.scan();
   await flushImmediates();
-  const enrollment = tracked.mock.calls.find(({ arguments: [watchDir] }) => watchDir === base);
-  assert.ok(enrollment);
-  const ownerWatch = enrollment.result;
-  assert.ok(ownerWatch);
-  const [ownerListener] = ownerWatch.listeners("change");
-  ownerWatch.removeAllListeners("change");
-
-  const id = "new-run";
-  const run = path.join(base, id);
-  const launchFile = path.join(run, "launch.json");
+  // Run the coordinator's real immediate in the publishing stack so neither
+  // the OS nor the recovery sweep has a chance to report the new directory.
+  t.mock.timers.enable({ apis: ["setImmediate"] });
+  stats.mock.resetCalls();
   write(launchFile, { ...usageLaunch(path.join(run, "child.jsonl")), id, owner, rootId: id });
+  const readLaunch = () => stats.mock.calls.some(({ arguments: [file] }) => file === launchFile);
+  t.mock.timers.tick(0);
+  assert.equal(readLaunch(), false);
   notifyInventory(base, id);
-  await flushImmediates();
-  assert.ok(
-    stats.mock.calls.some(({ arguments: [file] }) => file === launchFile),
-    "the in-process launch notice discovers the run without a base hint or recovery sweep",
-  );
-  if (recursiveOwner) {
-    assert.equal(tracked.mock.callCount(), 1, "discovery does not replace the recursive watch");
-    assert.ok(ownerListener);
-    ownerWatch.on("change", (event, file) => {
-      Reflect.apply(ownerListener, ownerWatch, [event, file]);
-    });
-  } else {
-    assert.ok(tracked.mock.calls.some(({ arguments: [watchDir] }) => watchDir === run));
-  }
+  t.mock.timers.tick(0);
+  assert.ok(readLaunch(), "the in-process launch notice discovers the run without an owner hint");
+  t.mock.timers.reset();
   write(path.join(run, "result.json"), { id, owner, status: "completed", endedAt: 1 });
-  await t.waitFor(() => assert.equal(branchCompletionEntries(manager).length, 1), { interval: 5 });
+  await t.waitFor(() => assert.equal(branchCompletionEntries(manager).length, 1), hintWait);
   await native.session.waitForIdle();
 
   list.mock.resetCalls();
   stats.mock.resetCalls();
   notifyInventory(base, id);
   await flushImmediates();
-  assert.ok(stats.mock.calls.some(({ arguments: [file] }) => file === launchFile));
+  assert.ok(readLaunch());
   assert.equal(
     list.mock.calls.some(({ arguments: [listed] }) => listed === base),
     false,
@@ -289,7 +229,7 @@ await test("a native local launch notice discovers a new run despite a dropped o
   );
 });
 
-await test("coarse owner hints find new runs, and inactive directories do not keep an owner awake", (t) => {
+await test("owner hints find new runs without reconciling inactive branches", async (t) => {
   const base = fs.mkdtempSync(path.join(tmpdir(), "completion-membership-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const owner = "membership";
@@ -307,16 +247,12 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
   write(path.join(base, "superseded", "successor.json"), { id: "active" });
   addLaunch("active");
 
-  const tracked = t.mock.method(fs, "watch");
-  const stat = fs.statSync;
-  const baseline = stat(base, { bigint: true });
-  const stats = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) =>
-    args[0] === base ? baseline : stat(...args),
-  );
+  const stats = t.mock.method(fs, "statSync");
+  const opens = t.mock.method(fs, "openSync");
   syncBuiltinESMExports();
   t.after(() => {
-    tracked.mock.restore();
     stats.mock.restore();
+    opens.mock.restore();
     syncBuiltinESMExports();
   });
   let wakes = 0;
@@ -364,8 +300,7 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
     false,
     "an authoritative scan checks dormant markers without reprocessing the historical launch",
   );
-  const baseWatch = tracked.mock.calls.find(({ arguments: [dir] }) => base === dir)?.result;
-  assert.ok(baseWatch);
+  const beforeNewRun = wakes;
   addLaunch("new");
   write(path.join(base, "new", "result.json"), {
     id: "new",
@@ -373,8 +308,10 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
     status: "completed",
     endedAt: 1,
   });
-  assert.deepEqual(scan().notices, []);
-  baseWatch.emit("change", "rename", "new");
+  await t.waitFor(
+    () => assert.ok(wakes > beforeNewRun, "new membership wakes the owner"),
+    hintWait,
+  );
   assert.deepEqual(
     scan().notices.map(({ id }) => id),
     ["new"],
@@ -385,20 +322,57 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
     status: "completed",
     endedAt: 2,
   });
-  if (recursiveOwner) {
-    const before = wakes;
-    baseWatch.emit("change", "rename", "new/result.json");
-    baseWatch.emit("change", "rename", "superseded/result.json");
-    assert.equal(wakes, before, "results outside the current watch index do not wake the owner");
-  }
+  // Use a real indexed publication as the positive control for the passive scan.
+  const beforeActive = wakes;
+  write(path.join(base, "active", "result.json"), {
+    id: "active",
+    owner,
+    status: "completed",
+    endedAt: 3,
+  });
+  await t.waitFor(() => assert.ok(wakes > beforeActive), hintWait);
+  assert.deepEqual(
+    scan().notices.map(({ id }) => id),
+    ["active"],
+    "a result outside the current watch index is left to recovery",
+  );
   assert.equal(watches.recover(), true);
   assert.deepEqual(
     scan().notices.map(({ id }) => id),
     ["superseded"],
   );
+
+  const assertHistoricalFilesUntouched = () => {
+    const settled = new Set(["new", "active", "superseded"]);
+    const accesses = [...stats.mock.calls, ...opens.mock.calls]
+      .map(({ arguments: [file] }) => path.relative(base, String(file)))
+      .filter((file) => {
+        const [id, name] = file.split(path.sep);
+        return (
+          id !== undefined && settled.has(id) && (name === "launch.json" || name === "result.json")
+        );
+      });
+    assert.deepEqual(
+      accesses,
+      [],
+      "an already reconciled membership hint leaves settled branches untouched",
+    );
+  };
+  const beforeLateOwnerHint = wakes;
+  addLaunch("local");
+  watches.invalidate("local");
+  stats.mock.resetCalls();
+  opens.mock.resetCalls();
+  assert.ok(scan().awaitedRunIds.has("local"), "the local notice discovers the newly named run");
+  assertHistoricalFilesUntouched();
+  await t.waitFor(() => assert.ok(wakes > beforeLateOwnerHint), hintWait);
+  stats.mock.resetCalls();
+  opens.mock.resetCalls();
+  assert.ok(scan().awaitedRunIds.has("local"));
+  assertHistoricalFilesUntouched();
 });
 
-await test("an ambiguous run hint is scoped, and the recovery probe catches a separate dropped hint", (t) => {
+await test("real file hints are scoped, and recovery catches a separate dropped hint", async (t) => {
   const base = fs.mkdtempSync(path.join(tmpdir(), "completion-hints-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const owner = "hints";
@@ -412,13 +386,10 @@ await test("an ambiguous run hint is scoped, and the recovery probe catches a se
       rootId: id,
     });
   }
-  const tracked = t.mock.method(fs, "watch");
-  syncBuiltinESMExports();
-  t.after(() => {
-    tracked.mock.restore();
-    syncBuiltinESMExports();
+  let wakes = 0;
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
+    wakes += 1;
   });
-  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
   t.after(() => watches.close());
   const receipts = new Map<string, string>();
   const telemetry = path.join(base, "untouched", "telemetry.json");
@@ -440,39 +411,22 @@ await test("an ambiguous run hint is scoped, and the recovery probe catches a se
   };
   scan();
   scan();
-  const observerWatch = tracked.mock.calls.find(
-    ({ arguments: [dir] }) => dir === watchDirectory(base, path.dirname(telemetry)),
-  )?.result;
-  assert.ok(observerWatch);
+  const beforeObserver = wakes;
+  fs.writeFileSync(path.join(path.dirname(telemetry), "unindexed.tmp"), "");
   write(telemetry, { turns: 1 });
-  if (recursiveOwner) {
-    for (const file of [
-      "../untouched/telemetry.json",
-      "first/../untouched/telemetry.json",
-      telemetry,
-      "untouched/unindexed.tmp",
-    ]) {
-      observerWatch.emit("change", "change", file);
-    }
-    assert.deepEqual(scan().observerRunIds, new Set(), "untrusted or unindexed names are ignored");
-  }
-  observerWatch.emit("change", "change", watchName(base, telemetry));
+  await t.waitFor(() => assert.ok(wakes > beforeObserver), hintWait);
   const observerRefresh = scan();
   assert.deepEqual(observerRefresh.invalidated, new Set());
   assert.deepEqual(observerRefresh.observerRunIds, new Set(["untouched"]));
   const firstDir = path.join(base, "first");
-  const watcher = tracked.mock.calls.find(
-    ({ arguments: [dir] }) => dir === watchDirectory(base, firstDir),
-  )?.result;
-  assert.ok(watcher, "an actual watch armed for the affected directory");
+  const beforeResult = wakes;
   write(path.join(firstDir, "result.json"), {
     id: "first",
     owner,
     status: "completed",
     endedAt: 10,
   });
-  // Still in the publishing stack: native delivery has had no opportunity to run.
-  watcher.emit("change", "rename", recursiveOwner ? path.relative(base, firstDir) : null);
+  await t.waitFor(() => assert.ok(wakes > beforeResult), hintWait);
   const first = scan();
   assert.deepEqual(first.invalidated, new Set(["first"]));
   assert.deepEqual(
@@ -486,6 +440,7 @@ await test("an ambiguous run hint is scoped, and the recovery probe catches a se
     status: "completed",
     endedAt: 20,
   });
+  // Stay in the publishing stack so the real watcher cannot deliver the hint.
   assert.deepEqual(scan().notices, [], "a clean passive scan relies on delivered hints");
   assert.equal(watches.recover(), true, "a probe detects publication before the OS hint arrives");
   const second = scan();
@@ -540,13 +495,10 @@ await test("nested command and admission hints, and a root-only exit wake, recon
     token: "resident",
   });
 
-  const tracked = t.mock.method(fs, "watch");
-  syncBuiltinESMExports();
-  t.after(() => {
-    tracked.mock.restore();
-    syncBuiltinESMExports();
+  let wakes = 0;
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
+    wakes += 1;
   });
-  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
   t.after(() => watches.close());
   const scan = () => {
     const result = watches.scan(
@@ -562,24 +514,24 @@ await test("nested command and admission hints, and a root-only exit wake, recon
   };
   scan();
   assert.deepEqual(scan().awaitedRunIds, new Set([launch.id]));
-  const hint = (directory: string) => {
-    const watched = path.join(root, directory);
-    const watcher = tracked.mock.calls.find(
-      ({ arguments: [file] }) => file === watchDirectory(base, watched),
-    )?.result;
-    assert.ok(watcher, `${directory} is watched before publication`);
-    watcher.emit("change", "rename", watchName(base, path.join(watched, `${launch.id}.json`)));
-  };
 
+  const beforeCommand = wakes;
   enqueue(base, launch, { action: "run" });
-  hint("commands");
+  await t.waitFor(
+    () => assert.ok(wakes > beforeCommand, "command publication wakes the owner"),
+    hintWait,
+  );
   assert.deepEqual(scan().invalidated, new Set([launch.id]));
+  const beforeAdmission = wakes;
   write(path.join(root, "admissions", `${launch.id}.json`), {
     id: launch.id,
     action: "run",
     at: 1,
   });
-  hint("admissions");
+  await t.waitFor(
+    () => assert.ok(wakes > beforeAdmission, "admission publication wakes the owner"),
+    hintWait,
+  );
   assert.deepEqual(scan().invalidated, new Set([launch.id]));
 
   actor.stdin.end();

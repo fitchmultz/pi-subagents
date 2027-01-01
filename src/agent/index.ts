@@ -308,7 +308,7 @@ class AgentRuntime {
       return this.queueAttachment(binding).then(() => this.scheduleWarmup(mode));
     }
     // Mirror AgyAgentOwner.resumeIfPresent(): defer base creation, SQLite ownership lock,
-    // fs.watch, and CompletionCoordinator for fresh sessions with no existing subagent state.
+    // directory watches, and CompletionCoordinator for fresh sessions with no existing subagent state.
     if (!fs.existsSync(binding.base)) {
       const epoch = this.releaseEpoch;
       this.completion?.close();
@@ -525,16 +525,14 @@ class AgentRuntime {
       beginRetainedHandoff(this.runtime, handoff);
     }
   }
-  private async dispose(
-    event: SessionShutdownEvent & { readonly processExiting?: boolean },
-  ): Promise<void> {
+  private async dispose(event: SessionShutdownEvent): Promise<void> {
     this.disposed = true;
     this.clearDeferredInventory();
     clearTimeout(this.warmup);
     this.warmup = undefined;
     this.standby.close();
     this.reporter.shutdown();
-    this.completion?.close({ abandon: event.processExiting === true });
+    this.completion?.close();
     this.completion = undefined;
     this.shutdown.abort();
     await this.attachmentTail;

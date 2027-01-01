@@ -11,6 +11,7 @@ import agents from "../../src/agent/index.ts";
 import { attachmentSchema } from "../../src/agent/contracts.ts";
 import { ownerDirectory, read, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { trackDirectoryArms } from "../support/agent-directory-watches.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, textAt } from "../support/assertions.ts";
@@ -378,13 +379,10 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
   });
   const notices: string[] = [];
   const ui = native.session.extensionRunner.getUIContext();
-  const watches = spy(fs, "watch");
+  using watches = trackDirectoryArms(base);
   const errors = spy(console, "error");
-  syncBuiltinESMExports();
   t.after(async () => {
     fs.chmodSync(base, 0o700);
-    watches.restore();
-    syncBuiltinESMExports();
     errors.restore();
     await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     await native.dispose();
@@ -400,13 +398,20 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
       },
     },
   });
-  const watchDir = process.platform === "darwin" ? base : run;
-  await until(() => watches.withArgs(watchDir).callCount > 0, "pending run watch is armed", 5_000);
+  const resultFile = path.join(run, "result.json");
+  await until(
+    () =>
+      watches.arms.some(
+        ({ directory, targets }) =>
+          directory === run && (process.platform !== "darwin" || targets?.has(resultFile) === true),
+      ),
+    "pending run watch is armed",
+    5_000,
+  );
   fs.chmodSync(base, 0);
   assert.throws(() => fs.statSync(run), { code: "EACCES" });
   await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
-  // On Darwin the watch is on the owner itself, which remains stat-able even
-  // when searching its children or listing its entries fails.
+  // Reconciliation can report the owner failure before Darwin delivers a hint.
   const unreadable =
     process.platform === "darwin"
       ? "Agent completion reconciliation: EACCES:"
@@ -417,7 +422,7 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
     5_000,
   );
   fs.chmodSync(base, 0o700);
-  fs.writeFileSync(path.join(run, "result.json"), "{");
+  fs.writeFileSync(resultFile, "{");
   const sibling = "healthy-run";
   write(path.join(base, sibling, "launch.json"), {
     ...usageLaunch(path.join(root, "sibling.jsonl")),
@@ -440,7 +445,7 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
           : [],
       );
   await until(
-    () => notices.some((message) => message.includes(path.join(run, "result.json"))),
+    () => notices.some((message) => message.includes(resultFile)),
     "the malformed result is reported",
     5_000,
   );
@@ -453,7 +458,7 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
-    const result = opens.withArgs(path.join(run, "result.json"));
+    const result = opens.withArgs(resultFile);
     const history = scans.withArgs(base);
     const readsBeforeIdle = result.callCount;
     const listingsBeforeIdle = history.callCount;
@@ -475,7 +480,7 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
     scans.restore();
     syncBuiltinESMExports();
   }
-  write(path.join(run, "result.json"), { owner, id, status: "completed", endedAt: 20 });
+  write(resultFile, { owner, id, status: "completed", endedAt: 20 });
   fs.writeFileSync(path.join(run, "output.txt"), "Recovered output");
   await until(() => delivered().includes(id), "the repaired run completes on retry", 5_000);
   assert.deepEqual(delivered(), [sibling, id]);

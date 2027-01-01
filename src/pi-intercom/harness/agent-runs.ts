@@ -403,11 +403,15 @@ export class ExternalAgentOwner {
     }
     publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     this.generation = nextGeneration;
-    this.unsubscribeInventory = subscribeInventory(this.base, (runId) => {
-      invalidateInventoryMembership(this.shutdown.signal);
-      this.watches.invalidate(runId);
-      this.wake();
-    });
+    this.unsubscribeInventory = subscribeInventory(
+      this.base,
+      (runId) => {
+        invalidateInventoryMembership(this.shutdown.signal);
+        this.watches.invalidate(runId);
+        this.wake();
+      },
+      (runId) => this.watches.enroll(runId),
+    );
     this.schedule.pollIn();
   }
 

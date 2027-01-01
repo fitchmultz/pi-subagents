@@ -1,7 +1,7 @@
-import * as fs from "node:fs";
 import net from "node:net";
 import { basename, dirname } from "node:path";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
+import { DirectoryWatch } from "../../agent/wake.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
 import type { ReportToolProgress } from "../harness/peer-tools.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -131,7 +131,7 @@ export class AgyBridgeHub {
   private ownedSocket: OwnedEndpoint | null = null;
   private socketPath: string | null = null;
   private reclaimTimer: NodeJS.Timeout | null = null;
-  private reclaimWatcher: fs.FSWatcher | null = null;
+  private reclaimWatcher: DirectoryWatch | null = null;
   private binding: Promise<string | null> | null = null;
   private reclaimPending = false;
   private closed = false;
@@ -176,6 +176,11 @@ export class AgyBridgeHub {
     if (this.closed || this.server !== null || this.binding !== null) {
       return;
     }
+    try {
+      this.reclaimWatcher?.ensure();
+    } catch {
+      this.reclaimWatcher?.close();
+    }
     void this.tryBindControlSocket()
       .catch(() => null)
       .finally(() => {
@@ -206,25 +211,26 @@ export class AgyBridgeHub {
     if (this.reclaimWatcher === null) {
       const targetPath = prepareAgyControlSocketPath(this.lsPid);
       const targetName = basename(targetPath);
-      try {
-        const watcher = fs.watch(dirname(targetPath), { persistent: false }, (_event, filename) => {
-          if (this.reclaimWatcher === watcher && (filename === null || filename === targetName)) {
-            this.reclaimPending ||= this.binding !== null;
-            this.attemptControlReclaim();
+      let observed = captureEndpointIdentity(targetPath);
+      this.reclaimWatcher = new DirectoryWatch(
+        dirname(targetPath),
+        (file) => {
+          if (file !== null) {
+            return file === targetName;
           }
-        });
-        watcher.on("error", () => {
-          if (this.reclaimWatcher === watcher) {
-            this.reclaimWatcher = null;
-          }
-          watcher.close();
-        });
-        this.reclaimWatcher = watcher;
-      } catch {
-        // Fallback timer still reclaims if directory watching is unavailable.
-      }
+          const current = captureEndpointIdentity(targetPath);
+          const changed = current?.dev !== observed?.dev || current?.ino !== observed?.ino;
+          observed = current;
+          return changed;
+        },
+        () => {
+          this.reclaimPending ||= this.binding !== null;
+          this.attemptControlReclaim();
+        },
+      );
     }
-    this.scheduleReclaimFallback();
+    // Arm before checking again: the incumbent may have left while the first probe ran.
+    this.attemptControlReclaim();
   }
 
   private tryBindControlSocket(): Promise<string | null> {

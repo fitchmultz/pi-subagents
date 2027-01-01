@@ -1,7 +1,6 @@
 import { SeedSchema, parseValidated } from "./records.mjs";
 import { exposureCases } from "./tool-exposure.mjs";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 
 /**
@@ -83,10 +82,10 @@ export function prepareFixture(root, repo, sdkRoot, phase) {
   if (exposure) {
     fs.writeFileSync(path.join(cwd, ".pi/settings.json"), JSON.stringify(exposure.project));
   }
-  const lostHints = configureChildObservations(phase);
+  configureChildObservations(phase);
   // `--no-session` parents: Pi keeps the native transcript only in memory and reports no session file.
   const sessionless = phase.endsWith("-sessionless");
-  return { cwd, agentDir, sdkLink, exposure, lostHints, sessionless };
+  return { cwd, agentDir, sdkLink, exposure, sessionless };
 }
 
 /** @param {string} phase */
@@ -101,27 +100,12 @@ function configureChildObservations(phase) {
   if (phase === "usage") {
     process.env["SINGLE_AGENT_JOURNAL_IO"] = "1";
   }
-  if (phase === "usage" || phase === "background-job") {
+  if (phase === "usage" || phase === "background-job" || phase === "dropped-hints") {
     process.env["SINGLE_AGENT_DROP_HINTS"] = "1";
   }
   if (phase.startsWith("park")) {
     process.env["SINGLE_AGENT_PARK_CLOCK"] = phase;
   }
-  // Every native change notification is lost: only bounded recovery can observe publication.
-  const lostHints = { watches: 0 };
-  if (phase === "dropped-hints") {
-    process.env["SINGLE_AGENT_DROP_HINTS"] = "1";
-    const watch = fs.watch;
-    // A real watcher whose change listener never runs.
-    fs.watch = (target, options) => {
-      lostHints.watches++;
-      return watch(target, typeof options === "function" ? {} : (options ?? {}), () => {
-        // Intentionally discard native change hints; recovery must observe publication.
-      });
-    };
-    syncBuiltinESMExports();
-  }
-  return lostHints;
 }
 
 /** @param {string} root */
