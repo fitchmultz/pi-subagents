@@ -15,7 +15,7 @@ import { getBrokerRuntimeDir } from "./paths.ts";
 
 export const BROKER_TRANSITION_NAME = "broker.transition";
 
-export interface TransitionRecord {
+interface TransitionRecord {
   readonly until: number;
   readonly pid?: number;
 }
@@ -106,14 +106,57 @@ export function clearBrokerTransition(pid: number, until?: number): void {
   }
 }
 
-/** An aborted handoff can revoke its own record, but not the incumbent's earlier window. */
-export function rollbackBrokerTransition(
-  pid: number,
-  previous: TransitionRecord | undefined,
-): void {
-  if (previous === undefined || previous.until <= Date.now()) {
-    clearBrokerTransition(pid);
-  } else if (readBrokerTransition()?.pid === pid) {
-    writeBrokerTransition(previous.until, previous.pid ?? process.pid);
+/** The recovery marker tracked by the serving broker, including one inherited on cold start. */
+export class BrokerTransition {
+  private record?: TransitionRecord;
+
+  track(until: number): void {
+    this.record = { until, pid: process.pid };
+  }
+
+  adopt(): number | undefined {
+    const record = readBrokerTransition();
+    if (record === undefined) {
+      return;
+    }
+    if (record.until > Date.now()) {
+      this.record = record;
+      return record.until;
+    }
+    if (record.pid !== undefined) {
+      clearBrokerTransition(record.pid, record.until);
+    }
+    return;
+  }
+
+  /** An aborted handoff can revoke its own record, but not the incumbent's earlier window. */
+  rollback(pid: number): void {
+    const previous = this.record;
+    if (previous === undefined || previous.until <= Date.now()) {
+      clearBrokerTransition(pid);
+    } else if (readBrokerTransition()?.pid === pid) {
+      writeBrokerTransition(previous.until, previous.pid ?? process.pid);
+    }
+  }
+
+  /** Retire an elapsed marker and return any remaining expiry. */
+  expire(): number | undefined {
+    if (this.record !== undefined && this.record.until <= Date.now()) {
+      this.clear();
+    }
+    return this.record?.until;
+  }
+
+  clear(): void {
+    const record = this.record;
+    if (record === undefined) {
+      return;
+    }
+    delete this.record;
+    try {
+      clearBrokerTransition(record.pid ?? process.pid, record.until);
+    } catch (error) {
+      console.error("Could not clear broker transition:", error);
+    }
   }
 }

@@ -42,12 +42,7 @@ import { SiblingGroups } from "./sibling-groups.ts";
 import { BROKER_RECOVERING, RecoveryRoster } from "./recovery.ts";
 import { StandbyCandidate, type StandbyProof } from "./standby-candidate.ts";
 import { StandbyIncumbent } from "./standby-incumbent.ts";
-import {
-  clearBrokerTransition,
-  readBrokerTransition,
-  rollbackBrokerTransition,
-  type TransitionRecord,
-} from "./transition.ts";
+import { BrokerTransition } from "./transition.ts";
 import {
   messageSender,
   normalizeMessage,
@@ -131,7 +126,7 @@ class IntercomBroker {
   private readonly server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
   private recoveryTimer?: NodeJS.Timeout;
-  private transition?: TransitionRecord;
+  private readonly transition = new BrokerTransition();
   private orphanTimer: NodeJS.Timeout | null = null;
   private nextOrphanSweepAt: number | null = null;
   private readonly socketPath: string;
@@ -193,7 +188,7 @@ class IntercomBroker {
           this.publication,
           previous,
         );
-        this.transition = { until, pid: process.pid };
+        this.transition.track(until);
         if (this.stopping) {
           return;
         }
@@ -202,14 +197,9 @@ class IntercomBroker {
         }
         this.parking.backfillOrphans();
       } else {
-        const transition = readBrokerTransition();
-        if (transition !== undefined) {
-          if (transition.until > Date.now()) {
-            this.transition = transition;
-            this.recovery.start(transition.until, transition.until);
-          } else if (transition.pid !== undefined) {
-            clearBrokerTransition(transition.pid, transition.until);
-          }
+        const until = this.transition.adopt();
+        if (until !== undefined) {
+          this.recovery.start(until, until);
         }
         this.publication.publish();
       }
@@ -290,7 +280,7 @@ class IntercomBroker {
       }
       try {
         this.publication?.rollback();
-        rollbackBrokerTransition(pid, this.transition);
+        this.transition.rollback(pid);
       } catch (error) {
         console.error("Broker upgrade rollback failed:", error);
       } finally {
@@ -348,10 +338,7 @@ class IntercomBroker {
 
   private scheduleRecoveryExpiry(): void {
     clearTimeout(this.recoveryTimer);
-    if (this.transition !== undefined && this.transition.until <= Date.now() && !this.control) {
-      this.clearTransition();
-    }
-    const markerExpiry = this.control ? undefined : this.transition?.until;
+    const markerExpiry = this.control ? undefined : this.transition.expire();
     const peerExpiry = this.recovery.nextExpiry();
     const next = Math.min(markerExpiry ?? Infinity, peerExpiry ?? Infinity);
     if (next !== Infinity) {
@@ -364,19 +351,6 @@ class IntercomBroker {
         },
         Math.max(0, next - Date.now()),
       ).unref();
-    }
-  }
-
-  private clearTransition(): void {
-    const transition = this.transition;
-    if (transition === undefined) {
-      return;
-    }
-    delete this.transition;
-    try {
-      clearBrokerTransition(transition.pid ?? process.pid, transition.until);
-    } catch (error) {
-      console.error("Could not clear broker transition:", error);
     }
   }
 
@@ -937,7 +911,7 @@ class IntercomBroker {
     console.log("Broker shutting down");
     clearTimeout(this.recoveryTimer);
     if (!reconnect && !this.control && !this.recovery.pending) {
-      this.clearTransition();
+      this.transition.clear();
     }
     this.placements.interrupt();
     for (const socket of this.sockets) {
