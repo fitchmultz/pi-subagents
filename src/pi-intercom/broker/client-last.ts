@@ -80,8 +80,9 @@ export class LastMessageRequests {
     query: LastMessageQuery,
     supported: ReadCapabilities,
     signal?: AbortSignal,
+    timeoutMs = this.timeoutMs,
   ): Promise<LastMessageResult> {
-    const result = await this.request(socket, target, query, supported, signal);
+    const result = await this.request(socket, target, query, supported, timeoutMs, signal);
     return isLastMessageResult(result) ? result : { error: "Invalid last-message response" };
   }
   async receipt(
@@ -89,8 +90,9 @@ export class LastMessageRequests {
     to: string,
     query: ReceiptQuery,
     supported: ReadCapabilities,
+    timeoutMs = this.timeoutMs,
   ): Promise<ReceiptResult> {
-    const result = await this.request(socket, to, query, supported);
+    const result = await this.request(socket, to, query, supported, timeoutMs);
     return isReceiptResult(result) ? result : { error: "Invalid receipt response" };
   }
   private async request(
@@ -98,6 +100,7 @@ export class LastMessageRequests {
     target: string | BrokerTarget,
     query: unknown,
     supported: ReadCapabilities,
+    timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<NativeReadResult> {
     signal?.throwIfAborted();
@@ -131,7 +134,7 @@ export class LastMessageRequests {
           }
         }
       };
-      this.pending.set(requestId, { resolve, reject }, this.timeoutMs, () => {
+      this.pending.set(requestId, { resolve, reject }, timeoutMs, () => {
         cancel();
         return new Error(LAST_MESSAGE_TIMEOUT_ERROR);
       });

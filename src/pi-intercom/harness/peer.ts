@@ -374,6 +374,11 @@ export class ExternalPeer {
         this.wakes.get(requestId)?.abort();
       }
     });
+    next.on("wakes_interrupted", () => {
+      if (this.client === next) {
+        this.cancelWakes();
+      }
+    });
     next.on("disconnected", (_error: Error, planned: boolean) => {
       if (this.client !== next) {
         return;
