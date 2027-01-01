@@ -373,7 +373,15 @@ export default async function fixture(
   };
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolCallId === "usage-step-0") {
-      fs.writeFileSync(path.join(root, "usage-tool-started"), "");
+      // Capture the first run's snapshot before yielding to its pending activity or watch callbacks.
+      const [telemetry] = fs.globSync("agent/sessions/agent-runs/*/*/telemetry.json", {
+        cwd: root,
+      });
+      writeFileAtomic.sync(
+        path.join(root, "usage-tool-started"),
+        telemetry === undefined ? "null" : fs.readFileSync(path.join(root, telemetry)),
+        { fsync: false },
+      );
       await holdUntilReleased("usage", ctx.signal);
     }
   });

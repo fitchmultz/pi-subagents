@@ -200,11 +200,14 @@ export function trackRunActivity(
     });
     return phase === "idle" ? "working" : phase;
   };
-  const publish = (): void => {
+  const publishUsage = (): void => {
     if (usageDirty) {
       usageDirty = false;
       refreshUsage?.();
     }
+  };
+  const publish = (): void => {
+    publishUsage();
     if (!dirty) {
       return;
     }
@@ -217,17 +220,16 @@ export function trackRunActivity(
       // Activity is best effort and must never interrupt the child.
     }
   };
-  const update = (changed = false, accounting = false): void => {
+  const update = (changed = false): void => {
     const phase = nextPhase();
     dirty ||= changed || phase !== activity.phase;
     if (phase !== activity.phase) {
       activity.phase = phase;
       activity.since = Date.now();
     }
-    usageDirty ||= accounting;
     // Pi awaits dispatch between events in a fast stream or tool batch. Coalesce
     // those transient states until the first I/O yield, without a debounce timer.
-    if ((dirty || usageDirty) && pending === undefined) {
+    if (dirty && pending === undefined) {
       pending = setImmediate(() => {
         pending = undefined;
         publish();
@@ -255,8 +257,7 @@ export function trackRunActivity(
       activity.recentTools.push({ name, ok: !event.isError, at: Date.now() });
       activity.recentTools = activity.recentTools.slice(-3);
     }
-    // Native assistant entries are already published before a tool starts.
-    update(true, event.type === "tool_execution_start");
+    update(true);
   };
   const onMessage = (
     event: Extract<AgentSessionEvent, { type: "message_start" | "message_update" | "message_end" }>,
@@ -272,6 +273,12 @@ export function trackRunActivity(
       setStalled(false);
     }
     streaming = event.type === "message_end" ? undefined : event.message;
+    if (event.type === "message_end" && refreshUsage !== undefined) {
+      usageDirty = true;
+      // Pi appends the entry after notifying subscribers in the same job.
+      // Refresh before tools can start, without flushing coalesced activity.
+      queueMicrotask(publishUsage);
+    }
     update();
   };
   const onLifecycle = (event: AgentSessionEvent): void => {
@@ -304,7 +311,8 @@ export function trackRunActivity(
     } else if (event.type === "turn_end") {
       streaming = undefined;
       activity.lastTurnAt = Date.now();
-      update(true, true);
+      usageDirty = true;
+      update(true);
     } else {
       onLifecycle(event);
     }
@@ -327,6 +335,7 @@ export function trackRunActivity(
     close() {
       unsubscribe();
       cancelPending();
+      usageDirty = false;
       setStalled(false);
       try {
         fs.rmSync(file, { force: true });

@@ -17,6 +17,7 @@ import {
   readValidated,
   usageDetails,
 } from "./records.mjs";
+import { telemetrySchema } from "../../../src/agent/contracts.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -184,10 +185,8 @@ export async function usage(fixture) {
   async function verifyLiveUsage() {
     const childFile = runDetails(receipt).sessionFile;
     assert.ok(childFile !== undefined, "the launch points to the native child journal");
-    await until(
-      () => fs.existsSync(path.join(root, "usage-tool-started")),
-      "the first tool is held",
-    );
+    const toolStarted = path.join(root, "usage-tool-started");
+    await until(() => fs.existsSync(toolStarted), "the first tool is held");
     const entries = sdk.SessionManager.open(childFile).getEntries();
     assert.equal(entries.filter(isAssistantEntry).length, 1);
     assert.equal(entries.filter(isToolResultEntry).length, 0);
@@ -209,6 +208,11 @@ export async function usage(fixture) {
     );
     assert.match(contentText(liveList), /1t \$0\.25/);
     assert.match(contentText(liveInspect), /1 turn, 0 compactions, \$0\.25/);
+    assert.deepEqual(
+      readValidated(telemetrySchema, toolStarted),
+      liveTelemetry,
+      "the first tool sees the published assistant usage before yielding",
+    );
   }
   fs.writeFileSync(path.join(root, "release-usage"), "");
   const first = await settled(receipt, "background child completion is physically published");
