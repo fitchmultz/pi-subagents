@@ -121,6 +121,7 @@ nodeTest(
     deferCleanup(t, () => first.close());
     await first.ensureConnected();
     const sender = new IntercomClient();
+    const left = once(sender, "session_left");
     deferCleanup(t, () => sender.disconnect());
     await sender.connect(
       {
@@ -144,9 +145,8 @@ nodeTest(
     writeFileSync(path.join(testRoot, "advance-clock"), "");
     const parked = path.join(dir, "parked.json");
     await waitFor(() => (existsSync(parked) ? true : undefined), 15_000);
-    const left = once(sender, "session_left");
     await first.close();
-    await left;
+    assert.deepEqual(await left, [first.peerId]);
     assert.equal((await sender.send(childId, { text: "ONE_RETAINED_WAKE" })).queued, true);
 
     // Hold the real broker's bytes until both length-prefixed frames can enter one data event.

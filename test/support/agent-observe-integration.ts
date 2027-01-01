@@ -181,14 +181,25 @@ export async function rejectUnavailableSelection(options: {
     return;
   }
   const shown = () => screen.getScreenLines().map(stripTerminalSequences).join("\n");
+  const unavailableId = path.basename(directory);
   publishUnavailable(options);
   options.reconcile?.();
   await until(
-    () => shown().includes("unavailable"),
-    "the wide side list publishes the unavailable run",
+    () => shown().includes("Issues 1"),
+    "the workbench counts the unavailable run as an issue",
     shown,
   );
-  terminal.click(screen, "unavailable");
+  assert.match(shown(), /◉ Active\b/u);
+  assert.ok(!shown().includes(unavailableId), "a never-active unavailable run stays out of Active");
+
+  terminal.send("3");
+  await until(
+    () => shown().includes("◉ All") && shown().includes(unavailableId),
+    "All shows the unavailable run",
+    shown,
+  );
+  assert.ok(shown().includes(content), "switching to All retains the healthy reading");
+  terminal.click(screen, unavailableId);
   await until(
     () => shown().includes("Saved child metadata is unavailable or belongs to another parent."),
     "the rejected selection displays its error",
@@ -197,4 +208,9 @@ export async function rejectUnavailableSelection(options: {
   assert.ok(shown().includes(content), "failed selection keeps the healthy reading on screen");
   fs.rmSync(directory, { recursive: true });
   options.reconcile?.();
+  await until(
+    () => shown().includes("Issues 0") && !shown().includes(unavailableId),
+    "the unavailable run disappears after removal",
+    shown,
+  );
 }

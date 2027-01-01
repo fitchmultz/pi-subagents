@@ -387,7 +387,7 @@ nodeTest(
     publishUnavailable(unavailable);
     reconcile();
     await until(
-      () => shown().includes("unavailable"),
+      () => shown().includes("Issues 1") && shown().includes(path.basename(unavailable.directory)),
       "the failed reading processes another published owner update",
       shown,
     );

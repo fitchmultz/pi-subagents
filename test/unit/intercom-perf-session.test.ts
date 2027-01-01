@@ -128,6 +128,7 @@ nodeDescribe("Intercom session and presence performance", () => {
       // 1. Live broker: immediate main disconnect preserves parked children for sibling mail + returning main.
       await startIsolatedBroker(t);
       const sibling = new IntercomClient();
+      const mainLeft = once(sibling, "session_left");
       const main = new IntercomClient();
       const child = new IntercomClient();
       for (const client of [sibling, main, child]) {
@@ -151,9 +152,8 @@ nodeDescribe("Intercom session and presence performance", () => {
       assert.equal(await child.park(), true);
       await child.disconnect();
 
-      const mainLeft = once(sibling, "session_left");
       await main.disconnect();
-      await mainLeft;
+      assert.deepEqual(await mainLeft, [rootId]);
 
       // Sibling queues mail while parent main is briefly disconnected (e.g. /reload).
       const receipt = await sibling.send(childId, { text: "reload retained wake" });
@@ -460,8 +460,10 @@ nodeDescribe("Intercom session and presence performance", () => {
     async (t) => {
       await startIsolatedBroker(t);
       const first = new IntercomClient();
+      const left = once(first, "session_left");
       const second = new IntercomClient();
       const main = new IntercomClient();
+      const mainSawDeparture = once(main, "session_left");
       const other = new IntercomClient();
       for (const client of [first, second, main, other]) {
         registerDisconnect(t, client);
@@ -528,10 +530,8 @@ nodeDescribe("Intercom session and presence performance", () => {
           }
         }
       }
-      const left = once(first, "session_left");
-      const mainSawDeparture = once(main, "session_left");
       await second.disconnect();
-      await left;
+      assert.deepEqual(await left, ["child-two"]);
       assert.deepEqual(await mainSawDeparture, ["child-two"]);
       assert.equal((await first.listSiblings()).length, 1);
       assert.equal(await other.listSiblings(), unrelated);
@@ -543,6 +543,7 @@ nodeDescribe("Intercom session and presence performance", () => {
     async (t) => {
       await startIsolatedBroker(t);
       const oldPeer = new IntercomClient();
+      const left = once(oldPeer, "session_left");
       const newPeer = new IntercomClient();
       const child = new IntercomClient();
       for (const client of [oldPeer, newPeer, child]) {
@@ -559,9 +560,8 @@ nodeDescribe("Intercom session and presence performance", () => {
       await newPeer.connect(newRoot, id);
       assert.notEqual(newPeer.sessionId, id, "an active ID cannot be claimed across roots");
       assert.equal(await oldPeer.listSiblings(), before);
-      const left = once(oldPeer, "session_left");
       await child.disconnect();
-      await left;
+      assert.deepEqual(await left, [id]);
       await child.connect(newRoot, id);
       assert.equal(child.sessionId, id);
       const after = await oldPeer.listSiblings();

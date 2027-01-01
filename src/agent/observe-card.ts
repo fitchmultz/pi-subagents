@@ -1,6 +1,10 @@
 import { stripVTControlCharacters } from "node:util";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import {
+  createCompactResultRenderer,
+  createIntercomCallRenderer,
+} from "../shared/intercom-tool-card.ts";
 import { isRecord } from "../shared/unknown.ts";
 import type { ViewedBlock, ViewedTool } from "./observe-client.ts";
 import type { ConversationPage } from "./journal-tail.ts";
@@ -9,7 +13,9 @@ import {
   Container,
   Text,
   ToolExecutionComponent,
+  truncateToVisualLines,
   truncateToWidth,
+  visibleWidth,
   createBashToolDefinition,
   createEditToolDefinition,
   createFindToolDefinition,
@@ -25,6 +31,16 @@ export interface CardOptions {
   cwd: string;
   hideThinking: boolean;
 }
+const observeCardPrimitives = {
+  Text,
+  truncateToWidth,
+  visibleWidth,
+  truncateToVisualLines,
+};
+const intercomRenderers = {
+  renderCall: createIntercomCallRenderer(observeCardPrimitives),
+  renderResult: createCompactResultRenderer(observeCardPrimitives),
+};
 const renderers = Object.entries({
   bash: createBashToolDefinition,
   edit: createEditToolDefinition,
@@ -41,12 +57,16 @@ function nativeTool(
   args: unknown,
   options: CardOptions,
 ): InstanceType<typeof ToolExecutionComponent> {
+  const definition =
+    name === "intercom"
+      ? intercomRenderers
+      : (renderers.find(([key]) => key === name)?.[1](options.cwd) ?? {});
   return new ToolExecutionComponent(
     name,
     id,
     args,
     { showImages: false, outputPad: 0 },
-    renderers.find(([key]) => key === name)?.[1](options.cwd) ?? {},
+    definition,
     options.tui,
     options.cwd,
   );
@@ -116,7 +136,8 @@ export function assistant(content: ViewedBlock[], streaming: boolean): Assistant
   };
 }
 
-type ToolPhase = "Preparing tool call" | "Running" | "Awaiting journal publication";
+const LIVE_UNSAVED_LABEL = "Live preview · not yet saved";
+type ToolPhase = "Preparing tool call" | "Running" | typeof LIVE_UNSAVED_LABEL;
 type LiveContent =
   | {
       readonly kind: "assistant";
@@ -130,6 +151,7 @@ type LiveContent =
       readonly component: InstanceType<typeof ToolExecutionComponent>;
       readonly status: InstanceType<typeof Text>;
       arguments: unknown;
+      preparing: boolean;
       progress:
         | { readonly kind: "unseen" }
         | { readonly kind: "shown"; readonly value: unknown; readonly phase: ToolPhase };
@@ -206,6 +228,18 @@ export class Card implements Component {
       ? display.preview.component
       : undefined;
   }
+  get needsCallArgs(): boolean {
+    const display = this.display;
+    if (display.kind === "published") {
+      return false;
+    }
+    return (
+      display.kind !== "live" ||
+      display.preview.kind !== "tool" ||
+      display.preview.preparing ||
+      projected(display.preview.arguments) === undefined
+    );
+  }
   private setLive(preview: LiveContent): void {
     const display: CardDisplay = { kind: "live", preview };
     this.state =
@@ -251,14 +285,16 @@ export class Card implements Component {
     options: CardOptions,
     previous: InstanceType<typeof ToolExecutionComponent> | undefined,
   ): InstanceType<typeof ToolExecutionComponent> {
+    const toolName = typeof message["toolName"] === "string" ? message["toolName"] : "tool";
     const tool =
-      previous ??
-      nativeTool(
-        typeof message["toolName"] === "string" ? message["toolName"] : "tool",
-        typeof message["toolCallId"] === "string" ? message["toolCallId"] : this.id,
-        args ?? {},
-        options,
-      );
+      previous !== undefined && args === undefined
+        ? previous
+        : nativeTool(
+            toolName,
+            typeof message["toolCallId"] === "string" ? message["toolCallId"] : this.id,
+            args ?? {},
+            options,
+          );
     tool.updateResult({
       content: blocks(message["content"])
         .filter((part) => part.type === "text")
@@ -266,6 +302,9 @@ export class Card implements Component {
           part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
         ),
       isError: message["isError"] === true,
+      ...(toolName === "intercom" && isRecord(message["details"])
+        ? { details: message["details"] }
+        : {}),
     });
     tool.setExpanded(this.expanded);
     this.content.addChild(tool);
@@ -274,6 +313,7 @@ export class Card implements Component {
   private configureTool(
     value: ViewedTool,
     options: CardOptions,
+    preparing: boolean,
   ): Extract<LiveContent, { kind: "tool" }> {
     const display = this.display;
     if (display.kind === "live" && display.preview.kind === "tool") {
@@ -291,6 +331,7 @@ export class Card implements Component {
       component,
       status,
       arguments: value.args,
+      preparing,
       progress: { kind: "unseen" },
     };
     this.setLive(live);
@@ -298,12 +339,13 @@ export class Card implements Component {
     return live;
   }
   updateTool(value: ViewedTool, options: CardOptions, preparing: boolean): void {
-    const live = this.configureTool(value, options);
+    const live = this.configureTool(value, options, preparing);
+    live.preparing = preparing;
     const ended = value.end !== undefined;
     const source = value.end ?? { result: value.partial, isError: false };
     let phase: ToolPhase = preparing ? "Preparing tool call" : "Running";
     if (ended) {
-      phase = "Awaiting journal publication";
+      phase = LIVE_UNSAVED_LABEL;
     }
     if (live.arguments !== value.args) {
       live.component.updateArgs(projected(value.args) ?? {});
@@ -316,7 +358,7 @@ export class Card implements Component {
       live.progress.phase !== phase
     ) {
       if (source.result !== undefined) {
-        this.preview(live.component, source.result, source.isError, !ended);
+        this.preview(live.component, value.name, source.result, source.isError, !ended);
       }
       live.status.setText(phase);
       live.progress = { kind: "shown", value: source.result, phase };
@@ -325,6 +367,7 @@ export class Card implements Component {
   }
   private preview(
     tool: InstanceType<typeof ToolExecutionComponent>,
+    toolName: string,
     value: unknown,
     isError: boolean,
     partial: boolean,
@@ -343,6 +386,9 @@ export class Card implements Component {
               part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
             ),
           isError,
+          ...(toolName === "intercom" && isRecord(result["details"])
+            ? { details: result["details"] }
+            : {}),
         },
         partial,
       );
@@ -368,7 +414,7 @@ export class Card implements Component {
       assistant(message.blocks.filter(Boolean), !message.ended),
       !message.ended,
     );
-    status.setText(message.ended ? "Awaiting journal publication" : "In progress");
+    status.setText(message.ended ? LIVE_UNSAVED_LABEL : "In progress");
     this.setLive({
       kind: "assistant",
       component,

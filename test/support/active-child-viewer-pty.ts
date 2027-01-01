@@ -847,7 +847,7 @@ class Proof {
       return screen.includes("Completed · end of transcript") && !screen.includes("Following live");
     }, "settled-child-row");
     const settled = this.screen();
-    assert.ok(!settled.includes("Awaiting journal publication"));
+    assert.ok(!settled.includes("Live preview · not yet saved"));
     assert.ok(!settled.includes("Following live"));
     this.capture("20-settled");
     await this.key("Escape");

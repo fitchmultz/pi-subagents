@@ -13,7 +13,7 @@ import { createObserveTuiSession } from "../support/agent-observe-tui.ts";
 import { assertDefined } from "../support/assertions.ts";
 
 nodeTest(
-  "native continuation keeps the failed attempt separate in Attention and All",
+  "native continuation keeps the original failed attempt separate in Issues and All",
   async (t) => {
     const provider = path.resolve("test/fixtures/agent-observe-continuation.ts");
     const { base, owner, runtime, terminal, shown, sendCommand } = await createObserveTuiSession(
@@ -45,14 +45,20 @@ nodeTest(
     );
     await runtime.session.waitForIdle();
 
-    const attention = sendCommand("/agents");
+    const issues = sendCommand("/agents");
     await until(
-      () => shown().includes("Attention 2") && shown().includes("unrelated-child"),
-      "both unresolved failures are visible in Attention",
+      () => shown().includes("◉ All 2") && shown().includes("Issues 2"),
+      "no live work opens on All, even when the session has recorded failures",
+      shown,
+    );
+    terminal.send("2");
+    await until(
+      () => shown().includes("◉ Issues 2") && shown().includes("unrelated-child"),
+      "both recorded failures are visible in Issues",
       shown,
     );
     terminal.send("\x1b");
-    await attention;
+    await issues;
 
     await until(
       () => branchReports(runtime.session.sessionManager).size === 2,
@@ -94,7 +100,7 @@ nodeTest(
       shown,
     );
     assert.doesNotMatch(shown(), /RETRY_ASSIGNMENT|RETRY_SUCCEEDED/u);
-    assert.match(shown(), /Attention 1.*All 3/u);
+    assert.match(shown(), /Issues 1.*All 3/u);
     assert.match(shown(), /Completed on retry/u);
     terminal.send("\x1b");
     await history;
@@ -110,8 +116,8 @@ nodeTest(
     terminal.send("2");
     terminal.send("a");
     await until(
-      () => shown().includes("◉ Attention 1") && shown().includes("UNRELATED_FAILURE_REPORT"),
-      "the Attention jump still reaches the unrelated failure",
+      () => shown().includes("◉ Issues 1") && shown().includes("UNRELATED_FAILURE_REPORT"),
+      "the issue shortcut still reaches the unrelated failure",
       shown,
     );
     assert.deepEqual(

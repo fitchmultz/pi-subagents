@@ -70,16 +70,16 @@ nodeTest(
         { requestedId: nativePeerId(native), onError: "fail", beforeConnect },
       );
 
-    const main = await connect("main-p");
+    const observe = (client: IntercomClient) => {
+      client.on("session_left", (id: string) =>
+        assert.notEqual(id, nativePeerId("child-p"), "parking is no departure"),
+      );
+    };
+    const main = await connect("main-p", "main-p", observe);
     const child = await connect("child-p");
-    const sender = await connect("sibling-p");
+    const sender = await connect("sibling-p", "main-p", observe);
     const childId = text(child.sessionId);
     const childPrefix = childId.slice(0, 8);
-    for (const client of [main, sender]) {
-      client.on("session_left", (id: string) =>
-        assert.notEqual(id, childId, "parking is no departure"),
-      );
-    }
     const wakes: string[] = [];
     main.on("wake", (id: string) => {
       wakes.push(id);

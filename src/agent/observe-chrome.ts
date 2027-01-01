@@ -1,6 +1,7 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component, Input } from "@earendil-works/pi-tui";
 import { plainText } from "./journal-tail.ts";
+import { activityFields, FIELD_SEPARATOR, fitLabel } from "./observe-label.ts";
 import {
   actionRow,
   actionText,
@@ -59,7 +60,6 @@ export interface TopBarOptions {
   readonly counts: TabCounts;
   readonly usageSummary?: string | undefined;
   readonly checking: boolean;
-  readonly error: string;
   readonly searching: boolean;
   readonly searchQuery: string;
   readonly searchInput: Input;
@@ -80,6 +80,7 @@ export interface InspectorHeaderOptions {
   readonly zoomed: boolean;
   readonly compactHeight: boolean;
   readonly focused?: boolean | undefined;
+  readonly duplicateName?: boolean | undefined;
   readonly hasBanner?: boolean | undefined;
   readonly now: number;
   readonly onToggleDetails: () => void;
@@ -304,13 +305,9 @@ type TopBarTab = {
 };
 
 function buildTabComponents(options: TopBarOptions): readonly TopBarTab[] {
-  const compact = options.width < 72;
   const specs: readonly { readonly id: ObserverFilter; readonly label: string }[] = [
     { id: "active", label: `Active ${options.counts.active}` },
-    {
-      id: "attention",
-      label: `${compact ? "Attn" : "Attention"} ${options.counts.attention}`,
-    },
+    { id: "issues", label: `Issues ${options.counts.issues}` },
     { id: "all", label: `All ${options.counts.all}` },
   ];
   return specs.map((spec) => {
@@ -339,25 +336,16 @@ function buildTopBarSuffix(options: TopBarOptions, available: number): string {
   if (available <= 0) {
     return "";
   }
-  const sep = options.theme.fg("dim", " · ");
-  const statusParts: string[] = [];
-  if (options.checking) {
-    statusParts.push(options.theme.fg("dim", "checking…"));
-  }
-  if (options.error.length > 0) {
-    statusParts.push(options.theme.fg("warning", "! error"));
-  }
+  const checking = options.checking ? options.theme.fg("dim", "checking…") : "";
   for (const usage of usageCandidates(options.usageSummary)) {
-    const joined = [options.theme.fg("muted", usage), ...statusParts].join(sep);
+    const scoped = options.theme.fg("muted", `All runs: ${usage}`);
+    const joined =
+      checking === "" ? scoped : `${scoped}${options.theme.fg("dim", " · ")}${checking}`;
     if (visibleWidth(joined) <= available) {
       return joined;
     }
   }
-  if (statusParts.length === 0) {
-    return "";
-  }
-  const statusOnly = statusParts.join(sep);
-  return visibleWidth(statusOnly) <= available ? statusOnly : "";
+  return visibleWidth(checking) <= available ? checking : "";
 }
 
 function buildSearchTrigger(options: TopBarOptions): {
@@ -443,7 +431,7 @@ export function buildTopBar(options: TopBarOptions): Component {
       ? tabs
       : tabs.filter((tab) => tab.id === options.tab && tab.width + 1 <= tabBudget);
   const spare = tabBudget - topBarTabsWidth(shownTabs, showTabSeparators);
-  const suffix = buildTopBarSuffix(options, spare - 1);
+  const suffix = buildTopBarSuffix(options, spare - 2);
 
   const row = new HStack([], { gap: 1 });
   row.addChild(new TruncatedText(titleText, 0, 0), {
@@ -451,63 +439,102 @@ export function buildTopBar(options: TopBarOptions): Component {
     shrink: 0,
   });
   appendTopBarTabs(row, shownTabs, theme, showTabSeparators);
-  if (spare > 1) {
-    row.addChild(new TruncatedText(suffix, 0, 0), { basis: 0, grow: 1, minSize: 0 });
+  if (spare > 0) {
+    row.addChild(new TruncatedText("", 0, 0), { basis: 0, grow: 1, minSize: 0 });
+  }
+  if (suffix !== "") {
+    row.addChild(new TruncatedText(suffix, 0, 0), {
+      basis: visibleWidth(suffix),
+      shrink: 0,
+    });
   }
   row.addChild(trigger.component, { basis: trigger.width, shrink: 0 });
   return row;
 }
 
-function appendInspectorControls(
-  row: InstanceType<typeof HStack>,
-  options: InspectorHeaderOptions,
-): void {
-  const { theme, width, drawerOpen, zoomed } = options;
+function inspectorControls(options: InspectorHeaderOptions, compact: boolean) {
+  const { drawerOpen, zoomed } = options;
   const details = drawerOpen ? "▾ details" : "▸ details";
   const zoom = zoomed ? "▾ split" : "▸ full";
-  const full = visibleWidth(details) + visibleWidth(zoom) + 3 <= width;
-  const controls = [
+  return [
     {
-      label: full ? details : "[i]",
+      label: compact ? "[i]" : details,
       active: drawerOpen,
       action: options.onToggleDetails,
     },
     {
-      label: full ? zoom : "[z]",
+      label: compact ? "[z]" : zoom,
       active: zoomed,
       action: options.onToggleZoom,
     },
   ];
-  let available = width - 1;
-  for (const { label, active, action } of controls) {
-    const basis = visibleWidth(label);
-    if (basis + 1 <= available) {
-      row.addChild(actionText(theme.fg(active ? "accent" : "muted", label), action), {
-        basis,
-        shrink: 0,
-      });
-      available -= basis + 1;
-    }
-  }
 }
 
-/** Sticky 2-row (or 1-row when compactHeight) Inspector header with fixed right-aligned controls. */
-export function buildInspectorHeader(options: InspectorHeaderOptions): Component {
+function inspectorTitle(options: InspectorHeaderOptions) {
   const { theme, row, position } = options;
   const glyph = statusGlyph(row);
   const posText =
     position !== undefined
-      ? theme.fg("dim", `[${position.index + 1}/${position.total}]`)
-      : theme.fg("dim", "[filtered]");
-  const shortId = theme.fg("dim", row.id.slice(0, 8));
-  const activity = theme.fg(activityColor(row), options.activity);
+      ? theme.fg("dim", `[${position.index + 1}/${position.total}] `)
+      : theme.fg("dim", "[filtered] ");
+  const suffix = options.duplicateName === true ? theme.fg("dim", ` ${row.id.slice(0, 8)}`) : "";
   const focus = options.focused === true ? theme.fg("accent", "◉ ") : "";
-  const baseLeft = `${focus}${posText} ${theme.fg(glyph.color, glyph.glyph)} ${theme.bold(row.name)} ${shortId}`;
-  const leftText =
-    options.width < 72 && options.hasBanner === true
-      ? baseLeft
-      : `${baseLeft}${theme.fg("dim", " · ")}${activity}`;
+  const marker = `${theme.fg(glyph.color, glyph.glyph)} `;
+  const activity =
+    options.hasBanner === true && (!row.live || (row.waitingCount ?? 0) > 0)
+      ? []
+      : activityFields(options.activity).map((field) => theme.fg(activityColor(row), field));
+  const activityWidth =
+    activity.length === 0
+      ? 0
+      : visibleWidth(FIELD_SEPARATOR) + Math.min(...activity.map(visibleWidth));
+  const candidate = (compact: boolean, withPosition: boolean) => {
+    const controls = inspectorControls(options, compact);
+    const prefix = `${focus}${withPosition ? posText : ""}${marker}`;
+    const available =
+      options.width - controls.reduce((used, { label }) => used + visibleWidth(label) + 1, 0);
+    return {
+      controls,
+      prefix,
+      available,
+      identityWidth: visibleWidth(`${prefix}${row.name}${suffix}`),
+    };
+  };
+  const fallback = candidate(true, false);
+  const layouts = [
+    candidate(false, true),
+    candidate(true, true),
+    candidate(false, false),
+    fallback,
+  ];
+  const layout =
+    layouts.find(({ available, identityWidth }) => available >= identityWidth + activityWidth) ??
+    layouts.find(({ available, identityWidth }) => available >= identityWidth) ??
+    fallback;
+  let available = options.width - 1;
+  const controls = layout.controls.filter(({ label }) => {
+    const needed = visibleWidth(label) + 1;
+    if (needed > available) {
+      return false;
+    }
+    available -= needed;
+    return true;
+  });
+  const width = available + 1;
+  const leadingWidth = visibleWidth(layout.prefix);
+  const id = leadingWidth + visibleWidth(suffix) < width ? suffix : "";
+  const name = truncateToWidth(row.name, Math.max(0, width - leadingWidth - visibleWidth(id)), "…");
+  const identity = `${layout.prefix}${theme.bold(name)}${id}`;
+  return {
+    leftText: fitLabel(identity, activity, width, theme.fg("dim", FIELD_SEPARATOR)),
+    controls,
+  };
+}
 
+/** Sticky 2-row (or 1-row when compactHeight) Inspector header with fixed right-aligned controls. */
+export function buildInspectorHeader(options: InspectorHeaderOptions): Component {
+  const { theme, row } = options;
+  const { leftText, controls } = inspectorTitle(options);
   const row1 = new HStack([], { gap: 1 });
   row1.addChild(new TruncatedText(leftText, 0, 0), {
     basis: 0,
@@ -515,7 +542,12 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
     shrink: 1,
     minSize: 0,
   });
-  appendInspectorControls(row1, options);
+  for (const { label, active, action } of controls) {
+    row1.addChild(actionText(theme.fg(active ? "accent" : "muted", label), action), {
+      basis: visibleWidth(label),
+      shrink: 0,
+    });
+  }
 
   if (options.compactHeight) {
     return row1;
@@ -575,7 +607,7 @@ function buildWaitingBanner(theme: ObserverTheme, row: ObserverRow): Component |
   return new TruncatedText(theme.fg("muted", `Waiting (${waitingCount})${summary}`), 0, 0);
 }
 
-/** Conditional 1-row Attention/Error/Waiting banner; undefined when normal. */
+/** Conditional 1-row outcome or waiting banner; undefined when normal. */
 export function buildStatusBanner(options: StatusBannerOptions): Component | undefined {
   const { theme, row } = options;
   const status = buildErrorBanner(theme, row) ?? buildWaitingBanner(theme, row);

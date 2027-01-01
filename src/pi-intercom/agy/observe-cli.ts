@@ -386,6 +386,9 @@ function selectInitialRun(store: ObserverStore, explicitRunId: string | undefine
   if (explicitRunId !== undefined && explicitRunId !== "") {
     return explicitRunId;
   }
+  if (store.inventoryFailed) {
+    return "";
+  }
   const live = store.inventory().filter((row) => row.live);
   return live.length === 1 ? (live[0]?.id ?? "") : "";
 }
@@ -487,7 +490,6 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
     onActivity: () => screen?.refreshActivity(),
   });
   store.setActivityLimit(16);
-  await store.scanNow();
 
   const keys = new layout.KeybindingsManager({
     ...layout.TUI_KEYBINDINGS,
@@ -588,18 +590,18 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
       }
     };
 
-    try {
-      refreshProbe();
+    const mount = (): void => {
       const mountedScreen = new ObserverScreen({
         data: {
           inventory: () => store.inventory(),
           allRows: () => store.allRows(),
           totalCount: () => store.totalCount(),
           checking: () => store.checking(),
+          inventoryFailed: () => store.inventoryFailed,
           row: (id) => store.row(id),
-          status: () => store.status(),
           error: () => store.error(),
           watch: (id) => store.watch(id),
+          requestRow: (id) => store.requestRow(id),
           details: (id) => store.details(id),
         },
         tui,
@@ -638,10 +640,17 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
       started = true;
       tui.start();
       tui.requestRender(true);
-    } catch (error) {
-      teardown();
-      reject(error instanceof Error ? error : new Error(errorMessage(error)));
-    }
+    };
+
+    // The initial scan already covers anything published before the watch was armed.
+    ensureWatch(dirWatch);
+    store
+      .scanNow()
+      .then(mount)
+      .catch((error: unknown) => {
+        teardown();
+        reject(error instanceof Error ? error : new Error(errorMessage(error)));
+      });
   });
 }
 
@@ -654,7 +663,7 @@ function usageText(): string {
     "--conversation <id> without --owner resolves active harness status files first, then falls back to agy.",
     "--pane <%id> (or implicit TMUX_PANE) resolves an agy pane from PocketMux; explicit panes must resolve.",
     "Keys: ↑↓/jk select or scroll, ←→ or [] switch agent, Tab switch pane, Shift+Tab/1-3 filter, / or Ctrl+F search,",
-    "      i/Ctrl+P details, z zoom/split, a next attention, Ctrl+T thinking, Enter/Ctrl+O expand, End live, Esc back/close, q/Ctrl+C quit.",
+    "      i/Ctrl+P details, z zoom/split, a next issue, Ctrl+T thinking, Enter/Ctrl+O expand, End live, Esc back/close, q/Ctrl+C quit.",
   ].join("\n");
 }
 

@@ -107,8 +107,9 @@ a parent. A child uses its main's ID for both. An offline parent does not erase
 sibling membership. Presence updates cannot change the registered group. Legacy
 or remote peers without lineage are standalone mains.
 
-Public Intercom clients and older protocol connections receive departure events
-by default. Pi's own extension uses roster changes and skips those raw events.
+Raw protocol connections receive `session_left` events by default if they omit
+`sessionLeft` at registration, including older clients. Pi, the bridge, external
+harnesses, remote commands, and the supported Node client opt out at registration.
 Parking keeps the identity in the roster and does not count as a departure.
 
 Pi launches a child with both `PI_INTERCOM_ROOT_SESSION_ID` and

@@ -10,6 +10,11 @@ import { connectIntercom } from "../../src/intercom-client.ts";
 import { IntercomClient, SendError } from "../../src/pi-intercom/broker/client.ts";
 import { MAX_FRAME_SIZE_BYTES, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
+import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
+import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
+import { joinLastBroker, joinSendBroker } from "../../src/pi-intercom/remote-client.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -381,11 +386,15 @@ nodeTest("broker sizes mail and broadcast frames once regardless of fan-out", as
   `),
   );
   const session = { cwd: ".", model: "fixture" };
-  const [sender, a, b] = await Promise.all([
-    connectPeer(t, session),
-    connectPeer(t, session),
-    connectPeer(t, session),
-  ]);
+  const sender = await connectPeer(t, session);
+  const a = new IntercomClient();
+  const b = new IntercomClient();
+  for (const observer of [a, b]) {
+    deferCleanup(t, () => observer.disconnect());
+  }
+  const first = once(a, "session_left");
+  const second = once(b, "session_left");
+  await Promise.all([a.connect(session), b.connect(session)]);
   const aId = text(a.sessionId);
   const senderId = text(sender.sessionId);
   let serialized = 0;
@@ -402,8 +411,6 @@ nodeTest("broker sizes mail and broadcast frames once regardless of fan-out", as
   );
   assert.equal(serialized, 1);
   assert.equal(record(record((await mail)[1])["content"])["text"], "hello 🦄");
-  const first = once(a, "session_left");
-  const second = once(b, "session_left");
   await sender.disconnect();
   assert.deepEqual(await Promise.all([first, second]), [[senderId], [senderId]]);
   assert.equal(readFileSync(marker, "utf8"), "message\nsession_left\n");
@@ -415,7 +422,7 @@ nodeTest("broker sizes mail and broadcast frames once regardless of fan-out", as
 });
 
 nodeTest(
-  "Pi-owned clients omit departures while late and legacy observers still receive them",
+  "owned clients omit departures while explicit and legacy observers still receive them",
   async (t) => {
     isolatedAgent(t);
     const cwd = text(process.env["HOME"]);
@@ -426,10 +433,16 @@ nodeTest(
       preloadFlags(`
       import { appendFileSync } from 'node:fs';
       import { Socket } from 'node:net';
+      const ids = new WeakMap();
       const write = Socket.prototype.write;
       Socket.prototype.write = function(chunk, ...args) {
-        if (Buffer.isBuffer(chunk) && chunk.toString('utf8', 4).startsWith('{"type":"session_left"')) {
-          appendFileSync(${JSON.stringify(marker)}, chunk.toString('utf8', 4) + '\\n');
+        if (Buffer.isBuffer(chunk)) {
+          const payload = chunk.toString('utf8', 4);
+          if (payload.startsWith('{"type":"registered"')) {
+            ids.set(this, JSON.parse(payload).sessionId);
+          } else if (payload.startsWith('{"type":"session_left"')) {
+            appendFileSync(${JSON.stringify(marker)}, JSON.stringify([ids.get(this), JSON.parse(payload)]) + '\\n');
+          }
         }
         return write.call(this, chunk, ...args);
       };
@@ -438,12 +451,56 @@ nodeTest(
     const { connection } = await connectionFixture(t, cwd);
     const native = await connection.ensure();
     const session = { cwd, model: "fixture" };
+    const node = await connectIntercom({ spawn: false, session: { ...session, name: "node" } });
+    deferCleanup(t, () => node.disconnect());
+    const bridge = new BridgeSession(
+      { allowed: () => true, losses: () => 0, lost: () => {}, retired: () => {} },
+      { name: "bridge", fingerprint256: "f".repeat(64), cwd },
+      Date.now() + 30_000,
+    );
+    deferCleanup(t, async () => {
+      bridge.close(new Fault(503, "shutdown", "Fixture closed"));
+      await bridge.settled();
+    });
+    await bridge.connect();
+    const harness = new ExternalPeer(
+      "departure-fixture",
+      loadConfig(() => undefined),
+      {
+        harness: "claude",
+        wakeStatusNote: () => "fixture",
+        deliverWake: () => Promise.resolve({ ok: false }),
+        readLastMessage: () => assert.fail("unexpected history request"),
+      },
+      { cwd, title: "harness" },
+    );
+    deferCleanup(t, () => harness.close());
+    await harness.ensureConnected();
+    await using reader = await joinLastBroker({ cwd, name: "remote-reader" });
+    const sender = await joinSendBroker({ cwd, name: "remote-sender" });
+    assertDefined(reader);
+    assertDefined(sender);
+    deferCleanup(t, () => sender.disconnect());
+
     const legacy = await connectRawPeer(t, { register: { session }, onError: "fail" });
-    const exported = await connectPeer(t, session);
+    const observer = new IntercomClient();
+    deferCleanup(t, () => observer.disconnect());
+    const notice = once(observer, "session_left", { signal: AbortSignal.timeout(3_000) });
+    await observer.connect({ ...session, name: "observer" });
     const departing = await connectPeer(t, session);
-    const notice = once(exported, "session_left");
     const id = text(departing.sessionId);
-    assert.ok((await native.listSessions()).some((peer) => peer.id === id));
+    const before = await native.listSessions();
+    const registeredIds = new Set(before.map((peer) => peer.id));
+    for (const peerId of [
+      node.sessionId,
+      harness.peerId,
+      reader.client.sessionId,
+      sender.sessionId,
+    ]) {
+      assert.ok(registeredIds.has(text(peerId)));
+    }
+    assert.ok(registeredIds.has(`remote-${"f".repeat(64)}`));
+    assert.ok(registeredIds.has(id));
     await departing.disconnect();
     assert.deepEqual(await notice, [id]);
     const frame = { type: "session_left", sessionId: id };
@@ -452,7 +509,14 @@ nodeTest(
       (await native.listSessions()).some((peer) => peer.id === id),
       false,
     );
-    assert.equal(readFileSync(marker, "utf8"), `${JSON.stringify(frame)}\n`.repeat(2));
+    const writes = readFileSync(marker, "utf8").trim().split("\n").sort();
+    assert.deepEqual(
+      writes,
+      [observer.sessionId, legacy.registered?.["sessionId"]]
+        .map((peerId) => JSON.stringify([peerId, frame]))
+        .sort(),
+      JSON.stringify(before.map((peer) => [peer.id, peer.name])),
+    );
   },
 );
 

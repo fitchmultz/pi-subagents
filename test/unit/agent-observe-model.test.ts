@@ -27,36 +27,44 @@ nodeTest("the roster changes layout at 72 and 120 columns", () => {
   assert.deepEqual([71, 72, 119, 120].map(breakpointOf), ["narrow", "medium", "medium", "wide"]);
 });
 
-nodeTest("Active puts unavailable runs first and keeps in-view settlements", () => {
-  const rows = [
-    row("waiting-old", "running", { waitingCount: 1, createdAt: 10 }),
-    row("running-old", "running", { createdAt: 20 }),
-    row("unreadable", "unavailable", { createdAt: 0 }),
-    row("finished", "completed"),
-    row("failed", "failed"),
-    row("interrupted", "interrupted", { endedAt: now - 1 }),
-    row("waiting-new", "running", { waitingCount: 2, createdAt: 50 }),
-    row("running-new", "running", { waitingCount: 0, createdAt: 60 }),
-    row("cancelled", "stopped", { endedAt: now - 1 }),
-    row("other", "stopped"),
-  ];
-  assert.deepEqual(groups(rows, "active"), [
-    ["Needs attention", "unreadable"],
-    ["Running", "running-new", "running-old"],
-    ["Waiting", "waiting-new", "waiting-old"],
-  ]);
-  const pinnedSettledIds = new Set(["finished", "failed", "interrupted", "cancelled"]);
-  assert.deepEqual(groups(rows, "active", { pinnedSettledIds }), [
-    ["Needs attention", "unreadable", "interrupted", "failed"],
-    ["Running", "running-new", "running-old"],
-    ["Waiting", "waiting-new", "waiting-old"],
-    ["Finished", "cancelled", "finished"],
-  ]);
-  assert.deepEqual(tabCounts(rows, 83), { active: 4, attention: 3, all: 83 });
-  assert.deepEqual(tabCounts(rows, 0), { active: 4, attention: 3, all: 10 });
-});
+nodeTest(
+  "Active shows live runs and keeps in-view settlements separate from unavailable runs",
+  () => {
+    const rows = [
+      row("waiting-old", "running", { waitingCount: 1, createdAt: 10 }),
+      row("running-old", "running", { createdAt: 20 }),
+      row("unreadable", "unavailable", { createdAt: 0 }),
+      row("finished", "completed"),
+      row("failed", "failed"),
+      row("interrupted", "interrupted", { endedAt: now - 1 }),
+      row("waiting-new", "running", { waitingCount: 2, createdAt: 50 }),
+      row("running-new", "running", { waitingCount: 0, createdAt: 60 }),
+      row("cancelled", "stopped", { endedAt: now - 1 }),
+      row("other", "stopped"),
+    ];
+    assert.deepEqual(groups(rows, "active"), [
+      ["Running", "running-new", "running-old"],
+      ["Waiting", "waiting-new", "waiting-old"],
+    ]);
+    const pinnedSettledIds = new Set([
+      "finished",
+      "failed",
+      "interrupted",
+      "cancelled",
+      "unreadable",
+    ]);
+    assert.deepEqual(groups(rows, "active", { pinnedSettledIds }), [
+      ["Running", "running-new", "running-old"],
+      ["Waiting", "waiting-new", "waiting-old"],
+      ["Unavailable", "unreadable"],
+      ["Finished", "cancelled", "interrupted", "failed", "finished"],
+    ]);
+    assert.deepEqual(tabCounts(rows, 83), { active: 4, issues: 3, all: 83 });
+    assert.deepEqual(tabCounts(rows, 0), { active: 4, issues: 3, all: 10 });
+  },
+);
 
-nodeTest("Attention groups unavailable, failed, and interrupted runs newest first", () => {
+nodeTest("Issues groups unavailable, failed, and interrupted runs newest first", () => {
   const rows = [
     row("lost-old", "interrupted", { createdAt: 10 }),
     row("lost-new", "interrupted", { createdAt: 20 }),
@@ -68,7 +76,7 @@ nodeTest("Attention groups unavailable, failed, and interrupted runs newest firs
     row("missing-old", "unavailable", { createdAt: 50 }),
     row("missing-new", "unavailable", { createdAt: 60 }),
   ];
-  assert.deepEqual(groups(rows, "attention"), [
+  assert.deepEqual(groups(rows, "issues"), [
     ["Unavailable", "missing-new", "missing-old"],
     ["Failed", "error-new", "error-old"],
     ["Interrupted", "lost-new", "lost-old"],
@@ -87,11 +95,12 @@ nodeTest("All orders live rows ahead of local settlement dates across a year bou
     row("unknown", "unavailable", { createdAt: 0 }),
   ];
   assert.deepEqual(groups(rows, "all"), [
-    ["Active", "unknown", "long-lived"],
+    ["Active", "long-lived"],
     ["Today", "latest", "early"],
     ["Yesterday", "cancelled"],
     ["2025-11-30", "older"],
     ["2025-02-03", "oldest"],
+    ["Unavailable", "unknown"],
   ]);
 });
 
@@ -232,7 +241,6 @@ nodeTest(
   "thinking badges use native theme colors and persistent mode overrides fixed effort",
   () => {
     for (const [thinking, color] of Object.entries({
-      off: "thinkingOff",
       minimal: "thinkingMinimal",
       low: "thinkingLow",
       medium: "thinkingMedium",
@@ -250,6 +258,7 @@ nodeTest(
       { text: "pers", color: "accent" },
     );
     assert.equal(formatThinkingBadge(row("run")), undefined);
+    assert.equal(formatThinkingBadge(row("run", "running", { thinking: "off" })), undefined);
   },
 );
 

@@ -24,7 +24,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { ProcessTerminal, TuiMainScreen, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { listDeviceLeads, RemoteDevices } from "../../src/pi-intercom/devices.ts";
-import { renderCompactResult } from "../../src/shared/compact-cards.ts";
+import { renderCompactResult, renderIntercomCall } from "../../src/shared/compact-cards.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import {
   assertDefined,
@@ -86,7 +86,7 @@ nodeTest(
       "cancelled-devices",
       params,
       {},
-      { renderResult: renderCompactResult },
+      { renderCall: renderIntercomCall, renderResult: renderCompactResult },
       new TuiMainScreen(new ProcessTerminal()),
       root,
     );

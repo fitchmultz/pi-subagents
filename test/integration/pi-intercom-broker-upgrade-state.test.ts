@@ -111,6 +111,7 @@ nodeTest(
     const main = new IntercomClient();
     const child = new IntercomClient();
     const observer = new IntercomClient();
+    const mainLeft = once(observer, "session_left");
     deferCleanup(t, async () => {
       await Promise.all([main.disconnect(), child.disconnect(), observer.disconnect()]);
     });
@@ -127,7 +128,6 @@ nodeTest(
     await child.connect({ ...base, name: "orphan-child", parentSessionId: root }, "orphan-child");
     assert.equal(await child.park(), true);
     await child.disconnect();
-    const mainLeft = once(observer, "session_left");
     await main.disconnect();
     assert.deepEqual(await mainLeft, [root]);
     assert.ok((await observer.listSessions()).some((session) => session.id === "orphan-child"));

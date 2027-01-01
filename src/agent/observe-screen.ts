@@ -10,7 +10,6 @@ import * as layout from "./observe-layout.ts";
 import { RosterList } from "./observe-list.ts";
 import {
   filterAndGroupRows,
-  isActiveRow,
   type ObserverFilter,
   type ObserverRow,
   type RunDetailsSnapshot,
@@ -60,7 +59,8 @@ export class ObserverScreen extends layout.VStack {
   private readonly seenLiveIds = new Set<string>();
   private readonly pinnedSettledIds = new Set<string>();
   private selected = "";
-  private lastAttentionTarget?: string | undefined;
+  private pendingRequest?: string | Watch | undefined;
+  private lastIssueTarget?: string | undefined;
   private pendingRevealId?: string | undefined;
   private readonly roster: RosterList;
   private readonly detailsDrawer: DetailsDrawer;
@@ -100,7 +100,9 @@ export class ObserverScreen extends layout.VStack {
       onToggleGroup: (groupKey) => this.toggleGroup(groupKey),
     });
     this.detailsDrawer = new DetailsDrawer({ theme: options.theme });
-    this.initializeSelection();
+    const requested = options.selected?.trim() ?? "";
+    this.pendingRequest = requested === "" ? undefined : requested;
+    this.selectInitial(Date.now(), this.sourceRows());
     this.structure();
   }
 
@@ -127,26 +129,71 @@ export class ObserverScreen extends layout.VStack {
     });
   }
 
-  private openRequested(requested: string, rows: readonly ObserverRow[]): void {
-    this.openNow(requested);
-    const targetId = this.reading?.watch.launch.id ?? requested;
-    const targetRow = this.options.data.row(targetId) ?? rows.find((row) => row.id === targetId);
-    this.filterTab = targetRow !== undefined && isActiveRow(targetRow) ? "active" : "all";
-    this.userSelectedTab = true;
-    this.paneFocus = this.reading !== undefined ? "inspector" : "roster";
-    this.pendingRevealId = this.selected;
-  }
-
-  private initializeSelection(): void {
-    const rows = this.sourceRows();
-    keymap.syncLiveSets(rows, this.seenLiveIds, this.pinnedSettledIds);
-    const requested = this.options.selected?.trim() ?? "";
-    if (requested.length > 0) {
-      this.openRequested(requested, rows);
+  private openPendingRequest(request: string | Watch): void {
+    const { data } = this.options;
+    if (data.inventoryFailed()) {
+      this.pendingRequest = typeof request === "string" ? request : request.launch.id;
       return;
     }
-    this.filterTab = keymap.chooseInitialTab(rows);
-    const first = this.visibleRoster(Date.now()).orderedIds[0];
+    let watch: Watch;
+    if (typeof request === "string") {
+      try {
+        watch = data.watch(request);
+        this.pendingRequest = watch;
+        data.requestRow(watch.launch.id);
+      } catch (error) {
+        this.pendingRequest = undefined;
+        this.selectionFailure = plainText(errorMessage(error));
+        return;
+      }
+    } else {
+      watch = request;
+    }
+    const row = data.row(watch.launch.id);
+    if (row === undefined) {
+      if (typeof request !== "string" && !data.checking()) {
+        this.pendingRequest = undefined;
+        this.selectionFailure = "The requested child run is no longer available.";
+      }
+      return;
+    }
+    this.pendingRequest = undefined;
+    if (!this.userSelectedTab) {
+      this.filterTab = row.live ? "active" : "all";
+    }
+    if (this.layoutMode !== "zoom-roster") {
+      this.paneFocus = "inspector";
+    }
+    this.pendingRevealId = row.id;
+    this.openNow(row.id, watch);
+    if (this.reading === undefined) {
+      this.paneFocus = "roster";
+    }
+  }
+
+  private selectInitial(now: number, rows: readonly ObserverRow[]): void {
+    const { data } = this.options;
+    if (
+      this.reading !== undefined ||
+      this.selected !== "" ||
+      this.selectionFailure !== "" ||
+      this.paneFocus === "search"
+    ) {
+      return;
+    }
+    if (this.pendingRequest !== undefined) {
+      this.openPendingRequest(this.pendingRequest);
+      return;
+    }
+    if (data.inventoryFailed()) {
+      return;
+    }
+    if (!this.userSelectedTab) {
+      // A partial archive cannot prove the session is idle. Keep Active open until
+      // a live run appears, or the scan completes and All becomes the default.
+      this.filterTab = data.checking() ? "active" : keymap.chooseInitialTab(rows);
+    }
+    const first = this.visibleRoster(now, rows).orderedIds[0];
     if (first !== undefined) {
       this.selected = first;
       this.pendingRevealId = first;
@@ -195,6 +242,7 @@ export class ObserverScreen extends layout.VStack {
     this.layoutMode = next.layoutMode;
     this.paneFocus = next.paneFocus;
     if (id !== undefined) {
+      this.pendingRequest = undefined;
       this.clearPendingOpen();
       this.selected = id;
       this.pendingRevealId = id;
@@ -222,6 +270,7 @@ export class ObserverScreen extends layout.VStack {
     if (id.length === 0) {
       return;
     }
+    this.pendingRequest = undefined;
     if (this.saved.has(id) || this.reading?.watch.launch.id === id) {
       this.openNow(id);
       return;
@@ -257,7 +306,7 @@ export class ObserverScreen extends layout.VStack {
     return reading;
   }
 
-  private openNow(id: string): void {
+  private openNow(id: string, resolved?: Watch): void {
     this.clearPendingOpen();
     this.connectionAttempt = undefined;
     if (id.length === 0) {
@@ -270,7 +319,7 @@ export class ObserverScreen extends layout.VStack {
       return;
     }
     try {
-      const watch = this.options.data.watch(id);
+      const watch = resolved ?? this.options.data.watch(id);
       const reading = this.saved.get(watch.launch.id) ?? this.createReading(watch);
       keymap.cacheReading(this.saved, watch.launch.id, reading, MAX_SAVED_READINGS);
       this.reading = reading;
@@ -451,13 +500,15 @@ export class ObserverScreen extends layout.VStack {
   }
 
   private snapshot(): string {
+    const { data } = this.options;
+    const rows = this.sourceRows();
     const watchedId = this.reading?.watch.launch.id ?? this.selected;
     return keymap.buildObservedSignature({
-      statusText: this.options.data.status(),
-      usageSummary: this.options.data.usageSummary?.() ?? "",
-      checking: this.options.data.checking(),
-      storeError: this.options.data.error(),
-      rows: this.sourceRows(),
+      totalCount: data.totalCount?.() ?? rows.length,
+      usageSummary: data.usageSummary?.() ?? "",
+      checking: data.checking(),
+      storeError: data.error(),
+      rows,
       client: this.connection.current,
       connecting: this.connection.connecting,
       selected: this.selected,
@@ -540,20 +591,7 @@ export class ObserverScreen extends layout.VStack {
     const now = Date.now();
     const visible = this.visibleRoster(now);
     this.pruneCollapsedGroups(visible.rows, now);
-    const autoOpen =
-      this.reading === undefined &&
-      this.selectionFailure.length === 0 &&
-      this.paneFocus !== "search" &&
-      visible.rows.length > 0;
-    if (autoOpen) {
-      if (!this.userSelectedTab && visible.orderedIds.length === 0) {
-        this.filterTab = keymap.chooseInitialTab(visible.rows);
-      }
-      const next = this.visibleRoster(now, visible.rows).orderedIds[0];
-      if (next !== undefined) {
-        this.openSelected(next, false);
-      }
-    }
+    this.selectInitial(now, visible.rows);
     this.reconcileVisibility();
     const previousDetails = this.detailsCache;
     if (this.drawerOpen) {
@@ -563,6 +601,7 @@ export class ObserverScreen extends layout.VStack {
   }
 
   private setFilterTab(next: ObserverFilter): void {
+    this.pendingRequest = undefined;
     this.clearPendingOpen();
     this.userSelectedTab = true;
     if (next !== this.filterTab) {
@@ -677,14 +716,14 @@ export class ObserverScreen extends layout.VStack {
     this.paint();
   }
 
-  private jumpNextAttention(): void {
+  private jumpNextIssue(): void {
     const now = Date.now();
     const visible = this.visibleRoster(now);
-    const plan = keymap.planAttentionJump({
+    const plan = keymap.planIssueJump({
       rows: visible.rows,
       visibleOrderedIds: visible.orderedIds,
-      currentId: keymap.resolveAttentionCursor({
-        lastAttentionTarget: this.lastAttentionTarget,
+      currentId: keymap.resolveIssueCursor({
+        lastIssueTarget: this.lastIssueTarget,
         selected: this.selected,
         watchedId: this.reading?.watch.launch.id,
         hasSelectionFailure: this.selectionFailure.length > 0,
@@ -708,7 +747,7 @@ export class ObserverScreen extends layout.VStack {
     if (groupKey !== undefined) {
       this.collapsedGroups.delete(groupKey);
     }
-    this.lastAttentionTarget = plan.nextId;
+    this.lastIssueTarget = plan.nextId;
     this.openSelected(plan.nextId, this.layoutMode === "zoom-roster");
   }
 
@@ -760,6 +799,7 @@ export class ObserverScreen extends layout.VStack {
           true,
         ),
       "open-search": () => {
+        this.pendingRequest = undefined;
         this.clearPendingOpen();
         this.paneFocus = "search";
         this.searchInput.focused = true;
@@ -775,7 +815,7 @@ export class ObserverScreen extends layout.VStack {
       "clear-search": () => this.clearSearch(),
       "toggle-details": () => this.toggleDetails(),
       "toggle-thinking": () => this.toggleThinking(),
-      "jump-attention": () => this.jumpNextAttention(),
+      "jump-issue": () => this.jumpNextIssue(),
     };
     if (intent.kind === "set-filter") {
       this.setFilterTab(intent.tab);
@@ -862,6 +902,7 @@ export class ObserverScreen extends layout.VStack {
       searchInput: this.searchInput,
       storeError: data.error(),
       selectionFailure: this.selectionFailure,
+      checkingSelection: this.pendingRequest !== undefined && !data.inventoryFailed(),
       failure: this.failure,
       selected: this.selected,
       collapsedGroups: this.collapsedGroups,
