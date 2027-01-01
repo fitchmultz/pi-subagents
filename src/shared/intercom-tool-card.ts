@@ -173,8 +173,8 @@ function collapsedMessagePreview(args: unknown): string | undefined {
   if (typeof args["message"] !== "string") {
     return undefined;
   }
-  const trimmed = sanitizeTerminalText(args["message"]).replace(/^\n+|\n+$/gu, "");
-  return trimmed.trim() === "" ? undefined : trimmed;
+  const message = sanitizeTerminalText(args["message"]).trimEnd();
+  return message === "" ? undefined : message.replace(/^\n+/u, "");
 }
 
 /** Structured receipt label for completed single-target Intercom sends. */
@@ -306,11 +306,9 @@ export function createIntercomCallRenderer(
   primitives: IntercomCardPrimitives,
 ): NonNullable<ToolDefinition["renderCall"]> {
   const { Text, truncateToWidth, visibleWidth, truncateToVisualLines } = primitives;
+  // Truncation inserts ANSI resets. Apply color only afterward to keep the card background.
   const fitPlain = (text: string, width: number): string =>
-    width <= 0
-      ? ""
-      : // Truncation inserts ANSI resets. Apply color only afterward to keep the card background.
-        stripVTControlCharacters(truncateToWidth(text, width, "…"));
+    width <= 0 ? "" : stripVTControlCharacters(truncateToWidth(text, width, "…"));
 
   const renderHeader = (header: CallHeader, theme: Theme, width: number): string => {
     if (visibleWidth(header.title) >= width) {
@@ -391,7 +389,7 @@ export function createIntercomCallRenderer(
           if (skippedCount > 0 && index === visualLines.length - 1) {
             body = visibleWidth(body) + 1 <= width ? `${body}…` : fitPlain(`${body}…`, width);
           }
-          lines.push(theme.fg("toolOutput", body));
+          lines.push(theme.fg("text", body));
         }
       }
       return lines;
