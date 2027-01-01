@@ -54,6 +54,8 @@ function matches(expected: StandbyIdentity, registration: Omit<StandbyIdentity, 
 export class StandbyCandidate {
   private readonly entries = new Map<string, Standby>();
   private readonly sockets = new WeakMap<Socket, string>();
+  private readonly registrations = new Map<Socket, () => void>();
+  private readonly promoted = Promise.withResolvers<undefined>();
   private readonly generation: string;
   private readonly register: Register;
   private owner: Socket | undefined;
@@ -186,13 +188,27 @@ export class StandbyCandidate {
     );
   }
 
-  start(): void {
+  deferRegistration(socket: Socket, admit: () => void): boolean {
+    if (!this.active || this.entries.size === 0) {
+      return false;
+    }
+    socket.pause();
+    this.registrations.set(socket, admit);
+    return true;
+  }
+
+  discardRegistration(socket: Socket): void {
+    this.registrations.delete(socket);
+  }
+
+  start(): Promise<void> {
     this.active = true;
     this.settle();
     if (this.entries.size > 0) {
       // A failed old cutoff must not retain other staged routes until registration expiry.
       this.timer = setTimeout(() => this.settle(true), BROKER_DISCONNECT_TIMEOUT_MS).unref();
     }
+    return this.promoted.promise;
   }
 
   private settle(expired = false): void {
@@ -236,5 +252,22 @@ export class StandbyCandidate {
         attached.socket.destroy(error instanceof Error ? error : undefined);
       }
     }
+    this.admitRegistrations();
+    this.promoted.resolve(undefined);
+  }
+
+  private admitRegistrations(): void {
+    for (const [socket, admit] of this.registrations) {
+      if (!writableSocket(socket)) {
+        continue;
+      }
+      try {
+        admit();
+        socket.resume();
+      } catch (error) {
+        socket.destroy(error instanceof Error ? error : undefined);
+      }
+    }
+    this.registrations.clear();
   }
 }

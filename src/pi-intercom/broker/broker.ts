@@ -225,20 +225,22 @@ class IntercomBroker {
       throw error;
     }
     this.serving = true;
-    this.standby.start();
+    const promoted = this.standby.start();
+    for (const socket of this.sockets) {
+      socket.resume();
+    }
+    // Drain pre-publication frames through the same registration gate as fresh connections.
     for (const admit of this.deferred.values()) {
       admit();
     }
     this.deferred.clear();
-    for (const socket of this.sockets) {
-      socket.resume();
-    }
     process.on("SIGTERM", () => this.shutdown());
     process.on("SIGINT", () => this.shutdown());
     console.log(`Intercom broker started (pid: ${process.pid})`);
     this.scheduleRecoveryExpiry();
     this.scheduleShutdownCheck();
     this.scheduleOrphanSweep();
+    await promoted;
   }
 
   private handleConnection(socket: net.Socket): void {
@@ -252,6 +254,7 @@ class IntercomBroker {
     socket.once("close", () => {
       this.sockets.delete(socket);
       this.deferred.delete(socket);
+      this.standby.discardRegistration(socket);
     });
     if ((!this.serving && !this.replacing) || this.fenced) {
       socket.pause();
@@ -527,7 +530,10 @@ class IntercomBroker {
     if (msg["type"] !== "register") {
       throw new Error(`Received ${String(msg["type"])} before register`);
     }
-    this.register(socket, msg, setId);
+    const admit = () => this.register(socket, msg, setId);
+    if (!this.standby.deferRegistration(socket, admit)) {
+      admit();
+    }
   }
 
   private advanceUpgrade(control: UpgradeControl, type: unknown): void {
