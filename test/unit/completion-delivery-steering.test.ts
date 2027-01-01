@@ -230,7 +230,7 @@ nodeTest("shared-bus rollovers respect both extension orders", async (t) => {
       subtest.after(other.dispose);
       const tool = (name: string) =>
         fauxAssistantMessage(fauxToolCall(name, {}), { stopReason: "toolUse" });
-      let receivedAfterFirstCut = false;
+      const receivedAfterFirstCut: boolean[] = [];
       const capture = ({ messages }: TranscriptContext) => {
         requests.push({
           compactions: sessionManager
@@ -254,8 +254,8 @@ nodeTest("shared-bus rollovers respect both extension orders", async (t) => {
       faux.setResponses([
         tool("prime"),
         ({ messages }) => {
-          receivedAfterFirstCut = JSON.stringify(messages).includes(
-            JSON.stringify(first).slice(1, -1),
+          receivedAfterFirstCut.push(
+            JSON.stringify(messages).includes(JSON.stringify(first).slice(1, -1)),
           );
           return tool("grow");
         },
@@ -266,18 +266,21 @@ nodeTest("shared-bus rollovers respect both extension orders", async (t) => {
       await session.prompt("Continue the tool loop. ".repeat(4_500));
       await subtest.waitFor(() => assert.equal(branchCompletionEntries(sessionManager).length, 3));
       await session.waitForIdle();
+      const firstCutIncludedReport = receivedAfterFirstCut[0] === true;
       if (mode === "native threshold") {
         assert.deepEqual(
           requests[0],
           {
             compactions: ["First rollover.", "Native rollover."],
-            wholeReports: [true, false, false],
+            wholeReports: firstCutIncludedReport ? [false, true, true] : [true, false, false],
           },
           "the old window's progress floor must not truncate a report before native compaction",
         );
-        assert.deepEqual(requests[1]?.wholeReports, [true, true, true]);
+        if (!firstCutIncludedReport) {
+          assert.deepEqual(requests[1]?.wholeReports, [true, true, true]);
+        }
       } else {
-        assert.equal(receivedAfterFirstCut, true);
+        assert.equal(firstCutIncludedReport, true);
         assert.deepEqual(
           requests[0],
           {

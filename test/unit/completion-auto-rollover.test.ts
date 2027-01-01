@@ -31,21 +31,27 @@ nodeTest(
     const ready = Promise.withResolvers<undefined>();
     const release = Promise.withResolvers<undefined>();
     let ended = 0;
-    const { session, faux, finish, inspect, sessionManager } = await createAttachedDeliverySession(
-      t,
-      {
+    const { session, faux, pi, finish, inspect, sessionManager } =
+      await createAttachedDeliverySession(t, {
         settings,
-        configure(pi) {
-          agents(pi);
-          pi.on("session_compact", (event) => {
+        configure(ext, { sessionManager: manager }) {
+          ext.on("session_compact", () => {
+            manager.appendCustomMessageEntry(
+              "checkpoint-context",
+              "Context added at commit.",
+              false,
+            );
+          });
+          agents(ext);
+          ext.on("session_compact", (event) => {
             compactions.push(event);
           });
-          pi.on("agent_end", () => {
+          ext.on("agent_end", () => {
             ended++;
           });
         },
-      },
-    );
+      });
+    const sends = t.mock.method(pi, "sendMessage");
     const receipts = () =>
       branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]);
     const requests: { ended: number; receipts: unknown[]; seen: boolean }[] = [];
@@ -74,6 +80,7 @@ nodeTest(
       await inspect(id);
       assert.deepEqual(compactions, [], "the provider is still preparing the checkpoint");
       assert.deepEqual(receipts(), []);
+      assert.equal(sends.mock.callCount(), 0);
       release.resolve(undefined);
       await prompting;
       await session.waitForIdle();
@@ -83,6 +90,13 @@ nodeTest(
       );
       assert.deepEqual(requests, [{ ended: 0, receipts: [id], seen: true }]);
       assert.deepEqual(receipts(), [id], "the original run records one receipt without a wake");
+      assert.deepEqual(
+        sends.mock.calls.map(({ arguments: [, options] }) => [
+          options?.deliverAs,
+          options?.triggerTurn,
+        ]),
+        [["steer", true]],
+      );
     } finally {
       release.resolve(undefined);
       await prompting;
@@ -97,6 +111,7 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
     "Exceeds the remaining budget.".padEnd(10 * KiB, "c"),
   ] as const;
   const admittedAtCommit: string[] = [];
+  const previews: boolean[] = [];
   const requests: number[][] = [];
   const attached = await createAttachedDeliverySession(t, {
     settings: { ...settings, steeringMode },
@@ -108,8 +123,9 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
           await attached.inspect(report.launch.id);
         }
       });
-      pi.on("session_compact", ({ reason }) => {
-        assert.equal(reason, "threshold");
+      pi.on("session_compact", (event) => {
+        assert.equal(event.reason, "threshold");
+        previews.push("pendingMessages" in event);
         admittedAtCommit.push(
           ...sends.mock.calls.map(({ arguments: [message] }) =>
             String(record(message.details)["id"]),
@@ -146,6 +162,8 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
   assert.equal(requests[0]?.[0], 0);
   if (steeringMode === "one-at-a-time") {
     assert.deepEqual(requests[0], [0]);
+  } else if (previews.includes(true)) {
+    assert.deepEqual(requests[0], [0, 1]);
   }
   assert.ok(requests.some((request) => request.includes(1)));
   assert.deepEqual(requests.at(-1), [0, 1, 2]);
@@ -174,6 +192,7 @@ nodeTest("late routed request preflight admits a report at its automatic commit"
   let continued = false;
   let admitted = 0;
   let reportId = "";
+  const previews: boolean[] = [];
   const output = "Child completed during routed preflight.";
   const requests: boolean[] = [];
   const attached = await createAttachedDeliverySession(t, {
@@ -201,8 +220,9 @@ nodeTest("late routed request preflight admits a report at its automatic commit"
       pi.on("turn_start", ({ turnIndex }) => {
         continued ||= turnIndex > 0;
       });
-      pi.on("session_compact", ({ reason }) => {
-        assert.equal(reason, "threshold");
+      pi.on("session_compact", (event) => {
+        assert.equal(event.reason, "threshold");
+        previews.push("pendingMessages" in event);
         assert.equal(continued, true, "this cut ran after the next steering selection");
         admitted = sends.mock.callCount();
       });
@@ -231,6 +251,9 @@ nodeTest("late routed request preflight admits a report at its automatic commit"
   await session.prompt("Read the data. ".padEnd(48 * KiB, "x"));
   await session.waitForIdle();
   assert.equal(admitted, 1, "the report was queued before releasing request preflight");
+  if (previews.includes(true)) {
+    assert.equal(requests[0], true);
+  }
   assert.equal(requests.at(-1), true);
   assert.deepEqual(
     branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
@@ -316,6 +339,108 @@ nodeTest("the first owed request can take reports from pre-prompt and post-run c
         branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
         [id],
       );
+    });
+  }
+});
+
+nodeTest("a rollover reserves room for input selected for the new request", async (t) => {
+  for (const mode of [
+    "pre-prompt",
+    "pre-prompt batch",
+    "during the checkpoint",
+    "post-run follow-up",
+    "post-run steer",
+  ] as const) {
+    await t.test(mode, async (subtest) => {
+      const input = "A large owner input. ".padEnd(36_000, "u");
+      const initial = mode === "pre-prompt batch" ? "Read the added context." : input;
+      const prePrompt = mode === "pre-prompt" || mode === "pre-prompt batch";
+      const during = mode === "during the checkpoint";
+      const output = ["First report.".padEnd(10_700, "a"), "Second report.".padEnd(10_700, "b")];
+      const previews: string[] = [];
+      let cuts = 0;
+      let first: { admitted: unknown[]; cuts: number; containsInput: boolean } | undefined;
+      const { session, faux, pi, finish, inspect, sessionManager } =
+        await createAttachedDeliverySession(subtest, {
+          settings: { ...settings, steeringMode: "all" },
+          configure(ext) {
+            agents(ext);
+            ext.on("before_agent_start", (event) => {
+              if (!prePrompt || event.messageType !== "user" || event.prompt !== initial) {
+                return;
+              }
+              event.systemPromptOptions.sections["fixture_update"] = "Changed system context.";
+              if (mode === "pre-prompt batch") {
+                return {
+                  message: { customType: "startup-context", content: input, display: false },
+                };
+              }
+              return;
+            });
+            ext.on("session_compact", (event) => {
+              cuts++;
+              if (during && "pendingMessages" in event) {
+                previews.push(event.type);
+              }
+            });
+            ext.on("agent_start", (event) => {
+              if (!during && cuts > 0 && "pendingMessages" in event) {
+                previews.push(event.type);
+              }
+            });
+          },
+        });
+      if (prePrompt) {
+        session.setAutoCompactionEnabled(false);
+        faux.setResponses([fauxAssistantMessage("Old context seeded.")]);
+        await session.prompt(oldPrompt);
+        session.setAutoCompactionEnabled(true);
+      }
+      const sends = subtest.mock.method(pi, "sendMessage");
+      const capture = ({ messages }: TranscriptContext) => {
+        if (session.isCompacting) {
+          return fauxAssistantMessage("Another checkpoint.");
+        }
+        first ??= {
+          cuts,
+          admitted: sends.mock.calls.map(
+            ({ arguments: [message] }) => record(message.details)["id"],
+          ),
+          containsInput: JSON.stringify(messages).includes(input),
+        };
+        return fauxAssistantMessage("Continued.");
+      };
+      const checkpoint = async () => {
+        if (!prePrompt) {
+          await session.prompt(input, {
+            streamingBehavior: mode === "post-run follow-up" ? "followUp" : "steer",
+          });
+        }
+        for (const report of output) {
+          await inspect(finish(report).launch.id);
+        }
+        return fauxAssistantMessage("Checkpoint.");
+      };
+      const responses = [checkpoint, capture, capture, capture, capture];
+      if (during) {
+        faux.setResponses([listRuns(), ...responses]);
+      } else if (prePrompt) {
+        faux.setResponses(responses);
+      } else {
+        faux.setResponses([fauxAssistantMessage("Original turn complete."), ...responses]);
+      }
+      await session.prompt(prePrompt ? initial : oldPrompt);
+      await session.waitForIdle();
+      assert.deepEqual(
+        branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
+        ["report-1", "report-2"],
+      );
+      if (previews.length === 0 && (during || mode === "pre-prompt batch")) {
+        assert.equal(first?.containsInput, true);
+        assert.equal(first.admitted[0], "report-1");
+        return;
+      }
+      assert.deepEqual(first, { cuts: 1, admitted: ["report-1"], containsInput: true });
     });
   }
 });

@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
+  AgentStartEvent,
   ExtensionAPI,
   ExtensionContext,
   SessionCompactEvent,
@@ -29,6 +31,10 @@ import type { Observer } from "./observe.ts";
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
 type WatchdogCheck = "expiry" | "boundary";
 type DeferredPhase = "compaction" | "compacted" | "threshold-compacted" | "failed" | "tree";
+// Fitch Pi can preview the full input at these hooks. Official Pi exposes no such field.
+interface PendingSteeringPreview {
+  readonly pendingMessages?: readonly AgentMessage[];
+}
 
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
@@ -340,7 +346,7 @@ export class CompletionCoordinator {
     this.scheduleTreeRecheck();
   }
   endDeferredPhase(
-    event: SessionCompactEvent | SessionCompactFailedEvent,
+    event: (SessionCompactEvent & PendingSteeringPreview) | SessionCompactFailedEvent,
     context: ExtensionContext,
   ): void {
     if (event.willRetry) {
@@ -357,7 +363,10 @@ export class CompletionCoordinator {
         this.deferredPhase = "failed";
       } else {
         this.deferredPhase = event.reason === "threshold" ? "threshold-compacted" : "compacted";
-        if (this.admitAfterCompaction(context, "commit")) {
+        if (
+          event.reason === "threshold" &&
+          this.admitAfterCompaction(context, event.pendingMessages)
+        ) {
           return;
         }
       }
@@ -393,12 +402,29 @@ export class CompletionCoordinator {
       this.endTreeDeferredPhase();
     }
   }
-  admitAfterCompaction(context: ExtensionContext, at: "commit" | "agent_start"): boolean {
-    if (this.deferredPhase !== "threshold-compacted") {
-      return false;
+  startAgent(event: AgentStartEvent & PendingSteeringPreview, context: ExtensionContext): void {
+    if (this.deferredPhase === "threshold-compacted" && context.signal !== undefined) {
+      const pending = event.pendingMessages;
+      if (pending !== undefined) {
+        this.admitAfterCompaction(context, pending);
+      }
+      // The common SDK emits the incoming message before it is journaled or
+      // steering is selected. Fall back to that message when there is no preview.
+      return;
     }
-    const pending = this.steering.commitCompaction(context, at, (messages) =>
-      committedWaveTokens(context, messages, this.compactionSettings),
+    this.endCompactionIfComplete();
+  }
+  endInput(context: ExtensionContext, message: AgentMessage): void {
+    if (this.deferredPhase === "threshold-compacted") {
+      this.admitAfterCompaction(context, [message]);
+    }
+  }
+  private admitAfterCompaction(
+    context: ExtensionContext,
+    messages: readonly AgentMessage[] | undefined,
+  ): boolean {
+    const pending = this.steering.commitCompaction(context, messages, (input) =>
+      committedWaveTokens(context, input, this.compactionSettings),
     );
     if (pending === undefined) {
       return false;

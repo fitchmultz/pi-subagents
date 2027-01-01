@@ -710,12 +710,10 @@ class AgentRuntime {
       this.pi.on("session_before_tree", (event) => {
         this.completion?.beginDeferredPhase("tree", event.signal);
       });
-      this.pi.on("agent_start", (_event, ctx) => {
+      this.pi.on("agent_start", (event, ctx) => {
+        this.steering?.clear();
         this.steering?.startRun(ctx.signal);
-        if (this.completion?.admitAfterCompaction(ctx, "agent_start") !== true) {
-          this.steering?.clear();
-          this.completion?.endCompactionIfComplete();
-        }
+        this.completion?.startAgent(event, ctx);
         this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());
@@ -748,7 +746,10 @@ class AgentRuntime {
         },
         { assistantMessageEventTypes: ["toolcall_start", "toolcall_delta", "toolcall_end"] },
       );
-      this.pi.on("message_end", ({ message }) => {
+      this.pi.on("message_end", ({ message }, ctx) => {
+        if (message.role === "user" || message.role === "custom") {
+          this.completion?.endInput(ctx, message);
+        }
         if (message.role === "assistant") {
           this.steering?.clear();
         }

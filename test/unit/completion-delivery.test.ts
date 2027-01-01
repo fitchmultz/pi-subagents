@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type {
-  SessionBeforeCompactEvent,
   SessionCompactEvent,
   SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -44,25 +43,6 @@ function compactEvent(willRetry: boolean): SessionCompactEvent {
       firstKeptEntryId: "first",
       tokensBefore: 95_000,
     },
-  };
-}
-
-function beforeCompactEvent(): SessionBeforeCompactEvent {
-  return {
-    type: "session_before_compact",
-    preparation: {
-      firstKeptEntryId: "first",
-      messagesToSummarize: [],
-      turnPrefixMessages: [],
-      isSplitTurn: false,
-      tokensBefore: 95_000,
-      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-      settings: { enabled: true, reserveTokens: 64_000, keepRecentTokens: 20_000 },
-    },
-    branchEntries: [],
-    reason: "threshold",
-    willRetry: false,
-    signal: new AbortController().signal,
   };
 }
 
@@ -180,72 +160,6 @@ nodeTest(
 );
 
 nodeTest(
-  "agent_start clears a completed compaction deferral so busy parents receive notices immediately",
-  async (t) => {
-    const reached = Promise.withResolvers<undefined>();
-    const release = Promise.withResolvers<undefined>();
-    const { session, pi, faux, sessionManager, finish, inspect } =
-      await createAttachedDeliverySession(t, {
-        beforeSettle: () => {
-          reached.resolve(undefined);
-          return release.promise;
-        },
-      });
-    const sent = t.mock.method(pi, "sendMessage", (message: Completion["message"]) => {
-      sessionManager.appendCustomMessageEntry(
-        message.customType,
-        message.content,
-        true,
-        message.details,
-      );
-    });
-    faux.setResponses([fauxAssistantMessage("Busy reply.")]);
-    let busy: Promise<void> | undefined;
-    try {
-      busy = session.prompt("Start a busy turn.");
-      await reached.promise;
-      assert.equal(session.isIdle, false);
-      const first = finish("Completed first during compaction.").launch.id;
-      const second = finish("Completed second during compaction.").launch.id;
-      await session.extensionRunner.emit(beforeCompactEvent());
-      await inspect(first);
-      assert.equal(sent.mock.callCount(), 0);
-      await session.extensionRunner.emit({ type: "agent_start" });
-      await inspect(first);
-      assert.equal(
-        sent.mock.callCount(),
-        0,
-        "agent_start before session_compact must keep active compaction deferred",
-      );
-      await session.extensionRunner.emit(compactEvent(false));
-      await flushImmediates();
-      await inspect(first);
-      assert.equal(sent.mock.callCount(), 0, "busy flushRecheck still defers delivery");
-      await session.extensionRunner.emit({ type: "agent_start" });
-      await inspect(first);
-      assert.equal(session.isIdle, false);
-      assert.equal(sent.mock.callCount(), 2);
-      const delivered = sent.mock.calls.map(({ arguments: [message] }) =>
-        String(record(message.details)["id"]),
-      );
-      delivered.sort((left, right) => left.localeCompare(right));
-      const expected = [first, second].sort((left, right) => left.localeCompare(right));
-      assert.deepEqual(delivered, expected);
-      for (const call of sent.mock.calls) {
-        const options = call.arguments[1];
-        assert.ok(options);
-        assert.equal(options.triggerTurn, true, "busy delivery steers immediately");
-        assert.equal(options.deliverAs, "steer");
-      }
-    } finally {
-      release.resolve(undefined);
-      await busy;
-    }
-    await session.waitForIdle();
-  },
-);
-
-nodeTest(
   "staggered scans share a ledger through overflow retry until tree, idle compact or settled",
   async (t) => {
     const { session, pi, finish, inspect, sessionManager } = await createAttachedDeliverySession(t);
@@ -337,90 +251,6 @@ nodeTest(
       );
     });
     await session.waitForIdle();
-  },
-);
-
-nodeTest(
-  "a completion during automatic rollover reaches the ongoing tool loop before it yields",
-  { timeout: 5_000 },
-  async (t) => {
-    const output = "Child finished while the parent was compacting.";
-    const inspectCallId = "inspect-completed-child";
-    let id = "";
-    let ended = 0;
-    const compactions: SessionCompactEvent[] = [];
-    const { session, faux, sessionManager } = await createAttachedDeliverySession(t, {
-      // Turn the faux model's 128k context window into a 2k compaction threshold.
-      settings: { compaction: { enabled: true, reserveTokens: 126_000, keepRecentTokens: 1 } },
-      configure(pi, { finish }) {
-        agents(pi);
-        pi.on("session_before_compact", ({ reason }) => {
-          if (reason === "threshold") {
-            id = finish(output).launch.id;
-          }
-        });
-        pi.on("session_compact", (event) => {
-          compactions.push(event);
-        });
-        pi.on("agent_end", () => {
-          ended += 1;
-        });
-      },
-    });
-    const receiptIds = () =>
-      branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]);
-    let continuedAfterRollover = false;
-    let beforeYield:
-      | { ended: number; inspected: boolean; receipts: unknown[]; seen: boolean }
-      | undefined;
-    faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("agent_runs", { action: "list" }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage("The parent is continuing a tool loop."),
-      () => {
-        continuedAfterRollover = compactions.length === 1 && session.isStreaming && ended === 0;
-        // Inspect is a real reconciliation path, so the result need not wait for a watch hint.
-        return fauxAssistantMessage(
-          fauxToolCall("agent_runs", { action: "inspect", id }, { id: inspectCallId }),
-          { stopReason: "toolUse" },
-        );
-      },
-      ({ messages }) => {
-        beforeYield = {
-          ended,
-          inspected: messages.some(
-            (message) =>
-              message.role === "toolResult" &&
-              message.toolCallId === inspectCallId &&
-              !message.isError,
-          ),
-          receipts: receiptIds(),
-          seen: messages.some(
-            (message) =>
-              message.role === "user" && JSON.stringify(message.content).includes(output),
-          ),
-        };
-        return fauxAssistantMessage("Finished the original tool loop.");
-      },
-      fauxAssistantMessage("Finished the late wake-up."), // Baseline recovery after the parent yields.
-    ]);
-
-    await session.prompt("Continue the tool loop. ".repeat(400));
-    await t.waitFor(() => assert.deepEqual(receiptIds(), [id]));
-    await session.waitForIdle();
-    assert.notEqual(id, "");
-    assert.deepEqual(
-      compactions.map(({ reason, willRetry }) => [reason, willRetry]),
-      [["threshold", false]],
-    );
-    assert.equal(continuedAfterRollover, true, "the original tool loop continued after compaction");
-    assert.deepEqual(receiptIds(), [id], "settlement did not duplicate the receipt");
-    assert.deepEqual(
-      beforeYield,
-      { ended: 0, inspected: true, receipts: [id], seen: true },
-      "the child report must reach the same running parent before agent_end",
-    );
   },
 );
 

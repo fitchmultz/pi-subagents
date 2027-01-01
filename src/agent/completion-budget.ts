@@ -1,10 +1,10 @@
 import * as fs from "node:fs";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   SettingsManager,
   shouldCompact,
   type ExtensionAPI,
   type ExtensionContext,
-  type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { readOutputBytes } from "../shared/output-page.ts";
 import { projectedTokens, type SteeringBudget } from "./steering-budget.ts";
@@ -61,7 +61,7 @@ function remainingWaveTokens(
 
 export function committedWaveTokens(
   context: ExtensionContext,
-  pending: TurnEndEvent["context"]["pendingMessages"],
+  pending: readonly AgentMessage[],
   settings: ReturnType<typeof createCompactionBudgetReader>,
 ): number | undefined {
   const usage = context.getContextUsage();

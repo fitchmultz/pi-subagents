@@ -1,6 +1,8 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
   estimateTokens,
+  getLatestCompactionEntry,
   type ExtensionAPI,
   type ExtensionContext,
   type TurnEndEvent,
@@ -8,7 +10,7 @@ import {
 import { isRecord } from "../shared/unknown.ts";
 
 const channel = "pi-posthorse:steering-budget";
-type Messages = TurnEndEvent["context"]["contextMessages"];
+type Messages = readonly AgentMessage[];
 type Preview =
   | { readonly kind: "replace"; readonly tokens: number }
   | { readonly kind: "tail"; readonly delta: number };
@@ -112,7 +114,7 @@ function currentProposal(event: TurnEndEvent, proposal: Decision): Decision {
   return proposal;
 }
 
-function pendingReports(messages: TurnEndEvent["context"]["pendingMessages"]): number {
+function pendingReports(messages: Messages): number {
   let bytes = 0;
   for (const message of messages) {
     if (
@@ -134,13 +136,25 @@ function compactionLeaf({ sessionManager }: ExtensionContext) {
   return entry?.type === "compaction" ? entry : undefined;
 }
 
+function latestCompaction({ sessionManager }: ExtensionContext) {
+  // Fitch Pi can read branch metadata without loading disk-backed media. Official Pi ignores
+  // the second argument and already keeps the branch in memory.
+  const source: {
+    readonly getBranch: (
+      fromId?: string,
+      options?: { images: "defer" },
+    ) => ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+  } = sessionManager;
+  return getLatestCompactionEntry(source.getBranch(undefined, { images: "defer" }));
+}
+
 /** One session's rendezvous between Pi's turn_end and Posthorse's synchronous decision. */
 export class SteeringBudget {
   private unsubscribe: (() => void) | undefined;
   private publisherFollows = false;
   private boundary: Boundary = { kind: "live" };
   private runSignal: AbortSignal | undefined;
-  private pendingMessages: TurnEndEvent["context"]["pendingMessages"] = [];
+  private pendingMessages: Messages = [];
 
   startRun(signal: AbortSignal | undefined): void {
     this.runSignal = signal;
@@ -240,27 +254,25 @@ export class SteeringBudget {
 
   commitCompaction(
     context: ExtensionContext,
-    at: "commit" | "agent_start",
-    price: (pending: TurnEndEvent["context"]["pendingMessages"]) => number | undefined,
+    pending: Messages | undefined,
+    price: (pending: Messages) => number | undefined,
   ): number | undefined {
     const { signal } = context;
-    if (signal === undefined || signal.aborted) {
-      return;
-    }
     // A low-level run already owns the next request. Otherwise wait for Pi to
     // start it, so a terminal cut cannot create a continuation by steering.
-    if (at === "commit" && this.runSignal !== signal) {
+    if (signal === undefined || signal.aborted || this.runSignal !== signal) {
       return;
     }
-    const entry = compactionLeaf(context);
-    if (entry === undefined) {
+    const entry = latestCompaction(context);
+    if (entry === null) {
       return;
     }
-    const pendingBytes = pendingReports(this.pendingMessages);
+    const input = pending ?? this.pendingMessages;
+    const pendingBytes = pendingReports(input);
     this.boundary = {
       kind: "committed",
       entryId: entry.id,
-      remainingTokens: price(this.pendingMessages),
+      remainingTokens: price(input),
       pendingBytes,
       signal,
     };
@@ -272,7 +284,7 @@ export class SteeringBudget {
     this.pendingMessages = [];
     // Usage remains unknown until Pi gets a response in the new window.
     if (this.boundary.kind === "committed") {
-      if (compactionLeaf(context)?.id !== this.boundary.entryId) {
+      if (latestCompaction(context)?.id !== this.boundary.entryId) {
         this.boundary = { kind: "changed" };
       }
       return;
