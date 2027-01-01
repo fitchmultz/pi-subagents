@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { formatReadLineRange, SessionManager } from "@earendil-works/pi-coding-agent";
 import { ConversationJournal, plainText } from "../../src/agent/journal-tail.ts";
 import { toolTarget } from "../../src/agent/observe-tool-target.ts";
 import { captureJournalPrefix } from "../../src/shared/journal-prefix.ts";
@@ -357,7 +357,7 @@ nodeTest("live and saved tool previews use the same bounded single-line target",
   const { file } = fixture(t);
   const args = {
     path: "\r\n\t",
-    command: `printf \x1b[31mred\x1b[0m\t雪\u2028${"😀".repeat(160)}HIDDEN_TAIL`,
+    command: `${" ".repeat(300)}printf \x1b[31mred\x1b[0m\t雪\u2028${"😀".repeat(1_800)}HIDDEN_TAIL`,
     content: "not a preview field",
   };
   append(file, "call", null, {
@@ -366,15 +366,19 @@ nodeTest("live and saved tool previews use the same bounded single-line target",
   });
   append(file, "result", "call", { role: "toolResult", toolCallId: "bash-1" });
   const journal = new ConversationJournal(file, "child-session");
+  const call = journal.entries()[0];
+  const argument = recordAt(recordAt(call?.value, "message")?.["content"], 0)?.["arguments"];
+  assert.ok(isRecord(argument) && typeof argument["command"] === "string");
+  assert.ok(argument["command"].length <= 2050 && argument["command"].length < args.command.length);
+  assert.equal(argument["content"], undefined);
   const saved = journal.callTarget("bash-1", "result");
-  assert.ok(saved !== undefined);
-  assert.match(saved, /^printf red 雪 (?:😀)+$/u);
-  assert.ok(saved.length <= 256);
-  assert.equal(toolTarget(args), saved);
-  assert.equal(
-    toolTarget({ query: ["nested"], pattern: "needle", description: "fallback" }),
-    "needle",
-  );
+  assert.ok(saved?.kind === "text");
+  assert.match(saved.text, /^printf red 雪 (?:😀)+…$/u);
+  assert.deepEqual(toolTarget(args), saved);
+  assert.deepEqual(toolTarget({ query: ["nested"], pattern: "needle", description: "fallback" }), {
+    kind: "text",
+    text: "needle",
+  });
   assert.equal(toolTarget({ content: "not a preview field" }), undefined);
 });
 
@@ -385,13 +389,17 @@ nodeTest(
     const manager = SessionManager.open(file, root);
     const start = manager.appendMessage({
       role: "user",
-      content: "Read three files",
+      content: "Read the files",
       timestamp: 1,
     });
+    const directory = "nested-project/".repeat(25);
     const args = [
       { path: "import.csv" },
       { path: "release-checklist.txt" },
       { path: "import.csv", offset: 2, limit: 3 },
+      { path: `${directory}data.csv`, offset: `${" ".repeat(40)}2`, limit: 3 },
+      { path: `${directory}checklist.txt`, offset: `${" ".repeat(40)}2`, limit: 3 },
+      { path: "no-false-range.csv", offset: `2${" ".repeat(2050)}invalid`, limit: 3 },
     ];
     const calls = args.map((arguments_, index) =>
       fauxToolCall("read", arguments_, { id: `read-${index}` }),
@@ -426,8 +434,26 @@ nodeTest(
       assert.equal(journal.callTarget("read-0", "missing-id"), undefined);
       assert.equal(journal.callTarget("read-0", assistant), undefined);
       assert.equal(journal.callTarget("read-1", alternate), undefined);
-      assert.equal(journal.callTarget("read-0", alternate), "src/alternate.ts");
-      const targets = ["import.csv", "release-checklist.txt", "import.csv:2-4"];
+      assert.deepEqual(journal.callTarget("read-0", alternate), {
+        kind: "path",
+        text: "src/alternate.ts",
+        leaf: "alternate.ts",
+        range: "",
+      });
+      const leavesAndRanges = [
+        ["import.csv", ""],
+        ["release-checklist.txt", ""],
+        ["import.csv", ":2-4"],
+        ["data.csv", ":2-4"],
+        ["checklist.txt", ":2-4"],
+        ["no-false-range.csv", ""],
+      ];
+      const targets = leavesAndRanges.map(([leaf, range], index) => ({
+        kind: "path",
+        text: args[index]?.path,
+        leaf,
+        range,
+      }));
       assert.deepEqual(
         results.map((result, index) => journal.callTarget(`read-${index}`, result)),
         targets,
@@ -449,13 +475,32 @@ nodeTest(
 nodeTest(
   "native read ranges use the available line bounds without attributing them to other tools",
   () => {
-    assert.equal(toolTarget({ path: "file", offset: 7 }, "read"), "file:7");
-    assert.equal(toolTarget({ path: "file", limit: "3", offset: null }, "read"), "file:1-3");
-    assert.equal(toolTarget({ path: "file", offset: [], limit: 3 }, "read"), "file");
-    assert.equal(toolTarget({ path: "file", offset: 2, limit: 3 }, "search"), "file");
-    const target = toolTarget({ path: "😀".repeat(160), offset: 2, limit: 3 }, "read");
-    assert.ok(target !== undefined && target.length <= 256);
-    assert.match(target, /^(?:😀)+:2-4$/u);
+    const file = { kind: "path", text: "file", leaf: "file" };
+    assert.deepEqual(toolTarget({ path: "file", offset: 7 }, "read"), { ...file, range: ":7" });
+    assert.deepEqual(toolTarget({ path: "file", limit: "3", offset: null }, "read"), {
+      ...file,
+      range: ":1-3",
+    });
+    assert.deepEqual(toolTarget({ path: "file", offset: [], limit: 3 }, "read"), {
+      ...file,
+      range: "",
+    });
+    assert.deepEqual(toolTarget({ path: "file", offset: 2, limit: 3 }, "search"), {
+      ...file,
+      range: "",
+    });
+    const offset = `${" ".repeat(40)}2`;
+    assert.deepEqual(toolTarget({ path: "file", offset, limit: 3 }, "read"), {
+      ...file,
+      range: formatReadLineRange(offset, 3),
+    });
+    const longLeaf = "😀".repeat(160);
+    assert.deepEqual(toolTarget({ path: longLeaf, offset: 2, limit: 3 }, "read"), {
+      kind: "path",
+      text: longLeaf,
+      leaf: longLeaf,
+      range: ":2-4",
+    });
   },
 );
 

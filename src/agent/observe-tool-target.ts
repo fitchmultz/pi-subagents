@@ -1,11 +1,12 @@
+import { basename } from "node:path";
 import { sanitizeTerminalInline } from "../shared/intercom-text.ts";
+import { JOURNAL_CONTENT_PREVIEW_UNITS } from "../shared/journal-projections.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { sliceUtf16Page } from "../shared/utf16-page.ts";
 
+const pathFields = ["path", "filePath", "file_path"];
 const targetFields = [
-  "path",
-  "filePath",
-  "file_path",
+  ...pathFields,
   "command",
   "code",
   "query",
@@ -18,19 +19,32 @@ const targetFields = [
   "to",
   "cwd",
 ];
-const targetLimit = 256;
-const lineNumberLimit = 32;
+export type ToolTarget =
+  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "path";
+      readonly text: string;
+      readonly leaf: string | undefined;
+      readonly range: string;
+    };
 
 export function toolTargetFieldLimit(key: string | number | undefined): number {
-  if (key === "offset" || key === "limit") {
-    return lineNumberLimit;
+  if (
+    typeof key === "string" &&
+    (key === "offset" || key === "limit" || targetFields.includes(key))
+  ) {
+    // Detect overflow without mistaking a clipped number for a complete one.
+    // Two units of lookahead cover a surrogate pair at the boundary.
+    return JOURNAL_CONTENT_PREVIEW_UNITS + 2;
   }
-  return typeof key === "string" && targetFields.includes(key) ? targetLimit : 0;
+  return 0;
 }
 
 function lineNumber(value: unknown): number | undefined {
   const number =
-    typeof value === "string" && value.length < lineNumberLimit && value.trim() !== ""
+    typeof value === "string" &&
+    value.length <= JOURNAL_CONTENT_PREVIEW_UNITS &&
+    value.trim() !== ""
       ? Number(value)
       : value;
   return typeof number === "number" && Number.isFinite(number) ? number : undefined;
@@ -58,25 +72,31 @@ function readRange(offset: unknown, limit: unknown): string {
   return end === 0 ? `:${start}` : `:${start}-${end}`;
 }
 
-export function toolTarget(args: unknown, name?: string): string | undefined {
+export function toolTarget(args: unknown, name?: string): ToolTarget | undefined {
   if (!isRecord(args)) {
     return undefined;
   }
   for (const field of targetFields) {
     const value = args[field];
-    if (typeof value === "string") {
-      const cleaned = sanitizeTerminalInline(sliceUtf16Page(value, 0, targetLimit).text);
-      if (cleaned !== undefined) {
-        if (
-          name === "read" &&
-          (field === "path" || field === "filePath" || field === "file_path")
-        ) {
-          const range = readRange(args["offset"], args["limit"]);
-          return sliceUtf16Page(cleaned, 0, targetLimit - range.length).text + range;
-        }
-        return cleaned;
-      }
+    if (typeof value !== "string") {
+      continue;
     }
+    const { text } = sliceUtf16Page(value, 0, JOURNAL_CONTENT_PREVIEW_UNITS);
+    const cleaned = sanitizeTerminalInline(text);
+    if (cleaned === undefined) {
+      continue;
+    }
+    const complete = text.length === value.length;
+    const preview = complete ? cleaned : `${cleaned}…`;
+    if (pathFields.includes(field)) {
+      return {
+        kind: "path",
+        text: preview,
+        leaf: complete ? basename(cleaned) : undefined,
+        range: name === "read" ? readRange(args["offset"], args["limit"]) : "",
+      };
+    }
+    return { kind: "text", text: preview };
   }
   return undefined;
 }

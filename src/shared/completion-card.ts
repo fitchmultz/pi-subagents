@@ -381,35 +381,8 @@ export function formatCompletionHeader(
   };
 }
 
-const COMPACT_MD_MAX_CHARS = 512;
-const COMPACT_MD_MAX_LINES = 8;
-const COMPACT_MD_RENDER_WIDTH = 256;
 const DECORATIVE_BORDER_RE = /^[\s┌┐└┘├┤┬┴┼─━═│┃]+$/u;
 const MARKDOWN_SYNTAX_HINT_RE = /[#*_~`[\]<>|=\\&$:]|(?:^|\n)[ \t]*(?:[-+]|\d+[.)])[ \t]/u;
-
-function safePrefixEnd(text: string, limit: number): number {
-  if (text.length <= limit) {
-    return text.length;
-  }
-  const code = text.charCodeAt(limit - 1);
-  return code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
-}
-
-function boundCompactMarkdownSource(text: string): string {
-  const sanitized = sanitizeTerminalText(text.slice(0, safePrefixEnd(text, COMPACT_MD_MAX_CHARS)));
-  const kept: string[] = [];
-  let nonEmpty = 0;
-  for (const line of sanitized.split("\n")) {
-    kept.push(line);
-    if (line.trim() !== "") {
-      nonEmpty++;
-      if (nonEmpty >= COMPACT_MD_MAX_LINES) {
-        break;
-      }
-    }
-  }
-  return kept.join("\n");
-}
 
 function compactMarkdownTheme() {
   const { highlightCode: _skipHighlight, ...base } = getMarkdownTheme();
@@ -425,40 +398,24 @@ function compactMarkdownTheme() {
   };
 }
 
-function renderCompactMarkdownLine(bodyPrefix: string, theme: Theme): string | undefined {
-  const bounded = boundCompactMarkdownSource(bodyPrefix);
-  if (bounded.trim() === "") {
-    return undefined;
-  }
-  if (!MARKDOWN_SYNTAX_HINT_RE.test(bounded)) {
-    const plain = normalizeLine(bounded);
-    return plain === undefined ? undefined : theme.fg("text", plain);
-  }
-  const md = new Markdown(bounded, 0, 0, compactMarkdownTheme(), {
-    color: (text) => theme.fg("text", text),
-  });
-  const parts: { readonly styled: string; readonly separated: boolean }[] = [];
+function renderCompactMarkdownLine(md: Markdown, width: number, theme: Theme): string {
+  let joined = "";
   let sawBlank = false;
-  for (const raw of md.render(COMPACT_MD_RENDER_WIDTH)) {
-    const plain = stripVTControlCharacters(raw).trim();
+  for (const raw of md.render(width)) {
+    const styled = raw.trim();
+    const plain = stripVTControlCharacters(styled).trim();
     if (plain === "" || DECORATIVE_BORDER_RE.test(plain)) {
-      if (parts.length > 0) {
-        sawBlank = true;
-      }
+      sawBlank = true;
       continue;
     }
-    parts.push({ styled: raw.trimEnd().replace(/^[ \t]+/u, ""), separated: sawBlank });
+    if (joined !== "") {
+      joined += sawBlank ? theme.fg("dim", " · ") : " ";
+    }
+    joined += styled;
+    if (visibleWidth(joined) > width) {
+      return truncateToWidth(joined, width, "…");
+    }
     sawBlank = false;
-  }
-  const first = parts[0];
-  if (first === undefined) {
-    const fallback = normalizeLine(bodyPrefix);
-    return fallback === undefined ? undefined : theme.fg("text", fallback);
-  }
-  const sep = theme.fg("dim", " · ");
-  let joined = first.styled;
-  for (const part of parts.slice(1)) {
-    joined += `${part.separated ? sep : " "}${part.styled}`;
   }
   return joined;
 }
@@ -477,25 +434,34 @@ export function compactCompletionSummaryComponent(
   if (bodyPrefix.trim() === "") {
     return undefined;
   }
-  let joined: string | undefined;
-  let computed = false;
+  let source: Markdown | string | undefined;
   let cached: { width: number; lines: readonly string[] } | undefined;
   return {
     render(width) {
       if (cached?.width === width) {
         return cached.lines;
       }
-      if (!computed) {
-        joined = renderCompactMarkdownLine(bodyPrefix, theme);
-        computed = true;
+      if (source === undefined) {
+        const text = sanitizeTerminalText(bodyPrefix);
+        source = MARKDOWN_SYNTAX_HINT_RE.test(text)
+          ? new Markdown(text, 0, 0, compactMarkdownTheme(), {
+              color: (line) => theme.fg("text", line),
+            })
+          : (normalizeLine(text) ?? "");
       }
-      const lines = joined === undefined ? [] : [truncateToWidth(joined, Math.max(1, width), "…")];
+      let line =
+        typeof source === "string"
+          ? truncateToWidth(source, width, "…")
+          : renderCompactMarkdownLine(source, width, theme);
+      if (line !== "" && typeof source === "string") {
+        line = theme.fg("text", line);
+      }
+      const lines = line === "" ? [] : [line];
       cached = { width, lines };
       return lines;
     },
     invalidate() {
-      joined = undefined;
-      computed = false;
+      source = undefined;
       cached = undefined;
     },
   };

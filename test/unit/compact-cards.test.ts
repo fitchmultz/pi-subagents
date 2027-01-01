@@ -1542,7 +1542,7 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
       assert.equal(previewStyled.includes(theme.getFgAnsi("mdCode")), true);
 
       for (const narrowWidth of [24, 40, 48]) {
-        const lines = compactCard.render(narrowWidth);
+        const lines: readonly string[] = compactCard.render(narrowWidth);
         assert.equal(lines.length, 2);
         for (const line of lines) {
           assert.ok(visibleWidth(line) <= narrowWidth, `width ${narrowWidth} exceeded: ${line}`);
@@ -1588,9 +1588,15 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
       assert.doesNotMatch(fencedStyled, /\u0007|\u001b\[31m/u);
       assert.match(fencedPlain, /const ok = true;.*Alert.*Status: PASS/u);
 
-      // Folded / unrendered 96 KiB Markdown cards do zero Markdown work until rendered, and bound rendering on paint.
+      // Folded cards do no Markdown work. When shown, the native renderer receives the
+      // available width and never sees content beyond the shared preview prefix.
       const mdRender = t.mock.method(Markdown.prototype, "render");
-      const hugeMdBody = `${markdownBody}\n${"extra detail line\n".repeat(6000)}TAIL_SENTINEL`;
+      const detail = "extra detail line\n";
+      const hugeMdBody =
+        `${markdownBody}\n${detail.repeat(40)}OUTSIDE PREVIEW\n${detail.repeat(6000)}`.slice(
+          0,
+          96 * 1024,
+        );
       const hugeCard = render(
         {
           ...makeMessage(header + hugeMdBody, "agent-completion"),
@@ -1608,9 +1614,13 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
       assert.equal(mdRender.mock.callCount(), 0);
       const hugeLines = hugeCard.render(67);
       assert.equal(mdRender.mock.callCount(), 1);
-      assert.ok(
-        mdRender.mock.calls.every(({ result }) => result !== undefined && result.length <= 16),
-      );
+      const firstPaint = mdRender.mock.calls[0];
+      assert.ok(firstPaint !== undefined);
+      assert.deepEqual(firstPaint.arguments, [65]);
+      const previewRows: readonly string[] | undefined = firstPaint.result;
+      assert.ok(previewRows !== undefined);
+      assert.ok(previewRows.some((line) => line.includes("extra detail line")));
+      assert.doesNotMatch(previewRows.join("\n"), /OUTSIDE PREVIEW/u);
       assert.match(
         stripTerminalSequences(hugeLines[1] ?? "").trim(),
         /^Import check · Duplicate: LANTERN-07/u,
@@ -1618,6 +1628,52 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
       // Repeated render at same width hits cache without re-running Markdown.
       hugeCard.render(67);
       assert.equal(mdRender.mock.callCount(), 1);
+      assert.equal(hugeCard.render(40).length, 2);
+      assert.deepEqual(mdRender.mock.calls[1]?.arguments, [38]);
+    },
+  );
+
+  nodeIt(
+    "keeps long inline code intact and skips decorative blocks in the single-row preview",
+    async () => {
+      const { renderers, theme } = await setupRenderer();
+      const render = renderers.get("agent-completion");
+      assert.ok(render !== undefined);
+      const preview = (body: string) => {
+        const header = "Agent run 77778891: completed.\n";
+        const card = render(
+          {
+            ...makeMessage(header + body, "agent-completion"),
+            details: {
+              id: "77778891",
+              name: "artifact-verifier",
+              result: { status: "completed" },
+              page: textSpan(header, body),
+            },
+          },
+          compactOptions,
+          theme,
+        );
+        assert.ok(card !== undefined);
+        return card;
+      };
+
+      const artifact = preview(`Artifact: \`${"x".repeat(650)}\` is valid.`);
+      for (const width of [40, 67, 320]) {
+        const lines = artifact.render(width);
+        assert.equal(lines.length, 2);
+        const row = lines[1];
+        assert.ok(row !== undefined);
+        assert.ok(visibleWidth(row) <= width);
+        assert.equal(stripTerminalSequences(row).trim(), `Artifact: ${"x".repeat(width - 13)}…`);
+        assert.ok(row.includes(theme.getFgAnsi("mdCode")));
+      }
+
+      const wideArtifact = preview(`\`${"中Z".repeat(100)}\``);
+      assert.equal(nonBlank(wideArtifact, 320)[1], "中Z".repeat(100));
+
+      const afterRules = preview(`${"---\n\n".repeat(9)}**Status:** \`PASS\``);
+      assert.equal(nonBlank(afterRules, 40)[1], "Status: PASS");
     },
   );
 });

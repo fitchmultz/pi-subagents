@@ -1,11 +1,11 @@
 import * as fs from "node:fs";
 import { COMPACT_PREVIEW_LINES } from "../shared/compact-card-preview.ts";
 import { NativeJournal, type NativeRecord } from "../shared/native-journal.ts";
-import { nativeProjection } from "../shared/journal-projections.ts";
+import { JOURNAL_CONTENT_PREVIEW_UNITS, nativeProjection } from "../shared/journal-projections.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import type { TranscriptEnd } from "./observe-model.ts";
-import { toolTarget, toolTargetFieldLimit } from "./observe-tool-target.ts";
+import { toolTarget, toolTargetFieldLimit, type ToolTarget } from "./observe-tool-target.ts";
 
 export function plainText(value: string, length = 512): string {
   const points = Array.from(value.slice(0, Math.max(0, length) * 2));
@@ -82,7 +82,7 @@ const toolCallProjection: Projection = (keys) => {
   if (keys[3] === "arguments") {
     return true;
   }
-  return keys.length === 4 && callFields.has(String(keys[3])) ? 2048 : false;
+  return keys.length === 4 && callFields.has(String(keys[3])) && JOURNAL_CONTENT_PREVIEW_UNITS;
 };
 function contentIndex(keys: readonly (string | number)[]): number | undefined {
   if (keys[0] !== "message" || keys[1] !== "content") {
@@ -360,7 +360,7 @@ export class ConversationJournal {
     }
     return batch ?? undefined;
   }
-  callTarget(id: string, result: string): string | undefined {
+  callTarget(id: string, result: string): ToolTarget | undefined {
     const part = this.resultBatch(id, result)?.calls.get(id);
     const name = part?.["name"];
     return toolTarget(part?.["arguments"], typeof name === "string" ? name : undefined);

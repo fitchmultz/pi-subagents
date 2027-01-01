@@ -6,7 +6,7 @@ import type { Card } from "./observe-card.ts";
 import { plainText } from "./journal-tail.ts";
 import { MouseRegion, Text, truncateToWidth, visibleWidth } from "./observe-layout.ts";
 import type { ObserverTheme } from "./observe-model.ts";
-import { toolTarget } from "./observe-tool-target.ts";
+import { toolTarget, type ToolTarget } from "./observe-tool-target.ts";
 
 export type CompactTimeline = boolean | "hybrid";
 
@@ -24,7 +24,7 @@ export interface ToolActivity {
   readonly name: string;
   readonly status: "running" | "saving" | "failed" | "done" | "unreturned";
   readonly callId?: string | undefined;
-  readonly target?: string | undefined;
+  readonly target?: ToolTarget | undefined;
 }
 
 export function toolActivityName(value: unknown): string {

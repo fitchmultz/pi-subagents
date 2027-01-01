@@ -1,5 +1,7 @@
 import type { Projection } from "./json-projection.ts";
 
+export const JOURNAL_CONTENT_PREVIEW_UNITS = 2048;
+
 const entryFields = new Set([
   "type",
   "id",
@@ -41,18 +43,18 @@ const detailFields = new Set(["bodyText", "message", "from"]);
 
 function contentProjection(path: readonly (string | number)[]): boolean | number {
   if (path.length === 2) {
-    return 2048;
+    return JOURNAL_CONTENT_PREVIEW_UNITS;
   }
   if (typeof path[2] !== "number") {
     return false;
   }
   if (path.length === 3) {
-    return 2048;
+    return JOURNAL_CONTENT_PREVIEW_UNITS;
   }
   if (path[3] === "arguments") {
     return true;
   }
-  return path.length === 4 && contentFields.has(String(path[3])) ? 2048 : false;
+  return path.length === 4 && contentFields.has(String(path[3])) && JOURNAL_CONTENT_PREVIEW_UNITS;
 }
 /** Metadata/previews, never unrelated custom data, image bytes or raw tool details. */
 function messageProjection(path: readonly (string | number)[]): boolean | number {

@@ -5,19 +5,25 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import * as tui from "@earendil-works/pi-tui";
 import { Card } from "../../src/agent/observe-card.ts";
+import { ObservationClient } from "../../src/agent/observe-client.ts";
 import { runInspectorIntent } from "../../src/agent/observe-keymap.ts";
 import { initTheme } from "../../src/agent/observe-layout.ts";
 import { Reading } from "../../src/agent/observe-reading.ts";
 import type { ObserverStore } from "../../src/agent/observe-store.ts";
 import { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
 import { renderWorkbenchFrame } from "../../src/agent/observe-workbench-layout.ts";
+import { writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import {
   fixture,
+  isolateObservationSockets,
   mouse,
+  observationSocket,
   plainTheme,
+  saveActor,
   saveSettledRun,
   VirtualTerminal,
   waitUntil,
+  writeSessionJournal,
 } from "../support/agent-observe-model.ts";
 
 function appendObserverEntry(dir: string, id: string, parentId: string, message: unknown): void {
@@ -395,6 +401,93 @@ nodeTest(
     assert.doesNotMatch(linesAt("second"), /second file/u);
   },
 );
+
+nodeTest("folded activity fits saved, busy, and unreturned read targets on resize", async (t) => {
+  const { base, store } = fixture(t);
+  isolateObservationSockets(t, base);
+  const id = "cellwidth";
+  const dir = saveActor(base, id, 100);
+  writeSessionJournal(dir, id, "Compare files in the release directory.");
+  const prefix = "packages/fixture/src/review/catalog-import/audit/";
+  const read = (file: string, offset: number) => ({ path: `${prefix}${file}`, offset, limit: 3 });
+  const reads = [
+    read("alpha-界.csv", 2),
+    read("bravo-雪.csv", 6),
+    read("pending.csv", 8),
+    read("live-界.csv", 9),
+  ];
+  const command = `printf ORIGINAL_PREFIX ${"word ".repeat(20)}HIDDEN_TAIL`;
+  const calls = [
+    ...reads.map((args, index) => ({
+      type: "toolCall",
+      id: `read-${index}`,
+      name: "read",
+      arguments: args,
+    })),
+    { type: "toolCall", id: "shell", name: "bash", arguments: { command } },
+  ];
+  appendObserverEntry(dir, "calls", `m-${id}`, { role: "assistant", content: calls });
+  appendObserverEntry(dir, "first", "calls", toolResult("read-0", "FIRST_BODY"));
+  appendObserverEntry(dir, "second", "first", toolResult("read-1", "SECOND_BODY"));
+
+  const incoming = await observationSocket(t, id);
+  const client = new ObservationClient(
+    { token: id, rootId: id, sessionId: `session-${id}` },
+    "detail",
+    () => undefined,
+  );
+  t.after(() => client.close());
+  const peer = await incoming.promise;
+  writeMessage(peer, {
+    t: "snapshot",
+    v: 1,
+    generation: id,
+    rootId: id,
+    sessionId: `session-${id}`,
+    seq: 0,
+    leafId: "second",
+    activity: { phase: "Working", tools: ["read", "bash"] },
+  });
+  writeMessage(peer, {
+    t: "delta",
+    settled: [],
+    tools: [
+      { id: "read-3", name: "read", args: { json: reads[3] } },
+      { id: "shell", name: "bash", args: { json: { command } } },
+    ],
+  });
+  await waitUntil(() => client.tools.size === 2, "live tool arguments arrive");
+
+  const reading = testReading(t, store, id);
+  const { transcript } = reading;
+  reading.resume(client);
+  await waitUntil(() => transcript.firstLoading === undefined, "the assignment hydrates");
+  const project = t.mock.method(transcript.journal.native, "project");
+  const paint = (width: number) =>
+    renderWorkbenchFrame({
+      root: reading.scroll,
+      width,
+      height: 13,
+      requestRender: () => undefined,
+      visibleReading: reading,
+      anchor: { id: "first", offset: 0 },
+    }).lines;
+  assert.match(paint(46).join("\n"), /▸ Activity/u);
+  assert.equal(runInspectorIntent({ scope: "inspector", kind: "toggle-tool" }, reading), "paint");
+  for (const width of [46, 67, 46]) {
+    const lines = paint(width);
+    const shown = lines.map(tui.stripTerminalSequences).join("\n");
+    assert.match(shown, /alpha-界\.csv:2-4/u, `first saved read at ${width} columns`);
+    assert.match(shown, /bravo-雪\.csv:6-8/u, `second saved read at ${width} columns`);
+    assert.match(shown, /pending\.csv:8-10 · no result/u);
+    assert.match(shown, /live-界\.csv:9-11 · running/u);
+    assert.match(shown, /bash printf ORIGINAL_PREFIX/u);
+    assert.doesNotMatch(shown, /FIRST_BODY|SECOND_BODY|HIDDEN_TAIL/u);
+    assert.ok(lines.every((line) => tui.visibleWidth(line) <= width && line.isWellFormed()));
+  }
+  assert.ok(paint(22).every((line) => tui.visibleWidth(line) <= 22));
+  assert.equal(project.mock.callCount(), 0, "folded labels do not open the journal bodies");
+});
 
 nodeTest("a selected wide-glyph tool row fills its width and a click reuses body height", (t) => {
   initTheme("dark", false);

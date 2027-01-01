@@ -9,12 +9,13 @@ import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 import type { ToolActivity } from "./observe-activity.ts";
 import type { ViewedBlock, ViewedTool } from "./observe-client.ts";
 import type { ObserverTheme } from "./observe-model.ts";
-import { toolTarget } from "./observe-tool-target.ts";
+import { toolTarget, type ToolTarget } from "./observe-tool-target.ts";
 import type { ConversationPage } from "./journal-tail.ts";
 import {
   AssistantMessageComponent,
   codemodeRenderers,
   Container,
+  sliceByColumn,
   Text,
   ToolExecutionComponent,
   truncateToVisualLines,
@@ -167,6 +168,9 @@ type LiveContent =
       readonly component: InstanceType<typeof ToolExecutionComponent>;
       readonly status: InstanceType<typeof Text>;
       arguments: unknown;
+      target?:
+        | { readonly name: string | undefined; readonly value: ToolTarget | undefined }
+        | undefined;
       preparing: boolean;
       argsComplete: boolean;
       progress:
@@ -208,9 +212,29 @@ function prefixSelectedTool(contentLines: readonly string[], width: number): rea
 
 type CardContent = CardDisplay | { readonly kind: "unavailable"; readonly previous: CardDisplay };
 
+function fitActivityTarget(target: ToolTarget, width: number): string {
+  if (target.kind === "text") {
+    return truncateToWidth(target.text, width, "…");
+  }
+  const { text, leaf } = target;
+  const range = target.range.length < width ? target.range : "";
+  const cells = width - range.length;
+  const total = visibleWidth(text);
+  if (total <= cells) {
+    return text + range;
+  }
+  if (leaf === undefined) {
+    return truncateToWidth(text, cells, "…") + range;
+  }
+  if (visibleWidth(leaf) === cells) {
+    return leaf + range;
+  }
+  return `…${sliceByColumn(text, total - cells + 1, cells - 1, true)}${range}`;
+}
+
 function activityPreview(
   { name, status }: ToolActivity,
-  target: string | undefined,
+  target: ToolTarget | undefined,
   theme: ObserverTheme,
   prefix: string,
   width: number,
@@ -228,7 +252,7 @@ function activityPreview(
   const targetWidth = available - visibleWidth(title) - 1;
   const subject =
     target !== undefined && targetWidth > 0
-      ? ` ${theme.fg("accent", truncateToWidth(target, targetWidth))}`
+      ? ` ${theme.fg("accent", fitActivityTarget(target, targetWidth))}`
       : "";
   return `${prefix}${title}${subject}${suffix}`;
 }
@@ -414,6 +438,7 @@ export class Card implements Component {
     if (live.arguments !== value.args) {
       live.component.updateArgs(projected(value.args) ?? {});
       live.arguments = value.args;
+      live.target = undefined;
       this.cache = undefined;
     }
     if (value.name === "codemode" && !preparing && !live.argsComplete) {
@@ -523,10 +548,15 @@ export class Card implements Component {
     }
     return this.cache.lines;
   }
-  private activityTarget(): string | undefined {
+  private activityTarget(): ToolTarget | undefined {
     const display = this.display;
     if (display.kind === "live" && display.preview.kind === "tool" && this.id.startsWith("tool:")) {
-      return toolTarget(projected(display.preview.arguments), this.activity?.name);
+      const live = display.preview;
+      const name = this.activity?.name;
+      if (live.target === undefined || live.target.name !== name) {
+        live.target = { name, value: toolTarget(projected(live.arguments), name) };
+      }
+      return live.target.value;
     }
     return this.activity?.target;
   }

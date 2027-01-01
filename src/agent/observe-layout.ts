@@ -45,6 +45,7 @@ export const {
   ProcessTerminal,
   ScrollView,
   setKeybindings,
+  sliceByColumn,
   Text,
   TruncatedText,
   truncateToWidth,
