@@ -173,28 +173,39 @@ async function resizeLiveReading(terminal: CaptureTerminal, visible: () => strin
   }
 }
 
-async function verifyObserverExpandKey(
-  terminal: CaptureTerminal,
-  visible: () => string,
-): Promise<void> {
-  assert.match(
-    visible(),
-    /ctrl\+o to expand/i,
-    "tool cards inside /agents render configured expand key hints",
+function renderedViewport(view: TuiAltScreen | TuiMainScreen): string {
+  if (view instanceof TuiAltScreen) {
+    return view.getScreenLines().map(stripTerminalSequences).join("\n");
+  }
+  // Regular mode only writes changed rows to the terminal.
+  const { previousLines, previousViewportTop, previousHeight } = view.captureRenderState();
+  return previousLines
+    .slice(previousViewportTop, previousViewportTop + previousHeight)
+    .map(stripTerminalSequences)
+    .join("\n");
+}
+
+async function openRunningTool(terminal: CaptureTerminal, frame: () => string): Promise<void> {
+  await until(
+    () => frame().includes("▸ Activity · 1 call · 1 running"),
+    "the live call starts in a folded Activity group",
+    frame,
   );
   terminal.send("\x0f");
   await until(
-    () => visible().includes("LIVE_PROGRESS_1_END"),
-    "configured app.tools.expand key expands the selected tool card in /agents",
-    visible,
+    () => frame().includes("▾ Activity") && frame().includes("▸ observe_gate · running"),
+    "configured app.tools.expand key opens the Activity group without expanding the tool",
+    frame,
   );
-  terminal.clear();
-  terminal.send("\x0f");
+  terminal.send("\x1b[B");
   await until(
-    () => /ctrl\+o to expand/i.test(visible()) && !visible().includes("LIVE_PROGRESS_1_END"),
-    "configured app.tools.expand key collapses the selected tool card in /agents",
-    visible,
+    () => frame().includes("◉ ▸ observe_gate · running"),
+    "Down selects the folded tool in the Activity group",
+    frame,
   );
+  terminal.send("\r");
+  await until(() => frame().includes("◉ observe_gate"), "Enter opens the running tool", frame);
+  assert.match(frame(), /Following live/u, "opening a tool that fits keeps following");
 }
 
 function visibleProgressRows(frame: string): string[] {
@@ -218,21 +229,23 @@ async function verifyFullscreenMouseControls(options: {
   const frame = () => screenLines().join("\n");
   const before = requests(root);
 
-  const summary = "watch-child 雪 · Launch recorded";
-  const receiptNote = /Completion\s+arrives\s+automatically\./u;
+  const summary = "Delegate watch-child 雪 · OBSERVE_CHILD";
+  const context = "Fresh context";
   const showsSummary = () =>
-    screenLines().some((line) => line.includes(summary) && line.includes("to expand"));
+    frame().includes(summary) &&
+    frame().includes("Launch recorded") &&
+    frame().includes("ctrl+o to expand");
   await until(showsSummary, "settled delegate card summarizes the launch receipt", frame);
-  assert.doesNotMatch(frame(), receiptNote, "the full launch receipt is collapsed");
+  assert.ok(!frame().includes(context), "the full launch context is collapsed");
   click(summary);
   await until(
-    () => receiptNote.test(frame()) && !showsSummary(),
-    "native card click expands the actual launch receipt",
+    () => frame().includes(context) && frame().includes("Launch recorded") && !showsSummary(),
+    "native card click expands the actual launch receipt and its context",
     frame,
   );
-  click("automatically.");
+  click(context);
   await until(
-    () => showsSummary() && !receiptNote.test(frame()),
+    () => showsSummary() && !frame().includes(context),
     "native card click collapses back to the launch summary",
     frame,
   );
@@ -367,6 +380,8 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       work.root = session.root;
       const { root, base, terminal, runtime, shown: visible, sendCommand, disposeNow } = session;
       const view = session.view();
+      assert.ok(view instanceof TuiAltScreen || view instanceof TuiMainScreen);
+      const frame = () => renderedViewport(view);
 
       const emptyCommand = sendCommand("/agents");
       await until(
@@ -444,25 +459,39 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       const journalFile = launch["sessionFile"];
       await resizeLiveReading(terminal, visible);
 
+      await openRunningTool(terminal, frame);
       fs.writeFileSync(path.join(root, "progress-child"), "1");
       await until(
-        () => visible().includes("LIVE_PROGRESS_1"),
-        "actual native tool progress appears before its result exists",
-        visible,
+        () => frame().includes("LIVE_PROGRESS_1_END") && frame().includes("Following live"),
+        "actual native tool progress appears without pressing End and before its result exists",
+        frame,
       );
       assert.doesNotMatch(
         fs.readFileSync(journalFile, "utf8"),
         /LIVE_PROGRESS_1/,
         "progress is transient, not an already-published result",
       );
-      await verifyObserverExpandKey(terminal, visible);
-
+      terminal.send("\x0f");
+      await until(
+        () => frame().includes("▸ observe_gate · running") && !frame().includes("LIVE_PROGRESS_1"),
+        "configured app.tools.expand key folds the selected tool output",
+        frame,
+      );
       terminal.send("\r");
       await until(
-        () => visible().includes("LIVE_PROGRESS_1_END"),
-        "local expansion reveals the full native partial output",
-        visible,
+        () =>
+          frame().includes("◉ observe_gate") && /Reading earlier|New activity below/u.test(frame()),
+        "opening long output keeps its heading in view by pausing follow",
+        frame,
       );
+      assert.doesNotMatch(frame(), /LIVE_PROGRESS_1_END/u, "the reader stays at the tool heading");
+      terminal.send("\x1b[F");
+      await until(
+        () => frame().includes("LIVE_PROGRESS_1_END") && frame().includes("Following live"),
+        "End resumes following the expanded native partial output",
+        frame,
+      );
+      terminal.clear();
       terminal.send("\x1b[5~");
       await until(
         () => /Reading earlier|New activity below/.test(visible()),
@@ -495,7 +524,6 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         visible,
       );
       observation.mock.restore();
-      assertDefined(view);
       view.renderNow(true);
       assert.match(visible(), /New activity below/);
       assert.doesNotMatch(

@@ -17,12 +17,12 @@ In Pi, ask:
 
 > Delegate a read-only review of this branch to a child named checkout-review. Look for payment failures the tests miss. While it works, explain how the checkout page handles retries.
 
-Open `/agents` to watch the review. You’ll get the result in your main session when the child finishes. Keep that session running; you don’t need to keep asking for status.
+The launch card previews the assignment. Expand it to see the full prompt and launch settings. Open `/agents` to watch the review, and keep your main session running to receive the child's answer and recorded spend when it finishes.
 
 ## Working with other sessions
 
 - **Continue a task.** Ask Pi to send checkout-review a follow-up. It can steer an active child, continue a saved conversation, or stop a run. Only main sessions can delegate.
-- **Watch without interrupting.** The above-editor strip shows live work and clears when all children finish. Open `/agents` for a split workbench with `Active`, `Issues`, and `All` tabs (`Shift+Tab` or `1`/`2`/`3`), `/` search, `[` / `]` or `←` / `→` to switch children, `a` for the next run in Issues, `z` to zoom, `Ctrl+T` to toggle thinking, and `i` / `Ctrl+P` for Details. Click a live child in fullscreen mode or use `/agents <name-or-id>` to revisit a saved run; `Enter` or `Ctrl+O` expands a card.
+- **Watch without interrupting.** The above-editor strip shows live work and clears when all children finish. Open `/agents` for a split workbench with `Active`, `Issues`, and `All` tabs (`Shift+Tab` or `1`/`2`/`3`), `/` search, `[` / `]` or `←` / `→` to switch children, `a` for the next run in Issues, `z` to zoom, `Ctrl+T` to toggle thinking, and `i` / `Ctrl+P` for Details. Click a live child in fullscreen mode or use `/agents <name-or-id>` to revisit a saved run. Live and saved transcripts fold tool calls into **Activity** groups. Click a group or press `Enter` or `Ctrl+O` to see its calls, then open a call the same way to read the details.
 - **Send a message.** Ask Pi to list connected sessions and send questions to several at once, even on the same remote device. Intercom shows the exact address for replies. Sending wakes an idle peer. Reading a peer’s last reply does not.
 
 ## Compatibility and limits

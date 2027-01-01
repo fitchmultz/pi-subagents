@@ -1,6 +1,7 @@
 import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { nativeSdkRoot } from "./native-sdk.ts";
 
 // Each test process owns its home/storage. The suite runner removes their common
 // parent after exit; direct runs must not read or write the real ~/.pi.
@@ -10,6 +11,10 @@ const suiteRoot =
     ? process.env["PI_SUBAGENTS_TEST_SUITE_HOME"]
     : undefined;
 if (suiteRoot === undefined) {
+  // A direct run must use its imported SDK, not the enclosing Pi launcher's SDK.
+  if (process.env["PI_PACKAGE_DIR"] !== undefined) {
+    process.env["PI_PACKAGE_DIR"] = nativeSdkRoot();
+  }
   for (const key of Object.keys(process.env)) {
     if (key.startsWith("PI_SUBAGENT_")) {
       delete process.env[key];

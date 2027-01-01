@@ -164,7 +164,7 @@ export class Observer {
       ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
       return;
     }
-    const { ObserverScreen } = await this.loadScreen();
+    const { ObserverScreen, timelineSettings } = await this.loadScreen();
     const selected = args.trim();
     const previous = this.screen;
     const trigger = this.store.checking() ? "continue" : "invalidate";
@@ -189,6 +189,7 @@ export class Observer {
     try {
       await ctx.ui.custom<boolean>(
         (tui, theme, keys, done) => {
+          const settings = SettingsManager.create(ctx.cwd, this.agentDir ?? resolveAgentDir(ctx));
           const screen = new ObserverScreen({
             data: {
               inventory: () => this.store.inventory(),
@@ -208,10 +209,7 @@ export class Observer {
             keys,
             done: () => done(true),
             selected,
-            hideThinking: SettingsManager.create(
-              ctx.cwd,
-              this.agentDir ?? resolveAgentDir(ctx),
-            ).getHideThinkingBlock(),
+            ...timelineSettings(settings),
           });
           const handle: ScreenHandle = {
             close: () => done(true),

@@ -7,6 +7,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import agents from "./agent/index.ts";
 import { isChild, preloadSDK, rememberSDK } from "./agent/host.ts";
 import intercom from "./pi-intercom/index.ts";
+import { createAgentToolCards, type AgentToolCardLayout } from "./shared/agent-tool-card.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./shared/compact-card-preview.ts";
 import type * as CompactCardsMod from "./shared/compact-cards.ts";
 import type { CompactCards } from "./shared/compact-cards.ts";
@@ -51,7 +52,7 @@ function upperBoundColumns(grapheme: string): number {
 }
 
 // Direct SDK renders can run before session_start loads Pi's TUI components.
-function wrapPlainLines(text: string, width: number): string[] {
+function wrapPlainLines(text: string, width: number, maxLines = Infinity): string[] {
   if (width < 1) {
     return [];
   }
@@ -66,6 +67,9 @@ function wrapPlainLines(text: string, width: number): string[] {
       const cells = fits ? segmentWidth : 1;
       if (columns + cells > width) {
         lines.push(line);
+        if (lines.length >= maxLines) {
+          return lines;
+        }
         line = "";
         columns = 0;
       }
@@ -73,9 +77,24 @@ function wrapPlainLines(text: string, width: number): string[] {
       columns += cells;
     }
     lines.push(line);
+    if (lines.length >= maxLines) {
+      break;
+    }
   }
   return lines;
 }
+
+const coldAgentToolLayout: AgentToolCardLayout = {
+  wrap: wrapPlainLines,
+  prompt: (text, width, theme) => wrapPlainLines(text, width).map((line) => theme.fg("text", line)),
+  fit(text, width) {
+    const lines = wrapPlainLines(text, width, 2);
+    if (lines.length > 1) {
+      return `${wrapPlainLines(text, width - 1, 1)[0] ?? ""}…`;
+    }
+    return lines[0] ?? "";
+  },
+};
 
 function createCompactCardsBridge(): {
   readonly compactCards: CompactCards;
@@ -210,6 +229,10 @@ function createCompactCardsBridge(): {
       registerCompactMessages,
       renderCompactResult,
       renderIntercomCall,
+      agentTools: createAgentToolCards(
+        () => loaded?.agentToolCardLayout ?? coldAgentToolLayout,
+        renderCompactResult,
+      ),
     },
     ensureLoaded,
   };

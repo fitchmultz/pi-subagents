@@ -61,10 +61,18 @@ nodeTest(
       "wrapped value aligns under value column",
     );
 
-    drawer.update(snapshot({}, { turns: 1, compactions: 1 }), now);
+    drawer.update(
+      snapshot(
+        { provider: "fireworks", model: "accounts/fireworks/routers/test-router" },
+        { turns: 1, compactions: 1, costUsd: 0.004 },
+      ),
+      now,
+    );
     const singular = drawer.render(100).join("\n");
     assert.match(singular, /\b1 turn\b/);
     assert.match(singular, /\b1 compaction\b/);
+    assert.match(singular, /0\.4¢/u);
+    assert.match(singular, /accounts\/fireworks\/routers\/test-router/u);
 
     drawer.update(snapshot({}, { turns: 2, compactions: 3 }), now);
     const plural = drawer.render(100).join("\n");
@@ -310,57 +318,54 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "metadata drops trailing tokens whole while model truncates, and statuses use display labels",
-  () => {
-    const component = buildInspectorHeader({
-      width: 30,
-      theme: plainTheme,
-      row: row("run", "running", {
-        name: "worker",
-        provider: "openai",
-        model: "gpt-5.4",
-        thinking: "high",
-        turns: 4,
-        costUsd: 1.25,
-        cwd: "/tmp/project",
-      }),
-      position: undefined,
-      activity: "Working",
-      provider: undefined,
-      model: undefined,
-      thinking: undefined,
-      drawerOpen: false,
-      zoomed: false,
-      compactHeight: false,
-      now,
-      onToggleDetails: () => undefined,
-      onToggleZoom: () => undefined,
-    });
-    const meta = tui.stripTerminalSequences(component.render(30)[1] ?? "").trimEnd();
-    assert.match(meta, /gpt-5\.4/u);
-    assert.match(meta, /high/u);
-    assert.match(meta, /4t/u);
-    assert.doesNotMatch(meta, /\$/u, "cost is dropped whole, never sliced to $...");
+nodeTest("metadata drops unaffordable fields whole, and statuses use display labels", () => {
+  const component = buildInspectorHeader({
+    width: 24,
+    theme: plainTheme,
+    row: row("run", "running", {
+      name: "worker",
+      provider: "openai",
+      model: "gpt-5.4",
+      thinking: "high",
+      turns: 4,
+      costUsd: 1.25,
+      cwd: "/tmp/project",
+    }),
+    position: undefined,
+    activity: "Working",
+    provider: undefined,
+    model: undefined,
+    thinking: undefined,
+    drawerOpen: false,
+    zoomed: false,
+    compactHeight: false,
+    now,
+    onToggleDetails: () => undefined,
+    onToggleZoom: () => undefined,
+  });
+  const meta = tui.stripTerminalSequences(component.render(24)[1] ?? "").trimEnd();
+  assert.match(meta, /gpt-5\.4/u);
+  assert.match(meta, /high/u);
+  assert.match(meta, /4t/u);
+  assert.doesNotMatch(meta, /\$/u, "cost is dropped whole, never sliced to $...");
 
-    assert.equal(
-      activityLabel({
-        row: row("stopped", "stopped", { live: false }),
-        client: undefined,
-        connecting: false,
-      }),
-      "Cancelled",
-    );
-    const errorBanner = buildStatusBanner({
-      theme: plainTheme,
-      row: row("stopped", "stopped", { live: false, error: "boom" }),
-    });
-    assert.ok(errorBanner !== undefined);
-    assert.match(tui.stripTerminalSequences(errorBanner.render(80)[0] ?? ""), /^Cancelled: boom/u);
-    assert.match(rowSearchText(row("alpha", "completed", { live: false })), /\bdone\b/u);
-    assert.match(rowSearchText(row("wait", "running", { waitingCount: 1 })), /\bwaiting\b/u);
-  },
-);
+  assert.equal(
+    activityLabel({
+      row: row("stopped", "stopped", { live: false }),
+      client: undefined,
+      connecting: false,
+    }),
+    "Cancelled",
+  );
+  const errorBanner = buildStatusBanner({
+    theme: plainTheme,
+    row: row("stopped", "stopped", { live: false, error: "boom" }),
+  });
+  assert.ok(errorBanner !== undefined);
+  assert.match(tui.stripTerminalSequences(errorBanner.render(80)[0] ?? ""), /^Cancelled: boom/u);
+  assert.match(rowSearchText(row("alpha", "completed", { live: false })), /\bdone\b/u);
+  assert.match(rowSearchText(row("wait", "running", { waitingCount: 1 })), /\bwaiting\b/u);
+});
 
 nodeTest("roster Down starts at the first row and roster End is never Follow Live", () => {
   assert.equal(nextMovedId(["a", "b", "c"], "", 1), "a");
@@ -484,6 +489,44 @@ nodeTest("compact inspector leaves room for a whole tool name and keeps necessar
     assert.match(duplicate[0] ?? "", /lane-06-transport.*d1735f25/u);
   }
 });
+
+nodeTest(
+  "inspector preserves the live model leaf, thinking badge, and activity at phone widths",
+  () => {
+    const leaf = "deepseek-v4p1-flash-1214-ultrafast";
+    for (const [width, expected] of [
+      [34, "deepseek-v4p1-flash-1214-… · xhigh"],
+      [46, `${leaf} · xhigh`],
+      [67, `${leaf} · xhigh`],
+    ] as const) {
+      const header = buildInspectorHeader({
+        width,
+        theme: plainTheme,
+        row: row("child", "running", { name: "lane-06-transport", model: "old-model" }),
+        position: { index: 0, total: 6 },
+        activity: "tool · observe_gate",
+        provider: "fireworks",
+        model: `accounts/fireworks/routers/${leaf}`,
+        thinking: "xhigh",
+        drawerOpen: false,
+        zoomed: false,
+        compactHeight: false,
+        focused: true,
+        now,
+        onToggleDetails: () => undefined,
+        onToggleZoom: () => undefined,
+      })
+        .render(width)
+        .map(tui.stripTerminalSequences);
+      assert.equal(header.length, 2);
+      if (width >= 46) {
+        assert.match(header[0] ?? "", /lane-06-transport · observe_gate/u);
+      }
+      assert.equal(header[1]?.trimEnd(), expected);
+      assert.ok(header.every((line) => tui.visibleWidth(line) <= width));
+    }
+  },
+);
 
 nodeTest(
   "narrow chrome keeps search clickable and compacts inspector controls before clipping",

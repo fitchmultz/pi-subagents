@@ -465,7 +465,7 @@ function ensureWatch(watch: DirectoryWatch): WatchState {
 }
 
 async function openObserverScreen(owner: string, runId: string | undefined): Promise<void> {
-  const [layout, { ObserverScreen }] = await Promise.all([
+  const [layout, { ObserverScreen, timelineSettings }] = await Promise.all([
     import("../../agent/observe-layout.ts"),
     import("../../agent/observe-screen.ts"),
   ]);
@@ -609,7 +609,7 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
         keys,
         done: close,
         selected: selectInitialRun(store, runId),
-        hideThinking: settings.getHideThinkingBlock(),
+        ...timelineSettings(settings),
       });
       screen = mountedScreen;
       const host: Component = {

@@ -1,5 +1,6 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { plainText } from "./journal-tail.ts";
+import { activityFields } from "./observe-label.ts";
 import {
   actionRow,
   Container,
@@ -11,7 +12,6 @@ import {
 import {
   conflictingModels,
   duplicateNames,
-  effectiveProvider,
   formatAgeOrDuration,
   formatCost,
   formatModelForBudget,
@@ -59,8 +59,7 @@ interface RowRenderContext {
   readonly now: number;
   readonly width: number;
   readonly duplicateName: boolean;
-  readonly conflictModel: boolean;
-  readonly peerProviders: ReadonlySet<string>;
+  readonly peerProviders: ReadonlySet<string> | undefined;
   readonly mode: RosterMode;
 }
 
@@ -83,17 +82,6 @@ function resolveMode(state: RosterUpdate): RosterMode {
     return "two-line";
   }
   return state.breakpoint === "narrow" ? "peek" : "tabular";
-}
-
-function collectPeerProviders(rows: readonly ObserverRow[]): ReadonlySet<string> {
-  const providers = new Set<string>();
-  for (const row of rows) {
-    const provider = effectiveProvider(row);
-    if (provider !== undefined) {
-      providers.add(provider);
-    }
-  }
-  return providers;
 }
 
 const BG_RESET_SPLIT_RE = /(\u001b\[(?:0|49)?m)/u;
@@ -245,14 +233,11 @@ class SegmentPacker {
     return Math.max(0, this.budget - this.used - sepCost - reserveAfter);
   }
 
-  pushFit(item: Segment): void {
-    if (item.width === 0) {
+  pushFit(item: Segment, reserveAfter = 0): void {
+    if (item.width === 0 || item.width > this.remaining(reserveAfter)) {
       return;
     }
     const extra = this.parts.length === 0 ? item.width : this.sepWidth + item.width;
-    if (this.used + extra > this.budget) {
-      return;
-    }
     this.parts.push(item.text);
     this.used += extra;
   }
@@ -301,7 +286,6 @@ function pushModelForBudget(
   ctx: RowRenderContext,
   options: {
     readonly compact: boolean;
-    readonly forceProvider: boolean;
     readonly reserveAfter: number;
     readonly cap?: number | undefined;
   },
@@ -311,7 +295,7 @@ function pushModelForBudget(
   const label = formatModelForBudget(ctx.row, {
     maxWidth,
     compact: options.compact,
-    forceProvider: options.forceProvider,
+    forceProvider: ctx.peerProviders !== undefined,
     peerProviders: ctx.peerProviders,
   });
   packer.pushTruncated(label, (value) => ctx.theme.fg("muted", value), options);
@@ -334,6 +318,19 @@ function pushUrgentStatus(
         : ctx.theme.fg(urgent.color, value),
     { reserveAfter, minWidth: URGENT_MIN_WIDTH },
   );
+}
+
+function pushActivity(
+  packer: SegmentPacker,
+  theme: ObserverTheme,
+  activity: string | undefined,
+  reserveAfter = 0,
+): void {
+  if (activity !== undefined) {
+    for (const field of activityFields(activity)) {
+      packer.pushFit(makeSegment(theme.fg("dim", field)), reserveAfter);
+    }
+  }
 }
 
 function renderTwoLine(ctx: RowRenderContext): readonly string[] {
@@ -360,7 +357,6 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
   pushUrgentStatus(packer, ctx, urgentReserve);
   pushModelForBudget(packer, ctx, {
     compact: false,
-    forceProvider: ctx.conflictModel,
     reserveAfter: badgeReserve,
   });
   if (badge !== undefined) {
@@ -372,10 +368,7 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
     packer.pushFit(makeSegment(theme.fg("dim", flags)));
   }
 
-  const activity = secondaryStatusText(row, false);
-  if (activity !== undefined) {
-    packer.pushTruncated(activity, (value) => theme.fg("dim", value));
-  }
+  pushActivity(packer, theme, secondaryStatusText(row, false));
 
   const line2 = `${indent}${packer.join(sep)}`;
   return [
@@ -420,16 +413,12 @@ function pushTabularStatus(
   if (pushUrgentStatus(packer, ctx, urgentReserve)) {
     return;
   }
-  const fallback = secondaryStatusText(ctx.row, true);
-  if (fallback === undefined) {
-    return;
-  }
   const reserveAfter = packer.remaining(fullReserve) >= 10 ? fullReserve : badgeReserve;
-  packer.pushTruncated(fallback, (value) => ctx.theme.fg("dim", value), { reserveAfter });
+  pushActivity(packer, ctx.theme, secondaryStatusText(ctx.row, true), reserveAfter);
 }
 
 function renderTabular(ctx: RowRenderContext): readonly string[] {
-  const { theme, width, selected, conflictModel } = ctx;
+  const { theme, width, selected } = ctx;
   const prefix = statusPrefix(ctx);
   const rightBudget = Math.max(0, width - prefix.width - 12);
   const right = buildRightMetrics(ctx, true, width >= 88, rightBudget);
@@ -448,7 +437,6 @@ function renderTabular(ctx: RowRenderContext): readonly string[] {
   const badgeReserve = meta.badge !== undefined ? sepWidth + meta.badge.width : 0;
   pushModelForBudget(packer, ctx, {
     compact: width < 104,
-    forceProvider: conflictModel,
     cap: 24,
     reserveAfter: badgeReserve,
   });
@@ -489,7 +477,7 @@ function pushPeekStatus(packer: SegmentPacker, ctx: RowRenderContext, reserveAft
 }
 
 function renderPeek(ctx: RowRenderContext): readonly string[] {
-  const { theme, row, width, selected, conflictModel } = ctx;
+  const { theme, row, width, selected } = ctx;
   const prefix = statusPrefix(ctx);
   const rightBudget = Math.max(0, width - prefix.width - 10);
   const right = buildRightMetrics(ctx, false, false, rightBudget);
@@ -509,7 +497,6 @@ function renderPeek(ctx: RowRenderContext): readonly string[] {
 
   pushModelForBudget(packer, ctx, {
     compact: true,
-    forceProvider: conflictModel,
     reserveAfter: badgeReserve,
   });
 
@@ -599,8 +586,7 @@ export class RosterList extends ScrollView {
     meta: {
       readonly mode: RosterMode;
       readonly dupNames: ReadonlySet<string>;
-      readonly conflicts: ReadonlySet<string>;
-      readonly peerProviders: ReadonlySet<string>;
+      readonly conflicts: ReadonlyMap<string, ReadonlySet<string>>;
     },
     startLine: number,
   ): number {
@@ -628,8 +614,7 @@ export class RosterList extends ScrollView {
         focused: state.focused,
         now: state.now,
         duplicateName: meta.dupNames.has(row.name),
-        conflictModel: meta.conflicts.has(bare),
-        peerProviders: meta.peerProviders,
+        peerProviders: meta.conflicts.get(bare),
         mode: meta.mode,
       });
       this.body.addChild(
@@ -736,7 +721,6 @@ export class RosterList extends ScrollView {
       mode,
       dupNames: duplicateNames(visibleRows),
       conflicts: conflictingModels(visibleRows),
-      peerProviders: collectPeerProviders(visibleRows),
     };
     let lineCursor = 0;
     for (const group of state.groups) {

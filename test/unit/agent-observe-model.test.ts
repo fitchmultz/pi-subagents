@@ -171,7 +171,7 @@ nodeTest(
       [gateway, { maxWidth: 24, compact: true, forceProvider: true }, "cloudflare/gpt-6.3-astra"],
       [gateway, { maxWidth: 22, compact: true, forceProvider: true }, "cloudfl…/gpt-6.3-astra"],
       [rotate, { maxWidth: 24, compact: true, forceProvider: true }, "chatgpt/gpt-6.3-astra"],
-      [gateway, { maxWidth: 12, compact: true, forceProvider: true }, "gpt-6.3-astra"],
+      [gateway, { maxWidth: 12, compact: true, forceProvider: true }, "c…/gpt-6.3-astra"],
       [
         gateway,
         { maxWidth: 22, compact: true, forceProvider: true, peerProviders: peers },
@@ -201,13 +201,60 @@ nodeTest("duplicate names and cross-provider model collisions are independent", 
   ];
   assert.deepEqual(duplicateNames(rows), new Set(["Audit"]));
   const conflicts = conflictingModels(rows);
-  assert.deepEqual(conflicts, new Set(["alpha"]));
+  assert.deepEqual(conflicts, new Map([["alpha", new Set(["local", "hosted"])]]));
   const compact = { compact: true, forceProvider: conflicts.has("alpha") };
   assert.equal(formatModelLabel(local, compact), "local/alpha");
   assert.equal(formatModelLabel(hosted, compact), "hosted/alpha");
   assert.equal(formatModelLabel(unique, { compact: true, forceProvider: false }), "beta");
   assert.equal(formatModelLabel(unique, { compact: false, forceProvider: false }), "hosted/beta");
 });
+
+nodeTest(
+  "Fireworks resource IDs shorten under provider aliases without losing model identity",
+  () => {
+    const resource = "accounts/sandbox-team/routers/review-engine";
+    const provider = "local-review";
+    const selector = `${provider}/${resource}`;
+    const routed = row("route", "running", { provider, model: selector });
+    const model = row("model", "running", {
+      model: "hosted/accounts/another-team/models/review-engine",
+    });
+    const deployment = row("deployment", "running", {
+      provider,
+      model: "accounts/sandbox-team/deployments/review-engine",
+    });
+    const namespaced = row("namespace", "running", {
+      provider,
+      model: `${provider}/accounts/sandbox-team/catalog/review-engine`,
+    });
+    const compact = { compact: true, forceProvider: false };
+    assert.equal(formatModelLabel(routed, compact), "review-engine");
+    assert.equal(formatModelLabel(model, compact), "review-engine");
+    assert.equal(formatModelLabel(deployment, compact), "review-engine");
+    assert.equal(
+      formatModelLabel(namespaced, compact),
+      "accounts/sandbox-team/catalog/review-engine",
+    );
+    assert.deepEqual(
+      conflictingModels([routed, model, deployment, namespaced]),
+      new Map([["review-engine", new Set([provider, "hosted"])]]),
+    );
+    assert.equal(
+      formatModelLabel(routed, { ...compact, forceProvider: true }),
+      "local-review/review-engine",
+    );
+    assert.equal(
+      formatModelLabel(model, { ...compact, forceProvider: true }),
+      "hosted/review-engine",
+    );
+    const drawer = new DetailsDrawer({ theme: plainTheme });
+    drawer.update(
+      { launch: { ...usageLaunch("/tmp/session.jsonl"), provider, model: resource }, row: routed },
+      now,
+    );
+    assert.ok(drawer.render(100).join("\n").includes(selector));
+  },
+);
 
 nodeTest("each live model field supersedes only its own launch value, including in search", () => {
   const launch = row("review", "running", { provider: "local", model: "alpha", thinking: "high" });

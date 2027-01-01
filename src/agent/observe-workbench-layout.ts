@@ -36,6 +36,7 @@ import {
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
 import type { Reading } from "./observe-reading.ts";
+import type { CompactTimeline } from "./observe-activity.ts";
 
 export interface ObserverData {
   readonly inventory: () => ObserverRow[];
@@ -59,6 +60,7 @@ export interface ScreenOptions {
   readonly done: () => void;
   readonly selected?: string | undefined;
   readonly hideThinking?: boolean | undefined;
+  readonly compactTimeline?: CompactTimeline | undefined;
 }
 
 export interface LiveClientMetadata {
@@ -544,7 +546,8 @@ export function renderWorkbenchFrame(options: {
   if (visible === undefined) {
     return frame;
   }
-  const revealed = options.anchor !== undefined && visible.reveal(options.anchor);
+  const revealed =
+    visible.revealDisclosure() || (options.anchor !== undefined && visible.reveal(options.anchor));
   const selected = visible.transcript.select(
     visible.scroll.scrollTop,
     visible.scroll.viewportHeight,

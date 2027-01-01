@@ -4,10 +4,12 @@ import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { formatReadLineRange, SessionManager } from "@earendil-works/pi-coding-agent";
 import { ConversationJournal, plainText } from "../../src/agent/journal-tail.ts";
+import { toolTarget } from "../../src/agent/observe-tool-target.ts";
 import { captureJournalPrefix } from "../../src/shared/journal-prefix.ts";
-import { isRecord } from "../../src/shared/unknown.ts";
+import { isRecord, recordAt } from "../../src/shared/unknown.ts";
 
 function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "observe-journal-"));
@@ -309,6 +311,11 @@ nodeTest(
     const journal = new ConversationJournal(file, "child-session");
     const [callEntry, resultEntry] = journal.entries();
     assert.ok(callEntry !== undefined && resultEntry !== undefined);
+    assert.deepEqual(
+      recordAt(recordAt(callEntry.value, "message")?.["content"], 0)?.["arguments"],
+      { path: "src/example.ts" },
+      "the index retains the target without keeping the edits",
+    );
     const page = await journal.page(callEntry);
     const content = page.message["content"];
     assert.ok(Array.isArray(content));
@@ -346,29 +353,154 @@ nodeTest("plainText truncates by code point without leaving lone surrogates", ()
   assert.equal(Array.from(many).length, 512);
 });
 
+nodeTest("live and saved tool previews use the same bounded single-line target", (t) => {
+  const { file } = fixture(t);
+  const args = {
+    path: "\r\n\t",
+    command: `${" ".repeat(300)}printf \x1b[31mred\x1b[0m\t雪\u2028${"😀".repeat(1_800)}HIDDEN_TAIL`,
+    content: "not a preview field",
+  };
+  append(file, "call", null, {
+    role: "assistant",
+    content: [{ type: "toolCall", id: "bash-1", name: "bash", arguments: args }],
+  });
+  append(file, "result", "call", { role: "toolResult", toolCallId: "bash-1" });
+  const journal = new ConversationJournal(file, "child-session");
+  const call = journal.entries()[0];
+  const argument = recordAt(recordAt(call?.value, "message")?.["content"], 0)?.["arguments"];
+  assert.ok(isRecord(argument) && typeof argument["command"] === "string");
+  assert.ok(argument["command"].length <= 2050 && argument["command"].length < args.command.length);
+  assert.equal(argument["content"], undefined);
+  const saved = journal.callTarget("bash-1", "result");
+  assert.ok(saved?.kind === "text");
+  assert.match(saved.text, /^printf red 雪 (?:😀)+…$/u);
+  assert.deepEqual(toolTarget(args), saved);
+  assert.deepEqual(toolTarget({ query: ["nested"], pattern: "needle", description: "fallback" }), {
+    kind: "text",
+    text: "needle",
+  });
+  assert.equal(toolTarget({ content: "not a preview field" }), undefined);
+});
+
 nodeTest(
-  "ConversationJournal.call returns undefined for missing or first result ids without scanning prior calls",
+  "parallel native tool results resolve their own targets from indexed ancestry without a file read",
   async (t) => {
-    const { file } = fixture(t);
-    append(file, "call-1", null, {
-      role: "assistant",
-      content: [{ type: "toolCall", id: "tool-1", name: "read", arguments: { path: "a" } }],
+    const { root, file } = fixture(t);
+    const manager = SessionManager.open(file, root);
+    const start = manager.appendMessage({
+      role: "user",
+      content: "Read the files",
+      timestamp: 1,
     });
-    append(file, "res-1", "call-1", {
-      role: "toolResult",
-      toolName: "read",
-      toolCallId: "tool-1",
-      content: [{ type: "text", text: "ok" }],
+    const directory = "nested-project/".repeat(25);
+    const args = [
+      { path: "import.csv" },
+      { path: "release-checklist.txt" },
+      { path: "import.csv", offset: 2, limit: 3 },
+      { path: `${directory}data.csv`, offset: `${" ".repeat(40)}2`, limit: 3 },
+      { path: `${directory}checklist.txt`, offset: `${" ".repeat(40)}2`, limit: 3 },
+      { path: "no-false-range.csv", offset: `2${" ".repeat(2050)}invalid`, limit: 3 },
+    ];
+    const calls = args.map((arguments_, index) =>
+      fauxToolCall("read", arguments_, { id: `read-${index}` }),
+    );
+    const assistant = manager.appendMessage(fauxAssistantMessage(calls, { stopReason: "toolUse" }));
+    const publishResult = (id: string) =>
+      manager.appendMessage({
+        role: "toolResult",
+        toolName: "read",
+        toolCallId: id,
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        timestamp: 2,
+      });
+    const results = calls.map(({ id }, index) => {
+      if (index === 1) {
+        manager.appendModelChange("faux", "other");
+      }
+      return publishResult(id);
     });
-    append(file, "tail", "res-1", {
-      role: "assistant",
-      content: [{ type: "text", text: "done" }],
-    });
+    manager.branch(start);
+    manager.appendMessage(
+      fauxAssistantMessage(fauxToolCall("read", { path: "src/alternate.ts" }, { id: "read-0" }), {
+        stopReason: "toolUse",
+      }),
+    );
+    const alternate = publishResult("read-0");
     const journal = new ConversationJournal(file, "child-session");
-    journal.entries();
-    assert.equal(await journal.call("tool-1", "missing-id"), undefined);
-    assert.equal(await journal.call("tool-1", "call-1"), undefined);
-    assert.deepEqual((await journal.call("tool-1", "res-1"))?.["arguments"], { path: "a" });
+    const hiddenFile = `${file}.hidden`;
+    fs.renameSync(file, hiddenFile);
+    try {
+      assert.equal(journal.callTarget("read-0", "missing-id"), undefined);
+      assert.equal(journal.callTarget("read-0", assistant), undefined);
+      assert.equal(journal.callTarget("read-1", alternate), undefined);
+      assert.deepEqual(journal.callTarget("read-0", alternate), {
+        kind: "path",
+        text: "src/alternate.ts",
+        leaf: "alternate.ts",
+        range: "",
+      });
+      const leavesAndRanges = [
+        ["import.csv", ""],
+        ["release-checklist.txt", ""],
+        ["import.csv", ":2-4"],
+        ["data.csv", ":2-4"],
+        ["checklist.txt", ":2-4"],
+        ["no-false-range.csv", ""],
+      ];
+      const targets = leavesAndRanges.map(([leaf, range], index) => ({
+        kind: "path",
+        text: args[index]?.path,
+        leaf,
+        range,
+      }));
+      assert.deepEqual(
+        results.map((result, index) => journal.callTarget(`read-${index}`, result)),
+        targets,
+      );
+      assert.deepEqual(
+        args.map((arguments_) => toolTarget(arguments_, "read")),
+        targets,
+      );
+      await assert.rejects(journal.call("read-0", alternate), { code: "ENOENT" });
+    } finally {
+      fs.renameSync(hiddenFile, file);
+    }
+    assert.deepEqual((await journal.call("read-0", alternate))?.["arguments"], {
+      path: "src/alternate.ts",
+    });
+  },
+);
+
+nodeTest(
+  "native read ranges use the available line bounds without attributing them to other tools",
+  () => {
+    const file = { kind: "path", text: "file", leaf: "file" };
+    assert.deepEqual(toolTarget({ path: "file", offset: 7 }, "read"), { ...file, range: ":7" });
+    assert.deepEqual(toolTarget({ path: "file", limit: "3", offset: null }, "read"), {
+      ...file,
+      range: ":1-3",
+    });
+    assert.deepEqual(toolTarget({ path: "file", offset: [], limit: 3 }, "read"), {
+      ...file,
+      range: "",
+    });
+    assert.deepEqual(toolTarget({ path: "file", offset: 2, limit: 3 }, "search"), {
+      ...file,
+      range: "",
+    });
+    const offset = `${" ".repeat(40)}2`;
+    assert.deepEqual(toolTarget({ path: "file", offset, limit: 3 }, "read"), {
+      ...file,
+      range: formatReadLineRange(offset, 3),
+    });
+    const longLeaf = "😀".repeat(160);
+    assert.deepEqual(toolTarget({ path: longLeaf, offset: 2, limit: 3 }, "read"), {
+      kind: "path",
+      text: longLeaf,
+      leaf: longLeaf,
+      range: ":2-4",
+    });
   },
 );
 

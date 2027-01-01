@@ -204,85 +204,6 @@ function formatReasoningSegment(row: ObserverRow, theme: ObserverTheme, now: num
   return badge !== undefined ? theme.fg(badge.color, badge.text) : "";
 }
 
-interface MetadataSegment {
-  readonly text: string;
-  readonly width: number;
-  readonly truncatable: boolean;
-}
-
-function buildMetadataSegments(
-  row: ObserverRow,
-  theme: ObserverTheme,
-  now: number,
-  overrides: {
-    readonly provider: string | undefined;
-    readonly model: string | undefined;
-    readonly thinking: string | undefined;
-  },
-): readonly MetadataSegment[] {
-  const resolved = effectiveRow(row, overrides);
-  const segments: MetadataSegment[] = [];
-  const push = (text: string, truncatable = false): void => {
-    const width = visibleWidth(text);
-    if (width > 0) {
-      segments.push({ text, width, truncatable });
-    }
-  };
-  const model = formatModelLabel(resolved, { compact: false, forceProvider: true });
-  if (model.length > 0) {
-    push(theme.fg("muted", model), true);
-  }
-  push(formatReasoningSegment(resolved, theme, now));
-  if (resolved.readOnly === true) {
-    push(theme.fg("dim", "read-only"));
-  }
-  if (resolved.context === "fork") {
-    push(theme.fg("dim", "fork"));
-  }
-  if (resolved.turns !== undefined && resolved.turns > 0) {
-    push(theme.fg("muted", `${resolved.turns}t`));
-  }
-  const cost = formatCost(resolved.costUsd);
-  if (cost.length > 0) {
-    push(theme.fg("muted", cost));
-  }
-  const cwd = shortenCwd(resolved.cwd);
-  if (cwd.length > 0) {
-    push(theme.fg("dim", cwd));
-  }
-  return segments;
-}
-
-class MetadataLine implements Component {
-  private readonly segments: readonly MetadataSegment[];
-  private readonly separator: string;
-  constructor(segments: readonly MetadataSegment[], separator: string) {
-    this.segments = segments;
-    this.separator = separator;
-  }
-  invalidate(): void {
-    // Derived from immutable metadata props.
-  }
-  render(width: number): readonly string[] {
-    const safeWidth = Math.max(1, Math.floor(width));
-    const separatorWidth = visibleWidth(this.separator);
-    let remaining = safeWidth;
-    let line = "";
-    for (const segment of this.segments) {
-      const required = segment.width + (line === "" ? 0 : separatorWidth);
-      if (required > remaining) {
-        if (line === "" && segment.truncatable) {
-          return [truncateToWidth(segment.text, safeWidth, "…", true)];
-        }
-        break;
-      }
-      line += (line === "" ? "" : this.separator) + segment.text;
-      remaining -= required;
-    }
-    return [line + " ".repeat(remaining)];
-  }
-}
-
 function buildMetadataLine(
   row: ObserverRow,
   theme: ObserverTheme,
@@ -293,10 +214,48 @@ function buildMetadataLine(
     readonly thinking: string | undefined;
   },
 ): Component {
-  return new MetadataLine(
-    buildMetadataSegments(row, theme, now, overrides),
-    theme.fg("dim", " · "),
-  );
+  const resolved = effectiveRow(row, overrides);
+  const model = formatModelLabel(resolved, { compact: true, forceProvider: false });
+  const reasoning = formatReasoningSegment(resolved, theme, now);
+  const fields: string[] = [];
+  if (resolved.readOnly === true) {
+    fields.push(theme.fg("dim", "read-only"));
+  }
+  if (resolved.context === "fork") {
+    fields.push(theme.fg("dim", "fork"));
+  }
+  if (resolved.turns !== undefined && resolved.turns > 0) {
+    fields.push(theme.fg("muted", `${resolved.turns}t`));
+  }
+  const cost = formatCost(resolved.costUsd);
+  if (cost.length > 0) {
+    fields.push(theme.fg("muted", cost));
+  }
+  const cwd = shortenCwd(resolved.cwd);
+  if (cwd.length > 0) {
+    fields.push(theme.fg("dim", cwd));
+  }
+
+  const separator = theme.fg("dim", FIELD_SEPARATOR);
+  const reasoningWidth = visibleWidth(reasoning);
+  const reserve = reasoningWidth + (model === "" ? 0 : visibleWidth(FIELD_SEPARATOR));
+  return {
+    invalidate(): void {
+      // Derived from immutable metadata props.
+    },
+    render(width: number): readonly string[] {
+      const reasoningFits = reasoningWidth > 0 && reserve + (model === "" ? 0 : 1) <= width;
+      const modelBudget = width - (reasoningFits ? reserve : 0);
+      const shownModel =
+        model === "" ? "" : theme.fg("muted", truncateToWidth(model, modelBudget, "…"));
+      const [primary = "", ...rest] = [
+        shownModel,
+        reasoningFits ? reasoning : "",
+        ...fields,
+      ].filter((field) => field !== "");
+      return [truncateToWidth(fitLabel(primary, rest, width, separator), width, "…", true)];
+    },
+  };
 }
 
 type TopBarTab = {

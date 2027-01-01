@@ -5,12 +5,17 @@ import {
   createCompactResultRenderer,
   createIntercomCallRenderer,
 } from "../shared/intercom-tool-card.ts";
-import { isRecord } from "../shared/unknown.ts";
+import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
+import type { ToolActivity } from "./observe-activity.ts";
 import type { ViewedBlock, ViewedTool } from "./observe-client.ts";
+import type { ObserverTheme } from "./observe-model.ts";
+import { toolTarget, type ToolTarget } from "./observe-tool-target.ts";
 import type { ConversationPage } from "./journal-tail.ts";
 import {
   AssistantMessageComponent,
+  codemodeRenderers,
   Container,
+  sliceByColumn,
   Text,
   ToolExecutionComponent,
   truncateToVisualLines,
@@ -24,6 +29,7 @@ import {
   createPowerShellToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  getMarkdownTheme,
 } from "./observe-layout.ts";
 
 export interface CardOptions {
@@ -51,22 +57,33 @@ const renderers = Object.entries({
   read: createReadToolDefinition,
   write: createWriteToolDefinition,
 });
+function nativeToolDefinition(name: string, cwd: string) {
+  if (name === "intercom") {
+    return intercomRenderers;
+  }
+  if (name === "codemode") {
+    return codemodeRenderers ?? {};
+  }
+  return renderers.find(([key]) => key === name)?.[1](cwd) ?? {};
+}
+function toolDetails(toolName: string, value: UnknownRecord): UnknownRecord | undefined {
+  if ((toolName === "intercom" || toolName === "codemode") && isRecord(value["details"])) {
+    return value["details"];
+  }
+  return undefined;
+}
 function nativeTool(
   name: string,
   id: string,
   args: unknown,
   options: CardOptions,
 ): InstanceType<typeof ToolExecutionComponent> {
-  const definition =
-    name === "intercom"
-      ? intercomRenderers
-      : (renderers.find(([key]) => key === name)?.[1](options.cwd) ?? {});
   return new ToolExecutionComponent(
     name,
     id,
     args,
     { showImages: false, outputPad: 0 },
-    definition,
+    nativeToolDefinition(name, options.cwd),
     options.tui,
     options.cwd,
   );
@@ -151,7 +168,11 @@ type LiveContent =
       readonly component: InstanceType<typeof ToolExecutionComponent>;
       readonly status: InstanceType<typeof Text>;
       arguments: unknown;
+      target?:
+        | { readonly name: string | undefined; readonly value: ToolTarget | undefined }
+        | undefined;
       preparing: boolean;
+      argsComplete: boolean;
       progress:
         | { readonly kind: "unseen" }
         | { readonly kind: "shown"; readonly value: unknown; readonly phase: ToolPhase };
@@ -191,22 +212,88 @@ function prefixSelectedTool(contentLines: readonly string[], width: number): rea
 
 type CardContent = CardDisplay | { readonly kind: "unavailable"; readonly previous: CardDisplay };
 
+function fitActivityTarget(target: ToolTarget, width: number): string {
+  if (target.kind === "text") {
+    return truncateToWidth(target.text, width, "…");
+  }
+  const { text, leaf } = target;
+  const range = target.range.length < width ? target.range : "";
+  const cells = width - range.length;
+  const total = visibleWidth(text);
+  if (total <= cells) {
+    return text + range;
+  }
+  if (leaf === undefined) {
+    return truncateToWidth(text, cells, "…") + range;
+  }
+  if (visibleWidth(leaf) === cells) {
+    return leaf + range;
+  }
+  return `…${sliceByColumn(text, total - cells + 1, cells - 1, true)}${range}`;
+}
+
+function activityPreview(
+  { name, status }: ToolActivity,
+  target: ToolTarget | undefined,
+  theme: ObserverTheme,
+  prefix: string,
+  width: number,
+): string {
+  const state =
+    status === "unreturned"
+      ? theme.fg("muted", "no result")
+      : theme.fg(status === "failed" ? "error" : "warning", status);
+  const suffix = status === "done" ? "" : ` · ${state}`;
+  const available = width - visibleWidth(prefix) - visibleWidth(suffix);
+  if (available <= 0) {
+    return truncateToWidth(`${prefix}${status === "done" ? name : state}`, width);
+  }
+  const title = theme.fg("toolTitle", truncateToWidth(name, available));
+  const targetWidth = available - visibleWidth(title) - 1;
+  const subject =
+    target !== undefined && targetWidth > 0
+      ? ` ${theme.fg("accent", fitActivityTarget(target, targetWidth))}`
+      : "";
+  return `${prefix}${title}${subject}${suffix}`;
+}
+
 export class Card implements Component {
   id: string;
+  activity?: ToolActivity | undefined;
   private readonly content = new Container();
   readonly footer = new Container();
   selected = false;
   expanded = false;
   private state: CardContent = { kind: "loading" };
   private cache?: { width: number; lines: readonly string[]; bodyHeight: number } | undefined;
-  constructor(id: string) {
+  private readonly compact?: { theme: ObserverTheme; toggle: (card: Card) => void } | undefined;
+  private readonly sourceId: string | undefined;
+  constructor(
+    id: string,
+    compact?: {
+      theme: ObserverTheme;
+      toggle: (card: Card) => void;
+    },
+    sourceId?: string,
+  ) {
     this.id = id;
+    this.compact = compact;
+    this.sourceId = sourceId;
+  }
+  get entryId(): string {
+    return this.sourceId ?? this.id;
+  }
+  get toggleable(): boolean {
+    return (
+      this.activity?.status !== "unreturned" &&
+      (this.activity !== undefined || this.tool !== undefined)
+    );
   }
   private get display(): CardDisplay {
     return this.state.kind === "unavailable" ? this.state.previous : this.state;
   }
   get loading(): boolean {
-    return this.state.kind === "loading";
+    return this.activity?.status !== "unreturned" && this.state.kind === "loading";
   }
   get ready(): boolean {
     return this.display.kind === "published";
@@ -268,13 +355,14 @@ export class Card implements Component {
     } else if (message["role"] === "toolResult") {
       tool = this.publishTool(message, args, options, previousTool);
     } else {
-      this.content.addChild(
-        new Text(
-          `${typeof message["role"] === "string" ? message["role"] : "message"}\n${content.map((part) => part.text ?? "").join("\n")}`,
-          0,
-          0,
-        ),
-      );
+      const role = typeof message["role"] === "string" ? message["role"] : "message";
+      const body = content.map((part) => part.text ?? "").join("\n");
+      if (role === "user") {
+        const { bold, heading } = getMarkdownTheme();
+        this.content.addChild(new Text(`${bold(heading("User prompt"))}\n${body}`, 1, 0));
+      } else if (role !== "system" || stripVTControlCharacters(body).trim() !== "") {
+        this.content.addChild(new Text(`${role}\n${body}`, 0, 0));
+      }
     }
     this.state = { kind: "published", page: page.page, pages: page.pages, tool };
     this.cache = undefined;
@@ -295,6 +383,7 @@ export class Card implements Component {
             args ?? {},
             options,
           );
+    const details = toolDetails(toolName, message);
     tool.updateResult({
       content: blocks(message["content"])
         .filter((part) => part.type === "text")
@@ -302,9 +391,7 @@ export class Card implements Component {
           part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
         ),
       isError: message["isError"] === true,
-      ...(toolName === "intercom" && isRecord(message["details"])
-        ? { details: message["details"] }
-        : {}),
+      ...(details !== undefined ? { details } : {}),
     });
     tool.setExpanded(this.expanded);
     this.content.addChild(tool);
@@ -332,6 +419,7 @@ export class Card implements Component {
       status,
       arguments: value.args,
       preparing,
+      argsComplete: false,
       progress: { kind: "unseen" },
     };
     this.setLive(live);
@@ -350,6 +438,12 @@ export class Card implements Component {
     if (live.arguments !== value.args) {
       live.component.updateArgs(projected(value.args) ?? {});
       live.arguments = value.args;
+      live.target = undefined;
+      this.cache = undefined;
+    }
+    if (value.name === "codemode" && !preparing && !live.argsComplete) {
+      live.argsComplete = true;
+      live.component.setArgsComplete();
       this.cache = undefined;
     }
     if (
@@ -378,6 +472,7 @@ export class Card implements Component {
       ],
     };
     if (isRecord(result)) {
+      const details = toolDetails(toolName, result);
       tool.updateResult(
         {
           content: blocks(result["content"])
@@ -386,9 +481,7 @@ export class Card implements Component {
               part.text === undefined ? { type: "text" } : { type: "text", text: part.text },
             ),
           isError,
-          ...(toolName === "intercom" && isRecord(result["details"])
-            ? { details: result["details"] }
-            : {}),
+          ...(details !== undefined ? { details } : {}),
         },
         partial,
       );
@@ -430,6 +523,20 @@ export class Card implements Component {
     this.footer.invalidate();
   }
   render(width: number): readonly string[] {
+    if (this.compact && this.activity && (!this.expanded || !this.tool)) {
+      const prefix =
+        this.activity.status === "unreturned"
+          ? "    "
+          : `${this.selected ? "◉ " : "  "}${this.expanded ? "▾" : "▸"} `;
+      const heading = activityPreview(
+        this.activity,
+        this.activityTarget(),
+        this.compact.theme,
+        prefix,
+        width,
+      );
+      return this.expanded ? [heading, ...this.footer.render(width)] : [heading];
+    }
     if (this.cache?.width !== width) {
       const contentLines = this.content.render(width);
       const renderedContent =
@@ -440,6 +547,18 @@ export class Card implements Component {
       this.cache = { width, lines, bodyHeight: contentLines.length };
     }
     return this.cache.lines;
+  }
+  private activityTarget(): ToolTarget | undefined {
+    const display = this.display;
+    if (display.kind === "live" && display.preview.kind === "tool" && this.id.startsWith("tool:")) {
+      const live = display.preview;
+      const name = this.activity?.name;
+      if (live.target === undefined || live.target.name !== name) {
+        live.target = { name, value: toolTarget(projected(live.arguments), name) };
+      }
+      return live.target.value;
+    }
+    return this.activity?.target;
   }
   private matches(
     live: Extract<LiveContent, { kind: "assistant" }>,
@@ -460,14 +579,27 @@ export class Card implements Component {
     }
   }
   toggle(): void {
-    const tool = this.tool;
-    if (tool) {
-      this.expanded = !this.expanded;
-      tool.setExpanded(this.expanded);
-      this.cache = undefined;
+    if (!this.toggleable) {
+      return;
+    }
+    if (this.compact && this.activity) {
+      this.compact.toggle(this);
+    } else if (this.tool) {
+      this.setExpanded(!this.expanded);
     }
   }
+  setExpanded(expanded: boolean): void {
+    this.expanded = expanded;
+    this.tool?.setExpanded(expanded);
+    this.cache = undefined;
+  }
   handleMouse(event: TuiMouseEvent): ReturnType<NonNullable<Component["handleMouse"]>> {
+    if (this.activity?.status === "unreturned") {
+      return;
+    }
+    if (this.activity && (!this.expanded || !this.tool)) {
+      return event.y === 0 ? this.handleToolClick(event) : undefined;
+    }
     const body =
       this.cache?.width === event.width
         ? this.cache.bodyHeight
@@ -479,20 +611,29 @@ export class Card implements Component {
         height: Math.max(0, event.height - body),
       });
     }
-    if (
-      this.tool &&
-      event.button === "left" &&
-      (event.type === "press" || event.type === "click")
-    ) {
-      if (event.type === "click") {
-        this.toggle();
-      }
-      return { handled: true, render: event.type === "click" };
+    const toolMouse = this.tool
+      ? this.handleToolClick(event, this.activity === undefined)
+      : undefined;
+    if (toolMouse) {
+      return toolMouse;
     }
     const result = this.content.handleMouse(event);
     if (result?.handled) {
       this.cache = undefined;
     }
     return result;
+  }
+  private handleToolClick(event: TuiMouseEvent, includePress = false) {
+    if (event.button !== "left") {
+      return;
+    }
+    if (event.type === "click") {
+      this.toggle();
+      return { handled: true };
+    }
+    if (includePress && event.type === "press") {
+      return { handled: true, render: false };
+    }
+    return;
   }
 }

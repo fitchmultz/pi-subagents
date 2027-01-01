@@ -275,6 +275,111 @@ nodeTest(
   },
 );
 
+nodeTest("narrow roster identifies same-model peers without cutting their thinking badges", () => {
+  const rows = [
+    row("run-one", "running", {
+      name: "lane-01-compile-plan",
+      model: "cloudflare-ai-gateway/gpt-6.3-astra",
+      thinking: "xhigh",
+    }),
+    row("run-two", "running", {
+      name: "lane-02-compile-plan",
+      model: "cloudflare-workers/gpt-6.3-astra",
+      thinking: "xhigh",
+    }),
+  ];
+  const { roster, baseState } = makeRoster(rows, "run-one");
+  roster.update({ ...baseState, breakpoint: "narrow", zoomed: false, bodyHeight: 20 });
+  const lines = roster.render(46).map(tui.stripTerminalSequences);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0] ?? "", /lane-01-compile-plan · cag\/gpt… · xhigh/u);
+  assert.match(lines[1] ?? "", /lane-02-compile-plan · cw\/gpt-… · xhigh/u);
+});
+
+for (const [description, identities, expected] of [
+  [
+    "keeps the full model when the displayed aliases differ",
+    [
+      ["openai", "openai-run"],
+      ["openai-codex", "codex-peer"],
+    ],
+    ["ope…/gpt-6.3-astra", "oc/gpt-6.3-astra"],
+  ],
+  [
+    "uses the distinguishing provider token when initials collide",
+    [
+      ["openai-codex", "lane-01-compile-plan"],
+      ["openai-compatible", "lane-02-compile-plan"],
+    ],
+    ["cod…/gp…", "com…/gp…"],
+  ],
+] as const) {
+  nodeTest(`narrow roster ${description}`, () => {
+    const rows = identities.map(([provider, name]) =>
+      row(provider, "running", {
+        name,
+        provider,
+        model: "gpt-6.3-astra",
+        thinking: "xhigh",
+      }),
+    );
+    const { roster, baseState } = makeRoster(rows, identities[0][0]);
+    roster.update({ ...baseState, breakpoint: "narrow", zoomed: false, bodyHeight: 20 });
+    const lines = roster.render(46).map(tui.stripTerminalSequences);
+    assert.deepEqual(
+      lines.map((line) => line.replace(/ +/gu, " ").split(" · ").slice(1)),
+      expected.map((model) => [model, "xhigh 1m"]),
+    );
+    assert.ok(lines.every((line) => tui.visibleWidth(line) <= 46));
+  });
+}
+
+nodeTest("tabular roster shows the tool name without spending model width on its phase", () => {
+  const active = row("audit", "running", {
+    name: "catalog-import-audit",
+    model: "catalog-review-v4p1-flash",
+    thinking: "high",
+    activity: "tool · review_progress",
+    createdAt: now - 32_000,
+    turns: 4,
+    costUsd: 0.0094,
+  });
+  const { roster, baseState } = makeRoster([active], active.id);
+  roster.update({ ...baseState, breakpoint: "medium", zoomed: false, bodyHeight: 10 });
+  for (const width of [97, 92]) {
+    const line = tui.stripTerminalSequences(roster.render(width)[1] ?? "");
+    assert.match(
+      line,
+      /catalog-import-audit · review_progress · catalog-review-v4p1-fla… · high +32s 4t 0\.94¢/u,
+    );
+    assert.ok(tui.visibleWidth(line) <= width);
+  }
+});
+
+nodeTest(
+  "wide two-line roster packs whole tool names and still shows a sub-cent saved cost",
+  () => {
+    const leaf = "compact-versioned-test-model";
+    const rows = [
+      row("live", "running", {
+        provider: "cloudflare-ai-gateway",
+        model: leaf,
+        thinking: "xhigh",
+        activity: "tool · very_long_tool_name · bash",
+      }),
+      row("saved", "completed", { model: leaf, thinking: "off", costUsd: 0.004 }),
+    ];
+    const { roster, baseState } = makeRoster(rows, "live");
+    roster.update({ ...baseState, breakpoint: "wide", zoomed: false, bodyHeight: 28 });
+    // The 136-column split workbench allots 51 columns to the roster.
+    const lines = roster.render(51).map((line) => tui.stripTerminalSequences(line).trimEnd());
+    assert.equal(lines.length, 5);
+    assert.equal(lines[2]?.trimStart(), `${leaf} · xhigh · bash`);
+    assert.match(lines[3] ?? "", /saved.*0\.4¢/u);
+    assert.equal(lines[4]?.trimStart(), leaf);
+  },
+);
+
 nodeTest(
   "RosterList keeps a visible selected row on live updates without overriding wheel-away",
   () => {

@@ -23,6 +23,7 @@ import {
 } from "./observe-workbench-layout.ts";
 
 export type { ObserverData };
+export { timelineSettings } from "./observe-activity.ts";
 
 const MAX_SAVED_READINGS = 16;
 const SCRUB_DEBOUNCE_MS = 100;
@@ -289,11 +290,15 @@ export class ObserverScreen extends layout.VStack {
       tui: this.options.tui,
       theme: this.options.theme,
       hideThinking: this.hideThinking,
+      compactTimeline: this.options.compactTimeline,
       initiallyPaused: this.layoutMode === "zoom-roster",
       width: this.lastWidth,
       readEnd: () => this.options.data.row(watch.launch.id)?.transcriptEnd ?? watch.transcriptEnd,
-      changed: () => {
+      changed: (kind) => {
         if (this.reading === reading) {
+          if (kind === "disclosure" && this.paneFocus === "roster") {
+            this.paneFocus = "inspector";
+          }
           this.paint();
         }
       },
@@ -960,9 +965,18 @@ export class ObserverScreen extends layout.VStack {
   }
 
   override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-    const result =
-      this.frame !== undefined ? layout.dispatchLayoutMouse(this, this.frame, event) : undefined;
-    if (this.activeReading()?.observeScroll() === true) {
+    const { frame } = this;
+    const result = frame !== undefined ? layout.dispatchLayoutMouse(this, frame, event) : undefined;
+    const reading = this.activeReading();
+    const selecting =
+      frame !== undefined &&
+      this.options.compactTimeline !== false &&
+      result === undefined &&
+      reading !== undefined &&
+      event.type === "drag" &&
+      event.button === "left" &&
+      layout.scrollViewUnderMouse(frame, event) === reading.scroll;
+    if ((selecting && reading.holdForSelection()) || reading?.observeScroll() === true) {
       this.paint();
     }
     return result;

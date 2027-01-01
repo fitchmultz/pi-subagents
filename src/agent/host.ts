@@ -93,6 +93,7 @@ interface ReplyBlock {
 // Fork-only capabilities stay optional even when the selected graph declares them.
 type HostSDK = Omit<
   typeof SDK,
+  | "codemodeRenderers"
   | "readWorkingSession"
   | "writeWorkingSession"
   | "openWorkingSession"
@@ -102,6 +103,7 @@ type HostSDK = Omit<
   | "resolveRequestModel"
   | "parseReplyBlock"
 > & {
+  codemodeRenderers?: SDK.ToolRenderers;
   parseReplyBlock?: (text: string) => ReplyBlock | null;
   resolveGitPackagePath?: GitPackageResolver;
   readWorkingSession?: (file: string) => WorkingState;
