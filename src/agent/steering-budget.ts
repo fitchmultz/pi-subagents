@@ -1,6 +1,8 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import {
   estimateTokens,
+  getLatestCompactionEntry,
   type ExtensionAPI,
   type ExtensionContext,
   type TurnEndEvent,
@@ -8,7 +10,7 @@ import {
 import { isRecord } from "../shared/unknown.ts";
 
 const channel = "pi-posthorse:steering-budget";
-type Messages = TurnEndEvent["context"]["contextMessages"];
+type Messages = readonly AgentMessage[];
 type Preview =
   | { readonly kind: "replace"; readonly tokens: number }
   | { readonly kind: "tail"; readonly delta: number };
@@ -29,11 +31,20 @@ interface Turn {
   readonly preview: Preview | undefined;
 }
 
+interface CommittedCompaction {
+  readonly kind: "committed";
+  readonly entryId: string;
+  readonly remainingTokens: number | undefined;
+  readonly pendingBytes: number;
+  readonly signal: AbortSignal;
+}
+
 type Boundary =
   | { readonly kind: "live" }
   | { readonly kind: "changed" }
   | { readonly kind: "proposed"; readonly decision: Decision }
   | { readonly kind: "waiting"; readonly turn: Turn }
+  | CommittedCompaction
   | (Turn & Decision);
 
 function decision(payload: Record<string, unknown>): Decision {
@@ -103,9 +114,9 @@ function currentProposal(event: TurnEndEvent, proposal: Decision): Decision {
   return proposal;
 }
 
-function pendingReports(event: TurnEndEvent): number {
+function pendingReports(messages: Messages): number {
   let bytes = 0;
-  for (const message of event.context.pendingMessages) {
+  for (const message of messages) {
     if (
       message.role === "custom" &&
       message.customType === "agent-completion" &&
@@ -117,11 +128,42 @@ function pendingReports(event: TurnEndEvent): number {
   return bytes;
 }
 
+function compactionLeaf({ sessionManager }: ExtensionContext) {
+  let entry = sessionManager.getLeafEntry();
+  while (entry?.type === "custom" && entry.parentId !== null) {
+    entry = sessionManager.getEntry(entry.parentId);
+  }
+  return entry?.type === "compaction" ? entry : undefined;
+}
+
+function latestCompaction({ sessionManager }: ExtensionContext) {
+  // Fitch Pi can read branch metadata without loading disk-backed media. Official Pi ignores
+  // the second argument and already keeps the branch in memory.
+  const source: {
+    readonly getBranch: (
+      fromId?: string,
+      options?: { images: "defer" },
+    ) => ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+  } = sessionManager;
+  return getLatestCompactionEntry(source.getBranch(undefined, { images: "defer" }));
+}
+
 /** One session's rendezvous between Pi's turn_end and Posthorse's synchronous decision. */
 export class SteeringBudget {
   private unsubscribe: (() => void) | undefined;
   private publisherFollows = false;
   private boundary: Boundary = { kind: "live" };
+  private runSignal: AbortSignal | undefined;
+  private pendingMessages: Messages = [];
+
+  startRun(signal: AbortSignal | undefined): void {
+    this.runSignal = signal;
+  }
+
+  endRun(): void {
+    this.runSignal = undefined;
+    this.pendingMessages = [];
+  }
 
   start(pi: ExtensionAPI, manager: ExtensionContext["sessionManager"], finish: () => void): void {
     this.close();
@@ -181,10 +223,11 @@ export class SteeringBudget {
   }
 
   endTurn(event: TurnEndEvent, context: ExtensionContext, pending: boolean): boolean {
+    this.pendingMessages = event.context.pendingMessages;
     const turn = {
       messageEntryId: event.messageEntryId,
       continuing: pending || event.continue || event.toolResults.length > 0,
-      pendingBytes: pendingReports(event),
+      pendingBytes: pendingReports(this.pendingMessages),
       signal: context.signal,
     };
     if (this.boundary.kind === "proposed") {
@@ -209,8 +252,43 @@ export class SteeringBudget {
     return this.boundary;
   }
 
+  commitCompaction(
+    context: ExtensionContext,
+    pending: Messages | undefined,
+    price: (pending: Messages) => number | undefined,
+  ): number | undefined {
+    const { signal } = context;
+    // A low-level run already owns the next request. Otherwise wait for Pi to
+    // start it, so a terminal cut cannot create a continuation by steering.
+    if (signal === undefined || signal.aborted || this.runSignal !== signal) {
+      return;
+    }
+    const entry = latestCompaction(context);
+    if (entry === null) {
+      return;
+    }
+    const input = pending ?? this.pendingMessages;
+    const pendingBytes = pendingReports(input);
+    this.boundary = {
+      kind: "committed",
+      entryId: entry.id,
+      remainingTokens: price(input),
+      pendingBytes,
+      signal,
+    };
+    return pendingBytes;
+  }
+
   startTurn(context: ExtensionContext): void {
+    // At request preflight, selected steering is already priced in the branch.
+    this.pendingMessages = [];
     // Usage remains unknown until Pi gets a response in the new window.
+    if (this.boundary.kind === "committed") {
+      if (latestCompaction(context)?.id !== this.boundary.entryId) {
+        this.boundary = { kind: "changed" };
+      }
+      return;
+    }
     if (this.boundary.kind !== "draft") {
       this.boundary =
         this.boundary.kind === "ordinary" && this.boundary.preview?.kind === "replace"
@@ -218,13 +296,9 @@ export class SteeringBudget {
           : { kind: "live" };
       return;
     }
-    const { sessionManager } = context;
-    let entry = sessionManager.getLeafEntry();
-    while (entry?.type === "custom" && entry.parentId !== null) {
-      entry = sessionManager.getEntry(entry.parentId);
-    }
+    const entry = compactionLeaf(context);
     if (
-      entry?.type !== "compaction" ||
+      entry === undefined ||
       this.boundary.matches?.(
         entry.summary,
         entry.firstKeptEntryId === entry.id ? null : entry.firstKeptEntryId,
@@ -235,6 +309,7 @@ export class SteeringBudget {
   }
 
   clear(): void {
+    this.pendingMessages = [];
     this.boundary = { kind: "live" };
   }
 
@@ -242,6 +317,7 @@ export class SteeringBudget {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.publisherFollows = false;
+    this.endRun();
     this.clear();
   }
 }

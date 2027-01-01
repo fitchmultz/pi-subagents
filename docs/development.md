@@ -65,8 +65,15 @@ unknown usage just after compaction, so `matches` checks the committed summary a
 anchor before carrying the estimate forward. A changed projection supersedes the draft.
 
 Ordinary turns retain provider measurements for unchanged input and update the cost of any
-edited tail. Already consumed reports no longer count as pending. Pi still owns compaction,
-overflow retries, steering order, and settlement.
+edited tail. For a native threshold cut during a running generation, the completion coordinator
+reconciles at the committed `session_compact` event, using the new projection and any pending
+input Pi exposes before its steering poll. When Pi compacts outside that generation, reports wait
+for the next run's input or the ordinary idle wake. Fitch Pi's pending-message previews at
+`session_compact` and `agent_start` cover eligible input that is not yet in the journal. Without
+those previews, the estimate uses the last `turn_end` snapshot within a run and the first visible
+starting message for a new run. It can't price later inputs the SDK hasn't exposed yet. Manual
+cuts and overflow retries retain their existing deferral. Pi still owns steering order and which
+queued messages enter each request.
 
 ## Standards and workflow gates
 

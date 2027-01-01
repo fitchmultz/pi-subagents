@@ -695,8 +695,10 @@ class AgentRuntime {
         this.completion?.consumed();
         this.completion?.wake();
       });
-      this.pi.on("session_before_compact", () => {
-        this.steering?.clear();
+      this.pi.on("session_before_compact", ({ reason }) => {
+        if (reason !== "threshold") {
+          this.steering?.clear();
+        }
         this.completion?.beginDeferredPhase();
       });
       this.pi.on("session_compact", (event, ctx) => {
@@ -708,9 +710,10 @@ class AgentRuntime {
       this.pi.on("session_before_tree", (event) => {
         this.completion?.beginDeferredPhase("tree", event.signal);
       });
-      this.pi.on("agent_start", () => {
+      this.pi.on("agent_start", (event, ctx) => {
         this.steering?.clear();
-        this.completion?.endCompactionIfComplete();
+        this.steering?.startRun(ctx.signal);
+        this.completion?.startAgent(event, ctx);
         this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());
@@ -743,7 +746,10 @@ class AgentRuntime {
         },
         { assistantMessageEventTypes: ["toolcall_start", "toolcall_delta", "toolcall_end"] },
       );
-      this.pi.on("message_end", ({ message }) => {
+      this.pi.on("message_end", ({ message }, ctx) => {
+        if (message.role === "user" || message.role === "custom") {
+          this.completion?.endInput(ctx, message);
+        }
         if (message.role === "assistant") {
           this.steering?.clear();
         }
@@ -762,6 +768,7 @@ class AgentRuntime {
         }
       });
       this.pi.on("agent_end", () => {
+        this.steering?.endRun();
         this.standby.close();
         this.completion?.flushWatchdog();
       });

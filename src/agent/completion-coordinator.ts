@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
+  AgentStartEvent,
   ExtensionAPI,
   ExtensionContext,
   SessionCompactEvent,
@@ -15,7 +17,11 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
-import { createCompactionBudgetReader, steeringBytes } from "./completion-budget.ts";
+import {
+  committedWaveTokens,
+  createCompactionBudgetReader,
+  steeringBytes,
+} from "./completion-budget.ts";
 import { SteeringBudget } from "./steering-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
@@ -24,7 +30,11 @@ import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
 type WatchdogCheck = "expiry" | "boundary";
-type DeferredPhase = "compaction" | "compacted" | "failed" | "tree";
+type DeferredPhase = "compaction" | "compacted" | "threshold-compacted" | "failed" | "tree";
+// Fitch Pi can preview the full input at these hooks. Official Pi exposes no such field.
+interface PendingSteeringPreview {
+  readonly pendingMessages?: readonly AgentMessage[];
+}
 
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
@@ -336,7 +346,7 @@ export class CompletionCoordinator {
     this.scheduleTreeRecheck();
   }
   endDeferredPhase(
-    event: SessionCompactEvent | SessionCompactFailedEvent,
+    event: (SessionCompactEvent & PendingSteeringPreview) | SessionCompactFailedEvent,
     context: ExtensionContext,
   ): void {
     if (event.willRetry) {
@@ -349,8 +359,19 @@ export class CompletionCoordinator {
       return;
     }
     if (this.deferredPhase === "compaction") {
-      this.deferredPhase = event.type === "session_compact" ? "compacted" : "failed";
+      if (event.type === "session_compact_failed") {
+        this.deferredPhase = "failed";
+      } else {
+        this.deferredPhase = event.reason === "threshold" ? "threshold-compacted" : "compacted";
+        if (
+          event.reason === "threshold" &&
+          this.admitAfterCompaction(context, event.pendingMessages)
+        ) {
+          return;
+        }
+      }
     }
+    this.steering.clear();
     const binding = this.binding;
     // Pi clears compaction state only after all session_compact handlers resolve; keep rechecking
     // while another handler awaits async work so deferred notices are not stranded.
@@ -381,12 +402,48 @@ export class CompletionCoordinator {
       this.endTreeDeferredPhase();
     }
   }
+  startAgent(event: AgentStartEvent & PendingSteeringPreview, context: ExtensionContext): void {
+    if (this.deferredPhase === "threshold-compacted" && context.signal !== undefined) {
+      const pending = event.pendingMessages;
+      if (pending !== undefined) {
+        this.admitAfterCompaction(context, pending);
+      }
+      // The common SDK emits the incoming message before it is journaled or
+      // steering is selected. Fall back to that message when there is no preview.
+      return;
+    }
+    this.endCompactionIfComplete();
+  }
+  endInput(context: ExtensionContext, message: AgentMessage): void {
+    if (this.deferredPhase === "threshold-compacted") {
+      this.admitAfterCompaction(context, [message]);
+    }
+  }
+  private admitAfterCompaction(
+    context: ExtensionContext,
+    messages: readonly AgentMessage[] | undefined,
+  ): boolean {
+    const pending = this.steering.commitCompaction(context, messages, (input) =>
+      committedWaveTokens(context, input, this.compactionSettings),
+    );
+    if (pending === undefined) {
+      return false;
+    }
+    this.clearDeferredPhase();
+    this.resetWave(pending);
+    this.schedule.cancelWake();
+    this.scan();
+    return true;
+  }
+  private get compacted(): boolean {
+    return this.deferredPhase === "compacted" || this.deferredPhase === "threshold-compacted";
+  }
   private resetWave(pendingBytes = 0): void {
     this.unconsumedBytes = pendingBytes;
     this.hasReports = pendingBytes > 0;
   }
   private rebaseWave(boundary: SteeringBudget["current"]): void {
-    if (boundary.kind === "draft" || this.deferredPhase === "compacted") {
+    if (boundary.kind === "draft" || this.compacted) {
       this.resetWave("pendingBytes" in boundary ? boundary.pendingBytes : 0);
     } else if (boundary.kind === "ordinary" && this.deferredPhase !== "failed") {
       // Consumption releases the debit, not a second progress floor during this run.
@@ -412,7 +469,7 @@ export class CompletionCoordinator {
     if (this.deferredPhase === undefined && boundary.kind !== "draft" && !retry) {
       return;
     }
-    const compacted = this.deferredPhase === "compacted";
+    const compacted = this.compacted;
     this.clearDeferredPhase();
     if (at === "turn_end") {
       this.schedule.cancelWake();
