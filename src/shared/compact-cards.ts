@@ -260,13 +260,9 @@ function renderCompactSummaryCard(
   return box;
 }
 
-function markdownBlock(
-  source: string,
-  theme: Theme,
-  color: "text" | "customMessageText",
-): Markdown {
+function markdownBlock(source: string, theme: Theme): Markdown {
   return new Markdown(source, 0, 0, getMarkdownTheme(), {
-    color: (line) => theme.fg(color, line),
+    color: (line) => theme.fg("customMessageText", line),
   });
 }
 
@@ -397,24 +393,24 @@ function renderCompletionCard(
 ): Component {
   const { outputPad } = options;
   const prefix = previewPrefix(data.bodyText);
+  const box = new Box(outputPad, 0, (line) => {
+    // Native truncation emits a full reset before its ellipsis. Keep the box background there too.
+    const bg = theme.getBgAnsi("customMessageBg");
+    return theme.bg("customMessageBg", line.replaceAll(/\u001b\[0?m/gu, `$&${bg}`));
+  });
   if (state.compactView === true && !options.expanded) {
-    const root = new Container();
-    const headerBox = new Box(outputPad, 0, (line) => theme.bg("toolPendingBg", line));
-    headerBox.addChild({
+    box.addChild({
       render: (width) => [formatCompletionHeader(data, theme, width, "").line],
       invalidate: () => undefined,
     });
-    root.addChild(headerBox);
     const body = compactCompletionSummaryComponent(data, prefix, theme);
     if (body !== undefined) {
-      const bodyBox = new Box(outputPad, 0);
-      bodyBox.addChild(body);
-      root.addChild(bodyBox);
+      box.addChild(body);
     }
-    return root;
+    return box;
   }
 
-  const markdown = (source: string) => markdownBlock(source, theme, "text");
+  const markdown = (source: string) => markdownBlock(source, theme);
   const clipped = prefix.length < data.bodyText.length;
   const collapsedSource = new Container();
   if (data.compactError !== undefined) {
@@ -437,12 +433,9 @@ function renderCompletionCard(
     data.errorClipped ||
     (data.replyUnavailable && data.outputFile !== undefined);
 
-  const headerBox = new Box(outputPad, 0, (line) => theme.bg("toolPendingBg", line));
-  const bodyBox = new Box(outputPad, 0);
   const toggle = () => {
     state.toggle();
-    headerBox.invalidate();
-    bodyBox.invalidate();
+    box.invalidate();
   };
 
   let full: Component | undefined;
@@ -471,7 +464,7 @@ function renderCompletionCard(
     }
   })();
 
-  headerBox.addChild(
+  box.addChild(
     new (class extends Container {
       override render(width: number): readonly string[] {
         this.clear();
@@ -499,14 +492,13 @@ function renderCompletionCard(
   );
 
   const root = new Container();
-  root.addChild(headerBox);
+  root.addChild(box);
   const hasBody = hasCompletionBody(data);
   if (hasBody || data.telemetry !== undefined) {
-    bodyBox.addChild(body);
-    root.addChild(bodyBox);
-    if (hasBody) {
-      root.addChild(completionHairline(outputPad, theme));
-    }
+    box.addChild(body);
+  }
+  if (hasBody) {
+    root.addChild(completionHairline(outputPad, theme));
   }
   return root;
 }
@@ -559,7 +551,7 @@ export function createCompactMessageRenderers(
         }
       }
       const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
-      const markdown = (source: string) => markdownBlock(source, theme, "customMessageText");
+      const markdown = (source: string) => markdownBlock(source, theme);
       const page = type === "agent-completion" ? recordAt(message.details, "page") : undefined;
       const inboundSpan =
         type === "intercom_message" ? messageTextSpan(text, message.details) : undefined;

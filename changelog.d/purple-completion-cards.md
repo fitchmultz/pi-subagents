@@ -1,0 +1,1 @@
+- Child completion cards now use the same purple theme background as incoming Intercom messages, including the preview and expanded report.

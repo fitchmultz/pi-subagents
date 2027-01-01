@@ -839,9 +839,9 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
   });
 
   nodeIt(
-    "renders high-contrast unboxed Markdown separated from neutral metadata without UUID or raw header noise",
+    "matches the incoming message surface without losing Markdown or exposing raw metadata",
     async (t) => {
-      const { renderers } = await setupRenderer();
+      const { renderer: renderIncoming, renderers } = await setupRenderer();
       const render = renderers.get("agent-completion");
       assert.ok(render !== undefined);
 
@@ -908,29 +908,50 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
         }).render(80);
         assert.ok(activeTheme !== undefined);
 
+        const messageBg = activeTheme.getBgAnsi("customMessageBg");
+        assert.notEqual(messageBg, activeTheme.getBgAnsi("toolPendingBg"));
+        const textFg = activeTheme.getFgAnsi("customMessageText");
+        for (const options of [
+          baseOptions,
+          compactOptions,
+          { ...compactOptions, compactView: false },
+          { ...compactOptions, expanded: true },
+        ]) {
+          const incoming = renderIncoming(makeIntercomFixture(), options, activeTheme);
+          const completion = render(message, options, activeTheme);
+          assert.ok(incoming !== undefined && completion !== undefined);
+          for (const width of [30, 80]) {
+            const incomingBody = incoming
+              .render(width)
+              .find((line) => stripTerminalSequences(line).includes("Verify 32 MiB payload"));
+            const [completionHeader, ...completionRows] = completion.render(width);
+            const completionBody = completionRows.find((line) =>
+              stripTerminalSequences(line).includes("Author preamble:"),
+            );
+            assert.ok(
+              incomingBody !== undefined &&
+                completionHeader !== undefined &&
+                completionBody !== undefined,
+            );
+            assert.ok(incomingBody.startsWith(messageBg));
+            assert.ok(completionHeader.startsWith(messageBg));
+            assert.ok(completionHeader.includes(activeTheme.getFgAnsi("success")));
+            assert.ok(completionBody.startsWith(messageBg));
+            assert.ok(completionBody.includes(textFg));
+            if (width === 30 && options === compactOptions) {
+              assert.ok(completionBody.includes(`${messageBg}…`));
+            }
+          }
+        }
+
         const collapsed = render(message, baseOptions, activeTheme);
         assert.ok(collapsed !== undefined);
         const collapsedStyled = collapsed.render(80);
         const collapsedPlain = collapsedStyled.map(stripTerminalSequences);
-        const purpleBg = activeTheme.getBgAnsi("customMessageBg");
-        const neutralBg = activeTheme.getBgAnsi("toolPendingBg");
-        const textFg = activeTheme.getFgAnsi("text");
         const mdHeadingFg = activeTheme.getFgAnsi("mdHeading");
         const mdCodeFg = activeTheme.getFgAnsi("mdCode");
 
-        assert.equal(
-          collapsedStyled.some((line) => line.includes(purpleBg)),
-          false,
-        );
-        const headerStyled = collapsedStyled[0];
-        assert.ok(headerStyled !== undefined);
-        assert.equal(headerStyled.includes(neutralBg), true);
-        assert.equal(
-          collapsedStyled.slice(1).some((line) => line.includes(neutralBg)),
-          false,
-        );
-        assert.doesNotMatch(headerStyled, /\u001b\[0?m/u);
-        assert.ok(collapsedStyled.slice(1).some((line) => line.includes(textFg)));
+        assert.doesNotMatch(collapsedStyled[0] ?? "", /\u001b\[0?m/u);
         assert.ok(collapsedStyled.slice(1).some((line) => line.includes(mdHeadingFg)));
         assert.match(
           collapsedPlain[0]?.trim() ?? "",
@@ -946,10 +967,6 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
         assert.ok(expanded !== undefined);
         const expandedStyled = expanded.render(80);
         const expandedPlain = expandedStyled.map(stripTerminalSequences).join("\n");
-        assert.equal(
-          expandedStyled.some((line) => line.includes(purpleBg)),
-          false,
-        );
         assert.ok(expandedStyled.slice(1).some((line) => line.includes(mdCodeFg)));
         assert.match(expandedPlain, /Author preamble: verified the migration path\./u);
         assert.match(expandedPlain, /src\/billing\/migrations\.ts/u);
@@ -1192,11 +1209,11 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
       assert.ok(expandedNarrow !== undefined);
       const expandedNarrowStyled = expandedNarrow.render(48);
       const expandedNarrowPlain = expandedNarrowStyled.map(stripTerminalSequences);
-      const neutralBg = theme.getBgAnsi("toolPendingBg");
+      const messageBg = theme.getBgAnsi("customMessageBg");
       const [narrowHeader0, narrowHeader1] = expandedNarrowStyled;
       assert.ok(narrowHeader0 !== undefined && narrowHeader1 !== undefined);
-      assert.equal(narrowHeader0.includes(neutralBg), true);
-      assert.equal(narrowHeader1.includes(neutralBg), true);
+      assert.equal(narrowHeader0.includes(messageBg), true);
+      assert.equal(narrowHeader1.includes(messageBg), true);
       assert.doesNotMatch(narrowHeader0, /\u001b\[0?m/u);
       assert.doesNotMatch(narrowHeader1, /\u001b\[0?m/u);
       assert.match(expandedNarrowPlain[0]?.trim() ?? "", /^✓ billing-schema · completed/u);
