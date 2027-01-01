@@ -26,6 +26,7 @@ import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { exec, start, stop, parseCredential, bridgeApi } from "../support/intercom-bridge.ts";
 import { json, numberValue, readJson, record, records, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { connectRawPeer, trackSettlement } from "../support/pi-intercom-broker-harness.ts";
 import {
   envelope,
   firstMessage,
@@ -34,7 +35,7 @@ import {
 } from "../support/intercom-bridge-integration.ts";
 
 nodeTest(
-  "broker upgrade transfers parked mail and preserves a pending bridge inbox",
+  "warm broker upgrade transfers parked mail and preserves a pending bridge inbox",
   { timeout: 20000 },
   async (t) => {
     const root = mkdtempSync("/tmp/pib-upgrade-");
@@ -94,6 +95,12 @@ nodeTest(
     const childRegistration = { ...registration, parentSessionId: "main-upgrade" };
     await main.connect(registration, "main-upgrade");
     assert.equal(main.brokerVersion, "0.52.80");
+    const legacyRegistration = {
+      session: { cwd: root, model: "fixture" },
+      requestedId: "legacy-upgrade",
+    };
+    const legacy = await connectRawPeer(t, { register: legacyRegistration });
+    assert.equal(legacy.registered?.["sessionId"], "legacy-upgrade");
     // A custom launcher attaches to the old broker without initiating the rollout.
     const agy = new AgyPeer(
       "conv-upgrade",
@@ -116,25 +123,22 @@ nodeTest(
       queued.push(result.id);
     }
     const inbox = api("inbox?waitMs=5000");
+    const inboxState = trackSettlement(inbox);
     await bridge.wait(/"event":"fixture_inbox"/);
     const pidPath = join(text(env["PI_INTERCOM_RUNTIME_DIR"]), "broker.pid");
     let upgradedPid: number | undefined;
-    const reconnect = once(main, "reconnect");
-    const disconnected = once(main, "disconnected");
-    const restored = (async () => {
-      await reconnect;
+    const warmEvents: string[] = [];
+    const wakes: string[] = [];
+    main.on("reconnect", () => warmEvents.push("reconnect"));
+    main.on("disconnected", () => warmEvents.push("disconnected"));
+    main.on("wake", (id: string) => wakes.push(id));
+    const legacyReturned = (async () => {
+      assert.deepEqual(await legacy.nextFrame(), { type: "reconnect" });
       const since = performance.now();
-      await disconnected;
-      const owed = once(main, "wake");
-      await main.connect(registration, "main-upgrade");
-      assert.equal(main.brokerVersion, version);
-      assert.deepEqual(await owed, ["child-upgrade"]);
-      await waitFor(
-        async () => (await main.listSessions()).some((row) => row.id === agy.peerId),
-        "Antigravity automatic re-registration",
-        800,
-      );
-      assert.ok(performance.now() - since < 800, "re-register without the crash backoff");
+      const returned = await connectRawPeer(t, { register: legacyRegistration });
+      assert.equal(returned.registered?.["sessionId"], "legacy-upgrade");
+      assert.equal(returned.registered["brokerVersion"], version);
+      assert.ok(performance.now() - since < 800, "successor accepts prompt legacy re-registration");
     })();
     const upgradeRun = run(entry, "--upgrade");
     t.after(async () => {
@@ -170,8 +174,24 @@ nodeTest(
         }
       }, "upgraded broker shutdown");
     });
-    const [receipt] = await Promise.all([upgradeRun, restored]);
+    const [receipt] = await Promise.all([upgradeRun, legacyReturned]);
     assert.deepEqual(await exited, [0, null]);
+    await waitFor(() => main.brokerVersion === version, "native main warm promotion");
+    assert.equal(main.isConnected(), true);
+    assert.equal(main.sessionId, "main-upgrade");
+    assert.equal(inboxState.settled(), false, "the original bridge inbox is still waiting");
+    const sent = await main.send(
+      { to: remoteId, exact: true },
+      { text: "new broker to same inbox" },
+    );
+    assert.equal(sent.delivered, true);
+    const delivered = await inbox;
+    assert.equal(delivered.status, 200);
+    assert.equal(firstMessage(delivered.body).message.id, sent.id);
+    const live = await main.listSessions();
+    assert.ok(live.some((row) => row.id === agy.peerId));
+    assert.ok(live.some((row) => row.id === "legacy-upgrade"));
+    assert.deepEqual(wakes, ["child-upgrade"]);
     const pid = numberValue(receipt["pid"]);
     upgradedPid = pid;
     const build = {
@@ -192,10 +212,6 @@ nodeTest(
     const list = await api("list");
     assert.equal(list.status, 200);
     assert.ok(records(list.body["sessions"]).some((session) => session["id"] === "main-upgrade"));
-    const sent = await main.send(remoteId, { text: "new broker to same inbox" });
-    const delivered = await inbox;
-    assert.equal(delivered.status, 200);
-    assert.equal(firstMessage(delivered.body).message.id, sent.id);
     const reply = nextMessage(main);
     assert.equal(
       (await api("send", { to: "main-upgrade", message: "still connected" })).status,
@@ -211,6 +227,7 @@ nodeTest(
     assert.equal(child.sessionId, "child-upgrade");
     await child.listSessions(); // All retained deliveries precede this reply.
     assert.deepEqual(resumed, [retained.id, ...queued]);
+    assert.deepEqual(warmEvents, []);
   },
 );
 

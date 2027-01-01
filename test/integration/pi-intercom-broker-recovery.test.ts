@@ -13,8 +13,10 @@ import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, numberValue, record } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
 import { entry, pidPath, runNode, startBroker } from "../support/pi-intercom-broker.ts";
+import { connectRawPeer } from "../support/pi-intercom-broker-harness.ts";
 import { readBrokerOwner } from "../../src/pi-intercom/broker/pid.ts";
 import {
+  currentVersion,
   isolateUpgrade,
   release,
   stopReplacement,
@@ -90,14 +92,12 @@ async function upgrade(t: TestContext): Promise<number> {
   return pid;
 }
 
-nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t) => {
+nodeTest("warm upgrade keeps exact routes while scoped legacy peers reconnect", async (t) => {
   isolateUpgrade(t);
   const old = await startBroker(t, release(t, "0.52.80"));
   const exited = once(old, "exit");
   const sender = client(t);
   const fast = client(t);
-  const late = client(t);
-  const hidden = client(t);
   const wrongLineage = client(t);
   const main = {
     ...base,
@@ -110,6 +110,7 @@ nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t
   const other = { ...base, rootSessionId: "other-root", parentSessionId: "other-root" };
   const exact = { to: "Worker-Mixed", exact: true } as const;
   const exactLate = { to: "worker-mixed", exact: true } as const;
+  const legacyRegistration = { session: childIdentity, requestedId: exactLate.to };
   await sender.connect(main, root);
   fast.on("last_request", (request: { requestId: string }) =>
     fast.respondLast(request.requestId, {
@@ -121,8 +122,17 @@ nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t
     }),
   );
   await fast.connect(childIdentity, exact.to);
-  await late.connect(childIdentity, exactLate.to);
-  await hidden.connect({ ...other, name: "same-name" }, "hidden-worker");
+  const late = await connectRawPeer(t, { register: legacyRegistration });
+  const hidden = await connectRawPeer(t, {
+    register: { session: { ...other, name: "same-name" }, requestedId: "hidden-worker" },
+  });
+  assert.equal(late.registered?.["sessionId"], exactLate.to);
+  assert.equal(hidden.registered?.["sessionId"], "hidden-worker");
+  const warmEvents: string[] = [];
+  for (const peer of [sender, fast]) {
+    peer.on("reconnect", () => warmEvents.push("reconnect"));
+    peer.on("disconnected", () => warmEvents.push("disconnected"));
+  }
   assert.match(
     (await sender.send("same-name", { text: "must not deliver" })).reason ?? "",
     /Multiple sessions/,
@@ -130,10 +140,18 @@ nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t
   const before = await discover(t, scoped);
   await upgrade(t);
   assert.deepEqual(await exited, [0, null]);
-  await sender.disconnect();
-  await fast.disconnect();
-  await sender.connect(main, root);
-  await fast.connect(childIdentity, exact.to);
+  for (const peer of [late, hidden]) {
+    const reconnect = await peer.waitForFrame((frame) => frame["type"] === "reconnect");
+    assert.deepEqual(reconnect, { type: "reconnect" });
+    assert.ok(peer.frames.every((frame) => frame["type"] !== "standby_offer"));
+  }
+  await waitFor(
+    () =>
+      [sender, fast].every((peer) => peer.isConnected() && peer.brokerVersion === currentVersion),
+    "both capable peers promoted",
+  );
+  assert.equal(sender.sessionId, root);
+  assert.equal(fast.sessionId, exact.to);
   await assert.rejects(
     wrongLineage.connect({ ...childIdentity, incarnation: "different-incarnation" }, exactLate.to),
     /closed before registration/i,
@@ -194,9 +212,8 @@ nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t
   );
   assert.ok("text" in (await sender.last(exact)));
   assert.deepEqual(delivered, ["safe-exact"]);
-  await late.disconnect();
-  await late.connect(childIdentity, exactLate.to);
-  assert.equal(late.sessionId, exactLate.to);
+  const returned = await connectRawPeer(t, { register: legacyRegistration });
+  assert.equal(returned.registered?.["sessionId"], exactLate.to);
   const restored = await discover(t, scoped);
   assert.equal(restored.end["recovery"], undefined);
   assert.equal(restored.end["generation"], partial.end["generation"]);
@@ -205,7 +222,15 @@ nodeTest("upgrade keeps exact routes while a scoped cohort reconnects", async (t
     (await sender.send("same-name", { text: "must not deliver" })).reason ?? "",
     /Multiple sessions/,
   );
+  assert.equal(
+    (await sender.send(exactLate, { text: "restored exact", messageId: "legacy-exact" })).delivered,
+    true,
+  );
+  const mail = await returned.waitForFrame((frame) => frame["type"] === "message");
+  assert.equal(record(mail["message"])["id"], "legacy-exact");
+  assert.equal(record(mail["from"])["id"], root);
   assert.deepEqual(delivered, ["safe-exact"]);
+  assert.deepEqual(warmEvents, []);
 });
 
 nodeTest(
