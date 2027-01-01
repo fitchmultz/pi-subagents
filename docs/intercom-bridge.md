@@ -161,17 +161,26 @@ node dist/pi-intercom/activate.js --json [--commit <sha>] [--no-bridge] [--stric
 
 `--check` reads the live broker status and, on macOS, the LaunchAgent and the
 job loaded by launchd. It never upgrades, reloads, stages or prunes. Omit
-`--check` to pin the bridge and upgrade a running broker in place. A missing
-broker stays stopped. `--no-bridge` skips only the bridge. The commit defaults
-to the installed Git revision. A check can compare against another commit;
-activation refuses to label a known checkout with a different SHA. `--strict`
-requires a verifiable commit for a running broker and reports launchd
-inspection errors separately from a missing job.
+`--check` to pin the bridge and activate a running broker. A missing broker
+stays stopped. `--no-bridge` skips only the bridge. The commit defaults to the
+installed Git revision. A check can ask about another revision, but only the
+actual installed revision can qualify for runtime equivalence. Activation
+refuses to label a known checkout with a different SHA. `--strict` requires a
+verifiable running broker commit and reports launchd inspection errors
+separately from a missing job.
+
+A same-version broker can keep running across a Git update when the installed
+broker loads identical code and dependencies under the same runtime. A broker
+started without verifiable startup evidence, for example by an older release
+or a custom launcher, follows the normal in-place upgrade path. Use
+`broker.js --upgrade` to explicitly request the exact installed commit.
 
 The command writes one JSON object with `bridge` and `broker` receipts. Each
 has `status` (`ok` for a matching check, `updated`, `unchanged`, `skipped` or
 `failed`) and `detail`. A running component reports `pid`, `version` and
-`commit` when available. The bridge distinguishes the plist pin from
+`commit` when available. A broker kept for runtime equivalence retains its real
+running `commit` and separately reports the installed SHA as `equivalent_to`.
+The bridge distinguishes the plist pin from
 `loaded_commit` and `loaded_version`. A failed step, including a build mismatch,
 sets exit status 1; otherwise the command exits 0.
 

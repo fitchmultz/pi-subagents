@@ -13,6 +13,7 @@ import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
 import { errorMessage, hasErrorCode, isRecord } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { loadConfig } from "../config.ts";
+import { brokerLaunchArgs } from "./artifact.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 import { getBrokerRuntimeDir, getBrokerSocketPath, isOwnedBrokerSocket } from "./paths.ts";
 import { observeBrokerOwner } from "./pid.ts";
@@ -479,7 +480,7 @@ async function replaceOwner(
   const replacement = spawn(
     resolved.command,
     [
-      ...resolved.args,
+      ...brokerLaunchArgs(resolved.command, resolved.args),
       ...(launch.upgrade === true ? ["--upgrade"] : []),
       "--replace-pid",
       String(owner.pid),

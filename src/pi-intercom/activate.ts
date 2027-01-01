@@ -4,16 +4,20 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { errorMessage, isRecord } from "../shared/unknown.ts";
 import { activateBridge } from "./bridge-activation.ts";
+import { brokerLaunchArgs } from "./broker/artifact.ts";
 import { getBrokerRuntimeDir, getBrokerSocketPath } from "./broker/paths.ts";
 import { readBrokerOwner } from "./broker/pid.ts";
-import { readBrokerStatus } from "./broker/spawn.ts";
+import { getBrokerSpawnOptions, readBrokerStatus } from "./broker/spawn.ts";
 import {
   brokerPackageBuild,
   isBrokerCommit,
   isBrokerVersion,
+  parseBrokerBuild,
   parseBrokerStatus,
   type BrokerBuild,
+  type BrokerStatus,
 } from "./broker/version.ts";
+import { loadConfig } from "./config.ts";
 
 interface BrokerReceipt {
   status: "ok" | "updated" | "unchanged" | "skipped" | "failed";
@@ -21,14 +25,17 @@ interface BrokerReceipt {
   version?: string;
   previous_version?: string;
   commit?: string | undefined;
+  equivalent_to?: string;
   pid?: number;
 }
+
+const brokerEntry = join(import.meta.dirname, "broker/broker.js");
 
 function idleBroker(): BrokerReceipt {
   return { status: "skipped", detail: "No running Intercom broker." };
 }
 
-async function inspectBroker(): Promise<BrokerReceipt> {
+async function inspectBroker(): Promise<BrokerReceipt | BrokerStatus> {
   if (!lstatSync(getBrokerSocketPath(), { throwIfNoEntry: false })) {
     const owner = readBrokerOwner(join(getBrokerRuntimeDir(), "broker.pid"));
     switch (owner.kind) {
@@ -40,26 +47,15 @@ async function inspectBroker(): Promise<BrokerReceipt> {
         return { status: "failed", pid: owner.pid, detail: "Live broker PID without a socket." };
     }
   }
-  const { version, commit, pid } = await readBrokerStatus(2000);
-  return {
-    status: "ok",
-    detail: "Intercom broker is running the installed build.",
-    version,
-    commit,
-    pid,
-  };
+  return await readBrokerStatus(2000);
 }
 
 function upgradeBroker(): BrokerReceipt {
-  const output = execFileSync(
-    process.execPath,
-    [join(import.meta.dirname, "broker/broker.js"), "--upgrade"],
-    {
-      encoding: "utf8",
-      stdio: "pipe",
-      timeout: 20_000,
-    },
-  );
+  const output = execFileSync(process.execPath, [brokerEntry, "--upgrade"], {
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: 20_000,
+  });
   const payload: unknown = JSON.parse(output);
   if (!isRecord(payload)) {
     throw new Error("Expected an Intercom broker upgrade receipt.");
@@ -87,13 +83,121 @@ function upgradeBroker(): BrokerReceipt {
   };
 }
 
+function probeInstalledBroker(agentDir: string): unknown {
+  const config = loadConfig(undefined, agentDir);
+  const configured = [...config.brokerArgs, brokerEntry];
+  const args = brokerLaunchArgs(config.brokerCommand, configured);
+  if (args === configured) {
+    return undefined;
+  }
+  const { cwd, env } = getBrokerSpawnOptions(agentDir);
+  const output = execFileSync(process.execPath, [...args, "--artifact-probe"], {
+    cwd,
+    env,
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: 3000,
+  });
+  const payload: unknown = JSON.parse(output);
+  return payload;
+}
+
+function sameBrokerProof(live: BrokerStatus, current: BrokerStatus): boolean {
+  return (
+    current.pid === live.pid &&
+    current.commit === live.commit &&
+    current.version === live.version &&
+    current.artifact === live.artifact &&
+    current.agentDir === live.agentDir &&
+    current.root === live.root
+  );
+}
+
+function matchesInstalledProbe(
+  payload: unknown,
+  installed: BrokerBuild,
+  artifact: string,
+): boolean {
+  const probed = parseBrokerBuild(payload);
+  return (
+    isRecord(payload) &&
+    payload["artifact"] === artifact &&
+    probed?.version === installed.version &&
+    probed.commit === installed.commit &&
+    probed.root === installed.root
+  );
+}
+
+async function equivalentBroker(
+  live: BrokerReceipt | BrokerStatus | undefined,
+  installed: BrokerBuild,
+  commit: string,
+  check: boolean,
+): Promise<BrokerReceipt | undefined> {
+  if (
+    live === undefined ||
+    "status" in live ||
+    live.commit === undefined ||
+    live.commit === commit ||
+    live.version !== installed.version ||
+    live.artifact === undefined ||
+    live.agentDir === undefined
+  ) {
+    return undefined;
+  }
+  try {
+    const payload = probeInstalledBroker(live.agentDir);
+    if (!matchesInstalledProbe(payload, installed, live.artifact)) {
+      return undefined;
+    }
+    // A handoff may have completed while the installed image was being loaded.
+    const current = await readBrokerStatus();
+    if (!sameBrokerProof(live, current)) {
+      return undefined;
+    }
+    return {
+      status: check ? "ok" : "unchanged",
+      detail: "The running Intercom broker is runtime-equivalent to the installed build.",
+      version: live.version,
+      commit: live.commit,
+      equivalent_to: commit,
+      pid: live.pid,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function inspectedReceipt(inspected: BrokerReceipt | BrokerStatus): BrokerReceipt {
+  return "status" in inspected
+    ? inspected
+    : {
+        status: "ok",
+        detail: "Intercom broker is running the installed build.",
+        version: inspected.version,
+        commit: inspected.commit,
+        pid: inspected.pid,
+      };
+}
+
 async function activateBroker(
+  installed: BrokerBuild,
   target: BrokerBuild,
   check: boolean,
   strict: boolean,
 ): Promise<BrokerReceipt> {
   try {
-    const receipt = check ? await inspectBroker() : upgradeBroker();
+    const inspected = check
+      ? await inspectBroker()
+      : await readBrokerStatus().catch(() => undefined);
+    if (target.commit !== undefined && target.commit === installed.commit) {
+      const equivalent = await equivalentBroker(inspected, installed, target.commit, check);
+      if (equivalent !== undefined) {
+        return equivalent;
+      }
+    }
+    const receipt =
+      check && inspected !== undefined ? inspectedReceipt(inspected) : upgradeBroker();
     if (receipt.status === "skipped" || receipt.status === "failed") {
       return receipt;
     }
@@ -135,7 +239,7 @@ async function activate() {
   const target = { version: installed.version, commit };
   const bridge = await activateBridge(target, values.check, values.strict, values["no-bridge"]);
   // Reloading durable bridge presence can itself start a broker. Inspect the resulting owner.
-  const broker = await activateBroker(target, values.check, values.strict);
+  const broker = await activateBroker(installed, target, values.check, values.strict);
   return { bridge, broker };
 }
 

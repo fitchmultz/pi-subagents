@@ -1,9 +1,9 @@
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { chmodSync, rmSync } from "node:fs";
-import { parseArgs } from "node:util";
 import { once } from "node:events";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { brokerCliArgs, runningBrokerArtifact, sealBrokerArtifact } from "./artifact.ts";
 import { brokerPackageBuild, parseBrokerBuild, shouldUpgrade } from "./version.ts";
 import { prepareHandoff, sendHandoff } from "./handoff.ts";
 import { join } from "node:path";
@@ -455,6 +455,7 @@ class IntercomBroker {
         type: "broker_status",
         pid: process.pid,
         ...this.build,
+        artifact: runningBrokerArtifact(),
         agentDir: getPiAgentDir(),
         generation: this.generation,
       });
@@ -948,20 +949,16 @@ async function startDaemon(pid: string | undefined, upgrade: boolean): Promise<v
   await reapStaleObservationSockets();
 }
 
-const { values } = parseArgs({
-  args: import.meta.main ? process.argv.slice(2) : [],
-  options: {
-    upgrade: { type: "boolean" },
-    help: { type: "boolean", short: "h" },
-    "replace-pid": { type: "string" },
-  },
-});
-if (values.help === true) {
+const values = brokerCliArgs(import.meta.main ? process.argv.slice(2) : []);
+if (values["artifact-probe"] === true) {
+  console.log(JSON.stringify({ ...brokerPackageBuild(), artifact: await sealBrokerArtifact() }));
+} else if (values.help === true) {
   console.log(
     "Usage: node broker.js [--upgrade]\nUpgrade an older or same-version different-commit broker in place; print a JSON receipt without starting an idle broker.",
   );
 } else if (values.upgrade === true && values["replace-pid"] === undefined) {
   console.log(JSON.stringify(await upgradeRunningBroker()));
 } else {
+  void sealBrokerArtifact().catch(() => undefined);
   await startDaemon(values["replace-pid"], values.upgrade === true);
 }

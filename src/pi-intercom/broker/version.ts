@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import semverCompare from "semver/functions/compare.js";
 import semverValid from "semver/functions/valid.js";
 import { isRecord } from "../../shared/unknown.ts";
+import { isBrokerArtifact } from "./artifact.ts";
 
 export function isBrokerVersion(value: unknown): value is string {
   return typeof value === "string" && semverValid(value) === value;
@@ -22,6 +23,7 @@ export interface BrokerBuild {
 export interface BrokerStatus extends BrokerBuild {
   readonly pid: number;
   readonly agentDir?: string | undefined;
+  readonly artifact?: string | undefined;
 }
 
 export function shouldUpgrade(
@@ -61,6 +63,7 @@ export function parseBrokerStatus(metadata: unknown): BrokerStatus | undefined {
   const build = parseBrokerBuild(metadata);
   const pid = isRecord(metadata) ? metadata["pid"] : undefined;
   const agentDir = isRecord(metadata) ? metadata["agentDir"] : undefined;
+  const artifact = isRecord(metadata) ? metadata["artifact"] : undefined;
   if (
     !build ||
     typeof pid !== "number" ||
@@ -70,7 +73,12 @@ export function parseBrokerStatus(metadata: unknown): BrokerStatus | undefined {
   ) {
     return undefined;
   }
-  return { ...build, pid, ...(agentDir === undefined ? {} : { agentDir }) };
+  return {
+    ...build,
+    pid,
+    ...(agentDir === undefined ? {} : { agentDir }),
+    ...(isBrokerArtifact(artifact) ? { artifact } : {}),
+  };
 }
 
 export function readCommitMarker(root: string): string | undefined {

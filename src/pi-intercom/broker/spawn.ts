@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { loadConfig } from "../config.ts";
+import { brokerLaunchArgs } from "./artifact.ts";
 import { prepareBrokerSocketPath } from "./paths.ts";
 import {
   blockedUpgradeWarning,
@@ -142,7 +143,11 @@ export async function ensureBrokerReady(
   await stopUnhealthyBrokerBeforeSpawn(signal);
   signal?.throwIfAborted();
 
-  const child = spawn(launch.command, launch.args, getBrokerSpawnOptions(launch.agentDir));
+  const child = spawn(
+    launch.command,
+    brokerLaunchArgs(launch.command, launch.args),
+    getBrokerSpawnOptions(launch.agentDir),
+  );
   child.unref();
 
   await new Promise<void>((resolve, reject) => {
