@@ -226,7 +226,9 @@ Only new reports on this main's active branch count. Notices from older versions
 don't populate the list.
 The journal retains decisions through restart, reload, automatic Posthorse rollovers
 and `/rollover`. A fresh context (`/new-context`) or native compaction starts a
-new set. A fork does not inherit another main's reports.
+new set. An automatic native threshold compaction includes reports and their decisions
+in that new set only if the reports are retained for their first model request.
+A fork does not inherit another main's reports.
 
 For `inspect`, `offset` counts UTF-8 bytes from zero. Optional `endOffset` stops
 before that byte, so reading a missing middle never repeats the conclusion.

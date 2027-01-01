@@ -37,6 +37,7 @@ import { isToolHostEvent } from "../shared/tool-host.ts";
 import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
 import { subscribeInventory } from "./inventory-events.ts";
+import { retainFirstReports } from "./reports.ts";
 import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
 import type { settle } from "./notifications.ts";
 import type { Observer } from "./observe.ts";
@@ -702,6 +703,7 @@ class AgentRuntime {
         this.completion?.beginDeferredPhase();
       });
       this.pi.on("session_compact", (event, ctx) => {
+        retainFirstReports(this.pi, ctx.sessionManager, event);
         this.completion?.endDeferredPhase(event, ctx);
       });
       this.pi.on("session_compact_failed", (event, ctx) => {
