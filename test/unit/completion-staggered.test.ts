@@ -234,7 +234,7 @@ await test("a native local launch notice discovers a new run despite a dropped o
     () => Promise.reject(new Error("observer unused")),
   );
   t.after(() => coordinator.close());
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   coordinator.start({
     base,
     agentDir: dir,
@@ -261,16 +261,48 @@ await test("a native local launch notice discovers a new run despite a dropped o
     stats.mock.calls.some(({ arguments: [file] }) => file === launchFile),
     "the in-process launch notice discovers the run without a base hint or recovery sweep",
   );
+  const resultWatch = tracked.mock.calls.find(
+    ({ arguments: [watchDir] }) => watchDir === watchDirectory(base, run),
+  )?.result;
+  assert.ok(resultWatch, "discovery enrolls the run for result hints");
   if (recursiveOwner) {
     assert.equal(tracked.mock.callCount(), 1, "discovery does not replace the recursive watch");
-    assert.ok(ownerListener);
-    ownerWatch.on("change", (event, file) => {
-      Reflect.apply(ownerListener, ownerWatch, [event, file]);
-    });
-  } else {
-    assert.ok(tracked.mock.calls.some(({ arguments: [watchDir] }) => watchDir === run));
   }
-  write(path.join(run, "result.json"), { id, owner, status: "completed", endedAt: 1 });
+
+  // fs.watch can return before FSEvents starts delivering. Observe a separate
+  // write on the same handle without letting a delayed launch hint rescue delivery.
+  const probe = path.join(run, "watch-ready");
+  const probeName = watchName(base, probe);
+  let ready = false;
+  const observed = (_event: string, file: string | Buffer | null) => {
+    ready ||= file === probeName;
+  };
+  resultWatch.on("change", observed);
+  try {
+    await t.waitFor(
+      () => {
+        if (!ready) {
+          fs.appendFileSync(probe, ".");
+        }
+        assert.ok(ready, "the run's watch observes a real probe write");
+      },
+      { interval: 5 },
+    );
+  } finally {
+    resultWatch.off("change", observed);
+  }
+
+  const resultFile = path.join(run, "result.json");
+  if (recursiveOwner) {
+    assert.ok(ownerListener);
+    const resultName = watchName(base, resultFile);
+    ownerWatch.on("change", (event, file) => {
+      if (file === resultName) {
+        Reflect.apply(ownerListener, ownerWatch, [event, file]);
+      }
+    });
+  }
+  write(resultFile, { id, owner, status: "completed", endedAt: 1 });
   await t.waitFor(() => assert.equal(branchCompletionEntries(manager).length, 1), { interval: 5 });
   await native.session.waitForIdle();
 
