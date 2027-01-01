@@ -7,15 +7,17 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
+import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { enqueue, write } from "../../src/agent/storage.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record } from "../support/assertions.ts";
-import { flushImmediates } from "../support/completion-delivery.ts";
+import { branchCompletionEntries, flushImmediates } from "../support/completion-delivery.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 await test("real staggered result writes do not reconcile idle siblings", async (t) => {
@@ -140,6 +142,85 @@ await test("real staggered result writes do not reconcile idle siblings", async 
       "result publication does not change owner membership",
     );
   }
+});
+
+await test("a native local launch notice discovers a new run despite a dropped owner watch hint", async (t) => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "completion-local-launch-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const base = path.join(dir, "runs");
+  fs.mkdirSync(base);
+  const manager = SessionManager.inMemory(dir);
+  const owner = manager.getSessionId();
+  const native = await createNativeSessionFixture({
+    cwd: dir,
+    agentDir: dir,
+    sessionManager: manager,
+  });
+  t.after(native.dispose);
+  native.faux.setResponses([fauxAssistantMessage("Received.")]);
+  const tracked = t.mock.method(fs, "watch");
+  const list = t.mock.method(fs, "readdirSync");
+  const stat = fs.statSync;
+  const baseline = stat(base, { bigint: true });
+  const stats = t.mock.method(fs, "statSync", (...args: Parameters<typeof stat>) =>
+    args[0] === base ? baseline : stat(...args),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    tracked.mock.restore();
+    list.mock.restore();
+    stats.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const coordinator = new CompletionCoordinator(
+    native.pi,
+    new BackgroundReporter(() => native.context),
+    () => Promise.reject(new Error("observer unused")),
+  );
+  t.after(() => coordinator.close());
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  coordinator.start({
+    base,
+    agentDir: dir,
+    host: undefined,
+    owner,
+    context: { ...native.context, mode: "print" },
+  });
+  coordinator.scan();
+  await flushImmediates();
+  const ownerWatch = tracked.mock.calls.find(
+    ({ arguments: [watchDir] }) => watchDir === base,
+  )?.result;
+  assert.ok(ownerWatch);
+  ownerWatch.removeAllListeners("change");
+
+  const id = "new-run";
+  const run = path.join(base, id);
+  const launchFile = path.join(run, "launch.json");
+  write(launchFile, { ...usageLaunch(path.join(run, "child.jsonl")), id, owner, rootId: id });
+  notifyInventory(base, id);
+  await flushImmediates();
+  assert.ok(
+    tracked.mock.calls.some(({ arguments: [watchDir] }) => watchDir === run),
+    "the in-process launch notice must arm the run watch without a base hint or recovery sweep",
+  );
+  write(path.join(run, "result.json"), { id, owner, status: "completed", endedAt: 1 });
+  await t.waitFor(() => assert.equal(branchCompletionEntries(manager).length, 1), { interval: 5 });
+  await native.session.waitForIdle();
+
+  list.mock.resetCalls();
+  stats.mock.resetCalls();
+  notifyInventory(base, id);
+  await flushImmediates();
+  assert.ok(stats.mock.calls.some(({ arguments: [file] }) => file === launchFile));
+  assert.equal(
+    list.mock.calls.some(({ arguments: [listed] }) => listed === base),
+    false,
+  );
+  assert.deepEqual(
+    branchCompletionEntries(manager).map((entry) => record(entry.details)["id"]),
+    [id],
+  );
 });
 
 await test("coarse owner hints find new runs, and inactive directories do not keep an owner awake", (t) => {

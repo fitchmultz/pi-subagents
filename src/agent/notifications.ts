@@ -334,7 +334,7 @@ export function notifications(
     readonly observedActors?: ReadonlyMap<string, ActorObservation>;
     readonly waveBudget?: WaveBudget | undefined;
     readonly dirtyRunIds?: ReadonlySet<string> | undefined;
-    readonly ids?: readonly string[];
+    readonly ids?: Iterable<string>;
     readonly pending?: ReadonlyMap<string, PendingRun>;
     readonly deferNotices?: boolean | undefined;
   } = {},

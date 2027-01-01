@@ -48,7 +48,7 @@ export class CompletionWatches {
   private readonly dirtyObserverRunIds = new Set<string>();
   private baseDir = "";
   private baseStamp: string | undefined;
-  private ids: readonly string[] = [];
+  private ids: ReadonlySet<string> = new Set();
   private revalidateAll = true;
   private launchChanged = false;
   private dirtyRunIds = new Set<string>();
@@ -75,6 +75,8 @@ export class CompletionWatches {
       this.revalidateAll = true;
     } else {
       this.dirtyRunIds.add(runId);
+      // A local launch signal can precede or outlive the owner directory hint.
+      this.revalidateAll ||= !this.ids.has(runId);
       // A local actor-exit event names its conversation root, not necessarily
       // the attempt that was admitted when it exited.
       this.invalidateDirectory(path.join(this.baseDir, runId));
@@ -134,9 +136,8 @@ export class CompletionWatches {
   }
 
   private refreshMembership(): void {
-    const ids = runDirectories(this.baseDir);
-    this.revalidateAll ||=
-      ids.length !== this.ids.length || ids.some((id, index) => id !== this.ids[index]);
+    const ids = new Set(runDirectories(this.baseDir));
+    this.revalidateAll ||= ids.size !== this.ids.size || !ids.isSubsetOf(this.ids);
     this.ids = ids;
   }
 
@@ -473,7 +474,7 @@ export class CompletionWatches {
     this.pending = new Map();
     this.baseDir = "";
     this.baseStamp = undefined;
-    this.ids = [];
+    this.ids = new Set();
     this.revalidateAll = true;
     this.launchChanged = false;
     this.dirtyRunIds.clear();

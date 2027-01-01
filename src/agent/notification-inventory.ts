@@ -319,7 +319,7 @@ export function recordPartialFailure(
 }
 
 export function scanInventory(
-  ids: readonly string[],
+  ids: Iterable<string>,
   inputs: Pick<Scan, "base" | "owner" | "observedActors" | "dirtyRunIds">,
   tracker: FailureTracker,
   cacheKey: string,
