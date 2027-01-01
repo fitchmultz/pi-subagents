@@ -546,7 +546,8 @@ export function renderWorkbenchFrame(options: {
   if (visible === undefined) {
     return frame;
   }
-  const revealed = options.anchor !== undefined && visible.reveal(options.anchor);
+  const revealed =
+    visible.revealDisclosure() || (options.anchor !== undefined && visible.reveal(options.anchor));
   const selected = visible.transcript.select(
     visible.scroll.scrollTop,
     visible.scroll.viewportHeight,

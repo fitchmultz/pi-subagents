@@ -965,9 +965,18 @@ export class ObserverScreen extends layout.VStack {
   }
 
   override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-    const result =
-      this.frame !== undefined ? layout.dispatchLayoutMouse(this, this.frame, event) : undefined;
-    if (this.activeReading()?.observeScroll() === true) {
+    const { frame } = this;
+    const result = frame !== undefined ? layout.dispatchLayoutMouse(this, frame, event) : undefined;
+    const reading = this.activeReading();
+    const selecting =
+      frame !== undefined &&
+      this.options.compactTimeline !== false &&
+      result === undefined &&
+      reading !== undefined &&
+      event.type === "drag" &&
+      event.button === "left" &&
+      layout.scrollViewUnderMouse(frame, event) === reading.scroll;
+    if ((selecting && reading.holdForSelection()) || reading?.observeScroll() === true) {
       this.paint();
     }
     return result;

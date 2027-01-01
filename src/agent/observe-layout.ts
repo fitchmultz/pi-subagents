@@ -76,15 +76,20 @@ const { getLayoutBoxesAt, getScrollViewsAt } = layout;
 const { dispatchMouseEvent } = dispatch;
 export type { LayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 
+export function scrollViewUnderMouse(
+  frame: Layout.LayoutFrame,
+  event: Tui.TuiMouseEvent,
+): InstanceType<typeof ScrollView> | undefined {
+  return getScrollViewsAt(frame, event.x, event.y).at(0);
+}
+
 export function dispatchLayoutMouse(
   component: Tui.Component,
   frame: Layout.LayoutFrame,
   event: Tui.TuiMouseEvent,
 ): ReturnType<typeof dispatchMouseEvent> {
   if (event.type === "wheel") {
-    getScrollViewsAt(frame, event.x, event.y)
-      .at(0)
-      ?.scrollBy(event.wheelDelta ?? 0);
+    scrollViewUnderMouse(frame, event)?.scrollBy(event.wheelDelta ?? 0);
     return {
       handled: true,
       target: {

@@ -7,14 +7,16 @@ import { breakpointOf, type ObserverTheme, type TranscriptEnd } from "./observe-
 
 type ReadPosition =
   | { readonly kind: "following" }
-  | { readonly kind: "frozen"; pending: boolean; destination: EntryAnchor | undefined };
-type ViewAnchor = EntryAnchor | { readonly row: number };
+  | { readonly kind: "frozen"; pending: boolean; destination: EntryDestination | undefined };
+type EntryDestination = EntryAnchor | { readonly before: string };
+type ViewAnchor = EntryDestination | { readonly row: number };
 
 export class Reading {
   readonly watch: Watch;
   readonly transcript: ObserverTranscript;
   readonly scroll: InstanceType<typeof ScrollView>;
   private position: ReadPosition = { kind: "following" };
+  private disclosure?: { readonly id: string; readonly anchor: ViewAnchor } | undefined;
   width = 0;
   private readonly changed: (kind: "history" | "content" | "disclosure") => void;
   constructor(
@@ -45,15 +47,17 @@ export class Reading {
       compact: { mode: options.compactTimeline ?? true, theme: options.theme },
       readEnd: options.readEnd ?? (() => watch.transcriptEnd),
       changed: (event) => {
-        this.freeze();
         if (event.kind === "disclosure") {
-          const anchor = this.anchor();
-          if (anchor && "id" in anchor) {
-            this.navigate(anchor);
+          if (this.following) {
+            const row = this.scroll.scrollTop;
+            this.disclosure = { id: event.id, anchor: this.transcript.anchor(row) ?? { row } };
+          } else {
+            this.freezeAndClear();
           }
           this.changed("disclosure");
           return;
         }
+        this.freeze();
         if (event.kind === "history") {
           this.history(event.direction);
           return;
@@ -85,14 +89,16 @@ export class Reading {
     return this.position.kind === "frozen" && this.position.pending;
   }
   private freeze(): void {
+    this.disclosure = undefined;
     if (this.position.kind === "following") {
       this.position = { kind: "frozen", pending: false, destination: undefined };
     }
   }
   private freezeAndClear(): void {
+    this.disclosure = undefined;
     this.position = { kind: "frozen", pending: this.pending, destination: undefined };
   }
-  private navigate(destination: EntryAnchor): void {
+  private navigate(destination: EntryDestination): void {
     this.position = { kind: "frozen", pending: this.pending, destination };
   }
   setHideThinking(hide: boolean): void {
@@ -117,6 +123,14 @@ export class Reading {
       return true;
     }
     return false;
+  }
+  holdForSelection(): boolean {
+    if (!this.following) {
+      return false;
+    }
+    this.freezeAndClear();
+    this.scroll.scrollTo(this.scroll.scrollTop, { disableFollow: true });
+    return true;
   }
   resume(client?: ObservationClient): boolean {
     if (!this.transcript.resume(client)) {
@@ -157,6 +171,7 @@ export class Reading {
     }
   }
   follow(): void {
+    this.disclosure = undefined;
     this.position = { kind: "following" };
     this.scroll.scrollToEnd();
     this.transcript.latest();
@@ -168,7 +183,7 @@ export class Reading {
     const { destination } = this.position;
     const { scrollTop } = this.scroll;
     // A backward landing only waits at the top. Keyboard or mouse movement takes precedence.
-    if (destination && (destination.offset >= 0 || scrollTop === 0)) {
+    if (destination && (!("before" in destination) || scrollTop === 0)) {
       return destination;
     }
     return this.transcript.anchor(scrollTop) ?? { row: scrollTop };
@@ -178,18 +193,35 @@ export class Reading {
     this.width = width;
     return changed;
   }
+  /** Only hold the reader when following would scroll the row they just opened out of view. */
+  revealDisclosure(): boolean {
+    const disclosure = this.disclosure;
+    if (disclosure === undefined) {
+      return false;
+    }
+    const row = this.transcript.positions.find((position) => position.id === disclosure.id);
+    if (row !== undefined && row.start < this.scroll.scrollTop) {
+      this.freeze();
+      const revealed = this.reveal(disclosure.anchor);
+      this.changed("disclosure");
+      return revealed;
+    }
+    if (this.transcript.firstLoading === undefined) {
+      this.disclosure = undefined;
+    }
+    return false;
+  }
   reveal(anchor: ViewAnchor): boolean {
     const { scrollTop, isFollowingEnd } = this.scroll;
+    const before = "before" in anchor;
     const top =
       "row" in anchor
         ? anchor.row
-        : this.transcript.line(anchor) - (anchor.end === true ? this.scroll.viewportHeight : 0);
+        : this.transcript.line(before ? { id: anchor.before, offset: 0 } : anchor) -
+          (before || anchor.end === true ? this.scroll.viewportHeight : 0);
     // Keep the overlap as the destination until enough earlier rows exist for a full page.
     const waiting =
-      !("row" in anchor) &&
-      anchor.offset < 0 &&
-      this.transcript.firstLoading !== undefined &&
-      !this.transcript.anchor(top);
+      before && this.transcript.firstLoading !== undefined && !this.transcript.anchor(top);
     this.scroll.scrollTo(waiting ? 0 : top, { disableFollow: true });
     if (!waiting && this.position.kind === "frozen" && this.transcript.firstLoading === undefined) {
       this.position.destination = undefined;
@@ -235,10 +267,7 @@ export class Reading {
   private history(direction: -1 | 1): void {
     const id = this.transcript.history(direction);
     if (id !== undefined) {
-      this.navigate({
-        id,
-        offset: direction < 0 ? -Math.max(1, this.scroll.viewportHeight) : 1,
-      });
+      this.navigate(direction < 0 ? { before: id } : { id, offset: 1 });
       this.changed("history");
     }
   }

@@ -1090,19 +1090,58 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
       assert.ok(unavailExpandedText.includes(`Output file: ${missingFile}`));
       assert.doesNotMatch(unavailExpandedText, /aaaaaaaa-bbbb|For review/u);
 
-      // Interrupted runs preserve their full recovery notice and inspect command.
+      // Native interrupted runs strip only the redundant generated prefix while keeping the recovery warning, inspect command, and saved message intact.
       const interrupted = interruption(launch);
+      assert.ok(typeof interrupted.message.content === "string");
+      assert.match(
+        interrupted.message.content,
+        /^Child run aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee: interrupted\. Name: "missing-reply"\./u,
+      );
       const interruptedCard = render(
         { role: "custom", ...interrupted.message, timestamp: 1 },
         baseOptions,
         theme,
       );
       assert.ok(interruptedCard !== undefined);
-      const interruptedText = renderText(interruptedCard, 120);
+      const interruptedText = renderText(interruptedCard, 160);
       assert.match(interruptedText, /✗ missing-reply · interrupted/u);
+      assert.doesNotMatch(interruptedText, /Child run aaaaaaaa-bbbb|Name: "missing-reply"/u);
+      assert.match(interruptedText, /The child exited after admission without saving a result\./u);
       assert.match(
         interruptedText,
         /agent_runs inspect\s+id=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/u,
+      );
+
+      // Unnamed native interruption strips its generated prefix cleanly too.
+      const { name: _omittedName, ...unnamedLaunch } = launch;
+      const unnamedInterrupted = interruption(unnamedLaunch);
+      const unnamedCard = render(
+        { role: "custom", ...unnamedInterrupted.message, timestamp: 1 },
+        baseOptions,
+        theme,
+      );
+      assert.ok(unnamedCard !== undefined);
+      const unnamedText = renderText(unnamedCard, 160);
+      assert.match(unnamedText, /✗ Agent aaaaaaaa · interrupted/u);
+      assert.doesNotMatch(unnamedText, /Child run aaaaaaaa-bbbb/u);
+      assert.match(unnamedText, /agent_runs inspect\s+id=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/u);
+
+      // Irregular interrupted notices without full native metadata stay untouched (no prose guessing).
+      const irregularInterrupted = render(
+        {
+          ...makeMessage(
+            "Child run aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee: interrupted. Custom operator note.",
+            "agent-completion",
+          ),
+          details: { id: launch.id, status: "interrupted" },
+        },
+        baseOptions,
+        theme,
+      );
+      assert.ok(irregularInterrupted !== undefined);
+      assert.match(
+        renderText(irregularInterrupted, 160),
+        /Child run aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee: interrupted\. Custom operator note\./u,
       );
     },
   );
@@ -1197,24 +1236,28 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
         theme,
       );
       assert.ok(zeroTelemetry !== undefined);
-      assert.equal(
-        nonBlank(zeroTelemetry, 67)[0],
-        "✓ count-temp-files · completed · 0 turns · 0 compactions · $0.00",
-      );
-      // Narrow collapsed keeps 0c and stays expandable so phone users can read full wording on expand.
-      assert.equal(
-        nonBlank(zeroTelemetry, 48)[0],
-        "✓ count-temp-fi… · completed · 0t · 0c · $0.00",
-      );
+      const zeroAt67 = nonBlank(zeroTelemetry, 67);
+      assert.equal(zeroAt67[0], "✓ count-temp-files · completed · 0 turns · 0 compactions · $0.00");
+      assert.equal(zeroAt67[1], "Found 12 temp files.");
+      // Short fully displayed card adds no expand hint row.
+      assert.doesNotMatch(renderText(zeroTelemetry, 67), /to expand/u);
+
+      // Narrow collapsed keeps 0c, surfaces expand affordance once when header drops it, and reveals full wording on expand.
+      const zeroAt48 = nonBlank(zeroTelemetry, 48);
+      assert.equal(zeroAt48[0], "✓ count-temp-fi… · completed · 0t · 0c · $0.00");
+      assert.equal(zeroAt48[1], "Found 12 temp files.");
+      assert.equal(zeroAt48[2], "… to expand");
+      assert.equal((renderText(zeroTelemetry, 48).match(/to expand/gu) ?? []).length, 1);
       clickHeader(zeroTelemetry, "count-temp-", 48);
       const zeroExpandedNarrow = nonBlank(zeroTelemetry, 48);
       assert.match(zeroExpandedNarrow[0] ?? "", /^✓ count-temp-files · completed/u);
       assert.match(zeroExpandedNarrow[1] ?? "", /^0 turns · 0 compactions · \$0\.00/u);
+      assert.doesNotMatch(renderText(zeroTelemetry, 48), /to expand/u);
 
       const absentTelemetry = render(makeCountMsg(undefined), baseOptions, theme);
       assert.ok(absentTelemetry !== undefined);
       assert.equal(nonBlank(absentTelemetry, 67)[0], "✓ count-temp-files · completed");
-      assert.doesNotMatch(renderText(absentTelemetry, 67), /turn|compaction|\$/u);
+      assert.doesNotMatch(renderText(absentTelemetry, 67), /turn|compaction|\$|to expand/u);
 
       // Host CustomMessageComponent toggle works on both official Pi and Fitch Pi (compactView + expanded).
       const hostCard = new CustomMessageComponent(msg, render);
@@ -1241,6 +1284,340 @@ nodeDescribe("agent-completion human presentation and shared cost formatting", (
         clickHeader(hostCard, "billing-schema", 80);
         assert.doesNotMatch(renderText(hostCard, 80), /finding-line-10/u);
       }
+    },
+  );
+
+  nodeIt(
+    "surfaces expand affordance once for short-body and empty-body cards when narrow headers drop hints",
+    async () => {
+      const { renderers, theme } = await setupRenderer();
+      const render = renderers.get("agent-completion");
+      assert.ok(render !== undefined);
+      const countHeader = "Agent run 55556666: completed.\n";
+
+      // Short body with missing reply output path at width 48 vs wide width 100.
+      const missingReplyHeader = "Agent run 55556677: completed.\n";
+      const missingReplyMsg = {
+        ...makeMessage(
+          `${missingReplyHeader}Reply unavailable. Output file: /tmp/missing.md`,
+          "agent-completion",
+        ),
+        details: {
+          id: "55556677",
+          name: "missing-reply",
+          result: {
+            status: "completed",
+            telemetry: { turns: 1, compactions: 0, costUsd: 0 },
+            replyUnavailable: true,
+          },
+          outputFile: "/tmp/missing.md",
+          page: textSpan(missingReplyHeader, "Reply unavailable."),
+        },
+      };
+      const missingAt48 = render(missingReplyMsg, baseOptions, theme);
+      assert.ok(missingAt48 !== undefined);
+      const missingRows48 = nonBlank(missingAt48, 48);
+      assert.equal(missingRows48[0], "✓ missing-reply · completed · 1t · 0c · $0.00");
+      assert.equal(missingRows48[1], "Reply unavailable.");
+      assert.equal(missingRows48[2], "… to expand");
+      assert.equal((renderText(missingAt48, 48).match(/to expand/gu) ?? []).length, 1);
+      // Wide card keeps hint in header only (never duplicated below body).
+      assert.equal((renderText(missingAt48, 100).match(/to expand/gu) ?? []).length, 1);
+      assert.match(nonBlank(missingAt48, 100)[0] ?? "", /to expand/u);
+
+      // Short body with multiline error, truncated details, or parent suffix keeps expand affordance at narrow width.
+      const narrowShortHiddenCases = [
+        {
+          label: "multiline error",
+          msg: {
+            ...makeMessage(`${countHeader}Short partial.`, "agent-completion"),
+            details: {
+              id: "55556678",
+              name: "err-short",
+              result: {
+                status: "failed",
+                error: "First line\nSecond detail line",
+                telemetry: { turns: 1, compactions: 0, costUsd: 0.005 },
+              },
+              page: textSpan(countHeader, "Short partial."),
+            },
+          },
+        },
+        {
+          label: "truncated short body",
+          msg: {
+            ...makeMessage(`${countHeader}Short truncated.`, "agent-completion"),
+            details: {
+              id: "55556679",
+              name: "trunc-short",
+              result: {
+                status: "completed",
+                telemetry: { turns: 1, compactions: 0, costUsd: 0.005 },
+              },
+              truncated: true,
+              outputFile: "/tmp/trunc-short.md",
+              page: textSpan(countHeader, "Short truncated."),
+            },
+          },
+        },
+        {
+          label: "parent suffix",
+          msg: {
+            ...makeMessage(`${countHeader}Short body.\n\nNext action.`, "agent-completion"),
+            details: {
+              id: "55556680",
+              name: "suffix-short",
+              result: {
+                status: "completed",
+                telemetry: { turns: 1, compactions: 0, costUsd: 0.005 },
+              },
+              page: textSpan(countHeader, "Short body."),
+            },
+          },
+        },
+      ];
+      for (const testCase of narrowShortHiddenCases) {
+        const card = render(testCase.msg, baseOptions, theme);
+        assert.ok(card !== undefined, testCase.label);
+        const text48 = renderText(card, 48);
+        assert.equal(
+          (text48.match(/to expand/gu) ?? []).length,
+          1,
+          `${testCase.label} should show expand hint once at width 48`,
+        );
+        assert.match(nonBlank(card, 48).at(-2) ?? "", /^… to expand$/u, testCase.label);
+      }
+
+      // Empty-body card with narrow abbreviated telemetry surfaces expand hint without stray blank rows, and stays 1 row when wide.
+      const emptyBodyMsg = {
+        ...makeMessage(countHeader, "agent-completion"),
+        details: {
+          id: "55556681",
+          name: "empty-body",
+          result: {
+            status: "completed",
+            telemetry: { turns: 2, compactions: 0, costUsd: 0.005 },
+          },
+          page: textSpan(countHeader, ""),
+        },
+      };
+      const emptyBodyCard = render(emptyBodyMsg, baseOptions, theme);
+      assert.ok(emptyBodyCard !== undefined);
+      assert.equal(emptyBodyCard.render(80).length, 1);
+      assert.doesNotMatch(renderText(emptyBodyCard, 80), /to expand/u);
+      const emptyNarrowLines = emptyBodyCard
+        .render(48)
+        .map((line) => stripTerminalSequences(line).trim());
+      assert.deepEqual(emptyNarrowLines, [
+        "✓ empty-body · completed · 2t · 0c · 0.5¢",
+        "… to expand",
+      ]);
+      clickHeader(emptyBodyCard, "empty-body", 48);
+      const emptyExpandedLines = emptyBodyCard
+        .render(48)
+        .map((line) => stripTerminalSequences(line).trim());
+      assert.match(emptyExpandedLines[0] ?? "", /^✓ empty-body · completed/u);
+      assert.match(emptyExpandedLines[1] ?? "", /^2 turns · 0 compactions · 0\.5¢/u);
+      assert.equal(emptyExpandedLines.length, 2);
+
+      // Native CustomMessageComponent boundary at width 48 on both official Pi and Fitch Pi.
+      const narrowHostCard = new CustomMessageComponent(missingReplyMsg, render);
+      const narrowHostRows = nonBlank(narrowHostCard, 48);
+      assert.equal(narrowHostRows[0], "✓ missing-reply · completed · 1t · 0c · $0.00");
+      assert.equal(narrowHostRows[1], "Reply unavailable.");
+      assert.match(narrowHostRows[2] ?? "", /^… .*to expand$/u);
+      clickHeader(narrowHostCard, "missing-reply", 48);
+      const narrowHostExpanded = renderText(narrowHostCard, 48);
+      assert.match(narrowHostExpanded, /1 turn · 0 compactions · \$0\.00/u);
+      assert.match(narrowHostExpanded, /Output file: \/tmp\/missing\.md/u);
+      assert.doesNotMatch(narrowHostExpanded, /to expand/u);
+    },
+  );
+
+  nodeIt("toggles native completion cards by clicking secondary hints", async (t) => {
+    const { renderers } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render !== undefined);
+    const header = "Agent run 12345678: completed.\n";
+    const hostCard = (name: string, body: string, suffix = "") =>
+      new CustomMessageComponent(
+        {
+          ...makeMessage(header + body + suffix, "agent-completion"),
+          details: {
+            id: "12345678",
+            name,
+            result: {
+              status: "completed",
+              telemetry: { turns: 2, compactions: 0, costUsd: 0.005 },
+            },
+            page: textSpan(header, body),
+          },
+        },
+        render,
+      );
+
+    await t.test("expanded stats row", () => {
+      const width = 60;
+      const name = "worker-with-a-forty-character-display-id";
+      const card = hostCard(name, makeLines("finding", 10));
+      card.setExpanded(true);
+      const [headerRow, statsRow] = nonBlank(card, width);
+      assert.equal(headerRow, `✓ ${name} · completed`);
+      assert.match(statsRow ?? "", /^2 turns · 0 compactions · 0\.5¢.*to collapse/u);
+      assert.match(renderText(card, width), /finding-line-10/u);
+      assert.equal(clickHeader(card, "to collapse", width).click?.handled, true);
+      assert.doesNotMatch(renderText(card, width), /to collapse|finding-line-10/u);
+    });
+
+    for (const testCase of [
+      {
+        label: "short report",
+        body: "Short answer.",
+        footer: /^… .*to expand/u,
+        suffix: "\n\nNext action.",
+        hidden: /Next action\./u,
+      },
+      {
+        label: "overflowing report",
+        body: makeLines("finding", 10),
+        footer: /^… \d+ more lines · .*to expand/u,
+        suffix: "",
+        hidden: /finding-line-10/u,
+      },
+    ]) {
+      await t.test(testCase.label, () => {
+        const width = 48;
+        const card = hostCard("count-temp-files", testCase.body, testCase.suffix);
+        const rows = nonBlank(card, width);
+        assert.match(rows[0] ?? "", /^✓ count-temp-/u);
+        assert.doesNotMatch(rows[0] ?? "", /to expand/u);
+        assert.match(rows.at(-2) ?? "", testCase.footer);
+        assert.doesNotMatch(renderText(card, width), testCase.hidden);
+        assert.equal(clickHeader(card, "to expand", width).click?.handled, true);
+        assert.match(renderText(card, width), testCase.hidden);
+      });
+    }
+  });
+
+  nodeIt(
+    "renders compact /cv completion previews with native Markdown inline styling and safe bounds",
+    async (t) => {
+      const { renderers, theme } = await setupRenderer();
+      const render = renderers.get("agent-completion");
+      assert.ok(render !== undefined);
+
+      const header = 'Agent run 77778888: completed. Name: "catalog-import-audit". For review.\n';
+      const markdownBody = [
+        "### Import check",
+        "- **Duplicate:** `LANTERN-07` appears twice in rows 14 and 29.",
+        "- **Missing field:** `sku` is empty on row 31.",
+      ].join("\n");
+      const msg = {
+        ...makeMessage(header + markdownBody, "agent-completion"),
+        details: {
+          id: "77778888",
+          name: "catalog-import-audit",
+          result: {
+            status: "completed",
+            telemetry: { turns: 5, compactions: 0, costUsd: 0.01 },
+          },
+          page: textSpan(header, markdownBody),
+        },
+      };
+
+      const compactCard = render(msg, compactOptions, theme);
+      assert.ok(compactCard !== undefined);
+      const styled67 = compactCard.render(67);
+      assert.equal(styled67.length, 2);
+      for (const line of styled67) {
+        assert.ok(visibleWidth(line) <= 67, `width 67 exceeded: ${line}`);
+      }
+      const previewStyled = styled67[1];
+      assert.ok(previewStyled !== undefined);
+      const previewPlain = stripTerminalSequences(previewStyled).trim();
+      assert.match(previewPlain, /^Import check · Duplicate: LANTERN-07 appears twice/u);
+      assert.doesNotMatch(previewPlain, /###|\*\*|`/u);
+      // Preserves real native Markdown ANSI styling (heading + inline code) rather than flat unstyled text.
+      assert.equal(previewStyled.includes(theme.getFgAnsi("mdHeading")), true);
+      assert.equal(previewStyled.includes(theme.getFgAnsi("mdCode")), true);
+
+      for (const narrowWidth of [24, 40, 48]) {
+        const lines = compactCard.render(narrowWidth);
+        assert.equal(lines.length, 2);
+        for (const line of lines) {
+          assert.ok(visibleWidth(line) <= narrowWidth, `width ${narrowWidth} exceeded: ${line}`);
+        }
+      }
+
+      // Expanded view still renders the full unaltered Markdown report.
+      const expandedCard = render(msg, { ...compactOptions, expanded: true }, theme);
+      assert.ok(expandedCard !== undefined);
+      const expandedText = renderText(expandedCard, 80);
+      assert.match(expandedText, /Import check/u);
+      assert.match(expandedText, /Duplicate:\s+LANTERN-07 appears twice/u);
+      assert.match(expandedText, /Missing field:\s+sku is empty on row 31/u);
+
+      // Leading horizontal rules, code fences, and raw terminal controls are handled safely.
+      const fencedBody = [
+        "---",
+        "",
+        "```ts",
+        "const ok = true;",
+        "```",
+        "",
+        "### \u001b[31mAlert\u001b[0m\u0007",
+        "- **Status:** `PASS`",
+      ].join("\n");
+      const fencedCard = render(
+        {
+          ...makeMessage(header + fencedBody, "agent-completion"),
+          details: {
+            id: "77778889",
+            name: "fence-worker",
+            result: { status: "completed" },
+            page: textSpan(header, fencedBody),
+          },
+        },
+        compactOptions,
+        theme,
+      );
+      assert.ok(fencedCard !== undefined);
+      const fencedStyled = fencedCard.render(80)[1] ?? "";
+      const fencedPlain = stripTerminalSequences(fencedStyled).trim();
+      assert.doesNotMatch(fencedPlain, /```|---|###|\*\*|`/u);
+      assert.doesNotMatch(fencedStyled, /\u0007|\u001b\[31m/u);
+      assert.match(fencedPlain, /const ok = true;.*Alert.*Status: PASS/u);
+
+      // Folded / unrendered 96 KiB Markdown cards do zero Markdown work until rendered, and bound rendering on paint.
+      const mdRender = t.mock.method(Markdown.prototype, "render");
+      const hugeMdBody = `${markdownBody}\n${"extra detail line\n".repeat(6000)}TAIL_SENTINEL`;
+      const hugeCard = render(
+        {
+          ...makeMessage(header + hugeMdBody, "agent-completion"),
+          details: {
+            id: "77778890",
+            name: "huge-md-worker",
+            result: { status: "completed" },
+            page: textSpan(header, hugeMdBody),
+          },
+        },
+        compactOptions,
+        theme,
+      );
+      assert.ok(hugeCard !== undefined);
+      assert.equal(mdRender.mock.callCount(), 0);
+      const hugeLines = hugeCard.render(67);
+      assert.equal(mdRender.mock.callCount(), 1);
+      assert.ok(
+        mdRender.mock.calls.every(({ result }) => result !== undefined && result.length <= 16),
+      );
+      assert.match(
+        stripTerminalSequences(hugeLines[1] ?? "").trim(),
+        /^Import check · Duplicate: LANTERN-07/u,
+      );
+      // Repeated render at same width hits cache without re-running Markdown.
+      hugeCard.render(67);
+      assert.equal(mdRender.mock.callCount(), 1);
     },
   );
 });

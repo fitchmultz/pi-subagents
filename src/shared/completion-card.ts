@@ -1,6 +1,16 @@
 import { stripVTControlCharacters } from "node:util";
-import type { MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import {
+  getMarkdownTheme,
+  type MessageRenderer,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import {
+  type Component,
+  Markdown,
+  TruncatedText,
+  truncateToWidth,
+  visibleWidth,
+} from "@earendil-works/pi-tui";
 import {
   completionDisposition,
   type CompletionDisposition,
@@ -39,8 +49,8 @@ export function fitPlainLine(text: string, width: number): string {
   return stripVTControlCharacters(truncateToWidth(text, Math.max(1, width), "…"));
 }
 
-function shortId(value: unknown): string | undefined {
-  const id = sanitizeTerminalInline(value);
+export function shortRunId(value: unknown): string | undefined {
+  const id = normalizeLine(value);
   return id === undefined || id.length <= 8 ? id : id.slice(0, 8);
 }
 
@@ -109,7 +119,32 @@ export function completionOmissionGap(
   return end >= 0 && end + 3 <= span.end ? { start, end } : undefined;
 }
 
+function stripGeneratedInterruptionHeader(
+  details: Record<string, unknown>,
+  result: Record<string, unknown> | undefined,
+  page: Record<string, unknown> | undefined,
+  text: string,
+): string {
+  if (
+    result !== undefined ||
+    page !== undefined ||
+    details["status"] !== "interrupted" ||
+    details["completed"] !== true ||
+    typeof details["owner"] !== "string" ||
+    typeof details["id"] !== "string" ||
+    typeof details["reportVersion"] !== "number"
+  ) {
+    return text;
+  }
+  const namePart =
+    typeof details["name"] === "string" ? ` Name: ${JSON.stringify(details["name"])}.` : "";
+  const prefix = `Child run ${details["id"]}: interrupted.${namePart} `;
+  return text.startsWith(prefix) ? text.slice(prefix.length) : text;
+}
+
 function extractBody(
+  details: Record<string, unknown>,
+  result: Record<string, unknown> | undefined,
   text: string,
   page: Record<string, unknown> | undefined,
   replyUnavailable: boolean,
@@ -130,7 +165,7 @@ function extractBody(
     return { bodyText: "", suffixText: "", gap: undefined };
   }
   return {
-    bodyText: text,
+    bodyText: stripGeneratedInterruptionHeader(details, result, page, text),
     suffixText: "",
     gap:
       page === undefined
@@ -165,7 +200,7 @@ export function readCompletionProjection(
   const result = recordAt(details, "result");
   const status = completionDisposition(result === undefined ? details["status"] : result["status"]);
   const name = sanitizeTerminalInline(details["name"]);
-  const fallbackId = shortId(details["id"]) ?? shortId(result?.["id"]);
+  const fallbackId = shortRunId(details["id"]) ?? shortRunId(result?.["id"]);
   const actor = name ?? (fallbackId === undefined ? undefined : `Agent ${fallbackId}`);
   if (status === undefined || actor === undefined) {
     return undefined;
@@ -179,7 +214,7 @@ export function readCompletionProjection(
     status,
     telemetry: readTelemetry(result),
     ...readError(result),
-    ...extractBody(text, page, replyUnavailable),
+    ...extractBody(details, result, text, page, replyUnavailable),
     truncated,
     replyUnavailable,
     outputFile,
@@ -265,7 +300,7 @@ function formatExpandedTwoLineHeader(
 ): {
   readonly line: string;
   readonly statsLine: string;
-  readonly includesHint: boolean;
+  readonly hintRow?: "header" | "stats" | undefined;
   readonly abbreviated: false;
 } {
   const { color } = statusStyle(data.status);
@@ -288,10 +323,15 @@ function formatExpandedTwoLineHeader(
   if (!includesHint && hint !== "") {
     const statsWithHint = `${styledStats}${theme.fg("dim", " · ")}${hint}`;
     if (visibleWidth(statsWithHint) <= safeWidth) {
-      return { line, statsLine: statsWithHint, includesHint: true, abbreviated: false };
+      return { line, statsLine: statsWithHint, hintRow: "stats", abbreviated: false };
     }
   }
-  return { line, statsLine: styledStats, includesHint, abbreviated: false };
+  return {
+    line,
+    statsLine: styledStats,
+    hintRow: includesHint ? "header" : undefined,
+    abbreviated: false,
+  };
 }
 
 export function formatCompletionHeader(
@@ -303,57 +343,162 @@ export function formatCompletionHeader(
 ): {
   readonly line: string;
   readonly statsLine?: string | undefined;
-  readonly includesHint: boolean;
+  readonly hintRow?: "header" | "stats" | undefined;
   readonly abbreviated: boolean;
 } {
   const safeWidth = Math.max(1, Math.floor(width));
   const { color } = statusStyle(data.status);
   const telemetry = telemetryVariants(data.telemetry);
+  const hints = hint === "" ? [""] : [hint, ""];
   // Keep full readable stats ahead of key hints so narrow cards never abbreviate stats for a hint.
-  for (const activeHint of hint === "" ? [""] : [hint, ""]) {
+  for (const activeHint of hints) {
     const line = headerLine(theme, data, data.actor, telemetry.long, activeHint);
     if (visibleWidth(line) <= safeWidth) {
-      return { line, includesHint: activeHint !== "", abbreviated: false };
+      return { line, hintRow: activeHint === "" ? undefined : "header", abbreviated: false };
     }
   }
   if (expanded && telemetry.long !== undefined) {
     return formatExpandedTwoLineHeader(data, theme, safeWidth, telemetry.long, hint);
   }
   if (telemetry.short !== undefined) {
-    for (const activeHint of hint === "" ? [""] : [hint, ""]) {
+    for (const activeHint of hints) {
       const line = headerLine(theme, data, data.actor, telemetry.short, activeHint);
       if (visibleWidth(line) <= safeWidth) {
-        return { line, includesHint: activeHint !== "", abbreviated: true };
+        return { line, hintRow: activeHint === "" ? undefined : "header", abbreviated: true };
       }
     }
   }
   for (const meta of [telemetry.short, telemetry.costOnly, undefined]) {
     const fitted = fitActorLine(data, theme, safeWidth, meta);
     if (fitted !== undefined) {
-      return { line: fitted, includesHint: false, abbreviated: telemetry.long !== undefined };
+      return { line: fitted, abbreviated: telemetry.long !== undefined };
     }
   }
   const plainStatus = data.truncated ? `${data.status} · truncated` : data.status;
   return {
     line: theme.fg(color, fitPlainLine(plainStatus, safeWidth)),
-    includesHint: false,
     abbreviated: telemetry.long !== undefined,
   };
 }
 
-export function compactCompletionSummaryLine(
+const COMPACT_MD_MAX_CHARS = 512;
+const COMPACT_MD_MAX_LINES = 8;
+const COMPACT_MD_RENDER_WIDTH = 256;
+const DECORATIVE_BORDER_RE = /^[\s┌┐└┘├┤┬┴┼─━═│┃]+$/u;
+const MARKDOWN_SYNTAX_HINT_RE = /[#*_~`[\]<>|=\\&$:]|(?:^|\n)[ \t]*(?:[-+]|\d+[.)])[ \t]/u;
+
+function safePrefixEnd(text: string, limit: number): number {
+  if (text.length <= limit) {
+    return text.length;
+  }
+  const code = text.charCodeAt(limit - 1);
+  return code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+}
+
+function boundCompactMarkdownSource(text: string): string {
+  const sanitized = sanitizeTerminalText(text.slice(0, safePrefixEnd(text, COMPACT_MD_MAX_CHARS)));
+  const kept: string[] = [];
+  let nonEmpty = 0;
+  for (const line of sanitized.split("\n")) {
+    kept.push(line);
+    if (line.trim() !== "") {
+      nonEmpty++;
+      if (nonEmpty >= COMPACT_MD_MAX_LINES) {
+        break;
+      }
+    }
+  }
+  return kept.join("\n");
+}
+
+function compactMarkdownTheme() {
+  const { highlightCode: _skipHighlight, ...base } = getMarkdownTheme();
+  return {
+    ...base,
+    heading: (text: string) =>
+      /^#{3,6} $/u.test(stripVTControlCharacters(text)) ? "" : base.heading(text),
+    codeBlockBorder: () => "",
+    codeBlockIndent: "",
+    hr: () => "",
+    quoteBorder: () => "",
+    listBullet: (marker: string) => (marker === "- " ? "" : base.listBullet(marker)),
+  };
+}
+
+function renderCompactMarkdownLine(bodyPrefix: string, theme: Theme): string | undefined {
+  const bounded = boundCompactMarkdownSource(bodyPrefix);
+  if (bounded.trim() === "") {
+    return undefined;
+  }
+  if (!MARKDOWN_SYNTAX_HINT_RE.test(bounded)) {
+    const plain = normalizeLine(bounded);
+    return plain === undefined ? undefined : theme.fg("text", plain);
+  }
+  const md = new Markdown(bounded, 0, 0, compactMarkdownTheme(), {
+    color: (text) => theme.fg("text", text),
+  });
+  const parts: { readonly styled: string; readonly separated: boolean }[] = [];
+  let sawBlank = false;
+  for (const raw of md.render(COMPACT_MD_RENDER_WIDTH)) {
+    const plain = stripVTControlCharacters(raw).trim();
+    if (plain === "" || DECORATIVE_BORDER_RE.test(plain)) {
+      if (parts.length > 0) {
+        sawBlank = true;
+      }
+      continue;
+    }
+    parts.push({ styled: raw.trimEnd().replace(/^[ \t]+/u, ""), separated: sawBlank });
+    sawBlank = false;
+  }
+  const first = parts[0];
+  if (first === undefined) {
+    const fallback = normalizeLine(bodyPrefix);
+    return fallback === undefined ? undefined : theme.fg("text", fallback);
+  }
+  const sep = theme.fg("dim", " · ");
+  let joined = first.styled;
+  for (const part of parts.slice(1)) {
+    joined += `${part.separated ? sep : " "}${part.styled}`;
+  }
+  return joined;
+}
+
+export function compactCompletionSummaryComponent(
   data: CompletionProjection,
   bodyPrefix: string,
   theme: Theme,
-): string | undefined {
+): Component | undefined {
   if (data.compactError !== undefined) {
-    return theme.fg(completionErrorColor(data.status), data.compactError);
+    return new TruncatedText(theme.fg(completionErrorColor(data.status), data.compactError), 0, 0);
   }
   if (data.replyUnavailable) {
-    return theme.fg("muted", "Reply unavailable.");
+    return new TruncatedText(theme.fg("muted", "Reply unavailable."), 0, 0);
   }
-  const output = normalizeLine(bodyPrefix);
-  return output === undefined ? undefined : theme.fg("text", output);
+  if (bodyPrefix.trim() === "") {
+    return undefined;
+  }
+  let joined: string | undefined;
+  let computed = false;
+  let cached: { width: number; lines: readonly string[] } | undefined;
+  return {
+    render(width) {
+      if (cached?.width === width) {
+        return cached.lines;
+      }
+      if (!computed) {
+        joined = renderCompactMarkdownLine(bodyPrefix, theme);
+        computed = true;
+      }
+      const lines = joined === undefined ? [] : [truncateToWidth(joined, Math.max(1, width), "…")];
+      cached = { width, lines };
+      return lines;
+    },
+    invalidate() {
+      joined = undefined;
+      computed = false;
+      cached = undefined;
+    },
+  };
 }
 
 export function hasCompletionBody(data: CompletionProjection): boolean {

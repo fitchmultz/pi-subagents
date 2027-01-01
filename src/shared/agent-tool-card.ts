@@ -57,16 +57,26 @@ function assignment(value: unknown): string {
   return typeof value === "string" ? sanitizeTerminalText(value).trimEnd() : "";
 }
 
-function settings(args: UnknownRecord, fixed = false): string[] {
+interface CardField {
+  readonly text: string;
+  readonly color: ThemeColor;
+  readonly prefix?: readonly [text: string, color: ThemeColor];
+}
+
+function settings(args: UnknownRecord, fixed = false): CardField[] {
   const model = modelLabel(selector(args["model"]));
   const thinking = selector(args["thinking"]);
-  const fields = model === undefined ? [] : [model];
+  const fields: CardField[] = model === undefined ? [] : [{ text: model, color: "accent" }];
   if (args["persistent"] === true) {
-    fields.push("Persistent");
+    fields.push({ text: "Persistent", color: "text" });
   } else if (thinking !== undefined) {
-    fields.push(`${fixed ? "Fixed thinking" : "Thinking"}: ${thinking}`);
+    fields.push({
+      text: thinking,
+      color: "text",
+      prefix: [fixed ? "Fixed thinking: " : "Thinking: ", "muted"],
+    });
   } else if (fixed) {
-    fields.push("Fixed thinking");
+    fields.push({ text: "Fixed thinking", color: "text" });
   }
   return fields;
 }
@@ -80,7 +90,7 @@ function contextLabel(args: UnknownRecord): string {
     : "Fork from selected entry";
 }
 
-function inheritedSettings(args: UnknownRecord, details: UnknownRecord): string[] {
+function inheritedSettings(args: UnknownRecord, details: UnknownRecord): CardField[] {
   const selectedModel = selector(details["model"]);
   const requestedModel = selector(args["model"]);
   const thinking = selector(details["thinking"]);
@@ -96,16 +106,18 @@ function inheritedSettings(args: UnknownRecord, details: UnknownRecord): string[
   });
 }
 
-function launchOutcome(status: unknown): readonly [string, ThemeColor] {
+function launchOutcome(
+  status: unknown,
+): readonly [label: string, color: ThemeColor, glyph: string] {
   switch (status) {
     case "completed":
-      return ["Child completed", "text"];
+      return ["Child completed", "text", "✓"];
     case "stopped":
-      return ["Child stopped", "warning"];
+      return ["Child stopped", "warning", "■"];
     case "failed":
-      return ["Child failed", "error"];
+      return ["Child failed", "error", "×"];
     default:
-      return ["Launch recorded", "text"];
+      return ["Launch recorded", "text", "✓"];
   }
 }
 
@@ -131,6 +143,39 @@ function appendText(
     for (const line of layout.wrap(text, width)) {
       lines.push(theme.fg(color, line.trimEnd()));
     }
+  }
+}
+
+function appendFields(
+  lines: string[],
+  fields: readonly CardField[],
+  theme: Theme,
+  layout: AgentToolCardLayout,
+  width: number,
+): void {
+  const separator = " · ";
+  let plainRow = "";
+  let styledRow = "";
+  for (const { text, color, prefix } of fields) {
+    const plain = (prefix?.[0] ?? "") + text;
+    const joined = plainRow + separator + plain;
+    if (plainRow !== "" && layout.fit(joined, width) !== joined) {
+      lines.push(styledRow);
+      plainRow = "";
+      styledRow = "";
+    }
+    if (layout.fit(plain, width) !== plain) {
+      // A field can wrap only when it cannot fit even on an empty row.
+      appendText(lines, plain, color, theme, layout, width);
+      continue;
+    }
+    const styled =
+      (prefix === undefined ? "" : theme.fg(prefix[1], prefix[0])) + theme.fg(color, text);
+    plainRow += (plainRow === "" ? "" : separator) + plain;
+    styledRow += (styledRow === "" ? "" : theme.fg("muted", separator)) + styled;
+  }
+  if (styledRow !== "") {
+    lines.push(styledRow);
   }
 }
 
@@ -232,16 +277,19 @@ export function createAgentToolCards(
     const firstLine = full
       ? undefined
       : sanitizeTerminalInline(prompt.trimStart().split("\n", 1)[0]);
-    const fields = full
-      ? [...settings(args), contextLabel(args), ...(args["readOnly"] === true ? ["Read-only"] : [])]
+    const fields: CardField[] = full
+      ? [...settings(args), { text: contextLabel(args), color: "muted" }]
       : [];
+    if (full && args["readOnly"] === true) {
+      fields.push({ text: "Read-only", color: "muted" });
+    }
     const cwd = full
       ? launchDirectoryLabel(args["cwd"], context.isPartial || context.isError)
       : undefined;
     return card((layout, width) => {
       const lines = [heading("Delegate", name, firstLine, theme, layout, width)];
       if (full) {
-        appendText(lines, fields.join(" · "), "muted", theme, layout, width);
+        appendFields(lines, fields, theme, layout, width);
         appendText(lines, cwd, "muted", theme, layout, width);
         appendPrompt(lines, prompt, theme, layout, width);
       }
@@ -272,7 +320,7 @@ export function createAgentToolCards(
       : [];
     const earlyResult = recordAt(details, "result");
     const earlyError = earlyResult?.["error"];
-    const [outcome, color] = launchOutcome(earlyResult?.["status"]);
+    const [outcome, color, glyph] = launchOutcome(earlyResult?.["status"]);
     const readOnly =
       details["readOnly"] === true && (!options.expanded || args["readOnly"] !== true);
     const errorPreview = sanitizeTerminalInline(earlyError);
@@ -285,36 +333,37 @@ export function createAgentToolCards(
         readOnly && (options.expanded || errorPreview === undefined)
           ? `${outcome} · Read-only`
           : outcome;
-      const fit = layout.fit(
-        diagnosticPreview === undefined ? status : `${status} · ${diagnosticPreview}`,
-        width,
-      );
-      const lines = [
-        theme.fg(color, fit.slice(0, status.length)) +
-          theme.fg(errorPreview === undefined ? "warning" : "error", fit.slice(status.length)),
-      ];
       if (options.expanded) {
-        appendText(lines, inherited.join(" · "), "muted", theme, layout, width);
-        appendText(
-          lines,
-          cwd === undefined ? undefined : `Directory: ${cwd}`,
-          "muted",
-          theme,
-          layout,
-          width,
-        );
+        const lines = [""];
+        const footer: CardField[] = [
+          {
+            text: status,
+            color: color === "text" ? "muted" : color,
+            prefix: [`${glyph} `, color === "text" ? "success" : color],
+          },
+        ];
+        if (cwd !== undefined) {
+          footer.push({ text: `Directory: ${cwd}`, color: "muted" });
+        }
+        appendFields(lines, footer, theme, layout, width);
+        appendFields(lines, inherited, theme, layout, width);
         if (typeof earlyError === "string") {
           appendText(lines, sanitizeTerminalText(earlyError), "error", theme, layout, width);
         }
         for (const diagnostic of diagnostics) {
           appendText(lines, sanitizeTerminalText(diagnostic), "warning", theme, layout, width);
         }
-      } else {
-        lines.push(
-          theme.fg("muted", layout.fit(`(${sanitizeTerminalInline(expand) ?? "expand"})`, width)),
-        );
+        return lines;
       }
-      return lines;
+      const fit = layout.fit(
+        diagnosticPreview === undefined ? status : `${status} · ${diagnosticPreview}`,
+        width,
+      );
+      return [
+        theme.fg(color, fit.slice(0, status.length)) +
+          theme.fg(errorPreview === undefined ? "warning" : "error", fit.slice(status.length)),
+        theme.fg("muted", layout.fit(`(${sanitizeTerminalInline(expand) ?? "expand"})`, width)),
+      ];
     });
   };
 
@@ -348,9 +397,9 @@ export function createAgentToolCards(
         const mode = args["readOnly"];
         const fields = settings(args, action === "continue" && args["persistent"] === false);
         if (typeof mode === "boolean") {
-          fields.push(mode ? "Read-only" : "Can edit");
+          fields.push({ text: mode ? "Read-only" : "Can edit", color: "muted" });
         }
-        appendText(lines, fields.join(" · "), "muted", theme, layout, width);
+        appendFields(lines, fields, theme, layout, width);
         appendText(
           lines,
           cwd === undefined ? undefined : `Directory: ${cwd}`,

@@ -78,6 +78,67 @@ nodeTest("entry-relative anchors clamp offsets to the current card height", () =
   assert.deepEqual(transcript.anchor(10), { id: "card", offset: 0 });
 });
 
+nodeTest(
+  "published prompts are styled and empty system entries occupy no transcript rows",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const dir = saveSettledRun(base, "assignment", 100, "");
+    appendObserverEntry(dir, "system-shell", "m-assignment", {
+      role: "system",
+      content: "",
+      sections: { preamble: "Machine context" },
+    });
+    appendObserverEntry(dir, "prompt", "system-shell", {
+      role: "user",
+      content: "Review the sample catalog import.\n\n1. Check <catalog> and `raw`.",
+    });
+    appendObserverEntry(dir, "system-note", "prompt", {
+      role: "system",
+      content: "Visible system notice",
+    });
+    const reading = testReading(t, store, "assignment");
+    const { transcript } = reading;
+    reading.resume();
+    await waitUntil(() => transcript.firstLoading === undefined, "the saved transcript hydrates");
+
+    for (const width of [46, 67, 97]) {
+      const lines = transcript.render(width);
+      const shell = transcript.positions.find(({ id }) => id === "system-shell");
+      const prompt = transcript.positions.find(({ id }) => id === "prompt");
+      assert.ok(shell && prompt);
+      assert.equal(shell.start, shell.end, "machine-only entries have no display rows");
+      assert.equal(prompt.start, shell.end);
+      const promptLines = lines.slice(prompt.start, prompt.end);
+      assert.match(
+        promptLines[0] ?? "",
+        /\x1b\[[0-9;]+m/u,
+        "the user prompt uses the native theme",
+      );
+      assert.deepEqual(
+        promptLines.map((line) => tui.stripTerminalSequences(line).trim()),
+        ["User prompt", "Review the sample catalog import.", "", "1. Check <catalog> and `raw`."],
+      );
+      assert.ok(lines.every((line) => tui.visibleWidth(line) <= width));
+      assert.deepEqual(transcript.anchor(prompt.start + 1), { id: "prompt", offset: 1 });
+      assert.match(
+        lines.map(tui.stripTerminalSequences).join("\n"),
+        /system +\nVisible system notice/u,
+      );
+    }
+
+    appendObserverEntry(dir, "image-prompt", "system-note", {
+      role: "user",
+      content: [{ type: "image", mimeType: "image/png", data: "fixture-image" }],
+    });
+    assert.equal(transcript.sync(), true);
+    await waitUntil(() => transcript.firstLoading === undefined, "the appended prompt hydrates");
+    assert.match(
+      transcript.render(46).map(tui.stripTerminalSequences).join("\n"),
+      /\[image attachment\]/u,
+    );
+  },
+);
+
 nodeTest("Down and PageDown at the end keep following, while PageUp freezes", (t) => {
   const { base, store } = fixture(t);
   saveSettledRun(base, "page-follow", 100, "content");
@@ -93,6 +154,72 @@ nodeTest("Down and PageDown at the end keep following, while PageUp freezes", (t
   assert.equal(reading.following, true);
   reading.page(-1);
   assert.equal(reading.following, false);
+});
+
+nodeTest("PageUp uses the viewport height at the history landing", async (parentTest) => {
+  for (const [from, to] of [
+    [20, 20],
+    [20, 8],
+    [8, 20],
+  ] as const) {
+    await parentTest.test(`${from} to ${to} rows while hydrating`, async (t) => {
+      const { base, store } = fixture(t);
+      const dir = saveSettledRun(base, "history-resize", 100, "opening");
+      const ids = Array.from({ length: 48 }, (_, index) => `history-row-${index}`);
+      let parent = "m-history-resize";
+      for (const id of ids) {
+        appendObserverEntry(dir, id, parent, { role: "user", content: id });
+        parent = id;
+      }
+      const reading = testReading(t, store, "history-resize");
+      const { transcript, scroll } = reading;
+      const paint = (height: number) =>
+        renderWorkbenchFrame({
+          root: scroll,
+          width: 70,
+          height,
+          requestRender: () => undefined,
+          visibleReading: reading,
+          anchor: reading.anchor(),
+        }).lines.map(tui.stripTerminalSequences);
+      reading.resume();
+      await waitUntil(() => transcript.firstLoading === undefined, "latest history window loads");
+      reading.scrollToTop();
+      assert.match(paint(from).join("\n"), /Load earlier activity/u);
+      const overlapId = transcript.positions[0]?.id;
+      assert.ok(overlapId !== undefined);
+      const preceding = ids[ids.indexOf(overlapId) - 1];
+      assert.ok(preceding !== undefined);
+
+      const release = Promise.withResolvers<undefined>();
+      t.after(() => release.resolve(undefined));
+      let started = false;
+      const readPage = transcript.journal.page.bind(transcript.journal);
+      t.mock.method(transcript.journal, "page", async (...args: Parameters<typeof readPage>) => {
+        started = true;
+        await release.promise;
+        return readPage(...args);
+      });
+      runInspectorIntent({ scope: "inspector", kind: "page-inspector", direction: -1 }, reading);
+      await waitUntil(() => started, "PageUp starts a read of older journal entries");
+      assert.match(paint(from).join("\n"), /Loading published content/u);
+      assert.match(paint(to).join("\n"), /Loading published content/u);
+      assert.equal(scroll.viewportHeight, to);
+      assert.equal(scroll.scrollTop, 0);
+
+      release.resolve(undefined);
+      await waitUntil(() => transcript.firstLoading === undefined, "earlier history window loads");
+      const shown = paint(to);
+      const overlap = transcript.positions.find(({ id }) => id === overlapId);
+      assert.ok(overlap);
+      assert.equal(
+        scroll.scrollTop + shown.length,
+        overlap.start,
+        "page ends just before the overlap",
+      );
+      assert.match(shown.at(-1) ?? "", new RegExp(`\\b${preceding}\\b`, "u"));
+    });
+  }
 });
 
 nodeTest(

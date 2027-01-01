@@ -196,7 +196,7 @@ interface ToolBatch {
   calls: ReadonlyMap<string, UnknownRecord>;
 }
 
-function toolCalls(content: unknown): ReadonlyMap<string, UnknownRecord> {
+function toolCalls(content: unknown): Map<string, UnknownRecord> {
   const calls = new Map<string, UnknownRecord>();
   if (isUnknownArray(content)) {
     for (const part of content) {
@@ -212,11 +212,42 @@ function toolCalls(content: unknown): ReadonlyMap<string, UnknownRecord> {
   return calls;
 }
 
+function unreturnedBatch(entries: readonly NativeRecord[]): ToolBatch | undefined {
+  const returned = new Set<string>();
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const message = recordAt(entry?.value, "message");
+    if (message?.["role"] === "toolResult") {
+      const id = message["toolCallId"];
+      if (typeof id === "string") {
+        returned.add(id);
+      }
+      continue;
+    }
+    if (!entry || message?.["role"] !== "assistant") {
+      break;
+    }
+    const calls = toolCalls(message["content"]);
+    const stop = message["stopReason"];
+    // A failure thrown during execution can end the run with a separate assistant
+    // error instead of emitting a tool result. Keep the failed batch next to it.
+    if (calls.size === 0 && returned.size === 0 && (stop === "error" || stop === "aborted")) {
+      continue;
+    }
+    for (const id of returned) {
+      calls.delete(id);
+    }
+    return calls.size > 0 ? { entry, calls } : undefined;
+  }
+  return undefined;
+}
+
 /** Native indexing owns ancestry and publication; only requested message pages are hydrated. */
 export class ConversationJournal {
   readonly native: NativeJournal;
   private branch?: { length: number; leaf: string | null | undefined; entries: NativeRecord[] };
   private readonly toolBatches = new WeakMap<NativeRecord, ToolBatch | null>();
+  private openBatch?: { entries: readonly NativeRecord[]; batch: ToolBatch | undefined };
   private cut?: {
     before: number | undefined;
     through: number | undefined;
@@ -281,6 +312,14 @@ export class ConversationJournal {
     }
     return this.branch.entries;
   }
+  unreturnedBatch(entries: readonly NativeRecord[]): ToolBatch | undefined {
+    // Only the batch at this branch's cutoff can be open. In particular a fork
+    // can inherit its parent's call to delegate without inheriting that result.
+    if (this.openBatch?.entries !== entries) {
+      this.openBatch = { entries, batch: unreturnedBatch(entries) };
+    }
+    return this.openBatch.batch;
+  }
   private resultBatch(id: string, result: string): ToolBatch | undefined {
     const resultEntry = this.native.byId.get(result);
     const message = recordAt(resultEntry?.value, "message");
@@ -322,7 +361,9 @@ export class ConversationJournal {
     return batch ?? undefined;
   }
   callTarget(id: string, result: string): string | undefined {
-    return toolTarget(this.resultBatch(id, result)?.calls.get(id)?.["arguments"]);
+    const part = this.resultBatch(id, result)?.calls.get(id);
+    const name = part?.["name"];
+    return toolTarget(part?.["arguments"], typeof name === "string" ? name : undefined);
   }
   async call(id: string, result: string, signal?: AbortSignal): Promise<UnknownRecord | undefined> {
     const batch = this.resultBatch(id, result);

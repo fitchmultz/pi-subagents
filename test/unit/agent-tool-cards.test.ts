@@ -8,9 +8,11 @@ import { stripVTControlCharacters } from "node:util";
 import { gunzipSync } from "node:zlib";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
+  CustomMessageComponent,
   getMarkdownTheme,
   initTheme,
   SessionManager,
+  type Theme,
   ToolExecutionComponent,
 } from "@earendil-works/pi-coding-agent";
 import { TuiAltScreen, visibleWidth } from "@earendil-works/pi-tui";
@@ -192,6 +194,93 @@ await nodeTest(
         .find((line) => stripVTControlCharacters(line).includes("Return a summary."));
       if (getMarkdownTheme().bold("Return a summary.") !== "Return a summary.") {
         assert.match(emphasized ?? "", /\u001b\[1m/);
+      }
+    } finally {
+      await fx.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await fx.dispose();
+    }
+  },
+);
+
+await nodeTest(
+  "native colored delegate keeps settings whole and separates the receipt at phone and desktop widths",
+  async (t) => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "agent-tool-layout-"));
+    initTheme("dark", false);
+    let theme: Theme | undefined;
+    new CustomMessageComponent(
+      { role: "custom", customType: "theme-probe", content: "theme", display: true, timestamp: 1 },
+      (_message, _options, active) => {
+        theme = active;
+        return;
+      },
+    ).render(46);
+    assert.ok(theme !== undefined);
+    const active = theme;
+    const fx = await createNativeSessionFixture({
+      cwd: root.path,
+      agentDir: root.path,
+      configure: extension,
+      mode: "tui",
+    });
+    try {
+      const tool = fx.session.getToolDefinition("delegate");
+      assert.ok(tool);
+      const ui = new TuiAltScreen(new VirtualTerminal(67, 29), false);
+      ui.requestRender = () => undefined;
+      const leaf = "catalog-verify-v4p1-flash-ultrafast";
+      const selected = `local-review/accounts/sandbox-team/routers/${leaf}`;
+      const prompt =
+        "Compare the two inventory snapshots.\n\nCheck **duplicate entries**.\n\nReturn a short summary.";
+      const card = new ToolExecutionComponent(
+        "delegate",
+        "call-layout",
+        { name: "inventory-review", model: selected, thinking: "high", readOnly: true, prompt },
+        options,
+        tool,
+        ui,
+        cwd,
+      );
+      card.updateResult({
+        ...launchResult,
+        details: {
+          ...receipt,
+          name: "inventory-review",
+          model: selected,
+          cwd: join(homedir(), "inventory"),
+          context: "fresh",
+          diagnostics: [],
+        },
+      });
+      card.setExpanded(true);
+      for (const width of [46, 67, 97]) {
+        await t.test(`${width} columns`, () => {
+          const rendered = lines(card, width).map((line) => line.trim());
+          const ansi = card.render(width);
+          const promptRow = rendered.findIndex((line) => line.includes("Compare the two"));
+          const metaStart = rendered.findIndex((line) => line.includes(leaf));
+          assert.ok(promptRow >= 0, rendered.join("\n"));
+          assert.ok(metaStart >= 0, rendered.join("\n"));
+          const metadata = rendered.slice(metaStart, promptRow);
+          assert.equal(metadata.length, width === 97 ? 1 : 2, rendered.join("\n"));
+          for (const field of [leaf, "Thinking: high", "Fresh context", "Read-only"]) {
+            assert.ok(
+              metadata.some((line) => line.includes(field)),
+              rendered.join("\n"),
+            );
+          }
+          assert.ok(ansi.some((line) => line.includes(active.fg("accent", leaf))));
+          assert.ok(ansi.some((line) => line.includes(active.fg("text", "high"))));
+          assert.doesNotMatch(ansi[promptRow] ?? "", /\u001b\[1m/u);
+          const outcomeRow = rendered.findIndex((line) => line.includes("✓ Launch recorded"));
+          assert.equal(rendered[outcomeRow - 1], "", rendered.join("\n"));
+          assert.match(rendered[outcomeRow] ?? "", /✓ Launch recorded · Directory: ~\/inventory/u);
+          assert.equal(ansi[outcomeRow]?.includes(active.fg("success", "✓ ")), true);
+          assert.doesNotMatch(
+            rendered.join("\n"),
+            /accounts\/sandbox-team|saved-session|01234567/u,
+          );
+        });
       }
     } finally {
       await fx.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });

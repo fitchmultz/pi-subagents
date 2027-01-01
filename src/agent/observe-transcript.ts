@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import type { TUI } from "@earendil-works/pi-tui";
-import { recordAt, errorMessage } from "../shared/unknown.ts";
+import { recordAt, errorMessage, type UnknownRecord } from "../shared/unknown.ts";
 import { ConversationJournal, plainText, type ConversationPage } from "./journal-tail.ts";
 import type { NativeRecord } from "../shared/native-journal.ts";
 import {
   Activity,
   onlyToolCalls,
   savedToolActivity,
+  toolActivityName,
+  unreturnedToolActivity,
   type CompactTimeline,
 } from "./observe-activity.ts";
 import type { ObservationClient, ViewedTool } from "./observe-client.ts";
@@ -28,7 +30,7 @@ interface PageRequest {
 type TranscriptChange =
   | { kind: "history"; direction: -1 | 1 }
   | { kind: "content"; id: string; direction: -1 | 1 }
-  | { kind: "disclosure" }
+  | { kind: "disclosure"; id: string }
   | { kind: "pending" };
 
 interface Hydration {
@@ -44,6 +46,7 @@ type HydrationPhase =
 /** The mounted page window: following live activity, or frozen above a named entry. */
 type Window = { readonly kind: "live" } | { readonly kind: "history"; readonly before: string };
 
+const WINDOW_ENTRIES = 24;
 const objectSignatures = new WeakMap<object, string>();
 
 function valueSignature(value: unknown): string {
@@ -212,7 +215,7 @@ export class ObserverTranscript extends Container {
     this.syncedRecords = end === undefined ? this.recordCoverage(leaf) : 0;
     this.syncedLive = liveSignature(active);
     const stop = this.boundary(entries);
-    const start = Math.max(0, stop - 24);
+    const start = Math.max(0, stop - WINDOW_ENTRIES);
     this.start = start;
     this.stop = stop;
     this.mount(active);
@@ -239,8 +242,14 @@ export class ObserverTranscript extends Container {
   }
   private mount(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
     const selected = this.entries.slice(this.start, this.stop);
+    const unreturned = this.compact ? this.journal.unreturnedBatch(this.entries) : undefined;
     const mounted: Card[] = [];
     for (const entry of selected.toReversed()) {
+      if (unreturned?.entry === entry) {
+        mounted.push(
+          ...this.unreturnedCards(entry.value.id, unreturned.calls, client, preservedLive),
+        );
+      }
       if (!this.compact || !onlyToolCalls(entry)) {
         mounted.push(this.card(entry, this.window.kind === "live" && entry === selected.at(-1)));
       }
@@ -255,6 +264,32 @@ export class ObserverTranscript extends Container {
     }
     this.project();
     this.evict();
+  }
+  private unreturnedCards(
+    entryId: string,
+    calls: ReadonlyMap<string, UnknownRecord>,
+    client: ObservationClient | undefined,
+    preservedLive: readonly Card[],
+  ): Card[] {
+    const cards: Card[] = [];
+    const preserved = new Set(preservedLive.map((card) => card.id));
+    for (const [callId, call] of calls) {
+      if (
+        this.window.kind === "live" &&
+        (client?.tools.has(callId) === true || preserved.has(`tool:${callId}`))
+      ) {
+        continue;
+      }
+      const id = `unreturned:${entryId}:${callId}`;
+      let card = this.cards.get(id);
+      if (!card) {
+        card = this.newCard(id, entryId);
+        card.activity = unreturnedToolActivity(call);
+        this.cards.set(id, card);
+      }
+      cards.push(card);
+    }
+    return cards.reverse();
   }
   private project(): void {
     this.clear();
@@ -357,9 +392,9 @@ export class ObserverTranscript extends Container {
   }
   private disclose(id: string): void {
     this.cursor = id;
-    this.changed({ kind: "disclosure" });
+    this.changed({ kind: "disclosure", id });
   }
-  private newCard(id: string): Card {
+  private newCard(id: string, sourceId?: string): Card {
     return new Card(
       id,
       this.compact && {
@@ -376,6 +411,7 @@ export class ObserverTranscript extends Container {
           this.version++;
         },
       },
+      sourceId,
     );
   }
   private updateLiveThinking(hide: boolean, includeLive: boolean): Card[] {
@@ -687,10 +723,9 @@ export class ObserverTranscript extends Container {
       this.cards.set(id, card);
     }
     if (this.compact) {
-      const name = plainText(value.name);
       const complete = value.end?.isError === true ? "failed" : "saving";
       card.activity = {
-        name: name.length > 0 ? name : "tool",
+        name: toolActivityName(value.name),
         status: value.end === undefined ? "running" : complete,
       };
     }
@@ -723,19 +758,29 @@ export class ObserverTranscript extends Container {
     const anchor =
       direction < 0
         ? this.mounted.at(0)
-        : this.mounted.findLast((card) => this.journal.native.byId.has(card.id));
-    const overlap = this.entries
-      .slice(this.start, this.stop)
-      .findIndex((entry) => entry.value.id === anchor?.id);
-    const stop = direction < 0 ? this.start + Math.max(0, overlap) + 1 : this.stop + 23;
+        : this.mounted.findLast((card) => this.journal.native.byId.has(card.entryId));
+    const stop = this.pageBoundary(direction, anchor);
     const before = this.entries[stop]?.value.id;
     this.window = before === undefined ? { kind: "live" } : { kind: "history", before };
     this.stop = this.boundary(this.entries);
-    this.start = Math.max(0, this.stop - 24);
+    this.start = Math.max(0, this.stop - WINDOW_ENTRIES);
     this.revision = "";
     this.mount(undefined);
     this.version++;
     return anchor?.id;
+  }
+  private pageBoundary(direction: -1 | 1, anchor: Card | undefined): number {
+    if (!this.compact || !anchor) {
+      return direction < 0 ? this.start + 1 : this.stop + WINDOW_ENTRIES - 1;
+    }
+    // A tool-call-only record may occupy either edge of the mounted page without
+    // having a row. Start from the visible overlap, and always advance the window.
+    const offset = this.entries
+      .slice(this.start, this.stop)
+      .findIndex((entry) => entry.value.id === anchor.entryId);
+    return direction < 0
+      ? Math.min(this.stop - 1, this.start + Math.max(0, offset) + 1)
+      : Math.max(this.stop + 1, this.start + offset + WINDOW_ENTRIES);
   }
   latest(): void {
     this.window = { kind: "live" };
@@ -763,7 +808,7 @@ export class ObserverTranscript extends Container {
       return (
         end > line &&
         start < line + height &&
-        (id.startsWith("activity:") || card?.activity !== undefined || card?.tool !== undefined)
+        (id.startsWith("activity:") || card?.toggleable === true)
       );
     });
   }

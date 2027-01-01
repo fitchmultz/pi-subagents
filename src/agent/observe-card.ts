@@ -28,6 +28,7 @@ import {
   createPowerShellToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  getMarkdownTheme,
 } from "./observe-layout.ts";
 
 export interface CardOptions {
@@ -214,7 +215,10 @@ function activityPreview(
   prefix: string,
   width: number,
 ): string {
-  const state = status === "failed" ? theme.fg("error", status) : theme.fg("warning", status);
+  const state =
+    status === "unreturned"
+      ? theme.fg("muted", "no result")
+      : theme.fg(status === "failed" ? "error" : "warning", status);
   const suffix = status === "done" ? "" : ` · ${state}`;
   const available = width - visibleWidth(prefix) - visibleWidth(suffix);
   if (available <= 0) {
@@ -239,21 +243,33 @@ export class Card implements Component {
   private state: CardContent = { kind: "loading" };
   private cache?: { width: number; lines: readonly string[]; bodyHeight: number } | undefined;
   private readonly compact?: { theme: ObserverTheme; toggle: (card: Card) => void } | undefined;
+  private readonly sourceId: string | undefined;
   constructor(
     id: string,
     compact?: {
       theme: ObserverTheme;
       toggle: (card: Card) => void;
     },
+    sourceId?: string,
   ) {
     this.id = id;
     this.compact = compact;
+    this.sourceId = sourceId;
+  }
+  get entryId(): string {
+    return this.sourceId ?? this.id;
+  }
+  get toggleable(): boolean {
+    return (
+      this.activity?.status !== "unreturned" &&
+      (this.activity !== undefined || this.tool !== undefined)
+    );
   }
   private get display(): CardDisplay {
     return this.state.kind === "unavailable" ? this.state.previous : this.state;
   }
   get loading(): boolean {
-    return this.state.kind === "loading";
+    return this.activity?.status !== "unreturned" && this.state.kind === "loading";
   }
   get ready(): boolean {
     return this.display.kind === "published";
@@ -315,13 +331,14 @@ export class Card implements Component {
     } else if (message["role"] === "toolResult") {
       tool = this.publishTool(message, args, options, previousTool);
     } else {
-      this.content.addChild(
-        new Text(
-          `${typeof message["role"] === "string" ? message["role"] : "message"}\n${content.map((part) => part.text ?? "").join("\n")}`,
-          0,
-          0,
-        ),
-      );
+      const role = typeof message["role"] === "string" ? message["role"] : "message";
+      const body = content.map((part) => part.text ?? "").join("\n");
+      if (role === "user") {
+        const { bold, heading } = getMarkdownTheme();
+        this.content.addChild(new Text(`${bold(heading("User prompt"))}\n${body}`, 1, 0));
+      } else if (role !== "system" || stripVTControlCharacters(body).trim() !== "") {
+        this.content.addChild(new Text(`${role}\n${body}`, 0, 0));
+      }
     }
     this.state = { kind: "published", page: page.page, pages: page.pages, tool };
     this.cache = undefined;
@@ -482,7 +499,10 @@ export class Card implements Component {
   }
   render(width: number): readonly string[] {
     if (this.compact && this.activity && (!this.expanded || !this.tool)) {
-      const prefix = `${this.selected ? "◉ " : "  "}${this.expanded ? "▾" : "▸"} `;
+      const prefix =
+        this.activity.status === "unreturned"
+          ? "    "
+          : `${this.selected ? "◉ " : "  "}${this.expanded ? "▾" : "▸"} `;
       const heading = activityPreview(
         this.activity,
         this.activityTarget(),
@@ -506,7 +526,7 @@ export class Card implements Component {
   private activityTarget(): string | undefined {
     const display = this.display;
     if (display.kind === "live" && display.preview.kind === "tool" && this.id.startsWith("tool:")) {
-      return toolTarget(projected(display.preview.arguments));
+      return toolTarget(projected(display.preview.arguments), this.activity?.name);
     }
     return this.activity?.target;
   }
@@ -529,6 +549,9 @@ export class Card implements Component {
     }
   }
   toggle(): void {
+    if (!this.toggleable) {
+      return;
+    }
     if (this.compact && this.activity) {
       this.compact.toggle(this);
     } else if (this.tool) {
@@ -541,6 +564,9 @@ export class Card implements Component {
     this.cache = undefined;
   }
   handleMouse(event: TuiMouseEvent): ReturnType<NonNullable<Component["handleMouse"]>> {
+    if (this.activity?.status === "unreturned") {
+      return;
+    }
     if (this.activity && (!this.expanded || !this.tool)) {
       return event.y === 0 ? this.handleToolClick(event) : undefined;
     }
@@ -555,15 +581,11 @@ export class Card implements Component {
         height: Math.max(0, event.height - body),
       });
     }
-    if (
-      this.tool &&
-      event.button === "left" &&
-      (event.type === "press" || event.type === "click")
-    ) {
-      if (event.type === "click") {
-        this.toggle();
-      }
-      return { handled: true, render: event.type === "click" };
+    const toolMouse = this.tool
+      ? this.handleToolClick(event, this.activity === undefined)
+      : undefined;
+    if (toolMouse) {
+      return toolMouse;
     }
     const result = this.content.handleMouse(event);
     if (result?.handled) {
@@ -571,10 +593,16 @@ export class Card implements Component {
     }
     return result;
   }
-  private handleToolClick(event: TuiMouseEvent) {
-    if (event.type === "click" && event.button === "left") {
+  private handleToolClick(event: TuiMouseEvent, includePress = false) {
+    if (event.button !== "left") {
+      return;
+    }
+    if (event.type === "click") {
       this.toggle();
       return { handled: true };
+    }
+    if (includePress && event.type === "press") {
+      return { handled: true, render: false };
     }
     return;
   }

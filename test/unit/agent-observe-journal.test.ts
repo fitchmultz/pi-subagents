@@ -388,9 +388,13 @@ nodeTest(
       content: "Read three files",
       timestamp: 1,
     });
-    const paths = ["src/alpha.ts", "src/bravo.ts", "src/charlie.ts"];
-    const calls = paths.map((filePath, index) =>
-      fauxToolCall("read", { path: filePath }, { id: `read-${index}` }),
+    const args = [
+      { path: "import.csv" },
+      { path: "release-checklist.txt" },
+      { path: "import.csv", offset: 2, limit: 3 },
+    ];
+    const calls = args.map((arguments_, index) =>
+      fauxToolCall("read", arguments_, { id: `read-${index}` }),
     );
     const assistant = manager.appendMessage(fauxAssistantMessage(calls, { stopReason: "toolUse" }));
     const publishResult = (id: string) =>
@@ -423,9 +427,14 @@ nodeTest(
       assert.equal(journal.callTarget("read-0", assistant), undefined);
       assert.equal(journal.callTarget("read-1", alternate), undefined);
       assert.equal(journal.callTarget("read-0", alternate), "src/alternate.ts");
+      const targets = ["import.csv", "release-checklist.txt", "import.csv:2-4"];
       assert.deepEqual(
         results.map((result, index) => journal.callTarget(`read-${index}`, result)),
-        paths,
+        targets,
+      );
+      assert.deepEqual(
+        args.map((arguments_) => toolTarget(arguments_, "read")),
+        targets,
       );
       await assert.rejects(journal.call("read-0", alternate), { code: "ENOENT" });
     } finally {
@@ -434,6 +443,19 @@ nodeTest(
     assert.deepEqual((await journal.call("read-0", alternate))?.["arguments"], {
       path: "src/alternate.ts",
     });
+  },
+);
+
+nodeTest(
+  "native read ranges use the available line bounds without attributing them to other tools",
+  () => {
+    assert.equal(toolTarget({ path: "file", offset: 7 }, "read"), "file:7");
+    assert.equal(toolTarget({ path: "file", limit: "3", offset: null }, "read"), "file:1-3");
+    assert.equal(toolTarget({ path: "file", offset: [], limit: 3 }, "read"), "file");
+    assert.equal(toolTarget({ path: "file", offset: 2, limit: 3 }, "search"), "file");
+    const target = toolTarget({ path: "😀".repeat(160), offset: 2, limit: 3 }, "read");
+    assert.ok(target !== undefined && target.length <= 256);
+    assert.match(target, /^(?:😀)+:2-4$/u);
   },
 );
 

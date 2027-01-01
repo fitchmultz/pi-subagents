@@ -23,7 +23,7 @@ import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
 import type { AgentToolCardLayout, createAgentToolCards } from "./agent-tool-card.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
 import {
-  compactCompletionSummaryLine,
+  compactCompletionSummaryComponent,
   completionErrorColor,
   completionOmissionGap,
   fitPlainLine,
@@ -31,6 +31,7 @@ import {
   formatTruncatedFooter,
   hasCompletionBody,
   readCompletionProjection,
+  shortRunId,
   type CompletionProjection,
   type TextGap,
 } from "./completion-card.ts";
@@ -67,51 +68,53 @@ function previewPrefix(text: string): string {
   return text.slice(0, end).split("\n", 40).join("\n");
 }
 
-interface PreviewComponent extends Component {
-  readonly overflows: (width: number) => boolean;
-}
-
-function preview(
-  content: Component,
-  theme: Theme,
-  { expandHint, clipped = false }: { expandHint?: () => string | undefined; clipped?: boolean },
-): PreviewComponent {
+function preview(content: Component, theme: Theme, { clipped }: { clipped: boolean }) {
   let cache:
     | { width: number; visualLines: readonly string[]; skippedCount: number; overflows: boolean }
     | undefined;
   const compute = (width: number) => {
     if (cache?.width !== width) {
-      const { visualLines, skippedCount } = truncateToVisualLines(
-        content.render(width).join("\n"),
-        COMPACT_PREVIEW_LINES,
-        width,
-        0,
-        "start",
-      );
-      cache = { width, visualLines, skippedCount, overflows: clipped || skippedCount > 0 };
+      const rendered = content.render(width);
+      if (rendered.length === 0) {
+        cache = { width, visualLines: [], skippedCount: 0, overflows: clipped };
+      } else {
+        const { visualLines, skippedCount } = truncateToVisualLines(
+          rendered.join("\n"),
+          COMPACT_PREVIEW_LINES,
+          width,
+          0,
+          "start",
+        );
+        cache = { width, visualLines, skippedCount, overflows: clipped || skippedCount > 0 };
+      }
     }
     return cache;
   };
-  return {
-    render(width) {
-      const { visualLines, skippedCount, overflows } = compute(width);
-      if (!overflows) {
-        return visualLines;
-      }
-      const hintText = expandHint?.();
-      const hint = theme.fg(
-        "dim",
-        clipped
-          ? `… more${hintText === undefined ? "" : ` · ${hintText}`}`
-          : omittedLinesHint(skippedCount, hintText),
-      );
-      return [...visualLines, truncateToWidth(hint, width)];
-    },
-    overflows: (width) => compute(width).overflows,
+  const rows: Component = {
+    render: (width) => compute(width).visualLines,
     invalidate() {
       cache = undefined;
       content.invalidate();
     },
+  };
+  const footer = (width: number, hint?: string): string | undefined => {
+    const { skippedCount, overflows } = compute(width);
+    if (!overflows) {
+      return hint === undefined ? undefined : `${theme.fg("dim", "… ")}${hint}`;
+    }
+    const lead = theme.fg("dim", clipped ? "… more" : omittedLinesHint(skippedCount));
+    return hint === undefined ? lead : `${lead}${theme.fg("dim", " · ")}${hint}`;
+  };
+  return {
+    rows,
+    footer,
+    overflows: (width: number) => compute(width).overflows,
+    render(width: number) {
+      const visible = rows.render(width);
+      const note = footer(width);
+      return note === undefined ? visible : [...visible, truncateToWidth(note, width)];
+    },
+    invalidate: () => rows.invalidate(),
   };
 }
 
@@ -140,11 +143,6 @@ export const renderCompactResult = createCompactResultRenderer(
   compactCardPrimitives,
   compactAgentReceipt,
 );
-
-function shortRunId(value: unknown): string | undefined {
-  const id = normalizeLine(value);
-  return id === undefined || id.length <= 8 ? id : id.slice(0, 8);
-}
 
 function compactAgentReceipt(details: unknown): string | undefined {
   if (!isRecord(details) || typeof details["sessionFile"] !== "string") {
@@ -407,10 +405,10 @@ function renderCompletionCard(
       invalidate: () => undefined,
     });
     root.addChild(headerBox);
-    const body = compactCompletionSummaryLine(data, prefix, theme);
+    const body = compactCompletionSummaryComponent(data, prefix, theme);
     if (body !== undefined) {
       const bodyBox = new Box(outputPad, 0);
-      bodyBox.addChild(new TruncatedText(body, 0, 0));
+      bodyBox.addChild(body);
       root.addChild(bodyBox);
     }
     return root;
@@ -430,11 +428,8 @@ function renderCompletionCard(
     collapsedSource.addChild(markdown(prefix));
   }
 
-  let headerDroppedHint = false;
-  const collapsed = preview(collapsedSource, theme, {
-    clipped,
-    expandHint: () => (headerDroppedHint ? expandKeyHint(options, theme, false) : undefined),
-  });
+  let footerHint: string | undefined;
+  const collapsed = preview(collapsedSource, theme, { clipped });
   const alwaysExpandable =
     clipped ||
     data.truncated ||
@@ -442,23 +437,40 @@ function renderCompletionCard(
     data.errorClipped ||
     (data.replyUnavailable && data.outputFile !== undefined);
 
-  let full: Component | undefined;
-  const body: Component = {
-    render(width) {
-      if (!state.isExpanded()) {
-        return collapsed.render(width);
-      }
-      full ??= buildCompletionExpanded(data, markdown, theme);
-      return full.render(width);
-    },
-    invalidate() {
-      collapsed.invalidate();
-      full?.invalidate();
-    },
-  };
-
   const headerBox = new Box(outputPad, 0, (line) => theme.bg("toolPendingBg", line));
   const bodyBox = new Box(outputPad, 0);
+  const toggle = () => {
+    state.toggle();
+    headerBox.invalidate();
+    bodyBox.invalidate();
+  };
+
+  let full: Component | undefined;
+  const body = new (class extends Container {
+    override render(width: number): readonly string[] {
+      this.clear();
+      if (state.isExpanded()) {
+        full ??= buildCompletionExpanded(data, markdown, theme);
+        this.addChild(full);
+      } else {
+        this.addChild(collapsed.rows);
+        const footer = collapsed.footer(width, footerHint);
+        if (footer !== undefined) {
+          this.addChild(
+            footerHint !== undefined && !state.nativeClick
+              ? actionText(footer, toggle)
+              : new TruncatedText(footer, 0, 0),
+          );
+        }
+      }
+      return super.render(width);
+    }
+    override invalidate() {
+      collapsed.invalidate();
+      full?.invalidate();
+    }
+  })();
+
   headerBox.addChild(
     new (class extends Container {
       override render(width: number): readonly string[] {
@@ -468,20 +480,18 @@ function renderCompletionCard(
         const short = !alwaysExpandable && !probe.abbreviated && !collapsed.overflows(width);
         const hint = short ? "" : expandKeyHint(options, theme, expanded);
         const header = formatCompletionHeader(data, theme, width, hint, expanded);
-        headerDroppedHint = !short && !expanded && !header.includesHint;
+        footerHint = !short && !expanded && header.hintRow === undefined ? hint : undefined;
         if (short || state.nativeClick) {
           this.addChild(new TruncatedText(header.line, 0, 0));
         } else {
-          this.addChild(
-            actionText(header.line, () => {
-              state.toggle();
-              headerBox.invalidate();
-              bodyBox.invalidate();
-            }),
-          );
+          this.addChild(actionText(header.line, toggle));
         }
         if (header.statsLine !== undefined) {
-          this.addChild(new Text(header.statsLine, 0, 0));
+          this.addChild(
+            !state.nativeClick && header.hintRow === "stats"
+              ? actionText(header.statsLine, toggle)
+              : new Text(header.statsLine, 0, 0),
+          );
         }
         return super.render(width);
       }
@@ -490,10 +500,13 @@ function renderCompletionCard(
 
   const root = new Container();
   root.addChild(headerBox);
-  if (hasCompletionBody(data)) {
+  const hasBody = hasCompletionBody(data);
+  if (hasBody || data.telemetry !== undefined) {
     bodyBox.addChild(body);
     root.addChild(bodyBox);
-    root.addChild(completionHairline(outputPad, theme));
+    if (hasBody) {
+      root.addChild(completionHairline(outputPad, theme));
+    }
   }
   return root;
 }

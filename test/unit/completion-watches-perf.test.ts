@@ -424,13 +424,18 @@ nodeTest(
     await once(child, "spawn");
     assert.ok(child.pid !== undefined);
     const live = ownIdentity(child.pid);
+    assert.notEqual(live.identity, "unverified");
     for (const id of ["live-a", "live-b"]) {
       const { dir } = writeRun(base, owner, id);
       write(path.join(dir, "actor.lock", "process.json"), { ...live, token: id });
       write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
     }
     const counts: unknown[] = [];
-    native.pi.events.on("pi-subagents:children-count", (count) => counts.push(count));
+    const firstCount = Promise.withResolvers<unknown>();
+    native.pi.events.on("pi-subagents:children-count", (count) => {
+      counts.push(count);
+      firstCount.resolve(count);
+    });
     t.mock.method(native.pi, "sendMessage", () => undefined);
     const tracked = t.mock.method(fs, "watch");
     syncBuiltinMock(t, tracked.mock);
@@ -448,9 +453,10 @@ nodeTest(
     t.after(() => coordinator.close());
     coordinator.start({ base, agentDir: root, host: undefined, owner, context });
     coordinator.scan();
+    // The first observer batch is independent of the remote actors' liveness check.
+    assert.deepEqual(await firstCount.promise, { activeCount: 2 });
     assert.ok(await coordinator.getObserver());
     await firstBatch.promise;
-    assert.deepEqual(counts.at(-1), { activeCount: 2 });
     assert.ok(tracked.mock.calls.length > 0);
     for (const { result } of tracked.mock.calls) {
       result?.removeAllListeners("change");
