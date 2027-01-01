@@ -494,7 +494,8 @@ export class ObserverTranscript extends Container {
     const id = entry.value.id;
     let card = this.cards.get(id);
     if (!card) {
-      const call = recordAt(entry.value, "message")?.["toolCallId"];
+      const message = recordAt(entry.value, "message");
+      const call = message?.["toolCallId"];
       const live = typeof call === "string" ? `tool:${call}` : "";
       card = this.cards.get(live) ?? this.newCard(id);
       this.cards.delete(live);
@@ -505,6 +506,11 @@ export class ObserverTranscript extends Container {
       card.expanded ||= this.expanded.has(id);
       card.activity = this.compact ? savedToolActivity(entry) : undefined;
       this.cards.set(id, card);
+      // An exact empty string is complete even in the bounded metadata preview.
+      if (message?.["role"] === "system" && message["content"] === "") {
+        card.publish({ message, page: 0, pages: 1 }, undefined, this.display);
+        this.pages.set(id, { requested: 0 });
+      }
     }
     if (!card.ready) {
       const request = this.pages.get(id) ?? { requested: latest ? -1 : 0 };

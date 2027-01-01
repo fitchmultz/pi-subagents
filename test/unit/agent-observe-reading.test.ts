@@ -13,6 +13,7 @@ import type { ObserverStore } from "../../src/agent/observe-store.ts";
 import { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
 import { renderWorkbenchFrame } from "../../src/agent/observe-workbench-layout.ts";
 import { writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { JOURNAL_CONTENT_PREVIEW_UNITS } from "../../src/shared/journal-projections.ts";
 import {
   fixture,
   isolateObservationSockets,
@@ -85,7 +86,7 @@ nodeTest("entry-relative anchors clamp offsets to the current card height", () =
 });
 
 nodeTest(
-  "published prompts are styled and empty system entries occupy no transcript rows",
+  "published prompts and notices load, while empty system entries anchor without a read",
   async (t) => {
     const { base, store } = fixture(t);
     const dir = saveSettledRun(base, "assignment", 100, "");
@@ -102,10 +103,20 @@ nodeTest(
       role: "system",
       content: "Visible system notice",
     });
+    appendObserverEntry(dir, "long-system-note", "system-note", {
+      role: "system",
+      content: `${" ".repeat(JOURNAL_CONTENT_PREVIEW_UNITS - 1)}🧪 Notice past the preview`,
+    });
     const reading = testReading(t, store, "assignment");
     const { transcript } = reading;
+    const page = t.mock.method(transcript.journal, "page");
     reading.resume();
     await waitUntil(() => transcript.firstLoading === undefined, "the saved transcript hydrates");
+    assert.deepEqual(
+      page.mock.calls.map(({ arguments: [entry] }) => entry.value.id).sort(),
+      ["long-system-note", "m-assignment", "prompt", "system-note"],
+      "only visible messages need a journal page",
+    );
 
     for (const width of [46, 67, 97]) {
       const lines = transcript.render(width);
@@ -114,6 +125,7 @@ nodeTest(
       assert.ok(shell && prompt);
       assert.equal(shell.start, shell.end, "machine-only entries have no display rows");
       assert.equal(prompt.start, shell.end);
+      assert.equal(transcript.line({ id: shell.id, offset: 1 }), prompt.start);
       const promptLines = lines.slice(prompt.start, prompt.end);
       assert.match(
         promptLines[0] ?? "",
@@ -126,13 +138,12 @@ nodeTest(
       );
       assert.ok(lines.every((line) => tui.visibleWidth(line) <= width));
       assert.deepEqual(transcript.anchor(prompt.start + 1), { id: "prompt", offset: 1 });
-      assert.match(
-        lines.map(tui.stripTerminalSequences).join("\n"),
-        /system +\nVisible system notice/u,
-      );
+      const plain = lines.map(tui.stripTerminalSequences).join("\n");
+      assert.match(plain, /system +\nVisible system notice/u);
+      assert.match(plain, /🧪 Notice past the preview/u);
     }
 
-    appendObserverEntry(dir, "image-prompt", "system-note", {
+    appendObserverEntry(dir, "image-prompt", "long-system-note", {
       role: "user",
       content: [{ type: "image", mimeType: "image/png", data: "fixture-image" }],
     });
