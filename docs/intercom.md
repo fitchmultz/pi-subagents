@@ -159,8 +159,11 @@ There is no idle poll.
 To reduce lookups on a phone, set `"publishLeads": true` on the
 phone and `"passiveDevices": ["phone"]` on its peers. Keep both sides in
 `otherDevices`. The phone shares changes over SSH while it has active work.
-Unchanged leads stay visible until withdrawn or disconnected. After a minute
-of silence, a turn on either side checks the existing stream and closes it if
+Unchanged leads stay visible until withdrawn or disconnected. During a planned
+broker upgrade, a compatible publisher can ask its peer to keep the last
+confirmed leads for the remaining handoff window. A new snapshot, including
+an empty one, replaces them immediately. After a minute of silence, a turn
+on either side checks the existing stream and closes it if
 there's no answer within five seconds. The private SSH connections disable `ControlMaster` persistence and periodic
 keepalives. Failed publications back off on later turns or edits, up to five
 minutes. A device requesting leads can reconnect its own stream. Without a
