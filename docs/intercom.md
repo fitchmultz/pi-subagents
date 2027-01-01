@@ -708,8 +708,9 @@ intercom({
 ```
 
 By default, `last` waits for every requested peer. Native Pi shows completed
-pages while other reads are still running. Only the final result enters the
-model's history.
+pages as they arrive. Roam shows a count and previews the latest readable
+reply while other reads are still running. Only the final result enters the
+model's history, in request order.
 
 For a target array, `firstReply: true` returns as soon as a page has visible
 reply text. Errors, empty histories, and pages past the end do not stop the
@@ -1055,6 +1056,10 @@ when result details are available. These include the same send acceptance or
 delivery uncertainty as the text, or the fields needed to continue a history
 read. Multi-target results are in `structuredContent.results`. Older negotiated
 versions still return text.
+
+For a `last` batch, pass a unique `_meta.progressToken` on the tool call to
+receive `notifications/progress` with a completion count and a reply preview
+when available. Without a token, the adapter sends only the final result.
 
 The Claude Code and Codex adapters start with a two-minute wait for an Intercom
 tool call. They allow more time when an action needs it, based on the running
