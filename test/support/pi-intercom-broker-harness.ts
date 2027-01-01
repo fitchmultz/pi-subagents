@@ -38,6 +38,7 @@ export interface RawBrokerPeer {
 export interface RawPeerOptions {
   readonly onError?: "ignore" | "fail" | undefined;
   readonly register?: Readonly<Record<string, unknown>> | undefined;
+  readonly socketPath?: string | undefined;
 }
 
 export interface MockBroker {
@@ -101,7 +102,7 @@ export async function connectRawPeer(
   t: TestContext,
   options: RawPeerOptions = {},
 ): Promise<RawBrokerPeer> {
-  const socket = net.connect(prepareBrokerSocketPath());
+  const socket = net.connect(options.socketPath ?? prepareBrokerSocketPath());
   deferCleanup(t, () => {
     socket.destroy();
   });

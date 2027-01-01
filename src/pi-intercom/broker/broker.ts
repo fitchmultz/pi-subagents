@@ -10,7 +10,6 @@ import { join } from "node:path";
 import {
   encodeFrame,
   frameSizeError,
-  intercomMessageSizeBytes,
   serializeFrame,
   writeFrame,
   writeMessage,
@@ -32,19 +31,21 @@ import { LastMessageRelay } from "./last.ts";
 import { PlacementReceipts } from "./placement-receipts.ts";
 import { assertMainParent, canSeeSession, findSessions, parseBrokerTarget } from "./targets.ts";
 import { projectChanged, updateProjectLead } from "./project-leads.ts";
-import { SessionLists, STREAM_SESSION_FRAME_OVERHEAD } from "./session-list.ts";
+import { SessionLists } from "./session-list.ts";
 import { DeviceLeads } from "./device-leads.ts";
 import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
 import { acceptBrokerConnection, registeredSessionInfo } from "./server-connection.ts";
 import { safeLabel } from "../validation.ts";
 import { guardedDeliveryError } from "./guard.ts";
+import { assertSessionInfoFitsFrame, releaseMessageSlots, updatedPresence } from "./presence.ts";
 import { SiblingGroups } from "./sibling-groups.ts";
 import { BROKER_RECOVERING, RecoveryRoster } from "./recovery.ts";
+import { StandbyCandidate, type StandbyProof } from "./standby-candidate.ts";
+import { StandbyIncumbent } from "./standby-incumbent.ts";
 import { clearBrokerTransition, readBrokerTransition } from "./transition.ts";
 import {
   messageSender,
   normalizeMessage,
-  normalizeSessionInfo,
   type SessionInfo,
   type Message,
   type BrokerMessage,
@@ -53,23 +54,6 @@ import {
 import { errorMessage, isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 
 const PID_PATH = join(getBrokerRuntimeDir(), "broker.pid");
-
-function resolvedWorkingOnUpdatedAt(
-  msg: UnknownRecord,
-  previous: SessionInfo,
-): number | null | undefined {
-  if (msg["workingOn"] === null) {
-    return null;
-  }
-  if (
-    typeof msg["workingOn"] === "string" &&
-    msg["workingOnUpdatedAt"] === undefined &&
-    (previous.workingOn !== msg["workingOn"] || previous.workingOnUpdatedAt === undefined)
-  ) {
-    return Date.now();
-  }
-  return undefined;
-}
 
 function upgradeCandidatePid(msg: UnknownRecord): number {
   const { pid } = msg;
@@ -81,13 +65,6 @@ function upgradeCandidatePid(msg: UnknownRecord): number {
     throw new Error("Invalid upgrade candidate paths");
   }
   return pid;
-}
-
-function releaseMessageSlots(current: number, released: unknown): number {
-  if (typeof released !== "number" || released < 0 || !Number.isSafeInteger(current + released)) {
-    throw new Error("Invalid hook message capacity");
-  }
-  return current + released;
 }
 
 function invalidDelivery(socket: net.Socket, raw: unknown): void {
@@ -104,26 +81,12 @@ function invalidDelivery(socket: net.Socket, raw: unknown): void {
   }
 }
 
-function assertSessionInfoFitsFrame(info: SessionInfo): void {
-  const listed = {
-    ...info,
-    lastSeen: Number.MAX_SAFE_INTEGER,
-    lastIntercomActivity: Number.MAX_SAFE_INTEGER,
-    activeSubagents: Number.MAX_SAFE_INTEGER,
-    activeBackgroundJobs: Number.MAX_SAFE_INTEGER,
-    lastReader: false,
-  };
-  const error = frameSizeError(STREAM_SESSION_FRAME_OVERHEAD + intercomMessageSizeBytes(listed));
-  if (error) {
-    throw error;
-  }
-}
-
 interface UpgradeControl {
   readonly socket: net.Socket;
   readonly pid: number;
   readonly version: string;
-  readonly phase: "prepared" | "switched" | "published";
+  readonly phase: "staging" | "prepared" | "switched" | "published";
+  readonly standby?: StandbyIncumbent;
 }
 
 class IntercomBroker {
@@ -135,7 +98,13 @@ class IntercomBroker {
   private readonly recovery = new RecoveryRoster();
   private readonly deviceLeads = new DeviceLeads(this.sessions, () => this.recovery.exportPending);
   private readonly sockets = new Set<net.Socket>();
+  private readonly deferred = new Map<net.Socket, () => void>();
+  private readonly standbyCapable = new WeakSet<net.Socket>();
+  private readonly standby = new StandbyCandidate(this.generation, (socket, msg, setId, proof) => {
+    this.register(socket, msg, setId, proof);
+  });
   private control: UpgradeControl | undefined;
+  private replacing = false;
   private serving = false;
   private stopping = false;
   private readonly lastMessages = new LastMessageRelay(this.sessions);
@@ -193,6 +162,7 @@ class IntercomBroker {
   async start(replacePid: number | undefined, upgrade: boolean): Promise<void> {
     const previous =
       replacePid === undefined ? undefined : await takeoverOwner(replacePid, upgrade);
+    this.replacing = previous !== undefined;
     const candidate = candidatePaths(PID_PATH, process.pid);
     const path = candidate.socketPath;
     rmSync(path, { force: true });
@@ -211,6 +181,8 @@ class IntercomBroker {
         this.transitionUntil = await prepareHandoff(
           this.sessions,
           this.recovery,
+          this.standby,
+          this.generation,
           { ...candidate, upgrade },
           this.publication,
           previous,
@@ -245,6 +217,11 @@ class IntercomBroker {
       throw error;
     }
     this.serving = true;
+    this.standby.start();
+    for (const admit of this.deferred.values()) {
+      admit();
+    }
+    this.deferred.clear();
     for (const socket of this.sockets) {
       socket.resume();
     }
@@ -264,11 +241,18 @@ class IntercomBroker {
       return;
     }
     this.sockets.add(socket);
-    socket.once("close", () => this.sockets.delete(socket));
-    if (!this.serving || this.control !== undefined) {
+    socket.once("close", () => {
+      this.sockets.delete(socket);
+      this.deferred.delete(socket);
+    });
+    if ((!this.serving && !this.replacing) || this.fenced) {
       socket.pause();
     }
     acceptBrokerConnection(socket, this.handleMessage.bind(this), this.removeSession.bind(this));
+  }
+
+  private get fenced(): boolean {
+    return this.control !== undefined && this.control.phase !== "staging";
   }
 
   private prepareUpgrade(socket: net.Socket, msg: UnknownRecord): void {
@@ -278,17 +262,16 @@ class IntercomBroker {
       return;
     }
     const pid = upgradeCandidatePid(msg);
+    const recovery = msg["rosterRecovery"] === 1 ? this.recovery : undefined;
+    const prepare = (): void => this.freezeUpgrade(socket, recovery);
+    const standby = this.openStandby(socket, pid, msg["standby"], prepare);
     this.control = {
       socket,
       pid,
       version: build.version,
-      phase: "prepared",
+      phase: "staging",
+      ...(standby && { standby }),
     };
-    for (const peer of this.sockets) {
-      if (peer !== socket) {
-        peer.pause();
-      }
-    }
     socket.setTimeout(5000);
     socket.once("close", () => {
       if (this.stopping) {
@@ -300,6 +283,7 @@ class IntercomBroker {
       } catch (error) {
         console.error("Broker upgrade rollback failed:", error);
       } finally {
+        standby?.stop();
         this.control = undefined;
         for (const peer of this.sockets) {
           peer.resume();
@@ -308,8 +292,45 @@ class IntercomBroker {
         this.scheduleShutdownCheck();
       }
     });
+    if (standby === undefined) {
+      prepare();
+    }
+  }
+
+  private openStandby(
+    socket: net.Socket,
+    pid: number,
+    generation: unknown,
+    prepare: () => void,
+  ): StandbyIncumbent | undefined {
+    if (!safeLabel(generation)) {
+      return;
+    }
+    const standby = new StandbyIncumbent({
+      socket,
+      socketPath: candidatePaths(PID_PATH, pid).socketPath,
+      generation,
+      peers: this.sessions.values(),
+      capable: (peer) =>
+        reachable(peer) && this.standbyCapable.has(peer.socket) && this.recovery.eligible(peer),
+      prepare,
+    });
+    return standby.open() ? standby : undefined;
+  }
+
+  private freezeUpgrade(socket: net.Socket, recovery: RecoveryRoster | undefined): void {
+    const control = this.control;
+    if (control?.socket !== socket || socket.destroyed || this.stopping) {
+      return;
+    }
+    this.control = { ...control, phase: "prepared" };
+    for (const peer of this.sockets) {
+      if (peer !== socket) {
+        peer.pause();
+      }
+    }
     this.recovery.expire();
-    sendHandoff(socket, this.sessions, msg["rosterRecovery"] === 1 ? this.recovery : undefined);
+    sendHandoff(socket, this.sessions, recovery);
   }
 
   private scheduleRecoveryExpiry(): void {
@@ -373,7 +394,7 @@ class IntercomBroker {
       throw new Error("Invalid client message");
     }
     if (currentId === null) {
-      this.beforeRegistration(socket, msg, setId);
+      this.admit(socket, msg, setId);
       return;
     }
     if (msg["type"] === "register") {
@@ -387,6 +408,9 @@ class IntercomBroker {
         this.removeSession(currentId, socket);
         setId(null);
         socket.setTimeout(5000);
+        break;
+      case "standby_fenced":
+        this.control?.standby?.acknowledge(socket, msg["ticket"]);
         break;
       case "list":
         this.flushExpiredOrphans();
@@ -437,6 +461,27 @@ class IntercomBroker {
     }
   }
 
+  private admit(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
+    if (this.standby.receive(socket, msg, setId)) {
+      return;
+    }
+    if (this.serving) {
+      this.beforeRegistration(socket, msg, setId);
+      return;
+    }
+    if (this.deferred.has(socket)) {
+      throw new Error("Unexpected frame before broker publication");
+    }
+    socket.pause();
+    this.deferred.set(socket, () => {
+      try {
+        this.beforeRegistration(socket, msg, setId);
+      } catch (error) {
+        socket.destroy(error instanceof Error ? error : undefined);
+      }
+    });
+  }
+
   private beforeRegistration(
     socket: net.Socket,
     msg: UnknownRecord,
@@ -447,7 +492,9 @@ class IntercomBroker {
       return;
     }
     if (this.control?.socket === socket) {
-      this.advanceUpgrade(this.control, msg["type"]);
+      if (this.control.standby?.control(msg) !== true) {
+        this.advanceUpgrade(this.control, msg["type"]);
+      }
       return;
     }
     if (msg["type"] === "broker_status") {
@@ -492,9 +539,15 @@ class IntercomBroker {
     }
   }
 
-  private register(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
+  private register(
+    socket: net.Socket,
+    msg: UnknownRecord,
+    setId: (id: string) => void,
+    standby?: StandbyProof,
+  ): void {
     this.flushExpiredOrphans();
     const registered = registeredSessionInfo(msg);
+    this.assertStandbyClaim(msg["requestedId"], standby);
     this.recovery.assertClaimable(msg["requestedId"], registered);
     const { id, resumed } = this.parking.claim(msg["requestedId"], registered);
     const info: SessionInfo = { ...registered, id };
@@ -515,6 +568,7 @@ class IntercomBroker {
     this.setSession(id, peer);
     this.recovery.remember(peer, msg["requestedId"]);
     this.placements.register(socket, msg);
+    this.rememberStandby(socket, msg["standby"]);
     setId(id);
     if (msg["siblingChanges"] === 1 && info.parentSessionId !== undefined) {
       this.siblingSubscribers.add(socket);
@@ -539,12 +593,25 @@ class IntercomBroker {
       ...this.parking.capabilities(msg),
       receiptReads: 1,
       ...(msg["guardedDelivery"] === 1 ? { guardedDelivery: 1 } : {}),
+      standby,
     });
     this.parking.registered(id, resumed);
     if (resumed?.lead) {
       this.deviceLeads.changed();
     }
     this.scheduleOrphanSweep();
+  }
+
+  private assertStandbyClaim(id: unknown, standby: StandbyProof | undefined): void {
+    if (standby === undefined && this.standby.reserved(id)) {
+      throw new Error(BROKER_RECOVERING);
+    }
+  }
+
+  private rememberStandby(socket: net.Socket, capability: unknown): void {
+    if (capability === 1) {
+      this.standbyCapable.add(socket);
+    }
   }
 
   private clearOrphanTimer(): void {
@@ -593,6 +660,8 @@ class IntercomBroker {
   }
 
   private removeSession(sessionId: string, socket: net.Socket): void {
+    this.standbyCapable.delete(socket);
+    this.control?.standby?.disconnected(socket);
     this.siblingSubscribers.delete(socket);
     this.placements.disconnected(socket);
     const session = this.sessions.get(sessionId);
@@ -691,61 +760,7 @@ class IntercomBroker {
       session.messageSlots = releaseMessageSlots(session.messageSlots, released);
       return;
     }
-    const update: Record<string, unknown> = {
-      ...session.info,
-      lastSeen: Date.now(),
-    };
-    for (const key of [
-      "name",
-      "cwd",
-      "status",
-      "lastReader",
-      "model",
-      "projectId",
-      "machineKey",
-      "repoKey",
-      "startedAt",
-      "lastIntercomActivity",
-      "lastTurnError",
-      "gitRepo",
-      "gitBranch",
-      "workingOn",
-      "workingOnUpdatedAt",
-      "applicationGuard",
-      "activeSubagents",
-      "activeBackgroundJobs",
-    ]) {
-      if (msg[key] !== undefined) {
-        update[key] = msg[key];
-      }
-    }
-    for (const key of [
-      "applicationGuard",
-      "lastTurnError",
-      "projectId",
-      "machineKey",
-      "repoKey",
-      "gitRepo",
-      "gitBranch",
-      "workingOn",
-      "workingOnUpdatedAt",
-      "activeSubagents",
-      "activeBackgroundJobs",
-    ]) {
-      if (msg[key] === null) {
-        delete update[key];
-      }
-    }
-    const updatedAt = resolvedWorkingOnUpdatedAt(msg, session.info);
-    if (updatedAt === null) {
-      delete update["workingOnUpdatedAt"];
-    } else if (updatedAt !== undefined) {
-      update["workingOnUpdatedAt"] = updatedAt;
-    }
-    const nextInfo = normalizeSessionInfo(update);
-    if (!nextInfo) {
-      throw new Error("Invalid presence update");
-    }
+    const nextInfo = updatedPresence(msg, session.info);
     assertSessionInfoFitsFrame(nextInfo);
     this.updateLeadPresence(session, nextInfo, msg);
     this.groups.presence(session, nextInfo);
@@ -900,12 +915,8 @@ class IntercomBroker {
       if (!socket.writable || socket.writableEnded) {
         continue;
       }
-      if (
-        reconnect &&
-        socket !== this.control?.socket &&
-        this.placements.canReplayAfterUpgrade(socket)
-      ) {
-        writeMessage(socket, { type: "reconnect" });
+      if (reconnect) {
+        this.finishUpgradeSocket(socket);
       }
       socket.setTimeout(5000, () => socket.destroy());
       flushed.push(
@@ -922,6 +933,16 @@ class IntercomBroker {
       () => process.exit(0),
       () => process.exit(1),
     );
+  }
+
+  private finishUpgradeSocket(socket: net.Socket): void {
+    if (
+      socket !== this.control?.socket &&
+      this.control?.standby?.commit(socket) !== true &&
+      this.placements.canReplayAfterUpgrade(socket)
+    ) {
+      writeMessage(socket, { type: "reconnect" });
+    }
   }
 }
 

@@ -1,0 +1,144 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { test as nodeTest, type TestContext } from "node:test";
+import { json, numberValue, record, text } from "../support/assertions.ts";
+import { deferCleanup } from "../support/cleanup.ts";
+import { entry, runNode, startBroker } from "../support/pi-intercom-broker.ts";
+import { connectRawPeer, type RawBrokerPeer } from "../support/pi-intercom-broker-harness.ts";
+import {
+  isolateUpgrade,
+  release,
+  stopReplacement,
+} from "../support/pi-intercom-broker-upgrade-fixture.ts";
+
+function registration(id: string, version = 1) {
+  return {
+    session: { cwd: "/fixture", model: "fixture", rootSessionId: id, incarnation: "fixture-key" },
+    requestedId: id,
+    standby: version,
+    hookWindow: 1,
+    placementUncertainty: 1,
+  };
+}
+
+async function waitForType(peer: RawBrokerPeer, type: string) {
+  return await peer.waitForFrame((frame) => frame["type"] === type);
+}
+
+async function attach(t: TestContext, offer: Record<string, unknown>) {
+  const ticket = text(offer["ticket"]);
+  const generation = text(offer["generation"]);
+  const id = text(offer["sessionId"]);
+  const staged = await connectRawPeer(t, { socketPath: text(offer["socketPath"]) });
+  staged.write({
+    type: "standby_attach",
+    ticket,
+    generation,
+    registration: { type: "register", ...registration(id) },
+  });
+  assert.deepEqual(await staged.nextFrame(), { type: "standby_ready", ticket, generation });
+  return { staged, ticket, generation };
+}
+
+function send(peer: RawBrokerPeer, toId: string, id: string): void {
+  peer.write({ type: "send", toId, message: { id, timestamp: 1, content: { text: id } } });
+}
+
+nodeTest("ready standby routes promote together after old ordered admission", async (t) => {
+  isolateUpgrade(t);
+  const old = await startBroker(t, release(t, "0.52.80"));
+  const oldExit = once(old, "exit");
+  const a = await connectRawPeer(t, { register: registration("standby-main-a") });
+  const b = await connectRawPeer(t, { register: registration("standby-main-b") });
+  const legacy = await connectRawPeer(t, { register: registration("legacy-observer", 0) });
+  const upgrading = runNode(process.execPath, [entry, "--upgrade"]);
+  void upgrading.catch(() => undefined);
+  const offerA = await waitForType(a, "standby_offer");
+  const offerB = await waitForType(b, "standby_offer");
+  const nextA = await attach(t, offerA);
+  // A ready standby is not a second route. The incumbent still serves while B has not attached.
+  send(b, "standby-main-a", "before-fence");
+  assert.equal((await waitForType(b, "delivered"))["messageId"], "before-fence");
+  assert.equal(record((await waitForType(a, "message"))["message"])["id"], "before-fence");
+  const nextB = await attach(t, offerB);
+  const [fenceA, fenceB] = await Promise.all([
+    waitForType(a, "standby_fence"),
+    waitForType(b, "standby_fence"),
+  ]);
+  assert.equal(fenceA["ticket"], nextA.ticket);
+  assert.equal(fenceB["ticket"], nextB.ticket);
+  b.write({ type: "presence", name: "fresh-name" });
+  a.write({ type: "standby_fenced", ticket: nextA.ticket });
+  b.write({ type: "standby_fenced", ticket: nextB.ticket });
+  const [commitA, commitB] = await Promise.all([
+    waitForType(a, "standby_commit"),
+    waitForType(b, "standby_commit"),
+  ]);
+  assert.equal(commitA["ticket"], nextA.ticket);
+  assert.equal(commitB["ticket"], nextB.ticket);
+  assert.equal((await legacy.nextFrame())["type"], "reconnect");
+  assert.deepEqual(await oldExit, [0, null]);
+  const receipt = json((await upgrading).stdout);
+  stopReplacement(t, numberValue(receipt["pid"]));
+  assert.equal(receipt["status"], "upgraded");
+
+  nextA.staged.write({ type: "standby_cutover", ticket: nextA.ticket });
+  // First promoted sender targets B immediately, while B has not sent its cutoff yet.
+  const sendAtPromotion = nextA.staged.nextFrame().then((registered) => {
+    assert.equal(registered["type"], "registered");
+    assert.equal(registered["sessionId"], "standby-main-a");
+    assert.equal(registered["hookWindow"], 0);
+    assert.deepEqual(registered["standby"], { ticket: nextA.ticket, generation: nextA.generation });
+    send(nextA.staged, "standby-main-b", "after-cutover");
+    return;
+  });
+  void sendAtPromotion.catch(() => undefined);
+  const observer = await connectRawPeer(t, {
+    register: { session: { cwd: "/fixture", model: "remote-cli" } },
+  });
+  observer.write({ type: "list", requestId: "before-b-cutover", stream: true, recovery: 1 });
+  const during = await observer.waitForFrame((frame) => frame["more"] === false);
+  assert.equal(record(during["recovery"])["reconnecting"], 3);
+  assert.equal(nextA.staged.frames.length, 1);
+
+  nextB.staged.write({ type: "standby_cutover", ticket: nextB.ticket });
+  const promotedB = await nextB.staged.nextFrame();
+  assert.equal(promotedB["sessionId"], "standby-main-b");
+  await sendAtPromotion;
+  assert.equal((await nextA.staged.nextFrame())["type"], "delivered");
+  const inbound = await nextB.staged.nextFrame();
+  assert.equal(record(inbound["message"])["id"], "after-cutover");
+  nextA.staged.write({ type: "list", requestId: "fresh-name", resolveTarget: "standby-main-b" });
+  const listed = (await nextA.staged.nextFrame())["sessions"];
+  assert.ok(Array.isArray(listed));
+  assert.equal(record(listed[0])["name"], "fresh-name");
+});
+
+nodeTest("an unready candidate leaves the incumbent admitting requests", async (t) => {
+  isolateUpgrade(t);
+  const old = await startBroker(t, release(t, "0.52.80"));
+  const a = await connectRawPeer(t, { register: registration("standby-main-a") });
+  await connectRawPeer(t, { register: registration("legacy-main-b", 0) });
+  const child = spawn(process.execPath, [entry, "--replace-pid", String(old.pid), "--upgrade"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  const ended = once(child, "exit");
+  deferCleanup(t, async () => {
+    child.kill("SIGKILL");
+    await ended;
+  });
+  const offer = await waitForType(a, "standby_offer");
+  send(a, "legacy-main-b", "while-standby-unready");
+  assert.equal((await waitForType(a, "delivered"))["messageId"], "while-standby-unready");
+  const abort = await waitForType(a, "standby_abort");
+  assert.equal(abort["ticket"], offer["ticket"]);
+  assert.deepEqual(await ended, [1, null]);
+  assert.equal(old.exitCode, null);
+  send(a, "legacy-main-b", "after-abort");
+  const receipt = await a.waitForFrame((frame) => frame["messageId"] === "after-abort");
+  assert.equal(receipt["type"], "delivery_failed"); // Same old receiver exhausted its one slot.
+  assert.match(text(receipt["reason"]), /queue is full/);
+});

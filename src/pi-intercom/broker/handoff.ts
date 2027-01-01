@@ -6,12 +6,23 @@ import { createMessageReader, intercomMessageSizeBytes, writeMessage } from "./f
 import type { BrokerPublication, candidatePaths } from "./pid.ts";
 import type { ParkablePeer } from "./parked.ts";
 import type { RecoveryRoster } from "./recovery.ts";
+import type { StandbyCandidate } from "./standby-candidate.ts";
 import { waitForOwnerExit, type takeoverOwner } from "./spawn.ts";
 import { markBrokerTransition } from "./transition.ts";
 import { brokerPackageBuild } from "./version.ts";
 
 function orphanTimestamp(value: unknown): value is number {
   return finiteNumber(value) && value >= 0;
+}
+
+function unknownRecovery(frame: Record<string, unknown>, until: number): number | undefined {
+  if (frame["rosterRecovery"] !== 1) {
+    return until;
+  }
+  const previous = frame["unknownUntil"];
+  return typeof previous === "number" && Number.isSafeInteger(previous)
+    ? Math.min(until, previous)
+    : undefined;
 }
 
 /** Keep each frame within its original admission bound, including full-sized deliveries. */
@@ -121,6 +132,8 @@ function importer(peers: Map<string, ParkablePeer>) {
 export async function prepareHandoff(
   peers: Map<string, ParkablePeer>,
   recovery: RecoveryRoster,
+  standby: StandbyCandidate,
+  generation: string,
   candidate: ReturnType<typeof candidatePaths> & { readonly upgrade: boolean },
   publication: BrokerPublication,
   previous: Awaited<ReturnType<typeof takeoverOwner>>,
@@ -143,6 +156,7 @@ export async function prepareHandoff(
           pid: process.pid,
           ...candidate,
           rosterRecovery: 1,
+          standby: generation,
         }),
       );
       socket.once("error", (error) => {
@@ -156,16 +170,12 @@ export async function prepareHandoff(
             if (!isRecord(frame)) {
               throw new Error("Invalid broker upgrade response");
             }
+            if (!prepared && standby.control(socket, frame)) {
+              return;
+            }
             if (frame["type"] === "upgrade_prepared") {
               until = markBrokerTransition();
-              if (frame["rosterRecovery"] !== 1) {
-                unknownUntil = until;
-              } else if (
-                typeof frame["unknownUntil"] === "number" &&
-                Number.isSafeInteger(frame["unknownUntil"])
-              ) {
-                unknownUntil = Math.min(until, frame["unknownUntil"]);
-              }
+              unknownUntil = unknownRecovery(frame, until);
               prepared = true;
               socket.setTimeout(5000);
               writeMessage(socket, { type: "ready_to_commit" });

@@ -57,6 +57,10 @@ export class RecoveryRoster {
     }
   }
 
+  eligible(peer: ParkablePeer): boolean {
+    return reachable(peer) && this.stable.has(peer.socket);
+  }
+
   assertClaimable(id: unknown, info: Omit<SessionInfo, "id">): void {
     this.expire();
     const peer = typeof id === "string" ? this.expected.get(id) : undefined;
@@ -92,7 +96,7 @@ export class RecoveryRoster {
     for (const peer of peers) {
       if (peer.parked !== undefined) {
         carried.delete(peer.info.id);
-      } else if (reachable(peer) && this.stable.has(peer.socket)) {
+      } else if (this.eligible(peer)) {
         const { id, rootSessionId, parentSessionId, incarnation, gitRepo, projectId, machineKey } =
           peer.info;
         const lead = peer.lead ?? carried.get(id)?.lead;
