@@ -358,7 +358,6 @@ class Actor {
       // Keep pre-prompt compaction billable, but advance past any independent wake
       // that settles before the delegated prompt starts.
       let boundary = journalBoundary();
-      let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
       const automaticCompactions = new Set<string>();
       using tracking = new DisposableStack();
       using _turns = {
@@ -369,7 +368,6 @@ class Actor {
               boundary = journalBoundary();
             }
           },
-          refreshUsage: () => telemetry?.refresh(),
         }),
       };
       let handled = false;
@@ -388,9 +386,9 @@ class Actor {
             if (launch.explicitCwd === true && work.entered !== true) {
               throw new Error("Pi did not confirm the delegated checkout before starting.");
             }
-            telemetry = this.accounting.watch(this.base, launch, work.baseline);
+            const telemetry = this.accounting.watch(this.base, launch, work.baseline);
             tracking.defer(telemetry.close);
-            const tracker = trackRunActivity(this.base, launch, session);
+            const tracker = trackRunActivity(this.base, launch, session, telemetry.refresh);
             tracking.defer(tracker.close);
             tracking.defer(
               context.pi.on("session_compact", ({ reason: compactionReason }) => {
@@ -417,8 +415,8 @@ class Actor {
             const recoverTurn = createTurnRecovery({
               ...recovery,
               onBackoff: (backoff) => {
-                work.retryBackoff = backoff;
-                tracker.setRetrying(backoff !== undefined);
+                work.retryBackoff = backoff?.controller;
+                tracker.setRetrying(backoff?.failed);
               },
             });
             tracking.defer(context.pi.on("agent_before_settle", recoverTurn));
@@ -456,7 +454,6 @@ class Actor {
         handled,
       });
       tracking.dispose();
-      telemetry = undefined;
       this.publishRunResult(settled);
       reason = settled.result.status;
     } finally {
@@ -597,6 +594,11 @@ class Actor {
           return !queued && idle && !actor.observation.watched;
         },
         errors: this.errors,
+        dispose: () => {
+          // Strict native shutdown owns abort from here; a second abort invalidates its save.
+          this.disposing = true;
+          return runtime.dispose();
+        },
       });
     } finally {
       clearInterval(watch?.timer);

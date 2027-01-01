@@ -253,6 +253,7 @@ export async function parkChildFixture(
     quiet: () => true,
     errors,
     signal: new AbortController().signal,
+    dispose: () => runtime.dispose(),
   };
   // The broker normally acknowledges its input fence. The native cut and wake stay real.
   const fences: boolean[] = [];

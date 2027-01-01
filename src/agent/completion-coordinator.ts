@@ -14,7 +14,6 @@ import { stalledMarker } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { deliver } from "./notifications.ts";
-import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
 import {
@@ -41,18 +40,20 @@ export class CompletionCoordinator {
   private readonly watches: CompletionWatches;
   private readonly watchdog: ChildWatchdog;
   private readonly schedule = new CompletionSchedule(
-    () => this.scan(),
+    () => this.scanCurrent(),
     () => this.recover(),
   );
-  private inputs: ReadonlySet<string> = new Set();
+  private inputs: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   private probeRequired = false;
-  private observed = new Map<string, string>();
   private binding?: AttachmentBinding | undefined;
   private observer?: Observer | undefined;
   private observerLoading?: Promise<Observer | undefined> | undefined;
+  private observerNeedsInventory = false;
   private unsubscribeInventory?: (() => void) | undefined;
   private childrenActive = false;
   private activeLaunches: readonly Launch[] = [];
+  private activityRunIds = new Set<string>();
+  private stalledRuns = new Set<string>();
   private activeChildrenCount = 0;
   private stalledChildrenCount = 0;
   private unconsumedBytes = 0;
@@ -108,6 +109,7 @@ export class CompletionCoordinator {
           return;
         }
         this.observer = create(binding, this.refreshProbe);
+        this.observerNeedsInventory = true;
         this.wake();
         return this.observer;
       });
@@ -138,44 +140,55 @@ export class CompletionCoordinator {
       this.observer.scan("continue");
       return;
     }
-    this.watches.checkRemoteActors();
-    for (const [file, seen] of this.observed) {
-      if (pathStamp(file) !== seen) {
-        this.wake();
-        return;
-      }
+    if (this.watches.recover()) {
+      this.wake();
+      return;
     }
     this.observer?.recoverActivity();
     if (this.binding !== undefined) {
       this.syncChildrenActivity(this.binding);
     }
   };
-  readonly scan = (check?: WatchdogCheck): void => {
+  /** Synchronous boundaries may run before the OS reports an already saved result. */
+  readonly scan = (check?: WatchdogCheck): void => this.scanCurrent(check, true);
+
+  private scanCurrent(check?: WatchdogCheck, verifyPending = false): void {
     this.schedule.cancelPoll();
     const binding = this.binding;
     if (binding === undefined) {
       return;
     }
     const { base } = binding;
-    const inputs = () => [base, ...this.inputs];
-    const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
-    const reconciled = this.reconcile(binding, check);
+    const { reconciled, observerRunIds } = this.reconcile(binding, check, verifyPending);
     if (this.binding !== binding) {
       return;
     }
-    this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    const state = this.watches.update(base, this.inputs);
+    const state = this.watches.update(
+      base,
+      this.inputs,
+      binding.context.mode === "tui" ? observerInputs(base, this.activeLaunches) : undefined,
+    );
     this.probeRequired ||= state === "poll" && this.inputs.size > 0;
     this.schedule.afterScan(reconciled, state);
-    this.observer?.scan();
+    if (this.observerNeedsInventory || observerRunIds === undefined) {
+      this.observerNeedsInventory = false;
+      this.observer?.scan();
+    } else if (observerRunIds.size > 0) {
+      this.observer?.scan({ runIds: observerRunIds });
+    }
     this.refreshProbe();
-  };
-  private reconcile(binding: AttachmentBinding, check: WatchdogCheck | undefined): boolean {
+  }
+  private reconcile(
+    binding: AttachmentBinding,
+    check: WatchdogCheck | undefined,
+    verifyPending: boolean,
+  ): { reconciled: boolean; observerRunIds: ReadonlySet<string> | undefined } {
     const { base, context, owner } = binding;
     const interactive = context.mode === "tui";
     let reconciled = true;
     let showInventory = true;
     let failure: string | undefined;
+    let observerRunIds: ReadonlySet<string> | undefined;
     try {
       const { compactionSettings, unconsumedBytes, steering } = this;
       const deferNotices = this.deliveryDeferred(context);
@@ -191,11 +204,14 @@ export class CompletionCoordinator {
           },
         },
         deferNotices,
+        verifyPending,
       );
       this.deferred = result.deferredCount > 0;
-      const { watchPaths, outcome, active } = result;
+      const { paths, outcome, active, launchChanged } = result;
+      observerRunIds = result.observerRunIds;
+      this.observerNeedsInventory ||= launchChanged;
       this.probeRequired = result.awaitedRunIds.size > 0 || outcome.kind === "partial";
-      this.inputs = watchPaths;
+      this.inputs = paths;
       if (outcome.kind === "complete") {
         showInventory = active.length > 0;
       } else {
@@ -203,11 +219,8 @@ export class CompletionCoordinator {
         failure = errorText(outcome.error);
       }
       this.activeLaunches = active;
-      if (!this.syncChildrenActivity(binding)) {
-        return true;
-      }
-      if (interactive && active.length > 0) {
-        this.inputs = new Set([...watchPaths, ...observerInputs(base, active)]);
+      if (!this.syncChildrenActivity(binding, result.invalidated)) {
+        return { reconciled: true, observerRunIds };
       }
       this.deliverNotices(binding, result, check);
     } catch (error) {
@@ -215,7 +228,7 @@ export class CompletionCoordinator {
       failure = errorText(error);
     }
     if (this.binding !== binding) {
-      return reconciled;
+      return { reconciled, observerRunIds };
     }
     if (failure === undefined) {
       this.reporter.recover("completion-scan");
@@ -228,15 +241,18 @@ export class CompletionCoordinator {
         this.reporter.report("observer-load", `Agent observer: ${errorText(error)}`);
       });
     }
-    return reconciled;
+    return { reconciled, observerRunIds };
   }
   private readonly stallChanged = (runId: string): void => {
     const binding = this.binding;
-    if (binding !== undefined && this.activeLaunches.some(({ id }) => id === runId)) {
-      this.syncChildrenActivity(binding);
+    if (binding !== undefined && this.activityRunIds.has(runId)) {
+      this.syncChildrenActivity(binding, new Set([runId]));
     }
   };
-  private syncChildrenActivity(binding: AttachmentBinding): boolean {
+  private syncChildrenActivity(
+    binding: AttachmentBinding,
+    invalidated?: ReadonlySet<string>,
+  ): boolean {
     const activeCount = this.activeLaunches.length;
     const active = activeCount > 0;
     if (this.childrenActive !== active) {
@@ -246,9 +262,19 @@ export class CompletionCoordinator {
         return false;
       }
     }
-    const stalledCount = this.activeLaunches.filter(({ id }) =>
-      fs.existsSync(path.join(runDirectory(binding.base, id), stalledMarker)),
-    ).length;
+    const activeIds = new Set(this.activeLaunches.map(({ id }) => id));
+    this.stalledRuns = this.stalledRuns.intersection(activeIds);
+    for (const id of activeIds) {
+      if (invalidated === undefined || invalidated.has(id) || !this.activityRunIds.has(id)) {
+        if (fs.existsSync(path.join(runDirectory(binding.base, id), stalledMarker))) {
+          this.stalledRuns.add(id);
+        } else {
+          this.stalledRuns.delete(id);
+        }
+      }
+    }
+    this.activityRunIds = activeIds;
+    const stalledCount = this.stalledRuns.size;
     if (this.activeChildrenCount !== activeCount || this.stalledChildrenCount !== stalledCount) {
       this.activeChildrenCount = activeCount;
       this.stalledChildrenCount = stalledCount;
@@ -536,17 +562,22 @@ export class CompletionCoordinator {
     }
   }
   readonly settled = (): void => {
+    // A fresh delivery wave or watchdog decision must see publications ahead of
+    // their watch hints. A drained completion turn can take the ordinary path.
+    const verifyPending = !this.hasReports || this.deferred || this.watchdog.pending;
     this.resetWave();
     this.clearDeferredPhase();
     if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
       return;
     }
-    this.scan("boundary");
+    this.scanCurrent("boundary", verifyPending);
   };
   close(options?: Parameters<CompletionWatches["close"]>[0]): void {
     this.binding = undefined;
     this.childrenActive = false;
     this.activeLaunches = [];
+    this.activityRunIds.clear();
+    this.stalledRuns.clear();
     this.activeChildrenCount = 0;
     this.stalledChildrenCount = 0;
     this.resetWave();
@@ -554,14 +585,14 @@ export class CompletionCoordinator {
     this.clearDeferredPhase();
     this.watchdog.close();
     this.schedule.cancel();
-    this.observed.clear();
     this.probeRequired = false;
     this.watches.close(options);
-    this.inputs = new Set();
+    this.inputs = new Map();
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;
     this.observer?.dispose();
     this.observer = undefined;
     this.observerLoading = undefined;
+    this.observerNeedsInventory = false;
   }
 }

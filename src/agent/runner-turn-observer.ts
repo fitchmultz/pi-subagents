@@ -6,7 +6,6 @@ export type PromptDisposition = "started" | "handled";
 interface NativeTurnHandlers {
   readonly onStarted: () => void;
   readonly onSettled: () => void;
-  readonly refreshUsage: () => void;
 }
 
 export interface NativeTurnObserver {
@@ -80,9 +79,6 @@ export function observeNativeTurn(
     if (event.type === "agent_start") {
       settled ??= Promise.withResolvers<undefined>();
       handlers?.onStarted();
-    } else if (event.type === "tool_execution_start" || event.type === "turn_end") {
-      // Both hosts persist after message_end. Refresh before a long tool or a background wait.
-      handlers?.refreshUsage();
     } else if (event.type === "agent_settled") {
       handlers?.onSettled();
       settled?.resolve(undefined);

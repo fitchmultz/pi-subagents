@@ -230,7 +230,7 @@ nodeTest(
     assert.equal(fs.readFileSync(path.join(directory, "actor.lock/process.json"), "utf8"), old);
     const publication = await inspector.before(
       path.join(repo, "src/agent/actor-spawn.ts"),
-      'await writeActorRecord(path.join(dir, "actor.lock", "process.json"),',
+      'await writeDurableRecord(path.join(dir, "actor.lock", "process.json"),',
     );
     await inspector.resume(breakpoint);
     const publishing = await inspector.pause();

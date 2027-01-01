@@ -34,7 +34,7 @@ import {
   runDirectory,
   safeId,
   write,
-  writeActorRecord,
+  writeDurableRecord,
 } from "./storage.ts";
 import {
   localActorAlive,
@@ -303,7 +303,7 @@ async function launchClaimedActor(
   try {
     identity = fs.lstatSync(lock);
     token = randomUUID();
-    await writeActorRecord(path.join(lock, "claim.json"), { ...ownIdentity(), token });
+    await writeDurableRecord(path.join(lock, "claim.json"), { ...ownIdentity(), token });
     signal?.throwIfAborted();
     await spawnActor(base, launch, token, claim);
   } catch (error) {
@@ -325,17 +325,19 @@ export async function ensureActor(
   base: string,
   launch: Launch,
   signal?: AbortSignal,
-  options?: { readonly replaceLiveActor?: boolean | undefined },
+  options?: Omit<StartActorOptions, "signal">,
 ): Promise<void> {
   await startActor(base, launch, false, {
     signal,
     replaceLiveActor: options?.replaceLiveActor === true,
+    publishInitialRun: options?.publishInitialRun,
   });
 }
 
 interface StartActorOptions {
   readonly signal?: AbortSignal | undefined;
   readonly replaceLiveActor?: boolean | undefined;
+  readonly publishInitialRun?: (() => Promise<void>) | undefined;
 }
 
 async function ensureActorOnce(
@@ -360,6 +362,12 @@ async function ensureActorOnce(
   signal?.throwIfAborted();
   const ownership = new OwnershipLock(dir);
   try {
+    // The command is visible before its directory flush completes. Keep cold
+    // retries from claiming this conversation until its first command is durable.
+    if (options.publishInitialRun !== undefined) {
+      await options.publishInitialRun();
+      signal?.throwIfAborted();
+    }
     if (requireParked) {
       const target = latest(base, launch);
       parkFailure(base, target);

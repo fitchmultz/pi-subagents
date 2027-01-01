@@ -1,5 +1,5 @@
 import { sessionBusyState, type SessionInfo } from "../types.ts";
-import { reachable, writeMessage } from "./framing.ts";
+import { encodeFrame, reachable } from "./framing.ts";
 import type { ParkablePeer } from "./parked.ts";
 
 interface Group {
@@ -9,6 +9,7 @@ interface Group {
 }
 
 const EMPTY_GROUP: ReadonlyMap<string, ParkablePeer> = new Map();
+const SIBLINGS_CHANGED_FRAME = encodeFrame(JSON.stringify({ type: "siblings_changed" }));
 
 function root(info: SessionInfo): string {
   return info.rootSessionId ?? info.id;
@@ -20,6 +21,18 @@ function active(peer: ParkablePeer): boolean {
     peer.parked === undefined &&
     sessionBusyState(peer.info) === "busy"
   );
+}
+
+/** Active sibling notices only render id, name and workingOn; keep wire rows compact without fabricating mandatory SessionInfo fields. */
+function activeSibling(peer: ParkablePeer): SessionInfo {
+  const { id, cwd, model, name, workingOn } = peer.info;
+  return {
+    id,
+    cwd,
+    model,
+    ...(name !== undefined ? { name } : {}),
+    ...(workingOn !== undefined ? { workingOn } : {}),
+  };
 }
 
 /** A successful read arms one invalidation for each child, until its next read. */
@@ -44,7 +57,7 @@ export class SiblingGroups {
       group.watching.delete(watcher);
       const peer = group.members.get(watcher);
       if (reachable(peer)) {
-        writeMessage(peer.socket, { type: "siblings_changed" });
+        peer.socket.write(SIBLINGS_CHANGED_FRAME);
       }
     }
   }
@@ -117,10 +130,14 @@ export class SiblingGroups {
     this.group(info).watching.add(info.id);
   }
 
-  activePeers(info: SessionInfo): ParkablePeer[] {
-    return [...this.group(info).members.values()].filter(
-      (peer) => peer.info.id !== info.id && active(peer),
-    );
+  activeSiblings(info: SessionInfo): SessionInfo[] {
+    const rows: SessionInfo[] = [];
+    for (const peer of this.group(info).members.values()) {
+      if (peer.info.id !== info.id && active(peer)) {
+        rows.push(activeSibling(peer));
+      }
+    }
+    return rows;
   }
 
   members(info: SessionInfo): ReadonlyMap<string, ParkablePeer> {

@@ -86,6 +86,8 @@ interface Resident {
   readonly errors: string[];
   /** Aborts preparation once the owner stops or dies. */
   readonly signal: AbortSignal;
+  /** Hands native shutdown to the runtime before its final working-state capture. */
+  readonly dispose: () => Promise<void>;
 }
 interface Finalizing {
   readonly setFinalization: (
@@ -112,7 +114,7 @@ function fence(pi: ExtensionAPI, park: boolean): Promise<boolean> {
 async function cut(
   pi: ExtensionAPI,
   session: Parkable,
-  { quiet, errors, signal }: Omit<Resident, "pi" | "busy">,
+  { quiet, errors, signal }: Pick<Resident, "quiet" | "errors" | "signal">,
 ): Promise<WorkingHold | undefined> {
   try {
     // Save handlers may legitimately append entries; only the pre-cut leaf proves idleness.
@@ -325,14 +327,6 @@ export class Parking {
       // Leftovers are safe to retry in maintenance; housekeeping cannot fail native startup/exit.
     }
   }
-  /** Both exit outcomes have disposed the runtime; only one publishes parked authority. */
-  async park(runtime: Runtime, actor: Resident): Promise<ParkOutcome> {
-    if (!this.eligible(runtime.session, actor.busy)) {
-      return "resident";
-    }
-    const hold = await this.prepare(runtime, actor);
-    return hold ? this.commit(runtime, hold, actor.errors) : "resident";
-  }
   private hasShell(): boolean {
     const witness = this.shell === undefined ? undefined : shell(this.shell, this.token);
     if (!witness || !alive(witness)) {
@@ -431,19 +425,20 @@ export class Parking {
   }
   /**
    * Fence broker input, then hold a settled sleep-ready cut of the same quiet idle leaf. Any
-   * raced command releases and unfences before resuming. An escaping failure retains
-   * the launcher marker while the actor shuts down, but still releases and unfences.
+   * raced command releases and unfences before resuming. Once committed, the runtime owns
+   * shutdown. Both exit outcomes have disposed it; only one publishes parked authority.
    */
-  private async prepare(
-    runtime: Runtime,
-    { pi, quiet, errors, signal }: Resident,
-  ): Promise<WorkingHold | undefined> {
+  async park(runtime: Runtime, actor: Resident): Promise<ParkOutcome> {
     const { session } = runtime;
+    if (!this.eligible(session, actor.busy)) {
+      return "resident";
+    }
     this.since = performance.now();
     this.yielded = true;
     if (!parkable(session) || !this.sdk.writeWorkingSession || !finalizing(runtime)) {
-      return undefined;
+      return "resident";
     }
+    const { pi, quiet, errors, signal } = actor;
     // A launcher that enqueues after this marker waits for exit, then wakes the saved state.
     const marker = parkingMarker(this.dir);
     write(marker, { at: Date.now() });
@@ -458,10 +453,10 @@ export class Parking {
       // Revalidate after the awaited fence and save, immediately before the irreversible commit.
       if (hold?.sleepReady === true && quiet()) {
         outcome = "committed";
-        return hold;
+        return await this.commit(runtime, hold, actor);
       }
       outcome = "resident";
-      return undefined;
+      return "resident";
     } finally {
       if (outcome !== "committed") {
         await rollbackParking(outcome === "resident" ? marker : undefined, hold, pi, errors);
@@ -480,7 +475,7 @@ export class Parking {
   private async commit(
     runtime: Runtime,
     hold: WorkingHold,
-    errors: string[],
+    { dispose, errors }: Pick<Resident, "dispose" | "errors">,
   ): Promise<Exclude<ParkOutcome, "resident">> {
     const save = this.sdk.writeWorkingSession;
     if (save && finalizing(runtime)) {
@@ -488,7 +483,7 @@ export class Parking {
     }
     // No await between release and dispose: native final exit fences new turns in this tick.
     const released = hold.release();
-    const disposed = runtime.dispose();
+    const disposed = dispose();
     const settled = await Promise.allSettled([released, disposed]);
     for (const outcome of settled) {
       if (outcome.status === "rejected") {

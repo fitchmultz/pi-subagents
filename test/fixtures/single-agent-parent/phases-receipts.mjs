@@ -68,7 +68,7 @@ export async function interruptedNotice(fixture) {
     manager.getSessionId(),
   );
   assert.equal(inventory.awaitedRunIds.has(id), false);
-  assert.equal(inventory.watchPaths.has(path.join(dir, "result.json")), false);
+  assert.equal(inventory.paths.get(id)?.has(path.join(dir, "result.json")) ?? false, false);
   assert.deepEqual(inventory.notices, []);
 }
 

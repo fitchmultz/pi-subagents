@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { it as nodeIt, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { readRunActivity, trackRunActivity } from "../../src/agent/activity.ts";
@@ -34,7 +34,7 @@ function fixture(t: TestContext): string {
   return dir.path;
 }
 
-nodeIt("live activity and telemetry replace snapshots atomically without fsync", async (t) => {
+nodeIt("fast native turns coalesce into atomic live snapshots without fsync", async (t) => {
   const base = fixture(t);
   const manager = SessionManager.create(base, base);
   const journal = manager.getSessionFile();
@@ -47,6 +47,21 @@ nodeIt("live activity and telemetry replace snapshots atomically without fsync",
     agentDir: base,
     cwd: base,
     sessionManager: manager,
+    configure(pi) {
+      pi.registerTool({
+        name: "probe",
+        label: "Probe",
+        description: "Read a local fixture.",
+        parameters: obj({}),
+        execute: () =>
+          Promise.resolve({
+            content: [
+              { type: "text", text: fs.readFileSync(path.join(base, "probe.txt"), "utf8") },
+            ],
+            details: undefined,
+          }),
+      });
+    },
   });
   t.after(native.dispose);
   const fsync = fs.fsyncSync;
@@ -62,16 +77,31 @@ nodeIt("live activity and telemetry replace snapshots atomically without fsync",
     publications.push({ file, temp, ino: fs.statSync(file).ino });
   });
   syncMocks(t);
-  const tracker = trackRunActivity(base, launch, native.session);
-  t.after(tracker.close);
   const live = new UsageIndex().watch(base, launch, new Set());
   t.after(live.close);
-  native.faux.setResponses([fauxAssistantMessage("Done.")]);
+  const tracker = trackRunActivity(base, launch, native.session, live.refresh);
+  t.after(tracker.close);
+  fs.writeFileSync(path.join(base, "probe.txt"), "fixture");
+  const reads = 16;
+  native.faux.setResponses([
+    ...Array.from({ length: reads }, () =>
+      fauxAssistantMessage([fauxToolCall("probe", {})], { stopReason: "toolUse" }),
+    ),
+    fauxAssistantMessage("Done."),
+  ]);
   await native.session.prompt("Finish");
-  live.refresh();
-  assert.ok(readRunActivity(base, launch, "running")?.lastTurnAt !== undefined);
-  assert.deepEqual(runTelemetry(base, launch, undefined), { turns: 1, compactions: 0, costUsd: 0 });
-  for (const file of [activity, telemetry]) {
+  const latest = readRunActivity(base, launch, "running");
+  assert.ok(latest?.lastTurnAt !== undefined);
+  assert.deepEqual(
+    latest.recentTools.map(({ name }) => name),
+    ["probe", "probe", "probe"],
+  );
+  assert.deepEqual(runTelemetry(base, launch, undefined), {
+    turns: reads + 1,
+    compactions: 0,
+    costUsd: 0,
+  });
+  const counts = [activity, telemetry].map((file) => {
     const updates = publications.filter((entry) => entry.file === file);
     const temps = updates.map(({ temp }) => temp);
     assert.ok(temps.length >= 2);
@@ -81,7 +111,9 @@ nodeIt("live activity and telemetry replace snapshots atomically without fsync",
       assert.equal(synced.has(update.ino), false, `${file} must not fsync`);
       assert.notEqual(update.ino, updates[i - 1]?.ino);
     }
-  }
+    return updates.length;
+  });
+  assert.deepEqual(counts, [2, 2]);
   assert.deepEqual(fs.readdirSync(dir).sort(), ["activity.json", "telemetry.json"]);
 });
 

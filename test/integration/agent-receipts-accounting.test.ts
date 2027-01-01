@@ -248,7 +248,7 @@ nodeTest(
       status: "completed",
       endedAt: 2,
     });
-    const { notices, awaitedRunIds, watchPaths, outcome } = notifications(h.context, base, owner);
+    const { notices, awaitedRunIds, paths, outcome } = notifications(h.context, base, owner);
     assert.deepEqual(
       notices.map((notice) => notice.id),
       ["healthy"],
@@ -256,10 +256,12 @@ nodeTest(
     assert.equal(outcome.kind, "partial");
     assert.ok(outcome.error instanceof SyntaxError);
     assert.equal(outcome.retryRunIds.size, 0);
-    assert.ok(watchPaths.has(broken));
-    assert.ok(watchPaths.has(path.join(base, "bad", "launch.json")));
+    const repairPaths = paths.get("bad");
+    assert.ok(repairPaths);
+    assert.ok(repairPaths.has(broken));
+    assert.ok(repairPaths.has(path.join(base, "bad", "launch.json")));
     const active = path.join(base, "unfinished", "result.json");
-    assert.ok(watchPaths.has(active));
+    assert.equal(paths.get("unfinished")?.has(active), true);
     assert.deepEqual([...awaitedRunIds], ["unfinished"]);
 
     // The JSON projection wraps read faults in SyntaxError too.

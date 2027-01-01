@@ -44,10 +44,17 @@ export class DirectoryWatch {
   private readonly directory: string;
   private readonly relevant: (file: string | null) => boolean;
   private readonly wake: () => void;
-  constructor(directory: string, relevant: (file: string | null) => boolean, wake: () => void) {
+  private readonly onError: () => void;
+  constructor(
+    directory: string,
+    relevant: (file: string | null) => boolean,
+    wake: () => void,
+    onError = wake,
+  ) {
     this.directory = directory;
     this.relevant = relevant;
     this.wake = wake;
+    this.onError = onError;
   }
   ensure(): WatchState {
     const stat = fs.statSync(this.directory, { bigint: true, throwIfNoEntry: false });
@@ -101,7 +108,7 @@ export class DirectoryWatch {
             retryAt: performance.now() + retryMs,
             backoffMs: retryMs,
           };
-          this.wake();
+          this.onError();
         }
       });
       this.state = { kind: "armed", watcher, identity, armedAt: performance.now(), backoffMs };

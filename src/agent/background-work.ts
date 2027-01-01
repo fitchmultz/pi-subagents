@@ -131,10 +131,10 @@ export function reporting(session: AgentSession): session is Reporting {
     typeof Reflect.get(session, "isSettling") === "boolean"
   );
 }
-/** The host's `background_command`, only where a run can wait for the jobs it starts. */
+/** The native `background_command` for a private session held by one claimed child actor. */
 export function backgroundCommands(sdk: WorkerSDK): ExtensionFactory | undefined {
   return typeof Reflect.get(sdk.AgentSession.prototype, "getBackgroundWork") === "function"
-    ? sdk.createBackgroundCommandExtension?.({ hostWaits: true })
+    ? sdk.createBackgroundCommandExtension?.({ hostWaits: true, sessionOwnership: "exclusive" })
     : undefined;
 }
 // The background_command monitor delivers once a second; a shorter wait learns nothing sooner.

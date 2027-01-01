@@ -24,6 +24,7 @@ import { ChildWatchdog } from "../../src/agent/watchdog.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record, text, textAt } from "../support/assertions.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { nativeSdkRoot } from "../support/native-sdk.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { ObservedChild } from "../support/observation-child.ts";
@@ -121,14 +122,37 @@ function fixture(t: TestContext) {
 }
 
 nodeTest(
-  "native streaming publishes once per phase, counts parallel calls and ignores nested tools",
+  "observable native streaming phases, parallel tools, and the latest tool outcomes survive coalescing",
   async (t) => {
     const { base, launch, file } = fixture(t);
     const names = ["first", "second", "third", "fourth"];
+    const othersEnded = Promise.withResolvers<undefined>();
+    const snapshot = () => {
+      const value = readRunActivity(base, launch, "running");
+      assert.ok(value);
+      return value;
+    };
+    const phases: string[] = [];
+    let previous: bigint | undefined;
+    let parallel: RunActivity | undefined;
+    let updates = 0;
+    const observePhase = async () => {
+      // Let the previous native stream event remain observable across an I/O turn.
+      await yieldTurn();
+      updates++;
+      const inode = fs.statSync(file, { bigint: true }).ino;
+      if (inode !== previous) {
+        phases.push(snapshot().phase);
+        previous = inode;
+      }
+    };
     const native = await createNativeSessionFixture({
       agentDir: base,
       cwd: base,
       configure(pi) {
+        pi.on("message_update", ({ message }) =>
+          message.role === "assistant" ? observePhase() : undefined,
+        );
         for (const name of [...names, "nested"]) {
           pi.registerTool({
             name,
@@ -137,7 +161,12 @@ nodeTest(
             parameters: obj({}),
             async execute(_id, _args, _signal, _update, ctx) {
               await yieldTurn();
+              if (name === "first") {
+                parallel = snapshot();
+              }
               if (name === "fourth") {
+                await othersEnded.promise;
+                await yieldTurn();
                 await ctx.executeTool("nested", {});
                 throw new Error("Failed after nested call");
               }
@@ -150,36 +179,19 @@ nodeTest(
     t.after(native.dispose);
     const { session, faux } = native;
     const tracker = trackRunActivity(base, launch, session);
-    const snapshot = () => {
-      const value = readRunActivity(base, launch, "running");
-      assert.ok(value);
-      return value;
-    };
+    t.after(tracker.close);
     assert.equal(snapshot().phase, "working");
-    const phases: string[] = [];
     const ended: string[] = [];
     const nested: RunActivity[] = [];
-    let previous: bigint | undefined;
-    let updates = 0;
-    let parallel: RunActivity | undefined;
     const unsubscribe = session.subscribe((event) => {
-      if (event.type === "message_update" || event.type === "message_start") {
-        if (event.message.role === "assistant") {
-          updates++;
-          // Each atomic publication replaces the file, even for otherwise identical snapshots.
-          const inode = fs.statSync(file, { bigint: true }).ino;
-          if (event.type === "message_start" || inode !== previous) {
-            phases.push(snapshot().phase);
-            previous = inode;
-          }
-        }
-      } else if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+      if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
         if (event.parentToolCallId !== undefined) {
           nested.push(snapshot());
-        } else if (event.type === "tool_execution_start") {
-          parallel = snapshot();
-        } else {
+        } else if (event.type === "tool_execution_end") {
           ended.push(event.toolName);
+          if (ended.length === names.length - 1) {
+            othersEnded.resolve(undefined);
+          }
         }
       }
     });
@@ -288,11 +300,15 @@ nodeTest(
     t.after(() => watchdog.close());
     child.run();
     await child.gate("nested");
+    await waitFor(
+      () => readRunActivity(base, launch, "running")?.phase === "tool",
+      "publication while the tool remains held",
+    );
     const activity = readRunActivity(base, launch, "running");
     assert.equal(activity?.phase, "tool");
     assert.deepEqual(activity.tools, ["obs_parent"]);
     const inspection = textAt(renderInspection(base, launch).content);
-    assert.match(inspection, /Usage: .+\nActivity: tool: obs_parent \d+s\./u);
+    assert.match(inspection, /Usage: 1 turn, .+\nActivity: tool: obs_parent \d+s\./u);
     assert.doesNotMatch(inspection, /Output file:/u);
     watchdog.sync([launch], activity.since, false);
     watchdog.deliver(parent.pi, base, [launch], activity.since + 45_000);

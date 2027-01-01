@@ -50,6 +50,12 @@ Use these checks together to cover the matrix:
 
 ## Posthorse steering budget
 
+Completion watches route file hints to the attempts that depend on those paths, including
+continuations sharing a conversation directory. Observer-only activity updates do not refresh
+completion facts. Recovery probes still check watched identities, file changes, and remote actor
+births, and synchronous delivery boundaries reconcile saved results before waiting for watch
+callbacks. Report output is read only as the ordered delivery wave reaches it.
+
 In native coding-agent sessions, Posthorse and pi-subagents use the synchronous Pi event
 `pi-posthorse:steering-budget`. Posthorse announces `{ type: "ready", sessionId }` at `session_start`,
 then emits `{ type: "turn_end", sessionId, boundary?, remainingTokens? }` once per completed,

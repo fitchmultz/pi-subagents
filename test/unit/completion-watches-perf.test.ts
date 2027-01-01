@@ -364,19 +364,21 @@ nodeTest(
 
     const commandsDir = path.join(rootDir, "commands");
     const admissionsDir = path.join(rootDir, "admissions");
-    const before = notifications(receipts, base, owner);
-    assert.equal(before.watchPaths.has(commandsDir), true);
-    assert.equal(before.watchPaths.has(path.join(commandsDir, "cont.json")), false);
-    assert.equal(before.watchPaths.has(admissionsDir), true);
-    assert.equal(before.watchPaths.has(path.join(admissionsDir, "cont.json")), false);
+    const before = notifications(receipts, base, owner).paths.get("cont");
+    assert.ok(before);
+    assert.equal(before.has(commandsDir), true);
+    assert.equal(before.has(path.join(commandsDir, "cont.json")), false);
+    assert.equal(before.has(admissionsDir), true);
+    assert.equal(before.has(path.join(admissionsDir, "cont.json")), false);
 
     fs.mkdirSync(commandsDir, { recursive: true });
     fs.mkdirSync(admissionsDir, { recursive: true });
-    const after = notifications(receipts, base, owner);
-    assert.equal(after.watchPaths.has(commandsDir), true);
-    assert.equal(after.watchPaths.has(path.join(commandsDir, "cont.json")), true);
-    assert.equal(after.watchPaths.has(admissionsDir), true);
-    assert.equal(after.watchPaths.has(path.join(admissionsDir, "cont.json")), true);
+    const after = notifications(receipts, base, owner).paths.get("cont");
+    assert.ok(after);
+    assert.equal(after.has(commandsDir), true);
+    assert.equal(after.has(path.join(commandsDir, "cont.json")), true);
+    assert.equal(after.has(admissionsDir), true);
+    assert.equal(after.has(path.join(admissionsDir, "cont.json")), true);
   },
 );
 

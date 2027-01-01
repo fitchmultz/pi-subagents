@@ -47,7 +47,11 @@ function stream(
 export async function startRecoveryProvider(
   t: TestContext,
   outage: number | "unauthorized",
-  options: { readonly holdLastDisconnect?: boolean; readonly storedApiKey?: string } = {},
+  options: {
+    readonly holdLastDisconnect?: boolean;
+    readonly timeoutDisconnects?: "last" | "all" | undefined;
+    readonly storedApiKey?: string;
+  } = {},
 ): Promise<RecoveryProviderFixture> {
   const requests: Request[] = [];
   const errors: unknown[] = [];
@@ -106,7 +110,13 @@ export async function startRecoveryProvider(
           if (disconnects === outage) {
             await lastDisconnect.promise;
           }
-          request.socket.destroy();
+          // Leave selected requests unanswered until the native transport deadline.
+          if (
+            options.timeoutDisconnects !== "all" &&
+            !(options.timeoutDisconnects === "last" && disconnects === outage)
+          ) {
+            request.socket.destroy();
+          }
           break;
         case "unauthorized":
           response.writeHead(401, { "Content-Type": "application/json" });

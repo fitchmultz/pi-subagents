@@ -11,6 +11,7 @@ for (const phase of [
   "parallel-cold-continue",
   "generation",
   "late-guidance",
+  "launch-burst",
   "launch-pre-spawn",
   "launch-preparation-failure",
   "launch-preparation-fork-failure",

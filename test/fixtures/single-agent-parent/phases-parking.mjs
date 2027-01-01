@@ -385,6 +385,25 @@ export async function park(fixture) {
     fs.writeFileSync(path.join(root, "advance-clock"), "");
   }
   const parked = path.join(runDir(currentRunId(runId)), "parked.json");
+  if (phase === "park-stop") {
+    const dir = runDir(currentRunId(runId));
+    await until(
+      () => fs.existsSync(path.join(root, "final-save-held")),
+      "worker holds its final native save",
+    );
+    try {
+      const stop = await call("agent_runs", { action: "stop", id: runId }, "park-stop");
+      assert.equal(stop.isError, false, JSON.stringify(stop));
+      await until(
+        () => fs.existsSync(path.join(dir, "stop-acknowledged.json")),
+        "the worker handles SIGTERM while final capture is held",
+      );
+      assert.equal(fs.existsSync(parked), false);
+    } finally {
+      fs.unlinkSync(path.join(root, "advance-clock"));
+      fs.writeFileSync(path.join(root, "release-save"), "");
+    }
+  }
   if (phase === "park-orphan") {
     // This owner dies while the child's native save is blocked (official Pi stays resident).
     const forked = typeof sdk.writeWorkingSession === "function";
@@ -444,20 +463,13 @@ export async function park(fixture) {
       [],
     );
   } else {
-    const outcome = path.join(
-      runDir(currentRunId(runId)),
-      [
-        "park",
-        "park-pruned",
-        "park-shells",
-        "park-wake-outcome",
-        "park-sdk-outcome",
-        "park-exposure",
-      ].includes(phase)
-        ? "parked.json"
-        : "park-failed.json",
+    const failed = path.join(runDir(currentRunId(runId)), "park-failed.json");
+    await until(
+      () =>
+        fs.existsSync(phase === "park-failed" ? failed : parked) ||
+        (phase === "park-stop" && fs.existsSync(failed)),
+      "idle actor exits with a truthful park outcome",
     );
-    await until(() => fs.existsSync(outcome), "idle actor exits with a truthful park outcome");
     await until(() => {
       try {
         process.kill(first.pid, 0);
@@ -489,6 +501,9 @@ export async function park(fixture) {
       await failedSdkWake(parked, runId);
     } else {
       await parkedAuthority(parked, runId);
+      if (phase === "park-stop") {
+        assert.ok(fs.existsSync(parked), "stop invalidated the final native save");
+      }
       faux.setResponses([fauxAssistantMessage("PARK_SECOND_NOTICE")]);
       const resumed = await call(
         "agent_runs",

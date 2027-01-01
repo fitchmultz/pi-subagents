@@ -259,6 +259,13 @@ export default async function fixture(
         // Fail only the final capture, after the actor committed to exit.
         event.invalidate("fixture final capture refused");
       }
+      if (saves === 2 && parkClock === "park-stop") {
+        // The second save is the final capture inside native runtime disposal.
+        fs.writeFileSync(path.join(root, "final-save-held"), "");
+        while (!fs.existsSync(path.join(root, "release-save"))) {
+          await delay(20);
+        }
+      }
       // The journal is much larger than a compact parked snapshot after these saves.
       event.appendEntry("park-fixture-save", {
         boundary: event.boundary,

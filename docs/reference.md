@@ -152,8 +152,10 @@ The `Output file:` line appears once the file exists or the run has a result.
 
 The `pi-subagents:children-count` event reports `{ activeCount }` for live children
 and includes `stalledCount` when one or more are retrying after a confirmed model
-transport timeout without having resumed progress. It updates on recovery even
-if the active count stays the same. Check-in timing is unchanged.
+transport timeout without having resumed progress. The stall remains visible
+through native and extended retries until the child makes progress or settles,
+even if a later attempt fails with a different error. The count updates even if
+the active count stays the same. Check-in timing is unchanged.
 
 Only a main may delegate. Children cannot bypass the restriction through a hidden
 tool or programmatic invocation of `delegate` or `agent_runs`.
@@ -276,11 +278,10 @@ refused and nothing will restart automatically. A missing queued command or
 ambiguous process claim requires inspection rather than automatic replay. If the prompt
 was lost from context, read its exact value from `launch.json` beside the run's
 reported `outputFile`; do not reconstruct or paraphrase it.
-Cancellation before delegation preparation starts refuses the delegation.
-Cancellation during preparation is checked after the launch and Run command are
-saved: the actor is not started, and the same exact-prompt retry can start that
-queued run. Once actor startup begins, parent-turn cancellation does not retract
-the launch or stop the actor. Use Stop to cancel work handed to an actor.
+Cancellation before the Run command is published prevents the actor from starting.
+If preparation already saved a launch, it remains available for inspection without a
+queued command. Once the command is published, parent-turn cancellation does not
+retract the launch or stop the actor. Use Stop to cancel work handed to an actor.
 Guidance sent after admission but before the delegated prompt starts stays
 pending through input hooks and authentication, then joins that prompt's turn.
 Guidance that arrives after its run settles is reported as stale rather than
@@ -421,9 +422,14 @@ the child's session directory. A new actor for that child within about ten
 seconds of the kill does not list those jobs yet, so its run can end before they
 do.
 
-Official Pi has neither API. Its children have no `background_command`, and a
-run ends at the child's first idle: a child that ends its turn with a codemode
-background script pending completes with the text it wrote before the result.
+Fitch Pi children rely on the built-in `background_command` to recover detached
+jobs after restart. An extension that registers the same tool name conflicts in
+children instead of replacing the built-in.
+
+Official Pi has neither API. Its children have no built-in `background_command`,
+and a run ends at the child's first idle: a child that ends its turn with a
+codemode background script pending completes with the text it wrote before the
+result.
 
 ### Child run lifecycle events
 

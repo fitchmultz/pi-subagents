@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { runActivitySchema, type Launch, type RunActivity } from "./contracts.ts";
 import { narrowDuration, type RunStatus } from "./run-state.ts";
@@ -155,7 +156,8 @@ export function trackRunActivity(
   base: string,
   launch: Launch,
   session: AgentSession,
-): { setRetrying: (retrying: boolean) => void; close: () => void } {
+  refreshUsage?: () => void,
+): { setRetrying: (failed: AssistantMessage | undefined) => void; close: () => void } {
   const file = activityFile(base, launch);
   const marker = path.join(path.dirname(file), stalledMarker);
   const runningTools = new Map<string, string>();
@@ -179,7 +181,15 @@ export function trackRunActivity(
       // Stall evidence is best effort and never stores the provider error.
     }
   };
+  const observeRetry = (error: string | undefined): void => {
+    if (error !== undefined && isModelTransportTimeout(error)) {
+      setStalled(true);
+    }
+  };
   const activity: RunActivity = { phase: "working", since: Date.now(), tools: [], recentTools: [] };
+  let dirty = true;
+  let usageDirty = false;
+  let pending: NodeJS.Immediate | undefined;
   const nextPhase = (): RunActivity["phase"] => {
     const phase = classifyActivityPhase({
       runningTools: runningTools.size,
@@ -190,21 +200,44 @@ export function trackRunActivity(
     });
     return phase === "idle" ? "working" : phase;
   };
-  const sync = (force = false): void => {
-    const phase = nextPhase();
-    if (!force && phase === activity.phase) {
+  const publish = (): void => {
+    if (usageDirty) {
+      usageDirty = false;
+      refreshUsage?.();
+    }
+    if (!dirty) {
       return;
     }
-    if (phase !== activity.phase) {
-      activity.phase = phase;
-      activity.since = Date.now();
-    }
+    dirty = false;
     activity.tools = runningTools.values().take(3).toArray();
     activity.running = runningTools.size;
     try {
       writeLiveSnapshot(file, activity);
     } catch {
       // Activity is best effort and must never interrupt the child.
+    }
+  };
+  const update = (changed = false, accounting = false): void => {
+    const phase = nextPhase();
+    dirty ||= changed || phase !== activity.phase;
+    if (phase !== activity.phase) {
+      activity.phase = phase;
+      activity.since = Date.now();
+    }
+    usageDirty ||= accounting;
+    // Pi awaits dispatch between events in a fast stream or tool batch. Coalesce
+    // those transient states until the first I/O yield, without a debounce timer.
+    if ((dirty || usageDirty) && pending === undefined) {
+      pending = setImmediate(() => {
+        pending = undefined;
+        publish();
+      });
+    }
+  };
+  const cancelPending = (): void => {
+    if (pending !== undefined) {
+      clearImmediate(pending);
+      pending = undefined;
     }
   };
   const onTool = (
@@ -215,13 +248,15 @@ export function trackRunActivity(
     }
     const name = event.toolName.slice(0, 64);
     if (event.type === "tool_execution_start") {
+      setStalled(false);
       runningTools.set(event.toolCallId, name);
     } else {
       runningTools.delete(event.toolCallId);
       activity.recentTools.push({ name, ok: !event.isError, at: Date.now() });
       activity.recentTools = activity.recentTools.slice(-3);
     }
-    sync(true);
+    // Native assistant entries are already published before a tool starts.
+    update(true, event.type === "tool_execution_start");
   };
   const onMessage = (
     event: Extract<AgentSessionEvent, { type: "message_start" | "message_update" | "message_end" }>,
@@ -231,25 +266,30 @@ export function trackRunActivity(
     }
     if (
       stalled === true &&
-      event.type === "message_update" &&
-      hasStreamProgress(event.assistantMessageEvent)
+      ((event.type === "message_update" && hasStreamProgress(event.assistantMessageEvent)) ||
+        (event.type === "message_end" && event.message.stopReason === "stop"))
     ) {
       setStalled(false);
     }
     streaming = event.type === "message_end" ? undefined : event.message;
-    sync();
+    update();
   };
   const onLifecycle = (event: AgentSessionEvent): void => {
     const { type } = event;
     if (type === "compaction_start" || type === "compaction_end") {
       compacting = type === "compaction_start";
-      sync();
+      update();
     } else if (type === "auto_retry_start" || type === "auto_retry_end") {
-      setStalled(type === "auto_retry_start" && isModelTransportTimeout(event.errorMessage));
+      if (type === "auto_retry_start") {
+        observeRetry(event.errorMessage);
+      }
       retrying = type === "auto_retry_start";
-      sync();
-    } else if (type === "agent_settled" || (type === "agent_end" && !event.willRetry)) {
+      update();
+    } else if (type === "agent_settled") {
+      // agent_end and auto_retry_end can both precede agent_before_settle recovery.
       setStalled(false);
+      cancelPending();
+      publish();
     }
   };
   const onEvent = (event: AgentSessionEvent): void => {
@@ -260,31 +300,33 @@ export function trackRunActivity(
     ) {
       onMessage(event);
     } else if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-      setStalled(false);
       onTool(event);
-    } else if (event.type === "tool_execution_update") {
-      setStalled(false);
     } else if (event.type === "turn_end") {
       streaming = undefined;
       activity.lastTurnAt = Date.now();
-      sync(true);
+      update(true, true);
     } else {
       onLifecycle(event);
     }
   };
   setStalled(false);
-  sync(true);
+  publish();
   const unsubscribe = session.subscribe(onEvent);
   return {
-    setRetrying(value: boolean) {
+    setRetrying(failed: AssistantMessage | undefined) {
+      const value = failed !== undefined;
+      if (value) {
+        observeRetry(failed.errorMessage);
+      }
       if (recoveryRetrying === value) {
         return;
       }
       recoveryRetrying = value;
-      sync();
+      update();
     },
     close() {
       unsubscribe();
+      cancelPending();
       setStalled(false);
       try {
         fs.rmSync(file, { force: true });

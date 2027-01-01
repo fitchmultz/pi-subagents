@@ -11,6 +11,7 @@ if (process.env["PI_COMPAT_HOST"] === "fork") {
 for (const phase of [
   "park",
   ...(canPark ? ["park-pruned", "park-sdk-outcome", "park-failed"] : []),
+  ...(canPark && process.platform !== "win32" ? ["park-stop"] : []),
   "park-wake-outcome",
   "park-command",
 ]) {
