@@ -7,6 +7,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { formatReadLineRange, SessionManager } from "@earendil-works/pi-coding-agent";
 import { ConversationJournal, plainText } from "../../src/agent/journal-tail.ts";
+import { savedToolActivity } from "../../src/agent/observe-activity.ts";
 import { toolTarget } from "../../src/agent/observe-tool-target.ts";
 import { captureJournalPrefix } from "../../src/shared/journal-prefix.ts";
 import { isRecord, recordAt } from "../../src/shared/unknown.ts";
@@ -371,7 +372,9 @@ nodeTest("live and saved tool previews use the same bounded single-line target",
   assert.ok(isRecord(argument) && typeof argument["command"] === "string");
   assert.ok(argument["command"].length <= 2050 && argument["command"].length < args.command.length);
   assert.equal(argument["content"], undefined);
-  const saved = journal.callTarget("bash-1", "result");
+  const result = journal.native.byId.get("result");
+  assert.ok(result);
+  const saved = savedToolActivity(result, journal)?.target;
   assert.ok(saved?.kind === "text");
   assert.match(saved.text, /^printf red 雪 (?:😀)+…$/u);
   assert.deepEqual(toolTarget(args), saved);
@@ -428,13 +431,18 @@ nodeTest(
     );
     const alternate = publishResult("read-0");
     const journal = new ConversationJournal(file, "child-session");
+    const target = (id: string) => {
+      const result = journal.native.byId.get(id);
+      assert.ok(result);
+      return savedToolActivity(result, journal)?.target;
+    };
     const hiddenFile = `${file}.hidden`;
     fs.renameSync(file, hiddenFile);
     try {
-      assert.equal(journal.callTarget("read-0", "missing-id"), undefined);
-      assert.equal(journal.callTarget("read-0", assistant), undefined);
-      assert.equal(journal.callTarget("read-1", alternate), undefined);
-      assert.deepEqual(journal.callTarget("read-0", alternate), {
+      assert.equal(journal.callPreview("read-0", "missing-id"), undefined);
+      assert.equal(journal.callPreview("read-0", assistant), undefined);
+      assert.equal(journal.callPreview("read-1", alternate), undefined);
+      assert.deepEqual(target(alternate), {
         kind: "path",
         text: "src/alternate.ts",
         leaf: "alternate.ts",
@@ -454,10 +462,7 @@ nodeTest(
         leaf,
         range,
       }));
-      assert.deepEqual(
-        results.map((result, index) => journal.callTarget(`read-${index}`, result)),
-        targets,
-      );
+      assert.deepEqual(results.map(target), targets);
       assert.deepEqual(
         args.map((arguments_) => toolTarget(arguments_, "read")),
         targets,

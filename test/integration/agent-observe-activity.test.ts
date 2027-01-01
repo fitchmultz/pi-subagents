@@ -52,8 +52,15 @@ function createTimelineChild({ root, base, owner }: ObserveTuiPrepareContext): S
   return child;
 }
 
+function toggleActivityHeading(transcript: ObserverTranscript): void {
+  const heading = transcript.positions.find((row) => row.id.startsWith("activity:"));
+  assertDefined(heading);
+  transcript.select(heading.start, 1);
+  transcript.toggle();
+}
+
 for (const compactView of [undefined, true, "hybrid", false] as const) {
-  await test(`native /agents shows the expected activity timeline for compactView=${String(compactView)}`, async (t) => {
+  await test(`native /agents opens a saved activity timeline for compactView=${String(compactView)}`, async (t) => {
     let childFile: string | undefined;
     const projections = spy(fs, "createReadStream");
     syncBuiltinESMExports();
@@ -101,6 +108,12 @@ for (const compactView of [undefined, true, "hybrid", false] as const) {
         child.appendMessage(
           fauxAssistantMessage(`VISIBLE_UPDATE\n\n${"wrapped 雪 word ".repeat(8)}VISIBLE_ANSWER`),
         );
+        write(path.join(context.base, "timeline-child", "result.json"), {
+          owner: context.owner,
+          id: "timeline-child",
+          status: "completed",
+          endedAt: Date.now(),
+        });
       },
     });
     const { terminal, shown } = session;
@@ -117,34 +130,44 @@ for (const compactView of [undefined, true, "hybrid", false] as const) {
       );
     const done = session.sendCommand("/agents timeline-child");
     await waitFor("VISIBLE_ANSWER");
+    assert.match(shown(), /Completed · end of transcript/);
     assert.match(shown(), /VISIBLE_UPDATE/);
     if (compactView === false) {
       await waitFor("SHELL_END");
       await waitFor("FAILED_OUTPUT");
       assert.doesNotMatch(shown(), /Activity · 2 calls/);
     } else {
-      const header = `${compactView === "hybrid" ? "▾" : "▸"} Activity · 2 calls · 1 failed`;
-      await waitFor(header);
-      assert.doesNotMatch(shown(), /SHELL_END|SHELL_OUTPUT|FAILED_OUTPUT/);
-      if (compactView !== "hybrid") {
-        assert.doesNotMatch(shown(), /SHELL_ARGUMENT|target-folder/);
-      }
-      assert.equal(
-        projections.getCalls().filter((call) => call.args[0] === childFile).length,
-        2,
-        "only the assignment and answer pages were projected",
-      );
-      if (compactView !== "hybrid") {
-        terminal.send("\r");
-        await waitFor("▾ Activity");
-        assert.match(shown(), /Following live/, "a group that fits keeps following");
-      }
-      await waitFor("▸ bash");
-      await waitFor("▸ find");
-      assert.match(shown(), /▸ bash printf SHELL_ARGUMENT/);
-      assert.match(shown(), /▸ find target-folder · failed/);
-      assert.doesNotMatch(shown(), /SHELL_END|SHELL_OUTPUT|FAILED_OUTPUT/);
-      assert.equal(projections.getCalls().filter((call) => call.args[0] === childFile).length, 2);
+      assertDefined(childFile);
+      const bytes = fs.readFileSync(childFile);
+      const resultStart = (marker: string) => {
+        const offset = bytes.indexOf(marker);
+        assert.ok(offset > 0);
+        return bytes.lastIndexOf(0x0a, offset) + 1;
+      };
+      const shellResult = resultStart("SHELL_OUTPUT");
+      const findResult = resultStart("FAILED_OUTPUT");
+      const projected = () =>
+        projections
+          .getCalls()
+          .filter((call) => call.args[0] === childFile)
+          .map(({ args: [, options] }) =>
+            typeof options === "object" ? options.start : undefined,
+          );
+      const assertClosedTools = () => {
+        assert.match(shown(), /▸ bash printf SHELL_ARGUMENT/);
+        assert.match(shown(), /▸ find target-folder · failed/);
+        assert.doesNotMatch(shown(), /SHELL_END|SHELL_OUTPUT|FAILED_OUTPUT/);
+        assert.equal(projected().length, 2, "only the assignment and answer pages were projected");
+        assert.ok(!projected().includes(shellResult) && !projected().includes(findResult));
+      };
+      assert.match(shown(), /◉ ▾ Activity · 2 calls · 1 failed/);
+      assertClosedTools();
+      terminal.send("\r");
+      await waitFor("▸ Activity");
+      assert.doesNotMatch(shown(), /▸ bash|▸ find/);
+      terminal.send("\x0f");
+      await waitFor("▾ Activity");
+      assertClosedTools();
       const row = session.lines().findIndex((line) => line.includes("▸ find"));
       assert.ok(row >= 0);
       const col = visibleWidth(session.lines()[row]?.split("▸ find")[0] ?? "") + 1;
@@ -160,17 +183,23 @@ for (const compactView of [undefined, true, "hybrid", false] as const) {
       terminal.send("\r");
       await waitFor("SHELL_END");
       await waitFor("SHELL_OUTPUT");
+      assert.ok(projected().includes(shellResult), "opening bash projects its result");
+      assert.ok(!projected().includes(findResult), "the unopened find result is still unread");
       assert.match(shown(), /VISIBLE_ANSWER/);
       terminal.send("\x0f");
       await waitFor("▸ bash");
       terminal.click(screen, "▸ find");
       await waitFor("FAILED_OUTPUT");
+      assert.ok(projected().includes(findResult), "opening find projects its result");
       terminal.send("\x0f");
       await waitFor("▸ find");
       assert.doesNotMatch(shown(), /SHELL_OUTPUT|FAILED_OUTPUT/);
       terminal.click(screen, "▾ Activity");
       await waitFor("▸ Activity");
-      assert.doesNotMatch(shown(), /SHELL_OUTPUT/);
+      assert.doesNotMatch(shown(), /▸ bash|▸ find|SHELL_OUTPUT/);
+      terminal.click(screen, "▸ Activity");
+      await waitFor("▸ find");
+      assert.doesNotMatch(shown(), /SHELL_OUTPUT|FAILED_OUTPUT/);
     }
     terminal.send("\x1b");
     await done;
@@ -287,8 +316,7 @@ await test("compact /agents retains calls with no result at a native tool-batch 
     );
   const done = observer.sendCommand("/agents timeline-child");
   await waitFor("FIXTURE_TOOL_BATCH");
-  assert.match(shown(), /Activity · 2 calls · 1 without result/);
-  terminal.click(screen, "▸ Activity");
+  assert.match(shown(), /▾ Activity · 2 calls · 1 without result/);
   await waitFor("cutoff_gate unreturned-target · no result");
   assert.match(shown(), /▸ cutoff_gate returned-target/);
   assert.doesNotMatch(
@@ -310,7 +338,7 @@ await test("compact /agents retains calls with no result at a native tool-batch 
   assert.ok(toolRecord > 0 && projected.size > 0);
   assert.ok(
     [...projected].every((start) => start !== undefined && start < toolRecord),
-    `expanding Activity did not hydrate the calls or result: ${[...projected].join(", ")} before ${toolRecord}`,
+    `visible tool rows did not hydrate the calls or result: ${[...projected].join(", ")} before ${toolRecord}`,
   );
   terminal.send("\x1b");
   await done;
@@ -334,7 +362,7 @@ await test("compact /agents retains calls with no result at a native tool-batch 
     cwd: observer.root,
     tui: screen,
     hideThinking: false,
-    compact: { mode: "hybrid", theme: plainTheme },
+    compactTheme: plainTheme,
     readEnd: () =>
       pinned === undefined
         ? undefined
@@ -353,11 +381,20 @@ await test("compact /agents retains calls with no result at a native tool-batch 
   const beforeAnyResult = transcript.render(96).join("\n");
   assert.match(beforeAnyResult, /Activity · 2 calls · 2 without result/);
   assert.match(beforeAnyResult, /cutoff_gate returned-target · no result/);
+  toggleActivityHeading(transcript);
+  assert.match(transcript.render(96).join("\n"), /▸ Activity · 2 calls · 2 without result/);
   pinned = undefined;
   transcript.sync();
   await until(() => transcript.firstLoading === undefined, "current native transcript hydrates");
+  const delivered = transcript.render(96).join("\n");
+  assert.match(delivered, /▸ Activity · 2 calls *$/m);
+  assert.doesNotMatch(
+    delivered,
+    /cutoff_gate|without result|no result|running|saving|unreturned-call output/,
+  );
+  toggleActivityHeading(transcript);
   const current = transcript.render(96).join("\n");
-  assert.match(current, /Activity · 2 calls/);
+  assert.match(current, /▾ Activity · 2 calls/);
   assert.equal(current.match(/cutoff_gate unreturned-target/g)?.length, 1);
   assert.match(current, /CUTOFF_BATCH_FINISHED/);
   assert.doesNotMatch(current, /without result|no result|running|saving/);
@@ -448,7 +485,6 @@ await test("a pointer scroll wins while an expanded saved tool is still loading"
     }
     return page(...args);
   });
-  terminal.click(screen, "▸ Activity");
   await waitFor("▸ bash");
   terminal.click(screen, "▸ bash");
   await until(() => started, "the opened tool is waiting at the journal page read");
@@ -529,13 +565,36 @@ await test("compact journal pages keep the overlap when a page ends on an invisi
     cwd: session.root,
     tui: session.screen(),
     hideThinking: false,
-    compact: { mode: true, theme: plainTheme },
+    compactTheme: plainTheme,
     changed: () => undefined,
     loaded: () => undefined,
   });
   t.after(() => transcript.pause());
   transcript.sync();
-  for (let i = 0; i < 5; i++) {
+  assert.equal(transcript.history(-1), entries[100]);
+  await until(() => transcript.firstLoading === undefined, "page with the later Activity hydrates");
+  const frame = () => transcript.render(96).join("\n");
+  assert.match(frame(), /▾ Activity · 1 call/);
+  assert.ok(transcript.positions.some((row) => row.id === entries[79]));
+  toggleActivityHeading(transcript);
+  assert.match(frame(), /▸ Activity · 1 call/);
+  assert.equal(transcript.history(-1), entries[77]);
+  assert.match(frame(), /▾ Activity · 1 call/, "the distinct earlier group starts open");
+  assert.ok(transcript.positions.some((row) => row.id === entries[55]));
+  assert.ok(!transcript.positions.some((row) => row.id === entries[79]));
+  assert.equal(transcript.history(1), entries[77]);
+  assert.match(frame(), /▸ Activity · 1 call/, "the later group stays closed after remount");
+  assert.ok(!transcript.positions.some((row) => row.id === entries[79]));
+
+  toggleActivityHeading(transcript);
+  assert.equal(transcript.history(-1), entries[77]);
+  assert.equal(transcript.history(1), entries[77]);
+  const reopened = frame();
+  assert.match(reopened, /▾ Activity · 1 call/, "a manual reopen also survives remount");
+  assert.ok(transcript.positions.some((row) => row.id === entries[79]));
+  assert.doesNotMatch(reopened, /HIDDEN_RESULT/);
+
+  for (let i = 0; i < 4; i++) {
     assert.notEqual(transcript.history(-1), undefined);
   }
   assert.equal(transcript.history(-1), undefined);
@@ -550,4 +609,40 @@ await test("compact journal pages keep the overlap when a page ends on an invisi
   assert.equal(transcript.history(1), undefined);
   await until(() => transcript.firstLoading === undefined, "published tail hydrates");
   assert.ok(transcript.render(96).some((line) => line.includes("PAGE_ROW_123")));
+
+  const batch = Array.from({ length: 30 }, (_, index) =>
+    fauxToolCall("read", { path: `bulk-${index + 1}.txt` }, { id: `bulk-${index + 1}` }),
+  );
+  child.appendMessage(fauxAssistantMessage(batch, { stopReason: "toolUse" }));
+  const results: string[] = [];
+  for (const { id } of batch) {
+    results.push(
+      child.appendMessage({
+        role: "toolResult",
+        toolCallId: id,
+        toolName: "read",
+        content: [{ type: "text", text: "BULK_RESULT" }],
+        isError: false,
+        timestamp: 1,
+      }),
+    );
+  }
+  transcript.sync();
+  assert.match(frame(), /▾ Activity · 24 calls/);
+  toggleActivityHeading(transcript);
+  assert.match(frame(), /▸ Activity · 24 calls/);
+
+  assert.equal(transcript.history(-1), results[6], "only the seventh call overlaps both pages");
+  assert.match(frame(), /▸ Activity · 7 calls/);
+  toggleActivityHeading(transcript);
+  assert.match(frame(), /▾ Activity · 7 calls/);
+  assert.notEqual(transcript.history(-1), undefined);
+  assert.doesNotMatch(frame(), /bulk-\d+\.txt/);
+
+  transcript.latest();
+  transcript.sync();
+  const latest = frame();
+  assert.match(latest, /▾ Activity · 24 calls/, "reopening an overlapping slice reopens the group");
+  assert.match(latest, /▸ read bulk-30\.txt/);
+  assert.doesNotMatch(latest, /BULK_RESULT/);
 });

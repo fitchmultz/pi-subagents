@@ -5,7 +5,7 @@ import { JOURNAL_CONTENT_PREVIEW_UNITS, nativeProjection } from "../shared/journ
 import type { Projection } from "../shared/json-projection.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import type { TranscriptEnd } from "./observe-model.ts";
-import { toolTarget, toolTargetFieldLimit, type ToolTarget } from "./observe-tool-target.ts";
+import { toolTargetFieldLimit } from "./observe-tool-target.ts";
 
 export function plainText(value: string, length = 512): string {
   const points = Array.from(value.slice(0, Math.max(0, length) * 2));
@@ -360,10 +360,8 @@ export class ConversationJournal {
     }
     return batch ?? undefined;
   }
-  callTarget(id: string, result: string): ToolTarget | undefined {
-    const part = this.resultBatch(id, result)?.calls.get(id);
-    const name = part?.["name"];
-    return toolTarget(part?.["arguments"], typeof name === "string" ? name : undefined);
+  callPreview(id: string, result: string): UnknownRecord | undefined {
+    return this.resultBatch(id, result)?.calls.get(id);
   }
   async call(id: string, result: string, signal?: AbortSignal): Promise<UnknownRecord | undefined> {
     const batch = this.resultBatch(id, result);

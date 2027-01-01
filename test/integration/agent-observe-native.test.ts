@@ -187,14 +187,24 @@ function renderedViewport(view: TuiAltScreen | TuiMainScreen): string {
 
 async function openRunningTool(terminal: CaptureTerminal, frame: () => string): Promise<void> {
   await until(
-    () => frame().includes("▸ Activity · 1 call · 1 running"),
-    "the live call starts in a folded Activity group",
+    () =>
+      frame().includes("◉ ▾ Activity · 1 call · 1 running") &&
+      frame().includes("▸ observe_gate · running"),
+    "the live call is visible with its output closed before any disclosure",
     frame,
   );
   terminal.send("\x0f");
   await until(
+    () =>
+      frame().includes("◉ ▸ Activity · 1 call · 1 running") &&
+      !frame().includes("observe_gate · running"),
+    "configured app.tools.expand key closes the default-open group in one press",
+    frame,
+  );
+  terminal.send("\r");
+  await until(
     () => frame().includes("▾ Activity") && frame().includes("▸ observe_gate · running"),
-    "configured app.tools.expand key opens the Activity group without expanding the tool",
+    "Enter reopens the Activity group without expanding the tool",
     frame,
   );
   terminal.send("\x1b[B");
@@ -231,30 +241,39 @@ async function verifyFullscreenMouseControls(options: {
 
   const summary = "Delegate watch-child 雪 · OBSERVE_CHILD";
   const context = "Fresh context";
+  const compactParent = "getCompactView" in runtime.session.settingsManager;
+  const parentGroup = "▸ Activity · 1 call";
+  if (compactParent) {
+    await until(() => frame().includes(parentGroup), "the parent honors full compact view", frame);
+    click(parentGroup);
+  }
   const showsSummary = () =>
     frame().includes(summary) &&
     frame().includes("Launch recorded") &&
-    frame().includes("ctrl+o to expand");
+    !frame().includes(context) &&
+    (compactParent || frame().includes("ctrl+o to expand"));
   await until(showsSummary, "settled delegate card summarizes the launch receipt", frame);
-  assert.ok(!frame().includes(context), "the full launch context is collapsed");
   click(summary);
   await until(
-    () => frame().includes(context) && frame().includes("Launch recorded") && !showsSummary(),
+    () =>
+      frame().includes(context) &&
+      frame().includes("Launch recorded") &&
+      !frame().includes("ctrl+o to expand"),
     "native card click expands the actual launch receipt and its context",
     frame,
   );
   click(context);
-  await until(
-    () => showsSummary() && !frame().includes(context),
-    "native card click collapses back to the launch summary",
-    frame,
-  );
+  await until(showsSummary, "native card click collapses back to the launch summary", frame);
+  if (compactParent) {
+    click("▾ Activity · 1 call");
+    await until(() => frame().includes(parentGroup), "the parent group closes again", frame);
+  }
 
   terminal.clear();
   click("● watch-child");
   await until(
-    () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-    "native mouse click opens the child directly while the parent streams",
+    () => frame().includes("CHILD_TEXT_LIVE") && frame().includes("▸ observe_gate · running"),
+    "the widget opens the live child directly with its folded tool row visible",
     () => screenLines().join("\n"),
   );
   assert.equal(requests(root), before, "click-to-watch does not wake either model");
@@ -288,6 +307,13 @@ async function verifyFullscreenMouseControls(options: {
     () => screenLines().join("\n"),
   );
   terminal.setSize(100);
+  if (compactParent) {
+    await until(
+      () => frame().includes(parentGroup),
+      "leaving the child inspector keeps the parent group collapsed",
+      frame,
+    );
+  }
   assert.equal(requests(root), before, "mouse controls do not send or wake a model");
 }
 
@@ -360,6 +386,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         perSessionServices: true,
         additionalExtensionPaths: [providerFile],
         settingsJson: {
+          ...(tuiMode === "fullscreen" ? { compactView: true } : {}),
           extensions: [providerFile],
           compaction: { enabled: false },
           retry: { enabled: false },

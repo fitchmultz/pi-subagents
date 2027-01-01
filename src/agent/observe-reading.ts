@@ -1,6 +1,5 @@
 import type { TUI } from "@earendil-works/pi-tui";
 import type { ObservationClient, Watch } from "./observe-client.ts";
-import type { CompactTimeline } from "./observe-activity.ts";
 import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
 import { breakpointOf, type ObserverTheme, type TranscriptEnd } from "./observe-model.ts";
@@ -25,7 +24,7 @@ export class Reading {
       tui: TUI;
       theme: ObserverTheme;
       hideThinking: boolean;
-      compactTimeline?: CompactTimeline | undefined;
+      compactTimeline?: boolean | undefined;
       initiallyPaused?: boolean | undefined;
       width?: number | undefined;
       changed: (kind: "history" | "content" | "disclosure") => void;
@@ -44,7 +43,7 @@ export class Reading {
       file,
       sessionId,
       cwd,
-      compact: { mode: options.compactTimeline ?? true, theme: options.theme },
+      compactTheme: options.compactTimeline === false ? undefined : options.theme,
       readEnd: options.readEnd ?? (() => watch.transcriptEnd),
       changed: (event) => {
         if (event.kind === "disclosure") {

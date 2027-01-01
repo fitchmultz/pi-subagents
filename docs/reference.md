@@ -863,14 +863,17 @@ Settled runs display a truthful terminal strip (`Completed · end of transcript`
 `Interrupted · end of transcript`) instead of `Following live`. Up to 16 child
 reading positions are retained in an LRU cache across child switches.
 
-Both live and saved readings fold consecutive tool calls under **Activity** by
-default. Open the group to see one row per call, then open a row to read the
-tool's arguments and output. Group headings show how many calls are running or
-failed; conversation text stays visible outside the groups. This is a display
-setting in the agent directory's `settings.json`: `"compactView": "hybrid"`
-shows the tool rows immediately, with each card closed, and `"compactView": false`
-shows the full cards without Activity groups. These settings apply to `/agents`
-on both official Pi and Fitch Pi and do not change the saved transcript.
+Both live and saved readings show consecutive tool calls as individual rows
+immediately under an open **Activity** group, with each tool's output folded
+until you click the row or press `Enter` or `Ctrl+O` (`app.tools.expand`). You
+can still collapse or reopen an **Activity** group the same way. Group headings
+show how many calls are running or failed; conversation text stays visible
+outside the groups. In the agent directory's `settings.json`, `"compactView"`
+set to `true`, `"hybrid"`, or left unset uses this open-group layout in `/agents`,
+while an explicit `"compactView": false` retains full tool cards without Activity
+groups. This applies to both native `/agents` (official Pi and Fitch Pi) and the
+standalone viewer without changing main-session `compactView` behavior or the
+saved transcript.
 
 Keybindings in `/agents` (displayed hints follow Pi's configured keys):
 

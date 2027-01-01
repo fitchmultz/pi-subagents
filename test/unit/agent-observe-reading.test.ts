@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import * as tui from "@earendil-works/pi-tui";
+import { Activity } from "../../src/agent/observe-activity.ts";
 import { Card } from "../../src/agent/observe-card.ts";
 import { ObservationClient } from "../../src/agent/observe-client.ts";
 import { runInspectorIntent } from "../../src/agent/observe-keymap.ts";
@@ -376,13 +379,13 @@ nodeTest(
         "paint",
       );
 
+    assert.match(linesAt("first", -1), /◉ ▾ Activity · 1 call/u);
+    assert.ok(toolCard("first"), "the first collapsed tool is already mounted");
+    keyboardToggle();
     assert.match(linesAt("first"), /◉ ▸ Activity · 1 call/u);
     assert.equal(toolCard("first"), undefined);
     keyboardToggle();
-    assert.match(linesAt("first"), /◉ ▸ read/u);
-    assert.match(linesAt("second"), /◉ ▸ Activity · 1 call/u);
-    assert.equal(toolCard("second"), undefined);
-    keyboardToggle();
+    assert.match(linesAt("first", -1), /◉ ▾ Activity · 1 call/u);
     assert.match(linesAt("second"), /◉ ▸ read/u);
     const first = toolCard("first");
     const second = toolCard("second");
@@ -483,8 +486,6 @@ nodeTest("folded activity fits saved, busy, and unreturned read targets on resiz
       visibleReading: reading,
       anchor: { id: "first", offset: 0 },
     }).lines;
-  assert.match(paint(46).join("\n"), /▸ Activity/u);
-  assert.equal(runInspectorIntent({ scope: "inspector", kind: "toggle-tool" }, reading), "paint");
   for (const width of [46, 67, 46]) {
     const lines = paint(width);
     const shown = lines.map(tui.stripTerminalSequences).join("\n");
@@ -497,8 +498,158 @@ nodeTest("folded activity fits saved, busy, and unreturned read targets on resiz
     assert.ok(lines.every((line) => tui.visibleWidth(line) <= width && line.isWellFormed()));
   }
   assert.ok(paint(22).every((line) => tui.visibleWidth(line) <= 22));
+  const group = transcript.children.find((child) => child instanceof Activity);
+  assert.ok(group && group.expanded);
+  assert.equal(mouse(group, "click", 0, 67)?.handled, true);
+  writeMessage(peer, {
+    t: "delta",
+    settled: [],
+    tools: [{ id: "read-new", name: "read", args: { json: read("new.csv", 12) } }],
+  });
+  await waitUntil(() => client.tools.has("read-new"), "the new tool arrives");
+  assert.equal(transcript.sync(client), true);
+  const collapsed = paint(67).join("\n");
+  assert.match(collapsed, /▸ Activity · 6 calls/);
+  assert.doesNotMatch(collapsed, /alpha-界\.csv|new\.csv/u);
+  assert.equal(mouse(group, "click", 0, 67)?.handled, true);
+  assert.match(paint(67).join("\n"), /▸ read [^\n]*new\.csv:12-14 · running/u);
   assert.equal(project.mock.callCount(), 0, "folded labels do not open the journal bodies");
 });
+
+nodeTest(
+  "live disclosure follows the journal call across publication or disconnect, not a reused ID",
+  async (t) => {
+    const { base, store } = fixture(t);
+    isolateObservationSockets(t, base);
+    const id = "disconnect";
+    const dir = saveActor(base, id, 100);
+    writeSessionJournal(dir, id, "Compare two files.");
+    const manager = SessionManager.open(path.join(dir, "session.jsonl"), dir);
+    const call = (file: string) =>
+      manager.appendMessage(
+        fauxAssistantMessage(fauxToolCall("read", { path: file }, { id: "reused" }), {
+          stopReason: "toolUse",
+        }),
+      );
+    const result = (text: string) =>
+      manager.appendMessage({
+        role: "toolResult",
+        toolName: "read",
+        toolCallId: "reused",
+        content: [{ type: "text", text }],
+        isError: false,
+        timestamp: 1,
+      });
+    const firstCall = call("earlier.txt");
+    const incoming = await observationSocket(t, id);
+    const client = new ObservationClient(
+      { token: id, rootId: id, sessionId: `session-${id}` },
+      "detail",
+      () => undefined,
+    );
+    t.after(() => client.close());
+    const peer = await incoming.promise;
+    writeMessage(peer, {
+      t: "snapshot",
+      v: 1,
+      generation: id,
+      rootId: id,
+      sessionId: `session-${id}`,
+      seq: 0,
+      leafId: firstCall,
+      activity: { phase: "Working", tools: ["read"] },
+    });
+    writeMessage(peer, {
+      t: "delta",
+      settled: [],
+      tools: [{ id: "reused", name: "read", args: { json: { path: "earlier.txt" } } }],
+    });
+    await waitUntil(() => client.tools.has("reused"), "the native call is observed live");
+    const reading = testReading(t, store, id);
+    reading.resume(client);
+    const { transcript } = reading;
+    const shown = () => transcript.render(80).join("\n");
+    assert.match(shown(), /▸ read earlier\.txt · running/u);
+    const firstTool = transcript.children.find(
+      (child) => child instanceof Card && child.activity !== undefined,
+    );
+    assert.ok(firstTool instanceof Card);
+    firstTool.toggle();
+    shown();
+    const earlier = result("EARLIER_OUTPUT");
+    writeMessage(peer, { t: "delta", settled: [[1, earlier, null, "reused"]], tools: [] });
+    await waitUntil(() => client.leaf === earlier, "the child announces the first result");
+    transcript.sync(client);
+    assert.equal(client.tools.size, 0, "the indexed result retires the first live call");
+    await waitUntil(() => shown().includes("EARLIER_OUTPUT"), "the open tool keeps its saved body");
+
+    const next = manager.appendMessage({
+      role: "user",
+      content: "Try the first file.",
+      timestamp: 2,
+    });
+    writeMessage(peer, {
+      t: "delta",
+      settled: [[2, next, null, null]],
+      tools: [],
+      message: {
+        key: 1,
+        reset: true,
+        ended: false,
+        count: 1,
+        blocks: [[0, "toolCall", "reused", "read", { json: { path: "first.txt" } }]],
+      },
+    });
+    await waitUntil(
+      () => client.leaf === next && client.message?.blocks[0]?.id === "reused",
+      "the next turn prepares a new call with the same tool ID",
+    );
+    transcript.sync(client);
+    assert.match(shown(), /▸ read first\.txt · running/u);
+    const group = transcript.children.findLast((child) => child instanceof Activity);
+    assert.ok(group);
+    assert.equal(mouse(group, "click", 0, 80)?.handled, true);
+
+    transcript.pause();
+    const nextCall = call("first.txt");
+    assert.equal(reading.resume(), true);
+    assert.match(shown(), /▸ Activity · 1 call · 1 without result/u);
+    assert.doesNotMatch(shown(), /first\.txt/u);
+    writeMessage(peer, {
+      t: "delta",
+      settled: [[3, nextCall, 1, null]],
+      tools: [{ id: "reused", name: "read", args: { json: { path: "first.txt" } } }],
+    });
+    await waitUntil(
+      () => client.leaf === nextCall && client.tools.has("reused"),
+      "the published call is now running",
+    );
+    transcript.sync(client);
+    assert.match(shown(), /▸ Activity · 1 call · 1 running/u);
+    assert.doesNotMatch(shown(), /first\.txt/u);
+
+    peer.end();
+    await waitUntil(() => client.closed, "the observation socket disconnects");
+    transcript.sync(client);
+    assert.match(shown(), /▸ Activity · 1 call · 1 without result/u);
+    assert.doesNotMatch(shown(), /first\.txt/u);
+
+    result("FIRST_OUTPUT");
+    manager.appendMessage({
+      role: "user",
+      content: "Read the other file.",
+      timestamp: 3,
+    });
+    call("second.txt");
+    result("SECOND_OUTPUT");
+    transcript.sync();
+    assert.match(
+      shown(),
+      /▸ Activity · 1 call[\s\S]*▾ Activity · 1 call[\s\S]*▸ read second\.txt/u,
+    );
+    assert.doesNotMatch(shown(), /first\.txt|FIRST_OUTPUT|SECOND_OUTPUT/u);
+  },
+);
 
 nodeTest("a selected wide-glyph tool row fills its width and a click reuses body height", (t) => {
   initTheme("dark", false);
