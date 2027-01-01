@@ -46,7 +46,7 @@ import { modelSelection, verifyNativeThinking } from "./single-agent-parent/phas
 import { park, parkIdleSiblings } from "./single-agent-parent/phases-parking.mjs";
 import { delegateReadOnly, toolExposure, trust } from "./single-agent-parent/phases-policy.mjs";
 import { commandPolling, droppedHints } from "./single-agent-parent/phases-polling.mjs";
-import { queue } from "./single-agent-parent/phases-queue.mjs";
+import { busyQueueBoundary, queue } from "./single-agent-parent/phases-queue.mjs";
 import {
   crashReceipt,
   foreignOwner,
@@ -124,7 +124,7 @@ const {
   wakeFailureSchema,
 } = await import("../../src/agent/contracts.ts");
 const details = createRunDetails(TelemetrySchema);
-const { fauxProvider, fauxAssistantMessage, InMemoryCredentialStore } = nativeAI;
+const { fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore } = nativeAI;
 const harness = createHarness({
   ...parent,
   ...details,
@@ -177,6 +177,7 @@ const fixture = {
   agents,
   fauxProvider,
   fauxAssistantMessage,
+  fauxToolCall,
   InMemoryCredentialStore,
   ensureActor,
   ownIdentity,
@@ -250,6 +251,8 @@ try {
     await foreignOwner(fixture);
   } else if (phase === "cold-continue") {
     await coldContinue(fixture);
+  } else if (phase === "queue-busy-boundary") {
+    await busyQueueBoundary(fixture);
   } else if (
     [
       "queue-drop-sessionless",

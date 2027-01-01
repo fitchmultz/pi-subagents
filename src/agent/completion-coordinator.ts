@@ -672,10 +672,10 @@ export class CompletionCoordinator {
     if (at === "turn_end") {
       this.rebaseWave(boundary);
     }
-    // Retry before Pi polls steering for ongoing work. At a terminal turn,
-    // settlement can wake the parent once with the entire deferred batch.
-    const retry = this.deferred && boundary.kind === "ordinary" && boundary.continuing;
-    if (this.deferredPhase === undefined && boundary.kind !== "draft" && !retry) {
+    if (this.deferredPhase === undefined && boundary.kind !== "draft") {
+      if (at === "turn_end") {
+        this.reconcileContinuingTurn(boundary);
+      }
       return;
     }
     const compacted = this.compacted;
@@ -689,6 +689,19 @@ export class CompletionCoordinator {
       this.consumed();
     }
     this.wake();
+  }
+  private reconcileContinuingTurn(boundary: SteeringBudget["current"]): void {
+    // Pi drains steering after turn_end. Reconcile saved results even when
+    // the watch has not fired, and retry any previously budget-deferred wave.
+    // Settlement owns delivery when Pi is not already continuing.
+    if (
+      boundary.kind === "ordinary" &&
+      boundary.continuing &&
+      (this.watches.checkResultPublications() || this.deferred)
+    ) {
+      this.schedule.cancelWake();
+      this.scanCurrent();
+    }
   }
   private endTreeDeferredPhase(): void {
     this.clearDeferredPhase();

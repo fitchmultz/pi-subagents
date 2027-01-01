@@ -69,10 +69,12 @@ births. A scan that sees the owner directory change also checks its watch identi
 the owner is idle and has no recovery probe.
 
 Ordinary wakes reconcile the affected runs. Settlement after a completion turn uses the same
-incremental path when no reports are deferred and no watchdog check is due. Explicit delivery
-scans, the committed in-run threshold rollover, and watchdog checks verify pending runs so an
-already saved result wins even before its watch callback. Report output is read only as the
-ordered delivery wave reaches it.
+incremental path when no reports are deferred and no watchdog check is due. On an ordinary
+continuing turn, `turn_end` checks pending result stamps before Pi drains steering. Only changed
+or already invalidated runs need to be reread, and deferred reports reuse the same admission
+budget. Explicit delivery scans, the committed in-run threshold rollover, and watchdog checks
+verify pending runs so an already saved result wins even before its watch callback. Report output
+is read only as the ordered delivery wave reaches it.
 
 In native coding-agent sessions, Posthorse and pi-subagents use the synchronous Pi event
 `pi-posthorse:steering-budget`. Posthorse announces `{ type: "ready", sessionId }` at `session_start`,
