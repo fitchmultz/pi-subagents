@@ -21,7 +21,7 @@ import {
 import { hasErrorCode } from "../shared/unknown.ts";
 import { syncParentDirectory, syncParentDirectoryAsync } from "../shared/sync-directory.ts";
 import { availableSDKRoot, runtimeEntry, tryAvailableSDKRoot } from "./host.ts";
-import { notifyInventory } from "./inventory-events.ts";
+import { enrollInventory, notifyInventory } from "./inventory-events.ts";
 
 export function missing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
@@ -376,6 +376,7 @@ export function successor(
     }
     return undefined;
   }
+  enrollInventory(base, id);
   return next;
 }
 

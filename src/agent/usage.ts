@@ -475,10 +475,13 @@ export class UsageIndex {
         // Passive telemetry must not change execution or settled accounting.
       }
     };
+    const sessionFile = path.resolve(launch.sessionFile);
+    const sessionName = path.basename(sessionFile);
     const watcher = new DirectoryWatch(
-      path.dirname(launch.sessionFile),
-      (name) => name === null || name === path.basename(launch.sessionFile),
+      path.dirname(sessionFile),
+      (name) => name === null || name === sessionName,
       refresh,
+      { targets: new Set([sessionFile]) },
     );
     try {
       watcher.ensure();

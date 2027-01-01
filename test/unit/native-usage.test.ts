@@ -442,7 +442,7 @@ await test("settledReply includes post-terminal branch_summary entries and bills
   assert.equal(billed.telemetry.costUsd, 20);
 });
 
-await test("settled and live accounting deduplicate assistant and compaction records", (t) => {
+await test("settled and live accounting deduplicate assistant and compaction records", async (t) => {
   const dir = usageTempDir(t);
   const file = path.join(dir, "child.jsonl");
   const header = JSON.stringify({
@@ -483,20 +483,18 @@ await test("settled and live accounting deduplicate assistant and compaction rec
       usage: makeUsage({ cost: { total: 2 } }),
     },
   });
-  fs.writeFileSync(file, `${[header, a1, a1, c1, c1, a2].join("\n")}\n`);
-
   const launch = { ...usageLaunch(file), id: "run-dup", rootId: "run-dup", sessionId: "sess-dup" };
+  const watcher = new UsageIndex().watch(dir, launch, new Set());
+  deferCleanup(t, watcher.close);
+  fs.writeFileSync(file, `${[header, a1, a1, c1, c1, a2].join("\n")}\n`);
+  const live = () => runTelemetry(dir, launch, undefined);
+  await waitFor(() => live()?.turns === 2, "live usage after journal creation");
+  assert.deepEqual(live(), { turns: 2, compactions: 1, costUsd: 6 });
+
   const index = new UsageIndex();
   const snapshot = index.read(launch, new Set(), "a2");
   assert.deepEqual(snapshot.telemetry, { turns: 2, compactions: 1, costUsd: 6 });
   assert.equal(snapshot.contributions.length, 3);
-
-  // Live watch deduplicates both within one batch and across incremental appends.
-  const liveIndex = new UsageIndex();
-  const watcher = liveIndex.watch(dir, launch, new Set());
-  deferCleanup(t, watcher.close);
-  watcher.refresh();
-  assert.deepEqual(runTelemetry(dir, launch, undefined), { turns: 2, compactions: 1, costUsd: 6 });
 
   // Append another duplicate of a1 and a new turn a3 ($4).
   const a3 = JSON.stringify({
@@ -512,6 +510,6 @@ await test("settled and live accounting deduplicate assistant and compaction rec
     },
   });
   fs.appendFileSync(file, `${a1}\n${a3}\n`);
-  watcher.refresh();
-  assert.deepEqual(runTelemetry(dir, launch, undefined), { turns: 3, compactions: 1, costUsd: 10 });
+  await waitFor(() => live()?.turns === 3, "live usage after an in-place journal append");
+  assert.deepEqual(live(), { turns: 3, compactions: 1, costUsd: 10 });
 });

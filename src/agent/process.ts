@@ -28,6 +28,7 @@ import {
   enqueue,
   exclusivePublication,
   latest,
+  latestSaved,
   missing,
   read,
   readCommandMetadata,
@@ -369,7 +370,7 @@ async function ensureActorOnce(
       signal?.throwIfAborted();
     }
     if (requireParked) {
-      const target = latest(base, launch);
+      const target = latestSaved(base, launch);
       parkFailure(base, target);
       if (!parkedFile(dir) || pendingActorReset(base, target)) {
         throw new Error("No parked working state for this configuration; the child was not woken.");

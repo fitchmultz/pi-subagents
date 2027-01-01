@@ -27,6 +27,7 @@ export interface ObserveTuiOptions {
   readonly prefix: string;
   readonly providerName: string;
   readonly observerMode: "manual" | "extension";
+  readonly packageFactory?: sdk.ExtensionFactory | undefined;
   readonly tuiMode?: "fullscreen" | "regular" | undefined;
   readonly sdkRoot?: string | undefined;
   readonly extraEnv?:
@@ -163,7 +164,7 @@ export async function createObserveTuiSession(
   };
 
   const additionalExtensionPaths =
-    options.observerMode === "extension"
+    options.observerMode === "extension" && options.packageFactory === undefined
       ? [path.resolve("src/index.ts"), ...(options.additionalExtensionPaths ?? [])]
       : [...(options.additionalExtensionPaths ?? [])];
 
@@ -192,7 +193,10 @@ export async function createObserveTuiSession(
         noThemes: true,
         noPromptTemplates: true,
         ...(additionalExtensionPaths.length > 0 ? { additionalExtensionPaths } : {}),
-        extensionFactories: [extensionFactory],
+        extensionFactories:
+          options.packageFactory === undefined
+            ? [extensionFactory]
+            : [options.packageFactory, extensionFactory],
       },
     });
     assert.deepEqual(services.resourceLoader.getExtensions().errors, []);

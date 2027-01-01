@@ -4,7 +4,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { actorKey } from "../../src/agent/actor-spawn.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { savedLaunch, write } from "../../src/agent/storage.ts";
@@ -258,6 +257,10 @@ nodeTest(
     ]);
     await session.prompt("Work.");
     assert.deepEqual(types(), ["agent-watchdog"]);
+    assert.deepEqual(record(send.mock.calls[0]?.arguments[0])["origin"], {
+      kind: "extension",
+      name: "subagents",
+    });
     assert.deepEqual(send.mock.calls[0]?.arguments[1], {
       triggerTurn: true,
       deliverAs: "steer",
@@ -318,20 +321,7 @@ nodeTest("inspection refreshes the deadline after an already delivered check", a
 
 nodeTest("short-prefix stop resets the resolved run deadline", async (t) => {
   const id = "abcd1234-1111-4111-8111-111111111111";
-  const { session, types, faux, identity, base, child } = await timedMain(t, [id]);
-  const host: Record<symbol, unknown> = globalThis;
-  const key = actorKey({ directory: path.join(base, id), token: id, pid: identity.pid });
-  t.mock.property(
-    host,
-    Symbol.for("@fitchmultz/pi-subagents/local-actors"),
-    new Map([[key, child]]),
-  );
-  // A cooperative stop queues the command without killing the process before the new deadline.
-  write(path.join(base, id, "actor.lock/process.json"), {
-    ...identity,
-    identity: "unverified",
-    token: id,
-  });
+  const { session, types, faux } = await timedMain(t, [id], "local");
   faux.setResponses([
     runsCall("stop", { action: "stop", id: "abcd1234" }),
     fauxAssistantMessage("Requested."),

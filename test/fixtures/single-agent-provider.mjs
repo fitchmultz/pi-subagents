@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
 import writeFileAtomic from "write-file-atomic";
 import { traceReadSync, traceReaddirSync } from "../support/strict-fixture-fs.ts";
+import { installLostWatchHints } from "./single-agent-watch-hints.mjs";
 
 /** @param {unknown} value */
 function utf8Text(value) {
@@ -229,6 +230,9 @@ export default async function fixture(
   if (root === undefined) {
     throw new Error("SINGLE_AGENT_TEST_ROOT is required");
   }
+  if (process.env["SINGLE_AGENT_DROP_HINTS"] === "1") {
+    installLostWatchHints(root);
+  }
   if (process.env["SINGLE_AGENT_COMMAND_IO"] === "1") {
     commandIO(root);
   }
@@ -301,26 +305,6 @@ export default async function fixture(
       }
       return from === undefined ? now() : from + (now() - from) * 1000;
     };
-  }
-  if (process.env["SINGLE_AGENT_DROP_HINTS"] === "1") {
-    const watch = fs.watch;
-    mock.method(
-      fs,
-      "watch",
-      (
-        /** @type {import("node:fs").PathLike} */ target,
-        /** @type {import("node:fs").WatchOptions | BufferEncoding | "buffer" | null | undefined} */ options,
-      ) => {
-        fs.appendFileSync(path.join(root, "lost-hint-watches.jsonl"), `${process.pid}\n`);
-        if (options === undefined) {
-          return watch(target);
-        }
-        return watch(target, options, () => {
-          // Intentionally drop native change hints; the actor must recover by polling.
-        });
-      },
-    );
-    syncBuiltinESMExports();
   }
   pi.on("session_start", (_event, ctx) => {
     fs.appendFileSync(

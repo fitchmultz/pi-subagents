@@ -15,6 +15,7 @@ import { waitForValue } from "../support/native-readiness.ts";
 import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import {
   ExternalAgentOwner,
   type ExternalNoticeDeliverer,
@@ -89,19 +90,28 @@ nodeTest("pre-aborted external delegate and runs do not publish an owner attachm
 });
 
 nodeTest("external completion watches stay inside the owner's inventory", async (t) => {
-  const owner = makeOwner(t, "watch-owner", async () => assert.fail("unexpected delivery"));
+  const delivered: string[] = [];
+  const owner = makeOwner(t, "watch-owner", async (notice, callbacks) => {
+    assert.equal(callbacks.commit(), true);
+    delivered.push(notice.id);
+  });
   fs.mkdirSync(owner.base, { recursive: true });
-  const watches = t.mock.method(fs, "watch");
+  const stats = t.mock.method(fs, "statSync");
+  // An unrelated recovery tick cannot stand in for the owner's active watch.
+  t.mock.method(CompletionWatches.prototype, "recover", () => false);
   syncBuiltinESMExports();
   t.after(() => {
-    watches.mock.restore();
+    stats.mock.restore();
     syncBuiltinESMExports();
   });
   await owner.runs({ action: "list" });
   owner.scan();
-  const directories = new Set(watches.mock.calls.map((call) => call.arguments[0]));
-  assert.ok(directories.has(owner.base), "the owner watch is armed");
-  assert.ok(!directories.has(path.dirname(owner.base)), "the shared inventory is not watched");
+  await setImmediate();
+  seedRun(owner, "owned-completion");
+  await t.waitFor(() => assert.deepEqual(delivered, ["owned-completion"]));
+  const directories = new Set(stats.mock.calls.map((call) => call.arguments[0]));
+  assert.ok(directories.has(owner.base), "the owner directory is checked");
+  assert.ok(!directories.has(path.dirname(owner.base)), "the shared inventory is not checked");
 });
 
 nodeTest(

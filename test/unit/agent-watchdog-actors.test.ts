@@ -11,45 +11,38 @@ import { enqueue, write } from "../../src/agent/storage.ts";
 import { record, records, text } from "../support/assertions.ts";
 import { main, timedMain } from "../support/agent-watchdog-fixture.ts";
 
-for (const [mode, processExiting] of [
-  ["tui", undefined],
-  ["rpc", undefined],
-  ["tui", true],
-] as const) {
-  nodeTest(
-    `Darwin quit ${processExiting === true ? "abandons the watch on process exit and ignores a late error" : `closes the embedded ${mode} watch`}`,
-    { skip: process.platform !== "darwin" },
-    async (t) => {
-      const watches = t.mock.method(nativeFS, "watch");
-      syncBuiltinESMExports();
-      t.after(() => {
-        watches.mock.restore();
-        syncBuiltinESMExports();
-      });
-      const fixture = await main(t, ["tracked"], mode);
-      await fixture.scan();
-      const watcher = watches.mock.calls.find((call) => call.arguments[0] === fixture.base)?.result;
-      assert.ok(watcher, "the owner must have an armed native watch before quit");
-      const close = t.mock.method(watcher, "close");
-      const unref = t.mock.method(watcher, "unref");
-      t.after(() => {
-        close.mock.restore();
-        watcher.close();
-      });
-      await fixture.close(processExiting);
-      if (processExiting === true) {
-        assert.equal(close.mock.callCount(), 0);
-        assert.equal(unref.mock.callCount(), 1);
-        assert.equal(watcher.listenerCount("change"), 0);
-        assert.equal(watcher.listenerCount("error"), 1);
-        assert.doesNotThrow(() => watcher.emit("error", new Error("late watch error")));
-      } else {
-        assert.equal(close.mock.callCount(), 1);
-        assert.equal(unref.mock.callCount(), 0);
+nodeTest(
+  "Darwin delivers a real child result and quits without opening directory fs.watch handles",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const directoryWatches: fs.PathLike[] = [];
+    const watch = nativeFS.watch;
+    const watches = t.mock.method(nativeFS, "watch", (...args: Parameters<typeof watch>) => {
+      const [file] = args;
+      if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory() === true) {
+        directoryWatches.push(file);
       }
-    },
-  );
-}
+      return watch(...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      watches.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const fixture = await main(t, ["tracked"], "tui");
+    fixture.faux.setResponses([fauxAssistantMessage("Noted.")]);
+    await fixture.scan();
+    fixture.finish("tracked");
+    await t.waitFor(() => assert.deepEqual(fixture.types(), ["agent-completion"]), {
+      interval: 10,
+      timeout: 5000,
+    });
+    await fixture.session.waitForIdle();
+    await fixture.close(true);
+    assert.deepEqual(directoryWatches, []);
+  },
+);
 
 nodeTest("an admitted launch with no actor claim does not wake the main", async (t) => {
   const { base, launch, scan, deadlines, types, faux } = await timedMain(t, []);
@@ -139,7 +132,7 @@ nodeTest(
   "an unverified remote PID proves neither work nor interruption after restart",
   async (t) => {
     const { launch, base, identity, scan, types, deadlines, reap, session, send, faux } =
-      await timedMain(t, []);
+      await timedMain(t, [], "remote");
     const scans = t.mock.method(CompletionWatches.prototype, "scan");
     const id = "uncertain";
     launch(id);

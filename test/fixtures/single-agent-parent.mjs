@@ -64,6 +64,7 @@ import {
 import { accountingLf, reopenUsage, usage } from "./single-agent-parent/phases-usage.mjs";
 import { createRunDetails, readValidated } from "./single-agent-parent/records.mjs";
 import { createTelemetry } from "./single-agent-parent/telemetry.mjs";
+import { installLostWatchHints } from "./single-agent-watch-hints.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -73,6 +74,9 @@ import { pathToFileURL } from "node:url";
 
 const [root = "", repo = "", sdkRoot = "", phase = ""] = process.argv.slice(2);
 const paths = prepareFixture(root, repo, sdkRoot, phase);
+if (phase === "dropped-hints") {
+  installLostWatchHints(root);
+}
 const { cwd, exposure } = paths;
 const sdk = await loadSDK(sdkRoot);
 const nativeAI = await loadNativeAI(sdkRoot);

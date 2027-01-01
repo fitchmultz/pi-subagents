@@ -1,24 +1,21 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Mock, MockFunctionCall, TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
-import { ownIdentity } from "../../src/agent/process.ts";
+import type { ownIdentity } from "../../src/agent/process.ts";
 import { enqueue, ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
-import { usageLaunch } from "./agent-launch.ts";
+import { spawnFixtureActor, usageLaunch, type FixtureActorProof } from "./agent-launch.ts";
 import { createNativeSessionFixture, type NativeSessionFixture } from "./native-session.ts";
 
 interface WatchdogFixture extends Pick<NativeSessionFixture, "session" | "context" | "faux"> {
   owner: string;
   base: string;
   launch: (id: string, age?: number, rootId?: string) => Launch;
-  claim: (rootId: string) => void;
-  child: ChildProcess;
+  claim: (rootId: string, proof?: FixtureActorProof) => void;
   identity: ReturnType<typeof ownIdentity>;
   reap: () => Promise<void>;
   finish: (id: string) => void;
@@ -32,29 +29,17 @@ export async function main(
   t: TestContext,
   ids: string[],
   mode: "tui" | "rpc" | "print" = "print",
+  proof?: FixtureActorProof,
 ): Promise<WatchdogFixture> {
-  // A detached process has a real birth identity but no handle in the owner's actor registry.
-  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
-    detached: true,
-    stdio: ["pipe", "ignore", "ignore"],
-  });
-  const exited = once(child, "exit");
-  const reap = async () => {
-    child.stdin.end();
-    await exited;
-  };
-  t.after(reap);
-  await once(child, "spawn");
-  assert.ok(child.pid !== undefined);
-  const identity = ownIdentity(child.pid);
+  const actor = await spawnFixtureActor(t);
+  const { identity, reap } = actor;
   const agentDir = getPiAgentDir();
   const sessionManager = SessionManager.inMemory(process.cwd());
   const owner = sessionManager.getSessionId();
   const base = ownerDirectory(agentDir, owner);
   fs.mkdirSync(base, { recursive: true });
-  const claim = (rootId: string) => {
-    write(path.join(base, rootId, "actor.lock/process.json"), { ...identity, token: rootId });
-  };
+  const claim = (rootId: string, claimProof = proof) =>
+    actor.claim(runDirectory(base, rootId), rootId, claimProof);
   const launch = (id: string, age = 0, rootId = id) => {
     const run = {
       ...usageLaunch(path.join(base, rootId, "child.jsonl")),
@@ -117,7 +102,6 @@ export async function main(
     base,
     launch,
     claim,
-    child,
     identity,
     reap,
     finish,
@@ -132,11 +116,12 @@ export async function main(
 export async function timedMain(
   t: TestContext,
   ids: string[],
+  proof?: FixtureActorProof,
 ): Promise<WatchdogFixture & { deadlines: () => MockFunctionCall<typeof setTimeout>[] }> {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const timeout = t.mock.method(globalThis, "setTimeout");
   const deadlines = () => timeout.mock.calls.filter(({ arguments: args }) => args[1] === 180_000);
-  const fixture = await main(t, ids);
+  const fixture = await main(t, ids, "print", proof);
   await fixture.scan();
   if (ids.length > 0) {
     await t.waitFor(() => assert.equal(deadlines().length, 1), { interval: 5 });
