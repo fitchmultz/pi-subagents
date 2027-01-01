@@ -1,9 +1,11 @@
-import type {
-  CompactionEntry,
-  ExtensionAPI,
-  ExtensionContext,
-  SessionCompactEvent,
-  SessionEntry,
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import {
+  calculateContextTokens,
+  type CompactionEntry,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type SessionCompactEvent,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { isExplicitCompactionDetails } from "../pi-intercom/lifecycle.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
@@ -16,6 +18,16 @@ import type { RunsInput } from "./tool-schemas.ts";
 export const REPORT_VERSION = 1;
 const HANDLED = "agent-results-handled";
 const FIRST_REPORTS = "agent-results-first-after-compact";
+
+/** An aborted or failed turn can be journaled before any provider request. */
+export function confirmsReportConsumption(message: AgentMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    message.stopReason !== "aborted" &&
+    message.stopReason !== "error" &&
+    calculateContextTokens(message.usage) > 0
+  );
+}
 
 /** Truncate to at most `maxUnits` UTF-16 code units without leaving a trailing lone high surrogate. */
 export function safePrefix(value: string, maxUnits: number): string {
@@ -217,7 +229,7 @@ export function retainFirstReports(
     if (entry === undefined) {
       break;
     }
-    if (entry.type === "message" && entry.message.role === "assistant") {
+    if (entry.type === "message" && confirmsReportConsumption(entry.message)) {
       break;
     }
     const report = reportInEntry(entry, owner);

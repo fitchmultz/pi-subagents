@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
+import { confirmsReportConsumption } from "./reports.ts";
 
 const channel = "pi-posthorse:steering-budget";
 type Messages = readonly AgentMessage[];
@@ -167,9 +168,15 @@ function pendingInputTokens(messages: Messages, model: ContextModel): number {
 }
 
 function unconsumedJournaledReports(context: ExtensionContext): number {
-  const { messages } = context.sessionManager.buildSessionProjection();
-  const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
-  return pendingReports(messages.slice(lastAssistant + 1));
+  const { entries } = context.sessionManager.buildSessionProjection();
+  // An edit can omit the reply from replay without undoing its input receipt.
+  const consumed = entries.findLastIndex(
+    ({ sourceEntry }) =>
+      sourceEntry.type === "message" && confirmsReportConsumption(sourceEntry.message),
+  );
+  return entries
+    .slice(consumed + 1)
+    .reduce((bytes, { messages }) => bytes + pendingReports(messages), 0);
 }
 
 function compactionLeaf({ sessionManager }: ExtensionContext) {

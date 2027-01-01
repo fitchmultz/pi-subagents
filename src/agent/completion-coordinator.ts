@@ -1,13 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import {
-  calculateContextTokens,
-  type AgentStartEvent,
-  type ExtensionAPI,
-  type ExtensionContext,
-  type SessionCompactEvent,
-  type SessionCompactFailedEvent,
+import type {
+  AgentStartEvent,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionCompactEvent,
+  SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
@@ -16,6 +15,7 @@ import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { deliver } from "./notifications.ts";
 import { ownedCompletion } from "./receipts.ts";
+import { confirmsReportConsumption } from "./reports.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
 import {
@@ -505,9 +505,7 @@ export class CompletionCoordinator {
     if (
       manager !== undefined &&
       this.unconsumedBytes > this.queuedReportBytes() &&
-      message.stopReason !== "aborted" &&
-      message.stopReason !== "error" &&
-      calculateContextTokens(message.usage) > 0
+      confirmsReportConsumption(message)
     ) {
       // The SDK appends this exact object after all message_end handlers.
       this.assistantDebitReceipt = { message, after: manager.getLeafId() };

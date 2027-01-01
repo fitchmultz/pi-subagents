@@ -10,11 +10,17 @@ import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-codi
 import agents from "../../src/agent/index.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { SteeringBudget } from "../../src/agent/steering-budget.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
-import { branchCompletionEntries, KiB } from "../support/completion-delivery.ts";
+import {
+  branchCompletionEntries,
+  createAttachedDeliverySession,
+  KiB,
+} from "../support/completion-delivery.ts";
+import { keepCheckpointTail } from "../support/completion-rollover.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 function reportDetails(manager: SessionManager, id: string) {
@@ -321,6 +327,143 @@ nodeTest(
       reopened.run({ action: "handled", id: manual }),
       /No matching child report/u,
     );
+  },
+);
+
+nodeTest(
+  "a threshold cut prices and lists reports without a confirmed first presentation",
+  async (t) => {
+    for (const reason of ["aborted", "error", "stop"] as const) {
+      await t.test(reason, async (subtest) => {
+        let rejectRoute = false;
+        const attached = await createAttachedDeliverySession(subtest, {
+          settings: {
+            steeringMode: "all",
+            compaction: { enabled: true, reserveTokens: 114_000, keepRecentTokens: 5000 },
+          },
+          configure(extension) {
+            agents(extension);
+            extension.registerVirtualModel({
+              provider: "fixture-router",
+              id: "route",
+              name: "Fixture router",
+              contextWindow: 128_000,
+              maxTokens: 16_000,
+              route() {
+                if (rejectRoute) {
+                  throw new Error("No provider request from this route.");
+                }
+                return { model: attached.faux.getModel(), thinkingLevel: "off" };
+              },
+            });
+          },
+        });
+        const { session, faux, pi, context, sessionManager: manager } = attached;
+        const route = session.modelRuntime.getModel("fixture-router", "route");
+        assert.ok(route);
+        session.setAutoCompactionEnabled(false);
+        faux.setResponses([fauxAssistantMessage("Intro reply."), fauxAssistantMessage("Seeded.")]);
+        await session.prompt("Intro.");
+        await session.prompt("Old context.".padEnd(48 * KiB, "x"));
+        await session.waitForIdle();
+        session.setAutoCompactionEnabled(true);
+
+        const id = "first-presentation";
+        const marker = "First-presentation report body.";
+        let stopping: Promise<void> | undefined;
+        let omittedReply: string | undefined;
+        let seen = false;
+        if (reason === "aborted") {
+          pi.on("message_end", ({ message }) => {
+            if (message.role === "custom" && record(message.details)["id"] === id && !stopping) {
+              stopping = session.abort();
+            }
+          });
+        } else if (reason === "error") {
+          rejectRoute = true;
+          await session.setModel(route);
+        } else {
+          faux.setResponses([
+            ({ messages }) => {
+              seen = JSON.stringify(messages).includes(marker);
+              return fauxAssistantMessage("Confirmed first presentation.");
+            },
+          ]);
+          pi.on("turn_end", ({ entries, messageEntryId }) => {
+            if (omittedReply === undefined) {
+              omittedReply = messageEntryId;
+              return {
+                entries: [
+                  ...entries,
+                  { type: "context_edit", targetId: messageEntryId, replacement: null },
+                ],
+              };
+            }
+            return;
+          });
+        }
+        const sentBefore = faux.state.callCount;
+        pi.sendMessage(
+          {
+            customType: "agent-completion",
+            content: marker,
+            display: true,
+            details: reportDetails(manager, id),
+          },
+          { deliverAs: "steer", triggerTurn: true },
+        );
+        await session.waitForIdle();
+        await stopping;
+        assert.equal(faux.state.callCount - sentBefore, reason === "stop" ? 1 : 0);
+        assert.equal(seen, reason === "stop");
+        const assistant =
+          omittedReply === undefined ? manager.getLeafEntry() : manager.getEntry(omittedReply);
+        assert.ok(assistant?.type === "message" && assistant.message.role === "assistant");
+        assert.equal(assistant.message.stopReason, reason);
+        rejectRoute = false;
+        await session.setModel(route);
+        await session.modelRuntime.refresh({ allowNetwork: false });
+
+        keepCheckpointTail(pi);
+        let cut = false;
+        let pricedBytes: number | undefined;
+        pi.on("session_compact", (event) => {
+          cut ||= event.reason === "threshold";
+        });
+        const requests: string[] = [];
+        let cutBeforeDispatch = false;
+        let pending: unknown[] | undefined;
+        faux.setResponses([
+          async ({ messages }) => {
+            cutBeforeDispatch = cut;
+            requests.push(JSON.stringify(messages));
+            const budget = new SteeringBudget();
+            budget.startRun(context.signal);
+            pricedBytes = budget.commitCompaction(context, [], () => 1000, true)?.pricedBytes;
+            const tool = session.agent.state.tools.find((item) => item.name === "agent_runs");
+            assert.ok(tool);
+            const reply = await tool.execute("pending", { action: "unhandled" });
+            pending = records(record(reply.details)["runs"]).map((row) => row["id"]);
+            return fauxAssistantMessage("Reviewed.");
+          },
+        ]);
+        await session.prompt("Next task.".padEnd(8 * KiB, "u"));
+        await session.waitForIdle();
+        assert.ok(cutBeforeDispatch);
+        const request = text(requests[0]);
+        assert.equal(request.split(marker).length, 2);
+        assert.ok(
+          !request.includes("Confirmed first presentation."),
+          "the receipt is not replayed",
+        );
+        assert.deepEqual(pending, reason === "stop" ? [] : [id]);
+        assert.equal(pricedBytes, reason === "stop" ? 0 : Buffer.byteLength(marker));
+        assert.deepEqual(
+          branchCompletionEntries(manager).map((entry) => record(entry.details)["id"]),
+          [id],
+        );
+      });
+    }
   },
 );
 
