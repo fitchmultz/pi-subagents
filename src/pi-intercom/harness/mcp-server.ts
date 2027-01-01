@@ -23,6 +23,7 @@ import { stringEnum } from "../../shared/schema.ts";
 import { hasErrorCode } from "../../shared/unknown.ts";
 import { isLastMessageResult } from "../broker/last.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
+import type { ReportToolProgress } from "./peer-tools.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../validation.ts";
 import { BoundedLineBuffer } from "./line-buffer.ts";
 
@@ -182,6 +183,7 @@ export interface ExternalMcpDispatcher<TContext> {
     call: ValidExternalToolCall,
     context: TContext,
     signal: AbortSignal,
+    onProgress?: ReportToolProgress,
   ) => Promise<ToolResultLike>;
 }
 
@@ -419,6 +421,7 @@ export class ExternalMcpServer<TContext> {
   private readonly dispatcher: ExternalMcpDispatcher<TContext>;
   private readonly version = packageVersion();
   private readonly inflight = new Map<string | number, AbortController>();
+  private readonly progressTokens = new Map<string | number, AbortSignal>();
   private protocolVersion: (typeof SUPPORTED_MCP_PROTOCOLS)[number] = DEFAULT_MCP_PROTOCOL;
 
   constructor(dispatcher: ExternalMcpDispatcher<TContext>) {
@@ -434,6 +437,44 @@ export class ExternalMcpServer<TContext> {
       return;
     }
     this.inflight.get(id)?.abort();
+  }
+
+  private beginProgress(
+    call: ValidExternalToolCall,
+    params: Readonly<Record<string, unknown>>,
+    signal: AbortSignal,
+  ) {
+    if (call.tool !== "intercom" || call.value.action !== "last" || !Array.isArray(call.value.to)) {
+      return;
+    }
+    const metadata = params["_meta"];
+    const token = isRecord(metadata) ? metadata["progressToken"] : undefined;
+    if (typeof token !== "string" && !(typeof token === "number" && Number.isInteger(token))) {
+      return;
+    }
+    if (this.progressTokens.get(token)?.aborted === false) {
+      return;
+    }
+    this.progressTokens.set(token, signal);
+    let completed = 0;
+    const report: ReportToolProgress = ({ progress, message }) => {
+      if (!signal.aborted && this.progressTokens.get(token) === signal && progress > completed) {
+        completed = progress;
+        writeJsonRpc({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { progressToken: token, progress, message },
+        });
+      }
+    };
+    return {
+      report,
+      finish: () => {
+        if (this.progressTokens.get(token) === signal) {
+          this.progressTokens.delete(token);
+        }
+      },
+    };
   }
 
   private async handleToolCall(
@@ -457,9 +498,15 @@ export class ExternalMcpServer<TContext> {
     if (key !== null) {
       this.inflight.set(key, controller);
     }
+    const progress = this.beginProgress(parsed, params, controller.signal);
     try {
       const context = this.dispatcher.extractContext(params);
-      const result = await this.dispatcher.execute(parsed, context, controller.signal);
+      const result = await this.dispatcher.execute(
+        parsed,
+        context,
+        controller.signal,
+        progress?.report,
+      );
       if (!controller.signal.aborted) {
         writeResult(id, {
           content: result.content,
@@ -477,6 +524,7 @@ export class ExternalMcpServer<TContext> {
         });
       }
     } finally {
+      progress?.finish();
       if (key !== null && this.inflight.get(key) === controller) {
         this.inflight.delete(key);
       }
@@ -550,6 +598,7 @@ export class ExternalMcpServer<TContext> {
       controller.abort();
     }
     this.inflight.clear();
+    this.progressTokens.clear();
   }
 }
 

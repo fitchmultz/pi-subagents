@@ -2,6 +2,7 @@ import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import type { IntercomConfig } from "../config.ts";
 import type { HookDispatchOutcome } from "../harness/daemon-protocol.ts";
 import { ExternalPeer } from "../harness/peer.ts";
+import type { ReportToolProgress } from "../harness/peer-tools.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import type { IntercomTransport } from "../transport.ts";
 import { sendViaAgentApi } from "./delivery.ts";
@@ -114,8 +115,9 @@ export class AgyPeer {
   executeTool(
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
+    onProgress?: ReportToolProgress,
   ): Promise<ToolResultLike> {
-    return this.peer.executeTool(params, signal);
+    return this.peer.executeTool(params, signal, onProgress);
   }
 
   executeDelegate(params: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {

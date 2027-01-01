@@ -46,6 +46,7 @@ export function waitFor<T>(
 
 export interface McpClient {
   readonly proc: ChildProcess;
+  readonly notifications: readonly Readonly<Record<string, unknown>>[];
   readonly call: (
     method: string,
     params?: Readonly<Record<string, unknown>>,
@@ -69,6 +70,7 @@ export async function startStdioMcp(
   });
   const exited = once(proc, "exit");
   const pending = new Map<number, (msg: Readonly<Record<string, unknown>>) => void>();
+  const notifications: Readonly<Record<string, unknown>>[] = [];
   let nextId = 1;
   const rl = createInterface({ input: proc.stdout });
   rl.on("line", (line) => {
@@ -76,6 +78,9 @@ export async function startStdioMcp(
       return;
     }
     const parsed = record(json(line));
+    if (typeof parsed["method"] === "string" && !Object.hasOwn(parsed, "id")) {
+      notifications.push(parsed);
+    }
     if (typeof parsed["id"] === "number") {
       const resolve = pending.get(parsed["id"]);
       if (resolve !== undefined) {
@@ -131,7 +136,7 @@ export async function startStdioMcp(
   assert.equal(record(initResp["result"])["protocolVersion"], "2025-11-25");
   const tool: McpClient["tool"] = (name, args, meta = {}) =>
     call("tools/call", { name, arguments: args, _meta: meta });
-  return { proc, call, tool, close };
+  return { proc, notifications, call, tool, close };
 }
 
 export async function startAgyMcp(

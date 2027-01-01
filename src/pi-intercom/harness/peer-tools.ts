@@ -1,6 +1,7 @@
+import { COMPACT_PREVIEW_LINES } from "../../shared/compact-card-preview.ts";
 import type { RemoteDevices } from "../devices.ts";
 import { listDeviceSessions, readLocalRoster } from "../inspection.ts";
-import { normalizeLine } from "../message-format.ts";
+import { normalizeLine, previewText } from "../message-format.ts";
 import { executeSendBatch } from "../outbound-batch.ts";
 import {
   acceptedSendReceipt,
@@ -16,7 +17,7 @@ import { executeLastTool } from "../tools.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { SendResult, SessionInfo } from "../types.ts";
 import { formatBrokerStatus } from "../ui/session-format.ts";
-import { errorMessage } from "../validation.ts";
+import { errorMessage, isUnknownArray } from "../validation.ts";
 
 export interface ExternalToolPeer {
   readonly ensureConnected: () => Promise<IntercomTransport>;
@@ -197,6 +198,7 @@ export async function executeExternalIntercomTool(
   peer: ExternalToolPeer,
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
+  onProgress?: ReportToolProgress,
 ): Promise<ToolResultLike> {
   const invalid = validateIntercomArguments(params);
   if (invalid) {
@@ -218,10 +220,37 @@ export async function executeExternalIntercomTool(
     case "status":
       return await executeStatus(peer, active, params, signal);
     case "last":
-      return await executeLastTool(active, peer.devices, params, signal);
+      return await executeLastTool(
+        active,
+        peer.devices,
+        params,
+        signal,
+        onProgress === undefined ? undefined : (result) => reportLastPreview(result, onProgress),
+      );
     case "send":
       return await executeSend(peer, active, params, signal);
     case "claim":
       return executeClaim(peer, params);
+  }
+}
+
+export interface ToolProgress {
+  readonly progress: number;
+  readonly message: string;
+}
+
+export type ReportToolProgress = (update: ToolProgress) => void;
+
+function reportLastPreview(result: ToolResultLike, report: ReportToolProgress): void {
+  const rows = result.details?.["results"];
+  const text = result.content[0]?.text;
+  if (isUnknownArray(rows) && text !== undefined) {
+    // Reuse the native compact preview: counts and the latest row, never the whole snapshot.
+    const message = text
+      .split("\n", COMPACT_PREVIEW_LINES)
+      .map((line) => previewText(line) ?? "")
+      .join("\n")
+      .trimEnd();
+    report({ progress: rows.length, message });
   }
 }

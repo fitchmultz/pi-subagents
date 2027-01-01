@@ -13,6 +13,7 @@ import { toolError } from "../tool-arguments.ts";
 import { isRecord } from "../validation.ts";
 import type { PendingInboundBatch } from "./inbound-queue.ts";
 import { BoundedLineBuffer } from "./line-buffer.ts";
+import type { ReportToolProgress } from "./peer-tools.ts";
 
 export type DaemonHarness = "claude" | "codex";
 
@@ -98,6 +99,7 @@ function isAbortError(error: unknown): boolean {
 async function readHubReply(
   socket: net.Socket,
   acceptBudget?: (line: string) => boolean,
+  acceptProgress?: (line: string) => boolean,
 ): Promise<string | undefined> {
   let budgetFrame = acceptBudget;
   const buffer = new BoundedLineBuffer(MAX_HUB_REPLY_BYTES);
@@ -115,10 +117,14 @@ async function readHubReply(
         break;
       }
       const line = buffer.take();
-      if (line === undefined || budgetFrame?.(line) !== true) {
+      if (line === undefined) {
+        return;
+      }
+      if (budgetFrame?.(line) === true) {
+        budgetFrame = undefined;
+      } else if (acceptProgress?.(line) !== true) {
         return line;
       }
-      budgetFrame = undefined;
       start = newline + 1;
     }
   }
@@ -135,12 +141,34 @@ function readToolBudget(line: string): number | undefined {
     : undefined;
 }
 
+function progressReader(signal: AbortSignal, report: ReportToolProgress) {
+  return (line: string): boolean => {
+    if (!line.startsWith('{"toolProgress":')) {
+      return false;
+    }
+    const update = parseResponseLine(line)?.["toolProgress"];
+    if (!signal.aborted && isRecord(update)) {
+      const { progress, message } = update;
+      if (
+        typeof progress === "number" &&
+        Number.isInteger(progress) &&
+        progress > 0 &&
+        typeof message === "string"
+      ) {
+        report({ progress, message });
+      }
+    }
+    return true;
+  };
+}
+
 export async function readLineFromSocket(
   socketPath: string,
   payload: string,
   timeoutMs: number,
   signal?: AbortSignal,
   acceptToolBudget = false,
+  onProgress?: ReportToolProgress,
 ): Promise<{ readonly connected: boolean; readonly line?: string | undefined }> {
   if (signal?.aborted === true) {
     return { connected: false };
@@ -174,7 +202,11 @@ export async function readLineFromSocket(
     await once(socket, "connect", { signal: combined });
     connected = true;
     socket.write(`${payload}\n`);
-    const line = await readHubReply(socket, acceptBudget);
+    const line = await readHubReply(
+      socket,
+      acceptBudget,
+      onProgress === undefined ? undefined : progressReader(combined, onProgress),
+    );
     return line === undefined ? { connected } : { connected, line };
   } catch {
     return { connected };
@@ -449,6 +481,7 @@ async function exchangeHubRequest(
     readonly spawn?: boolean | undefined;
     readonly timeoutMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
+    readonly onProgress?: ReportToolProgress | undefined;
   } = {},
   acceptToolBudget = false,
 ): Promise<{
@@ -456,9 +489,11 @@ async function exchangeHubRequest(
   readonly response?: Readonly<Record<string, unknown>> | undefined;
 }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const serialized = JSON.stringify(
-    acceptToolBudget ? { ...request, reportToolBudget: true } : request,
-  );
+  const serialized = JSON.stringify({
+    ...request,
+    ...(acceptToolBudget ? { reportToolBudget: true } : {}),
+    ...(options.onProgress !== undefined ? { reportToolProgress: true } : {}),
+  });
   if (Buffer.byteLength(serialized) > MAX_FRAME_SIZE_BYTES) {
     const message = `Harness hub request exceeds the ${MAX_FRAME_SIZE_BYTES}-byte limit.`;
     if (request.type === "tool") {
@@ -472,6 +507,7 @@ async function exchangeHubRequest(
     timeoutMs,
     options.signal,
     acceptToolBudget,
+    options.onProgress,
   );
   if (!attempt.connected && options.spawn === true && options.signal?.aborted !== true) {
     const socketPath = await ensureHarnessDaemonRunning();
@@ -481,6 +517,7 @@ async function exchangeHubRequest(
       timeoutMs,
       options.signal,
       acceptToolBudget,
+      options.onProgress,
     );
   }
   return { connected: attempt.connected, response: parseResponseLine(attempt.line) };
@@ -509,6 +546,7 @@ async function allDeviceListTimeout(signal: AbortSignal): Promise<number> {
 export async function sendHubToolRequest(
   request: Extract<HubRequest, { type: "tool" }>,
   signal: AbortSignal,
+  onProgress?: ReportToolProgress,
 ): Promise<ToolResultLike> {
   const args = request.tool === "intercom" && isRecord(request.args) ? request.args : undefined;
   const timeoutMs =
@@ -517,7 +555,7 @@ export async function sendHubToolRequest(
       : MCP_TOOL_TIMEOUT_MS;
   const { connected, response } = await exchangeHubRequest(
     request,
-    { spawn: true, timeoutMs, signal },
+    { spawn: true, timeoutMs, signal, onProgress },
     request.tool === "intercom",
   );
   const result = hubToolResult(response);

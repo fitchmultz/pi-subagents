@@ -45,6 +45,7 @@ import {
 } from "./daemon-protocol.ts";
 import { BoundedLineBuffer } from "./line-buffer.ts";
 import { parseExternalToolCall } from "./mcp-server.ts";
+import type { ReportToolProgress } from "./peer-tools.ts";
 import {
   captureEndpointIdentity,
   closeControlServer,
@@ -62,6 +63,11 @@ const CODEX_TITLE_EVENTS: ReadonlySet<string> = new Set([
   "UserPromptSubmit",
   "Stop",
 ]);
+
+interface ToolReports {
+  readonly budget: ((params: IntercomToolParams) => void) | undefined;
+  readonly progress: ReportToolProgress | undefined;
+}
 
 function shouldRefreshCodexTitle(event: string | undefined): boolean {
   return event !== undefined && CODEX_TITLE_EVENTS.has(event);
@@ -474,7 +480,18 @@ export class ExternalHarnessHub {
                   }
                 }
               : undefined;
-          const result = await this.handleToolRequest(parsed, controller.signal, reportBudget);
+          const reportProgress: ReportToolProgress | undefined =
+            parsed["reportToolProgress"] === true
+              ? (toolProgress) => {
+                  if (!socket.destroyed && socket.writable && !controller.signal.aborted) {
+                    socket.write(`${JSON.stringify({ toolProgress })}\n`);
+                  }
+                }
+              : undefined;
+          const result = await this.handleToolRequest(parsed, controller.signal, {
+            budget: reportBudget,
+            progress: reportProgress,
+          });
           writeJsonLineAndEnd(socket, { result });
         } finally {
           socket.off("close", onClose);
@@ -816,7 +833,7 @@ export class ExternalHarnessHub {
     tool: "intercom" | "delegate" | "agent_runs",
     args: unknown,
     signal: AbortSignal | undefined,
-    reportBudget: ((params: IntercomToolParams) => void) | undefined,
+    reports: ToolReports,
   ): Promise<ToolResultLike> {
     const parsed = parseExternalToolCall({ name: tool, arguments: args });
     if (!parsed.ok) {
@@ -826,8 +843,8 @@ export class ExternalHarnessHub {
     }
     switch (parsed.tool) {
       case "intercom":
-        reportBudget?.(parsed.value);
-        return peer.executeTool(parsed.value, signal);
+        reports.budget?.(parsed.value);
+        return peer.executeTool(parsed.value, signal, reports.progress);
       case "delegate":
         return peer.executeDelegate(parsed.value, signal);
       case "agent_runs":
@@ -838,7 +855,7 @@ export class ExternalHarnessHub {
   private async handleToolRequest(
     request: Readonly<Record<string, unknown>>,
     signal: AbortSignal | undefined,
-    reportBudget: ((params: IntercomToolParams) => void) | undefined,
+    reports: ToolReports,
   ): Promise<ToolResultLike> {
     if (this.closed) {
       return toolError("The harness hub is shutting down.");
@@ -857,7 +874,7 @@ export class ExternalHarnessHub {
         ownerPid: optionalPositivePid(rawContext, "ownerPid"),
       });
       return "peer" in resolved
-        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal, reportBudget)
+        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal, reports)
         : resolved;
     }
     if (request["harness"] === "codex") {
@@ -872,7 +889,7 @@ export class ExternalHarnessHub {
         ownerPid: optionalPositivePid(rawContext, "ownerPid"),
       });
       return "peer" in resolved
-        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal, reportBudget)
+        ? await this.executeOnPeer(resolved.peer, tool, request["args"], signal, reports)
         : resolved;
     }
     return toolError(`Unsupported harness: ${String(request["harness"])}`);

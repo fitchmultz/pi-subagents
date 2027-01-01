@@ -1,4 +1,5 @@
 import { runExternalStdioMcpServer, type ValidExternalToolCall } from "../harness/mcp-server.ts";
+import type { ReportToolProgress } from "../harness/peer-tools.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import { AgyBridgeHub, type AgyToolCallContext } from "./hub.ts";
@@ -29,10 +30,11 @@ function executeAgyCall(
   call: ValidExternalToolCall,
   context: AgyToolCallContext,
   signal: AbortSignal,
+  onProgress?: ReportToolProgress,
 ): Promise<ToolResultLike> {
   switch (call.tool) {
     case "intercom":
-      return hub.executeTool(call.value, context, signal);
+      return hub.executeTool(call.value, context, signal, onProgress);
     case "delegate":
       return hub.executeDelegate(call.value, context, signal);
     case "agent_runs":
@@ -46,7 +48,8 @@ export async function runAgyMcpServer(): Promise<void> {
   await runExternalStdioMcpServer({
     dispatcher: {
       extractContext: parseMetaContext,
-      execute: (call, context, signal) => executeAgyCall(hub, call, context, signal),
+      execute: (call, context, signal, onProgress) =>
+        executeAgyCall(hub, call, context, signal, onProgress),
     },
     onShutdown: () => hub.close(),
   });
