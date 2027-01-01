@@ -3,27 +3,25 @@ import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import type { NativeRecord } from "../shared/native-journal.ts";
 import type { Card } from "./observe-card.ts";
-import { plainText } from "./journal-tail.ts";
+import { plainText, type ConversationJournal } from "./journal-tail.ts";
 import { MouseRegion, Text, truncateToWidth, visibleWidth } from "./observe-layout.ts";
 import type { ObserverTheme } from "./observe-model.ts";
 import { toolTarget, type ToolTarget } from "./observe-tool-target.ts";
 
-export type CompactTimeline = boolean | "hybrid";
-
 export function timelineSettings(
   settings: Pick<SettingsManager, "getGlobalSettings" | "getHideThinkingBlock">,
-): { hideThinking: boolean; compactTimeline: CompactTimeline } {
-  const mode: unknown = Reflect.get(settings.getGlobalSettings(), "compactView");
+): { hideThinking: boolean; compactTimeline: boolean } {
   return {
     hideThinking: settings.getHideThinkingBlock(),
-    compactTimeline: mode === "hybrid" ? "hybrid" : mode !== false,
+    compactTimeline: Reflect.get(settings.getGlobalSettings(), "compactView") !== false,
   };
 }
 
 export interface ToolActivity {
   readonly name: string;
   readonly status: "running" | "saving" | "failed" | "done" | "unreturned";
-  readonly callId?: string | undefined;
+  readonly origin?: object | undefined;
+  readonly preparingAfter?: NativeRecord | null | undefined;
   readonly target?: ToolTarget | undefined;
 }
 
@@ -34,19 +32,25 @@ export function toolActivityName(value: unknown): string {
 
 export function unreturnedToolActivity(call: UnknownRecord): ToolActivity {
   const name = toolActivityName(call["name"]);
-  return { name, status: "unreturned", target: toolTarget(call["arguments"], name) };
+  return { name, status: "unreturned", origin: call, target: toolTarget(call["arguments"], name) };
 }
 
-export function savedToolActivity(entry: NativeRecord): ToolActivity | undefined {
+export function savedToolActivity(
+  entry: NativeRecord,
+  journal: ConversationJournal,
+): ToolActivity | undefined {
   const message = recordAt(entry.value, "message");
   if (message?.["role"] !== "toolResult") {
     return undefined;
   }
   const callId = message["toolCallId"];
+  const call = typeof callId === "string" ? journal.callPreview(callId, entry.value.id) : undefined;
+  const name = call?.["name"];
   return {
     name: toolActivityName(message["toolName"]),
     status: message["isError"] === true ? "failed" : "done",
-    callId: typeof callId === "string" ? callId : undefined,
+    origin: call ?? entry,
+    target: toolTarget(call?.["arguments"], typeof name === "string" ? name : undefined),
   };
 }
 
@@ -63,17 +67,20 @@ export function onlyToolCalls(entry: NativeRecord): boolean {
   );
 }
 
+export interface ActivityDisclosure {
+  expanded: boolean;
+}
+
 export class Activity implements Component {
   members: Card[] = [];
   selected = false;
   readonly id: string;
-  expanded: boolean;
+  disclosure?: ActivityDisclosure | undefined;
   private readonly theme: ObserverTheme;
   private readonly label = new Text("", 0, 0);
   private readonly row: InstanceType<typeof MouseRegion>;
-  constructor(id: string, expanded: boolean, theme: ObserverTheme, toggle: () => void) {
+  constructor(id: string, theme: ObserverTheme, toggle: () => void) {
     this.id = id;
-    this.expanded = expanded;
     this.theme = theme;
     this.row = new MouseRegion(this.label, (event) => {
       if (event.type === "click" && event.button === "left") {
@@ -82,6 +89,9 @@ export class Activity implements Component {
       }
       return;
     });
+  }
+  get expanded(): boolean {
+    return this.disclosure?.expanded ?? true;
   }
   render(width: number): readonly string[] {
     const counts = { failed: 0, running: 0, saving: 0, unreturned: 0, done: 0 };
