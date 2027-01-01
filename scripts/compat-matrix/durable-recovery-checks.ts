@@ -16,6 +16,7 @@ import {
   runCheck,
 } from "./common.ts";
 import {
+  actorInputText,
   allConversationEntries,
   createRoutedResponder,
   type DurableHost,
@@ -26,6 +27,7 @@ import {
   latestUserText,
   makeTextMessage,
   makeToolCallMessage,
+  messageText,
   openDurableHarness,
   parseToolResultMessageJson,
   submitAndWait,
@@ -47,7 +49,6 @@ function extractIntercomMembers(parsed: Record<string, unknown>): readonly unkno
 interface StopIntercomState {
   parentConvId: number;
   stopRunId: number;
-  stopChildModelCalls: number;
   idleChildConvId: number;
   wokenRunId: number;
   childSentIntercomToParent: boolean;
@@ -55,14 +56,19 @@ interface StopIntercomState {
 }
 
 function buildStopIntercomResponses(
+  host: DurableHost,
   helpers: ReturnType<typeof getFauxHelpers>,
   state: StopIntercomState,
+  providerCalls: Map<string, number>,
 ): readonly unknown[] {
-  return createRoutedResponder((ctx) => {
+  return createRoutedResponder((ctx, options) => {
+    const sessionId = assertString(getProp(options, "sessionId"), "provider conversation identity");
+    providerCalls.set(sessionId, (providerCalls.get(sessionId) ?? 0) + 1);
     const last = lastNonSystemMessage(ctx);
     const userText = latestUserText(ctx);
 
-    if (userText.includes("INTERCOM_WAKE_PING_99")) {
+    const wake = `Intercom from ${state.parentConvId}: INTERCOM_WAKE_PING_99`;
+    if (userText === actorInputText(host, wake, "parent", state.parentConvId)) {
       if (last?.["role"] === "toolResult" && last["toolName"] === "intercom") {
         assert.notEqual(
           last["isError"],
@@ -80,18 +86,15 @@ function buildStopIntercomResponses(
         ],
       ]);
     }
-    if (userText.includes("CHILD_TO_PARENT_GROUP_MSG_99")) {
+    const childMessage = `Intercom from ${state.idleChildConvId}: CHILD_TO_PARENT_GROUP_MSG_99`;
+    if (userText === actorInputText(host, childMessage, "agent", "ic-child")) {
       state.parentReceivedChildIntercom = true;
       return makeTextMessage(helpers, "PARENT_ACK_CHILD_INTERCOM_99");
     }
     if (last?.["role"] === "toolResult") {
       return makeTextMessage(helpers, "PARENT_STOP_IC_TOOL_ACK");
     }
-    if (userText === "STOP_BEFORE_DISPATCH_TASK") {
-      state.stopChildModelCalls += 1;
-      return makeTextMessage(helpers, "SHOULD_NEVER_RUN");
-    }
-    if (userText === "IDLE_CHILD_INIT") {
+    if (userText === actorInputText(host, "IDLE_CHILD_INIT", "parent", state.parentConvId)) {
       return makeTextMessage(helpers, "IDLE_CHILD_READY");
     }
     const parentTools: Readonly<
@@ -145,12 +148,13 @@ export async function checkStopNoResurrectionAndIntercomWake(
       const state: StopIntercomState = {
         parentConvId: 0,
         stopRunId: 0,
-        stopChildModelCalls: 0,
         idleChildConvId: 0,
         wokenRunId: 0,
         childSentIntercomToParent: false,
         parentReceivedChildIntercom: false,
       };
+      const providerCalls = new Map<string, number>();
+      let stopChildSessionId: string;
       let parentConvId: number | undefined;
       let stopChildConvId: number | undefined;
       let reporterPendingSeen = false;
@@ -172,7 +176,22 @@ export async function checkStopNoResurrectionAndIntercomWake(
         }
       };
 
-      const makeResponses = (): readonly unknown[] => buildStopIntercomResponses(helpers, state);
+      const makeResponses = (): readonly unknown[] =>
+        buildStopIntercomResponses(host, helpers, state, providerCalls);
+      const providerSessionId = async (harness: unknown, conversationId: number) =>
+        assertString(
+          getProp(
+            await callAsyncMethod(
+              harness,
+              "snapshot",
+              host.durable["ProviderDoc"],
+              conversationId,
+              host.backgroundContext,
+            ),
+            "sessionId",
+          ),
+          "journaled provider conversation identity",
+        );
 
       try {
         const opened1 = await openDurableHarness(host, {
@@ -247,6 +266,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
           );
           state.stopRunId = assertNumber(stopReceipt["runId"], "stopRunId");
           stopChildConvId = assertNumber(stopReceipt["conversationId"], "stopChildConvId");
+          stopChildSessionId = await providerSessionId(opened1.harness, stopChildConvId);
+          const parentSessionId = await providerSessionId(opened1.harness, parentConvId);
+          assert.ok(providerCalls.has(parentSessionId), "observe the parent's real provider call");
 
           const gatesTimeout = new AbortController();
           try {
@@ -276,9 +298,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
           releaseAllGates();
           await waitForHarnessQuiet(host, opened1.harness, "stopped child quiet before close");
           assert.equal(
-            state.stopChildModelCalls,
+            providerCalls.get(stopChildSessionId) ?? 0,
             0,
-            `stop-before-dispatch child must have 0 model invocations before close, got ${state.stopChildModelCalls}`,
+            "stop-before-dispatch child must have 0 model invocations before close",
           );
         } finally {
           releaseAllGates();
@@ -293,9 +315,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
           callMethod(opened2.harness, "resume");
           await waitForHarnessQuiet(host, opened2.harness, "reopened stopped child quiet");
           assert.equal(
-            state.stopChildModelCalls,
+            providerCalls.get(stopChildSessionId) ?? 0,
             0,
-            `stopped child must stay at 0 model invocations after reopen, got ${state.stopChildModelCalls}`,
+            "stopped child must stay at 0 model invocations after reopen",
           );
           const stoppedChildConv = await callAsyncMethod(
             opened2.harness,
@@ -340,6 +362,16 @@ export async function checkStopNoResurrectionAndIntercomWake(
           );
           idleInitialRunId = assertNumber(icDelegate["runId"], "idleInitialRunId");
           state.idleChildConvId = assertNumber(icDelegate["conversationId"], "idleChildConvId");
+          const idleChild = await callAsyncMethod(
+            opened2.harness,
+            "conversation",
+            state.idleChildConvId,
+            host.backgroundContext,
+          );
+          const idleAnswer = (await allConversationEntries(host, idleChild)).findLast(
+            (entry) => entry["kind"] === "pi.assistant",
+          );
+          assert.equal(messageText(getProp(idleAnswer?.["model"], "0")), "IDLE_CHILD_READY");
 
           await submitAndWait(host, opened2.root, "INTERCOM_LIST_GROUP");
           const groupEntries = await allConversationEntries(host, opened2.root);

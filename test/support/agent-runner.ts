@@ -13,8 +13,9 @@ import { ensureActor, ownIdentity } from "../../src/agent/process.ts";
 import type { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { stopChildren } from "../../src/agent/shutdown.ts";
 import { enqueue, ownerDirectory, read, runDirectory, write } from "../../src/agent/storage.ts";
-import { text } from "./assertions.ts";
+import { array, text, textAt } from "./assertions.ts";
 import { deferCleanup } from "./cleanup.ts";
+import { loadNativeAI } from "./native-host.ts";
 import { waitFor } from "./native-readiness.ts";
 
 export const runnerSdk = path.dirname(
@@ -46,6 +47,29 @@ export interface RunnerChild extends RunnerChildPaths {
   readonly owner: string;
   readonly launch: Launch;
   readonly ownerCtx: Parameters<typeof executeOwnerRuns>[0];
+}
+
+export function runnerPromptText({ content }: { readonly content?: unknown }): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  assert.equal(array(content).length, 1, "Expected one text content block");
+  return textAt(content);
+}
+
+export async function assertRunnerProviderPrompts(
+  { owner, sdk }: Pick<Launch, "owner" | "sdk">,
+  messages: readonly Record<string, unknown>[],
+  prompts: readonly string[],
+  label: string,
+): Promise<void> {
+  // Detect native attribution without using the native projector to generate expectations.
+  const projectsOrigins = "projectUserMessage" in (await loadNativeAI(sdk));
+  assert.deepEqual(
+    messages.filter((message) => message["role"] === "user").map(runnerPromptText),
+    prompts.map((prompt) => (projectsOrigins ? `[parent:${owner}] ${prompt} [/parent]` : prompt)),
+    label,
+  );
 }
 
 export function resultPath(base: string, id: string): string {

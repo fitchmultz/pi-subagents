@@ -67,10 +67,18 @@ await test("real staggered result writes do not reconcile idle siblings", async 
     write(path.join(run, "admissions", `${id}.json`), { id, action: "run", at: 1 });
   }
   const delivered: string[] = [];
+  const watchdogs: unknown[] = [];
   t.mock.method(
     native.pi,
     "sendMessage",
-    (message: Parameters<typeof native.pi.sendMessage>[0]) => {
+    (
+      message: Parameters<typeof native.pi.sendMessage>[0],
+      options?: Parameters<typeof native.pi.sendMessage>[1],
+    ) => {
+      if (message.customType === "agent-watchdog") {
+        watchdogs.push([record(message)["origin"], options]);
+        return;
+      }
       const { id } = record(message.details);
       assert.equal(typeof id, "string");
       delivered.push(String(id));
@@ -139,9 +147,20 @@ await test("real staggered result writes do not reconcile idle siblings", async 
   for (const [index, id] of ids.entries()) {
     const idleDir = path.join(base, ids.at(-1) ?? "");
     const last = index === ids.length - 1;
-    if (last) {
+    if (index === ids.length - 2) {
       idle = false;
       t.mock.timers.tick(180_000);
+      assert.deepEqual(
+        watchdogs,
+        [
+          [
+            { kind: "extension", name: "subagents" },
+            { triggerTurn: true, deliverAs: "steer" },
+          ],
+        ],
+        "the due watchdog steers without waiting for the busy parent to settle",
+      );
+      idle = true;
     }
     stats.mock.resetCalls();
     opens.mock.resetCalls();
@@ -149,9 +168,14 @@ await test("real staggered result writes do not reconcile idle siblings", async 
     exists.mock.resetCalls();
     write(path.join(base, id, "result.json"), { id, owner, status: "completed", endedAt: index });
     if (last) {
+      idle = false;
+      t.mock.timers.tick(180_000);
+      assert.equal(delivered.at(-1), id, "an already saved result wins over a due watchdog");
+      assert.equal(watchdogs.length, 1);
+      // Advancing three minutes also runs intentional recovery sweeps, not watch-driven scans.
+      lists.mock.resetCalls();
       idle = true;
       coordinator.settled();
-      assert.equal(delivered.at(-1), id, "an already saved result wins over a due watchdog");
     }
     await t.waitFor(() => assert.equal(delivered.length, index + 1), { interval: 5 });
     if (index < ids.length - 2) {

@@ -110,6 +110,7 @@ export async function verifyReceipt(fixture) {
   assert.equal(observedRequest.root, manager.getSessionId());
   assert.equal(observedRequest.parent, manager.getSessionId());
   const nativeContext = JSON.stringify(observedRequest.context);
+  assert.equal(nativeContext.split(JSON.stringify(prompt).slice(1, -1)).length, 2);
   assert.match(nativeContext, /NATIVE_PROJECT_INSTRUCTION_4289/);
   assert.doesNotMatch(nativeContext, /OBSOLETE_PROFILE_BODY|<subagent_role>|<task>/);
   fs.writeFileSync(

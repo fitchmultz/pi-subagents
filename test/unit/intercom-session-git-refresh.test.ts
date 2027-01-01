@@ -244,9 +244,12 @@ nodeIt(
           clearTimer: () => undefined,
           drain: () => Promise.resolve(),
           flush: () => undefined,
+          pause: () => undefined,
+          preparing: () => undefined,
           redeliver: () => Promise.resolve(),
           reset: () => undefined,
           restoring: undefined,
+          resume: () => undefined,
           schedule: () => {
             schedules += 1;
           },

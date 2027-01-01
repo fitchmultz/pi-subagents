@@ -233,49 +233,63 @@ nodeTest(
 );
 
 nodeTest(
-  "busy main defers until the boundary and drops a check when the run settled",
+  "a busy main receives the due check as a steer and a saved result takes the next deadline",
   async (t) => {
-    const { session, finish, types, faux } = await timedMain(t, ["first"]);
+    const { session, finish, types, faux, send } = await timedMain(t, ["first"]);
     const duringGeneration: string[][] = [];
+    let nextRequest = "";
     faux.setResponses([
       () => {
         t.mock.timers.tick(180_000);
         duringGeneration.push(types());
         return fauxAssistantMessage("Busy.");
       },
-      fauxAssistantMessage("Checked."),
+      (context) => {
+        nextRequest = JSON.stringify(context.messages);
+        return fauxAssistantMessage("Checked.");
+      },
       () => {
+        finish("first");
         t.mock.timers.tick(180_000);
         duringGeneration.push(types());
-        finish("first");
         return fauxAssistantMessage("Still busy.");
       },
       fauxAssistantMessage("Done."),
     ]);
     await session.prompt("Work.");
     assert.deepEqual(types(), ["agent-watchdog"]);
+    assert.deepEqual(send.mock.calls[0]?.arguments[1], {
+      triggerTurn: true,
+      deliverAs: "steer",
+    });
+    assert.equal(nextRequest.split("Active child check-in").length, 2);
     await session.prompt("More work.");
-    assert.deepEqual(duringGeneration, [[], ["agent-watchdog"]]);
+    assert.deepEqual(duringGeneration, [
+      ["agent-watchdog"],
+      ["agent-watchdog", "agent-completion"],
+    ]);
     assert.deepEqual(types(), ["agent-watchdog", "agent-completion"]);
   },
 );
 
 nodeTest(
-  "agent_runs inspects one run during a pending check and list covers only its returned page",
+  "agent_runs refreshes the inspected run and only the returned list page before an expiry",
   async (t) => {
     const { session, types, faux, send } = await timedMain(t, ["first", "second", "third"]);
     faux.setResponses([
       runsCall("page", { action: "list", offset: 2 }),
       fauxAssistantMessage("Listed."),
-      () => {
-        t.mock.timers.tick(90_000);
-        return runsCall("one", { action: "inspect", id: "first" });
-      },
+      runsCall("one", { action: "inspect", id: "first" }),
       fauxAssistantMessage("Inspected."),
+      fauxAssistantMessage("Checked."),
     ]);
     t.mock.timers.tick(90_000);
     await session.prompt("List.");
+    t.mock.timers.tick(89_999);
     await session.prompt("Inspect.");
+    assert.deepEqual(types(), []);
+    t.mock.timers.tick(1);
+    await session.waitForIdle();
     assert.deepEqual(types(), ["agent-watchdog"]);
     const details = record(send.mock.calls[0]?.arguments[0].details);
     assert.equal(details["overdueCount"], 1);
@@ -283,22 +297,23 @@ nodeTest(
   },
 );
 
-nodeTest("overdue inspection cancels a deferred check and starts a fresh deadline", async (t) => {
+nodeTest("inspection refreshes the deadline after an already delivered check", async (t) => {
   const { session, types, faux } = await timedMain(t, ["first"]);
   faux.setResponses([
-    () => {
-      t.mock.timers.tick(180_000);
-      return runsCall("one", { action: "inspect", id: "first" });
-    },
+    fauxAssistantMessage("Checked first."),
+    runsCall("one", { action: "inspect", id: "first" }),
     fauxAssistantMessage("Inspected."),
     fauxAssistantMessage("Checked."),
   ]);
+  t.mock.timers.tick(180_000);
+  await session.waitForIdle();
+  t.mock.timers.tick(90_000);
   await session.prompt("Inspect.");
   t.mock.timers.tick(179_999);
-  assert.deepEqual(types(), []);
+  assert.deepEqual(types(), ["agent-watchdog"]);
   t.mock.timers.tick(1);
   await session.waitForIdle();
-  assert.deepEqual(types(), ["agent-watchdog"]);
+  assert.deepEqual(types(), ["agent-watchdog", "agent-watchdog"]);
 });
 
 nodeTest("short-prefix stop resets the resolved run deadline", async (t) => {

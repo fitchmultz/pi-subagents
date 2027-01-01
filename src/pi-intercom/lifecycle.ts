@@ -1,6 +1,10 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
+import {
+  getDeferredBranch,
+  getDeferredEntries,
+  lastAssistantMessage,
+} from "../shared/session-entries.ts";
 import type { IntercomConfig } from "./config.ts";
 import { buildPresenceIdentity, WORKER_STARTED_AT, type IntercomLineage } from "./identity.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
@@ -86,6 +90,7 @@ export class IntercomLifecycle {
   private transportPeer?: TransportState | undefined;
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
+  private turnAborted = false;
   private activeSubagentCount: number | undefined;
   private restoreLeads: ((branch: readonly SessionEntry[]) => void) | undefined;
   private workingOnText: string | undefined;
@@ -109,8 +114,14 @@ export class IntercomLifecycle {
   get currentSessionId(): string | null {
     return this.state.kind === "inactive" ? null : this.state.sessionId;
   }
+  get parentSessionId(): string | undefined {
+    return this.lineage?.parentSessionId;
+  }
   get lastTurnError(): string | undefined {
     return this.turnError;
+  }
+  get lastTurnAborted(): boolean {
+    return this.turnAborted;
   }
   get activeSubagents(): number | undefined {
     return this.activeSubagentCount;
@@ -280,17 +291,16 @@ export class IntercomLifecycle {
   syncTurnError(ctx: Pick<ExtensionContext, "sessionManager">): void {
     const branch = getDeferredBranch(ctx.sessionManager);
     this.restoreLeads?.(branch);
-    const latest = branch.findLast(
-      (entry) => entry.type === "message" && entry.message.role === "assistant",
-    );
-    this.turnError =
-      latest?.type === "message" ? getSanitizedAssistantError(latest.message) : undefined;
+    const latest = lastAssistantMessage(branch);
+    this.turnError = getSanitizedAssistantError(latest);
+    this.turnAborted = latest?.stopReason === "aborted";
   }
   recordTurnOutcome(message: unknown): boolean {
     if (!isRecord(message) || message["role"] !== "assistant") {
       return false;
     }
     const next = getSanitizedAssistantError(message);
+    this.turnAborted = message["stopReason"] === "aborted";
     if (this.turnError === next) {
       return false;
     }

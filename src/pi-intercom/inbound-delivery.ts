@@ -8,11 +8,14 @@ import type {
 } from "./runtime-types.ts";
 import { runCooperatively } from "../shared/cooperative.ts";
 import { textSpan } from "../shared/message-text.ts";
+import type { Attributed, MessageOrigin } from "../shared/message-origin.ts";
 import { asError } from "./validation.ts";
 import { formatInboundHeader, formatMessageBody } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
+import { nativePeerId } from "./session-targets.ts";
 
-type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "deliveryMode" | "live">;
+type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "deliveryMode" | "live"> &
+  Partial<Pick<Readonly<IntercomLifecycle>, "lastTurnAborted" | "parentSessionId">>;
 type Journal = Readonly<
   Pick<
     InboundJournal,
@@ -53,10 +56,20 @@ type DeliveryPhase = DeliveryWork &
 
 const QUEUE_FALLBACK_DELAYS_MS = [200, 500, 1000, 2000] as const;
 
+// Pi can finish a trigger started by the outgoing extension after reload. The
+// native manager survives reload even though the new owner missed before_agent_start.
+const preparingTriggersKey = Symbol.for("@fitchmultz/pi-subagents/intercom-preparing-triggers");
+const processState: typeof globalThis & {
+  [preparingTriggersKey]?: WeakMap<ExtensionContext["sessionManager"], string>;
+} = globalThis;
+processState[preparingTriggersKey] ??= new WeakMap();
+const preparingTriggers = processState[preparingTriggersKey];
+
 /** Owns cooperative inbound batches, restoration and the flush timer. */
 export class InboundDeliveryOwner {
   private timer: NodeJS.Timeout | null = null;
   private queueBackoffStep = 0;
+  private paused = false;
   private phase: DeliveryPhase = {
     kind: "active",
     restoration: { kind: "idle" },
@@ -64,11 +77,14 @@ export class InboundDeliveryOwner {
   };
   private readonly pi: ExtensionAPI;
   private readonly lifecycle: Lifecycle;
+  private readonly parentPeerId: string | undefined;
   private readonly journal: Journal;
   private readonly hooks: DeliveryHooks;
   constructor(pi: ExtensionAPI, lifecycle: Lifecycle, journal: Journal, hooks: DeliveryHooks) {
     this.pi = pi;
     this.lifecycle = lifecycle;
+    this.parentPeerId =
+      lifecycle.parentSessionId === undefined ? undefined : nativePeerId(lifecycle.parentSessionId);
     this.journal = journal;
     this.hooks = hooks;
   }
@@ -116,6 +132,7 @@ export class InboundDeliveryOwner {
     this.clearTimer();
   }
   async start(ctx: ExtensionContext, reason: string, generation: number): Promise<void> {
+    this.paused = ctx.signal === undefined && this.lifecycle.lastTurnAborted === true;
     this.journal.reset();
     const controller = new AbortController();
     const task = Promise.resolve().then(() =>
@@ -154,7 +171,7 @@ export class InboundDeliveryOwner {
     this.journal.reconcileConsumed(ctx);
   }
   schedule(delayMs = 200): void {
-    if (!this.lifecycle.live()) {
+    if (this.paused || !this.lifecycle.live()) {
       return;
     }
     if (delayMs === 0) {
@@ -172,6 +189,20 @@ export class InboundDeliveryOwner {
       );
     }, delayMs);
     this.timer.unref();
+  }
+  pause(): void {
+    this.paused = true;
+    this.clearTimer();
+  }
+  resume(): void {
+    this.paused = false;
+  }
+  preparing(ctx: ExtensionContext, id: string | undefined): void {
+    if (id === undefined) {
+      preparingTriggers.delete(ctx.sessionManager);
+    } else {
+      preparingTriggers.set(ctx.sessionManager, id);
+    }
   }
   private scheduleQueueFallback(): void {
     const delayMs =
@@ -257,6 +288,7 @@ export class InboundDeliveryOwner {
   private live(generation: number): boolean {
     return (
       this.phase.kind !== "draining" &&
+      !this.paused &&
       this.lifecycle.generation === generation &&
       this.lifecycle.live() !== null
     );
@@ -292,17 +324,16 @@ export class InboundDeliveryOwner {
       return;
     }
     const mode = this.lifecycle.deliveryMode(ctx);
-    const queued = this.journal.queued();
-    const handoffs = this.journal.unconsumed();
+    const startingId = mode === "trigger" ? undefined : preparingTriggers.get(ctx.sessionManager);
+    const entries = this.journal.queued(true, startingId);
     if (mode === "queue") {
       // session_compact fires before the SDK clears busy, and later hooks may still be awaiting.
-      if (queued.length > 0 || handoffs.length > 0) {
+      if (entries.length > 0) {
         this.scheduleQueueFallback();
       }
       return;
     }
     if (mode === "trigger") {
-      const entries = queued.length > 0 ? [...handoffs, ...queued] : handoffs;
       if (entries.length === 0) {
         return;
       }
@@ -311,10 +342,10 @@ export class InboundDeliveryOwner {
         generation,
       );
     }
-    if (queued.length === 0) {
+    if (entries.length === 0) {
       return;
     }
-    return this.runBatch(() => runCooperatively(this.sendSteers(queued, generation)), generation);
+    return this.runBatch(() => runCooperatively(this.sendSteers(entries, generation)), generation);
   }
   private messageOptions(delivery: InboundDelivery): {
     readonly triggerTurn?: boolean;
@@ -333,7 +364,7 @@ export class InboundDeliveryOwner {
     if (!ctx || !this.journal.owns(entry)) {
       return;
     }
-    if (this.phase.kind === "draining") {
+    if (this.phase.kind === "draining" || this.paused || ctx.signal?.aborted === true) {
       this.queue(entry);
       return;
     }
@@ -355,15 +386,30 @@ export class InboundDeliveryOwner {
       this.journal.markNative(entry.message.id);
     }
   }
-  private nativeMessage(entry: InboundMessageEntry): Parameters<ExtensionAPI["sendMessage"]>[0] {
+  private nativeMessage(
+    entry: InboundMessageEntry,
+  ): Attributed<Parameters<ExtensionAPI["sendMessage"]>[0]> {
     const hint = entry.message.replyHint;
     const publication = hint
       ? `\n\nTo publish a correlated reply, use ${hint.tool} with commandId ${hint.commandId}.`
       : "";
     const header = `${formatInboundHeader(entry.from, entry.message, "pi")}${publication}\n\n`;
     const { content, ...message } = entry.message;
+    let kind: MessageOrigin["kind"] = "agent";
+    if (entry.from.id === this.parentPeerId) {
+      kind = "parent";
+    } else if (
+      entry.from.durableMailbox === true ||
+      (entry.from.relaySenderId !== undefined && entry.from.nativeSender !== true)
+    ) {
+      kind = "unknown";
+    }
     return {
       customType: "intercom_message",
+      origin: {
+        kind,
+        name: entry.from.name ?? entry.from.originPeer ?? entry.from.id,
+      },
       content: header + formatMessageBody(entry.message),
       display: true,
       // The transport text excludes formatted attachments, even when it contains their delimiters.
@@ -381,9 +427,7 @@ export class InboundDeliveryOwner {
     if (this.journal.size === 0 || ctx.hasPendingMessages()) {
       return;
     }
-    const queued = this.journal.queued();
-    const unconsumed = this.journal.unconsumed();
-    const entries = queued.length > 0 ? [...unconsumed, ...queued] : unconsumed;
+    const entries = this.journal.queued(true);
     if (entries.length === 0) {
       return;
     }

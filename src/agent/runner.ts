@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { ValidatedTarget } from "./preflight.ts";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
+import type { Attributed } from "../shared/message-origin.ts";
 import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
 import { STOP_ESCALATION_TIMEOUT_MS, type Command, type Launch, type Result } from "./contracts.ts";
 import { withRuntime, runDirectory, safeId, savedLaunch, write } from "./storage.ts";
@@ -281,8 +282,12 @@ class Actor {
         if (launch.persistent === true) {
           assertDeadlineRenewable(session);
         }
-        const prompt = session.prompt(launch.prompt, {
+        const options: Attributed<NonNullable<Parameters<AgentSession["prompt"]>[1]>> & {
+          rejectWhenBusy: true;
+        } = {
           expandPromptTemplates: false,
+          rejectWhenBusy: true,
+          origin: { kind: "parent", name: launch.owner },
           preflightResult: (result) => {
             if (this.stopping) {
               context.ctx.abort();
@@ -298,7 +303,8 @@ class Actor {
               disposition = "handled";
             }
           },
-        });
+        };
+        const prompt = session.prompt(launch.prompt, options);
         void prompt.catch(() => {
           // Stop abandons the unresolved prompt; its later failure stays observed here.
         });
@@ -510,21 +516,27 @@ class Actor {
       case "run":
         this.run(launch);
         return;
-      case "steer":
+      case "steer": {
         if (session.isIdle && this.work.wait) {
-          this.work.wait.guide(command.prompt);
+          this.work.wait.guide(command.prompt, launch.owner);
           return;
         }
         // Synchronous native queue admission cannot turn into an idle prompt after an await.
-        session.agent.steer({
+        const message: Attributed<
+          Extract<Parameters<typeof session.agent.steer>[0], { role: "user" }>
+        > = {
           role: "user",
           content: [{ type: "text", text: command.prompt }],
           timestamp: Date.now(),
-        });
+          origin: { kind: "parent", name: launch.owner },
+        };
+        session.agent.steer(message);
         if (this.work.kind === "running") {
           // Only preempt our extended wait; abortRetry() cancels Pi's retry and resets its budget.
           this.work.retryBackoff?.abort();
         }
+        break;
+      }
     }
   }
   private shouldExit(): boolean {

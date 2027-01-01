@@ -9,6 +9,7 @@ import type {
   SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
+import { getDeferredBranch, lastAssistantMessage } from "../shared/session-entries.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { stalledMarker } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
@@ -82,6 +83,7 @@ export class CompletionCoordinator {
   private unconsumedBytes = 0;
   private hasReports = false;
   private deferred = false;
+  private stopped = false;
   private deferredPhase?: DeferredPhase | undefined;
   private flush?: NodeJS.Immediate | undefined;
   private flushRecheck?: NodeJS.Timeout | undefined;
@@ -109,6 +111,11 @@ export class CompletionCoordinator {
   }
 
   start(binding: AttachmentBinding): void {
+    const { context } = binding;
+    // Reattach before polling without turning a saved Stop into an idle wake.
+    this.stopped =
+      context.signal === undefined &&
+      lastAssistantMessage(getDeferredBranch(context.sessionManager))?.stopReason === "aborted";
     this.binding = binding;
     this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
       invalidateInventoryMembership(binding);
@@ -318,6 +325,9 @@ export class CompletionCoordinator {
     return true;
   }
   private deliveryDeferred(context: ExtensionContext): boolean {
+    if (this.stopped || context.signal?.aborted === true) {
+      return true;
+    }
     if (this.deferredPhase === undefined) {
       return false;
     }
@@ -369,8 +379,7 @@ export class CompletionCoordinator {
       this.binding === binding &&
       this.watchdog.pending &&
       notices.length === 0 &&
-      (check === "boundary" || context.isIdle()) &&
-      !context.hasPendingMessages()
+      (check === "expiry" || check === "boundary" || context.isIdle())
     ) {
       this.watchdog.deliver(this.pi, base, active, now);
     }
@@ -473,6 +482,10 @@ export class CompletionCoordinator {
     }
   }
   startAgent(event: AgentStartEvent & PendingSteeringPreview, context: ExtensionContext): void {
+    if (this.stopped) {
+      this.stopped = false;
+      this.scan();
+    }
     if (this.awaitingBeforeRequest) {
       return;
     }
@@ -727,10 +740,11 @@ export class CompletionCoordinator {
       this.wake();
     }
   }
-  readonly settled = (): void => {
+  readonly settled = (aborted = false): void => {
     // A fresh delivery wave or watchdog decision must see publications ahead of
     // their watch hints. A drained completion turn can take the ordinary path.
     const verifyPending = !this.hasReports || this.deferred || this.watchdog.pending;
+    this.stopped = aborted;
     this.resetWave();
     this.clearDeferredPhase();
     if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
@@ -748,6 +762,7 @@ export class CompletionCoordinator {
     this.stalledChildrenCount = 0;
     this.resetWave();
     this.deferred = false;
+    this.stopped = false;
     this.clearDeferredPhase();
     this.watchdog.close();
     this.schedule.cancel();

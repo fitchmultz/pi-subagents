@@ -60,9 +60,12 @@ nodeTest(
           clearTimer: () => undefined,
           drain: async () => undefined,
           flush: () => undefined,
+          pause: () => undefined,
+          preparing: () => undefined,
           redeliver: async () => undefined,
           reset: () => undefined,
           restoring: undefined,
+          resume: () => undefined,
           schedule: () => undefined,
           start: async () => undefined,
         };

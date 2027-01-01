@@ -12,6 +12,7 @@ import {
   createAgentSessionServices,
   SessionManager,
   SettingsManager,
+  type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
@@ -31,6 +32,7 @@ async function startSdkRuntime(
   t: TestContext,
   storage: "file-backed" | "in-memory",
   faux = fauxProvider(),
+  observe?: ExtensionFactory,
 ) {
   const cwd = process.cwd();
   const agentDir = getPiAgentDir();
@@ -45,10 +47,16 @@ async function startSdkRuntime(
       const services = await createAgentSessionServices({
         cwd,
         agentDir,
-        settingsManager: SettingsManager.inMemory(),
+        settingsManager: SettingsManager.inMemory({ steeringMode: "all" }),
         resourceLoaderOptions: {
           noExtensions: true,
-          extensionFactories: [agents, (pi) => pi.registerProvider(faux.provider)],
+          extensionFactories: [
+            agents,
+            (pi) => {
+              pi.registerProvider(faux.provider);
+              return observe?.(pi);
+            },
+          ],
         },
       });
       return {
@@ -69,40 +77,48 @@ async function startSdkRuntime(
   return runtime;
 }
 
+function publishReport(base: string, run: Launch): void {
+  fs.writeFileSync(path.join(runDirectory(base, run.id), "output.txt"), `Report: ${run.id}`);
+  writeSettledResult(base, run);
+}
+
 nodeTest(
-  "resuming a main wakes once for children finished before and after the session switch",
+  "resuming a stopped main waits for human input, then presents the backlog in one request",
   async (t) => {
     const faux = fauxProvider();
-    const runtime = await startSdkRuntime(t, "file-backed", faux);
+    const activity: unknown[] = [];
+    const runtime = await startSdkRuntime(t, "file-backed", faux, (pi) => {
+      pi.events.on("pi-subagents:children-active", (flag) => activity.push(flag));
+    });
     const { session } = runtime;
     const owner = session.sessionManager.getSessionId();
     const base = ownerDirectory(getPiAgentDir(), owner);
     const first = writeLaunch(base, owner, "first");
     const second = writeLaunch(base, owner, "second");
     const away = writeLaunch(base, owner, "third");
-    const publish = (run: Launch) => {
-      fs.writeFileSync(path.join(runDirectory(base, run.id), "output.txt"), `Report: ${run.id}`);
-      writeSettledResult(base, run);
-    };
+    spawnSdkChild(t, owner, "held");
     const received: string[][] = [];
     faux.setResponses([
       fauxAssistantMessage("Ready."),
       async (_, options) => {
         assert.ok(options?.signal !== undefined);
-        publish(first);
-        publish(second);
+        publishReport(base, first);
+        publishReport(base, second);
         await once(options.signal, "abort");
         return fauxAssistantMessage("Aborted.");
       },
       ({ messages }) => {
-        received.push(messages.flatMap((m) => contentText(m.content).match(/Report: \w+/g) ?? []));
+        received.push(
+          messages.flatMap(
+            (m) => contentText(m.content).match(/Resume after Stop|Report: \w+/g) ?? [],
+          ),
+        );
         return fauxAssistantMessage("Received.");
       },
     ]);
     await session.prompt("Start the main.");
     const file = session.sessionFile;
     assert.ok(file !== undefined);
-    session.agent.steeringMode = "all";
     const busy = session.prompt("Work while the children finish.");
     const queued = () =>
       session.agent
@@ -112,12 +128,25 @@ nodeTest(
     await Promise.all([session.abort(), busy]);
     assert.equal(queued().length, 2, "Escape leaves both notices queued");
     await runtime.newSession();
-    publish(away);
+    publishReport(base, away);
+    activity.length = 0;
     await runtime.switchSession(file);
-    await until(() => received.length > 0, "recovered backlog wakes the main", 5_000);
+    await until(() => activity.includes(true), "resumed coordinator polls child inventory", 5_000);
     await runtime.session.waitForIdle();
-    assert.deepEqual(received, [["Report: first", "Report: second", "Report: third"]]);
-    assert.equal(faux.state.callCount, 3, "one resumed request");
+    assert.equal(faux.state.callCount, 2, "session navigation does not lift Stop");
+    assert.equal(
+      runtime.session.sessionManager
+        .getEntries()
+        .filter(
+          (entry) => entry.type === "custom_message" && entry.customType === "agent-completion",
+        ).length,
+      0,
+    );
+    await runtime.session.prompt("Resume after Stop");
+    assert.deepEqual(received, [
+      ["Resume after Stop", "Report: first", "Report: second", "Report: third"],
+    ]);
+    assert.equal(faux.state.callCount, 3, "one request after human input");
     const receipts = runtime.session.sessionManager
       .getEntries()
       .filter(
@@ -127,7 +156,34 @@ nodeTest(
   },
 );
 
-function spawnSdkChild(t: TestContext, owner: string) {
+nodeTest("resuming an idle main wakes once for a report finished while away", async (t) => {
+  const faux = fauxProvider();
+  const runtime = await startSdkRuntime(t, "file-backed", faux);
+  const { session } = runtime;
+  const owner = session.sessionManager.getSessionId();
+  const base = ownerDirectory(getPiAgentDir(), owner);
+  const away = writeLaunch(base, owner, "away");
+  const received: string[][] = [];
+  faux.setResponses([
+    fauxAssistantMessage("Ready."),
+    ({ messages }) => {
+      received.push(messages.flatMap((m) => contentText(m.content).match(/Report: \w+/g) ?? []));
+      return fauxAssistantMessage("Received.");
+    },
+  ]);
+  await session.prompt("Start the main.");
+  const file = session.sessionFile;
+  assert.ok(file !== undefined);
+  await runtime.newSession();
+  publishReport(base, away);
+  await runtime.switchSession(file);
+  await until(() => received.length > 0, "the waiting report wakes the main", 5_000);
+  await runtime.session.waitForIdle();
+  assert.deepEqual(received, [["Report: away"]]);
+  assert.equal(faux.state.callCount, 2);
+});
+
+function spawnSdkChild(t: TestContext, owner: string, id = "sdk-detached") {
   const base = ownerDirectory(getPiAgentDir(), owner);
   const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
     detached: true,
@@ -140,10 +196,10 @@ function spawnSdkChild(t: TestContext, owner: string) {
   });
   const pid = sleeper.pid;
   assert.ok(pid !== undefined);
-  const launch = writeLaunch(base, owner, "sdk-detached");
+  const launch = writeLaunch(base, owner, id);
   write(path.join(conversation(base, launch), "actor.lock", "process.json"), {
     ...ownIdentity(pid),
-    token: "sdk-detached",
+    token: id,
   });
   return { sleeper, pid };
 }

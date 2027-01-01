@@ -69,7 +69,17 @@ type Journal = Readonly<
 type InboundDeliveryHandle = Readonly<
   Pick<
     InboundDeliveryOwner,
-    "clearTimer" | "drain" | "flush" | "redeliver" | "reset" | "restoring" | "schedule" | "start"
+    | "clearTimer"
+    | "drain"
+    | "flush"
+    | "pause"
+    | "preparing"
+    | "redeliver"
+    | "reset"
+    | "restoring"
+    | "resume"
+    | "schedule"
+    | "start"
   >
 >;
 
@@ -243,6 +253,7 @@ export class IntercomSessionEvents {
     this.pi.on("before_agent_start", async (event, ctx) => {
       const id =
         event.messageType === "custom" ? inboundIdFromCustomMessage(event.message) : undefined;
+      delivery.preparing(ctx, id);
       if (id === undefined) {
         return;
       }
@@ -286,19 +297,25 @@ export class IntercomSessionEvents {
       }
       lifecycle.agentStart();
       connection.syncStatus();
+      delivery.resume();
       return delivery.flush();
     });
-    this.pi.on("agent_settled", async (_event, ctx) => {
+    this.pi.on("agent_settled", async (event, ctx) => {
       if (!lifecycle.live(ctx) || ctx.signal) {
         return;
       }
       const generation = lifecycle.generation;
       this.syncExplicitContextReset(ctx);
       lifecycle.agentSettled();
+      delivery.preparing(ctx, undefined);
       connection.syncStatus();
       const forceGitRefresh = this.gitMayHaveChanged;
       this.gitMayHaveChanged = false;
       connection.refreshGitContext({ force: forceGitRefresh });
+      if (event.aborted) {
+        delivery.pause();
+        return;
+      }
       await delivery.redeliver(ctx, generation);
       if (
         lifecycle.live(ctx, generation) &&
