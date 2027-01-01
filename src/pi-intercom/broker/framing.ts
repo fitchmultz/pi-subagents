@@ -2,6 +2,7 @@ import type { Socket } from "node:net";
 import type { Writable } from "node:stream";
 import type { SessionInfo } from "../types.ts";
 import { errorMessage } from "../../shared/unknown.ts";
+import type { RecoveryHint } from "./recovery.ts";
 
 export function writableSocket(socket: Socket): boolean {
   return !socket.destroyed && socket.writable && !socket.writableEnded;
@@ -26,6 +27,7 @@ export function sessionListFrames(
   infos: readonly SessionInfo[],
   stream: boolean,
   siblingRevision?: string,
+  discovery?: { readonly generation: string; readonly recovery?: RecoveryHint | undefined },
 ): string[] {
   if (!stream) {
     return [boundedJson({ type: "sessions", requestId, sessions: infos })];
@@ -54,7 +56,14 @@ export function sessionListFrames(
     frames.push(`${prefix}${batch.join(",")}]}`);
   }
   frames.push(
-    boundedJson({ type: "sessions", requestId, more: false, sessions: [], siblingRevision }),
+    boundedJson({
+      type: "sessions",
+      requestId,
+      more: false,
+      sessions: [],
+      siblingRevision,
+      ...discovery,
+    }),
   );
   return frames;
 }

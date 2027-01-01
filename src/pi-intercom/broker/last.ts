@@ -252,6 +252,11 @@ export class LastMessageRelay {
     input: UnknownRecord,
     reader: (id: string) => LastPeer | undefined,
     candidates = this.sessions,
+    refuse?: (
+      from: SessionInfo,
+      target: BrokerTarget,
+      candidates: readonly LastPeer[],
+    ) => string | undefined,
   ): void {
     const message = lastRequest(input);
     const { to, exact } = message.target;
@@ -263,6 +268,7 @@ export class LastMessageRelay {
     const [recipient] = targets;
     const via = targets.length === 1 && recipient ? reader(recipient.info.id) : undefined;
     const error =
+      refuse?.(from.info, message.target, targets) ??
       unavailable(targets, to, this.pending.size, { query: message.query, via }) ??
       (recipient && this.forward(from.info, message, recipient, via));
     if (error !== undefined) {

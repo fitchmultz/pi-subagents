@@ -114,7 +114,7 @@ export async function parkedPair(t: TestContext): Promise<{
         received.push(record(message)["id"]),
       );
       await child.connect(registration, id);
-      await child.listSessions(); // All retained messages precede this response.
+      assert.equal((await child.listSessions(id))[0]?.id, id); // Retained messages precede the reply.
       assert.deepEqual(received, [expected]);
       await child.disconnect();
     },

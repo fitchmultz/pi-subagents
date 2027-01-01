@@ -90,9 +90,11 @@ export class DeviceLeads {
   private scheduled?: NodeJS.Immediate | undefined;
   private readonly abort = new AbortController();
   private readonly peers: ReadonlyMap<string, ParkablePeer>;
+  private readonly exportPending: (() => boolean) | undefined;
 
-  constructor(peers: ReadonlyMap<string, ParkablePeer>) {
+  constructor(peers: ReadonlyMap<string, ParkablePeer>, exportPending?: () => boolean) {
     this.peers = peers;
+    this.exportPending = exportPending;
   }
 
   stop(): void {
@@ -172,6 +174,9 @@ export class DeviceLeads {
 
   private schedulePublication(changed: boolean, subscriber?: string): void {
     this.reload();
+    if (this.exportPending?.() === true) {
+      return;
+    }
     const { device, publishLeads, otherDevices } = this.config;
     if (device === undefined || publishLeads !== true || this.abort.signal.aborted) {
       return;

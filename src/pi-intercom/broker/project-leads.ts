@@ -15,6 +15,11 @@ import type { DeviceLeads } from "./device-leads.ts";
 
 type Peers = ReadonlyMap<string, ParkablePeer>;
 
+type LeadPresence = {
+  readonly info: Pick<SessionInfo, "gitRepo" | "projectId" | "machineKey">;
+  readonly lead?: Pick<ActiveLead, "signals"> | undefined;
+};
+
 function isMain(info: SessionInfo): boolean {
   return (
     info.incarnation !== undefined &&
@@ -48,7 +53,7 @@ function signals(info: SessionInfo, request?: LeadSignals): LeadSignals | undefi
     : { repo: request.repo, refs, dependencies, hints: extra.hints };
 }
 
-function match(a: ParkablePeer, b: ParkablePeer): string | undefined {
+function match(a: LeadPresence, b: LeadPresence): string | undefined {
   if (!a.lead || !b.lead) {
     return;
   }
@@ -62,6 +67,12 @@ function match(a: ParkablePeer, b: ParkablePeer): string | undefined {
     return "local";
   }
   return a.lead.signals && b.lead.signals ? overlap(a.lead.signals, b.lead.signals) : undefined;
+}
+
+export function matchesRecoveringLead(from: ParkablePeer, peer: LeadPresence): boolean {
+  return isRemoteReader(from.info)
+    ? peer.lead?.signals !== undefined
+    : match(from, peer) !== undefined;
 }
 
 function referencesChanged(previous: SessionInfo, next: SessionInfo): boolean {

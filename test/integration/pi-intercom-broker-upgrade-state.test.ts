@@ -139,7 +139,7 @@ nodeTest(
     returned.on("error", () => undefined);
     await returned.connect(
       { ...base, name: "returned-child", parentSessionId: root },
-      "returned-child",
+      "observer-child",
     );
     const ids = (await returned.listSessions()).map((session) => session.id);
     assert.equal(ids.includes("orphan-child"), false);
