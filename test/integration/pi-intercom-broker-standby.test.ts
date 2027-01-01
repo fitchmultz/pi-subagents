@@ -4,16 +4,22 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test as nodeTest, type TestContext } from "node:test";
+import { loadSDK, packageRoot } from "../../src/agent/host.ts";
+import { MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
 import { readBrokerStatus } from "../../src/pi-intercom/broker/spawn.ts";
-import { json, numberValue, record, text } from "../support/assertions.ts";
+import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
+import { assertDefined, json, numberValue, record, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { entry, pidPath, runNode, startBroker } from "../support/pi-intercom-broker.ts";
 import {
+  connectPeer,
   connectRawPeer,
   encodedFrames,
   type RawBrokerPeer,
 } from "../support/pi-intercom-broker-harness.ts";
 import {
+  currentVersion,
   isolateUpgrade,
   release,
   stopReplacement,
@@ -156,6 +162,59 @@ nodeTest("ready standby routes promote together after old ordered admission", as
   assert.ok(Array.isArray(listed));
   assert.equal(record(listed[0])["name"], "fresh-name");
 });
+
+nodeTest(
+  "a native peer with a near-limit SDK session name upgrades without reconnecting",
+  async (t) => {
+    isolateUpgrade(t);
+    const old = await startBroker(t, release(t, "0.52.80"));
+    const oldExit = once(old, "exit");
+    const { SessionManager } = await loadSDK(packageRoot());
+    const cwd = "/tmp/fixture";
+    const journal = SessionManager.inMemory(cwd);
+    // Leave room for an ordinary native register, but not another enclosing frame.
+    const name = "x".repeat(MAX_FRAME_SIZE_BYTES - 560);
+    journal.appendSessionInfo(name);
+    assert.ok(journal.getSessionName() === name);
+    const id = nativePeerId(journal.getSessionId());
+    const incarnation = "01234567-0123-0123-0123-012345678901";
+    const applicationGuard = "01234567-0123-0123-0123-012345678902";
+    const peer = await connectPeer(
+      t,
+      {
+        name: journal.getSessionName(),
+        cwd,
+        model: "fixture",
+        rootSessionId: id,
+        incarnation,
+        applicationGuard,
+        guardedDelivery: 1,
+      },
+      { requestedId: id, availableSlots: () => 20 },
+    );
+    assert.ok((await peer.listSessions(id)).at(0)?.name === name);
+    const latest = `${name.slice(1)}y`;
+    peer.updatePresence({ name: latest });
+    assert.ok((await peer.listSessions(id)).at(0)?.name === latest);
+    const reconnects: string[] = [];
+    peer.on("reconnect", () => reconnects.push("reconnect"));
+    peer.on("disconnected", () => reconnects.push("disconnected"));
+
+    const receipt = json((await runNode(process.execPath, [entry, "--upgrade"])).stdout);
+    assert.equal(receipt["status"], "upgraded");
+    stopReplacement(t, numberValue(receipt["pid"]));
+    assert.deepEqual(await oldExit, [0, null]);
+    await waitFor(() => peer.brokerVersion === currentVersion, "original client on successor");
+    const promoted = (await peer.listSessions(id)).at(0);
+    assertDefined(promoted);
+    assert.equal(promoted.id, id);
+    assert.equal(promoted.rootSessionId, id);
+    assert.equal(promoted.incarnation, incarnation);
+    assert.equal(promoted.applicationGuard, applicationGuard);
+    assert.ok(promoted.name === latest);
+    assert.deepEqual(reconnects, []);
+  },
+);
 
 nodeTest("an unready candidate leaves the incumbent admitting requests", async (t) => {
   isolateUpgrade(t);

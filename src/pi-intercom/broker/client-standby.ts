@@ -183,6 +183,11 @@ export class ClientStandby {
 
   private async attach(active: Switch, registration: UnknownRecord): Promise<void> {
     const { offer } = active;
+    const identity = registration["session"];
+    if (!isRecord(identity)) {
+      throw new Error("Invalid standby registration identity");
+    }
+    const { cwd, model, rootSessionId, parentSessionId, incarnation, lastReader } = identity;
     const socket = await connectOwnedBrokerSocket(offer.socketPath, active.controller.signal);
     if (this.active !== active) {
       socket.destroy();
@@ -210,7 +215,12 @@ export class ClientStandby {
       type: "standby_attach",
       ticket: offer.ticket,
       generation: offer.generation,
-      registration,
+      // The incumbent sends final presence separately. Keep cwd/model for legacy
+      // candidate validation and retain the original lineage and capabilities.
+      registration: {
+        ...registration,
+        session: { cwd, model, rootSessionId, parentSessionId, incarnation, lastReader },
+      },
     });
   }
 
