@@ -71,7 +71,7 @@ async function joinObservedSocket(
   config: IntercomClientOptions,
   path: string,
   socket: BigIntStats | undefined,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<IntercomClient | undefined> {
   if (socket === undefined) {
     return;
@@ -79,7 +79,7 @@ async function joinObservedSocket(
   try {
     return await connect(session, config, signal);
   } catch (error) {
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     // connect() checks the socket path again; it can vanish before dial.
     if (!listenerMiss(error) && sameSocket(socket, observedSocket(path))) {
       throw error;
@@ -91,7 +91,7 @@ async function joinObservedSocket(
 async function readAvailability(
   path: string,
   socket: BigIntStats | undefined,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<"idle" | "changed" | "transition"> {
   const before = await readClaimOrderedOwner(signal);
   const current = observedSocket(path);
@@ -121,12 +121,12 @@ export async function joinBroker(
   signal?.throwIfAborted();
   const path = getBrokerSocketPath();
   const config = loadConfig();
-  const deadline = Date.now() + config.listTimeoutMs;
-  let retrySignal: AbortSignal | undefined;
+  // Start before the first dial: even a visible listener can pause registration.
+  const budget = AbortSignal.timeout(config.listTimeoutMs);
+  const attempt = signal === undefined ? budget : AbortSignal.any([signal, budget]);
   try {
     for (;;) {
-      const attempt = retrySignal ?? signal;
-      attempt?.throwIfAborted();
+      attempt.throwIfAborted();
       const socket = observedSocket(path);
       const client = await joinObservedSocket(session, config, path, socket, attempt);
       if (client !== undefined) {
@@ -138,23 +138,15 @@ export async function joinBroker(
         return;
       }
 
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new Error(UNAVAILABLE);
-      }
-      if (retrySignal === undefined) {
-        const budget = AbortSignal.timeout(remaining);
-        retrySignal = signal === undefined ? budget : AbortSignal.any([signal, budget]);
-      }
       if (availability === "transition") {
-        await sleep(Math.min(25, remaining), undefined, { signal: retrySignal });
+        await sleep(25, undefined, { signal: attempt });
       }
     }
   } catch (error) {
-    signal?.throwIfAborted();
-    if (retrySignal?.aborted === true) {
+    if (budget.aborted && attempt.reason === budget.reason) {
       throw new Error(UNAVAILABLE, { cause: error });
     }
+    attempt.throwIfAborted();
     throw error;
   }
 }

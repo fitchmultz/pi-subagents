@@ -8,20 +8,23 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import type { lastRequest } from "../../src/pi-intercom/broker/client-last.ts";
 import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
-import { brokerPidRecord } from "../../src/pi-intercom/broker/pid.ts";
+import { brokerPidRecord, candidatePaths } from "../../src/pi-intercom/broker/pid.ts";
 import { acquireSpawnClaim } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import {
   clearBrokerTransition,
   markBrokerTransition,
 } from "../../src/pi-intercom/broker/transition.ts";
 import { brokerPidPath, brokerSpawnLockPath } from "../../src/pi-intercom/broker/upgrade.ts";
+import { brokerPackageBuild } from "../../src/pi-intercom/broker/version.ts";
 import { intercomConfigPath } from "../../src/pi-intercom/config.ts";
 import { joinBroker } from "../../src/pi-intercom/remote-client.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import type { UnknownRecord } from "../../src/shared/unknown.ts";
 import { json, record, records, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { isolatedAgent, runNode, startBroker } from "../support/pi-intercom-broker.ts";
+import { connectRawPeer, runRemoteCli } from "../support/pi-intercom-broker-harness.ts";
 
 async function peer(t: TestContext, id: string, name: string) {
   const client = new IntercomClient();
@@ -141,6 +144,40 @@ const unavailable = {
   version: 1,
   error: "Intercom broker is temporarily unavailable; retry shortly.",
 };
+
+nodeTest("a fresh SSH read times out while the incumbent is still prepared", async (t) => {
+  isolatedAgent(t);
+  const config = intercomConfigPath();
+  mkdirSync(dirname(config));
+  writeFileSync(config, '{"listTimeoutMs":360}');
+  await startBroker(t);
+  const id = "reviewer-main";
+  const reviewer = await peer(t, id, "reviewer");
+  const control = await connectRawPeer(t);
+  const build = brokerPackageBuild();
+  control.write({
+    ...candidatePaths(brokerPidPath(), process.pid),
+    type: "prepare_upgrade",
+    version: build.version,
+    commit: (build.commit?.startsWith("a") === true ? "b" : "a").repeat(40),
+    upgrade: true,
+    pid: process.pid,
+  });
+  assert.equal((await control.nextFrame())["type"], "upgrade_prepared");
+  try {
+    const response = await runRemoteCli(
+      { version: 1, origin: "laptop", command: "list" },
+      { allowExitOne: true, timeoutMs: 1_100 },
+    );
+    assert.deepEqual(response, unavailable);
+  } finally {
+    control.socket.destroy();
+  }
+  await waitFor(async () => {
+    const rows = await reviewer.client.listSessions();
+    return rows.length === 1 && rows[0]?.id === id;
+  }, "incumbent to discard the timed-out registration after resuming");
+});
 
 nodeTest(
   "SSH discovery proves broker absence instead of treating a missing or refused socket as idle",

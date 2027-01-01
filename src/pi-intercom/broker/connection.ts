@@ -148,8 +148,10 @@ export class BrokerConnection {
         timeoutMs,
       );
       timer.unref();
+      // Before registration is confirmed, cancellation must not wait for a
+      // broker that may be holding the socket paused during a handoff.
       const abort =
-        signal && addAbortListener(signal, () => this.beginDisconnect(connectionCancelled()));
+        signal && addAbortListener(signal, () => this.failRegistration(connectionCancelled()));
       this.phase = { kind: "registering", resolve, reject, timer, abort };
       try {
         writeMessage(this.socket, registration);
