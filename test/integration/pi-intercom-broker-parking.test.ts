@@ -12,6 +12,43 @@ import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 import { connectPeer, connectRawPeer } from "../support/pi-intercom-broker-harness.ts";
 
 nodeTest(
+  "a legacy returning main gets the registration receipt before ordered wakes",
+  async (t) => {
+    isolatedAgent(t);
+    await startBroker(t);
+    const root = "ordered-wakes-root";
+    const base = { cwd: ".", model: "fixture", rootSessionId: root };
+    const lineage = { ...base, parentSessionId: root };
+    const sender = await connectPeer(t, lineage);
+    const a = await connectPeer(t, lineage, { requestedId: "ordered-first" });
+    const b = await connectPeer(t, lineage, { requestedId: "ordered-second" });
+    for (const child of [b, a]) {
+      const id = text(child.sessionId);
+      assert.equal(await child.park(), true);
+      await child.disconnect();
+      const receipt = await sender.send(
+        { to: id, exact: true },
+        { text: "wake after the parent returns" },
+      );
+      assert.equal(receipt.queued, true);
+    }
+    // A nonmatching direct ID must not hide the later main with the right root.
+    await connectPeer(
+      t,
+      { ...base, rootSessionId: "different-root" },
+      { requestedId: nativePeerId(root) },
+    );
+    const owner = await connectRawPeer(t, {
+      onError: "fail",
+      register: { requestedId: "returning-main", session: base, parking: true },
+    });
+    assert.equal(owner.registered?.["sessionId"], "returning-main");
+    assert.deepEqual(await owner.nextFrame(), { type: "wake", sessionId: "ordered-first" });
+    assert.deepEqual(await owner.nextFrame(), { type: "wake", sessionId: "ordered-second" });
+  },
+);
+
+nodeTest(
   "a parked child keeps its identity and admitted input until one genuine wake",
   async (t) => {
     isolatedAgent(t);

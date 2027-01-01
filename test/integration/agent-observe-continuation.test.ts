@@ -1,0 +1,125 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import * as path from "node:path";
+import { test as nodeTest } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { successorSchema } from "../../src/agent/contracts.ts";
+import { branchReports } from "../../src/agent/reports.ts";
+import { read, runDirectories, savedLaunch } from "../../src/agent/storage.ts";
+import { readCanonicalResult } from "../../src/agent/usage.ts";
+import { until, waitForCompletionTurn } from "../support/agent-observe-integration.ts";
+import { createObserveTuiSession } from "../support/agent-observe-tui.ts";
+import { assertDefined } from "../support/assertions.ts";
+
+nodeTest(
+  "native continuation keeps the failed attempt separate in Attention and All",
+  async (t) => {
+    const provider = path.resolve("test/fixtures/agent-observe-continuation.ts");
+    const { base, owner, runtime, terminal, shown, sendCommand } = await createObserveTuiSession(
+      t,
+      {
+        prefix: "observe-continuation-",
+        providerName: "observe-continuation",
+        observerMode: "extension",
+        perSessionServices: true,
+        additionalExtensionPaths: [provider],
+        settingsJson: {
+          extensions: [provider],
+          compaction: { enabled: false },
+          retry: { enabled: false },
+        },
+      },
+    );
+
+    await runtime.session.prompt("launch");
+    const launches = runDirectories(base).map((id) => savedLaunch(base, id, owner));
+    const first = launches.find((launch) => launch.name === "retry-child");
+    assertDefined(first);
+    const firstId = first.id;
+    await until(
+      () =>
+        launches.length === 2 &&
+        launches.every((launch) => readCanonicalResult(base, launch)?.status === "failed"),
+      "both native failures were saved",
+    );
+    await runtime.session.waitForIdle();
+
+    const attention = sendCommand("/agents");
+    await until(
+      () => shown().includes("Attention 2") && shown().includes("unrelated-child"),
+      "both unresolved failures are visible in Attention",
+      shown,
+    );
+    terminal.send("\x1b");
+    await attention;
+
+    await until(
+      () => branchReports(runtime.session.sessionManager).size === 2,
+      "both completion reports reached the parent",
+    );
+    await runtime.session.waitForIdle();
+    await runtime.session.prompt(`retry ${firstId}`, { streamingBehavior: "followUp" });
+    const linkFile = path.join(base, firstId, "successor.json");
+    await until(
+      () => read(linkFile, successorSchema) !== undefined,
+      "the parent published the continuation",
+    );
+    const link = read(linkFile, successorSchema);
+    assertDefined(link);
+    const retry = savedLaunch(base, link.id, owner);
+    assert.equal(retry.sessionFile, first.sessionFile);
+    assert.equal(retry.sessionId, first.sessionId);
+    await until(
+      () => readCanonicalResult(base, retry)?.status === "completed",
+      "native retry was saved on the same journal",
+    );
+    await waitForCompletionTurn(runtime.session, retry.id);
+    const manager = SessionManager.open(first.sessionFile);
+    const firstEntry = readCanonicalResult(base, first)?.terminalEntryId;
+    const retryEntry = readCanonicalResult(base, retry)?.terminalEntryId;
+    assertDefined(firstEntry);
+    assert.equal(retry.predecessorJournalPrefix, undefined, "an exact receipt needs no watermark");
+    assertDefined(retryEntry);
+    assert.ok(manager.getBranch(retryEntry).some((entry) => entry.id === firstEntry));
+    const journal = fs.readFileSync(first.sessionFile);
+
+    const history = sendCommand(`/agents ${firstId}`);
+    await until(
+      () =>
+        shown().includes("FIRST_ATTEMPT_REPORT") &&
+        shown().includes("Failed · end of transcript") &&
+        !shown().includes("Loading published content"),
+      "the original attempt remains readable",
+      shown,
+    );
+    assert.doesNotMatch(shown(), /RETRY_ASSIGNMENT|RETRY_SUCCEEDED/u);
+    assert.match(shown(), /Attention 1.*All 3/u);
+    assert.match(shown(), /Completed on retry/u);
+    terminal.send("\x1b");
+    await history;
+
+    const continued = sendCommand(`/agents ${retry.id}`);
+    await until(
+      () => shown().includes("RETRY_SUCCEEDED") && shown().includes("FIRST_ATTEMPT_REPORT"),
+      "All can read the retry and its inherited context",
+      shown,
+    );
+    assert.match(shown(), /includes earlier context/u);
+    assert.match(shown(), /Completed · end of transcript/u);
+    terminal.send("2");
+    terminal.send("a");
+    await until(
+      () => shown().includes("◉ Attention 1") && shown().includes("UNRELATED_FAILURE_REPORT"),
+      "the Attention jump still reaches the unrelated failure",
+      shown,
+    );
+    assert.deepEqual(
+      fs.readFileSync(first.sessionFile),
+      journal,
+      "observation leaves the journal unchanged",
+    );
+    terminal.send("\x1b");
+    await continued;
+  },
+);

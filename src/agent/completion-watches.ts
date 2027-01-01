@@ -5,6 +5,7 @@ import { actorKey } from "./actor-spawn.ts";
 import { stalledMarker } from "./activity.ts";
 import type { WaveBudget } from "./completion-budget.ts";
 import type { Launch } from "./contracts.ts";
+import type { InactiveRuns } from "./notification-inventory.ts";
 import { notifications } from "./notifications.ts";
 import { stamp, type ActorObservation, type PendingRun } from "./notification-scan-cache.ts";
 import { observeAlive, type ActorIdentity } from "./process.ts";
@@ -49,13 +50,15 @@ export class CompletionWatches {
   private observed = new Map<string, string>();
   private observerFiles = new Set<string>();
   private readonly dirtyObserverRunIds = new Set<string>();
+  private readonly observerMembershipIds = new Set<string>();
   private baseDir = "";
   private baseStamp: string | undefined;
   private ids: ReadonlySet<string> = new Set();
   private revalidateAll = true;
-  private launchChanged = false;
+  private readonly membershipHints = new Set<string>();
   private dirtyRunIds = new Set<string>();
   private pending: ReadonlyMap<string, PendingRun> = new Map();
+  private inactive: InactiveRuns = new Map();
   private remoteActors: readonly ActorIdentity[] = [];
   private readonly remoteRuns = new Map<string, Set<string>>();
   private checking: readonly ActorIdentity[] | undefined;
@@ -79,7 +82,9 @@ export class CompletionWatches {
     } else {
       this.dirtyRunIds.add(runId);
       // A local launch signal can precede or outlive the owner directory hint.
-      this.revalidateAll ||= !this.ids.has(runId);
+      if (!this.ids.has(runId)) {
+        this.membershipHints.add(runId);
+      }
       // A local actor-exit event names its conversation root, not necessarily
       // the attempt that was admitted when it exited.
       this.invalidateDirectory(path.join(this.baseDir, runId));
@@ -96,7 +101,7 @@ export class CompletionWatches {
   ): ReturnType<typeof notifications> & {
     readonly invalidated: ReadonlySet<string> | undefined;
     readonly observerRunIds: ReadonlySet<string> | undefined;
-    readonly launchChanged: boolean;
+    readonly observerMembershipIds: ReadonlySet<string>;
   } {
     this.baseDir = base;
     const currentBaseStamp = stamp(base);
@@ -109,24 +114,56 @@ export class CompletionWatches {
       dirtyRunIds: invalidated,
       ids: this.ids,
       pending: this.pending,
+      inactive: this.inactive,
       deferNotices,
     });
     this.acceptScan(result, currentBaseStamp);
-    const launchChanged = this.launchChanged;
-    this.launchChanged = false;
+    const observerMembershipIds = new Set(this.observerMembershipIds);
+    this.observerMembershipIds.clear();
     this.dirtyObserverRunIds.clear();
-    return Object.assign(result, { invalidated, observerRunIds, launchChanged });
+    return Object.assign(result, { invalidated, observerRunIds, observerMembershipIds });
   }
 
   private prepareScan(currentBaseStamp: string | undefined, verifyPending: boolean) {
-    if (currentBaseStamp !== this.baseStamp) {
-      // A replacement can leave an idle owner watching the old inode with no
-      // recovery probe. The stamp detects it without checking sibling watches.
-      if (this.watches.has(this.baseDir) && !this.unwatched.has(this.baseDir)) {
-        this.ensure(this.baseDir);
-      }
+    this.reconcileMembership(currentBaseStamp);
+    this.checkUnwatchedInputs();
+    if (verifyPending && !this.revalidateAll) {
+      this.addDirty(this.pending.keys());
+      this.checkInactiveRuns();
+    }
+    return this.revalidateAll ? undefined : this.dirtyRunIds;
+  }
+
+  private reconcileMembership(currentBaseStamp: string | undefined): void {
+    const baseChanged = currentBaseStamp !== this.baseStamp;
+    // A replacement can leave an idle owner watching the old inode with no
+    // recovery probe. The stamp detects it without checking sibling watches.
+    if (
+      baseChanged &&
+      this.watches.has(this.baseDir) &&
+      !this.unwatched.has(this.baseDir) &&
+      this.ensure(this.baseDir) === "armed"
+    ) {
       this.revalidateAll = true;
     }
+    if (
+      baseChanged ||
+      this.membershipHints.size > 0 ||
+      this.revalidateAll ||
+      this.unwatched.has(this.baseDir)
+    ) {
+      const changed = this.refreshMembership();
+      if (baseChanged && !this.revalidateAll) {
+        // A listing reports names, not their identities. An unexplained
+        // mutation can include a replacement at an unchanged name.
+        this.revalidateAll =
+          !changed.isSubsetOf(this.membershipHints) ||
+          (changed.size === 0 && this.membershipHints.isDisjointFrom(this.ids));
+      }
+    }
+  }
+
+  private checkUnwatchedInputs(): void {
     for (const directory of this.unwatched) {
       if (directory !== this.baseDir) {
         this.invalidateDirectory(directory);
@@ -139,21 +176,17 @@ export class CompletionWatches {
         }
       }
     }
-    if (verifyPending) {
-      for (const id of this.pending.keys()) {
-        this.dirtyRunIds.add(id);
-      }
-    }
-    if (this.revalidateAll || this.unwatched.has(this.baseDir)) {
-      this.refreshMembership();
-    }
-    return this.revalidateAll ? undefined : this.dirtyRunIds;
   }
 
-  private refreshMembership(): void {
+  private refreshMembership(): ReadonlySet<string> {
     const ids = new Set(runDirectories(this.baseDir));
-    this.revalidateAll ||= ids.size !== this.ids.size || !ids.isSubsetOf(this.ids);
+    const changed = ids.symmetricDifference(this.ids);
+    this.addDirty(changed);
+    for (const id of changed) {
+      this.observerMembershipIds.add(id);
+    }
     this.ids = ids;
+    return changed;
   }
 
   private captureObserved(invalidated: ReadonlySet<string> | undefined): void {
@@ -184,8 +217,10 @@ export class CompletionWatches {
     currentBaseStamp: string | undefined,
   ): void {
     this.pending = result.pending;
+    this.inactive = result.inactive;
     this.baseStamp = currentBaseStamp;
     this.revalidateAll = false;
+    this.membershipHints.clear();
     this.dirtyRunIds = new Set(result.outcome.kind === "partial" ? result.outcome.retryRunIds : []);
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
@@ -362,16 +397,7 @@ export class CompletionWatches {
   recover(): boolean {
     this.checkRemoteActors();
     let extraChanged = false;
-    if (pathStamp(this.baseDir) !== (this.baseStamp ?? "")) {
-      this.revalidateAll = true;
-    }
-    // A polled owner may gain a directory without a distinguishable timestamp.
-    try {
-      this.refreshMembership();
-    } catch {
-      // Reconciliation owns the diagnostic and retry if the listing is still unreadable.
-      this.revalidateAll = true;
-    }
+    const baseChanged = this.recoverMembership();
     for (const directory of this.watches.keys()) {
       const state = this.ensure(directory);
       if (state === "armed" || (state === "unwatched" && directory !== this.baseDir)) {
@@ -381,13 +407,36 @@ export class CompletionWatches {
     for (const files of this.directories.values()) {
       extraChanged = this.checkInputs(files) || extraChanged;
     }
-    this.recoverUnwatchedRuns();
+    this.checkInactiveRuns();
+    for (const [id, { probePid }] of this.pending) {
+      if (probePid) {
+        this.dirtyRunIds.add(id);
+      }
+    }
     return (
+      baseChanged ||
       extraChanged ||
       this.revalidateAll ||
       this.dirtyRunIds.size > 0 ||
       this.dirtyObserverRunIds.size > 0
     );
+  }
+
+  private recoverMembership(): boolean {
+    if (pathStamp(this.baseDir) !== (this.baseStamp ?? "")) {
+      // Let the next scan reconcile the changed stamp and membership together.
+      return true;
+    }
+    // A polled owner may gain a directory without a distinguishable timestamp.
+    try {
+      const changed = this.refreshMembership();
+      this.revalidateAll ||= !changed.isSubsetOf(this.membershipHints);
+      return changed.size > 0;
+    } catch {
+      // Reconciliation owns the diagnostic and retry if the listing is still unreadable.
+      this.revalidateAll = true;
+      return true;
+    }
   }
 
   private checkInputs(files: DirectoryInputs): boolean {
@@ -401,17 +450,17 @@ export class CompletionWatches {
     return extraChanged;
   }
 
-  private recoverUnwatchedRuns(): void {
-    for (const [id, { probePid, inactive }] of this.pending) {
+  private checkInactiveRuns(): void {
+    for (const [id, inactive] of this.inactive) {
       const dir = path.join(this.baseDir, id);
-      if (
-        probePid ||
-        (inactive === "empty" && pathStamp(path.join(dir, "launch.json")) !== "") ||
-        (inactive === "superseded" &&
-          (pathStamp(path.join(dir, "result.json")) !== "" ||
-            pathStamp(path.join(dir, "successor.json")) === ""))
-      ) {
+      const publication = inactive === "empty" ? "launch.json" : "result.json";
+      if (pathStamp(path.join(dir, publication)) !== "") {
         this.dirtyRunIds.add(id);
+      } else if (inactive === "superseded") {
+        const successor = pathStamp(path.join(dir, "successor.json"));
+        if (successor === "" || successor === "unreadable") {
+          this.dirtyRunIds.add(id);
+        }
       }
     }
   }
@@ -426,9 +475,7 @@ export class CompletionWatches {
       return this.directoryHint(directory);
     }
     if (directory === this.baseDir) {
-      // On coarse filesystems a directory entry can change within one stamp.
-      this.revalidateAll = true;
-      return true;
+      return this.memberHint(file);
     }
     return this.fileHint(directory, file);
   }
@@ -447,18 +494,29 @@ export class CompletionWatches {
     const directory = path.dirname(changed);
     // A directory can be both an indexed entry and the parent of other inputs.
     const coarse = this.directories.has(changed) && this.directoryHint(changed);
-    return (
-      this.fileHint(directory, path.basename(changed)) ||
-      coarse ||
-      (directory === this.baseDir && this.directoryHint(directory))
-    );
+    const name = path.basename(changed);
+    const member = directory === this.baseDir && this.memberHint(name);
+    return this.fileHint(directory, name) || coarse || member;
+  }
+
+  private memberHint(id: string): boolean {
+    // Named membership hints are also needed on coarse-timestamp filesystems.
+    this.membershipHints.add(id);
+    if (this.ids.has(id)) {
+      this.dirtyRunIds.add(id);
+      this.observerMembershipIds.add(id);
+    }
+    return true;
   }
 
   private directoryHint(directory: string): boolean {
     this.invalidateDirectory(directory);
-    const launch = path.join(directory, "launch.json");
-    if (this.observed.has(launch) && pathStamp(launch) !== this.observed.get(launch)) {
-      this.launchChanged = true;
+    // A coarse run-directory event may be its replacement, not just an indexed
+    // input changing. Track the named entry even when it no longer has inputs.
+    if (path.dirname(directory) === this.baseDir) {
+      const id = path.basename(directory);
+      this.dirtyRunIds.add(id);
+      this.observerMembershipIds.add(id);
     }
     return true;
   }
@@ -489,8 +547,12 @@ export class CompletionWatches {
       return;
     }
     this.addDirty(ids);
-    this.launchChanged ||=
-      path.basename(file) === "launch.json" && path.dirname(path.dirname(file)) === this.baseDir;
+    if (
+      path.basename(file) === "launch.json" &&
+      path.dirname(path.dirname(file)) === this.baseDir
+    ) {
+      this.observerMembershipIds.add(path.basename(path.dirname(file)));
+    }
   }
 
   private ensure(directory: string): WatchState {
@@ -544,13 +606,15 @@ export class CompletionWatches {
     this.directories.clear();
     this.observed.clear();
     this.observerFiles.clear();
+    this.observerMembershipIds.clear();
     this.dirtyObserverRunIds.clear();
     this.pending = new Map();
+    this.inactive = new Map();
     this.baseDir = "";
     this.baseStamp = undefined;
     this.ids = new Set();
     this.revalidateAll = true;
-    this.launchChanged = false;
+    this.membershipHints.clear();
     this.dirtyRunIds.clear();
   }
 }

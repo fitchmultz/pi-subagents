@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { captureJournalPrefix } from "../shared/journal-prefix.ts";
 import { randomUUID } from "node:crypto";
 import type { Schema, Static, Validator } from "@earendil-works/pi-schema";
 import { readJsonProjection } from "../shared/journal-frames.ts";
@@ -289,6 +290,8 @@ export function launchAt(base: string, id: string, owner: string): Launch {
 }
 
 export interface SuccessorOptions {
+  /** Reuse a known receipt anchor rather than capturing a redundant observation watermark. */
+  readonly predecessorTerminalEntryId?: string | undefined;
   /** Overrides inherited working directory on the successor. */
   readonly cwd?: string | undefined;
   /** Overrides inherited project trust on the successor when `cwd` changes. */
@@ -354,7 +357,14 @@ export function successor(
     return undefined;
   }
   const id = randomUUID();
-  const next = buildSuccessorLaunch({ launch, id, prompt, options });
+  const predecessorJournalPrefix =
+    options?.predecessorTerminalEntryId === undefined
+      ? captureJournalPrefix(launch.sessionFile)
+      : undefined;
+  const next = {
+    ...buildSuccessorLaunch({ launch, id, prompt, options }),
+    ...(predecessorJournalPrefix === undefined ? {} : { predecessorJournalPrefix }),
+  };
   fs.mkdirSync(runDirectory(base, id), { mode: 0o700 });
   try {
     write(path.join(runDirectory(base, id), "launch.json"), next, true);

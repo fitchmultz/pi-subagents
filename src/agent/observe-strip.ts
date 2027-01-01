@@ -5,6 +5,7 @@ import type { ObserverRow } from "./observe-model.ts";
 
 export interface WidgetSnapshot {
   readonly status: string;
+  readonly attention: boolean;
   readonly rows: readonly ObserverRow[];
   readonly more: number;
   readonly error: string;
@@ -23,7 +24,9 @@ export function populateStrip(
   open: (id: string) => void,
 ): void {
   content.clear();
-  content.addChild(actionText(theme.fg("accent", shown.status), () => open("")));
+  content.addChild(
+    actionText(theme.fg(shown.attention ? "warning" : "accent", shown.status), () => open("")),
+  );
   for (const row of shown.rows) {
     const active = row.live;
     const glyph = active ? "●" : "○";

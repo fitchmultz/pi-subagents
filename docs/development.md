@@ -48,6 +48,18 @@ Use these checks together to cover the matrix:
 - Every test or smoke broker must set a short, fixture-owned `PI_INTERCOM_RUNTIME_DIR` and clean up owned processes and temp paths on failure or signal cancellation; never start or delete `/tmp/pi-intercom-<uid>`.
 - Production-only installs must resolve the selected host's SDK and TypeBox rather than shadowing them with devDependencies; `npm run smoke:package` exercises the packed entry through the real Pi loader and a native child session.
 
+## Completion receipts
+
+Pi's native session journal is authoritative. A warm receipt index scans and validates
+only the appended, newline-published journal records before updating its in-memory
+watermark. The optional `.agent-completions.json` cache is written on a seed or rebuild,
+not on appends. A cold reader uses it only for the exact journal stamp it describes;
+otherwise it scans the native journal and rebuilds the cache.
+
+External harness owners keep `<harness>-receipts.json` as their durable receipt
+store. Different installed versions can reuse the same owner directory, so each
+commit must be readable by an older runtime even if the current owner crashes.
+
 ## Posthorse steering budget
 
 Completion watches route file hints to the attempts that depend on those paths, including

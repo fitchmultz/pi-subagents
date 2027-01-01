@@ -160,6 +160,7 @@ function identify(header: UnknownRecord, launch: Launch): void {
 /** Per-run incremental live telemetry state over validated prefix entries. */
 interface LiveAggregate {
   readonly prefix?: Prefix | undefined;
+  readonly invalidBilling?: true;
   readonly count: number;
   readonly seen: Set<string>;
   readonly turns: number;
@@ -374,7 +375,7 @@ export class UsageIndex {
     launch: Launch,
     baseline: ReadonlySet<string>,
     live: LiveAggregate,
-  ): { telemetry: RunTelemetry; live: LiveAggregate } {
+  ): LiveAggregate {
     const cached = this.prefix;
     this.prefix = undefined;
     const fd = fs.openSync(launch.sessionFile, "r");
@@ -400,25 +401,35 @@ export class UsageIndex {
       if (prefix.header === undefined) {
         throw new Error("Native terminal or session identity is not LF-published.");
       }
+      // A structurally valid prefix is still reusable when this run cannot bill
+      // one of its records. Receipt validation remains independent.
+      prefix.stat = stat;
+      this.prefix = prefix;
       const samePrefix = live.prefix === prefix;
+      if (samePrefix && live.invalidBilling === true) {
+        return live;
+      }
       const start = samePrefix ? live.count : 0;
       const seen = samePrefix ? live.seen : new Set<string>();
-      const { telemetry, added } = accumulateLive(
-        prefix.entries,
-        start,
-        baseline,
-        samePrefix ? live : emptyTelemetry,
-        seen,
-      );
+      let batch;
+      try {
+        batch = accumulateLive(
+          prefix.entries,
+          start,
+          baseline,
+          samePrefix ? live : emptyTelemetry,
+          seen,
+        );
+      } catch {
+        // New appends cannot repair an already published invalid usage record.
+        // Preserve the last displayed telemetry until the generation changes.
+        return { ...live, prefix, invalidBilling: true };
+      }
+      const { telemetry, added } = batch;
       for (const id of added) {
         seen.add(id);
       }
-      prefix.stat = stat;
-      this.prefix = prefix;
-      return {
-        telemetry,
-        live: { prefix, count: prefix.entries.length, seen, ...telemetry },
-      };
+      return { prefix, count: prefix.entries.length, seen, ...telemetry };
     } finally {
       fs.closeSync(fd);
     }
@@ -454,9 +465,11 @@ export class UsageIndex {
         if (stamp === next) {
           return;
         }
-        const synced = this.syncLive(launch, baseline, live);
-        live = synced.live;
-        publish(synced.telemetry);
+        live = this.syncLive(launch, baseline, live);
+        if (live.invalidBilling !== true) {
+          const { turns, compactions, costUsd } = live;
+          publish({ turns, compactions, costUsd });
+        }
         stamp = next;
       } catch {
         // Passive telemetry must not change execution or settled accounting.

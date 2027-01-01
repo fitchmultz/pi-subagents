@@ -116,6 +116,7 @@ export class Observer {
     const more = rows.length - visible.length;
     const snapshot = {
       status: this.store.status(),
+      attention: this.store.hasAttention,
       rows: visible,
       more,
       error: this.store.error(),

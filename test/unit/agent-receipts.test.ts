@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -143,6 +144,66 @@ nodeTest("oversized receipt indexes are not written to disk", (t) => {
   assert.equal(receipts.get(id(count - 1)), id(count - 1));
   assert.deepEqual(fs.readdirSync(directory), ["owner.jsonl"]);
 });
+
+nodeTest(
+  "appending native receipts and other entries never rewrites the warm sidecar",
+  async (t) => {
+    const directory = fs.mkdtempSync(path.join(tmpdir(), "native-receipts-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const manager = SessionManager.create(directory, directory);
+    const owner = manager.getSessionId();
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+    const cache = `${file}.agent-completions.json`;
+    const appendUser = (text: string) =>
+      manager.appendMessage({
+        role: "user",
+        content: [{ type: "text", text }],
+        timestamp: Date.now(),
+      });
+    appendUser("x".repeat(200_000));
+    const expected = new Map<string, string>();
+    const appendReceipt = (id: string) => {
+      const entry = manager.appendCustomMessageEntry("agent-completion", "done", true, {
+        owner,
+        id,
+        completed: true,
+      });
+      if (!expected.has(id)) {
+        expected.set(id, entry);
+      }
+    };
+    for (let n = 0; n < 100; n++) {
+      appendReceipt(`run-${n}`);
+    }
+    assert.deepEqual(completionReceipts(manager, owner), expected);
+    assert.ok(fs.existsSync(cache));
+
+    const rename = t.mock.method(fs, "renameSync");
+    let bytes = 0;
+    observeReads(t, ({ count }) => {
+      bytes += count;
+    });
+    syncBuiltinESMExports();
+    for (let n = 0; n < 12; n++) {
+      appendUser("unrelated");
+      assert.deepEqual(completionReceipts(manager, owner), expected);
+      appendReceipt(`run-${100 + n}`);
+      appendReceipt("run-0");
+      assert.deepEqual(completionReceipts(manager, owner), expected);
+    }
+    assert.ok(bytes < 200_000, "warm updates read the journal tail");
+    const cacheWrites = () => rename.mock.calls.filter(({ arguments: args }) => args[1] === cache);
+    assert.equal(cacheWrites().length, 0);
+    const readCold = await loadColdCompletionReceipts("cold-after-warm-appends");
+    assert.deepEqual(
+      readCold(manager, owner),
+      expected,
+      "a stale cache never hides newer receipts",
+    );
+    assert.equal(cacheWrites().length, 1, "one cold rebuild is reusable until the stamp changes");
+  },
+);
 
 nodeTest(
   "receipt index preserves verified prefix on mid-read append and restores sidecar after journal replacement",

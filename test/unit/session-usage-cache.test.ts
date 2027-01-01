@@ -11,7 +11,7 @@ import {
   CONVERSATION_USAGE_FILE,
   writeConversationUsageSnapshot,
 } from "../../src/agent/session-usage.ts";
-import { runDirectory } from "../../src/agent/storage.ts";
+import { runDirectory, write } from "../../src/agent/storage.ts";
 import { UsageIndex } from "../../src/agent/usage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import {
@@ -53,7 +53,10 @@ await test("cold and warm queries read only journal bytes not covered by a usage
   const sidecar = path.join(dir, CONVERSATION_USAGE_FILE);
   assert.ok(fs.existsSync(sidecar));
 
-  const inode = fs.statSync(file).ino;
+  let inode = fs.statSync(file).ino;
+  const listings = t.mock.method(fs, "readdirSync");
+  const listedRun = () =>
+    listings.mock.calls.filter(({ arguments: [directory] }) => directory === dir).length;
   const ranges: [number, number][] = [];
   const read = fs.readSync;
   t.mock.method(
@@ -85,9 +88,18 @@ await test("cold and warm queries read only journal bytes not covered by a usage
     syncBuiltinESMExports();
   });
 
-  const query = async (cost: number, expected: readonly [number, number][], queryBase = base) => {
+  const query = async (
+    cost: number,
+    expected: readonly [number, number][],
+    queryBase = base,
+    directoryListings: "reuse" | "refresh" = "reuse",
+  ) => {
     ranges.length = 0;
-    const { sources } = await collectSubagentSessionUsage({ base: queryBase, owner });
+    const { sources } = await collectSubagentSessionUsage({
+      base: queryBase,
+      owner,
+      directoryListings,
+    });
     assert.equal(sources[0]?.rows[0]?.usage.cost.total, cost);
     assert.deepEqual(ranges, expected);
   };
@@ -103,12 +115,105 @@ await test("cold and warm queries read only journal bytes not covered by a usage
 
   const savedEnd = fs.statSync(file).size;
   await query(0.25, []);
+  const coldListings = listedRun();
+  assert.equal(coldListings, 1);
   await query(0.25, []);
+  await query(0.25, [], base, "refresh");
+  assert.equal(listedRun(), coldListings + 1, "authoritative refresh always lists run directories");
   await query(0.75, [[savedEnd, append("t2", 0.5)]]);
+  assert.equal(
+    listedRun(),
+    coldListings + 1,
+    "warm rollup stats the journal without listing the run again",
+  );
   const newEnd = append("t3", 1);
   await query(1.75, [[savedEnd, newEnd]], coldAlias());
   fs.writeFileSync(sidecar, "{corrupt-sidecar");
   await query(1.75, [[0, newEnd]], coldAlias());
+  fs.unlinkSync(file);
+  assert.deepEqual(await collectSubagentSessionUsage({ base, owner }), { sources: [] });
+  writeJournal(file, [{ type: "session", version: 3, id: "replacement" }, entry("r1", 8)]);
+  inode = fs.statSync(file).ino;
+  await query(8, [[0, fs.statSync(file).size]]);
+});
+
+await test("resident and reopened fork checkpoints keep exact usage through a trailing native compaction", async (t) => {
+  const base = usageTempDir(t);
+  const append = (manager: SessionManager, total: number) =>
+    manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage: makeUsage({ cost: { total } }),
+      stopReason: "stop",
+      timestamp: 2,
+    });
+  const parent = SessionManager.create(base, usageTempDir(t));
+  const cutoff = append(parent, 8);
+  const parentFile = parent.getSessionFile();
+  assert.ok(parentFile !== undefined);
+  const dir = runDirectory(base, "fork");
+  const manager = SessionManager.forkFrom(parentFile, base, dir);
+  const file = manager.getSessionFile();
+  assert.ok(file !== undefined);
+  const launch = {
+    ...usageLaunch(file),
+    context: "fork" as const,
+    id: "fork",
+    rootId: "fork",
+    owner: parent.getSessionId(),
+    sessionId: manager.getSessionId(),
+    forkParentEntryId: cutoff,
+  };
+  write(path.join(dir, "launch.json"), launch);
+
+  const index = new UsageIndex();
+  const first = append(manager, 2);
+  assert.equal(index.read(launch, new Set([cutoff]), first).telemetry.costUsd, 2);
+  const initial = buildConversationUsageSnapshot(launch, index.prefixView());
+  assert.ok(initial !== undefined);
+  assert.deepEqual(initial.snapshot.excludedIds, [cutoff]);
+  assert.deepEqual(initial.snapshot.entryIds, [first]);
+
+  const next = append(manager, 3);
+  const summary = manager.appendCompaction(
+    "summary",
+    next,
+    120,
+    undefined,
+    undefined,
+    makeUsage({ cost: { total: 1 } }),
+  );
+  const continuation = index.read(launch, new Set([cutoff, first]), next, [summary]);
+  assert.equal(continuation.telemetry.costUsd, 4);
+  const warm = buildConversationUsageSnapshot(launch, index.prefixView());
+  assert.ok(warm !== undefined);
+  assert.deepEqual(warm.snapshot.entryIds, [first, next, summary]);
+  assert.deepEqual(initial.snapshot.entryIds, [first], "the earlier snapshot does not change");
+  assert.equal(initial.snapshot.rows[0]?.usage.cost.total, 2);
+
+  const resumed = SessionManager.open(file);
+  const baseline = new Set(resumed.getEntries().map(({ id }) => id));
+  const last = append(resumed, 5);
+  const reopened = new UsageIndex();
+  assert.equal(reopened.read(launch, baseline, last).telemetry.costUsd, 5);
+  const cold = buildConversationUsageSnapshot(launch, reopened.prefixView());
+  assert.ok(cold !== undefined);
+  assert.deepEqual(cold.snapshot.entryIds, [first, next, summary, last]);
+  // Rollup resumes from the earlier checkpoint, including the reopened actor's new tail.
+  writeConversationUsageSnapshot(base, warm.rootId, warm.snapshot);
+  const query = { base, owner: launch.owner, sessionManager: parent };
+  const withSnapshot = await collectSubagentSessionUsage(query);
+  assert.equal(
+    withSnapshot.sources[0]?.rows.reduce((total, row) => total + row.usage.cost.total, 0),
+    11,
+  );
+  fs.unlinkSync(path.join(dir, CONVERSATION_USAGE_FILE));
+  const alias = path.join(usageTempDir(t), "runs");
+  fs.symlinkSync(base, alias);
+  assert.deepEqual(await collectSubagentSessionUsage({ ...query, base: alias }), withSnapshot);
 });
 
 await test("a header-only cached journal recognizes inherited entries when its first turn arrives", async (t) => {

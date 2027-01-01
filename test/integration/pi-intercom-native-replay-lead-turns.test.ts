@@ -336,6 +336,69 @@ function leadContext({ messages }: TranscriptContext): string {
   return JSON.stringify(messages.filter((message) => message.role !== "toolResult"));
 }
 
+nodeTest(
+  "verifying my paths does not reread a confirmed project roster",
+  {
+    skip: process.platform === "win32",
+  },
+  async (t) => {
+    const cwd = path.join(root, "verified-own-paths");
+    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+    writeFileSync(path.join(cwd, "mine.ts"), "");
+    execFileSync("git", ["-C", cwd, "add", "mine.ts"]);
+    const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const bin = path.join(cwd, "bin");
+    const started = path.join(bin, "started");
+    const resume = path.join(bin, "resume");
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "git"),
+      `#!/bin/sh
+case "$*" in
+  *' ls-files '*)
+    : > ${shellQuote(started)}
+    while [ ! -f ${shellQuote(resume)} ]; do sleep 0.01; done ;;
+esac
+exec ${shellQuote(git)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env["PATH"] ?? "";
+    process.env["PATH"] = `${bin}${path.delimiter}${previousPath}`;
+    t.after(() => {
+      writeFileSync(resume, "");
+      process.env["PATH"] = previousPath;
+    });
+    const witness = await connectLeadWitness(t, cwd, "ready-peer", ["theirs.ts"]);
+    const reader = await makeSession(t, "verifying-paths", { cwd });
+    const queries = holdProjectLists(t, 1);
+    let leadMessage = "";
+    let published = "";
+    reader.faux.setResponses([
+      async (context) => {
+        leadMessage = leadContext(context);
+        published = JSON.stringify(await witness.projectLeads(true));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    const run = reader.session.prompt("Edit mine.ts.");
+    try {
+      (await queries.release(0))();
+      await waitFor(() => existsSync(started), "tracked path verification is waiting");
+      await executeIntercom(reader, { action: "list" });
+      writeFileSync(resume, "");
+      await run;
+    } finally {
+      writeFileSync(resume, "");
+      await run.catch(() => undefined);
+    }
+    assert.match(leadMessage, /ready-peer.*theirs\.ts/u);
+    assert.match(published, /mine\.ts/u);
+    assert.deepEqual(reader.errors, []);
+    assert.equal(queries.lists(), 2, "one reader query and one witness query finished");
+  },
+);
+
 for (const listTimeoutMs of [2_000, 75]) {
   nodeTest(
     `native project leads respect ${listTimeoutMs}ms RPC timeout independently of the prompt`,

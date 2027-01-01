@@ -1,6 +1,6 @@
 import type { Socket } from "node:net";
 import type { Writable } from "node:stream";
-import type { SessionInfo } from "../types.ts";
+import type { RosterVersion, SessionListRow } from "../types.ts";
 import { errorMessage } from "../../shared/unknown.ts";
 import type { RosterRecovery } from "../roster.ts";
 
@@ -24,13 +24,14 @@ export function intercomMessageSizeBytes(msg: unknown): number {
 /** Validate every row before the first write. Reuse the sized JSON verbatim. */
 export function sessionListFrames(
   requestId: string,
-  infos: readonly SessionInfo[],
+  infos: readonly SessionListRow[],
   stream: boolean,
   siblingRevision?: string,
   discovery?: {
-    readonly generation: string;
-    readonly revision: number;
+    readonly generation?: string;
+    readonly revision?: number;
     readonly recovery?: RosterRecovery | undefined;
+    readonly roster?: RosterVersion | undefined;
   },
 ): string[] {
   if (!stream) {

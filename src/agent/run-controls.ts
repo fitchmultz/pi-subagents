@@ -3,7 +3,13 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
-import { attachmentSchema, successorSchema, type Attachment, type Launch } from "./contracts.ts";
+import {
+  attachmentSchema,
+  successorSchema,
+  terminalEntryId,
+  type Attachment,
+  type Launch,
+} from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK, runtimeEntry } from "./host.ts";
 import {
@@ -475,6 +481,7 @@ async function continueSettled(
   launch: Launch,
   input: RunsInput & { prompt: string },
   signal: AbortSignal,
+  predecessorTerminalEntryId: string | undefined,
 ): Promise<ToolReply> {
   signal.throwIfAborted();
   const { base, shutdown, ctx } = ownerCtx;
@@ -498,6 +505,7 @@ async function continueSettled(
   }
   const { targetCwd, trusted, cwdChanged, resolved } = target;
   const next = successor(base, launch, input.prompt, {
+    predecessorTerminalEntryId,
     cwd: targetCwd,
     trusted,
     provider: resolved.provider,
@@ -560,9 +568,14 @@ async function continueRun(
   }
   // Async preflights must not reorder parallel prompts for the same predecessor.
   const request = { ...input, prompt: input.prompt };
+  const receipt = state.kind === "settled" ? state.result : undefined;
+  const terminal =
+    receipt?.id === launch.id && receipt.owner === launch.owner
+      ? terminalEntryId(receipt)
+      : undefined;
   return serializeLocalOwnership(
     key,
-    () => continueSettled(ownerCtx, launch, request, signal),
+    () => continueSettled(ownerCtx, launch, request, signal, terminal),
     signal,
   );
 }

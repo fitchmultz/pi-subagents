@@ -8,11 +8,15 @@ import { test as nodeTest } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { spy } from "sinon";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
 import { Observer } from "../../src/agent/observe.ts";
-import { write } from "../../src/agent/storage.ts";
+import { isAttentionRow } from "../../src/agent/observe-model.ts";
+import { savedLaunch, successor, write } from "../../src/agent/storage.ts";
 import { writeMessage } from "../../src/pi-intercom/broker/framing.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+import { assistantUsageEntry, makeUsage } from "../support/usage-journal-fixture.ts";
 import {
   fixture,
   isolateObservationSockets,
@@ -35,6 +39,49 @@ function observationSnapshot(id: string, leafId: string | null = null) {
     activity: { phase: "Working", tools: [] },
   };
 }
+
+nodeTest("exact successor scans retire only failures resolved by the saved lineage", async (t) => {
+  const { base, store } = fixture(t);
+  const firstDir = saveRun(base, "first-failure", now);
+  const unrelatedDir = saveRun(base, "other-failure", now);
+  const first = savedLaunch(base, "first-failure", "parent");
+  const settle = (dir: string, status: "failed" | "stopped" | "completed") =>
+    write(path.join(dir, "result.json"), {
+      id: path.basename(dir),
+      owner: "parent",
+      status,
+      endedAt: now + 20,
+      ...(dir === firstDir ? { terminalEntryId: "first-terminal" } : {}),
+    });
+  settle(firstDir, "failed");
+  settle(unrelatedDir, "failed");
+  await store.scanNow();
+  const needingAttention = () =>
+    store
+      .allRows()
+      .filter(isAttentionRow)
+      .map((row) => row.id)
+      .sort();
+  assert.deepEqual(needingAttention(), ["first-failure", "other-failure"]);
+
+  const retry = successor(base, first, "retry");
+  assert.ok(retry);
+  await store.scanNow({ runIds: new Set([retry.id]) });
+  assert.ok(needingAttention().includes(first.id), "a saved retry is not a successful retry");
+  assert.equal(store.watch(first.id).transcriptEnd?.entryId, "first-terminal");
+
+  settle(path.join(base, retry.id), "stopped");
+  await store.scanNow({ runIds: new Set([retry.id]) });
+  assert.deepEqual(needingAttention(), ["first-failure", "other-failure"]);
+
+  const last = successor(base, retry, "retry again");
+  assert.ok(last);
+  settle(path.join(base, last.id), "completed");
+  await store.scanNow({ runIds: new Set([last.id]) });
+  assert.deepEqual(needingAttention(), ["other-failure"]);
+  assert.equal(store.row(first.id)?.status, "failed");
+  assert.equal(store.row(first.id)?.completedContinuationId, last.id);
+});
 
 nodeTest(
   "opening usage tracking beside an inventory scan collects usage once",
@@ -214,6 +261,38 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "history hydration retains membership while exact additions and removals are applied",
+  async (t) => {
+    const { base, store } = fixture(t);
+    for (let index = 0; index < 151; index += 1) {
+      saveSettledRun(base, `saved-${index}`, index + 1, `Saved ${index}`);
+    }
+    const listings = t.mock.method(fs, "readdirSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      listings.mock.restore();
+      syncBuiltinESMExports();
+    });
+    await store.scanNow();
+    assert.equal(store.allRows().length, 50);
+    assert.ok(store.row("saved-0"));
+
+    fs.rmSync(path.join(base, "saved-0"), { recursive: true });
+    saveSettledRun(base, "new-run", 250, "New run");
+    store.prioritize("new-run");
+    const ids = new Set(["saved-0", "new-run"]);
+    await store.scanNow({ runIds: ids, membershipIds: ids });
+    assert.equal(store.row("saved-0"), undefined);
+    assert.equal(store.row("new-run")?.status, "completed");
+    while (store.hasPendingBatch) {
+      await store.scanNow("continue");
+    }
+    assert.equal(store.allRows().length, 151);
+    assert.equal(listings.mock.calls.filter(({ arguments: [dir] }) => dir === base).length, 1);
+  },
+);
+
 nodeTest("in-flight exact wakes union, and a full wake takes precedence", async (t) => {
   const { base, store } = fixture(t);
   const finish = (id: string) => {
@@ -251,6 +330,65 @@ nodeTest("in-flight exact wakes union, and a full wake takes precedence", async 
   await store.scanNow("continue");
   assert.equal(store.row("three")?.status, "completed");
 });
+
+nodeTest(
+  "an ambiguous owner change refreshes a replaced completed row without rereading its unchanged neighbor",
+  async (t) => {
+    const { base, store } = fixture(t);
+    const owner = "parent";
+    const saveTarget = (name: string, endedAt: number): string => {
+      const directory = saveRun(base, "target", 10, name);
+      write(path.join(directory, "result.json"), {
+        id: "target",
+        owner,
+        status: "completed",
+        endedAt,
+      });
+      return directory;
+    };
+    const target = saveTarget("Old name", 100);
+    const stable = saveSettledRun(base, "stable", 20, "Unchanged neighbor");
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    const receipts = new Map([
+      ["stable", "receipt-stable"],
+      ["target", "receipt-target"],
+    ]);
+    const scan = () => {
+      const result = watches.scan({ where: "file", completions: () => receipts }, base, owner);
+      watches.update(base, result.paths);
+      return result;
+    };
+    scan();
+    scan();
+    await store.scanNow();
+    assert.equal(store.row("target")?.name, "Old name");
+    assert.equal(store.row("target")?.endedAt, 100);
+    assert.equal(store.row("stable")?.status, "completed");
+    const reads = t.mock.method(fs, "openSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      reads.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Reconcile before native callbacks can identify the replacement. The changed
+    // membership includes an unrelated addition, not proof the older name is stable.
+    fs.rmSync(target, { recursive: true });
+    saveTarget("New name", 200);
+    saveSettledRun(base, "unhinted", 30, "Unhinted run");
+    assert.equal(scan().observerRunIds, undefined);
+    await store.scanNow("invalidate");
+    assert.equal(store.row("target")?.name, "New name");
+    assert.equal(store.row("target")?.endedAt, 200);
+    assert.equal(store.row("unhinted")?.status, "completed");
+    assert.equal(
+      reads.mock.calls.filter(({ arguments: [file] }) => String(file).startsWith(stable + path.sep))
+        .length,
+      0,
+    );
+  },
+);
 
 nodeTest(
   "the strip puts unavailable and waiting workers ahead of newer running workers",
@@ -531,8 +669,20 @@ nodeTest(
   async (t) => {
     const { base } = fixture(t);
     isolateObservationSockets(t, base);
-    saveActor(base, "usage-peer", 100);
+    const dir = saveActor(base, "usage-peer", 100);
+    fs.appendFileSync(
+      path.join(dir, "session.jsonl"),
+      `${JSON.stringify(assistantUsageEntry("usage-peer-charge", makeUsage()))}\n`,
+    );
     const incoming = await observationSocket(t, "usage-peer");
+    const listings = t.mock.method(fs, "readdirSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      listings.mock.restore();
+      syncBuiltinESMExports();
+    });
+    const runListings = () =>
+      listings.mock.calls.filter(({ arguments: [directory] }) => directory === dir).length;
     const sessionManager = SessionManager.inMemory(base);
     const getEntries = sessionManager.getEntries.bind(sessionManager);
     let collected = Promise.withResolvers<undefined>();
@@ -541,20 +691,27 @@ nodeTest(
       return getEntries();
     });
     let activity = Promise.withResolvers<undefined>();
+    let published = Promise.withResolvers<undefined>();
     const store = new ObserverStore({
       base,
       owner: "parent",
       sessionManager,
-      onUpdate: () => undefined,
+      onUpdate: () => {
+        if (store.usageSummary() !== "") {
+          published.resolve(undefined);
+        }
+      },
       onActivity: () => activity.resolve(undefined),
     });
     t.after(() => store.dispose());
     store.setUsageTracking(true);
     await store.scanNow();
-    await collected.promise;
+    await published.promise;
     await nextTurn();
     await nextTurn();
     const socket = await incoming.promise;
+    const initialListings = runListings();
+    assert.ok(initialListings > 0);
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const send = async (frame: unknown) => {
       activity = Promise.withResolvers<undefined>();
@@ -574,6 +731,7 @@ nodeTest(
     await nextTurn();
     await nextTurn();
     assert.equal(reads.mock.callCount(), 2);
+    assert.equal(runListings(), initialListings, "activity only reuses unchanged membership");
     await ping("Working again");
     store.setUsageTracking(false);
     t.mock.timers.tick(1000);
@@ -581,11 +739,13 @@ nodeTest(
     await nextTurn();
     assert.equal(reads.mock.callCount(), 2);
     collected = Promise.withResolvers<undefined>();
+    published = Promise.withResolvers<undefined>();
     store.setUsageTracking(true);
-    await collected.promise;
+    await published.promise;
     await nextTurn();
     await nextTurn();
     assert.equal(reads.mock.callCount(), 3);
+    assert.ok(runListings() > initialListings, "reopening usage verifies membership");
     await ping("Finishing");
     store.dispose();
     t.mock.timers.tick(1000);

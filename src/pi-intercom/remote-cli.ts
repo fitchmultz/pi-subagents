@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import type { IntercomClient } from "./broker/client.ts";
 import { resolveConnectedTarget, resolveRosterTarget } from "./connected-target.ts";
-import { joinBroker, joinSendBroker } from "./remote-client.ts";
+import { joinBroker, joinLastBroker, joinSendBroker } from "./remote-client.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
@@ -118,22 +118,22 @@ async function last(
   }
   const suffix = device === undefined ? "" : `@${device}`;
   const selected = await select?.(to, suffix, exact === true, "last");
-  const client = await joinBroker({ name: `intercom-last@${request.origin}`, cwd: process.cwd() });
-  if (client === undefined) {
+  await using reader = await joinLastBroker({
+    name: `intercom-last@${request.origin}`,
+    cwd: process.cwd(),
+  });
+  if (reader === undefined) {
     return { version: 1, error: "No Pi session is connected there" };
   }
-  try {
-    const resolved = selected ?? (exact === true ? to : await resolveCliTarget(client, to, suffix));
-    if (resolved === null) {
-      return { version: 1, error: "Session not found" };
-    }
-    const result = await client.last({ to: resolved, exact: true }, query);
-    return "error" in result
-      ? { version: 1, error: result.error }
-      : { version: 1, result: { ...result, session: withoutMachineKey(result.session) } };
-  } finally {
-    await client.disconnect();
+  const resolved =
+    selected ?? (exact === true ? to : await resolveCliTarget(reader.client, to, suffix));
+  if (resolved === null) {
+    return { version: 1, error: "Session not found" };
   }
+  const result = await reader.last(resolved, query);
+  return "error" in result
+    ? { version: 1, error: result.error }
+    : { version: 1, result: { ...result, session: withoutMachineKey(result.session) } };
 }
 
 async function listedTargets(client: IntercomClient, target?: string): Promise<SessionInfo[]> {

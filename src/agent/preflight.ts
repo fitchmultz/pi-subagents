@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { fork } from "node:child_process";
 import { Console } from "node:console";
 import { addAbortListener, once } from "node:events";
+import { enableCompileCache } from "node:module";
 import { Socket } from "node:net";
 import { Writable } from "node:stream";
 import { format } from "node:util";
@@ -682,6 +683,7 @@ export async function validateRunner(): Promise<
 
 if (import.meta.main) {
   process.once("disconnect", () => process.exit(1));
+  enableCompileCache();
   const finish = (reply: Static<typeof replySchema>) => {
     // Loaded extension handles must not keep this one-shot process alive.
     process.send?.(reply, (error) => process.exit(error ? 1 : 0));

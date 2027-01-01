@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { readRunActivity, stalledMarker } from "../../src/agent/activity.ts";
+import { actor } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { readAdmission, runDirectory, write } from "../../src/agent/storage.ts";
 import {
@@ -18,6 +19,7 @@ import {
 import { startRunnerChild, waitForResult, type RunnerChild } from "../support/agent-runner.ts";
 import { record, text, textAt } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { ObservationViewer } from "../support/observation-viewer.ts";
 
 const brief = "Append one saved change and report when the assignment is complete.";
 // The outage drops the initial post-tool request and Pi's one native retry.
@@ -75,6 +77,23 @@ async function guideDuringRecovery(
         (await originalMarker.stat({ bigint: true })).ino,
         "extended backoff never clears and recreates the native stall",
       );
+    }
+    if (timeoutDisconnects === "last") {
+      const identity = actor(base, launch);
+      assert.ok(identity);
+      const viewer = await ObservationViewer.connect({
+        token: identity.token,
+        rootId: launch.rootId,
+        sessionId: launch.sessionId,
+        journal: launch.sessionFile,
+        level: "activity",
+      });
+      try {
+        await viewer.until(() => viewer.snapshot !== undefined, "live activity snapshot");
+        assert.equal(record(viewer.activity)["phase"], "retrying", "/agents extended backoff");
+      } finally {
+        viewer.close();
+      }
     }
   }
   const receipt = record(

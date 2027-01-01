@@ -72,13 +72,16 @@ nodeTest("entry-relative anchors clamp offsets to the current card height", () =
   assert.deepEqual(transcript.anchor(10), { id: "card", offset: 0 });
 });
 
-nodeTest("PageDown at the end keeps following and PageUp at the top still freezes", (t) => {
+nodeTest("Down and PageDown at the end keep following, while PageUp freezes", (t) => {
   const { base, store } = fixture(t);
   saveSettledRun(base, "page-follow", 100, "content");
   const reading = testReading(t, store, "page-follow");
   reading.resume();
   reading.scroll.updateLayout(reading.transcript.render(40).length, 8, () => undefined);
   assert.equal(reading.scroll.scrollTop, 0);
+  assert.equal(reading.scroll.isFollowingEnd, true);
+  reading.scrollBy(1);
+  assert.equal(reading.following, true, "Down cannot move past a transcript that fits");
   assert.equal(reading.scroll.isFollowingEnd, true);
   reading.page(1);
   assert.equal(reading.following, true);

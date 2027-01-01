@@ -10,7 +10,7 @@ export type DeviceListing =
       readonly recovery?: RosterRecovery;
       readonly idle?: true;
     }
-  | { readonly device: string; readonly failure: string };
+  | { readonly device: string; readonly failure: string; readonly cancelled?: true };
 
 export function parseDeviceListing(
   device: string,
@@ -43,6 +43,7 @@ export function parseDeviceListing(
 export interface DeviceListResult {
   readonly listings: readonly DeviceListing[];
   readonly skippedDevices?: readonly string[];
+  readonly cancelledDevices?: readonly string[];
 }
 
 export type DeviceListUpdate = (
@@ -81,11 +82,15 @@ export async function listDevicesConcurrently(
   // this search's remaining reads before returning control to the model.
   await Promise.all(
     devices.map(async (device, index) => {
-      const result = await read(device, searchSignal).catch((error: unknown) => ({
+      if (searchSignal?.aborted === true) {
+        return;
+      }
+      const result = await read(device, searchSignal).catch((error: unknown): DeviceListing => ({
         device,
         failure: `not listed: ${errorMessage(error)}`,
+        ...(signal?.aborted === true ? { cancelled: true } : {}),
       }));
-      if (stop?.signal.aborted === true) {
+      if (stop?.signal.aborted === true || "cancelled" in result) {
         return;
       }
       completed.set(index, result);
@@ -101,5 +106,10 @@ export async function listDevicesConcurrently(
     }),
   );
   const { listings, pending } = snapshot();
-  return stop?.signal.aborted === true ? { listings, skippedDevices: pending } : { listings };
+  if (pending.length === 0) {
+    return { listings };
+  }
+  return stop?.signal.aborted === true
+    ? { listings, skippedDevices: pending }
+    : { listings, cancelledDevices: pending };
 }

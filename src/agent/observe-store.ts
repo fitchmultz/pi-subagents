@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  successorSchema,
+  terminalEntryId,
   wakeFailureSchema,
   type Launch,
   type Result,
@@ -14,10 +14,18 @@ import { plainText } from "./journal-tail.ts";
 import {
   isActiveRow,
   isAttentionRow,
+  rowResultFields,
   type ObserverRow,
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
+import {
+  continues,
+  lineageChanged,
+  readSuccessorId,
+  reconcileLineage,
+  watchTranscriptEnd,
+} from "./observe-lineage.ts";
 import { actor, observeAlive } from "./process.ts";
 import {
   elapsedTime,
@@ -37,6 +45,7 @@ import {
 } from "./storage.ts";
 import { collectSubagentSessionUsage, formatSessionUsageSummary } from "./session-usage.ts";
 import { readCanonicalResult, runTelemetry } from "./usage.ts";
+import { pathStamp } from "./wake.ts";
 
 const DEFAULT_ACTIVITY_LIMIT = 4;
 const USAGE_COOLDOWN_MS = 250;
@@ -82,35 +91,6 @@ function loadTelemetry(
   return status === "running"
     ? readOptional(() => runTelemetry(base, launch, undefined))
     : undefined;
-}
-
-function resultTotalTokens(result: Result | undefined): number | undefined {
-  const contributions = result?.contributions;
-  if (contributions === undefined || contributions.length === 0) {
-    return undefined;
-  }
-  return contributions.reduce((sum, entry) => sum + entry.usage.totalTokens, 0);
-}
-
-function resultCostUsd(
-  result: Result | undefined,
-  telemetry: RunTelemetry | undefined,
-): number | undefined {
-  if (telemetry !== undefined) {
-    return telemetry.costUsd;
-  }
-  const contributions = result?.contributions;
-  if (contributions === undefined || contributions.length === 0) {
-    return undefined;
-  }
-  return contributions.reduce((sum, entry) => sum + entry.usage.cost.total, 0);
-}
-
-function settledElapsedMs(launch: Launch, result: Result | undefined): number | undefined {
-  if (result === undefined || launch.createdAt <= 0 || result.endedAt < launch.createdAt) {
-    return undefined;
-  }
-  return result.endedAt - launch.createdAt;
 }
 
 function waitingFields(
@@ -175,6 +155,8 @@ function buildObserverRow(input: {
     createdAt: launch.createdAt,
     mode,
     successorId: input.successorId,
+    predecessorId: launch.predecessor,
+    terminalEntryId: terminalEntryId(result),
     provider: launch.provider,
     model: launch.model,
     thinking: launch.thinking,
@@ -182,12 +164,7 @@ function buildObserverRow(input: {
     readOnly: launch.readOnly,
     context: launch.context,
     cwd: launch.cwd,
-    endedAt: result?.endedAt,
-    elapsedMs: settledElapsedMs(launch, result),
-    turns: telemetry?.turns,
-    compactions: telemetry?.compactions,
-    costUsd: resultCostUsd(result, telemetry),
-    totalTokens: resultTotalTokens(result),
+    ...rowResultFields(launch.createdAt, result, telemetry),
     error: result?.error === undefined ? undefined : plainText(result.error, 240),
     promptPreview: plainText(launch.prompt, 160),
     ...waitingFields(input.waiting),
@@ -222,16 +199,21 @@ function readOutputInfo(
 
 type Roots = Map<string, ReturnType<typeof actor>>;
 type Commit = { readonly id: string; readonly apply: (live: ReadonlyMap<string, boolean>) => void };
+type CachedObserverLaunch = { readonly launch: Launch; readonly directoryStamp: string };
 
 export type InventoryPhase =
   | { readonly kind: "checking" | "ready" | "disposed" }
   | { readonly kind: "error"; readonly message: string };
 
-/** Exact hints reuse known membership; ambiguous and membership wakes invalidate. */
-export type ScanTrigger = "invalidate" | "continue" | { readonly runIds: ReadonlySet<string> };
+/** Exact hints reuse known membership; only ambiguous wakes relist the owner. */
+type ExactScan = {
+  readonly runIds: ReadonlySet<string>;
+  readonly membershipIds?: ReadonlySet<string>;
+};
+export type ScanTrigger = "invalidate" | "continue" | ExactScan;
 type RunningScan = {
   readonly kind: "running";
-  next?: "invalidate" | Set<string>;
+  next?: "invalidate" | { readonly runIds: Set<string>; readonly membershipIds: Set<string> };
   done: Promise<void>;
 };
 type ScanPhase = { readonly kind: "idle" } | RunningScan;
@@ -252,10 +234,14 @@ export class ObserverStore {
   private phase: InventoryPhase = { kind: "checking" };
   private scanning: ScanPhase = { kind: "idle" };
   private readonly rows = new Map<string, ObserverRow>();
+  private readonly stripIds = new Set<string>();
+  private readonly attentionIds = new Set<string>();
+  private readonly lineageChanges = new Set<string>();
   private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
-  private readonly launches = new Map<string, Launch>();
-  private readonly finished = new Map<string, Launch>();
+  private readonly launches = new Map<string, CachedObserverLaunch>();
+  private readonly finished = new Map<string, CachedObserverLaunch>();
   private members = new Set<string>();
+  private listed = false;
   private pending: string[] = [];
   private activityLimit = DEFAULT_ACTIVITY_LIMIT;
   private trackUsage = false;
@@ -288,7 +274,9 @@ export class ObserverStore {
 
   get needsRefresh(): boolean {
     return (
-      this.trackUsage || this.pending.length > 0 || [...this.rows.values()].some((row) => row.live)
+      this.trackUsage ||
+      this.pending.length > 0 ||
+      this.stripIds.values().some((id) => this.rows.get(id)?.live === true)
     );
   }
 
@@ -316,6 +304,9 @@ export class ObserverStore {
     }
     this.peers.clear();
     this.rows.clear();
+    this.stripIds.clear();
+    this.attentionIds.clear();
+    this.lineageChanges.clear();
     this.launches.clear();
     this.finished.clear();
     this.members.clear();
@@ -329,21 +320,62 @@ export class ObserverStore {
   }
 
   private launch(id: string): Launch {
+    return this.cachedLaunch(id).launch;
+  }
+
+  private cachedLaunch(id: string): CachedObserverLaunch {
     const cached = this.finished.get(id) ?? this.launches.get(id);
     if (cached !== undefined) {
       return cached;
     }
-    const launch = launchAt(this.base, id, this.owner);
-    this.launches.set(id, launch);
-    return launch;
+    // The directory identity covers replacement at the same name. Take its
+    // stamp before reading files so a concurrent atomic publication stays visible.
+    const directoryStamp = pathStamp(runDirectory(this.base, id));
+    const entry = { launch: launchAt(this.base, id, this.owner), directoryStamp };
+    this.launches.set(id, entry);
+    return entry;
   }
 
   private launchName(id: string): string | undefined {
     return readOptional(() => this.launch(id).name);
   }
 
-  private successorId(id: string): string | undefined {
-    return read(path.join(runDirectory(this.base, id), "successor.json"), successorSchema)?.id;
+  private commitRow(id: string, row: ObserverRow | undefined): void {
+    const previous = this.rows.get(id);
+    if (lineageChanged(previous, row)) {
+      this.lineageChanges.add(id);
+      if (previous?.predecessorId !== undefined && previous.predecessorId !== row?.predecessorId) {
+        this.lineageChanges.add(previous.predecessorId);
+      }
+    }
+    if (row !== undefined) {
+      row.continuedBy = previous?.continuedBy;
+      row.completedContinuationId = previous?.completedContinuationId;
+      row.transcriptEnd = previous?.transcriptEnd;
+    }
+    this.setRow(id, row);
+  }
+
+  private acceptSuccessor(launch: Launch): void {
+    const id = launch.predecessor;
+    if (id === undefined) {
+      return;
+    }
+    const row = this.rows.get(id);
+    const previous = (this.finished.get(id) ?? this.launches.get(id))?.launch;
+    if (
+      row !== undefined &&
+      row.successorId !== launch.id &&
+      previous !== undefined &&
+      continues(previous, launch) &&
+      readOptional(() => readSuccessorId(this.base, id)) === launch.id
+    ) {
+      this.commitRow(id, { ...row, successorId: launch.id });
+      if (row.endedAt === undefined) {
+        // Recheck liveness only for an unfinished predecessor sharing the same actor.
+        this.prioritize(id);
+      }
+    }
   }
 
   /** Reads durable metadata now; unfinished rows commit after their root's batched liveness. */
@@ -351,12 +383,16 @@ export class ObserverStore {
     if (this.finished.has(id)) {
       return undefined;
     }
-    const launch = this.launch(id);
+    const entry = this.cachedLaunch(id);
+    const { launch } = entry;
     const result = readCanonicalResult(this.base, launch);
-    const successorId = result === undefined ? this.successorId(id) : undefined;
+    const successorId =
+      result === undefined
+        ? readSuccessorId(this.base, id)
+        : readOptional(() => readSuccessorId(this.base, id));
     const finished = result !== undefined || successorId !== undefined;
     if (result === undefined ? successorId !== undefined : result.accountingPending === undefined) {
-      this.finished.set(id, { ...launch, prompt: "" });
+      this.finished.set(id, { ...entry, launch: { ...launch, prompt: "" } });
       this.launches.delete(id);
     }
     if (!finished && !roots.has(launch.rootId)) {
@@ -370,7 +406,7 @@ export class ObserverStore {
         const telemetry = loadTelemetry(this.base, launch, status, result);
         const actorToken = status === "running" ? roots.get(launch.rootId)?.token : undefined;
         const peer = this.peers.get(id);
-        this.rows.set(
+        this.commitRow(
           id,
           buildObserverRow({
             id,
@@ -384,13 +420,33 @@ export class ObserverStore {
             actorToken,
           }),
         );
+        this.acceptSuccessor(launch);
       },
     };
   }
 
   private markUnavailable(id: string, error: unknown): void {
-    this.rows.set(id, { id, name: id, status: "unavailable", live: false, createdAt: 0 });
+    this.commitRow(id, { id, name: id, status: "unavailable", live: false, createdAt: 0 });
     this.phase = { kind: "error", message: plainText(errorText(error)) };
+  }
+
+  private setRow(id: string, row?: ObserverRow): void {
+    if (row === undefined) {
+      this.rows.delete(id);
+    } else {
+      this.rows.set(id, row);
+    }
+    // The hot widget and activity paths only traverse active or unavailable rows.
+    if (row !== undefined && isActiveRow(row)) {
+      this.stripIds.add(id);
+    } else {
+      this.stripIds.delete(id);
+    }
+    if (row !== undefined && isAttentionRow(row)) {
+      this.attentionIds.add(id);
+    } else {
+      this.attentionIds.delete(id);
+    }
   }
 
   private loadVisible(id: string, roots: Roots): Commit | undefined {
@@ -404,41 +460,82 @@ export class ObserverStore {
 
   private loadBatch(roots: Roots, trigger: ScanTrigger): Commit[] {
     try {
-      const pending = new Set(this.pending);
-      let newIds: string[] = [];
-      if (
-        typeof trigger !== "string" &&
-        this.phase.kind !== "error" &&
-        this.members.isSupersetOf(trigger.runIds)
-      ) {
-        for (const id of trigger.runIds) {
-          pending.add(id);
-        }
-      } else {
-        const ids = list(this.base);
-        this.members = new Set(ids);
-        for (const id of this.rows.keys()) {
-          if (!this.members.has(id)) {
-            this.rows.delete(id);
-            this.launches.delete(id);
-            this.finished.delete(id);
-          } else if (trigger !== "continue") {
-            // Any loaded row may have changed; keep existing batch work ahead of it.
-            pending.add(id);
-          }
-        }
-        newIds = ids.filter((id) => !this.rows.has(id) && !pending.has(id));
+      if (!this.listed || trigger === "invalidate") {
+        this.refreshMembership();
+      } else if (typeof trigger !== "string") {
+        this.queueExact(trigger);
       }
-      this.pending = [...newIds, ...pending].filter(
-        (id) => this.members.has(id) && !this.finished.has(id),
-      );
       this.phase = { kind: this.rows.size < this.members.size ? "checking" : "ready" };
-      return this.pending.splice(0, 50).flatMap((id) => this.loadVisible(id, roots) ?? []);
+      return this.pending
+        .splice(0, 50)
+        .flatMap((id) => (this.members.has(id) ? (this.loadVisible(id, roots) ?? []) : []));
     } catch (error) {
       this.pending = [];
+      this.listed = false;
       this.phase = { kind: "error", message: plainText(errorText(error)) };
       return [];
     }
+  }
+
+  private refreshMembership(): void {
+    const members = new Set(list(this.base));
+    const pending = new Set(this.pending);
+    for (const cache of [this.launches, this.finished]) {
+      for (const [id, { directoryStamp }] of cache) {
+        if (
+          !members.has(id) ||
+          directoryStamp === "unreadable" ||
+          pathStamp(runDirectory(this.base, id)) !== directoryStamp
+        ) {
+          cache.delete(id);
+          this.lineageChanges.add(id);
+        }
+      }
+    }
+    for (const id of this.rows.keys()) {
+      if (members.has(id)) {
+        // Keep existing batch work ahead of previously loaded rows.
+        pending.add(id);
+      } else {
+        this.commitRow(id, undefined);
+      }
+    }
+    const newIds = [...members].filter((id) => !this.rows.has(id) && !pending.has(id));
+    this.pending = [...newIds, ...pending].filter(
+      (id) => members.has(id) && !this.finished.has(id),
+    );
+    this.members = members;
+    this.listed = true;
+  }
+
+  private queueExact({ runIds, membershipIds }: ExactScan): void {
+    const pending = new Set(this.pending);
+    for (const id of membershipIds ? runIds.union(membershipIds) : runIds) {
+      if (!this.members.has(id) || membershipIds?.has(id) === true) {
+        const directory = readOptional(() => runDirectory(this.base, id));
+        if (directory === undefined) {
+          continue;
+        }
+        const exists =
+          fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() === true &&
+          hasSavedLaunch(this.base, id);
+        this.launches.delete(id);
+        this.lineageChanges.add(id);
+        if (exists) {
+          this.members.add(id);
+        } else {
+          this.members.delete(id);
+          this.commitRow(id, undefined);
+        }
+      }
+      this.finished.delete(id);
+      if (this.members.has(id)) {
+        pending.add(id);
+      } else {
+        pending.delete(id);
+      }
+    }
+    this.pending = [...pending];
   }
 
   prioritize(runId: string): void {
@@ -487,10 +584,10 @@ export class ObserverStore {
     if (!this.trackUsage || this.usageTimer !== undefined) {
       return;
     }
-    this.usageTimer = setTimeout(() => this.refreshUsage(), USAGE_COOLDOWN_MS).unref();
+    this.usageTimer = setTimeout(() => this.refreshUsage(true), USAGE_COOLDOWN_MS).unref();
   }
 
-  private refreshUsage(): void {
+  private refreshUsage(reuseDirectoryListings = false): void {
     this.clearUsageTimer();
     if (!this.trackUsage || this.phase.kind === "disposed") {
       return;
@@ -505,6 +602,7 @@ export class ObserverStore {
       base: this.base,
       owner: this.owner,
       sessionManager: this.sessionManager,
+      directoryListings: reuseDirectoryListings ? "reuse" : "refresh",
     })
       .then((result) => {
         if (
@@ -558,9 +656,12 @@ export class ObserverStore {
       if (trigger === "invalidate") {
         this.scanning.next = trigger;
       } else if (typeof trigger !== "string" && this.scanning.next !== "invalidate") {
-        this.scanning.next ??= new Set();
+        this.scanning.next ??= { runIds: new Set(), membershipIds: new Set() };
         for (const id of trigger.runIds) {
-          this.scanning.next.add(id);
+          this.scanning.next.runIds.add(id);
+        }
+        for (const id of trigger.membershipIds ?? []) {
+          this.scanning.next.membershipIds.add(id);
         }
       }
       return this.scanning.done;
@@ -581,7 +682,7 @@ export class ObserverStore {
         }
         this.scanning = { kind: "idle" };
         if (scanning.next !== undefined) {
-          this.scan(typeof scanning.next === "string" ? scanning.next : { runIds: scanning.next });
+          this.scan(scanning.next);
         }
       });
     scanning.done = task;
@@ -609,6 +710,13 @@ export class ObserverStore {
         this.markUnavailable(commit.id, error);
       }
     }
+    reconcileLineage(
+      this.lineageChanges,
+      this.rows,
+      (id) => (this.finished.get(id) ?? this.launches.get(id))?.launch,
+      (row) => this.setRow(row.id, row),
+    );
+    this.lineageChanges.clear();
     if (this.phase.kind !== "error") {
       this.phase = { kind: this.rows.size < this.members.size ? "checking" : "ready" };
     }
@@ -686,10 +794,18 @@ export class ObserverStore {
   }
 
   status(): string {
-    const active = [...this.rows.values()].filter((row) => row.live).length;
+    const active = this.stripIds
+      .values()
+      .filter((id) => this.rows.get(id)?.live === true)
+      .reduce((count) => count + 1, 0);
     const checking = this.checking();
+    const attention = this.attentionIds.size === 0 ? "" : ` · Attention ${this.attentionIds.size}`;
     const error = this.phase.kind === "error" ? " · inventory error" : "";
-    return `Agents: ${active}${checking ? "+" : ""} active${checking ? " (checking…)" : ""} · ${this.members.size} runs${error} · /agents`;
+    return `Agents: ${active}${checking ? "+" : ""} active${checking ? " (checking…)" : ""}${attention} · ${this.members.size} runs${error} · /agents`;
+  }
+
+  get hasAttention(): boolean {
+    return this.attentionIds.size > 0;
   }
 
   allRows(): ObserverRow[] {
@@ -704,11 +820,18 @@ export class ObserverStore {
 
   /** The always-visible strip shows active work and unreadable runs; /agents keeps history. */
   strip(): ObserverRow[] {
-    return this.sortedStripRows(isActiveRow);
+    return this.sortedStripRows(() => true);
   }
 
   private sortedStripRows(accept: (row: ObserverRow) => boolean): ObserverRow[] {
-    return [...this.rows.values()].filter(accept).sort((a, b) => {
+    const rows: ObserverRow[] = [];
+    for (const id of this.stripIds) {
+      const row = this.rows.get(id);
+      if (row !== undefined && accept(row)) {
+        rows.push(row);
+      }
+    }
+    return rows.sort((a, b) => {
       const priority = stripPriority(a) - stripPriority(b);
       return priority !== 0 ? priority : compareRecentRows(a, b);
     });
@@ -746,7 +869,7 @@ export class ObserverStore {
       return undefined;
     }
     const result = readOptional(() => readCanonicalResult(this.base, launch));
-    const successorId = readOptional(() => this.successorId(id));
+    const successorId = readOptional(() => readSuccessorId(this.base, id));
     const status = this.resolveDetailsStatus(id, launch, result, successorId);
     const waiting = readOptional(() => runWaiting(this.base, launch, status));
     const existing = this.rows.get(id);
@@ -844,6 +967,11 @@ export class ObserverStore {
     const identity = actor(this.base, launch);
     return {
       launch,
+      transcriptEnd: readOptional(() =>
+        watchTranscriptEnd(this.base, launch, this.rows.get(id), () =>
+          readOptional(() => readCanonicalResult(this.base, launch)),
+        ),
+      ),
       identity: identity && {
         token: identity.token,
         rootId: launch.rootId,

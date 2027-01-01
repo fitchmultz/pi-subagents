@@ -53,6 +53,7 @@ export function createTelemetry(root) {
   const CommandPollSchema = obj(
     {
       pid: int(),
+      receiptLookups: arr(str()),
       reads: arr(
         obj(
           {

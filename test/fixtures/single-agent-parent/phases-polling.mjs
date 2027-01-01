@@ -86,8 +86,8 @@ export async function commandPolling(fixture) {
   };
   const start = polls().length;
   await rescan(2);
-  const measured = polls()
-    .slice(start)
+  const warmPolls = polls().slice(start);
+  const measured = warmPolls
     .flatMap((poll) => poll.reads)
     .filter((read) => ids.some((command) => read.file === `${command}.json`));
   const counters = measured.reduce(
@@ -99,6 +99,14 @@ export async function commandPolling(fixture) {
   );
   console.log("post-admission command I/O:", JSON.stringify(counters));
   assert.deepEqual(counters, { opens: 0, bytes: 0 });
+  const regular = receipts
+    .filter((file) => !fs.lstatSync(file).isSymbolicLink())
+    .map((file) => path.basename(file));
+  assert.deepEqual(
+    warmPolls.flatMap((poll) => poll.receiptLookups).filter((file) => regular.includes(file)),
+    [],
+    "a warm scan does not probe admitted receipts one at a time",
+  );
   receipts.forEach((file, index) => {
     assert.deepEqual(fs.readFileSync(file), frozen[index]);
   });
@@ -110,7 +118,8 @@ export async function commandPolling(fixture) {
     fs.readFileSync(path.join(directory, "output.txt"), "utf8"),
     "CHILD_LITERAL_RESULT:POLL_LITERAL",
   );
-  // Same-actor receipt loss must resume validation without reapplying a started command.
+  // A dangling fallback publication is receipt loss, not a directory-listing proof.
+  // It must resume validation without reapplying a started command.
   const changed = path.join(directory, "commands", `${ids[0] ?? ""}.json`);
   /**
    * @param {number} from
@@ -127,9 +136,11 @@ export async function commandPolling(fixture) {
   const [receiptFile] = receipts;
   assert.ok(receiptFile !== undefined, "expected the first admission receipt");
   fs.unlinkSync(receiptFile);
+  fs.symlinkSync(`${path.basename(receiptFile)}.missing.data`, receiptFile);
   await rescan(2);
   assert.ok(fileReads(from, changed).length >= 2, "missing receipt resumes body reads");
   assert.equal(fs.existsSync(receiptFile), false, "started set still suppresses readmission");
+  fs.unlinkSync(receiptFile);
   fs.writeFileSync(receiptFile, frozen[0] ?? "");
   // A scan that read the receipt-less body may not have published yet; admitting a later
   // probe proves it finished, so it cannot pass for the first mutation's revalidation.
@@ -185,11 +196,8 @@ export async function commandPolling(fixture) {
   const replacementId = (firstId[0] === "a" ? "b" : "a") + firstId.slice(1);
   assert.notEqual(replacementId, firstId);
   await mutate(() => write(changed, { ...original, id: replacementId }));
-  assert.equal(
-    readValidated(AdmissionSchema, path.join(directory, "admissions", `${replacementId}.json`))
-      .state,
-    "stale",
-  );
+  const replacementReceipt = path.join(directory, "admissions", `${replacementId}.json`);
+  assert.equal(readValidated(AdmissionSchema, replacementReceipt).state, "stale");
 
   // Real actor replacement starts with no validation metadata. A lost steer receipt is
   // readmitted stale; the unadmitted predecessor run stays suppressed by its successor.
@@ -219,6 +227,19 @@ export async function commandPolling(fixture) {
           fileReads(from, path.join(directory, "commands", `${command}.json`), coldPid).length > 0,
       ),
     "cold actor validates every retained body before skipping",
+  );
+  const regularAfterRestart = regular.filter((file) => file !== path.basename(receipts[1] ?? ""));
+  if (!fs.lstatSync(replacementReceipt).isSymbolicLink()) {
+    regularAfterRestart.push(path.basename(replacementReceipt));
+  }
+  assert.deepEqual(
+    polls()
+      .slice(from)
+      .filter((poll) => poll.pid === coldPid)
+      .flatMap((poll) => poll.receiptLookups)
+      .filter((file) => regularAfterRestart.includes(file)),
+    [],
+    "the replacement actor does not send validated, admitted commands through individual lookups",
   );
   assert.equal(readValidated(AdmissionSchema, receipts[1] ?? "").state, "stale");
   assert.equal(

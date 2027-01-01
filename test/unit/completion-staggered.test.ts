@@ -330,6 +330,16 @@ await test("coarse owner hints find new runs, and inactive directories do not ke
     ),
     false,
   );
+  stats.mock.resetCalls();
+  const boundary = watches.scan({ where: "file", completions: () => receipts }, base, owner);
+  assert.deepEqual(boundary.awaitedRunIds, new Set(["active"]));
+  assert.equal(
+    stats.mock.calls.some(
+      ({ arguments: [file] }) => file === path.join(base, "superseded", "launch.json"),
+    ),
+    false,
+    "an authoritative scan checks dormant markers without reprocessing the historical launch",
+  );
   const baseWatch = tracked.mock.calls.find(({ arguments: [dir] }) => base === dir)?.result;
   assert.ok(baseWatch);
   addLaunch("new");

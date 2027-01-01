@@ -187,7 +187,7 @@ nodeTest("warm upgrade keeps exact routes while scoped legacy peers reconnect", 
   assert.deepEqual(await sender.last("same-name"), {
     error: "Intercom roster is reconnecting after a broker upgrade; retry shortly.",
   });
-  assert.deepEqual(await sender.last(exactLate), await sender.last("same-name"));
+  const lateRead = sender.last(exactLate);
 
   const delivered: unknown[] = [];
   fast.on("message", (_from: unknown, message: unknown) => delivered.push(record(message)["id"]));
@@ -214,6 +214,9 @@ nodeTest("warm upgrade keeps exact routes while scoped legacy peers reconnect", 
   assert.deepEqual(delivered, ["safe-exact"]);
   const returned = await connectRawPeer(t, { register: legacyRegistration });
   assert.equal(returned.registered?.["sessionId"], exactLate.to);
+  assert.deepEqual(await lateRead, {
+    error: "Recipient does not support last-message reads; reload its extension.",
+  });
   const restored = await discover(t, scoped);
   assert.equal(restored.end["recovery"], undefined);
   assert.equal(restored.end["generation"], partial.end["generation"]);

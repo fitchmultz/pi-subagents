@@ -9,7 +9,7 @@ import {
   readActorIdentity,
   readValidated,
 } from "./records.mjs";
-import { obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -143,6 +143,7 @@ export async function background(fixture) {
       waiting: async (/** @type {number} */ after, /** @type {string} */ why) => {
         for (const deadline = Date.now() + 15000; ;) {
           const details = runDetails(await inspect());
+          assert.equal(details.result, undefined, details.result?.error ?? why);
           if (details.waiting !== undefined && details.waiting.since > after) {
             assert.match(await row(), waitingRow);
             return details.waiting;
@@ -180,6 +181,25 @@ export async function background(fixture) {
       "accepted",
     );
     assert.equal(fs.existsSync(path.join(runDir(id), "successor.json")), false);
+  }
+  /** A rejected native prompt doesn't finish the assignment or relinquish its live job. */
+  async function rejectGuidance(
+    /** @type {string} */ id,
+    /** @type {ReturnType<typeof backgroundRun>} */ run,
+    /** @type {number} */ since,
+  ) {
+    const count = requests().length;
+    const guided = await call(
+      "agent_runs",
+      { action: "continue", id, prompt: "BACKGROUND_REJECT_GUIDANCE" },
+      "rejected-background-guidance",
+    );
+    assert.equal(runDetails(guided).receipt, "guidance");
+    // Native input removes the fixture provider before auth, so no model run starts.
+    const waiting = await run.waiting(since, "a rejected prompt leaves the original job waiting");
+    run.pending();
+    assert.equal(requests().length, count);
+    return waiting;
   }
   /** The whole run, wake included, is one result: its text and usage end at the last entry. */
   async function finishedBackgroundWork(
@@ -250,6 +270,8 @@ export async function background(fixture) {
       `  ${item.id}: ${JSON.stringify(item.description)}`,
     ]);
     if (phase === "background-stop") {
+      const afterRejection = await rejectGuidance(id, run, first.since);
+      assert.equal(afterRejection.work[0]?.id, item.id);
       await stopBackgroundWork(id, item.id);
       const main = identity(id);
       assert.deepEqual(lifecycle(), [
@@ -263,6 +285,15 @@ export async function background(fixture) {
     }
     const guided = phase === "background-guidance";
     if (guided) {
+      const afterRejection = await rejectGuidance(id, run, first.since);
+      assert.equal(afterRejection.work[0]?.id, item.id);
+      const restored = await call(
+        "agent_runs",
+        { action: "continue", id, prompt: "BACKGROUND_RESTORE_PROVIDER" },
+        "restore-background-provider",
+      );
+      assert.equal(runDetails(restored).receipt, "guidance");
+      const afterRestore = await run.waiting(afterRejection.since, "the fixture provider returns");
       const handled = await call(
         "agent_runs",
         { action: "continue", id, prompt: "LIFECYCLE_HANDLED_INPUT" },
@@ -270,7 +301,7 @@ export async function background(fixture) {
       );
       assert.equal(runDetails(handled).receipt, "guidance");
       const afterHandled = await run.waiting(
-        first.since,
+        afterRestore.since,
         "preflight settled without a native turn",
       );
       await guideBackgroundWork(id, run, afterHandled.since);
@@ -287,6 +318,11 @@ export async function background(fixture) {
     );
     if (phase === "background-job") {
       await released(id);
+      assert.equal(
+        fs.existsSync(path.join(root, "stale-background-wait")),
+        false,
+        "native background wake clears waiting before reporting foreground resume",
+      );
     }
     if (guided) {
       const main = identity(id);
@@ -386,6 +422,15 @@ export async function background(fixture) {
     const exitFile = path.join(runDir(id), `exit-${actor.token}.json`);
     await until(() => fs.existsSync(exitFile), "the parent records the actor's exit");
     const exit = readValidated(ExitOutcomeSchema, exitFile);
+    const shutdown = readValidated(
+      obj({ errors: arr(str()) }, { open: true }),
+      path.join(runDir(id), `shutdown-${actor.token}.json`),
+    );
+    assert.equal(
+      shutdown.errors.filter((error) => /No API key.*single-agent-fixture/.test(error)).length,
+      1,
+      "a rejected guidance prompt is reported once in the actor's diagnostics",
+    );
     console.log(JSON.stringify({ stopElapsedMs: elapsed, actorExit: exit }));
   }
 

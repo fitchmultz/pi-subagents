@@ -15,6 +15,7 @@ import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { assertDefined, record, text } from "../support/assertions.ts";
 import { deferCleanup } from "../support/cleanup.ts";
+import { connectionFixture } from "../support/intercom-perf.ts";
 import {
   entry,
   pidPath,
@@ -412,6 +413,48 @@ nodeTest("broker sizes mail and broadcast frames once regardless of fan-out", as
   await b.disconnect();
   assert.equal(readFileSync(marker, "utf8"), "message\nsession_left\nsession_left\n");
 });
+
+nodeTest(
+  "Pi-owned clients omit departures while late and legacy observers still receive them",
+  async (t) => {
+    isolatedAgent(t);
+    const cwd = text(process.env["HOME"]);
+    const marker = path.join(cwd, "departure-writes");
+    await startBroker(
+      t,
+      entry,
+      preloadFlags(`
+      import { appendFileSync } from 'node:fs';
+      import { Socket } from 'node:net';
+      const write = Socket.prototype.write;
+      Socket.prototype.write = function(chunk, ...args) {
+        if (Buffer.isBuffer(chunk) && chunk.toString('utf8', 4).startsWith('{"type":"session_left"')) {
+          appendFileSync(${JSON.stringify(marker)}, chunk.toString('utf8', 4) + '\\n');
+        }
+        return write.call(this, chunk, ...args);
+      };
+    `),
+    );
+    const { connection } = await connectionFixture(t, cwd);
+    const native = await connection.ensure();
+    const session = { cwd, model: "fixture" };
+    const legacy = await connectRawPeer(t, { register: { session }, onError: "fail" });
+    const exported = await connectPeer(t, session);
+    const departing = await connectPeer(t, session);
+    const notice = once(exported, "session_left");
+    const id = text(departing.sessionId);
+    assert.ok((await native.listSessions()).some((peer) => peer.id === id));
+    await departing.disconnect();
+    assert.deepEqual(await notice, [id]);
+    const frame = { type: "session_left", sessionId: id };
+    assert.deepEqual(await legacy.nextFrame(), frame);
+    assert.equal(
+      (await native.listSessions()).some((peer) => peer.id === id),
+      false,
+    );
+    assert.equal(readFileSync(marker, "utf8"), `${JSON.stringify(frame)}\n`.repeat(2));
+  },
+);
 
 nodeTest(
   "disconnect joins an acquiring socket and repeated close leaves no registered peer",

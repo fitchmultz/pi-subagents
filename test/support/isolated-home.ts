@@ -16,7 +16,10 @@ if (suiteRoot === undefined) {
     }
   }
 }
-const home = mkdtempDisposableSync(join(suiteRoot ?? tmpdir(), "pi-subagents-"));
+// macOS's per-user TMPDIR leaves too little space for observation socket names.
+const home = mkdtempDisposableSync(
+  join(suiteRoot ?? (process.platform === "darwin" ? "/tmp" : tmpdir()), "pi-subagents-"),
+);
 if (suiteRoot === undefined) {
   process.once("exit", () => home.remove());
 }

@@ -13,10 +13,12 @@ identical failures are reported once until the affected operation recovers.
 
 ## Discovery and groups
 
-In a main session, `/peers` shows local peers and main sessions on every configured
-device, with current work claims first. Devices report independently. Scroll with the
-arrow keys, Page Up, Page Down or the mouse wheel. Press Esc to close. This read-only
-snapshot sends no messages and starts no model turn.
+In a main session, `/peers` shows a timestamped snapshot of local peers and main
+sessions on every configured device, with work claims first. Checkout labels
+help distinguish sessions that share a name. Devices report independently.
+Press `r` to refresh in place, use the arrow keys, Page Up, Page Down, or the
+mouse wheel to scroll, and press Esc to close. The snapshot does not refresh on
+its own, send messages, or start a model turn.
 
 ```js
 intercom({ action: "list" });
@@ -105,6 +107,10 @@ a parent. A child uses its main's ID for both. An offline parent does not erase
 sibling membership. Presence updates cannot change the registered group. Legacy
 or remote peers without lineage are standalone mains.
 
+Public Intercom clients and older protocol connections receive departure events
+by default. Pi's own extension uses roster changes and skips those raw events.
+Parking keeps the identity in the roster and does not count as a departure.
+
 Pi launches a child with both `PI_INTERCOM_ROOT_SESSION_ID` and
 `PI_INTERCOM_PARENT_SESSION_ID` set to its main's exact native ID. With neither
 set, the session is a main. Any other combination (one missing, empty, padded
@@ -126,6 +132,12 @@ the same time may first appear after a tool call. Idle and parked siblings
 drop out but remain addressable. The update neither wakes anyone nor starts
 another turn. Share actionable dependencies directly via `intercom` unless
 asked to work independently.
+
+The local broker sends a full roster on the first read and only changed local
+rows on subsequent reads. Active sibling and project lead readers get at most
+one change notification until they read again. Reconnecting, missing more
+changes than the broker retains, or talking to an older broker triggers a full
+read. This does not schedule a turn or change what the next prompt sees.
 
 ### Active project leads
 
@@ -159,7 +171,11 @@ There is no idle poll.
 To reduce lookups on a phone, set `"publishLeads": true` on the
 phone and `"passiveDevices": ["phone"]` on its peers. Keep both sides in
 `otherDevices`. The phone shares changes over SSH while it has active work.
-Unchanged leads stay visible until withdrawn or disconnected. During a planned
+The first publication on each connection is a full snapshot. When both sides
+support incremental publication, later commits carry only changed and removed
+leads; older peers continue to receive full snapshots. A partial commit never
+updates what readers see. Unchanged leads stay visible until withdrawn or
+disconnected, and readers refresh only when their matches change. During a planned
 broker upgrade, a compatible publisher can ask its peer to keep the last
 confirmed leads for the remaining handoff window. A new snapshot, including
 an empty one, replaces them immediately. After a minute of silence, a turn
@@ -308,6 +324,8 @@ one block per device and no session of this device:
   is returned to the model journal, and MCP adapters return that final result
   without streaming intermediate updates. Each device gets up to `listTimeoutMs`
   (default 5000 ms); an explicit device keeps the 30-second SSH deadline.
+  Cancelling a device list keeps replies already received and names unfinished
+  devices in `details.cancelledDevices`; those devices did not finish being checked.
   See [MCP results and timeouts](#mcp-results-and-timeouts) for host limits.
 - If any matching peer will do, set `firstMatch: true` with `device: "all"`.
   The first completed device with peers matching `scope` and `to` ends the
@@ -1037,8 +1055,13 @@ The incumbent then pauses admissions and transfers parked children, queued
 mail, and expected peer identities. It publishes the listener and PID in
 order, with rollback if publication fails. Staged clients switch after a
 final frame on the old connection. Unwritten calls can wait within their
-original deadlines. An unconfirmed send is never replayed merely because
-a broker changed. Older clients reconnect, as do peers that missed staging.
+original deadlines. An exact `last` read interrupted by the upgrade can
+resume on the successor within the same deadline, against the same peer ID.
+The successor waits for known recipients to register, including the main that
+holds an exited parked child's history. Reads of already reachable peers do
+not wait for the rest of the roster.
+An unconfirmed send is never replayed merely because a broker changed.
+Older clients reconnect, as do peers that missed staging.
 
 An expected peer is not an addressable route until it reconnects. For up
 to ten seconds the successor reports incomplete discovery rather than

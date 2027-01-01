@@ -4,8 +4,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { UsageIndex } from "../../src/agent/usage.ts";
+import { captureResult, saveResult } from "../../src/agent/runner-result.ts";
+import {
+  readCanonicalResult,
+  readResult,
+  runTelemetry,
+  UsageIndex,
+} from "../../src/agent/usage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { deferCleanup } from "../support/cleanup.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 import { observeReads } from "../support/runtime-fs.ts";
 import { usageTempDir } from "../support/usage-journal-fixture.ts";
 
@@ -179,4 +187,85 @@ await test("a resident usage index rebuilds from byte 0 after same-size edits, s
     ],
     "the resident index bills the native-published IDs, not its obsolete cached ID",
   );
+});
+
+await test("invalid native billing blocks telemetry and settlement without rescanning the journal on every live append", async (t) => {
+  const dir = usageTempDir(t);
+  const manager = SessionManager.create(dir, dir);
+  const file = manager.getSessionFile();
+  assert.ok(file !== undefined);
+  const launch = { ...usageLaunch(file), sessionId: manager.getSessionId() };
+  const native = await createNativeSessionFixture({
+    cwd: dir,
+    agentDir: dir,
+    sessionManager: manager,
+  });
+  deferCleanup(t, native.dispose);
+  const index = new UsageIndex();
+  const watcher = index.watch(dir, launch, new Set());
+  deferCleanup(t, watcher.close);
+
+  const append = (total: number) =>
+    manager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "x".repeat(1024) }],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage: { ...usage, cost: { ...usage.cost, total } },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+  for (let i = 0; i < 100; i++) {
+    append(1);
+  }
+  watcher.refresh();
+  const prior = { turns: 100, compactions: 0, costUsd: 100 };
+  assert.deepEqual(runTelemetry(dir, launch, undefined), prior);
+
+  const reads: number[] = [];
+  observeReads(t, ({ position }) => reads.push(Number(position)));
+  let boundary = fs.statSync(file).size;
+  const badId = append(-1);
+  watcher.refresh();
+  assert.deepEqual(reads, [boundary]);
+  assert.deepEqual(runTelemetry(dir, launch, undefined), prior);
+  let terminal = badId;
+  for (let i = 0; i < 3; i++) {
+    reads.length = 0;
+    boundary = fs.statSync(file).size;
+    terminal = append(2);
+    watcher.refresh();
+    assert.deepEqual(reads, [boundary], "bad billing must not invalidate the structural prefix");
+    assert.deepEqual(runTelemetry(dir, launch, undefined), prior);
+  }
+  const captured = captureResult(launch, {
+    session: native.session,
+    baseline: new Set(),
+    accounting: index,
+    stopping: false,
+  });
+  saveResult(dir, captured);
+  const receipt = readCanonicalResult(dir, launch);
+  assert.equal(receipt?.status, "completed");
+  assert.equal(receipt.contributions, undefined);
+  assert.equal(receipt.accountingPending?.terminalCandidate, terminal);
+  assert.match(receipt.accountingError ?? "", /usage\/cost\/total/);
+  assert.deepEqual(readResult(dir, launch), receipt, "inspection cannot bill invalid usage");
+
+  const repaired = fs.readFileSync(file, "utf8").replace('"total":-1', '"total":4');
+  assert.match(repaired, /"total":4/);
+  fs.writeFileSync(file + ".new", repaired);
+  fs.renameSync(file + ".new", file);
+  watcher.refresh();
+  assert.deepEqual(runTelemetry(dir, launch, undefined), {
+    turns: 104,
+    compactions: 0,
+    costUsd: 110,
+  });
+  const recovered = readResult(dir, launch);
+  assert.equal(recovered?.terminalEntryId, terminal);
+  assert.equal(recovered.accountingPending, undefined);
+  assert.equal(recovered.contributions?.length, 104);
+  assert.deepEqual(readCanonicalResult(dir, launch), recovered);
 });

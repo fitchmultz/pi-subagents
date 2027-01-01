@@ -3,6 +3,7 @@ import { NativeJournal, type NativeRecord } from "../shared/native-journal.ts";
 import { nativeProjection } from "../shared/journal-projections.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import type { TranscriptEnd } from "./observe-model.ts";
 
 export function plainText(value: string, length = 512): string {
   const points = Array.from(value.slice(0, Math.max(0, length) * 2));
@@ -162,7 +163,13 @@ export interface ConversationPage {
 export class ConversationJournal {
   readonly native: NativeJournal;
   private branch?: { length: number; leaf: string | null | undefined; entries: NativeRecord[] };
-  constructor(file: string, sessionId: string) {
+  private cut?: {
+    before: number | undefined;
+    through: number | undefined;
+    length: number;
+    leaf: string | null;
+  };
+  constructor(file: string, sessionId: string, end?: TranscriptEnd) {
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new Error("Child journal is not a regular file.");
@@ -170,15 +177,48 @@ export class ConversationJournal {
     this.native = new NativeJournal(file, "live", true, {
       readBytes: 256 * 1024,
       select: metadata,
+      prefix: end?.entryId === undefined ? end?.prefix : undefined,
     });
     if (this.native.records[0]?.value.id !== sessionId) {
       throw new Error("Native journal identity does not match this child.");
     }
   }
+  historicalLeaf(end: TranscriptEnd): string | null {
+    const { byId, records, prefixEnd: through } = this.native;
+    if (end.entryId !== undefined && byId.has(end.entryId)) {
+      return end.entryId;
+    }
+    // At most one pass through the already indexed prefix, then only new records. An
+    // unconfirmed end never becomes an unbounded read of the current journal tip.
+    const before = through === undefined ? end.before : end.settledBefore;
+    const cut =
+      this.cut !== undefined && this.cut.before === before && this.cut.through === through
+        ? this.cut
+        : { before, through, length: 1, leaf: null };
+    for (; cut.length < records.length; cut.length++) {
+      const record = records[cut.length];
+      if (record !== undefined && through !== undefined && record.end > through) {
+        break;
+      }
+      if (
+        record !== undefined &&
+        (before === undefined || Date.parse(record.value.timestamp ?? "") < before)
+      ) {
+        cut.leaf = record.value.id;
+      }
+    }
+    this.cut = cut;
+    return cut.leaf;
+  }
+
   entries(requested?: string | null): NativeRecord[] {
     const leaf =
       typeof requested === "string" && !this.native.byId.has(requested) ? undefined : requested;
-    if (this.branch?.length !== this.native.records.length || this.branch.leaf !== leaf) {
+    if (
+      this.branch === undefined ||
+      this.branch.leaf !== leaf ||
+      (leaf === undefined && this.branch.length !== this.native.records.length)
+    ) {
       this.branch = {
         length: this.native.records.length,
         leaf,

@@ -139,7 +139,10 @@ function makeSegment(text: string): Segment {
 function statusPrefix(ctx: RowRenderContext): Segment {
   const { theme, row, selected, focused } = ctx;
   const glyph = statusGlyph(row);
-  const gutter = selected ? theme.fg(focused ? "accent" : "muted", "◉ ") : "  ";
+  let gutter = "  ";
+  if (selected) {
+    gutter = focused ? theme.fg("accent", "◉ ") : theme.fg("muted", "○ ");
+  }
   return makeSegment(`${gutter}${theme.fg(glyph.color, glyph.glyph)} `);
 }
 
@@ -195,6 +198,12 @@ function urgentStatusText(
 ): { readonly text: string; readonly color: ThemeColor; readonly bold: boolean } | undefined {
   if (row.status === "unavailable") {
     return { text: "unavailable", color: "error", bold: true };
+  }
+  if (
+    (row.status === "failed" || row.status === "interrupted") &&
+    row.completedContinuationId !== undefined
+  ) {
+    return { text: statusGlyph(row).label, color: "dim", bold: false };
   }
   if (row.error !== undefined && row.error.length > 0) {
     return { text: oneLine(row.error), color: "error", bold: false };

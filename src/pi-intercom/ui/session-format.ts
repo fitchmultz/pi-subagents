@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+import { COMPACT_PREVIEW_LINES } from "../../shared/compact-card-preview.ts";
 import { sessionBusyState, type SessionInfo } from "../types.ts";
 import type { IntercomSessionScope } from "../runtime-types.ts";
 import type { DeviceListing } from "../device-list.ts";
@@ -48,6 +50,65 @@ function shortenHome(cwd: string): string {
 
 function displayCwd(cwd: string, device?: string): string {
   return device === undefined ? shortenHome(cwd) : cwd;
+}
+
+/** Keep checkout context short unless equal path tails would hide the difference. */
+export function checkoutLabels(sessions: readonly SessionInfo[]): ReadonlyMap<string, string> {
+  const groups = new Map<string, Map<string, readonly string[]>>();
+  for (const { cwd } of sessions) {
+    const parts = stripVTControlCharacters(cwd).split(/[/\\]/u).filter(Boolean);
+    const tail = parts.length === 0 ? stripVTControlCharacters(cwd) : parts.slice(-2).join("/");
+    const group = groups.get(tail) ?? new Map<string, readonly string[]>();
+    group.set(cwd, parts);
+    groups.set(tail, group);
+  }
+  const labels = new Map<string, string>();
+  for (const [tail, group] of groups) {
+    const first = group.values().next().value;
+    let shared = 0;
+    if (group.size > 1 && first !== undefined) {
+      const paths = [...group.values()];
+      while (shared < first.length - 2 && paths.every((parts) => parts[shared] === first[shared])) {
+        shared += 1;
+      }
+    }
+    for (const [cwd, parts] of group) {
+      labels.set(cwd, normalizeLine(group.size === 1 ? tail : parts.slice(shared).join("/")) ?? "");
+    }
+  }
+  return labels;
+}
+
+/** A bounded terminal preview alongside the unchanged model-facing roster. */
+export interface PeerListPreview {
+  count: number;
+  readonly rows: string[];
+}
+
+function appendPeerPreview(
+  preview: PeerListPreview | undefined,
+  peers: readonly SessionInfo[],
+  options: Pick<RowOptions, "target" | "device">,
+): void {
+  if (preview === undefined) {
+    return;
+  }
+  preview.count += peers.length;
+  const available = COMPACT_PREVIEW_LINES - 1 - preview.rows.length;
+  if (available === 0 || peers.length === 0) {
+    return;
+  }
+  const checkouts = checkoutLabels(peers);
+  for (const peer of peers.slice(0, available)) {
+    const at = options.device === undefined ? "" : `@${options.device}`;
+    const target = `${options.target(peer)}${at}`;
+    const name = normalizeLine(peer.name);
+    preview.rows.push(
+      [target, checkouts.get(peer.cwd), name === target ? undefined : name, peer.status]
+        .filter(Boolean)
+        .join(" · "),
+    );
+  }
 }
 
 function trimmedName(session: SessionInfo): string {
@@ -385,6 +446,7 @@ export function formatSessionListSections(
   id: string,
   view: SessionListView = {},
   recovery?: RosterRecovery,
+  preview?: PeerListPreview,
 ): string {
   const current = allSessions.find((session) => session.id === id);
   if (!current) {
@@ -401,6 +463,8 @@ export function formatSessionListSections(
     target: recovery === undefined ? sessionTargetFormatter(allSessions) : (session) => session.id,
     now,
   };
+  const previewBlocks: (readonly SessionInfo[])[] | undefined =
+    preview === undefined ? undefined : [];
   const blockView: BlockView = {
     callerIsChild: isChild(current),
     scope,
@@ -408,13 +472,19 @@ export function formatSessionListSections(
     childRows: view.children === true,
     partial: recovery !== undefined,
     now,
-    render: (peers) => renderGroupedPeers(peers, options),
+    render: (peers) => {
+      previewBlocks?.push(peers);
+      return renderGroupedPeers(peers, options);
+    },
   };
   const mains = mainBlock(
     others.filter((session) => !isChild(session)),
     blockView,
   );
   const children = childBlock(others.filter(isChild), blockView);
+  if (previewBlocks !== undefined) {
+    appendPeerPreview(preview, previewBlocks.flat(), options);
+  }
   return [
     recovery === undefined
       ? []
@@ -477,7 +547,12 @@ export function deviceRoster(
   return { scoped, peers: matching(scoped, withoutDevice(query.trim(), listing.device)) };
 }
 
-function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListView): string {
+function deviceBlock(
+  listing: DeviceListing,
+  query: string,
+  view?: DeviceListView,
+  preview?: PeerListPreview,
+): string {
   if ("failure" in listing) {
     return `**${listing.device}:** ${listing.failure}`;
   }
@@ -510,12 +585,14 @@ function deviceBlock(listing: DeviceListing, query: string, view?: DeviceListVie
     query === ""
       ? `(${scoped.length})`
       : `matching ${JSON.stringify(query)} (${peers.length} of ${scoped.length})`;
+  const sorted = byProjectGroupThenName(peers);
+  appendPeerPreview(preview, sorted, options);
   return [
     `**Main sessions on ${device} ${count}:**`,
     ...(recovery === undefined
       ? []
       : [`${formatRosterRecovery(recovery)} Use full IDs@device with \`exact: true\`.`]),
-    ...renderGroupedPeers(byProjectGroupThenName(peers), options),
+    ...renderGroupedPeers(sorted, options),
   ].join("\n");
 }
 
@@ -523,9 +600,10 @@ export function formatDeviceListings(
   listings: readonly DeviceListing[],
   query = "",
   view?: DeviceListView,
+  preview?: PeerListPreview,
 ): string {
   return [
-    ...listings.map((listing) => deviceBlock(listing, query.trim(), view)),
+    ...listings.map((listing) => deviceBlock(listing, query.trim(), view, preview)),
     "**Other devices:** send and last use the targets above, which end in @device.",
   ].join("\n\n");
 }

@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { JournalFrames, type JournalPolicy, type JournalRecord } from "./journal-frames.ts";
+import { verifyJournalPrefix, type JournalPrefix } from "./journal-prefix.ts";
 import type { Projection, StringChunk } from "./json-projection.ts";
 import { nativeProjection } from "./journal-projections.ts";
 import type { UnknownRecord } from "./unknown.ts";
@@ -43,6 +44,9 @@ export class NativeJournal {
   readonly file: string;
   private observed: fs.BigIntStats;
   private offset = 0;
+  private prefix?:
+    | { marker: JournalPrefix; confirmed: boolean; end?: number | undefined }
+    | undefined;
   private readonly policy: JournalPolicy;
   private readonly requireNewline: boolean;
   private readonly frames: JournalFrames;
@@ -53,11 +57,12 @@ export class NativeJournal {
     file: string,
     policy: JournalPolicy = "inspect",
     requireNewline = policy === "live",
-    options: { readBytes?: number; select?: Projection } = {},
+    options: { readBytes?: number; select?: Projection; prefix?: JournalPrefix | undefined } = {},
   ) {
     this.file = file;
     this.policy = policy;
     this.requireNewline = requireNewline;
+    this.limitTo(options.prefix);
     this.frames = new JournalFrames(options.select ?? nativeProjection, (raw) => this.stage(raw), {
       policy,
       requireNewline,
@@ -71,7 +76,8 @@ export class NativeJournal {
       this.observed = stat;
       this.stamp = journalStamp(stat);
       this.end = Number(stat.size);
-      this.index(fd, Math.min(this.end, options.readBytes ?? Infinity));
+      this.confirmPrefix(fd, stat);
+      this.index(fd, this.indexEnd(options.readBytes ?? Infinity));
       this.publish();
       this.checkInitial(stat, fs.fstatSync(fd, { bigint: true }), policy);
     } finally {
@@ -149,7 +155,24 @@ export class NativeJournal {
     }
   }
   get indexed(): boolean {
-    return this.offset === this.end;
+    return this.offset >= this.indexEnd(Infinity);
+  }
+  get prefixEnd(): number | undefined {
+    return this.prefix?.end;
+  }
+  limitTo(marker: JournalPrefix | undefined): void {
+    if (this.prefix?.marker !== marker) {
+      this.prefix = marker === undefined ? undefined : { marker, confirmed: false };
+    }
+  }
+  private confirmPrefix(fd: number, stat: fs.BigIntStats): void {
+    if (this.prefix !== undefined && !this.prefix.confirmed) {
+      this.prefix.end = verifyJournalPrefix(fd, stat, this.prefix.marker);
+      this.prefix.confirmed = true;
+    }
+  }
+  private indexEnd(bytes: number): number {
+    return Math.min(this.end, this.prefixEnd ?? Infinity, this.offset + bytes);
   }
   private checkGeneration(stat: fs.BigIntStats): void {
     if (
@@ -169,13 +192,14 @@ export class NativeJournal {
     try {
       const stat = fs.fstatSync(fd, { bigint: true });
       this.checkGeneration(stat);
+      this.confirmPrefix(fd, stat);
       if (stat.size === this.observed.size && this.indexed) {
         this.observed = stat;
         this.stamp = journalStamp(stat);
         return false;
       }
       this.end = Number(stat.size);
-      this.index(fd, Math.min(this.end, this.offset + bytes));
+      this.index(fd, this.indexEnd(bytes));
       this.observed = stat;
       this.stamp = journalStamp(stat);
       return this.publish();

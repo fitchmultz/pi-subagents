@@ -106,6 +106,7 @@ export class LiveTool {
 export class LiveState {
   version = 0;
   activityVersion = 0;
+  extendedRetrying = false;
   message?: LiveMessage | undefined;
   readonly tools = new Map<string, LiveTool>();
   readonly settlements: Settlement[] = [];
@@ -323,7 +324,7 @@ export class LiveState {
         runningTools: running.length,
         streaming: this.session.state.streamingMessage,
         compacting: this.session.isCompacting,
-        retrying: this.session.isRetrying,
+        retrying: this.session.isRetrying || this.extendedRetrying,
         busy: busy || this.session.isStreaming,
       }),
       tools: running.slice(0, 3).map((tool) => tool.name.slice(0, 64)),

@@ -10,7 +10,8 @@ import { registrationFrame } from "../../src/pi-intercom/broker/client-registrat
 import { BrokerConnection, PendingRequests } from "../../src/pi-intercom/broker/connection.ts";
 import { DeviceLeads } from "../../src/pi-intercom/broker/device-leads.ts";
 import { MAX_FRAME_SIZE_BYTES, sessionListFrames } from "../../src/pi-intercom/broker/framing.ts";
-import { LastMessageRelay } from "../../src/pi-intercom/broker/last.ts";
+import { LastMessageRelay } from "../../src/pi-intercom/broker/last-relay.ts";
+import { RecoveryRoster } from "../../src/pi-intercom/broker/recovery.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import {
   isBrokerPidReused,
@@ -129,25 +130,23 @@ nodeTest(
     const child = { ...session, id: "child", parentSessionId: "root" };
     const fromInfo = { ...session, id: "requester", parentSessionId: "root" };
     const owner = { ...session, id: "owner" };
-    const relay = new LastMessageRelay(
-      new Map([
-        [
-          fromInfo.id,
-          { info: fromInfo, socket: from.socket, lastMessages: true, receiptReads: false },
-        ],
-        [
-          child.id,
-          {
-            info: child,
-            socket: undefined,
-            parked: { kind: "parked" },
-            lastMessages: false,
-            receiptReads: false,
-          },
-        ],
-        [owner.id, { info: owner, socket: via.socket, lastMessages: true, receiptReads: false }],
-      ]),
-    );
+    const peerMap = new Map([
+      [
+        fromInfo.id,
+        { info: fromInfo, socket: from.socket, lastMessages: true, receiptReads: false },
+      ],
+      [
+        child.id,
+        {
+          info: child,
+          socket: undefined,
+          parked: { kind: "parked" as const },
+          lastMessages: false,
+          receiptReads: false,
+        },
+      ],
+      [owner.id, { info: owner, socket: via.socket, lastMessages: true, receiptReads: false }],
+    ]);
     const input = { requestId: "request", to: child.id, query: {} };
     const reader = () => ({
       info: owner,
@@ -155,29 +154,34 @@ nodeTest(
       lastMessages: true,
       receiptReads: false,
     });
+    const recovery = new RecoveryRoster();
+    const relay = new LastMessageRelay(peerMap, { recovery, reader, visible: () => peerMap });
     assert.throws(
-      () => relay.request(fromInfo.id, { ...input, requestId: "x".repeat(257) }, reader),
+      () => relay.request(fromInfo.id, { ...input, requestId: "x".repeat(257) }),
       /Invalid last message request/u,
     );
-    relay.request(fromInfo.id, input, reader);
+    relay.request(fromInfo.id, input);
     const token = text(via.frames[0]?.["requestId"]);
     assert.deepEqual(via.frames[0]?.["parked"], child);
 
     from.socket.end();
     relay.respond(owner.id, { requestId: token, result: { error: "answer" } });
-    relay.request(fromInfo.id, input, reader);
+    relay.request(fromInfo.id, input);
     assert.deepEqual(from.frames, []);
     assert.equal(via.frames.length, 1);
 
     const requester = transport(t);
-    const direct = new LastMessageRelay(
-      new Map([
-        [fromInfo.id, { ...reader(), info: fromInfo, socket: requester.socket }],
-        [owner.id, reader()],
-      ]),
-    );
+    const directPeers = new Map([
+      [fromInfo.id, { ...reader(), info: fromInfo, socket: requester.socket }],
+      [owner.id, reader()],
+    ]);
+    const direct = new LastMessageRelay(directPeers, {
+      recovery,
+      reader: () => undefined,
+      visible: () => directPeers,
+    });
     via.socket.end();
-    direct.request(fromInfo.id, { ...input, to: owner.id }, () => undefined);
+    direct.request(fromInfo.id, { ...input, to: owner.id });
     assert.equal(via.frames.length, 1);
     assert.deepEqual(requester.frames, [
       {
@@ -333,6 +337,7 @@ nodeTest("parking releases the closed socket without replacing the indexed peer"
   };
   const sessions = new Map([[peer.info.id, peer]]);
   const parking = new ParkedSessions(sessions, () => assert.fail("unsolicited delivery"));
+  parking.index(peer);
   parking.handle(socket, peer.info.id, { type: "park" });
   socket.destroy();
   assert.equal(parking.closed(peer.info.id), true);

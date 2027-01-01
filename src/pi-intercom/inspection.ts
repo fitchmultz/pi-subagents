@@ -12,6 +12,7 @@ import {
   rosterRecoveryForView,
   sessionsForScope,
   withReaderStatus,
+  type PeerListPreview,
   type SessionListView,
   type DeviceListView,
 } from "./ui/session-format.ts";
@@ -27,6 +28,7 @@ export async function readLocalRoster(
   active: IntercomTransport,
   view: SessionListView,
   signal: AbortSignal | undefined,
+  preview?: PeerListPreview,
 ): Promise<{
   readonly id: string;
   readonly text: string;
@@ -41,12 +43,27 @@ export async function readLocalRoster(
   const recovery = rosterRecoveryForView(roster.recovery, view);
   return {
     id,
-    text: formatSessionListSections(sessions, id, view, recovery),
+    text: formatSessionListSections(sessions, id, view, recovery, recovery ? undefined : preview),
     details: {
       sessionCount: sessionsForScope(sessions, id, view.scope ?? "all").length,
       ...(recovery === undefined ? {} : { recovery }),
     },
   };
+}
+
+function deviceListingSummary(
+  text: string,
+  finished: number,
+  pending: readonly string[],
+  skippedDevices: readonly string[] | undefined,
+): string {
+  const summary =
+    pending.length === 0
+      ? text
+      : `**Devices:** ${finished} of ${finished + pending.length} finished (${pending.length} pending).\n\n${text}\n\n**Waiting for:** ${pending.join(", ")}`;
+  return skippedDevices === undefined
+    ? summary
+    : `${summary}\n\n**Skipped devices (stopped after a match):** ${skippedDevices.join(", ")}. Use the full ID@device with \`exact: true\`.`;
 }
 
 export async function listDeviceSessions(
@@ -60,13 +77,13 @@ export async function listDeviceSessions(
     rows: readonly DeviceListing[],
     pending: readonly string[] = [],
     skippedDevices?: readonly string[],
+    cancelledDevices?: readonly string[],
   ): ToolResultLike => {
     const listings = rows.map((listing) =>
       "sessions" in listing
         ? { ...listing, sessions: listing.sessions.map(withReaderStatus) }
         : listing,
     );
-    const text = formatDeviceListings(listings, view.query, view);
     const recovering = listings.flatMap((listing) => {
       const recovery =
         "sessions" in listing ? rosterRecoveryForView(listing.recovery, view) : undefined;
@@ -75,27 +92,42 @@ export async function listDeviceSessions(
     const idleDevices = listings
       .filter((listing) => "sessions" in listing && listing.idle === true)
       .map((listing) => listing.device);
-    const summary =
-      skippedDevices === undefined
-        ? text
-        : `${text}\n\n**Skipped devices (stopped after a match):** ${skippedDevices.join(", ")}. Use the full ID@device with \`exact: true\`.`;
-    return toolText(
-      pending.length === 0
-        ? summary
-        : `**Devices:** ${listings.length} of ${listings.length + pending.length} finished (${pending.length} pending).\n\n${text}\n\n**Waiting for:** ${pending.join(", ")}`,
-      {
-        sessionCount: rows.reduce(
-          (count, listing) =>
-            count +
-            ("sessions" in listing ? deviceSessionsForScope(listing.sessions, view).length : 0),
-          0,
-        ),
-        ...(pending.length > 0 ? { pendingDevices: pending } : {}),
-        ...(skippedDevices === undefined ? {} : { skippedDevices }),
-        ...(recovering.length > 0 ? { recoveringDevices: Object.fromEntries(recovering) } : {}),
-        ...(idleDevices.length > 0 ? { idleDevices } : {}),
-      },
+    const preview: PeerListPreview = { count: 0, rows: [] };
+    const text = formatDeviceListings(
+      listings,
+      view.query,
+      view,
+      pending.length === 0 &&
+        skippedDevices === undefined &&
+        cancelledDevices === undefined &&
+        recovering.length === 0 &&
+        listings.every((listing) => "sessions" in listing)
+        ? preview
+        : undefined,
     );
+    const summary = deviceListingSummary(text, listings.length, pending, skippedDevices);
+    const details = {
+      sessionCount: rows.reduce(
+        (count, listing) =>
+          count +
+          ("sessions" in listing ? deviceSessionsForScope(listing.sessions, view).length : 0),
+        0,
+      ),
+      ...(pending.length > 0 ? { pendingDevices: pending } : {}),
+      ...(skippedDevices === undefined ? {} : { skippedDevices }),
+      ...(recovering.length > 0 ? { recoveringDevices: Object.fromEntries(recovering) } : {}),
+      ...(idleDevices.length > 0 ? { idleDevices } : {}),
+      ...(preview.count === 0 ? {} : { peerListPreview: preview }),
+    };
+    if (cancelledDevices === undefined) {
+      return toolText(summary, details);
+    }
+    const cancelled = `**Device listing cancelled before finishing:** ${cancelledDevices.join(", ")}.`;
+    return toolError(rows.length === 0 ? cancelled : `${cancelled}\n\n${summary}`, {
+      ...details,
+      reasonCode: "cancelled",
+      cancelledDevices,
+    });
   };
   const result = await devices.list(
     device,
@@ -105,12 +137,9 @@ export async function listDeviceSessions(
       ? (listing) => "sessions" in listing && deviceRoster(listing, view).peers.length > 0
       : undefined,
   );
-  if (view.firstMatch === true && signal?.aborted === true) {
-    return intercomCancelled();
-  }
   return "refusal" in result
     ? toolError(result.refusal)
-    : format(result.listings, [], result.skippedDevices);
+    : format(result.listings, [], result.skippedDevices, result.cancelledDevices);
 }
 
 export class IntercomInspection {
@@ -128,8 +157,12 @@ export class IntercomInspection {
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
     try {
-      const { text, details } = await readLocalRoster(active, view, signal);
-      return toolText(text, details);
+      const preview: PeerListPreview = { count: 0, rows: [] };
+      const { text, details } = await readLocalRoster(active, view, signal, preview);
+      return toolText(
+        text,
+        preview.count === 0 ? details : { ...details, peerListPreview: preview },
+      );
     } catch (error) {
       return signal?.aborted === true
         ? intercomCancelled()

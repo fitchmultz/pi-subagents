@@ -2,11 +2,17 @@ import { isRecord } from "../../shared/unknown.ts";
 import { isLeadSignals } from "../lead-signals.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
 import { BROKER_RECOVERING, type RosterRecovery } from "../roster.ts";
+import { nativePeerId } from "../session-targets.ts";
 import type { SessionInfo } from "../types.ts";
 import { optionalLabel, optionalProjectId, safeLabel } from "../validation.ts";
 import { reachable, type ActiveLead, type ParkablePeer } from "./parked.ts";
 import { matchesRecoveringLead } from "./project-leads.ts";
-import { canSeeSession, type BrokerTarget, type SessionScope } from "./targets.ts";
+import {
+  canSeeSession,
+  matchesParkedMain,
+  type BrokerTarget,
+  type SessionScope,
+} from "./targets.ts";
 
 export { BROKER_RECOVERING } from "../roster.ts";
 
@@ -40,7 +46,7 @@ export class RecoveryRoster {
   private readonly expected = new Map<string, ExpectedPeer>();
   private unknownUntil: number | undefined;
 
-  remember(peer: ParkablePeer, requestedId: unknown): void {
+  remember(peer: ParkablePeer, requestedId: unknown): boolean {
     if (
       reachable(peer) &&
       peer.info.id === requestedId &&
@@ -57,6 +63,7 @@ export class RecoveryRoster {
         this.leadUpdated(peer.info.id);
       }
     }
+    return expected !== undefined;
   }
 
   eligible(peer: ParkablePeer): boolean {
@@ -216,6 +223,24 @@ export class RecoveryRoster {
   hasExact(from: SessionScope, id: string): boolean {
     const peer = this.expected.get(id);
     return peer !== undefined && !peer.connected && canSeeSession(from, peer.info);
+  }
+
+  expectedParkedMain(from: SessionScope, child: SessionScope): string | undefined {
+    const eligible = (peer: ExpectedPeer): boolean =>
+      !peer.connected && canSeeSession(from, peer.info) && matchesParkedMain(peer.info, child);
+    const root = child.rootSessionId ?? child.parentSessionId;
+    if (root !== undefined) {
+      const direct = this.expected.get(nativePeerId(root)) ?? this.expected.get(root);
+      if (direct !== undefined && eligible(direct)) {
+        return direct.info.id;
+      }
+    }
+    for (const peer of this.expected.values()) {
+      if (eligible(peer)) {
+        return peer.info.id;
+      }
+    }
+    return undefined;
   }
 
   refuses(

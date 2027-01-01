@@ -188,13 +188,8 @@ function readHeader(fd: number): JournalRecord | undefined {
   return first;
 }
 
-function scanCompletions(
-  fd: number,
-  owner: string,
-  start: number,
-  retained?: Prefix["completions"],
-): Prefix {
-  const completions = new Map(retained);
+function scanCompletions(fd: number, owner: string, start: number): Prefix {
+  const completions: Prefix["completions"] = new Map();
   const end = scanJournal(
     fd,
     receiptProjection,
@@ -238,9 +233,24 @@ function readIndex(
     retained === undefined
       ? readCachedReceipts(file, owner, stamp, start, Number(stat.size))
       : undefined;
-  const indexed = restored ?? scanCompletions(fd, owner, start, retained);
-  if (journalStamp(fs.fstatSync(fd, { bigint: true })) !== stamp) {
+  const indexed = restored ?? scanCompletions(fd, owner, start);
+  const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (
+    current === undefined ||
+    journalStamp(current) !== stamp ||
+    journalStamp(fs.fstatSync(fd, { bigint: true })) !== stamp
+  ) {
     throw new JournalChangedError();
+  }
+  if (retained !== undefined) {
+    // Publish only after verifying the read. Keep a warm journal's watermark
+    // in memory; the disposable sidecar is valid for one exact on-disk stamp.
+    for (const [id, entryId] of indexed.completions) {
+      if (!retained.has(id)) {
+        retained.set(id, entryId);
+      }
+    }
+    return { header, stamp, stat, end: indexed.end, completions: retained };
   }
   const result = { header, stamp, stat, ...indexed };
   if (restored === undefined) {

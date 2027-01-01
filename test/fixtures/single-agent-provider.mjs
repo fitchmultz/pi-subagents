@@ -79,13 +79,14 @@ function withholdTerminalLf() {
 
 // Observe the actual runner's synchronous command scans, not a replacement Actor.
 function commandIO(/** @type {string} */ root) {
-  const original = { open: fs.openSync, close: fs.closeSync };
+  const original = { open: fs.openSync, close: fs.closeSync, exists: fs.existsSync };
   const birthReads = mock.method(childProcess, "execFile");
   const parent = String(process.ppid);
   let freezeParentTick = process.env["SINGLE_AGENT_PARENT_EOF"] === "1";
   /** @type {Map<number, { file: string, opens: number, bytes: number }>} */
   const descriptors = new Map();
   /** @type {{ file: string, opens: number, bytes: number }[]} */ let reads = [];
+  /** @type {string[]} */ let receiptLookups = [];
   /** @type {typeof fs.openSync} */
   const tracedOpen = (file, flags, mode) => {
     const fd = original.open(file, flags, mode);
@@ -134,14 +135,21 @@ function commandIO(/** @type {string} */ root) {
       queueMicrotask(() => {
         fs.appendFileSync(
           path.join(root, "command-polls.jsonl"),
-          JSON.stringify({ pid: process.pid, reads }) + "\n",
+          JSON.stringify({ pid: process.pid, reads, receiptLookups }) + "\n",
         );
         reads = [];
+        receiptLookups = [];
       });
     }
   });
   fs.openSync = tracedOpen;
   fs.closeSync = tracedClose;
+  fs.existsSync = (file) => {
+    if (typeof file === "string" && path.basename(path.dirname(file)) === "admissions") {
+      receiptLookups.push(path.basename(file));
+    }
+    return original.exists(file);
+  };
   syncBuiltinESMExports();
 }
 
@@ -671,6 +679,16 @@ export default async function fixture(
     selected.setResponses(Array.from({ length: 100 }, () => respond));
     pi.registerProvider(selected.provider);
   }
+  pi.on("input", (event) => {
+    if (event.text === "BACKGROUND_REJECT_GUIDANCE") {
+      // Removing the current provider's credentials makes native prompt preflight reject.
+      pi.unregisterProvider("single-agent-fixture");
+    } else if (event.text === "BACKGROUND_RESTORE_PROVIDER") {
+      pi.registerProvider(provider.provider);
+      return { action: "handled" };
+    }
+    return;
+  });
   pi.on("message_end", (event) => {
     if (event.message.role !== "assistant") {
       return;

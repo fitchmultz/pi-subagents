@@ -15,6 +15,7 @@ import {
   recordPartialFailure,
   scanInventory,
   type FailureTracker,
+  type InactiveRuns,
   type PartialScan,
 } from "./notification-inventory.ts";
 import {
@@ -317,6 +318,7 @@ interface Reconciliation {
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly paths: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pending: ReadonlyMap<string, PendingRun>;
+  readonly inactive: InactiveRuns;
   readonly outcome: CompletionInventory | PartialScan;
 }
 export function notifications(
@@ -329,6 +331,7 @@ export function notifications(
     dirtyRunIds,
     ids = runDirectories(base),
     pending,
+    inactive,
     deferNotices = false,
   }: {
     readonly observedActors?: ReadonlyMap<string, ActorObservation>;
@@ -336,6 +339,7 @@ export function notifications(
     readonly dirtyRunIds?: ReadonlySet<string> | undefined;
     readonly ids?: Iterable<string>;
     readonly pending?: ReadonlyMap<string, PendingRun>;
+    readonly inactive?: InactiveRuns;
     readonly deferNotices?: boolean | undefined;
   } = {},
 ): Reconciliation {
@@ -354,7 +358,7 @@ export function notifications(
     { base, owner, observedActors, dirtyRunIds },
     tracker,
     cacheKey,
-    pending,
+    { pending, inactive },
     paths,
   );
   const { runs } = inventory;
@@ -393,6 +397,7 @@ export function notifications(
     awaitedRunIds: inventory.awaitedRunIds,
     paths,
     pending: inventory.pending,
+    inactive: inventory.inactive,
     remoteActors: inventory.remoteActors,
     retainedActors: inventory.retainedActors,
     outcome: tracker.failure ?? {
