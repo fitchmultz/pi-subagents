@@ -2,6 +2,7 @@ import { once } from "node:events";
 import { basename, dirname, join, resolve as absolute } from "node:path";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 import { asError, nonNegativeInteger } from "../validation.ts";
+import type { RegistrationFrame } from "./client-registration.ts";
 import {
   BROKER_REGISTRATION_TIMEOUT_MS,
   BrokerConnection,
@@ -78,7 +79,7 @@ interface Handlers {
 export class ClientStandby {
   private active: Switch | undefined;
   private readonly handlers: Handlers;
-  incumbent: { readonly path: string; readonly registration: UnknownRecord } | undefined;
+  incumbent: { readonly path: string; readonly registration: RegistrationFrame } | undefined;
 
   constructor(handlers: Handlers) {
     this.handlers = handlers;
@@ -157,7 +158,7 @@ export class ClientStandby {
     }
   }
 
-  private stage(old: BrokerConnection, offer: Offer, registration: UnknownRecord): void {
+  private stage(old: BrokerConnection, offer: Offer, registration: RegistrationFrame): void {
     const active: Switch = {
       old,
       offer,
@@ -181,13 +182,10 @@ export class ClientStandby {
     });
   }
 
-  private async attach(active: Switch, registration: UnknownRecord): Promise<void> {
+  private async attach(active: Switch, registration: RegistrationFrame): Promise<void> {
     const { offer } = active;
-    const identity = registration["session"];
-    if (!isRecord(identity)) {
-      throw new Error("Invalid standby registration identity");
-    }
-    const { cwd, model, rootSessionId, parentSessionId, incarnation, lastReader } = identity;
+    const { cwd, model, rootSessionId, parentSessionId, incarnation, lastReader } =
+      registration.session;
     const socket = await connectOwnedBrokerSocket(offer.socketPath, active.controller.signal);
     if (this.active !== active) {
       socket.destroy();
