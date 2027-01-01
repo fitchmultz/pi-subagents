@@ -119,7 +119,7 @@ nodeTest(
       record(readJson(path.join(devices.fixture, `reply-${device}.json`)));
     // No broker runs for `quiet`: the command answers with an empty list and starts none.
     const { now, ...quietReply } = reply("quiet");
-    assert.deepEqual(quietReply, { version: 1, sessions: [] });
+    assert.deepEqual(quietReply, { version: 1, sessions: [], idle: true });
     assert.ok(numberValue(now) <= listedAt && numberValue(now) > listedAt - 60_000);
     assert.equal(existsSync(devices.quietRuntime), false, "the command starts no broker");
     assert.ok(!devices.boots().includes(devices.quietRuntime), "an idle device must not boot Node");

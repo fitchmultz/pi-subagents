@@ -192,11 +192,20 @@ retries. A lost response is **UNKNOWN**, not proof that a message was unsent.
 | Route               | Input                                      | Result                                                     |
 | ------------------- | ------------------------------------------ | ---------------------------------------------------------- |
 | `POST /v1/register` | `{}`                                       | credential-derived `sessionId`, `name`                     |
-| `GET /v1/list`      | none                                       | `sessionId`, peers with exact IDs/unambiguous targets      |
+| `GET /v1/list`      | optional `?recovery=1` for discovery       | `sessionId`, `sessions`, and optional `recovery`           |
 | `POST /v1/send`     | `{to,exact?,message,messageId?}`           | real broker send receipt with the resolved `recipient` ID  |
 | `POST /v1/last`     | `{to,exact?,entryId?,offset?,limit?}`      | last response and paging metadata at the top level         |
 | `GET /v1/inbox`     | `after`, `limit=1..256`, `waitMs=0..10000` | complete envelopes, `nextCursor`, `hasMore`, loss metadata |
 | `POST /v1/ack`      | `{ids}` (at most 256)                      | `acked`; durable intake ownership transferred              |
+
+`GET /v1/list?recovery=1` can return confirmed peers while the broker roster is
+incomplete. `recovery.until` is the reconnect deadline in Unix milliseconds;
+`recovery.reconnecting` is the visible count when known. Missing count does
+not mean zero. During recovery, list targets are full IDs. Use these with
+`exact: true`, and do not use a partial list to infer absence or alias
+uniqueness. A list without the opt-in fails while the roster is incomplete.
+Older bridges reject the query parameter; an explicit old-server `invalid_input`
+response allows a read-only retry at `/v1/list` with the remaining deadline.
 
 By default, `to` uses the existing resolver; ambiguity never selects a peer.
 To send to or read the peer selected from a list, pass its `id` as `to` and

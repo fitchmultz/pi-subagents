@@ -18,24 +18,6 @@ import { RecoveryError } from "./tool-results.ts";
 import { normalizeLine } from "./message-format.ts";
 import { errorMessage } from "./validation.ts";
 import type { LastMessageQuery, LastMessageResult } from "./types.ts";
-import { withReaderStatus } from "./ui/session-format.ts";
-
-/** Render availability without rewriting the status stored in presence or used for routing. */
-function listingView(active: IntercomTransport): IntercomTransport {
-  return {
-    sessionId: active.sessionId,
-    brokerVersion: active.brokerVersion,
-    brokerCommit: active.brokerCommit,
-    brokerRoot: active.brokerRoot,
-    send: active.send.bind(active),
-    last: active.last.bind(active),
-    isConnected: active.isConnected.bind(active),
-    updatePresence: active.updatePresence.bind(active),
-    async listSessions() {
-      return (await active.listSessions()).map(withReaderStatus);
-    },
-  };
-}
 
 export function formatLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
@@ -174,11 +156,11 @@ export class IntercomTools {
         onUpdate,
       );
     }
-    return await this.owners.inspection.list(listingView(active), {
-      scope: params.scope,
-      query,
-      children: params.children,
-    });
+    return await this.owners.inspection.list(
+      active,
+      { scope: params.scope, query, children: params.children },
+      signal,
+    );
   }
   async execute(
     params: IntercomToolParams,
@@ -214,7 +196,7 @@ export class IntercomTools {
       case "list":
         return await this.list(active, params, signal, onUpdate);
       case "status":
-        return await this.owners.inspection.status(listingView(active), params.scope ?? "all", ctx);
+        return await this.owners.inspection.status(active, params.scope ?? "all", ctx, signal);
       case "last":
         return await executeLastTool(active, this.owners.devices, params, signal, onUpdate);
       case "send":

@@ -4,8 +4,10 @@ import type { LayoutFrame } from "../agent/observe-layout.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomConnection } from "./connection.ts";
 import { RemoteDevices } from "./devices.ts";
+import type { RosterRecovery } from "./roster.ts";
 import { sessionNameConflicts, sessionTargetFormatter } from "./session-targets.ts";
 import type { SessionInfo } from "./types.ts";
+import { formatRosterRecovery } from "./ui/session-format.ts";
 import { errorMessage } from "./validation.ts";
 
 function peerLabel(
@@ -26,11 +28,13 @@ function peerLabel(
 
 function peerRows(
   sessions: readonly SessionInfo[],
-  self?: string | null,
-  device?: string,
+  self: string | null | undefined,
+  device: string | undefined,
+  recovery?: RosterRecovery,
 ): string[] {
-  const target = sessionTargetFormatter(sessions);
-  const hasNameConflict = sessionNameConflicts(sessions);
+  const target: ReturnType<typeof sessionTargetFormatter> =
+    recovery === undefined ? sessionTargetFormatter(sessions) : ({ id }) => id;
+  const hasNameConflict = recovery === undefined ? sessionNameConflicts(sessions) : () => true;
   return sessions
     .filter((peer) => peer.id !== self)
     .sort((a, b) => Number(Boolean(b.workingOn)) - Number(Boolean(a.workingOn)))
@@ -53,10 +57,14 @@ export async function showPeers(
   const sections = new Map(names.map((device) => [device, [`${device} · checking…`]]));
   const controller = new AbortController();
   const { signal } = controller;
-  async function list(device: string): Promise<string[]> {
+  async function list(device: string) {
     if (device === local) {
       const active = await connection.ensure();
-      return peerRows(await active.listSessions(), active.sessionId);
+      return {
+        ...(await active.discoverSessions({ signal })),
+        self: active.sessionId,
+        idle: undefined,
+      };
     }
     const result = await devices.list(device, signal);
     if ("refusal" in result) {
@@ -66,15 +74,26 @@ export async function showPeers(
     if (!listing || "failure" in listing) {
       throw new Error(listing?.failure ?? "No reply");
     }
-    return peerRows(listing.sessions, undefined, device);
+    return { ...listing, self: undefined };
   }
   async function load(update?: () => void): Promise<void> {
     await Promise.all(
       names.map(async (device) => {
         try {
-          const rows = await list(device);
+          const { sessions, self, recovery, idle } = await list(device);
+          const rows = peerRows(sessions, self, device === local ? undefined : device, recovery);
+          const count = `${rows.length} ${rows.length === 1 ? "peer" : "peers"}`;
+          let status = `${count} listed`;
+          if (recovery !== undefined) {
+            status = `recovering · ${count} confirmed`;
+          } else if (idle === true) {
+            status = "idle · no broker";
+          } else if (self !== undefined || rows.length > 0) {
+            status = `online · ${count}`;
+          }
           sections.set(device, [
-            `${device} · online · ${rows.length} ${rows.length === 1 ? "peer" : "peers"}`,
+            `${device} · ${status}`,
+            ...(recovery === undefined ? [] : [formatRosterRecovery(recovery)]),
             ...rows,
           ]);
         } catch (error) {

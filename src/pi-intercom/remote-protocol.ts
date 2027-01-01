@@ -14,6 +14,11 @@ export function parseLastQuery(query: unknown): LastMessageQuery | undefined {
   };
 }
 
+export interface RemoteList extends RemoteRequest {
+  readonly command: "list";
+  readonly recovery?: 1;
+}
+
 export interface RemoteRequest {
   readonly version: 1;
   readonly command: string;

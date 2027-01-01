@@ -24,6 +24,8 @@ import {
 } from "./device-ssh.ts";
 import {
   listDevicesConcurrently,
+  parseDeviceListing,
+  type DeviceListing,
   type DeviceListResult,
   type DeviceListUpdate,
 } from "./device-list.ts";
@@ -31,20 +33,15 @@ import type {
   RemoteBatch,
   RemoteBatchItem,
   RemoteLast,
+  RemoteList,
   RemoteMessage,
   RemoteRequest,
 } from "./remote-protocol.ts";
 import { shellQuote } from "./shell-quote.ts";
 import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
-import {
-  normalizeSessionInfo,
-  type LastMessageQuery,
-  type LastMessageResult,
-  type SendResult,
-  type SessionInfo,
-} from "./types.ts";
-import { finiteNumber, isRecord, isUnknownArray, safeLabel } from "./validation.ts";
+import type { LastMessageQuery, LastMessageResult, SendResult, SessionInfo } from "./types.ts";
+import { isRecord, isUnknownArray, safeLabel } from "./validation.ts";
 
 const CLI_PATHS = ["git/github.com/fitchmultz", "npm/node_modules/@fitchmultz"].map(
   (root) => `~/.pi/agent/${root}/pi-subagents/dist/pi-intercom/remote-cli.js`,
@@ -77,7 +74,7 @@ const LIST_IDLE_CHECK = [
     `if [ -n "$root" ] && [ "$root" != /tmp ]; then idle_dir "$root/$suffix" || return 1; fi; done; }`,
   ].join(" "),
   `if [ -z "\${PI_INTERCOM_RUNTIME_DIR+x}" ]; then suffix="pi-intercom-\${UID:-$(id -u)}"; fi`,
-  `if LC_ALL=C idle && LC_ALL=C idle; then printf '{"version":1,"now":%s000,"sessions":[]}\\n' "\${EPOCHSECONDS:-$(date +%s)}"; exit 0; fi`,
+  `if LC_ALL=C idle && LC_ALL=C idle; then printf '{"version":1,"now":%s000,"sessions":[],"idle":true}\\n' "\${EPOCHSECONDS:-$(date +%s)}"; exit 0; fi`,
 ];
 
 function readCommand(publish: boolean): string {
@@ -259,14 +256,6 @@ export function publishDeviceLeads(
 }
 const CHECK_FIRST = "Check the recipient before retrying; it may still arrive.";
 
-export type DeviceListing =
-  | {
-      readonly device: string;
-      readonly sessions: readonly SessionInfo[];
-      readonly now: number;
-    }
-  | { readonly device: string; readonly failure: string };
-
 export interface DeviceTarget {
   readonly kind: "remote";
   readonly exact?: true;
@@ -339,22 +328,14 @@ async function run(
   return { ...(await output), requested, interruption };
 }
 
-function sessionsOf(reply: Reply): readonly SessionInfo[] | undefined {
-  if (!isUnknownArray(reply["sessions"])) {
-    return undefined;
-  }
-  const sessions = reply["sessions"].map(normalizeSessionInfo);
-  return sessions.every((session) => session !== null) ? sessions : undefined;
-}
-
-function listing(device: string, exit: Exit): DeviceListing {
+function listing(device: string, exit: Exit, allowRecovery = false): DeviceListing {
   const reply = replyOf(exit);
   if (typeof reply?.["error"] === "string") {
     return { device, failure: `not listed: ${lastLine(reply["error"]).slice(0, 200)}` };
   }
-  const sessions = reply === undefined ? undefined : sessionsOf(reply);
-  if (sessions !== undefined && finiteNumber(reply?.["now"])) {
-    return { device, sessions, now: reply["now"] };
+  const parsed = reply === undefined ? undefined : parseDeviceListing(device, reply, allowRecovery);
+  if (parsed !== undefined) {
+    return parsed;
   }
   const { reason, unreachable } = noReply(exit);
   return { device, failure: unreachable ? `unreachable (${reason})` : `not listed: ${reason}` };
@@ -503,7 +484,7 @@ function batchItemOf(reply: Reply | undefined, index: number): Reply | undefined
 
 async function listPeer(
   device: string,
-  request: RemoteRequest,
+  request: RemoteList,
   timeoutMs: number | undefined,
   signal?: AbortSignal,
 ): Promise<DeviceListing> {
@@ -511,7 +492,7 @@ async function listPeer(
     return { device, failure: "not listed: cancelled" };
   }
   const exit = await run(device, request, signal, timeoutMs);
-  const result = listing(device, exit);
+  const result = listing(device, exit, request.recovery === 1);
   if ("sessions" in result || exit.interruption === undefined) {
     return result;
   }
@@ -637,7 +618,7 @@ export class RemoteDevices {
       return resolved;
     }
     const { others } = resolved;
-    const request: RemoteRequest = { version: 1, command: "list", origin: resolved.self };
+    const request: RemoteList = { version: 1, command: "list", origin: resolved.self, recovery: 1 };
     if (selector !== "all") {
       const device = others.find((alias) => alias.toLowerCase() === wanted);
       if (device === undefined) {

@@ -6,7 +6,8 @@ import { body } from "./bridge-http.ts";
 import { isLastMessageQuery, LAST_MESSAGE_PAGE_LIMIT, type LastMessageQuery } from "./types.ts";
 
 export type Operation =
-  | { readonly route: "GET /v1/list" | "POST /v1/register" }
+  | { readonly route: "GET /v1/list"; readonly recovery?: 1 }
+  | { readonly route: "POST /v1/register" }
   | {
       readonly route: "GET /v1/inbox";
       readonly after: number;
@@ -71,8 +72,12 @@ export function routeFor(req: IncomingMessage): Route {
   if (!isRoute(route)) {
     throw new Fault(404, "not_found", "Unknown method or path.");
   }
-  if (req.url?.includes("?") === true && route !== "GET /v1/inbox") {
-    throw new Fault(400, "invalid_input", "Query parameters are only supported for inbox.");
+  if (req.url?.includes("?") === true && route !== "GET /v1/inbox" && route !== "GET /v1/list") {
+    throw new Fault(
+      400,
+      "invalid_input",
+      "Query parameters are only supported for list and inbox.",
+    );
   }
   checkGetBody(req);
   return route;
@@ -86,19 +91,15 @@ function checkGetBody(req: IncomingMessage): void {
     throw new Fault(400, "invalid_input", "GET requests must not have a body.");
   }
 }
-function queryFor(req: IncomingMessage): URLSearchParams {
+function queryFor(req: IncomingMessage, allowed: readonly string[]): URLSearchParams {
   const query = new URL(req.url ?? "", "https://127.0.0.1").searchParams;
-  if (
-    [...query.keys()].some(
-      (key) => !["after", "limit", "waitMs"].includes(key) || query.getAll(key).length !== 1,
-    )
-  ) {
+  if ([...query.keys()].some((key) => !allowed.includes(key) || query.getAll(key).length !== 1)) {
     throw new Fault(400, "invalid_input", "Unknown or repeated query parameter.");
   }
   return query;
 }
 function inboxQuery(req: IncomingMessage): Extract<Operation, { readonly route: "GET /v1/inbox" }> {
-  const query = queryFor(req);
+  const query = queryFor(req, ["after", "limit", "waitMs"]);
   const after = query.get("after") ?? "0";
   const limit = query.get("limit") ?? String(INBOX_COUNT);
   const waitMs = query.get("waitMs") ?? "0";
@@ -129,8 +130,16 @@ export async function operationFor(
 ): Promise<Operation> {
   const raw = req.method === "POST" ? await body(req, signal) : {};
   switch (route) {
-    case "GET /v1/list":
-      return { route };
+    case "GET /v1/list": {
+      const recovery = queryFor(req, ["recovery"]).get("recovery");
+      if (recovery === null) {
+        return { route };
+      }
+      if (recovery !== "1") {
+        throw new Fault(400, "invalid_input", "recovery must be 1.");
+      }
+      return { route, recovery: 1 };
+    }
     case "POST /v1/register":
       object(raw, fields[route]);
       return { route };

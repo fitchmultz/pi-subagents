@@ -2,6 +2,7 @@ import { addAbortListener, EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
+import { parseRosterRecovery, type SessionRoster } from "../roster.ts";
 import { nonNegativeInteger } from "../validation.ts";
 import { MAX_FRAME_SIZE_BYTES, serializeFrame, writeFrame, writeMessage } from "./framing.ts";
 import { SendError, prepareSend } from "./client-send.ts";
@@ -164,10 +165,11 @@ export class IntercomClient extends EventEmitter {
   private activeSiblingSnapshot: SessionInfo[] | undefined;
   private activeSiblingRequest: Promise<SessionInfo[]> | undefined;
   private readonly pendingLists = new PendingRequests<{
-    readonly resolve: (sessions: SessionInfo[]) => void;
+    readonly resolve: (roster: SessionRoster) => void;
     readonly reject: (e: Readonly<Error>) => void;
     readonly sessions: SessionInfo[];
     readonly siblings: false | "conditional" | "active";
+    readonly recovery: 1 | undefined;
   }>();
   private phase: ClientPhase = { kind: "idle" };
   private readonly sendTimeoutMs: number;
@@ -578,7 +580,17 @@ export class IntercomClient extends EventEmitter {
       return;
     }
     if (error !== undefined) {
-      this.pendingLists.take(requestId)?.reject(new Error(error));
+      this.pendingLists.take(requestId);
+      pending.reject(new Error(error));
+      return;
+    }
+    const recovery = parseRosterRecovery(brokerMessage["recovery"]);
+    if (
+      brokerMessage["recovery"] !== undefined &&
+      (pending.recovery !== 1 || brokerMessage["more"] !== false || recovery === undefined)
+    ) {
+      this.pendingLists.take(requestId);
+      pending.reject(new Error("Invalid roster recovery frame"));
       return;
     }
     for (const row of sessions) {
@@ -597,7 +609,8 @@ export class IntercomClient extends EventEmitter {
       if (pending.siblings === "active") {
         this.activeSiblingSnapshot = rows;
       }
-      this.pendingLists.take(requestId)?.resolve(rows);
+      this.pendingLists.take(requestId);
+      pending.resolve({ sessions: rows, ...(recovery === undefined ? {} : { recovery }) });
     }
   }
 
@@ -647,12 +660,17 @@ export class IntercomClient extends EventEmitter {
   }
 
   /** A resolution hint lets the broker omit unrelated rows on a unique match. */
-  listSessions(resolveTarget?: string, options?: ListOptions): Promise<SessionInfo[]> {
-    return this.requestSessions(resolveTarget, undefined, false, options);
+  async listSessions(resolveTarget?: string, options?: ListOptions): Promise<SessionInfo[]> {
+    return (await this.requestSessions(resolveTarget, undefined, false, options)).sessions;
   }
 
-  listSiblings(): Promise<readonly SessionInfo[]> {
-    return this.requestSessions(undefined, undefined, "conditional");
+  /** Explicit discovery may show confirmed rows before the rest of the roster recovers. */
+  discoverSessions(options?: ListOptions): Promise<SessionRoster> {
+    return this.requestSessions(undefined, undefined, false, options, 1);
+  }
+
+  async listSiblings(): Promise<readonly SessionInfo[]> {
+    return (await this.requestSessions(undefined, undefined, "conditional")).sessions;
   }
 
   async activeSiblings(): Promise<readonly SessionInfo[] | undefined> {
@@ -679,11 +697,11 @@ export class IntercomClient extends EventEmitter {
     if (this.activeSiblingSnapshot !== undefined) {
       return this.activeSiblingSnapshot;
     }
-    this.activeSiblingRequest ??= this.requestSessions(undefined, undefined, "active").finally(
-      () => {
+    this.activeSiblingRequest ??= this.requestSessions(undefined, undefined, "active")
+      .then(({ sessions }) => sessions)
+      .finally(() => {
         this.activeSiblingRequest = undefined;
-      },
-    );
+      });
     const rows = await this.activeSiblingRequest;
     return registration === this.registration && this.isConnected() ? rows : undefined;
   }
@@ -714,7 +732,7 @@ export class IntercomClient extends EventEmitter {
     }
     this.projectChanged = false;
     try {
-      return await this.requestSessions(undefined, { publishTo }, false, options);
+      return (await this.requestSessions(undefined, { publishTo }, false, options)).sessions;
     } catch {
       // Keep the change for the next natural boundary, without polling here.
       this.projectChanged = true;
@@ -767,7 +785,8 @@ export class IntercomClient extends EventEmitter {
     leads?: { readonly publishTo: string | undefined },
     siblings: false | "conditional" | "active" = false,
     { timeoutMs = this.listTimeoutMs, signal }: ListOptions = {},
-  ): Promise<SessionInfo[]> {
+    recovery?: 1,
+  ): Promise<SessionRoster> {
     signal?.throwIfAborted();
     const socket = this.requireRequestSocket();
     const requestId = randomUUID();
@@ -785,6 +804,7 @@ export class IntercomClient extends EventEmitter {
             reject,
             sessions: [],
             siblings,
+            recovery,
           },
           timeoutMs,
           () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
@@ -795,6 +815,7 @@ export class IntercomClient extends EventEmitter {
             requestId,
             stream: true,
             resolveTarget,
+            ...(recovery === 1 && { recovery }),
             ...(leads && { projectLeads: true, publishTo: leads.publishTo }),
             ...(siblings === "active" && { siblings: true, siblingChanges: 1 }),
             ...(siblings === "conditional" && {

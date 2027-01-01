@@ -359,17 +359,31 @@ function rowNeedsSummary(row: Readonly<Record<string, unknown>>): boolean {
   );
 }
 
+function rosterMcpContent(result: ToolResultLike, details: Readonly<Record<string, unknown>>) {
+  const { recovery, recoveringDevices, idleDevices, skippedDevices, sessionCount } = details;
+  if (
+    [recovery, recoveringDevices, idleDevices, skippedDevices].some((value) => value !== undefined)
+  ) {
+    return {
+      recovery,
+      recoveringDevices,
+      idleDevices,
+      skippedDevices,
+      sessionCount,
+      summary: result.content.map(({ text }) => text).join("\n"),
+    };
+  }
+  return;
+}
+
 function intercomMcpContent(call: ValidExternalToolCall, result: ToolResultLike) {
   if (call.tool !== "intercom" || result.details === undefined) {
     return;
   }
   const { action } = call.value;
   const { details } = result;
-  if (action === "list" && isUnknownArray(details["skippedDevices"])) {
-    return {
-      skippedDevices: details["skippedDevices"],
-      summary: result.content.map(({ text }) => text).join("\n"),
-    };
+  if (action === "list" || action === "status") {
+    return rosterMcpContent(result, details);
   }
   if (action !== "send" && action !== "last") {
     return;

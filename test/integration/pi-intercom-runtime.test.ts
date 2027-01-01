@@ -1,12 +1,16 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { connectIntercom } from "../../src/intercom-client.ts";
 import { MAX_FRAME_SIZE_BYTES, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
+import { operationFor, routeFor } from "../../src/pi-intercom/bridge-routes.ts";
 import { Session } from "../../src/pi-intercom/bridge-session.ts";
+import { readLocalRoster } from "../../src/pi-intercom/inspection.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { formatSessionListSections } from "../../src/pi-intercom/ui/session-format.ts";
 import { array, record, records, text } from "../support/assertions.ts";
@@ -15,6 +19,7 @@ import { isolatedAgent, startBroker } from "../support/pi-intercom-broker.ts";
 import {
   connectPeer,
   connectRawPeer,
+  encodedFrames,
   runRemoteCli,
   startMockBroker,
 } from "../support/pi-intercom-broker-harness.ts";
@@ -27,6 +32,145 @@ function runtimeClient(
 ) {
   return connectPeer(t, { name, cwd: path.resolve("."), model: "fixture", ...presence });
 }
+
+nodeTest("only explicit roster discovery can consume streamed partial lists", async (t) => {
+  isolatedAgent(t);
+  const healthy = {
+    id: "peer-confirmed-full-id",
+    name: "Healthy",
+    cwd: "/workspace",
+    model: "fixture",
+  };
+  const recovery = { until: Date.now() + 10_000, reconnecting: 2 };
+  let phase: "partial" | "unknown" | "legacy" | "invalid" = "partial";
+  const deliveries: unknown[] = [];
+  const frames: Record<string, unknown>[] = [];
+  await startMockBroker(t, (socket, frame, index) => {
+    const { type, requestId, resolveTarget } = frame;
+    if (type === "register") {
+      writeMessage(socket, {
+        type: "registered",
+        sessionId: frame["requestedId"] ?? `reader-${index}`,
+      });
+    } else if (type === "list") {
+      frames.push(frame);
+      const reply = { type: "sessions", requestId };
+      if (resolveTarget === healthy.id) {
+        writeMessage(socket, { ...reply, sessions: [healthy] });
+      } else if (phase === "legacy") {
+        writeMessage(socket, { ...reply, sessions: [healthy] });
+      } else if (frame["recovery"] === 1) {
+        socket.write(
+          encodedFrames(
+            {
+              ...reply,
+              more: true,
+              sessions: [
+                { ...healthy, id: `reader-${index}`, name: "Caller", model: "remote-cli" },
+              ],
+              ...(phase === "invalid" ? { recovery } : {}),
+            },
+            { ...reply, more: true, sessions: [healthy] },
+            {
+              ...reply,
+              more: false,
+              sessions: [],
+              recovery: phase === "unknown" ? { until: recovery.until } : recovery,
+            },
+          ),
+        );
+      } else {
+        writeMessage(socket, { ...reply, sessions: [], error: "Roster is reconnecting" });
+      }
+    } else if (type === "send") {
+      deliveries.push(frame["toId"]);
+      writeMessage(socket, { type: "delivered", messageId: record(frame["message"])["id"] });
+    }
+  });
+  const client = await runtimeClient(t, "discoverer");
+  const local = await readLocalRoster(client, {}, undefined);
+  assert.deepEqual(local.details, { sessionCount: 2, recovery });
+  assert.match(local.text, /2 peers are reconnecting/u);
+  assert.match(local.text, /\(peer-confirmed-full-id\)/u);
+  const filtered = await readLocalRoster(client, { query: "no match" }, undefined);
+  assert.deepEqual(filtered.details.recovery, { until: recovery.until });
+  assert.match(filtered.text, /Roster incomplete while Intercom reconnects/u);
+  assert.doesNotMatch(filtered.text, /2 peers are reconnecting|• Healthy/u);
+  await assert.rejects(client.listSessions("Healthy"), /Roster is reconnecting/u);
+  assert.deepEqual(
+    (await client.listSessions(healthy.id)).map(({ id }) => id),
+    [healthy.id],
+  );
+
+  const ssh = { version: 1, origin: "desk", command: "list" };
+  const sshList = await runRemoteCli({ ...ssh, recovery: 1 });
+  assert.deepEqual(sshList["recovery"], recovery);
+  assert.deepEqual(
+    records(sshList["sessions"]).map(({ id }) => id),
+    [healthy.id],
+  );
+  const unoptedSsh = await runRemoteCli(ssh, { allowExitOne: true });
+  assert.equal(unoptedSsh["error"], "Roster is reconnecting");
+  assert.equal(Object.hasOwn(unoptedSsh, "sessions"), false);
+
+  const bridge = new Session(
+    { allowed: () => true, losses: () => 0, lost: () => {}, retired: () => {} },
+    { name: "https-discoverer", fingerprint256: "f".repeat(64), cwd: process.cwd() },
+    Date.now() + 5_000,
+  );
+  deferCleanup(t, async () => {
+    bridge.close(new Fault(503, "shutdown", "Fixture closed"));
+    await bridge.settled();
+  });
+  const context = {
+    signal: AbortSignal.timeout(4_000),
+    requestId: "roster-fixture",
+    onPeer: () => {},
+    onEmptyInboxTimeout: () => {},
+  };
+  const req = new IncomingMessage(new Socket());
+  req.method = "GET";
+  req.url = "/v1/list?recovery=1";
+  const opted = await operationFor(req, routeFor(req), context.signal);
+  const https = await bridge.execute(opted, context);
+  assert.deepEqual(https["recovery"], recovery);
+  assert.equal(
+    records(https["sessions"]).find(({ id }) => id === healthy.id)?.["target"],
+    healthy.id,
+  );
+  req.url = "/v1/list?recovery=1&recovery=1";
+  await assert.rejects(operationFor(req, routeFor(req), context.signal), /repeated query/u);
+  const unavailable = { code: "broker_unavailable" };
+  await assert.rejects(bridge.execute({ route: "GET /v1/list" }, context), unavailable);
+  await assert.rejects(
+    bridge.execute({ route: "POST /v1/send", to: "Healthy", message: "alias" }, context),
+    unavailable,
+  );
+  const sent = await bridge.execute(
+    { route: "POST /v1/send", to: healthy.id, exact: true, message: "confirmed" },
+    context,
+  );
+  assert.equal(sent["recipient"], healthy.id);
+  assert.deepEqual(deliveries, [healthy.id]);
+  assert.ok(frames.some((frame) => frame["recovery"] === 1 && frame["stream"] === true));
+  assert.ok(
+    frames.every(
+      (frame) => frame["recovery"] === undefined || frame["resolveTarget"] === undefined,
+    ),
+  );
+
+  phase = "invalid";
+  await assert.rejects(client.discoverSessions(), /Invalid roster recovery frame/u);
+  phase = "unknown";
+  assert.deepEqual((await client.discoverSessions()).recovery, { until: recovery.until });
+  phase = "legacy";
+  const oldBroker = await client.discoverSessions();
+  assert.deepEqual(
+    oldBroker.sessions.map(({ id }) => id),
+    [healthy.id],
+  );
+  assert.equal(Object.hasOwn(oldBroker, "recovery"), false);
+});
 
 nodeTest(
   "malformed sends are rejected before dispatch and legacy wire failures retain their ID",

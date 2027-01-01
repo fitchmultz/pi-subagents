@@ -1,5 +1,5 @@
 import type { RemoteDevices } from "../devices.ts";
-import { listDeviceSessions } from "../inspection.ts";
+import { listDeviceSessions, readLocalRoster } from "../inspection.ts";
 import { normalizeLine } from "../message-format.ts";
 import { executeSendBatch } from "../outbound-batch.ts";
 import {
@@ -15,12 +15,7 @@ import { failureDetails, type SendProgress } from "../tool-results.ts";
 import { executeLastTool } from "../tools.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { SendResult, SessionInfo } from "../types.ts";
-import {
-  formatBrokerStatus,
-  formatSessionListSections,
-  sessionsForScope,
-  withReaderStatus,
-} from "../ui/session-format.ts";
+import { formatBrokerStatus } from "../ui/session-format.ts";
 import { errorMessage } from "../validation.ts";
 
 export interface ExternalToolPeer {
@@ -55,15 +50,9 @@ async function executeList(
     );
   }
   try {
-    const id = active.sessionId;
-    if (id === null || id === "") {
-      throw new Error("Current intercom session id is unavailable.");
-    }
-    const all = (await active.listSessions()).map(withReaderStatus);
     const view = { scope: params.scope, query, children: params.children };
-    return toolText(formatSessionListSections(all, id, view), {
-      sessionCount: sessionsForScope(all, id, params.scope ?? "all").length,
-    });
+    const { text, details } = await readLocalRoster(active, view, signal);
+    return toolText(text, details);
   } catch (error) {
     return toolError(`Failed to list sessions: ${errorMessage(error)}`);
   }
@@ -73,14 +62,10 @@ async function executeStatus(
   peer: ExternalToolPeer,
   active: IntercomTransport,
   params: IntercomToolParams,
+  signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
   try {
-    const id = active.sessionId;
-    if (id === null || id === "") {
-      throw new Error("Current intercom session id is unavailable.");
-    }
-    const scope = params.scope ?? "all";
-    const all = (await active.listSessions()).map(withReaderStatus);
+    const { id, text, details } = await readLocalRoster(active, { scope: params.scope }, signal);
     return toolText(
       [
         "**Intercom Status:**",
@@ -89,10 +74,11 @@ async function executeStatus(
         `Session ID: ${id}`,
         peer.wakeStatusNote(),
         `Queued inbound messages: ${peer.queuedInboundCount()}`,
-        `Connected sessions in scope: ${sessionsForScope(all, id, scope).length}`,
+        `Connected sessions in scope: ${details.sessionCount}`,
         "",
-        formatSessionListSections(all, id, { scope }),
+        text,
       ].join("\n"),
+      details.recovery === undefined ? undefined : details,
     );
   } catch (error) {
     return toolError(`Failed to get status: ${errorMessage(error)}`);
@@ -230,7 +216,7 @@ export async function executeExternalIntercomTool(
     case "list":
       return await executeList(peer, active, params, signal);
     case "status":
-      return await executeStatus(peer, active, params);
+      return await executeStatus(peer, active, params, signal);
     case "last":
       return await executeLastTool(active, peer.devices, params, signal);
     case "send":

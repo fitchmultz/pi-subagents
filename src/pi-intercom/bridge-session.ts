@@ -434,13 +434,14 @@ export class Session {
       return await request(this.client);
     }
   }
-  private async peers(signal: AbortSignal): Promise<SessionInfo[]> {
+  private async requestRoster<T>(
+    signal: AbortSignal,
+    request: (client: IntercomClient) => Promise<T>,
+  ): Promise<T> {
     this.guard(signal);
-    let peers: SessionInfo[];
+    let roster: T;
     try {
-      peers = await this.brokerRequest(signal, (client) =>
-        client.listSessions(undefined, { signal }),
-      );
+      roster = await this.brokerRequest(signal, request);
     } catch (error) {
       cancelled(signal);
       if (hasErrorCode(error, "list_timeout")) {
@@ -449,10 +450,12 @@ export class Session {
       throw new Fault(503, "broker_unavailable", "Broker session list failed.");
     }
     this.guard(signal);
-    return peers;
+    return roster;
   }
   private async target(address: BrokerTarget, signal: AbortSignal): Promise<BrokerTarget> {
-    const peers = await this.peers(signal);
+    const peers = await this.requestRoster(signal, (client) =>
+      client.listSessions(address.exact === true ? address.to : undefined, { signal }),
+    );
     const peer = resolveBridgeTarget(peers, address.to, this.selfId, address.exact);
     // Even a scalar alias is pinned once resolved. A second lookup could reach
     // a replacement peer and make the receipt name the wrong recipient.
@@ -634,12 +637,20 @@ export class Session {
     switch (operation.route) {
       case "POST /v1/register":
         return { sessionId: this.client.sessionId, name: this.identity.name };
-      case "GET /v1/list":
+      case "GET /v1/list": {
         await this.gitRefresh.wait(context.signal);
+        const { signal } = context;
+        const { sessions, recovery } = await this.requestRoster(signal, async (client) =>
+          operation.recovery === 1
+            ? await client.discoverSessions({ signal })
+            : { sessions: await client.listSessions(undefined, { signal }), recovery: undefined },
+        );
         return {
           sessionId: this.client.sessionId,
-          sessions: bridgeSessionList(await this.peers(context.signal)),
+          sessions: bridgeSessionList(sessions, recovery !== undefined),
+          ...(recovery === undefined ? {} : { recovery }),
         };
+      }
       case "POST /v1/send": {
         const target = await this.target(operation, context.signal);
         const receipt = await this.send(target, operation.message, context, {

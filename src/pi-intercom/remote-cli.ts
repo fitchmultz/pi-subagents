@@ -15,6 +15,7 @@ import {
   type SessionInfo,
 } from "./types.ts";
 import { parseLastQuery, type RemoteMessage, type RemoteRequest } from "./remote-protocol.ts";
+import type { RosterRecovery } from "./roster.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
@@ -46,6 +47,8 @@ export type RemoteReply =
       readonly version: 1;
       readonly now: number;
       readonly sessions: readonly RemoteSession[];
+      readonly recovery?: RosterRecovery;
+      readonly idle?: true;
     }
   | { readonly version: 1; readonly receipt: SendResult; readonly recipient?: string }
   | { readonly version: 1; readonly result: LastMessageResult }
@@ -150,12 +153,13 @@ function resolveCliTarget(
 }
 
 async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> {
+  const discovery = request.command === "list" && input["recovery"] === 1;
   const client = await joinBroker({
     name: `intercom-list@${request.origin}`,
     cwd: process.cwd(),
   });
   if (client === undefined) {
-    return { version: 1, now: Date.now(), sessions: [] };
+    return { version: 1, now: Date.now(), sessions: [], ...(discovery ? { idle: true } : {}) };
   }
   try {
     if (request.command === "leads") {
@@ -167,11 +171,14 @@ async function list(request: RemoteRequest, input: Input): Promise<RemoteReply> 
         ? { version: 1, error: "Could not read project leads" }
         : { version: 1, now: Date.now(), sessions };
     }
-    const sessions = await listedTargets(client);
+    const { sessions, recovery } = discovery
+      ? await client.discoverSessions()
+      : { sessions: await client.listSessions(), recovery: undefined };
     return {
       version: 1,
       now: Date.now(),
-      sessions: sessions.map(listed),
+      sessions: sessions.filter(({ model }) => model !== REMOTE_CLI_MODEL).map(listed),
+      ...(recovery === undefined ? {} : { recovery }),
     };
   } finally {
     await client.disconnect();

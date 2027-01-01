@@ -166,13 +166,15 @@ nodeTest(
     });
     const fast = path.join(directory, "fast");
     const slow = path.join(directory, "slow");
+    const until = Date.now() + 10_000;
     fs.writeFileSync(
       path.join(directory, "ssh"),
       `#!${process.execPath}
 const { existsSync, readFileSync, writeFileSync } = require("node:fs");
 const device = process.argv.at(-2);
 console.log("");
-if (JSON.parse(readFileSync(0, "utf8")).command !== "list") process.exit(1);
+const request = JSON.parse(readFileSync(0, "utf8"));
+if (request.command !== "list" || request.recovery !== 1) process.exit(1);
 writeFileSync(device === "fast" ? ${JSON.stringify(fast)} : ${JSON.stringify(slow)}, String(process.pid));
 if (device === "fast") {
   const check = setInterval(() => {
@@ -180,7 +182,7 @@ if (device === "fast") {
     clearInterval(check);
     console.log(JSON.stringify({ version: 1, now: Date.now(), sessions: [
       { id: "healthy-fixture", name: "Healthy", cwd: "/fixture", model: "fixture" },
-    ] }));
+    ], recovery: { until: ${until}, reconnecting: 2 } }));
   }, 15);
 }
 if (device === "slow") setInterval(() => {}, 1000);
@@ -213,9 +215,9 @@ if (device === "slow") setInterval(() => {}, 1000);
           const response = json(line);
           responses.set(response["id"], response);
         });
-        const list = (id: number, firstMatch?: boolean) =>
+        const list = (id: number, firstMatch?: boolean, to?: string) =>
           proc.stdin.write(
-            intercomCall(id, { action: "list", device: "all", firstMatch }, "roster"),
+            intercomCall(id, { action: "list", device: "all", firstMatch, to }, "roster"),
           );
         const result = async (id: number) =>
           textAt(record((await waitForValue(() => responses.get(id)))["result"])["content"]);
@@ -226,7 +228,9 @@ if (device === "slow") setInterval(() => {}, 1000);
           textAt(early["content"]),
           /\(healthy-fixture@fast\)[\s\S]*Skipped devices.*slow/u,
         );
-        assert.deepEqual(record(early["structuredContent"])["skippedDevices"], ["slow"]);
+        const earlyDetails = record(early["structuredContent"]);
+        assert.deepEqual(earlyDetails["skippedDevices"], ["slow"]);
+        assert.deepEqual(earlyDetails["recoveringDevices"], { fast: { until, reconnecting: 2 } });
         assert.ok(isPidDead(await observedPid(slow)));
         fs.rmSync(fast);
         fs.rmSync(slow);
@@ -241,6 +245,26 @@ if (device === "slow") setInterval(() => {}, 1000);
         assert.match(roster, /Healthy@fast/u);
         assert.match(roster, /slow:\*\* not listed: timed out after 150000 ms/u);
         assert.ok(isPidDead(await observedPid(slow)));
+
+        fs.rmSync(fast);
+        fs.rmSync(slow);
+        peerDeadline = new AbortController();
+        list(4, true, "not-present");
+        await observedPid(slow);
+        const unmatchedPid = await observedPid(fast);
+        await waitForValue(() => (isPidDead(unmatchedPid) ? true : undefined));
+        await tick(0);
+        peerDeadline.abort(new DOMException("Elapsed", "TimeoutError"));
+        const unmatched = record((await waitForValue(() => responses.get(4)))["result"]);
+        const unmatchedDetails = record(unmatched["structuredContent"]);
+        assert.deepEqual(unmatchedDetails["recoveringDevices"], { fast: { until } });
+        assert.equal(Object.hasOwn(unmatchedDetails, "skippedDevices"), false);
+        assert.match(textAt(unmatched["content"]), /Roster incomplete while Intercom reconnects/u);
+        assert.match(textAt(unmatched["content"]), /slow:\*\* not listed: timed out/u);
+        assert.doesNotMatch(
+          textAt(unmatched["content"]),
+          /2 peers are reconnecting|Healthy|no Pi session/u,
+        );
 
         fs.rmSync(slow);
         peerDeadline = new AbortController();
