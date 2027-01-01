@@ -720,6 +720,7 @@ class AgentRuntime {
       this.pi.on("message_start", ({ message }) => {
         if (message.role === "assistant") {
           this.standby.close();
+          this.completion?.startAssistant();
         }
       });
       turnEvents(this.pi).on(
@@ -752,6 +753,7 @@ class AgentRuntime {
         }
         if (message.role === "assistant") {
           this.steering?.clear();
+          this.completion?.endAssistant(message);
         }
         if (message.role === "assistant" && this.standby.active) {
           if (message.stopReason === "aborted" || message.stopReason === "error") {

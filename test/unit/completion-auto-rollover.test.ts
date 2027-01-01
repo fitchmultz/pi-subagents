@@ -16,6 +16,10 @@ const settings = {
 };
 const oldPrompt = "Prior context. ".padEnd(60 * KiB, "x");
 
+function hasBeforeRequest(event: SessionCompactEvent): boolean {
+  return "beforeRequest" in event && typeof event.beforeRequest === "function";
+}
+
 function listRuns() {
   return fauxAssistantMessage(fauxToolCall("agent_runs", { action: "list" }), {
     stopReason: "toolUse",
@@ -111,6 +115,8 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
     "Exceeds the remaining budget.".padEnd(10 * KiB, "c"),
   ] as const;
   const admittedAtCommit: string[] = [];
+  const admittedBeforeRequest: string[] = [];
+  const gates: boolean[] = [];
   const previews: boolean[] = [];
   const requests: number[][] = [];
   const attached = await createAttachedDeliverySession(t, {
@@ -125,6 +131,7 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
       });
       pi.on("session_compact", (event) => {
         assert.equal(event.reason, "threshold");
+        gates.push("beforeRequest" in event && typeof event.beforeRequest === "function");
         previews.push("pendingMessages" in event);
         admittedAtCommit.push(
           ...sends.mock.calls.map(({ arguments: [message] }) =>
@@ -137,6 +144,13 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
   const { session, faux, finish, inspect, sessionManager } = attached;
   const sends = t.mock.method(attached.pi, "sendMessage");
   const capture = ({ messages }: TranscriptContext) => {
+    if (requests.length === 0) {
+      admittedBeforeRequest.push(
+        ...sends.mock.calls.map(({ arguments: [message] }) =>
+          String(record(message.details)["id"]),
+        ),
+      );
+    }
     const body = JSON.stringify(messages);
     requests.push(outputs.flatMap((output, index) => (body.includes(output) ? [index] : [])));
     return fauxAssistantMessage("Received.");
@@ -156,13 +170,15 @@ async function checkPendingReport(t: TestContext, steeringMode: "all" | "one-at-
   ]);
   await session.prompt(oldPrompt);
   await session.waitForIdle();
-  assert.deepEqual(admittedAtCommit, ["report-1", "report-2"]);
+  const hasGate = gates.includes(true);
+  assert.deepEqual(admittedAtCommit, hasGate ? ["report-1"] : ["report-1", "report-2"]);
+  assert.deepEqual(admittedBeforeRequest, ["report-1", "report-2"]);
   // The host may have selected report-1 before the checkpoint. Only hosts that
   // re-poll in all mode also include report-2 on that first request.
   assert.equal(requests[0]?.[0], 0);
   if (steeringMode === "one-at-a-time") {
     assert.deepEqual(requests[0], [0]);
-  } else if (previews.includes(true)) {
+  } else if (hasGate || previews.includes(true)) {
     assert.deepEqual(requests[0], [0, 1]);
   }
   assert.ok(requests.some((request) => request.includes(1)));
@@ -190,8 +206,10 @@ nodeTest(
 
 nodeTest("late routed request preflight admits a report at its automatic commit", async (t) => {
   let continued = false;
-  let admitted = 0;
+  let admittedAtCommit = 0;
+  let admittedBeforeRequest = 0;
   let reportId = "";
+  const gates: boolean[] = [];
   const previews: boolean[] = [];
   const output = "Child completed during routed preflight.";
   const requests: boolean[] = [];
@@ -222,9 +240,10 @@ nodeTest("late routed request preflight admits a report at its automatic commit"
       });
       pi.on("session_compact", (event) => {
         assert.equal(event.reason, "threshold");
+        gates.push("beforeRequest" in event && typeof event.beforeRequest === "function");
         previews.push("pendingMessages" in event);
         assert.equal(continued, true, "this cut ran after the next steering selection");
-        admitted = sends.mock.callCount();
+        admittedAtCommit = sends.mock.callCount();
       });
     },
   });
@@ -234,6 +253,9 @@ nodeTest("late routed request preflight admits a report at its automatic commit"
   assert.ok(route);
   await session.setModel(route);
   const capture = ({ messages }: TranscriptContext) => {
+    if (requests.length === 0) {
+      admittedBeforeRequest = sends.mock.callCount();
+    }
     requests.push(JSON.stringify(messages).includes(output));
     return fauxAssistantMessage("Finished.");
   };
@@ -250,8 +272,14 @@ nodeTest("late routed request preflight admits a report at its automatic commit"
   ]);
   await session.prompt("Read the data. ".padEnd(48 * KiB, "x"));
   await session.waitForIdle();
-  assert.equal(admitted, 1, "the report was queued before releasing request preflight");
-  if (previews.includes(true)) {
+  const hasGate = gates.includes(true);
+  assert.equal(admittedAtCommit, hasGate ? 0 : 1);
+  assert.equal(
+    admittedBeforeRequest,
+    1,
+    "the report was queued before releasing request preflight",
+  );
+  if (hasGate || previews.includes(true)) {
     assert.equal(requests[0], true);
   }
   assert.equal(requests.at(-1), true);
@@ -268,15 +296,19 @@ nodeTest("the first owed request can take reports from pre-prompt and post-run c
       const input = "Existing owner input.";
       const requests: { seen: boolean; input: boolean }[] = [];
       const starts: string[] = [];
+      const gates: boolean[] = [];
       let steeredBeforeRequest: unknown[] = [];
       let id = "";
       const { session, faux, pi, finish, inspect, sessionManager } =
         await createAttachedDeliverySession(subtest, {
-          settings,
+          settings: { ...settings, steeringMode: "all" },
           configure(ext) {
             agents(ext);
             ext.on("before_agent_start", ({ messageType }) => {
               starts.push(messageType);
+            });
+            ext.on("session_compact", (event) => {
+              gates.push(hasBeforeRequest(event));
             });
           },
         });
@@ -316,7 +348,7 @@ nodeTest("the first owed request can take reports from pre-prompt and post-run c
       await session.waitForIdle();
       // A continuation seeded by drained steering can skip Pi's initial poll.
       assert.deepEqual(requests.at(-1), { seen: true, input: mode !== "terminal" });
-      if (mode === "post-run steer") {
+      if (mode === "post-run steer" && !gates.includes(true)) {
         assert.ok(requests.length <= 2);
         assert.equal(requests[0]?.input, true, "the original steer keeps priority");
         assert.deepEqual(steeredBeforeRequest, [id], "the report was submitted before dispatch");
@@ -458,6 +490,7 @@ nodeTest(
         const starts: string[] = [];
         let id = "";
         let sendsAtCommit = 0;
+        const gates: boolean[] = [];
         const { session, pi, faux, finish, inspect, sessionManager } =
           await createAttachedDeliverySession(subtest, {
             settings,
@@ -466,7 +499,8 @@ nodeTest(
               ext.on("before_agent_start", ({ messageType }) => {
                 starts.push(messageType);
               });
-              ext.on("session_compact", async () => {
+              ext.on("session_compact", async (event) => {
+                gates.push(hasBeforeRequest(event));
                 sendsAtCommit = sends.mock.callCount();
                 if (stage === "committed") {
                   blocked.resolve(undefined);
@@ -508,7 +542,7 @@ nodeTest(
         const prompting = session.prompt(oldPrompt);
         try {
           await blocked.promise;
-          assert.equal(sendsAtCommit, stage === "committed" ? 1 : 0);
+          assert.equal(sendsAtCommit, !gates.includes(true) && stage === "committed" ? 1 : 0);
           const stopping = session.abort();
           release.resolve(undefined);
           await stopping;
@@ -587,6 +621,458 @@ nodeTest(
     assert.deepEqual(
       branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
       [id],
+    );
+  },
+);
+
+nodeTest(
+  "awaited session_compact and turn_start observers keep FIFO input ahead of ready child reports",
+  { timeout: 5_000 },
+  async (t) => {
+    for (const observer of ["session_compact", "turn_start"] as const) {
+      await t.test(observer, async (subtest) => {
+        const prior = "PRIOR_STEER_MARKER";
+        const peer = "LATE_PEER_CORRECTION";
+        const owner = "LATE_OWNER_CORRECTION";
+        const childOutput = `CHILD_OUTPUT_${observer}`;
+        const gates: boolean[] = [];
+        let compacted = false;
+        let childId = "";
+        let unhandledAtFirstRequest: Record<string, unknown> | undefined;
+        const firstRequestTexts: string[] = [];
+        const attached = await createAttachedDeliverySession(subtest, {
+          settings: { ...settings, steeringMode: "all" },
+          configure(pi, { finish }) {
+            agents(pi);
+            pi.on("tool_execution_end", async (event) => {
+              if (event.toolName === "agent_runs") {
+                await attached.session.prompt(prior, { streamingBehavior: "steer" });
+              }
+            });
+            pi.on("session_compact", async (event) => {
+              gates.push(hasBeforeRequest(event));
+              compacted = true;
+              if (observer !== "session_compact") {
+                return;
+              }
+              await Promise.resolve();
+              pi.sendMessage(
+                { customType: "intercom_message", content: peer, display: true },
+                { deliverAs: "steer", triggerTurn: true },
+              );
+              await attached.session.prompt(owner, { streamingBehavior: "steer" });
+              childId = finish(childOutput).launch.id;
+              await attached.inspect(childId);
+            });
+            pi.on("turn_start", async () => {
+              if (!compacted || observer !== "turn_start" || childId !== "") {
+                return;
+              }
+              await Promise.resolve();
+              await attached.session.prompt(owner, { streamingBehavior: "steer" });
+              childId = finish(childOutput).launch.id;
+              await attached.inspect(childId);
+            });
+          },
+        });
+        const { session, faux, sessionManager } = attached;
+        const callUnhandled = async (): Promise<Record<string, unknown>> => {
+          const tool = session.agent.state.tools.find((item) => item.name === "agent_runs");
+          assert.ok(tool);
+          const reply = await tool.execute("unhandled-check", { action: "unhandled" });
+          return record(reply.details);
+        };
+        const capture = async ({ messages }: TranscriptContext) => {
+          if (firstRequestTexts.length === 0) {
+            firstRequestTexts.push(JSON.stringify(messages));
+            unhandledAtFirstRequest = await callUnhandled();
+          }
+          return fauxAssistantMessage("Done.");
+        };
+        faux.setResponses([
+          listRuns(),
+          () => fauxAssistantMessage("Checkpoint."),
+          capture,
+          capture,
+        ]);
+        await session.prompt(oldPrompt);
+        await session.waitForIdle();
+        assert.notEqual(childId, "");
+        assert.deepEqual(
+          branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
+          [childId],
+        );
+        if (!gates.includes(true)) {
+          return;
+        }
+        const [body] = firstRequestTexts;
+        assert.ok(body !== undefined);
+        const priorIdx = body.indexOf(prior);
+        const ownerIdx = body.indexOf(owner);
+        const childIdx = body.indexOf(childOutput);
+        assert.ok(priorIdx >= 0, "first request contains prior steer");
+        assert.ok(ownerIdx > priorIdx, "late owner correction follows prior steer in FIFO order");
+        if (observer === "session_compact") {
+          const peerIdx = body.indexOf(peer);
+          assert.ok(
+            peerIdx > priorIdx && peerIdx < ownerIdx,
+            "late peer message stays in FIFO order between prior and owner steers",
+          );
+        }
+        assert.ok(
+          childIdx > ownerIdx,
+          "child report reaches the first request after earlier eligible input",
+        );
+        const unhandledRuns = record(unhandledAtFirstRequest)["runs"];
+        assert.ok(Array.isArray(unhandledRuns));
+        assert.equal(unhandledRuns.length, 1, "first turn sees the delivered report as unhandled");
+      });
+    }
+  },
+);
+
+nodeTest(
+  "a late peer correction during session_compact is priced before child report admission",
+  { timeout: 5_000 },
+  async (t) => {
+    const gates: boolean[] = [];
+    let firstRequest = "";
+    const attached = await createAttachedDeliverySession(t, {
+      settings: { ...settings, steeringMode: "all" },
+      configure(pi, { finish }) {
+        agents(pi);
+        pi.registerTool({
+          name: "work",
+          label: "work",
+          description: "Fill context and finish an initial report.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            await attached.inspect(finish("1".repeat(40 * KiB)).launch.id);
+            return {
+              content: [{ type: "text", text: "Tool. ".padEnd(60 * KiB, "t") }],
+              details: {},
+            };
+          },
+        });
+        pi.on("session_compact", async (event) => {
+          gates.push(hasBeforeRequest(event));
+          pi.sendMessage(
+            {
+              customType: "intercom_message",
+              content: "LATEPEER".padEnd(40_000, "p"),
+              display: true,
+            },
+            { deliverAs: "steer", triggerTurn: true },
+          );
+          await attached.inspect(finish("2".repeat(40 * KiB)).launch.id);
+        });
+      },
+    });
+    const { session, faux, sessionManager } = attached;
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("work", {}), { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("Checkpoint."),
+      ({ messages }) => {
+        firstRequest = JSON.stringify(messages);
+        return fauxAssistantMessage("Continued.");
+      },
+      fauxAssistantMessage("Final."),
+    ]);
+    await session.prompt("Go");
+    await session.waitForIdle();
+    assert.deepEqual(
+      branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
+      ["report-1", "report-2"],
+    );
+    if (!gates.includes(true)) {
+      return;
+    }
+    assert.ok(firstRequest.includes("LATEPEER"), "late peer message reaches the first request");
+    assert.ok(firstRequest.includes("Agent run report-1:"));
+    assert.equal(
+      firstRequest.includes("Agent run report-2:"),
+      false,
+      "pricing the late peer correction prevents overcommitting report-2",
+    );
+  },
+);
+
+nodeTest(
+  "beforeRequest uses model-aware remainingTokens for retained media across compaction",
+  { timeout: 5_000 },
+  async (t) => {
+    const gates: boolean[] = [];
+    const videoInput: ("text" | "image")[] = ["text"];
+    Reflect.set(videoInput, 1, "video");
+    const videoModel = {
+      id: "gemini-4-carbon",
+      name: "gemini-4-carbon",
+      contextWindow: 150_000,
+      maxTokens: 8_192,
+      input: videoInput,
+    };
+    const videoBlock = { type: "text" as const, text: "" };
+    Reflect.set(videoBlock, "type", "video");
+    Reflect.set(videoBlock, "data", "dmlkZW8=");
+    Reflect.set(videoBlock, "mimeType", "video/mp4");
+    Reflect.set(videoBlock, "options", {
+      startSec: 0,
+      endSec: 16,
+      fps: 24,
+      resolution: "high",
+      layers: ["frames"],
+      processing: "static",
+    });
+    const attached = await createAttachedDeliverySession(t, {
+      providerOptions: { models: [videoModel] },
+      settings: {
+        compaction: { enabled: true, reserveTokens: 30_000, keepRecentTokens: 20_000 },
+        steeringMode: "all",
+      },
+      configure(pi, { finish }) {
+        pi.on("session_before_compact", ({ preparation }) => ({
+          compaction: {
+            summary: "checkpoint",
+            firstKeptEntryId: preparation.firstKeptEntryId,
+            tokensBefore: preparation.tokensBefore,
+          },
+        }));
+        agents(pi);
+        pi.registerTool({
+          name: "read_clip",
+          label: "read_clip",
+          description: "Returns a high-resolution video clip.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => ({
+            content: [videoBlock],
+            details: {},
+          }),
+        });
+        pi.on("session_compact", async (event) => {
+          gates.push(hasBeforeRequest(event));
+          await attached.inspect(finish("LATE-1-".padEnd(60 * KiB, "a")).launch.id);
+          await attached.inspect(finish("LATE-2-".padEnd(60 * KiB, "b")).launch.id);
+        });
+      },
+    });
+    const { session, faux, sessionManager } = attached;
+    let firstRequest = "";
+    faux.setResponses([
+      fauxAssistantMessage("Old answer."),
+      fauxAssistantMessage(fauxToolCall("read_clip", {}), { stopReason: "toolUse" }),
+      ({ messages }) => {
+        firstRequest = JSON.stringify(messages);
+        return fauxAssistantMessage("Done.");
+      },
+      fauxAssistantMessage("Final."),
+    ]);
+    await session.prompt("old history".repeat(6_000));
+    await session.prompt("inspect the clip");
+    await session.waitForIdle();
+    if (!gates.includes(true)) {
+      return;
+    }
+    const entries = branchCompletionEntries(sessionManager);
+    const firstEntry = entries.find((entry) => record(entry.details)["id"] === "report-1");
+    assert.ok(firstEntry);
+    assert.equal(
+      record(record(firstEntry.details)["page"])["truncated"],
+      true,
+      "model-aware remainingTokens caps the first report instead of admitting 60 KiB whole",
+    );
+    assert.equal(
+      firstRequest.includes("Agent run report-2:"),
+      false,
+      "the second 60 KiB report is deferred while retained video occupies the window",
+    );
+  },
+);
+
+nodeTest(
+  "repeated threshold cuts do not reset hasReports or spend a second progress floor",
+  { timeout: 5_000 },
+  async (t) => {
+    for (const steeringMode of ["one-at-a-time", "all"] as const) {
+      await t.test(steeringMode, async (subtest) => {
+        let cuts = 0;
+        let admittedBeforeFirstRequest: unknown[] = [];
+        const attached = await createAttachedDeliverySession(subtest, {
+          settings: { ...settings, steeringMode },
+          configure(pi, { finish }) {
+            agents(pi);
+            pi.on("session_compact", () => {
+              cuts++;
+            });
+            pi.registerVirtualModel({
+              provider: "fixture-router",
+              id: "route",
+              name: "Router",
+              contextWindow: 128_000,
+              maxTokens: 16_000,
+              route: () => ({ model: attached.faux.getModel(), thinkingLevel: "off" }),
+            });
+            pi.registerTool({
+              name: "work",
+              label: "work",
+              description: "Queue large owner steer and two 40 KiB reports.",
+              parameters: { type: "object", properties: {} },
+              execute: async () => {
+                await attached.session.prompt("O".repeat(56_000), { streamingBehavior: "steer" });
+                await attached.inspect(finish("1".repeat(40 * KiB)).launch.id);
+                await attached.inspect(finish("2".repeat(40 * KiB)).launch.id);
+                return {
+                  content: [{ type: "text", text: "Tool. ".padEnd(60 * KiB, "t") }],
+                  details: {},
+                };
+              },
+            });
+          },
+        });
+        const { session, faux, pi, sessionManager } = attached;
+        const sends = subtest.mock.method(pi, "sendMessage");
+        const route = session.modelRuntime.getModel("fixture-router", "route");
+        assert.ok(route);
+        await session.setModel(route);
+        let sawPostCutRequest = false;
+        const capture = () => {
+          if (session.isCompacting) {
+            return fauxAssistantMessage(`Summary ${cuts + 1}.`);
+          }
+          if (!sawPostCutRequest) {
+            sawPostCutRequest = true;
+            admittedBeforeFirstRequest = sends.mock.calls.map(
+              ({ arguments: [message] }) => record(message.details)["id"],
+            );
+          }
+          return fauxAssistantMessage("Continued.");
+        };
+        faux.setResponses([
+          fauxAssistantMessage(fauxToolCall("work", {}), { stopReason: "toolUse" }),
+          capture,
+          capture,
+          capture,
+          capture,
+          capture,
+        ]);
+        await session.prompt("Go");
+        await session.waitForIdle();
+        assert.ok(cuts >= 1, "virtual preflight triggered a threshold cut with report-1 live");
+        assert.deepEqual(
+          admittedBeforeFirstRequest,
+          ["report-1"],
+          "preflight threshold cuts preserve hasReports and do not admit a second 32 KiB floor",
+        );
+        assert.deepEqual(
+          branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
+          ["report-1", "report-2"],
+        );
+      });
+    }
+  },
+);
+
+nodeTest(
+  "consuming an in-request report releases its debit before the next tool completes",
+  { timeout: 5_000 },
+  async (t) => {
+    let sendsDuringSecondTool = 0;
+    const attached = await createAttachedDeliverySession(t, {
+      settings: { compaction: { enabled: true, reserveTokens: 96_000, keepRecentTokens: 1 } },
+      configure(pi, { finish }) {
+        agents(pi);
+        pi.registerTool({
+          name: "emit1",
+          label: "emit1",
+          description: "Finish a 40 KiB report.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            await attached.inspect(finish("1".repeat(40 * KiB)).launch.id);
+            return { content: [{ type: "text", text: "ok1" }], details: {} };
+          },
+        });
+        pi.registerTool({
+          name: "emit2",
+          label: "emit2",
+          description: "Finish a 28 KiB report after assistant usage includes report-1.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            await attached.inspect(finish("2".repeat(28 * KiB)).launch.id);
+            sendsDuringSecondTool = sends.mock.callCount();
+            return { content: [{ type: "text", text: "ok2" }], details: {} };
+          },
+        });
+      },
+    });
+    const { session, faux, pi } = attached;
+    const sends = t.mock.method(pi, "sendMessage");
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("emit1", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("emit2", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Done."),
+      fauxAssistantMessage("Late."),
+    ]);
+    await session.prompt("Start");
+    await session.waitForIdle();
+    assert.equal(
+      sendsDuringSecondTool,
+      2,
+      "report-2 is admitted immediately without double-charging consumed report-1",
+    );
+  },
+);
+
+nodeTest(
+  "ordinary turn_end prices queued owner and peer steers before admitting a report",
+  { timeout: 5_000 },
+  async (t) => {
+    let firstFollowupHasReport = false;
+    const attached = await createAttachedDeliverySession(t, {
+      settings: {
+        compaction: { enabled: true, reserveTokens: 92_000, keepRecentTokens: 30_000 },
+        steeringMode: "all",
+      },
+      configure(pi, { finish }) {
+        agents(pi);
+        pi.registerTool({
+          name: "work",
+          label: "work",
+          description: "Queue large owner and peer steers.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            await attached.session.prompt("U".repeat(80_000), { streamingBehavior: "steer" });
+            pi.sendMessage(
+              { customType: "intercom_message", content: "P".repeat(60_000), display: true },
+              { deliverAs: "steer", triggerTurn: true },
+            );
+            return { content: [{ type: "text", text: "S".repeat(40_000) }], details: {} };
+          },
+        });
+        pi.on("turn_end", async (event) => {
+          if (event.toolResults.length > 0) {
+            await attached.inspect(finish("1".repeat(40 * KiB)).launch.id);
+          }
+        });
+      },
+    });
+    const { session, faux, sessionManager } = attached;
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("work", {}), { stopReason: "toolUse" }),
+      ({ messages }) => {
+        firstFollowupHasReport = JSON.stringify(messages).includes("Agent run report-1:");
+        return fauxAssistantMessage("Done.");
+      },
+      fauxAssistantMessage("Final."),
+    ]);
+    await session.prompt("Go");
+    await session.waitForIdle();
+    assert.equal(
+      firstFollowupHasReport,
+      false,
+      "queued owner and peer steers push the turn over threshold so report-1 defers",
+    );
+    assert.deepEqual(
+      branchCompletionEntries(sessionManager).map((entry) => record(entry.details)["id"]),
+      ["report-1"],
     );
   },
 );

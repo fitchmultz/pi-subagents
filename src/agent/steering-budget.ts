@@ -7,6 +7,7 @@ import {
   type ExtensionContext,
   type TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
 
 const channel = "pi-posthorse:steering-budget";
@@ -27,8 +28,14 @@ interface Turn {
   readonly messageEntryId: string;
   readonly continuing: boolean;
   readonly pendingBytes: number;
+  readonly pendingTokens: number;
   readonly signal: AbortSignal | undefined;
   readonly preview: Preview | undefined;
+}
+
+export interface CommittedAdmission {
+  readonly pricedBytes: number;
+  readonly pending: Messages;
 }
 
 interface CommittedCompaction {
@@ -114,18 +121,38 @@ function currentProposal(event: TurnEndEvent, proposal: Decision): Decision {
   return proposal;
 }
 
+function isCompletionReport(
+  message: AgentMessage,
+): message is Extract<AgentMessage, { readonly role: "custom" }> & { readonly content: string } {
+  return (
+    message.role === "custom" &&
+    message.customType === "agent-completion" &&
+    typeof message.content === "string"
+  );
+}
+
 function pendingReports(messages: Messages): number {
   let bytes = 0;
   for (const message of messages) {
-    if (
-      message.role === "custom" &&
-      message.customType === "agent-completion" &&
-      typeof message.content === "string"
-    ) {
+    if (isCompletionReport(message)) {
       bytes += Buffer.byteLength(message.content);
     }
   }
   return bytes;
+}
+
+function pendingInputTokens(messages: Messages): number {
+  if (messages.length === 0) {
+    return 0;
+  }
+  const nonReports = messages.filter((message) => !isCompletionReport(message));
+  return nonReports.length === 0 ? 0 : projectedTokens(nonReports);
+}
+
+function unconsumedJournaledReports(context: ExtensionContext): number {
+  const { messages } = context.sessionManager.buildSessionProjection();
+  const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+  return pendingReports(messages.slice(lastAssistant + 1));
 }
 
 function compactionLeaf({ sessionManager }: ExtensionContext) {
@@ -137,15 +164,7 @@ function compactionLeaf({ sessionManager }: ExtensionContext) {
 }
 
 function latestCompaction({ sessionManager }: ExtensionContext) {
-  // Fitch Pi can read branch metadata without loading disk-backed media. Official Pi ignores
-  // the second argument and already keeps the branch in memory.
-  const source: {
-    readonly getBranch: (
-      fromId?: string,
-      options?: { images: "defer" },
-    ) => ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
-  } = sessionManager;
-  return getLatestCompactionEntry(source.getBranch(undefined, { images: "defer" }));
+  return getLatestCompactionEntry(getDeferredBranch(sessionManager));
 }
 
 /** One session's rendezvous between Pi's turn_end and Posthorse's synchronous decision. */
@@ -228,6 +247,7 @@ export class SteeringBudget {
       messageEntryId: event.messageEntryId,
       continuing: pending || event.continue || event.toolResults.length > 0,
       pendingBytes: pendingReports(this.pendingMessages),
+      pendingTokens: pendingInputTokens(this.pendingMessages),
       signal: context.signal,
     };
     if (this.boundary.kind === "proposed") {
@@ -256,7 +276,8 @@ export class SteeringBudget {
     context: ExtensionContext,
     pending: Messages | undefined,
     price: (pending: Messages) => number | undefined,
-  ): number | undefined {
+    checkJournaled = false,
+  ): CommittedAdmission | undefined {
     const { signal } = context;
     // A low-level run already owns the next request. Otherwise wait for Pi to
     // start it, so a terminal cut cannot create a continuation by steering.
@@ -268,15 +289,16 @@ export class SteeringBudget {
       return;
     }
     const input = pending ?? this.pendingMessages;
-    const pendingBytes = pendingReports(input);
+    const journaledBytes = checkJournaled ? unconsumedJournaledReports(context) : 0;
+    const pricedBytes = journaledBytes + pendingReports(input);
     this.boundary = {
       kind: "committed",
       entryId: entry.id,
       remainingTokens: price(input),
-      pendingBytes,
+      pendingBytes: pricedBytes,
       signal,
     };
-    return pendingBytes;
+    return { pricedBytes, pending: input };
   }
 
   startTurn(context: ExtensionContext): void {

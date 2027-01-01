@@ -11,6 +11,7 @@ import type {
 import { subagentBackgroundWork } from "../../src/agent/background-work.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import agents from "../../src/agent/index.ts";
+import { SteeringBudget } from "../../src/agent/steering-budget.ts";
 import {
   completionDelivery,
   hold,
@@ -46,7 +47,7 @@ function compactEvent(willRetry: boolean): SessionCompactEvent {
   };
 }
 
-async function createCoordinatorFixture(t: TestContext) {
+async function createCoordinatorFixture(t: TestContext, steering?: SteeringBudget) {
   const fixture = createReportFixture(t);
   const { base, owner, agentDir, sessionManager } = fixture;
   const native = await createNativeSessionFixture({
@@ -56,8 +57,11 @@ async function createCoordinatorFixture(t: TestContext) {
   });
   const { pi, context } = native;
   const reporter = new BackgroundReporter(() => context);
-  const coordinator = new CompletionCoordinator(pi, reporter, () =>
-    Promise.reject(new Error("unused")),
+  const coordinator = new CompletionCoordinator(
+    pi,
+    reporter,
+    () => Promise.reject(new Error("unused")),
+    steering,
   );
   t.after(async () => {
     coordinator.close();
@@ -480,3 +484,87 @@ nodeTest("a superseded runtime cannot release its replacement's completion holds
   await current.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   assert.equal(completionDelivery(owner, id, undefined).kind, "deliverable");
 });
+
+nodeTest(
+  "beforeRequest gate uses no timers, blocks startAgent/endInput, defers unknown budgets, and ignores stale callbacks",
+  async (t) => {
+    const steering = new SteeringBudget();
+    const { pi, context, coordinator, binding, sent, appendSent, finish, sessionManager } =
+      await createCoordinatorFixture(t, steering);
+    t.mock.method(pi, "sendMessage", appendSent);
+    const controller = new AbortController();
+    let idle = false;
+    t.mock.method(context, "isIdle", () => idle);
+    Object.defineProperty(context, "signal", {
+      configurable: true,
+      get: () => controller.signal,
+    });
+    const first = finish("first").launch.id;
+    sessionManager.appendCompaction("Checkpoint.", "first", 90_000);
+    steering.startRun(controller.signal);
+    coordinator.start(binding);
+
+    const gates: ((admission: {
+      readonly pendingMessages: readonly [];
+      readonly remainingTokens: number | undefined;
+    }) => void)[] = [];
+    const gatedEvent = () => ({
+      ...compactEvent(false),
+      beforeRequest: (handler: (typeof gates)[number]) => {
+        gates.push(handler);
+      },
+    });
+
+    // Gate 1: superseded by a second compaction before firing.
+    coordinator.beginDeferredPhase();
+    coordinator.endDeferredPhase(gatedEvent(), context);
+    coordinator.startAgent({ type: "agent_start" }, context);
+    coordinator.endInput(context, { role: "user", content: "hi", timestamp: 0 });
+    await flushImmediates();
+    assert.deepEqual(sent, [], "startAgent, endInput, and idle timers do not steal the slot");
+
+    // Gate 2: unknown remainingTokens stays deferred until turn_end/settled.
+    coordinator.beginDeferredPhase();
+    coordinator.endDeferredPhase(gatedEvent(), context);
+    gates[0]?.({ pendingMessages: [], remainingTokens: 10_000 });
+    assert.deepEqual(sent, [], "superseded gate callback is ignored");
+    gates[1]?.({ pendingMessages: [], remainingTokens: undefined });
+    assert.deepEqual(sent, [], "native unknown remainingTokens stays deferred");
+    coordinator.startAssistant();
+    await flushImmediates();
+    assert.deepEqual(sent, [], "startAssistant does not prematurely release unknown-budget cut");
+
+    // Gate 3: real numeric remainingTokens admits synchronously; repeat call is ignored.
+    coordinator.beginDeferredPhase();
+    coordinator.endDeferredPhase(gatedEvent(), context);
+    gates[2]?.({ pendingMessages: [], remainingTokens: 10_000 });
+    assert.deepEqual(sent, [first]);
+
+    // Gate 4: a provider request starting without invoking the gate clears stale deferral.
+    const second = finish("second").launch.id;
+    coordinator.beginDeferredPhase();
+    coordinator.endDeferredPhase(gatedEvent(), context);
+    coordinator.startAssistant();
+    await flushImmediates();
+    assert.deepEqual(sent, [first, second]);
+    gates[3]?.({ pendingMessages: [], remainingTokens: 10_000 });
+
+    // Gate 5: idle recovery clears stale deferral (e.g. failed pre-prompt run).
+    const third = finish("third").launch.id;
+    coordinator.beginDeferredPhase();
+    coordinator.endDeferredPhase(gatedEvent(), context);
+    idle = true;
+    coordinator.scan();
+    assert.deepEqual(sent, [first, second, third]);
+    gates[4]?.({ pendingMessages: [], remainingTokens: 10_000 });
+
+    // Gate 6: close() invalidates any uninvoked callback.
+    finish("fourth");
+    idle = false;
+    coordinator.beginDeferredPhase();
+    coordinator.endDeferredPhase(gatedEvent(), context);
+    coordinator.close();
+    gates[5]?.({ pendingMessages: [], remainingTokens: 10_000 });
+    assert.deepEqual(sent, [first, second, third]);
+  },
+);

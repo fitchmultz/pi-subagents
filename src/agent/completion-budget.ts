@@ -97,17 +97,15 @@ function projectedUsage(
         }
       : usage;
   }
-  const { preview } = boundary;
-  if (preview === undefined) {
-    return usage;
-  }
-  if (preview.kind === "replace") {
-    return { ...usage, tokens: preview.tokens };
+  const { preview, pendingTokens } = boundary;
+  if (preview?.kind === "replace") {
+    return { ...usage, tokens: preview.tokens + pendingTokens };
   }
   if (usage.tokens === null) {
     return usage;
   }
-  return { ...usage, tokens: Math.max(0, usage.tokens + preview.delta) };
+  const delta = (preview?.delta ?? 0) + pendingTokens;
+  return delta === 0 ? usage : { ...usage, tokens: Math.max(0, usage.tokens + delta) };
 }
 
 export function steeringBytes(

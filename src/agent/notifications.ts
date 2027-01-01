@@ -140,7 +140,7 @@ export function deliver(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   notices: readonly Completion[],
-  dispatched?: (contentBytes: number) => void,
+  dispatched?: (contentBytes: number, id: string) => void,
   active?: () => boolean,
 ): void {
   const idle = ctx.isIdle();
@@ -160,7 +160,7 @@ export function deliver(
       throw error;
     }
     if (active === undefined || active()) {
-      dispatched?.(noticeContentBytes(notice));
+      dispatched?.(noticeContentBytes(notice), notice.id);
     }
   }
 }

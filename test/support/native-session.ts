@@ -31,13 +31,14 @@ export interface NativeSessionOptions {
   readonly mode?: ExtensionContext["mode"];
   readonly bindExtensions?: boolean;
   readonly settings?: Record<string, unknown>;
+  readonly providerOptions?: Parameters<typeof fauxProvider>[0];
 }
 
 /** Real registration/dispatch boundary; no synthetic receipts or settled events. */
 export async function createNativeSessionFixture(
   options: NativeSessionOptions,
 ): Promise<NativeSessionFixture> {
-  const faux = fauxProvider();
+  const faux = fauxProvider(options.providerOptions);
   const modelRuntime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsPath: null,
